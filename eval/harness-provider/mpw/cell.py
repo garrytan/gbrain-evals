@@ -14,7 +14,10 @@ Stages, each with one receipt per unit or question (mpw/records.py):
             called even when the context is empty; the final prompt's inserted
             context is recovered, counted with cl100k_base and leak-checked
             before the model call
-  judge     per question through mpw.scorer (strict fields, typed outcomes)
+  judge     per question through mpw.scorer (strict fields, typed outcomes); when
+            the spec names models.co_judge, that model judges the same answer
+            with the same prompts and its record sits beside the protocol
+            judge's in the receipt (co_judge), with its own summary block and gate
 
 Continuing a cell reuses only receipts written under the same cell id and
 never re-runs a question that already has an answer receipt, failed or not.
@@ -314,6 +317,22 @@ class CellRun:
             llm = get_judge_llm()
         return capture.CapturingLLM(llm)
 
+    def _co_judge_llm(self):
+        """The cell's co-judge (spec models.co_judge): a second model of another family that judges every answer with the
+        dataset's own judge prompts, recorded beside the protocol judge's verdict. None when the cell names none."""
+        co = self.spec["models"].get("co_judge")
+        if not co or self.task_type != "open":
+            return None
+        import memory_bench.llm as llm_pkg
+
+        provider, model = co.split(":", 1)
+        if provider not in llm_pkg.REGISTRY:
+            raise CellError(f"co-judge {co}: no harness LLM client for {provider!r}")
+        llm = llm_pkg.REGISTRY[provider](model)
+        if llm.model_id != co:
+            raise CellError(f"co-judge resolves to {llm.model_id}, the cell says {co}")
+        return capture.CapturingLLM(llm)
+
     async def run(self) -> dict:
         self.setup()
         prov = self.provider
@@ -575,6 +594,16 @@ class CellRun:
                 judge_llm=judge_llm, expected_judge_model=expected, cell_id=self.cell_id,
                 retrieved_original=retrieved_original)
         rec.requests = self._requests(tag)
+        co_llm = self._co_judge_llm()
+        if co_llm is not None:
+            co_tag = f"{self.cell_id}/cojudge/{self.pqueries[q.id].id}"
+            with capture.question_scope(co_tag):
+                co = await asyncio.to_thread(
+                    scorer.judge_answer, dataset=self.dataset, split=self.split, query=q, answer=answer,
+                    judge_llm=co_llm, expected_judge_model=self.spec["models"]["co_judge"], cell_id=self.cell_id,
+                    retrieved_original=retrieved_original)
+            co.requests = self._requests(co_tag)
+            rec.co_judge = asdict(co)
         return rec
 
     def finalize(self) -> dict:
@@ -613,6 +642,15 @@ class CellRun:
             "delivered_context": gate.ok,
             "no_remote_clamp": not clamps,
         }
+        co_model = self.spec["models"].get("co_judge") if self.resolved.get("task_type") == "open" else None
+        if co_model:
+            co_records = {qid: r["co_judge"] for qid, r in judged.items() if r.get("co_judge")}
+            co_score = scorer.aggregate(schedule, co_records)
+            both = [qid for qid in co_records if judged[qid].get("correct") is not None and co_records[qid].get("correct") is not None]
+            agree = sum(1 for qid in both if judged[qid]["correct"] == co_records[qid]["correct"])
+            summary["co_judge"] = {"model": co_model, "score": co_score, "paired": len(both),
+                                   "agreement_with_protocol_judge": round(agree / len(both), 4) if both else None}
+            summary["gates"]["co_judge_complete"] = bool(co_score.get("complete"))
         summary["ok"] = all(summary["gates"].values())
         (self.dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         return summary
