@@ -4,6 +4,7 @@
   "warn": ["literals"],
   "strays": { "allow": ["docs/comparison-systems/ext-temporal-graph/shipped-0.31/probe.py", "test/eval/temporal-graph-shipped.test.ts"] },
   "allowlist": [
+    { "finding": "db.url_with_password", "paths": ["eval/runner/ontology-sql/vendor/exec_match.py"], "pattern": "mysql:\\/\\/(?:\\x75ser):(?:\\x70ass)@host:port\\/db", "reason": "NVIDIA's vendored scorer (byte-identical, sha-checked) documents the MySQL URI shape in a docstring with placeholder words, not a credential" },
     { "finding": "env.kv", "paths": ["docs/comparison-systems/ext-temporal-graph/**/docker-compose.yml"], "pattern": "(?:neo4j/)?shootout-\\x67raphiti(?=$|[\\s\"'])", "reason": "internal-network graph-database dummy password, already on main" },
     { "finding": "env.kv", "paths": ["docs/benchmarks/*/counted/*/lifecycle*-receipt.json"], "pattern": "\"?(?:alice_maps|exachen_lang|frank_email)\"", "reason": "synthetic identity labels in the lifecycle matrix receipts' key fields" },
     { "finding": "env.kv", "paths": ["docs/benchmarks/*/counted/*/n6pg*-receipt.json", "docs/benchmarks/*/correctness/work/n6-http-postgres/receipt.json"], "pattern": "\"?client_credentials token from a client w[^\"]*", "reason": "N6's description of its expired-token probe, not a token" },

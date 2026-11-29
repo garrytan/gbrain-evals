@@ -186,15 +186,15 @@ def _need(cond: bool, code: str, message: str, fix: str) -> None:
 
 
 def _check_inputs(tasks: list[dict], databases: list[dict], predictions: list[dict]):
-    task_by_key: dict[tuple[str, str], dict] = {}
+    task_index: dict[tuple[str, str], dict] = {}
     for t in tasks:
         _need(isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("gold_sql"), str),
               "OSQL_SCORE_BAD_TASK", f"task {t!r:.120} needs a string id and gold_sql", "regenerate tasks.jsonl as OsqlTask rows (types.ts)")
         _need(t.get("dataset") in NVIDIA_DATASET, "OSQL_SCORE_UNKNOWN_DATASET",
               f"task {t['id']} has dataset {t.get('dataset')!r}", f"use one of {', '.join(NVIDIA_DATASET)}")
         key = (t["dataset"], t["id"])
-        _need(key not in task_by_key, "OSQL_SCORE_DUPLICATE_TASK", f"task {t['id']} appears twice in {t['dataset']}", "drop the duplicate row from tasks.jsonl")
-        task_by_key[key] = t
+        _need(key not in task_index, "OSQL_SCORE_DUPLICATE_TASK", f"task {t['id']} appears twice in {t['dataset']}", "drop the duplicate row from tasks.jsonl")
+        task_index[key] = t
 
     db_by_id: dict[str, dict] = {}
     for d in databases:
@@ -209,7 +209,7 @@ def _check_inputs(tasks: list[dict], databases: list[dict], predictions: list[di
         _need(isinstance(p, dict) and isinstance(p.get("task_id"), str), "OSQL_SCORE_BAD_PREDICTION",
               f"prediction {p!r:.120} has no task_id", "write predictions.jsonl as Prediction rows (types.ts)")
         key = (p.get("dataset"), p["task_id"])
-        _need(key in task_by_key, "OSQL_SCORE_UNKNOWN_TASK", f"prediction for {key[1]} in {key[0]!r} matches no task",
+        _need(key in task_index, "OSQL_SCORE_UNKNOWN_TASK", f"prediction for {key[1]} in {key[0]!r} matches no task",
               "pass the tasks.jsonl the predictions were made from")
         _need(p.get("outcome") in OUTCOMES, "OSQL_SCORE_BAD_PREDICTION", f"prediction for {p['task_id']} has outcome {p.get('outcome')!r}",
               f"use one of {', '.join(OUTCOMES)}")
@@ -223,7 +223,7 @@ def _check_inputs(tasks: list[dict], databases: list[dict], predictions: list[di
     used_tasks = sorted({(p["dataset"], p["task_id"]) for p in predictions})
     used_dbs: dict[str, dict] = {}
     for key in used_tasks:
-        t = task_by_key[key]
+        t = task_index[key]
         d = db_by_id.get(t.get("db_id"))
         _need(d is not None, "OSQL_SCORE_UNKNOWN_DATABASE", f"task {t['id']} names db_id {t.get('db_id')!r}, which databases.json lacks",
               "add the database to databases.json")
@@ -242,18 +242,18 @@ def _check_inputs(tasks: list[dict], databases: list[dict], predictions: list[di
             except ImportError:
                 raise ScoreError("OSQL_SCORE_DRIVER_MISSING", f"{dialect} databases need the {module} module",
                                  f"install {package} for this python3, then rerun")
-    return task_by_key, used_dbs, used_tasks
+    return task_index, used_dbs, used_tasks
 
 
 def score(tasks: list[dict], databases: list[dict], predictions: list[dict], default_timeout: float = DEFAULT_TIMEOUT_S) -> list[dict]:
     """Return one ScoredRow per prediction, in input order. Raises ScoreError and returns nothing on refusal."""
-    task_by_key, used_dbs, used_tasks = _check_inputs(tasks, databases, predictions)
+    task_index, used_dbs, used_tasks = _check_inputs(tasks, databases, predictions)
     sqlite_files = sorted(d["dsn"] for d in used_dbs.values() if d["dialect"] == "sqlite")
     before = {path: file_sha256(path) for path in sqlite_files}
 
     gold: dict[tuple[str, str], Optional[ResultSet]] = {}
     for key in used_tasks:
-        t = task_by_key[key]
+        t = task_index[key]
         d = used_dbs[t["db_id"]]
         rows, _ = _run(d["dialect"], d["dsn"], t["gold_sql"], exec_match.timeout_for(NVIDIA_DATASET[t["dataset"]], default_timeout))
         gold[key] = rows
@@ -261,7 +261,7 @@ def score(tasks: list[dict], databases: list[dict], predictions: list[dict], def
     scored: list[dict] = []
     for p in predictions:
         key = (p["dataset"], p["task_id"])
-        t = task_by_key[key]
+        t = task_index[key]
         d = used_dbs[t["db_id"]]
         name = NVIDIA_DATASET[t["dataset"]]
         gold_rows = gold[key]

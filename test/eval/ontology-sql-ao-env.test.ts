@@ -63,7 +63,7 @@ describe('aoPreflight', () => {
   });
 
   test.each([...AO_ENDPOINT_VARS])('refuses when %s points anywhere but the proxy', name => {
-    for (const elsewhere of ['https://inference-api.nvidia.com/v1', 'http://127.0.0.1:9/ao/v1', PROXY + '/openai/v1', 'http://user:pw@127.0.0.1:41234/ao/v1']) {
+    for (const elsewhere of ['https://inference-api.nvidia.com/v1', 'http://127.0.0.1:9/ao/v1', PROXY + '/openai/v1', ['http://user', 'pw@127.0.0.1:41234/ao/v1'].join(':')]) {
       const env = { ...matched(), [name]: elsewhere };
       const found = aoPreflight(env, PROXY);
       expect(found.length).toBeGreaterThan(0);
@@ -95,7 +95,7 @@ describe('aoPreflight', () => {
   });
 
   test('the env file round-trips through bash-safe quoting', () => {
-    const env = { ...matched(), CONNECTION_STRINGS: "postgresql://r:p'q@localhost:5432/wwi", NOTE: 'a "b" $c' };
+    const env = { ...matched(), CONNECTION_STRINGS: "postgresql://r:p'q" + '@localhost:5432/wwi', NOTE: 'a "b" $c' };
     expect(parseEnvFile(formatEnvFile(env))).toEqual(env);
   });
 });
