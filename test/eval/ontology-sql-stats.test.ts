@@ -14,6 +14,7 @@ import {
   analysisSet, analyze, beamClusterContrast, type BeamPair, conditionalPower, contrasts, type ContrastResult, costPerCorrect,
   healthGate, holmStepDown, interimLook, normalCdf, OBF_FINAL_ALPHA, OsqlStatsError, renderMarkdown, verdictFor,
 } from '../../eval/runner/ontology-sql/stats.ts';
+import { WWI_LEAKED_IDS } from '../../eval/runner/ontology-sql/datasets.ts';
 import type { ArmId, ScoredRow, UnitOutcome } from '../../eval/runner/ontology-sql/types.ts';
 
 const OPUS = 'claude-opus-5-5', SOL = 'gpt-6.2-sol';
@@ -164,12 +165,14 @@ describe('BEAM cluster bootstrap', () => {
   });
 });
 
+const WWI_CLEAN = Array.from({ length: 41 }, (_, i) => i).filter(i => !WWI_LEAKED_IDS.includes(i));
+
 /** Opus over two datasets, with a planned pattern of AO wins and losses against C1. */
 function campaign(): ScoredRow[] {
   const rows: ScoredRow[] = [];
   for (const [dataset, n] of [['wwi', 30], ['bird-minidev', 50]] as const) {
     for (let i = 0; i < n; i++) {
-      const task = dataset + '-' + i;
+      const task = dataset + '-' + (dataset === 'wwi' ? WWI_CLEAN[i] : i);
       const c1 = i % 2 === 0, ao = i % 2 === 0 || i % 3 === 1;
       const d = { dataset } as Partial<ScoredRow>;
       rows.push(row(task, 'C1', c1, d), row(task, 'C2', c1, d), row(task, 'AO', ao, d), row(task, 'GB', ao, d), row(task, 'GBPLUS', !c1 || i % 5 === 0, d));
@@ -264,5 +267,24 @@ describe('report and CLI', () => {
     const broken = spawnSync('bun', ['eval/runner/ontology-sql/stats.ts', '--scored', dir], { encoding: 'utf8', env });
     expect(broken.status).toBe(2);
     expect(broken.stderr).toContain('OSQL_STATS_BAD_ROW');
+  });
+});
+
+describe('WWI leak: the 11 leaked questions stay out of every confirmatory number', () => {
+  test('a leaked WWI row never reaches the analysis set or the contrasts, and the all-41 table reports it apart', () => {
+    const wwi = (task: string, arm: ArmId, correct: boolean) => row(task, arm, correct, { dataset: 'wwi' });
+    const rows = [
+      ...ALL.map(a => wwi('wwi-1', a, a !== 'C1')),
+      ...ALL.map(a => wwi('wwi-18', a, a !== 'C1')),
+      ...ALL.map(a => wwi('wwi-40', a, a === 'AO')),
+    ];
+    const [cell] = analysisSet(rows);
+    expect(cell.kept.map(q => q.question)).toEqual(['wwi/wwi-1']);
+    expect(analysisSet(rows, { includeLeaked: true })[0].kept.map(q => q.question)).toEqual(['wwi/wwi-1', 'wwi/wwi-18', 'wwi/wwi-40']);
+    for (const c of contrasts(analysisSet(rows), { seed: 1, draws: 1000 }).filter(c => c.model === OPUS)) expect(c.n).toBe(1);
+    const report = analyze(rows, { seed: 1, draws: 1000 });
+    expect(report.cost.find(c => c.arm === 'AO')!.scored).toBe(1);
+    expect(report.wwi_all!.find(c => c.arm === 'AO')).toMatchObject({ correct: 3, scored: 3 });
+    expect(renderMarkdown(report)).toContain('## WWI, all 41 questions');
   });
 });

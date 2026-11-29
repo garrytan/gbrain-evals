@@ -68,6 +68,7 @@ export const LOCK_PATH = resolve(import.meta.dir, 'datasets.lock.json');
 
 /** WWI questions whose gold query is a near copy of a saved analysis in custom_analyses.json (preregistration). */
 export const WWI_LEAKED_IDS: readonly number[] = [18, 25, 29, 30, 31, 32, 33, 34, 35, 39, 40];
+export const WWI_LEAKED_TASK_IDS: ReadonlySet<string> = new Set(WWI_LEAKED_IDS.map(id => `wwi-${id}`));
 
 export type DatasetErrorCode =
   | 'DATASET_HASH_MISMATCH'
@@ -697,6 +698,8 @@ function loadWwi(options: LoadOptions): LoadedDataset {
   if (leaked.size !== 11 || ![...leaked].every(id => ids.has(id))) throw new DatasetError('DATASET_INVALID', `wwi leak list ${WWI_LEAKED_IDS.join(', ')} does not name 11 questions in evaluation.json`, 'the leak list is the preregistration\'s; check the question ids');
   const tasks = questions.map(q => ({ ...toTask('wwi', q, 'postgres'), leaked: leaked.has(String(q.question_id)) }));
   uniqueIds('wwi', tasks);
+  const flagged = tasks.filter(t => t.leaked).map(t => t.id);
+  if (flagged.length !== WWI_LEAKED_TASK_IDS.size || !flagged.every(id => WWI_LEAKED_TASK_IDS.has(id))) throw new DatasetError('DATASET_INVALID', `wwi leaked task ids ${flagged.join(', ')} differ from the ids stats.ts leaves out`, 'the analysis set drops WWI_LEAKED_TASK_IDS; keep the two in step');
   const dbIds = [...new Set(tasks.map(t => t.db_id))];
   if (dbIds.length !== 1) throw new DatasetError('DATASET_INVALID', `wwi questions name databases ${dbIds.join(', ')}`, 'every WWI question runs on one database');
   const analyses = readJson<SavedAnalysis[]>(v.path('custom_analyses.json')).map(a => ({ name: a.name, description: a.description, sql: a.sql }));

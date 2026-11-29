@@ -189,6 +189,9 @@ for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/de
 docker exec "$PG_CONTAINER" psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='auto_ontology'" | grep -q 1 \
   || docker exec "$PG_CONTAINER" psql -U postgres -qc "CREATE DATABASE auto_ontology"
 docker exec "$PG_CONTAINER" psql -U postgres -d auto_ontology -qc "CREATE EXTENSION IF NOT EXISTS vector"
+docker exec -i "$PG_CONTAINER" psql -U postgres -q -v ON_ERROR_STOP=1 -v pw="$pg_password" <<'SQL'
+ALTER ROLE postgres PASSWORD :'pw';
+SQL
 
 base_env=(POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=postgres "POSTGRES_PASSWORD=$pg_password" POSTGRES_DATABASE=auto_ontology RAY_USAGE_STATS_ENABLED=0 BIRD_INTERACT=false)
 in_aoe() {  # run a command in auto-ontology-eval with only its .env (proxy tokens at most) and no real key

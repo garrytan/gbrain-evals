@@ -32,6 +32,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { clusteredPairedDelta, exactMcNemar, type PairedItem, seededRandom } from '../stats/paired.ts';
+import { WWI_LEAKED_TASK_IDS } from './datasets.ts';
 import { CONFIRMATORY_MODEL, MODELS_UNDER_TEST } from './models.ts';
 import { ARMS, type ArmId, type EvidenceCondition, type ScoredRow, type UnitOutcome } from './types.ts';
 
@@ -144,9 +145,14 @@ function dropReason(row: ScoredRow | undefined): DropReason | null {
   return o === 'transport_error' || o === 'harness_error' || o === 'budget_refused' ? o : 'unscored';
 }
 
-/** (a) The analysis set per model and evidence condition, from latest attempts. */
-export function analysisSet(rows: readonly ScoredRow[]): Cell[] {
-  const latest = latestAttempts(rows);
+const isLeaked = (r: Pick<ScoredRow, 'dataset' | 'task_id'>) => r.dataset === 'wwi' && WWI_LEAKED_TASK_IDS.has(r.task_id);
+
+/**
+ * (a) The analysis set per model and evidence condition, from latest attempts. WWI's 11 leaked questions stay out unless
+ * includeLeaked is set, which only the descriptive all-41 WWI table does.
+ */
+export function analysisSet(rows: readonly ScoredRow[], o: { includeLeaked?: boolean } = {}): Cell[] {
+  const latest = latestAttempts(rows).filter(r => o.includeLeaked || !isLeaked(r));
   const cells = new Map<string, { model: string; ev: EvidenceCondition; rows: ScoredRow[] }>();
   for (const r of latest) {
     const k = cellKey(r.model, r.evidence_condition);
@@ -382,7 +388,7 @@ function sortArmRows(a: { model: string; evidence_condition: string; arm: ArmId 
   return modelOrder(a.model) - modelOrder(b.model) || a.evidence_condition.localeCompare(b.evidence_condition) || ARMS.indexOf(a.arm) - ARMS.indexOf(b.arm);
 }
 
-export interface Report { cells: Cell[]; contrasts: ContrastResult[]; health: HealthRow[]; cost: CostRow[]; interim: InterimResult | null; beam: BeamResult | null; alpha: number; seed: number; draws: number }
+export interface Report { cells: Cell[]; contrasts: ContrastResult[]; health: HealthRow[]; cost: CostRow[]; wwi_all: CostRow[] | null; interim: InterimResult | null; beam: BeamResult | null; alpha: number; seed: number; draws: number }
 
 export function analyze(rows: readonly ScoredRow[], o: AnalyzeOptions & { interim?: { plannedEffect: number; finalN?: number }; beam?: readonly BeamPair[] } = {}): Report {
   if (!rows.length) throw new OsqlStatsError('OSQL_STATS_NO_ROWS', 'no scored rows', 'point --scored at the directory score.py wrote');
@@ -392,7 +398,9 @@ export function analyze(rows: readonly ScoredRow[], o: AnalyzeOptions & { interi
     plannedEffect: Object.fromEntries(CONTRASTS.map(c => [c.id, o.interim!.plannedEffect])),
     finalN: o.interim.finalN === undefined ? undefined : Object.fromEntries(CONTRASTS.map(c => [c.id, o.interim!.finalN!])),
   }) : null;
-  return { cells, contrasts: results, health: healthGate(rows), cost: costPerCorrect(rows, cells), interim,
+  const wwi = rows.filter(r => r.dataset === 'wwi');
+  const wwi_all = wwi.length ? costPerCorrect(wwi, analysisSet(wwi, { includeLeaked: true })) : null;
+  return { cells, contrasts: results, health: healthGate(rows), cost: costPerCorrect(rows.filter(r => !isLeaked(r)), cells), wwi_all, interim,
     beam: o.beam ? beamClusterContrast(o.beam, o) : null, alpha: o.afterInterim ? OBF_FINAL_ALPHA : ALPHA, seed: o.seed ?? DEFAULT_SEED, draws: o.draws ?? BOOTSTRAP_DRAWS };
 }
 
@@ -417,7 +425,11 @@ export function renderMarkdown(r: Report): string {
   out.push('\n## Analysis set\n');
   out.push(table(['Model', 'Evidence', 'Arm', 'Units', 'In analysis set', ...DROP_REASONS.map(d => 'Dropped: ' + d)],
     r.cells.flatMap(c => c.arms.map(a => [c.model, c.evidence_condition, a, c.per_arm[a]!.units, c.kept.length, ...DROP_REASONS.map(d => c.per_arm[a]!.dropped_by_this_arm[d])]))));
-  out.push('\nA dropped question leaves the set for every arm of its cell; each drop is counted against the arm that caused it.');
+  out.push('\nA dropped question leaves the set for every arm of its cell; each drop is counted against the arm that caused it. WWI\'s 11 leaked questions are left out of the analysis set.');
+  if (r.wwi_all) {
+    out.push('\n## WWI, all 41 questions (descriptive; the 11 leaked questions included)\n');
+    out.push(table(['Model', 'Evidence', 'Arm', 'Correct', 'Questions', 'Accuracy'], r.wwi_all.map(c => [c.model, c.evidence_condition, c.arm, c.correct, c.scored, pct(c.accuracy)])));
+  }
   out.push('\n## Health gate (more than ' + NO_OUTPUT_LIMIT * 100 + '% no_output fails)\n');
   out.push(table(['Model', 'Evidence', 'Arm', 'Units', 'No output', 'No-output rate', 'Provider refusals', 'Transport errors', 'Harness errors', 'Gate'],
     r.health.map(h => [h.model, h.evidence_condition, h.arm, h.units, h.no_output, pct(h.no_output_rate), h.model_refusal, h.transport_error, h.harness_error, h.pass ? 'pass' : 'FAIL'])));
