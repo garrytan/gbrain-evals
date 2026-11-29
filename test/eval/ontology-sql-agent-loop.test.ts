@@ -193,8 +193,8 @@ describe('outcome typing', () => {
 });
 
 describe('the retry rule', () => {
-  const p = (outcome: string, attempt: number, proven_pre_send?: boolean) => ({ outcome, attempt, proven_pre_send }) as Parameters<typeof shouldRetry>[1];
-  test('transport and harness errors retry once; particle-1 only when proven before sending', () => {
+  const p = (outcome: string, attempt: number, proven_pre_send?: boolean, input_tokens = 0) => ({ outcome, attempt, proven_pre_send, usage: { input_tokens, output_tokens: 0, usd: null } }) as Parameters<typeof shouldRetry>[1];
+  test('transport and harness errors retry once; particle-1 only when proven before sending and no earlier turn was billed', () => {
     for (const model of ['claude-opus-5-5', 'gpt-6.2-sol']) {
       expect(shouldRetry(model, p('transport_error', 1, false))).toBe(true);
       expect(shouldRetry(model, p('harness_error', 1))).toBe(true);
@@ -203,6 +203,7 @@ describe('the retry rule', () => {
     expect(shouldRetry('particle:particle-1', p('transport_error', 1, true))).toBe(true);
     expect(shouldRetry('particle:particle-1', p('transport_error', 1, false))).toBe(false);
     expect(shouldRetry('particle:particle-1', p('harness_error', 1))).toBe(false);
+    expect(shouldRetry('particle:particle-1', p('transport_error', 1, true, 1200))).toBe(false);
     for (const outcome of ['answered', 'no_output', 'model_refusal', 'budget_refused']) expect(shouldRetry('claude-opus-5-5', p(outcome, 1, true))).toBe(false);
   });
 });

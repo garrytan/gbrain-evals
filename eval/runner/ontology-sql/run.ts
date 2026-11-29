@@ -154,9 +154,9 @@ export function seededOrder<T>(items: readonly T[], seed: number): T[] {
 }
 
 /** The preregistered retry rule: one retry for a transport or harness error; particle-1 only when proven before sending. */
-export function shouldRetry(model: string, p: Pick<Prediction, 'outcome' | 'attempt' | 'proven_pre_send'>): boolean {
+export function shouldRetry(model: string, p: Pick<Prediction, 'outcome' | 'attempt' | 'proven_pre_send' | 'usage'>): boolean {
   if (p.attempt !== 1 || (p.outcome !== 'transport_error' && p.outcome !== 'harness_error')) return false;
-  return model.startsWith('particle:') ? p.proven_pre_send === true : true;
+  return model.startsWith('particle:') ? p.proven_pre_send === true && p.usage.input_tokens + p.usage.output_tokens === 0 : true;
 }
 
 export interface PilotCheck {
