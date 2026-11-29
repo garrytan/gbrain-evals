@@ -314,7 +314,7 @@ def _run_mysql(dsn: str, sql: str) -> tuple[Optional[ResultSet], str]:
 
 
 def _mysql_params(dsn: str) -> dict[str, Any]:
-    """Split a ``mysql://user:pass@host:port/db`` URI into connector kwargs."""
+    """Split a MySQL connection URI (user, password, host, port, database) into connector kwargs."""
     parsed = urlparse(dsn)
     return {
         "user": unquote(parsed.username or ""),

@@ -21,7 +21,7 @@ import type { OsqlDatabase, OsqlTask, Prediction, ScoredRow, UnitOutcome } from 
 const DIR = 'eval/runner/ontology-sql';
 const FIXTURE = join(DIR, 'fixtures/ci-slice');
 const SCORE = join(DIR, 'score.py');
-const EXEC_MATCH_SHA256 = '79ce14cfa7ce132cbbdc79969f3f40918ee4ace42497760e16c8516fd81c0d89';
+const EXEC_MATCH_SHA256 = 'f3e2a05e1c0552e6203409b132fe725428b5674e4aad44f4836a1e8be5a0ef3f';
 const ENV = { PATH: process.env.PATH ?? '' };
 
 const sha256 = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
