@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Recounts every number on the human-labelled judge check page from labels.json alone. No network, no keys.
-python3 docs/benchmarks/2026-11-29-human-labelled-judge-check/recount.py"""
-import json, os, random, math, collections
-D = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'labels.json')))
+"""Recounts every number on the human-labelled judge check page from labels.json and the published runs' committed rows.
+No network, no keys. --write-w10c DIR writes the W10c paired rows with people's labels in place of the judge's, for
+eval/runner/compare.ts and the preregistered non-inferiority family.
+python3 docs/benchmarks/2026-11-29-human-labelled-judge-check/recount.py [--write-w10c DIR]"""
+import json, os, sys, random, math, collections, itertools
+HERE = os.path.dirname(os.path.abspath(__file__))
+D = json.load(open(os.path.join(HERE, 'labels.json')))
 VAL = {'correct': 1, 'incorrect': 0, 'full': 1, 'partial': 0.5, 'absent': 0}
 JV = {'FULL': 1, 'PARTIAL': 0.5, 'ABSENT': 0}
 def kappa(pairs, three):
     pairs = [(x, y) for x, y in pairs if x is not None and y is not None]; n = len(pairs)
     if not n: return None
-    cats = [1, 0.5, 0] if three else [1, 0]; w = (lambda x, y: 1 - abs(x - y)) if three else (lambda x, y: float(x == y))
+    cats = sorted({v for p in pairs for v in p}); w = (lambda x, y: 1 - abs(x - y)) if three else (lambda x, y: float(x == y))
     po = sum(w(x, y) for x, y in pairs) / n; px = collections.Counter(x for x, _ in pairs); py = collections.Counter(y for _, y in pairs)
     pe = sum(px[i] / n * py[j] / n * w(i, j) for i in cats for j in cats)
     return 1.0 if pe == 1 else (po - pe) / (1 - pe)
@@ -105,8 +108,9 @@ for name, S in D['sets'].items():
 
 QUESTIONS = {'w10a-vs-hybrid': 500, 'w10a-vs-whole': 500, 'w10b-opus-vs-hybrid': 500, 'w10c-sonnet': 150, 'w10c-sol': 150}
 UNLABELLED = {'w10a-vs-whole': (0, 1)}
-print('\n== paired comparisons over the published runs (questions per run from the published pages; pairs the judge')
-print('   graded alike keep its verdict; one whole-history pair the judge split was not in the sample and keeps its verdict)')
+print('\n== paired comparisons, people labels only from each comparison\'s own disagreeing pairs (questions per run from the')
+print('   published pages; pairs the judge graded alike keep its verdict; one whole-history pair the judge split was not in the')
+print('   sample and keeps its verdict)')
 for comp, T in sorted(TOTALS.items()):
     n = QUESTIONS[comp]; ub, uc = UNLABELLED.get(comp, (0, 0))
     jb, jc = T['judge'][0] + ub, T['judge'][1] + uc
@@ -118,3 +122,37 @@ for comp, T in sorted(TOTALS.items()):
         else: hi = (hi[0] + (1 if known['ref'] == 0 else 0), hi[1] + (1 if known['ref'] == 1 else 0))
     people = [lo] if hi == lo else [lo, hi]
     print(f'  {comp} ({T["arms"][0]} ahead to {T["arms"][1]} ahead): judge {jb} to {jc}, gap {gap(jb, jc, n)}, p = {mcnemar(jb, jc):.4f}; people ' + '; '.join(f'{b} to {c}, gap {gap(b, c, n)}, p = {mcnemar(b, c):.4f}' for b, c in people))
+
+B = os.path.join(HERE, '..')
+ROWS = {'w10a-sonnet55-notes': '2026-10-07-longmemeval-w10a-current-pin', 'w10b-opus55-notes': '2026-10-07-longmemeval-w10b-reader-replay',
+        'rb-sonnet55-hybrid5': '2026-11-17-readme-baselines/longmemeval', 'rb-opus55-hybrid5': '2026-11-17-readme-baselines/longmemeval',
+        'rb-sonnet55-full': '2026-11-17-readme-baselines/longmemeval', 'w10c-sonnet55-full': '2026-10-07-longmemeval-w10c-full-context',
+        'w10c-sol-full': '2026-10-07-longmemeval-w10c-full-context', 'w10c-sol-currentpin': '2026-10-07-longmemeval-w10c-full-context'}
+JUDGE = {arm: {r['question_id']: r['correct_official'] for r in map(json.loads, open(os.path.join(B, d, 'arms', arm, 'rows.ndjson')))} for arm, d in ROWS.items()}
+COMPS = {'w10a-vs-hybrid': ('rb-sonnet55-hybrid5', 'w10a-sonnet55-notes'), 'w10a-vs-whole': ('rb-sonnet55-full', 'w10a-sonnet55-notes'),
+         'w10b-opus-vs-hybrid': ('rb-opus55-hybrid5', 'w10b-opus55-notes'), 'w10c-sonnet': ('w10a-sonnet55-notes', 'w10c-sonnet55-full'),
+         'w10c-sol': ('w10c-sol-currentpin', 'w10c-sol-full')}
+REF = {(r['arm'], r['question_id']): r['ref'] for name in ('longmemeval-1', 'longmemeval-2') for r in D['sets'][name]['items']}
+def verdicts(arm, qids):
+    v = {q: REF.get((arm, q), JUDGE[arm][q]) for q in qids}
+    return v, sorted(q for q in qids if (arm, q) in REF and REF[(arm, q)] is None)
+print('\n== paired comparisons, every settled people label on an answer in the comparison, wherever it was labelled (answers')
+print('   nobody labelled keep the judge\'s verdict; answers all three people could not settle are tried both ways)')
+for comp, (x, y) in sorted(COMPS.items()):
+    qids = sorted(JUDGE[y]); n = len(qids); assert n == QUESTIONS[comp]
+    vx, ux = verdicts(x, qids); vy, uy = verdicts(y, qids)
+    jb = sum(JUDGE[x][q] > JUDGE[y][q] for q in qids); jc = sum(JUDGE[y][q] > JUDGE[x][q] for q in qids)
+    labelled = sum((a, q) in REF for a in (x, y) for q in qids); flipped = sum(REF.get((a, q)) is not None and REF[(a, q)] != JUDGE[a][q] for a in (x, y) for q in qids)
+    out = set()
+    for fill in itertools.product((0, 1), repeat=len(ux) + len(uy)):
+        fx = dict(vx, **dict(zip(ux, fill[:len(ux)]))); fy = dict(vy, **dict(zip(uy, fill[len(ux):])))
+        out.add((sum(fx[q] > fy[q] for q in qids), sum(fy[q] > fx[q] for q in qids)))
+    print(f'  {comp} ({x} ahead to {y} ahead): judge {jb} to {jc}; {labelled} answers labelled, {flipped} differ from the judge; people ' + '; '.join(f'{b} to {c}, gap {gap(b, c, n)}, p = {mcnemar(b, c):.4f}' for b, c in sorted(out)))
+if '--write-w10c' in sys.argv:
+    out = sys.argv[sys.argv.index('--write-w10c') + 1]; os.makedirs(out, exist_ok=True)
+    qids = sorted(JUDGE['w10c-sonnet55-full'])
+    for side, arms in (('a', ('w10c-sonnet55-full', 'w10c-sol-full')), ('b', ('w10a-sonnet55-notes', 'w10c-sol-currentpin'))):
+        (vs, us), (vl, ul) = verdicts(arms[0], qids), verdicts(arms[1], qids); assert not us and not ul
+        with open(os.path.join(out, f'compare-w10c-noninferiority-{side}.ndjson'), 'w') as f:
+            for q in qids: f.write(json.dumps({'question_id': q, 'correct__sonnet55': vs[q], 'correct__sol': vl[q]}) + '\n')
+    print(f'\nwrote {out}; gate: bun eval/runner/compare.ts {out}/compare-w10c-noninferiority-a.ndjson {out}/compare-w10c-noninferiority-b.ndjson --family docs/benchmarks/2026-10-06-longmemeval-w10-families/w10c-noninferiority.json')

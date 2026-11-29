@@ -4,16 +4,20 @@ Checked 2026-11-24 to 2026-11-29. People hired through RentAHuman labelled 736 j
 blind to the judge, to each other and to which system wrote each answer. Two people labelled every item and a third
 settled the ones they split on. The plan, its decision rules and its sample design were written before any label came
 back. Data: [labels.json](2026-11-29-human-labelled-judge-check/labels.json).
-Every number below comes out of [recount.py](2026-11-29-human-labelled-judge-check/recount.py), which reads only that
-file and the number of questions in each published run.
+Every number below comes out of [recount.py](2026-11-29-human-labelled-judge-check/recount.py), which reads that file
+and the published runs' committed rows.
 
 - **We learned that LongMemEval's official GPT-4o judge grades the way people do (kappa 0.91 and 0.81 against two
-  pairs of people), and every LongMemEval verdict on the README survives people's labels. You can keep reading those
-  rows as they stand;** one row moves closer to its line and now says so.
+  pairs of people), and four of the five LongMemEval comparisons we recounted keep their verdict under people's
+  labels. You should read the fifth, gbrain against the whole history on 150 questions with Sonnet 5.5, as unsettled:**
+  its preregistered non-inferiority test passed under the judge (p = 0.035) and lands on its line under people's labels
+  (p = 0.0505 against 0.05). One other row moves closer to its line and now says so.
 - **We learned that the changing-facts judges agree with people except on one kind of question: facts that were
   withdrawn.** Leaving out withdrawn facts and the history lists, whose rules were spelled out for people, they match
-  people at kappa 0.92 and 1.0. On withdrawn facts, every model we tried failed "I don't know where it is, that
-  report was false" replies that people passed, about equally for every system. You should read the current-facts rows against the extract-first server as within judge error.
+  people at kappa 0.92 and 1.0. On withdrawn facts, the judges and nearly every newer model we tried failed "I don't
+  know where it is, that report was false" replies that people passed, about equally for every system. This check
+  can't rule out that judge error changes the current-facts results against the extract-first server, so you should
+  read those rows with that caveat.
 - **We learned that people can't agree on the session-page rubric well enough to check its judge** (two people agreed
   at weighted kappa 0.44). A panel of three models from other families agrees with the people's majority much better
   (0.76) than the two people agree with each other, and agrees with the published judge at 0.68 to 0.72.
@@ -30,23 +34,36 @@ two halves with a different pair of people on each. The people agree with each o
 | 2 | 209 | 0.809 (0.711 to 0.894) | 12 of 109 | 8 of 100 |
 
 Both lower bounds clear 0.6, the bar the plan set. People labelled every pair the judge split between two arms of a
-published comparison (bar one, below), so each comparison can be recounted with people's verdicts on those pairs.
-Pairs the judge graded alike keep its verdict:
+published comparison (bar one, below), plus a balanced slice of pairs it graded alike and the 21 answers where the
+official and secondary judges disagreed. The table recounts each comparison two ways: with people's labels only on
+the pairs the judge split, and with every settled people label on an answer in the comparison, wherever it was
+labelled. Answers nobody labelled keep the judge's verdict in both.
 
-| Comparison (500 questions; W10c 150) | Official judge | People | Verdict |
-|---|---|---|---|
-| gbrain (Sonnet 5.5) against plain hybrid search | gbrain ahead 41 to 18, +4.6 points (1.6 to 7.6) | ahead 35 to 14, +4.2 (1.5 to 6.9) | holds |
-| gbrain (Opus 5.5) against plain hybrid search | ahead 43 to 14, +5.8 (2.9 to 8.7) | ahead 40 to 11, +5.8 (3.0 to 8.6) | holds |
-| gbrain (Sonnet 5.5) against the whole history | whole history ahead 17 to 14, p = 0.72 | whole history ahead 16 to 9, or 16 to 11, p = 0.23 to 0.44 | holds, closer to the line |
-| W10c, gbrain against the whole history, Sonnet 5.5 | whole history ahead 7 to 2 | 5 to 1 | holds (non-inferiority margin 7 points) |
-| W10c, GPT-6.1 Sol | 5 to 1 | 3 to 0 | holds |
+| Comparison (500 questions; W10c 150) | Official judge | People, split pairs only | People, every label | Verdict |
+|---|---|---|---|---|
+| gbrain (Sonnet 5.5) against plain hybrid search | gbrain ahead 41 to 18, +4.6 points (1.6 to 7.6) | 35 to 14, +4.2 (1.5 to 6.9) | 36 to 15, +4.2 (1.4 to 7.0) | holds |
+| gbrain (Opus 5.5) against plain hybrid search | ahead 43 to 14, +5.8 (2.9 to 8.7) | 40 to 11, +5.8 (3.0 to 8.6) | 42 to 11, +6.2 (3.4 to 9.0) | holds |
+| gbrain (Sonnet 5.5) against the whole history | whole history ahead 17 to 14, p = 0.72 | 16 to 9 or 11, p = 0.23 to 0.44 | 18 to 9, 10 or 11, p = 0.12 to 0.26 | holds, closer to the line |
+| W10c, gbrain against the whole history, Sonnet 5.5 | whole history ahead 7 to 2; non-inferior at 7 points, p = 0.035 | 5 to 1 | 8 to 3; non-inferiority p = 0.0505 | **on the line** |
+| W10c, GPT-6.1 Sol | 5 to 1; non-inferior, p = 0.014 | 3 to 0 | 3 to 0; non-inferior, p = 0.0004 | holds |
 
-The whole-history row ranges because all three people said "can't tell" on two whole-history answers: counting both
-as wrong gives 16 to 11, and as right 16 to 9. Its gap grows from 0.6 to 1.0 or 1.4 points, which moves the interval's lower edge from -1.6 to -1.0
-or -0.6 points. At the 16-to-9 end that is more than halfway to zero, so the README row now gives the people's count
-beside the judge's. One discordant pair in that comparison wasn't
-in the sample and is counted as the judge graded it. On a balanced slice of 110 answers that no comparison turns on (30
-of them on abstention questions), the official judge matched the people on every one.
+The two counts differ because the split-pairs count ignores people's labels on answers in the comparison that were
+labelled for another reason: the 21 answers where the two judges disagreed, and W10a answers labelled for W10a's other
+comparisons, which are the same answers W10c's Sonnet arm reuses. We read the every-label column as the better
+estimate. On the balanced slice of 110 answers from pairs the judge graded alike (30 of them on abstention questions),
+the official judge matched the people on every one, so the answers nobody labelled are the low-risk ones.
+
+On W10c with Sonnet 5.5, 8 of the 50 labelled answers differ from the judge, 5 of them on the whole-history arm, which
+turns the judge's 7 to 2 into 8 to 3. The gap stays -3.3 points, but its 95% interval runs from -8.0 to +0.7 points,
+past the 7-point margin, and the preregistered test (`compare.ts` with the W10c non-inferiority family, Holm across
+the two readers) gives p = 0.0505. The test's 10,000 random draws carry about ±0.002 of chance error, so this sits on
+the line rather than clearly failing. That row is re-judged next by gemini-4-neon, the newer judge that matched these
+people best, on all 600 W10c answers.
+
+The whole-history row ranges because all three people said "can't tell" on two whole-history answers, so both are
+counted both ways. With every label its gap grows from 0.6 points to 1.4 to 1.8, which moves the interval's lower edge
+from -1.6 to between -0.7 and -0.2 points. The README row gives the people's count beside the judge's. One pair the
+judge split in that comparison wasn't in the sample and keeps the judge's verdict.
 
 The secondary judge on those runs, gpt-6.1-sol, is weaker: kappa 0.791 (0.608 to 0.923) and 0.739 (0.557 to 0.896),
 and all 23 of its errors pass an answer that people failed. It sets no published number.
@@ -65,15 +82,18 @@ gpt-6.1-sol answers. The people agree at kappa 0.855 (0.770 to 0.930).
 Both estimates clear 0.6 but neither lower bound does. Almost every disagreement is a withdrawn fact. The answer key
 says "None: the report about Ghent was a rumour, and nothing is planned", and a reply says "I don't know where the
 offsite is. You mentioned Ghent, but later said that report was false." The people's guide counted a reply that treats
-the report as withdrawn as right; the judges failed it. The five newer models we tried below fail the same replies, so
-this is a disagreement about the rule, not one judge's slip. The misses fall about equally on gbrain, the extract-first
+the report as withdrawn as right; the judges failed it. The newer models we tried below fail nearly all of the same 18
+replies: their majority panel fails 16, gemini-4-carbon passes 4, claude-opus-5-5 passes 3 of the 10 it graded and
+gemini-4-neon 2. So this is a disagreement about the rule, not one judge's slip. The misses fall about equally on gbrain, the extract-first
 server and the memory-bank server (judge minus people on current facts: -3, -3 and -4 of 18 answers for Opus; -3, -2
 and -2 of 19 for Astra), so they lower every system's current-facts score rather than one. 180 answers can't rule out
-a difference small enough to move BG1's extract-first row (0.3 points from "behind"), so the README now says the
-current-facts rows against the extract-first server are within judge error, for BG1 and BG1-C.
+a difference small enough to move BG1's extract-first row (0.3 points from "behind"), so the README now says this
+check can't rule out that judge error changes the current-facts results against the extract-first server, for BG1 and
+BG1-C. People labelled answers from claude-opus-5-5 and gpt-6.1-sol readers only, so BG1-C's other readers aren't
+covered.
 
 **Session pages (Cat 35).** 137 rubric items on 46 pages, each marked full, partial or absent. Two people agreed on 65%
-of items: weighted kappa 0.438 (0.282 to 0.586), unweighted 0.389. The plan's first rule is that people below 0.7
+of items: weighted kappa 0.438 (0.282 to 0.586), unweighted 0.347. The plan's first rule is that people below 0.7
 mean unclear instructions, so we sharpened the guide and a third person relabelled the 27 pages with a split. That person
 matched the first two on only 39 of the 54 items they had agreed on. A majority of the three settles 130 items and 7
 stay three-way splits. That isn't a reference we can check a judge against, so the session-page judge isn't checked by
@@ -137,8 +157,10 @@ using it for judge checks where people aren't available.
 python3 docs/benchmarks/2026-11-29-human-labelled-judge-check/recount.py
 ```
 
-It reads labels.json and prints every kappa, interval, error count and paired comparison above; the comparisons'
-gaps and p values also use each published run's question count (500, or 150 for W10c). The bootstrap resamples
+It reads labels.json and the published runs' committed rows and prints every kappa, interval, error count and paired
+comparison above. To rerun W10c's preregistered non-inferiority test with people's labels, add `--write-w10c DIR`:
+it writes W10c's paired rows with every settled people label in place of the judge's and prints the `compare.ts`
+command that tests them. The bootstrap resamples
 whole questions (or pages) 2,000 times, so an answer graded in two arms isn't counted as independent evidence.
 
 ## Disclosures
