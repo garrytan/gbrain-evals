@@ -24,6 +24,11 @@ def wilson(k, n):
     if not n: return None
     p = k / n; z = 1.96; d = 1 + z * z / n; c = p + z * z / (2 * n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
     return [round((c - h) / d, 3), round((c + h) / d, 3)]
+def mcnemar(b, c):
+    n = b + c; k = min(b, c); return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n)
+def gap(b, c, n):
+    d = (b - c) / n; se = math.sqrt(b + c - (b - c) ** 2 / n) / n; return round(100 * d, 1), round(100 * (d - 1.96 * se), 1), round(100 * (d + 1.96 * se), 1)
+TOTALS = {}
 for name, S in D['sets'].items():
     three = name == 'session-pages'; a, b = S['pair']; t = S['third']; rows = S['items']
     cluster = (lambda r: r.get('question_id') or r.get('question') or (r['page'] + ':' + r['transcript']))
@@ -67,6 +72,18 @@ for name, S in D['sets'].items():
                 if rx['ref'] is None or ry['ref'] is None: unres += 1; continue
                 pb += rx['ref'] > ry['ref']; pc += ry['ref'] > rx['ref']
             print(f'  pairs {comp}: {arms[0]} ahead / {arms[1]} ahead, judge {jb}/{jc}, people {pb}/{pc}, unresolved {unres}')
+            T = TOTALS.setdefault(comp, dict(arms=arms, judge=[0, 0], people=[0, 0], unresolved=[]))
+            T['judge'][0] += jb; T['judge'][1] += jc; T['people'][0] += pb; T['people'][1] += pc
+            for v in qs.values():
+                if len(v) == 2 and (v[arms[0]]['ref'] is None or v[arms[1]]['ref'] is None): T['unresolved'].append(v)
+        sl = [r for r in rows if any(s in ('C', 'C:abs') for s in r['strata']) and r['ref'] is not None]
+        print(f'  balanced slice of answers no comparison turns on: {len(sl)}, official judge disagrees with people on {sum(r["judges"]["gpt-4o-2024-08-06 (official)"] != r["ref"] for r in sl)}')
+    if name == 'changing-facts-dev':
+        cur = collections.defaultdict(lambda: [0, 0])
+        for r in rows:
+            if r['stratum'][:2] in ('s1', 's2', 's3', 's4', 's5') and r['ref'] is not None:
+                c = cur[(next(iter(r['judges'])), r['system'])]; c[0] += next(iter(r['judges'].values())) - r['ref']; c[1] += 1
+        for (j, s), (d, n) in sorted(cur.items()): print(f'  current facts, {j} on {s}: judge minus people {d:+d} of {n}')
     if three:
         g = [r for r in rows if r['page'] == 'dream' and 'claude-sonnet-4-6 prompt v1' in r['judges'] and r['ref'] is not None]
         p = [r for r in rows if r['page'] == 'plain' and 'claude-sonnet-4-6 prompt v2' in r['judges'] and r['ref'] is not None]
@@ -75,7 +92,9 @@ for name, S in D['sets'].items():
         def diff(s):
             sg = [r for r in s if id(r) in gs]; sp = [r for r in s if id(r) not in gs]
             return bias(sg, 'v1') - bias(sp, 'v2') if sg and sp else None
-        print(f'  judge bias, gbrain-style pages (v1) minus plain pages (v2): {diff(g + p):+.3f} {boot(diff, g + p, cluster, seed=7)}')
+        print(f'  judge bias, gbrain-style pages (v1) minus plain pages (v2), resampling whole transcripts: {diff(g + p):+.3f} {boot(diff, g + p, lambda r: r["transcript"], seed=7)}')
+        agreed = [r for r in rows if r['labels'][a] == r['labels'][b] and r['labels'].get(t) is not None]
+        print(f'  third labeller {t} on items the first two agreed on: matches {sum(r["labels"][t] == r["labels"][a] for r in agreed)} of {len(agreed)}')
         for page, v in (('dream', 'v1'), ('plain', 'v2'), ('dream', 'v2')):
             ps = [r for r in rows if r['page'] == page and ('claude-sonnet-4-6 prompt ' + v) in r['judges'] and r['ref'] is not None]
             f = lambda s: bias(s, v)
@@ -83,3 +102,19 @@ for name, S in D['sets'].items():
             ps = [r for r in rows if r['page'] == page and ('claude-sonnet-4-6 prompt ' + v) in r['judges'] and r['new_judges'].get('panel') is not None]
             f = lambda s: kappa([(JV[r['judges']['claude-sonnet-4-6 prompt ' + v]], r['new_judges']['panel']) for r in s], True)
             print(f'  claude-sonnet-4-6 prompt {v} on {page} pages against the model panel: n={len(ps)} kappa {f(ps):.3f} {boot(f, ps, cluster, seed=7)}')
+
+QUESTIONS = {'w10a-vs-hybrid': 500, 'w10a-vs-whole': 500, 'w10b-opus-vs-hybrid': 500, 'w10c-sonnet': 150, 'w10c-sol': 150}
+UNLABELLED = {'w10a-vs-whole': (0, 1)}
+print('\n== paired comparisons over the published runs (questions per run from the published pages; pairs the judge')
+print('   graded alike keep its verdict; one whole-history pair the judge split was not in the sample and keeps its verdict)')
+for comp, T in sorted(TOTALS.items()):
+    n = QUESTIONS[comp]; ub, uc = UNLABELLED.get(comp, (0, 0))
+    jb, jc = T['judge'][0] + ub, T['judge'][1] + uc
+    lo = hi = (T['people'][0] + ub, T['people'][1] + uc)
+    for v in T['unresolved']:
+        x, y = v[T['arms'][0]], v[T['arms'][1]]
+        known = x if x['ref'] is not None else y
+        if known is x: hi = (hi[0] + (1 if known['ref'] == 1 else 0), hi[1] + (1 if known['ref'] == 0 else 0))
+        else: hi = (hi[0] + (1 if known['ref'] == 0 else 0), hi[1] + (1 if known['ref'] == 1 else 0))
+    people = [lo] if hi == lo else [lo, hi]
+    print(f'  {comp} ({T["arms"][0]} ahead to {T["arms"][1]} ahead): judge {jb} to {jc}, gap {gap(jb, jc, n)}, p = {mcnemar(jb, jc):.4f}; people ' + '; '.join(f'{b} to {c}, gap {gap(b, c, n)}, p = {mcnemar(b, c):.4f}' for b, c in people))

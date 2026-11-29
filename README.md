@@ -120,7 +120,7 @@ behaviour, such as `forget` leaving nothing behind or a sync catching up, where 
 </tr>
 <tr>
 <td valign="top">Right answers on LongMemEval with gbrain's release search settings and a Sonnet 5.5 reader (gbrain's note-taking benchmark reader, not its production <code>think</code>; official GPT-4o judge)<br><sub>gbrain <code>c5fb0201</code> · <a href="docs/benchmarks/2026-10-07-longmemeval-w10a-current-pin.md">End to end at the pin of the day</a> · <a href="docs/benchmarks/2026-11-17-readme-baselines/longmemeval/results.md">Baseline</a></sub></td>
-<td valign="top">the whole history in the prompt: 471 of 500, no measurable difference (p = 0.72), at about 7.4 times the reader cost per question²²; people relabelling every answer where the two differ put the whole history ahead 16 to 9 or 11 instead of 17 to 14 (p = 0.23 to 0.44), still no measurable difference (<a href="docs/benchmarks/2026-11-29-human-labelled-judge-check.md">human labels</a>); plain hybrid search's top five conversations: 445 (gbrain ahead, p = 0.004); the question alone: 58</td>
+<td valign="top">the whole history in the prompt: 471 of 500, no measurable difference (p = 0.72), at about 7.4 times the reader cost per question²²; people relabelling the answers the judge split put the whole history ahead 16 to 9 or 11 instead of 17 to 14 (p = 0.23 to 0.44), still no measurable difference (<a href="docs/benchmarks/2026-11-29-human-labelled-judge-check.md">human labels</a>); plain hybrid search's top five conversations: 445 (gbrain ahead, p = 0.004); the question alone: 58</td>
 <td valign="top"><h3>+23 over plain hybrid search</h3><b>468 of 500 (93.6%)</b>; level with the whole history, which costs about 7.4 times as much to read</td>
 </tr>
 <tr>
@@ -296,7 +296,7 @@ behaviour, such as `forget` leaving nothing behind or a sync catching up, where 
     evidence the difference isn't measurable (p = 0.29). The plain pages make fewer unsupported claims (2.7% against
     7.0%). The gbrain run's judge prompt has since been revised; re-judging committed gbrain pages under the new prompt
     moved them 0.9 points. Against people's majority labels the judge marks items down on both arms by about the same
-    amount: committed gbrain pages minus plain pages, -2.6 points (95% interval -12.9 to +6.9)
+    amount: committed gbrain pages minus plain pages, -2.6 points (95% interval -12.3 to +7.0)
     ([human labels](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)).
 22. A LongMemEval-S history, about 171,000 tokens, fits the reader's window, so the whole history is the ceiling
     retrieval aims for; the test could detect about 3.1 points. Its small edge sits in questions that need several

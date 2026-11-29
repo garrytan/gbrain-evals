@@ -5,7 +5,7 @@ blind to the judge, to each other and to which system wrote each answer. Two peo
 settled the ones they split on. The plan, its decision rules and its sample design were written before any label came
 back. Data: [labels.json](2026-11-29-human-labelled-judge-check/labels.json).
 Every number below comes out of [recount.py](2026-11-29-human-labelled-judge-check/recount.py), which reads only that
-file.
+file and the number of questions in each published run.
 
 - **We learned that LongMemEval's official GPT-4o judge grades the way people do (kappa 0.91 and 0.81 against two
   pairs of people), and every LongMemEval verdict on the README survives people's labels. You can keep reading those
@@ -29,8 +29,9 @@ two halves with a different pair of people on each. The people agree with each o
 | 1 | 208 | 0.913 (0.856 to 0.962) | 7 of 108 | 2 of 100 |
 | 2 | 209 | 0.809 (0.711 to 0.894) | 12 of 109 | 8 of 100 |
 
-Both lower bounds clear 0.6, the bar the plan set. We labelled every answer where two arms of a published comparison
-got different verdicts, so each paired comparison can be recounted from people's labels alone:
+Both lower bounds clear 0.6, the bar the plan set. People labelled every pair the judge split between two arms of a
+published comparison (bar one, below), so each comparison can be recounted with people's verdicts on those pairs.
+Pairs the judge graded alike keep its verdict:
 
 | Comparison (500 questions; W10c 150) | Official judge | People | Verdict |
 |---|---|---|---|
@@ -40,8 +41,8 @@ got different verdicts, so each paired comparison can be recounted from people's
 | W10c, gbrain against the whole history, Sonnet 5.5 | whole history ahead 7 to 2 | 5 to 1 | holds (non-inferiority margin 7 points) |
 | W10c, GPT-6.1 Sol | 5 to 1 | 3 to 0 | holds |
 
-The whole-history row ranges because all three people said "can't tell" on two whole-history answers; the low end
-counts both as wrong. Its gap grows from 0.6 to 1.0 or 1.4 points, which moves the interval's edge more than halfway to
+The whole-history row ranges because all three people said "can't tell" on two whole-history answers: counting both
+as wrong gives 16 to 11, and as right 16 to 9. Its gap grows from 0.6 to 1.0 or 1.4 points, which moves the interval's edge more than halfway to
 zero, so the README row now gives the people's count beside the judge's. One discordant pair in that comparison wasn't
 in the sample and is counted as the judge graded it. On a balanced slice of 110 answers that no comparison turns on (30
 of them on abstention questions), the official judge matched the people on every one.
@@ -81,8 +82,8 @@ What we can say:
 
 - The published judge (claude-sonnet-4-6) marks items down against the people's majority on both arms: by 0.125 of an
   item on gbrain-style pages under the prompt the gbrain run used (95% interval 0.054 to 0.211) and by 0.099 on plain
-  pages under the prompt the baseline used (0.029 to 0.164). The difference between the arms is -0.026 (-0.129 to
-  +0.069), so this check finds no sign that the judge favours gbrain. The gbrain-style pages here are the committed
+  pages under the prompt the baseline used (0.029 to 0.164). The difference between the arms is -0.026 (-0.123 to
+  +0.070, resampling whole transcripts), so this check finds no sign that the judge favours gbrain. The gbrain-style pages here are the committed
   August 25 pages, not the published run's pages, so this is an estimate, not a recount.
 - Checked by a model panel, not people: gpt-6.2-astra, gemini-4-neon and gemini-4-carbon, by majority, agree with the
   published judge at weighted kappa 0.677 (0.459 to 0.822) on gbrain-style pages and 0.719 (0.557 to 0.860) on plain
@@ -135,7 +136,8 @@ using it for judge checks where people aren't available.
 python3 docs/benchmarks/2026-11-29-human-labelled-judge-check/recount.py
 ```
 
-It reads labels.json and prints every kappa, interval, error count and paired comparison above. The bootstrap resamples
+It reads labels.json and prints every kappa, interval, error count and paired comparison above; the comparisons'
+gaps and p values also use each published run's question count (500, or 150 for W10c). The bootstrap resamples
 whole questions (or pages) 2,000 times, so an answer graded in two arms isn't counted as independent evidence.
 
 ## Disclosures
