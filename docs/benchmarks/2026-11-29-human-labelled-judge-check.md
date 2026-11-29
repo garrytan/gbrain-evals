@@ -69,8 +69,9 @@ official judge and 72 for gemini-4-carbon and for the panel, and all six of its 
 -6.0 to +3.3), and the preregistered test passes (Holm p = 0.008). With every settled people label in place of Neon's
 verdict it still passes (whole history ahead 6 to 3, p = 0.008). `gpt-6.1-sol` passes too: 138 and 136 (3 to 1, Holm
 p = 0.0002). So W10c's non-inferiority holds for both readers under gemini-4-neon, while under its preregistered
-judge with people's labels the Sonnet 5.5 test stays on its line. The two differ only on answers people didn't label,
-where the official judge and gemini-4-neon disagree. The script that called Gemini isn't in the repo, because it calls
+judge with people's labels the Sonnet 5.5 test stays on its line. With people's labels in place of either judge's
+verdicts, those two counts differ only on answers people didn't label, where the official judge and gemini-4-neon
+disagree. The script that called Gemini isn't in the repo, because it calls
 a paid provider; each committed verdict keeps the raw reply, its token usage and a SHA-256 hash of its exact prompt.
 
 The whole-history row ranges because all three people said "can't tell" on two whole-history answers, so both are
