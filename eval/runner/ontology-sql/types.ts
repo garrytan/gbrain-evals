@@ -1,5 +1,5 @@
 /**
- * Shared types for the ontology-sql category (docs/benchmarks/2026-12-01-ontology-sql-preregistration.md).
+ * Shared types for the ontology-sql category (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md).
  *
  * One task is one natural-language question over one database, with a gold SQL query. Every arm writes one
  * Prediction per task and model; score.py turns predictions into ScoredRows with NVIDIA's exec_match rule, and

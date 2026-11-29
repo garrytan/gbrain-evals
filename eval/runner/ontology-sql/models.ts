@@ -1,6 +1,6 @@
 /**
  * Models for the ontology-sql category, one list the runner, the AO route profile and test/eval/model-defaults.test.ts
- * all read (docs/benchmarks/2026-12-01-ontology-sql-preregistration.md, "Arms").
+ * all read (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md, "Arms").
  *
  * Every arm sends the same fixed reasoning setting for a model (plan F10): the agent loop, NVIDIA's one-shot control
  * and every Auto-Ontology role go through this table, the AO roles by way of the metering proxy's AO route profile,
