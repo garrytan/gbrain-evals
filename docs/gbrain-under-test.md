@@ -167,10 +167,13 @@ Rows marked `c5fb0201` were measured in the October round at an earlier pin (the
 
 ### 2026-11-29: Re-pin to gbrain `3174db8e7` (v0.60.787.0)
 
-`bun eval/runner/gbrain-pin.ts bump` moved the pin from `3a360389f` (v0.60.776.0) to `3174db8e7` (v0.60.787.0),
-11 releases and 114 commits later. Three things followed gbrain: the N2 contradiction judge and the N7 open-loop
-extractor mirror gbrain's new defaults (`claude-haiku-5-5` and `claude-sonnet-5-5`), and the predictive CLI arm stops
-passing `recall --since`, which gbrain removed. No result was rerun.
+`bun eval/runner/gbrain-pin.ts bump` moved the pin from `586d1faab` (v0.60.786.0) to `3174db8e7` (v0.60.787.0),
+1 releases and 11 commits later. Only the pin line changed, and no result was rerun.
+
+### 2026-11-29: Re-pin to gbrain `586d1faab` (v0.60.786.0)
+
+`bun eval/runner/gbrain-pin.ts bump` moved the pin from `3a360389f` (v0.60.776.0) to `586d1faab` (v0.60.786.0),
+10 releases and 103 commits later. Only the pin line changed, and no result was rerun.
 
 ### 2026-11-26: Re-pin to gbrain `3a360389f` (v0.60.776.0)
 

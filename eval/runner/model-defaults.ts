@@ -136,6 +136,10 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
     models: ['gemini:gemini-3.5-flash'], kind: 'pinned-harness',
     reason: "the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge",
   },
+  'ontology-sql BEAM protocol judge': {
+    models: ['gemini-3.5-flash'], kind: 'pinned-harness',
+    reason: "the ontology-sql BEAM lane runs as cells of the pinned agent-memory harness, which fixes BEAM's rubric judge to gemini-3.5-flash; per-row cross-family co-judges sit beside it (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md)",
+  },
   'T0 counted readers': {
     models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol'], kind: 'frozen-protocol',
     reason: 'docs/benchmarks/2026-10-08-program-primary-preregistration.md ("Readers and settings") names these counted readers, and the T0-carrier preregistrations on its baseline (program-primary hard, D5 brief smoke, proactive brief dev and dev v2) reuse them; all have run and published their cells. A new T0 run amends its preregistration to Opus 5.5, GPT-6.1 Sol and particle-1, with particle-1 baseline cells first, before any cell runs (#292)',
