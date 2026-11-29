@@ -101,9 +101,9 @@ export function sqliteReadInProcess(path: string, sql: string): SqlOutcome {
     const stmt = db.query(sql);
     const rows: unknown[][] = [];
     let more = false;
-    for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+    for (const row of stmt.values() as unknown[][]) {
       if (rows.length === RUN_SQL_MAX_ROWS) { more = true; break; }
-      rows.push(Object.values(row));
+      rows.push(row);
     }
     return { ok: true, result: capResult(stmt.columnNames, rows, more) };
   } catch (error) {

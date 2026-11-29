@@ -270,21 +270,24 @@ describe('report and CLI', () => {
   });
 });
 
-describe('WWI leak: the 11 leaked questions stay out of every confirmatory number', () => {
-  test('a leaked WWI row never reaches the analysis set or the contrasts, and the all-41 table reports it apart', () => {
+describe('WWI leak and BEAVER: rows reported apart stay out of every confirmatory number', () => {
+  test('a leaked WWI row or a BEAVER row never reaches the analysis set or the contrasts, and each is reported apart', () => {
     const wwi = (task: string, arm: ArmId, correct: boolean) => row(task, arm, correct, { dataset: 'wwi' });
     const rows = [
       ...ALL.map(a => wwi('wwi-1', a, a !== 'C1')),
       ...ALL.map(a => wwi('wwi-18', a, a !== 'C1')),
       ...ALL.map(a => wwi('wwi-40', a, a === 'AO')),
+      ...ALL.map(a => row('beaver-1', a, a === 'C1', { dataset: 'beaver-dw' })),
     ];
     const [cell] = analysisSet(rows);
     expect(cell.kept.map(q => q.question)).toEqual(['wwi/wwi-1']);
-    expect(analysisSet(rows, { includeLeaked: true })[0].kept.map(q => q.question)).toEqual(['wwi/wwi-1', 'wwi/wwi-18', 'wwi/wwi-40']);
+    expect(analysisSet(rows, { includeApart: true })[0].kept.map(q => q.question)).toEqual(['beaver-dw/beaver-1', 'wwi/wwi-1', 'wwi/wwi-18', 'wwi/wwi-40']);
     for (const c of contrasts(analysisSet(rows), { seed: 1, draws: 1000 }).filter(c => c.model === OPUS)) expect(c.n).toBe(1);
     const report = analyze(rows, { seed: 1, draws: 1000 });
     expect(report.cost.find(c => c.arm === 'AO')!.scored).toBe(1);
     expect(report.wwi_all!.find(c => c.arm === 'AO')).toMatchObject({ correct: 3, scored: 3 });
+    expect(report.beaver!.find(c => c.arm === 'C1')).toMatchObject({ correct: 1, scored: 1 });
     expect(renderMarkdown(report)).toContain('## WWI, all 41 questions');
+    expect(renderMarkdown(report)).toContain('## BEAVER (descriptive');
   });
 });

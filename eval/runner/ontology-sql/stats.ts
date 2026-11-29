@@ -1,5 +1,5 @@
 /**
- * Preregistered analysis for the ontology-sql category (docs/benchmarks/2026-12-01-ontology-sql-preregistration.md).
+ * Preregistered analysis for the ontology-sql category (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md).
  *
  * Reads ScoredRow[] from score.py and produces every number the plan names, in one place so the results page
  * cannot pick its statistics after seeing the data:
@@ -146,13 +146,14 @@ function dropReason(row: ScoredRow | undefined): DropReason | null {
 }
 
 const isLeaked = (r: Pick<ScoredRow, 'dataset' | 'task_id'>) => r.dataset === 'wwi' && WWI_LEAKED_TASK_IDS.has(r.task_id);
+const pooled = (r: Pick<ScoredRow, 'dataset' | 'task_id'>) => r.dataset !== 'beaver-dw' && !isLeaked(r);
 
 /**
- * (a) The analysis set per model and evidence condition, from latest attempts. WWI's 11 leaked questions stay out unless
- * includeLeaked is set, which only the descriptive all-41 WWI table does.
+ * (a) The analysis set per model and evidence condition, from latest attempts. The pooled set leaves out WWI's 11
+ * leaked questions and BEAVER, which are reported apart; includeApart keeps every row given, for those tables.
  */
-export function analysisSet(rows: readonly ScoredRow[], o: { includeLeaked?: boolean } = {}): Cell[] {
-  const latest = latestAttempts(rows).filter(r => o.includeLeaked || !isLeaked(r));
+export function analysisSet(rows: readonly ScoredRow[], o: { includeApart?: boolean } = {}): Cell[] {
+  const latest = latestAttempts(rows).filter(r => o.includeApart || pooled(r));
   const cells = new Map<string, { model: string; ev: EvidenceCondition; rows: ScoredRow[] }>();
   for (const r of latest) {
     const k = cellKey(r.model, r.evidence_condition);
@@ -388,7 +389,7 @@ function sortArmRows(a: { model: string; evidence_condition: string; arm: ArmId 
   return modelOrder(a.model) - modelOrder(b.model) || a.evidence_condition.localeCompare(b.evidence_condition) || ARMS.indexOf(a.arm) - ARMS.indexOf(b.arm);
 }
 
-export interface Report { cells: Cell[]; contrasts: ContrastResult[]; health: HealthRow[]; cost: CostRow[]; wwi_all: CostRow[] | null; interim: InterimResult | null; beam: BeamResult | null; alpha: number; seed: number; draws: number }
+export interface Report { cells: Cell[]; contrasts: ContrastResult[]; health: HealthRow[]; cost: CostRow[]; wwi_all: CostRow[] | null; beaver: CostRow[] | null; interim: InterimResult | null; beam: BeamResult | null; alpha: number; seed: number; draws: number }
 
 export function analyze(rows: readonly ScoredRow[], o: AnalyzeOptions & { interim?: { plannedEffect: number; finalN?: number }; beam?: readonly BeamPair[] } = {}): Report {
   if (!rows.length) throw new OsqlStatsError('OSQL_STATS_NO_ROWS', 'no scored rows', 'point --scored at the directory score.py wrote');
@@ -398,9 +399,8 @@ export function analyze(rows: readonly ScoredRow[], o: AnalyzeOptions & { interi
     plannedEffect: Object.fromEntries(CONTRASTS.map(c => [c.id, o.interim!.plannedEffect])),
     finalN: o.interim.finalN === undefined ? undefined : Object.fromEntries(CONTRASTS.map(c => [c.id, o.interim!.finalN!])),
   }) : null;
-  const wwi = rows.filter(r => r.dataset === 'wwi');
-  const wwi_all = wwi.length ? costPerCorrect(wwi, analysisSet(wwi, { includeLeaked: true })) : null;
-  return { cells, contrasts: results, health: healthGate(rows), cost: costPerCorrect(rows.filter(r => !isLeaked(r)), cells), wwi_all, interim,
+  const apart = (dataset: string) => { const d = rows.filter(r => r.dataset === dataset); return d.length ? costPerCorrect(d, analysisSet(d, { includeApart: true })) : null; };
+  return { cells, contrasts: results, health: healthGate(rows), cost: costPerCorrect(rows.filter(pooled), cells), wwi_all: apart('wwi'), beaver: apart('beaver-dw'), interim,
     beam: o.beam ? beamClusterContrast(o.beam, o) : null, alpha: o.afterInterim ? OBF_FINAL_ALPHA : ALPHA, seed: o.seed ?? DEFAULT_SEED, draws: o.draws ?? BOOTSTRAP_DRAWS };
 }
 
@@ -425,11 +425,14 @@ export function renderMarkdown(r: Report): string {
   out.push('\n## Analysis set\n');
   out.push(table(['Model', 'Evidence', 'Arm', 'Units', 'In analysis set', ...DROP_REASONS.map(d => 'Dropped: ' + d)],
     r.cells.flatMap(c => c.arms.map(a => [c.model, c.evidence_condition, a, c.per_arm[a]!.units, c.kept.length, ...DROP_REASONS.map(d => c.per_arm[a]!.dropped_by_this_arm[d])]))));
-  out.push('\nA dropped question leaves the set for every arm of its cell; each drop is counted against the arm that caused it. WWI\'s 11 leaked questions are left out of the analysis set.');
-  if (r.wwi_all) {
-    out.push('\n## WWI, all 41 questions (descriptive; the 11 leaked questions included)\n');
-    out.push(table(['Model', 'Evidence', 'Arm', 'Correct', 'Questions', 'Accuracy'], r.wwi_all.map(c => [c.model, c.evidence_condition, c.arm, c.correct, c.scored, pct(c.accuracy)])));
-  }
+  out.push('\nA dropped question leaves the set for every arm of its cell; each drop is counted against the arm that caused it. WWI\'s 11 leaked questions and BEAVER are left out of the analysis set and reported apart.');
+  const apartTable = (title: string, rows: CostRow[] | null) => {
+    if (!rows) return;
+    out.push('\n## ' + title + '\n');
+    out.push(table(['Model', 'Evidence', 'Arm', 'Correct', 'Questions', 'Accuracy'], rows.map(c => [c.model, c.evidence_condition, c.arm, c.correct, c.scored, pct(c.accuracy)])));
+  };
+  apartTable('WWI, all 41 questions (descriptive; the 11 leaked questions included)', r.wwi_all);
+  apartTable('BEAVER (descriptive; outside the pooled endpoint)', r.beaver);
   out.push('\n## Health gate (more than ' + NO_OUTPUT_LIMIT * 100 + '% no_output fails)\n');
   out.push(table(['Model', 'Evidence', 'Arm', 'Units', 'No output', 'No-output rate', 'Provider refusals', 'Transport errors', 'Harness errors', 'Gate'],
     r.health.map(h => [h.model, h.evidence_condition, h.arm, h.units, h.no_output, pct(h.no_output_rate), h.model_refusal, h.transport_error, h.harness_error, h.pass ? 'pass' : 'FAIL'])));

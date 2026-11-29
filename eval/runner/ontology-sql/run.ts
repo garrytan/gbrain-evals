@@ -37,7 +37,7 @@
  *   receipt.json       gbrain pin, runner commit, dataset and page hashes, prompt hashes, models, settings, counts
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { budgetOptionsFrom, receiptCost, startPaidRun } from '../budget-ledger.ts';
 import { gbrainPin, gbrainVersion } from '../gbrain-version.ts';
@@ -277,6 +277,7 @@ export interface RunSummary { receiptPath: string; verdict: Receipt['verdict']; 
 /** Score predictions with score.py (the sibling scorer's contract), in a minimal environment with no keys. */
 function score(opts: RunOptions, files: { tasks: string; databases: string; predictions: string; scored: string }): { exit_code: number | null; stderr: string; rows: number } {
   if (!existsSync(opts.scorer)) throw new RunRefusal('SCORER_MISSING', `the scorer ${relative(REPO_ROOT, opts.scorer)} is not in this checkout`, 'merge the ontology-sql scorer (score.py) or pass --scorer <path>');
+  rmSync(files.scored, { force: true });
   const r = Bun.spawnSync(['python3', opts.scorer, '--tasks', files.tasks, '--databases', files.databases, '--predictions', files.predictions, '--out', files.scored], { cwd: REPO_ROOT, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe' });
   return { exit_code: r.exitCode, stderr: r.stderr.toString().slice(-2_000), rows: readJsonl(files.scored).length };
 }
@@ -365,6 +366,7 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
     gate: name, outcome: ok ? 'pass' : 'fail', threshold, observed, denominators: denominators(scoredN), ...(ok ? {} : { failed_threshold: threshold, ...(reason ? { reason } : {}) }),
   });
   const gates: GateOutcome[] = pilots.map(p => gate(`pilot-${p.arm.toLowerCase()}`, p.pass, p.arm === 'C2' ? 'traces show run_sql calls and a submit; no output on at most 5% of units' : 'traces show run_sql, a submit and gbrain returning exported pages; no output on at most 5% of units', p.units, p.units, p.reasons.join('; ')));
+  if (!paused) gates.push(gate('every-prediction-scored', scored !== null && scored.exit_code === 0 && scored.rows === predictions.length, 'score.py exits 0 and writes one row per prediction', scored?.rows ?? null, scored?.rows ?? 0, scored?.stderr));
   if (ctx.hermetic) gates.push(gate('no-network-request', blockedFetches.count === 0, 'a hermetic run sends no network request', blockedFetches.count, planned, blockedFetches.urls.slice(0, 5).join(', ')));
   if (opts.ciSlice) {
     const answered = predictions.filter(p => p.outcome === 'answered').length;
@@ -373,7 +375,6 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
     gates.push(
       gate('every-unit-answered', answered === planned, `all ${planned} units answered`, answered, answered),
       gate('gbrain-pages-every-gb-unit', gbUnits.length > 0 && gbUnits.every(t => gbrainReadPage(t, slugs)), 'every GB and GB+ unit read an exported page through gbrain', gbUnits.filter(t => gbrainReadPage(t, slugs)).length, gbUnits.length),
-      gate('every-prediction-scored', scored !== null && scored.exit_code === 0 && scored.rows === predictions.length, 'score.py exits 0 and writes one row per prediction', scored?.rows ?? null, scored?.rows ?? 0, scored?.stderr),
       gate('scripted-gold-scores-correct', scoredRows.length === planned && correct === planned, 'the scripted model submits the gold query, so every scored row is correct', correct, scoredRows.length),
     );
   }
@@ -396,7 +397,7 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
     n_scored: scoredRows.length,
     completion_rate: planned ? predictions.length / planned : 0,
     errors,
-    publishable: opts.model !== FAKE_MODEL && !paused,
+    publishable: opts.model !== FAKE_MODEL && !paused && gates.every(g => g.outcome === 'pass'),
     gbrain_version: gbrainVersion(),
     gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentity() },

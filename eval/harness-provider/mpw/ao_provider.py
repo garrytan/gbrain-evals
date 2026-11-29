@@ -248,6 +248,7 @@ class _Worker:
     def __init__(self, install: dict, env: dict, home: Path, log_path: Path, startup_timeout_s: float):
         self.install, self.home = install, home
         self.lock = threading.Lock()
+        self.broken = False
         self.lines: queue.Queue = queue.Queue()
         self.log = open(log_path, "a")
         self.proc = subprocess.Popen([install["python"], str(WORKER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -264,7 +265,9 @@ class _Worker:
         try:
             line = self.lines.get(timeout=timeout)
         except queue.Empty:
-            raise AoWorkerError(f"Auto-Ontology's worker sent nothing in {timeout:.0f}s; its log is {self.log.name}") from None
+            self.broken = True
+            self.proc.kill()
+            raise AoWorkerError(f"Auto-Ontology's worker sent nothing in {timeout:.0f}s and was stopped, so no late reply can answer a later request; its log is {self.log.name}") from None
         if line is None:
             raise AoWorkerError(f"Auto-Ontology's worker exited (code {self.proc.poll()}); its log is {self.log.name}")
         msg = json.loads(line)
@@ -274,6 +277,8 @@ class _Worker:
 
     def call(self, op: str, timeout: float | None = None, **req) -> dict:
         with self.lock:
+            if self.broken:
+                raise AoWorkerError(f"Auto-Ontology's worker was stopped after a timeout; its log is {self.log.name}")
             self.proc.stdin.write(json.dumps({"op": op, **req}) + "\n")
             self.proc.stdin.flush()
             return self._reply(timeout)

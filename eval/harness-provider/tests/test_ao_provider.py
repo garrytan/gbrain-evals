@@ -282,3 +282,21 @@ def test_the_launchers_ao_env_passes_the_provider_checks():
         for role in ao_provider.AO_ROLES:
             assert env[f"{role}_ENDPOINT"].startswith(out["url"] + "/ao/v1"), (name, role)
         assert env["DEFAULT_MODELS_ENDPOINT"] == ao_provider.DEAD_ENDPOINT
+
+
+def test_a_timed_out_worker_is_stopped_so_a_late_reply_cannot_answer_the_next_request(tmp_path):
+    import queue
+    import threading
+    worker = ao_provider._Worker.__new__(ao_provider._Worker)
+    worker.lock, worker.broken, worker.lines = threading.Lock(), False, queue.Queue()
+    worker.proc = subprocess.Popen(["sleep", "30"], stdin=subprocess.PIPE, text=True)
+    worker.log = open(tmp_path / "worker.log", "a")
+    try:
+        with pytest.raises(ao_provider.AoWorkerError, match="was stopped"):
+            worker.call("search_turns", timeout=0.05, question="first")
+        worker.lines.put(json.dumps({"ok": True, "result": {"late": "first"}}) + "\n")
+        with pytest.raises(ao_provider.AoWorkerError, match="stopped after a timeout"):
+            worker.call("search_turns", timeout=1, question="second")
+        assert worker.proc.wait(timeout=5) is not None
+    finally:
+        worker.log.close()

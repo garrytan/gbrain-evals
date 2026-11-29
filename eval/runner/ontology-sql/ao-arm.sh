@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ao-arm.sh: run one NVIDIA-harness arm of the ontology-sql category (C1, NVIDIA's one-shot schema_only_sql control, or
 # AO, its auto_ontology_sql arm) on one dataset and one model, with every model call metered by our proxy
-# (docs/benchmarks/2026-12-01-ontology-sql-preregistration.md, "Arms"). It is meant for a Ubicloud VM; it spends money
+# (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md, "Arms"). It is meant for a Ubicloud VM; it spends money
 # and refuses to start without --paid and --budget-run-id.
 #
 #   eval/runner/ontology-sql/ao-arm.sh --arm C1|AO --dataset wwi|bird-minidev|fdabench-lite --model <model> \
@@ -21,7 +21,8 @@
 #      refuses when auto-ontology-eval's pyproject.toml does not pin the same Auto-Ontology and Gym commits.
 #   3. Installs Python 3.13 with uv and runs uv sync --locked in auto-ontology-eval.
 #   4. Starts Postgres 17 with pgvector in Docker for Auto-Ontology's catalog (image PG_IMAGE, password in a 0600
-#      env file, never argv), seeds the dataset with NVIDIA's seed script (--no-write-env where it has one), and gives
+#      env file for docker run; the random per-run catalog and read-only passwords do reach the argv of ao-env.ts
+#      write and docker exec psql on this loopback-only VM), seeds the dataset with NVIDIA's seed script (--no-write-env where it has one), and gives
 #      NVIDIA's harness a read-only view of the data: a Postgres role with default_transaction_read_only on and
 #      statement_timeout 30s, or SQLite files with their write bits removed.
 #   5. Starts eval/runner/harness-metering-proxy.ts with --ao-profile in its own process, joined to the open budget

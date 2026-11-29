@@ -41,6 +41,10 @@ describe('run_sql is read-only', () => {
     expect(outcome.ok && outcome.result.truncated).toBe(true);
   });
 
+  test('columns that share a name keep every value in place', async () => {
+    expect(await runSql(db, 'SELECT 10 AS id, 20 AS id')).toEqual({ ok: true, result: { columns: ['id', 'id'], rows: [[10, 20]], truncated: false } });
+  });
+
   test('a query past the deadline is killed and reported as timed out', async () => {
     const started = performance.now();
     const outcome = await runSql(db, 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT COUNT(*) FROM c', 1_000);
