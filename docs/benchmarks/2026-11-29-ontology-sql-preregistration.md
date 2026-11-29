@@ -113,7 +113,7 @@ the same harness for every arm, and no coding agent product is under test.
 
 | Model | Role |
 |---|---|
-| claude-opus-5-5 | under test; builds Auto-Ontology's ontology (extractor) and AO-graph's graph; BEAM co-judge for Sol and particle-1 rows |
+| claude-opus-5-5 | under test; builds Auto-Ontology's ontology and AO-graph's graph, and extracts gbrain's facts in the BEAM lane (extractor); BEAM co-judge for Sol and particle-1 rows |
 | particle:particle-1 | under test; never a judge |
 | gpt-6.2-sol | under test; BEAM co-judge for Claude rows |
 | gemini-3.5-flash | BEAM protocol judge, fixed by the harness |
@@ -220,6 +220,64 @@ Ledger: the shared budget ledger (`eval/runner/budget-ledger.ts`), one budget ru
 priced and reserved by the metering proxy before it is sent. A cap is set in the ledger; reaching it pauses the run at
 the cell boundary until the cap is extended, and the run resumes from its output directory. Particle runs in a single
 paid window covering every particle-1 cell. Dollar amounts live in the tracking issue (GST-4169).
+
+## Harness details fixed before any cell
+
+These are choices the harness makes that a reader needs to judge the numbers. Each is tested keyless in this pull
+request unless it says otherwise.
+
+**Datasets and ids.** Task ids map to the evaluation repository's names (`wwi-<id>` to `wideworldimporters-<id>`,
+`bird-minidev-<id>` to `bird-<id>`, `fdabench-lite-<id>` to `fdabench-<id>`, `beaver-dw-<id>` to
+`beaverbench-<id>`). FDABench's database files and descriptions and BEAVER's three artifacts are not hashed yet (no
+download without access here); their hashes are recorded below before cells, and the loader refuses them until then.
+
+**Scoring.** Each gold query runs once with the full time limit before any prediction is scored, and a gold that fails
+or times out drops its question for every arm. This departs from NVIDIA in two places, both so that one slow arm can't
+remove a question for that arm alone: NVIDIA's BIRD scorer shares one time limit between the prediction and the gold
+and counts a failed gold as a miss, and its BEAVER scorer treats a failed gold as an empty result. On BEAVER, an answered
+query that errors or times out counts as an empty result (NVIDIA's rule), so it matches an empty gold. No output and a
+provider refusal are misses everywhere. SQLite runs under an authorizer that allows reads only. A question drops for
+every arm of the same model and evidence condition, so an Opus failure never drops a Sol row; missing and
+budget-refused rows drop the same way, and each drop is counted against the arm that caused it. Cost per correct answer
+counts every attempt, retries included.
+
+**Statistics.** Holm uses four contrasts even if one is missing, ordered by exact McNemar p. Each interval is a
+percentile bootstrap at Holm's level for its step. "Helps" and "hurts" are read before "matches", and "matches" needs
+the Holm-adjusted 95% interval strictly inside ±5 points (stricter than a 90% two-one-sided interval). The interim z is
+McNemar's normal statistic and a crossing counts in either direction; conditional power uses the B-value formula under
+a planned effect of 5.6 points; a missing confirmatory contrast blocks both stops; after the interim look the final
+two-sided level is the one the 1.98 bound spends (about 0.0477). The BEAM comparison needs all 20 conversations.
+
+**Agent arms.** The exporter's pages are imported with gbrain's file importer, so gbrain treats them as curated pages
+rather than quoted chat, and declared foreign keys become `references` links. In a paid run gbrain embeds and reranks
+with its shipped models through the metering proxy; the keyless CI slice runs keyword-only and says so in its receipt.
+Opus uses the Messages API with `max_tokens` from `withThinkingRoom` at 16,000 and its thinking blocks sent back each
+turn; Sol and particle-1 use Chat Completions with `max_completion_tokens` 32,000. `run_sql` admits one read statement
+(SELECT, WITH, VALUES, EXPLAIN, SHOW, DESCRIBE, or a SQLite PRAGMA without `=`), because a read-only SQLite connection
+still allows `VACUUM INTO`; results stop at 100 rows and 20,000 characters. A model turn with no tool call gets one
+nudge and a second ends the unit as no output; `submit` counts toward the 24 calls. GB+ sends C2's exact prompts, so
+their prompt hashes match. Units run in a seeded shuffle (seed 1). A failure counts as proven before sending only for a
+connection that never opened or the proxy's `mpw_proxy_upstream_unreachable`; a particle-1 rate limit therefore drops
+its question rather than being resent.
+
+**NVIDIA's harness.** Auto-Ontology's ontology is built once per database by claude-opus-5-5 and reused by every reader
+and by the as-shipped row. Its Anthropic calls are translated to the Messages API: a `json_schema` response format
+becomes a tool with automatic tool choice and an instruction (Claude 5 rejects a forced tool), and `strict` is
+dropped; an Anthropic request that asks to stream is refused. The proxy raises a particle-1 request's output limit to
+particle-1's floor of 16,000 tokens, the counterpart of `withThinkingRoom` for Opus. NVIDIA's discarded policy call
+stays on the helper model at its own 1,024-token limit. NeMo Gym's client retries rate limits and 503s for up to an
+hour; the proxy never retries but meters each retried request. Concurrency is 8 per provider at the proxy and 3 in Gym
+(NVIDIA's default). Two parts are not wired yet and are wired by dated amendment before their cells, or left out and
+reported as left out: C1 and AO on BEAVER (MySQL through NVIDIA's harness) and AO in the BIRD no-evidence run (NVIDIA's
+task builder has no switch for it).
+
+**BEAM lane.** All 20 BEAM-100K conversations include the 14 sealed ones. GBRA-49's ruling of 2026-10-10 reopened them as
+regression and descriptive evidence and records that P4's reservations on them are spent; so the BEAM lane is
+descriptive, not held-out, and its rows for those 14 conversations stay aggregates-only in git and on Drive until Q1's
+sealed wave S2a has run. The gbrain arm uses the newest BEAM run's combined settings with three changes: facts
+extraction on claude-opus-5-5 (the same model that builds Auto-Ontology's graph, in place of gbrain's Haiku default),
+gbrain's shipped reranker (rerank-3-lite) and query expansion off; so it is not identical to the published BEAM row.
+Each cell's ledger cap is a placeholder until set in the tracking issue.
 
 ## Known limitations
 
