@@ -86,8 +86,10 @@ The search modes held the same values from v0.48.4.0 through v0.60.169.0. Since 
   directly don't ask for it;
 - conversation archive pages rank under a 0.8 prior, and one result list keeps at most two archive hits per day
   unless the question asks about a conversation or a date (v0.60.726.0; `search.rank_priors false` turns both off);
-- on Postgres brains of 375,000 chunks or more, a date-bounded vector search runs with materialization off and returns
-  the full true top 20 (v0.60.785.0; [the measurement behind it](benchmarks/2026-11-26-filtered-vector-material.md)).
+- on Postgres brains of 375,000 chunks or more, a date-bounded vector search runs with materialization off
+  (v0.60.785.0). [The measurement behind it](benchmarks/2026-11-26-filtered-vector-material.md) found most of
+  untrusted callers' date-filtered searches there several times faster with no recall loss on pgvector 0.8.7, and all
+  of the true top 20 on its 1% date filters; it doesn't cover every filter, build or pgvector version.
 
 On 300 LongMemEval-S questions the reranker and expansion changes each kept retrieval within their preregistered
 margins ([reranker addendum](benchmarks/2026-10-13-rerank3-addendum-preregistration.md),
