@@ -174,3 +174,36 @@ def test_safe_name_keeps_ids_that_need_replacing_apart(tmp_path):
     write_record(tmp_path, "ingest", "孙雨薇", IngestRecord("c1", "孙雨薇", True, 3, 1.0))
     assert read_record(tmp_path, "ingest", "尹浩", "c1") is None
     assert read_record(tmp_path, "ingest", "孙雨薇", "c1")["unit"] == "孙雨薇"
+
+
+def test_co_judge_records_beside_the_protocol_judge(tmp_path, stub_models, shim_scorer):
+    spec = {**SPEC, "models": {**SPEC["models"], "co_judge": "mpw-stub:cojudge-1"}}
+    d = make_cell(tmp_path, spec)
+    summary = asyncio.run(cellmod.CellRun(d).run())
+    judged = [json.loads(p.read_text()) for p in (d / "stages" / "judge").glob("*.json")]
+    assert len(judged) == 4
+    for r in judged:
+        assert r["judge_model"] == "mpw-stub:judge-1"
+        assert r["co_judge"]["judge_model"] == "mpw-stub:cojudge-1"
+        assert r["co_judge"]["query_id"] == r["query_id"]
+    assert summary["co_judge"]["model"] == "mpw-stub:cojudge-1"
+    assert summary["co_judge"]["paired"] == 4
+    assert summary["co_judge"]["agreement_with_protocol_judge"] == 1.0
+    assert summary["gates"]["co_judge_complete"] is True
+    on_disk = json.loads((d / "summary.json").read_text())
+    assert on_disk["co_judge"] == summary["co_judge"]
+
+
+def test_cell_without_co_judge_has_no_co_judge_gate(tmp_path, stub_models, shim_scorer):
+    d = make_cell(tmp_path, SPEC)
+    summary = asyncio.run(cellmod.CellRun(d).run())
+    assert "co_judge" not in summary and "co_judge_complete" not in summary["gates"]
+    assert all(json.loads(p.read_text()).get("co_judge") is None for p in (d / "stages" / "judge").glob("*.json"))
+
+
+def test_co_judge_with_no_client_refuses(tmp_path, stub_models, shim_scorer):
+    spec = {**SPEC, "models": {**SPEC["models"], "co_judge": "nosuch-provider:x-1"}}
+    d = make_cell(tmp_path, spec)
+    with pytest.raises(cellmod.CellError, match="no harness LLM client"):
+        asyncio.run(cellmod.CellRun(d).run())
+

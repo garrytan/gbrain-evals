@@ -48,6 +48,7 @@
     "harness:test": "bun eval/runner/harness-test.ts",
     "harness:cell": "bun eval/runner/harness-cell.ts",
     "harness:comparator": "bun eval/runner/harness-comparator.ts",
+    "harness:ao": "bun eval/runner/harness-ao.ts",
     "eval:passing-details": "bun eval/workload-suites/cli.ts passing-details",
     "eval:passing-details:smoke": "bun eval/workload-suites/cli.ts passing-details --smoke",
     "eval:passing-details:dry": "bun eval/workload-suites/cli.ts passing-details --dry-run",
