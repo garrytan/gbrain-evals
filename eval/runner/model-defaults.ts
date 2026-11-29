@@ -129,7 +129,7 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
     reason: 'evidence-delivery E1 decision manifest: preregistered readers',
   },
   'N2 contradiction judge': {
-    models: ['anthropic:claude-haiku-4-5-20251001'], kind: 'product-default-mirror',
+    models: ['anthropic:claude-haiku-5-5'], kind: 'product-default-mirror',
     reason: "the N2 preregistration measures gbrain's contradiction judge with the model gbrain picks by default (TIER_DEFAULTS.utility); it moves when gbrain's default moves",
   },
   'harness dev lane BEAM judge': {
@@ -181,7 +181,7 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
     reason: 'docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md names the newest cheap model of each family as the candidate extraction arms',
   },
   'N7 open-loop extractor': {
-    models: ['anthropic:claude-sonnet-4-6'], kind: 'product-default-mirror',
+    models: ['anthropic:claude-sonnet-5-5'], kind: 'product-default-mirror',
     reason: "the N7 extractor-arm preregistration measures gbrain's default chat model (the gateway default); it moves when gbrain's default moves",
   },
 };
