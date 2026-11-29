@@ -13,7 +13,11 @@
  * the network says so in its receipt. A model under test needs `--paid --budget-run-id <id>`: `requirePaidArm` checks the
  * ledger run, `startPaidRun` joins it, the provider keys move out of the process environment into the metering proxy
  * (eval/runner/harness-metering-proxy.ts, label `agent`), and the model's client gets only the proxy's loopback base
- * URLs and tokens. gbrain runs keyword-only in both modes, because it never sees a key.
+ * URLs and tokens. gbrain searches as shipped in a paid run: its default embedder and reranker (Voyage) go through the
+ * same proxy under the label `gbrain`, with the proxy's Voyage base URL and that label's token, so pages are embedded at
+ * import and search uses vectors and the reranker (query expansion stays off). A paid GB or GB+ run refuses
+ * (GBRAIN_NOT_METERED) when the proxy cannot serve Voyage, and the load refuses when gbrain's gateway would reach Voyage
+ * any other way. The hermetic run and the CI slice keep gbrain keyword-only, and the receipt says which one ran.
  *
  * `--ci-slice` is the keyless CI check: the committed synthetic slice, all three arms, the scripted model (it runs the
  * gold query and submits it; a plumbing control, never capability evidence), real gbrain tool calls over the
@@ -38,7 +42,7 @@ import { join, relative, resolve } from 'node:path';
 import { budgetOptionsFrom, receiptCost, startPaidRun } from '../budget-ledger.ts';
 import { gbrainPin, gbrainVersion } from '../gbrain-version.ts';
 import { DECIDE_OFF, enterHermeticEnv, redactUrlPasswords, withHermeticEnv } from '../hermetic-env.ts';
-import { METERED_PROVIDERS, startMeteringProxy } from '../harness-metering-proxy.ts';
+import { METERED_PROVIDERS, startMeteringProxy, type MeteringProxy, type RequestLogLine } from '../harness-metering-proxy.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, sourceTreeIdentity, productIdentity, verdictFromGates, writeReceipt, type GateOutcome, type Receipt } from '../receipt.ts';
 import {
@@ -49,7 +53,7 @@ import {
 import { DATASET_IDS, DatasetError, loadDataset } from './datasets.ts';
 import { CONFIRMATORY_MODEL, MODELS_UNDER_TEST, REASONING_SETTING } from './models.ts';
 import { RUN_SQL_MAX_ROWS, RUN_SQL_TIMEOUT_MS } from './sql.ts';
-import { exportPages, introspectSchema, loadIntoGbrain, writeExport, type LoadedBrain } from './to-pages.ts';
+import { GbrainNotMetered, exportPages, introspectSchema, loadIntoGbrain, writeExport, type GbrainSearch, type LoadedBrain } from './to-pages.ts';
 import type { DatasetId, EvidenceCondition, OsqlDatabase, OsqlTask, Prediction, UnitOutcome } from './types.ts';
 
 export const CATEGORY = 'ontology-sql';
@@ -65,7 +69,7 @@ export const UPSTREAM_PINS = {
 /** The preregistration's pilot bound: no more than this share of an arm's units may end with no output. */
 export const PILOT_MAX_NO_OUTPUT = 0.05;
 
-export type RunRefusalCode = 'USAGE' | 'MODEL_NOT_ALLOWED' | 'ARM_NOT_ALLOWED' | 'SCORER_MISSING' | 'DATASET';
+export type RunRefusalCode = 'USAGE' | 'MODEL_NOT_ALLOWED' | 'ARM_NOT_ALLOWED' | 'SCORER_MISSING' | 'DATASET' | 'GBRAIN_NOT_METERED';
 
 /** A refusal before anything runs, with a stable code and the step that clears it. */
 export class RunRefusal extends Error {
@@ -242,6 +246,30 @@ interface Context {
   cost: (() => NonNullable<Receipt['cost']>) | null;
   paused: () => boolean;
   proxyStats?: () => unknown;
+  /** How gbrain searches: keyword-only in a hermetic run, as shipped through the proxy in a paid one. */
+  gbrainSearch: GbrainSearch;
+  /** The provider requests gbrain sent through the proxy, by provider, path and model; paid runs only. */
+  gbrainRequests?: () => Record<string, number>;
+}
+
+const usesGbrain = (arms: readonly AgentArm[]) => arms.some(a => a !== 'C2');
+
+/** gbrain's shipped search through the run's metering proxy: its Voyage base URL and the `gbrain` label's token. */
+export function gbrainSearchFor(proxy: Pick<MeteringProxy, 'url' | 'baseUrls' | 'envFor'>): GbrainSearch {
+  const voyageKey = proxy.envFor('gbrain').VOYAGE_API_KEY;
+  if (!voyageKey) throw new RunRefusal('GBRAIN_NOT_METERED', 'the metering proxy serves no Voyage route, so gbrain could not embed or rerank through it', 'set VOYAGE_API_KEY for the paid run; the proxy holds it and gbrain gets only a proxy token');
+  return { kind: 'shipped', proxyUrl: proxy.url, voyageBaseUrl: proxy.baseUrls.voyage, voyageKey };
+}
+
+/** Counts of the proxy's request-log lines for `label`, keyed "provider path model". */
+function requestsByLabel(requestLogPath: string, label: string): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const line of readJsonl<RequestLogLine>(requestLogPath)) {
+    if (line.label !== label) continue;
+    const key = `${line.provider} ${line.path} ${line.response_model ?? line.model ?? 'unknown'}${line.refused ? ' (refused)' : ''}`;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
 }
 
 export interface RunSummary { receiptPath: string; verdict: Receipt['verdict']; counts: Record<string, Record<UnitOutcome, number>>; paused: boolean; gates: GateOutcome[] }
@@ -277,7 +305,7 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
       pending = (async () => {
         const exp = exportPages(db, await introspectSchema(db));
         writeExport(exp, join(out, 'pages', db.db_id));
-        const brain = await loadIntoGbrain(exp);
+        const brain = await loadIntoGbrain(exp, ctx.gbrainSearch);
         if (brain.skipped.length) throw new Error(`gbrain did not import ${brain.skipped.length} exported pages of ${db.db_id}: ${JSON.stringify(brain.skipped).slice(0, 500)}`);
         return { brain, tools: gbrainTools(brain.engine), slugs: new Set(exp.pages.map(p => p.slug)), sha256: sha256(JSON.stringify(exp)) };
       })();
@@ -351,12 +379,13 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
   }
 
   const pageHashes: Record<string, string> = Object.fromEntries(await Promise.all([...brains.entries()].map(async ([dbId, p]) => [dbId, (await p).sha256] as const)));
+  const searchByDb = Object.fromEntries(await Promise.all([...brains.entries()].map(async ([dbId, p]) => [dbId, (await p).brain.search] as const)));
   const head = gitHead();
   const finished = new Date();
   const errors = predictions.filter(p => p.outcome === 'transport_error' || p.outcome === 'harness_error').map(p => ({ probe_id: `${p.arm}/${p.task_id}`, origin: p.outcome === 'harness_error' ? 'harness' as const : 'dependency' as const, message: p.error ?? p.outcome }));
   const userHashes = Object.fromEntries(opts.arms.map(arm => [arm, sha256(traces.get(arm)!.map(t => t.prompt.user_sha256).sort().join('\n'))]));
   const receipt: Receipt = {
-    ...(ctx.cost ? { cost: ctx.cost(), delivered_tokens: null } : noModelSpend('hermetic: the scripted fake model, provider keys stripped, gbrain keyword-only; no paid request')),
+    ...(ctx.cost ? { cost: ctx.cost(), delivered_tokens: null } : noModelSpend('hermetic: the scripted fake model, provider keys stripped, gbrain keyword-only (no embedder, reranker off); no paid request')),
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: CATEGORY,
@@ -373,11 +402,14 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
     execution: { source_tree: sourceTreeIdentity(), product: productIdentity() },
     hashes: { ...loaded.hashes, ...Object.fromEntries(Object.entries(pageHashes).map(([dbId, h]) => [`pages/${dbId}`, h])) },
     resolved_config: {
-      decide: ctx.hermetic ? DECIDE_OFF : 'off (gbrain sees no key; the metering proxy holds them)',
+      decide: ctx.hermetic ? DECIDE_OFF : 'off (gbrain holds only its Voyage proxy token; the metering proxy holds the keys)',
       dataset: opts.dataset, arms: opts.arms, model: opts.model, evidence: opts.evidence, seed: opts.seed, limit: opts.limit, leaked_only: opts.leakedOnly, concurrency: opts.concurrency,
       dsn: opts.dsn ? redactUrlPasswords(opts.dsn) : null,
       budgets: { tool_calls: TOOL_CALL_BUDGET, run_sql: RUN_SQL_BUDGET, run_sql_max_rows: RUN_SQL_MAX_ROWS, run_sql_timeout_ms: RUN_SQL_TIMEOUT_MS },
-      gbrain: { tools: GBRAIN_TOOLS, query_expand: 'stripped from the schema and forced off (tool-bridge.ts)', search: 'keyword-only, reranker off, pages imported with importFromFile (noEmbed)', result_max_chars: GBRAIN_RESULT_MAX_CHARS },
+      gbrain: { tools: GBRAIN_TOOLS, query_expand: 'stripped from the schema and forced off (tool-bridge.ts)', search: !usesGbrain(opts.arms) ? 'not used (C2 has no gbrain tools)' : ctx.gbrainSearch.kind === 'keyword-only'
+        ? 'keyword-only (hermetic run): no provider, pages imported with importFromFile (noEmbed), reranker off; not gbrain\'s shipped search'
+        : 'shipped: pages embedded at import with importFromFile, vector and keyword search with the reranker, through the metering proxy (label gbrain); query expansion off',
+        search_by_database: searchByDb, result_max_chars: GBRAIN_RESULT_MAX_CHARS },
       model_settings: opts.model === FAKE_MODEL ? { scripted: 'runs the gold query and submits it (plumbing control)' } : { reasoning: REASONING_SETTING[opts.model as keyof typeof REASONING_SETTING], anthropic_max_tokens: ANTHROPIC_MAX_TOKENS, chat_max_completion_tokens: CHAT_MAX_COMPLETION_TOKENS },
     },
     started_at: started.toISOString(),
@@ -396,6 +428,7 @@ async function execute(opts: RunOptions, ctx: Context): Promise<RunSummary> {
       scorer: scored ? { script: relative(REPO_ROOT, opts.scorer), exit_code: scored.exit_code, rows: scored.rows } : null,
       elapsed_ms: finished.getTime() - started.getTime(),
       ...(ctx.proxyStats ? { proxy: ctx.proxyStats() } : {}),
+      ...(ctx.gbrainRequests ? { gbrain_provider_requests: ctx.gbrainRequests() } : {}),
     },
   };
   const receiptPath = join(out, 'receipt.json');
@@ -424,20 +457,26 @@ async function hermetic<T>(fn: () => Promise<T>): Promise<T> {
 export async function runOntologySql(opts: RunOptions): Promise<RunSummary> {
   if (!opts.paid) {
     if (opts.model !== FAKE_MODEL) requirePaidArm(opts.argv, { arm: `ontology-sql ${opts.arms.join('+')} on ${opts.model}`, estimateUsd: null });
-    return withHermeticEnv('ontology-sql', () => hermetic(() => execute(opts, { clientEnv: {}, hermetic: true, cost: null, paused: () => false })));
+    return withHermeticEnv('ontology-sql', () => hermetic(() => execute(opts, { clientEnv: {}, hermetic: true, cost: null, paused: () => false, gbrainSearch: { kind: 'keyword-only' } })));
   }
   const { budgetRunId } = requirePaidArm(opts.argv, { arm: `ontology-sql ${opts.arms.join('+')} on ${opts.model}`, estimateUsd: null });
   const keyNames = [...new Set(Object.values(METERED_PROVIDERS).flatMap(p => p.keyEnv))];
   const realKeys = Object.fromEntries(keyNames.map(k => [k, process.env[k]]));
+  if (usesGbrain(opts.arms) && !realKeys.VOYAGE_API_KEY) throw new RunRefusal('GBRAIN_NOT_METERED', `${opts.arms.join('+')} runs gbrain's shipped search, which embeds and reranks with Voyage, and VOYAGE_API_KEY is not set`, 'set VOYAGE_API_KEY for the paid run; the metering proxy holds it and gbrain gets only a proxy token');
   const { run, guard } = startPaidRun(CATEGORY, { ...budgetOptionsFrom(opts.argv), runId: budgetRunId, estimateUsd: null });
   const env = enterHermeticEnv('ontology-sql-paid');
   try {
+    const requestLogPath = join(opts.output, 'proxy/requests.jsonl');
     const proxy = await startMeteringProxy({
-      run, cellId: `ontology-sql:${opts.dataset}:${opts.arms.join('+')}:${opts.model}`, labels: ['agent'], realKeys,
-      requestLogPath: join(opts.output, 'proxy/requests.jsonl'), bodiesDir: join(opts.output, 'proxy/bodies'),
+      run, cellId: `ontology-sql:${opts.dataset}:${opts.arms.join('+')}:${opts.model}`, labels: ['agent', 'gbrain'], realKeys,
+      requestLogPath, bodiesDir: join(opts.output, 'proxy/bodies'),
     });
     try {
-      return await execute(opts, { clientEnv: proxy.envFor('agent'), hermetic: false, cost: () => receiptCost(run.summary()), paused: () => proxy.exhausted || guard.exhausted, proxyStats: () => proxy.stats() });
+      const gbrainSearch: GbrainSearch = usesGbrain(opts.arms) ? gbrainSearchFor(proxy) : { kind: 'keyword-only' };
+      return await execute(opts, {
+        clientEnv: proxy.envFor('agent'), hermetic: false, cost: () => receiptCost(run.summary()), paused: () => proxy.exhausted || guard.exhausted, proxyStats: () => proxy.stats(),
+        gbrainSearch, gbrainRequests: () => requestsByLabel(requestLogPath, 'gbrain'),
+      });
     } finally {
       await proxy.close();
     }
@@ -458,6 +497,7 @@ if (import.meta.main) {
     process.exit(summary.paused || summary.verdict === 'pass' ? 0 : 1);
   } catch (error) {
     if (error instanceof RunRefusal) { console.error(`[ontology-sql] STOP ${error.code}: ${error.what}\n  fix: ${error.fix}`); process.exit(2); }
+    if (error instanceof GbrainNotMetered) { console.error(`[ontology-sql] STOP GBRAIN_NOT_METERED: ${error.what}`); process.exit(2); }
     if (error instanceof PaidArmRefusal) { console.error(`[ontology-sql] STOP PAID_ARM: ${error.message}`); process.exit(2); }
     throw error;
   }
