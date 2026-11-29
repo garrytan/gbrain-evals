@@ -34,8 +34,9 @@ save, find, update and forget what it knows. The parts that matter for an agent:
   follows them for questions like "who invested in Acme?", where the answer page may never mention the question's
   words.
 - **Whole conversations for the reader.** Search ranks short passages, then hands the agent the whole conversation
-  behind each hit, within a token budget, so a question that needs two old chats gets both. A hit on a long page that
-  isn't a conversation (20,000 characters or more) comes back as the section around it.
+  behind each hit, within a token budget, so a question that needs two old chats gets both. A `search` or `query` hit
+  on a long page that isn't a conversation (20,000 characters or more) comes back as the section around it, unless the
+  call names a `return_unit` or a token budget.
 - **Memory that stays correct.** An updated value replaces the old one everywhere and keeps it as history; `forget`
   removes a claim from every recall surface; private pages stay out of what agent callers can read.
 - **Memory that says where it came from.** Everything an agent reads back is labelled by its source: your notes,

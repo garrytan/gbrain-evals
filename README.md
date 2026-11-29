@@ -54,7 +54,8 @@ capability and what changed between those commits and the pin.
 
 Each row of the first table names the alternative a developer would use instead of gbrain, measured on the same tasks
 with the same reader and judge. Each gbrain cell opens with how far gbrain is ahead, level or behind, and each row's
-gbrain commit, the date of its report and the report itself sit in small type under what it measures. Rows reported
+gbrain commit, the date of its report (or of its measurement, where the report spans several dates) and the report
+itself sit in small type under what it measures. Rows reported
 in November 2026 ran on gbrain builds from v0.60.613.0 on; rows reported from August to October 2026 ran on older
 builds and stay published, named by their build, until a re-run. No-gbrain numbers linked as Baseline were measured on
 2026-11-17 against the stored gbrain results. The second table holds checks of gbrain's own
@@ -163,7 +164,7 @@ behaviour, such as `forget` leaving nothing behind or a sync catching up, where 
 </tr>
 <tr><th valign="top" align="left" colspan="3">Keeping memory correct, private and safe</th></tr>
 <tr>
-<td valign="top">Joining different people or companies in a synthetic stress test (fewer false merges is better, with recall within 10 points)<br><sub>gbrain <code>0a008fe5</code> (v0.60.738.0) · reported 2026-11-18 · <a href="docs/benchmarks/2026-11-18-entity-dedupe-h2h.md">Duplicate-finder head-to-head</a></sub></td>
+<td valign="top">Joining different people or companies in a synthetic stress test (fewer false merges is better, with recall within 10 points)<br><sub>gbrain <code>0a008fe5</code> (v0.60.738.0), measured 2026-11-18 to 2026-11-20 · <a href="docs/benchmarks/2026-11-18-entity-dedupe-h2h.md">Duplicate-finder head-to-head</a></sub></td>
 <td valign="top">Automatic merges on the same 676 different-entity pairs: 422 for <code>ext-extract-first</code>, 423 for <code>ext-memory-bank</code>, and 438 for patched default <code>ext-graph-pipeline</code>²⁶</td>
 <td valign="top"><h3>360 of 676 proposed, 9.17 to 11.54 points fewer</h3>The proposed tier found 290 of 436 real pairs, within the recall margin against those three settings, people and companies combined. The shipping design doesn't auto-link people²⁶</td>
 </tr>
@@ -189,7 +190,7 @@ behaviour, such as `forget` leaving nothing behind or a sync catching up, where 
 <td valign="top"><h3>Level by the preregistered test</h3><b>37 and 38 of 38</b>, 0.04 wrong per page</td>
 </tr>
 <tr>
-<td valign="top">Useful material kept when an agent session becomes a memory page<br><sub>gbrain <code>079941d2</code> (shipped as v0.47.8.0) · reported 2026-08-16 · <a href="docs/benchmarks/2026-08-16-brainbench-cat35-transcript-distill.md">Session pages</a> · <a href="docs/benchmarks/2026-11-17-readme-baselines/judgment/results.md">Baseline</a></sub></td>
+<td valign="top">Useful material kept when an agent session becomes a memory page<br><sub>gbrain <code>079941d2</code> (shipped as v0.47.8.0), measured 2026-08-31 · <a href="docs/benchmarks/2026-08-16-brainbench-cat35-transcript-distill.md">Session pages</a> · <a href="docs/benchmarks/2026-11-17-readme-baselines/judgment/results.md">Baseline</a></sub></td>
 <td valign="top">the same model (Sonnet 4.6) writing the page from a plain prompt: 80.3% judged, 68.5% with quoted evidence²¹</td>
 <td valign="top"><h3>+7.6 points</h3><b>88.1%</b> judged (paired, 95% interval 0.6 to 14.4)²¹, checked by a model panel, not people²⁷; 74.9% with quoted evidence</td>
 </tr>
