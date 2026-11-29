@@ -37,6 +37,16 @@
  * Anthropic alias asked to stream is refused with AO_STREAM_UNSUPPORTED rather than translated. OpenAI and Particle
  * aliases pass a stream through unchanged, metered by the proxy's existing server-sent-events path.
  *
+ * Thinking in tool loops: Claude 5 thinks by default, and REASONING_SETTING keeps it that way. Anthropic's rule
+ * (platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows, "Pass thinking blocks back complete and
+ * unmodified", checked 2026-11-29) is that when a request returns a tool result, the thinking blocks of the assistant
+ * message that made the call must come back with it, signatures and redacted_thinking included, exactly as received.
+ * Chat Completions has no field for them, so Auto-Ontology's clients drop them. createThinkingCache keeps, per proxy
+ * instance, the thinking blocks that preceded each tool_use in every translated response, keyed by the tool_use id,
+ * and the Anthropic translation puts them back in front of the matching tool_use blocks when a later request replays
+ * those tool_call ids. A replayed id the cache does not hold (evicted, or never seen) is sent without thinking and
+ * noted as AO_THINKING_MISSING in the request log, so Anthropic's own answer is what surfaces.
+ *
  * Concurrency: createProviderGate queues requests per real provider (AO_DEFAULT_CONCURRENCY each unless configured)
  * before pricing, so a queued request holds no reservation. The proxy never retries; an upstream 429 or 529 and its
  * Retry-After reach the client unchanged, and Particle's may-have-billed rule in the proxy header keeps holding.
@@ -115,7 +125,12 @@ export interface AoTranslation {
   respond?: (native: unknown) => unknown;
   /** The client's body from the provider's error answer; absent when it passes through unchanged. */
   error?: (native: unknown) => unknown;
+  /** Typed notes for the request log, for example AO_THINKING_MISSING. */
+  notes: string[];
 }
+
+/** State one proxy instance keeps across translated requests. */
+export interface AoContext { thinking?: ThinkingCache }
 
 const KNOWN = () => Object.keys(AO_ALIASES).join(', ');
 const FIX_ALIAS = 'write the AO environment with `bun eval/runner/ontology-sql/ao-env.ts write`, which sets every role\'s _MODEL to a known alias';
@@ -134,11 +149,11 @@ function aliasFor(model: unknown, kind: AoAlias['kind']): [string, AoAlias] {
  * Translate a request that arrived at `AO_ROUTE_PREFIX + route`. Pure: it reads only its arguments and throws
  * AoProfileError for anything it will not send.
  */
-export function translateAoRequest(route: string, body: unknown): AoTranslation {
+export function translateAoRequest(route: string, body: unknown, context: AoContext = {}): AoTranslation {
   const b = obj(body);
   if (route === '/chat/completions') {
     const [name, alias] = aliasFor(b.model, 'chat');
-    return alias.provider === 'anthropic' ? toAnthropic(name, alias, b) : toOpenAiCompatible(name, alias, b);
+    return alias.provider === 'anthropic' ? toAnthropic(name, alias, b, context) : toOpenAiCompatible(name, alias, b);
   }
   if (route === '/embeddings') return toVoyageEmbeddings(aliasFor(b.model, 'embedding')[0], b);
   if (route === '/rerank') return toVoyageRerank(aliasFor(b.model, 'rerank')[0], b);
@@ -164,7 +179,7 @@ function toOpenAiCompatible(name: string, alias: AoAlias, b: Record<string, any>
   if (alias.provider === 'particle' && typeof out.max_completion_tokens === 'number') {
     out.max_completion_tokens = Math.max(out.max_completion_tokens, COMPAT_PROVIDERS.particle.models[alias.model].output_floor);
   }
-  return { alias: name, provider: alias.provider, path: '/v1/chat/completions', body: out, stream: out.stream === true };
+  return { alias: name, provider: alias.provider, path: '/v1/chat/completions', body: out, stream: out.stream === true, notes: [] };
 }
 
 // ─── Anthropic ─────────────────────────────────────────────────────────
@@ -188,7 +203,7 @@ function toolInput(args: unknown, name: string): unknown {
   try { return JSON.parse(args); } catch { throw bad(`the arguments of the earlier ${name} tool call are not JSON`); }
 }
 
-function anthropicMessages(messages: unknown): { system: string[]; turns: Array<{ role: 'user' | 'assistant'; content: Block[] }> } {
+function anthropicMessages(messages: unknown, thinking: ThinkingCache | undefined, notes: string[]): { system: string[]; turns: Array<{ role: 'user' | 'assistant'; content: Block[] }> } {
   if (!Array.isArray(messages)) throw bad('the request has no messages list');
   const system: string[] = [];
   const turns: Array<{ role: 'user' | 'assistant'; content: Block[] }> = [];
@@ -205,13 +220,20 @@ function anthropicMessages(messages: unknown): { system: string[]; turns: Array<
     if (m.role === 'assistant') {
       const text = partsText(m.content, 'an assistant message\'s');
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls.map(obj) : [];
+      const uses = calls.map(call => {
+        if (call.type !== undefined && call.type !== 'function') throw bad(`an assistant message carries a ${JSON.stringify(call.type)} tool call`);
+        const fn = obj(call.function);
+        return { type: 'tool_use', id: String(call.id), name: String(fn.name), input: toolInput(fn.arguments, String(fn.name)) };
+      });
+      const before = uses.map(use => {
+        const kept = thinking?.get(use.id);
+        if (thinking && !kept) notes.push(`AO_THINKING_MISSING: tool call ${use.id} has no cached thinking blocks; sent without them`);
+        return kept ?? [];
+      });
       push('assistant', [
+        ...(before[0] ?? []),
         ...(text ? [{ type: 'text', text }] : []),
-        ...calls.map(call => {
-          if (call.type !== undefined && call.type !== 'function') throw bad(`an assistant message carries a ${JSON.stringify(call.type)} tool call`);
-          const fn = obj(call.function);
-          return { type: 'tool_use', id: String(call.id), name: String(fn.name), input: toolInput(fn.arguments, String(fn.name)) };
-        }),
+        ...uses.flatMap((use, i) => [...(i > 0 ? before[i] : []), use]),
       ]);
       continue;
     }
@@ -242,13 +264,14 @@ function schemaTool(format: unknown, taken: Set<string>): Block | null {
   return { name, description: typeof spec.description === 'string' ? spec.description : 'Give the final answer as this tool\'s input.', input_schema: spec.schema ?? { type: 'object', properties: {} } };
 }
 
-function toAnthropic(name: string, alias: AoAlias, b: Record<string, any>): AoTranslation {
+function toAnthropic(name: string, alias: AoAlias, b: Record<string, any>, context: AoContext): AoTranslation {
   if (b.stream === true) {
     throw new AoProfileError('AO_STREAM_UNSUPPORTED', 400, `${name} is served by translating to Anthropic Messages, and the AO route does not translate streams`, 'send the request with stream false, as NeMo Gym and Auto-Ontology do');
   }
   if (typeof b.n === 'number' && b.n !== 1) throw bad(`n is ${b.n}; Anthropic answers one choice per request`);
   if (b.logprobs === true) throw bad('logprobs is true; Anthropic returns no log probabilities');
-  const { system, turns } = anthropicMessages(b.messages);
+  const notes: string[] = [];
+  const { system, turns } = anthropicMessages(b.messages, context.thinking, notes);
   const tools = anthropicTools(b.tools);
   const format = obj(b.response_format);
   const schema = schemaTool(format, new Set(tools.map(t => t.name)));
@@ -287,8 +310,11 @@ function toAnthropic(name: string, alias: AoAlias, b: Record<string, any>): AoTr
   }
   const answerTool = schema?.name ?? null;
   return {
-    alias: name, provider: 'anthropic', path: '/v1/messages', body: fitted as unknown as Record<string, unknown>, stream: false,
-    respond: native => anthropicToChatCompletion(native, answerTool),
+    alias: name, provider: 'anthropic', path: '/v1/messages', body: fitted as unknown as Record<string, unknown>, stream: false, notes,
+    respond: native => {
+      context.thinking?.remember(native);
+      return anthropicToChatCompletion(native, answerTool);
+    },
     error: native => {
       const e = obj(obj(native).error);
       return { error: { message: typeof e.message === 'string' ? e.message : JSON.stringify(native), type: typeof e.type === 'string' ? e.type : 'upstream_error', param: null, code: null } };
@@ -335,7 +361,7 @@ function toVoyageEmbeddings(name: string, b: Record<string, any>): AoTranslation
   if (b.encoding_format !== undefined && b.encoding_format !== 'float') throw bad(`encoding_format is ${JSON.stringify(b.encoding_format)}; the AO route returns float vectors only`);
   const body = { model: AO_EMBED_MODEL, input, input_type: inputType, output_dimension: AO_EMBED_DIMENSIONS };
   return {
-    alias: name, provider: 'voyage', path: '/v1/embeddings', body, stream: false,
+    alias: name, provider: 'voyage', path: '/v1/embeddings', body, stream: false, notes: [],
     respond: native => {
       const r = obj(native);
       const total = typeof obj(r.usage).total_tokens === 'number' ? obj(r.usage).total_tokens as number : 0;
@@ -350,12 +376,58 @@ function toVoyageRerank(name: string, b: Record<string, any>): AoTranslation {
   if (!Array.isArray(b.documents) || !b.documents.every((d: unknown) => typeof d === 'string')) throw bad('rerank documents are not a list of strings');
   const body = { model: AO_RERANK_MODEL, query: b.query, documents: b.documents, ...(typeof b.top_n === 'number' ? { top_k: b.top_n } : {}) };
   return {
-    alias: name, provider: 'voyage', path: '/v1/rerank', body, stream: false,
+    alias: name, provider: 'voyage', path: '/v1/rerank', body, stream: false, notes: [],
     respond: native => {
       const r = obj(native);
       const results = (Array.isArray(r.data) ? r.data.map(obj) : []).map(d => ({ index: d.index, relevance_score: d.relevance_score }));
       return { results, model: r.model ?? AO_RERANK_MODEL, usage: obj(r.usage) };
     },
+  };
+}
+
+// ─── Thinking blocks across a tool loop ────────────────────────────────
+
+export const AO_THINKING_CACHE_MAX_ENTRIES = 20_000;
+export const AO_THINKING_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+export interface ThinkingCache {
+  /** Keep, for each tool_use in an Anthropic message, the thinking and redacted_thinking blocks just before it (since the previous tool_use). */
+  remember(native: unknown): void;
+  /** The blocks kept for a tool_use id, unchanged; an empty list when the model did not think before it; undefined when the cache does not hold it. */
+  get(toolUseId: string): Block[] | undefined;
+  size(): { entries: number; bytes: number };
+}
+
+/** A bounded cache, oldest entry evicted first once either bound is passed. */
+export function createThinkingCache(limits: { maxEntries?: number; maxBytes?: number } = {}): ThinkingCache {
+  const maxEntries = limits.maxEntries ?? AO_THINKING_CACHE_MAX_ENTRIES;
+  const maxBytes = limits.maxBytes ?? AO_THINKING_CACHE_MAX_BYTES;
+  const entries = new Map<string, { blocks: Block[]; bytes: number }>();
+  let bytes = 0;
+  const drop = (id: string) => { bytes -= entries.get(id)?.bytes ?? 0; entries.delete(id); };
+  return {
+    remember(native) {
+      const content = Array.isArray(obj(native).content) ? (obj(native).content as unknown[]).map(obj) : [];
+      let pending: Block[] = [];
+      for (const block of content) {
+        if (block.type === 'thinking' || block.type === 'redacted_thinking') { pending.push(structuredClone(block)); continue; }
+        if (block.type !== 'tool_use' || typeof block.id !== 'string') continue;
+        drop(block.id);
+        const size = Buffer.byteLength(JSON.stringify(pending)) + block.id.length;
+        entries.set(block.id, { blocks: pending, bytes: size });
+        bytes += size;
+        pending = [];
+      }
+      for (const id of entries.keys()) {
+        if (entries.size <= maxEntries && bytes <= maxBytes) break;
+        drop(id);
+      }
+    },
+    get(toolUseId) {
+      const entry = entries.get(toolUseId);
+      return entry ? structuredClone(entry.blocks) : undefined;
+    },
+    size: () => ({ entries: entries.size, bytes }),
   };
 }
 
