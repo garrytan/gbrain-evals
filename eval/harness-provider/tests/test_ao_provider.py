@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -235,3 +236,49 @@ def test_provider_ingests_retrieves_and_meets_the_delivered_context_target(cls, 
         prov.cleanup()
     assert fake.requests and all(r["auth"] and r["path"].startswith("/ao/v1/") for r in fake.requests)
     assert {r["model"] for r in fake.requests if r["path"].endswith("/embeddings")} == {"voyage-4-large"}
+
+
+LAUNCHER_ENV = r"""
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BudgetRun, closeLedgers, initLedger } from './eval/runner/budget-ledger.ts';
+import { AO_PROVIDERS, aoCellEnv } from './eval/runner/harness-cell.ts';
+import { startMeteringProxy } from './eval/runner/harness-metering-proxy.ts';
+import { startStubUpstream } from './eval/runner/stub-upstream.ts';
+const dir = mkdtempSync(join(tmpdir(), 'ao-launcher-env-'));
+const ledgerPath = join(dir, 'ledger.sqlite');
+initLedger({ ledgerPath, programCapUsd: 1, reason: 'keyless AO launcher env test' });
+const run = BudgetRun.open({ runner: 'ao-launcher-env-test', budgetUsd: 1, ledgerPath });
+const stub = await startStubUpstream();
+const proxy = await startMeteringProxy({ run, cellId: 'ao-launcher-env', requestLogPath: join(dir, 'requests.jsonl'), bodiesDir: join(dir, 'bodies'),
+  labels: ['harness', 'ao'], realKeys: {}, upstreams: stub.upstreams, aoProfile: {} });
+const cellsDir = 'eval/harness-provider/cells/ontology-sql';
+const cells = {};
+for (const f of readdirSync(cellsDir).filter(f => f.endsWith('.json'))) {
+  const spec = JSON.parse(readFileSync(join(cellsDir, f), 'utf8'));
+  if (AO_PROVIDERS.includes(spec.provider)) cells[f] = { config: spec.provider_config, env: aoCellEnv(spec, proxy) };
+}
+const out = { url: proxy.url, cells, upstream_requests: stub.hits.total };
+await proxy.close(); stub.close(); run.close(); closeLedgers(); rmSync(dir, { recursive: true, force: true });
+console.log(JSON.stringify(out));
+"""
+
+
+def test_the_launchers_ao_env_passes_the_provider_checks():
+    """harness-cell.ts aoCellEnv on a keyless proxy with the AO route profile (it asserts ao-env.ts aoPreflight
+    itself) gives every AO cell an environment ao_child_env accepts, and nothing reaches an upstream."""
+    bun = os.environ.get("MPW_BUN") or shutil.which("bun")
+    assert bun, "bun is needed to run the launcher half of this test"
+    keyless = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
+    done = subprocess.run([bun, "-e", LAUNCHER_ENV], cwd=REPO, env=keyless, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    out = json.loads(done.stdout.strip().splitlines()[-1])
+    assert out["upstream_requests"] == 0
+    assert len(out["cells"]) == 6
+    for name, cell in out["cells"].items():
+        cfg = cell["config"]
+        env = ao_child_env(cell["env"], out["url"], builder_model=cfg.get("builder_model"), embed_model=cfg["embed_model"])
+        for role in ao_provider.AO_ROLES:
+            assert env[f"{role}_ENDPOINT"].startswith(out["url"] + "/ao/v1"), (name, role)
+        assert env["DEFAULT_MODELS_ENDPOINT"] == ao_provider.DEAD_ENDPOINT

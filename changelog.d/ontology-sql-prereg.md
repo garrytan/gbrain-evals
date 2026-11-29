@@ -20,6 +20,11 @@
     reader's context to the cell's token target (see `eval/harness-provider/CONTRACTS.md`).
   - A cell can name `models.co_judge`: a second judge from another family that grades every answer beside the
     protocol judge, with its own summary block and completeness gate.
+  - A cell can name `models.reasoning_effort` for its reader and co-judge, which the harness's OpenAI client then sends;
+    the ontology-sql cells send medium for gpt-6.2-sol, so every arm runs each model at one fixed setting. Cells that
+    name none send what they sent before.
+  - Auto-Ontology cells get their model endpoints from the metering proxy's Auto-Ontology route profile, checked by the
+    same preflight as NVIDIA's harness.
   - Nine unrun cells for the ontology-sql BEAM lane (gbrain, Auto-Ontology graph and Auto-Ontology turn search, each read
     by claude-opus-5-5, particle-1 and gpt-6.2-sol at the 100K tier), with a pilot checklist in
     `eval/harness-provider/cells/ontology-sql/README.md`.

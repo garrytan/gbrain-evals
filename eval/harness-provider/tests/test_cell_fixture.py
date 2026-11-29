@@ -207,3 +207,53 @@ def test_co_judge_with_no_client_refuses(tmp_path, stub_models, shim_scorer):
     with pytest.raises(cellmod.CellError, match="no harness LLM client"):
         asyncio.run(cellmod.CellRun(d).run())
 
+
+
+@pytest.fixture
+def openai_stub(monkeypatch):
+    from stub_llm import StubUpstream
+
+    stub = StubUpstream().start()
+    monkeypatch.setenv("OPENAI_BASE_URL", stub.url + "/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "stub-upstream-key")
+    yield stub
+    stub.close()
+
+
+def _sol_reader(monkeypatch):
+    monkeypatch.setenv("OMB_ANSWER_LLM", "openai")
+    monkeypatch.setenv("OMB_ANSWER_MODEL", "gpt-6.2-sol")
+
+
+def test_sol_reader_sends_the_cells_reasoning_effort(tmp_path, stub_models, shim_scorer, openai_stub, monkeypatch):
+    _sol_reader(monkeypatch)
+    spec = {**SPEC, "models": {**SPEC["models"], "answer": "openai:gpt-6.2-sol", "reasoning_effort": {"answer": "medium"}}}
+    asyncio.run(cellmod.CellRun(make_cell(tmp_path, spec)).run())
+    sent = [r["body"] for r in openai_stub.chat_requests()]
+    assert len(sent) == 4
+    assert all(b["model"] == "gpt-6.2-sol" and b["reasoning_effort"] == "medium" for b in sent)
+
+
+def test_sol_co_judge_sends_the_cells_reasoning_effort(tmp_path, stub_models, shim_scorer, openai_stub):
+    spec = {**SPEC, "models": {**SPEC["models"], "co_judge": "openai:gpt-6.2-sol", "reasoning_effort": {"co_judge": "medium"}}}
+    d = make_cell(tmp_path, spec)
+    summary = asyncio.run(cellmod.CellRun(d).run())
+    sent = [r["body"] for r in openai_stub.chat_requests()]
+    assert sent and all(b["model"] == "gpt-6.2-sol" and b["reasoning_effort"] == "medium" for b in sent)
+    assert summary["co_judge"]["model"] == "openai:gpt-6.2-sol"
+    assert all(json.loads(p.read_text())["co_judge"]["judge_model"] == "openai:gpt-6.2-sol" for p in (d / "stages" / "judge").glob("*.json"))
+
+
+def test_a_cell_without_reasoning_effort_sends_none(tmp_path, stub_models, shim_scorer, openai_stub, monkeypatch):
+    _sol_reader(monkeypatch)
+    spec = {**SPEC, "models": {**SPEC["models"], "answer": "openai:gpt-6.2-sol"}}
+    asyncio.run(cellmod.CellRun(make_cell(tmp_path, spec)).run())
+    sent = [r["body"] for r in openai_stub.chat_requests()]
+    assert len(sent) == 4 and all("reasoning_effort" not in b for b in sent)
+
+
+def test_reasoning_effort_the_client_cannot_send_refuses(tmp_path, stub_models, shim_scorer):
+    spec = {**SPEC, "models": {**SPEC["models"], "reasoning_effort": {"answer": "medium"}}}
+    with pytest.raises(cellmod.CellError, match="cannot send"):
+        asyncio.run(cellmod.CellRun(make_cell(tmp_path, spec)).run())
+

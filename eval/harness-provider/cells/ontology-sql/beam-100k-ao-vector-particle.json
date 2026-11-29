@@ -9,7 +9,10 @@
  "models": {
   "answer": "particle:particle-1",
   "judge": "gemini:gemini-3.5-flash",
-  "co_judge": "anthropic:claude-opus-5-5"
+  "co_judge": "anthropic:claude-opus-5-5",
+  "reasoning_effort": {
+   "answer": "high"
+  }
  },
  "budget_usd": 1,
  "questions": {

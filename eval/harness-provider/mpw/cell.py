@@ -296,7 +296,7 @@ class CellRun:
         from memory_bench.llm import get_answer_llm
         import memory_bench.modes as modes_pkg
 
-        self.answer_llm = capture.CapturingLLM(get_answer_llm())
+        self.answer_llm = capture.CapturingLLM(self._with_effort(get_answer_llm(), "answer"))
         self.answer_llm.pre_dispatch = self._leak_guard
         if self.spec["mode"] == "agent":
             return modes_pkg.REGISTRY["agent"]()
@@ -317,6 +317,23 @@ class CellRun:
             llm = get_judge_llm()
         return capture.CapturingLLM(llm)
 
+    def _with_effort(self, llm, role: str):
+        """The role's client with the cell's models.reasoning_effort[role] (plan F10), or the client unchanged when the
+        cell names none. Refuses an effort the role's harness client cannot send."""
+        effort = (self.spec["models"].get("reasoning_effort") or {}).get(role)
+        if not effort:
+            return llm
+        provider, model = llm.model_id.split(":", 1)
+        if provider == "openai":
+            from .openai_llm import OpenAIReasoningLLM
+
+            return OpenAIReasoningLLM(model, effort)
+        from . import particle_llm
+
+        if provider == "particle" and effort == particle_llm.REASONING_EFFORT:
+            return llm
+        raise CellError(f"models.reasoning_effort.{role} is {effort!r}, which the harness client for {llm.model_id} cannot send")
+
     def _co_judge_llm(self):
         """The cell's co-judge (spec models.co_judge): a second model of another family that judges every answer with the
         dataset's own judge prompts, recorded beside the protocol judge's verdict. None when the cell names none."""
@@ -328,7 +345,7 @@ class CellRun:
         provider, model = co.split(":", 1)
         if provider not in llm_pkg.REGISTRY:
             raise CellError(f"co-judge {co}: no harness LLM client for {provider!r}")
-        llm = llm_pkg.REGISTRY[provider](model)
+        llm = self._with_effort(llm_pkg.REGISTRY[provider](model), "co_judge")
         if llm.model_id != co:
             raise CellError(f"co-judge resolves to {llm.model_id}, the cell says {co}")
         return capture.CapturingLLM(llm)

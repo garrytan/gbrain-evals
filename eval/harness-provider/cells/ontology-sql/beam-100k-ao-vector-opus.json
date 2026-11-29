@@ -9,7 +9,10 @@
  "models": {
   "answer": "anthropic:claude-opus-5-5",
   "judge": "gemini:gemini-3.5-flash",
-  "co_judge": "openai:gpt-6.2-sol"
+  "co_judge": "openai:gpt-6.2-sol",
+  "reasoning_effort": {
+   "co_judge": "medium"
+  }
  },
  "budget_usd": 1,
  "questions": {
