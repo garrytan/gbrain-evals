@@ -32,6 +32,8 @@ import { requirePaidArm } from './paid-arm.ts';
 import { scrubMachinePaths } from './receipt.ts';
 import { gbrainSpecFrom, resolveGbrainUnderTest, productIdentityFor, type GbrainUnderTest } from './gbrain-under-test.ts';
 import { ensureHarness, harnessProcessEnv, PROVIDER_DIR, REPO_ROOT, type HarnessInstall } from './harness-env.ts';
+import { assertAoPreflight, buildAoEnv } from './ontology-sql/ao-env.ts';
+import { ONTOLOGY_BUILDER_MODEL, type ModelUnderTest } from './ontology-sql/models.ts';
 
 export const DEFAULT_CELLS_DIR = join(REPO_ROOT, 'eval/reports/harness-cells');
 export const CELL_SCHEMA = 'mpw-cell-v1';
@@ -41,6 +43,9 @@ export const AO_PROVIDERS: readonly string[] = ['ao-graph', 'ao-vector'];
 /** The only variables of the proxy's AO route profile that reach Auto-Ontology's worker; the provider checks each one. */
 export const AO_ROLE_ENV = /^(REASONING|NON_REASONING|EMBED|RERANK)_(ENDPOINT|API_KEY|MODEL)$/;
 export const MODES = ['rag', 'agentic-rag', 'agent', 'retrieval'] as const;
+/** Efforts mpw/openai_llm.py sends; particle-1's client always sends high, and the Anthropic client sends none. */
+export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export const SEALS = ['public', 'dev', 'validation', 'sealed', 'fixture'] as const;
 
 export interface CellSpec {
@@ -52,8 +57,9 @@ export interface CellSpec {
   seal: (typeof SEALS)[number];
   /** Delivered-context target in cl100k tokens, or null for the system's own default (reported, not gated). */
   target_tokens: number | null;
-  /** co_judge: a second judge of another family than the answer model, recorded beside the protocol judge's verdict (mpw/cell.py). */
-  models: { answer: string; judge: string | null; co_judge?: string };
+  /** co_judge: a second judge of another family than the answer model, recorded beside the protocol judge's verdict (mpw/cell.py).
+   * reasoning_effort: a fixed effort the reader or co-judge sends (plan F10); a cell without it sends what the harness client sends. */
+  models: { answer: string; judge: string | null; co_judge?: string; reasoning_effort?: { answer?: ReasoningEffort; co_judge?: ReasoningEffort } };
   budget_usd: number;
   questions: { limit?: number; ids?: string[]; units?: string[]; per_unit?: number };
   provider_config?: Record<string, unknown>;
@@ -111,6 +117,14 @@ export function validateSpec(raw: unknown): CellSpec {
     if (!/^[a-z-]+:.+/.test(s.models.co_judge)) problems.push('models.co_judge must be "<llm>:<model>"');
     else if (/(^|:)particle/.test(s.models.co_judge)) problems.push('particle-1 never judges');
     else if (splitModel(s.models.co_judge).llm === splitModel(s.models.answer ?? '').llm) problems.push("models.co_judge must come from another family than the answer model");
+  }
+  for (const [role, effort] of Object.entries(s.models?.reasoning_effort ?? {})) {
+    const model = role === 'answer' ? s.models.answer : role === 'co_judge' ? s.models.co_judge : undefined;
+    const llm = model ? splitModel(model).llm : null;
+    if (role !== 'answer' && role !== 'co_judge') problems.push(`models.reasoning_effort.${role}: only answer and co_judge take one`);
+    else if (!model) problems.push(`models.reasoning_effort.${role} needs models.${role}`);
+    else if (!(REASONING_EFFORTS as readonly string[]).includes(effort as string)) problems.push(`models.reasoning_effort.${role} must be one of ${REASONING_EFFORTS.join(', ')}`);
+    else if (llm === 'particle' ? effort !== 'high' : llm !== 'openai') problems.push(`models.reasoning_effort.${role}: the harness client for ${model} cannot send ${effort}`);
   }
   if (!(typeof s.budget_usd === 'number' && s.budget_usd > 0)) problems.push('budget_usd must be a positive number');
   if (!s.questions || typeof s.questions !== 'object') problems.push('questions selection is required');
@@ -404,6 +418,19 @@ export function aoChildEnv(profile: Record<string, string>): Record<string, stri
 }
 
 /**
+ * MPW_CHILD_ENV_AO for an AO cell: the AO route profile's environment (ao-env.ts buildAoEnv, matched mode, the cell's
+ * builder model as the reasoning role), refused unless aoPreflight finds every endpoint on the proxy, then filtered to
+ * the role variables. The provider checks the result again (mpw/ao_provider.py ao_child_env).
+ */
+export function aoCellEnv(spec: CellSpec, proxy: { url: string; aoBaseUrl: string | null; tokens: Record<string, string> }): Record<string, string> {
+  if (!proxy.aoBaseUrl) throw new Error(`cell provider ${spec.provider} needs the metering proxy's AO route profile (startMeteringProxy aoProfile)`);
+  const model = String((spec.provider_config ?? {}).builder_model ?? ONTOLOGY_BUILDER_MODEL) as ModelUnderTest;
+  const env = buildAoEnv({ aoBaseUrl: proxy.aoBaseUrl, token: proxy.tokens.ao, model, mode: 'matched', arm: 'AO' });
+  assertAoPreflight(env, proxy.url);
+  return aoChildEnv(env);
+}
+
+/**
  * Cells whose ingest inputs are equal share one store: same dataset split,
  * provider, ingest-affecting config keys (INGEST_KEYS in the provider module),
  * credentials, pins and the provider's INGEST_REVISION. Retrieval knobs,
@@ -458,6 +485,7 @@ export async function runCell(ctx: Ctx, target: string, resume: boolean, tuneGri
   if (remaining <= 0.0001) throw new Error(`cell ${cell.cell_id} has spent its $${cell.spec.budget_usd.toFixed(2)} budget. Inspect it with \`bun eval/runner/budget-ledger.ts status\`; a larger budget is a new cell.`);
 
   const { startMeteringProxy } = await import('./harness-metering-proxy.ts');
+  const aoCell = AO_PROVIDERS.includes(cell.spec.provider);
   let stub: Awaited<ReturnType<typeof import('./stub-upstream.ts')['startStubUpstream']>> | null = null;
   let ledgerPath = budgetOptionsFrom(ctx.argv).ledgerPath;
   if (ctx.stub) {
@@ -473,8 +501,19 @@ export async function runCell(ctx: Ctx, target: string, resume: boolean, tuneGri
   const realKeys = stub ? Object.fromEntries(['openai', 'anthropic', 'gemini', 'groq', 'voyage', 'particle'].map(p => [p, 'stub-upstream-key'])) : undefined;
   const proxy = await startMeteringProxy({
     run, cellId: cell.cell_id, requestLogPath: join(proxyDir, 'requests.jsonl'), bodiesDir: join(proxyDir, 'bodies'),
-    labels: ['harness', 'gbrain', 'comparator', ...(AO_PROVIDERS.includes(cell.spec.provider) ? ['ao'] : [])], upstreams, realKeys,
+    labels: ['harness', 'gbrain', 'comparator', ...(aoCell ? ['ao'] : [])], upstreams, realKeys,
+    ...(aoCell ? { aoProfile: {} } : {}),
   });
+  let aoEnv: Record<string, string> = {};
+  try {
+    if (aoCell) aoEnv = { MPW_CHILD_ENV_AO: JSON.stringify(aoCellEnv(cell.spec, proxy)), MPW_PROXY_URL: proxy.url };
+  } catch (error) {
+    await proxy.close();
+    stub?.close();
+    run.close();
+    closeLedgers();
+    throw error;
+  }
   const exhaustedFlag = join(proxyDir, 'exhausted');
   const answer = cell.spec.models.answer ? splitModel(cell.spec.models.answer) : null;
   const judge = cell.spec.models.judge ? splitModel(cell.spec.models.judge) : null;
@@ -491,7 +530,7 @@ export async function runCell(ctx: Ctx, target: string, resume: boolean, tuneGri
     // gbrain reads GOOGLE_GENERATIVE_AI_BASE_URL (builds with the Google base-URL override) and appends /v1beta itself.
     MPW_CHILD_ENV_GBRAIN: JSON.stringify(pick({ ...proxy.envFor('gbrain'), VOYAGE_BASE_URL: proxy.baseUrls.voyage, GOOGLE_GENERATIVE_AI_BASE_URL: proxy.baseUrls.gemini }, cell.spec.gbrain_credentials ?? ['voyage'])),
     MPW_CHILD_ENV_COMPARATOR: JSON.stringify(proxy.envFor('comparator')),
-    ...(AO_PROVIDERS.includes(cell.spec.provider) ? { MPW_CHILD_ENV_AO: JSON.stringify(aoChildEnv(proxy.envFor('ao'))), MPW_PROXY_URL: proxy.url } : {}),
+    ...aoEnv,
     MPW_REPO_ROOT: REPO_ROOT,
   };
   const built = storeIdentity(cell.spec, pinsFor(ctx, cell.spec));

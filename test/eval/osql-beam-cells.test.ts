@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { aoCellEnv } from '../../eval/runner/harness-cell.ts';
+import { startMeteringProxy } from '../../eval/runner/harness-metering-proxy.ts';
+import { startStubUpstream } from '../../eval/runner/stub-upstream.ts';
 import { AO_PROVIDERS, aoChildEnv, harnessCredentials, splitModel, validateSpec, type CellSpec, type ResolvedCell } from '../../eval/runner/harness-cell.ts';
-import { AO_EMBED_MODEL, BEAM_CO_JUDGE_FOR, BEAM_PROTOCOL_JUDGE, MODELS_UNDER_TEST, ONTOLOGY_BUILDER_MODEL, type ModelUnderTest } from '../../eval/runner/ontology-sql/models.ts';
+import { AO_EMBED_MODEL, BEAM_CO_JUDGE_FOR, BEAM_PROTOCOL_JUDGE, MODELS_UNDER_TEST, ONTOLOGY_BUILDER_MODEL, REASONING_SETTING, type ModelUnderTest } from '../../eval/runner/ontology-sql/models.ts';
 
 const DIR = join(import.meta.dir, '../../eval/harness-provider/cells/ontology-sql');
 const cells = readdirSync(DIR).filter(f => f.endsWith('.json')).sort().map(f => ({ file: f, spec: JSON.parse(readFileSync(join(DIR, f), 'utf8')) as CellSpec }));
@@ -69,5 +74,63 @@ describe('aoChildEnv', () => {
     };
     expect(Object.keys(aoChildEnv(profile)).sort()).toEqual(['EMBED_API_KEY', 'EMBED_ENDPOINT', 'EMBED_MODEL', 'NON_REASONING_MODEL',
       'REASONING_API_KEY', 'REASONING_ENDPOINT', 'REASONING_MODEL', 'RERANK_MODEL']);
+  });
+});
+
+describe('reasoning effort (plan F10)', () => {
+  test.each(cells)('$file names REASONING_SETTING for its reader and co-judge', ({ spec }) => {
+    for (const role of ['answer', 'co_judge'] as const) {
+      const id = spec.models[role]!;
+      const setting = REASONING_SETTING[readerOf(id) as ModelUnderTest];
+      const want = setting && 'reasoning_effort' in setting ? setting.reasoning_effort : undefined;
+      expect(spec.models.reasoning_effort?.[role]).toBe(want);
+    }
+  });
+
+  const base = cells.find(c => c.file === 'beam-100k-ao-vector-sol.json')!.spec;
+  test.each([
+    ['an Anthropic reader', { ...base.models, answer: 'anthropic:claude-opus-5-5', co_judge: 'openai:gpt-6.2-sol', reasoning_effort: { answer: 'medium' } }, 'cannot send'],
+    ['particle-1 below high', { ...base.models, answer: 'particle:particle-1', reasoning_effort: { answer: 'low' } }, 'cannot send'],
+    ['an unknown effort', { ...base.models, reasoning_effort: { answer: 'extreme' } }, 'must be one of'],
+    ['the protocol judge', { ...base.models, reasoning_effort: { judge: 'medium' } }, 'only answer and co_judge'],
+    ['a co-judge the cell does not name', { answer: base.models.answer, judge: base.models.judge, reasoning_effort: { co_judge: 'medium' } }, 'needs models.co_judge'],
+  ])('refuses an effort for %s', (_label, models, message) => {
+    expect(() => validateSpec({ ...base, models: models as CellSpec['models'] })).toThrow(message);
+  });
+});
+
+describe('AO cells get the proxy AO route profile environment', () => {
+  test.each(cells.filter(c => AO_PROVIDERS.includes(c.spec.provider)))('$file: role variables on the proxy, nothing sent upstream', async ({ spec }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'osql-ao-cell-env-'));
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 1, reason: 'keyless AO cell env test' });
+    const run = BudgetRun.open({ runner: 'osql-ao-cell-env-test', budgetUsd: 1, ledgerPath });
+    const stub = await startStubUpstream();
+    const requestLogPath = join(dir, 'requests.jsonl');
+    const proxy = await startMeteringProxy({ run, cellId: 'osql-ao-cell-env', requestLogPath, bodiesDir: join(dir, 'bodies'),
+      labels: ['harness', 'ao'], realKeys: {}, upstreams: stub.upstreams, aoProfile: {} });
+    try {
+      const env = aoCellEnv(spec, proxy);
+      expect(Object.keys(env).sort()).toEqual(['EMBED', 'NON_REASONING', 'REASONING', 'RERANK'].flatMap(r => ['API_KEY', 'ENDPOINT', 'MODEL'].map(f => `${r}_${f}`)).sort());
+      for (const [k, v] of Object.entries(env)) {
+        if (k.endsWith('_ENDPOINT')) expect(v.startsWith(proxy.aoBaseUrl!)).toBe(true);
+        if (k.endsWith('_API_KEY')) expect(v).toBe(proxy.tokens.ao);
+      }
+      expect(env.REASONING_MODEL).toBe(`azure/anthropic/${ONTOLOGY_BUILDER_MODEL}`);
+      expect(env.EMBED_MODEL).toBe(`voyage/${AO_EMBED_MODEL}`);
+      expect(stub.requests.length).toBe(0);
+      expect(existsSync(requestLogPath)).toBe(false);
+    } finally {
+      await proxy.close();
+      stub.close();
+      run.close();
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('refuses without the AO route profile', () => {
+    const spec = cells.find(c => c.spec.provider === 'ao-graph')!.spec;
+    expect(() => aoCellEnv(spec, { url: 'http://127.0.0.1:1', aoBaseUrl: null, tokens: { ao: 'mpwp-x' } })).toThrow('AO route profile');
   });
 });

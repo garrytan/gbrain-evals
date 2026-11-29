@@ -14,22 +14,19 @@ questions), every arm filling the reader's context to the same 8,000-token targe
 Readers: `anthropic:claude-opus-5-5`, `particle:particle-1` and `openai:gpt-6.2-sol`. Every cell is judged by the
 protocol judge `gemini:gemini-3.5-flash` and by a co-judge from another family (`models.co_judge`:
 gpt-6.2-sol for the Opus rows, claude-opus-5-5 for the Sol and particle-1 rows), recorded beside the protocol verdict on
-every judge receipt. `test/eval/osql-beam-cells.test.ts` checks every cell against
+every judge receipt. Each cell fixes the reasoning effort its OpenAI and Particle models send (`models.reasoning_effort`,
+from `REASONING_SETTING`: medium for gpt-6.2-sol wherever it reads or co-judges, high for particle-1; Opus takes none).
+`test/eval/osql-beam-cells.test.ts` checks every cell against
 `eval/runner/ontology-sql/models.ts`.
 
 `bun run harness:cell plan <cell>` works keyless for each cell. `run` needs a paid window.
 
 ## Before any paid run
 
-1. **Wire the AO cells to the proxy's AO route profile.** An AO cell reads `MPW_CHILD_ENV_AO`, which the launcher
-   fills from `proxy.envFor('ao')` filtered to Auto-Ontology's role variables (`aoChildEnv`). Until the launcher
-   starts the proxy with the AO route profile and fills that variable with the profile's `REASONING_*` and
-   `EMBED_*` triplets (endpoint on the proxy, an `mpwp-` token, model `azure/anthropic/claude-opus-5-5` and
-   `voyage/voyage-4-large`), every AO cell refuses before ingest with `AO_ENDPOINT_UNSET`.
-2. **Install Auto-Ontology at its pin**: `bun run harness:ao install` (`--check` only reads the install).
-3. **Set the budgets.** `budget_usd` is a placeholder runaway stop in every cell; the real cap per cell comes from a
+1. **Install Auto-Ontology at its pin**: `bun run harness:ao install` (`--check` only reads the install).
+2. **Set the budgets.** `budget_usd` is a placeholder runaway stop in every cell; the real cap per cell comes from a
    dated amendment to the preregistration.
-4. **Settle the open points below** in that amendment.
+3. **Settle the open points below** in that amendment.
 
 ## Pilot checklist, per arm
 
@@ -75,8 +72,5 @@ every line holds on its own outputs.
   the newest release at launch.
 - **AO lane field.** The cell schema requires a gbrain lane; the AO cells say `raw`, which means nothing to
   Auto-Ontology.
-- **Sol's reasoning setting.** The harness's OpenAI client sends no `reasoning_effort`, so the Sol reader and
-  co-judge run at the API default rather than `REASONING_SETTING`'s `medium`. particle-1 sends `high` as the
-  table says.
 - **Estimates.** The plan's estimate for the AO graph build uses assumed token ratios, and gbrain's Opus facts
   extraction is listed as unpriced; the pilot measures both.
