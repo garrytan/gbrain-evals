@@ -198,7 +198,7 @@ write_env() {  # <model> <mode> <arm>: auto-ontology-eval's .env, then the prefl
   local extra=() kv
   for kv in "${base_env[@]}" "CONNECTION_STRINGS=$connection_strings"; do extra+=(--set "$kv"); done
   bun "$REPO/eval/runner/ontology-sql/ao-env.ts" write --ready-file "$output/proxy/ready.json" --label ao --model "$1" --mode "$2" --arm "$3" \
-    --out "$work/aoe/.env" "${extra[@]}" >/dev/null
+    --out "$work/aoe/.env" ${extra[@]+"${extra[@]}"} >/dev/null
   bun "$REPO/eval/runner/ontology-sql/ao-env.ts" preflight --proxy-url "$proxy_url" --env-file "$work/aoe/.env"
 }
 
@@ -241,7 +241,7 @@ for k in "${SECRET_KEYS[@]}"; do
 done
 ao_flags=(--ao-profile)
 if [[ -n "$ao_concurrency" ]]; then ao_flags+=(--ao-concurrency "$ao_concurrency"); fi
-env "${drop[@]}" bun "$REPO/eval/runner/harness-metering-proxy.ts" --budget-ledger "$ledger" --budget-run-id "$run_id" \
+env ${drop[@]+"${drop[@]}"} bun "$REPO/eval/runner/harness-metering-proxy.ts" --budget-ledger "$ledger" --budget-run-id "$run_id" \
   --cell-id "osql-$arm-$dataset-${model//:/-}-$mode" --labels ao --ready-file "$output/proxy/ready.json" \
   --request-log "$output/proxy/proxy-requests.jsonl" --bodies-dir "$output/proxy/proxy-bodies" "${ao_flags[@]}" \
   > "$output/proxy/stats.json" 2> "$output/proxy/proxy.log" &
@@ -276,7 +276,7 @@ if [[ "$arm" == AO ]]; then
   gym_args+=(--max-output-tokens 1024 "+auto_ontology_sql_resources_server.resources_servers.auto_ontology_sql.max_concurrency=$concurrency")
 fi
 (cd "$work/aoe" && env -i HOME="$HOME" PATH="$PATH" GYM_CONCURRENCY="$concurrency" RAY_USAGE_STATS_ENABLED=0 \
-  scripts/run_gym_arm.sh "$server" "$output/raw/$aoe_dataset.jsonl" "${gym_args[@]}")
+  scripts/run_gym_arm.sh "$server" "$output/raw/$aoe_dataset.jsonl" ${gym_args[@]+"${gym_args[@]}"})
 
 # 9. Our rows.
 bun "$REPO/eval/runner/ontology-sql/ao-predictions.ts" --raw "$output/raw/$aoe_dataset.jsonl" --tasks "$tasks" --arm "$arm" \
