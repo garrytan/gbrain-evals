@@ -11,8 +11,9 @@
  * Import uses gbrain's shipped features only, the way an operator loads documentation:
  *
  *   - each page is written as a `<slug>.md` file and imported with gbrain's file import (`importFromFile`, what
- *     `gbrain import` calls), keyword-only (`noEmbed`), so pages carry the operator's trust tier and read without the
- *     quoting gbrain applies to untrusted text;
+ *     `gbrain import` calls), so pages carry the operator's trust tier and read without the quoting gbrain applies to
+ *     untrusted text. Paid runs embed at import and search as shipped (see `GbrainSearch`); the CI slice is
+ *     keyword-only (`noEmbed`);
  *   - links are added with the engine's `addLink` (type `references`, source `manual`). gbrain's markdown `## Links`
  *     fence would be the file-native form, but at the pinned release it drops link types the active schema pack does
  *     not declare, and the default pack declares no `references` type.
@@ -23,6 +24,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { assertEmbedded } from '../import-embedded.ts';
 import { openSqliteReadOnly, serverClient } from './sql.ts';
 import type { Dialect, OsqlDatabase, SavedAnalysis, TableDescription } from './types.ts';
 
@@ -246,38 +248,121 @@ export async function introspectSchema(db: OsqlDatabase): Promise<SchemaModel> {
 
 // ─── gbrain import ─────────────────────────────────────────────────────
 
-/** A keyword-only PGLite brain holding one database's pages. */
+/**
+ * How gbrain searches the exported pages.
+ *
+ *   keyword-only  the CI slice: gbrain gets no provider, pages import without embeddings, and search runs on keywords
+ *                 with the reranker off. Nothing can reach a provider.
+ *   shipped       paid runs: gbrain's shipped search, with its default embedder and reranker (Voyage) reached through
+ *                 the run's metering proxy. gbrain gets the proxy's Voyage base URL and the run's `gbrain` proxy token,
+ *                 never the real key, which the proxy holds. Query expansion stays off.
+ */
+export type GbrainSearch =
+  | { kind: 'keyword-only' }
+  | { kind: 'shipped'; proxyUrl: string; voyageBaseUrl: string; voyageKey: string };
+
+/** What gbrain was configured to search with, read back from gbrain after the load; recorded in the receipt. */
+export interface GbrainSearchRecord {
+  kind: GbrainSearch['kind'];
+  embedding_model: string | null;
+  embedding_dimensions: number | null;
+  /** The search mode gbrain resolved, with its reranker and expansion settings after any override. */
+  mode: string;
+  reranker_enabled: boolean;
+  reranker_model: string | null;
+  expansion: boolean;
+  /** Where gbrain sends Voyage requests; the metering proxy's loopback URL in a shipped load. */
+  voyage_base_url: string | null;
+}
+
+/** A shipped load that would let gbrain reach Voyage other than through the run's metering proxy. */
+export class GbrainNotMetered extends Error {
+  readonly code = 'GBRAIN_NOT_METERED';
+  constructor(readonly what: string) {
+    super(`GBRAIN_NOT_METERED: ${what}`);
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const PROXY_TOKEN = /^mpwp-gbrain-[0-9a-f]+$/;
+
+/** Refuse a shipped search whose Voyage route is not the metering proxy on a loopback host with a gbrain proxy token. */
+export function checkMeteredSearch(search: Extract<GbrainSearch, { kind: 'shipped' }>): void {
+  let proxy: URL;
+  try { proxy = new URL(search.proxyUrl); } catch { throw new GbrainNotMetered(`the metering proxy URL ${JSON.stringify(search.proxyUrl)} does not parse`); }
+  if (!LOOPBACK_HOSTS.has(proxy.hostname)) throw new GbrainNotMetered(`the metering proxy must listen on a loopback host (got ${proxy.host})`);
+  if (!search.voyageBaseUrl.startsWith(`${proxy.origin}/`)) throw new GbrainNotMetered(`gbrain's Voyage base URL must be the metering proxy at ${proxy.origin} (got ${search.voyageBaseUrl.replace(/\/\/[^@/]*@/, '//')})`);
+  if (!PROXY_TOKEN.test(search.voyageKey)) throw new GbrainNotMetered('gbrain\'s Voyage key must be the run\'s gbrain proxy token, never a provider key');
+}
+
+/** A PGLite brain holding one database's pages. */
 export interface LoadedBrain {
   engine: import('gbrain/pglite-engine').PGLiteEngine;
   slugs: string[];
   /** Pages gbrain did not import, with its reason; empty on a clean load. */
   skipped: Array<{ slug: string; reason: string }>;
+  search: GbrainSearchRecord;
   close(): Promise<void>;
 }
 
 /**
  * Import an export into a fresh in-memory PGLite brain: pages through gbrain's file import, then the typed links.
- * Search runs keyword-only with the reranker off, so nothing calls a provider (the run is hermetic or the keys are
- * held by the metering proxy).
+ * A keyword-only load configures no provider. A shipped load points gbrain's gateway at the metering proxy before the
+ * engine opens, checks after the engine opens that gbrain still routes Voyage there with only the proxy token, and
+ * then imports with embeddings; a page gbrain could not embed fails the load.
  */
-export async function loadIntoGbrain(exp: PageExport): Promise<LoadedBrain> {
-  const [{ PGLiteEngine }, { importFromFile }] = await Promise.all([import('gbrain/pglite-engine'), import('gbrain/import-file')]);
+export async function loadIntoGbrain(exp: PageExport, search: GbrainSearch = { kind: 'keyword-only' }): Promise<LoadedBrain> {
+  const [{ PGLiteEngine }, { importFromFile }, gateway, defaults, mode] = await Promise.all([
+    import('gbrain/pglite-engine'), import('gbrain/import-file'), import('gbrain/ai/gateway'),
+    import('../../../node_modules/gbrain/src/core/ai/defaults.ts'), import('../../../node_modules/gbrain/src/core/search/mode.ts'),
+  ]);
+  if (search.kind === 'shipped') {
+    checkMeteredSearch(search);
+    gateway.configureGateway({
+      embedding_model: defaults.DEFAULT_EMBEDDING_MODEL,
+      embedding_dimensions: defaults.DEFAULT_EMBEDDING_DIMENSIONS,
+      base_urls: { voyage: search.voyageBaseUrl },
+      env: { VOYAGE_API_KEY: search.voyageKey },
+    });
+  }
   const dir = mkdtempSync(join(tmpdir(), 'osql-pages-'));
   const engine = new PGLiteEngine();
   try {
     writeExport(exp, dir);
     await engine.connect({});
     await engine.initSchema();
-    await engine.setConfig('search.mode', 'balanced');
-    await engine.setConfig('search.reranker.enabled', 'false');
+    let voyageBaseUrl: string | null = null;
+    if (search.kind === 'shipped') {
+      const live = gateway.requireConfig();
+      voyageBaseUrl = live.base_urls?.voyage ?? null;
+      const keys = Object.entries(live.env ?? {}).filter(([, v]) => typeof v === 'string' && v.length > 0).map(([k]) => k);
+      if (voyageBaseUrl !== search.voyageBaseUrl) throw new GbrainNotMetered(`gbrain's live Voyage base URL changed after the engine opened (now ${voyageBaseUrl ?? 'unset'})`);
+      if (keys.join() !== 'VOYAGE_API_KEY' || live.env?.VOYAGE_API_KEY !== search.voyageKey) throw new GbrainNotMetered(`gbrain's gateway holds provider keys other than the gbrain proxy token (${keys.join(', ') || 'none'})`);
+      await engine.setConfig('search.expansion', 'false');
+    } else {
+      await engine.setConfig('search.mode', 'balanced');
+      await engine.setConfig('search.reranker.enabled', 'false');
+    }
     const skipped: LoadedBrain['skipped'] = [];
     for (const page of exp.pages) {
-      const result = await importFromFile(engine, join(dir, `${page.slug}.md`), `${page.slug}.md`, { noEmbed: true });
+      const result = await importFromFile(engine, join(dir, `${page.slug}.md`), `${page.slug}.md`, { noEmbed: search.kind === 'keyword-only' });
       if (result.status !== 'imported') skipped.push({ slug: page.slug, reason: result.error ?? result.status });
+      else if (search.kind === 'shipped') assertEmbedded(result, page.slug);
     }
     for (const link of exp.links) await engine.addLink(link.from, link.to, link.context, link.type, 'manual');
+    const knobs = mode.resolveSearchMode(await mode.loadSearchModeConfig(engine));
     return {
       engine, slugs: exp.pages.map(p => p.slug), skipped,
+      search: {
+        kind: search.kind,
+        embedding_model: search.kind === 'shipped' ? gateway.getEmbeddingModel() : null,
+        embedding_dimensions: search.kind === 'shipped' ? gateway.getEmbeddingDimensions() : null,
+        mode: knobs.resolved_mode,
+        reranker_enabled: knobs.reranker_enabled,
+        reranker_model: knobs.reranker_enabled ? knobs.reranker_model : null,
+        expansion: knobs.expansion,
+        voyage_base_url: voyageBaseUrl,
+      },
       async close() { await Promise.race([engine.disconnect(), new Promise(r => setTimeout(r, 5_000))]); },
     };
   } catch (error) {

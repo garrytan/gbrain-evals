@@ -38,6 +38,10 @@ describe('the CI slice', () => {
 
     const receipt = JSON.parse(readFileSync(join(output, 'receipt.json'), 'utf8'));
     expect(receipt.verdict).toBe('pass');
+    expect(receipt.resolved_config.gbrain.search).toStartWith('keyword-only');
+    const searches = Object.values(receipt.resolved_config.gbrain.search_by_database) as Array<{ kind: string; embedding_model: string | null; reranker_enabled: boolean }>;
+    expect(searches.length).toBeGreaterThan(0);
+    for (const s of searches) expect(s).toMatchObject({ kind: 'keyword-only', embedding_model: null, reranker_enabled: false });
     const gates = Object.fromEntries(receipt.gates.map((g: { gate: string; outcome: string }) => [g.gate, g.outcome]));
     for (const gate of ['pilot-c2', 'pilot-gb', 'pilot-gbplus', 'no-network-request', 'every-unit-answered', 'gbrain-pages-every-gb-unit', 'every-prediction-scored', 'scripted-gold-scores-correct']) expect([gate, gates[gate]]).toEqual([gate, 'pass']);
 
