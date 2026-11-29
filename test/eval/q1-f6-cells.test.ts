@@ -263,7 +263,7 @@ describe('the F6 manifest', () => {
     const sel = JSON.parse(readFileSync(join(dir, 'campaign/f6-campaign-p1-units.json'), 'utf8')) as UnitSelection;
     const committed = JSON.parse(readFileSync(join(dir, 'campaign/f6-campaign-p1.json'), 'utf8')) as { executes: string[] };
     const generated = campaignManifest(m, { units: sel });
-    expect(committed.executes.filter(e => !generated.executes.includes(e))).toEqual([]);
+    expect(committed.executes.filter(e => !(generated.executes ?? []).includes(e))).toEqual([]);
     const camp = { ...generated, executes: committed.executes };
     expect([camp.campaign_id, camp.cap_usd, camp.cells.map(c => [c.id, c.lease_usd, c.pass, c.block])]).toEqual(['q1-scoreboard-f6-current-master-p1', p1.lease!.usd, [[F6_PARTICLE_ADDON.id, p1.lease!.usd, ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'PARTICLE_API_KEY'], 'F6-P1']]]);
     expect(camp.cells[0].command).toBe('bun eval/runner/q1/cell.ts run --cell s1.baseline-file-agent.particle --manifest f6 --out "$SHOOTOUT_OUT"');
