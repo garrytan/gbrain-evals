@@ -20,7 +20,7 @@ export const ONTOLOGY_BUILDER_MODEL = 'claude-opus-5-5';
 export const AO_AS_SHIPPED_HELPER_MODEL = 'claude-sonnet-5-5';
 
 /** Voyage models that replace NVIDIA's Nemotron embedder and reranker for Auto-Ontology (system-internal replacements). */
-export const AO_EMBED_MODEL = 'voyage-3-large';
+export const AO_EMBED_MODEL = 'voyage-4-large';
 export const AO_EMBED_DIMENSIONS = 2048;
 export const AO_RERANK_MODEL = 'rerank-2.5';
 
