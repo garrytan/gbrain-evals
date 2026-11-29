@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, ledgerStatus } from '../../eval/runner/budget-ledger.ts';
 import { readRequestLog, startMeteringProxy, type MeteringProxy, type RequestLogLine } from '../../eval/runner/harness-metering-proxy.ts';
-import { AO_STRIPPED_FIELDS, AoProfileError, anthropicToChatCompletion, createProviderGate, translateAoRequest } from '../../eval/runner/ontology-sql/ao-route-profile.ts';
+import { AO_STRIPPED_FIELDS, AoProfileError, anthropicToChatCompletion, createProviderGate, createThinkingCache, translateAoRequest } from '../../eval/runner/ontology-sql/ao-route-profile.ts';
 import { AO_EMBED_DIMENSIONS, AO_EMBED_MODEL, AO_RERANK_MODEL } from '../../eval/runner/ontology-sql/models.ts';
 import { startStubUpstream, type StubUpstream } from '../../eval/runner/stub-upstream.ts';
 
@@ -371,5 +371,72 @@ describe('per-provider concurrency', () => {
     expect(results.map(r => r.status)).toEqual([200, 200, 200]);
     expect(peak).toBe(1);
     expect(c.stub.hits.total).toBe(3);
+  });
+});
+
+describe('thinking blocks across a tool loop', () => {
+  const thinking = { type: 'thinking', thinking: 'The orders table holds it.', signature: 'sig-abc' };
+  const redacted = { type: 'redacted_thinking', data: 'opaque-redacted' };
+  const tools = [{ type: 'function', function: { name: 'run_sql', parameters: { type: 'object', properties: { sql: { type: 'string' } } } } }];
+
+  test('the second request carries the first response\'s thinking blocks, unchanged and in front of the replayed tool_use', async () => {
+    const c = await cell();
+    let call = 0;
+    c.stub.respond('anthropic.messages', () => {
+      call++;
+      return { status: 200, body: call === 1
+        ? { id: 'msg_a', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'tool_use', stop_sequence: null,
+            content: [thinking, redacted, { type: 'text', text: 'Let me look.' }, { type: 'tool_use', id: 'toolu_A', name: 'run_sql', input: { sql: 'SELECT count(*) FROM orders' } }],
+            usage: { input_tokens: 50, output_tokens: 30 } }
+        : { id: 'msg_b', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', stop_sequence: null,
+            content: [{ type: 'text', text: '42 orders.' }], usage: { input_tokens: 80, output_tokens: 5 } } };
+    });
+    const question = { role: 'user', content: 'How many orders?' };
+    const first = await post(c, '/chat/completions', { model: 'azure/anthropic/claude-opus-5-5', tools, messages: [question] });
+    const reply = (await first.json() as any).choices[0].message;
+    expect(JSON.stringify(reply)).not.toContain('sig-abc');
+    expect(reply.tool_calls[0].id).toBe('toolu_A');
+
+    const second = await post(c, '/chat/completions', { model: 'azure/anthropic/claude-opus-5-5', tools, messages: [question, reply, { role: 'tool', tool_call_id: 'toolu_A', content: '42' }] });
+    expect(second.status).toBe(200);
+    expect(c.stub.requests[1].body.messages).toEqual([
+      { role: 'user', content: [{ type: 'text', text: 'How many orders?' }] },
+      { role: 'assistant', content: [thinking, redacted, { type: 'text', text: 'Let me look.' }, { type: 'tool_use', id: 'toolu_A', name: 'run_sql', input: { sql: 'SELECT count(*) FROM orders' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_A', content: '42' }] },
+    ]);
+    expect(c.log().map(l => l.ao_notes)).toEqual([undefined, undefined]);
+  });
+
+  test('a replayed id the cache does not hold is sent without thinking and noted as AO_THINKING_MISSING', async () => {
+    const c = await cell();
+    const res = await post(c, '/chat/completions', { model: 'azure/anthropic/claude-opus-5-5', tools, messages: [
+      { role: 'user', content: 'Q' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'toolu_gone', type: 'function', function: { name: 'run_sql', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'toolu_gone', content: '1' },
+    ] });
+    expect(res.status).toBe(200);
+    expect(c.stub.requests[0].body.messages[1]).toEqual({ role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_gone', name: 'run_sql', input: {} }] });
+    expect(c.log()[0].ao_notes).toEqual(['AO_THINKING_MISSING: tool call toolu_gone has no cached thinking blocks; sent without them']);
+  });
+
+  test('blocks go back in front of the tool_use they preceded, and the cache stays within its bounds', () => {
+    const cache = createThinkingCache({ maxEntries: 3 });
+    cache.remember({ content: [{ type: 'thinking', thinking: 'one', signature: 's1' }, { type: 'tool_use', id: 't1', name: 'run_sql', input: {} }, { type: 'thinking', thinking: 'two', signature: 's2' }, { type: 'tool_use', id: 't2', name: 'run_sql', input: {} }] });
+    const t = translateAoRequest('/chat/completions', { model: 'azure/anthropic/claude-opus-5-5', messages: [
+      { role: 'user', content: 'Q' },
+      { role: 'assistant', content: 'x', tool_calls: ['t1', 't2'].map(id => ({ id, type: 'function', function: { name: 'run_sql', arguments: '{}' } })) },
+    ] }, { thinking: cache });
+    expect((t.body.messages as any[])[1].content.map((b: any) => b.thinking ?? b.text ?? b.id)).toEqual(['one', 'x', 't1', 'two', 't2']);
+    expect(t.notes).toEqual([]);
+    cache.remember({ content: [{ type: 'tool_use', id: 't3', name: 'run_sql', input: {} }, { type: 'tool_use', id: 't4', name: 'run_sql', input: {} }] });
+    expect(cache.get('t1')).toBeUndefined();
+    expect(cache.get('t3')).toEqual([]);
+    expect(cache.size().entries).toBe(3);
+    const small = createThinkingCache({ maxBytes: 300 });
+    small.remember({ content: [{ type: 'thinking', thinking: 'a'.repeat(150), signature: 's' }, { type: 'tool_use', id: 'big', name: 'n', input: {} }] });
+    small.remember({ content: [{ type: 'thinking', thinking: 'b'.repeat(150), signature: 's' }, { type: 'tool_use', id: 'next', name: 'n', input: {} }] });
+    expect(small.get('big')).toBeUndefined();
+    expect(small.get('next')?.[0].thinking).toBe('b'.repeat(150));
+    expect(small.size().bytes).toBeLessThanOrEqual(300);
   });
 });

@@ -62,7 +62,9 @@
  * `ao_inbound_sha256`), pricing, reservation, forwarding, settlement on the
  * provider's own usage, the request log and the refusal text. The answer is
  * translated back for the client after settlement. A per-provider queue
- * caps the requests in flight (`--ao-concurrency anthropic=4,...`); the
+ * caps the requests in flight (`--ao-concurrency anthropic=4,...`), and a
+ * bounded per-proxy cache puts Claude's thinking blocks back in front of the
+ * tool calls a later request replays (`ao_notes` records a miss); the
  * proxy never retries, and an upstream Retry-After reaches the client
  * unchanged.
  *
@@ -87,7 +89,9 @@ import {
 import { UPSTREAM_DEADLINE_MS } from './metering-proxy.ts';
 import { carriesKeyInCleartext, COMPAT_PROVIDERS, compatMayHaveBilled } from './providers/openai-compatible.ts';
 import { normalizeUsage, responseMeta, type ResponseMeta } from './usage-receipt.ts';
-import { AO_ROUTE_PREFIX, AoProfileError, createProviderGate, parseAoConcurrency, translateAoRequest, type AoProvider, type AoTranslation } from './ontology-sql/ao-route-profile.ts';
+import {
+  AO_ROUTE_PREFIX, AoProfileError, createProviderGate, createThinkingCache, parseAoConcurrency, translateAoRequest, type AoProvider, type AoTranslation,
+} from './ontology-sql/ao-route-profile.ts';
 
 export type MeteredProvider = 'openai' | 'anthropic' | 'gemini' | 'groq' | 'voyage' | 'particle';
 type RequestPrice = NonNullable<ReturnType<typeof priceRequest>>;
@@ -121,7 +125,7 @@ export interface MeteringProxyOptions {
   realKeys?: Record<string, string | undefined>;
   port?: number;
   /** Serve the Auto-Ontology route profile under /ao/v1, with at most `concurrency[provider]` requests in flight per provider. */
-  aoProfile?: { concurrency?: Partial<Record<AoProvider, number>> };
+  aoProfile?: { concurrency?: Partial<Record<AoProvider, number>>; thinkingCache?: { maxEntries?: number; maxBytes?: number } };
 }
 
 export interface RequestLogLine {
@@ -156,6 +160,8 @@ export interface RequestLogLine {
   /** Auto-Ontology route profile only: the client's model alias and the sha256 of the client's own body. */
   ao_alias?: string | null;
   ao_inbound_sha256?: string;
+  /** Auto-Ontology route profile only: typed notes about the translation, for example AO_THINKING_MISSING. */
+  ao_notes?: string[];
 }
 
 /** What a logged request sent that changes the answer, read from its stored body. */
@@ -318,6 +324,7 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
   /** Set by the first response whose usage the ledger cannot price: it is charged at its reservation, every later priced request is refused and the run is closed. */
   let unpriced: string | null = null;
   const aoGate = options.aoProfile ? createProviderGate(options.aoProfile.concurrency) : null;
+  const aoThinking = options.aoProfile ? createThinkingCache(options.aoProfile.thinkingCache) : undefined;
 
   function record(line: RequestLogLine): void {
     appendFileSync(options.requestLogPath, JSON.stringify(line) + '\n');
@@ -375,7 +382,7 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     if (aoRoute) {
       let parsedInbound: unknown = null;
       try { parsedInbound = JSON.parse(new TextDecoder().decode(inbound)); } catch {}
-      try { ao = translateAoRequest(url.pathname.slice(AO_ROUTE_PREFIX.length) || '/', parsedInbound); } catch (error) {
+      try { ao = translateAoRequest(url.pathname.slice(AO_ROUTE_PREFIX.length) || '/', parsedInbound, { thinking: aoThinking }); } catch (error) {
         if (!(error instanceof AoProfileError)) throw error;
         aoError = error;
       }
@@ -391,7 +398,7 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
       ts: new Date().toISOString(), cell_id: cellId, label, tag, provider: routedProvider ?? 'ao', model: null, kind: null, method: req.method, path: rest, body_sha256: bodySha,
       stream: false, reserved_usd: 0, actual_usd: null, input_tokens: null, output_tokens: null, status: 0, refused: false, settlement: null, error: null,
       response_model: null, reasoning_tokens: null, response_meta: responseMeta(null),
-      ...(aoRoute ? { ao_alias: ao?.alias ?? null, ao_inbound_sha256: sha256(inbound) } : {}),
+      ...(aoRoute ? { ao_alias: ao?.alias ?? null, ao_inbound_sha256: sha256(inbound), ...(ao?.notes.length ? { ao_notes: ao.notes } : {}) } : {}),
     };
     const finish = (response: Response, patch: Partial<RequestLogLine> = {}) => { record({ ...line, ...patch, status: response.status }); slot.release(); return response; };
 
