@@ -299,8 +299,8 @@ there could have passed OpenAI's 272,000-token long-context line. Disclosure: Op
 was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
 The [November 29 human-labelled judge check](benchmarks/2026-11-29-human-labelled-judge-check.md) ([labels and
 recount](benchmarks/2026-11-29-human-labelled-judge-check/)) has people label 736 judged answers and page items: the
-LongMemEval official judge grades like them (kappa 0.91 and 0.81) and four of five LongMemEval verdicts hold, while
-W10c's Sonnet 5.5 non-inferiority result lands on its line; the changing-facts judges match them except on withdrawn
+LongMemEval official judge grades like them (kappa 0.91 and 0.81) and every LongMemEval verdict holds (W10c's
+Sonnet 5.5 non-inferiority result lands on its line under people's labels and passes re-judged by gemini-4-neon); the changing-facts judges match them except on withdrawn
 facts, so the check can't rule out that judge error changes the current-facts rows against the extract-first server;
 people couldn't agree on the session-page rubric (weighted kappa 0.44), so
 that judge is checked by a model panel, not people. gbrain is Garry Tan's own project. Disclosure: OpenAI began through
@@ -324,7 +324,9 @@ measures.
 ### 2026-11-29: Human-labelled judge check
 
 Checking the evidence links the [human-labelled judge check](benchmarks/2026-11-29-human-labelled-judge-check.md),
-which measures three judges behind published gbrain numbers against people's labels.
+which measures three judges behind published gbrain numbers against people's labels. The same day, W10c's Sonnet 5.5
+result, which people's labels put on its line, was re-judged by gemini-4-neon and passes, so the paragraph says every
+LongMemEval verdict holds.
 
 ### 2026-11-28: Filtered vector search results
 
