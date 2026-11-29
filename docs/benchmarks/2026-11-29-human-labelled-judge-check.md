@@ -42,8 +42,9 @@ Pairs the judge graded alike keep its verdict:
 | W10c, GPT-6.1 Sol | 5 to 1 | 3 to 0 | holds |
 
 The whole-history row ranges because all three people said "can't tell" on two whole-history answers: counting both
-as wrong gives 16 to 11, and as right 16 to 9. Its gap grows from 0.6 to 1.0 or 1.4 points, which moves the interval's edge more than halfway to
-zero, so the README row now gives the people's count beside the judge's. One discordant pair in that comparison wasn't
+as wrong gives 16 to 11, and as right 16 to 9. Its gap grows from 0.6 to 1.0 or 1.4 points, which moves the interval's lower edge from -1.6 to -1.0
+or -0.6 points. At the 16-to-9 end that is more than halfway to zero, so the README row now gives the people's count
+beside the judge's. One discordant pair in that comparison wasn't
 in the sample and is counted as the judge graded it. On a balanced slice of 110 answers that no comparison turns on (30
 of them on abstention questions), the official judge matched the people on every one.
 
