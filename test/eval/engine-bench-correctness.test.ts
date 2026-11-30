@@ -187,6 +187,19 @@ process.exit(plan.exit);
     expect(receipt.summary.errored).toEqual(['fake:pglite']);
   });
 
+  test('the stage receipt records each engine and whether Rust ran in multi-user mode', async () => {
+    const saved = process.env.GBRAIN_RUST_CONCURRENT_WRITES;
+    process.env.GBRAIN_RUST_CONCURRENT_WRITES = '1';
+    try {
+      const ok = pass({ leaks: 0, sealed: 0 });
+      const { receipt, file } = await stage({ pglite: ok, postgres: ok, rust: ok }, ['pglite', 'postgres', 'rust']);
+      expect(receipt.engine_modes).toEqual([{ engine: 'pglite' }, { engine: 'postgres' }, { engine: 'rust', multi_user: true }]);
+      expect(JSON.parse(readFileSync(file!, 'utf8')).engine_modes).toEqual(receipt.engine_modes);
+    } finally {
+      if (saved === undefined) delete process.env.GBRAIN_RUST_CONCURRENT_WRITES; else process.env.GBRAIN_RUST_CONCURRENT_WRITES = saved;
+    }
+  });
+
   test('rust refusal, not_applicable carry-through and the stage receipt', async () => {
     const refusal = evalEngineRefusalMessage(new EvalEngineUnavailable('rust', 'rust_engine_not_in_build', 'not in this build.'), 'fake');
     const { receipt, file, dir } = await stage({ pglite: pass({ leaks: 0, sealed: 0 }), postgres: pass({ leaks: 0, sealed: 0 }), rust: { refusal } }, ['pglite', 'postgres', 'rust']);

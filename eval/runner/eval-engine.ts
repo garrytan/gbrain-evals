@@ -66,6 +66,54 @@ export function rustAddonEnv(env: Record<string, string | undefined> = process.e
   return path ? { GBRAIN_RUST_ENGINE_ADDON: resolve(path) } : {};
 }
 
+/**
+ * The switch for the Rust engine's multi-user mode. gbrain's addon opens a store with concurrent writes (many write
+ * transactions at once, the optimistic commit pipeline) only when this is exactly "1", and single-writer otherwise
+ * (gbrain rust/crates/gbrain-napi/src/store_binding.rs).
+ */
+export const RUST_MULTI_USER_ENV = 'GBRAIN_RUST_CONCURRENT_WRITES';
+
+/** What a gbrain child built from nothing needs to open the same Rust engine as this process: the addon and, when on, multi-user mode. */
+export function rustEngineEnv(env: Record<string, string | undefined> = process.env): { GBRAIN_RUST_ENGINE_ADDON?: string; GBRAIN_RUST_CONCURRENT_WRITES?: '1' } {
+  return { ...rustAddonEnv(env), ...(env[RUST_MULTI_USER_ENV] === '1' ? { [RUST_MULTI_USER_ENV]: '1' as const } : {}) };
+}
+
+/** One engine a result ran, and for Rust whether multi-user mode was on. Every engine-bench result JSON lists these as engine_modes. */
+export type EngineMode = { engine: 'pglite' | 'postgres' } | { engine: 'rust'; multi_user: boolean };
+
+export function engineMode(kind: EvalEngineKind, env: Record<string, string | undefined> = process.env): EngineMode {
+  return kind === 'rust' ? { engine: 'rust', multi_user: env[RUST_MULTI_USER_ENV] === '1' } : { engine: kind };
+}
+
+export function engineModes(kinds: readonly EvalEngineKind[], env: Record<string, string | undefined> = process.env): EngineMode[] {
+  return [...new Set(kinds)].map(k => engineMode(k, env));
+}
+
+/** Why a result's engine_modes is missing or malformed, or null when it lists each engine once and says, for Rust, whether multi-user mode was on. */
+export function engineModesProblem(result: unknown): string | null {
+  const modes = (result as { engine_modes?: unknown } | null)?.engine_modes;
+  if (!Array.isArray(modes)) return 'engine_modes is missing';
+  const seen = new Set<string>();
+  for (const m of modes) {
+    const engine = (m as { engine?: unknown } | null)?.engine;
+    if (typeof engine !== 'string' || !(EVAL_ENGINES as readonly string[]).includes(engine)) return `engine_modes names an unknown engine: ${JSON.stringify(m)}`;
+    if (seen.has(engine)) return `engine_modes lists ${engine} twice`;
+    seen.add(engine);
+    const keys = Object.keys(m as object).sort().join(',');
+    if (engine === 'rust' ? keys !== 'engine,multi_user' || typeof (m as { multi_user?: unknown }).multi_user !== 'boolean' : keys !== 'engine') {
+      return engine === 'rust' ? `engine_modes must say whether Rust ran in multi-user mode: ${JSON.stringify(m)}` : `engine_modes gives ${engine} a field only Rust has: ${JSON.stringify(m)}`;
+    }
+  }
+  return null;
+}
+
+/** The result unchanged, or a throw when its engine_modes is missing or malformed, so no engine-bench result is written without one. */
+export function requireEngineModes<T>(result: T): T {
+  const problem = engineModesProblem(result);
+  if (problem) throw new Error(`refusing to write an engine-bench result: ${problem}`);
+  return result;
+}
+
 /** The Rust addon a run loaded: its file digest (engine_build hashes the Rust sources, not the file) and its exports. */
 export interface RustAddonIdentity {
   sha256: string | null;
@@ -299,7 +347,7 @@ export function initRustBrain(gut: Pick<GbrainUnderTest, 'root' | 'version'>, da
     const embed = embedding ? { embedding_model: embedding.model, embedding_dimensions: embedding.dimensions } : { embedding_disabled: true };
     const config = { ...cliEngineConfig('rust', { databasePath }), ...embed, schema_pack: 'gbrain-base-v2' };
     writeFileSync(join(home, '.gbrain', 'config.json'), `${JSON.stringify(config, null, 2)}\n`);
-    const env = { PATH: process.env.PATH, HOME: home, GBRAIN_HOME: home, GBRAIN_SKIP_STARTUP_HOOKS: '1', TZ: 'UTC', NO_COLOR: '1', ...rustAddonEnv() };
+    const env = { PATH: process.env.PATH, HOME: home, GBRAIN_HOME: home, GBRAIN_SKIP_STARTUP_HOOKS: '1', TZ: 'UTC', NO_COLOR: '1', ...rustEngineEnv() };
     const r = spawnSync(process.execPath, [join(gut.root, 'src/cli.ts'), 'init', '--migrate-only', '--non-interactive'], { env, cwd: home, encoding: 'utf8', timeout: 300_000 });
     if (r.status === 0) return;
     const out = `${r.stderr ?? ''}\n${r.stdout ?? ''}`.trim();

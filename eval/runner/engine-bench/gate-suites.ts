@@ -40,7 +40,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { EVAL_ENGINE_REFUSED_EXIT, EVAL_ENGINES, RUST_ADDON_SHA256_ENV, RUST_REFUSALS_FILE_ENV, rustAddonIdentity, type EvalEngineKind, type RustRefusalSite } from '../eval-engine.ts';
+import { EVAL_ENGINE_REFUSED_EXIT, EVAL_ENGINES, RUST_ADDON_SHA256_ENV, RUST_REFUSALS_FILE_ENV, engineMode, engineModesProblem, requireEngineModes, rustAddonIdentity, type EngineMode, type EvalEngineKind, type RustRefusalSite } from '../eval-engine.ts';
 import { gbrainSpecFrom, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { writeScrubbedJson } from '../receipt.ts';
 import { clusteredPairedDelta } from '../stats/paired.ts';
@@ -238,7 +238,7 @@ export function engineDir(category: string, kind: EvalEngineKind, reports = join
   return join(reports, category, `engine-${kind}`);
 }
 
-interface RunExit { code: number | null; signal: string | null; gbrain: string; rust_addon?: { sha256: string; target: string | null } | null }
+interface RunExit { code: number | null; signal: string | null; gbrain: string; rust_addon?: { sha256: string; target: string | null } | null; engine_mode?: EngineMode }
 interface EngineRun { kind: EvalEngineKind; receipt: Receipt | null; refused: string | null; refusalSites?: RustRefusalSite[]; logTail?: string; hasLog?: boolean; exit?: RunExit | null }
 
 export function loadRun(category: string, kind: EvalEngineKind, reports?: string): EngineRun {
@@ -265,7 +265,8 @@ function readExit(file: string): RunExit | null {
     const x = JSON.parse(readFileSync(file, 'utf8'));
     const addon = x?.rust_addon;
     const addonOk = addon == null || (typeof addon.sha256 === 'string' && (addon.target === null || typeof addon.target === 'string'));
-    return typeof x?.gbrain === 'string' && (x.code === null || typeof x.code === 'number') && (x.signal === null || typeof x.signal === 'string') && addonOk ? x : null;
+    const modeOk = x?.engine_mode === undefined || engineModesProblem({ engine_modes: [x.engine_mode] }) === null;
+    return typeof x?.gbrain === 'string' && (x.code === null || typeof x.code === 'number') && (x.signal === null || typeof x.signal === 'string') && addonOk && modeOk ? x : null;
   } catch { return null; }
 }
 
@@ -327,6 +328,8 @@ export interface GateSuiteFile {
   rows: Row[];
   losses: Loss[];
   amendment_text: string;
+  /** From each run's exit record; a Rust run without its mode leaves Rust unrecorded, and emit refuses to write the file. */
+  engine_modes: Array<EngineMode | { engine: 'rust' }>;
 }
 
 const STRICT = (s: GateSuite) => `${s.id}:strict`;
@@ -340,11 +343,15 @@ function belowEither(id: string, measured: Record<string, Measured | null>, keys
 }
 
 export function judgeSuite(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): GateSuiteFile {
+  return { ...judgeRuns(s, runs, o, besideRuns), engine_modes: suiteEngineModes(runs) };
+}
+
+function judgeRuns(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): Omit<GateSuiteFile, 'engine_modes'> {
   const measured: Record<string, Measured | null> = {};
   for (const k of EVAL_ENGINES) measured[k] = completed(runs[k].receipt) ? s.measure(runs[k].receipt!) : null;
   const base = { schema: GATE_SUITE_SCHEMA, suite: s.id, gate: s.gate, counted: o.counted, amendment_text: amendmentLine(s) } as const;
   const withNote = (text: string | null) => [s.note, text].filter(Boolean).join(' ') || null;
-  const notRun = (why: string): GateSuiteFile => {
+  const notRun = (why: string): Omit<GateSuiteFile, 'engine_modes'> => {
     const reason = withNote(why)!;
     return {
       ...base, gbrain: runs.rust.receipt ? buildOf(runs.rust.receipt) : null, verdict: 'NOT_RUN', reason,
@@ -519,6 +526,11 @@ function runChild(args: string[], env: Record<string, string>, logPath: string):
   });
 }
 
+/** The engines a suite's runs used, from each run's exit record. A Rust run recorded before exit records carried its mode lists none, so emit refuses it. */
+export function suiteEngineModes(runs: Record<EvalEngineKind, Pick<EngineRun, 'exit'>>): Array<EngineMode | { engine: 'rust' }> {
+  return EVAL_ENGINES.flatMap(k => runs[k].exit ? [runs[k].exit!.engine_mode ?? (k === 'rust' ? { engine: 'rust' as const } : { engine: k })] : []);
+}
+
 /** The addon's target: what its loader reports, else the target its file name carries (gbrain_engine.<target>.node), since a crashing addon may not load. */
 export function addonTarget(path: string, loaded: string | null | undefined): string | null {
   return loaded ?? /^gbrain_engine\.([a-z0-9]+-[a-z0-9_]+(?:-[a-z0-9]+)?)\.node$/.exec(basename(path))?.[1] ?? null;
@@ -562,7 +574,7 @@ async function run(argv: readonly string[]): Promise<void> {
       if (job.canonical) rmSync(canonical, { force: true });
       const t0 = Date.now();
       const { code, signal, tail } = await runChild(args, env, join(dir, 'run.log'));
-      writeFileSync(join(dir, RUN_EXIT), `${JSON.stringify({ code, signal, gbrain: spec, ...(kind === 'rust' ? { rust_addon: rustAddon } : {}) } satisfies RunExit)}\n`);
+      writeFileSync(join(dir, RUN_EXIT), `${JSON.stringify({ code, signal, gbrain: spec, ...(kind === 'rust' ? { rust_addon: rustAddon } : {}), engine_mode: engineMode(kind, env) } satisfies RunExit)}\n`);
       if (code === EVAL_ENGINE_REFUSED_EXIT) writeFileSync(join(dir, 'refused.txt'), `${tail.split('\n').filter(l => l.startsWith('REFUSED')).at(-1) ?? tail.slice(-500)}\n`);
       if (job.canonical) {
         if (existsSync(canonical)) copyFileSync(canonical, join(dir, 'receipt.json'));
@@ -581,7 +593,7 @@ function emit(argv: readonly string[]): void {
   for (const { s, file } of judged) {
     const path = join(out, `${s.id.replace(/\//g, '__')}.json`);
     mkdirSync(dirname(path), { recursive: true });
-    writeScrubbedJson(path, file);
+    writeScrubbedJson(path, requireEngineModes(file));
     console.log(`${s.id}: ${file.verdict}${file.reason ? ` (${file.reason.slice(0, 160)})` : ''}`);
   }
 }
