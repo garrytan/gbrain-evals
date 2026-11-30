@@ -38,7 +38,7 @@ describe('suspended models at call time', () => {
     expect(suspendedCallProblem('gpt-5.4-mini', lmeS)).toBeTruthy();
   });
 
-  test('a paid run\'s request guard refuses a suspended model before it reserves or sends; pricing still answers for reports', async () => {
+  test('a paid run\'s request guard refuses a suspended model before it reserves or sends, without marking the run exhausted; pricing still answers for reports', async () => {
     const saved = process.env[SUSPENDED_EXCEPTION_ENV];
     delete process.env[SUSPENDED_EXCEPTION_ENV];
     let sent = 0;
@@ -49,6 +49,7 @@ describe('suspended models at call time', () => {
         await expect(fetch('https://api.openai.com/v1/chat/completions', { method: 'POST', body: JSON.stringify(body(m)) })).rejects.toThrow(BudgetExceededError);
       }
       expect(sent).toBe(0);
+      expect(guard.exhausted).toBe(false);
       expect(priceRequest('https://api.openai.com/v1/chat/completions', body('gpt-4o-2024-08-06'))).toMatchObject({ model: 'gpt-4o-2024-08-06' });
     } finally {
       guard.uninstall();

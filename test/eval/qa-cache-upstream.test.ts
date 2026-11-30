@@ -58,8 +58,12 @@ describe('qa cache split by upstream', () => {
   test('the memory-qa-family runners build their chat cache through runnerQaCacheRoot, never the bare shared root (lifecycle-lite.ts is byte-frozen by its preregistration)', () => {
     for (const f of ['memory-qa/run.ts', 'memory-qa/run-systems.ts', 'judge-repeat.ts', 'feedback-think-replay.ts', 'p8-quote-grounding.ts']) {
       const src = readFileSync(new URL(`../../eval/runner/${f}`, import.meta.url), 'utf8');
-      expect(src).toContain('runnerQaCacheRoot()');
+      expect(src).toContain('runnerQaCacheRoot(');
       expect(src).not.toContain("join(homedir(), '.cache', 'gbrain-evals', 'qa-cache')");
     }
+    const systems = readFileSync(new URL('../../eval/runner/memory-qa/run-systems.ts', import.meta.url), 'utf8');
+    expect(systems).toContain('runnerQaCacheRoot(upstreamEnv)');
+    expect(systems.indexOf('const upstreamEnv = { ...process.env };')).toBeGreaterThan(0);
+    expect(systems.indexOf('const upstreamEnv = { ...process.env };')).toBeLessThan(systems.indexOf('process.env.OPENAI_BASE_URL = `${a.providerProxy}'));
   });
 });

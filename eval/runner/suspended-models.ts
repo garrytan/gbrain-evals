@@ -1,8 +1,10 @@
 /**
  * The call-time side of the gpt-4o suspension (CLAUDE.md "Choose models"; model-defaults.ts SUSPENSION_RULE). The
  * registry check refuses a suspended model listed by a new campaign; this refuses one at the moment a request would go
- * to a provider's real host, in the shared chat client and in the budget ledger's request pricing, so a default or an
- * ad hoc run cannot spend on it either. gpt-5.4-mini, which is never run, is refused the same way with no exception. Cached replies and keyless fakes are not provider calls and are not refused.
+ * to a provider's real host, in the shared chat client and in the budget ledger's paid-request guard, so a default or an
+ * ad hoc direct run cannot spend on it either. Calls a runner sends through a loopback metering proxy are not refused
+ * here, and neither the proxy nor the batch lane refuses them yet. gpt-5.4-mini, which is never run, is refused the same
+ * way with no exception. Cached replies and keyless fakes are not provider calls and are not refused.
  *
  * A frozen protocol or pinned harness that still names a suspended model (DEFAULT_MODEL_EXCEPTIONS, any kind but
  * pending-move, such as LongMemEval's official judge) runs only when the operator names that exception in

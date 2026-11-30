@@ -1664,10 +1664,11 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
     const body = await requestBody(input, init);
     let price: RequestPrice | null;
     let id: string;
+    const priced = (() => { try { return priceRequest(url, body, pricing); } catch { return null; } })();
+    const suspended = priced?.kind === 'chat' ? suspendedCallProblem(priced.model) : null;
+    if (suspended) throw new BudgetExceededError(`paid request to ${url} refused: ${suspended}`);
     try {
       price = priceRequest(url, body, pricing);
-      const suspended = price?.kind === 'chat' ? suspendedCallProblem(price.model) : null;
-      if (suspended) throw new BudgetExceededError(`paid request to ${url} refused: ${suspended}`);
       if (!price) {
         const { protocol, hostname } = new URL(url);
         const local = protocol === 'file:' || protocol === 'data:' || protocol === 'blob:' || isLoopback(hostname);

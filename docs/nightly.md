@@ -305,12 +305,13 @@ Only a run's opener closes it. A night gets its run in one of two ways:
 - **The night opens it.** Pass `--paid --budget-ledger <path> --night-cap-usd <n> --month-cap-usd <n>`. The runner
   records in `night.json` that it opened the run, and closes it when the night, or a later resume of it, ends without a
   stop. A night that stops leaves its run open for the resume.
-- **You open it and pass it in.** A matrix night opens one run for master and stable together:
+- **You open it and pass it in.** A matrix night opens one run for master and stable together. Run stable first:
+  master's report reads tonight's stable night to compare with it, or to learn that stable's leg was skipped.
 
 ```bash
 RUN=$(bun eval/runner/nightly/ledger.ts open --budget-ledger <path> --night <YYYY-MM-DD> --ref matrix --night-cap-usd <n> --month-cap-usd <n>)
-bun eval/runner/nightly/run.ts --ref master --tier matrix --paid --budget-ledger <path> --budget-run-id "$RUN" --out <dir> --gbrain-clone ../gbrain
 bun eval/runner/nightly/run.ts --ref stable --tier matrix --paid --budget-ledger <path> --budget-run-id "$RUN" --out <dir> --gbrain-clone ../gbrain
+bun eval/runner/nightly/run.ts --ref master --tier matrix --paid --budget-ledger <path> --budget-run-id "$RUN" --out <dir> --gbrain-clone ../gbrain
 bun eval/runner/nightly/ledger.ts close --budget-ledger <path> --budget-run-id "$RUN"
 ```
 
