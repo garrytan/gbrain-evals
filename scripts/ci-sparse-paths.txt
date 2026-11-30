@@ -498,6 +498,7 @@ docs/benchmarks/2026-11-19-cat40-hard-newest/n2/gbrain-sol-a/receipt-17950869576
 docs/benchmarks/2026-11-19-cat40-hard-newest/n2/gbrain-sol-b/receipt-1795090009380.json
 docs/benchmarks/2026-11-19-cat40-hard-newest/n2/oracle-gate.json
 docs/benchmarks/2026-11-19-cat40-hard-old-build-control/analysis/control.json
+docs/benchmarks/2026-11-20-longmemeval-redis-harness/judge-check.json
 docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/alias-stage1/grep-agent-judge-check/answers.ndjson
 docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/alias-stage1/grep-agent-judge-check/judgments.ndjson
 docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/alias-stage1/grep-agent-judge-check/leases/
