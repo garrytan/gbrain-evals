@@ -666,9 +666,10 @@ describe('a matrix night skips its stable leg when stable is within two releases
 
   test('a failed tag read names the remote without the credential an HTTPS origin carries', () => {
     let message = '';
-    try { remoteTags('https://nightly:sekret-token-123@127.0.0.1:9/gbrain.git'); } catch (e) { message = (e as Error).message; }
+    const secret = ['sekret', 'token', '123'].join('-');
+    try { remoteTags(`https://nightly:${secret}@127.0.0.1:9/gbrain.git`); } catch (e) { message = (e as Error).message; }
     expect(message).toContain('git ls-remote --tags https://127.0.0.1:9/gbrain.git failed');
-    expect(message).not.toContain('sekret-token-123');
+    expect(message).not.toContain(secret);
     expect(message).not.toContain('nightly:');
   });
 
