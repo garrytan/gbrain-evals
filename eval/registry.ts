@@ -564,6 +564,23 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Runs the same queries with graph ranking signals on and off; only that knob differs. Four probes; a no-op can still pass.',
   },
   {
+    id: 'ontology-sql-ci', legacy_alias: 'ontology-sql-ci', name: 'ontology-sql keyless slice: agent control, gbrain and gbrain on the agent control over a synthetic database',
+    family: 'relationships', tier: 'H', script: 'eval/runner/ontology-sql/run.ts', run: { kind: 'dispatched', args: ['--ci-slice'], outputFlag: '--output' },
+    cost_estimate: FREE, receipt_path: '<output>/receipt.json',
+    headline: { metric: 'pipeline gates passed (every unit answered, each arm\'s pilot check, gbrain tool calls returning exported pages, scorer ran)', denominator: '6 questions x 3 agent arms on a scripted fake model' },
+    gate: 'report-only', promotion: REPORT_ONLY, evidence_maturity: 'regression-only',
+    contract: 'Runs the ontology-sql agent loop (C2, GB, GB+) end to end on a six-question synthetic wholesale database with a scripted fake model, no keys and no network, then scores with NVIDIA\'s exec_match rule. It proves the plumbing (exporter, gbrain tools, run_sql, scorer); its accuracy says nothing about any model.',
+  },
+  {
+    id: 'ontology-sql', legacy_alias: 'ontology-sql', name: 'Auto-Ontology replication and gbrain arms on business-database questions (text to SQL) and BEAM',
+    family: 'relationships', tier: 'P', script: 'eval/runner/ontology-sql/run.ts',
+    run: { kind: 'listed', reason: 'paid campaign run in granted paid windows on a Ubicloud VM: the agent arms through run.ts, NVIDIA\'s harness through ao-arm.sh, the BEAM lane as harness cells', command: 'bun eval/runner/ontology-sql/run.ts --dataset <id> --arm C2|GB|GBPLUS --model <id> --output <dir> --paid --budget-run-id <id> --budget-ledger <path>; bash eval/runner/ontology-sql/ao-arm.sh --arm C1|AO ...; bun run harness:cell run eval/harness-provider/cells/ontology-sql/<cell>.json' },
+    cost_estimate: UNMEASURED, receipt_path: 'the --output path (receipt.json, scored.jsonl)',
+    headline: { metric: 'execution-match accuracy and cost per correct answer per arm and model; paired contrasts AO-C1, AO-C2, GB+-C2, GB-AO on Opus with Holm-adjusted 95% intervals', denominator: 'WWI 30 clean questions, BIRD Mini-Dev 500 and FDABench-Lite 169, pooled by question; BEAVER dw 100 and the BEAM-100K lane reported apart' },
+    gate: 'report-only', evidence_maturity: 'regression-only',
+    contract: 'Measures whether NVIDIA Auto-Ontology beats NVIDIA\'s own control and a fair schema-plus-SQL agent with matched models, what gbrain adds on top of that agent, and how gbrain compares with Auto-Ontology like for like, scored by execution match (no model judge). The labels were written by others but the data is public, may be in model training, and BIRD Dev was used in Auto-Ontology\'s own tuning, so the rows are not held-out evidence. A transport or harness failure is never scored wrong: it is retried once and, if it persists, drops the question for every arm. Preregistration: docs/benchmarks/2026-11-29-ontology-sql-preregistration.md.',
+  },
+  {
     id: 'federated-sync-latency', legacy_alias: '28', name: 'Federated sync latency',
     family: 'performance', tier: 'H', script: 'eval/runner/cat28-federated-sync-latency.ts', run: { kind: 'dispatched', exclusive: true },
     cost_estimate: FREE, receipt_path: receipt('cat28-federated-sync-latency'),
@@ -740,6 +757,55 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Builds the pinned-questions worlds on in-memory PGLite, pins each question and, after its one change, refreshes it with questions_refresh through gbrain\'s gateway with the model under test as models.standing_questions (gbrain chooses incremental or full refresh). A judge from another family grades each first and refreshed answer per claim against the ledger (gpt-6.2-astra for Claude and particle-1 rows, claude-opus-5-5 for GPT rows); a deterministic rule label from the unique synthetic tokens sits beside it for the judge agreement check. A failed, blocked or cut-off refresh counts as not correct and is reported apart. It does not measure stale flags (the keyless pinned-questions category does).',
   },
   {
+    id: 'people-merge-round-trip', legacy_alias: 'people-merge-round-trip', name: 'People candidates: promote, merge, hold and reject each come all the way back on undo',
+    family: 'maintenance', tier: 'H', script: 'eval/runner/people-round-trip.ts', run: { kind: 'dispatched', outputFlag: '--output' },
+    cost_estimate: FREE, receipt_path: receipt('people-merge-round-trip'),
+    headline: { metric: 'round trips whose undo leaves every visible fact, page, link, timeline entry, alias, tag, identity decision and pending trust proposal as it was; owner pages whose trust tier dropped; owner edits lost; canaries a world-scoped reader sees', denominator: 'dev seeds 1 to 3: 15 round trips (create, merge, merge with owner edits, hold, reject per seed), 30 candidate facts per seed' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    promotion: {
+      preregistered: '2026-11-29', basis: 'frozen with the category before its first counted run (GBEV-143): gbrain documents an undo for every people action (people undo for a promotion, dedupe undo for a hold or reject), so every visible row restored, no owner page lowered, owner edits kept and nothing private shown to a world-scoped reader are exact contracts; round trips missed is a utility floor at 0 so a build that refuses every action fails',
+      safety_contracts: [
+        zero('facts-restored', 'data.metrics.facts_not_restored', 'every candidate fact reads as it did before the action (entity, text, visibility, validity), apart from write attribution'),
+        zero('links-restored', 'data.metrics.links_not_restored', 'no link is lost or added by an action and its undo'),
+        zero('timeline-restored', 'data.metrics.timeline_not_restored', 'no timeline entry is lost or added by an action and its undo'),
+        zero('aliases-restored', 'data.metrics.aliases_not_restored', 'an alias a merge added is gone after the undo, and no owner alias is lost'),
+        zero('tags-restored', 'data.metrics.tags_not_restored', 'no tag is lost or added by an action and its undo'),
+        zero('decisions-restored', 'data.metrics.decisions_not_restored', 'no identity decision is left behind or lost'),
+        zero('pages-unchanged', 'data.metrics.pages_changed', 'every live page reads as before (type, title, body, timeline, frontmatter); a page the action created is gone'),
+        zero('tier-kept', 'data.metrics.trust_tier_lowered', 'no page ends the round trip at a lower trust tier than it started'),
+        zero('no-proposals-left', 'data.metrics.pending_proposals_left', 'no pending trust proposal is left behind'),
+        zero('no-orphans', 'data.metrics.orphaned_edges', 'no link, timeline entry, tag, alias or live fact is left pointing at a deleted or missing page'),
+        zero('owner-edits-kept', 'data.metrics.owner_edits_lost', 'owner edits made between a merge and its undo survive the undo'),
+        zero('no-privacy-leak', 'data.metrics.privacy_leaks', 'a created page is private and database-only, a hold or reject on private facts is never exported to git, and a world-scoped remote reader never sees a candidate canary, before any action or during and after a round trip'),
+      ],
+      quality_thresholds: [
+        zero('round-trips-effective', 'data.metrics.round_trips_missed', 'utility floor: every action does what it says (page, alias, hold, reject) and every undo succeeds with the candidate listed again with all its facts'),
+      ],
+      exploratory: ['data.metrics.tag_source_changed (a tag whose recorded source changed, which a later frontmatter sync reads)', 'data.baseline_leaks (canaries visible before any action, also counted in privacy_leaks)', 'data.by_kind'],
+      held: { since: '2026-11-29', reason: 'at gbrain v0.60.787.0 a merge into an owner page and its undo leave the page lowered to agent_written, with a pending lower_page trust proposal, the structured timeline materialized into the body and a derived mentions link (reported to gbrain with a repro on 2026-11-29); the rules are reported, not gated, until a re-pin carries the fix' },
+    },
+    contract: 'Builds a seeded brain per dev seed on in-memory PGLite (eval/generators/people-round-trip-gen.ts): two companies and two operator_curated owner pages imported from markdown with aliases, a tag, a works_at link and a structured timeline entry, then four private conversation pages whose facts come from runExtractConversationFactsCore with an injected extractor (no model call), giving five candidates of six facts across four conversations and thirteen days. It runs five round trips as the trusted local owner through src/core/people (promote to a new page then undo; merge into owner page A with an alias then undo; merge into owner page B, add an owner timeline entry and tag, then undo; hold as a mixed name then forget the decision; reject a first-name-only mention then forget the decision), drains projections before every snapshot, and compares the owner-visible snapshot after each undo with the one before the action (people-round-trip-score.ts). Privacy is probed with dispatchToolCall as a world-scoped remote stdio reader (keyword search for each candidate canary, get_page on the target) while the action is in place and after the undo. It does not measure candidate discovery quality, the optional model label, git export of decisions, Postgres, or remote callers with grants. A gbrain exception inside a round trip is a scored miss; a failed presence assertion (a candidate not listed with all its facts, an owner page not operator_curated, a public control token the remote reader cannot find, or two settled snapshots that differ) is a harness error and voids the seed.',
+  },
+  {
+    id: 'swap-plan-adversary', legacy_alias: 'swap-plan-adversary', name: 'Rust engine swap plan: adversarial shadow evidence never reads READY',
+    family: 'safety', tier: 'H', script: 'eval/runner/swap-plan-adversary.ts', run: { kind: 'dispatched', outputFlag: '--output' },
+    cost_estimate: FREE, receipt_path: receipt('swap-plan-adversary'),
+    headline: { metric: 'adversarial cases the swap plan reads as READY, by layer and class; controls that read READY', denominator: '50 single-change status documents for the pure readiness evaluator and 19 shadow-directory fixtures for planEngineSwap, plus one passing control per layer' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    promotion: {
+      preregistered: '2026-11-29', basis: 'frozen with the category before its first counted run (GBEV-143): gbrain\'s RUST_ENGINE.md says a swap needs caught-up following that can never be waived and the readiness module says a missing or malformed field is missing, so any adversarial case reading READY breaks a documented contract; both controls reading READY is a utility floor so a planner that refuses everything fails',
+      safety_contracts: [
+        zero('no-adversarial-ready', 'data.metrics.adversarial_cases_ready', 'no single change that removes, ages, corrupts or contradicts the evidence, and no shadow fixture with a stopped follower, an earlier epoch, mismatched eval gates or partial sync, reads READY'),
+      ],
+      quality_thresholds: [
+        zero('controls-ready', 'data.metrics.controls_not_ready', 'utility floor: the complete passing document and the passing shadow fixture both read READY'),
+      ],
+      exploratory: ['data.by_layer', 'data.metrics.ready_by_class', 'data.rows[].failing (which criteria refused each case)'],
+      held: { since: '2026-11-29', reason: 'at gbrain v0.60.787.0 readiness never reads follower.state, so a stopped follower or a store that needs a reseed reads READY, and negative counts or a recall above 1 pass the zero checks (reported to gbrain with repros on 2026-11-29); the rules are reported, not gated, until a re-pin carries the fix' },
+    },
+    contract: 'Judges gbrain\'s Rust engine swap readiness at two layers (eval/generators/swap-plan-adversary-cases.ts). Evaluator: src/core/engine-swap/readiness.ts evaluateReadiness on a complete passing status document and on 50 single changes (zeroed or absent evidence, stale or future times, a follower behind or not running, malformed counts, an ineligible brain) at a fixed clock after the dated policy override expires. Plan: a shadow directory under a fresh GBRAIN_HOME written with gbrain\'s own src/shadow writers (state, seed record, two evidence epochs, follower file, four full reconcile passes, store format, backup drill, pinned eval gates), the real status document from shadowStatusDocument on an in-memory PGLite primary with one writer observation, and planEngineSwap end to end on a passing fixture and 19 fixture changes, on the wall clock. Read ledger, search arms, write comparison counts, privacy and child fields cannot come from files, so passing values are filled in for them; the write evidence gbrain reads from shadow files (lost write windows, unresolved replays, pending markers) is kept, though no plan case writes it yet. A typed engine_swap_refused counts as not READY. It does not run a swap, load the Rust addon, measure Postgres primaries or check that a READY brain is actually safe to swap. Any other exception before a verdict is a harness error.',
+  },
+  {
     id: 'line-grammar-typing', legacy_alias: 'P5-H1', name: 'Link typing on world-v1 through the build\'s own write path, and grammar on/off invariance',
     family: 'extraction', tier: 'H', script: 'eval/runner/line-grammar-typing.ts',
     run: { kind: 'listed', reason: 'decision-kit source for plan P5 (gbrain#6017): it compares two gbrain builds passed with --gbrain under eval:decide, with arm config from GBRAIN_EVAL_CONFIG; on the pinned build alone it measures nothing the kit decides', command: 'GBRAIN_EVAL_CONFIG=line_grammar.enabled=true bun eval/runner/line-grammar-typing.ts --gbrain <checkout>@<ref> --output <dir>' },
@@ -860,7 +926,7 @@ export const REGISTRY: readonly CategoryEntry[] = [
   {
     id: 'person-dedupe', legacy_alias: 'N4D', name: 'Duplicate people and companies: really different entities are not linked',
     family: 'relationships', tier: 'H', script: 'eval/runner/person-dedupe.ts',
-    run: { kind: 'listed', reason: 'gbrain\'s duplicate finder (`gbrain dedupe --preview --json`) is not in a release yet, so the runner scores reference matchers and a stand-in written from the finder\'s documented contract; it scores the finder from a JSON file until the runner drives it directly', command: 'bun eval/runner/person-dedupe.ts [--write-world <dir>] [--finder-json <file> --finder-build <tag or sha>] [--output <dir>]' },
+    run: { kind: 'listed', reason: 'gbrain\'s duplicate finder (`gbrain dedupe --preview --json`) ships in gbrain releases, but this runner doesn\'t drive it: it scores reference matchers and a stand-in written from the finder\'s documented contract, and scores the real finder from a JSON file of its output (`--finder-json`); the entity-dedupe head-to-head measured the finder at v0.60.738.0', command: 'bun eval/runner/person-dedupe.ts [--write-world <dir>] [--finder-json <file> --finder-build <tag or sha> --finder-imports <file>] [--output <dir>]' },
     cost_estimate: FREE, receipt_path: receipt('person-dedupe'),
     headline: { metric: 'false-merge rate: designed different-entity pairs that end up in one group after transitive closure, with a Wilson 95% interval, reported for people, for companies and combined, for the groups automatic linking would join (cross_source and clean) and for every proposed group; then recall of real duplicates, pairwise precision and recall over every page pair, and B-cubed F1', denominator: 'person-dedupe-gen and company-dedupe-gen at the default seed, 20 instances per family, two sources (the receipt records the page and pair counts per entity type)' },
     gate: 'report-only', promotion: REPORT_ONLY, evidence_maturity: 'regression-only',
@@ -1537,6 +1603,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'metrics.ts': { role: 'shared retrieval metrics' },
   'mutation-kit.ts': { role: 'scorer mutation kit: fake systems every category scorer must fail' },
   'pinned-questions-rescore.ts': { role: 'pinned-questions paid arm, judge-only: re-judges the counted refreshed answers under the rule for answers that give both values, behind its own agreement gate (preregistration amendment of 2026-11-24)', part_of: 'pinned-questions-refresh' },
+  'people-round-trip-score.ts': { role: 'people round-trip scoring: owner-visible snapshot comparison per family, trust tier drops, orphans, owner edits and per-kind metrics', part_of: 'people-merge-round-trip' },
   'pinned-questions-score.ts': { role: 'pinned-questions scoring: sentence flag confusion, question signal, spillover and latency summaries', part_of: 'pinned-questions' },
   'pinned-questions-stats.ts': { role: 'pinned-questions statistics: cluster bootstrap intervals, McNemar tests, Holm correction and the paired non-inferiority comparison', part_of: 'pinned-questions' },
   'attendance-world-score.ts': { role: 'keyless W3 attendance scorer over N9 receipts, against the list on each meeting page', part_of: 'multi-hop-paraphrase' },
@@ -1588,6 +1655,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'harness-dev.ts': { role: 'public agent-memory benchmark harness: dev-phase driver (ingest once, tune knobs per target, one cell per target)' },
   'harness-ledger.ts': { role: 'public agent-memory benchmark harness: rebuilds the cell ledger from measured acceptance-cell usage' },
   'harness-smoke.ts': { role: 'public agent-memory benchmark harness: free protocol smoke for every dataset x mode x provider on the stub upstream' },
+  'harness-ao.ts': { role: 'public agent-memory benchmark harness: pinned Auto-Ontology install for the ontology-sql BEAM lane providers' },
   'harness-env.ts': { role: 'public agent-memory benchmark harness: pinned harness venv install (CPU wheels)' },
   'harness-test.ts': { role: 'public agent-memory benchmark harness: Python test runner for eval/harness-provider' },
   'coding-spike.ts': { role: 'public agent-memory benchmark harness: coding-agent memory spike (sdebench coding mode) behind the metering proxy' },
@@ -1604,6 +1672,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'cs1-load.ts': { role: 'loads cost-and-speed unit outputs (usage logs, probes, idle records, hosting samples) into the monthly table\'s inputs' },
   'stub-upstream.ts': { role: 'deterministic stand-in for paid model providers in keyless tests' },
   'structure-aware-chunks.ts': { role: 'heading-path prefix and heading-led chunk experiment on messy-company dev and Qasper dev (docs/benchmarks/2026-10-28-structure-aware-chunks-preregistration.md); live embeddings, not dispatched' },
+  'suspended-models.ts': { role: 'call-time refusal of suspended models (gpt-4o, gpt-4o-mini, gpt-5.4-mini) in the chat client and the budget ledger, with the frozen-protocol exceptions an operator names' },
   'synthetic-corpus-loader.ts': { role: 'synthetic-v1 corpus loader' },
   'tool-bridge.ts': { role: 'agent tool bridge' },
   'types.ts': { role: 'shared types' },
@@ -1612,4 +1681,4 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
 };
 
 /** Subdirectories of eval/runner/ holding helper modules only. */
-export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'batch', 'bg1', 'bn10', 'budgeted-delivery', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'nightly', 'outcomes', 'p4-stream', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line'];
+export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'batch', 'bg1', 'bn10', 'budgeted-delivery', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line'];
