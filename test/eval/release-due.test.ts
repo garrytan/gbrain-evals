@@ -9,7 +9,7 @@ const now = new Date('2026-12-01T12:00:00Z');
 const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
 
 describe('release-due: when a batched release is due', () => {
-  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or a draft moved into changelog.d dates a fragment before that commit, signature output changes a date, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename and a moved-in draft, a signed commit under log.showSignature and a shallow clone included; no_claim=whether anyone runs it
+  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or a draft moved into changelog.d dates a fragment before that commit, signature output or log.follow changes a date, a non-ASCII name goes uncounted, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename and a moved-in draft, a signed commit under log.showSignature, a rename under log.follow, a non-ASCII name under core.quotePath and a shallow clone included; no_claim=whether anyone runs it
   test('three fragments, or one that waited a day, make a release due; fewer and fresher do not', () => {
     expect(releaseDue([], now)).toEqual({ due: false, line: 'RELEASE_DUE: no (changelog.d holds no fragment)' });
     expect(releaseDue([{ file: 'changelog.d/a.md', mergedAt: at(2) }, { file: 'changelog.d/b.md', mergedAt: at(5) }], now))
@@ -83,6 +83,30 @@ describe('release-due: when a batched release is due', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test('log.follow and core.quotePath in git config change neither a date nor the count', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'release-due-config-'));
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' });
+      git('init', '-q');
+      git('config', 'log.follow', 'true');
+      git('config', 'core.quotePath', 'true');
+      mkdirSync(join(repo, 'changelog.d'));
+      writeFileSync(join(repo, 'changelog.d', 'old.md'), 'old\n');
+      writeFileSync(join(repo, 'changelog.d', 'café.md'), 'café\n');
+      git('add', '-A');
+      git('commit', '-q', '-m', 'first');
+      Bun.sleepSync(1100);
+      git('mv', 'changelog.d/old.md', 'changelog.d/new.md');
+      git('commit', '-q', '-m', 'rename');
+      const renamed = new Date(git('log', '-1', '--format=%cI').trim()).getTime();
+      const frags = fragmentsOn('HEAD', repo);
+      expect(frags.map(f => f.file).sort()).toEqual(['changelog.d/café.md', 'changelog.d/new.md']);
+      expect(frags.find(f => f.file === 'changelog.d/new.md')?.mergedAt.getTime()).toBe(renamed);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   test('--base takes a spaced or = value, and anything else is a usage error', () => {
     expect(baseArg([])).toBe('origin/main');
