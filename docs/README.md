@@ -275,7 +275,9 @@ a mapping from a question to the documents considered relevant.
 The [receipt manifest](receipts-manifest.json) maps claims to raw results and
 records missing evidence explicitly. A **receipt** is a machine-readable record
 of what ran, under which configuration, and what it measured. A report explains
-that record; the two should agree.
+that record; the two should agree. Large receipt archives live in GitHub
+Releases, pinned by sha256 in the manifest; [receipt archives](receipt-archives.md)
+explains how to publish one and recount from it.
 
 [Comparing runs](comparing-runs.md) explains the paired comparator
 (`eval/runner/compare.ts`), the three decision gates, and how the evaluator keeps
@@ -321,6 +323,11 @@ gbrain or gbrain-evals commit in a time window `yes`, `maybe` or `no` for whethe
 measures.
 
 ## Changelog
+
+### 2026-11-29: Receipt archives outside git
+
+Checking the evidence links the new [receipt archives](receipt-archives.md) page: large receipt archives now go to
+GitHub Releases with a sha256-pinned row in the manifest instead of into git.
 
 ### 2026-11-29: Human-labelled judge check
 

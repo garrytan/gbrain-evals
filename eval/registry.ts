@@ -1559,6 +1559,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'reading-notes-recount.ts': { role: 'keyless recount of the reading-notes artifacts', part_of: 'reading-notes' },
   'reading-headroom.ts': { role: 'keyless $0 recount of the W10a/W10b receipts: gold-session share of delivered text, notes length and committed-wrong answers (docs/benchmarks/2026-10-08-reading-headroom.md)', part_of: 'longmemeval-answers' },
   'reading-notes-requests.ts': { role: 'offline reading-notes request builder', part_of: 'reading-notes' },
+  'receipt-artifacts.ts': { role: 'receipt archives kept as GitHub Release assets: publish, manifest rows and sha256-checked downloads' },
   'receipt.ts': { role: 'receipt schema, writer and validator' },
   'usage-receipt.ts': { role: 'provider-normalized usage and answer receipt (usage-receipt/v1) shared by the reading lanes (docs/usage-receipt.md)' },
   'recorder.ts': { role: 'flight-recorder bundle emitter' },
