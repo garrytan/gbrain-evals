@@ -1575,6 +1575,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'gbrain-pin.ts': { role: 'moves the gbrain pin in package.json and bun.lock to gbrain\'s newest release tag (bump)' },
   'gbrain-under-test.ts': { role: 'pinned gbrain or a copied --gbrain overlay, with receipt identity' },
   'gbrain-version.ts': { role: 'resolves the loaded gbrain version' },
+  'git-blobs.ts': { role: 'reads blobs in a partial clone with one fetch for every missing one: check-added-files sizes and the Q1 reuse check\'s git archive of an old eval/ tree' },
   'hermetic-env.ts': { role: 'shared keyless environment: strips provider and TypeSafe keys, fresh GBRAIN_HOME, proves System One off' },
   'import-embedded.ts': { role: 'embedding-required import wrapper' },
   'judge.ts': { role: 'shared rubric judge' },

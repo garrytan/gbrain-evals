@@ -35,6 +35,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { prefetchTree } from '../git-blobs.ts';
 import type { SystemIdentity, TreeIdentity } from './golden-fixture.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
@@ -108,6 +109,7 @@ export interface TreeProbe { digest: string; identity: TreeIdentity }
 export function probeCommit(commit: string, cwd = REPO_ROOT): TreeProbe {
   const dir = mkdtempSync(join(tmpdir(), 'q1-reuse-'));
   try {
+    prefetchTree(cwd, commit, 'eval');
     git(cwd, 'archive', '-o', join(dir, 'tree.tar'), commit, 'eval');
     execFileSync('tar', ['-xf', join(dir, 'tree.tar'), '-C', dir]);
     symlinkSync(join(REPO_ROOT, 'node_modules'), join(dir, 'node_modules'));

@@ -18,6 +18,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { blobSizes } from '../eval/runner/git-blobs.ts';
 
 export const MIB = 1024 * 1024;
 export const LIMITS = { file: 5 * MIB, total: 25 * MIB };
@@ -48,34 +49,10 @@ export function readAllowlist(path = ALLOWLIST): Record<string, AllowEntry> {
   return files as Record<string, AllowEntry>;
 }
 
-function git(cwd: string, args: string[], input?: string, env?: Record<string, string>): string {
-  const r = spawnSync('git', args, { cwd, input, encoding: 'utf8', maxBuffer: 1 << 30, env: { ...process.env, ...env } });
+function git(cwd: string, args: string[]): string {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 30 });
   if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${(r.stderr ?? '').trim() || `exit ${r.status}`}`);
   return r.stdout;
-}
-
-/** The size of each blob; in a partial clone, every blob not yet present is fetched from the promisor remote in one request. */
-export function blobSizes(cwd: string, blobs: string[]): Map<string, number> {
-  const query = () => {
-    const out = blobs.length ? git(cwd, ['cat-file', '--batch-check=%(objectname) %(objectsize)'], `${blobs.join('\n')}\n`, { GIT_NO_LAZY_FETCH: '1' }) : '';
-    const sizes = new Map<string, number>();
-    const missing: string[] = [];
-    for (const line of out.split('\n').filter(Boolean)) {
-      const [oid, size] = line.split(' ');
-      if (size === 'missing') missing.push(oid!);
-      else sizes.set(oid!, Number(size));
-    }
-    return { sizes, missing };
-  };
-  let { sizes, missing } = query();
-  if (missing.length) {
-    const remote = /^remote\.(.+)\.promisor true$/m.exec(spawnSync('git', ['config', '--get-regexp', '^remote\\..*\\.promisor$'], { cwd, encoding: 'utf8' }).stdout ?? '')?.[1];
-    if (!remote) throw new Error(`${missing.length} blob(s) are missing and no promisor remote can supply them: ${missing.slice(0, 3).join(', ')}`);
-    git(cwd, ['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', remote, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', '--stdin'], `${missing.join('\n')}\n`);
-    ({ sizes, missing } = query());
-    if (missing.length) throw new Error(`${missing.length} blob(s) are still missing after a fetch: ${missing.slice(0, 3).join(', ')}`);
-  }
-  return sizes;
 }
 
 /** The files `head` adds or rewrites relative to `base` whose blob `base` doesn't already hold anywhere, with their sizes. */

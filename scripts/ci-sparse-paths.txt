@@ -3,7 +3,8 @@
 # docs/benchmarks/preregistrations.d/ and every artifact docs/receipts-manifest.json pins). One repository-relative
 # file, or a directory with a trailing slash, per line. Built on 2026-11-29 from an strace of every file the test
 # suite, bun run validate (without its whole-tree comparator scan), BrainBench's offline tier and the scoreboard
-# fixture opened. When a test starts reading another receipt, add its path here.
+# fixture opened, plus the receipts a test only checks exist. When a test starts reading another receipt, add its path
+# here.
 docs/benchmarks/2026-09-29-longmemeval-opaque-qa/reranker-on/scripts/fastkill.sh
 docs/benchmarks/2026-09-29-longmemeval-opaque-qa/reranker-on/scripts/run-r.sh
 docs/benchmarks/2026-09-29-longmemeval-opaque-qa/reranker-on/scripts/watchdog-r.sh
@@ -319,6 +320,10 @@ docs/benchmarks/2026-10-06-oss-memory-shootout/results/temporal-graph-recipe-loc
 docs/benchmarks/2026-10-06-oss-memory-shootout/results/temporal-graph-recipe-locomo-r2/temporal-graph-recipe-locomo-r2-a1-a217baf6/arms/
 docs/benchmarks/2026-10-06-oss-memory-shootout/results/temporal-graph-recipe-locomo-r2/temporal-graph-recipe-locomo-r2-a1-a217baf6/lease-summary.json
 docs/benchmarks/2026-10-06-oss-memory-shootout/results/temporal-graph-recipe-locomo-r2/temporal-graph-recipe-locomo-r2-a1-a217baf6/receipt.json
+docs/benchmarks/2026-10-06-scoreboard/campaign/q1-scoreboard-public-v2.json
+docs/benchmarks/2026-10-06-scoreboard/campaign/q1-scoreboard-public-v3-m.json
+docs/benchmarks/2026-10-06-scoreboard/campaign/q1-scoreboard-public-v3-s2.json
+docs/benchmarks/2026-10-06-scoreboard/campaign/q1-scoreboard-sealed.json
 docs/benchmarks/2026-10-06-scoreboard/power.json
 docs/benchmarks/2026-10-06-scoreboard/publication.json
 docs/benchmarks/2026-10-07-longmemeval-w10a-current-pin/arms/w10a-sonnet55-notes/rows.ndjson
