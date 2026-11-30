@@ -56,13 +56,15 @@ describe('people-round-trip scorer', () => {
   });
 
   test('owner edits are expected to survive: kept is clean, lost is counted, and their page is not scored', () => {
-    const edits = { added: { timeline: ['t-owner'], tags: ['advisor'] }, ignore_pages: ['people/a'] };
+    const edits = { added: { timeline: ['t-owner'], tags: ['advisor'] }, ignore_page_fields: { 'people/a': ['timeline'] } };
     const kept = snap({ ...BASE.rows, pages: ['people/a\t{"title":"A","timeline":"t-owner"}', 'companies/c\t{"title":"C"}'], timeline: ['t1', 't-owner'], tags: ['vip', 'advisor'] });
     const ok = compareSnapshots(BASE, kept, edits);
     expect([ok.owner_edits_lost, ok.missing.timeline, ok.added.timeline, ok.pages_changed]).toEqual([[], [], [], []]);
     const lost = compareSnapshots(BASE, snap({ ...BASE.rows, tags: ['vip', 'advisor'] }), edits);
     expect(lost.owner_edits_lost).toEqual(['timeline: t-owner']);
     expect(lost.missing.timeline).toEqual([]);
+    const retitled = snap({ ...kept.rows, pages: ['people/a\t{"title":"Someone else","timeline":"t-owner"}', 'companies/c\t{"title":"C"}'] });
+    expect(compareSnapshots(BASE, retitled, edits).pages_changed).toEqual(['people/a']);
   });
 });
 

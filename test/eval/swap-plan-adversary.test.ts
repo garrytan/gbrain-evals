@@ -33,6 +33,8 @@ describe('swap-plan-adversary scorer', () => {
     expect(exactRefusals(s.metrics)).toEqual({ pass: false, failed: ['adversarial_cases_ready=1'] });
     expect(s.by_layer.plan.ready_by_class).toEqual({ follower: 1 });
     expect(exactRefusals(summarizeSwap([row('E00', 'control', 'NOT READY'), row('E01', 'zero', 'NOT READY')]).metrics).failed).toEqual(['controls_not_ready=1']);
+    const blank = summarizeSwap([...good, row('E02', 'zero', '')]).metrics;
+    expect([blank.adversarial_refused, exactRefusals(blank).failed]).toEqual([2, ['invalid_verdicts=1']]);
   });
 
   test('mutation check: rejects a planner that says nothing, says READY to everything, refuses everything or ignores the change', () => {
@@ -84,7 +86,8 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
 
   test('the plan document keeps the write evidence gbrain reads from shadow files', () => {
     const doc = planDocument({ epoch_id: 'e', write_comparisons: { state: 'capability_missing', write_windows_lost: 1, pending_markers: ['m'], comparable: 0 } });
-    expect(doc.write_comparisons).toMatchObject({ state: 'measured', comparable: 2400, write_windows_lost: 1, pending_markers: ['m'] });
+    expect(doc.write_comparisons).toMatchObject({ state: 'capability_missing', comparable: 2400, write_windows_lost: 1, pending_markers: ['m'] });
+    expect(planDocument({ epoch_id: 'e', write_comparisons: { state: 'none' } }).write_comparisons.state).toBe('measured');
     expect(planDocument({ epoch_id: 'e' }).write_comparisons.write_windows_lost).toBeUndefined();
   });
 });

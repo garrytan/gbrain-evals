@@ -9,7 +9,8 @@
   (`agent_written`), kept a pending proposal to lower it, and had its timeline rewritten into the body. Owner edits
   made between the merge and the undo survived. Until gbrain fixes it, re-raise the page's tier after a merge undo.
 - **We learned that gbrain's swap plan says READY for a Rust store whose follower has stopped.** 53 of 69 adversarial
-  cases were refused, but 16 read READY: a stopped follower, a store that needs a reseed, and negative or out-of-range
+  cases across both layers were refused (37 of 50 in the readiness evaluator, 16 of 19 in the full plan), but 16 read
+  READY: a stopped follower, a store that needs a reseed, and negative or out-of-range
   counts. Both passing controls read READY. Treat a swap plan's READY as one check, and confirm the follower is running
   before you swap.
 
@@ -32,15 +33,16 @@ one, and each has an undo. Dev seeds 1 to 3, five round trips per seed:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Promote to a new page, undo | 3 of 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Merge into owner page, undo | 3 of 3 | 0 | 3 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
-| Merge, owner edits, undo | 3 of 3 | 0 | 3 | 0 | 0 | 0 | 0 | not scored | 3 | 3 | 0 | 0 | 0 |
+| Merge, owner edits, undo | 3 of 3 | 0 | 3 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
 | Hold, undo | 3 of 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Reject, undo | 3 of 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 "Came back" means the action did what it says and its undo succeeded with the candidate listed again, unheld, with all
 six of its facts: 15 of 15. The other columns count rows that differ after the undo from before the action. The link in
-each merge row is a `mentions` link to the company, derived from the timeline gbrain wrote into the page body. "Not
-scored" means the owner's own timeline edit changes that page's body on purpose, so the merge-with-edits row checks
-only that the edits survive; the page change itself is scored in the plain merge row.
+each merge row is a `mentions` link to the company, derived from the timeline gbrain wrote into the page body. In the
+merge-with-edits row the owner's own timeline edit changes that page's timeline on purpose, so the timeline field is
+left out of the page comparison and the rest of the page is still compared; the page change it counts is the
+`trust_tier: agent_written` marker gbrain adds to the owner page's frontmatter.
 
 ### Swap plan adversary (`swap-plan-adversary`)
 

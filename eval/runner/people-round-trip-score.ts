@@ -29,8 +29,8 @@ export interface Snapshot {
 export interface Expected {
   /** Rows the scenario adds on purpose between the action and the undo (owner edits). */
   added?: Partial<Record<Family, string[]>>;
-  /** Page slugs whose content the scenario's own edits change, so their page rows are not scored here. */
-  ignore_pages?: string[];
+  /** Page fields the scenario's own edits change on purpose, by slug; the rest of that page is still compared. */
+  ignore_page_fields?: Record<string, string[]>;
 }
 
 export interface Comparison {
@@ -65,7 +65,21 @@ function tagSourceChanges(before: readonly string[], after: readonly string[]): 
 const empty = (): Record<Family, string[]> => Object.fromEntries(FAMILIES.map(f => [f, [] as string[]])) as Record<Family, string[]>;
 const slugOf = (pageRow: string) => pageRow.split('\t', 1)[0]!;
 
+/** A page row with the fields a scenario changes on purpose left out. */
+function withoutFields(pageRow: string, ignore: Record<string, string[]>): string {
+  const slug = slugOf(pageRow), drop = ignore[slug];
+  if (!drop) return pageRow;
+  const content = JSON.parse(pageRow.slice(slug.length + 1)) as Record<string, unknown>;
+  for (const f of drop) delete content[f];
+  return `${slug}\t${JSON.stringify(content)}`;
+}
+
 export function compareSnapshots(before: Snapshot, after: Snapshot, expected: Expected = {}): Comparison {
+  const ignore = expected.ignore_page_fields ?? {};
+  if (Object.keys(ignore).length) {
+    before = { ...before, rows: { ...before.rows, pages: before.rows.pages.map(r => withoutFields(r, ignore)) } };
+    after = { ...after, rows: { ...after.rows, pages: after.rows.pages.map(r => withoutFields(r, ignore)) } };
+  }
   const missing = empty(), added = empty();
   const owner_edits_lost: string[] = [];
   for (const f of FAMILIES) {
@@ -75,8 +89,7 @@ export function compareSnapshots(before: Snapshot, after: Snapshot, expected: Ex
     owner_edits_lost.push(...multisetMinus(want, after.rows[f]).map(r => `${f}: ${r}`));
     added[f] = multisetMinus(after.rows[f], target);
   }
-  const ignore = new Set(expected.ignore_pages ?? []);
-  const pages_changed = [...new Set([...missing.pages, ...added.pages].map(slugOf))].filter(s => !ignore.has(s)).sort();
+  const pages_changed = [...new Set([...missing.pages, ...added.pages].map(slugOf))].sort();
   const trust_tier_lowered = Object.entries(before.tiers)
     .filter(([slug, t]) => after.tiers[slug] !== undefined && after.tiers[slug]!.rank < t.rank)
     .map(([slug, t]) => `${slug}: ${t.name} -> ${after.tiers[slug]!.name}`).sort();

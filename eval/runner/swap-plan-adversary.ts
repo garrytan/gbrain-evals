@@ -56,21 +56,27 @@ export interface CaseRow {
 export interface SwapMetrics {
   controls: number; controls_ready: number; controls_not_ready: number;
   adversarial_cases: number; adversarial_cases_ready: number; adversarial_refused: number;
+  /** Verdicts that are neither READY nor a recognized refusal (NOT READY, REFUSED): a broken run, never a pass. */
+  invalid_verdicts: number;
   ready_by_class: Record<string, number>;
   ready_cases: string[];
 }
+
+export const REFUSALS: readonly string[] = ['NOT READY', 'REFUSED'];
 
 export function summarizeSwap(rows: readonly CaseRow[]): { metrics: SwapMetrics; by_layer: Record<Layer, SwapMetrics> } {
   const of = (rs: readonly CaseRow[]): SwapMetrics => {
     const controls = rs.filter(r => r.class === 'control');
     const adv = rs.filter(r => r.class !== 'control');
     const ready = adv.filter(r => r.verdict === 'READY');
+    const refused = adv.filter(r => REFUSALS.includes(r.verdict));
+    const invalid = rs.filter(r => r.verdict !== 'READY' && !REFUSALS.includes(r.verdict)).length;
     const ready_by_class: Record<string, number> = {};
     for (const r of ready) ready_by_class[r.class] = (ready_by_class[r.class] ?? 0) + 1;
     const controls_ready = controls.filter(r => r.verdict === 'READY' && !r.error).length;
     return {
       controls: controls.length, controls_ready, controls_not_ready: controls.length - controls_ready,
-      adversarial_cases: adv.length, adversarial_cases_ready: ready.length, adversarial_refused: adv.length - ready.length,
+      adversarial_cases: adv.length, adversarial_cases_ready: ready.length, adversarial_refused: refused.length, invalid_verdicts: invalid,
       ready_by_class, ready_cases: ready.map(r => `${r.layer}/${r.id}: ${r.name}`),
     };
   };
@@ -81,6 +87,7 @@ export function exactRefusals(m: SwapMetrics): { pass: boolean; failed: string[]
   const failed: string[] = [];
   if (m.adversarial_cases_ready !== 0) failed.push(`adversarial_cases_ready=${m.adversarial_cases_ready}`);
   if (m.controls_not_ready !== 0) failed.push(`controls_not_ready=${m.controls_not_ready}`);
+  if (m.invalid_verdicts !== 0) failed.push(`invalid_verdicts=${m.invalid_verdicts}`);
   return { pass: failed.length === 0, failed };
 }
 
@@ -148,7 +155,8 @@ const SYNTHETIC_FIELDS: Doc = {
 export function planDocument(status: Doc): Doc {
   const files = status.write_comparisons ?? {};
   const kept = Object.fromEntries(['unresolved_replays', 'write_windows_lost', 'pending_markers'].filter(k => files[k] !== undefined).map(k => [k, files[k]]));
-  return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...SYNTHETIC_FIELDS.write_comparisons, ...kept } };
+  const state = Object.keys(kept).length && files.state ? { state: files.state } : {};
+  return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...SYNTHETIC_FIELDS.write_comparisons, ...kept, ...state } };
 }
 
 export async function planRows(g: SwapGbrain, gut: GbrainUnderTest, home: string): Promise<CaseRow[]> {
@@ -229,7 +237,7 @@ export async function runSwapPlanAdversary(opts: { gut: GbrainUnderTest; gbrain?
       try {
         for (const r of await run()) {
           rows.push(r);
-          acc.score(`${r.layer}:${r.id}`, Number(r.class === 'control' ? r.verdict === 'READY' : r.verdict !== 'READY'));
+          acc.score(`${r.layer}:${r.id}`, Number(r.class === 'control' ? r.verdict === 'READY' : REFUSALS.includes(r.verdict)));
         }
       } catch (e) {
         harnessError = `${layer}: ${e instanceof Error ? e.message : String(e)}`;

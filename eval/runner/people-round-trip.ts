@@ -198,6 +198,7 @@ const listed = async (b: Brain) => new Map((await b.g.listCandidates(b.engine, S
 /** What a world-scoped remote reader over stdio sees for a tool call, as text. */
 async function remoteText(b: Brain, name: string, params: Row): Promise<string> {
   const r = await quiet(() => b.g.dispatchToolCall(b.engine, name, params, { remote: true, transport: 'stdio', sourceId: SRC, takesHoldersAllowList: ['world'] }));
+  if (r.isError && name === 'search') throw new Error(`privacy probe: remote search failed, so a leak could not be ruled out: ${r.content.map(c => c.text ?? '').join(' ').slice(0, 200)}`);
   return r.isError ? '' : r.content.map(c => c.text ?? '').join('\n');
 }
 
@@ -255,7 +256,7 @@ export async function roundTrip(b: Brain, s: PrScenario, baselineLeaks: readonly
       const preview = await b.g.promote(b.ctx, { ...opts, dryRun: true });
       if (preview.plan?.blocked) throw new Error(`promote preview blocked: ${JSON.stringify(preview.plan.blocked)}`);
       const done = await quiet(() => b.g.promote(b.ctx, { ...opts, expect: preview.digest }));
-      const target = s.into ?? (await b.engine.executeRaw<{ entity_slug: string }>('SELECT entity_slug FROM facts WHERE source_id = $1 AND fact = $2', [SRC, cand.facts[0]!.text]))[0]?.entity_slug ?? null;
+      const target = s.into ?? (await b.engine.executeRaw<{ entity_slug: string }>("SELECT entity_slug FROM facts WHERE source_id = $1 AND fact = $2 AND expired_at IS NULL AND superseded_by IS NULL AND entity_slug LIKE 'people/%' ORDER BY id", [SRC, cand.facts[0]!.text]))[0]?.entity_slug ?? null;
       row.detail.push(`promote: ${done.status} page=${done.page} moved=${done.moved.length} target=${target}`);
       const gone = !(await listed(b)).has(s.candidate);
       row.forward_ok = done.status === 'promoted' && done.moved.length === cand.facts.length && gone && typeof target === 'string' && target.startsWith('people/');
@@ -282,7 +283,7 @@ export async function roundTrip(b: Brain, s: PrScenario, baselineLeaks: readonly
           timeline: [line({ slug: s.into, date: s.edits.timeline.date, source: 'owner', summary: s.edits.timeline.summary, detail: '' }, ['slug', 'date', 'source', 'summary', 'detail'])],
           tags: [line({ slug: s.into, tag: s.edits.tag }, ['slug', 'tag'])],
         };
-        expected.ignore_pages = [s.into];
+        expected.ignore_page_fields = { [s.into]: ['timeline'] };
       }
       if (!done.receipt_id) throw new Error('promote returned no receipt id, so it cannot be undone');
       undo = async () => {
@@ -296,6 +297,7 @@ export async function roundTrip(b: Brain, s: PrScenario, baselineLeaks: readonly
       const now = (await listed(b)).get(s.candidate);
       row.forward_ok = verdict === 'mixed_name' ? now?.held === true : now === undefined;
       row.detail.push(`${verdict}: store=${d.store} git_export=${d.git_export} listed=${now ? (now.held ? 'held' : 'unheld') : 'no'}`);
+      row.privacy_leaks.push(...fresh(await canariesSeen(b, canaries)).map(k => `${s.id}: remote search finds canary ${k} while the ${verdict} is in place`));
       if (d.git_export !== 'never') row.privacy_leaks.push(`${s.id}: a ${verdict} built on private chat facts is marked git_export=${d.git_export}, so a repository export can commit it`);
       undo = async () => {
         const f = await quiet(() => b.g.forgetDecisions(b.engine, [d.decision_id], `people-round-trip ${s.id}`));
