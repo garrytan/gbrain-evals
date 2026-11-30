@@ -22,6 +22,12 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request cancels that pull request's older run. Each push
+# to main gets its own group, so every main commit keeps its run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # One copy of the repository's git objects for every job (GST-1253). The tip
   # tree is about 1.3 GB packed, nearly all of it receipts under docs/benchmarks/,
