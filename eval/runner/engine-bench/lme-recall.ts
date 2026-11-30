@@ -727,7 +727,7 @@ export async function runLmeRecall(o: RunLmeRecallOptions): Promise<LmeRecallRec
   })]));
   const prior = o.ndjsonPath ? readLmeRows(o.ndjsonPath) : [];
   const sameConfig = (r: QuestionRow) => r.run_config_hash === hashes[r.engine] && (r.engine !== 'rust' || r.multi_user === rustMultiUser);
-  const stale = prior.filter(r => r.error === undefined && r.engine in hashes && !sameConfig(r));
+  const stale = prior.filter(r => (r.error === undefined || stickyError(r)) && r.engine in hashes && !sameConfig(r));
   if (stale.length > 0) {
     throw new Error('NDJSON ' + o.ndjsonPath + ' already holds ' + stale.length + ' clean row(s) for ' + [...new Set(stale.map(r => r.engine))].join(', ')
       + ' from a different run configuration; resuming would mix configurations. Use a fresh --ndjson path.');
@@ -849,6 +849,7 @@ export function aggregateLmeRows(paths: readonly string[]): RowsSummary & {
   run_config_hashes: Partial<Record<EvalEngineKind, string>>; engine_modes: Array<EngineMode | { engine: 'rust' }>; arms: LmeArm[]; rows: QuestionRow[];
 } {
   const byKey = new Map<string, QuestionRow>();
+  const rustModeSet = new Set<boolean | undefined>();
   const attestations: Array<Attestation & { ndjson: string }> = [];
   const unattested: string[] = [];
   const builds = new Map<string, ReturnType<typeof readLmeStream>['builds'][number]>();
@@ -858,6 +859,7 @@ export function aggregateLmeRows(paths: readonly string[]): RowsSummary & {
     for (const b of stream.builds) builds.set(JSON.stringify(b.gbrain && b.dataset ? { commit: b.gbrain.overlay?.commit ?? null, dirty: b.gbrain.overlay?.checkout_dirty ?? null, addon: b.gbrain.rust_addon?.sha256 ?? null, target: b.gbrain.rust_addon?.target ?? null, dataset: b.dataset.sha256 } : null), b);
     attestations.push(...stream.attestations.map(a => ({ ndjson: path, ...a })));
     for (const r of stream.rows) {
+      if (r.engine === 'rust') rustModeSet.add(r.multi_user);
       const prev = byKey.get(rowKey(r));
       if (!prev || (!stickyError(prev) && (r.error === undefined || prev.error !== undefined || stickyError(r)))) byKey.set(rowKey(r), r);
     }
@@ -871,7 +873,7 @@ export function aggregateLmeRows(paths: readonly string[]): RowsSummary & {
   }
   if (attestations.length > 0 && unattested.length > 0) throw new Error('counted and dev shards are mixed: ' + unattested.join(', ') + ' carries no preregistration attestation.');
   const ran = EVAL_ENGINES.filter(k => k in hashes);
-  const rustModes = [...new Set(rows.filter(r => r.engine === 'rust').map(r => r.multi_user))];
+  const rustModes = [...rustModeSet];
   const engine_modes = ran.map(k => k !== 'rust' ? engineMode(k) : rustModes.length === 1 && typeof rustModes[0] === 'boolean' ? { engine: 'rust' as const, multi_user: rustModes[0] } : { engine: 'rust' as const });
   const arms = LME_ARMS.filter(a => rows.some(r => r.arms[a]));
   const counted = attestations.length > 0;

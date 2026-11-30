@@ -431,6 +431,7 @@ describe('sharding and NDJSON resume', () => {
       expect(on.run_config_hashes.pglite).toBe(off.run_config_hashes.pglite);
       expect(aggregateLmeRows([multi]).engine_modes).toEqual(on.engine_modes);
       expect(aggregateLmeRows([single]).engine_modes).toEqual(off.engine_modes);
+      expect(() => requireEngineModes(aggregateLmeRows([single, multi]))).toThrow(/whether Rust ran in multi-user mode/);
       const unrecorded = nd('rust-mode-unrecorded.ndjson');
       writeFileSync(unrecorded, off.rows.map(({ multi_user: _, ...r }) => JSON.stringify(r)).join('\n') + '\n');
       expect(() => requireEngineModes(aggregateLmeRows([unrecorded]))).toThrow(/whether Rust ran in multi-user mode/);

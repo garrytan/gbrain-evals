@@ -40,7 +40,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { EVAL_ENGINE_REFUSED_EXIT, EVAL_ENGINES, RUST_ADDON_SHA256_ENV, RUST_REFUSALS_FILE_ENV, engineMode, engineModesProblem, requireEngineModes, rustAddonIdentity, type EngineMode, type EvalEngineKind, type RustRefusalSite } from '../eval-engine.ts';
+import { EVAL_ENGINE_REFUSED_EXIT, EVAL_ENGINES, RUST_ADDON_SHA256_ENV, RUST_REFUSALS_FILE_ENV, engineMode, engineModesProblem, requireEngineModes, rustAddonIdentity, rustMultiUserEnv, type EngineMode, type EvalEngineKind, type RustRefusalSite } from '../eval-engine.ts';
 import { gbrainSpecFrom, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { writeScrubbedJson } from '../receipt.ts';
 import { clusteredPairedDelta } from '../stats/paired.ts';
@@ -343,7 +343,7 @@ function belowEither(id: string, measured: Record<string, Measured | null>, keys
 }
 
 export function judgeSuite(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): GateSuiteFile {
-  return { ...judgeRuns(s, runs, o, besideRuns), engine_modes: suiteEngineModes(runs) };
+  return { ...judgeRuns(s, runs, o, besideRuns), engine_modes: suiteEngineModes(runs, besideRuns) };
 }
 
 function judgeRuns(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): Omit<GateSuiteFile, 'engine_modes'> {
@@ -526,9 +526,19 @@ function runChild(args: string[], env: Record<string, string>, logPath: string):
   });
 }
 
-/** The engines a suite's runs used, from each run's exit record. A Rust run recorded before exit records carried its mode lists none, so emit refuses it. */
-export function suiteEngineModes(runs: Record<EvalEngineKind, Pick<EngineRun, 'exit'>>): Array<EngineMode | { engine: 'rust' }> {
-  return EVAL_ENGINES.flatMap(k => runs[k].exit ? [runs[k].exit!.engine_mode ?? (k === 'rust' ? { engine: 'rust' as const } : { engine: k })] : []);
+/**
+ * The engines a suite's runs and side runs used: every engine with an exit record or a receipt. Rust's mode comes from
+ * its exit records; one with no exit record or no mode, or runs that disagree, leave Rust unrecorded, so emit refuses.
+ */
+type ModeRun = Partial<Pick<EngineRun, 'exit' | 'receipt'>>;
+export function suiteEngineModes(runs: Record<EvalEngineKind, ModeRun>, besideRuns?: Record<EvalEngineKind, ModeRun>): Array<EngineMode | { engine: 'rust' }> {
+  return EVAL_ENGINES.flatMap((k): Array<EngineMode | { engine: 'rust' }> => {
+    const ran = [runs[k], besideRuns?.[k]].filter(r => r && (r.exit || r.receipt));
+    if (!ran.length) return [];
+    if (k !== 'rust') return [{ engine: k }];
+    const seen = [...new Set(ran.map(r => { const m = r!.exit?.engine_mode; return m?.engine === 'rust' ? m.multi_user : undefined; }))];
+    return [seen.length === 1 && typeof seen[0] === 'boolean' ? { engine: 'rust' as const, multi_user: seen[0] } : { engine: 'rust' as const }];
+  });
 }
 
 /** The addon's target: what its loader reports, else the target its file name carries (gbrain_engine.<target>.node), since a crashing addon may not load. */
@@ -568,7 +578,7 @@ async function run(argv: readonly string[]): Promise<void> {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true });
       const env0 = job.live ? { ...Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)), GBRAIN_EVAL_ENGINE: kind, ...(pg ? { LIFECYCLE_PG_URL: pg } : {}) } : runnerEnv(kind, pg);
-      const env = { ...env0, [RUST_REFUSALS_FILE_ENV]: join(dir, REFUSAL_SITES) };
+      const env = { ...env0, ...rustMultiUserEnv(), [RUST_REFUSALS_FILE_ENV]: join(dir, REFUSAL_SITES) };
       const args = [job.script, '--gbrain', spec, ...job.args({ paid: job.live, cacheFile: job.live ? join(cacheDir, `${job.category}.sqlite`) : undefined, fillsCache: kind === 'pglite', budget })];
       const canonical = join(REPO, 'eval/reports', job.category, 'receipt.json');
       if (job.canonical) rmSync(canonical, { force: true });
@@ -589,6 +599,7 @@ function emit(argv: readonly string[]): void {
   if (!out) throw new Error('emit needs --out <dir>');
   const load = (category: string) => Object.fromEntries(EVAL_ENGINES.map(k => [k, loadRun(category, k)])) as Record<EvalEngineKind, EngineRun>;
   const judged = selectSuites(argv).map(s => ({ s, file: judgeSuite(s, load(s.category), { counted: argv.includes('--counted') }, s.beside ? load(s.beside.category) : undefined) }));
+  for (const { file } of judged) requireEngineModes(file);
   mkdirSync(out, { recursive: true });
   for (const { s, file } of judged) {
     const path = join(out, `${s.id.replace(/\//g, '__')}.json`);

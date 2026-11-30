@@ -77,9 +77,14 @@ export function rustMultiUser(env: Record<string, string | undefined> = process.
   return env[RUST_MULTI_USER_ENV] === '1';
 }
 
-/** What a gbrain child built from nothing needs to open the same Rust engine as this process: the addon and, when on, multi-user mode. */
-export function rustEngineEnv(env: Record<string, string | undefined> = process.env): { GBRAIN_RUST_ENGINE_ADDON?: string; GBRAIN_RUST_CONCURRENT_WRITES?: '1' } {
-  return { ...rustAddonEnv(env), ...(rustMultiUser(env) ? { [RUST_MULTI_USER_ENV]: '1' as const } : {}) };
+/** The multi-user switch spelled out for a child, "0" when off, so a .env file the child's Bun loads cannot turn it on behind the recorded mode. */
+export function rustMultiUserEnv(env: Record<string, string | undefined> = process.env): { GBRAIN_RUST_CONCURRENT_WRITES: '1' | '0' } {
+  return { [RUST_MULTI_USER_ENV]: rustMultiUser(env) ? '1' : '0' };
+}
+
+/** What a gbrain child built from nothing needs to open the same Rust engine as this process: the addon and the multi-user switch. */
+export function rustEngineEnv(env: Record<string, string | undefined> = process.env): { GBRAIN_RUST_ENGINE_ADDON?: string; GBRAIN_RUST_CONCURRENT_WRITES: '1' | '0' } {
+  return { ...rustAddonEnv(env), ...rustMultiUserEnv(env) };
 }
 
 /** One engine a result ran, and for Rust whether multi-user mode was on. Every engine-bench result JSON lists these as engine_modes. */

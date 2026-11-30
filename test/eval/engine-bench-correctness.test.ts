@@ -137,7 +137,7 @@ describe('rustStageVerdict', () => {
 describe('runnerEnv', () => {
   test('drops provider keys and sets the engine and the shared Postgres URL', () => {
     const env = runnerEnv('rust', 'postgres://u@h:1/postgres', { PATH: '/bin', ZZ_FAKE_API_KEY: 'not-a-key', GBRAIN_EVAL_ENGINE: 'pglite' });
-    expect(env).toEqual({ PATH: '/bin', GBRAIN_EVAL_ENGINE: 'rust', LIFECYCLE_PG_URL: 'postgres://u@h:1/postgres', N14_PG_ADMIN_URL: 'postgres://u@h:1/postgres' });
+    expect(env).toEqual({ PATH: '/bin', GBRAIN_EVAL_ENGINE: 'rust', GBRAIN_RUST_CONCURRENT_WRITES: '0', LIFECYCLE_PG_URL: 'postgres://u@h:1/postgres', N14_PG_ADMIN_URL: 'postgres://u@h:1/postgres' });
   });
 });
 

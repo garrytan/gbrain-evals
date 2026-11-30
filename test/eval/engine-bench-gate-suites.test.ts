@@ -301,7 +301,7 @@ describe('gate-suite runs', () => {
     const gates = buildEvalGates([{ role: 'suite', path: 'cat10.json', json: file, sha256: 'x' }], opts);
     expect(gates.status).toBe('FINAL');
     expect(gates.rust_addon_sha256).toBe(addon.sha256);
-    expect(gates.engine_modes).toEqual([{ engine: 'rust', multi_user: false }]);
+    expect(gates.engine_modes).toEqual([{ engine: 'pglite' }, { engine: 'postgres' }, { engine: 'rust', multi_user: false }]);
     expect(gates.gates.E1.verdict).toBe('FAIL');
     expect(gates.gates.E1.rows.find(x => x.id === 'cat10')).toMatchObject({ verdict: 'FAIL' });
     const reports = mkdtempSync(join(tmpdir(), 'gate-exit-addon-'));

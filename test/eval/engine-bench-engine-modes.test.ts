@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { engineMode, engineModes, engineModesProblem, requireEngineModes, rustEngineEnv } from '../../eval/runner/eval-engine.ts';
+import { runnerEnv } from '../../eval/runner/engine-bench/correctness.ts';
 import { buildEvalGates, type EvalGatesInput } from '../../eval/runner/engine-bench/eval-gates.ts';
 import { suiteEngineModes } from '../../eval/runner/engine-bench/gate-suites.ts';
 import { childEnv, PAIRED_OPS } from '../../eval/runner/engine-bench/perf.ts';
@@ -33,11 +34,13 @@ describe('engine modes', () => {
 
   test('gbrain children built from nothing get the multi-user switch, so the mode a result records is the mode the engine opened in', () => {
     expect(rustEngineEnv({ ...ON, OPENAI_API_KEY: 'k' })).toEqual(ON);
-    expect(rustEngineEnv({ GBRAIN_RUST_CONCURRENT_WRITES: 'true' })).toEqual({});
+    expect(rustEngineEnv({ GBRAIN_RUST_CONCURRENT_WRITES: 'true' })).toEqual({ GBRAIN_RUST_CONCURRENT_WRITES: '0' });
     const env = childEnv('/h', { PATH: '/bin', ...ON, GBRAIN_RUST_ENGINE_ADDON: '/a/x.node', OPENAI_API_KEY: 'k' });
     expect(env).toMatchObject({ HOME: '/h', ...ON, GBRAIN_RUST_ENGINE_ADDON: '/a/x.node' });
     expect('OPENAI_API_KEY' in env).toBe(false);
-    expect('GBRAIN_RUST_CONCURRENT_WRITES' in childEnv('/h', { PATH: '/bin' })).toBe(false);
+    expect(childEnv('/h', { PATH: '/bin' }).GBRAIN_RUST_CONCURRENT_WRITES).toBe('0');
+    expect(runnerEnv('rust', undefined, { PATH: '/bin' }).GBRAIN_RUST_CONCURRENT_WRITES).toBe('0');
+    expect(runnerEnv('rust', undefined, { PATH: '/bin', ...ON }).GBRAIN_RUST_CONCURRENT_WRITES).toBe('1');
   });
 
   test('a gate-suite file takes each engine\'s mode from the run\'s exit record, and leaves Rust unrecorded for an exit written before modes were', () => {
@@ -46,6 +49,12 @@ describe('engine modes', () => {
     const old = { engine_modes: suiteEngineModes({ pglite: exit(), postgres: exit(), rust: exit() }) };
     expect(old.engine_modes).toEqual([{ engine: 'pglite' }, { engine: 'postgres' }, { engine: 'rust' }]);
     expect(() => requireEngineModes(old)).toThrow(/whether Rust ran in multi-user mode/);
+    const receiptOnly = { exit: null, receipt: { engine: 'rust' } as never };
+    expect(suiteEngineModes({ pglite: exit({ engine: 'pglite' }), postgres: exit({ engine: 'postgres' }), rust: receiptOnly })).toEqual([{ engine: 'pglite' }, { engine: 'postgres' }, { engine: 'rust' }]);
+    const on = exit({ engine: 'rust', multi_user: true }), off = exit({ engine: 'rust', multi_user: false });
+    const none = { exit: null };
+    expect(suiteEngineModes({ pglite: none, postgres: none, rust: on }, { pglite: none, postgres: none, rust: off })).toEqual([{ engine: 'rust' }]);
+    expect(suiteEngineModes({ pglite: none, postgres: none, rust: on }, { pglite: none, postgres: none, rust: on })).toEqual([{ engine: 'rust', multi_user: true }]);
   });
 
   test('an eval-gates file carries its stage receipts\' engine modes, and refuses receipts that lack them or disagree on Rust\'s mode', () => {
