@@ -15,7 +15,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'qa-cache-upstream-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 describe('qa cache split by upstream', () => {
-  test('paid only when no chat base URL is overridden; keyless for a keyless upstream; otherwise a folder per upstream', () => {
+  test('paid only when no chat base URL is overridden; keyless for a keyless upstream; otherwise a folder per upstream, so a run through an unidentified --provider-proxy never reads or writes paid/', () => {
     const root = { GBRAIN_EVALS_QA_CACHE: '/c' };
     expect(runnerQaCacheRoot(root)).toBe('/c/paid');
     expect(runnerQaCacheRoot({ ...root, SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:1' })).toBe('/c/keyless');
@@ -26,6 +26,9 @@ describe('qa cache split by upstream', () => {
     expect(runnerQaCacheRoot({ ...root, PARTICLE_BASE_URL: 'http://127.0.0.1:9/v1' })).toMatch(/upstream-/);
     expect(CHAT_UPSTREAM_ENV).toEqual(expect.arrayContaining(['ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'PARTICLE_BASE_URL']));
     expect(chatUpstream({ OPENAI_BASE_URL: '' })).toBe('paid');
+    const proxied = { ...root, OPENAI_BASE_URL: 'http://127.0.0.1:4001/harness/openai/v1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:4001/harness/anthropic' };
+    expect(runnerQaCacheRoot(proxied)).not.toBe('/c/paid');
+    expect(runnerQaCacheRoot({ ...proxied, SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:9' })).toBe('/c/keyless');
   });
 
   test('q1 cells keep their folders: own --out for custody, CS1 or a keyless upstream, else keyless/ or paid/ under the shared root', () => {
@@ -62,8 +65,6 @@ describe('qa cache split by upstream', () => {
       expect(src).not.toContain("join(homedir(), '.cache', 'gbrain-evals', 'qa-cache')");
     }
     const systems = readFileSync(new URL('../../eval/runner/memory-qa/run-systems.ts', import.meta.url), 'utf8');
-    expect(systems).toContain('runnerQaCacheRoot(upstreamEnv)');
-    expect(systems.indexOf('const upstreamEnv = { ...process.env };')).toBeGreaterThan(0);
-    expect(systems.indexOf('const upstreamEnv = { ...process.env };')).toBeLessThan(systems.indexOf('process.env.OPENAI_BASE_URL = `${a.providerProxy}'));
+    expect(systems.indexOf('runnerQaCacheRoot()')).toBeGreaterThan(systems.indexOf('process.env.OPENAI_BASE_URL = `${a.providerProxy}'));
   });
 });

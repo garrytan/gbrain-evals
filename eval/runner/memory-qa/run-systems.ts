@@ -529,9 +529,6 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   let paid: { run: BudgetRun; guard: PaidRequestGuard } | null = null;
   let cache: EmbeddingCache | null = null;
   const provider = a.embeddingModel.split(':')[0];
-  // The chat cache follows the proxy's upstream, not the proxy's own (ephemeral) port: the environment before the override
-  // carries SHOOTOUT_KEYLESS_UPSTREAM exactly when the proxy serves a keyless upstream.
-  const upstreamEnv = { ...process.env };
   // The shootout recipe runs gbrain's own search defaults, which call paid providers (the reranker) even with hash vectors.
   if (a.providerProxy) {
     if (!/^https?:\/\/[^/]+$/.test(a.providerProxy)) throw new Error('--provider-proxy must look like http://host:port');
@@ -593,7 +590,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     : null;
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: (e: unknown, o: Record<string, unknown>) => Promise<{ answer: string; synthesis_status?: string; temporal?: { reference_date: string } }> }>(gut, 'src/core/think/index.ts')).runThink : null;
-  const chat = a.qa.mode === 'none' ? null : new ChatClient(sealed?.qaCache ?? runnerQaCacheRoot(upstreamEnv));
+  const chat = a.qa.mode === 'none' ? null : new ChatClient(sealed?.qaCache ?? runnerQaCacheRoot());
   const lastDate = (sessions: Session[]) => sessions.map(x => x.date ?? '').sort().pop() || undefined;
 
   const rerankPinned = (a.config['search.reranker.enabled'] ?? a.pins['search.reranker.enabled']) === 'true';
