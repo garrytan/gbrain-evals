@@ -234,7 +234,8 @@ export function stableLegSkip(lsRemote: string): { skip: boolean; leg: StableLeg
 /** The tags on a gbrain remote, as `git ls-remote --tags` prints them; throws when the remote can't be read. */
 export function remoteTags(remote: string): string {
   const ls = spawnSync('git', ['ls-remote', '--tags', remote], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-  if (ls.status !== 0) throw new Error(`git ls-remote --tags ${remote} failed: ${(ls.stderr || ls.error?.message || '').split('\n')[0]}`);
+  const redact = (s: string) => s.replace(/\/\/[^/@\s]*@/g, '//');
+  if (ls.status !== 0) throw new Error(`git ls-remote --tags ${redact(remote)} failed: ${redact((ls.stderr || ls.error?.message || '').split('\n')[0]!)}`);
   return ls.stdout;
 }
 

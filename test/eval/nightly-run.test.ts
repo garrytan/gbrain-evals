@@ -21,7 +21,7 @@ import { NightlyCache } from '../../eval/runner/nightly/judge-cache.ts';
 import { buildDevSet } from '../../eval/runner/nightly/select-devset.ts';
 import { keylessEnv } from '../../eval/runner/nightly/keyless.ts';
 import { harnessCause, qualifiedModel, readOutcomes, resumable, type Outcome } from '../../eval/runner/nightly/outcome.ts';
-import { main, nightCommit, parseArgs, planSuites, requirementGap, resolveRef, resolveStable, STABLE_SKIP_RELEASES, stableLegSkip } from '../../eval/runner/nightly/run.ts';
+import { main, nightCommit, parseArgs, planSuites, remoteTags, requirementGap, resolveRef, resolveStable, STABLE_SKIP_RELEASES, stableLegSkip } from '../../eval/runner/nightly/run.ts';
 import { isContentMiss, isExpectedRefusal, recordedCalls, replayItems } from '../../eval/runner/nightly/tool-contract.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -663,6 +663,14 @@ describe('a matrix night skips its stable leg when stable is within two releases
   const S = '1'.repeat(40), T = '9'.repeat(40);
   const ls = (...lines: string[]) => [`${T}\trefs/tags/stable`, `${S}\trefs/tags/stable^{}`, ...lines].join('\n');
   const tag = (sha: string, name: string) => `${sha}\trefs/tags/${name}`;
+
+  test('a failed tag read names the remote without the credential an HTTPS origin carries', () => {
+    let message = '';
+    try { remoteTags('https://nightly:sekret-token-123@127.0.0.1:9/gbrain.git'); } catch (e) { message = (e as Error).message; }
+    expect(message).toContain('git ls-remote --tags https://127.0.0.1:9/gbrain.git failed');
+    expect(message).not.toContain('sekret-token-123');
+    expect(message).not.toContain('nightly:');
+  });
 
   test('stableLegSkip counts the release tags newer than stable\'s: two or fewer skip, three run, and an untagged stable runs', () => {
     expect(STABLE_SKIP_RELEASES).toBe(2);
