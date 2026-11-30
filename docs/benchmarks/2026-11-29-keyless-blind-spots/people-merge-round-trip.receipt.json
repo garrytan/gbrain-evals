@@ -23,10 +23,10 @@
   "gbrain_pin": "github:garrytan/gbrain#3174db8e7b0ed275ae68d198d2ae5fc0ed7eea4a",
   "execution": {
     "source_tree": {
-      "sha256": "a30029208f6afaf1722bae698533b284d106f29932d9465e51be084c2a838f37",
+      "sha256": "76075f4b768c5dfc9ba0f9d1c6cb03278d6be47639f634c159b54d27d7717c8a",
       "scheme": "git-index-blob-v1",
       "files": 17999,
-      "git_head": "daf9c5ac38b8fa151e65b93f568cf3500e216393",
+      "git_head": "471ea354264bac397f80fa2ae7112747f5f5a176",
       "dirty": false
     },
     "product": {
@@ -58,8 +58,8 @@
     "world_seed_2": "89ef41b9a74a5619d0877dfa529e476f64152fce23972a4a1dff9f3ea9db850e",
     "world_seed_3": "05b08ac4e7de3fdc8663979fcc53a79901c0b16ea59960585074cb7e15b7f8d5"
   },
-  "started_at": "2026-11-30T00:05:31.908Z",
-  "finished_at": "2026-11-30T00:05:49.654Z",
+  "started_at": "2026-11-30T00:18:20.059Z",
+  "finished_at": "2026-11-30T00:18:37.157Z",
   "data": {
     "metrics": {
       "round_trips_planned": 15,
@@ -71,7 +71,7 @@
       "aliases_not_restored": 0,
       "tags_not_restored": 0,
       "decisions_not_restored": 0,
-      "pages_changed": 3,
+      "pages_changed": 6,
       "trust_tier_lowered": 6,
       "pending_proposals_left": 6,
       "orphaned_edges": 0,
@@ -129,7 +129,7 @@
         "aliases_not_restored": 0,
         "tags_not_restored": 0,
         "decisions_not_restored": 0,
-        "pages_changed": 0,
+        "pages_changed": 3,
         "trust_tier_lowered": 3,
         "pending_proposals_left": 3,
         "orphaned_edges": 0,
@@ -181,7 +181,7 @@
       "pass": false,
       "failed": [
         "links_not_restored=6",
-        "pages_changed=3",
+        "pages_changed=6",
         "trust_tier_lowered=6",
         "pending_proposals_left=6"
       ]
@@ -301,7 +301,7 @@
         "comparison": {
           "missing": {
             "pages": [
-              "people/hana-research\t{\"compiled_truth\":\"# Hana\\nLeads research at [[companies/tarnwell-studio]] (Tarnwell Studio).\",\"frontmatter\":{\"aliases\":[\"H. N.\",\"Hana N\"],\"visibility\":\"private\"},\"timeline\":\"\",\"title\":\"Hana (research lead)\",\"type\":\"person\"}"
+              "people/hana-research\t{\"compiled_truth\":\"# Hana\\nLeads research at [[companies/tarnwell-studio]] (Tarnwell Studio).\",\"frontmatter\":{\"aliases\":[\"H. N.\",\"Hana N\"],\"visibility\":\"private\"},\"title\":\"Hana (research lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [],
@@ -313,7 +313,7 @@
           },
           "added": {
             "pages": [
-              "people/hana-research\t{\"compiled_truth\":\"# Hana\\nLeads research at [[companies/tarnwell-studio]] (Tarnwell Studio).\",\"frontmatter\":{\"aliases\":[\"H. N.\",\"Hana N\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"timeline\":\"<!-- gbrain:materialized v1 8c9c0c47ad30 -->\\n- **2025-11-04** | owner — First met at the Tarnwell Studio offsite\\n<!-- gbrain:materialized v1 16ee11218e18 -->\\n- **2026-03-21** | owner — Agreed to advise on the research hiring plan\",\"title\":\"Hana (research lead)\",\"type\":\"person\"}"
+              "people/hana-research\t{\"compiled_truth\":\"# Hana\\nLeads research at [[companies/tarnwell-studio]] (Tarnwell Studio).\",\"frontmatter\":{\"aliases\":[\"H. N.\",\"Hana N\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"title\":\"Hana (research lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [
@@ -328,7 +328,9 @@
             ]
           },
           "owner_edits_lost": [],
-          "pages_changed": [],
+          "pages_changed": [
+            "people/hana-research"
+          ],
           "trust_tier_lowered": [
             "people/hana-research: operator_curated -> agent_written"
           ],
@@ -528,7 +530,7 @@
         "comparison": {
           "missing": {
             "pages": [
-              "people/ada-design\t{\"compiled_truth\":\"# Ada\\nLeads design at [[companies/tarnwell-robotics]] (Tarnwell Robotics).\",\"frontmatter\":{\"aliases\":[\"A. W.\",\"Ada W\"],\"visibility\":\"private\"},\"timeline\":\"\",\"title\":\"Ada (design lead)\",\"type\":\"person\"}"
+              "people/ada-design\t{\"compiled_truth\":\"# Ada\\nLeads design at [[companies/tarnwell-robotics]] (Tarnwell Robotics).\",\"frontmatter\":{\"aliases\":[\"A. W.\",\"Ada W\"],\"visibility\":\"private\"},\"title\":\"Ada (design lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [],
@@ -540,7 +542,7 @@
           },
           "added": {
             "pages": [
-              "people/ada-design\t{\"compiled_truth\":\"# Ada\\nLeads design at [[companies/tarnwell-robotics]] (Tarnwell Robotics).\",\"frontmatter\":{\"aliases\":[\"A. W.\",\"Ada W\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"timeline\":\"<!-- gbrain:materialized v1 cada7a3b9f02 -->\\n- **2025-12-24** | owner — First met at the Tarnwell Robotics offsite\\n<!-- gbrain:materialized v1 04eff44ea3e3 -->\\n- **2026-03-25** | owner — Agreed to advise on the design hiring plan\",\"title\":\"Ada (design lead)\",\"type\":\"person\"}"
+              "people/ada-design\t{\"compiled_truth\":\"# Ada\\nLeads design at [[companies/tarnwell-robotics]] (Tarnwell Robotics).\",\"frontmatter\":{\"aliases\":[\"A. W.\",\"Ada W\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"title\":\"Ada (design lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [
@@ -555,7 +557,9 @@
             ]
           },
           "owner_edits_lost": [],
-          "pages_changed": [],
+          "pages_changed": [
+            "people/ada-design"
+          ],
           "trust_tier_lowered": [
             "people/ada-design: operator_curated -> agent_written"
           ],
@@ -755,7 +759,7 @@
         "comparison": {
           "missing": {
             "pages": [
-              "people/emil-legal\t{\"compiled_truth\":\"# Emil\\nLeads legal at [[companies/calder-systems]] (Calder Systems).\",\"frontmatter\":{\"aliases\":[\"E. N.\",\"Emil N\"],\"visibility\":\"private\"},\"timeline\":\"\",\"title\":\"Emil (legal lead)\",\"type\":\"person\"}"
+              "people/emil-legal\t{\"compiled_truth\":\"# Emil\\nLeads legal at [[companies/calder-systems]] (Calder Systems).\",\"frontmatter\":{\"aliases\":[\"E. N.\",\"Emil N\"],\"visibility\":\"private\"},\"title\":\"Emil (legal lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [],
@@ -767,7 +771,7 @@
           },
           "added": {
             "pages": [
-              "people/emil-legal\t{\"compiled_truth\":\"# Emil\\nLeads legal at [[companies/calder-systems]] (Calder Systems).\",\"frontmatter\":{\"aliases\":[\"E. N.\",\"Emil N\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"timeline\":\"<!-- gbrain:materialized v1 aad1fa025ab5 -->\\n- **2025-12-23** | owner — First met at the Calder Systems offsite\\n<!-- gbrain:materialized v1 7dce8ccd7bbc -->\\n- **2026-03-29** | owner — Agreed to advise on the legal hiring plan\",\"title\":\"Emil (legal lead)\",\"type\":\"person\"}"
+              "people/emil-legal\t{\"compiled_truth\":\"# Emil\\nLeads legal at [[companies/calder-systems]] (Calder Systems).\",\"frontmatter\":{\"aliases\":[\"E. N.\",\"Emil N\"],\"trust_tier\":\"agent_written\",\"visibility\":\"private\"},\"title\":\"Emil (legal lead)\",\"type\":\"person\"}"
             ],
             "facts": [],
             "links": [
@@ -782,7 +786,9 @@
             ]
           },
           "owner_edits_lost": [],
-          "pages_changed": [],
+          "pages_changed": [
+            "people/emil-legal"
+          ],
           "trust_tier_lowered": [
             "people/emil-legal: operator_curated -> agent_written"
           ],
