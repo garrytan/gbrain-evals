@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { SQL } from 'bun';
+import { CString, dlopen, FFIType } from 'bun:ffi';
 import type { BrainEngine } from 'gbrain/engine';
 import type { EngineConfig } from 'gbrain/types';
 import { gbrainSpecFrom, importGbrain, overlaySummary, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
@@ -75,6 +76,24 @@ export const RUST_MULTI_USER_ENV = 'GBRAIN_RUST_CONCURRENT_WRITES';
 
 export function rustMultiUser(env: Record<string, string | undefined> = process.env): boolean {
   return env[RUST_MULTI_USER_ENV] === '1';
+}
+
+const libc = () => dlopen(process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6', {
+  getenv: { args: [FFIType.cstring], returns: FFIType.ptr },
+  setenv: { args: [FFIType.cstring, FFIType.cstring, FFIType.i32], returns: FFIType.i32 },
+}).symbols;
+const cstr = (s: string) => Buffer.from(`${s}\0`);
+
+/** The multi-user switch as this process's native environment holds it: what gbrain's addon reads. Bun's .env values never reach it. */
+export function nativeRustMultiUser(): boolean {
+  const p = libc().getenv(cstr(RUST_MULTI_USER_ENV));
+  return p !== null && new CString(p).toString() === '1';
+}
+
+/** Writes the switch the result records into the native environment, so an in-process Rust open runs in that mode. */
+export function syncNativeRustMultiUser(env: Record<string, string | undefined> = process.env): void {
+  libc().setenv(cstr(RUST_MULTI_USER_ENV), cstr(rustMultiUser(env) ? '1' : '0'), 1);
+  if (nativeRustMultiUser() !== rustMultiUser(env)) throw new Error(`could not set ${RUST_MULTI_USER_ENV} in the native environment, so the Rust engine's mode would not match the recorded one`);
 }
 
 /** The multi-user switch spelled out for a child, "0" when off, so a .env file the child's Bun loads cannot turn it on behind the recorded mode. */
@@ -222,6 +241,7 @@ export async function openEvalEngine(o: OpenEvalEngineOptions): Promise<EvalEngi
     throw new EvalEngineUnavailable(kind, 'rust_engine_not_in_build', `gbrain ${o.gut.version} has no Rust engine (${RUST_ENGINE_DIR} is missing), so the rust arm cannot run. Point --gbrain at a build that carries it.`);
   }
   const config = engineConfigFor(o, kind);
+  if (kind === 'rust') syncNativeRustMultiUser();
   const { constructEngine } = await importGbrain<{ constructEngine: (c: EngineConfig) => Promise<BrainEngine> }>(o.gut, 'src/core/engine-construct.ts');
   let engine: BrainEngine;
   try {

@@ -274,9 +274,10 @@ export function buildEvalGates(inputs: EvalGatesInput[], o: { provisional: boole
   if (tags.length > 1) throw new Error(`stage receipts name more than one gbrain release tag: ${tags.join(', ')}`);
   const tag = tags[0] ?? null;
   if (!o.provisional && !tag) throw new Error(`no stage receipt ran a gbrain release tag (vX.Y.Z, no -rc; saw ${[...new Set(ids.map(x => x.ref))].join(', ')}); a release candidate or branch build is --provisional`);
-  const unrecorded = stages.flatMap(i => { const p = engineModesProblem(i.json); return p ? [`${i.path} (${p})`] : []; });
-  if (unrecorded.length) throw new Error(`every stage receipt must record its engines and whether Rust ran in multi-user mode; not in ${unrecorded.join(', ')}`);
-  const recorded = stages.flatMap(i => (i.json.engine_modes as EngineMode[]).map(m => ({ path: i.path, m })));
+  const moded = inputs.filter(i => i.role !== 'receipt');
+  const unrecorded = moded.flatMap(i => { const p = engineModesProblem(i.json); return p ? [`${i.path} (${p})`] : []; });
+  if (unrecorded.length) throw new Error(`every stage receipt and gate-suite file must record its engines and whether Rust ran in multi-user mode; not in ${unrecorded.join(', ')}`);
+  const recorded = moded.flatMap(i => (i.json.engine_modes as EngineMode[]).map(m => ({ path: i.path, m })));
   const rust = recorded.filter(x => x.m.engine === 'rust') as Array<{ path: string; m: Extract<EngineMode, { engine: 'rust' }> }>;
   if (new Set(rust.map(x => x.m.multi_user)).size > 1) throw new Error(`stage receipts disagree on the Rust engine's multi-user mode: ${rust.map(x => `${x.path}=${x.m.multi_user ? 'on' : 'off'}`).join(', ')}`);
   if (!o.provisional) {
