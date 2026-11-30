@@ -19,7 +19,7 @@ do not yet block a merge: their rules wait on gbrain fixes. gbrain is Garry Tan'
 ## Results at v0.60.787.0
 
 gbrain v0.60.787.0 ([`3174db8e7`](https://github.com/garrytan/gbrain/tree/3174db8e7b0ed275ae68d198d2ae5fc0ed7eea4a)),
-receipts in [2026-11-29-keyless-blind-spots/](2026-11-29-keyless-blind-spots/), run from evals commit `fbf99fe2f` with
+receipts in [2026-11-29-keyless-blind-spots/](2026-11-29-keyless-blind-spots/), run from evals commit `daf9c5ac3` with
 a clean tree.
 
 ### People round trips (`people-merge-round-trip`)

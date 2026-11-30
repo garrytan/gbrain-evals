@@ -23,10 +23,10 @@
   "gbrain_pin": "github:garrytan/gbrain#3174db8e7b0ed275ae68d198d2ae5fc0ed7eea4a",
   "execution": {
     "source_tree": {
-      "sha256": "62d9996deeb379f88bccefdb10d497a82f4151b61526deaeece58a9516337de5",
+      "sha256": "a30029208f6afaf1722bae698533b284d106f29932d9465e51be084c2a838f37",
       "scheme": "git-index-blob-v1",
-      "files": 17943,
-      "git_head": "fbf99fe2fd4b956d353c0514327b97cc30059361",
+      "files": 17999,
+      "git_head": "daf9c5ac38b8fa151e65b93f568cf3500e216393",
       "dirty": false
     },
     "product": {
@@ -58,8 +58,8 @@
     "world_seed_2": "89ef41b9a74a5619d0877dfa529e476f64152fce23972a4a1dff9f3ea9db850e",
     "world_seed_3": "05b08ac4e7de3fdc8663979fcc53a79901c0b16ea59960585074cb7e15b7f8d5"
   },
-  "started_at": "2026-11-29T23:38:41.108Z",
-  "finished_at": "2026-11-29T23:38:57.154Z",
+  "started_at": "2026-11-30T00:05:31.908Z",
+  "finished_at": "2026-11-30T00:05:49.654Z",
   "data": {
     "metrics": {
       "round_trips_planned": 15,

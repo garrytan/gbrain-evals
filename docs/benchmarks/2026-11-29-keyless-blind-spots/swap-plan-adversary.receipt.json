@@ -23,10 +23,10 @@
   "gbrain_pin": "github:garrytan/gbrain#3174db8e7b0ed275ae68d198d2ae5fc0ed7eea4a",
   "execution": {
     "source_tree": {
-      "sha256": "62d9996deeb379f88bccefdb10d497a82f4151b61526deaeece58a9516337de5",
+      "sha256": "a30029208f6afaf1722bae698533b284d106f29932d9465e51be084c2a838f37",
       "scheme": "git-index-blob-v1",
-      "files": 17943,
-      "git_head": "fbf99fe2fd4b956d353c0514327b97cc30059361",
+      "files": 17999,
+      "git_head": "daf9c5ac38b8fa151e65b93f568cf3500e216393",
       "dirty": false
     },
     "product": {
@@ -41,7 +41,7 @@
   "resolved_config": {
     "decide": "off (no key, fresh GBRAIN_HOME)",
     "evaluator": "src/core/engine-swap/readiness.ts evaluateReadiness at 2026-12-20T00:00:00Z under policyInForce(READINESS_POLICY, null, now, { managed: false })",
-    "plan": "src/core/engine-swap/plan.ts planEngineSwap on in-memory PGLite with one writer observation, a shadow directory written by src/shadow writers under a fresh GBRAIN_HOME and shadowStatusDocument; reads, search, write tallies, privacy and child fields filled with passing values; wall clock",
+    "plan": "src/core/engine-swap/plan.ts planEngineSwap on in-memory PGLite with one writer observation, a shadow directory written by src/shadow writers under a fresh GBRAIN_HOME and shadowStatusDocument; reads, search, write comparison counts, privacy and child fields filled with passing values, file-derived write evidence kept; wall clock",
     "cases": {
       "evaluator": 50,
       "plan": 19,
@@ -49,8 +49,8 @@
     },
     "gbrain_overlay": null
   },
-  "started_at": "2026-11-29T23:38:57.297Z",
-  "finished_at": "2026-11-29T23:39:00.918Z",
+  "started_at": "2026-11-30T00:05:49.769Z",
+  "finished_at": "2026-11-30T00:05:53.361Z",
   "data": {
     "metrics": {
       "controls": 2,
