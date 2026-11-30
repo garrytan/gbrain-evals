@@ -47,6 +47,8 @@ export interface EdgeCheck {
   title: string;
   /** Hard limit for the whole check; past it the check fails as a hang. */
   timeoutMs?: number;
+  /** Postgres pool size for this check's brain (default 4). */
+  poolSize?: number;
   run(ctx: EdgeContext, record: (s: EdgeStep) => void): Promise<void>;
 }
 
@@ -420,7 +422,96 @@ export const overlappingUndoCheck: EdgeCheck = {
   },
 };
 
-export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck];
+// ─── Check: with shadow write comparison on, a later save to the same page is kept ──────────────────────────────────
+
+const ORDER_SLUG = 'notes/order-example';
+type RawSql = { unsafe(q: string): Promise<unknown>; reserve(): Promise<{ unsafe(q: string): Promise<unknown>; release(): void }>; begin(run: (t: { unsafe(q: string): Promise<unknown> }) => Promise<unknown>): Promise<unknown> };
+const rawPool = (e: BrainEngine): RawSql => (e as unknown as { connectionManager: { read(): RawSql } }).connectionManager.read();
+const SECOND_TITLE = `UPDATE pages SET title = 'second' WHERE slug = '${ORDER_SLUG}'`;
+const SECOND_SIG = `UPDATE pages SET embedding_signature = 'second' WHERE slug = '${ORDER_SLUG}'`;
+interface OrderPath { sig: boolean; later(e: BrainEngine): Promise<unknown> }
+/** The write paths of gbrain's own write-order test (PR #10623, test/e2e/shadow-write-order.test.ts): the first write goes through the shadow, the later one from another caller does not. */
+const POSTGRES_ORDER_PATHS: Record<string, OrderPath> = {
+  'setPageEmbeddingSignature, then a reserved connection': { sig: true, later: async (e) => { const r = await rawPool(e).reserve(); try { await r.unsafe(SECOND_SIG); } finally { r.release(); } } },
+  'putPage, then a pool statement': { sig: false, later: (e) => rawPool(e).unsafe(SECOND_TITLE) },
+  'putPage, then an unwrapped putPage': { sig: false, later: (e) => e.putPage(ORDER_SLUG, page('second')) },
+  'putPage, then a pool transaction': { sig: false, later: (e) => rawPool(e).begin((t) => t.unsafe(SECOND_TITLE)) },
+  'setPageEmbeddingSignature, then a pool statement': { sig: true, later: (e) => rawPool(e).unsafe(SECOND_SIG) },
+};
+/** PGLite has no pool to reach around the engine, so the later write goes through the unwrapped engine. */
+const PGLITE_ORDER_PATHS: Record<string, OrderPath> = {
+  'putPage, then an unwrapped putPage': { sig: false, later: (e) => e.putPage(ORDER_SLUG, page('second')) },
+  'putPage, then an unwrapped raw statement': { sig: false, later: (e) => e.executeRaw(SECOND_TITLE) },
+  'setPageEmbeddingSignature, then an unwrapped raw statement': { sig: true, later: (e) => e.executeRaw(SECOND_SIG) },
+};
+
+/**
+ * Shadow mode can compare each write against the Rust copy. To do that, the write sampler reads a page before a sampled
+ * write. gbrain PR #10623 reports that on Postgres this read let a later write from another caller in the same process
+ * save first, so the brain kept the earlier value (on master since PR #10350). The fix turns write sampling off on
+ * Postgres. This check runs gbrain's five write paths on a one-connection Postgres pool (where the call order is the only
+ * order) and three paths on PGLite, each with every write sampled. The later save must be the stored value. On PGLite
+ * and Postgres a loss scores known_ts_bug until the fix lands (`--expect-fixed` makes it a fail). Rust is the shadow's
+ * copy, never the shadowed primary, so the check does not run on it.
+ */
+export const shadowLaterSaveCheck: EdgeCheck = {
+  id: 'shadow-later-save-kept',
+  title: 'With shadow write comparison on, a later save to the same page is the one stored',
+  poolSize: 1,
+  async run(ctx, record) {
+    const { kind, engine } = ctx;
+    if (kind === 'rust') {
+      record({ step: 'all paths', status: ENGINE_NOT_SUPPORTED_BY_RUNNER, detail: 'The Rust engine is the copy shadow mode compares against, never the shadowed primary, so a shadowed Rust write order does not exist to check.' });
+      return;
+    }
+    const [wrapper, mirror, capture] = await Promise.all([
+      ctx.load<Pick<ShadowModules, 'wrapShadowEngine'>>('src/shadow/wrapper.ts'),
+      ctx.load<Pick<ShadowModules, 'newMirrorCounters'>>('src/shadow/mirror.ts'),
+      ctx.load<{ createWriteSampler(o: Record<string, unknown>): { settle(ms: number): Promise<unknown> }; samplePostgresWritesForTests?: (on: boolean) => void }>('src/shadow/write-capture.ts'),
+    ]);
+    capture.samplePostgresWritesForTests?.(false); // the shipped default, on a build that has the switch
+    const paths = kind === 'postgres' ? POSTGRES_ORDER_PATHS : PGLITE_ORDER_PATHS;
+    const pause = () => new Promise<void>((r) => setImmediate(r));
+    const runPath = async (name: string, rate: 0 | 1) => {
+      const { sig, later } = paths[name]!;
+      await engine.putPage(ORDER_SLUG, page('initial'));
+      await engine.setPageEmbeddingSignature(ORDER_SLUG, { signature: 'initial' });
+      const events: string[] = [];
+      const sampler = capture.createWriteSampler({ rate, active: () => true, send: (line: string) => { try { events.push(JSON.parse(line).reason ?? 'sampled'); } catch { /* count nothing */ } return true; } });
+      const shadow = wrapper.wrapShadowEngine(engine, { counters: mirror.newMirrorCounters(), offer: () => {}, active: () => true }, { sampleRate: 0, writes: sampler });
+      const first = sig ? shadow.setPageEmbeddingSignature(ORDER_SLUG, { signature: 'first' }) : shadow.putPage(ORDER_SLUG, page('first'));
+      for (let i = 0; i < 3; i++) await pause();
+      await later(engine);
+      await first;
+      await sampler.settle(2_200);
+      const rows = await engine.executeRaw<{ title: string; embedding_signature: string }>('SELECT title, embedding_signature FROM pages WHERE slug = $1', [ORDER_SLUG]);
+      return { saved: sig ? rows[0]?.embedding_signature : rows[0]?.title, events };
+    };
+
+    const control = await step(kind, record, 'control: with no write sampled, every path keeps the later save', async () => {
+      const wrong: string[] = [];
+      for (const name of Object.keys(paths)) {
+        const { saved } = await runPath(name, 0);
+        if (saved !== 'second') wrong.push(`${name} kept ${JSON.stringify(saved)}`);
+      }
+      expectThat(wrong.length === 0, `the later save was lost with sampling off, so this path has no call order to check: ${wrong.join('; ')}`);
+    });
+    if (control.status !== 'pass') return;
+
+    for (const name of Object.keys(paths)) {
+      const label = `every write sampled: ${name}`;
+      await step(kind, record, label, async () => {
+        const { saved, events } = await runPath(name, 1);
+        const booked = events.length ? `sampler booked ${[...new Set(events)].join(', ')}` : 'sampler booked nothing';
+        if (saved === 'second') return { step: label, status: 'pass', detail: `kept the later save; ${booked}` };
+        const status: EdgeStep['status'] = ctx.expectFixed ? 'fail' : 'known_ts_bug';
+        return { step: label, status, detail: `stored ${JSON.stringify(saved)}, not the later save; ${booked}${status === 'known_ts_bug' ? ' (known: write-order race since gbrain PR #10350, fix in PR #10623)' : ''}` };
+      });
+    }
+  },
+};
+
+export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck];
 
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -439,7 +530,7 @@ async function main(argv: string[]): Promise<number> {
     throw e;
   }
   const open: OpenEngine = async (check) => {
-    const s = await openScratchEvalEngine({ gut, kind, label: `edge_${check.id.slice(0, 20)}`, pgAdminUrl, poolSize: 4 });
+    const s = await openScratchEvalEngine({ gut, kind, label: `edge_${check.id.slice(0, 20)}`, pgAdminUrl, poolSize: check.poolSize ?? 4 });
     return { engine: s.engine, close: () => s.close() };
   };
   let results: EdgeCheckResult[];
