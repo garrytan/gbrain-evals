@@ -331,7 +331,96 @@ export const backlinkHiddenPageCheck: EdgeCheck = {
   },
 };
 
-export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck];
+// ─── Check: an outer delete sent while a nested save is open survives that save's undo ──────────────────────────────
+
+/** A nested transaction that writes, stays open for `ms`, then throws, so its savepoint rolls back. */
+const rollingBackNested = (tx: BrainEngine, ms: number) =>
+  tx.transaction(async (s) => { await s.setConfig('nested.k', 'x'); await wait(ms); throw new Error('nested save rolls back'); }).catch(() => 'rolled back');
+
+/**
+ * gbrain's TypeScript engines share one connection per transaction. A statement the outer transaction sends while a
+ * nested transaction (a savepoint) is still open runs inside that savepoint. When the nested transaction then rolls
+ * back, the outer statement is undone too, though its caller saw it succeed and the outer transaction commits. The
+ * owner logged this as decision F1 on 2026-11-28; gbrain PR #10697 is the proposed fix (outer statements wait until the
+ * open nested transaction ends). Until it lands, the loss on PGLite and Postgres is scored known_ts_bug; pass
+ * `--expect-fixed overlapping-undo-keeps-delete` against the fix branch to score it as a fail. A clear refusal that
+ * reports no success also passes, because nothing is silently lost. A loss on the Rust engine is a fail.
+ */
+export const overlappingUndoCheck: EdgeCheck = {
+  id: 'overlapping-undo-keeps-delete',
+  title: 'A delete sent while a nested save is still open is kept when that nested save is undone',
+  async run(ctx, record) {
+    const { kind, engine } = ctx;
+    const lossStatus: EdgeStep['status'] = kind !== 'rust' && !ctx.expectFixed ? 'known_ts_bug' : 'fail';
+    const lost = (name: string, what: string): EdgeStep => ({ step: name, status: lossStatus,
+      detail: `${what} reported success, the outer transaction committed, and the nested undo brought the value back${lossStatus === 'known_ts_bug' ? ' (known: decision F1, fix proposed in gbrain PR #10697)' : ''}` });
+
+    const controlName = 'control: the same delete after the nested save has finished is kept';
+    const control = await step(kind, record, controlName, async () => {
+      await engine.setConfig('outer.k', 'before');
+      expectThat((await engine.getConfig('outer.k')) === 'before', 'the seeded config value did not read back');
+      await engine.transaction(async (tx) => {
+        await rollingBackNested(tx, 20);
+        await tx.unsetConfig('outer.k');
+      });
+      expectThat((await engine.getConfig('nested.k')) == null, 'the nested save was not undone');
+      expectThat((await engine.getConfig('outer.k')) == null, 'the delete after the finished nested save was lost');
+    });
+    if (control.status !== 'pass') return;
+
+    const configName = 'config delete while the nested save is open';
+    await step(kind, record, configName, async () => {
+      await engine.setConfig('outer.k', 'before');
+      let deleted: unknown;
+      let refused: unknown = null;
+      try {
+        await engine.transaction(async (tx) => {
+          const nested = rollingBackNested(tx, 200);
+          await wait(20);
+          deleted = await tx.unsetConfig('outer.k');
+          await nested;
+        });
+      } catch (e) {
+        if (isCapabilityMissing(e)) throw e;
+        refused = e;
+      }
+      const after = await engine.getConfig('outer.k');
+      expectThat((await engine.getConfig('nested.k')) == null, 'the nested save that threw was kept');
+      if (refused) {
+        expectThat(after === 'before', `the transaction failed (${oneLine(refused)}) but the delete still changed the value`);
+        return { step: configName, status: 'pass', detail: `refused clearly with no success reported: ${oneLine(refused)}` };
+      }
+      expectThat(deleted === 1, `unsetConfig reported ${JSON.stringify(deleted)}, not 1 row`);
+      if (after != null) return lost(configName, 'unsetConfig');
+    });
+
+    const pageName = 'page delete while the nested save is open';
+    await step(kind, record, pageName, async () => {
+      await engine.putPage('people/alice-example', page('Alice Example', 'Alice works on widgets.', { type: 'person' }));
+      expectThat(!!(await engine.getPage('people/alice-example')), 'the seeded page did not read back');
+      let refused: unknown = null;
+      try {
+        await engine.transaction(async (tx) => {
+          const nested = rollingBackNested(tx, 200);
+          await wait(20);
+          await tx.deletePage('people/alice-example');
+          await nested;
+        });
+      } catch (e) {
+        if (isCapabilityMissing(e)) throw e;
+        refused = e;
+      }
+      const after = await engine.getPage('people/alice-example');
+      if (refused) {
+        expectThat(!!after, `the transaction failed (${oneLine(refused)}) but the page was still deleted`);
+        return { step: pageName, status: 'pass', detail: `refused clearly with no success reported: ${oneLine(refused)}` };
+      }
+      if (after) return lost(pageName, 'deletePage');
+    });
+  },
+};
+
+export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck];
 
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 

@@ -1,7 +1,7 @@
 /** Hermetic tests for the engine edge-check runner's scoring: no gbrain engine, no database, no network. */
 import { describe, expect, test } from 'bun:test';
 import type { BrainEngine } from 'gbrain/engine';
-import { checkStatus, EDGE_CHECKS, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
+import { checkStatus, EDGE_CHECKS, overlappingUndoCheck, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
 
 const stubEngine = {} as BrainEngine;
 let closed = 0;
@@ -73,3 +73,60 @@ describe('engine edge checks: scoring', () => {
     for (const c of EDGE_CHECKS) expect(c.title.length).toBeGreaterThan(20);
   });
 });
+
+/** A stub brain whose nested-save undo also undoes an outer delete sent while it was open (the F1 loss), unless `keeps`. */
+function stubBrain(keeps: boolean): BrainEngine {
+  const config = new Map<string, string>();
+  const pages = new Map<string, unknown>();
+  let nestedOpen = 0;
+  const pending: Array<() => void> = [];
+  const brain = {
+    async setConfig(k: string, v: string) { config.set(k, v); },
+    async getConfig(k: string) { return config.get(k) ?? null; },
+    async unsetConfig(k: string) {
+      const had = config.has(k);
+      const before = config.get(k)!;
+      config.delete(k);
+      if (nestedOpen && !keeps) pending.push(() => config.set(k, before));
+      return had ? 1 : 0;
+    },
+    async putPage(slug: string, p: unknown) { pages.set(slug, p); },
+    async getPage(slug: string) { return pages.get(slug) ?? null; },
+    async deletePage(slug: string) {
+      const before = pages.get(slug);
+      pages.delete(slug);
+      if (nestedOpen && !keeps) pending.push(() => pages.set(slug, before));
+    },
+    async transaction<T>(fn: (tx: BrainEngine) => Promise<T>, depth = 0): Promise<T> {
+      if (depth === 0) return fn({ ...brain, transaction: (f: (tx: BrainEngine) => Promise<T>) => brain.transaction(f, 1) } as unknown as BrainEngine);
+      nestedOpen++;
+      try { return await fn(brain as unknown as BrainEngine); } catch (e) {
+        config.delete('nested.k'); // the nested save's own write is undone
+        for (const undo of pending.splice(0)) undo();
+        throw e;
+      } finally { nestedOpen--; pending.length = 0; }
+    },
+  };
+  return brain as unknown as BrainEngine;
+}
+
+describe('engine edge checks: overlapping undo scoring', () => {
+  const runOn = (kind: 'pglite' | 'rust', keeps: boolean, expectFixed: string[] = []) => runEdgeChecks({
+    kind, load, expectFixed, checks: [overlappingUndoCheck], open: async () => ({ engine: stubBrain(keeps), close: async () => {} }),
+  });
+
+  test('a TypeScript engine that loses the delete is a known bug, and a fail once the fix is expected', async () => {
+    const known = await runOn('pglite', false);
+    expect(known[0]!.steps.map((s) => s.status)).toEqual(['pass', 'known_ts_bug', 'known_ts_bug']);
+    expect(known[0]!.status).toBe('known_ts_bug');
+    const fixed = await runOn('pglite', false, ['overlapping-undo-keeps-delete']);
+    expect(fixed[0]!.status).toBe('fail');
+  });
+
+  test('the Rust engine losing the delete is a fail; any engine keeping it passes', async () => {
+    expect((await runOn('rust', false))[0]!.status).toBe('fail');
+    expect((await runOn('rust', true))[0]!.status).toBe('pass');
+    expect((await runOn('pglite', true))[0]!.status).toBe('pass');
+  });
+});
+
