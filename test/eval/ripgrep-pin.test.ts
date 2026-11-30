@@ -42,14 +42,19 @@ describe('ripgrep pin in eval machine setup', () => {
     const docker = read(DOCKERFILE);
     expect(docker).toContain('sha256sum --check --strict /tmp/rg.sha256');
     expect(docker).toContain('test "$(rg --version | head -1 | cut -d\' \' -f2)" = "${RG_VERSION}"');
+    expect(docker).toContain('org.gbrain-evals.cat41.ripgrep="${RG_VERSION}"');
+    const afterPass = read('eval/runner/cat41/after-pass.sh');
+    expect(afterPass).toContain("RG_PIN=\"$(sed -n 's/^ARG RG_VERSION=//p' eval/runner/cat41/Dockerfile)\"");
+    expect(afterPass).toContain('{{index .Config.Labels "org.gbrain-evals.cat41.ripgrep"}}');
   });
 
-  const run = (curl: string, arch = 'x86_64') => {
+  const run = (curl: string, arch = 'x86_64', existing?: string) => {
     const dir = mkdtempSync(join(tmpdir(), 'install-rg-'));
     const bin = join(dir, 'bin'), dest = join(dir, 'dest'), calls = join(dir, 'calls');
     Bun.spawnSync(['mkdir', '-p', bin, dest]);
     const fake = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/usr/bin/env bash\necho ${name} >> '${calls}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
     fake('curl', curl);
+    if (existing) { writeFileSync(join(dest, 'rg'), `#!/usr/bin/env bash\necho '${existing}'\n`); chmodSync(join(dest, 'rg'), 0o755); }
     fake('uname', `echo ${arch}`);
     fake('apt-get', 'exit 0');
     fake('apt', 'exit 0');
@@ -72,6 +77,19 @@ describe('ripgrep pin in eval machine setup', () => {
     const r = run('echo "curl: (22) The requested URL returned error: 503" >&2; exit 22');
     expect(r.code).toBe(22);
     expect(r.installed).toBe(false);
+    expect(r.calls.filter(c => /^(apt|apt-get|sudo)$/.test(c))).toEqual([]);
+  });
+
+  test('an rg already at the pinned version is kept without downloading', () => {
+    const r = run('exit 99', 'x86_64', 'ripgrep 14.1.1 (rev 4649aa9700)');
+    expect(r.code).toBe(0);
+    expect(r.calls).not.toContain('curl');
+  });
+
+  test('an rg at another version, such as the archive\'s 14.1.0, is replaced through the pinned download', () => {
+    const r = run(writesO('x'), 'x86_64', 'ripgrep 14.1.0');
+    expect(r.calls).toContain('curl');
+    expect(r.code).not.toBe(0);
     expect(r.calls.filter(c => /^(apt|apt-get|sudo)$/.test(c))).toEqual([]);
   });
 
