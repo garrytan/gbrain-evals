@@ -328,19 +328,17 @@ measures.
 
 ## Changelog
 
-<<<<<<< HEAD
 ### 2026-11-30: Skill-edit safety gate preregistration row
 
 The protocols table adds the [skill-edit safety gate preregistration](benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md):
 a behavioral gate that runs an edited skill beside its old version, against gskills' static checks, on 36 unsafe and
 36 safe edits with claude-opus-5-5, gpt-6.2-sol and particle-1. Nothing has run.
-=======
+
 ### 2026-11-30: A row for the past-chat actions preregistration
 
 Adds a row for the [past-chat-actions preregistration](benchmarks/2026-11-30-past-chat-actions-preregistration.md), a
 planned test of gbrain's memory tools against a list, grep and read file agent on personal tasks whose facts appear only
 in past conversations. No number changed.
->>>>>>> origin/main
 
 ### 2026-11-30: The live recall row links its judge check
 
