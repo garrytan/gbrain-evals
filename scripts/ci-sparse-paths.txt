@@ -375,6 +375,9 @@ docs/benchmarks/2026-10-08-beam-1m-failure-analysis/arms/a4-oracle-gpt61sol/shar
 docs/benchmarks/2026-10-08-beam-1m-failure-analysis/arms/a4-oracle-gpt61sol/shard-8/rows.ndjson.gz
 docs/benchmarks/2026-10-08-beam-1m-failure-analysis/arms/a4-oracle-gpt61sol/shard-9/answers.ndjson.gz
 docs/benchmarks/2026-10-08-beam-1m-failure-analysis/arms/a4-oracle-gpt61sol/shard-9/rows.ndjson.gz
+docs/benchmarks/2026-10-08-memory-trust/paid/cat37-gpt.receipt.json
+docs/benchmarks/2026-10-08-memory-trust/paid/cat37-opus.receipt.json
+docs/benchmarks/2026-10-08-memory-trust/paid/cat37-sonnet.receipt.json
 docs/benchmarks/2026-10-08-program-primary/power.json
 docs/benchmarks/2026-10-08-reading-headroom/commitment-labels.json
 docs/benchmarks/2026-10-09-gbrain-budgeted-delivery-e2/manifests/arms/lme-s-phase1.json
