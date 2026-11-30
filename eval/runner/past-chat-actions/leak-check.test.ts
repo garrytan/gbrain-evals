@@ -1,18 +1,22 @@
 import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { checkWorld, normalize, type World } from './leak-check.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 const FIXTURE = 'eval/data/past-chat-actions-v1/fixture-world.json';
-/** Every committed world: the fixture, and the generated worlds the results branch writes under the results folder. */
-const WORLD_GLOBS = ['eval/data/past-chat-actions-v1/*.json', 'docs/benchmarks/2026-11-30-past-chat-actions/records/worlds/*.json'];
+/**
+ * Every committed world: the fixture, and the generated worlds the results branch writes under the results folder.
+ * Listed from git, not the disk, so a world that CI's sparse checkout leaves out fails to load instead of being skipped.
+ */
+const WORLD_PATHS = ['eval/data/past-chat-actions-v1/*.json', 'docs/benchmarks/2026-11-30-past-chat-actions/records/worlds/*.json'];
 
 const load = (path: string): World => JSON.parse(readFileSync(join(REPO, path), 'utf8')) as World;
 const cleanWorld = (): World => load(FIXTURE);
 
 describe('committed worlds', () => {
-  const files = WORLD_GLOBS.flatMap(glob => [...new Bun.Glob(glob).scanSync({ cwd: REPO })]).sort();
+  const files = execFileSync('git', ['ls-files', '--', ...WORLD_PATHS], { cwd: REPO, encoding: 'utf8' }).split('\n').filter(Boolean).sort();
   test('include the fixture', () => {
     expect(files).toContain(FIXTURE);
   });
@@ -75,6 +79,15 @@ describe('checkWorld', () => {
     const world = cleanWorld();
     world.conversations[2].body = 'User: I like the aisle.';
     expect(checkWorld(world).problems).toEqual(["fact seat: no conversation body states it, so a task that needs it can't be solved"]);
+  });
+
+  test('fails on a reused fact id and still checks both facts', () => {
+    const world = cleanWorld();
+    world.facts.push({ id: 'seat', value: 'window seat' });
+    world.conversations[0].title = 'Seat 14C';
+    const check = checkWorld(world);
+    expect(check.problems).toContain("fact seat: the id is used twice, so one fact's forms would hide the other's");
+    expect(check.leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'title', at: 'chats/chat-0007.md' });
   });
 
   test('fails on a form too short to check, a task with no gold fact and an unknown fact id', () => {

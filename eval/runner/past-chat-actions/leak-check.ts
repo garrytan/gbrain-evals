@@ -93,11 +93,12 @@ export function checkWorld(world: World): WorldCheck {
   const problems: string[] = [];
   const forms = new Map<string, string[]>();
   for (const fact of world.facts) {
+    if (forms.has(fact.id)) problems.push(`fact ${fact.id}: the id is used twice, so one fact's forms would hide the other's`);
     const normalized = [...new Set([fact.value, ...(fact.aliases ?? [])].map(normalize))];
     for (const form of normalized) {
       if (form.length < MIN_FORM_LENGTH) problems.push(`fact ${fact.id}: form "${form}" is shorter than ${MIN_FORM_LENGTH} characters, so it can't be checked for leaks`);
     }
-    forms.set(fact.id, normalized.filter(form => form.length >= MIN_FORM_LENGTH));
+    forms.set(fact.id, [...(forms.get(fact.id) ?? []), ...normalized.filter(form => form.length >= MIN_FORM_LENGTH)]);
   }
 
   const places: Array<{ place: LeakPlace; at: string; text: string }> = [
