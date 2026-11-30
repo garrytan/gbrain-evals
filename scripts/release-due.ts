@@ -3,8 +3,9 @@
  * Say whether a release is due under CLAUDE.md's batched releases ("Versions and the changelog"): one is due when
  * changelog.d on the base holds three or more fragments, or when one has waited a day since the first-parent commit
  * that added it there: its pull request's squash merge, or the merge commit of a results pull request merged by hand.
- * A fragment renamed on the base keeps the date it was first added. A pull request that lands by fast-forward, which
- * this repository doesn't do, would date its fragment by its own commit instead of the land. It refuses a shallow
+ * A fragment renamed or moved into changelog.d counts from that commit, so a rename can only restart its wait, never
+ * make a release due early. A pull request that lands by fast-forward, which this repository doesn't do, would date its
+ * fragment by its own commit instead of the land. It refuses a shallow
  * clone, which would date every fragment at its shallow root. Fetch the base first, then:
  *
  *   bun scripts/release-due.ts [--base <ref>]   (default origin/main; --base=<ref> works too)
@@ -34,7 +35,7 @@ export function fragmentsOn(base: string, cwd = process.cwd()): Fragment[] {
     .split('\n')
     .filter(f => f.endsWith('.md') && f !== 'changelog.d/README.md')
     .map(file => {
-      const added = git('log', '-1', '--no-show-signature', '--first-parent', '--follow', '--diff-filter=A', '--format=%cI', base, '--', file);
+      const added = git('log', '-1', '--no-show-signature', '--first-parent', '--diff-filter=A', '--format=%cI', base, '--', file);
       const mergedAt = new Date(added);
       if (Number.isNaN(mergedAt.getTime())) throw new Error(`release-due: git log gave no date for ${file} (${JSON.stringify(added)})`);
       return { file, mergedAt };

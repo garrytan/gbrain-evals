@@ -9,7 +9,7 @@ const now = new Date('2026-12-01T12:00:00Z');
 const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
 
 describe('release-due: when a batched release is due', () => {
-  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or signature output changes a fragment's date, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename, a signed commit under log.showSignature and a shallow clone included; no_claim=whether anyone runs it
+  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or a draft moved into changelog.d dates a fragment before that commit, signature output changes a date, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename and a moved-in draft, a signed commit under log.showSignature and a shallow clone included; no_claim=whether anyone runs it
   test('three fragments, or one that waited a day, make a release due; fewer and fresher do not', () => {
     expect(releaseDue([], now)).toEqual({ due: false, line: 'RELEASE_DUE: no (changelog.d holds no fragment)' });
     expect(releaseDue([{ file: 'changelog.d/a.md', mergedAt: at(2) }, { file: 'changelog.d/b.md', mergedAt: at(5) }], now))
@@ -49,10 +49,18 @@ describe('release-due: when a batched release is due', () => {
       execFileSync('git', ['clone', '-q', '--depth', '1', `file://${repo}`, shallow]);
       expect(() => fragmentsOn('HEAD', shallow)).toThrow(/shallow/);
       const oneDate = fragmentsOn('HEAD', repo).find(f => f.file === 'changelog.d/one.md')!.mergedAt.getTime();
+      writeFileSync(join(repo, 'draft.md'), 'draft.md\n');
+      git('add', 'draft.md');
+      git('commit', '-q', '-m', 'draft');
       Bun.sleepSync(1100);
       git('mv', 'changelog.d/one.md', 'changelog.d/uno.md');
-      git('commit', '-q', '-m', 'rename');
-      expect(fragmentsOn('HEAD', repo).find(f => f.file === 'changelog.d/uno.md')?.mergedAt.getTime()).toBe(oneDate);
+      git('mv', 'draft.md', 'changelog.d/draft.md');
+      git('commit', '-q', '-m', 'rename and move');
+      const moved = new Date(git('log', '-1', '--format=%cI').trim()).getTime();
+      expect(moved).toBeGreaterThan(oneDate);
+      const after = fragmentsOn('HEAD', repo);
+      expect(after.find(f => f.file === 'changelog.d/uno.md')?.mergedAt.getTime()).toBe(moved);
+      expect(after.find(f => f.file === 'changelog.d/draft.md')?.mergedAt.getTime()).toBe(moved);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
