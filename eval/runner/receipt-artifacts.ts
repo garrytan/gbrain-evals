@@ -2,7 +2,7 @@
 /**
  * Receipt archives kept outside git (docs/receipt-archives.md).
  *
- * A large compressed receipt (a .tgz, .tar.zst, .jsonl.gz or .ndjson.gz over a few MiB) is published as a GitHub
+ * A large compressed receipt (a .tgz, .jsonl.gz or .ndjson.gz over a few MiB) is published as a GitHub
  * Release asset of this repository instead of being committed. Its row in docs/receipts-manifest.json, under
  * `external_archives`, records the asset URL, its sha256 and its size, so the git history never grows by its bytes
  * and anyone can still fetch exactly the bytes the report was written from. A recount script asks for an archive by
@@ -14,13 +14,15 @@
  *   bun eval/runner/receipt-artifacts.ts verify [--id <id>]...    download (or reuse the cache) and check every archive
  *   bun eval/runner/receipt-artifacts.ts path --id <id>           print the verified local path, for shell recounts
  *
- * `add` only writes the manifest row from a local file. `publish` uploads the file to the release with gh (creating
- * the release when it is missing), downloads it back from the public URL, checks it and then writes the row.
+ * `add` only writes the manifest row from a local file. `publish` runs the receipt secret scan on the file
+ * (scripts/scan-receipts.sh), because a release asset is public at once, then uploads it with gh (creating the release
+ * when it is missing), downloads it back from the public URL, checks it and then writes the row. A lock file beside
+ * the manifest keeps two writers from dropping each other's row.
  * Every command takes --manifest <path> and --cache-dir <dir>; the cache defaults to eval/reports/receipt-archives/.
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -190,14 +192,22 @@ export async function archiveEntry(a: { id: string; file: string; tag: string; r
 
 /** Adds `entry` to the manifest at `manifestPath`, refusing a repeated id or URL; the file keeps its two-space layout. */
 export function addArchive(entry: ExternalArchive, manifestPath = DEFAULT_MANIFEST): void {
-  const manifest = readManifest(manifestPath);
-  const list = externalArchives(manifest);
-  if (list.some(a => a.archive_id === entry.archive_id)) throw new Error(`receipt archive ${entry.archive_id} is already listed`);
-  if (list.some(a => a.url === entry.url)) throw new Error(`${entry.url} is already listed`);
-  manifest.external_archives = [...list, entry];
-  const problems = archiveProblems(manifest);
-  if (problems.length) throw new Error(problems.join('; '));
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const lock = `${manifestPath}.lock`;
+  try { closeSync(openSync(lock, 'wx')); } catch { throw new Error(`${lock} exists: another add or publish is writing the manifest; rerun once it finishes, or delete the lock if none is running`); }
+  try {
+    const manifest = readManifest(manifestPath);
+    const list = externalArchives(manifest);
+    if (list.some(a => a.archive_id === entry.archive_id)) throw new Error(`receipt archive ${entry.archive_id} is already listed`);
+    if (list.some(a => a.url === entry.url)) throw new Error(`${entry.url} is already listed`);
+    manifest.external_archives = [...list, entry];
+    const problems = archiveProblems(manifest);
+    if (problems.length) throw new Error(problems.join('; '));
+    const tmp = `${manifestPath}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`);
+    renameSync(tmp, manifestPath);
+  } finally {
+    rmSync(lock, { force: true });
+  }
 }
 
 function gh(args: string[], allowFail = false): { ok: boolean; out: string } {
@@ -240,6 +250,8 @@ export async function main(argv: string[]): Promise<number> {
       }
       if (command === 'publish') {
         const { tag, asset } = parseReleaseAssetUrl(entry.url)!;
+        const scan = spawnSync('bash', [join(REPO_ROOT, 'scripts/scan-receipts.sh'), file], { stdio: ['ignore', 'inherit', 'inherit'] });
+        if (scan.status !== 0) throw new Error(`the receipt secret scan (scripts/scan-receipts.sh) refused ${file}, so nothing was uploaded: a release asset is public at once`);
         if (!gh(['release', 'view', tag, '--repo', REPO, '--json', 'tagName'], true).ok) {
           gh(['release', 'create', tag, '--repo', REPO, '--latest=false', '--title', `Receipt archives: ${entry.report}`, '--notes', `Compressed receipts for ${entry.report}, kept out of git. docs/receipts-manifest.json pins each file's sha256 and size; bun eval/runner/receipt-artifacts.ts verify checks them.`]);
         }

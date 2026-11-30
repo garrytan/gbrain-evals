@@ -11,6 +11,8 @@
 # another format (zip, xz, zstd, bzip2, 7z, lz4, compress, lzip, rar), or with a member that is not UTF-8 text, fails
 # unread. gitleaks is pinned by version and sha256; findings are redacted.
 #   bash scripts/scan-receipts.sh            (downloads gitleaks into a temporary directory)
+#   bash scripts/scan-receipts.sh <file>...  (scans only these files, as receipts that were never reviewed; eval/runner/
+#                                             receipt-artifacts.ts publish runs it on an archive before uploading it)
 #   GITLEAKS=/path/to/gitleaks bash scripts/scan-receipts.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,18 +30,29 @@ if [ -z "$bin" ]; then
   bin="$tmp/gitleaks"
 fi
 status=0 scanned=0
+dirs=(docs/benchmarks) roots=(docs/benchmarks results baselines qrels)
+if [ "$#" -gt 0 ]; then
+  i=0
+  for f in "$@"; do
+    if [ -L "$f" ] || [ ! -f "$f" ]; then echo "scan-receipts: not a regular file: $f"; exit 1; fi
+    i=$((i + 1))
+    mkdir -p "$tmp/files/$i/receipts"
+    cp "$f" "$tmp/files/$i/receipts/"
+  done
+  dirs=("$tmp/files") roots=("$tmp/files")
+fi
 while IFS= read -r dir; do
   echo "scanning $dir"
   scanned=$((scanned + 1))
   "$bin" dir "$dir" --no-banner --redact --exit-code 1 || status=1
-done < <(find docs/benchmarks -type d \( -name receipts -o -name '*-scoreboard' -o -path docs/benchmarks/2026-11-16-w0-keyless-repin/counted \) | sort)
+done < <(find "${dirs[@]}" -type d \( -name receipts -o -name '*-scoreboard' -o -path docs/benchmarks/2026-11-16-w0-keyless-repin/counted \) | sort)
 # gitleaks reads a file in 10,000-byte chunks, drops the rest of a file at a chunk whose first bytes look like a
 # binary format, and skips some paths (.svg, .bin, node_modules). So each member, which must be UTF-8 text without NUL
 # bytes, is cut into overlapping windows, each written as a numbered piece under a fixed header line. A piece is
 # shorter than one chunk, so gitleaks reads it whole, and a secret up to 4,500 bytes long (an RSA-4096 private key in
 # PEM is about 3,300) lies whole inside some piece. pieces.tsv maps a piece back to its member.
 mkdir "$tmp/pieces" "$tmp/members"
-python3 - "$REVIEWED" "$VERSION" "$tmp/pieces" "$tmp/pieces.tsv" "$tmp/members" docs/benchmarks results baselines qrels <<'EOF' || status=1
+python3 - "$REVIEWED" "$VERSION" "$tmp/pieces" "$tmp/pieces.tsv" "$tmp/members" "${roots[@]}" <<'EOF' || status=1
 import gzip, hashlib, json, os, posixpath, shutil, stat, subprocess, sys, tempfile
 reviewed_path, version, pieces, index, members, *roots = sys.argv[1:]
 WINDOW, OVERLAP, HEADER = 9000, 4500, b"#" * 400 + b"\n"

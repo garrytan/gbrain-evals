@@ -89,6 +89,26 @@ describe('added-file size guard', () => {
     }
   });
 
+  test('a merge counts only what its own resolution adds, so merging main in adds nothing', () => {
+    const r = repo();
+    try {
+      const base = r.commit({ 'a.txt': 'a' });
+      r.git('checkout', '-q', '-b', 'branch');
+      r.commit({ 'b.txt': 'b'.repeat(30) });
+      r.git('checkout', '-q', 'main');
+      const main = r.commit({ 'main.bin': 'm'.repeat(900) });
+      r.git('checkout', '-q', 'branch');
+      r.git('merge', '-q', '--no-commit', 'main');
+      const head = r.commit({ 'resolved.tgz': 'r'.repeat(400) });
+      r.commit({ 'resolved.tgz': null });
+      const last = r.git('rev-parse', 'HEAD');
+      expect(newBlobs(r.dir, main, last).map(c => [c.path, c.status, c.bytes]).sort()).toEqual([['b.txt', 'A', 30], ['resolved.tgz', 'A', 400]]);
+      expect(newBlobs(r.dir, base, head).map(c => c.path).sort()).toEqual(['b.txt', 'main.bin', 'resolved.tgz']);
+    } finally {
+      r.done();
+    }
+  });
+
   test('a symlink replaced by a regular file counts with the size of the file', () => {
     const r = repo();
     try {

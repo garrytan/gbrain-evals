@@ -14,9 +14,9 @@
  *   bun scripts/check-added-files.ts [--base <rev>] [--head <rev>]     defaults: HEAD^1 and HEAD
  *
  * In CI a pull request checks out GitHub's merge of the branch into main, so HEAD^1 is main's tip and HEAD^1..HEAD is
- * the pull request's own commits; a push to main checks the pushed commits against the first parent. The job clones
- * every commit without file contents (filter: blob:none), and the new blobs are fetched in one request to read their
- * sizes.
+ * the pull request's own commits; a push to main passes --base <the previous main tip>, so every pushed commit counts.
+ * The job clones every commit without file contents (filter: blob:none), and the new blobs are fetched in one request
+ * to read their sizes.
  */
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -61,23 +61,26 @@ function git(cwd: string, args: string[]): string {
 /**
  * The file blobs `head` adds relative to `base` that `base`'s tree doesn't already hold, with their sizes: the net
  * change, and every blob each commit in base..head added along the way, since a file added in one commit and removed in
- * a later one still stays in history when the branch lands as a merge commit. One blob written at several paths counts
- * once, at the first.
+ * a later one still stays in history when the branch lands as a merge commit. A merge commit counts the files it
+ * resolved differently from all its parents (`git log -c`), so merging main in adds nothing. One blob written at several
+ * paths counts once, at the first.
  */
 export function newBlobs(cwd: string, base: string, head: string): Change[] {
   const known = new Set(git(cwd, ['ls-tree', '-r', '-z', '--full-tree', base]).split('\0').filter(Boolean).map(line => line.split(/\s/)[2]));
   const raw = [
     ...git(cwd, ['diff-tree', '-r', '-z', '--no-renames', '--no-commit-id', '--raw', base, head]).split('\0'),
-    ...git(cwd, ['log', '-z', '--raw', '--no-abbrev', '--no-renames', '--no-merges', '--format=', `${base}..${head}`]).split('\0'),
+    ...git(cwd, ['log', '-z', '-c', '--raw', '--no-abbrev', '--no-renames', '--format=', `${base}..${head}`]).split('\0'),
   ];
   const found = new Map<string, Omit<Change, 'bytes'>>();
   for (let i = 0; i + 1 < raw.length; i++) {
     const meta = raw[i]!.trimStart();
-    if (!meta.startsWith(':')) continue;
+    const parents = /^:+/.exec(meta)?.[0].length;
+    if (!parents) continue;
     const path = raw[++i]!;
-    const [, , mode, , blob, status] = meta.split(/[: ]/);
-    if (!['A', 'M', 'T'].includes(status!) || !/^100[67][0-9]{2}$/.test(mode!) || known.has(blob!) || found.has(blob!)) continue;
-    found.set(blob!, { path, blob: blob!, status: status === 'A' ? 'A' : 'M' });
+    const fields = meta.slice(parents).split(' ');
+    const mode = fields[parents]!, blob = fields[2 * parents + 1]!;
+    if (!/^100[67][0-9]{2}$/.test(mode) || known.has(blob) || found.has(blob)) continue;
+    found.set(blob, { path, blob, status: fields.slice(parents + 1, 2 * parents + 1).every(o => /^0+$/.test(o)) ? 'A' : 'M' });
   }
   const sizes = blobSizes(cwd, [...found.keys()]);
   return [...found.values()].map(f => ({ ...f, bytes: sizes.get(f.blob)! }));

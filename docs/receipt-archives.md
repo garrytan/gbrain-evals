@@ -17,12 +17,15 @@ history.
 
    ```sh
    bun eval/runner/receipt-artifacts.ts publish --id 2026-12-03-ontology-sql-cells \
-     --file eval/reports/ontology-sql/cells.tar.zst --tag receipts-2026-12-03-ontology-sql \
+     --file eval/reports/ontology-sql/cells.tgz --tag receipts-2026-12-03-ontology-sql \
      --report docs/benchmarks/2026-12-03-ontology-sql.md --note "Per-cell receipts for every counted cell."
    ```
 
-   It creates the release when it is missing (never marked latest), uploads the file with `gh`, refuses to replace an
-   asset that already exists, downloads the file back from its public URL, checks the sha256 and size, and only then
+   It first runs the receipt secret scan on the file (`scripts/scan-receipts.sh <file>`), because a release asset is
+   public the moment it uploads, and stops when the scan finds a secret or can't read the file. The scan reads plain
+   text, gzip files and tarballs; pack archives as `.tgz` or `.gz`, since it refuses zstd, xz, zip and the like
+   unread. Then it creates the release when it is missing (never marked latest), uploads the file with `gh`, refuses to
+   replace an asset that already exists, downloads the file back from its public URL, checks the sha256 and size, and only then
    writes the row. `add` takes the same flags and writes the row without uploading, for a file someone else published.
    When the upload succeeds but the download back fails, `publish` writes no row and says so; once the asset downloads,
    run `add` with the same flags and then `verify --id <id>`.
@@ -53,7 +56,8 @@ CI's `added-files` job refuses a change that adds a file over 5 MiB, or more tha
 (`scripts/check-added-files.ts`). A file moved or copied from a blob main already has costs nothing and isn't counted;
 a file rewritten in place counts with its new size, because git stores the new version whole. Every commit on the
 branch counts, so a file added in one commit and deleted in a later one still counts: a branch that lands as a merge
-commit keeps it in history. When a large file must
+commit keeps it in history. A merge commit counts only what its own conflict resolution wrote, so merging main in adds
+nothing, and a push to main counts every pushed commit. When a large file must
 live in git, for example a fixture a test reads from the checkout, list its path, its blob id (`git hash-object <file>`)
 and the reason in `scripts/added-file-allowlist.json`. The entry covers those exact bytes only.
 

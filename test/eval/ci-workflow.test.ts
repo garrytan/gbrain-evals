@@ -160,7 +160,8 @@ describe('sparse blobless checkout and the added-file guard', () => {
     expect(job).toContain('          filter: blob:none\n          fetch-depth: 0\n          sparse-checkout: |\n            scripts\n            eval/runner\n');
     const imports = [...readFileSync(new URL('../../scripts/check-added-files.ts', import.meta.url), 'utf8').matchAll(/^import .* from '(\.[^']+)';$/gm)].map(m => m[1]);
     expect(imports).toEqual(['../eval/runner/git-blobs.ts']);
-    expect(job).toContain('run: bun scripts/check-added-files.ts --base HEAD^1 --head HEAD');
+    expect(job).toContain("BEFORE: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}");
+    expect(job).toContain('run: bun scripts/check-added-files.ts --base "${BEFORE:-HEAD^1}" --head HEAD');
     const needs = /needs: \[([^\]]*)\]/.exec(jobs['merge-gate']!)![1]!.split(',').map(s => s.trim());
     expect(needs).toContain('added-files');
   });

@@ -124,6 +124,27 @@ describe('receipt archive manifest rows', () => {
     expect(await archiveEntry({ id: 'test-cells', file, tag: 'receipts-2099-01-01-test', report: archive.report, note: archive.note })).toEqual(archive);
   }));
 
+  test('publish refuses a file the receipt secret scan flags before anything is uploaded, and a held lock refuses add', () => withDir(async dir => {
+    const file = join(dir, 'cells.jsonl');
+    writeFileSync(file, `{"key":"${['AKIA', 'Z7Q4X2W9K3M5N8P1'].join('')}"}\n`);
+    const stub = join(dir, 'stub-scanner');
+    writeFileSync(stub, '#!/usr/bin/env bash\ngrep -rqE "AKIA[A-Z0-9]{16}" "$2" && exit 1; exit 0\n', { mode: 0o755 });
+    const manifestPath = join(dir, 'manifest.json');
+    const before = `${JSON.stringify({ schema_version: 1, entries: [] }, null, 2)}\n`;
+    writeFileSync(manifestPath, before);
+    const args = ['--id', 'test-cells', '--file', file, '--tag', 'receipts-2099-01-01-test', '--report', archive.report, '--note', archive.note, '--manifest', manifestPath];
+    const saved = process.env.GITLEAKS;
+    process.env.GITLEAKS = stub;
+    try {
+      await expect(main(['publish', ...args])).rejects.toThrow(/secret scan .* refused .* nothing was uploaded/);
+    } finally {
+      if (saved === undefined) delete process.env.GITLEAKS; else process.env.GITLEAKS = saved;
+    }
+    writeFileSync(`${manifestPath}.lock`, '');
+    await expect(main(['add', ...args])).rejects.toThrow(/lock exists/);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+  }));
+
   test('the committed manifest has a valid external_archives list', () => {
     const manifest = JSON.parse(readFileSync(join(import.meta.dir, '../../docs/receipts-manifest.json'), 'utf8'));
     expect(Array.isArray(manifest.external_archives)).toBe(true);

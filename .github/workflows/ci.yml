@@ -407,9 +407,9 @@ jobs:
   # GitHub's merge of the branch into main, so HEAD^1 is main's tip and
   # HEAD^1..HEAD holds the branch's commits, each checked, because a blob a later
   # commit removes still lands when the branch merges as a merge commit; a push
-  # checks the pushed commits against the first parent. It clones every commit
-  # without file contents, and the new blobs are fetched in one request to read
-  # their sizes.
+  # checks every pushed commit, from the push's previous main tip. It clones
+  # every commit without file contents, and the new blobs are fetched in one
+  # request to read their sizes.
   added-files:
     runs-on: ubicloud-standard-2-ubuntu-2604
     timeout-minutes: 10
@@ -427,7 +427,9 @@ jobs:
           bun-version: 1.4.4
 
       - name: No new file over 5 MiB, and no more than 25 MiB added (scripts/check-added-files.ts)
-        run: bun scripts/check-added-files.ts --base HEAD^1 --head HEAD
+        env:
+          BEFORE: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
+        run: bun scripts/check-added-files.ts --base "${BEFORE:-HEAD^1}" --head HEAD
 
   # The pinned agent-memory benchmark harness (eval/harness-provider/): CPU-only
   # install, the Python wrapper tests (scorer conformance, projection and leak
