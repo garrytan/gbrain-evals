@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { judge, LIMITS, MIB, newBlobs, readAllowlist, report, type Change } from '../../scripts/check-added-files.ts';
 
-// Value: protects=the repository's size, which every clone and CI job pays for; fails_when=a change adding a file over 5 MiB or more than 25 MiB in all passes without an allowlist entry for those exact bytes, or a moved file is counted as new; seam=scripts/check-added-files.ts on throwaway git repositories, a partial clone included, keyless; no_claim=GitHub's merge ref layout
+// Value: protects=the repository's size, which every clone and CI job pays for; fails_when=a change adding a file over 5 MiB or more than 25 MiB in all passes without an allowlist entry for those exact bytes, a blob one branch commit adds and a later one removes goes uncounted, or a moved file is counted as new; seam=scripts/check-added-files.ts on throwaway git repositories, a partial clone included, keyless; no_claim=GitHub's merge ref layout
 
 function repo() {
   const dir = mkdtempSync(join(tmpdir(), 'added-files-'));
@@ -72,6 +72,33 @@ describe('added-file size guard', () => {
       const v = judge(changes, {}, { file: 1000, total: 1500 });
       expect([v.ok, v.tooLarge.map(c => c.path), v.overTotal, v.total]).toEqual([false, ['add/one.json'], true, 1700]);
       expect(newBlobs(r.dir, head, head)).toEqual([]);
+    } finally {
+      r.done();
+    }
+  });
+
+  test('a blob a branch commit adds counts even when a later commit removes it, once however many paths hold it', () => {
+    const r = repo();
+    try {
+      const base = r.commit({ 'keep.txt': 'k' });
+      r.commit({ 'big.tgz': 'x'.repeat(2000), 'twin.tgz': 'x'.repeat(2000) });
+      const head = r.commit({ 'big.tgz': null, 'twin.tgz': null, 'small.txt': 's'.repeat(10) });
+      expect(newBlobs(r.dir, base, head).map(c => [c.path, c.status, c.bytes]).sort()).toEqual([['big.tgz', 'A', 2000], ['small.txt', 'A', 10]]);
+    } finally {
+      r.done();
+    }
+  });
+
+  test('a symlink replaced by a regular file counts with the size of the file', () => {
+    const r = repo();
+    try {
+      writeFileSync(join(r.dir, 'target.txt'), 't');
+      execFileSync('ln', ['-s', 'target.txt', join(r.dir, 'link')]);
+      r.git('add', '-A');
+      const base = r.commit({});
+      rmSync(join(r.dir, 'link'));
+      const head = r.commit({ link: 'y'.repeat(700) });
+      expect(newBlobs(r.dir, base, head).map(c => [c.path, c.status, c.bytes])).toEqual([['link', 'M', 700]]);
     } finally {
       r.done();
     }

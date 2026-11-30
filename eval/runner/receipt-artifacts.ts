@@ -156,7 +156,7 @@ export async function fetchArchive(archive: ExternalArchive, o: Omit<FetchOption
     }
   }
   mkdirSync(dir, { recursive: true });
-  const res = await (o.fetch ?? ((url: string) => fetch(url, { redirect: 'follow' })))(archive.url);
+  const res = await (o.fetch ?? ((url: string) => fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(30 * 60_000) })))(archive.url);
   if (!res.ok || !res.body) throw new Error(`RECEIPT_ARCHIVE_DOWNLOAD: ${archive.url} answered HTTP ${res.status}`);
   const part = join(dir, `.${asset}.${process.pid}.${Date.now()}.part`);
   try {
@@ -249,6 +249,8 @@ export async function main(argv: string[]): Promise<number> {
         const scratch = mkdtempSync(join(tmpdir(), 'receipt-archive-'));
         try {
           await fetchArchive(entry, { cacheDir: scratch });
+        } catch (e) {
+          throw new Error(`${(e as Error).message}\nThe asset is uploaded but did not download back intact, so no manifest row was written. If the release asset is the right file, rerun with add instead of publish and the same flags, then run verify --id ${entry.archive_id}; if it is wrong, delete the asset (gh release delete-asset ${tag} ${asset} --repo ${REPO}) and publish again.`);
         } finally {
           rmSync(scratch, { recursive: true, force: true });
         }

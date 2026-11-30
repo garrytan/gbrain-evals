@@ -157,7 +157,7 @@ describe('sparse blobless checkout and the added-file guard', () => {
 
   test('the added-file guard runs on the merge commit against its first parent and gates the merge', () => {
     const job = jobs['added-files']!;
-    expect(job).toContain('          filter: blob:none\n          fetch-depth: 2\n          sparse-checkout: |\n            scripts\n            eval/runner\n');
+    expect(job).toContain('          filter: blob:none\n          fetch-depth: 0\n          sparse-checkout: |\n            scripts\n            eval/runner\n');
     const imports = [...readFileSync(new URL('../../scripts/check-added-files.ts', import.meta.url), 'utf8').matchAll(/^import .* from '(\.[^']+)';$/gm)].map(m => m[1]);
     expect(imports).toEqual(['../eval/runner/git-blobs.ts']);
     expect(job).toContain('run: bun scripts/check-added-files.ts --base HEAD^1 --head HEAD');

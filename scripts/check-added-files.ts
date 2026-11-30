@@ -7,13 +7,16 @@
  * that adds a file over 5 MiB, or more than 25 MiB of new file content in all, unless each large file is listed by
  * path and blob id in scripts/added-file-allowlist.json. A file moved or copied from a blob the base already has adds
  * nothing and is not counted; a file rewritten in place counts with its new size, because git stores the new blob
- * whole. Put a large receipt archive in a GitHub Release with eval/runner/receipt-artifacts.ts instead.
+ * whole. A file a branch commit adds counts even when a later commit removes it, because a branch that lands as a
+ * merge commit keeps that blob in history. Put a large receipt archive in a GitHub Release with
+ * eval/runner/receipt-artifacts.ts instead.
  *
  *   bun scripts/check-added-files.ts [--base <rev>] [--head <rev>]     defaults: HEAD^1 and HEAD
  *
- * In CI a pull request checks out GitHub's merge of the branch into main, so HEAD^1 is main's tip and the diff is
- * exactly what the pull request adds; a push to main checks the pushed commit against its first parent. In a partial
- * clone (filter: blob:none) the new blobs are fetched in one request to read their sizes.
+ * In CI a pull request checks out GitHub's merge of the branch into main, so HEAD^1 is main's tip and HEAD^1..HEAD is
+ * the pull request's own commits; a push to main checks the pushed commits against the first parent. The job clones
+ * every commit without file contents (filter: blob:none), and the new blobs are fetched in one request to read their
+ * sizes.
  */
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -55,18 +58,29 @@ function git(cwd: string, args: string[]): string {
   return r.stdout;
 }
 
-/** The files `head` adds or rewrites relative to `base` whose blob `base` doesn't already hold anywhere, with their sizes. */
+/**
+ * The file blobs `head` adds relative to `base` that `base`'s tree doesn't already hold, with their sizes: the net
+ * change, and every blob each commit in base..head added along the way, since a file added in one commit and removed in
+ * a later one still stays in history when the branch lands as a merge commit. One blob written at several paths counts
+ * once, at the first.
+ */
 export function newBlobs(cwd: string, base: string, head: string): Change[] {
   const known = new Set(git(cwd, ['ls-tree', '-r', '-z', '--full-tree', base]).split('\0').filter(Boolean).map(line => line.split(/\s/)[2]));
-  const raw = git(cwd, ['diff-tree', '-r', '-z', '--no-renames', '--no-commit-id', '--raw', base, head]).split('\0');
-  const found: Array<Omit<Change, 'bytes'>> = [];
-  for (let i = 0; i + 1 < raw.length; i += 2) {
-    const [, , mode, , blob, status] = raw[i]!.split(/[: ]/);
-    if ((status !== 'A' && status !== 'M') || !/^100[67][0-9]{2}$/.test(mode!) || known.has(blob!)) continue;
-    found.push({ path: raw[i + 1]!, blob: blob!, status });
+  const raw = [
+    ...git(cwd, ['diff-tree', '-r', '-z', '--no-renames', '--no-commit-id', '--raw', base, head]).split('\0'),
+    ...git(cwd, ['log', '-z', '--raw', '--no-abbrev', '--no-renames', '--no-merges', '--format=', `${base}..${head}`]).split('\0'),
+  ];
+  const found = new Map<string, Omit<Change, 'bytes'>>();
+  for (let i = 0; i + 1 < raw.length; i++) {
+    const meta = raw[i]!.trimStart();
+    if (!meta.startsWith(':')) continue;
+    const path = raw[++i]!;
+    const [, , mode, , blob, status] = meta.split(/[: ]/);
+    if (!['A', 'M', 'T'].includes(status!) || !/^100[67][0-9]{2}$/.test(mode!) || known.has(blob!) || found.has(blob!)) continue;
+    found.set(blob!, { path, blob: blob!, status: status === 'A' ? 'A' : 'M' });
   }
-  const sizes = blobSizes(cwd, [...new Set(found.map(f => f.blob))]);
-  return found.map(f => ({ ...f, bytes: sizes.get(f.blob)! }));
+  const sizes = blobSizes(cwd, [...found.keys()]);
+  return [...found.values()].map(f => ({ ...f, bytes: sizes.get(f.blob)! }));
 }
 
 const mib = (n: number) => `${(n / MIB).toFixed(2)} MiB`;

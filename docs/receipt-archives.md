@@ -24,6 +24,8 @@ history.
    It creates the release when it is missing (never marked latest), uploads the file with `gh`, refuses to replace an
    asset that already exists, downloads the file back from its public URL, checks the sha256 and size, and only then
    writes the row. `add` takes the same flags and writes the row without uploading, for a file someone else published.
+   When the upload succeeds but the download back fails, `publish` writes no row and says so; once the asset downloads,
+   run `add` with the same flags and then `verify --id <id>`.
 3. Commit the manifest change with the report. Link the archive from the report by its release URL.
 
 Rows are data only. `archive_id` is unique, `report` is the docs page that cites the archive, `url` must be a
@@ -49,7 +51,9 @@ never runs on bytes the report wasn't written from.
 
 CI's `added-files` job refuses a change that adds a file over 5 MiB, or more than 25 MiB of new file content in all
 (`scripts/check-added-files.ts`). A file moved or copied from a blob main already has costs nothing and isn't counted;
-a file rewritten in place counts with its new size, because git stores the new version whole. When a large file must
+a file rewritten in place counts with its new size, because git stores the new version whole. Every commit on the
+branch counts, so a file added in one commit and deleted in a later one still counts: a branch that lands as a merge
+commit keeps it in history. When a large file must
 live in git, for example a fixture a test reads from the checkout, list its path, its blob id (`git hash-object <file>`)
 and the reason in `scripts/added-file-allowlist.json`. The entry covers those exact bytes only.
 
