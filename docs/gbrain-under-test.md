@@ -51,8 +51,8 @@ save, find, update and forget what it knows. The parts that matter for an agent:
   agent harnesses keep on your machine as one redacted, searchable page per conversation, plus a daily index. Archive
   pages rank a little below the pages you wrote, and `gbrain transcripts archive off` turns it off.
 - **Duplicates found, not guessed.** `gbrain dedupe --preview` lists pages that are likely one person or company,
-  with the evidence; you confirm or reject each group, and `gbrain dedupe auto` links only the classes a labelled
-  sample showed are safe. Sync links identical companies across sources, never people.
+  with the evidence; you confirm or reject each group. `gbrain dedupe auto` previews links for the classes a labelled
+  sample showed are safe and changes nothing until it is run with `--apply`. Sync links identical companies across sources, never people.
 - **One brain for you, your company or a group.** `gbrain setup claude-code --shape personal|company|both|household` (or `codex`)
   starts a brain with pages about you, a company part beside your own notes, or both. A brain can serve several people, each with their own
   key and a folder only they can read. Notes from people in a group chat are kept apart as guest notes until you take
@@ -118,9 +118,11 @@ Six read defaults outside the mode bundles changed after v0.60.454.0:
    chunk, timeline, version and write-receipt reads, and from v0.60.538.0 to v0.60.541.0 on chronicle and takes reads,
    timeline sources, ontology values and a quoted page's title, tags and frontmatter.
 6. A `search` or `query` that names no `return_unit` and no token budget returns the section around the ranked
-   passage on a page of 20,000 or more characters that isn't a conversation (`search.long_page_unit section`,
-   v0.60.778.0, after [section delivery](benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)); recall, `think` and
-   `assemble_evidence` are unchanged, and `gbrain config set search.long_page_unit off` restores whole-page results.
+   passage on a page of 20,000 or more characters that isn't a conversation, as far as the conversation return budget
+   and the long-page limits allow; a section that doesn't fit keeps its ranked passage (`search.long_page_unit section`,
+   v0.60.778.0, after [section delivery](benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)). Recall, `think` and
+   `assemble_evidence` are unchanged. `gbrain config set search.long_page_unit off` brings back the ranked passage
+   alone, not the whole page; a caller that needs the whole page asks for `return_unit: page`.
 
 Local reads are unchanged by the fences, no setting turns either fence off, and `gbrain trust claim-sources` with `gbrain trust
 backfill` marks an owner's older notes as theirs.
