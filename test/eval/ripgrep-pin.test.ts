@@ -43,23 +43,23 @@ describe('ripgrep pin in eval machine setup', () => {
     expect(docker).toContain('sha256sum --check --strict /tmp/rg.sha256');
     expect(docker).toContain('test "$(rg --version | head -1 | cut -d\' \' -f2)" = "${RG_VERSION}"');
     expect(docker).toContain('org.gbrain-evals.cat41.ripgrep="${RG_VERSION}"');
-    const afterPass = read('eval/runner/cat41/after-pass.sh');
-    expect(afterPass).toContain("RG_PIN=\"$(sed -n 's/^ARG RG_VERSION=//p' eval/runner/cat41/Dockerfile)\"");
-    expect(afterPass).toContain('{{index .Config.Labels "org.gbrain-evals.cat41.ripgrep"}}');
+    expect(pin(docker, 'RG_SHA256_AARCH64')).toBe('c827481c4ff4ea10c9dc7a4022c8de5db34a5737cb74484d62eb94a95841ab2f');
+    for (const f of [INSTALLER, DOCKERFILE]) expect(read(f)).toContain('curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -o');
   });
 
-  const run = (curl: string, arch = 'x86_64', existing?: string) => {
+  const run = (curl: string, arch = 'x86_64', existing?: string, shadow?: string) => {
     const dir = mkdtempSync(join(tmpdir(), 'install-rg-'));
     const bin = join(dir, 'bin'), dest = join(dir, 'dest'), calls = join(dir, 'calls');
     Bun.spawnSync(['mkdir', '-p', bin, dest]);
     const fake = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/usr/bin/env bash\necho ${name} >> '${calls}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
     fake('curl', curl);
+    if (shadow) fake('rg', `echo '${shadow}'`);
     if (existing) { writeFileSync(join(dest, 'rg'), `#!/usr/bin/env bash\necho '${existing}'\n`); chmodSync(join(dest, 'rg'), 0o755); }
     fake('uname', `echo ${arch}`);
     fake('apt-get', 'exit 0');
     fake('apt', 'exit 0');
     fake('sudo', 'exit 0');
-    const r = Bun.spawnSync(['bash', join(ROOT, INSTALLER)], { cwd: dir, env: { PATH: `${bin}:/usr/bin:/bin`, RG_INSTALL_DIR: dest, HOME: dir } });
+    const r = Bun.spawnSync(['bash', join(ROOT, INSTALLER)], { cwd: dir, env: { PATH: `${bin}:${dest}:/usr/bin:/bin`, RG_INSTALL_DIR: dest, HOME: dir } });
     return { code: r.exitCode, stderr: r.stderr.toString(), installed: existsSync(join(dest, 'rg')), calls: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [] };
   };
   const writesO = (bytes: string) => `while [ $# -gt 0 ]; do if [ "$1" = -o ]; then printf '${bytes}' > "$2"; fi; shift; done`;
@@ -91,6 +91,13 @@ describe('ripgrep pin in eval machine setup', () => {
     expect(r.calls).toContain('curl');
     expect(r.code).not.toBe(0);
     expect(r.calls.filter(c => /^(apt|apt-get|sudo)$/.test(c))).toEqual([]);
+  });
+
+  test('an older rg earlier on PATH than the pinned one fails setup, since the file agent runs bare rg', () => {
+    const r = run('exit 99', 'x86_64', 'ripgrep 14.1.1 (rev 4649aa9700)', 'ripgrep 14.1.0');
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('not the pinned 14.1.1');
+    expect(r.calls).not.toContain('curl');
   });
 
   test('a host other than x86_64 fails before downloading, since only that release is pinned', () => {

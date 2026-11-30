@@ -18,10 +18,7 @@ BASE=eval/reports/cat41/baseline-master-566a242
 AFTER="eval/reports/cat41/after-$SHORT"
 PUB=docs/benchmarks/2026-10-03-agent-operator
 
-# Rebuild when the image is missing or predates the Dockerfile's ripgrep pin (an image built before it has apt's ripgrep).
-RG_PIN="$(sed -n 's/^ARG RG_VERSION=//p' eval/runner/cat41/Dockerfile)"
-RG_IMAGE="$(docker image inspect gbrain-evals-cat41:v1 --format '{{index .Config.Labels "org.gbrain-evals.cat41.ripgrep"}}' 2>/dev/null || true)"
-[ -n "$RG_PIN" ] && [ "$RG_IMAGE" = "$RG_PIN" ] || docker build -t gbrain-evals-cat41:v1 eval/runner/cat41
+docker image inspect gbrain-evals-cat41:v1 >/dev/null 2>&1 || docker build -t gbrain-evals-cat41:v1 eval/runner/cat41
 
 # Restore the published baseline when this clone has no local copy.
 if [ ! -d "$BASE/runs" ]; then
