@@ -7,6 +7,32 @@
 
 This is the first baseline that runs one gbrain build on three storage engines with the same corpus, probes, gold, vectors and machine. It is a descriptive baseline, not a claim that one engine is better.
 
+## Week of Nov 23 (2026-11-23 to 2026-11-29)
+
+**Observed.** On the nightly cat13 runs, all three engines returned the same quality numbers as the first-build baseline (gbrain 6ad51d6b) every night in the table below. No ordered top-5 list changed (0 of 548). The Rust diagnostic gate passed each night.
+
+| Night | Engines | nDCG@5 | P@5 (graded) | R@5 | MRR@5 | Top-5 lists changed against 6ad51d6b | Rust diagnostic gate |
+|---|---|---|---|---|---|---|---|
+| 5 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+| 6 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+| 7 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+| 9 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+| 10 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+| 11 | PGLite, Postgres, Rust | 55.67% | 27.41% | 79.49% | 67.54% | 0 / 548 | passed |
+
+Nights 8 and earlier than 5 are not in this table. These numbers come from the nightly reports; their receipts are not committed in this folder, so this table has no raw rows here. The values equal the first-build rows above (55.7 / 27.4 / 79.5 / 67.5, rounded), at two decimals.
+
+**Harness and method changes this week.** Each item is a draft pull request unless it says otherwise:
+
+- Engine-aware behavior checks: the free behavior checks run on PGLite, Postgres and the Rust engine, not only PGLite. An engine refusal is reported as `engine_not_supported_by_runner`, apart from real failures ([PR 583](https://github.com/garrytan/gbrain-evals/pull/583)).
+- Filtered-search slice: measures whether filtered search returns the right pages on all three engines ([PR 605](https://github.com/garrytan/gbrain-evals/pull/605)).
+- Cat 9 and Cat 24 fixes: the checks report what gbrain does today, and a refused setup is not a failure ([PR 656](https://github.com/garrytan/gbrain-evals/pull/656)).
+- Rust coverage scenarios: 47 free Cat 9 checks for private deletions, derived-page privacy, reader rewrites, the swap refusal, links to missing pages and unfederate, on every engine ([PR 657](https://github.com/garrytan/gbrain-evals/pull/657)).
+- Multi-writer suite: several writers on one brain, on all three engines ([PR 658](https://github.com/garrytan/gbrain-evals/pull/658), head cba07f2275). Check c7 (owner-only) scores not supported. Check c8 covers a crash after a confirmed save.
+- Release Rust addon install path: gbrain releases now ship the Rust engine addon, and `gbrain engine install rust` installs it (gbrain [PR 10213](https://github.com/garrytan/gbrain/pull/10213), merged). The nightly runs check the addon's sha256 against the release manifest.
+- 10k fixed-index method: the 10k-page runs build the index once, with `REINDEX` and `max_parallel_maintenance_workers=0`.
+- Lean single-run nights: each night runs one scored run per engine. A change seen on one night is rerun before it is called a regression.
+
 ## Second build: gbrain dbc85b2d (Rust import fix)
 
 gbrain `rust-engine/lane6-import-embedding-column` at dbc85b2d19111666a4f26b8f1052d86741a622e4 (0.60.737.0) lets the Rust engine's `upsertChunks` accept the `embeddingColumn` option. We rebuilt the addon at that commit and ran, serially and interleaved: rust r1, PGLite control, rust r2, Postgres control, rust r3. Every run used the same corpus, probes, gold, cache, search pins and machine as the first build, plus `--warm-passes 1` (after the scored pass, the same 548 probes run again on the same brain, timed but not scored). All 1576 embedding lookups per run hit the shared cache (1028 as before, plus 548 for the repeat pass), with zero misses and zero paid requests, so every run searched byte-identical vectors.
