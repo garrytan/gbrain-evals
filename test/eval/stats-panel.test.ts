@@ -20,6 +20,8 @@ describe('the panel', () => {
     expect(panelFor('anthropic:claude-opus-5-5').map(m => m.model)).toEqual(['gemini:gemini-4-neon', 'gemini:gemini-4-carbon', 'openai:gpt-6.2-astra']);
     expect(panelFor('anthropic:claude-sonnet-5-5').map(m => m.family)).not.toContain('anthropic');
     expect(panelFor('gemini:gemini-4-neon', 'model').map(m => m.model)).toEqual(['gemini:gemini-4-carbon', 'openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5']);
+    expect(panelFor('gemini:gemini-4-neon-001', 'model').map(m => m.model)).not.toContain('gemini:gemini-4-neon');
+    expect(panelFor('gemini-4-carbon-preview-11-2026', 'model').map(m => m.model)).not.toContain('gemini:gemini-4-carbon');
   });
 
   test('refuses a panel under three voters, a particle-1 judge and a suspended gpt-4o judge', () => {
@@ -131,6 +133,17 @@ describe('labelling and the judge check', () => {
     expect(mixed.cant_tell).toBe(10);
     expect(mixed.counted).toBe(120);
     expect(mixed.passes).toBe(true);
+  });
+
+  test('a judge with no verdict on more than 1% of the decided items fails, even with 100 counted items left', async () => {
+    const out = await labelWithPanel({ judge: 'gpt-6-astra', task, items: items(120), voter: async (_m, p) => reply(truth(`i${/Q(\d+)\?/.exec(p)![1]}`)), seed: 3 });
+    const verdicts = new Map(items(120).filter(i => Number(i.id.slice(1)) >= 3).map(i => [i.id, truth(i.id)]));
+    const c = panelJudgeCheck({ judge: 'gpt-6-astra', voters: out.voters, labels: out.labels, verdicts, classes: task.labels, minPerClass: 10 });
+    expect(c.counted).toBe(117);
+    expect(c.no_verdict).toBe(3);
+    expect(c.failures).toEqual(['the judge gave no verdict on 3 of 120 decided items']);
+    const one = new Map(items(120).filter(i => i.id !== 'i5').map(i => [i.id, truth(i.id)]));
+    expect(panelJudgeCheck({ judge: 'gpt-6-astra', voters: out.voters, labels: out.labels, verdicts: one, classes: task.labels, minPerClass: 10 }).passes).toBe(true);
   });
 
   test('a voter failing more than 1% of its votes refuses the check', async () => {

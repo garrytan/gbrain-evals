@@ -47,14 +47,16 @@ export function familyOf(model: string): string {
 
 /**
  * The voters for a judge: the panel less the judge's own family (`exclude: 'family'`, the default), or less only the
- * judge's own model (`'model'`, R131's minimum, which a Gemini judge needs to keep three voters). Refuses fewer than
+ * judge's own model line (`'model'`, R131's minimum, which a Gemini judge needs to keep three voters; a snapshot or
+ * version suffix on either name still counts as the same model). Refuses fewer than
  * three voters, a particle-1 judge (it never judges a counted cell) and a suspended gpt-4o judge.
  */
 export function panelFor(judge: string, exclude: 'family' | 'model' = 'family'): PanelMember[] {
   const family = familyOf(judge);
   if (family === 'particle') throw new Error(`${judge} can't be a judge under check: particle-1 never judges a counted cell`);
   if (/^gpt-4o/i.test(bare(judge))) throw new Error(`${judge} is suspended (gpt-4o and gpt-4o-mini, 2026-11-21)`);
-  const voters = R131_PANEL.filter(m => (exclude === 'family' ? m.family !== family : bare(m.model) !== bare(judge)));
+  const sameModel = (m: PanelMember) => bare(judge).startsWith(bare(m.model)) || bare(m.model).startsWith(bare(judge));
+  const voters = R131_PANEL.filter(m => (exclude === 'family' ? m.family !== family : !sameModel(m)));
   if (voters.length < 3) throw new Error(`a panel for ${judge} less its ${exclude} has ${voters.length} voters; it needs 3 (try exclude 'model')`);
   return voters;
 }
@@ -159,7 +161,8 @@ export interface PanelCheck {
 /**
  * The judge's verdicts against the panel's counted majority labels. `minPerClass` is the plan's per-class minimum
  * on the panel labels; the plan must state one. Fails on fewer than PANEL_MIN_LABELS counted items, a kappa below
- * PANEL_KAPPA_MIN or refused, or a voter whose failed votes pass PANEL_MAX_FAILED_SHARE.
+ * PANEL_KAPPA_MIN or refused, a judge with no verdict on more than PANEL_MAX_FAILED_SHARE of the decided items, or a
+ * voter whose failed votes pass that share.
  */
 export function panelJudgeCheck(input: { judge: string; voters: readonly PanelMember[]; labels: readonly PanelLabel[]; verdicts: ReadonlyMap<string, string>; classes: readonly string[]; minPerClass: number }): PanelCheck {
   const failed = Object.fromEntries(input.voters.map(m => [m.model, input.labels.filter(l => l.votes.find(v => v.model === m.model)?.label == null).length]));
@@ -169,10 +172,12 @@ export function panelJudgeCheck(input: { judge: string; voters: readonly PanelMe
   const failures: string[] = [];
   if (counted.length < PANEL_MIN_LABELS) failures.push(`${counted.length} counted items; the check needs ${PANEL_MIN_LABELS}`);
   if (!passesKappa(kappa, PANEL_KAPPA_MIN)) failures.push(kappa.refusal ? `no usable kappa: ${kappa.reason}` : `kappa ${kappa.kappa!.toFixed(3)} < ${PANEL_KAPPA_MIN}`);
+  const missing = decided.length - counted.length;
+  if (missing > PANEL_MAX_FAILED_SHARE * decided.length) failures.push(`the judge gave no verdict on ${missing} of ${decided.length} decided items`);
   for (const [model, n] of Object.entries(failed)) if (n > PANEL_MAX_FAILED_SHARE * input.labels.length) failures.push(`${model} failed ${n} of ${input.labels.length} votes`);
   return {
     judge: input.judge, voters: input.voters.map(m => m.model), items: input.labels.length, counted: counted.length,
-    cant_tell: input.labels.length - decided.length, no_verdict: decided.length - counted.length, failed_votes: failed,
+    cant_tell: input.labels.length - decided.length, no_verdict: missing, failed_votes: failed,
     kappa, passes: failures.length === 0, failures, disclosure: PANEL_DISCLOSURE,
   };
 }
