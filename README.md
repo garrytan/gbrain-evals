@@ -765,6 +765,12 @@ Garry Tan runs Y Combinator.
 
 ## Changelog
 
+### 2026-11-30: The duplicate-finder row names gbrain's automatic person links
+
+The duplicate-finder row said the shipping design doesn't auto-link people. It now says gbrain shipped with no
+automatic person links after the run, and that since v0.60.773.0 `gbrain dedupe auto --apply` links one class of person
+pairs, which the test hasn't measured.
+
 ### 2026-11-29: The first table shows each row's date; long cells move to footnotes
 
 Each row of the first table gives the date of its gbrain report beside its build, and the paragraph above the table
