@@ -107,7 +107,8 @@ Each night writes `report.md`, `summary.json` and `outcomes.jsonl.gz` into its n
   reason, and left out of every rate.
 - **Write-agent rows you can read without a rerun.** A fact counts as saved when a page holds it or, with no page, a
   live row of gbrain's facts table does: `remember` with no entity page stores the fact there alone and recall finds it,
-  so that fact is neither lost nor missing. Duplicates still count from pages and Git. Each `refresh-barrier-agents`
+  so that fact is neither lost nor missing; two live rows of it, with no page, are a duplicate. A fact a page holds
+  still counts duplicates from pages and Git. Each `refresh-barrier-agents`
   and `refused-write-agents` row keeps every tool call's arguments and the agent's report as given (`raw`) with the
   reason it couldn't be read, so a flag can be pinned from the row alone.
 - **Finish reasons.** Every row records the reader's finish reason where the suite's runner records one (the QA

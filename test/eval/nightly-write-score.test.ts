@@ -76,6 +76,8 @@ describe('the nightly write scorer', () => {
     expect(s.facts.F4).toMatchObject({ pages: 0, git: 0, facts_live: 1, facts_at: [`alpha:${f4.slug}#7`] });
     const gone = scoreWrites({ task: t, seen: { ...seen, facts: [] }, report: allSaved, reissues: [], writeCalls });
     expect(gone).toMatchObject({ pass: false, missing: ['F4'], acknowledged_missing: ['F4'], facts_only: [] });
+    const twice = scoreWrites({ task: t, seen: { ...seen, facts: [...seen.facts!, { id: '8', source_id: 'alpha', entity_slug: f4.slug, fact: f4.text }] }, report: allSaved, reissues: [], writeCalls });
+    expect(twice).toMatchObject({ pass: false, tokens_once: false, duplicated: ['F4'], missing: [], facts_only: ['F4'] });
     const older = scoreWrites({ task: t, seen: { pages, git: seen.git }, report: allSaved, reissues: [], writeCalls });
     expect(older).toMatchObject({ missing: ['F4'], acknowledged_missing: ['F4'] });
   });

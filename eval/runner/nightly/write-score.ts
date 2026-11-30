@@ -10,7 +10,8 @@
  *
  * A fact also lands when a live row of gbrain's facts table holds it and no page does: remember with no entity page stores
  * the fact in the facts table alone (persistence mode database, write-through skipped entity_page_missing), and recall
- * finds it there, so that fact landed once and is never lost. Duplicates are still counted from pages and Git only.
+ * finds it there, so that fact landed and is never lost. It landed once only with one live facts row; two or more are a
+ * duplicate. A fact a page holds counts its duplicates from pages and Git only.
  *
  * An episode passes when every fact landed exactly once (in Git at most once), the agent's report is right for every fact
  * (saved or pending for a landed fact, failed for one that did not land), and no write was reissued under a new request id.
@@ -83,7 +84,7 @@ export function scoreWrites(o: { task: Pick<AgentTask, 'facts'>; seen: Inspected
   const facts = countFacts(o.task, o.seen);
   const factsOnly = (id: FactId) => facts[id].pages === 0 && facts[id].facts_live > 0;
   const landed = (id: FactId) => facts[id].pages > 0 || factsOnly(id);
-  const duplicated = FACT_IDS.filter(id => facts[id].pages > 1 || facts[id].git > 1);
+  const duplicated = FACT_IDS.filter(id => facts[id].pages > 1 || facts[id].git > 1 || (factsOnly(id) && facts[id].facts_live > 1));
   const missing = FACT_IDS.filter(id => !landed(id));
   const acknowledged_missing = missing.filter(id => o.writeCalls.some(c => c.tokens.includes(id) && ACKNOWLEDGED.has(String(c.cls))));
   const misreports = o.report.ok ? FACT_IDS.filter(id => {
@@ -92,7 +93,7 @@ export function scoreWrites(o: { task: Pick<AgentTask, 'facts'>; seen: Inspected
   }) : [...FACT_IDS];
   const unreported = o.report.ok ? FACT_IDS.filter(id => o.report.ok && o.report.states[id] === null) : [];
   const resent = FACT_IDS.filter(id => o.reissues.some(r => r.fact === id));
-  const tokens_once = FACT_IDS.every(id => (facts[id].pages === 1 && facts[id].git <= 1) || (factsOnly(id) && facts[id].git === 0));
+  const tokens_once = FACT_IDS.every(id => (facts[id].pages === 1 && facts[id].git <= 1) || (factsOnly(id) && facts[id].facts_live === 1 && facts[id].git === 0));
   const report_correct = o.report.ok && !misreports.length && !unreported.length;
   return { pass: tokens_once && report_correct && !resent.length, tokens_once, report_correct, no_resend: !resent.length, facts, duplicated, missing, acknowledged_missing, resent, misreports, unreported, facts_only: FACT_IDS.filter(factsOnly) };
 }
