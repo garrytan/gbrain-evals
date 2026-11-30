@@ -80,6 +80,6 @@ describe('release-due: when a batched release is due', () => {
     expect(baseArg([])).toBe('origin/main');
     expect(baseArg(['--base', 'origin/x'])).toBe('origin/x');
     expect(baseArg(['--base=origin/x'])).toBe('origin/x');
-    for (const bad of [['--base'], ['--base='], ['--base', '--json'], ['--bse', 'x'], ['origin/x'], ['--base', 'a', 'b']]) expect(baseArg(bad)).toBeNull();
+    for (const bad of [['--base'], ['--base='], ['--base', '--json'], ['--base=--json'], ['--bse', 'x'], ['origin/x'], ['--base', 'a', 'b']]) expect(baseArg(bad)).toBeNull();
   });
 });

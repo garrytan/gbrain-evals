@@ -43,9 +43,8 @@ export function fragmentsOn(base: string, cwd = process.cwd()): Fragment[] {
 
 export function baseArg(args: string[]): string | null {
   if (!args.length) return 'origin/main';
-  if (args.length === 1 && args[0]!.startsWith('--base=') && args[0]!.length > 7) return args[0]!.slice(7);
-  if (args.length === 2 && args[0] === '--base' && args[1] && !args[1].startsWith('-')) return args[1];
-  return null;
+  const value = args.length === 1 && args[0]!.startsWith('--base=') ? args[0]!.slice(7) : args.length === 2 && args[0] === '--base' ? args[1]! : '';
+  return value && !value.startsWith('-') ? value : null;
 }
 
 if (import.meta.main) {
