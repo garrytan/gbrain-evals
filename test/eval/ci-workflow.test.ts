@@ -104,11 +104,12 @@ describe('merge gate', () => {
   const steps = () => [...workflow.matchAll(/\n( +)- name: ([^\n]*)\n((?:\1  [^\n]*\n)*)/g)].map(m => ({ name: m[2]!, body: m[3]! }));
 
   test('every apt step has its own timeout, so a stalled mirror fails the step instead of the job', () => {
+    expect(steps().some(s => s.name === 'Install ripgrep (pinned release binary)')).toBe(true);
     for (const step of steps().filter(s => /apt(-get)?\b/.test(s.body))) expect(step.body).toMatch(/timeout-minutes: \d+/);
   });
 
   test('ripgrep comes from its pinned GitHub release, checked by sha256, never from apt', () => {
-    expect(workflow).not.toMatch(/apt(-get)?[^\n]*\bripgrep\b/);
+    for (const line of workflow.split('\n').filter(l => !/^\s*#/.test(l))) expect(line).not.toMatch(/apt(-get)?.*\bripgrep\b/);
     const rg = steps().filter(s => /ripgrep/i.test(s.name));
     expect(rg).toHaveLength(1);
     const step = rg[0]!.body;
