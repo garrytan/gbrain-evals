@@ -173,7 +173,7 @@ describe('receipt archive manifest rows', () => {
     const net = serve(bytes);
     const [a, b] = await Promise.all([fetchArchive(archive, { cacheDir: dir, fetch: net.fetch }), fetchArchive(archive, { cacheDir: dir, fetch: net.fetch })]);
     expect([a, b]).toEqual([join(dir, sha, 'cells.jsonl.gz'), join(dir, sha, 'cells.jsonl.gz')]);
-    expect(readdirSync(join(dir, sha))).toEqual(['cells.jsonl.gz']);
+    expect(readdirSync(join(dir, sha)).sort()).toEqual(['cells.jsonl.gz']);
   }));
 
   test('the committed manifest has a valid external_archives list', () => {
