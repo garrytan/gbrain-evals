@@ -9,7 +9,7 @@ const now = new Date('2026-12-01T12:00:00Z');
 const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
 
 describe('release-due: when a batched release is due', () => {
-  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or a draft moved into changelog.d dates a fragment before that commit, signature output or log.follow changes a date, an unreadable date is counted, a non-ASCII name goes uncounted, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename and a moved-in draft, a signed commit under log.showSignature, a rename under log.follow, a non-ASCII name under core.quotePath, a git that prints no date and a shallow clone included; no_claim=whether anyone runs it
+  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, README.md counts as a fragment, a rename or a draft moved into changelog.d dates a fragment before that commit, signature output or log.follow changes a date, an unreadable date is counted, a non-ASCII name goes uncounted, a name with glob characters takes another file's date, or a malformed --base is taken as a ref; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge, a rename and a moved-in draft, a signed commit under log.showSignature, a rename under log.follow, a non-ASCII name under core.quotePath, a name with glob characters, a git that prints no date and a shallow clone included; no_claim=whether anyone runs it
   test('three fragments, or one that waited a day, make a release due; fewer and fresher do not', () => {
     expect(releaseDue([], now)).toEqual({ due: false, line: 'RELEASE_DUE: no (changelog.d holds no fragment)' });
     expect(releaseDue([{ file: 'changelog.d/a.md', mergedAt: at(2) }, { file: 'changelog.d/b.md', mergedAt: at(5) }], now))
@@ -88,24 +88,26 @@ describe('release-due: when a batched release is due', () => {
     const repo = mkdtempSync(join(tmpdir(), 'release-due-baddate-'));
     const path = process.env.PATH;
     try {
-      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-      execFileSync(realGit, ['-C', repo, 'init', '-q']);
+      const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' });
+      git('init', '-q');
       mkdirSync(join(repo, 'changelog.d'));
       writeFileSync(join(repo, 'changelog.d', 'a.md'), 'a\n');
-      execFileSync(realGit, ['-C', repo, 'add', '-A']);
-      execFileSync(realGit, ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'a']);
+      git('add', '-A');
+      git('commit', '-q', '-m', 'a');
       const bin = join(repo, 'bin');
       mkdirSync(bin);
-      writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1" = log ]; then echo not-a-date; exit 0; fi\nexec ${realGit} "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'git'), '#!/bin/sh\nfor a in "$@"; do [ "$a" = log ] && { echo not-a-date; exit 0; }; done\nPATH="$RELEASE_DUE_TEST_PATH" exec git "$@"\n', { mode: 0o755 });
+      process.env.RELEASE_DUE_TEST_PATH = path;
       process.env.PATH = `${bin}:${path}`;
       expect(() => fragmentsOn('HEAD', repo)).toThrow(/gave no date for changelog\.d\/a\.md \("not-a-date"\)/);
     } finally {
       process.env.PATH = path;
+      delete process.env.RELEASE_DUE_TEST_PATH;
       rmSync(repo, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test('log.follow and core.quotePath in git config change neither a date nor the count', () => {
+  test('log.follow and core.quotePath in git config, and glob characters in a name, change neither a date nor the count', () => {
     const repo = mkdtempSync(join(tmpdir(), 'release-due-config-'));
     try {
       const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' });
@@ -115,15 +117,20 @@ describe('release-due: when a batched release is due', () => {
       mkdirSync(join(repo, 'changelog.d'));
       writeFileSync(join(repo, 'changelog.d', 'old.md'), 'old\n');
       writeFileSync(join(repo, 'changelog.d', 'café.md'), 'café\n');
+      writeFileSync(join(repo, 'changelog.d', 'b[x].md'), 'b[x]\n');
       git('add', '-A');
       git('commit', '-q', '-m', 'first');
+      const first = new Date(git('log', '-1', '--format=%cI').trim()).getTime();
       Bun.sleepSync(1100);
       git('mv', 'changelog.d/old.md', 'changelog.d/new.md');
+      writeFileSync(join(repo, 'changelog.d', 'bx.md'), 'bx\n');
+      git('add', '-A');
       git('commit', '-q', '-m', 'rename');
       const renamed = new Date(git('log', '-1', '--format=%cI').trim()).getTime();
       const frags = fragmentsOn('HEAD', repo);
-      expect(frags.map(f => f.file).sort()).toEqual(['changelog.d/café.md', 'changelog.d/new.md']);
+      expect(frags.map(f => f.file).sort()).toEqual(['changelog.d/b[x].md', 'changelog.d/bx.md', 'changelog.d/café.md', 'changelog.d/new.md']);
       expect(frags.find(f => f.file === 'changelog.d/new.md')?.mergedAt.getTime()).toBe(renamed);
+      expect(frags.find(f => f.file === 'changelog.d/b[x].md')?.mergedAt.getTime()).toBe(first);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
