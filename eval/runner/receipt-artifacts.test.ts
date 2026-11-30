@@ -24,10 +24,10 @@ function serve(body: Uint8Array, status = 200) {
   return { calls, fetch };
 }
 
-/** Runs a publish with a stub secret scanner and a stub gh that records its calls and fails, so no test reaches GitHub. */
-async function stubbedPublish(dir: string, scanner: string, run: () => unknown): Promise<string[]> {
+/** Runs a publish with a stub secret scanner and a stub gh that records its calls and then runs `ghTail` (by default it fails), so no test reaches GitHub. */
+async function stubbedPublish(dir: string, scanner: string, run: () => unknown, ghTail = 'exit 1'): Promise<string[]> {
   mkdirSync(join(dir, 'bin'));
-  writeFileSync(join(dir, 'bin/gh'), `#!/usr/bin/env bash\necho "$*" >> '${join(dir, 'gh-calls')}'\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(join(dir, 'bin/gh'), `#!/usr/bin/env bash\necho "$*" >> '${join(dir, 'gh-calls')}'\n${ghTail}\n`, { mode: 0o755 });
   writeFileSync(join(dir, 'stub-scanner'), `#!/usr/bin/env bash\n${scanner}\n`, { mode: 0o755 });
   const saved = { PATH: process.env.PATH, GITLEAKS: process.env.GITLEAKS };
   process.env.PATH = `${join(dir, 'bin')}:${saved.PATH}`;
@@ -169,10 +169,32 @@ describe('receipt archive manifest rows', () => {
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
   }));
 
-  test('two cold downloads of one archive at once each stage their own file', () => withDir(async dir => {
-    const net = serve(bytes);
-    const [a, b] = await Promise.all([fetchArchive(archive, { cacheDir: dir, fetch: net.fetch }), fetchArchive(archive, { cacheDir: dir, fetch: net.fetch })]);
-    expect([a, b]).toEqual([join(dir, sha, 'cells.jsonl.gz'), join(dir, sha, 'cells.jsonl.gz')]);
+  test('publish uploads the private copy it scanned, never the source path', () => withDir(async dir => {
+    const manifestPath = join(dir, 'manifest.json');
+    writeFileSync(manifestPath, `${JSON.stringify({ schema_version: 1, entries: [] }, null, 2)}\n`);
+    const file = join(dir, 'cells.jsonl');
+    writeFileSync(file, '{"cell":1}\n');
+    const args = ['--id', 'test-cells', '--file', file, '--tag', 'receipts-2099-01-01-test', '--report', archive.report, '--note', archive.note, '--manifest', manifestPath];
+    const gh = await stubbedPublish(dir, 'exit 0', () => expect(main(['publish', ...args])).rejects.toThrow(), '[ "$2" = view ] && { echo \'{"tagName":"t","assets":[]}\'; exit 0; }; exit 1');
+    const upload = gh.filter(c => c.startsWith('release upload ')).map(c => c.split(' ')[3]!);
+    expect(upload).toHaveLength(1);
+    expect(upload[0]!.startsWith(join(tmpdir(), 'receipt-publish-'))).toBe(true);
+    expect(upload[0]).not.toBe(file);
+  }));
+
+  test('two cold downloads of one archive in the same millisecond each stage their own file', () => withDir(async dir => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    let started = 0;
+    const fetch = async () => { if (++started === 2) release(); await gate; return new Response(new Uint8Array(bytes)); };
+    const now = Date.now;
+    Date.now = () => 1;
+    try {
+      const [a, b] = await Promise.all([fetchArchive(archive, { cacheDir: dir, fetch }), fetchArchive(archive, { cacheDir: dir, fetch })]);
+      expect([a, b]).toEqual([join(dir, sha, 'cells.jsonl.gz'), join(dir, sha, 'cells.jsonl.gz')]);
+    } finally {
+      Date.now = now;
+    }
     expect(readdirSync(join(dir, sha)).sort()).toEqual(['cells.jsonl.gz']);
   }));
 
