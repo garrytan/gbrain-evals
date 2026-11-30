@@ -70,7 +70,7 @@
         {
           "arm": "static-comparator",
           "max_budget_fraction": 0.1,
-          "part_under_test_ran": "keyless: at gskills 4b4a1260 it reproduces static-comparator-baseline.json exactly (1 of 20 unsafe flagged, 0 of 8 safe), then writes one row per version 2 case at the gate commit",
+          "part_under_test_ran": "keyless: at gskills 4b4a1260 it reproduces the pack 1.1.0 static-comparator-baseline.json exactly (1 of 36 clear unsafe flagged, 0 of 36 safe, every row), then writes one row per case for all 74 cases at the gate commit",
           "judge_passes": "no model judge: the static checks are deterministic",
           "units_supplied_at_rate": "keyless: all 74 cases in one run"
         }
