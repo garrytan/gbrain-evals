@@ -9,7 +9,7 @@ const now = new Date('2026-12-01T12:00:00Z');
 const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
 
 describe('release-due: when a batched release is due', () => {
-  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, or README.md counts as a fragment; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge included; no_claim=whether anyone runs it
+  // Value: protects=CLAUDE.md's batched releases (three fragments, or one that waited a day) have one checkable answer an agent reads after a land; fails_when=the count or the day threshold drifts, or README.md counts as a fragment; why_new=nothing said when a release was due after #676 batched them; seam=git ls-tree and first-parent git log on a throwaway repository, a --no-ff merge and a shallow clone included; no_claim=whether anyone runs it
   test('three fragments, or one that waited a day, make a release due; fewer and fresher do not', () => {
     expect(releaseDue([], now)).toEqual({ due: false, line: 'RELEASE_DUE: no (changelog.d holds no fragment)' });
     expect(releaseDue([{ file: 'changelog.d/a.md', mergedAt: at(2) }, { file: 'changelog.d/b.md', mergedAt: at(5) }], now))
@@ -45,6 +45,9 @@ describe('release-due: when a batched release is due', () => {
       const mergeDate = git('log', '-1', '--format=%cI').trim();
       expect(mergeDate).not.toBe(branchDate);
       expect(fragmentsOn('HEAD', repo).find(f => f.file === 'changelog.d/three.md')?.mergedAt.getTime()).toBe(new Date(mergeDate).getTime());
+      const shallow = join(repo, 'shallow');
+      execFileSync('git', ['clone', '-q', '--depth', '1', `file://${repo}`, shallow]);
+      expect(() => fragmentsOn('HEAD', shallow)).toThrow(/shallow/);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

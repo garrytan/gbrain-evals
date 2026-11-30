@@ -31,7 +31,7 @@ describe("results folders keep row files under records/", () => {
   });
 
   test('no committed results folder breaks it', () => {
-    const files = execFileSync('git', ['ls-files', '--', 'docs/benchmarks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
+    const files = execFileSync('git', ['ls-files', '-z', '--', 'docs/benchmarks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
     expect(misplacedRows(files)).toEqual([]);
   });
 });

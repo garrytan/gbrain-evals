@@ -150,7 +150,7 @@ Never treat two different emails as a disagreement: one person often has several
 
 ## Limits
 
-- The finder stand-in follows the published contract, which marks some rules as specified rather than tested. Where the contract left a choice, the runner says which it took (for example, a `weak` group is the whole same-name set across sources). The real finder may differ, and its numbers replace these when it ships.
+- The finder stand-in follows the published contract, which marks some rules as specified rather than tested. Where the contract left a choice, the runner says which it took (for example, a `weak` group is the whole same-name set across sources). The real finder may differ. It has shipped since, and the [entity-dedupe head-to-head](2026-11-18-entity-dedupe-h2h.md) measured it separately; these stand-in numbers stay as they were.
 - The stand-in departs from the contract in two places. A group with a disagreeing LinkedIn or GitHub becomes `conflict` here, where the contract makes it `likely`, so the proposed-tier trim from 260 to 197 and the confirm list's 52 of 128 depend on that choice. And a role or household word anywhere in an email's local part counts (`team-sato3@`, `lee.family7@`), where the contract's `role_address` tag matches only the whole local part, so the gains of arms 2, 2b, 5 and 6 would be smaller under the tag.
 - The family mix, key coverage and employer coverage are chosen to stress the rules. The rates say which rule fails on which case, not how often a real brain would see the failure.
 - The world has no aliases, phone numbers, declared ids, X handles, dates, slug-shape cases or one-word pages.
