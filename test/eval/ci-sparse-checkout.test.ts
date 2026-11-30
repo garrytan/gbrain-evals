@@ -51,6 +51,34 @@ describe('CI sparse checkout', () => {
     for (const bad of ['/docs/a', 'docs/../x', 'docs/*.json', '!docs/a', 'docs/[ab]']) expect(() => listedPaths(bad)).toThrow(/plain repository-relative path/);
   });
 
+  test('apply fails when a pinned artifact is not checked out, such as a name with a glob character, instead of skipping it', () => {
+    for (const [name, code] of [['a[1].json', 1], ['a1.json', 0]] as const) {
+      const dir = mkdtempSync(join(tmpdir(), 'ci-sparse-apply-'));
+      const git = (...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+      try {
+        git('init', '-q');
+        const artifact = `docs/benchmarks/2026-01-01-x/${name}`;
+        const files: Record<string, string> = {
+          'scripts/ci-sparse-checkout.ts': readFileSync(join(root, 'scripts/ci-sparse-checkout.ts'), 'utf8'),
+          'scripts/ci-sparse-paths.txt': '# none\n',
+          'docs/receipts-manifest.json': JSON.stringify({ entries: [{ status: 'covered', artifact_path: artifact }] }),
+          [artifact]: '{}',
+        };
+        for (const [f, body] of Object.entries(files)) {
+          mkdirSync(dirname(join(dir, f)), { recursive: true });
+          writeFileSync(join(dir, f), body);
+        }
+        git('add', '.');
+        git('commit', '-q', '-m', 'c');
+        const p = Bun.spawnSync([process.execPath, join(dir, 'scripts/ci-sparse-checkout.ts'), 'apply', '--force'], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
+        expect([name, p.exitCode]).toEqual([name, code]);
+        if (code) expect(p.stderr.toString()).toContain(artifact);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   test('every listed path and every pinned artifact is tracked here and contains no character git would read as a pattern', () => {
     const listed = listedPaths(readFileSync(PATHS_FILE, 'utf8'));
     const pinned = manifestPaths(JSON.parse(readFileSync(join(root, 'docs/receipts-manifest.json'), 'utf8')));

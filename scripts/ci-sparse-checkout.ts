@@ -11,7 +11,8 @@
  * adds every JSON result file the registry names, which `bun eval/runner/prereg.ts` reads for its attestation.
  *
  *   bun scripts/ci-sparse-checkout.ts patterns [--prereg-results]     print the sparse-checkout patterns
- *   bun scripts/ci-sparse-checkout.ts apply [--prereg-results]        in CI: set them and check every listed path
+ *   bun scripts/ci-sparse-checkout.ts apply [--prereg-results]        in CI: set them and check every listed and pinned
+ *                                                                     path is checked out
  *
  * A test that starts reading another file under docs/benchmarks/ fails in CI with ENOENT until that path, or its
  * directory with a trailing slash, is added to scripts/ci-sparse-paths.txt. `apply` refuses outside CI (it would
@@ -75,6 +76,8 @@ if (import.meta.main) {
       git(['sparse-checkout', 'set', '--no-cone', '--stdin'], `${all.join('\n')}\n`);
       const missing = listed.filter(p => !existsSync(join(ROOT, p)));
       if (missing.length) throw new Error(`scripts/ci-sparse-paths.txt lists ${missing.length} path(s) the tree no longer has; remove them: ${missing.slice(0, 10).join(', ')}`);
+      const unpinned = pinned.filter(p => !existsSync(join(ROOT, p)));
+      if (unpinned.length) throw new Error(`${unpinned.length} manifest artifact or result file(s) are not checked out, so a check that reads them would skip them: ${unpinned.slice(0, 10).join(', ')} (a sparse pattern cannot match a name with * ? [ or \\ literally; rename such a file)`);
       const states = git(['ls-files', '-t']).split('\n').filter(Boolean);
       const present = states.filter(l => !l.startsWith('S ')).length;
       console.log(`CI_SPARSE: ${all.length} patterns (${listed.length} listed paths, ${pinned.length} manifest artifacts and result files); ${present} of ${states.length} tracked files checked out`);

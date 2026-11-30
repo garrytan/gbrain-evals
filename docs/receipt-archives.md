@@ -21,8 +21,9 @@ history.
      --report docs/benchmarks/2026-12-03-ontology-sql.md --note "Per-cell receipts for every counted cell."
    ```
 
-   It first runs the receipt secret scan on the file (`scripts/scan-receipts.sh <file>`), because a release asset is
-   public the moment it uploads, and stops when the scan finds a secret or can't read the file. The scan reads plain
+   It copies the file once into a private temporary directory and works only on that copy. It first runs the receipt
+   secret scan on it (`scripts/scan-receipts.sh <file>`), because a release asset is public the moment it uploads, and
+   stops when the scan finds a secret or can't read the file; the copy it scanned is the copy it uploads. The scan reads plain
    text, gzip files and tarballs; pack archives as `.tgz` or `.gz`, since it refuses zstd, xz, zip and the like
    unread. Then it creates the release when it is missing (never marked latest), uploads the file with `gh`, refuses to
    replace an asset that already exists, downloads the file back from its public URL, checks the sha256 and size, and only then
@@ -68,7 +69,8 @@ download and 415 MiB on disk, against about 1.9 GB and 2.3 GiB for a full checko
 `docs/benchmarks/`, the files directly in it, every Markdown file, the preregistration registry, every artifact the
 manifest pins and the receipts listed in `scripts/ci-sparse-paths.txt`; the preregistration-order job also gets every
 JSON result file the registry names. A test that starts reading another receipt under `docs/benchmarks/` fails in CI
-with a missing file until its path is added to that list.
+with a missing file until its path is added to that list. The checkout step itself fails when a pinned artifact or
+result file is missing after it applies the set, so no check skips one quietly.
 
 The checks that read every committed file run in the one job that checks out the whole tree, `receipt-secrets`: the
 secret scan of receipts, the comparator-name scan, the product-name guard and the machine-path scan of every receipt.

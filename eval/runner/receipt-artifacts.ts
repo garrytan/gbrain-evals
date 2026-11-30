@@ -14,15 +14,16 @@
  *   bun eval/runner/receipt-artifacts.ts verify [--id <id>]...    download (or reuse the cache) and check every archive
  *   bun eval/runner/receipt-artifacts.ts path --id <id>           print the verified local path, for shell recounts
  *
- * `add` only writes the manifest row from a local file. `publish` runs the receipt secret scan on the file
- * (scripts/scan-receipts.sh), because a release asset is public at once, then uploads it with gh (creating the release
- * when it is missing), downloads it back from the public URL, checks it and then writes the row. A lock file beside
+ * `add` only writes the manifest row from a local file. `publish` copies the file once into a private temporary
+ * directory and works only on that copy: it hashes it, runs the receipt secret scan on it (scripts/scan-receipts.sh,
+ * which refuses a file it cannot read), because a release asset is public at once, uploads that same copy with gh
+ * (creating the release when it is missing), downloads it back from the public URL, checks it and then writes the row. A lock file beside
  * the manifest keeps two writers from dropping each other's row.
  * Every command takes --manifest <path> and --cache-dir <dir>; the cache defaults to eval/reports/receipt-archives/.
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { closeSync, createReadStream, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -160,7 +161,8 @@ export async function fetchArchive(archive: ExternalArchive, o: Omit<FetchOption
   mkdirSync(dir, { recursive: true });
   const res = await (o.fetch ?? ((url: string) => fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(30 * 60_000) })))(archive.url);
   if (!res.ok || !res.body) throw new Error(`RECEIPT_ARCHIVE_DOWNLOAD: ${archive.url} answered HTTP ${res.status}`);
-  const part = join(dir, `.${asset}.${process.pid}.${Date.now()}.part`);
+  const stage = mkdtempSync(join(dir, '.stage-'));
+  const part = join(stage, asset);
   try {
     const writer = Bun.file(part).writer();
     let bytes = 0;
@@ -177,7 +179,7 @@ export async function fetchArchive(archive: ExternalArchive, o: Omit<FetchOption
     renameSync(part, dest);
     return dest;
   } finally {
-    rmSync(part, { force: true });
+    rmSync(stage, { recursive: true, force: true });
   }
 }
 
@@ -242,34 +244,41 @@ export async function main(argv: string[]): Promise<number> {
   switch (command) {
     case 'add':
     case 'publish': {
-      const file = resolve(one('file'));
-      if (!existsSync(file) || !statSync(file).isFile()) throw new Error(`${file} is not a file`);
-      const entry = await archiveEntry({ id: one('id'), file, tag: one('tag'), report: one('report'), note: one('note') });
-      if (externalArchives(readManifest(manifestPath)).some(a => a.archive_id === entry.archive_id || a.url === entry.url)) {
-        throw new Error(`receipt archive ${entry.archive_id} or ${entry.url} is already listed`);
-      }
-      if (command === 'publish') {
-        const { tag, asset } = parseReleaseAssetUrl(entry.url)!;
-        const scan = spawnSync('bash', [join(REPO_ROOT, 'scripts/scan-receipts.sh'), file], { stdio: ['ignore', 'inherit', 'inherit'] });
-        if (scan.status !== 0) throw new Error(`the receipt secret scan (scripts/scan-receipts.sh) refused ${file}, so nothing was uploaded: a release asset is public at once`);
-        if (!gh(['release', 'view', tag, '--repo', REPO, '--json', 'tagName'], true).ok) {
-          gh(['release', 'create', tag, '--repo', REPO, '--latest=false', '--title', `Receipt archives: ${entry.report}`, '--notes', `Compressed receipts for ${entry.report}, kept out of git. docs/receipts-manifest.json pins each file's sha256 and size; bun eval/runner/receipt-artifacts.ts verify checks them.`]);
+      const source = resolve(one('file'));
+      if (!existsSync(source) || !statSync(source).isFile()) throw new Error(`${source} is not a file`);
+      const snapshot = command === 'publish' ? mkdtempSync(join(tmpdir(), 'receipt-publish-')) : null;
+      try {
+        const file = snapshot ? join(snapshot, basename(source)) : source;
+        if (snapshot) copyFileSync(source, file);
+        const entry = await archiveEntry({ id: one('id'), file, tag: one('tag'), report: one('report'), note: one('note') });
+        if (externalArchives(readManifest(manifestPath)).some(a => a.archive_id === entry.archive_id || a.url === entry.url)) {
+          throw new Error(`receipt archive ${entry.archive_id} or ${entry.url} is already listed`);
         }
-        const listed = JSON.parse(gh(['release', 'view', tag, '--repo', REPO, '--json', 'assets']).out) as { assets: Array<{ name: string }> };
-        if (listed.assets.some(a => a.name === asset)) throw new Error(`release ${tag} already has an asset named ${asset}; publish never replaces one`);
-        gh(['release', 'upload', tag, file, '--repo', REPO]);
-        const scratch = mkdtempSync(join(tmpdir(), 'receipt-archive-'));
-        try {
-          await fetchArchive(entry, { cacheDir: scratch });
-        } catch (e) {
-          throw new Error(`${(e as Error).message}\nThe asset is uploaded but did not download back intact, so no manifest row was written. If the release asset is the right file, rerun with add instead of publish and the same flags, then run verify --id ${entry.archive_id}; if it is wrong, delete the asset (gh release delete-asset ${tag} ${asset} --repo ${REPO}) and publish again.`);
-        } finally {
-          rmSync(scratch, { recursive: true, force: true });
+        if (command === 'publish') {
+          const { tag, asset } = parseReleaseAssetUrl(entry.url)!;
+          const scan = spawnSync('bash', [join(REPO_ROOT, 'scripts/scan-receipts.sh'), file], { stdio: ['ignore', 'inherit', 'inherit'] });
+          if (scan.status !== 0) throw new Error(`the receipt secret scan (scripts/scan-receipts.sh) refused ${source}, so nothing was uploaded: a release asset is public at once`);
+          if (!gh(['release', 'view', tag, '--repo', REPO, '--json', 'tagName'], true).ok) {
+            gh(['release', 'create', tag, '--repo', REPO, '--latest=false', '--title', `Receipt archives: ${entry.report}`, '--notes', `Compressed receipts for ${entry.report}, kept out of git. docs/receipts-manifest.json pins each file's sha256 and size; bun eval/runner/receipt-artifacts.ts verify checks them.`]);
+          }
+          const listed = JSON.parse(gh(['release', 'view', tag, '--repo', REPO, '--json', 'assets']).out) as { assets: Array<{ name: string }> };
+          if (listed.assets.some(a => a.name === asset)) throw new Error(`release ${tag} already has an asset named ${asset}; publish never replaces one`);
+          gh(['release', 'upload', tag, file, '--repo', REPO]);
+          const scratch = mkdtempSync(join(tmpdir(), 'receipt-archive-'));
+          try {
+            await fetchArchive(entry, { cacheDir: scratch });
+          } catch (e) {
+            throw new Error(`${(e as Error).message}\nThe asset is uploaded but did not download back intact, so no manifest row was written. If the release asset is the right file, rerun with add instead of publish and the same flags, then run verify --id ${entry.archive_id}; if it is wrong, delete the asset (gh release delete-asset ${tag} ${asset} --repo ${REPO}) and publish again.`);
+          } finally {
+            rmSync(scratch, { recursive: true, force: true });
+          }
+          console.log(`PUBLISHED: ${entry.url} sha256 ${entry.sha256} ${entry.bytes} bytes (downloaded back and verified)`);
         }
-        console.log(`PUBLISHED: ${entry.url} sha256 ${entry.sha256} ${entry.bytes} bytes (downloaded back and verified)`);
+        addArchive(entry, manifestPath);
+        console.log(`ADDED: ${entry.archive_id} to ${manifestPath}`);
+      } finally {
+        if (snapshot) rmSync(snapshot, { recursive: true, force: true });
       }
-      addArchive(entry, manifestPath);
-      console.log(`ADDED: ${entry.archive_id} to ${manifestPath}`);
       return 0;
     }
     case 'verify': {

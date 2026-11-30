@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addArchive, archiveEntry, archiveProblems, externalArchives, fetchArchive, fetchReceiptArchive, main, parseReleaseAssetUrl, ReceiptArchiveMismatch, releaseAssetUrl, type ExternalArchive } from './receipt-artifacts.ts';
@@ -22,6 +22,23 @@ function serve(body: Uint8Array, status = 200) {
   const calls: string[] = [];
   const fetch = async (url: string) => { calls.push(url); return new Response(new Uint8Array(body), { status }); };
   return { calls, fetch };
+}
+
+/** Runs a publish with a stub secret scanner and a stub gh that records its calls and fails, so no test reaches GitHub. */
+async function stubbedPublish(dir: string, scanner: string, run: () => unknown): Promise<string[]> {
+  mkdirSync(join(dir, 'bin'));
+  writeFileSync(join(dir, 'bin/gh'), `#!/usr/bin/env bash\necho "$*" >> '${join(dir, 'gh-calls')}'\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(join(dir, 'stub-scanner'), `#!/usr/bin/env bash\n${scanner}\n`, { mode: 0o755 });
+  const saved = { PATH: process.env.PATH, GITLEAKS: process.env.GITLEAKS };
+  process.env.PATH = `${join(dir, 'bin')}:${saved.PATH}`;
+  process.env.GITLEAKS = join(dir, 'stub-scanner');
+  try {
+    await run();
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.GITLEAKS === undefined) delete process.env.GITLEAKS; else process.env.GITLEAKS = saved.GITLEAKS;
+  }
+  return existsSync(join(dir, 'gh-calls')) ? readFileSync(join(dir, 'gh-calls'), 'utf8').split('\n').filter(Boolean) : [];
 }
 
 function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -127,22 +144,36 @@ describe('receipt archive manifest rows', () => {
   test('publish refuses a file the receipt secret scan flags before anything is uploaded, and a held lock refuses add', () => withDir(async dir => {
     const file = join(dir, 'cells.jsonl');
     writeFileSync(file, `{"key":"${['AKIA', 'Z7Q4X2W9K3M5N8P1'].join('')}"}\n`);
-    const stub = join(dir, 'stub-scanner');
-    writeFileSync(stub, '#!/usr/bin/env bash\ngrep -rqE "AKIA[A-Z0-9]{16}" "$2" && exit 1; exit 0\n', { mode: 0o755 });
     const manifestPath = join(dir, 'manifest.json');
     const before = `${JSON.stringify({ schema_version: 1, entries: [] }, null, 2)}\n`;
     writeFileSync(manifestPath, before);
     const args = ['--id', 'test-cells', '--file', file, '--tag', 'receipts-2099-01-01-test', '--report', archive.report, '--note', archive.note, '--manifest', manifestPath];
-    const saved = process.env.GITLEAKS;
-    process.env.GITLEAKS = stub;
-    try {
-      await expect(main(['publish', ...args])).rejects.toThrow(/secret scan .* refused .* nothing was uploaded/);
-    } finally {
-      if (saved === undefined) delete process.env.GITLEAKS; else process.env.GITLEAKS = saved;
-    }
+    const gh = await stubbedPublish(dir, 'grep -rqE "AKIA[A-Z0-9]{16}" "$2" && exit 1; exit 0', () => expect(main(['publish', ...args])).rejects.toThrow(/secret scan .* refused .* nothing was uploaded/));
+    expect(gh).toEqual([]);
     writeFileSync(`${manifestPath}.lock`, '');
     await expect(main(['add', ...args])).rejects.toThrow(/lock exists/);
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+  }));
+
+  test('publish scans a private copy and refuses a file the scan cannot read, before any upload', () => withDir(async dir => {
+    const manifestPath = join(dir, 'manifest.json');
+    const before = `${JSON.stringify({ schema_version: 1, entries: [] }, null, 2)}\n`;
+    writeFileSync(manifestPath, before);
+    const file = join(dir, 'cells.sqlite');
+    writeFileSync(file, Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.from([0, 1, 2, 255, 254])]));
+    const args = ['--id', 'test-cells', '--file', file, '--tag', 'receipts-2099-01-01-test', '--report', archive.report, '--note', archive.note, '--manifest', manifestPath];
+    const seen = join(dir, 'seen');
+    const gh = await stubbedPublish(dir, `echo "$2" >> '${seen}'; exit 0`, () => expect(main(['publish', ...args])).rejects.toThrow(/secret scan .* refused .*cells\.sqlite, so nothing was uploaded/));
+    expect(gh).toEqual([]);
+    expect(readFileSync(seen, 'utf8').split('\n').filter(Boolean).every(d => !d.startsWith(dir))).toBe(true);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+  }));
+
+  test('two cold downloads of one archive at once each stage their own file', () => withDir(async dir => {
+    const net = serve(bytes);
+    const [a, b] = await Promise.all([fetchArchive(archive, { cacheDir: dir, fetch: net.fetch }), fetchArchive(archive, { cacheDir: dir, fetch: net.fetch })]);
+    expect([a, b]).toEqual([join(dir, sha, 'cells.jsonl.gz'), join(dir, sha, 'cells.jsonl.gz')]);
+    expect(readdirSync(join(dir, sha))).toEqual(['cells.jsonl.gz']);
   }));
 
   test('the committed manifest has a valid external_archives list', () => {
