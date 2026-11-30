@@ -2,8 +2,10 @@
 
 - **We learned that undoing a new person page, a hold or a reject in gbrain puts the brain back exactly.** On 3 seeded
   brains, 9 of 9 of those round trips left every fact, page, link, timeline entry, alias, tag, identity decision and
-  trust proposal the owner can see as it was, and nothing private reached a world-scoped reader at any point. You can
-  let an agent propose person pages from chat and undo its mistakes without leaving residue.
+  trust proposal the owner can see as it was. A world-scoped remote search never found a candidate's private canary
+  before the action, while it was in place or after the undo, and a remote read of each new page did not show it;
+  those probes look for the canaries in chat facts, not for other private fields. You can let an agent propose person
+  pages from chat and undo its mistakes without leaving residue.
 - **We learned that undoing a merge into a page you curate lowers that page.** In 6 of 6 merge round trips the facts
   and aliases came back, but the owner page dropped from "your notes" (`operator_curated`) to "written by an agent"
   (`agent_written`), kept a pending proposal to lower it, and had its timeline rewritten into the body. Owner edits
@@ -95,7 +97,9 @@ conversations and thirteen days, each fact set carrying one canary token. Before
 candidate is listed with all its facts, that a world-scoped remote reader finds a public control token and no canary,
 and that two settled snapshots match. Each round trip then snapshots what the owner can see (pages, facts without write
 attribution, links by slug, timeline entries, aliases, tags, identity decisions, pending trust proposals and trust
-tiers), acts, probes privacy, undoes, drains gbrain's projections, and compares.
+tiers), acts, probes privacy, undoes, drains gbrain's projections, and compares. "Privacy leaks" counts the canaries a
+world-scoped remote search or a remote read of a new page returns; it does not look for owner-page text or a new page's
+title and frontmatter.
 
 **Swap plan adversary.** The [case catalog](../../eval/generators/swap-plan-adversary-cases.ts) holds one passing
 control and the adversarial cases for each layer. The evaluator layer changes one field of a complete passing status
