@@ -28,7 +28,8 @@
 # another receipt fails with ENOENT until its path is listed there. Full history
 # without contents also lets the tests that look for a pinned commit run (five
 # cases in test/eval/q1-reuse-check.test.ts); a file one reads from an older
-# commit is fetched on demand. This replaced an Actions cache of the whole .git
+# commit is fetched on demand, and the Q1 reuse check fetches an old eval/ tree
+# in one request (eval/runner/git-blobs.ts). This replaced an Actions cache of the whole .git
 # (about 1.9 GB per entry, GST-1253), which the 10 GB cache could hold for only
 # about five commits.
 name: ci

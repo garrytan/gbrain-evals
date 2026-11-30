@@ -1,7 +1,7 @@
 /**
  * Blob reads that stay quick in a partial clone (filter: blob:none, how CI checks out this repository). git fetches a
  * missing blob the first time something reads it, one request per blob, so a command that reads thousands of them,
- * such as `git archive` of an old tree, takes minutes. These helpers fetch every missing blob in one request first.
+ * such as checking out an old tree, takes minutes. These helpers fetch every missing blob in one request first.
  * In a full clone nothing is missing and nothing is fetched.
  */
 import { spawnSync } from 'node:child_process';
@@ -36,8 +36,8 @@ export function blobSizes(cwd: string, blobs: string[]): Map<string, number> {
   return sizes;
 }
 
-/** Makes every blob under `path` at `commit` present, fetching the missing ones in one request. */
-export function prefetchTree(cwd: string, commit: string, path: string): void {
-  const blobs = git(cwd, ['ls-tree', '-r', '-z', commit, '--', path]).split('\0').filter(Boolean).map(line => line.split(/\s/)).filter(f => f[1] === 'blob').map(f => f[2]!);
+/** Makes every blob at or under `paths` at `commit` present, fetching the missing ones in one request. */
+export function prefetchTree(cwd: string, commit: string, paths: string[]): void {
+  const blobs = git(cwd, ['ls-tree', '-r', '-z', commit, '--', ...paths]).split('\0').filter(Boolean).map(line => line.split(/\s/)).filter(f => f[1] === 'blob').map(f => f[2]!);
   blobSizes(cwd, [...new Set(blobs)]);
 }
