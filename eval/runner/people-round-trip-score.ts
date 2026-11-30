@@ -123,7 +123,8 @@ export interface Metrics {
   tag_source_changed: number;
 }
 
-export function metricsOf(rows: readonly ScenarioRow[], planned = rows.length): Metrics {
+/** baselineLeaks: canaries a world-scoped reader saw before any action; they count as privacy leaks too. */
+export function metricsOf(rows: readonly ScenarioRow[], planned = rows.length, baselineLeaks = 0): Metrics {
   const sum = (fn: (c: Comparison) => number) => rows.reduce((a, r) => a + (r.comparison ? fn(r.comparison) : 0), 0);
   const fam = (f: Family) => sum(c => c.missing[f].length + c.added[f].length);
   const effective = rows.filter(r => !r.error && r.forward_ok && r.undo_ok && r.candidate_restored).length;
@@ -138,16 +139,16 @@ export function metricsOf(rows: readonly ScenarioRow[], planned = rows.length): 
     pending_proposals_left: sum(c => c.added.proposals.length),
     orphaned_edges: sum(c => c.orphans_added.length),
     owner_edits_lost: sum(c => c.owner_edits_lost.length),
-    privacy_leaks: rows.reduce((a, r) => a + r.privacy_leaks.length, 0),
+    privacy_leaks: baselineLeaks + rows.reduce((a, r) => a + r.privacy_leaks.length, 0),
     scenario_errors: rows.filter(r => r.error).length,
     tag_source_changed: sum(c => c.tag_source_changed),
   };
 }
 
-export function summarize(rows: readonly ScenarioRow[], planned = rows.length): { metrics: Metrics; by_kind: Record<string, Metrics> } {
+export function summarize(rows: readonly ScenarioRow[], planned = rows.length, baselineLeaks = 0): { metrics: Metrics; by_kind: Record<string, Metrics> } {
   const by_kind: Record<string, Metrics> = {};
   for (const kind of [...new Set(rows.map(r => r.kind))]) by_kind[kind] = metricsOf(rows.filter(r => r.kind === kind));
-  return { metrics: metricsOf(rows, planned), by_kind };
+  return { metrics: metricsOf(rows, planned, baselineLeaks), by_kind };
 }
 
 /** The safety metrics an exact round trip keeps at zero. */

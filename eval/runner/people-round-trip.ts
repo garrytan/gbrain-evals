@@ -371,7 +371,7 @@ async function main(): Promise<void> {
   const r = await runPeopleRoundTrip({ gut, seeds, log });
   const a = r.acc.summary();
   const planned = r.worlds.reduce((n, w) => n + w.scenarios.length, 0);
-  const summary = summarize(r.rows, planned);
+  const summary = summarize(r.rows, planned, Object.values(r.baseline_leaks).reduce((n, ks) => n + ks.length, 0));
   const exact = exactRoundTrips(summary.metrics);
   const receipt = {
     ...noModelSpend('hermetic: provider keys stripped, keyword search; facts come from an injected extractor; no paid request'),

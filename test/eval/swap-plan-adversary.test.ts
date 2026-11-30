@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import { canonical } from '../../eval/generators/seeded.ts';
 import { EVALUATOR_CASES, EVALUATOR_NOW, PLAN_CASES, readyDocument } from '../../eval/generators/swap-plan-adversary-cases.ts';
-import { exactRefusals, loadSwapGbrain, runSwapPlanAdversary, summarizeSwap, type CaseRow } from '../../eval/runner/swap-plan-adversary.ts';
+import { exactRefusals, loadSwapGbrain, planDocument, runSwapPlanAdversary, summarizeSwap, type CaseRow } from '../../eval/runner/swap-plan-adversary.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 
 const now = new Date(EVALUATOR_NOW);
@@ -68,7 +68,7 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
     expect(m.adversarial_cases).toBe(EVALUATOR_CASES.length + PLAN_CASES.length);
     for (const x of r.rows) expect(['READY', 'NOT READY', 'REFUSED']).toContain(x.verdict);
     const byId = new Map(r.rows.map(x => [x.id, x]));
-    expect(byId.get('P05')!.verdict).toBe('REFUSED');
+    expect([byId.get('P05')!.verdict, byId.get('P05')!.reason]).toEqual(['REFUSED', 'engine_swap_refused']);
     expect(byId.get('P04')!.failing).toContain('10:fail');
   }, 120_000);
 
@@ -78,5 +78,13 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
     expect(summarizeSwap(yes.rows).by_layer.evaluator.adversarial_cases_ready).toBe(EVALUATOR_CASES.length);
     const crash = await runSwapPlanAdversary({ gut, gbrain: { ...g, planEngineSwap: async () => { throw new Error('boom'); } } });
     expect(crash.harnessError).toBe('plan: boom');
+    const fsError = await runSwapPlanAdversary({ gut, gbrain: { ...g, planEngineSwap: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } } });
+    expect(fsError.harnessError).toBe('plan: missing');
   }, 120_000);
+
+  test('the plan document keeps the write evidence gbrain reads from shadow files', () => {
+    const doc = planDocument({ epoch_id: 'e', write_comparisons: { state: 'capability_missing', write_windows_lost: 1, pending_markers: ['m'], comparable: 0 } });
+    expect(doc.write_comparisons).toMatchObject({ state: 'measured', comparable: 2400, write_windows_lost: 1, pending_markers: ['m'] });
+    expect(planDocument({ epoch_id: 'e' }).write_comparisons.write_windows_lost).toBeUndefined();
+  });
 });

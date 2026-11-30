@@ -14,15 +14,16 @@
  *     file, four full reconcile passes, store format, backup drill and pinned
  *     eval gates), a real status document from shadowStatusDocument on an
  *     in-memory PGLite primary with one writer observation, and planEngineSwap
- *     end to end. The read ledger, search arms, write tallies, privacy and
- *     child fields cannot come from files, so passing values are filled in for
- *     them; this layer uses the wall clock because the writer table stamps
- *     last_seen with the database's now().
+ *     end to end. The read ledger, search arms, write comparison counts,
+ *     privacy and child fields cannot come from files, so passing values are
+ *     filled in for them, keeping the write evidence gbrain reads from files
+ *     (lost windows, unresolved replays, pending markers); this layer uses the
+ *     wall clock because the writer table stamps last_seen with now().
  *
  * Scoring: each control must read READY (a planner that refuses everything is
- * useless), and every adversarial case must read NOT READY or be refused. A
- * gbrain exception on a control is a scored miss; any other exception before a
- * verdict is a harness error. Hermetic: provider keys stripped, no network,
+ * useless), and every adversarial case must read NOT READY or be refused with
+ * gbrain's typed engine_swap_refused. Any other exception before a verdict is a
+ * harness error. Hermetic: provider keys stripped, no network,
  * zero paid calls, no Rust addon needed (the plan reads evidence only).
  *
  * Usage: bun eval/runner/swap-plan-adversary.ts [--output <dir>] [--gbrain <checkout>[@ref]] [--json]
@@ -135,13 +136,20 @@ export function evaluatorRows(g: SwapGbrain): CaseRow[] {
   return rows;
 }
 
-/** Fields shadow files cannot produce: passing values, the same for every plan case. */
+/** Fields shadow files cannot produce: passing values, the same for every plan case. Write comparisons keep the file-derived crash and pending-write evidence (planDocument). */
 const SYNTHETIC_FIELDS: Doc = {
   reads: { ops: [{ op: 'search', successful: 6000, minimum: 100 }, { op: 'get_page', successful: 5000, minimum: 100 }], capability_missing_7d: 0, rust_error_unresolved_7d: 0, diverged_unexplained_7d: 0 },
   search: { trigram_exact_disagreements: 0, keyword_title: { ranker: 'ts_rank', exact_disagreements: 0 }, vector_recall_at_10: 0.995, primary_recall_at_10: 0.99 },
   write_comparisons: { state: 'measured', sample_rate: 0.05, comparable: 2400, unexplained_difference: 0, uncomparable: 0, capability_missing: 0 },
   privacy_diverged: 0, child: { panics: 0, faults: 0 },
 };
+
+/** The status document with the synthetic fields laid over it, keeping the write evidence gbrain reads from shadow files (lost windows, unresolved replays, pending markers). */
+export function planDocument(status: Doc): Doc {
+  const files = status.write_comparisons ?? {};
+  const kept = Object.fromEntries(['unresolved_replays', 'write_windows_lost', 'pending_markers'].filter(k => files[k] !== undefined).map(k => [k, files[k]]));
+  return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...SYNTHETIC_FIELDS.write_comparisons, ...kept } };
+}
 
 export async function planRows(g: SwapGbrain, gut: GbrainUnderTest, home: string): Promise<CaseRow[]> {
   const now = new Date();
@@ -191,13 +199,13 @@ export async function planRows(g: SwapGbrain, gut: GbrainUnderTest, home: string
     };
     const judge = async (id: string, cls: CaseRow['class'], name: string, o: FixtureOptions): Promise<CaseRow> => {
       const dir = fixture(o);
-      const doc = { ...(await g.shadowStatusDocument({ key, dir }, now, engine)), ...SYNTHETIC_FIELDS };
+      const doc = planDocument(await g.shadowStatusDocument({ key, dir }, now, engine));
       try {
         const v = await g.planEngineSwap(engine, { readShadowStatus: async () => doc, readEpochId: () => o.readEpochId ?? (doc.epoch_id ?? null), now });
         return { layer: 'plan', id, class: cls, name, verdict: v.verdict, reason: v.reason, failing: failingOf(v), follower_state: doc.follower?.state ?? null };
       } catch (e) {
         const err = e as { code?: string; message?: string };
-        if (!err.code) throw e;
+        if (err.code !== 'engine_swap_refused') throw e;
         return { layer: 'plan', id, class: cls, name, verdict: 'REFUSED', reason: err.code, failing: [], follower_state: doc.follower?.state ?? null };
       }
     };
@@ -266,7 +274,7 @@ async function main(): Promise<void> {
     resolved_config: {
       decide: DECIDE_OFF,
       evaluator: `src/core/engine-swap/readiness.ts evaluateReadiness at ${EVALUATOR_NOW} under policyInForce(READINESS_POLICY, null, now, { managed: false })`,
-      plan: 'src/core/engine-swap/plan.ts planEngineSwap on in-memory PGLite with one writer observation, a shadow directory written by src/shadow writers under a fresh GBRAIN_HOME and shadowStatusDocument; reads, search, write tallies, privacy and child fields filled with passing values; wall clock',
+      plan: 'src/core/engine-swap/plan.ts planEngineSwap on in-memory PGLite with one writer observation, a shadow directory written by src/shadow writers under a fresh GBRAIN_HOME and shadowStatusDocument; reads, search, write comparison counts, privacy and child fields filled with passing values, file-derived write evidence kept; wall clock',
       cases: { evaluator: EVALUATOR_CASES.length, plan: PLAN_CASES.length, controls: 2 },
       gbrain_overlay: overlaySummary(gut),
     },

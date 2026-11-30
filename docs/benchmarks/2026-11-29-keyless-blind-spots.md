@@ -100,7 +100,10 @@ control and the adversarial cases for each layer. The evaluator layer changes on
 document per case and calls `evaluateReadiness` at a fixed clock after the dated policy override expires. The plan layer
 writes a real shadow directory under a fresh `GBRAIN_HOME` with gbrain's own writers, builds the status document with
 `shadowStatusDocument` on a PGLite primary with one writer observation, and calls `planEngineSwap`. Fields that cannot
-come from files (the read ledger, search arms, write tallies, privacy and child counts) get passing values.
+come from files (the read ledger, search arms, write comparison counts, privacy and child counts) get passing values;
+the write evidence gbrain does read from shadow files (lost write windows, unresolved replays, pending markers) is kept,
+though no plan case writes it yet, so those paths are covered only at the evaluator layer (E27 to E29). Only gbrain's
+typed `engine_swap_refused` counts as a refusal; any other exception is a harness error.
 
 ## In CI
 

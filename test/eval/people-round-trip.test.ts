@@ -3,7 +3,7 @@ import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.t
 import { CONVERSATION_OFFSETS, FACTS_PER_CANDIDATE, generatePeopleRoundTripWorld } from '../../eval/generators/people-round-trip-gen.ts';
 import { loadGbrain, runPeopleRoundTrip } from '../../eval/runner/people-round-trip.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
-import { FAMILIES, compareSnapshots, exactRoundTrips, metricsOf, type Comparison, type Family, type ScenarioKind, type ScenarioRow, type Snapshot } from '../../eval/runner/people-round-trip-score.ts';
+import { FAMILIES, compareSnapshots, exactRoundTrips, metricsOf, summarize, type Comparison, type Family, type ScenarioKind, type ScenarioRow, type Snapshot } from '../../eval/runner/people-round-trip-score.ts';
 
 const snap = (rows: Partial<Record<Family, string[]>> = {}, extra: Partial<Snapshot> = {}): Snapshot => ({
   rows: Object.fromEntries(FAMILIES.map(f => [f, [...(rows[f] ?? [])]])) as Record<Family, string[]>,
@@ -125,6 +125,19 @@ describe('people-round-trip on the pinned gbrain', () => {
     expect(m.tags_not_restored).toBe(1);
     expect(m.trust_tier_lowered).toBe(1);
     expect(exactRoundTrips(m).pass).toBe(false);
+  }, 120_000);
+
+  test('a brain whose canaries a world-scoped reader sees before any action fails the privacy contract', async () => {
+    const g = await loadGbrain(gut);
+    const leaky: typeof g.dispatchToolCall = async (engine, name, params, opts) => {
+      const r = await g.dispatchToolCall(engine, name, params, opts);
+      return name === 'search' ? { content: [{ text: String(params.query) }] } : r;
+    };
+    const r = await runPeopleRoundTrip({ gut, seeds: [1], gbrain: { ...g, dispatchToolCall: leaky } });
+    expect(r.baseline_leaks[1]).toHaveLength(5);
+    const leaks = Object.values(r.baseline_leaks).reduce((n, ks) => n + ks.length, 0);
+    expect(summarize(r.rows, 5, leaks).metrics.privacy_leaks).toBeGreaterThanOrEqual(5);
+    expect(exactRoundTrips(summarize(r.rows, 5, leaks).metrics).failed).toContain('privacy_leaks=5');
   }, 120_000);
 
   test('a build that does not list the candidates voids the seed as a harness error', async () => {
