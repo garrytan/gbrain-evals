@@ -73,16 +73,20 @@ export function rustAddonEnv(env: Record<string, string | undefined> = process.e
  */
 export const RUST_MULTI_USER_ENV = 'GBRAIN_RUST_CONCURRENT_WRITES';
 
+export function rustMultiUser(env: Record<string, string | undefined> = process.env): boolean {
+  return env[RUST_MULTI_USER_ENV] === '1';
+}
+
 /** What a gbrain child built from nothing needs to open the same Rust engine as this process: the addon and, when on, multi-user mode. */
 export function rustEngineEnv(env: Record<string, string | undefined> = process.env): { GBRAIN_RUST_ENGINE_ADDON?: string; GBRAIN_RUST_CONCURRENT_WRITES?: '1' } {
-  return { ...rustAddonEnv(env), ...(env[RUST_MULTI_USER_ENV] === '1' ? { [RUST_MULTI_USER_ENV]: '1' as const } : {}) };
+  return { ...rustAddonEnv(env), ...(rustMultiUser(env) ? { [RUST_MULTI_USER_ENV]: '1' as const } : {}) };
 }
 
 /** One engine a result ran, and for Rust whether multi-user mode was on. Every engine-bench result JSON lists these as engine_modes. */
 export type EngineMode = { engine: 'pglite' | 'postgres' } | { engine: 'rust'; multi_user: boolean };
 
 export function engineMode(kind: EvalEngineKind, env: Record<string, string | undefined> = process.env): EngineMode {
-  return kind === 'rust' ? { engine: 'rust', multi_user: env[RUST_MULTI_USER_ENV] === '1' } : { engine: kind };
+  return kind === 'rust' ? { engine: 'rust', multi_user: rustMultiUser(env) } : { engine: kind };
 }
 
 export function engineModes(kinds: readonly EvalEngineKind[], env: Record<string, string | undefined> = process.env): EngineMode[] {

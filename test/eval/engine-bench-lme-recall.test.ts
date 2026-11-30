@@ -434,6 +434,8 @@ describe('sharding and NDJSON resume', () => {
       const unrecorded = nd('rust-mode-unrecorded.ndjson');
       writeFileSync(unrecorded, off.rows.map(({ multi_user: _, ...r }) => JSON.stringify(r)).join('\n') + '\n');
       expect(() => requireEngineModes(aggregateLmeRows([unrecorded]))).toThrow(/whether Rust ran in multi-user mode/);
+      delete process.env.GBRAIN_RUST_CONCURRENT_WRITES;
+      await expect(run(unrecorded)).rejects.toThrow(/different run configuration/);
     } finally {
       if (saved === undefined) delete process.env.GBRAIN_RUST_CONCURRENT_WRITES; else process.env.GBRAIN_RUST_CONCURRENT_WRITES = saved;
     }

@@ -7,7 +7,7 @@ import { suiteEngineModes } from '../../eval/runner/engine-bench/gate-suites.ts'
 import { childEnv, PAIRED_OPS } from '../../eval/runner/engine-bench/perf.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
-const ON = { GBRAIN_RUST_CONCURRENT_WRITES: '1' };
+const ON = { GBRAIN_RUST_CONCURRENT_WRITES: '1' } as const;
 
 describe('engine modes', () => {
   test('Rust is multi-user only when GBRAIN_RUST_CONCURRENT_WRITES is exactly 1, as gbrain\'s addon reads it', () => {

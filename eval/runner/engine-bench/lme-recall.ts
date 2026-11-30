@@ -54,7 +54,7 @@ import { SQL } from 'bun';
 import { embedMany as aiSdkEmbedMany } from 'ai';
 import type { BrainEngine } from 'gbrain/engine';
 import type { SearchResult } from 'gbrain/types';
-import { EvalEngineUnavailable, EVAL_ENGINES, engineMode, engineModes, openEvalEngine, requireEngineModes, rustAddonIdentity, type EngineMode, type EvalEngineKind, type RustAddonIdentity } from '../eval-engine.ts';
+import { EvalEngineUnavailable, EVAL_ENGINES, engineMode, engineModes, openEvalEngine, requireEngineModes, rustAddonIdentity, rustMultiUser as rustMultiUserOn, type EngineMode, type EvalEngineKind, type RustAddonIdentity } from '../eval-engine.ts';
 import { gbrainSpecFrom, importGbrain, overlaySummary, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
 import { PINNED_SEARCH_CONFIG, canonicalJson, isAbsQuestion, normalizeSessions, stratifiedSample, sutPages, type Question } from '../longmemeval.ts';
 import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
@@ -712,7 +712,7 @@ export async function runLmeRecall(o: RunLmeRecallOptions): Promise<LmeRecallRec
     if (load > 2) throw new Error('load average ' + load.toFixed(2) + ' is above 2 at launch; a counted run needs the machine to itself');
   }
   const build = { version: o.gut.version, overlay: overlaySummary(o.gut), rust_addon: o.engines.includes('rust') ? rustAddonIdentity(o.gut) : null };
-  const rustMultiUser = engineMode('rust').multi_user === true;
+  const rustMultiUser = rustMultiUserOn();
   const seed = o.seed ?? 42;
   const ds = loadDataset(o.datasetPath ?? defaultDatasetPath(), { limit: o.limit, stratify: o.stratify, seed });
   const mine = ds.questions.filter((_, i) => i % totalWorkers === workerId);
@@ -726,7 +726,8 @@ export async function runLmeRecall(o: RunLmeRecallOptions): Promise<LmeRecallRec
     preregistration: attestation ? { path: attestation.preregistration, commit: attestation.preregistration_commit } : undefined,
   })]));
   const prior = o.ndjsonPath ? readLmeRows(o.ndjsonPath) : [];
-  const stale = prior.filter(r => r.error === undefined && r.engine in hashes && r.run_config_hash !== hashes[r.engine]);
+  const sameConfig = (r: QuestionRow) => r.run_config_hash === hashes[r.engine] && (r.engine !== 'rust' || r.multi_user === rustMultiUser);
+  const stale = prior.filter(r => r.error === undefined && r.engine in hashes && !sameConfig(r));
   if (stale.length > 0) {
     throw new Error('NDJSON ' + o.ndjsonPath + ' already holds ' + stale.length + ' clean row(s) for ' + [...new Set(stale.map(r => r.engine))].join(', ')
       + ' from a different run configuration; resuming would mix configurations. Use a fresh --ndjson path.');
@@ -734,7 +735,7 @@ export async function runLmeRecall(o: RunLmeRecallOptions): Promise<LmeRecallRec
   const mineIds = new Set(mine.map(q => q.question_id));
   const done = new Map<string, QuestionRow>();
   for (const r of prior) {
-    if ((r.error === undefined || stickyError(r)) && r.run_config_hash === hashes[r.engine] && mineIds.has(r.question_id) && !stickyError(done.get(rowKey(r)))) done.set(rowKey(r), r);
+    if ((r.error === undefined || stickyError(r)) && sameConfig(r) && mineIds.has(r.question_id) && !stickyError(done.get(rowKey(r)))) done.set(rowKey(r), r);
   }
   if (o.ndjsonPath) {
     mkdirSync(dirname(o.ndjsonPath), { recursive: true });
