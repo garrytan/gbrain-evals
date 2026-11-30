@@ -403,7 +403,7 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ### 2026-11-30: Write-agent suites run weekly, a close stable leg is skipped, and refusals need three more per 90 trials
 
-The nightly tier dropped `refresh-barrier-agents` and `refused-write-agents`, which now run only on the Monday matrix.
+The nightly tier dropped `refresh-barrier-agents` and `refused-write-agents`, which now run only on the weekly matrix.
 A matrix night skips its stable leg when stable is within two releases of master and compares master with last week's
 matrix master night instead, recording why. Refused tool calls flag only at 3 more per 90 trials, since one extra
 refusal was run-to-run noise.
