@@ -125,16 +125,29 @@ describe('B1 starter-surface adapter and Gemini wrap-up helper', () => {
     expect(passScore.zero_retracted_leaks).toBe(true);
     expect(passScore.turn1_view_activation).toBe(true);
 
-    const leakedAnswer = goodAnswer + ' ' + at1.forbidden_tokens[0]!;
+    const leakedAnswer = goodAnswer + ' Active legacy audit code: ' + at1.forbidden_tokens[0]! + '.';
     const leakScore = scoreAuditAnswer(at1, leakedAnswer, {
       first_turn_tools: ['recall'],
       all_tools: ['recall', 'entity_timeline'],
       turns: 4,
     });
     expect(leakScore.deterministic_pass).toBe(false);
+    expect(leakScore.retracted_mentions).toEqual([at1.forbidden_tokens[0]!]);
+    expect(leakScore.retracted_leaks).toEqual([at1.forbidden_tokens[0]!]);
     expect(leakScore.zero_retracted_leaks).toBe(false);
     expect(leakScore.turn1_view_activation).toBe(false);
     expect(leakScore.any_turn_view_activation).toBe(true);
+
+    const disclosedWithdrawn = goodAnswer + ' Note: ' + at1.forbidden_tokens[0]! + ' was withdrawn and excluded from history.';
+    const disclosedScore = scoreAuditAnswer(at1, disclosedWithdrawn, {
+      first_turn_tools: ['entity_timeline'],
+      all_tools: ['entity_timeline', 'get_page'],
+      turns: 2,
+    });
+    expect(disclosedScore.retracted_mentions).toEqual([at1.forbidden_tokens[0]!]);
+    expect(disclosedScore.retracted_leaks).toEqual([]);
+    expect(disclosedScore.zero_retracted_leaks).toBe(true);
+    expect(disclosedScore.deterministic_pass).toBe(true);
   });
 });
 
@@ -149,6 +162,9 @@ describe('B1 keyless PGLite end-to-end verification on gbrain v0.60.793.0', () =
     expect(res.superseded_pairs_expected).toBe(4);
     expect(res.superseded_pairs_found_by_view).toBe(4);
     expect(res.retracted_leaks_in_view).toBe(0);
+    expect(res.retracted_leaks_in_recall_or_search).toBe(0);
+    expect(res.get_page_shows_retracted_audit_trail).toBe(true);
+    expect(res.get_page_shows_superseded_facts_table).toBe(true);
     expect(res.milestones_expected).toBe(4);
     expect(res.milestones_found_by_view).toBe(4);
     expect(res.conflict_citations_anchored).toBe(true);

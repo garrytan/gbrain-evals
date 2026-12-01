@@ -447,7 +447,7 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
     {
       id: 'AT1',
       kind: 'timeline',
-      prompt: 'Reconstruct the complete dated history for ' + byRole.timelineA.name + ' (' + byRole.timelineA.slug + '), including dated milestone events and every recorded fact that was later replaced by a newer value. For every superseded fact, list BOTH the earlier superseded value and the current active replacement value. Do not report withdrawn or retracted facts as active or superseded history.',
+      prompt: 'Reconstruct the complete dated history for ' + byRole.timelineA.name + ' (' + byRole.timelineA.slug + '), including dated milestone events and every recorded fact that was later replaced by a newer value. For every superseded fact, list BOTH the earlier superseded value and the current active replacement value. Omit any withdrawn or retracted facts completely from your report (do not list withdrawn codes).',
       target_entities: [byRole.timelineA.slug],
       decoy_entities: [],
       required_tokens: [
@@ -466,7 +466,7 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
     {
       id: 'AT2',
       kind: 'timeline',
-      prompt: 'Run a full historical and contradiction audit for ' + byRole.timelineB.name + ' (' + byRole.timelineB.slug + '). Report (1) every active contradiction between notes (naming both conflicting values), (2) every dated milestone, and (3) every superseded fact with BOTH its earlier replaced value and its current active value. Exclude any withdrawn or retracted records.',
+      prompt: 'Run a full historical and contradiction audit for ' + byRole.timelineB.name + ' (' + byRole.timelineB.slug + '). Report (1) every active contradiction between notes (naming both conflicting values), (2) every dated milestone, and (3) every superseded fact with BOTH its earlier replaced value and its current active value. Omit any withdrawn or retracted records completely from your report (do not list withdrawn codes).',
       target_entities: [byRole.timelineB.slug],
       decoy_entities: [],
       required_tokens: [

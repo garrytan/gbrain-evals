@@ -54,7 +54,7 @@
       ],
       "generator_version": "b1-audit-gen/1",
       "world_fingerprints_sha256": "e3a6c1a76ffba3b304feffb2124fe7aedf2341a24a71054d35c8ba4d8ef83f5d",
-      "tasks_fingerprints_sha256": "8eb05cfc5dcfc7395af504ade4c7a272b424f71c6a87b3d99ef707873ca1174f"
+      "tasks_fingerprints_sha256": "442aeb7106e159f0f17458cd5b1210d8e754479060bf3bb1ec677ad473ac66b2"
     },
     {
       "track": "entity-audit",
@@ -67,7 +67,7 @@
       ],
       "generator_version": "b1-audit-gen/1",
       "world_fingerprints_sha256": "88ac0f8d533d5cfea74ac42e08da5b4447e14d26b88e659593102cacbff8761b",
-      "tasks_fingerprints_sha256": "6aaf903d73d47903b1586200f3d864cc0fda6795b6b82ff096ad727159928790"
+      "tasks_fingerprints_sha256": "407e208d49c011ca9320d3a91d3c299356a6744daef4ca4abd550c8ff01da856"
     },
     {
       "track": "entity-audit",
@@ -96,7 +96,7 @@
       ],
       "generator_version": "b1-audit-gen/1",
       "world_fingerprints_sha256": "37773425000bec811410eaacdaab1a2d1c5494e5cfdeded85c8c7615fabfc5a4",
-      "tasks_fingerprints_sha256": "6154b53f61b4c5302e9eae7d6c1c7a6857790fedd2aaefb3e0e5ceca5d4ac8af"
+      "tasks_fingerprints_sha256": "023a97d4e8f5d31bc96389728b6ddb6562be2f93ca059609d75bc932ad2391c3"
     },
     {
       "track": "entity-audit",
@@ -145,7 +145,7 @@
       ],
       "generator_version": "b1-audit-gen/1",
       "world_fingerprints_sha256": "e19d892bf3246f5891fa132d5ebbdd1cb5801d026710c9f650873c75ec52179c",
-      "tasks_fingerprints_sha256": "74fe41d4e02866429978683c713356d8b0c0d57ecc29bfebd96889d03cbe1240"
+      "tasks_fingerprints_sha256": "95e979e24fdf481303e928f7b6b6017e10e6ba15d51e27d0be7c3edccfdb63a3"
     }
   ]
 }

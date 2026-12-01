@@ -43,6 +43,9 @@ export interface B1WorldVerification {
   superseded_pairs_expected: number;
   superseded_pairs_found_by_view: number;
   retracted_leaks_in_view: number;
+  retracted_leaks_in_recall_or_search: number;
+  get_page_shows_retracted_audit_trail: boolean;
+  get_page_shows_superseded_facts_table: boolean;
   milestones_expected: number;
   milestones_found_by_view: number;
   conflict_citations_anchored: boolean;
@@ -167,6 +170,9 @@ export async function verifyB1AuditWorld(opts: {
     let supersededExpected = 0;
     let supersededFound = 0;
     let retractedLeaks = 0;
+    let retractedLeaksInRecallOrSearch = 0;
+    let getPageShowsRetractedAuditTrail = false;
+    let getPageShowsSupersededFactsTable = false;
     let milestonesExpected = 0;
     let milestonesFound = 0;
     let conflictCitationsAnchored = true;
@@ -237,7 +243,21 @@ export async function verifyB1AuditWorld(opts: {
             retractedLeaks += 1;
             problems.push('entity_timeline leaked forget-retracted token ' + r.token + ' on ' + ent.slug);
           }
+          const recRes = await dispatchStarterToolCall(engine, baseline, 'recall', { query: r.token });
+          const srchRes = await dispatchStarterToolCall(engine, baseline, 'search', { query: r.token });
+          if ((recRes.content[0]?.text ?? '').includes(r.token)) {
+            retractedLeaksInRecallOrSearch += 1;
+            problems.push('recall leaked forget-retracted token ' + r.token + ' on ' + ent.slug);
+          }
+          if ((srchRes.content[0]?.text ?? '').includes(r.token)) {
+            retractedLeaksInRecallOrSearch += 1;
+            problems.push('search leaked forget-retracted token ' + r.token + ' on ' + ent.slug);
+          }
         }
+        const gpRes = await dispatchStarterToolCall(engine, baseline, 'get_page', { slug: ent.slug, include_content: true });
+        const gpBody = gpRes.content[0]?.text ?? '';
+        if (ent.retracted_facts.some(r => gpBody.includes(r.token))) getPageShowsRetractedAuditTrail = true;
+        if (ent.superseded_facts.some(f => gpBody.includes(f.old_value))) getPageShowsSupersededFactsTable = true;
         for (const m of ent.milestones) {
           milestonesExpected += 1;
           if (tlBody.includes(m.token) || tlBody.includes(m.date)) milestonesFound += 1;
@@ -278,6 +298,9 @@ export async function verifyB1AuditWorld(opts: {
       superseded_pairs_expected: supersededExpected,
       superseded_pairs_found_by_view: supersededFound,
       retracted_leaks_in_view: retractedLeaks,
+      retracted_leaks_in_recall_or_search: retractedLeaksInRecallOrSearch,
+      get_page_shows_retracted_audit_trail: getPageShowsRetractedAuditTrail,
+      get_page_shows_superseded_facts_table: getPageShowsSupersededFactsTable,
       milestones_expected: milestonesExpected,
       milestones_found_by_view: milestonesFound,
       conflict_citations_anchored: conflictCitationsAnchored,
