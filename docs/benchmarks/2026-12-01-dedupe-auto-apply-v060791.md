@@ -12,11 +12,11 @@
   precision; 6.4% recall). On counted seed `1975418963`, it applied 0 C2 links and 50 C7 collapses: 20 true duplicates
   and 30 false merges (6.1% of 488, CI 4.3% to 8.6%; 40.0% pairwise precision; 6.4% recall). Until gbrain tightens C7
   and fixes C2's hold conflict, do not turn on `gbrain dedupe auto --apply` unattended on brains with shared team
-  mailboxes or recycled handles.
+  mailboxes or shared organization GitHub accounts.
 - **We verified that the Python `dedupe` head-to-head adapter (`eval/adapters/er-h2h/dedupe_arm.py`) now runs cleanly
   keyless via `uv`.** All four entity × configuration combinations (`people` and `companies` × `dedupe-default` and
-  `dedupe-tuned`) trained on held-out seed `20261118` and scored dev seed `20261117` in under 9 seconds per run with
-  provider keys stripped.
+  `dedupe-tuned`) trained on held-out seed `20261118` and scored dev seed `20261117` (2.7–8.9 seconds training plus
+  0.1–0.5 seconds scoring per run) with provider keys stripped.
 
 Earlier evaluations only scored `gbrain dedupe --preview --json` (the read-only finder). This measurement evaluates the
 real write paths that landed through v0.60.791.0 (`gbrain dedupe auto --apply` and `gbrain dedupe reconcile`), using
@@ -107,8 +107,8 @@ behaviors:
      and a shared id"). Its `isRoleHandle` check matches exact local parts in `ROLE_MAILBOXES` (such as `team`), so
      addresses like `team-sato233@...` with `carriers <= 2` are not filtered as role addresses and collapse all 20
      in-source chain pairs.
-   - **`diff-shared-github-account` (9/40 on seed `20261117`, 10/40 on seed `1975418963`):** in-source pairs sharing a
-     recycled GitHub handle with matching names pass C7's guard and collapse.
+   - **`diff-shared-github-account` (9/40 on seed `20261117`, 10/40 on seed `1975418963`):** in-source pairs of
+     maintainers sharing an organization or release GitHub account with matching names pass C7's guard and collapse.
    - Every true duplicate found by `auto --apply` (20/20 on both seeds) came from `same-within-source`.
 3. **`gbrain dedupe reconcile` company auto-linking is conservative and clean, with one JSON output omission.**
    `autoLinkCompanies` (`src/core/entities/company-auto-link.ts`) linked 17 of the 21 `clean` cross-source company

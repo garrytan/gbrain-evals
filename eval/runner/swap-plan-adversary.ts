@@ -182,11 +182,11 @@ const SYNTHETIC_FIELDS: Doc = {
 /** The status document with the synthetic fields laid over it, preserving real file-derived write-comparison tallies and write-loss evidence read from the shadow directory. */
 export function planDocument(status: Doc): Doc {
   const files = status.write_comparisons ?? {};
-  const hasReal = typeof files.state === 'string' && files.state !== 'none';
-  if (hasReal) {
+  if (files.state === 'measured') return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...files } };
+  if (typeof files.state === 'string' && files.state !== 'none') {
     const wc = files.state === 'capability_missing' && !files.comparable
       ? { ...SYNTHETIC_FIELDS.write_comparisons, ...files, comparable: SYNTHETIC_FIELDS.write_comparisons.comparable }
-      : { ...SYNTHETIC_FIELDS.write_comparisons, ...files };
+      : { ...files };
     return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: wc };
   }
   const kept = Object.fromEntries(['unresolved_replays', 'write_windows_lost', 'pending_markers'].filter(k => files[k] !== undefined).map(k => [k, files[k]]));

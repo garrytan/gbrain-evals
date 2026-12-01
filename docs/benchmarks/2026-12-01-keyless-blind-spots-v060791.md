@@ -78,7 +78,7 @@ override expiry:
 | P27 | `write_loss` | `write-comparisons.json` tally with `in_flight: [42]` | NOT READY | `5:missing` |
 | P28 | `write_loss` | `write_samples_unrecorded` fault appended to the current epoch's ledger | NOT READY | `5:missing` |
 | P29 | `write_loss` | Unfinished repair in `reconcile/progress.json` | NOT READY | `1:fail, 11:fail` |
-| P30 | `epoch` | Running binary addon hash changed before a child rotated the evidence epoch | NOT READY | `1:missing, 7:missing, 10:fail` |
+| P30 | `epoch` | Running binary addon hash changed before a child rotated the evidence epoch | NOT READY | `1:missing, 5:missing, 7:missing, 10:fail` |
 
 ## How the runner was updated
 

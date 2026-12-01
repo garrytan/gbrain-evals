@@ -374,7 +374,7 @@ interface AutoApplyOutput {
   links: Array<{ pair?: string; class: string; decision: string; members: Array<{ source_id: string; slug: string }> }>;
   collapses: Array<{ collapse: string; pair?: string; class: string; source_id: string; canonical: string; retired: string }>;
   linked?: string[];
-  collapsed?: Array<{ collapse: string; status: string }>;
+  collapsed?: Array<{ collapse: string; status: string; reason?: string; note?: string }>;
 }
 
 interface IdentityListEntry {
@@ -396,6 +396,11 @@ export function parseAutoApplyOutput(raw: unknown, known: ReadonlySet<string>): 
   if (o.mode !== 'apply') throw new Error(`person-dedupe: auto-apply output has mode ${JSON.stringify(o.mode)}, expected "apply" (run gbrain dedupe auto --apply --json)`);
   if (!Array.isArray(o.links) || !Array.isArray(o.collapses) || !Array.isArray(o.linked) || !Array.isArray(o.collapsed)) {
     throw new Error('person-dedupe: auto-apply output must carry links, collapses, linked and collapsed arrays');
+  }
+  for (const c of o.collapsed) {
+    if (c && c.reason === 'failed') {
+      throw new Error(`person-dedupe: auto-apply collapse ${c.collapse} failed with unresolved partial state${c.note ? ` (${c.note})` : ''}`);
+    }
   }
   const appliedLinks = new Set(o.linked);
   const appliedCollapses = new Set(o.collapsed.filter(c => c && c.status === 'collapsed').map(c => c.collapse));
@@ -424,10 +429,10 @@ export function parseAutoIdentitiesOutput(raw: unknown, known: ReadonlySet<strin
       : (() => { throw new Error('person-dedupe: identities output must be an array or { identities: [...] }'); })();
   const groups: Group[] = [];
   for (const g of rows) {
-    const membersRaw = Array.isArray(g.members) ? g.members : [];
-    const isAuto = g.canonical?.established_by === 'dedupe:auto' || membersRaw.some(m => m.established_by === 'dedupe:auto');
-    if (!isAuto || membersRaw.length < 2) continue;
-    const members = [...new Set(membersRaw.map(m => normMemberKey(m.source_id, m.slug, known, `identity ${g.entity_id ?? '?'}`)))].sort();
+    const autoMembers = (Array.isArray(g.members) ? g.members : []).filter(m => m && m.established_by === 'dedupe:auto');
+    if (autoMembers.length < 2) continue;
+    const members = [...new Set(autoMembers.map(m => normMemberKey(m.source_id, m.slug, known, `identity ${g.entity_id ?? '?'}`)))].sort();
+    if (members.length < 2) continue;
     groups.push({ members, kind: 'cross_source', class: 'clean', rules: ['dedupe:auto'] });
   }
   return groups;

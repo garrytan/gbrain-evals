@@ -110,4 +110,11 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
     });
     expect(doc.write_comparisons).toMatchObject({ state: 'measured', comparable: 10, unexplained_difference: 2, uncomparable: 1 });
   });
+
+  test('the plan document does not backfill missing fields on a measured write tally', () => {
+    const doc = planDocument({ epoch_id: 'e', write_comparisons: { state: 'measured' } });
+    expect(doc.write_comparisons).toEqual({ state: 'measured' });
+    expect(doc.write_comparisons.comparable).toBeUndefined();
+    expect(doc.write_comparisons.unexplained_difference).toBeUndefined();
+  });
 });

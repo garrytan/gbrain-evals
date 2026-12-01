@@ -533,6 +533,35 @@ describe('type-split scoring', () => {
       links: [{ decision: 'd1', class: 'C2', members: [{ source_id: cpSrcA, slug: `people/${cpSlugA}` }] }],
     }, known)).toThrow(/fewer than 2 members/);
 
+    expect(() => parseAutoApplyOutput({
+      ...autoRaw,
+      collapsed: [{ collapse: 'c1', status: 'skipped', reason: 'failed', note: 'retired page still points at canonical' }],
+    }, known)).toThrow(/failed with unresolved partial state/);
+
+    const otherCompany = companies.pages.find(p => companyPageKey(p) !== sameCompany.a && companyPageKey(p) !== sameCompany.b)!;
+    const mixedIdentities = [
+      {
+        entity_id: 'dedupe-auto/mixed',
+        canonical: { established_by: 'dedupe:auto' },
+        members: [
+          { source_id: cSrcA, slug: cSlugA, established_by: 'dedupe:auto' },
+          { source_id: cSrcB, slug: cSlugB, established_by: 'dedupe:auto' },
+          { source_id: otherCompany.source, slug: `companies/${otherCompany.slug}`, established_by: 'manual' },
+        ],
+      },
+      {
+        entity_id: 'dedupe-auto/one-auto',
+        canonical: { established_by: 'dedupe:auto' },
+        members: [
+          { source_id: cSrcA, slug: cSlugA, established_by: 'dedupe:auto' },
+          { source_id: cSrcB, slug: cSlugB, established_by: 'manual' },
+        ],
+      },
+    ];
+    expect(parseAutoIdentitiesOutput(mixedIdentities, known)).toEqual([
+      { members: [sameCompany.a, sameCompany.b].sort(), kind: 'cross_source', class: 'clean', rules: ['dedupe:auto'] },
+    ]);
+
     const arms = runPersonDedupe(ledger, { companies, autoJson: autoRaw, identitiesJson: identitiesRaw, finderBuild: 'test-v0.60.791.0' });
     expect(arms.find(a => a.id === 'auto-apply:applied')!.by_type.person.score.designed_recall.k).toBe(1);
     expect(arms.find(a => a.id === 'reconcile:company-auto-link')!.by_type.company!.score.designed_recall.k).toBe(1);
