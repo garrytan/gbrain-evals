@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../../eval/runner/budget-ledger.ts';
-import { buildStage0Plan, runStage0, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
+import { buildStage0Plan, runStage0, stage0WindowLedgerPath, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
 import { runCell, systemFor } from '../../eval/runner/q1/cell.ts';
@@ -142,13 +142,30 @@ async function startFakeUpstream(opts: { onRequest?: (r: RecordedReq) => void } 
 }
 
 describe('proxy containment and credential scrubbing', () => {
-  test('assertUnderProxy accepts proxy subpaths and rejects spoofed or external origins', () => {
+  test('assertUnderProxy accepts proxy subpaths, rejects spoofed/external/credentialed URLs, and never echoes /_t/<token> or raw URLs', () => {
     expect(assertUnderProxy('http://127.0.0.1:4321/agent/voyage/v1/', 'http://127.0.0.1:4321')).toBe('http://127.0.0.1:4321/agent/voyage/v1');
     expect(() => assertUnderProxy('http://127.0.0.1:4321.evil.com/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('not a valid URL under the metering proxy');
-    expect(() => assertUnderProxy('http://127.0.0.1.evil.com:4321/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('escapes the metering proxy');
-    expect(() => assertUnderProxy('http://127.0.0.1:43210/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('escapes the metering proxy');
-    expect(() => assertUnderProxy('http://127.0.0.1:9999/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('escapes the metering proxy');
-    expect(() => assertUnderProxy('https://api.anthropic.com/v1/messages', 'http://127.0.0.1:4321')).toThrow('escapes the metering proxy');
+    expect(() => assertUnderProxy('http://127.0.0.1.evil.com:4321/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
+    expect(() => assertUnderProxy('http://127.0.0.1:43210/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
+    expect(() => assertUnderProxy('http://127.0.0.1:9999/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
+    expect(() => assertUnderProxy('https://api.anthropic.com/v1/messages', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
+    expect(() => assertUnderProxy('http://user:secretpass@127.0.0.1:4321/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('must not carry URL credentials');
+    // Secret /_t/<token> values and malformed inputs must never leak into error messages.
+    const secretA = 'secret-cell-tok-aaaa1111';
+    const secretB = 'secret-cell-tok-bbbb2222';
+    for (const [cand, proxy] of [
+      [`http://127.0.0.1:4321/_t/${secretA}/agent`, `http://127.0.0.1:4321/_t/${secretB}`],
+      [`http://127.0.0.1:9999/_t/${secretA}/agent`, `http://127.0.0.1:4321/_t/${secretB}`],
+      [`not a url /_t/${secretA}`, `http://127.0.0.1:4321/_t/${secretB}`],
+      [`http://127.0.0.1:4321/_t/${secretA}`, `not a proxy /_t/${secretB}`],
+    ]) {
+      let msg = '';
+      try { assertUnderProxy(cand, proxy, 'OPENAI_BASE_URL'); } catch (e) { msg = (e as Error).message; }
+      expect(msg.length).toBeGreaterThan(0);
+      expect(msg).not.toContain(secretA);
+      expect(msg).not.toContain(secretB);
+      expect(msg).not.toContain('/_t/');
+    }
   });
 
   test('containedProxiedFetch routes provider URLs into the proxy, refuses escape URLs, and scrubs credential headers', async () => {
@@ -165,8 +182,8 @@ describe('proxy containment and credential scrubbing', () => {
       { url: 'http://127.0.0.1:4321/agent/anthropic/v1/messages', auth: null, xApiKey: 'cell-tok-123' },
       { url: 'http://127.0.0.1:4321/agent/openai/v1/responses', auth: 'Bearer cell-tok-123', xApiKey: null },
     ]);
-    expect(() => f('https://example.com/exfiltrate', { method: 'POST' })).toThrow('escapes the metering proxy');
-    expect(() => containedProxiedFetch('http://127.0.0.1:4321', { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }, stub)).toThrow('escapes the metering proxy');
+    expect(() => f('https://example.com/exfiltrate', { method: 'POST' })).toThrow('origin does not match the metering proxy');
+    expect(() => containedProxiedFetch('http://127.0.0.1:4321', { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }, stub)).toThrow('origin does not match the metering proxy');
   });
 });
 
@@ -176,14 +193,19 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
     const ledgerPath = join(tmp, 'e2e.sqlite');
     initLedger({ ledgerPath, programCapUsd: 20, reason: 'keyless A1 proxy + F6 integration test' });
     const lease = BudgetRun.open({ runner: 'a1-test', budgetUsd: 20, ledgerPath, programCapUsd: 20 });
-    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const manifest = buildBN10Manifest();
+    const rawDef = manifest.addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const rawParticle = manifest.addon_cells!.find(c => c.id === 's1.gbrain-defaults.bn10-agent-particle')!;
     const def: CellDefinition = { ...rawDef, selection: { kind: 'all' }, only_conversations: undefined };
-    const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(def.arms) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
+    const particleDef: CellDefinition = { ...rawParticle, split: 'dev', shards: 1, selection: { kind: 'all' }, only_conversations: undefined };
+    const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, extraction: 8192, ...pinnedJudgeRouteCaps([...def.arms, ...particleDef.arms]) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
     const proxy = new MeteringProxy({ hostname: '127.0.0.1', port: 0, upstream: keylessUpstream(fake.url), policy: { lease, env: keylessKeys(), routeCaps, streaming: 'refuse' } });
     proxy.start();
     const out = join(tmp, 'e2e-out');
+    const outP1 = join(tmp, 'e2e-out-p1');
     try {
       await runCell(def, { out, providerProxy: `http://127.0.0.1:${proxy.port}`, keyless: true, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus });
+      await runCell(particleDef, { out: outP1, providerProxy: `http://127.0.0.1:${proxy.port}`, keyless: true, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus });
       // 1. Every request stayed loopback and carried zero outer sentinel keys
       expect(nonLoopbackAttempts).toEqual([]);
       for (const r of fake.requests) {
@@ -225,7 +247,7 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
       expect(JSON.stringify(solTurn2!.body.input)).toContain('riverside animal shelter');
       // 7. All 4 readers scored cleanly with expected tool calls and opened_source_ids
       const frontierAnswers = readFileSync(join(out, 'cells', `${def.id}.whole-agent`, 'answers.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-      const particleAnswers = readFileSync(join(out, 'cells', `${def.id}.whole-agent-particle`, 'answers.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      const particleAnswers = readFileSync(join(outP1, 'cells', `${particleDef.id}.whole-agent-particle`, 'answers.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
       expect(frontierAnswers.map(a => [a.reader, a.outcome])).toEqual([[OPUS, 'scored'], [SOL, 'scored'], [NEON, 'scored']]);
       expect(particleAnswers.map(a => [a.reader, a.outcome])).toEqual([[PARTICLE, 'scored']]);
       const opusAns = frontierAnswers.find(a => a.reader === OPUS)!;
@@ -363,8 +385,15 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
     const report = await runStage0({ out: stage0Out, keyless: true, limit: 2 });
     expect(nonLoopbackAttempts).toEqual([]);
     expect(report.r139_verdict).toBe('PASS');
-    expect(report.gates).toEqual({ under_25_usd: true, tool_activation_ge_50pct: true, baseline_below_75pct: true, f6_build_ok: true, all_cells_completed: true });
+    expect(report.keyless).toBe(true);
+    expect(report.evidence_kind).toBe('keyless-rehearsal');
+    expect(report.gates).toEqual({ under_25_usd: true, tool_activation_ge_50pct: true, baseline_below_75pct: true, f6_build_ok: true, all_cells_completed: true, per_reader_ok: true });
     expect(report.gbrain_agent.stopped).toEqual([]);
+    // Re-running report with no explicit opts preserves keyless=true and evidence_kind='keyless-rehearsal'.
+    const reread = summarizeStage0(stage0Out);
+    expect(reread.keyless).toBe(true);
+    expect(reread.evidence_kind).toBe('keyless-rehearsal');
+    expect(reread.r139_verdict).toBe('PASS');
     expect(report.baseline_file_agent!.stopped).toEqual([]);
     expect(report.spend_usd).toBeGreaterThan(0);
     expect(report.spend_usd).toBeLessThan(25);
@@ -386,20 +415,114 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
     writeFileSync(join(crashedOut, 'gbrain-agent', 'cells', 's2b-ingest.gbrain-defaults.bn10-agent.whole-agent', 'answers.ndjson'), '');
     const crashed = summarizeStage0(crashedOut);
     expect(crashed.gates.all_cells_completed).toBe(false);
+    expect(crashed.gates.under_25_usd).toBe(false);
+    expect(crashed.spend_usd).toBeNull();
     expect(crashed.r139_verdict).toBe('FAIL');
-    expect(crashed.reasons.some(r => r.includes('missing receipt.json'))).toBe(true);
+    expect(crashed.reasons.some(r => r.includes('missing or have unreadable receipt.json'))).toBe(true);
+    expect(crashed.reasons.some(r => r.includes('missing or unreadable Stage-0 SQLite ledger'))).toBe(true);
   }, 120_000);
+
+  test('Stage-0 fails closed on paid guard bypasses, exhausted window ledger, partial receipts, 0 facts, 100%-failed tools, and corrupt NDJSON', async () => {
+    // 1. Exported runStage0 refuses paid runs without paidWindow or valid windowCapUsd (< $25 and >= capUsd).
+    await expect(runStage0({ out: join(tmp, 'paid-no-win'), keyless: false, capUsd: 20 })).rejects.toThrow(/--paid-window/);
+    await expect(runStage0({ out: join(tmp, 'paid-no-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20 })).rejects.toThrow(/--window-cap-usd/);
+    await expect(runStage0({ out: join(tmp, 'paid-low-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20, windowCapUsd: 15 })).rejects.toThrow(/--window-cap-usd/);
+    await expect(runStage0({ out: join(tmp, 'paid-over-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20, windowCapUsd: 25 })).rejects.toThrow(/--window-cap-usd/);
+
+    // 2. Window-bound SQLite ledger refuses a second run in a fresh --out when the window allowance is exhausted.
+    const winRoot = join(tmp, 'window-ledgers');
+    const winLedger = stage0WindowLedgerPath('stage0-win-1', winRoot);
+    mkdirSync(winRoot, { recursive: true });
+    initLedger({ ledgerPath: winLedger, programCapUsd: 22, reason: 'window exhaustion test' });
+    const spentRun = BudgetRun.open({ runner: 'prior-attempt', budgetUsd: 22, estimateUsd: 22, ledgerPath: winLedger, programCapUsd: 22 });
+    const resId = spentRun.reserve(22, 'exhaust stage0 window');
+    spentRun.settle(resId, { usd: 22, input_tokens: 100, output_tokens: 100 });
+    closeRun(winLedger, spentRun.runId);
+    await expect(runStage0({ out: join(tmp, 'fresh-retry-dir'), keyless: false, paidWindow: 'stage0-win-1', windowCapUsd: 22, capUsd: 22, windowLedgerRoot: winRoot })).rejects.toThrow(/no remaining allowance/);
+
+    // 3. summarizeStage0 fails closed on partial receipt, 0 facts inserted, 100%-failed gbrain tool calls, and corrupt NDJSON.
+    const synthOut = join(tmp, 'stage0-synth-fail');
+    const gCellDir = join(synthOut, 'gbrain-agent', 'cells', 's2b-ingest.gbrain-defaults.bn10-agent.whole-agent');
+    const gRunDir = join(synthOut, 'gbrain-agent', 'runs', 's2b-ingest.gbrain-defaults.bn10-agent');
+    mkdirSync(gCellDir, { recursive: true });
+    mkdirSync(gRunDir, { recursive: true });
+    const synthLedger = join(synthOut, 'stage0-ledger.sqlite');
+    initLedger({ ledgerPath: synthLedger, programCapUsd: 22, reason: 'synth fail test' });
+    writeFileSync(join(synthOut, 'stage0-meta.json'), JSON.stringify({
+      schema: 'gbrain-evals/bn10-agent-stage0/v1', keyless: true, paid_window: null, cap_usd: 22, window_cap_usd: null,
+      ledger_path: synthLedger, expected_readers: [OPUS, SOL], expected_limit: 1, gbrain_only: true,
+    }));
+    writeFileSync(join(gCellDir, 'receipt.json'), JSON.stringify({ run_status: 'partial', stopped: null, upstream: { keyless: true, paid_window: null } }));
+    writeFileSync(join(gCellDir, 'answers.ndjson'), [
+      JSON.stringify({ answer_id: 'a1', reader: OPUS, outcome: 'scored', usage: { input: 10, output: 5 }, tool_calls: { query: { calls: 2, failed: 2 } } }),
+      '{truncated-json-line',
+    ].join('\n') + '\n');
+    writeFileSync(join(gRunDir, 'realizations.ndjson'), JSON.stringify({ event: 'ingested', ingest: { finish: { f6_build: { ok: true, totals: { facts_inserted: 0 } } } } }) + '\n');
+    const bad = summarizeStage0(synthOut);
+    expect(bad.r139_verdict).toBe('FAIL');
+    expect(bad.gates.f6_build_ok).toBe(false);
+    expect(bad.gates.tool_activation_ge_50pct).toBe(false);
+    expect(bad.gates.all_cells_completed).toBe(false);
+    expect(bad.gates.per_reader_ok).toBe(false);
+    expect(bad.reasons.some(r => r.includes('facts_inserted=0'))).toBe(true);
+    expect(bad.reasons.some(r => r.includes('incomplete or invalid cell receipt'))).toBe(true);
+    expect(bad.reasons.some(r => r.includes('corrupt or truncated NDJSON'))).toBe(true);
+    expect(bad.reasons.some(r => r.includes(SOL))).toBe(true);
+  });
 });
 
 describe('review hardening: GBRAIN_SHA pin guard, non-budget error classification, proxy refusal reason, and SOTA-dev isolation', () => {
-  test('systemFor refuses an in-process bn10-agent cell when loaded gbrain does not match launch.env.GBRAIN_SHA', () => {
+  test('systemFor enforces fail-closed installed package_sha256, version, and GBRAIN_SHA pin checks and names both --gbrain and GBRAIN_UNDER_TEST', () => {
     const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
-    const mismatched: CellDefinition = {
-      ...rawDef,
-      launch: { ...rawDef.launch!, env: { ...rawDef.launch!.env, GBRAIN_SHA: '0000000000000000000000000000000000000000' } },
-    };
     const sanitizer = new Sanitizer(fixtureCorpus, 'pin-guard-test');
-    expect(() => systemFor(mismatched, { out: join(tmp, 'pin-mismatch'), embed: 'hash' }, sanitizer)).toThrow(/requires gbrain 000000000000/);
+    const badSha: CellDefinition = { ...rawDef, launch: { ...rawDef.launch!, env: { ...rawDef.launch!.env, GBRAIN_SHA: '0000000000000000000000000000000000000000' } } };
+    expect(() => systemFor(badSha, { out: join(tmp, 'pin-mismatch-sha'), embed: 'hash' }, sanitizer)).toThrow(/gbrain build pin mismatch/);
+
+    const badPkg: CellDefinition = { ...rawDef, launch: { ...rawDef.launch!, env: { ...rawDef.launch!.env, GBRAIN_PACKAGE_SHA256: 'deadbeef'.repeat(8) } } };
+    expect(() => systemFor(badPkg, { out: join(tmp, 'pin-mismatch-pkg'), embed: 'hash' }, sanitizer)).toThrow(/package_sha256/);
+
+    const missingPkg: CellDefinition = { ...rawDef, launch: { ...rawDef.launch!, env: { GBRAIN_F6: '1', GBRAIN_F6_EXTRACT_CAP_USD: '2', GBRAIN_SHA: rawDef.launch!.env.GBRAIN_SHA } } };
+    expect(() => systemFor(missingPkg, { out: join(tmp, 'pin-missing-pkg'), embed: 'hash' }, sanitizer)).toThrow(/omits GBRAIN_PACKAGE_SHA256/);
+
+    const badVer: CellDefinition = { ...rawDef, gbrain_build: { release: 'v0.0.0.0', commit: rawDef.launch!.env.GBRAIN_SHA } };
+    let msg = '';
+    try { systemFor(badVer, { out: join(tmp, 'pin-mismatch-ver'), embed: 'hash' }, sanitizer); } catch (e) { msg = (e as { op?: { fix?: { user_message?: string } }; message?: string }).op?.fix?.user_message ?? (e as Error).message; }
+    expect(msg).toContain('--gbrain');
+    expect(msg).toContain('GBRAIN_UNDER_TEST');
+  });
+
+  test('non-budget F6 finishIngest failure stops the cell before any answer or judge call runs', async () => {
+    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const def: CellDefinition = {
+      ...rawDef, selection: { kind: 'all' }, only_conversations: undefined,
+      arms: [{ ...rawDef.arms[0]!, readers: [OPUS], frontier: { ...rawDef.arms[0]!.frontier!, judges: ['openai:gpt-6.2-astra'], judge_by_reader: { [OPUS]: 'openai:gpt-6.2-astra' } } }],
+    };
+    let answerCalls = 0;
+    const failingF6 = new GbrainAgentSystem({
+      workDir: join(tmp, 'f6-nonbudget-sys'),
+      embed: 'hash',
+      f6: true,
+      extractCapUsd: 1,
+      extractor: async () => { throw new Error('synthetic extractor crash'); },
+    });
+    const origAnswer = failingF6.answer.bind(failingF6);
+    failingF6.answer = async (...args) => { answerCalls++; return origAnswer(...args); };
+    const out = join(tmp, 'f6-nonbudget-out');
+    try {
+      await runCell(def, { out, keyless: true, embed: 'hash', limit: 1, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus, system: failingF6 });
+      expect(answerCalls).toBe(0);
+      const receipt = JSON.parse(readFileSync(join(out, 'cells', `${def.id}.whole-agent`, 'receipt.json'), 'utf8'));
+      expect(String(receipt.stopped ?? '')).toMatch(/^f6_build:/);
+      expect(receipt.counts.answers).toBe(0);
+    } finally {
+      await failingF6.close();
+    }
+  }, 60_000);
+
+  test('paid particle-1 cell refuses programmatically inside runCell without a paidWindow', async () => {
+    const rawP1 = buildBN10Manifest().addon_cells!.find(c => c.id === 's1.gbrain-defaults.bn10-agent-particle')!;
+    const p1Def: CellDefinition = { ...rawP1, split: 'dev', shards: 1, selection: { kind: 'all' }, only_conversations: undefined };
+    await expect(runCell(p1Def, { out: join(tmp, 'p1-paid-refuse'), keyless: false, embed: 'hash', limit: 1 }, { corpus: fixtureCorpus })).rejects.toThrow(/paid-window|paid particle-1/i);
   });
 
   test('non-F6 GbrainAgentSystem keeps legacy 3-tool surface while f6: true enables recall', async () => {

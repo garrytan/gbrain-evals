@@ -119,7 +119,7 @@ export function renderConversationTranscript(s: SessionInput, eventTime: string 
 const F6_DEFAULT_EXTRACT_PASSES = 3;
 const SAFETY_FILTER_REASONS = new Set(['content_filter', 'refusal']);
 const FAILED_PAGE_REASON = /extraction failed \(([a-z_]+)\)/;
-const BUDGET_FAILURE_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
+const BUDGET_FAILURE_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bover its \$[\d.]+ budget\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
 const CREDENTIAL_HEADERS = ['authorization', 'x-api-key', 'x-goog-api-key', 'api-key', 'proxy-authorization'];
 const SILENT = { info() {}, warn() {}, error() {}, debug() {} };
 
@@ -171,15 +171,21 @@ interface GbrainAgentModules {
   gut: GbrainUnderTest;
 }
 
-/** Verifies `candidate` resolves strictly inside `proxy` (same origin and path prefix); throws fail-closed otherwise. */
+/** Verifies `candidate` resolves strictly inside `proxy` (same origin and path prefix, no credentials); throws fail-closed without echoing raw URLs or /_t/<token> paths. */
 export function assertUnderProxy(candidate: string, proxy: string, label = 'URL'): string {
   let target: URL, root: URL;
-  try { target = new URL(candidate); } catch { throw new SystemError('invalid_request', `${label} is not a valid URL under the metering proxy: ${candidate}`); }
-  try { root = new URL(proxy); } catch { throw new SystemError('invalid_request', `metering proxy URL is invalid: ${proxy}`); }
+  try { target = new URL(candidate); } catch { throw new SystemError('invalid_request', `${label} is not a valid URL under the metering proxy`); }
+  try { root = new URL(proxy); } catch { throw new SystemError('invalid_request', 'metering proxy URL is invalid'); }
+  if (target.username || target.password) {
+    throw new SystemError('invalid_request', `${label} must not carry URL credentials under the metering proxy`);
+  }
   const rootPath = root.pathname.replace(/\/+$/, '');
   const pathOk = rootPath === '' ? target.pathname.startsWith('/') : (target.pathname === rootPath || target.pathname.startsWith(`${rootPath}/`));
-  if (target.origin !== root.origin || !pathOk) {
-    throw new SystemError('invalid_request', `${label} (${target.origin}${target.pathname}) escapes the metering proxy (${root.origin}${rootPath || '/'})`);
+  if (target.origin !== root.origin) {
+    throw new SystemError('invalid_request', `${label} origin does not match the metering proxy`);
+  }
+  if (!pathOk) {
+    throw new SystemError('invalid_request', `${label} path escapes the metering proxy prefix`);
   }
   return candidate.replace(/\/+$/, '');
 }

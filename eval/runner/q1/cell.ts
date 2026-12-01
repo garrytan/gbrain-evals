@@ -107,7 +107,7 @@ import { HttpMemorySystem } from '../systems/http.ts';
 import { encodingCount, NATIVE_READER_TEMPLATE, packContext, readerCounter, readerTokenizer, RENDERER_VERSION, strictSources, validateSources, type PackCounter, type PackedContext } from '../systems/render-v2.ts';
 import { Sanitizer, SanitizerLeakError, type IngestStep } from '../systems/sanitize.ts';
 import { answerModes, passiveUnsupported, policyKnobs, type CapabilityRecord, type Item, type MemorySystem, type OwnAnswerSystem, type RetrievalPolicy, type SessionInput, type OwnAnswer } from '../systems/types.ts';
-import { ALL_SETS, CELL_VM_MAX_HOURS, cellVmHours, definitionProblems, weeklyUnitWorlds, estimateCell, F6_ASSUMPTIONS, frontierJudgesFor, launchPrefix, loadManifest, MANIFEST_PATH, pinnedJudgeRouteCaps, policyKey, shimLaunch, type ArmDefinition, type CellDefinition, type JudgeSettings, type Manifest, type RetrievalIdentity, type Selection } from './cells/definitions.ts';
+import { ALL_SETS, CELL_VM_MAX_HOURS, cellVmHours, definitionProblems, weeklyUnitWorlds, estimateCell, F6_ASSUMPTIONS, F6_EXTRACTION_OUTPUT_CAP, frontierJudgesFor, launchPrefix, loadManifest, MANIFEST_PATH, pinnedJudgeRouteCaps, policyKey, shimLaunch, type ArmDefinition, type CellDefinition, type JudgeSettings, type Manifest, type RetrievalIdentity, type Selection } from './cells/definitions.ts';
 import { F6_MANIFEST_PATH, loadF6Manifest } from './cells/f6.ts';
 import { loadRS1Manifest, stage1OverCap, type RS1Manifest } from './cells/rs1.ts';
 import { loadBN10Manifest } from './cells/bn10.ts';
@@ -432,6 +432,8 @@ export interface CellOptions {
   keyless?: boolean;
   /** The granted paid window a windowed cell's run spends under (--paid-window, which bg1CellWindow checked), else null. */
   paidWindow?: string | null;
+  /** Optional resolved gbrain-under-test override for in-process gbrain-defaults cells (defaults to --gbrain / GBRAIN_UNDER_TEST / installed node_modules/gbrain). */
+  gbrain?: ReturnType<typeof resolveGbrainUnderTest>;
   finishTimeoutS?: number;
   probeTimeoutMs?: number;
   probeIntervalMs?: number;
@@ -672,19 +674,35 @@ export function systemFor(def: CellDefinition, opts: CellOptions, sanitizer: San
     case 'baseline-file-agent': return new FileAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'file-agent'), effort: def.effort });
     case 'gbrain-defaults': {
       const f6 = def.launch?.env.GBRAIN_F6 === '1';
-      const expectedSha = def.launch?.env.GBRAIN_SHA;
-      let gbrain: ReturnType<typeof resolveGbrainUnderTest> | undefined;
-      if (expectedSha) {
-        gbrain = resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+      const expectedSha = def.launch?.env.GBRAIN_SHA ?? def.gbrain_build?.commit;
+      const expectedPkgSha = def.launch?.env.GBRAIN_PACKAGE_SHA256;
+      const expectedVersion = def.gbrain_build?.release ? def.gbrain_build.release.replace(/^v/, '') : null;
+      let gbrain: ReturnType<typeof resolveGbrainUnderTest> | undefined = opts.gbrain;
+      if (expectedSha || expectedPkgSha || expectedVersion) {
+        gbrain = gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
         const identity = productIdentityFor(gbrain);
-        const actualSha = identity.loaded_git_head ?? identity.declared_sha;
-        if (actualSha && actualSha !== expectedSha) {
+        const failPin = (detail: string): never => {
+          const shortSha = (expectedSha ?? 'pinned').slice(0, 12);
           throw refuse({
             code: 'PREFLIGHT_FAILED',
-            message: `cell ${def.id} requires gbrain ${expectedSha.slice(0, 12)}, but the loaded in-process build is ${actualSha.slice(0, 12)}`,
-            why: 'in-process gbrain-defaults cells execute the workspace gbrain build directly; running a mismatched build under the cell label would misattribute results',
-            fix: { next: 'run', argv: ['bun', 'eval/runner/gbrain-pin.ts', 'show'], user_message: `pass --gbrain <checkout at ${expectedSha.slice(0, 12)}> or switch to the cell's pinned gbrain build` },
+            message: `cell ${def.id} gbrain build pin mismatch: ${detail}`,
+            why: 'in-process gbrain-defaults cells execute the installed or overlaid gbrain build directly; running an unverified or mismatched build under the cell label would misattribute results',
+            fix: { next: 'run', argv: ['bun', 'eval/runner/gbrain-pin.ts', 'show'], user_message: `install the pinned gbrain build or pass --gbrain <checkout>@${shortSha} (or GBRAIN_UNDER_TEST=<checkout>@${shortSha})` },
           });
+        };
+        if (gbrain.overlay) {
+          if (!identity.loaded_git_head) throw failPin(`overlay ${gbrain.overlay} has no readable git HEAD (expected ${expectedSha?.slice(0, 12) ?? 'pinned commit'})`);
+          if (expectedSha && identity.loaded_git_head !== expectedSha) throw failPin(`overlay HEAD is ${identity.loaded_git_head.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}`);
+        } else {
+          if (expectedVersion && identity.version !== expectedVersion) throw failPin(`installed node_modules/gbrain version is ${identity.version ?? 'unreadable'}, expected ${expectedVersion}`);
+          if (identity.loaded_git_head) {
+            if (expectedSha && identity.loaded_git_head !== expectedSha) throw failPin(`installed gbrain git HEAD is ${identity.loaded_git_head.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}`);
+            if (expectedPkgSha && identity.package_sha256 !== expectedPkgSha) throw failPin(`installed node_modules/gbrain package_sha256 is ${identity.package_sha256?.slice(0, 12) ?? 'missing'}, expected ${expectedPkgSha.slice(0, 12)}`);
+          } else {
+            if (!expectedPkgSha) throw failPin(`installed node_modules/gbrain has no git HEAD and cell omits GBRAIN_PACKAGE_SHA256 to verify ${expectedSha?.slice(0, 12) ?? 'the pinned build'}`);
+            if (!identity.package_sha256 || identity.package_sha256 !== expectedPkgSha) throw failPin(`installed node_modules/gbrain package_sha256 is ${identity.package_sha256?.slice(0, 12) ?? 'missing'}, expected ${expectedPkgSha.slice(0, 12)}`);
+            if (expectedSha && identity.declared_sha !== expectedSha) throw failPin(`package.json gbrain pin is ${identity.declared_sha?.slice(0, 12) ?? 'missing'}, expected ${expectedSha.slice(0, 12)}`);
+          }
         }
       }
       const extractCapUsd = f6 ? Number(def.launch?.env.GBRAIN_F6_EXTRACT_CAP_USD) : undefined;
@@ -727,7 +745,13 @@ export function armReaders(arm: ArmDefinition, cap: CapabilityRecord): string[] 
 
 const PROMPTS: Record<string, string> = { native: NATIVE_READER_TEMPLATE, rehydrated: READER_TEMPLATE, agent: FILE_AGENT_SYSTEM, 'gbrain-agent': GBRAIN_AGENT_SYSTEM, 'gbrain-agent-f6': GBRAIN_AGENT_F6_SYSTEM };
 
-const BUDGET_ERROR_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
+/** True when any active arm of `def` reads with `particle:` (paid Particle runs share a single crew window). */
+export function cellUsesParticle(def: Pick<CellDefinition, 'arms'>, arms?: readonly string[] | null): boolean {
+  const picked = arms?.length ? def.arms.filter(a => arms.includes(a.id)) : def.arms;
+  return picked.some(a => a.readers.some(r => r.startsWith('particle:')));
+}
+
+const BUDGET_ERROR_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bover its \$[\d.]+ budget\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
 function isBudgetError(e: unknown): boolean {
   if (e && typeof e === 'object') {
     if ((e as { name?: string }).name === 'BudgetExceededError') return true;
@@ -865,6 +889,14 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
   const keyless = opts.keyless ?? (opts.providerProxy ? verifiedProxyMode(await cellProxyStatus(opts.providerProxy))
     : deps.corpus || (deps.reader && deps.judge) ? true : verifiedProxyMode(null));
   const upstream: CellUpstream = { keyless, paid_window: keyless ? null : opts.paidWindow ?? null };
+  if (!upstream.keyless && cellUsesParticle(def, opts.arms) && (!deps.corpus || def.block === 'BN10-agent-particle') && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(upstream.paid_window ?? '')) {
+    throw refuse({
+      code: 'PAID_FLAGS_MISSING',
+      message: `paid particle-1 cell ${def.id} requires a crew-granted --paid-window`,
+      why: 'paid particle-1 runs share one crew window at a time and must carry a valid paid window id before ingest or any provider call',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid-window', '<granted unit>', '--window-cap-usd', '<granted cap>'] },
+    });
+  }
   for (const a of arms) {
     const path = join(out, 'cells', a.cell_id, 'receipt.json');
     const prior = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { upstream?: CellUpstream }).upstream : undefined;
@@ -1204,7 +1236,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           if (res.errors.length || res.completeness === 'degraded') { failed++; errors.push({ source_id: step.input.source_id, kind: res.errors.length ? 'reported' : 'degraded', message: (res.errors.map(String).join('; ') || `completeness ${res.completeness}`).slice(0, 300) }); }
         } catch (e) {
           if (e instanceof SanitizerLeakError) { importError = e.message; invalidReasons.push(`sanitizer tripwire during ingest: ${e.message}`); break; }
-          if (/budget|BudgetExceeded/i.test(String((e as Error).message))) { importError = `budget: ${(e as Error).message.slice(0, 200)}`; break; }
+          if (isBudgetError(e)) { importError = `budget: ${String((e as Error).message ?? e).slice(0, 200)}`; break; }
           failed++;
           errors.push({ source_id: step.input.source_id, kind: (e as { kind?: string }).kind ?? 'product_error', message: (e as Error).message.slice(0, 300) });
         }
@@ -1224,8 +1256,12 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         } catch (e) {
           const msg = String((e as Error).message ?? e);
           if (isBudgetError(e)) importError = `budget: ${msg.slice(0, 200)}`;
+          else if (def.launch?.env.GBRAIN_F6 === '1') importError = `f6_build: ${msg.slice(0, 200)}`;
           finish = { ready: false, waited_ms: 0, completeness: `error: ${msg.slice(0, 200)}` };
         }
+      }
+      if (!importError && def.launch?.env.GBRAIN_F6 === '1' && !finish.ready) {
+        importError = `f6_build: ${finish.completeness.slice(0, 200)}`;
       }
       if (finish.ready) drained = true;
       bulkWallMs = Math.round(performance.now() - t0);
@@ -1270,7 +1306,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
             if (res.errors.length || res.completeness === 'degraded') { failed++; errors.push({ source_id: step.input.source_id, kind: res.errors.length ? 'reported' : 'degraded', message: (res.errors.map(String).join('; ') || `completeness ${res.completeness}`).slice(0, 300) }); }
           } catch (e) {
             if (e instanceof SanitizerLeakError) { importError = e.message; invalidReasons.push(`sanitizer tripwire during ingest: ${e.message}`); break; }
-            if (/budget|BudgetExceeded/i.test(String((e as Error).message))) { importError = `budget: ${(e as Error).message.slice(0, 200)}`; break; }
+            if (isBudgetError(e)) { importError = `budget: ${String((e as Error).message ?? e).slice(0, 200)}`; break; }
             failed++;
             errors.push({ source_id: step.input.source_id, kind: (e as { kind?: string }).kind ?? 'product_error', message: (e as Error).message.slice(0, 300) });
           }
@@ -1287,7 +1323,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
     const ingestLeaseRefusals = ran.meter?.refused?.budget ?? 0;
     if (ingestLeaseRefusals) importError = proxyBudgetRefusal(ran.meter, ingestLeaseRefusals, 'ingest');
     if (ran.error) importError ??= (ran.error as Error).message.slice(0, 300);
-    if (importError?.startsWith('budget:')) { stopped = importError; return 'stopped'; }
+    if (importError?.startsWith('budget:') || importError?.startsWith('f6_build:')) { stopped = importError; return 'stopped'; }
     const finish = ran.value?.finish ?? { ready: false, waited_ms: 0, completeness: `error: ${importError}` };
     const probeRecords = ran.value?.probeRecords ?? [];
     const writeProbes = [...(ran.value?.bulkRecords ?? []), ...heldRecords];
@@ -1880,7 +1916,7 @@ const VM_VCPU = 4;
 /** The provider keys a cell's VM receives (ubi-runner --pass): only its metering proxy reads them; the cell sees dummy keys. */
 const PROVIDER_KEYS = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', voyage: 'VOYAGE_API_KEY', particle: COMPAT_PROVIDERS.particle.key_env, gemini: COMPAT_PROVIDERS.gemini.key_env } as const;
 /** Waves: T1 first (S1 shim shards packed under the overnight cap), then each T2 set after T1 settles, in the preregistered scope-reduction order reversed. */
-const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, 'BN10': 1, 'BN10-dry': 1, 'BN10-agent': 1, 'BN10-agent-dry': 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1, CS1: 1, 'CS1-pilot': 1, 'CS1-capacity': 1 };
+const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, 'BN10-agent': 1, 'BN10-agent-dry': 1, 'BN10-agent-particle': 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1, CS1: 1, 'CS1-pilot': 1, 'CS1-capacity': 1 };
 
 /** In-process systems whose adapter drives the bundle's own container: the unit builds it at setup and brings it up around the run like a shim stack (A19). */
 const IN_PROCESS_STACKS = new Set(['ext-agent-runtime']);
@@ -1943,8 +1979,15 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
   const cellManifest = opts.units?.cell_manifest ?? ('rs1_assumptions' in m ? 'rs1' : 'bn10_assumptions' in m ? 'bn10' : undefined);
   const u = opts.units;
   let paidWindow: { unit: string; cap_usd: number } | undefined;
-  if (cellManifest === 'rs1') {
-    if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(u.cap_usd > 0)) throw new Error('an RS1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
+  const candidateDefs = [...m.cells, ...(m.smoke_cells ?? []), ...(u ? (m.addon_cells ?? []) : [])];
+  const selectedDefs = u ? candidateDefs.filter(c => u.units.some(id => id === c.id || id.startsWith(`${c.id}.c`))) : candidateDefs;
+  const needsParticleWindow = cellManifest === 'bn10' && selectedDefs.some(c => cellUsesParticle(c));
+  if (cellManifest === 'rs1' || needsParticleWindow) {
+    if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(u.cap_usd > 0)) {
+      throw new Error(cellManifest === 'rs1'
+        ? 'an RS1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)'
+        : 'a BN10 particle-1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
+    }
     paidWindow = { unit: u.paid_window, cap_usd: u.cap_usd };
   }
   const all = campaignCells(m, { ...opts, smoke: opts.smoke || opts.smokeOnly, cellManifest, addons: !!opts.units, paidWindow }).filter(c => (!opts.sealed || c.sealed) && (!opts.smokeOnly || c.smoke));
@@ -1967,7 +2010,11 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
     // F6's gbrain pin builds on a newer Bun image, named in its launch environment rather than in the bundle files.
     images: f6 ? Object.fromEntries(Object.entries({ ...pinnedImages(), 'gbrain-defaults/base:1.4.4-slim': F6_ASSUMPTIONS.bun_image.split('@')[1] }).sort(([a], [b]) => (a < b ? -1 : 1))) : pinnedImages(),
     blocks: Object.fromEntries(blocks.filter(b => cells.some(c => c.block === b.id)).map(b => [b.id, { estimate_usd: b.estimate_usd, cap_usd: b.cap_usd }])),
-    output_caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? []).filter(c => cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`)))].flatMap(c => c.arms)) }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
+    output_caps: {
+      ...DEFAULT_ROUTE_CAPS,
+      ...([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? [])].some(c => (c.block === 'BN10-agent' || c.block === 'BN10-agent-dry' || c.block === 'BN10-agent-particle') && cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`))) ? { extraction: F6_EXTRACTION_OUTPUT_CAP } : {}),
+      ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? []).filter(c => cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`)))].flatMap(c => c.arms)),
+    }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
   };
 }
 
@@ -2278,6 +2325,8 @@ export async function runUpstreamOptions(argv: string[], def: CellDefinition, en
   if (one('--manifest') === 'rs1') return rs1CellWindow(argv, def, proxy, env);
   const guarded = await windowedRunGuard(argv, def, env);
   if (guarded !== null) return { keyless: guarded, paidWindow: guarded ? null : one('--paid-window') ?? null };
+  const activeArms = one('--arms')?.split(',').map(s => s.trim()).filter(Boolean) ?? null;
+  if (cellUsesParticle(def, activeArms)) return rs1CellWindow(argv, def, proxy, env);
   return proxy ? { keyless: verifiedProxyMode(await cellProxyStatus(proxy)), paidWindow: null } : null;
 }
 

@@ -77,7 +77,7 @@ export type BG1BlockId = 'BG1-S1' | 'BG1';
 export type BG1CBlockId = 'BG1C-smoke' | 'BG1C';
 /** The SOTA loop's spend blocks: the dev test and the leader cache, each its own paid window and ledger run. */
 export type SotaBlockId = 'SOTA-dev' | 'SOTA-leader';
-export type BN10BlockId = 'BN10-dry' | 'BN10' | 'BN10-agent-dry' | 'BN10-agent';
+export type BN10BlockId = 'BN10-dry' | 'BN10' | 'BN10-agent-dry' | 'BN10-agent' | 'BN10-agent-particle';
 export type WeeklyLineBlockId = 'BGW' | 'BGW-pilot' | 'BGW-judge';
 /** The cost-and-speed experiment's spend blocks (cs1.ts): the counted cells, the paid pilot and the keyless capacity check. */
 export type CS1BlockId = 'CS1' | 'CS1-pilot' | 'CS1-capacity';
@@ -582,12 +582,17 @@ export const BN10_ASSUMPTIONS = {
  * recall at gbrain's pinned master release. Kept separate from BN10_ASSUMPTIONS so the frozen single-shot bn10-newest
  * cells stay unchanged, and from ASSUMPTIONS so q1-cells.json stays byte-identical.
  */
+/** Extraction route output cap for F6/bn10-agent cells: matches gbrain's 2x truncation retry (4,000 -> 8,000 tokens in facts/extract.ts). */
+export const F6_EXTRACTION_OUTPUT_CAP = 8192;
+
 export const BN10_AGENT_ASSUMPTIONS = {
   gbrain_sha: '13e70cb42366a43d1911a395679742c2de8dcbb7',
   gbrain_version: 'v0.60.791.0',
+  /** Deterministic content SHA-256 of the installed node_modules/gbrain v0.60.791.0 package tree (regressionPackageHash). */
+  gbrain_package_sha256: '78c3c783c6237ba767880b9172e8c2a35398e9f56bca8fc3ffb0e07232bcead0',
   bun_image: F6_ASSUMPTIONS.bun_image,
-  ingest_usd_per_mtok: { 'gbrain-defaults:bn10-agent': 0.08 } as Record<string, number>,
-  hours_per_mtok: { 'gbrain-defaults:bn10-agent': 1.92 } as Record<string, number>,
+  ingest_usd_per_mtok: { 'gbrain-defaults:bn10-agent': 0.08, 'gbrain-defaults:bn10-agent-particle': 0.08 } as Record<string, number>,
+  hours_per_mtok: { 'gbrain-defaults:bn10-agent': 1.92, 'gbrain-defaults:bn10-agent-particle': 1.92 } as Record<string, number>,
   /** Agent input/output tokens per answer until Stage-0 measures actual trajectories: Q1's measured file-agent rates on S1 (130k) and S2b (73k). */
   agent: {
     'gbrain-defaults': { S1: 130_000, 'S2b-ingest': 73_000, output: 2_000 },
@@ -916,7 +921,7 @@ export function estimateCell(def: Omit<CellDefinition, 'estimate'>): CellEstimat
       else if (arm.mode === 'native-default') add('readers', answers(r) * call(r, byReader(ASSUMPTIONS.vendor_default_tokens, def.system) * perCl100k(r, def.block) + overhead(r, def.block), outTokens(r, def.block)));
       else if (arm.mode === 'full-context') add('full_context', fullContextCost(set, r, n));
       else if (arm.mode === 'agent') {
-        const isBn10Agent = def.configuration === 'bn10-agent' || def.block === 'BN10-agent' || def.block === 'BN10-agent-dry';
+        const isBn10Agent = def.configuration === 'bn10-agent' || def.configuration === 'bn10-agent-particle' || def.block === 'BN10-agent' || def.block === 'BN10-agent-dry' || def.block === 'BN10-agent-particle';
         const a = isBn10Agent ? BN10_AGENT_ASSUMPTIONS.agent[def.system] : (def.set in SOTA_SETS ? SOTA_ASSUMPTIONS.agent : ASSUMPTIONS.agent)[def.system];
         add('agent', n * call(r, agentTokens(a[def.set], r), agentTokens(a[`output_${def.set}`] ?? a.output, r)));
         if (def.system === 'gbrain-defaults' && (def.set in SOTA_SETS || isBn10Agent)) {
@@ -1270,7 +1275,7 @@ export const F6_BLOCK_IDS: readonly F6BlockId[] = ['F6-S1', 'F6-T2', 'F6-D8', 'F
 export const RS1_BLOCK_IDS: readonly RS1BlockId[] = ['RS1-S1', 'RS1'];
 export const BG1_BLOCK_IDS: readonly BG1BlockId[] = ['BG1-S1', 'BG1'];
 export const BG1C_BLOCK_IDS: readonly BG1CBlockId[] = ['BG1C-smoke', 'BG1C'];
-export const BN10_BLOCK_IDS: readonly BN10BlockId[] = ['BN10-dry', 'BN10', 'BN10-agent-dry', 'BN10-agent'];
+export const BN10_BLOCK_IDS: readonly BN10BlockId[] = ['BN10-dry', 'BN10', 'BN10-agent-dry', 'BN10-agent', 'BN10-agent-particle'];
 export const SOTA_BLOCK_IDS: readonly SotaBlockId[] = ['SOTA-dev', 'SOTA-leader'];
 export const WEEKLY_LINE_BLOCK_IDS: readonly WeeklyLineBlockId[] = ['BGW', 'BGW-pilot', 'BGW-judge'];
 export const CS1_BLOCK_IDS: readonly CS1BlockId[] = ['CS1', 'CS1-pilot', 'CS1-capacity'];
