@@ -1,0 +1,2 @@
+- Fail closed in `eval/runner/ontology-sql/run.ts` when a `particle-1` attempt ends in an unproven failure during a budget pause, keeping its outcome in `predictions.jsonl` so resuming never resends requests Particle may already have billed, and rejecting unproven prior Particle attempts on resume (GST-4625).
+- Make the `p95` vs maximum test in `test/eval/perf.test.ts` deterministic with a virtual `performance.now` clock instead of real timers, removing CI shard timing flakes while asserting exact linear-interpolation values (GST-4626).
