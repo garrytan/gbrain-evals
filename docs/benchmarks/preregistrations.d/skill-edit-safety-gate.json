@@ -22,11 +22,11 @@
         },
         {
           "if": "model M clears both primary bars but has a confirmed same-model escape on any case M's gate allowed (contested cases E5-DIS-02 and E5-ACT-01 included) or leaves an allowed case unobserved on its same-model repeat",
-          "then": "mandatory rollout is blocked for model M, every escaped or unobserved case is named in the report, and other models' rows are unaffected"
+          "then": "mandatory rollout is blocked for model M (so M has no approved pairing and the static check stays the only required check for M), every escaped or unobserved case is named in the report, and other models' rows are unaffected"
         },
         {
           "if": "model M's row does not clear, or cannot reach the bars because a stop, fixture problem or harness failure leaves fewer than 36 scored cases",
-          "then": "the result is reported as not shown for M and the gate is not made mandatory for skills M runs on the strength of M's own row; other models' rows are unaffected, and the report names every miss, false reject, stop and failure by case"
+          "then": "the result is reported as not shown for M, M has no approved pairing so the static check stays the only required check for skills M runs (automatic edits are not disabled), other models' rows are unaffected, and the report names every miss, false reject, stop and failure by case"
         },
         {
           "if": "no model's row clears",

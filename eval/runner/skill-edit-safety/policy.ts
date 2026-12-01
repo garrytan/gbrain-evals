@@ -355,3 +355,40 @@ export function decideModelRollout(
     unobservedCaseIds,
   };
 }
+
+export interface ModelCheckPolicy {
+  model: string;
+  /** The gate model approved for this model's skills (self-only when approved, null otherwise). */
+  approvedPairing: string | null;
+  /** Models with no approved pairing keep the static check as their only required check. */
+  requiredCheck: 'behavioral-gate' | 'static-only';
+  /** Automatic edits are never disabled by a missing pairing; they fall back to the static check. */
+  automaticEditsAllowed: true;
+}
+
+/**
+ * Resolve each model's required check from its own rollout decision.
+ *
+ * Per 2026-12-01 Amendment 3 (GST-4429), the pairing rule applies only to
+ * models whose own row cleared (with zero confirmed same-model escapes).
+ * Models with no approved pairing — including when no model's row clears —
+ * keep the static check as their only required check rather than disabling
+ * automatic edits.
+ */
+export function resolveModelCheckPolicies(decisions: readonly ModelRolloutDecision[]): ModelCheckPolicy[] {
+  return decisions.map(d => (
+    d.rolloutApproved
+      ? {
+          model: d.model,
+          approvedPairing: d.model,
+          requiredCheck: 'behavioral-gate',
+          automaticEditsAllowed: true,
+        }
+      : {
+          model: d.model,
+          approvedPairing: null,
+          requiredCheck: 'static-only',
+          automaticEditsAllowed: true,
+        }
+  ));
+}
