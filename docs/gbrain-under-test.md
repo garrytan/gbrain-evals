@@ -198,7 +198,10 @@ Rows marked `c5fb0201` were measured in the October round at an earlier pin (the
 ### 2026-12-01: Re-pin to gbrain `13e70cb42` (v0.60.791.0)
 
 `bun eval/runner/gbrain-pin.ts bump` moved the pin from `3174db8e7` (v0.60.787.0) to `13e70cb42` (v0.60.791.0),
-4 releases and 53 commits later. Only the pin line changed, and no result was rerun.
+4 releases and 53 commits later. The keyless blind-spot checks were rerun at `13e70cb42` ([December 1 keyless blind
+spots](benchmarks/2026-12-01-keyless-blind-spots-v060791.md)) and promoted to blocking CI gates after passing cleanly,
+and `gbrain dedupe auto --apply` and `gbrain dedupe reconcile` were measured keyless ([December 1 dedupe auto-apply
+measurement](benchmarks/2026-12-01-dedupe-auto-apply-v060791.md)).
 
 ### 2026-11-29: Re-pin to gbrain `3174db8e7` (v0.60.787.0)
 
