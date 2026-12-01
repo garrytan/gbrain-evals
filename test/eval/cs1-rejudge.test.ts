@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertCrossFamily, CS1_REJUDGE_CONFIG, CS1_REJUDGE_CONFIG_SHA256, CS1_REJUDGE_MODEL,
-  rejudgeCs1Answers, verdictUsageUsd, type Cs1AnswerTarget, type Cs1VerdictRow,
+  parseCs1RejudgeArgs, rejudgeCs1Answers, verdictUsageUsd, type Cs1AnswerTarget, type Cs1VerdictRow,
 } from '../../eval/runner/cs1-rejudge.ts';
 import { cs1Load, loadCs1Verdicts } from '../../eval/runner/cs1-load.ts';
 import { bg1JudgePrompt, instrumentFor } from '../../eval/runner/memory-qa/instruments.ts';
@@ -257,6 +257,46 @@ describe('cs1-rejudge guards and client', () => {
   test('computes gemini-4-neon list price accurately from usage tokens', () => {
     // 234 prompt * $3/M + (2 + 144) * $15/M = 0.000702 + 0.002190 = 0.002892
     expect(verdictUsageUsd({ prompt: 234, output: 2, thoughts: 144 })).toBeCloseTo(0.002892, 9);
+  });
+
+  test('rejects non-STOP finishReason even if text parses as a verdict', async () => {
+    const outPath = join(tmp, 'non-stop.ndjson');
+    let calls = 0;
+    const summary = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 5,
+      maxAttempts: 2,
+      retryBaseMs: 5,
+      fetchImpl: async () => {
+        calls++;
+        return Response.json({
+          modelVersion: 'gemini-4-neon',
+          candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: '{"correct": 1}' }] } }],
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, thoughtsTokenCount: 10 },
+        });
+      },
+    });
+    expect(calls).toBe(2);
+    expect(summary.newly_judged).toBe(0);
+    expect(summary.failed).toBe(1);
+    expect(summary.failures[0].error).toContain('non-STOP finish (MAX_TOKENS)');
+  });
+
+  test('CLI argument parser fails closed on unknown flags or omitted --cap-usd on real calls', () => {
+    expect(() => parseCs1RejudgeArgs([
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--budget-cap-usd', '1',
+    ])).toThrow(/unknown argument: --budget-cap-usd/);
+    expect(() => parseCs1RejudgeArgs([
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1',
+    ])).toThrow(/require explicit --cap-usd/);
+    const ok = parseCs1RejudgeArgs([
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--cap-usd', '5',
+    ]);
+    expect(ok.capUsd).toBe(5);
+    expect(ok.concurrency).toBe(8);
   });
 });
 

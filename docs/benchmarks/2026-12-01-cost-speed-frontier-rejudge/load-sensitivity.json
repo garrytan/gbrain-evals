@@ -1,23 +1,23 @@
 {
   "checks": {
     "sum_back": {
-      "billed_usd": 275.2089970900483,
-      "attributed_usd": 275.2089657699998,
-      "unattributed_usd": 0.00003132,
-      "difference_usd": 4.849248915150773e-11
+      "billed_usd": 287.1606070100425,
+      "attributed_usd": 287.1605443699998,
+      "unattributed_usd": 0.00006264,
+      "difference_usd": 4.269951329094381e-11
     },
     "by_bucket": {
-      "write": 7.104421500000031,
-      "background": 159.3939009399998,
-      "probe": 0.4317446699999853,
-      "read": 0.13628476000000003,
+      "write": 7.168778160000034,
+      "background": 161.5651511100135,
+      "probe": 0.7295704299999866,
+      "read": 0.2721643400000002,
       "idle": 0,
       "trigger": 0,
-      "reader": 108.14261390000011,
-      "unattributed": 0.00003132
+      "reader": 117.42488033000006,
+      "unattributed": 0.00006264
     },
     "unattributed_keys": {
-      "slot:gbrain-defaults": 0.00003132
+      "slot:gbrain-defaults": 0.00006264
     }
   },
   "problems": [
@@ -116,6 +116,795 @@
       "storage_usd_per_gb_month": 0.08
     },
     "systems": [
+      {
+        "system": "gbrain-defaults-f6",
+        "worlds": 10,
+        "probe_usd": 0.29782576,
+        "idle": {
+          "usd_per_month": 0,
+          "measured_worlds": 2,
+          "note": null
+        },
+        "hosting": {
+          "heavy": {
+            "instance": "m7g.medium",
+            "memory_needed_gib": 0.9372070315293968,
+            "compute_usd": 29.784000000000002,
+            "storage_gb": 0.9764220583678962,
+            "storage_usd": 0.07811376466943169,
+            "usd": 29.862113764669434
+          },
+          "light": {
+            "instance": "m7g.medium",
+            "memory_needed_gib": 0.9372070315293968,
+            "compute_usd": 29.784000000000002,
+            "storage_gb": 0.1049048492461376,
+            "storage_usd": 0.008392387939691008,
+            "usd": 29.792392387939692
+          }
+        },
+        "accuracy": {
+          "claude-opus-5-5": {
+            "questions": 200,
+            "correct": 188,
+            "unclear": 0,
+            "not_correct": 12,
+            "key_matched": 0.94
+          },
+          "particle-1": {
+            "questions": 200,
+            "correct": 186,
+            "unclear": 0,
+            "not_correct": 14,
+            "key_matched": 0.93
+          }
+        },
+        "growth": {
+          "worlds": 10,
+          "first_usd_per_mtok": 0.03073655681466931,
+          "last_usd_per_mtok": 5.746419587656449,
+          "ratio": 186.95716707324604,
+          "flagged": true,
+          "note": null
+        },
+        "probes": {
+          "counted": 210,
+          "found": 210,
+          "missed": 0,
+          "late": 0,
+          "never": 0,
+          "miss_share": 0,
+          "p50_ms": 1298.6,
+          "p95_ms": 1813.3,
+          "errored": 0,
+          "not_idle": 0,
+          "void_windows": 0,
+          "unattributed_returns": 0,
+          "p50_ci95": [
+            1270,
+            1325
+          ],
+          "p95_ci95": [
+            1761.2,
+            1872.8
+          ]
+        },
+        "bulk_probes": {
+          "probes": 196,
+          "found": 196,
+          "p50_ms": 926.7
+        },
+        "profiles": {
+          "heavy": {
+            "lines": {
+              "write": 0.0028730194432595854,
+              "background": 0.09694777500150795,
+              "write_background": 0.09982079444476753,
+              "read": 0.20381937,
+              "idle": 0,
+              "hosting": 29.862113764669438,
+              "system": 30.165753929114196,
+              "system_without_hosting": 0.3036401644447679,
+              "readers": {
+                "claude-opus-5-5": {
+                  "reader": 13.327212,
+                  "total": 43.4929659291142,
+                  "total_without_hosting": 13.63085216444477
+                },
+                "particle-1": {
+                  "reader": 0.5961876449999999,
+                  "total": 30.761941574114207,
+                  "total_without_hosting": 0.8998278094447679
+                }
+              }
+            },
+            "per_world": [
+              {
+                "world": "bg1-dev-01",
+                "lines": {
+                  "write": 0.0026184833836858015,
+                  "background": 0.09844670389386181,
+                  "write_background": 0.10106518727754761,
+                  "read": 0.2081778,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.17135675194698,
+                  "system_without_hosting": 0.3092429872775462,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.283580000000002,
+                      "total": 43.45493675194698,
+                      "total_without_hosting": 13.592822987277549
+                    },
+                    "particle-1": {
+                      "reader": 0.5720287499999999,
+                      "total": 30.74338550194698,
+                      "total_without_hosting": 0.881271737277546
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-02",
+                "lines": {
+                  "write": 0.0024104747830399204,
+                  "background": 0.09792818381684441,
+                  "write_background": 0.10033865859988433,
+                  "read": 0.1991703,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.161622723269318,
+                  "system_without_hosting": 0.29950895859988336,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.24788,
+                      "total": 43.40950272326932,
+                      "total_without_hosting": 13.547388958599884
+                    },
+                    "particle-1": {
+                      "reader": 0.5670675,
+                      "total": 30.728690223269318,
+                      "total_without_hosting": 0.8665764585998833
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-03",
+                "lines": {
+                  "write": 0.003010971728598939,
+                  "background": 0.09649135478331491,
+                  "write_background": 0.09950232651191385,
+                  "read": 0.1993572,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.16097329118135,
+                  "system_without_hosting": 0.29885952651191516,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.51248,
+                      "total": 43.673453291181346,
+                      "total_without_hosting": 13.811339526511915
+                    },
+                    "particle-1": {
+                      "reader": 0.5912989499999999,
+                      "total": 30.75227224118135,
+                      "total_without_hosting": 0.890158476511915
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-04",
+                "lines": {
+                  "write": 0.003510276535475055,
+                  "background": 0.09856371519145539,
+                  "write_background": 0.10207399172693045,
+                  "read": 0.2056878,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.169875556396367,
+                  "system_without_hosting": 0.3077617917269322,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.2885,
+                      "total": 43.45837555639637,
+                      "total_without_hosting": 13.596261791726933
+                    },
+                    "particle-1": {
+                      "reader": 0.5692425,
+                      "total": 30.739118056396368,
+                      "total_without_hosting": 0.8770042917269322
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-05",
+                "lines": {
+                  "write": 0.0025576871023128963,
+                  "background": 0.09368492605124083,
+                  "write_background": 0.09624261315355373,
+                  "read": 0.20302619999999996,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.161382577822987,
+                  "system_without_hosting": 0.299268813153553,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.484520000000002,
+                      "total": 43.64590257782299,
+                      "total_without_hosting": 13.783788813153555
+                    },
+                    "particle-1": {
+                      "reader": 0.6216937499999999,
+                      "total": 30.783076327822986,
+                      "total_without_hosting": 0.920962563153553
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-06",
+                "lines": {
+                  "write": 0.0030082075537671716,
+                  "background": 0.09759796861939765,
+                  "write_background": 0.10060617617316482,
+                  "read": 0.20245889999999997,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.1651788408426,
+                  "system_without_hosting": 0.3030650761731657,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.22364,
+                      "total": 43.3888188408426,
+                      "total_without_hosting": 13.526705076173165
+                    },
+                    "particle-1": {
+                      "reader": 0.6799425,
+                      "total": 30.8451213408426,
+                      "total_without_hosting": 0.9830075761731657
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-07",
+                "lines": {
+                  "write": 0.0028161128461813485,
+                  "background": 0.0958541177002833,
+                  "write_background": 0.09867023054646465,
+                  "read": 0.2048751,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.1656590952159,
+                  "system_without_hosting": 0.3035453305464664,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.593299999999997,
+                      "total": 43.7589590952159,
+                      "total_without_hosting": 13.896845330546464
+                    },
+                    "particle-1": {
+                      "reader": 0.5846849999999999,
+                      "total": 30.7503440952159,
+                      "total_without_hosting": 0.8882303305464663
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-08",
+                "lines": {
+                  "write": 0.0026378422720247287,
+                  "background": 0.09920887196952966,
+                  "write_background": 0.10184671424155438,
+                  "read": 0.20178330000000005,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.16574377891099,
+                  "system_without_hosting": 0.30363001424155556,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.184339999999999,
+                      "total": 43.350083778910985,
+                      "total_without_hosting": 13.487970014241554
+                    },
+                    "particle-1": {
+                      "reader": 0.63081375,
+                      "total": 30.79655752891099,
+                      "total_without_hosting": 0.9344437642415555
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-09",
+                "lines": {
+                  "write": 0.0028698516520047693,
+                  "background": 0.09704545373672314,
+                  "write_background": 0.09991530538872792,
+                  "read": 0.20606820000000006,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.168097270058162,
+                  "system_without_hosting": 0.30598350538872765,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.292339999999998,
+                      "total": 43.46043727005816,
+                      "total_without_hosting": 13.598323505388725
+                    },
+                    "particle-1": {
+                      "reader": 0.55127625,
+                      "total": 30.719373520058163,
+                      "total_without_hosting": 0.8572597553887277
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-10",
+                "lines": {
+                  "write": 0.0032902865755052193,
+                  "background": 0.0946564542524284,
+                  "write_background": 0.09794674082793361,
+                  "read": 0.20758890000000002,
+                  "idle": 0,
+                  "hosting": 29.862113764669434,
+                  "system": 30.167649405497368,
+                  "system_without_hosting": 0.3055356408279337,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 13.161539999999999,
+                      "total": 43.32918940549737,
+                      "total_without_hosting": 13.467075640827932
+                    },
+                    "particle-1": {
+                      "reader": 0.5938275,
+                      "total": 30.761476905497368,
+                      "total_without_hosting": 0.8993631408279337
+                    }
+                  }
+                }
+              }
+            ],
+            "system": {
+              "usd": 30.165753929114196,
+              "ci95": [
+                30.16365168900948,
+                30.167840596880865
+              ]
+            },
+            "system_without_hosting": {
+              "usd": 0.3036401644447679,
+              "ci95": [
+                0.30153792434004495,
+                0.3057268322114268
+              ]
+            },
+            "readers": {
+              "claude-opus-5-5": {
+                "reader": {
+                  "usd": 13.327212,
+                  "ci95": [
+                    13.245732,
+                    13.419678
+                  ]
+                },
+                "total": {
+                  "usd": 43.4929659291142,
+                  "ci95": [
+                    43.412094828928,
+                    43.584547782744494
+                  ]
+                },
+                "total_without_hosting": {
+                  "usd": 13.63085216444477,
+                  "ci95": [
+                    13.549981064258565,
+                    13.722434018075058
+                  ]
+                },
+                "cost_per_correct": {
+                  "usd": 0.15423037563515674,
+                  "ci95": [
+                    0.15014268996841895,
+                    0.1590690639054714
+                  ],
+                  "note": null
+                }
+              },
+              "particle-1": {
+                "reader": {
+                  "usd": 0.5961876449999999,
+                  "ci95": [
+                    0.575594625,
+                    0.6194313749999999
+                  ]
+                },
+                "total": {
+                  "usd": 30.761941574114207,
+                  "ci95": [
+                    30.741960502319984,
+                    30.784870442924102
+                  ]
+                },
+                "total_without_hosting": {
+                  "usd": 0.8998278094447679,
+                  "ci95": [
+                    0.8798467376505507,
+                    0.9227566782546692
+                  ]
+                },
+                "cost_per_correct": {
+                  "usd": 0.110257855104352,
+                  "ci95": [
+                    0.10680930994695872,
+                    0.11397753723085716
+                  ],
+                  "note": null
+                }
+              }
+            }
+          },
+          "light": {
+            "lines": {
+              "write": 0.0003097307206488028,
+              "background": 0.010451618866333572,
+              "write_background": 0.010761349586982374,
+              "read": 0.021740732800000002,
+              "idle": 0,
+              "hosting": 29.792392387939692,
+              "system": 29.824894470326676,
+              "system_without_hosting": 0.03250208238698242,
+              "readers": {
+                "claude-opus-5-5": {
+                  "reader": 1.42156928,
+                  "total": 31.246463750326676,
+                  "total_without_hosting": 1.4540713623869823
+                },
+                "particle-1": {
+                  "reader": 0.0635933488,
+                  "total": 29.88848781912668,
+                  "total_without_hosting": 0.09609543118698242
+                }
+              }
+            },
+            "per_world": [
+              {
+                "world": "bg1-dev-01",
+                "lines": {
+                  "write": 0.00028229003021148044,
+                  "background": 0.010613213430936776,
+                  "write_background": 0.010895503461148256,
+                  "read": 0.022205632,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.82549352340084,
+                  "system_without_hosting": 0.033101135461148345,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4169152000000003,
+                      "total": 31.242408723400843,
+                      "total_without_hosting": 1.4500163354611486
+                    },
+                    "particle-1": {
+                      "reader": 0.061016399999999985,
+                      "total": 29.88650992340084,
+                      "total_without_hosting": 0.09411753546114833
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-02",
+                "lines": {
+                  "write": 0.00025986531118274235,
+                  "background": 0.010557313496983228,
+                  "write_background": 0.01081717880816597,
+                  "read": 0.021244831999999998,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.824454398747857,
+                  "system_without_hosting": 0.03206201080816484,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4131072,
+                      "total": 31.237561598747856,
+                      "total_without_hosting": 1.4451692108081649
+                    },
+                    "particle-1": {
+                      "reader": 0.0604872,
+                      "total": 29.884941598747858,
+                      "total_without_hosting": 0.09254921080816483
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-03",
+                "lines": {
+                  "write": 0.0003246029001091793,
+                  "background": 0.010402413712699378,
+                  "write_background": 0.010727016612808558,
+                  "read": 0.021264768,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.824384172552502,
+                  "system_without_hosting": 0.03199178461280994,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4413312,
+                      "total": 31.265715372552503,
+                      "total_without_hosting": 1.47332298461281
+                    },
+                    "particle-1": {
+                      "reader": 0.06307188799999999,
+                      "total": 29.887456060552502,
+                      "total_without_hosting": 0.09506367261280993
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-04",
+                "lines": {
+                  "write": 0.0003784312993634818,
+                  "background": 0.010625828031792588,
+                  "write_background": 0.01100425933115607,
+                  "read": 0.021940032,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.825336679270848,
+                  "system_without_hosting": 0.032944291331155284,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.41744,
+                      "total": 31.242776679270847,
+                      "total_without_hosting": 1.4503842913311553
+                    },
+                    "particle-1": {
+                      "reader": 0.060719199999999994,
+                      "total": 29.88605587927085,
+                      "total_without_hosting": 0.09366349133115529
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-05",
+                "lines": {
+                  "write": 0.00027573578426421557,
+                  "background": 0.010099861916304773,
+                  "write_background": 0.010375597700568989,
+                  "read": 0.021656127999999997,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.824424113640262,
+                  "system_without_hosting": 0.03203172570056978,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4383488000000002,
+                      "total": 31.262772913640262,
+                      "total_without_hosting": 1.47038052570057
+                    },
+                    "particle-1": {
+                      "reader": 0.066314,
+                      "total": 29.89073811364026,
+                      "total_without_hosting": 0.09834572570056978
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-06",
+                "lines": {
+                  "write": 0.0003243049035659776,
+                  "background": 0.010521714089080045,
+                  "write_background": 0.010846018992646023,
+                  "read": 0.021595615999999998,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.82483402293234,
+                  "system_without_hosting": 0.032441634992647295,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4105216,
+                      "total": 31.23535562293234,
+                      "total_without_hosting": 1.4429632349926473
+                    },
+                    "particle-1": {
+                      "reader": 0.0725272,
+                      "total": 29.89736122293234,
+                      "total_without_hosting": 0.1049688349926473
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-07",
+                "lines": {
+                  "write": 0.0003035958086961305,
+                  "background": 0.01033371529110861,
+                  "write_background": 0.01063731109980474,
+                  "read": 0.021853344,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.824883043039495,
+                  "system_without_hosting": 0.03249065509980298,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4499519999999997,
+                      "total": 31.274835043039495,
+                      "total_without_hosting": 1.4824426550998027
+                    },
+                    "particle-1": {
+                      "reader": 0.06236639999999999,
+                      "total": 29.887249443039494,
+                      "total_without_hosting": 0.09485705509980297
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-08",
+                "lines": {
+                  "write": 0.0002843770479134466,
+                  "background": 0.010695380249503197,
+                  "write_background": 0.010979757297416643,
+                  "read": 0.021523552000000005,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.82489569723711,
+                  "system_without_hosting": 0.03250330929741807,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4063295999999998,
+                      "total": 31.23122529723711,
+                      "total_without_hosting": 1.438832909297418
+                    },
+                    "particle-1": {
+                      "reader": 0.0672868,
+                      "total": 29.892182497237112,
+                      "total_without_hosting": 0.09979010929741806
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-09",
+                "lines": {
+                  "write": 0.0003093892115544175,
+                  "background": 0.010462149287602123,
+                  "write_background": 0.010771538499156541,
+                  "read": 0.021980608000000006,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.82514453443885,
+                  "system_without_hosting": 0.032752146499156254,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4178495999999998,
+                      "total": 31.24299413443885,
+                      "total_without_hosting": 1.450601746499156
+                    },
+                    "particle-1": {
+                      "reader": 0.0588028,
+                      "total": 29.883947334438847,
+                      "total_without_hosting": 0.09155494649915626
+                    }
+                  }
+                }
+              },
+              {
+                "world": "bg1-dev-10",
+                "lines": {
+                  "write": 0.0003547149096269567,
+                  "background": 0.010204599157324993,
+                  "write_background": 0.01055931406695195,
+                  "read": 0.022142816000000003,
+                  "idle": 0,
+                  "hosting": 29.792392387939692,
+                  "system": 29.825094518006644,
+                  "system_without_hosting": 0.03270213006695144,
+                  "readers": {
+                    "claude-opus-5-5": {
+                      "reader": 1.4038975999999999,
+                      "total": 31.228992118006644,
+                      "total_without_hosting": 1.4365997300669513
+                    },
+                    "particle-1": {
+                      "reader": 0.0633416,
+                      "total": 29.888436118006645,
+                      "total_without_hosting": 0.09604373006695144
+                    }
+                  }
+                }
+              }
+            ],
+            "system": {
+              "usd": 29.824894470326676,
+              "ci95": [
+                29.82466929632657,
+                29.825117726615936
+              ]
+            },
+            "system_without_hosting": {
+              "usd": 0.03250208238698242,
+              "ci95": [
+                0.032276908386879556,
+                0.032725338676246093
+              ]
+            },
+            "readers": {
+              "claude-opus-5-5": {
+                "reader": {
+                  "usd": 1.42156928,
+                  "ci95": [
+                    1.41287808,
+                    1.4314323200000003
+                  ]
+                },
+                "total": {
+                  "usd": 31.246463750326676,
+                  "ci95": [
+                    31.237837262343778,
+                    31.256231757126965
+                  ]
+                },
+                "total_without_hosting": {
+                  "usd": 1.4540713623869823,
+                  "ci95": [
+                    1.445444874404084,
+                    1.4638393691872738
+                  ]
+                },
+                "cost_per_correct": {
+                  "usd": 1.0387787151039454,
+                  "ci95": [
+                    1.0117752722493385,
+                    1.0727783265736934
+                  ],
+                  "note": null
+                }
+              },
+              "particle-1": {
+                "reader": {
+                  "usd": 0.0635933488,
+                  "ci95": [
+                    0.061396759999999995,
+                    0.06607268000000001
+                  ]
+                },
+                "total": {
+                  "usd": 29.88848781912668,
+                  "ci95": [
+                    29.886356274264095,
+                    29.890933754506925
+                  ]
+                },
+                "total_without_hosting": {
+                  "usd": 0.09609543118698242,
+                  "ci95": [
+                    0.09396388632440798,
+                    0.0985413665672326
+                  ]
+                },
+                "cost_per_correct": {
+                  "usd": 1.004317467040547,
+                  "ci95": [
+                    0.9729295854578546,
+                    1.037839118659306
+                  ],
+                  "note": null
+                }
+              }
+            }
+          }
+        }
+      },
       {
         "system": "gbrain-defaults",
         "worlds": 10,

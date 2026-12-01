@@ -405,6 +405,14 @@ export async function rejudgeCs1Answers(opts: RejudgeOptions): Promise<RejudgeSu
           .map((p: any) => String(p?.text ?? ''))
           .join('')
           .trim();
+        if (finish !== 'STOP') {
+          lastErr = `non-STOP finish (${finish ?? 'missing'}): ${rawText.slice(0, 200)}`;
+          if (attempt < maxAttempts) {
+            await new Promise(r => setTimeout(r, retryBaseMs * attempt));
+            continue;
+          }
+          break;
+        }
         const parsed = parseBg1Verdict(rawText);
         if (!parsed.ok) {
           lastErr = `malformed verdict (${parsed.reason}; finish=${finish}): ${rawText.slice(0, 200)}`;
@@ -481,24 +489,54 @@ export async function rejudgeCs1Answers(opts: RejudgeOptions): Promise<RejudgeSu
   }
 }
 
-if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  const one = (flag: string) => {
-    const i = argv.indexOf(flag);
-    return i >= 0 ? argv[i + 1] : undefined;
-  };
-  const unitsDir = one('--units-dir');
-  const outPath = one('--out');
+const CLI_FLAGS = new Set(['--units-dir', '--out', '--keyless-upstream', '--paid-window', '--cap-usd', '--concurrency', '--limit']);
+
+export function parseCs1RejudgeArgs(argv: readonly string[]): {
+  unitsDir: string;
+  outPath: string;
+  upstream: string | null;
+  paidWindow: string | null;
+  capUsd: number;
+  concurrency: number;
+  limit: number | undefined;
+} {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (!CLI_FLAGS.has(flag)) throw new Error(`unknown argument: ${flag}`);
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith('--')) throw new Error(`missing value for ${flag}`);
+    values.set(flag, val);
+    i++;
+  }
+  const unitsDir = values.get('--units-dir');
+  const outPath = values.get('--out');
   if (!unitsDir || !outPath) {
+    throw new Error('required flags: --units-dir <dir> --out <verdicts.ndjson>');
+  }
+  const upstream = values.get('--keyless-upstream') ?? null;
+  const paidWindow = values.get('--paid-window') ?? null;
+  const capRaw = values.get('--cap-usd');
+  if (!upstream && capRaw === undefined) {
+    throw new Error('real calls require explicit --cap-usd <n>');
+  }
+  const capUsd = Number(capRaw ?? CS1_REJUDGE_DEFAULT_CAP_USD);
+  const concurrency = Number(values.get('--concurrency') ?? 8);
+  const limitRaw = values.get('--limit');
+  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+  return { unitsDir, outPath, upstream, paidWindow, capUsd, concurrency, limit };
+}
+
+if (import.meta.main) {
+  let parsed: ReturnType<typeof parseCs1RejudgeArgs>;
+  try {
+    parsed = parseCs1RejudgeArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
     console.error('usage: GBRAIN_EVALS_BG1_WORLD_END=2026-11-22 bun eval/runner/cs1-rejudge.ts --units-dir <dir> --out <verdicts.ndjson> (--keyless-upstream <url> | --paid-window <unit> --cap-usd <n>) [--concurrency 8] [--limit N]');
     process.exit(2);
   }
-  const upstream = one('--keyless-upstream') ?? null;
-  const paidWindow = one('--paid-window') ?? null;
-  const capUsd = Number(one('--cap-usd') ?? CS1_REJUDGE_DEFAULT_CAP_USD);
-  const concurrency = Number(one('--concurrency') ?? 8);
-  const limitRaw = one('--limit');
-  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+  const { unitsDir, outPath, upstream, paidWindow, capUsd, concurrency, limit } = parsed;
   const { targets, worlds } = collectCs1Answers(unitsDir);
   const corpus = loadCorpus('bg1-dev', undefined, worlds, { keyless: Boolean(upstream) });
   const questions = new Map(corpus.questions.map(q => [q.id, q]));
