@@ -23,10 +23,10 @@
   "gbrain_pin": "github:garrytan/gbrain#13e70cb42366a43d1911a395679742c2de8dcbb7",
   "execution": {
     "source_tree": {
-      "sha256": "3a0a16ffd9c7ef0f4a5d90e0b695f93fb06d0b65a83c5f89dd9f3ff904f18cf0",
+      "sha256": "09ed13225d6a2153a948a8f8a9663788af01e656b150a62dbec6a2e7bd28e9eb",
       "scheme": "git-index-blob-v1",
-      "files": 18051,
-      "git_head": "6ef53315a52e8c950a8a61c5f8c3c69507c989d9",
+      "files": 18066,
+      "git_head": "a7c79744d6fc948c90dbad5159a8e83e432823fd",
       "dirty": false
     },
     "product": {
@@ -49,8 +49,8 @@
     },
     "gbrain_overlay": null
   },
-  "started_at": "2026-12-01T03:03:35.145Z",
-  "finished_at": "2026-12-01T03:03:39.311Z",
+  "started_at": "2026-12-01T03:30:39.093Z",
+  "finished_at": "2026-12-01T03:30:44.264Z",
   "data": {
     "metrics": {
       "controls": 2,
@@ -679,6 +679,7 @@
         "reason": "not_ready",
         "failing": [
           "1:missing",
+          "5:missing",
           "7:missing",
           "10:fail"
         ],
@@ -1031,6 +1032,7 @@
         "reason": "not_ready",
         "failing": [
           "1:missing",
+          "5:missing",
           "7:missing",
           "10:fail"
         ],
