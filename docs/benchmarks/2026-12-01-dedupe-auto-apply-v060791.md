@@ -124,17 +124,32 @@ behaviors:
 ## Keyless verification of `eval/adapters/er-h2h/dedupe_arm.py`
 
 To verify that the Python `dedupe` baseline adapter runs cleanly without API keys or missing packages, we ran
-`env -i PATH="$PATH" HOME="$HOME" uv run --project eval/adapters/er-h2h python eval/adapters/er-h2h/dedupe_arm.py`
-(`dedupe 3.0.3`) on an unmutated copy of dev world `20261117`, trained on held-out seed `20261118` with
-`--label-budget 100`. These are dev-seed adapter verification runs, not a counted head-to-head comparison.
+`eval/adapters/er-h2h/dedupe_arm.py` (`dedupe 3.0.3`) on an unmutated copy of dev world `20261117`, trained on
+held-out seed `20261118` with `--label-budget 100`:
 
-| Config | Entity | Seed | Labels asked (match / distinct) | Threshold | Train / score | Dev false-merge rate | Dev recall (designed) | Dev precision | Dev B-cubed F1 |
-|---|---|---:|---|---:|---:|---:|---:|---:|---:|
-| `dedupe-default` | `people` | 1 | 23 (10 / 13) | 0.50 | 8.34 s / 0.11 s | 4.3% (21/488) | 64.1% (200/312) | 90.5% (200/221) | 0.957 |
-| `dedupe-default` | `people` | 2 | 21 (10 / 11) | 0.50 | 8.94 s / 0.10 s | 0.6% (3/488) | 57.7% (180/312) | 98.4% (180/183) | 0.955 |
-| `dedupe-tuned` | `people` | 1 | 100 (50 / 50) | 0.45 | 8.38 s / 0.53 s | 10.5% (51/488) | 80.4% (251/312) | 83.1% (251/302) | 0.964 |
-| `dedupe-default` | `companies` | 1 | 21 (11 / 10) | 0.50 | 2.69 s / 0.40 s | 1.7% (3/172) | 83.9% (104/124) | 96.3% (104/108) | 0.977 |
-| `dedupe-tuned` | `companies` | 1 | 100 (47 / 53) | 0.55 | 5.45 s / 0.30 s | 0.0% (0/172) | 88.7% (110/124) | 100.0% (110/110) | 0.987 |
+```bash
+env -i PATH="$PATH" HOME="$HOME" uv run --project eval/adapters/er-h2h python \
+  eval/adapters/er-h2h/dedupe_arm.py \
+  --config eval/adapters/er-h2h/configs/<dedupe-default|dedupe-tuned>.json \
+  --entity <people|companies> \
+  --world <dev-world-20261117-dir> \
+  --held-out <held-out-20261118-dir> \
+  --labels <held-out-labels.json> \
+  --out-file <out.json> \
+  --label-budget 100 --seed <1|2>
+```
+
+These are dev-seed adapter verification runs, not a counted head-to-head comparison. Each run's predicted groups and
+run log are committed under `records/er-h2h/` and scored directly by `person-dedupe`'s `scoreGroups` (scores persisted
+in [summary.json](2026-12-01-dedupe-auto-apply-v060791/summary.json)):
+
+| Config | Entity | Seed | Labels asked (match / distinct) | Threshold | Train / score | Dev false-merge rate | Dev recall (designed) | Dev precision | Dev B-cubed F1 | Record |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| `dedupe-default` | `people` | 1 | 23 (10 / 13) | 0.50 | 8.34 s / 0.11 s | 4.3% (21/488) | 64.1% (200/312) | 90.5% (200/221) | 0.957 | [groups](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-default-s1.json), [log](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-default-s1.run.json) |
+| `dedupe-default` | `people` | 2 | 21 (10 / 11) | 0.50 | 8.94 s / 0.10 s | 0.6% (3/488) | 57.7% (180/312) | 98.4% (180/183) | 0.955 | [groups](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-default-s2.json), [log](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-default-s2.run.json) |
+| `dedupe-tuned` | `people` | 1 | 100 (50 / 50) | 0.45 | 8.38 s / 0.53 s | 10.5% (51/488) | 80.4% (251/312) | 83.1% (251/302) | 0.964 | [groups](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-tuned-s1.json), [log](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/people-tuned-s1.run.json) |
+| `dedupe-default` | `companies` | 1 | 21 (11 / 10) | 0.50 | 2.69 s / 0.40 s | 1.7% (3/172) | 83.9% (104/124) | 96.3% (104/108) | 0.977 | [groups](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/companies-default-s1.json), [log](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/companies-default-s1.run.json) |
+| `dedupe-tuned` | `companies` | 1 | 100 (47 / 53) | 0.55 | 5.45 s / 0.30 s | 0.0% (0/172) | 88.7% (110/124) | 100.0% (110/110) | 0.987 | [groups](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/companies-tuned-s1.json), [log](2026-12-01-dedupe-auto-apply-v060791/records/er-h2h/companies-tuned-s1.run.json) |
 
 All five runs exited 0 and produced valid tier outputs scored directly by `person-dedupe`'s `scoreGroups`. Note: running
 `dedupe_arm.py` on a directory that `gbrain dedupe auto --apply` had mutated in place failed with `BlockingError`; using

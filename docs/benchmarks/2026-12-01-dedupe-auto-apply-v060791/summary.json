@@ -1589,7 +1589,45 @@
         "threshold": 0.5,
         "train_seconds": 8.34,
         "scored_seconds": 0.11,
-        "scored_pages": 1576
+        "scored_pages": 1576,
+        "record_file": "records/er-h2h/people-default-s1.json",
+        "run_file": "records/er-h2h/people-default-s1.run.json",
+        "score": {
+          "false_merge": {
+            "k": 21,
+            "n": 488,
+            "rate": 0.0430327868852459,
+            "ci95": [
+              0.02831590104900467,
+              0.06488782954054309
+            ]
+          },
+          "designed_recall": {
+            "k": 200,
+            "n": 312,
+            "rate": 0.6410256410256411,
+            "ci95": [
+              0.5863792802445509,
+              0.6922415199777479
+            ]
+          },
+          "precision": {
+            "k": 200,
+            "n": 221,
+            "rate": 0.9049773755656109,
+            "ci95": [
+              0.8591084676435332,
+              0.9370080534770149
+            ]
+          },
+          "b3": {
+            "precision": 0.9866751269035533,
+            "recall": 0.9289340101522843,
+            "f1": 0.9569343397063942
+          },
+          "false_merges_anywhere": 21,
+          "groups": 221
+        }
       },
       "people_default_s2": {
         "system": "dedupe",
@@ -1612,7 +1650,45 @@
         "threshold": 0.5,
         "train_seconds": 8.94,
         "scored_seconds": 0.1,
-        "scored_pages": 1576
+        "scored_pages": 1576,
+        "record_file": "records/er-h2h/people-default-s2.json",
+        "run_file": "records/er-h2h/people-default-s2.run.json",
+        "score": {
+          "false_merge": {
+            "k": 3,
+            "n": 488,
+            "rate": 0.006147540983606557,
+            "ci95": [
+              0.0020928759338419544,
+              0.017916536945445087
+            ]
+          },
+          "designed_recall": {
+            "k": 180,
+            "n": 312,
+            "rate": 0.5769230769230769,
+            "ci95": [
+              0.5214938076730752,
+              0.6304811742663604
+            ]
+          },
+          "precision": {
+            "k": 180,
+            "n": 183,
+            "rate": 0.9836065573770492,
+            "ci95": [
+              0.9529178679740284,
+              0.994409353281835
+            ]
+          },
+          "b3": {
+            "precision": 0.9980964467005076,
+            "recall": 0.916243654822335,
+            "f1": 0.95542013194268
+          },
+          "false_merges_anywhere": 3,
+          "groups": 183
+        }
       },
       "people_tuned_s1": {
         "system": "dedupe",
@@ -1634,7 +1710,45 @@
         "threshold": 0.45,
         "train_seconds": 8.38,
         "scored_seconds": 0.53,
-        "scored_pages": 1576
+        "scored_pages": 1576,
+        "record_file": "records/er-h2h/people-tuned-s1.json",
+        "run_file": "records/er-h2h/people-tuned-s1.run.json",
+        "score": {
+          "false_merge": {
+            "k": 51,
+            "n": 488,
+            "rate": 0.10450819672131148,
+            "ci95": [
+              0.08038530032178344,
+              0.1348089597848655
+            ]
+          },
+          "designed_recall": {
+            "k": 251,
+            "n": 312,
+            "rate": 0.8044871794871795,
+            "ci95": [
+              0.7568891346186613,
+              0.8446785022249383
+            ]
+          },
+          "precision": {
+            "k": 251,
+            "n": 302,
+            "rate": 0.8311258278145696,
+            "ci95": [
+              0.7847742980964455,
+              0.8691592816451229
+            ]
+          },
+          "b3": {
+            "precision": 0.9676395939086294,
+            "recall": 0.9612944162436549,
+            "f1": 0.9644565689286668
+          },
+          "false_merges_anywhere": 51,
+          "groups": 302
+        }
       },
       "companies_default_s1": {
         "system": "dedupe",
@@ -1657,7 +1771,45 @@
         "threshold": 0.5,
         "train_seconds": 2.69,
         "scored_seconds": 0.4,
-        "scored_pages": 530
+        "scored_pages": 530,
+        "record_file": "records/er-h2h/companies-default-s1.json",
+        "run_file": "records/er-h2h/companies-default-s1.run.json",
+        "score": {
+          "false_merge": {
+            "k": 3,
+            "n": 172,
+            "rate": 0.01744186046511628,
+            "ci95": [
+              0.005949242317427092,
+              0.05001855325647952
+            ]
+          },
+          "designed_recall": {
+            "k": 104,
+            "n": 124,
+            "rate": 0.8387096774193549,
+            "ci95": [
+              0.7639684956453251,
+              0.8930953455755063
+            ]
+          },
+          "precision": {
+            "k": 104,
+            "n": 108,
+            "rate": 0.9629629629629629,
+            "ci95": [
+              0.9086183563893868,
+              0.9855044586600972
+            ]
+          },
+          "b3": {
+            "precision": 0.9924528301886792,
+            "recall": 0.9622641509433962,
+            "f1": 0.9771253733517885
+          },
+          "false_merges_anywhere": 4,
+          "groups": 108
+        }
       },
       "companies_tuned_s1": {
         "system": "dedupe",
@@ -1679,7 +1831,45 @@
         "threshold": 0.55,
         "train_seconds": 5.45,
         "scored_seconds": 0.3,
-        "scored_pages": 530
+        "scored_pages": 530,
+        "record_file": "records/er-h2h/companies-tuned-s1.json",
+        "run_file": "records/er-h2h/companies-tuned-s1.run.json",
+        "score": {
+          "false_merge": {
+            "k": 0,
+            "n": 172,
+            "rate": 0,
+            "ci95": [
+              0,
+              0.0218461496307948
+            ]
+          },
+          "designed_recall": {
+            "k": 110,
+            "n": 124,
+            "rate": 0.8870967741935484,
+            "ci95": [
+              0.8193861015044891,
+              0.9315440027478895
+            ]
+          },
+          "precision": {
+            "k": 110,
+            "n": 110,
+            "rate": 1,
+            "ci95": [
+              0.9662560647018358,
+              0.9999999999999999
+            ]
+          },
+          "b3": {
+            "precision": 1,
+            "recall": 0.9735849056603774,
+            "f1": 0.9866156787762906
+          },
+          "false_merges_anywhere": 0,
+          "groups": 110
+        }
       }
     }
   }
