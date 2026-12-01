@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "b1-citations-entity-views",
+      "preregistration": "docs/benchmarks/2026-12-01-b1-citations-entity-views-preregistration.md",
+      "results": [
+        "docs/benchmarks/b1-citations-entity-views/**",
+        "docs/benchmarks/b1-citations-entity-views-results.md"
+      ],
+      "results_page": "docs/benchmarks/b1-citations-entity-views-results.md",
+      "registered": "2026-12-01",
+      "paid_tier": "over-500",
+      "decision": [
+        {
+          "if": "Track 1 (pinned-questions full refresh) gains at least 8 percentage points on contradiction mutations under the conflict-aware rubric (95% CI lower bound above 0) or reaches at least 50% contradiction recall, and Track 3 write-cost overhead is under 5%",
+          "then": "Keep mode: 'full' pinned-question refresh and paragraph-level citations shipped on v0.60.793.0+ and update gbrain standing-questions guidance"
+        },
+        {
+          "if": "Track 1 falls below the 8-point lift and 50% contradiction-recall bars or exceeds 5% output-cap truncation",
+          "then": "Run one Why-null diagnosis cycle on refresh evidence budgets and prompts, file findings to GBRA-108, and emit a KEEP, FIX-METHOD, or CUT-CANDIDATE recommendation"
+        },
+        {
+          "if": "Track 2 (starter-surface entity audits) achieves at least +8 percentage points paired lift (treatment-793-starter minus baseline-792-starter, 95% world-clustered CI lower bound above 0) or at least 50% contradiction recall with zero forget-retracted leaks and at least 50% Turn-1 unforced activation",
+          "then": "Sign off find_conflicts and entity_timeline on --surface starter as a verified frontier-model win and close GST-4402 Done"
+        },
+        {
+          "if": "Track 2 fails the paired lift or recall bar, leaks any forget-retracted fact, or drops below 50% Turn-1 activation on any frontier model",
+          "then": "Report the loss plainly, file the exact defect to GBRA-108, and complete one Why-null review before closing GST-4402"
+        },
+        {
+          "if": "particle-1 is non-inferior to claude-opus-5-5 within 10 percentage points (95% CI lower bound at least -10 pp) at lower cost per correct answer",
+          "then": "Document particle-1 as the recommended low-cost model for standing-questions refresh and starter-surface entity audits; otherwise restrict recommendations to frontier models"
+        },
+        {
+          "if": "Track 3 keyless write-overhead reaches 5% or more on v0.60.793.0 vs v0.60.792.0",
+          "then": "File a write-path performance regression to GBRA-108 and hold B1 sign-off until write overhead returns under 5%"
+        }
+      ],
+      "arms": [
+        "pinned-questions-full-refresh",
+        "entity-audit-baseline-792-starter",
+        "entity-audit-treatment-793-starter",
+        "write-overhead-keyless"
+      ],
+      "models": [
+        {
+          "model": "claude-opus-5-5",
+          "role": "under-test"
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "gpt-6.2-astra",
+          "role": "judge"
+        },
+        {
+          "model": "claude-opus-5-5",
+          "role": "judge"
+        },
+        {
+          "model": "gemini-4-carbon",
+          "role": "judge"
+        },
+        {
+          "model": "grok-4.7",
+          "role": "judge"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "pinned-questions-full-refresh",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Seed 25 (--stage pilot --campaign b1 --rubric conflict-aware --secondary-rubric single-answer): verifies answer_model identity across all 4 models, mode: 'full' refresh within WAIT_MS = 300_000, output-cap truncation <= 5% at 8192 tokens, and pre_refresh stale status logging",
+          "judge_passes": "Judge-check stage on seeds 25, 26, 27 (resuming seed 25) plus stale probes supplies 432 outputs for gpt-6.2-astra and 144 outputs for claude-opus-5-5, passing kappa >= 0.6 per model under test and per arm before any counted seed 31..40 runs",
+          "units_supplied_at_rate": "All 24 seed-25 questions pin and refresh cleanly for each of the 4 models"
+        },
+        {
+          "arm": "entity-audit-baseline-792-starter",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Pilot seeds 201..204 (4/40 = 10% of counted worlds): verifies starter-surface dispatch excludes find_conflicts and entity_timeline, paramNotOnSurface blocks recall(include_expired/supersessions), baseline ceiling stays under 75%, and Gemini wrap-up preserves tools with mode NONE",
+          "judge_passes": "Narrative judge calibration on >= 100 blind outputs across pilot, dev, and negative probes via 3-family R138 panel (seating grok-4.7 as 4th family) passes kappa >= 0.6 per arm with cant_tell <= 15%",
+          "units_supplied_at_rate": "All 16 pilot audit tasks (4 worlds x 4 tasks) run cleanly for each of the 4 models"
+        },
+        {
+          "arm": "entity-audit-treatment-793-starter",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Pilot seeds 201..204 (4/40 = 10% of counted worlds): verifies unforced Turn-1 find_conflicts / entity_timeline activation >= 50% on frontier models, 0 forget-retracted leaks, and paragraph-anchored tool outputs",
+          "judge_passes": "Shares the per-arm R138 3-family panel calibration check (>= 100 blind outputs per judge, kappa >= 0.6 per arm, cant_tell <= 15%) alongside exact deterministic token and safety scoring",
+          "units_supplied_at_rate": "All 16 pilot audit tasks (4 worlds x 4 tasks) run cleanly for each of the 4 models"
+        },
+        {
+          "arm": "write-overhead-keyless",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Keyless dev seeds 101..103 on in-memory PGLite: verifies 7/7 conflicts extracted with 0 false positives, 4/4 superseded chains, 4/4 cross-page milestones with paragraph anchors, 0 retracted leaks, and < 5% write-time overhead",
+          "judge_passes": "No model judge in this keyless arm; deterministic assertions and SHA-256 seed commitments verify every check",
+          "units_supplied_at_rate": "All 3 dev worlds (289 pages/world) ingest and verify keyless in under 90 seconds"
+        }
+      ],
+      "judge_check": {
+        "judges": [
+          {
+            "model": "gpt-6.2-astra",
+            "grades": [
+              "claude-opus-5-5",
+              "gemini-4-neon",
+              "particle-1"
+            ],
+            "labelled_outputs": 432,
+            "kappa_min": 0.6
+          },
+          {
+            "model": "claude-opus-5-5",
+            "grades": [
+              "gpt-6.2-sol"
+            ],
+            "labelled_outputs": 144,
+            "kappa_min": 0.6
+          }
+        ],
+        "read_per_arm": true
+      },
+      "interim_look": {
+        "at_units_fraction": 0.5,
+        "bounds": "obrien-fleming",
+        "alpha": 0.05,
+        "futility_stop": "At half-N (Track 1 seeds 31..35; Track 2 seeds 1001..1020), stop early for efficacy only if both primary tracks cross two-sided O'Brien-Fleming |Z| >= 2.797 (alpha_1 = 0.0052) with zero forget-retracted leaks; stop early for futility if conditional power to reach +8 pp lift (or 50% contradiction recall) falls below 0.10, or immediately on any forget-retracted leak or >5% output-cap truncation"
+      }
+    }
+  ]
+}
