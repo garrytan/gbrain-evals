@@ -112,7 +112,7 @@ import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { loadCorpus, occurrenceId, renderSessionPage, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
 import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
-import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
+import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
 import { runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
@@ -560,6 +560,9 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     if (judgeCompat) {
       const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
       compatRequest(judge, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {});
+    } else {
+      const keyEnv = judgeKeyEnvFor(judge);
+      if (keyEnv && !process.env[keyEnv]) throw new Error(`${judge}: ${keyEnv} is not set`);
     }
   }
   const frozen = a.retrievedFrom ? loadFrozenRetrieval(a.retrievedFrom) : null;

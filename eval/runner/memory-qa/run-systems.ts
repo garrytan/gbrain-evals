@@ -83,7 +83,7 @@ import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { isoSessionDate, loadCorpus, occurrenceId, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
 import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE } from './qa.ts';
-import { CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, crossFamilyJudgeProblem, defaultJudgeFor, factsReaderPrompt, hasChatRoute, hasJudgeRoute, isCompatModel, judgeResponse, normalizeChatModel, packSessions, readerPrompt, repeatsTrap, approxTokens, sessionDateKey, tailVerdicts, unresolvedRelativeTime, type SavedFact, type VerdictPath } from './qa-v2.ts';
+import { CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, crossFamilyJudgeProblem, defaultJudgeFor, factsReaderPrompt, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, normalizeChatModel, packSessions, readerPrompt, repeatsTrap, approxTokens, sessionDateKey, tailVerdicts, unresolvedRelativeTime, type SavedFact, type VerdictPath } from './qa-v2.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import type { UsageReceipt } from '../usage-receipt.ts';
 import { devConversations, loadSplit } from '../decisions/splits.ts';
@@ -411,6 +411,12 @@ export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, 
   return createHash('sha256').update(JSON.stringify(pre)).digest('hex');
 }
 
+/** Per-arm manifest hash: extends byte-pinned `armHash` with calibrated judge settings only when applicable. */
+export function armRunHash(runHash: string, arm: Parameters<typeof armHash>[1], judge: string, runs: number, judgeSettings: Record<string, unknown> | null = CALIBRATED_JUDGE_SETTINGS[judge] ?? null): string {
+  const base = armHash(runHash, arm, judge, runs);
+  return judgeSettings ? sha256(JSON.stringify({ base, judge_settings: judgeSettings })) : base;
+}
+
 /**
  * gbrain think's referenceDate (YYYY-MM-DD), the day relative dates in the question resolve against: the question date
  * (LongMemEval writes "2023/05/30 (Tue) 23:40"), else the conversation's latest session date (LoCoMo and BEAM questions
@@ -543,6 +549,13 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   for (const model of compatJudges) {
     const calibrated = CALIBRATED_JUDGE_SETTINGS[model];
     compatRequest(model, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}, preflightEnv);
+  }
+  if (!a.providerProxy) {
+    for (const model of allJudges) {
+      if (compatJudges.includes(model)) continue;
+      const keyEnv = judgeKeyEnvFor(model);
+      if (keyEnv && !process.env[keyEnv]) throw new Error(`${model}: ${keyEnv} is not set`);
+    }
   }
   for (const { reader, judge } of armPairs) {
     const familyProblem = crossFamilyJudgeProblem(reader, judge);
@@ -710,7 +723,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     mkdirSync(dir, { recursive: true });
     const armJudge = judgeForArm(arm.reader?.model);
     const slice = arm.reader?.slice ? new Set(selectQuestions(questions, arm.reader.slice.limit, arm.reader.slice.seed).map(q => q.id)) : null;
-    const m = freezeManifest(dir, armHash(hash, arm, armJudge, a.qa.runs, CALIBRATED_JUDGE_SETTINGS[armJudge]), manifest.expected.filter(id => !slice || slice.has(id)));
+    const m = freezeManifest(dir, armRunHash(hash, arm, armJudge, a.qa.runs), manifest.expected.filter(id => !slice || slice.has(id)));
     const canon = canonicalize(m, readAttempts(dir), a.maxAttempts);
     return { arm, judge: armJudge, dir, manifest: m, pending: canon.pending, written: 0, latest: new Map(canon.rows.map(r => [r.id, r as unknown as MemoryQaRow])) };
   });

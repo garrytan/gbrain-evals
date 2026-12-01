@@ -26,8 +26,7 @@ import {
   normalizeChatModel,
 } from '../../eval/runner/memory-qa/qa-v2.ts';
 import { parseRunArgs as parseGbrainRunArgs } from '../../eval/runner/memory-qa/run.ts';
-import { parseRunArgs as parseSystemRunArgs } from '../../eval/runner/memory-qa/run-systems.ts';
-import { armHash } from '../../eval/runner/memory-qa/arms.ts';
+import { armRunHash, parseRunArgs as parseSystemRunArgs } from '../../eval/runner/memory-qa/run-systems.ts';
 import { compatRequest } from '../../eval/runner/providers/openai-compatible.ts';
 import { defaultP4JudgeFor, validateP4Judges } from '../../eval/runner/p4-stream/run.ts';
 import { resolveFeedbackJudge } from '../../eval/runner/feedback-think-replay.ts';
@@ -38,6 +37,7 @@ import { DEFAULT_ROUTE_CLASSES } from '../../eval/runner/shootout-cell.ts';
 const ROOT = join(import.meta.dir, '../..');
 const RUN = join(ROOT, 'eval/runner/memory-qa/run.ts');
 const QA_PINNED_SHA256 = '88c2c28c24a7e38b165687c01d7141b0eb4bad97f83ace011c9507986788b1f7';
+const ARMS_PINNED_SHA256 = 'de698694efb611a41f28e30f6fc0790a8ada96e88075c38ee9226d9245e747b1';
 
 const temps: string[] = [];
 function tmp(): string {
@@ -103,14 +103,23 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, {})).toThrow(/GEMINI_API_KEY/);
     expect(() => validateP4Judges('lme-s', ['gemini-4-neon'], undefined, p4Dir, {})).toThrow(/ANTHROPIC_API_KEY/);
     expect(() => validateP4Judges('lme-s', ['gemini-4-neon'], 'gemini:gemini-4-neon', p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/same model family/);
-    // Pre-upgrade rows without judge_models refuse to resume silently.
+    // Unverifiable pre-upgrade rows (no judge_models and no --judge-model in argv) refuse with a fresh-output-only error.
     writeFileSync(join(p4Dir, 'rows.ndjson'), '{"id":"q1__A__claude-opus-5-5"}\n');
-    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/pre-upgrade rows/);
-    // Mismatched judge_models refuse to resume silently; matching judge_models pass.
-    writeFileSync(join(p4Dir, 'run.json'), JSON.stringify({ judge_models: { 'claude-opus-5-5': 'openai:gpt-4o-2024-08-06' } }));
-    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4o-2024-08-06/);
-    expect(validateP4Judges('lme-s', ['claude-opus-5-5'], 'openai:gpt-4o-2024-08-06', p4Dir, { OPENAI_API_KEY: 'k' }))
-      .toEqual({ 'claude-opus-5-5': 'openai:gpt-4o-2024-08-06' });
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/no verifiable judge record; use a fresh --output/);
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], 'openai:gpt-4.1-mini', p4Dir, { OPENAI_API_KEY: 'k' })).toThrow(/no verifiable judge record; use a fresh --output/);
+    // Pre-upgrade rows whose run.json argv recorded --judge-model ARE verifiable: matching judge resumes, mismatched refuses.
+    writeFileSync(join(p4Dir, 'run.json'), JSON.stringify({ argv: ['--benchmark', 'lme-s', '--judge-model', 'openai:gpt-4.1-mini'] }));
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4.1-mini/);
+    expect(validateP4Judges('lme-s', ['claude-opus-5-5'], 'openai:gpt-4.1-mini', p4Dir, { OPENAI_API_KEY: 'k' }))
+      .toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini' });
+    // Subset resume preserves prior models' judge_models in the returned map and row-level judge_model prevents silent judge switching.
+    const subsetDir = tmp();
+    writeFileSync(join(subsetDir, 'run.json'), JSON.stringify({ judge_models: { 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gemini-4-neon': 'anthropic:claude-opus-5-5' } }));
+    writeFileSync(join(subsetDir, 'rows.ndjson'), '{"id":"q1__A__claude-opus-5-5","model":"claude-opus-5-5","judge_model":"openai:gpt-4.1-mini"}\n');
+    const mergedAfterSubset = validateP4Judges('lme-s', ['gemini-4-neon'], undefined, subsetDir, { ANTHROPIC_API_KEY: 'k' });
+    expect(mergedAfterSubset).toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gemini-4-neon': 'anthropic:claude-opus-5-5' });
+    writeFileSync(join(subsetDir, 'run.json'), JSON.stringify({ judge_models: mergedAfterSubset }));
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, subsetDir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4.1-mini/);
 
     // feedback-think-replay judge resolution, cross-family guard, and credential preflight.
     const fbOpus = resolveFeedbackJudge('anthropic:claude-opus-5-5', undefined, undefined, { GEMINI_API_KEY: 'k' });
@@ -128,9 +137,11 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(parseGbrainRunArgs(['--benchmark', 'lme-s', '--output', retOut]).qa.judge).toBe(LEGACY_QA_DEFAULT_JUDGE['lme-s']);
     expect(parseSystemRunArgs(['--benchmark', 'lme-s', '--system', 'fake', '--output', retOut]).qa.judge).toBe(LEGACY_QA_DEFAULT_JUDGE['lme-s']);
 
-    // Byte-pinned qa.ts and all 7 frozen instrument hashes stay intact.
+    // Byte-pinned qa.ts, arms.ts, and all 7 frozen instrument hashes stay intact.
     const qaSha = createHash('sha256').update(readFileSync(join(ROOT, 'eval/runner/memory-qa/qa.ts'))).digest('hex');
+    const armsSha = createHash('sha256').update(readFileSync(join(ROOT, 'eval/runner/memory-qa/arms.ts'))).digest('hex');
     expect(qaSha).toBe(QA_PINNED_SHA256);
+    expect(armsSha).toBe(ARMS_PINNED_SHA256);
     expect(INSTRUMENTS['lme-s']!.canonical_judge).toBe('openai:gpt-4o-2024-08-06');
     expect(INSTRUMENTS['beam-500k']!.canonical_judge).toBe('openai:gpt-4.1-mini');
     expect(retiringJudgeProblem(INSTRUMENTS['lme-s']!, undefined)).toContain('has no default judge');
@@ -160,10 +171,10 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     const kNoTemp = chatCacheKey('gemini:gemini-4-neon', 'prompt', { maxTokens: 2048, outputFloor: 2048, replicate: 0, effort: 'low', temperature: null });
     expect(kTemp0).not.toBe(kNoTemp);
 
-    // armHash separates calibrated vs uncalibrated judge settings (while omitting when unset keeps non-Neon hashes identical).
+    // armRunHash separates calibrated vs uncalibrated judge settings while keeping byte-pinned arms.ts untouched.
     const sampleArm = { id: 'a1', policy: 'fixed-evidence' as const, context: 'native', budget_tokens: 2000, reader: { id: 'opus', model: 'anthropic:claude-opus-5-5', slice: null } };
-    const hCal = armHash('run1', sampleArm, 'gemini:gemini-4-neon', 1, CALIBRATED_JUDGE_SETTINGS['gemini:gemini-4-neon']);
-    const hLegacy = armHash('run1', sampleArm, 'gemini:gemini-4-neon', 1);
+    const hCal = armRunHash('run1', sampleArm, 'gemini:gemini-4-neon', 1, CALIBRATED_JUDGE_SETTINGS['gemini:gemini-4-neon']);
+    const hLegacy = armRunHash('run1', sampleArm, 'gemini:gemini-4-neon', 1, null);
     expect(hCal).not.toBe(hLegacy);
 
     // Loopback stub proves judgeResponse and judgeAnswer send calibrated Gemini settings AND judgeAnswer does not cache truncated replies.
@@ -192,9 +203,11 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
       const q = { id: 'q1', conversation: 'c1', question: 'What color?', answer: 'blue', category: 'single-session-user', abstention: false, gold: [] };
       const r1 = await judgeResponse(chat, 'lme-s', 'gemini:gemini-4-neon', q, 'blue', 0);
       const r2 = await judgeAnswer(chat, INSTRUMENTS['lme-s']!, q, 'blue', { judge: 'gemini:gemini-4-neon', judgeReplicate: 1 });
+      const rPinned = await judgeAnswer(chat, INSTRUMENTS['lme-s']!, q, 'blue', { judge: 'gemini:gemini-4-neon', judgeReplicate: 3, settings: { effort: 'low', max_tokens: 2048 } });
       expect(r1).toBe(1);
       expect(r2.score).toBe(1);
-      expect(seenBodies).toHaveLength(2);
+      expect(rPinned.score).toBe(1);
+      expect(seenBodies).toHaveLength(3);
       for (const b of seenBodies) {
         expect(b.model).toBe('gemini-4-neon');
         expect(b.reasoning_effort).toBe('low');
@@ -207,7 +220,7 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
       expect(truncated.outcome).toBe('judge_error');
       const retried = await judgeAnswer(chat, INSTRUMENTS['lme-s']!, q, 'blue', { judge: 'gemini:gemini-4-neon', judgeReplicate: 2, maxAttempts: 1 });
       expect(retried.outcome).toBe('scored');
-      expect(seenBodies).toHaveLength(4);
+      expect(seenBodies).toHaveLength(5);
     } finally {
       srv.stop(true);
       if (prevKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevKey;
@@ -231,6 +244,10 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
     expect(hasJudgeRoute('openai:gpt-6.2-astra')).toBe(true);
     expect(hasJudgeRoute('bogus:gpt-6.2-sol')).toBe(false);
     expect(hasJudgeRoute('gemini-4-neon')).toBe(false);
+    expect(hasJudgeRoute('openai:')).toBe(false);
+    expect(hasJudgeRoute('anthropic:')).toBe(false);
+    expect(hasJudgeRoute('anthropic:made-up-model')).toBe(false);
+    expect(hasJudgeRoute('openai:made-up-model')).toBe(false);
     expect(modelFamilyOf('gpt-6.2-sol')).toBe('openai');
     expect(modelFamilyOf('gemini:gemini-4-neon')).toBe('google');
     expect(modelFamilyOf('anthropic:claude-opus-5-5')).toBe('anthropic');
@@ -308,6 +325,28 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
     const bridgeOut = join(tmp(), 'beam-bridge');
     const bridge = await runCli(['--benchmark', 'fixture', '--qa', 'reader', '--reader', 'anthropic:claude-opus-5-5', '--judge', 'openai:gpt-4.1-mini', '--output', bridgeOut]);
     expect(bridge.err).toContain('[PAID_FLAGS_MISSING]');
+
+    // Direct runs without --provider-proxy preflight native judge credentials before ingest/paid work (including before hash-embed sets a placeholder OPENAI_API_KEY).
+    const noAnthropicGbrain = await runCli(
+      ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'gemini:gemini-4-neon', '--output', join(tmp(), 'no-anth-run')],
+      { ANTHROPIC_API_KEY: '', GEMINI_API_KEY: 'keyless-test' },
+    );
+    expect(noAnthropicGbrain.code).not.toBe(0);
+    expect(noAnthropicGbrain.err).toContain('ANTHROPIC_API_KEY is not set');
+
+    const noAnthropicSys = await runCli(
+      ['--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'gemini:gemini-4-neon', '--output', join(tmp(), 'no-anth-sys')],
+      { ANTHROPIC_API_KEY: '', GEMINI_API_KEY: 'keyless-test' },
+    );
+    expect(noAnthropicSys.code).not.toBe(0);
+    expect(noAnthropicSys.err).toContain('ANTHROPIC_API_KEY is not set');
+
+    const noOpenaiHashSys = await runCli(
+      ['--benchmark', 'fixture', '--system', 'gbrain', '--embed', 'hash', '--qa', 'reader', '--reader', 'anthropic:claude-opus-5-5', '--judge', 'openai:gpt-4.1-mini', '--output', join(tmp(), 'no-oai-hash')],
+      { OPENAI_API_KEY: '', ANTHROPIC_API_KEY: 'keyless-test' },
+    );
+    expect(noOpenaiHashSys.code).not.toBe(0);
+    expect(noOpenaiHashSys.err).toContain('OPENAI_API_KEY is not set');
   });
 
   test('end-to-end: per-arm defaults, explicit --arms --judge none and --judge gpt-4.1-mini, receipt temperature_sent.judge=0, and /judge/ proxy slot', async () => {

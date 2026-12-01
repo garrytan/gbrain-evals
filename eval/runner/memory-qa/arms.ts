@@ -144,8 +144,8 @@ export function recipeHash(name: string, spec: Pick<ArmsSpec, 'recipes'>, seen: 
 }
 
 /** The arm's definition hash: changes to one arm never invalidate another arm's rows. */
-export const armHash = (runHash: string, arm: Arm, judge: string, runs: number, judgeSettings?: Record<string, unknown>) =>
-  createHash('sha256').update(JSON.stringify({ runHash, policy: arm.policy, context: arm.context, budget: arm.budget_tokens, reader: arm.reader, judge, runs, ...(arm.recipe ? { recipe: arm.recipe.hash } : {}), ...(judgeSettings ? { judge_settings: judgeSettings } : {}) })).digest('hex');
+export const armHash = (runHash: string, arm: Arm, judge: string, runs: number) =>
+  createHash('sha256').update(JSON.stringify({ runHash, policy: arm.policy, context: arm.context, budget: arm.budget_tokens, reader: arm.reader, judge, runs, ...(arm.recipe ? { recipe: arm.recipe.hash } : {}) })).digest('hex');
 
 /** A frozen prompt's key; a recipe context's key carries its recipe hash, so a changed recipe never replays an old prompt. */
 export const contextKey = (questionId: string, policy: PolicyMode, context: string, budget: number | null, recipe: string | null = null) =>

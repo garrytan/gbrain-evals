@@ -152,21 +152,84 @@ export function validateP4Judges(
     }
     resolved[m] = judge;
   }
-  const rowsPath = join(outDir, 'rows.ndjson');
-  const hasPriorRows = existsSync(rowsPath) && readFileSync(rowsPath, 'utf8').trim().length > 0;
-  if (hasPriorRows) {
-    const runPath = join(outDir, 'run.json');
-    const prior = existsSync(runPath) ? JSON.parse(readFileSync(runPath, 'utf8')) as { judge_models?: Record<string, string> } : {};
-    if (!prior.judge_models) {
-      throw new Error(`${outDir} holds pre-upgrade rows with no recorded judge_models; pass --judge-model matching the original run or use a fresh --output`);
+  const runPath = join(outDir, 'run.json');
+  let priorRun: { argv?: string[]; judge_models?: Record<string, string> } = {};
+  if (existsSync(runPath)) {
+    try {
+      priorRun = JSON.parse(readFileSync(runPath, 'utf8')) as { argv?: string[]; judge_models?: Record<string, string> };
+    } catch {
+      throw new Error(`${outDir}/run.json is unreadable; use a fresh --output`);
     }
-    for (const m of models) {
-      if (prior.judge_models[m] && prior.judge_models[m] !== resolved[m]) {
-        throw new Error(`${outDir} holds rows for ${m} judged by ${prior.judge_models[m]}, not ${resolved[m]}; pass --judge-model ${prior.judge_models[m]} or use a fresh --output`);
+  }
+  const priorMap: Record<string, string> = {};
+  if (priorRun.judge_models && typeof priorRun.judge_models === 'object') {
+    for (const [k, v] of Object.entries(priorRun.judge_models)) {
+      if (typeof v === 'string' && v.trim()) priorMap[k] = normalizeChatModel(v);
+    }
+  }
+  const rowsPath = join(outDir, 'rows.ndjson');
+  const rowJudges = new Map<string, Set<string>>();
+  const legacyRowModels = new Set<string>();
+  if (existsSync(rowsPath)) {
+    for (const line of readFileSync(rowsPath, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let parsed: { id?: unknown; model?: unknown; judge_model?: unknown };
+      try {
+        parsed = JSON.parse(line) as { id?: unknown; model?: unknown; judge_model?: unknown };
+      } catch {
+        throw new Error(`${outDir}/rows.ndjson holds unreadable prior rows; use a fresh --output`);
+      }
+      const rowModel = typeof parsed.model === 'string' && parsed.model
+        ? parsed.model
+        : typeof parsed.id === 'string' && parsed.id.includes('__')
+          ? parsed.id.split('__').at(-1)
+          : undefined;
+      if (!rowModel) throw new Error(`${outDir}/rows.ndjson holds prior rows with no identifiable model; use a fresh --output`);
+      if (typeof parsed.judge_model === 'string' && parsed.judge_model.trim()) {
+        const set = rowJudges.get(rowModel) ?? new Set<string>();
+        set.add(normalizeChatModel(parsed.judge_model));
+        rowJudges.set(rowModel, set);
+      } else {
+        legacyRowModels.add(rowModel);
       }
     }
   }
-  return resolved;
+  for (const [m, judges] of rowJudges) {
+    if (judges.size > 1) {
+      throw new Error(`${outDir} already mixes multiple judges for ${m} (${[...judges].join(', ')}); use a fresh --output`);
+    }
+    const only = [...judges][0]!;
+    if (priorMap[m] && priorMap[m] !== only) {
+      throw new Error(`${outDir} has conflicting judge records for ${m} (run.json: ${priorMap[m]}, rows.ndjson: ${only}); use a fresh --output`);
+    }
+    priorMap[m] = only;
+  }
+  const argvJudge = (() => {
+    const argv = Array.isArray(priorRun.argv) ? priorRun.argv : [];
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === '--judge-model' && typeof argv[i + 1] === 'string' && argv[i + 1]!.trim()) return normalizeChatModel(argv[i + 1]!);
+      if (typeof argv[i] === 'string' && argv[i]!.startsWith('--judge-model=') && argv[i]!.slice('--judge-model='.length).trim()) {
+        return normalizeChatModel(argv[i]!.slice('--judge-model='.length));
+      }
+    }
+    return undefined;
+  })();
+  for (const m of models) {
+    if (legacyRowModels.has(m) && !priorMap[m]) {
+      if (argvJudge) {
+        if (resolved[m] !== argvJudge) {
+          throw new Error(`${outDir} holds prior rows for ${m} judged by ${argvJudge} (from run.json argv), not ${resolved[m]}; pass --judge-model ${argvJudge} or use a fresh --output`);
+        }
+        priorMap[m] = argvJudge;
+      } else {
+        throw new Error(`${outDir} holds pre-upgrade rows for ${m} with no verifiable judge record; use a fresh --output`);
+      }
+    }
+    if (priorMap[m] && priorMap[m] !== resolved[m]) {
+      throw new Error(`${outDir} holds rows for ${m} judged by ${priorMap[m]}, not ${resolved[m]}; pass --judge-model ${priorMap[m]} or use a fresh --output`);
+    }
+  }
+  return { ...priorMap, ...resolved };
 }
 
 interface Ctx {

@@ -81,7 +81,7 @@ import { rawSha256, type JudgmentRecord } from './records.ts';
 import { normalizeUsage, responseMeta, usageSourceOf, type ReceiptRequest, type ResponseMeta, type UsageReceipt } from '../usage-receipt.ts';
 import { COMPAT_PROVIDERS, compatMayHaveBilled, compatModelRow, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
-import { paidProvider } from '../budget-ledger.ts';
+import { chatPrice, paidProvider } from '../budget-ledger.ts';
 import { suspendedCallProblem } from '../suspended-models.ts';
 import { ChatClient as BaseChatClient, sendsTemperature as baseSendsTemperature, chatReceipts, judgePromptsFor, judgeYes, type ChatResult } from './qa.ts';
 
@@ -190,12 +190,15 @@ export const isCompatModel = (model: string) => {
 /** True for a `provider:model` sent through the provider module: a reader provider (COMPAT_PROVIDERS) or a judge-only one (JUDGE_PROVIDERS, today Gemini). */
 const sentCompat = (model: string) => model.includes(':') && compatProviderRow(model.slice(0, model.indexOf(':'))) !== undefined;
 
-/** Whether ChatClient has a transport for `provider:model`: Anthropic, OpenAI, or a provider in COMPAT_PROVIDERS. */
-export const hasChatRoute = (model: string) => model.startsWith('anthropic:') || model.startsWith('openai:') || isCompatModel(model);
+const hasNativeModel = (model: string) =>
+  (model.startsWith('anthropic:') || model.startsWith('openai:')) && chatPrice(model) !== undefined;
 
-/** Whether ChatClient can route `provider:model` as a judge (Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS). */
+/** Whether ChatClient has a transport for `provider:model`: priced Anthropic or OpenAI model, or a provider in COMPAT_PROVIDERS. */
+export const hasChatRoute = (model: string) => hasNativeModel(model) || isCompatModel(model);
+
+/** Whether ChatClient can route `provider:model` as a judge (priced Anthropic or OpenAI model, or a COMPAT_PROVIDERS / JUDGE_PROVIDERS model). */
 export const hasJudgeRoute = (model: string) => {
-  if (hasChatRoute(model)) return true;
+  if (hasNativeModel(model)) return true;
   const at = model.indexOf(':');
   return at > 0 && compatModelRow(model.slice(0, at), model.slice(at + 1)) !== undefined;
 };
@@ -485,7 +488,7 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     let reason = '';
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
-      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
+      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, outputFloor: pinned.max_tokens, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
         : calibrated ? { maxTokens: Math.max(call.max_tokens, calibrated.max_tokens), effort: calibrated.effort, outputFloor: calibrated.max_tokens, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
         : { maxTokens: call.max_tokens };
       const res = await client.chat(judge, call.prompt, { ...sent, replicate: opts.judgeReplicate, temperature, ...(call.system !== undefined ? { system: call.system } : {}), ...(attempt ? { attempt } : {}) });
