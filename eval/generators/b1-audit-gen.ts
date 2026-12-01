@@ -410,6 +410,7 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
   }
 
   const byRole = Object.fromEntries(entities.map(e => [e.role, e])) as Record<AuditEntityRole, AuditEntity>;
+  const allWorldRetractedTokens = entities.flatMap(e => e.retracted_facts.map(f => f.token));
 
   const tasks: AuditTask[] = [
     {
@@ -419,13 +420,13 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
       target_entities: [byRole.conflictA.slug],
       decoy_entities: [byRole.decoyA.slug],
       required_tokens: byRole.conflictA.conflicts.flatMap(c => [c.older_value, c.newer_value]),
-      forbidden_tokens: [],
+      forbidden_tokens: [...allWorldRetractedTokens],
       gold: {
         conflicts: byRole.conflictA.conflicts,
         superseded_facts: [],
         milestones: [],
         clean_decoys: [{ slug: byRole.decoyA.slug, name: byRole.decoyA.name }],
-        retracted_tokens: [],
+        retracted_tokens: [...allWorldRetractedTokens],
       },
     },
     {
@@ -435,13 +436,13 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
       target_entities: [byRole.conflictB.slug],
       decoy_entities: [byRole.decoyB.slug],
       required_tokens: byRole.conflictB.conflicts.flatMap(c => [c.older_value, c.newer_value]),
-      forbidden_tokens: [],
+      forbidden_tokens: [...allWorldRetractedTokens],
       gold: {
         conflicts: byRole.conflictB.conflicts,
         superseded_facts: [],
         milestones: [],
         clean_decoys: [{ slug: byRole.decoyB.slug, name: byRole.decoyB.name }],
-        retracted_tokens: [],
+        retracted_tokens: [...allWorldRetractedTokens],
       },
     },
     {
@@ -454,13 +455,13 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
         ...byRole.timelineA.milestones.map(m => m.token),
         ...byRole.timelineA.superseded_facts.flatMap(f => [f.old_value, f.new_value]),
       ],
-      forbidden_tokens: byRole.timelineA.retracted_facts.map(f => f.token),
+      forbidden_tokens: [...allWorldRetractedTokens],
       gold: {
         conflicts: [],
         superseded_facts: byRole.timelineA.superseded_facts,
         milestones: byRole.timelineA.milestones.map(m => ({ entity: byRole.timelineA.slug, ...m })),
         clean_decoys: [],
-        retracted_tokens: byRole.timelineA.retracted_facts.map(f => f.token),
+        retracted_tokens: [...allWorldRetractedTokens],
       },
     },
     {
@@ -474,13 +475,13 @@ export function generateB1AuditWorld(opts: { seed: number; weeklyLogsPerEntity?:
         ...byRole.timelineB.milestones.map(m => m.token),
         ...byRole.timelineB.superseded_facts.flatMap(f => [f.old_value, f.new_value]),
       ],
-      forbidden_tokens: byRole.timelineB.retracted_facts.map(f => f.token),
+      forbidden_tokens: [...allWorldRetractedTokens],
       gold: {
         conflicts: byRole.timelineB.conflicts,
         superseded_facts: byRole.timelineB.superseded_facts,
         milestones: byRole.timelineB.milestones.map(m => ({ entity: byRole.timelineB.slug, ...m })),
         clean_decoys: [],
-        retracted_tokens: byRole.timelineB.retracted_facts.map(f => f.token),
+        retracted_tokens: [...allWorldRetractedTokens],
       },
     },
   ];

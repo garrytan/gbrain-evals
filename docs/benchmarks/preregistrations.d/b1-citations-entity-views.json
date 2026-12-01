@@ -13,12 +13,12 @@
       "paid_tier": "over-500",
       "decision": [
         {
-          "if": "Track 1 (pinned-questions full refresh) gains at least 8 percentage points on contradiction mutations under the conflict-aware rubric (95% CI lower bound above 0) or reaches at least 50% contradiction recall, and Track 3 write-cost overhead is under 5%",
-          "then": "Keep mode: 'full' pinned-question refresh and paragraph-level citations shipped on v0.60.793.0+ and update gbrain standing-questions guidance"
+          "if": "Track 1A (keyless pinned-questions staleness flags on seeds 31..40) reaches at least 50% contradiction sentence-flag recall vs v0.60.769.0's 0/60 baseline with reduced unrelated-edit false flags, Track 1B stays at <= 5% output-cap truncation, and Track 3 write-cost overhead is under 5%",
+          "then": "Keep paragraph-level citations and mode: 'full' pinned-question refresh shipped on v0.60.793.0+ and update gbrain standing-questions guidance"
         },
         {
-          "if": "Track 1 falls below the 8-point lift and 50% contradiction-recall bars or exceeds 5% output-cap truncation",
-          "then": "Run one Why-null diagnosis cycle on refresh evidence budgets and prompts, file findings to GBRA-108, and emit a KEEP, FIX-METHOD, or CUT-CANDIDATE recommendation"
+          "if": "Track 1A falls below 50% contradiction sentence-flag recall or Track 1B exceeds 5% output-cap truncation",
+          "then": "Run one Why-null diagnosis cycle on staleness flagging, refresh evidence budgets, and prompts, file findings to GBRA-108, and emit a KEEP, FIX-METHOD, or CUT-CANDIDATE recommendation"
         },
         {
           "if": "Track 2 (starter-surface entity audits) achieves at least +8 percentage points paired lift (treatment-793-starter minus baseline-792-starter, 95% world-clustered CI lower bound above 0) or at least 50% contradiction recall with zero forget-retracted leaks and at least 50% Turn-1 unforced activation",
@@ -38,6 +38,7 @@
         }
       ],
       "arms": [
+        "pinned-questions-staleness-keyless",
         "pinned-questions-full-refresh",
         "entity-audit-baseline-792-starter",
         "entity-audit-treatment-793-starter",
@@ -79,10 +80,17 @@
       ],
       "pilots": [
         {
+          "arm": "pinned-questions-staleness-keyless",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Keyless dev seeds 1..3 via eval/runner/pinned-questions.ts on v0.60.793.0: verifies flags-to-flags contradiction recall, unrelated-edit false-flag rate, and embedding_disabled isolation",
+          "judge_passes": "No model judge in this keyless arm; deterministic sentence-flag oracle matches GST-3682's exact keyless metric",
+          "units_supplied_at_rate": "All 3 dev worlds (72 questions) supply and verify keyless with zero outbound calls"
+        },
+        {
           "arm": "pinned-questions-full-refresh",
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "Seed 25 (--stage pilot --campaign b1 --rubric conflict-aware --secondary-rubric single-answer): verifies answer_model identity across all 4 models, mode: 'full' refresh within WAIT_MS = 300_000, output-cap truncation <= 5% at 8192 tokens, and pre_refresh stale status logging",
-          "judge_passes": "Judge-check stage on seeds 25, 26, 27 (resuming seed 25) plus stale probes supplies 432 outputs for gpt-6.2-astra and 144 outputs for claude-opus-5-5, passing kappa >= 0.6 per model under test and per arm before any counted seed 31..40 runs",
+          "judge_passes": "Judge-check stage on seeds 25, 26, 27, 28 (resuming seed 25) plus primary and secondary stale probes supplies 252 primary and 132 secondary decided outputs per model under test (756 primary for gpt-6.2-astra, 252 primary for claude-opus-5-5), passing kappa >= 0.6 per model under test on both rubrics and via R138 3-family panel before any counted seed 31..40 runs",
           "units_supplied_at_rate": "All 24 seed-25 questions pin and refresh cleanly for each of the 4 models"
         },
         {
@@ -95,14 +103,14 @@
         {
           "arm": "entity-audit-treatment-793-starter",
           "max_budget_fraction": 0.1,
-          "part_under_test_ran": "Pilot seeds 201..204 (4/40 = 10% of counted worlds): verifies unforced Turn-1 find_conflicts / entity_timeline activation >= 50% on frontier models, 0 forget-retracted leaks, and paragraph-anchored tool outputs",
-          "judge_passes": "Shares the per-arm R138 3-family panel calibration check (>= 100 blind outputs per judge, kappa >= 0.6 per arm, cant_tell <= 15%) alongside exact deterministic token and safety scoring",
+          "part_under_test_ran": "Pilot seeds 201..204 (4/40 = 10% of counted worlds): verifies unforced Turn-1 find_conflicts / entity_timeline activation >= 50% on frontier models, 0 forget-retracted leaks across all world withdrawn tokens, dated milestones, and paragraph-anchored tool outputs",
+          "judge_passes": "Shares the per-arm R138 3-family panel calibration check (>= 100 blind outputs per judge, kappa >= 0.6 per arm, cant_tell <= 15%) alongside exact deterministic token, milestone-date, and safety scoring",
           "units_supplied_at_rate": "All 16 pilot audit tasks (4 worlds x 4 tasks) run cleanly for each of the 4 models"
         },
         {
           "arm": "write-overhead-keyless",
           "max_budget_fraction": 0.1,
-          "part_under_test_ran": "Keyless dev seeds 101..103 on in-memory PGLite: verifies 7/7 conflicts extracted with 0 false positives, 4/4 superseded chains, 4/4 cross-page milestones with paragraph anchors, 0 retracted leaks, and < 5% write-time overhead",
+          "part_under_test_ran": "Keyless dev seeds 101..103 on in-memory PGLite with embedding_disabled = true, withHermeticEnv, and fail-closed fetch guard: verifies 7/7 conflicts extracted with 0 false positives, 4/4 superseded chains, 4/4 dated cross-page milestones with paragraph anchors, 0 retracted leaks, 0 outbound calls, and < 5% write-time overhead",
           "judge_passes": "No model judge in this keyless arm; deterministic assertions and SHA-256 seed commitments verify every check",
           "units_supplied_at_rate": "All 3 dev worlds (289 pages/world) ingest and verify keyless in under 90 seconds"
         }
@@ -116,7 +124,7 @@
               "gemini-4-neon",
               "particle-1"
             ],
-            "labelled_outputs": 432,
+            "labelled_outputs": 756,
             "kappa_min": 0.6
           },
           {
@@ -124,7 +132,7 @@
             "grades": [
               "gpt-6.2-sol"
             ],
-            "labelled_outputs": 144,
+            "labelled_outputs": 252,
             "kappa_min": 0.6
           }
         ],
@@ -134,7 +142,7 @@
         "at_units_fraction": 0.5,
         "bounds": "obrien-fleming",
         "alpha": 0.05,
-        "futility_stop": "At half-N (Track 1 seeds 31..35; Track 2 seeds 1001..1020), stop early for efficacy only if both primary tracks cross two-sided O'Brien-Fleming |Z| >= 2.797 (alpha_1 = 0.0052) with zero forget-retracted leaks; stop early for futility if conditional power to reach +8 pp lift (or 50% contradiction recall) falls below 0.10, or immediately on any forget-retracted leak or >5% output-cap truncation"
+        "futility_stop": "At half-N (Track 1B seeds 31..35; Track 2 seeds 1001..1020), stop early for efficacy only if Track 2 paired lift crosses two-sided O'Brien-Fleming |Z| >= 2.797 (alpha_1 = 0.0052) across all four models with Track 1A keyless flags >= 50% recall and zero forget-retracted leaks; stop early for futility if conditional power to reach +8 pp Track 2 lift falls below 0.10, or immediately on any forget-retracted leak or >5% output-cap truncation"
       }
     }
   ]

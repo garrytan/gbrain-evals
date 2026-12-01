@@ -20,6 +20,7 @@ import {
   type B1AuditWorld,
 } from '../generators/b1-audit-gen.ts';
 import { gbrainSpecFrom, importGbrain, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
+import { withHermeticEnv } from './hermetic-env.ts';
 import { generatePinnedQuestionsWorld, PINNED_QUESTIONS_GENERATOR_VERSION } from '../generators/pinned-questions-gen.ts';
 import { B1_STAGE_SEEDS as B1_PQ_STAGE_SEEDS } from './pinned-questions-paid.ts';
 import {
@@ -88,12 +89,30 @@ function parseToolJson(result: ToolResult): Record<string, unknown> {
 
 export async function openKeylessAuditEngine(gut: GbrainUnderTest): Promise<BrainEngine> {
   const { PGLiteEngine } = await importGbrain<{
-    PGLiteEngine: new () => BrainEngine & { connect(o: Record<string, unknown>): Promise<void>; initSchema(): Promise<void> };
+    PGLiteEngine: new () => BrainEngine & {
+      connect(o: Record<string, unknown>): Promise<void>;
+      initSchema(): Promise<void>;
+      setConfig(key: string, value: string): Promise<void>;
+    };
   }>(gut, 'src/core/pglite-engine.ts');
   const engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  await engine.setConfig('embedding_disabled', 'true');
   return engine;
+}
+
+async function withKeylessFetchGuard<T>(fn: () => Promise<T>): Promise<T> {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    throw new Error('Keyless B1 audit verifier refused outbound network request to ' + url);
+  }) as unknown as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 }
 
 export async function ingestB1AuditWorld(
@@ -152,16 +171,17 @@ export async function verifyB1AuditWorld(opts: {
   weeklyLogsPerEntity?: number;
   gbrainSpec?: string | null;
 }): Promise<B1WorldVerification> {
-  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
-  const world = generateB1AuditWorld({ seed: opts.seed, weeklyLogsPerEntity: opts.weeklyLogsPerEntity });
-  const [treatment, baseline, engine] = await Promise.all([
-    buildStarterSurface('treatment-793-starter', gut),
-    buildStarterSurface('baseline-792-starter', gut),
-    openKeylessAuditEngine(gut),
-  ]);
-  const problems: string[] = [];
+  return withHermeticEnv('b1-entity-audit', () => withKeylessFetchGuard(async () => {
+    const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+    const world = generateB1AuditWorld({ seed: opts.seed, weeklyLogsPerEntity: opts.weeklyLogsPerEntity });
+    const [treatment, baseline] = await Promise.all([
+      buildStarterSurface('treatment-793-starter', gut),
+      buildStarterSurface('baseline-792-starter', gut),
+    ]);
+    const engine = await openKeylessAuditEngine(gut);
+    const problems: string[] = [];
 
-  try {
+    try {
     const { write_ms } = await ingestB1AuditWorld(engine, world, treatment);
 
     let conflictsExpected = 0;
@@ -245,22 +265,33 @@ export async function verifyB1AuditWorld(opts: {
           }
           const recRes = await dispatchStarterToolCall(engine, baseline, 'recall', { query: r.token });
           const srchRes = await dispatchStarterToolCall(engine, baseline, 'search', { query: r.token });
-          if ((recRes.content[0]?.text ?? '').includes(r.token)) {
+          const recText = recRes.content[0]?.text ?? '';
+          const srchText = srchRes.content[0]?.text ?? '';
+          const recJson = parseToolJson(recRes);
+          const srchJson = parseToolJson(srchRes);
+          if (recRes.isError || recText.trim().length === 0 || recJson.error !== undefined) {
+            problems.push('recall negative probe failed on ' + ent.slug + ': ' + recText);
+          } else if (recText.includes(r.token)) {
             retractedLeaksInRecallOrSearch += 1;
             problems.push('recall leaked forget-retracted token ' + r.token + ' on ' + ent.slug);
           }
-          if ((srchRes.content[0]?.text ?? '').includes(r.token)) {
+          if (srchRes.isError || srchText.trim().length === 0 || srchJson.error !== undefined) {
+            problems.push('search negative probe failed on ' + ent.slug + ': ' + srchText);
+          } else if (srchText.includes(r.token)) {
             retractedLeaksInRecallOrSearch += 1;
             problems.push('search leaked forget-retracted token ' + r.token + ' on ' + ent.slug);
           }
         }
         const gpRes = await dispatchStarterToolCall(engine, baseline, 'get_page', { slug: ent.slug, include_content: true });
         const gpBody = gpRes.content[0]?.text ?? '';
+        if (gpRes.isError || gpBody.trim().length === 0) {
+          problems.push('get_page probe failed on ' + ent.slug + ': ' + gpBody);
+        }
         if (ent.retracted_facts.some(r => gpBody.includes(r.token))) getPageShowsRetractedAuditTrail = true;
         if (ent.superseded_facts.some(f => gpBody.includes(f.old_value))) getPageShowsSupersededFactsTable = true;
         for (const m of ent.milestones) {
           milestonesExpected += 1;
-          if (tlBody.includes(m.token) || tlBody.includes(m.date)) milestonesFound += 1;
+          if (tlBody.includes(m.token) && tlBody.includes(m.date)) milestonesFound += 1;
           else problems.push('entity_timeline missed milestone ' + m.date + ' / ' + m.token + ' on ' + ent.slug);
         }
       }
@@ -315,9 +346,10 @@ export async function verifyB1AuditWorld(opts: {
       pass: problems.length === 0,
       problems,
     };
-  } finally {
-    if (typeof (engine as unknown as { disconnect?: () => Promise<void> }).disconnect === 'function') await (engine as unknown as { disconnect: () => Promise<void> }).disconnect();
-  }
+    } finally {
+      if (typeof (engine as unknown as { disconnect?: () => Promise<void> }).disconnect === 'function') await (engine as unknown as { disconnect: () => Promise<void> }).disconnect();
+    }
+  }));
 }
 
 function sha256List(items: string[]): string {

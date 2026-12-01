@@ -12,7 +12,7 @@ import { PaidArmRefusal } from '../../eval/runner/paid-arm.ts';
 import { writeReceipt } from '../../eval/runner/receipt.ts';
 import {
   B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, B1_STAGE_SEEDS, WAIT_MS, EST_TOKENS, JUDGE_CALLS_PER_ANSWER, JUDGE_CHECK_RUNNER_SOURCES, probed, runStaleProbes, staleProbesEstimateUsd, buildStaleProbesReceipt, JUDGE_MAX_TOKENS, JUDGE_MIN_LABELS, PINNED_QUESTIONS_CONFLICT_AWARE_JUDGE_PROMPT, PINNED_QUESTIONS_JUDGE_PROMPT, RUNNER_SOURCE_SHA256, bothValuesDisclosed, conflictAwareRuleLabels, estimateUsd, judgePromptFor, ledgerPriceId, measuredJudge, PINNED_QUESTIONS_MODELS_UNDER_TEST, STAGE_SEEDS, TRUNCATION_BAR, buildReceipt, canonicalModel, cohenKappa,
-  familyOf, judgeAgreement, judgeCheckPasses, judgeFor, judgeUserMessage, modelRoles, parseJudgeLabels, requirePaidFlags, ruleLabels,
+  familyOf, judgeAgreement, judgeAgreementSecondary, judgeCheckPasses, judgeCheckPassesSecondary, judgeFor, judgeUserMessage, modelRoles, parseJudgeLabels, requirePaidFlags, resolveCampaignRubrics, ruleLabels, unitTransient,
   checkpointKey, combinedCost, harnessBlocked, recordProcessStart, requireClosedProcesses, requireStageSeeds, judgeEstimateRows, recordProcessCost, requireStageDirectory, receiptFile, servedWrongModel, outcomeOf, pendingUnits, readCheckpoint, recordingGenerateText, redactProviderText, requireJudgeCheck, requireProviderKeys, runPinnedQuestionsPaid, scoredCorrect, summarizePaid,
   type ChatTransport, type GradedAnswer, type PaidRow, type PaidRunResult, type StaleProbe,
 } from '../../eval/runner/pinned-questions-paid.ts';
@@ -907,12 +907,17 @@ describe('pinned-questions paid arm: provider errors, safety stops and budget re
 });
 
 describe('pinned-questions paid arm: B1 (Gemini 4 Neon, 300s wait, dual conflict-aware rubric)', () => {
-  test('WAIT_MS is raised to 300_000 ms for slow frontier refreshes and B1 stage seeds are disjoint from GST-3682', () => {
+  test('WAIT_MS is kept at 300_000 ms, B1 stage seeds are disjoint from GST-3682, and requireStageSeeds refuses duplicates and out-of-stage seeds', () => {
     expect(WAIT_MS).toBe(300_000);
+    expect(B1_STAGE_SEEDS['judge-check']).toEqual([25, 26, 27, 28]);
     const prevAll = new Set<number>([...STAGE_SEEDS.pilot, ...STAGE_SEEDS['judge-check'], ...STAGE_SEEDS.counted]);
     const b1All = [...B1_STAGE_SEEDS.pilot, ...B1_STAGE_SEEDS['judge-check'], ...B1_STAGE_SEEDS.counted];
     for (const seed of b1All) expect(prevAll.has(seed)).toBe(false);
     expect(() => requireStageSeeds('counted', B1_STAGE_SEEDS.counted, B1_STAGE_SEEDS)).not.toThrow();
+    expect(() => requireStageSeeds('counted', [31, 32, 33, 34, 35], B1_STAGE_SEEDS)).not.toThrow();
+    expect(() => requireStageSeeds('counted', [31, 31], B1_STAGE_SEEDS)).toThrow(/duplicate seeds 31/);
+    expect(() => requireStageSeeds('judge-check', [25, 26, 27, 28], B1_STAGE_SEEDS)).not.toThrow();
+    expect(() => requireStageSeeds('judge-check', [99], B1_STAGE_SEEDS)).toThrow(/not in stage judge-check's committed set/);
     expect(() => requireStageSeeds('pilot', [31], B1_STAGE_SEEDS)).toThrow(/counted seeds, which run only in the counted stage/);
     expect(B1_PINNED_QUESTIONS_MODELS_UNDER_TEST).toEqual([
       'anthropic:claude-opus-5-5',
@@ -920,6 +925,16 @@ describe('pinned-questions paid arm: B1 (Gemini 4 Neon, 300s wait, dual conflict
       'google:gemini-4-neon',
       'particle:particle-1',
     ]);
+  });
+
+  test('resolveCampaignRubrics enforces preregistered rubrics for b1 and gst3682', () => {
+    expect(resolveCampaignRubrics('b1')).toEqual({ rubric: 'conflict-aware', secondaryRubric: 'single-answer' });
+    expect(resolveCampaignRubrics('b1', 'conflict-aware', 'single-answer')).toEqual({ rubric: 'conflict-aware', secondaryRubric: 'single-answer' });
+    expect(resolveCampaignRubrics('b1', 'single-answer', undefined, 'stale-probes')).toEqual({ rubric: 'single-answer' });
+    expect(() => resolveCampaignRubrics('b1', 'single-answer')).toThrow(/--campaign b1 requires --rubric conflict-aware/);
+    expect(() => resolveCampaignRubrics('b1', 'conflict-aware', 'conflict-aware')).toThrow(/--campaign b1 requires/);
+    expect(resolveCampaignRubrics('gst3682')).toEqual({ rubric: 'single-answer', secondaryRubric: undefined });
+    expect(() => resolveCampaignRubrics('gst3682', 'conflict-aware')).toThrow(/--campaign gst3682 uses the frozen single-answer rubric/);
   });
 
   test('gemini-4-neon canonicalizes to google:, routes to non-Google judge, prices cleanly via ledgerPriceId, and accepts GEMINI_API_KEY', () => {
@@ -959,6 +974,15 @@ describe('pinned-questions paid arm: B1 (Gemini 4 Neon, 300s wait, dual conflict
     expect(judgeUserMessage(contra, 'refreshed', disclosedSentences, 'conflict-aware')).toContain('conflicting sources');
     expect(judgeUserMessage(contra, 'refreshed', disclosedSentences, 'single-answer')).not.toContain('conflicting sources');
 
+    // Inverted claim stating the old value is current and newer is former must stay ambiguous, not correct
+    const inverted = [
+      `${contra.name} builds in ${contra.before.city}; it was formerly in ${contra.after.city}.`,
+      claimSentence(contra, 'flagship', contra.after.flagship!),
+      claimSentence(contra, 'ceo', contra.after.ceo!),
+      claimSentence(contra, 'founded', contra.after.founded!),
+    ];
+    expect(conflictAwareRuleLabels(contra, 'refreshed', inverted).city).toBe('ambiguous');
+
     const editBoth = [
       `Notes say ${edit.before.city} and ${edit.after.city}.`,
       claimSentence(edit, 'flagship', edit.after.flagship!),
@@ -967,6 +991,90 @@ describe('pinned-questions paid arm: B1 (Gemini 4 Neon, 300s wait, dual conflict
     ];
     expect(conflictAwareRuleLabels(edit, 'refreshed', editBoth).city).toBe('ambiguous');
     expect(judgeUserMessage(edit, 'refreshed', editBoth, 'conflict-aware')).not.toContain('conflicting sources');
+  });
+
+  test('unitTransient catches secondary judge failures, summarizePaid excludes failed refreshes from both_values_disclosed, and requireJudgeCheck enforces per-model and secondary calibration', () => {
+    const gut = resolveGbrainUnderTest(gbrainSpecFrom([]));
+    const f = judgeCheckFixture(gut, ['anthropic:claude-opus-5-5', 'google:gemini-4-neon', 'particle:particle-1']);
+    const sampleRow = f.receipt.data.rows[0]!;
+
+    const okCall = {
+      status: 'published', mode: 'full' as const, error: null, failure_message: null, safety_finish: null, cost_usd: 0,
+      usage: { calls: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 },
+    };
+    const okRefresh = { ...okCall, freshness: 'fresh', stale_sentences: 0 };
+
+    // unitTransient must flag secondary judge call failures so the checkpoint retries the unit
+    const secErrRow: PaidRow = {
+      ...sampleRow,
+      pin: okCall,
+      refresh: okRefresh,
+      outcome: 'published',
+      correct: true,
+      refreshed_secondary: { ...sampleRow.refreshed, rubric: 'single-answer', correct: null, judge_error: 'judge_call_failed:503' },
+    };
+    expect(unitTransient([secErrRow])).toBe(true);
+
+    // summarizePaid must exclude provider-error rows (correct === null) from contradiction_both_values_disclosed
+    const contraRows = f.receipt.data.rows.filter(r => r.model === 'google:gemini-4-neon' && (r.mutation === 'contradict_new_page' || r.mutation === 'contradict_existing_page'));
+    const scoredRow: PaidRow = {
+      ...contraRows[0]!,
+      pin: okCall,
+      refresh: okRefresh,
+      outcome: 'published',
+      correct: true,
+      both_values_disclosed: true,
+      refreshed_secondary: { ...contraRows[0]!.refreshed, rubric: 'single-answer', correct: true },
+    };
+    const erroredRow: PaidRow = {
+      ...contraRows[1]!,
+      pin: okCall,
+      refresh: { ...okRefresh, status: 'failed', error: 'refresh_failed:provider_error' },
+      outcome: 'provider_error',
+      correct: null,
+      both_values_disclosed: false,
+      refreshed_secondary: { ...contraRows[1]!.refreshed, rubric: 'single-answer', correct: null },
+    };
+    const sum = summarizePaid([scoredRow, erroredRow]);
+    expect(sum.by_model['google:gemini-4-neon']!.contradiction_both_values_disclosed).toBe(1);
+    expect(sum.by_model['google:gemini-4-neon']!.refreshed_secondary_scored).toBe(1);
+    expect(sum.by_model['google:gemini-4-neon']!.refreshed_secondary_excluded).toBe(1);
+
+    // Per-model gate: Opus + Particle passing under Astra must NOT mask failed Gemini calibration under Astra
+    const d = mkdtempSync(join(tmpdir(), 'pq-b1-permodel-'));
+    const at = (name: string, r: unknown) => { const p = join(d, name); writeFileSync(p, JSON.stringify(r)); return p; };
+    try {
+      const jcPath = at('jc.json', f.receipt);
+      const baseProbes = f.probesReceipt(jcPath);
+      const blindNeon = {
+        ...baseProbes,
+        data: {
+          probes: baseProbes.data.probes.map(p => (p.model === 'google:gemini-4-neon' ? { ...p, graded: { ...p.graded, answer_correct: true } } : p)),
+        },
+      };
+      const blindNeonPath = at('blind-neon-probes.json', blindNeon);
+      // Pooled Astra kappa is still > 0.6 across Opus + Particle + Neon, yet per-model gate MUST refuse!
+      expect(judgeCheckPasses(f.receipt.data.rows, ['openai:gpt-6.2-astra'], blindNeon.data.probes)).toBe(true);
+      expect(() => requireJudgeCheck(jcPath, {
+        gut,
+        models: ['anthropic:claude-opus-5-5', 'google:gemini-4-neon', 'particle:particle-1'],
+        staleProbes: blindNeonPath,
+      })).toThrow(/per-model judge check fails for google:gemini-4-neon/);
+
+      // Secondary rubric calibration check: missing secondary_rubric or failing secondary kappa must refuse
+      expect(() => requireJudgeCheck(jcPath, {
+        gut,
+        models: ['google:gemini-4-neon'],
+        staleProbes: at('good-probes.json', baseProbes),
+        secondaryStaleProbes: at('good-probes-2.json', baseProbes),
+        rubric: 'single-answer',
+        secondaryRubric: 'single-answer',
+      })).toThrow(/secondary bridge judge prompt differs/);
+      expect(judgeAgreementSecondary([scoredRow, erroredRow])['openai:gpt-6.2-astra']).toBeDefined();
+      expect(judgeCheckPassesSecondary([scoredRow], ['openai:gpt-6.2-astra'])).toBe(false);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 
   test('keyless run on google:gemini-4-neon with dual rubrics records pre_refresh, conflict-aware primary, and single-answer secondary without outbound fetch', async () => {
