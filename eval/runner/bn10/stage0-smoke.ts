@@ -22,7 +22,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../budget-ledger.ts';
 import { decideError } from '../decisions/errors.ts';
-import type { Corpus, MemoryQuestion } from '../memory-qa/corpus.ts';
+import { fetchDataset, type Corpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import type { AnswerRecord, JudgmentRecord } from '../memory-qa/records.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../metering-proxy.ts';
 import { requireRs1Window } from '../paid-arm.ts';
@@ -201,6 +201,7 @@ export interface Stage0Report {
     canonical_accuracy: number | null;
     mean_input_tokens: number | null;
     mean_output_tokens: number | null;
+    per_reader: Record<string, { answers: number; scored: number; with_gbrain_tool_call: number; unforced_tool_activation_rate: number | null; gating_accuracy: number | null; canonical_accuracy: number | null }>;
   };
   baseline_file_agent: {
     answers: number;
@@ -209,6 +210,7 @@ export interface Stage0Report {
     canonical_accuracy: number | null;
     mean_input_tokens: number | null;
     mean_output_tokens: number | null;
+    per_reader: Record<string, { answers: number; scored: number; gating_accuracy: number | null; canonical_accuracy: number | null }>;
   } | null;
   gates: {
     under_25_usd: boolean;
@@ -243,11 +245,33 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
   let spendUsd = 0;
   if (existsSync(ledgerPath)) {
     const st = ledgerStatus({ ledgerPath, runId: opts.runId ?? null });
-    spendUsd = Math.round(((st.run?.committed_usd ?? st.totals.committed_usd ?? 0)) * 10000) / 10000;
+    spendUsd = Math.round(((st.totals.committed_usd ?? st.run?.committed_usd ?? 0)) * 10000) / 10000;
   } else {
     const sum = [...g.answers, ...(b?.answers ?? [])].reduce((s, a) => s + (a.usd ?? 0), 0);
     spendUsd = Math.round(sum * 10000) / 10000;
   }
+  const gReaders = [...new Set(g.answers.map(a => a.reader))].sort();
+  const gPerReader = Object.fromEntries(gReaders.map(r => {
+    const sub = g.answers.filter(a => a.reader === r);
+    const used = sub.filter(a => Object.entries(a.tool_calls ?? {}).some(([n, c]) => GBRAIN_TOOL_SET.has(n) && c.calls > 0)).length;
+    return [r, {
+      answers: sub.length,
+      scored: sub.filter(a => a.outcome === 'scored').length,
+      with_gbrain_tool_call: used,
+      unforced_tool_activation_rate: sub.length ? Math.round((used / sub.length) * 10000) / 10000 : null,
+      gating_accuracy: accuracyFor(sub, g.judgments, 'gating'),
+      canonical_accuracy: accuracyFor(sub, g.judgments, 'descriptive'),
+    }];
+  }));
+  const bPerReader = b ? Object.fromEntries([...new Set(b.answers.map(a => a.reader))].sort().map(r => {
+    const sub = b.answers.filter(a => a.reader === r);
+    return [r, {
+      answers: sub.length,
+      scored: sub.filter(a => a.outcome === 'scored').length,
+      gating_accuracy: accuracyFor(sub, b.judgments, 'gating'),
+      canonical_accuracy: accuracyFor(sub, b.judgments, 'descriptive'),
+    }];
+  })) : {};
   const bGating = b ? accuracyFor(b.answers, b.judgments, 'gating') : null;
   const f6Ok = g.f6Build?.ok === true;
   const gates = {
@@ -277,6 +301,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       canonical_accuracy: accuracyFor(g.answers, g.judgments, 'descriptive'),
       mean_input_tokens: meanTok(g.answers, a => a.provider_input_tokens ?? a.usage.input),
       mean_output_tokens: meanTok(g.answers, a => a.usage.output),
+      per_reader: gPerReader,
     },
     baseline_file_agent: b ? {
       answers: b.answers.length,
@@ -285,6 +310,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       canonical_accuracy: accuracyFor(b.answers, b.judgments, 'descriptive'),
       mean_input_tokens: meanTok(b.answers, a => a.provider_input_tokens ?? a.usage.input),
       mean_output_tokens: meanTok(b.answers, a => a.usage.output),
+      per_reader: bPerReader,
     } : null,
     gates,
     r139_verdict: reasons.length === 0 ? 'PASS' : 'FAIL',
@@ -386,11 +412,14 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
   const outDir = resolve(opts.out);
   mkdirSync(outDir, { recursive: true });
   const ledgerPath = join(outDir, 'stage0-ledger.sqlite');
-  initLedger({ ledgerPath, programCapUsd: plan.cap_usd, reason: `BN10-agent Stage-0 mechanical smoke (${opts.keyless ? 'keyless' : 'paid'})` });
+  if (!existsSync(ledgerPath)) {
+    initLedger({ ledgerPath, programCapUsd: plan.cap_usd, reason: `BN10-agent Stage-0 mechanical smoke (${opts.keyless ? 'keyless' : 'paid'})` });
+  }
   const lease = BudgetRun.open({ runner: 'bn10-agent-stage0', budgetUsd: plan.cap_usd, estimateUsd: plan.estimate_usd, ledgerPath, programCapUsd: plan.cap_usd });
   const runId = lease.runId;
   const allCells = [plan.gbrain_cell, ...(plan.baseline_cell ? [plan.baseline_cell] : [])];
-  const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(allCells.flatMap(c => c.arms)) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
+  // Raise extraction route cap to 8192 so gbrain's 2x truncation retry (4000 -> 8000 tokens in facts/extract.ts) is never refused.
+  const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, extraction: 8192, ...pinnedJudgeRouteCaps(allCells.flatMap(c => c.arms)) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
   const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'PARTICLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'VOYAGE_BASE_URL', 'PARTICLE_BASE_URL', 'GEMINI_OPENAI_BASE_URL', 'GOOGLE_GENERATIVE_AI_BASE_URL', 'GBRAIN_EVALS_QA_CACHE'];
   const savedEnv = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
   const origFetch = globalThis.fetch;
@@ -420,12 +449,18 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
       if (!opts.paidWindow) {
         throw decideError({ code: 'PAID_FLAGS_MISSING', message: '--paid requires --paid-window <unit> granted by GBEV-3', why: 'paid Stage-0 runs spend real provider credits and require an explicit granted window', fix: { next: 'ask_user', user_message: 'obtain PAID WINDOW GO from GBEV-3 before running --paid' } });
       }
-      proxyEnv = process.env;
+      // Clone process.env BEFORE runCell's metering() overwrites process.env keys with dummy proxy placeholders.
+      proxyEnv = { ...process.env };
+      if (!plan.includes_particle) {
+        delete proxyEnv.PARTICLE_API_KEY;
+        delete process.env.PARTICLE_API_KEY;
+      }
+      await fetchDataset(plan.dataset.benchmark, { only: new Set(plan.dataset.conversations) });
     }
     proxy = new MeteringProxy({
       hostname: '127.0.0.1', port: 0,
       ...(fake ? { upstream: keylessUpstream(fake.url) } : {}),
-      policy: { lease, env: proxyEnv, routeCaps, streaming: 'refuse' },
+      policy: { lease, env: proxyEnv, routeCaps, streaming: 'refuse', usageLog: join(outDir, 'usage.ndjson') },
     });
     proxy.start();
     const proxyUrl = `http://127.0.0.1:${proxy.port}`;

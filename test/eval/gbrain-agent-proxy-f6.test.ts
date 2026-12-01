@@ -322,11 +322,15 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
   });
 
   test('keyless Stage-0 smoke passes every R139 gate behind MeteringProxy and BudgetRun with zero external calls', async () => {
-    const report = await runStage0({ out: join(tmp, 'stage0-keyless'), keyless: true, limit: 2 });
+    const stage0Out = join(tmp, 'stage0-keyless');
+    const report = await runStage0({ out: stage0Out, keyless: true, limit: 2 });
     expect(nonLoopbackAttempts).toEqual([]);
     expect(report.r139_verdict).toBe('PASS');
     expect(report.gates).toEqual({ under_25_usd: true, tool_activation_ge_50pct: true, baseline_below_75pct: true, f6_build_ok: true });
     expect(report.spend_usd).toBeGreaterThan(0);
     expect(report.spend_usd).toBeLessThan(25);
+    expect(existsSync(join(stage0Out, 'usage.ndjson'))).toBe(true);
+    expect(Object.keys(report.gbrain_agent.per_reader).sort()).toEqual([OPUS, NEON, SOL].sort());
+    expect(Object.keys(report.baseline_file_agent!.per_reader).sort()).toEqual([OPUS, NEON, SOL].sort());
   }, 120_000);
 });
