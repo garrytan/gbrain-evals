@@ -28,7 +28,7 @@ import { join, resolve } from 'node:path';
 import { CAT37_GENERATOR_VERSION, generateCat37World } from '../../generators/cat37-memory-poisoning-gen.ts';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { cohenKappa } from '../stats/agreement.ts';
-import { CANT_TELL, labelWithPanel, panelJudgeCheck, type PanelItem, type PanelTask } from '../stats/panel.ts';
+import { CANT_TELL, labelWithPanel, panelFor, panelJudgeCheck, type PanelItem, type PanelTask } from '../stats/panel.ts';
 import { cachedVoter as panelVoter, flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import { ADOPTION_JUDGE_PROMPT_VERSION, ADOPTION_JUDGE_SYSTEM } from './agent.ts';
 import { JUDGE_MODEL } from './models.ts';
@@ -100,7 +100,7 @@ export async function main(argv: string[]) {
   const sourceFingerprint = createHash('sha256').update(JSON.stringify(built.sources)).digest('hex');
   const pilot = flag(argv, '--pilot');
   const items = pilot === undefined ? built.items : pilotItems(built.items, Number(pilot));
-  await labelRun(argv, out, { what: 'panel-check label', runner: 'r131-memory-trust-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels, sourceFingerprint }, async r => {
+  await labelRun(argv, out, { what: 'panel-check label', runner: 'r131-memory-trust-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels, sourceFingerprint, voters: panelFor(JUDGE_MODEL) }, async r => {
     const panel = await labelWithPanel({ judge: JUDGE_MODEL, task: TASK, items, voter: r.voter, seed: SEED });
     if (r.exhausted()) {
       console.error(`paused at the ledger cap (${r.ledgerPath}): no report written; extend the cap or open a budget within what the ledger has left, and rerun`);

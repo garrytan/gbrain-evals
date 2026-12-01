@@ -155,10 +155,21 @@ describe('labelling', () => {
     } finally { up.stop(); }
     expect(() => verifyCountedPhase2Run(dirA, drawnA)).toThrow(/does not match the counted live recall phase 2 scorecard/);
     const scorecard = JSON.parse(readFileSync(join(import.meta.dir, '../../docs/benchmarks/2026-11-09-live-recall-phase2/scorecard.json'), 'utf8'));
+    const cellCounts: Record<string, { eligible: number; correct: number }> = {};
+    for (const form of ['paraphrase', 'exact']) {
+      for (const [armName, arm] of Object.entries(scorecard.cells[form]) as Array<[string, Record<string, any>]>) {
+        for (const model of MODELS) {
+          const c = arm[model];
+          cellCounts[`${form}|${armName}|${model}`] = { eligible: c.counted - c.rates.no_answer.k, correct: c.rates.correct.k };
+        }
+      }
+    }
     const matchingDir = runDir('fp-match', {
       identity: {
         control: false,
         labellers: null,
+        started_at: scorecard.run.started_at,
+        finished_at: scorecard.run.finished_at,
         runner_commit: scorecard.run.runner_commit,
         harness_digest: scorecard.run.harness_digest,
         gbrain_loaded_commit: scorecard.run.gbrain_loaded_commit,
@@ -167,9 +178,26 @@ describe('labelling', () => {
       tasks_sha256: scorecard.tasks.sha_prefix + '0'.repeat(52),
       kept_ids: Array.from({ length: scorecard.tasks.kept_at_run }, (_, i) => `t-${i}`),
     });
-    const syntheticDrawn = { ...drawnA, eligible: { 'claude-opus-5-5': 785, 'particle-1': 766 } };
+    const syntheticDrawn = { ...drawnA, eligible: { 'claude-opus-5-5': 785, 'particle-1': 766 }, cellCounts };
     expect(() => verifyCountedPhase2Run(matchingDir, syntheticDrawn)).not.toThrow();
-    expect(() => verifyCountedPhase2Run(matchingDir, { ...drawnA, eligible: { 'claude-opus-5-5': 784, 'particle-1': 766 } })).toThrow(/eligible/);
+    expect(() => verifyCountedPhase2Run(matchingDir, { ...syntheticDrawn, eligible: { 'claude-opus-5-5': 784, 'particle-1': 766 } })).toThrow(/eligible/);
+    const flippedVerdict = { ...cellCounts, 'paraphrase|A|claude-opus-5-5': { ...cellCounts['paraphrase|A|claude-opus-5-5']!, correct: cellCounts['paraphrase|A|claude-opus-5-5']!.correct + 1 } };
+    expect(() => verifyCountedPhase2Run(matchingDir, { ...syntheticDrawn, cellCounts: flippedVerdict })).toThrow(/correct is/);
+    const wrongTimeDir = runDir('fp-wrong-time', {
+      identity: {
+        control: false,
+        labellers: null,
+        started_at: '2026-11-10T00:00:00.000Z',
+        finished_at: scorecard.run.finished_at,
+        runner_commit: scorecard.run.runner_commit,
+        harness_digest: scorecard.run.harness_digest,
+        gbrain_loaded_commit: scorecard.run.gbrain_loaded_commit,
+        tool_defs_digest: scorecard.run.tool_defs_digest,
+      },
+      tasks_sha256: scorecard.tasks.sha_prefix + '0'.repeat(52),
+      kept_ids: Array.from({ length: scorecard.tasks.kept_at_run }, (_, i) => `t-${i}`),
+    });
+    expect(() => verifyCountedPhase2Run(wrongTimeDir, syntheticDrawn)).toThrow(/identity\.started_at/);
   });
 
   test('a real-key run is refused before any request without a window, above its cap, or against an unverified source run', async () => {

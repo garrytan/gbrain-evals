@@ -52,9 +52,10 @@ capability and what changed between those commits and the pin.
   (no multi-turn agent loop), with Opus 5.5 reading both, 12.2 points ahead (95% interval 6.4 to 18.4), and a plain
   keyword ranker matched gbrain on reworded relationship questions. On LongMemEval each question carries its own
   history, so prompt caching across multiple questions on one history wasn't measured there; on the separate
-  synthetic changing-facts cost benchmark, prompt-cached multi-question full-context reads ran at the light profile
-  (a one-year history of about 104,000 tokens), while the heavy profile's one-year history (about 968,000 tokens)
-  didn't fit either reader's input limit ([cost and speed](docs/benchmarks/2026-11-24-cost-speed.md),
+  synthetic changing-facts cost benchmark, prompt-cached multi-question full-context reads were measured on synthetic
+  histories of about 181,000 tokens (20 questions per history) and scaled to the light profile's one-year history
+  (about 104,000 tokens), while the heavy profile's one-year history (about 968,000 tokens) didn't fit either reader's
+  input limit ([cost and speed](docs/benchmarks/2026-11-24-cost-speed.md),
   [light profile](docs/benchmarks/2026-11-24-cost-speed/table-primary-light.md)).
 
 Each row of the first table names the alternative a developer would use instead of gbrain, measured on the same tasks
@@ -263,9 +264,9 @@ behaviour, such as `forget` leaving nothing behind or a sync catching up, where 
    prompt cache bills it at the cached-input rate after the first read; that wasn't measured on LongMemEval
    ([corrections](docs/corrections.md#full-context-reads-and-openais-prompt-cache)), though the separate
    [cost and speed benchmark](docs/benchmarks/2026-11-24-cost-speed.md) did measure prompt-cached multi-question
-   full-context reads on synthetic changing-facts histories (20 questions per history, scaled to the
-   [light profile's](docs/benchmarks/2026-11-24-cost-speed/table-primary-light.md) one-year history of about 104,000
-   tokens; the heavy profile's one-year history of about 968,000 tokens didn't fit either reader's input limit).
+   full-context reads on synthetic changing-facts histories of about 181,000 tokens (20 questions per history), scaled
+   to the [light profile's](docs/benchmarks/2026-11-24-cost-speed/table-primary-light.md) one-year history of about
+   104,000 tokens (the heavy profile's one-year history of about 968,000 tokens didn't fit either reader's input limit).
 6. Measured on 2026-11-20 at gbrain v0.60.748.0, on 10 conversations and 199 questions
    ([results](docs/benchmarks/2026-11-19-beam10m-newest/results/README.md)). gpt-6.1-sol grades the Opus 5.5 and particle-1 answers, and Opus 5.5 grades
    GPT-6.2 Sol's. The file agent wasn't re-run, because it reads only the raw files and no gbrain change can move its
@@ -608,15 +609,17 @@ the same reranker 128 ([matched comparison](docs/benchmarks/2026-10-02-concept-v
 
 ## Known limits
 
-- Before v0.60.778.0, gbrain on its shipping defaults trailed plain files on hard company questions whose sources
-  disagree: 66 against 79 of 80 right at v0.60.742.0 (-16.25 points), as at earlier builds, `09d21554d` included (-11.25
-  on the same tasks) ([hard company questions, newest build](docs/benchmarks/2026-11-19-cat40-hard-newest.md);
+- On shipping defaults, gbrain trailed plain files on hard company questions whose sources disagree: 66 against 79 of
+  80 right at v0.60.742.0 (-16.25 points), as at earlier builds, `09d21554d` included (-11.25 on the same tasks)
+  ([hard company questions, newest build](docs/benchmarks/2026-11-19-cat40-hard-newest.md);
   [old-build control](docs/benchmarks/2026-11-19-cat40-hard-old-build-control.md)). Since v0.60.778.0,
   `search.long_page_unit=section` is on by default for non-conversation pages of 20,000 rendered characters or more
-  (`search.long_page_min_chars`), and turning it on wins most of a gap like it back on other worlds where the deciding
-  documents are long: on six unseen worlds at v0.60.775.0, Opus 5.5 answers 9.58 points more of these questions (+5.0 to
-  +14.58) with no harm on other questions, and its gap to files is +0.42 (-4.17 to +5.42), so that run can't tell level
-  from behind. GPT-6.2 Sol stays behind files even with section delivery on (-4.58, -8.75 to -0.83)
+  (`search.long_page_min_chars`), which helps where deciding documents are that long, though shipping defaults at the
+  pinned build (v0.60.787.0) are unmeasured and shorter governing documents (default sealed worlds run 8,700–9,900
+  characters) still get no section delivery. Turning section delivery on wins most of a gap like it back on other worlds
+  where the deciding documents are long: on six unseen worlds at v0.60.775.0, Opus 5.5 answers 9.58 points more of these
+  questions (+5.0 to +14.58) with no harm on other questions, and its gap to files is +0.42 (-4.17 to +5.42), so that
+  run can't tell level from behind. GPT-6.2 Sol stays behind files even with section delivery on (-4.58, -8.75 to -0.83)
   ([section delivery confirmation](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
 - A timeline read on a 1,000-page brain took about 0.075 ms at `77cf8e111` against 0.045 ms before gbrain's Foundations
   1 release (0.075 and 0.078 ms on the two hosts measured). It has not been measured at the pin. This and the next three
@@ -780,12 +783,14 @@ Garry Tan runs Y Combinator.
 ### 2026-12-01: Update section-delivery default, BEAM-10M whole-row label, and prompt-cache full-context note
 
 Known limits now notes that `search.long_page_unit=section` has been on by default since v0.60.778.0 for
-non-conversation pages of 20,000 rendered characters or more. The BEAM-10M `whole` row in the takeaways, first table,
-comparisons note and known limits is relabelled as gbrain's single-shot `query {}` retrieval (no multi-turn agent
-loop), with no score changes. The prompt-cache full-context note in the takeaways and footnote 5 now distinguishes
-LongMemEval (one question per history, unmeasured) from the separate changing-facts cost benchmark, which measured
-prompt-cached multi-question full-context reads at the light profile (a one-year history of about 104,000 tokens) and
-hit the input limit at the heavy profile (about 968,000 tokens).
+non-conversation pages of 20,000 rendered characters or more, while keeping shipping defaults at v0.60.787.0 marked
+unmeasured and noting that shorter governing documents still get no section delivery. The BEAM-10M `whole` row in the
+takeaways, first table, comparisons note and known limits is relabelled as gbrain's single-shot `query {}` retrieval
+(no multi-turn agent loop), with no score changes. The prompt-cache full-context note in the takeaways and footnote 5 now
+distinguishes LongMemEval (one question per history, unmeasured) from the separate changing-facts cost benchmark, which
+measured prompt-cached multi-question full-context reads on synthetic histories of about 181,000 tokens (20 questions per
+history) and scaled those costs to the light profile (about 104,000 tokens), while the heavy profile (about 968,000
+tokens) hit the input limit.
 
 ### 2026-11-30: Live recall judge check can't settle
 

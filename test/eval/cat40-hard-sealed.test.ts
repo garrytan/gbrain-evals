@@ -708,6 +708,10 @@ describe('sealed generator: long-page mode and pre-mint H4 document-length guard
     expect(wR3.version).toBe(SEALED_VERSION_V2_LONG);
     expect(hardWorldProblems(wR3)).toEqual([]);
     expect(() => checkHardWorld(wR3, 'sealed-long-r3')).not.toThrow();
+    const wCustom = generateSealedWorld(101, DEFAULT_HARD_KNOBS, 'v1', { longPageMinChars: 24_000, requireH4LongPages: { minChars: 24_000, minCount: 5 } });
+    expect(wCustom.version).toBe('hard-sealed-long-24000');
+    expect(() => checkHardWorld(wCustom, 'sealed-long-custom')).not.toThrow();
+    expect(() => checkHardWorld({ ...wCustom, docs: wCustom.docs.map((d, i) => (i === 0 ? { ...d, body: d.body + 'x' } : d)) }, 'sealed-long-custom-bad')).toThrow(/HARD_WORLD_MISMATCH/);
     checkResolvable(wR3);
     checkOracle(wR3);
     expect(() => assertH4LongPages(wR3, { minCount: 21 })).toThrow(/H4 long-page pre-mint guard failed/i);

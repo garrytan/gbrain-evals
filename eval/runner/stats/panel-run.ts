@@ -48,6 +48,11 @@ export function route(member: PanelMember, prompt: string, upstream: string | nu
   throw new Error(`no route for panel member ${member.model}`);
 }
 
+/** Verifies every seated panel voter has a configured provider route before any ledger or API call. */
+export function assertPanelRoutes(voters: readonly PanelMember[], upstream: string | null, env: Record<string, string | undefined> = process.env): void {
+  for (const member of voters) route(member, '', upstream, env);
+}
+
 interface VoteLine { key: string; model: string; item: string; prompt_sha256?: string; config?: string; source?: string; text: string | null; error: string | null; usage: unknown }
 
 /** The request settings a vote is made under: the endpoint path and the body without the prompt. */
@@ -77,14 +82,20 @@ export function cachedVoter(outDir: string, upstream: string | null, labels: rea
   const votesPath = join(outDir, upstream === null ? 'votes.jsonl' : 'votes.keyless.jsonl');
   const done = new Map<string, VoteLine>();
   const raw = existsSync(votesPath) ? readFileSync(votesPath) : Buffer.alloc(0);
-  const whole = raw.lastIndexOf(0x0a) + 1;
-  if (whole < raw.length) {
-    console.error(`${votesPath}: cutting off a final line left short by an interrupted write`);
-    truncateSync(votesPath, whole);
+  let textToParse: string;
+  if (options.allowLegacyPromptKey) {
+    textToParse = raw.toString('utf8');
+  } else {
+    const whole = raw.lastIndexOf(0x0a) + 1;
+    if (whole < raw.length) {
+      console.error(`${votesPath}: cutting off a final line left short by an interrupted write`);
+      truncateSync(votesPath, whole);
+    }
+    textToParse = raw.subarray(0, whole).toString('utf8');
   }
   const configs = new Map<string, string>();
   const configFor = (model: string) => configs.get(model) ?? configs.set(model, routeConfig(route({ model, family: familyOf(model) }, '', upstream))).get(model)!;
-  for (const line of raw.subarray(0, whole).toString('utf8').split('\n').filter(Boolean)) {
+  for (const line of textToParse.split('\n').filter(Boolean)) {
     const v = JSON.parse(line) as VoteLine;
     if (v.config !== configFor(v.model)) throw new Error(`${votesPath} holds a ${v.model} vote made under ${v.config === undefined ? 'unrecorded' : 'other'} request settings; label into a fresh --out`);
     const isV2 = Boolean(v.prompt_sha256 && v.item && v.key === `${v.model}:${v.config}:${v.item}:${v.prompt_sha256}`);
@@ -163,7 +174,7 @@ export interface LabelRun {
 export async function labelRun(
   argv: readonly string[],
   out: string,
-  o: { what: string; runner: string; preregistration: string; root: string; labels: readonly string[]; sourceFingerprint: string; verifySource?: (ctx: { upstream: string | null }) => void },
+  o: { what: string; runner: string; preregistration: string; root: string; labels: readonly string[]; sourceFingerprint: string; voters?: readonly PanelMember[]; verifySource?: (ctx: { upstream: string | null }) => void },
   body: (r: LabelRun) => Promise<void>,
 ): Promise<void> {
   const upstream = flag(argv, '--keyless-upstream') ?? null;
@@ -172,6 +183,7 @@ export async function labelRun(
   const budgetUsd = Number(flag(argv, '--budget-usd'));
   if (!ledgerPath || !(budgetUsd > 0)) throw new Error(`${o.what} needs --budget-ledger <file> and --budget-usd <n>`);
   if (!/^[0-9a-f]{64}$/.test(o.sourceFingerprint)) throw new Error(`${o.what}: sourceFingerprint must be a 64-hex sha256 digest`);
+  if (o.voters) assertPanelRoutes(o.voters, upstream);
   const ledgerExists = existsSync(ledgerPaths(ledgerPath).ledger);
   const preflightCap = ledgerExists ? ledgerCaps(ledgerPath, undefined)[0] : { label: "the ledger's program cap", usd: budgetUsd };
   const window = requireRs1Window(argv, { what: o.what, keyless: upstream !== null, caps: () => [{ label: 'the run budget', usd: budgetUsd }, preflightCap] });

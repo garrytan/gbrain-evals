@@ -540,14 +540,90 @@ describe('a fetch wrapper installed before the guard', () => {
     expect(read(path).entries.map(e => e.status)).toEqual(['charged-reservation', 'charged-reservation']);
   });
 
-  test('BudgetRun.open with programCapMaxUsd refuses any mid-run ledger cap raise above the pinned cap (GST-4348)', () => {
+  test('BudgetRun.open with programCapMaxUsd refuses any mid-run ledger cap raise on both opener and joined workers (GST-4348)', () => {
     const path = freshPath();
     initLedger({ ledgerPath: path, programCapUsd: 100 });
-    const run = BudgetRun.open({ runner: 'test', budgetUsd: 10, programCapUsd: 100, programCapMaxUsd: 100, ledgerPath: path });
-    const first = run.reserve(1, 'ok');
-    run.settle(first, { usd: 0.5, input_tokens: 10, output_tokens: 5 });
+    const opener = BudgetRun.open({ runner: 'test', budgetUsd: 10, programCapUsd: 100, programCapMaxUsd: 100, ledgerPath: path });
+    const worker = BudgetRun.join({ runId: opener.runId, ledgerPath: path });
+    const first = worker.reserve(1, 'ok');
+    worker.settle(first, { usd: 0.5, input_tokens: 10, output_tokens: 5 });
     setProgramCap({ ledgerPath: path, programCapUsd: 500, reason: 'test mid-run cap raise' });
-    expect(() => run.reserve(1, 'after-raise')).toThrow(/program cap rose/i);
+    expect(() => opener.reserve(1, 'after-raise-opener')).toThrow(/program cap rose/i);
+    expect(() => worker.reserve(1, 'after-raise-worker')).toThrow(/program cap rose/i);
+    expect(() => BudgetRun.join({ runId: opener.runId, ledgerPath: path })).toThrow(/above this campaign's limit/i);
+  });
+
+  test('a pre-installed wrapper throwing synchronously settles the reservation or allowance instead of leaking reserved (GST-4348)', async () => {
+    const path = ledgerPath();
+    const prev = globalThis.fetch;
+    globalThis.fetch = Object.assign(() => {
+      throw new Error('sync wrapper validation boom');
+    }, { preconnect: prev.preconnect }) as typeof fetch;
+    const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path });
+    const guard = installPaidRequestGuard(run);
+    const allowance = run.allowance(0.5, 'sync-allow');
+    try {
+      await expect(send('https://api.anthropic.com/v1/messages', anthropicBody)).rejects.toThrow('sync wrapper validation boom');
+      await expect(allowance.run(() => send('https://api.anthropic.com/v1/messages', anthropicBody))).rejects.toThrow('sync wrapper validation boom');
+      allowance.close();
+    } finally { guard.uninstall(); globalThis.fetch = prev; }
+    const entries = read(path).entries;
+    expect(entries.some(e => e.status === 'reserved')).toBe(false);
+    expect(entries.map(e => e.status)).toEqual(['reconciled', 'charged-reservation']);
+  });
+
+  test('a retry through a pre-installed wrapper inside an allowance books each attempt once, and a rebuilt nested Response settles the outer reservation at $0 (GST-4348)', async () => {
+    const path = ledgerPath();
+    let baseCalls = 0;
+    const prev = globalThis.fetch;
+    const onePrice = priceRequest('https://api.anthropic.com/v1/messages', anthropicBody)!;
+    const oneReserve = reservationUsd(onePrice);
+    const oneActual = usageCost(onePrice, { usage: { input_tokens: 100, output_tokens: 10 } })!.usd;
+    ledgerTestHooks.baseFetch = (async () => {
+      baseCalls++;
+      if (baseCalls === 1) return new Response('busy', { status: 503 });
+      return Response.json({ id: 'm2', usage: { input_tokens: 100, output_tokens: 10 } });
+    }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const first = await prev(input, init);
+      if (first.status === 503) {
+        const retried = await prev(input, { ...init });
+        return new Response(await retried.text(), { status: retried.status, headers: retried.headers });
+      }
+      return first;
+    }, { preconnect: prev.preconnect }) as typeof fetch;
+    const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path });
+    const guard = installPaidRequestGuard(run);
+    const allowance = run.allowance(0.5, 'retry-allow');
+    try {
+      const res = await allowance.run(() => send('https://api.anthropic.com/v1/messages', anthropicBody));
+      expect(await res.json()).toEqual({ id: 'm2', usage: { input_tokens: 100, output_tokens: 10 } });
+      allowance.close();
+    } finally { guard.uninstall(); globalThis.fetch = prev; ledgerTestHooks.baseFetch = undefined; }
+    expect(baseCalls).toBe(2);
+    const entries = read(path).entries;
+    expect(entries).toHaveLength(1);
+    expect(entries[0].status).toBe('reconciled');
+    expect(entries[0].actual_usd).toBeCloseTo(oneReserve + oneActual, 10);
+    expect(entries[0].input_tokens).toBe(100);
+    expect(entries[0].output_tokens).toBe(10);
+
+    // Wrapper that dispatches with a fresh init without using the original init (ctx.sent === false) and rebuilds Response: outer settles at $0, inner settles actual usage.
+    const path2 = ledgerPath();
+    const prev2 = globalThis.fetch;
+    ledgerTestHooks.baseFetch = (async () => Response.json({ id: 'm3', usage: { input_tokens: 100, output_tokens: 10 } })) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const inner = await prev2(input, { ...init });
+      return new Response(await inner.text(), { status: inner.status, headers: inner.headers });
+    }, { preconnect: prev2.preconnect }) as typeof fetch;
+    const run2 = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path2 });
+    const guard2 = installPaidRequestGuard(run2);
+    try {
+      const res = await send('https://api.anthropic.com/v1/messages', anthropicBody);
+      expect(await res.json()).toEqual({ id: 'm3', usage: { input_tokens: 100, output_tokens: 10 } });
+    } finally { guard2.uninstall(); globalThis.fetch = prev2; ledgerTestHooks.baseFetch = undefined; }
+    const entries2 = read(path2).entries;
+    expect(entries2.map(e => [e.status, e.actual_usd])).toEqual([['reconciled', 0], ['reconciled', oneActual]]);
   });
 });
 

@@ -112,11 +112,20 @@ export const HARD_WORLD_GENERATORS: Record<string, (seed: number, knobs: HardWor
   'hard-sealed-v2-long': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars: LONG_PAGE_MIN_CHARS }),
 };
 
+/** Resolve the regenerator for a Hard world version, including custom long-page thresholds (`hard-sealed[-v2]-long-<n>`). */
+export function hardWorldGenerator(version: string): ((seed: number, knobs: HardWorld['knobs'], scale: 'v1' | 'large') => HardWorld) | undefined {
+  if (HARD_WORLD_GENERATORS[version]) return HARD_WORLD_GENERATORS[version];
+  const m = /^hard-sealed(?:-v2)?-long-([1-9]\d*)$/.exec(version);
+  if (!m) return undefined;
+  const longPageMinChars = Number(m[1]);
+  return (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars });
+}
+
 /** Validate a Hard world and check it against its generator. */
 export function checkHardWorld(world: HardWorld, worldPath: string): void {
   const problems = hardWorldProblems(world);
   if (problems.length) throw new HardStop('HARD_WORLD_INVALID', `${worldPath}: ${problems.length} problems: ${problems.join('; ')}`, 'regenerate the world with its generator; never edit a world by hand');
-  const regen = HARD_WORLD_GENERATORS[world.version];
+  const regen = hardWorldGenerator(world.version);
   if (!regen) throw new HardStop('HARD_WORLD_MISMATCH', `${worldPath} has version ${world.version}, which no registered generator writes`, 'register its generator in HARD_WORLD_GENERATORS (eval/runner/cat40/hard.ts), as WORLD_SCHEMA.md describes');
   const fresh = regen(world.seed, world.knobs, world.scale ?? 'v1');
   if (hardWorldDigest(fresh) !== hardWorldDigest(world)) {

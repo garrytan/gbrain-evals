@@ -291,7 +291,7 @@ const SCHEMA = `
 CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE caps (seq INTEGER PRIMARY KEY AUTOINCREMENT, program_cap_usd REAL NOT NULL, kind TEXT NOT NULL, reason TEXT, by TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, runner TEXT NOT NULL, budget_usd REAL NOT NULL, estimate_usd REAL, started_at TEXT NOT NULL, finished_at TEXT,
-  committed_usd REAL NOT NULL DEFAULT 0, overshoot_usd REAL NOT NULL DEFAULT 0);
+  committed_usd REAL NOT NULL DEFAULT 0, overshoot_usd REAL NOT NULL DEFAULT 0, program_cap_max_usd REAL);
 CREATE TABLE entries (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL, description TEXT NOT NULL,
   reserved_usd REAL NOT NULL, actual_usd REAL, status TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
   created_at TEXT NOT NULL, settled_at TEXT, participant TEXT, legacy INTEGER NOT NULL DEFAULT 0);
@@ -340,7 +340,11 @@ function connect(ledger: string): Conn {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA synchronous = FULL');
   } catch (error) { throw unreadable(ledger, (error as Error).message); }
-  try { checkFormat(db, ledger); } catch (error) { db.close(); throw error; }
+  try {
+    checkFormat(db, ledger);
+    const runCols = db.query('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
+    if (!runCols.some(c => c.name === 'program_cap_max_usd')) db.exec('ALTER TABLE runs ADD COLUMN program_cap_max_usd REAL');
+  } catch (error) { db.close(); throw error; }
   const conn = { db, dev: st.dev, ino: st.ino };
   conns.set(ledger, conn);
   return conn;
@@ -848,11 +852,14 @@ export class BudgetRun {
     const paths = ledgerPaths(options.ledgerPath ?? DEFAULT_LEDGER_PATH);
     ensureLedger(paths, { migrateCapUsd: options.programCapUsd ?? options.programCapMaxUsd ?? DEFAULT_PROGRAM_CAP_USD, create: null, log: options.log });
     const { db } = connect(paths.ledger);
-    checkCap(db, paths.ledger, options);
-    const run = db.query(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`).get(options.runId) as LedgerRun | null;
+    const run = db.query(`SELECT ${RUN_COLUMNS}, program_cap_max_usd FROM runs WHERE run_id = ?`).get(options.runId) as (LedgerRun & { program_cap_max_usd: number | null }) | null;
     if (!run) throw new BudgetExceededError(`no budget run ${options.runId} in ${paths.ledger}`);
     if (run.finished_at !== null) throw new BudgetExceededError(`budget run ${options.runId} already finished`);
-    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, options.programCapMaxUsd ?? null);
+    const capMax = run.program_cap_max_usd !== null && options.programCapMaxUsd != null
+      ? Math.min(run.program_cap_max_usd, options.programCapMaxUsd)
+      : (run.program_cap_max_usd ?? options.programCapMaxUsd ?? null);
+    checkCap(db, paths.ledger, { ...options, programCapMaxUsd: capMax });
+    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, capMax);
   }
 
   /**
@@ -881,7 +888,7 @@ export class BudgetRun {
       if (options.budgetUsd > remaining + 1e-9) {
         throw new BudgetExceededError(`run budget $${options.budgetUsd.toFixed(2)} exceeds the $${remaining.toFixed(2)} left of the $${cap.toFixed(2)} program cap (${paths.ledger})`);
       }
-      db.query(`INSERT INTO runs (${RUN_COLUMNS}) VALUES (?, ?, ?, ?, ?, NULL)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now());
+      db.query(`INSERT INTO runs (${RUN_COLUMNS}, program_cap_max_usd) VALUES (?, ?, ?, ?, ?, NULL, ?)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now(), options.programCapMaxUsd ?? null);
     });
     return new BudgetRun(runId, options.budgetUsd, paths.ledger, null, options.programCapMaxUsd ?? null);
   }
@@ -956,12 +963,15 @@ export class BudgetRun {
     if (!Number.isFinite(usd) || usd < 0) throw new BudgetExceededError(`cannot reserve a non-finite or negative cost for ${description}`);
     const id = randomUUID();
     write(this.ledgerPath, description, db => {
-      const run = db.query('SELECT budget_usd, committed_usd, finished_at FROM runs WHERE run_id = ?').get(this.runId) as { budget_usd: number; committed_usd: number; finished_at: string | null } | null;
+      const run = db.query('SELECT budget_usd, committed_usd, finished_at, program_cap_max_usd FROM runs WHERE run_id = ?').get(this.runId) as { budget_usd: number; committed_usd: number; finished_at: string | null; program_cap_max_usd: number | null } | null;
       if (!run) throw new BudgetExceededError(`${description}: budget run ${this.runId} is not in ${this.ledgerPath}`);
       if (run.finished_at !== null) throw new BudgetExceededError(`${description}: budget run ${this.runId} already finished`);
       const cap = currentCap(db);
-      if (this.programCapMaxUsd !== null && cap > this.programCapMaxUsd + 1e-9) {
-        throw new BudgetExceededError(`${description}: the ledger ${this.ledgerPath} program cap rose to $${cap.toFixed(2)}, above this run's limit of $${this.programCapMaxUsd.toFixed(2)}`);
+      const capLimit = this.programCapMaxUsd !== null && run.program_cap_max_usd !== null
+        ? Math.min(this.programCapMaxUsd, run.program_cap_max_usd)
+        : (this.programCapMaxUsd ?? run.program_cap_max_usd);
+      if (capLimit !== null && cap > capLimit + 1e-9) {
+        throw new BudgetExceededError(`${description}: the ledger ${this.ledgerPath} program cap rose to $${cap.toFixed(2)}, above this run's limit of $${capLimit.toFixed(2)}`);
       }
       const programCommitted = programRow(db).committed_usd;
       ledgerTestHooks.afterCapCheck?.();
@@ -1728,12 +1738,15 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
         if (allowance.budget !== run) throw new BudgetExceededError(`allowance ${allowance.description} belongs to another budget run`);
         const held = reservationUsd(price);
         allowance.hold(held, `${price.provider}:${price.model} ${price.kind}`);
-        const { ctx, promise } = dispatch(input, direct, nested);
+        let ctx: ReturnType<typeof dispatch>['ctx'];
         let res: Response;
-        try { res = await promise; }
-        catch (error) { allowance.charge(held, null); throw error; }
+        try {
+          const sent = dispatch(input, direct, nested);
+          ctx = sent.ctx;
+          res = await sent.promise;
+        } catch (error) { allowance.charge(held, null); throw error; }
         if (alreadySettled(ctx, res)) {
-          if (!ctx?.sent && settledByGuard.has(res)) { allowance.charge(held, { usd: 0, input_tokens: 0, output_tokens: 0 }); return res; }
+          if (!ctx?.sent && (settledByGuard.has(res) || ctx?.nestedPaid)) { allowance.charge(held, { usd: 0, input_tokens: 0, output_tokens: 0 }); return res; }
           let firstCost: Awaited<ReturnType<typeof measure>> = null;
           if (ctx?.firstResponse) {
             try { firstCost = await measure(price, ctx.firstResponse); }
@@ -1754,12 +1767,15 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
       if (error instanceof BudgetExceededError) state.exhausted = true;
       throw error;
     }
-    const { ctx, promise } = dispatch(input, direct, nested);
+    let ctx: ReturnType<typeof dispatch>['ctx'];
     let response: Response;
-    try { response = await promise; }
-    catch (error) { run.settle(id, null); throw error; }
+    try {
+      const sent = dispatch(input, direct, nested);
+      ctx = sent.ctx;
+      response = await sent.promise;
+    } catch (error) { run.settle(id, null); throw error; }
     if (alreadySettled(ctx, response)) {
-      if (!ctx?.sent && settledByGuard.has(response)) { run.settle(id, { usd: 0, input_tokens: 0, output_tokens: 0 }); return response; }
+      if (!ctx?.sent && (settledByGuard.has(response) || ctx?.nestedPaid)) { run.settle(id, { usd: 0, input_tokens: 0, output_tokens: 0 }); return response; }
       let firstCost: Awaited<ReturnType<typeof measure>> = null;
       if (ctx?.firstResponse) {
         try { firstCost = await measure(price, ctx.firstResponse); }

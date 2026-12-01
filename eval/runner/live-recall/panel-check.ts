@@ -27,7 +27,7 @@ import { join, resolve } from 'node:path';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, labelWithPanel, panelJudgeCheck, type PanelItem, type PanelTask } from '../stats/panel.ts';
+import { CANT_TELL, labelWithPanel, panelFor, panelJudgeCheck, type PanelItem, type PanelTask } from '../stats/panel.ts';
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import type { AnswerRecord, JudgeRecord, Task } from './task-arms.ts';
 import { judgeFor } from './task-judge.ts';
@@ -66,10 +66,15 @@ export function reference(gold: Task['gold_answer']): string {
     ...(gold.acceptable_variants?.length ? ['', 'Acceptable variants of the reference answer:', ...gold.acceptable_variants.map(v => `- ${v}`)] : [])].join('\n');
 }
 
-export interface Drawn { items: PanelItem[]; verdicts: Array<{ id: string; label: string; model: string }>; eligible: Record<string, number> }
+export interface Drawn {
+  items: PanelItem[];
+  verdicts: Array<{ id: string; label: string; model: string }>;
+  eligible: Record<string, number>;
+  cellCounts: Record<string, { eligible: number; correct: number }>;
+}
 
-/** The seeded draw: PER_MODEL answered episodes per model whose counted Astra judgement is ok and newer than the answer. */
-export function drawItems(dir: string): Drawn {
+/** The seeded draw: perModel (default PER_MODEL) answered episodes per model whose counted Astra judgement is ok and newer than the answer. */
+export function drawItems(dir: string, perModel = PER_MODEL): Drawn {
   const tasks = new Map(runTasksOf(readRun(dir)).map(t => [t.id, t]));
   const answers = new Map<string, AnswerRecord>(), judges = new Map<string, JudgeRecord>();
   for (const r of loadRecords(paths(dir).records).records) {
@@ -77,6 +82,7 @@ export function drawItems(dir: string): Drawn {
     else if (r.kind === 'judge') judges.set(r.key, r);
   }
   const items: PanelItem[] = [], verdicts: Drawn['verdicts'] = [], eligible: Record<string, number> = {};
+  const cellCounts: Record<string, { eligible: number; correct: number }> = {};
   for (const model of MODELS) {
     if (judgeFor(model) !== JUDGE) throw new Error(`${model}'s counted judge is ${judgeFor(model)}, not ${JUDGE}`);
     const pool = [...answers.values()].filter(a => {
@@ -84,17 +90,23 @@ export function drawItems(dir: string): Drawn {
       return a.model === model && a.status === 'answered' && tasks.has(a.task) && j?.judge === JUDGE && j.status === 'ok' && j.derived !== null && j.at >= a.at;
     }).sort((a, b) => (a.key < b.key ? -1 : 1));
     eligible[model] = pool.length;
-    if (pool.length < PER_MODEL) throw new Error(`${model} has ${pool.length} eligible answers; the draw needs ${PER_MODEL}`);
+    for (const a of pool) {
+      const key = `${a.form}|${a.arm}|${a.model}`;
+      const c = (cellCounts[key] ??= { eligible: 0, correct: 0 });
+      c.eligible++;
+      if (judges.get(a.key)!.derived!.correct) c.correct++;
+    }
+    if (pool.length < perModel) throw new Error(`${model} has ${pool.length} eligible answers; the draw needs ${perModel}`);
     const rng = seededRandom(SEED);
     for (let i = pool.length - 1; i > 0; i--) { const k = Math.floor(rng() * (i + 1)); [pool[i], pool[k]] = [pool[k]!, pool[i]!]; }
-    for (const a of pool.slice(0, PER_MODEL)) {
+    for (const a of pool.slice(0, perModel)) {
       const task = tasks.get(a.task)!;
       const id = createHash('sha256').update(a.key).digest('hex').slice(0, 16);
       items.push({ id, question: task.forms[a.form], reference: reference(task.gold_answer), answer: stripSlugs(a.answer, [...a.cited, ...a.slugs_seen]) || '(empty)' });
       verdicts.push({ id, label: judges.get(a.key)!.derived!.correct ? 'correct' : 'not_correct', model });
     }
   }
-  return { items, verdicts, eligible };
+  return { items, verdicts, eligible, cellCounts };
 }
 
 /** SHA-256 fingerprint of a live-recall source run directory's run.json and records.local.jsonl. */
@@ -107,23 +119,24 @@ export function fingerprintSourceRun(dir: string): string {
 }
 
 interface Phase2Scorecard {
-  run: { runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown };
+  run: { started_at: string; finished_at: string | null; runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown };
   tasks: { sha_prefix: string; kept_at_run: number };
-  cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number } } }>>>;
+  cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number }; correct: { k: number } } }>>>;
 }
 
 /**
- * Verifies `--run` is the counted live-recall phase 2 run named in the published scorecard: identity hashes, task
- * prefix and kept task count, non-control non-labeller mode, and eligible answered-and-judged episode counts per model.
+ * Verifies `--run` is the counted live-recall phase 2 run named in the published scorecard: run timestamps, identity
+ * hashes, task prefix and kept task count, non-control non-labeller mode, and per-cell eligible and Astra-correct
+ * counts across every form, arm and model.
  */
-export function verifyCountedPhase2Run(dir: string, drawn: Pick<Drawn, 'eligible'>, scorecardPath = join(ROOT, COUNTED_SCORECARD)): void {
+export function verifyCountedPhase2Run(dir: string, drawn: Pick<Drawn, 'eligible' | 'cellCounts'>, scorecardPath = join(ROOT, COUNTED_SCORECARD)): void {
   const run = readRun(dir);
   const sc = JSON.parse(readFileSync(scorecardPath, 'utf8')) as Phase2Scorecard;
   const id = (run.identity ?? {}) as Record<string, unknown>;
   const problems: string[] = [];
   if (id.control !== false) problems.push(`identity.control is ${JSON.stringify(id.control)}, expected false`);
   if (id.labellers !== null) problems.push(`identity.labellers is ${JSON.stringify(id.labellers)}, expected null`);
-  for (const field of ['runner_commit', 'harness_digest', 'gbrain_loaded_commit', 'tool_defs_digest'] as const) {
+  for (const field of ['started_at', 'finished_at', 'runner_commit', 'harness_digest', 'gbrain_loaded_commit', 'tool_defs_digest'] as const) {
     if (id[field] !== sc.run[field]) problems.push(`identity.${field} is ${JSON.stringify(id[field])}, expected ${JSON.stringify(sc.run[field])}`);
   }
   if (typeof run.tasks_sha256 !== 'string' || !run.tasks_sha256.startsWith(sc.tasks.sha_prefix)) {
@@ -134,9 +147,16 @@ export function verifyCountedPhase2Run(dir: string, drawn: Pick<Drawn, 'eligible
   }
   const expectedEligible: Record<string, number> = {};
   for (const form of ['paraphrase', 'exact']) {
-    for (const arm of Object.values(sc.cells[form] ?? {})) {
-      for (const [model, cell] of Object.entries(arm)) {
-        expectedEligible[model] = (expectedEligible[model] ?? 0) + (cell.counted - cell.rates.no_answer.k);
+    for (const [armName, arm] of Object.entries(sc.cells[form] ?? {})) {
+      for (const model of MODELS) {
+        const cell = arm[model];
+        if (!cell) continue;
+        const wantEligible = cell.counted - cell.rates.no_answer.k;
+        const wantCorrect = cell.rates.correct.k;
+        expectedEligible[model] = (expectedEligible[model] ?? 0) + wantEligible;
+        const got = drawn.cellCounts[`${form}|${armName}|${model}`] ?? { eligible: 0, correct: 0 };
+        if (got.eligible !== wantEligible) problems.push(`cell ${form}/${armName}/${model} eligible is ${got.eligible}, expected ${wantEligible}`);
+        if (got.correct !== wantCorrect) problems.push(`cell ${form}/${armName}/${model} correct is ${got.correct}, expected ${wantCorrect}`);
       }
     }
   }
@@ -175,7 +195,7 @@ export async function main(argv: string[]) {
   const items = pilot === undefined ? drawn.items : pilotItems(drawn.items, Number(pilot));
   await labelRun(argv, out, {
     what: 'live recall panel-check label', runner: 'r131-live-recall-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels,
-    sourceFingerprint, verifySource: ({ upstream }) => { if (upstream === null) verifyCountedPhase2Run(dir, drawn); },
+    sourceFingerprint, voters: panelFor(PANEL_JUDGE), verifySource: ({ upstream }) => { if (upstream === null) verifyCountedPhase2Run(dir, drawn); },
   }, async r => {
     local(join(out, `items${r.suffix}.local.json`), drawn.items);
     const panel = await labelWithPanel({ judge: PANEL_JUDGE, task: TASK, items, voter: r.voter, seed: SEED });

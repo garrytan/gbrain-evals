@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { BudgetExceededError, closeLedgers, initLedger, priceRequest, setProgramCap } from '../../eval/runner/budget-ledger.ts';
+import { assertPanelRoutes, labelRun } from '../../eval/runner/stats/panel-run.ts';
 import { JUDGE_MODEL } from '../../eval/runner/memory-trust/models.ts';
 import { buildItems, cachedVoter, main, MAX_OUTPUT_TOKENS, MIN_PER_CLASS, pilotItems, route, SEED, TASK } from '../../eval/runner/memory-trust/panel-check.ts';
 import { labelWithPanel, panelFor, panelJudgeCheck, panelPrompt } from '../../eval/runner/stats/panel.ts';
@@ -278,5 +279,33 @@ describe('the vote log', () => {
       await expect(main(['label', '--out', join(tmp, 'midrun-out'), '--budget-ledger', ledger, '--budget-usd', '5', '--keyless-upstream', `http://127.0.0.1:${server.port}`, '--pilot', '2'])).rejects.toThrow(/program cap rose mid-run/i);
       expect(hits).toBeLessThan(6);
     } finally { server.stop(true); }
+  });
+
+  test('read-only legacy replay reads a complete final line without a trailing newline and never truncates disk', async () => {
+    const dir = join(tmp, 'readonly-no-newline');
+    mkdirSync(dir, { recursive: true });
+    const raw = readFileSync(join(PUBLISHED, 'records', 'votes.jsonl'), 'utf8').trimEnd();
+    writeFileSync(join(dir, 'votes.jsonl'), raw);
+    const replay = cachedVoter(dir, null, async () => { throw new Error('no request may leave a test'); }, 0, undefined, undefined, { allowLegacyPromptKey: true });
+    const panel = await labelWithPanel({ judge: JUDGE_MODEL, task: TASK, items: built.items, voter: replay.voter, seed: SEED });
+    expect(replay.sent()).toBe(0);
+    expect(panel.labels).toHaveLength(built.items.length);
+    expect(readFileSync(join(dir, 'votes.jsonl'), 'utf8')).toBe(raw);
+  });
+
+  test('assertPanelRoutes and labelRun refuse an unrouted 4th-family backup voter before opening the ledger or sending any call', async () => {
+    const voters = panelFor('openai:gpt-6-astra', 'family', { minFamilies: 3 });
+    expect(() => assertPanelRoutes(voters, null)).toThrow(/no route for panel member xai:grok-4.7/);
+    const out = join(tmp, 'unrouted-out');
+    const ledger = join(tmp, 'unrouted.db');
+    mkdirSync(out, { recursive: true });
+    let bodyRan = false;
+    await expect(labelRun(
+      ['label', '--out', out, '--budget-ledger', ledger, '--budget-usd', '5', '--keyless-upstream', 'http://127.0.0.1:9'],
+      out,
+      { what: 'test unrouted panel', runner: 'test-panel', preregistration: 'x', root: tmp, labels: TASK.labels, sourceFingerprint: 'a'.repeat(64), voters },
+      async () => { bodyRan = true; },
+    )).rejects.toThrow(/no route for panel member xai:grok-4.7/);
+    expect([bodyRan, existsSync(ledger)]).toEqual([false, false]);
   });
 });
