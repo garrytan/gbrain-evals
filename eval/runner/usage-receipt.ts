@@ -172,6 +172,8 @@ export function normalizeUsage(source: UsageSource, raw: unknown): NormalizedUsa
     return { convention: 'gbrain-think', input_total: input ?? 0, input_uncached: null, cache_read: null, cache_write: null, output_total: output ?? 0, reasoning: null };
   }
   const chat = u.prompt_tokens !== undefined || u.completion_tokens !== undefined;
+  const responses = u.input_tokens !== undefined || u.output_tokens !== undefined;
+  if (!chat && !responses) return null;
   const total = num(chat ? u.prompt_tokens : u.input_tokens) ?? 0;
   const inDetails = obj(chat ? u.prompt_tokens_details : u.input_tokens_details);
   const outDetails = obj(chat ? u.completion_tokens_details : u.output_tokens_details);

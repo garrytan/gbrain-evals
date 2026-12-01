@@ -236,7 +236,8 @@ function responseFields(provider: MeteredProvider, decoded: unknown): Pick<Reque
   const response = Array.isArray(decoded) ? Object.assign({}, ...decoded.map(obj)) : decoded;
   const r = obj(response);
   const model = typeof r.model === 'string' ? r.model : typeof r.modelVersion === 'string' ? r.modelVersion : null;
-  const reasoning = provider === 'gemini' ? num(obj(r.usageMetadata).thoughtsTokenCount)
+  const reasoning = provider === 'gemini'
+    ? (r.usageMetadata ? num(obj(r.usageMetadata).thoughtsTokenCount) : normalizeUsage('openai', r.usage)?.reasoning ?? null)
     : provider === 'voyage' ? null
     : normalizeUsage(provider === 'anthropic' ? 'anthropic' : 'openai', r.usage)?.reasoning ?? null;
   return { response_model: model, reasoning_tokens: reasoning, response_meta: responseMeta(response ?? null) };

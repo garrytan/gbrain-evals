@@ -182,6 +182,8 @@ describe('Gemini in the freshness check', () => {
     const r = assess(['gemini:gemini-4-neon'], [...listed, m('gemini', 'gemini-4.5-neon')], id => chatPrice(id) !== undefined);
     expect(r.blocking).toEqual([]);
     expect(r.warnings).toEqual([expect.stringContaining('newer gemini model listed: gemini-4.5-neon')]);
+    const missing = assess(['gemini:gemini-4-neon'], [m('gemini', 'gemini-4-argon')], id => chatPrice(id) !== undefined);
+    expect(missing.blocking).toEqual([expect.stringContaining("gemini:gemini-4-neon is not in Gemini's model list")]);
   });
 
   test('skips without GEMINI_API_KEY, enforces metered/https host check, and reads <GEMINI_OPENAI_BASE_URL>/models with Bearer auth', async () => {

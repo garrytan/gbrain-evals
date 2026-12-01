@@ -388,6 +388,33 @@ describe('a workload-suite question read by particle-1', () => {
     expect(await scored(false)).toEqual(['particle:particle-1']);
     expect(await scored(true)).toEqual(['particle:particle-1', fable]);
   });
+
+  test('gemini:gemini-4-neon callModel returns thinking-inclusive output_tokens matching its receipt', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch() {
+        return Response.json({
+          id: 'gem-wl-1',
+          model: 'gemini-4-neon',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Answer: 42' } }],
+          usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 280 },
+        });
+      },
+    });
+    try {
+      const seen: UsageReceipt[] = [];
+      const env = { GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1beta/openai`, GEMINI_API_KEY: 'placeholder-gemini-key' };
+      const reply = await callModel(env, 'gemini:gemini-4-neon', 'What is it?', 'beliefs/gbrain-combined/reader/q-neon', 16_000, r => seen.push(r));
+      expect(reply.error).toBeUndefined();
+      expect(reply.input_tokens).toBe(200);
+      expect(reply.output_tokens).toBe(80);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.usage).toEqual({ convention: 'openai-chat', input_total: 200, input_uncached: 200, cache_read: 0, cache_write: 0, output_total: 80, reasoning: 60 });
+    } finally {
+      server.stop(true);
+    }
+  });
 });
 
 describe('the existing reader routes', () => {

@@ -191,6 +191,36 @@ describe('remote cell', () => {
     closeLedgers();
     expect(ledgerStatus({ ledgerPath: join(out, 'lease.sqlite'), runId: 'remote-lease-1' }).run!.budget_usd).toBe(0.5);
   }, 30_000);
+
+  test('scrubs GEMINI_API_KEY and sets GEMINI_OPENAI_BASE_URL for standard cells, and deletes both keys when gemini_key_env is set', async () => {
+    const prevGem = process.env.GEMINI_API_KEY;
+    const prevBg1 = process.env.BG1_GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = 'placeholder-real-gemini-key';
+    process.env.BG1_GEMINI_API_KEY = 'placeholder-real-bg1-key';
+    try {
+      const outA = join(tmp, 'remote-gemini-std');
+      const portA = await freePort(0);
+      const codeA = await runRemote({
+        lease_id: 'remote-gemini-std', lease_usd: 0.5, max_output_tokens: 64000, out: outA,
+        command: `if [ "$GEMINI_API_KEY" = dummy-key-the-proxy-replaces ]; then k=dummy; else k=NOT-DUMMY; fi; echo "$k $GEMINI_OPENAI_BASE_URL" > "$SHOOTOUT_OUT/seen.txt"`,
+      }, { port: portA });
+      expect(codeA).toBe(0);
+      expect(readFileSync(join(outA, 'seen.txt'), 'utf8').trim()).toBe(`dummy http://127.0.0.1:${portA}/cell/gemini/v1beta/openai`);
+
+      const outB = join(tmp, 'remote-gemini-bg1');
+      const portB = await freePort(0);
+      const codeB = await runRemote({
+        lease_id: 'remote-gemini-bg1', lease_usd: 0.5, max_output_tokens: 64000, out: outB, gemini_key_env: 'BG1_GEMINI_API_KEY',
+        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
+      }, { port: portB });
+      expect(codeB).toBe(0);
+      expect(readFileSync(join(outB, 'seen.txt'), 'utf8').trim()).toBe('gem=UNSET bg1=UNSET');
+    } finally {
+      if (prevGem === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGem;
+      if (prevBg1 === undefined) delete process.env.BG1_GEMINI_API_KEY; else process.env.BG1_GEMINI_API_KEY = prevBg1;
+    }
+    closeLedgers();
+  }, 30_000);
 });
 
 describe('campaigns in one paid window', () => {

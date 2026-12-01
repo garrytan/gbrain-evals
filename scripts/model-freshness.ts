@@ -148,7 +148,9 @@ export function assess(called: string[], listed: ListedModel[], priced: (id: str
     if (id === 'gpt-4.1-mini') warnings.push(`${c} runs only as the single bridge to an earlier eval's results (earlier BEAM runs); drop it if another model already links the two runs`);
     if (!priced(c)) blocking.push(`${c} has no price: register it in CHAT_PRICE_OVERRIDES in eval/runner/budget-ledger.ts (and pass --price-input/--price-output to harnesses that read gbrain's table), with the provider's pricing page as the source`);
     if (c.startsWith('gemini:')) {
-      if (options.geminiSkipped) warnings.push(`${c}: Gemini's model list was not read (${options.geminiSkipped}), so its listing was not checked`);
+      if (options.geminiSkipped) { warnings.push(`${c}: Gemini's model list was not read (${options.geminiSkipped}), so its listing was not checked`); continue; }
+      const row = listed.find(m => m.provider === 'gemini' && m.id === id);
+      if (!row) blocking.push(`${c} is not in Gemini's model list: check the id at ai.google.dev/gemini-api/docs/models before calling it`);
       continue;
     }
     if (!c.startsWith('particle:')) continue;

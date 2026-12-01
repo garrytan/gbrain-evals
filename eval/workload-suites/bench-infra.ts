@@ -230,7 +230,7 @@ async function callCompat(modelId: string, prompt: string, tag: string, maxToken
   let built: CompatRequest;
   try { built = compatRequest(modelId, [{ role: 'user', content: prompt }], { maxOutputTokens: maxTokens }, env); } catch (e) { return fail((e as Error).message); }
   const req: CompatRequest = { ...built, headers: { ...built.headers, 'x-mpw-tag': tag } };
-  const count = (v: unknown) => (typeof v === 'number' ? v : null);
+  const hasNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
   for (let attempt = 0; ; attempt++) {
     let r: CompatResponse;
     try {
@@ -248,7 +248,10 @@ async function callCompat(modelId: string, prompt: string, tag: string, maxToken
       return fail(budget ? `budget refused: ${(error as { body?: string }).body?.slice(0, 600) ?? error.message}` : http ? `HTTP ${http.status}: ${http.body.slice(0, 600)}` : `network: ${error.message}`);
     }
     note(attempt, { error: null, response_model: r.response_model, text: r.text, finish: r.finish, usage: r.usage, request: req.sent, response_meta: r.meta });
-    return { text: r.text, input_tokens: count(r.usage?.prompt_tokens), output_tokens: count(r.usage?.completion_tokens), cached: false, model: modelId, ...finished(r.finish) };
+    const norm = r.usage ? normalizeUsage(usageSourceOf(modelId), r.usage) : null;
+    const hasIn = hasNum(r.usage?.prompt_tokens) || hasNum(r.usage?.input_tokens);
+    const hasOut = hasNum(r.usage?.completion_tokens) || hasNum(r.usage?.output_tokens) || (hasIn && hasNum(r.usage?.total_tokens));
+    return { text: r.text, input_tokens: hasIn && norm ? norm.input_total : null, output_tokens: hasOut && norm ? norm.output_total : null, cached: false, model: modelId, ...finished(r.finish) };
   }
 }
 

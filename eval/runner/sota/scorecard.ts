@@ -1,8 +1,9 @@
 /**
  * The monthly SOTA scorecard (SOTA plan item 9, decision D1a). One row per benchmark and leader: gbrain minus the leader
- * on questions gbrain was never tuned on, in the answerable classes, as the mean over the three readers under test
- * (claude-opus-5-5, gpt-6.2-sol, particle-1; beam-rs1 rows count only with RS1's frozen readers, gpt-6.1-sol in place of
- * gpt-6.2-sol, unless RS1's plan gets a dated amendment registering another)
+ * on questions gbrain was never tuned on, in the answerable classes, as the mean over the four readers under test
+ * (claude-opus-5-5, gpt-6.2-sol, gemini-4-neon, particle-1; beam-rs1 rows count only with RS1's frozen readers,
+ * gpt-6.1-sol in place of gpt-6.2-sol and without gemini-4-neon, unless RS1's plan gets a dated amendment registering
+ * another)
  * with a conversation-clustered 95% interval, in points.
  *
  *   bun eval/runner/sota/scorecard.ts --rows <rows.json> [--previous <last month's scorecard.json>] [--quarter-call <2027-Q1>]

@@ -22,7 +22,7 @@
 import { createHash } from 'node:crypto';
 import { CHAT_PRICE_OVERRIDES, responseUsd } from '../budget-ledger.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
-import { assertMetered, classifyCompatError, compatError, compatMayHaveBilled, compatRequest, parseCompatResponse, type CompatMessage, type CompatToolCall } from '../providers/openai-compatible.ts';
+import { COMPAT_PROVIDERS, assertMetered, classifyCompatError, compatError, compatMayHaveBilled, compatRequest, parseCompatResponse, type CompatMessage, type CompatToolCall } from '../providers/openai-compatible.ts';
 import { normalizeUsage } from '../q1/usage.ts';
 import { normalizeFinish, normalizeUsage as receiptUsage, receipt, responseMeta, usageSourceOf, type ReceiptRequest, type UsageReceipt } from '../usage-receipt.ts';
 
@@ -267,8 +267,16 @@ async function postJson(fetchImpl: typeof fetch, url: string, headers: Record<st
       throw answered;
     }
     last = new ProviderError(res.status, text);
+    let errResponse: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const u = (parsed as Record<string, unknown>).usage;
+        if (u && typeof u === 'object' && !Array.isArray(u)) errResponse = parsed as Record<string, unknown>;
+      }
+    } catch {}
     const info = compat ? classifyCompatError(compat, res.status, text, res.headers) : null;
-    onAttempt?.({ status: 'error', response: null, error: `${res.status}: ${text.slice(0, 500)}`, ms: Date.now() - t, ...(info ? { retry_after_ms: info.retryAfterMs } : {}) });
+    onAttempt?.({ status: 'error', response: errResponse, error: `${res.status}: ${text.slice(0, 500)}`, ms: Date.now() - t, ...(info ? { retry_after_ms: info.retryAfterMs } : {}) });
     if (info?.kind === 'credit_exhausted' || info?.kind === 'proxy_budget') throw compatError(info);
     if (!(compat ? RETRYABLE_STATUS.includes(res.status) : resendable(res.status)) || (compat && (attempt === 5 || res.status === 504))) break;
     await new Promise(r => setTimeout(r, Math.max(info?.retryAfterMs ?? 0, Math.min(60_000, 2000 * 2 ** attempt) + Math.random() * 1000)));
@@ -476,6 +484,10 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
  * the OpenAI branch does, and its turn is counted in `unparseable_tool_turns`.
  */
 async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[], execute: Exec, maxTurns: number, fetchImpl: typeof fetch) {
+  const table = COMPAT_PROVIDERS[prov];
+  if (!table || !Object.hasOwn(table.models, cfg.model)) {
+    throw new Error(`${prov}:${cfg.model} is not registered as a ${prov} agent model in COMPAT_PROVIDERS (registered: ${Object.keys(table?.models ?? {}).join(', ')})`);
+  }
   const currentTools = toolList(cfg, () => specs().map(s => ({ type: 'function' as const, function: { name: s.name, description: s.description, parameters: s.input_schema } })));
   const messages: CompatMessage[] = [{ role: 'system', content: cfg.system }, { role: 'user', content: cfg.user }];
   const promptCacheKey = createHash('sha256').update(`cat40\u0000${cfg.model}\u0000${cfg.system}\u0000${cfg.user}`).digest('hex').slice(0, 32);
@@ -487,7 +499,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     const s = Date.now();
     const hook = attemptHook(cfg, run, () => req.sent);
     const onAttempt = (a: ProviderAttempt) => {
-      if (a.status === 'error' && a.response?.usage) addUsage(run, a.response.usage);
+      if (a.status === 'error' && a.response?.usage && typeof a.response.usage === 'object' && !Array.isArray(a.response.usage)) addUsage(run, a.response.usage);
       hook?.(a);
     };
     const res = parseCompatResponse(await postJson(fetchImpl, req.url, req.headers, req.body, onAttempt, req.provider).catch(e => {

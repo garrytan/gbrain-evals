@@ -375,4 +375,44 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
       server.stop(true);
     }
   });
+
+  test('refuses judge-only Gemini models before making any request and accounts billed non-2xx JSON usage once', async () => {
+    let calls = 0;
+    const neverCalled = (async () => { calls++; return new Response('{}', { status: 200 }); }) as unknown as typeof fetch;
+    for (const judgeOnly of ['gemini-4-argon', 'gemini-3.8-flash']) {
+      const refused = await runAgent({ model: judgeOnly, system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: neverCalled });
+      expect(refused.stop).toBe('error');
+      expect(refused.turns).toBe(0);
+      expect(refused.usage.requests).toBe(0);
+      expect(refused.error).toContain('not registered as a gemini agent model in COMPAT_PROVIDERS');
+    }
+    expect(calls).toBe(0);
+
+    let hit = 0;
+    const flaky = (async () => {
+      hit++;
+      if (hit === 1) {
+        return new Response(JSON.stringify({
+          error: { message: 'overloaded after thinking' },
+          usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1420, prompt_tokens_details: { cached_tokens: 200 } },
+        }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '0' } });
+      }
+      return Response.json({
+        id: 'gem-retry-ok',
+        model: 'gemini-4-neon',
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'submit_answer', arguments: '{"answer":"ok","sources":["a"],"notes":""}' } }] } }],
+        usage: { prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1250, prompt_tokens_details: { cached_tokens: 200 } },
+      });
+    }) as unknown as typeof fetch;
+    const attempts: ProviderAttempt[] = [];
+    const run = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: flaky, onAttempt: a => attempts.push(a) });
+    expect(run.stop).toBe('submitted');
+    expect(hit).toBe(2);
+    expect(run.usage).toEqual({ input: 800 + 800, output: 420 + 250, cache_read: 200 + 200, cache_write: 0, requests: 2 });
+    expect(run.usd).toBeCloseTo(priceUsage('gemini-4-neon', run.usage), 12);
+    expect(attempts).toHaveLength(2);
+    const errRec = attemptReceipt('gemini-4-neon', attempts[0]!, { lane: 'test', role: 'reader', question_id: 'q-err', replicate: 0, attempt: 0 });
+    expect(errRec.status).toBe('error');
+    expect(errRec.usage).toEqual({ convention: 'openai-chat', input_total: 1000, input_uncached: 800, cache_read: 200, cache_write: 0, output_total: 420, reasoning: 400 });
+  });
 });
