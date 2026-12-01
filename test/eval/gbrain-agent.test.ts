@@ -166,7 +166,7 @@ describe('parity with the file agent (AGENT_ARM_PARITY)', () => {
         expect(f).toMatchObject({ max_tokens: AGENT_ARM_PARITY.output_tokens.anthropic, output_config: { effort: 'medium' } });
         expect([text(f.system), text(g.system)]).toEqual([FILE_AGENT_SYSTEM, GBRAIN_AGENT_SYSTEM]);
         expect(text(f.messages[0].content)).toBe(`Current Date: ${question.query_time}\nQuestion: ${question.text}`);
-        expect(g.tools.slice(0, GBRAIN_AGENT_TOOLS.length)).toEqual(own.map(t => ({ name: t.name, description: t.description, input_schema: t.inputSchema })));
+        expect(g.tools.slice(0, 3)).toEqual(own.map(t => ({ name: t.name, description: t.description, input_schema: t.inputSchema })));
       } else if (url.includes('api.openai.com')) {
         expect(f).toMatchObject({ max_output_tokens: AGENT_ARM_PARITY.output_tokens.openai, reasoning: { effort: 'medium' }, instructions: FILE_AGENT_SYSTEM });
         expect(g.instructions).toBe(GBRAIN_AGENT_SYSTEM);

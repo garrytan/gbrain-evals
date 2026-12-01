@@ -51,12 +51,15 @@ import { slugOf } from './gbrain.ts';
 import { mcpToolArm, type McpTool, type McpToolResult } from './mcp-tools.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type PublicQuestion, type RetrieveResult, type SessionInput } from './types.ts';
 
-export const GBRAIN_AGENT_TOOLS = ['query', 'search', 'get_page', 'recall'] as const;
+export const GBRAIN_AGENT_TOOLS = ['query', 'search', 'get_page'] as const;
+export const GBRAIN_AGENT_F6_TOOLS = ['query', 'search', 'get_page', 'recall'] as const;
 
 /** Default `token_budget` supplied to `query` on F6 brains when the model omits it so `search.query_facts_block` activates. */
 export const GBRAIN_DEFAULT_QUERY_TOKEN_BUDGET = 5500;
 
-export const GBRAIN_AGENT_SYSTEM = 'You answer a question about your past conversations with a user. Every past conversation session is a page in a gbrain knowledge base, with a slug of the form chat/<id>. Each page has frontmatter holding the session\'s date and time, followed by the turns, one per paragraph, as "**speaker:** text". Use query, search, recall and get_page to find and read the sessions and facts that answer the question, then call submit_answer with your answer. You cannot change the pages.';
+export const GBRAIN_AGENT_SYSTEM = 'You answer a question about your past conversations with a user. Every past conversation session is a page in a gbrain knowledge base, with a slug of the form chat/<id>. Each page has frontmatter holding the session\'s date and time, followed by the turns, one per paragraph, as "**speaker:** text". Use query, search and get_page to find and read the sessions that answer the question, then call submit_answer with your answer. You cannot change the pages.';
+
+export const GBRAIN_AGENT_F6_SYSTEM = 'You answer a question about your past conversations with a user. Every past conversation session is a page in a gbrain knowledge base, with a slug of the form chat/<id>. Each page has frontmatter holding the session\'s date and time, followed by the turns, one per paragraph, as "**Speaker** (YYYY-MM-DD h:mm AM): text". Use query, search, recall and get_page to find and read the sessions and facts that answer the question, then call submit_answer with your answer. You cannot change the pages.';
 
 /**
  * What the gbrain agent shares with the file agent, and what differs. Output limits are the Cat 40 loop's defaults,
@@ -116,7 +119,7 @@ export function renderConversationTranscript(s: SessionInput, eventTime: string 
 const F6_DEFAULT_EXTRACT_PASSES = 3;
 const SAFETY_FILTER_REASONS = new Set(['content_filter', 'refusal']);
 const FAILED_PAGE_REASON = /extraction failed \(([a-z_]+)\)/;
-const BUDGET_FAILURE_RE = /budget|BudgetExceeded|\b402\b|lease exhausted/i;
+const BUDGET_FAILURE_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
 const CREDENTIAL_HEADERS = ['authorization', 'x-api-key', 'x-goog-api-key', 'api-key', 'proxy-authorization'];
 const SILENT = { info() {}, warn() {}, error() {}, debug() {} };
 
@@ -309,6 +312,8 @@ export class GbrainAgentSystem implements AnsweringSystem {
   }
 
   private get f6(): boolean { return this.opts.f6 === true; }
+  private get activeTools(): readonly string[] { return this.f6 ? GBRAIN_AGENT_F6_TOOLS : GBRAIN_AGENT_TOOLS; }
+  private get activeSystemPrompt(): string { return this.f6 ? GBRAIN_AGENT_F6_SYSTEM : GBRAIN_AGENT_SYSTEM; }
   private get providerProxy(): string | null { return this.opts.providerProxy ? this.opts.providerProxy.replace(/\/+$/, '') : null; }
   private get defaultQueryTokenBudget(): number | null {
     if (this.opts.defaultQueryTokenBudget !== undefined) return this.opts.defaultQueryTokenBudget;
@@ -338,7 +343,7 @@ export class GbrainAgentSystem implements AnsweringSystem {
       gateway.__setEmbedTransportForTests(hash
         ? async (p: { values: string[] }) => ({ embeddings: p.values.map(v => hashEmbed(v, embedding.dimensions)), values: p.values, warnings: [], usage: { tokens: 0 } })
         : null);
-      const tools = defs.buildToolDefs(manifest.OPERATION_MANIFEST.filter(o => (GBRAIN_AGENT_TOOLS as readonly string[]).includes(o.name)), { strictParams: false });
+      const tools = defs.buildToolDefs(manifest.OPERATION_MANIFEST.filter(o => this.activeTools.includes(o.name)), { strictParams: false });
       const mod: GbrainAgentModules = {
         PGLiteEngine: pg.PGLiteEngine,
         configureGateway: gateway.configureGateway,
@@ -462,7 +467,7 @@ export class GbrainAgentSystem implements AnsweringSystem {
     return {
       system: this.name, protocol: 1,
       versions: { package: identity.version, commit: identity.loaded_git_head ?? identity.declared_sha, package_sha256: identity.package_sha256, image: null, lock_sha256: null, vendor_benchmark_code: null },
-      configs: { common: { model_roles: { agent: 'the reader of the cell', embedder: `${m.embedding.model}@${m.embedding.dimensions}` }, notes: `Cat 40 loop over gbrain's own ${GBRAIN_AGENT_TOOLS.join(', ')} (in-process MCP dispatch); turn cap ${this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS}${this.f6 ? '; GBRAIN_F6=1 conversation fact extraction' : ''}` } },
+      configs: { common: { model_roles: { agent: 'the reader of the cell', embedder: `${m.embedding.model}@${m.embedding.dimensions}` }, notes: `Cat 40 loop over gbrain's own ${this.activeTools.join(', ')} (in-process MCP dispatch); turn cap ${this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS}${this.f6 ? '; GBRAIN_F6=1 conversation fact extraction' : ''}` } },
       time: 'native', provenance: { status: 'exact', mechanism: 'one page per ingested session; pages the agent read with get_page map back to their sessions evaluator-side' },
       delete: 'native', readiness: this.f6 ? 'synchronous import plus F6 conversation fact extraction and safe-chunks repair in finishIngest' : 'synchronous: import returns after the page, its chunks and their vectors are written',
       namespace: 'one on-disk PGLite brain per namespace, one open at a time', parallel_namespaces: false,
@@ -472,7 +477,7 @@ export class GbrainAgentSystem implements AnsweringSystem {
         ...(this.f6 ? [] : ['pages imported in bulk with importFromContent, so no fact extraction runs']),
         ...(this.opts.embed === 'hash' ? ['keyless: hash vectors and the reranker off'] : []),
       ],
-      tools: [...GBRAIN_AGENT_TOOLS], brain_settings: this.settings(), max_turns: this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS, effort: this.opts.effort ?? FILE_AGENT_EFFORT,
+      tools: [...this.activeTools], brain_settings: this.settings(), max_turns: this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS, effort: this.opts.effort ?? FILE_AGENT_EFFORT,
       ...(this.f6 ? { f6: { enabled: true, extract_cap_usd: Number.isFinite(extractCap) && (extractCap ?? 0) > 0 ? extractCap : null, default_query_token_budget: this.defaultQueryTokenBudget, record_problems: this.opts.recordF6Problems === true } } : {}),
     };
   }
@@ -489,7 +494,9 @@ export class GbrainAgentSystem implements AnsweringSystem {
     const m = await this.modules();
     this.syncGateway(m, 'gbrain-defaults');
     const slug = slugOf(s.source_id);
-    const page = renderConversationTranscript(s, event_time);
+    const page = this.f6
+      ? renderConversationTranscript(s, event_time)
+      : renderSessionPage({ id: s.source_id, date: event_time ?? undefined, turns: s.turns.map(t => ({ speaker: t.speaker, content: t.content })) }, { as: 'conversation' });
     const res = await m.importFromContent(engine, slug, page, {});
     slugs.set(slug, s.source_id);
     return res?.embedding_deferred
@@ -623,8 +630,9 @@ export class GbrainAgentSystem implements AnsweringSystem {
     const engine = await this.brain(ns);
     const m = await this.modules();
     this.syncGateway(m, 'agent');
+    const activeTools = this.activeTools;
     const dispatch = { remote: true, admissionOrigin: 'interactive', transport: 'stdio', inboundFrameBytes: m.frameBytes, takesHoldersAllowList: ['world'], sourceId: 'default', surface: 'full',
-      allowedOps: new Set<string>(GBRAIN_AGENT_TOOLS), config: { engine: 'pglite', database_path: this.databasePath(ns) }, logger: SILENT };
+      allowedOps: new Set<string>(activeTools), config: { engine: 'pglite', database_path: this.databasePath(ns) }, logger: SILENT };
     const defaultBudget = this.defaultQueryTokenBudget;
     const arm = await mcpToolArm('gbrain', {
       listTools: async () => m.tools,
@@ -635,11 +643,11 @@ export class GbrainAgentSystem implements AnsweringSystem {
           : args;
         return m.dispatchToolCall(engine, name, effective, dispatch);
       },
-    }, GBRAIN_AGENT_TOOLS);
+    }, activeTools);
     const fetchImpl = this.opts.fetchImpl
       ?? (this.providerProxy ? containedProxiedFetch(this.providerProxy, this.envSource()) : proxiedFetch(this.envSource()));
     return answerWithArm(ns, q, opts, {
-      arm, system: GBRAIN_AGENT_SYSTEM, maxTurns: this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS, effort: this.opts.effort ?? FILE_AGENT_EFFORT,
+      arm, system: this.activeSystemPrompt, maxTurns: this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS, effort: this.opts.effort ?? FILE_AGENT_EFFORT,
       fetchImpl, scripted: this.opts.scripted?.(q), receipts: this.receipts,
       opened: run => {
         const opened: string[] = [];

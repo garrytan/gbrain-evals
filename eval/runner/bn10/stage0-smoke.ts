@@ -30,7 +30,7 @@ import { runCell } from '../q1/cell.ts';
 import { BN10_AGENT_STAGE0_CAP_USD, loadBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../q1/cells/bn10.ts';
 import { ALL_SETS, BN10_AGENT_ASSUMPTIONS, estimateCell, pinnedJudgeRouteCaps, type CellDefinition } from '../q1/cells/definitions.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../shootout-cell.ts';
-import { GBRAIN_AGENT_TOOLS } from '../systems/gbrain-agent.ts';
+import { GBRAIN_AGENT_F6_TOOLS } from '../systems/gbrain-agent.ts';
 
 export const STAGE0_SCHEMA = 'gbrain-evals/bn10-agent-stage0/v1';
 export const STAGE0_MAX_CAP_USD = 24.99;
@@ -43,7 +43,7 @@ export const STAGE0_DEFAULT_CAP_USD = 22;
 
 const FRONT = ['bun', 'eval/runner/bn10/stage0-smoke.ts'];
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
-const GBRAIN_TOOL_SET = new Set<string>(GBRAIN_AGENT_TOOLS);
+const GBRAIN_TOOL_SET = new Set<string>(GBRAIN_AGENT_F6_TOOLS);
 
 export interface Stage0PlanOptions {
   readers?: string[];
@@ -157,19 +157,24 @@ function readNdjson<T>(path: string): T[] {
   return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T);
 }
 
-function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments: JudgmentRecord[]; f6Build: Record<string, unknown> | null; stopped: string[] } {
+function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments: JudgmentRecord[]; f6Build: Record<string, unknown> | null; stopped: string[]; cellDirs: number; missingReceipts: number } {
   const cellsDir = join(rootDir, 'cells');
   const answers: AnswerRecord[] = [];
   const judgments: JudgmentRecord[] = [];
   const stopped: string[] = [];
+  let cellDirs = 0;
+  let missingReceipts = 0;
   if (existsSync(cellsDir)) {
     for (const d of readdirSync(cellsDir).sort()) {
+      cellDirs++;
       answers.push(...readNdjson<AnswerRecord>(join(cellsDir, d, 'answers.ndjson')));
       judgments.push(...readNdjson<JudgmentRecord>(join(cellsDir, d, 'judgments.ndjson')));
       const receiptPath = join(cellsDir, d, 'receipt.json');
       if (existsSync(receiptPath)) {
         const receipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as { stopped?: string | null };
         if (receipt.stopped) stopped.push(receipt.stopped);
+      } else {
+        missingReceipts++;
       }
     }
   }
@@ -181,7 +186,7 @@ function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments:
       for (const e of events) if (e.event === 'ingested' && e.ingest?.finish?.f6_build) f6Build = e.ingest.finish.f6_build;
     }
   }
-  return { answers, judgments, f6Build, stopped };
+  return { answers, judgments, f6Build, stopped, cellDirs, missingReceipts };
 }
 
 function accuracyFor(answers: AnswerRecord[], judgments: JudgmentRecord[], view: 'gating' | 'descriptive'): number | null {
@@ -201,6 +206,7 @@ export interface Stage0Report {
     scored: number;
     with_gbrain_tool_call: number;
     unforced_tool_activation_rate: number | null;
+    tool_activation_note: string;
     tool_calls: Record<string, { calls: number; failed: number }>;
     f6_build: Record<string, unknown> | null;
     stopped: string[];
@@ -227,7 +233,7 @@ export interface Stage0Report {
     f6_build_ok: boolean;
     all_cells_completed: boolean;
   };
-  r139_verdict: 'PASS' | 'FAIL';
+  r139_verdict: 'PASS' | 'FAIL' | 'INCOMPLETE';
   reasons: string[];
 }
 
@@ -284,19 +290,30 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
   const bGating = b ? accuracyFor(b.answers, b.judgments, 'gating') : null;
   const f6Ok = g.f6Build?.ok === true;
   const allStopped = [...g.stopped, ...(b?.stopped ?? [])];
+  const missingReceipts = g.missingReceipts + (b?.missingReceipts ?? 0);
+  const missingCellDirs = g.cellDirs === 0 || (b !== null && b.cellDirs === 0);
   const gates = {
     under_25_usd: spendUsd < 25,
     tool_activation_ge_50pct: activation !== null && activation >= STAGE0_MIN_TOOL_ACTIVATION,
     baseline_below_75pct: b ? (bGating !== null && bGating < STAGE0_MAX_BASELINE_ACCURACY) : null,
     f6_build_ok: f6Ok,
-    all_cells_completed: allStopped.length === 0,
+    all_cells_completed: allStopped.length === 0 && missingReceipts === 0 && !missingCellDirs,
   };
   const reasons: string[] = [];
   if (!gates.under_25_usd) reasons.push(`spend $${spendUsd} is not under $25`);
   if (!gates.tool_activation_ge_50pct) reasons.push(`unforced gbrain tool activation ${activation ?? 'n/a'} < ${STAGE0_MIN_TOOL_ACTIVATION}`);
   if (gates.baseline_below_75pct === false) reasons.push(`baseline-file-agent gating accuracy ${bGating ?? 'n/a'} >= ${STAGE0_MAX_BASELINE_ACCURACY} (ceiling too high)`);
   if (!gates.f6_build_ok) reasons.push('F6 conversation fact extraction did not record ok=true');
-  if (!gates.all_cells_completed) reasons.push(`cell stopped before completion: ${allStopped.join('; ')}`);
+  if (!gates.all_cells_completed) {
+    if (allStopped.length) reasons.push(`cell stopped before completion: ${allStopped.join('; ')}`);
+    if (missingReceipts > 0) reasons.push(`${missingReceipts} cell directory(ies) are missing receipt.json`);
+    if (missingCellDirs) reasons.push('expected cell output directory has no cell subdirectories');
+  }
+  const hasFailure = reasons.length > 0;
+  if (gates.baseline_below_75pct === null) {
+    reasons.push('baseline-file-agent was not run (--gbrain-only); R139 <75% ceiling must be verified separately');
+  }
+  const verdict: Stage0Report['r139_verdict'] = hasFailure ? 'FAIL' : gates.baseline_below_75pct === null ? 'INCOMPLETE' : 'PASS';
   return {
     schema: STAGE0_SCHEMA,
     keyless: opts.keyless === true,
@@ -307,6 +324,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       scored: g.answers.filter(a => a.outcome === 'scored').length,
       with_gbrain_tool_call: withTool,
       unforced_tool_activation_rate: activation,
+      tool_activation_note: 'structural for the tool-only gbrain-agent arm (all data tools are gbrain tools); verifies tool dispatch works end-to-end',
       tool_calls: toolTotals,
       f6_build: g.f6Build,
       stopped: g.stopped,
@@ -327,7 +345,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       per_reader: bPerReader,
     } : null,
     gates,
-    r139_verdict: reasons.length === 0 ? 'PASS' : 'FAIL',
+    r139_verdict: verdict,
     reasons,
   };
 }

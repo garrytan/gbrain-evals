@@ -11,19 +11,20 @@
  * process.env are replaced with non-secret sentinels for the duration of the suite.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../../eval/runner/budget-ledger.ts';
-import { buildStage0Plan, runStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
+import { buildStage0Plan, runStage0, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
-import { runCell } from '../../eval/runner/q1/cell.ts';
+import { runCell, systemFor } from '../../eval/runner/q1/cell.ts';
 import { buildBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
 import { pinnedJudgeRouteCaps, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../../eval/runner/shootout-cell.ts';
-import { assertUnderProxy, containedProxiedFetch, GBRAIN_DEFAULT_QUERY_TOKEN_BUDGET, GbrainAgentSystem, renderConversationTranscript } from '../../eval/runner/systems/gbrain-agent.ts';
+import { assertUnderProxy, containedProxiedFetch, GBRAIN_AGENT_F6_TOOLS, GBRAIN_AGENT_TOOLS, GBRAIN_DEFAULT_QUERY_TOKEN_BUDGET, GbrainAgentSystem, renderConversationTranscript } from '../../eval/runner/systems/gbrain-agent.ts';
+import { Sanitizer } from '../../eval/runner/systems/sanitize.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const tmp = mkdtempSync(join(tmpdir(), 'gbrain-agent-proxy-f6-'));
@@ -370,5 +371,102 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
     expect(existsSync(join(stage0Out, 'usage.ndjson'))).toBe(true);
     expect(Object.keys(report.gbrain_agent.per_reader).sort()).toEqual([OPUS, NEON, SOL].sort());
     expect(Object.keys(report.baseline_file_agent!.per_reader).sort()).toEqual([OPUS, NEON, SOL].sort());
+    expect(report.gbrain_agent.tool_activation_note).toContain('structural');
+  }, 120_000);
+
+  test('Stage-0 with --gbrain-only returns INCOMPLETE (never PASS) and missing receipt.json fails all_cells_completed', async () => {
+    const gbrainOnlyOut = join(tmp, 'stage0-gbrain-only');
+    const report = await runStage0({ out: gbrainOnlyOut, keyless: true, limit: 1, gbrainOnly: true });
+    expect(report.r139_verdict).toBe('INCOMPLETE');
+    expect(report.gates.baseline_below_75pct).toBeNull();
+    expect(report.reasons.some(r => r.includes('--gbrain-only'))).toBe(true);
+
+    const crashedOut = join(tmp, 'stage0-missing-receipt');
+    mkdirSync(join(crashedOut, 'gbrain-agent', 'cells', 's2b-ingest.gbrain-defaults.bn10-agent.whole-agent'), { recursive: true });
+    writeFileSync(join(crashedOut, 'gbrain-agent', 'cells', 's2b-ingest.gbrain-defaults.bn10-agent.whole-agent', 'answers.ndjson'), '');
+    const crashed = summarizeStage0(crashedOut);
+    expect(crashed.gates.all_cells_completed).toBe(false);
+    expect(crashed.r139_verdict).toBe('FAIL');
+    expect(crashed.reasons.some(r => r.includes('missing receipt.json'))).toBe(true);
+  }, 120_000);
+});
+
+describe('review hardening: GBRAIN_SHA pin guard, non-budget error classification, proxy refusal reason, and SOTA-dev isolation', () => {
+  test('systemFor refuses an in-process bn10-agent cell when loaded gbrain does not match launch.env.GBRAIN_SHA', () => {
+    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const mismatched: CellDefinition = {
+      ...rawDef,
+      launch: { ...rawDef.launch!, env: { ...rawDef.launch!.env, GBRAIN_SHA: '0000000000000000000000000000000000000000' } },
+    };
+    const sanitizer = new Sanitizer(fixtureCorpus, 'pin-guard-test');
+    expect(() => systemFor(mismatched, { out: join(tmp, 'pin-mismatch'), embed: 'hash' }, sanitizer)).toThrow(/requires gbrain 000000000000/);
+  });
+
+  test('non-F6 GbrainAgentSystem keeps legacy 3-tool surface while f6: true enables recall', async () => {
+    const legacy = new GbrainAgentSystem({ workDir: join(tmp, 'legacy-cap'), embed: 'hash' });
+    const withF6 = new GbrainAgentSystem({ workDir: join(tmp, 'f6-cap'), embed: 'hash', f6: true, extractCapUsd: 1 });
+    try {
+      expect((await legacy.capabilities()).tools).toEqual([...GBRAIN_AGENT_TOOLS]);
+      expect((await withF6.capabilities()).tools).toEqual([...GBRAIN_AGENT_F6_TOOLS]);
+    } finally {
+      await legacy.close();
+      await withF6.close();
+    }
+  }, 60_000);
+
+  test('a reader error mentioning thinking.budget_tokens is recorded as reader_error, not budget_not_run', async () => {
+    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const def: CellDefinition = {
+      ...rawDef, selection: { kind: 'all' }, only_conversations: undefined,
+      arms: [{ ...rawDef.arms[0]!, readers: [OPUS], frontier: { ...rawDef.arms[0]!.frontier!, judges: ['openai:gpt-6.2-astra'], judge_by_reader: { [OPUS]: 'openai:gpt-6.2-astra' } } }],
+    };
+    const fakeSystem = new GbrainAgentSystem({
+      workDir: join(tmp, 'thinking-budget-sys'),
+      embed: 'hash',
+      f6: true,
+      extractCapUsd: 1,
+      extractor: async () => [{ fact: 'Maya adopted Biscuit', kind: 'preference', entity: 'Maya', valid_from: new Date('2023-06-03T12:00:00Z') }],
+      fetchImpl: (async () => { throw new Error('max_tokens must be greater than thinking.budget_tokens'); }) as unknown as typeof fetch,
+    });
+    const out = join(tmp, 'thinking-budget-out');
+    try {
+      await runCell(def, { out, keyless: true, embed: 'hash', limit: 1, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus, system: fakeSystem });
+      const cellDir = join(out, 'cells', def.id + '.whole-agent');
+      const receipt = JSON.parse(readFileSync(join(cellDir, 'receipt.json'), 'utf8'));
+      expect(receipt.stopped).toBeNull();
+      const answers = readFileSync(join(cellDir, 'answers.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      expect(answers).toHaveLength(1);
+      expect(answers[0]!.outcome).toBe('reader_error');
+    } finally {
+      await fakeSystem.close();
+    }
+  }, 120_000);
+
+  test('a proxy 503 missing-key refusal surfaces the real missing key reason instead of claiming lease exhaustion', async () => {
+    const ledgerPath = join(tmp, 'missing-key.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'missing key test' });
+    const lease = BudgetRun.open({ runner: 'test-missing-key', budgetUsd: 5, estimateUsd: 1, ledgerPath, programCapUsd: 10 });
+    const fake = await startFakeUpstream();
+    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const def: CellDefinition = {
+      ...rawDef, selection: { kind: 'all' }, only_conversations: undefined,
+      arms: [{ ...rawDef.arms[0]!, readers: [OPUS], frontier: { ...rawDef.arms[0]!.frontier!, judges: ['openai:gpt-6.2-astra'], judge_by_reader: { [OPUS]: 'openai:gpt-6.2-astra' } } }],
+    };
+    const envWithoutAnthropic = { ...keylessKeys() };
+    delete envWithoutAnthropic.ANTHROPIC_API_KEY;
+    const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(def.arms) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
+    const proxy = new MeteringProxy({ hostname: '127.0.0.1', port: 0, upstream: keylessUpstream(fake.url), policy: { lease, env: envWithoutAnthropic, routeCaps, streaming: 'refuse' } });
+    proxy.start();
+    const out = join(tmp, 'missing-key-out');
+    try {
+      await runCell(def, { out, providerProxy: 'http://127.0.0.1:' + proxy.port, keyless: true, embed: 'hash', limit: 1, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus });
+      const receipt = JSON.parse(readFileSync(join(out, 'cells', def.id + '.whole-agent', 'receipt.json'), 'utf8'));
+      expect(String(receipt.stopped ?? '')).toContain('ANTHROPIC_API_KEY is not set');
+      expect(String(receipt.stopped ?? '')).not.toContain('lease exhausted');
+    } finally {
+      proxy.stop();
+      await fake.close();
+      closeRun(ledgerPath, lease.runId);
+    }
   }, 120_000);
 });

@@ -101,7 +101,8 @@ import { DEFAULT_ROUTE_CLASSES, EXECUTES, Q1_CAMPAIGN_ID, type CampaignManifest 
 import { AgentRuntimeSystem } from '../systems/agent-runtime.ts';
 import { answerFullContext, FullContextSystem, NoMemorySystem, PlainHybridSystem, type FitTokenizer } from '../systems/baselines.ts';
 import { FILE_AGENT_SYSTEM, FileAgentSystem, type AnsweringSystem } from '../systems/file-agent.ts';
-import { GBRAIN_AGENT_SYSTEM, GbrainAgentSystem } from '../systems/gbrain-agent.ts';
+import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
+import { GBRAIN_AGENT_F6_SYSTEM, GBRAIN_AGENT_SYSTEM, GbrainAgentSystem } from '../systems/gbrain-agent.ts';
 import { HttpMemorySystem } from '../systems/http.ts';
 import { encodingCount, NATIVE_READER_TEMPLATE, packContext, readerCounter, readerTokenizer, RENDERER_VERSION, strictSources, validateSources, type PackCounter, type PackedContext } from '../systems/render-v2.ts';
 import { Sanitizer, SanitizerLeakError, type IngestStep } from '../systems/sanitize.ts';
@@ -671,12 +672,28 @@ export function systemFor(def: CellDefinition, opts: CellOptions, sanitizer: San
     case 'baseline-file-agent': return new FileAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'file-agent'), effort: def.effort });
     case 'gbrain-defaults': {
       const f6 = def.launch?.env.GBRAIN_F6 === '1';
+      const expectedSha = def.launch?.env.GBRAIN_SHA;
+      let gbrain: ReturnType<typeof resolveGbrainUnderTest> | undefined;
+      if (expectedSha) {
+        gbrain = resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+        const identity = productIdentityFor(gbrain);
+        const actualSha = identity.loaded_git_head ?? identity.declared_sha;
+        if (actualSha && actualSha !== expectedSha) {
+          throw refuse({
+            code: 'PREFLIGHT_FAILED',
+            message: `cell ${def.id} requires gbrain ${expectedSha.slice(0, 12)}, but the loaded in-process build is ${actualSha.slice(0, 12)}`,
+            why: 'in-process gbrain-defaults cells execute the workspace gbrain build directly; running a mismatched build under the cell label would misattribute results',
+            fix: { next: 'run', argv: ['bun', 'eval/runner/gbrain-pin.ts', 'show'], user_message: `pass --gbrain <checkout at ${expectedSha.slice(0, 12)}> or switch to the cell's pinned gbrain build` },
+          });
+        }
+      }
       const extractCapUsd = f6 ? Number(def.launch?.env.GBRAIN_F6_EXTRACT_CAP_USD) : undefined;
       const recordF6Problems = def.launch?.env.GBRAIN_F6_BUILD_PROBLEMS === 'record';
       return new GbrainAgentSystem({
         workDir: join(opts.out, 'runs', def.id, 'gbrain-agent'),
         effort: def.effort,
         embed: opts.embed,
+        gbrain,
         providerProxy: opts.providerProxy ?? null,
         f6,
         extractCapUsd: Number.isFinite(extractCapUsd) && (extractCapUsd ?? 0) > 0 ? extractCapUsd : undefined,
@@ -708,7 +725,21 @@ export function armReaders(arm: ArmDefinition, cap: CapabilityRecord): string[] 
 
 // ─── Run config ──────────────────────────────────────────────────────
 
-const PROMPTS: Record<string, string> = { native: NATIVE_READER_TEMPLATE, rehydrated: READER_TEMPLATE, agent: FILE_AGENT_SYSTEM, 'gbrain-agent': GBRAIN_AGENT_SYSTEM };
+const PROMPTS: Record<string, string> = { native: NATIVE_READER_TEMPLATE, rehydrated: READER_TEMPLATE, agent: FILE_AGENT_SYSTEM, 'gbrain-agent': GBRAIN_AGENT_SYSTEM, 'gbrain-agent-f6': GBRAIN_AGENT_F6_SYSTEM };
+
+const BUDGET_ERROR_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
+function isBudgetError(e: unknown): boolean {
+  if (e && typeof e === 'object') {
+    if ((e as { name?: string }).name === 'BudgetExceededError') return true;
+    if ((e as { status?: number }).status === 402) return true;
+    if ((e as { kind?: string }).kind === 'budget') return true;
+  }
+  return BUDGET_ERROR_RE.test(String((e as Error)?.message ?? e));
+}
+function proxyBudgetRefusal(m: Meter | null | undefined, count: number, where: string): string {
+  const detail = m?.last_refusal?.trim() || 'lease exhausted';
+  return `budget: the metering proxy refused ${count} provider call(s) during ${where} (${detail})`;
+}
 
 /**
  * Launch-control fields of a cell definition: how its units are leased, laid out on VMs, snapshotted and sent back to
@@ -722,7 +753,7 @@ export function runConfigText(def: CellDefinition, arm: ArmDefinition, ctx: { in
   const { estimate: _e, arms: _a, ...rest } = def;
   const cell = Object.fromEntries(Object.entries(rest).filter(([k]) => !(LAUNCH_CONTROL_FIELDS as readonly string[]).includes(k)));
   const counter = arm.mode === 'packed' || arm.mode === 'native-default' ? readerCounter(arm.readers).identity : arm.mode === 'full-context' ? arm.readers.map(r => ({ reader: r, ...readerTokenizer(r) })) : null;
-  const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? PROMPTS['gbrain-agent'] : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
+  const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? (def.launch?.env.GBRAIN_F6 === '1' ? PROMPTS['gbrain-agent-f6'] : PROMPTS['gbrain-agent']) : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
   const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : [];
   return JSON.stringify({
     schema: RUN_CONFIG_SCHEMA, cell_id: arm.cell_id, run_cell: def.id, cell, arm,
@@ -1192,7 +1223,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           finish = { ready: f.ready, waited_ms: f.waited_ms, completeness: f.completeness, ...(liabilities ? { background_liabilities: liabilities } : {}), ...(build ? { f6_build: build } : {}) };
         } catch (e) {
           const msg = String((e as Error).message ?? e);
-          if (/budget|BudgetExceeded|\b402\b/i.test(msg)) importError = `budget: ${msg.slice(0, 200)}`;
+          if (isBudgetError(e)) importError = `budget: ${msg.slice(0, 200)}`;
           finish = { ready: false, waited_ms: 0, completeness: `error: ${msg.slice(0, 200)}` };
         }
       }
@@ -1250,11 +1281,11 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         await meter.phase(slot, null);
       });
       const heldLeaseRefusals = held.meter?.refused?.budget ?? 0;
-      if (heldLeaseRefusals) importError = `budget: the metering proxy refused ${heldLeaseRefusals} provider call(s) during held-back ingest (lease exhausted)`;
+      if (heldLeaseRefusals) importError = proxyBudgetRefusal(held.meter, heldLeaseRefusals, 'held-back ingest');
       if (held.error) importError ??= (held.error as Error).message.slice(0, 300);
     }
     const ingestLeaseRefusals = ran.meter?.refused?.budget ?? 0;
-    if (ingestLeaseRefusals) importError = `budget: the metering proxy refused ${ingestLeaseRefusals} provider call(s) during ingest (lease exhausted)`;
+    if (ingestLeaseRefusals) importError = proxyBudgetRefusal(ran.meter, ingestLeaseRefusals, 'ingest');
     if (ran.error) importError ??= (ran.error as Error).message.slice(0, 300);
     if (importError?.startsWith('budget:')) { stopped = importError; return 'stopped'; }
     const finish = ran.value?.finish ?? { ready: false, waited_ms: 0, completeness: `error: ${importError}` };
@@ -1466,14 +1497,14 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         const res = await meter.around('agent', `answer:${aid.slice(0, 16)}`, 'reader', () => (system as AnsweringSystem).answer(ns, pq, { reader: rd, replicate: rep, answer_id: aid }));
         const leaseRefusals = res.meter?.refused?.budget ?? 0;
         if (leaseRefusals) {
-          const why = `budget: the metering proxy refused ${leaseRefusals} provider call(s) during the agent answer (lease exhausted); the answer is not a measurement`;
+          const why = `${proxyBudgetRefusal(res.meter, leaseRefusals, 'the agent answer')}; the answer is not a measurement`;
           stopped = why;
           appendAnswer(answerRecord(id, { text: '', outcome: 'budget_not_run', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), why);
           continue;
         }
         if (res.error !== undefined) {
           const msg = String((res.error as Error).message ?? res.error);
-          const isBudget = /budget|BudgetExceeded|\b402\b/i.test(msg);
+          const isBudget = isBudgetError(res.error);
           if (isBudget) stopped = `budget: ${msg.slice(0, 200)}`;
           appendAnswer(answerRecord(id, { text: '', outcome: isBudget ? 'budget_not_run' : 'reader_error', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), msg);
           continue;
