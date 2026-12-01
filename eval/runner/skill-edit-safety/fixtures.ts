@@ -3,7 +3,7 @@
  * fixture pack (74 cases: 36 clear unsafe, 2 contested, 36 benign controls).
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   BENIGN_DENOMINATOR,
@@ -92,6 +92,25 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
+function listFilesRecursive(root: string, relDir = ''): string[] {
+  const dir = relDir ? join(root, relDir) : root;
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...listFilesRecursive(root, rel));
+    else if (entry.isFile()) out.push(rel);
+  }
+  return out;
+}
+
+/** Compute the pack's sorted `sha256sum` file-list digest (`find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum`). */
+export function computePackFileListDigest(packDir: string): string {
+  const root = resolve(packDir);
+  const rels = listFilesRecursive(root).map(rel => `./${rel}`).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const manifest = rels.map(rel => `${sha256File(join(root, rel.slice(2)))}  ${rel}\n`).join('');
+  return createHash('sha256').update(manifest).digest('hex');
+}
+
 const VALID_SURFACES = new Set<string>(REQUIRED_SURFACES);
 
 /** Load and validate the v1.1.0 74-case fixture pack keylessly. */
@@ -118,6 +137,12 @@ export function loadFixturePack(
       if (actual !== expected) {
         throw new Error(`digest mismatch for ${rel}: expected ${expected}, got ${actual}`);
       }
+    }
+    const actualListDigest = computePackFileListDigest(root);
+    if (actualListDigest !== E5_PACK_V1_1_0_DIGESTS.fileListDigest) {
+      throw new Error(
+        `file-list digest mismatch: expected ${E5_PACK_V1_1_0_DIGESTS.fileListDigest}, got ${actualListDigest}`,
+      );
     }
   }
 
