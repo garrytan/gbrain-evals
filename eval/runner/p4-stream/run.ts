@@ -5,7 +5,7 @@
  *   bun eval/runner/p4-stream/run.ts --arms Aprime,B,C --models claude-sonnet-5-5
  *     --build A=<gbrain>@<sha> --build Aprime=<gbrain>@<sha> --build cand=<gbrain>@<sha>
  *     [--benchmark lme-s|beam-100k|beam-500k|beam-1m] [--split dev] [--categories a,b] [--limit N] [--offset K] [--seed 42] [--window 32000]
- *     [--tag <label for arm ids, e.g. a dev variant>] [--concurrency 4] [--reply-tokens 700] [--judge-runs 10] [--judge-model openai:gpt-4o-2024-08-06]
+ *     [--tag <label for arm ids, e.g. a dev variant>] [--concurrency 4] [--reply-tokens 700] [--judge-runs 10] [--judge-model gemini:gemini-4-neon]
  *     [--profile-model openai:gpt-4.1-mini] [--effort low] [--work <dir outside any git repo>]
  *     --paid --budget-usd <cap> --output <dir>
  *
@@ -40,7 +40,7 @@ import { McpClient, MeteringProxy, directGitPath, GBRAIN_EMBED_MODEL } from '../
 import { provider } from '../cat40/loop.ts';
 import { runCli, type RunEnv } from '../lifecycle/drivers.ts';
 import { loadCorpus, type MemoryQuestion, type Session } from '../memory-qa/corpus.ts';
-import { ChatClient, DEFAULT_JUDGE, judgeResponse, tailVerdicts, UnansweredJudgment, type VerdictPath } from '../memory-qa/qa-v2.ts';
+import { ChatClient, crossFamilyJudgeProblem, defaultJudgeFor, defaultJudgeForReader, judgeResponse, tailVerdicts, UnansweredJudgment, type VerdictPath } from '../memory-qa/qa-v2.ts';
 import { loadBeamSplit, type BeamSize } from './beam.ts';
 import { ClaudeTranscript } from './transcript.ts';
 import { additionalContext, runHook, type HookEnv } from './hooks.ts';
@@ -117,8 +117,12 @@ export interface CellRow {
   builds: Record<string, string>;
 }
 
+export function defaultP4JudgeFor(benchmark: string, model: string): string {
+  return defaultJudgeFor(benchmark, model) ?? defaultJudgeForReader(model);
+}
+
 interface Ctx {
-  benchmark: string; tag?: string; window: number; replyTokens: number; judgeRuns: number; judgeModel: string; profileModel: string; effort?: string;
+  benchmark: string; tag?: string; window: number; replyTokens: number; judgeRuns: number; judgeModel?: string; profileModel: string; effort?: string;
   builds: Record<string, string>; buildDirs: Record<string, string>; work: string; proxy: MeteringProxy; chat: ChatClient;
 }
 
@@ -362,7 +366,8 @@ export async function runCell(ctx: Ctx, convId: string, qs: MemoryQuestion[], se
     if (a && a.answer) {
       const paths: VerdictPath[] = [];
       try {
-        for (let k = 0; k < ctx.judgeRuns; k++) r.qa_scores.push(await judgeResponse(ctx.chat, ctx.benchmark, ctx.judgeModel, q, r.answer, k, undefined, paths));
+        const cellJudge = ctx.judgeModel ?? defaultP4JudgeFor(ctx.benchmark, model);
+        for (let k = 0; k < ctx.judgeRuns; k++) r.qa_scores.push(await judgeResponse(ctx.chat, ctx.benchmark, cellJudge, q, r.answer, k, undefined, paths));
         r.qa_score = r.qa_scores.reduce((x, y) => x + y, 0) / r.qa_scores.length;
       } catch (e) {
         if (!(e instanceof UnansweredJudgment)) throw e;
@@ -428,13 +433,20 @@ async function main(argv: string[]) {
     cells.push({ conv: c, qs, arm, model });
   }
 
+  const explicitJudge = flag(argv, '--judge-model');
+  if (explicitJudge) {
+    for (const m of models) {
+      const problem = crossFamilyJudgeProblem(m, explicitJudge);
+      if (problem) throw new Error(problem);
+    }
+  }
   const budget = budgetOptionsFrom(argv);
   if (!argv.includes('--paid')) throw new Error('p4-stream makes paid model calls; pass --paid --budget-usd <cap>');
   const paid = startPaidRun('p4-stream', { ...budget, estimateUsd: null });
   const proxy = new MeteringProxy();
   proxy.start();
   const ctx: Ctx = {
-    benchmark, tag: flag(argv, '--tag'), window, replyTokens: Number(flag(argv, '--reply-tokens') ?? 700), judgeRuns: Number(flag(argv, '--judge-runs') ?? 10), judgeModel: flag(argv, '--judge-model') ?? DEFAULT_JUDGE[benchmark] ?? 'openai:gpt-4o-2024-08-06',
+    benchmark, tag: flag(argv, '--tag'), window, replyTokens: Number(flag(argv, '--reply-tokens') ?? 700), judgeRuns: Number(flag(argv, '--judge-runs') ?? 10), judgeModel: explicitJudge,
     profileModel: flag(argv, '--profile-model') ?? 'openai:gpt-4.1-mini', effort: flag(argv, '--effort'),
     builds: resolvedBuilds, buildDirs, work: resolve(flag(argv, '--work') ?? join(homedir(), 'p4-stream-work', createHash('sha256').update(out).digest('hex').slice(0, 10))), proxy, chat: new ChatClient(join(out, 'chat-cache')),
   };

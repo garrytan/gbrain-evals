@@ -65,7 +65,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MemoryQuestion } from './corpus.ts';
-import { retiringJudgeProblem, type Instrument, type JudgeCall } from './instruments.ts';
+import {
+  CALIBRATED_JUDGE_CALIBRATION_DOC,
+  CALIBRATED_JUDGE_FOR_GOOGLE,
+  CALIBRATED_JUDGE_PRIMARY,
+  CALIBRATED_JUDGE_SETTINGS,
+  crossFamilyJudgeProblem,
+  defaultJudgeForReader,
+  modelFamilyOf,
+  retiringJudgeProblem,
+  type Instrument,
+  type JudgeCall,
+} from './instruments.ts';
 import { rawSha256, type JudgmentRecord } from './records.ts';
 import { normalizeUsage, responseMeta, usageSourceOf, type ReceiptRequest, type ResponseMeta, type UsageReceipt } from '../usage-receipt.ts';
 import { COMPAT_PROVIDERS, compatMayHaveBilled, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
@@ -78,6 +89,54 @@ type ProviderReply = Omit<ChatResultV2, 'cached' | 'attempt_errors' | 'compat_at
 interface ReceiptContext { role: UsageReceipt['role']; question_id: string; replicate: number; model: string; delivered: UsageReceipt['delivered'] }
 
 export * from './qa.ts';
+export {
+  CALIBRATED_JUDGE_CALIBRATION_DOC,
+  CALIBRATED_JUDGE_FOR_GOOGLE,
+  CALIBRATED_JUDGE_PRIMARY,
+  CALIBRATED_JUDGE_SETTINGS,
+  crossFamilyJudgeProblem,
+  defaultJudgeForReader,
+  modelFamilyOf,
+} from './instruments.ts';
+
+/**
+ * Live benchmark judge defaults for non-Google readers, calibrated against 419 human LongMemEval labels and
+ * 180 human changing-facts labels (docs/benchmarks/2026-11-29-human-labelled-judge-check.md). Shadows frozen
+ * qa.ts's retiring gpt-4o / gpt-4.1-mini defaults ahead of OpenAI's 2027-01-14 retirement without changing
+ * qa.ts's pinned bytes. Callers with a known reader use `defaultJudgeFor(benchmark, reader)` so Google/Gemini
+ * readers get `anthropic:claude-opus-5-5`. Explicit `--judge openai:gpt-4.1-mini` stays supported for BEAM bridge
+ * recounts.
+ */
+export const DEFAULT_JUDGE: Record<string, string> = {
+  'lme-s': CALIBRATED_JUDGE_PRIMARY,
+  custody: CALIBRATED_JUDGE_PRIMARY,
+  locomo: CALIBRATED_JUDGE_PRIMARY,
+  'beam-100k': CALIBRATED_JUDGE_PRIMARY,
+  'beam-500k': CALIBRATED_JUDGE_PRIMARY,
+  'beam-1m': CALIBRATED_JUDGE_PRIMARY,
+  fixture: CALIBRATED_JUDGE_PRIMARY,
+};
+
+/**
+ * Live default judge for a benchmark and optional reader: undefined for benchmarks without a default (so callers
+ * still require --judge), `anthropic:claude-opus-5-5` for Google/Gemini readers, and `gemini:gemini-4-neon`
+ * otherwise.
+ */
+export function defaultJudgeFor(benchmark: string, reader?: string): string | undefined {
+  if (!Object.hasOwn(DEFAULT_JUDGE, benchmark)) return undefined;
+  return reader ? defaultJudgeForReader(reader) : DEFAULT_JUDGE[benchmark];
+}
+
+/**
+ * Normalize a bare OpenAI model id (`gpt-6.2-sol`, `o3-mini`) to `openai:<id>` to match ChatClient and
+ * chatCacheKey's default-OpenAI rule, while leaving mistyped or bare non-OpenAI ids (`particle-1`,
+ * `gemini-4-neon`, `claude-opus-5-5`, `particle:typo`) unprefixed so preflight rejects them.
+ */
+export function normalizeChatModel(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.includes(':')) return trimmed;
+  return modelFamilyOf(trimmed) === 'openai' ? `openai:${trimmed}` : trimmed;
+}
 
 
 /** Chat options. `effort`, `system` and `attempt` enter the cache key only when set, so earlier caches stay valid. */
@@ -152,7 +211,7 @@ export function checkEffort(model: string, effort: string): void {
 
 /** The request a compat provider gets for one call; refuses a missing key, an unknown model or an unlisted effort before anything is sent. */
 const compatCall = (model: string, prompt: string, opts: ChatOptions, env: Record<string, string | undefined> = process.env): CompatRequest =>
-  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens }, env);
+  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens, temperature: opts.temperature }, env);
 
 /**
  * Anthropic `max_tokens` as sent. Claude models that take only their default temperature think adaptively and cannot
@@ -171,7 +230,7 @@ export function chatCacheKey(model: string, prompt: string, opts: ChatOptions): 
   const sent = sentCompat(model) ? compatCall(model, prompt, opts, { [compatProviderRow(provider)!.key_env]: 'cache-key' }).sent : null;
   return createHash('sha256').update(JSON.stringify({ provider, name, prompt, maxTokens: opts.maxTokens, temperature: opts.temperature === null ? 'default' : opts.temperature ?? 0, replicate: opts.replicate,
     ...(provider === 'anthropic' && anthropicMaxTokens(name, opts.maxTokens) !== opts.maxTokens ? { sent_max_tokens: anthropicMaxTokens(name, opts.maxTokens) } : {}),
-    ...(sent ? { sent_effort: sent.effort_sent, sent_output_limit: sent.output_limit } : {}),
+    ...(sent ? { sent_effort: sent.effort_sent, sent_output_limit: sent.output_limit, ...(sent.temperature_sent !== null ? { sent_temperature: sent.temperature_sent } : {}) } : {}),
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}), ...(opts.system !== undefined ? { system: opts.system } : {}), ...(opts.attempt ? { attempt: opts.attempt } : {}) })).digest('hex');
 }
 
@@ -301,10 +360,16 @@ function compatReceipts(receipts: UsageReceipt[], out: Omit<ChatResultV2, keyof 
  */
 export async function judgeResponse(client: ChatLike, benchmark: string, judgeModel: string, q: MemoryQuestion, response: string, replicate: number, receipts?: UsageReceipt[], paths?: VerdictPath[]): Promise<number> {
   const prompts = judgePromptsFor(benchmark, q, response);
+  const calibrated = CALIBRATED_JUDGE_SETTINGS[judgeModel];
   let yes = 0;
   for (const p of prompts) {
     const ctx = { role: 'judge' as const, question_id: q.id, replicate, model: judgeModel, delivered: null };
-    const opts: ChatOptions = { maxTokens: 10, replicate, cacheIf: r => judgeVerdict(r).path !== 'none' };
+    const opts: ChatOptions = {
+      maxTokens: calibrated?.max_tokens ?? 10,
+      replicate,
+      ...(calibrated ? { effort: calibrated.effort, temperature: calibrated.temperature } : {}),
+      cacheIf: r => judgeVerdict(r).path !== 'none',
+    };
     const out = receipts ? await chatWithReceipts(client, ctx, p, opts, receipts) : await client.chat(judgeModel, p, opts);
     const verdict = judgeVerdict(out);
     if (receipts) receipts[receipts.length - 1]!.verdict_path = verdict.path;
@@ -364,8 +429,9 @@ export function tailVerdicts(paths: readonly VerdictPath[]): { qa_tail_verdicts?
   return n ? { qa_tail_verdicts: n } : {};
 }
 
-/** The temperature a judge is sent: the instrument's, or null for a judge that accepts only its default. */
-export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'>): number | null => sendsTemperature(judge) ? instrument.temperature : null;
+/** The temperature a judge is sent: the instrument's (including calibrated Gemini 4 Neon at temperature 0), or null for a judge that accepts only its default. */
+export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'>): number | null =>
+  sendsTemperature(judge) || Object.hasOwn(CALIBRATED_JUDGE_SETTINGS, judge) ? instrument.temperature : null;
 
 /**
  * Judge one fixed answer with a registered instrument, by `opts.judge` or the instrument's canonical judge; a
@@ -398,7 +464,10 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     const tries: string[] = [];
     let reason = '';
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, uncachedFinishes: UNCACHED_JUDGE_FINISHES } : { maxTokens: call.max_tokens };
+      const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
+      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
+        : calibrated ? { maxTokens: Math.max(call.max_tokens, calibrated.max_tokens), effort: calibrated.effort }
+        : { maxTokens: call.max_tokens };
       const res = await client.chat(judge, call.prompt, { ...sent, replicate: opts.judgeReplicate, temperature, ...(call.system !== undefined ? { system: call.system } : {}), ...(attempt ? { attempt } : {}) });
       calls++;
       if (res.cached) hits++;

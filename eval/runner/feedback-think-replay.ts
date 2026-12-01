@@ -37,7 +37,7 @@ import { gbrainSpecFrom, importGbrain, productIdentityFor, resolveGbrainUnderTes
 import { EmbeddingCache, makeCachingTransport } from './longmemeval-cache.ts';
 import { recallAllAtK, uniqueInOrder } from './metrics.ts';
 import { loadCorpus, occurrenceId, renderSessionPage, type MemoryQuestion } from './memory-qa/corpus.ts';
-import { ChatClient, DEFAULT_JUDGE, judgePromptsFor, judgeVerdict, repeatsTrap, UnansweredJudgment } from './memory-qa/qa-v2.ts';
+import { CALIBRATED_JUDGE_SETTINGS, ChatClient, crossFamilyJudgeProblem, DEFAULT_JUDGE, defaultJudgeFor, judgePromptsFor, judgeVerdict, repeatsTrap, UnansweredJudgment } from './memory-qa/qa-v2.ts';
 import { runnerQaCacheRoot } from './memory-qa/qa-cache.ts';
 import { DEFAULT_THINK_MODEL } from './memory-qa/run-systems.ts';
 import { devConversations, loadSplit } from './decisions/splits.ts';
@@ -50,11 +50,14 @@ const output = resolve(one('--output') ?? 'eval/reports/feedback-think-replay');
 const lambda = Number(one('--lambda') ?? 0.1);
 const seed = Number(one('--seed') ?? 42);
 const judgeRuns = Number(one('--judge-runs') ?? 10);
-const judgeTemperature = Number(one('--judge-temperature') ?? 0.7);
 const trainLimit = num('--train-limit', null);
 const scoreLimit = num('--score-limit', null);
 const thinkModel = one('--think-model') ?? DEFAULT_THINK_MODEL;
-const judgeModel = one('--judge') ?? DEFAULT_JUDGE.locomo!;
+const judgeModel = one('--judge') ?? defaultJudgeFor('locomo', thinkModel) ?? DEFAULT_JUDGE.locomo!;
+const judgeFamilyProblem = crossFamilyJudgeProblem(thinkModel, judgeModel);
+if (judgeFamilyProblem) throw new Error(judgeFamilyProblem);
+const calibratedJudge = CALIBRATED_JUDGE_SETTINGS[judgeModel];
+const judgeTemperature = one('--judge-temperature') !== undefined ? Number(one('--judge-temperature')) : (calibratedJudge?.temperature ?? 0.7);
 const arms = (one('--arms') ?? 'off,frozen,sparse,online').split(',');
 const TOP_K = 5;
 mkdirSync(output, { recursive: true });
@@ -159,7 +162,7 @@ async function scoreQuestion(e: any, arm: string, q: MemoryQuestion, bySlug: Map
       const prompts = judgePromptsFor('locomo', q, a.text);
       let yes = 0;
       for (const p of prompts) {
-        const reply = await chat.chat(judgeModel, p, { maxTokens: 10, replicate: r, temperature: judgeTemperature });
+        const reply = await chat.chat(judgeModel, p, { maxTokens: calibratedJudge?.max_tokens ?? 10, replicate: r, temperature: judgeTemperature, ...(calibratedJudge ? { effort: calibratedJudge.effort } : {}) });
         const verdict = judgeVerdict(reply);
         if (verdict.path === 'none') throw new UnansweredJudgment(reply.finish);
         if (verdict.path === 'tail') tails++;

@@ -69,9 +69,12 @@ export class HarnessError extends Error {
   constructor(message: string) { super(message); this.name = 'HarnessError'; }
 }
 
-/** A provider's non-2xx answer, after backoff for retryable statuses, or a particle 2xx without a message (its 2xx status). */
+/** A provider's non-2xx answer, after backoff for retryable statuses, or a compat 2xx without a message (its 2xx status). Carries any billed `usage` reported on the error body so `compatMayHaveBilled` holds it against outer retries. */
 export class ProviderError extends Error {
-  constructor(readonly status: number, readonly body: string) { super(`provider error ${status}: ${body.slice(0, 500)}`); this.name = 'ProviderError'; }
+  constructor(readonly status: number, readonly body: string, readonly usage: Record<string, unknown> | null = null) {
+    super(`provider error ${status}: ${body.slice(0, 500)}`);
+    this.name = 'ProviderError';
+  }
 }
 
 /** A provider 400 that says the request exceeds the model's context window. */
@@ -279,12 +282,15 @@ async function postJson(fetchImpl: typeof fetch, url: string, headers: Record<st
         onAttempt?.({ status: 'ok', response: json, error: null, ms: Date.now() - t });
         return json!;
       }
-      const answered = new ProviderError(res.status, `${compat} answered ${res.status} ${parsed ? 'without choices[0].message' : 'with a body that is not JSON'}: ${text.slice(0, 300)}`);
+      const okUsage = json?.usage && typeof json.usage === 'object' && !Array.isArray(json.usage) ? json.usage as Record<string, unknown> : null;
+      const answered = new ProviderError(res.status, `${compat} answered ${res.status} ${parsed ? 'without choices[0].message' : 'with a body that is not JSON'}: ${text.slice(0, 300)}`, okUsage);
       onAttempt?.({ status: 'error', response: json, error: answered.message, ms: Date.now() - t, retry_after_ms: null });
       throw answered;
     }
-    last = new ProviderError(res.status, text);
     const errResponse = parseUsageErrorBody(text);
+    const errUsage = errResponse?.usage && typeof errResponse.usage === 'object' && !Array.isArray(errResponse.usage)
+      ? errResponse.usage as Record<string, unknown> : null;
+    last = new ProviderError(res.status, text, errUsage);
     const info = compat ? classifyCompatError(compat, res.status, text, res.headers) : null;
     onAttempt?.({ status: 'error', response: errResponse, error: `${res.status}: ${text.slice(0, 500)}`, ms: Date.now() - t, ...(info ? { retry_after_ms: info.retryAfterMs } : {}) });
     if (info?.kind === 'credit_exhausted' || info?.kind === 'proxy_budget') throw compatError(info);
@@ -346,7 +352,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
     if ((e as Error).name === 'BudgetExceededError') throw e;
     run.stop = !cfg.classifyStops ? 'error'
       : isContextOverflow(e) ? 'context_overflow'
-      : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
+      : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status) && !run.timed_out) ? 'harness_error'
       : 'error';
     run.error = (e as Error).message;
     if (cfg.classifyStops && e instanceof ProviderError && (run.stop === 'error' || isBillingRefusal(e))) run.provider_error = { status: e.status, billing: isBillingRefusal(e) };
