@@ -13,7 +13,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -1892,6 +1892,121 @@ describe('round-2 security, fairness and custody regressions (keyless)', () => {
       else process.env[dbEnv] = savedDbEnv;
       paidErr.guard.uninstall();
       paidErr.run.close({ finish: false });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test('runJudgeCheck acquires the run lock before touching judge-check.json so a concurrent run cannot delete an active receipt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lr-jc-lock-order-'));
+    const out = join(dir, 'jc-locked');
+    mkdirSync(out, { recursive: true, mode: 0o700 });
+    const sentinel = JSON.stringify({ sentinel: true, passed: true }) + '\n';
+    writeFileSync(taskPaths(out).judgeCheck, sentinel);
+    writeFileSync(taskPaths(out).runLock, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n');
+    const paid = scriptedPaid(dir, scriptedGrepProviders(fixtureTasks).fetchImpl, 25);
+    try {
+      const code = await abortCode(() => runJudgeCheck({
+        out,
+        gut,
+        fixture: true,
+        tasksPath: FIXTURE_TASKS,
+        freezePath: null,
+        databaseUrlEnv: 'LIVE_RECALL_UNUSED',
+        forms: ['paraphrase'],
+        arms: ['grep'],
+        models: ['claude-opus-5-5'],
+        limit: 1,
+        concurrency: 1,
+        resume: false,
+        windowNote: null,
+        paid,
+        diskUsagePct: () => 25,
+      }, () => {}, false));
+      expect(code).toBe('LR_RUN_LOCKED');
+      expect(readFileSync(taskPaths(out).judgeCheck, 'utf8')).toBe(sentinel);
+    } finally {
+      paid.guard.uninstall();
+      paid.run.close({ finish: false });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('runJudgeCheck does not publish judge-check.json when export cleanup fails at teardown', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lr-jc-cleanup-gate-'));
+    const exportRoot = join(dir, 'export-root');
+    mkdirSync(exportRoot, { recursive: true, mode: 0o700 });
+    process.env.GBRAIN_AUDIT_DIR = dir;
+    const dbEnv = 'LIVE_RECALL_CLEANUP_GATE_URL';
+    const savedDbEnv = process.env[dbEnv];
+    const parsedAll = parseTasks(fixtureText);
+    const freezePath = join(dir, 'freeze.json');
+    writeFileSync(freezePath, JSON.stringify(freezeSummary(fixtureText, parsedAll, parsedAll, gut), null, 2));
+
+    const providers = scriptedGrepProviders(fixtureTasks);
+    let lockedExportRoot = false;
+    const lockingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!lockedExportRoot && process.getuid?.() !== 0 && readdirSync(exportRoot).length > 0) {
+        chmodSync(exportRoot, 0o500);
+        lockedExportRoot = true;
+      }
+      return providers.fetchImpl(input, init);
+    }) as typeof fetch;
+    const paid = scriptedPaid(dir, lockingFetch, 25);
+    const out = join(dir, 'jc-cleanup-fail');
+    try {
+      process.env[dbEnv] = 'postgresql://readonly@127.0.0.1:5432/synthetic_cleanup_test';
+      const code = await abortCode(() => runJudgeCheck({
+        out,
+        gut,
+        fixture: false,
+        tasksPath: FIXTURE_TASKS,
+        freezePath,
+        databaseUrlEnv: dbEnv,
+        forms: ['paraphrase'],
+        arms: ['grep'],
+        models: ['claude-opus-5-5'],
+        limit: 1,
+        concurrency: 1,
+        resume: false,
+        windowNote: null,
+        paid,
+        exportRoot,
+        diskUsagePct: () => 25,
+        openPostgres: async (gutArg, envName, counters) => {
+          const src = process.env[envName];
+          if (!src) throw new LiveRecallAbort('LR_NO_DATABASE_URL', 'env ' + envName + ' is empty');
+          delete process.env[envName];
+          const fb = await buildFixtureBrain(gutArg, PHASE2_PAGES);
+          installGuards(fb.engine, counters);
+          await verifyReadOnly(fb.engine);
+          const schema = await checkSchema(fb.engine, gutArg);
+          return {
+            engine: fb.engine,
+            barrier: 'no_write_privilege' as const,
+            connection: 'session_pooler',
+            ...schema,
+            close: async () => {
+              await fb.close();
+              if (process.getuid?.() === 0) throw new LiveRecallAbort('LR_EXPORT_CLEANUP', 'simulated cleanup failure as root');
+            },
+          };
+        },
+      }, () => {}, false));
+      expect(code).not.toBe('none');
+      expect(existsSync(taskPaths(out).judgeCheck)).toBe(false);
+      expect(existsSync(taskPaths(out).runLock)).toBe(false);
+      if (process.getuid?.() !== 0) {
+        expect(code).toMatch(/EACCES|LR_EXPORT_CLEANUP/);
+        const runAfter = JSON.parse(readFileSync(taskPaths(out).run, 'utf8'));
+        expect(runAfter.export_deleted).toBe(false);
+        expect(runAfter.custody.export_deleted).toBe(false);
+      }
+    } finally {
+      try { chmodSync(exportRoot, 0o700); } catch {}
+      if (savedDbEnv === undefined) delete process.env[dbEnv];
+      else process.env[dbEnv] = savedDbEnv;
+      paid.guard.uninstall();
+      paid.run.close({ finish: false });
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);

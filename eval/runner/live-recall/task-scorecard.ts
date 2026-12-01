@@ -513,11 +513,17 @@ const usd = (x: unknown) => (typeof x === 'number' ? '$' + x.toFixed(4) : 'n/a')
 const readingText = (c: { reading: unknown; a: string; b: string }) => (c.reading === 'no_measurable_difference' ? 'no measurable difference' : c.reading === 'not_significant_after_correction' ? 'not significant after correcting for multiple comparisons' : c.reading === 'b_higher' ? c.b + ' above ' + c.a : c.reading === 'b_lower' ? c.b + ' below ' + c.a : 'n/a');
 const rateText = (r: any) => (r ? pct(r.point) + (Array.isArray(r.ci95) ? ' (' + pct(r.ci95[0]) + '–' + pct(r.ci95[1]) + ')' : '') + ', n=' + r.n : 'n/a');
 
-/** Human-readable list of the second-judge arms evaluated in a run (SECOND_JUDGE_ARMS intersected with the run's arms). */
+/** Human-readable list of the second-judge arms evaluated in a run (paraphrase particle-1 rows of SECOND_JUDGE_ARMS). */
 export function secondJudgeArmsLabel(run: Record<string, unknown>, cells?: Record<string, unknown>): string {
-  const source: readonly unknown[] = Array.isArray(run.arms)
-    ? run.arms
-    : Object.keys((cells?.paraphrase as Record<string, unknown> | undefined) ?? {});
+  if (run.second_judge_model === null) return 'none';
+  const forms: readonly unknown[] = Array.isArray(run.forms) ? run.forms : Object.keys(cells ?? {});
+  if (!forms.includes('paraphrase')) return 'none';
+  const para = (cells?.paraphrase as Record<string, Record<string, unknown>> | undefined) ?? {};
+  const models: readonly unknown[] = Array.isArray(run.models)
+    ? run.models
+    : [...new Set(Object.values(para).flatMap(byModel => Object.keys(byModel ?? {})))];
+  if (!models.includes('particle-1')) return 'none';
+  const source: readonly unknown[] = Array.isArray(run.arms) ? run.arms : Object.keys(para);
   const arms = SECOND_JUDGE_ARMS.filter(a => source.includes(a));
   if (arms.length === 0) return 'none';
   if (arms.length === 1) return arms[0]!;
@@ -559,7 +565,12 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
   for (const c of s.comparisons.filter(c => !c.primary)) L.push('| ' + c.id + (c.untested ? ' (untested)' : '') + (isPrimary(c) ? ' (a primary: read it above, with Holm)' : '') + ' | ' + c.n_pairs + ' | ' + pct(c.delta) + (Array.isArray(c.ci95) ? ' (' + pct(c.ci95[0]) + ' to ' + pct(c.ci95[1]) + ')' : '') + ' | ' + readingText(c) + ' | ' + (c.worse_tasks ?? 'n/a') + ' | ' + (c.p_two_sided ?? 'n/a') + ' |');
   const ja = s.judge_agreement;
   L.push('', hasCost ? '## Judges and cost' : '## Judges', '');
-  L.push('Second judge (claude-opus-5-5 on particle-1 rows of ' + secondJudgeArmsLabel(run, s.cells as Record<string, unknown>) + ', paraphrase): ' + ja.second_judge_correct.agree + ' of ' + ja.second_judge_correct.n + ' agree on correct, kappa ' + (ja.second_judge_correct.kappa ?? 'n/a') + '. Owner audit: ' + (ja.audit ? ja.audit.agree + ' of ' + ja.audit.n : 'not run') + '.');
+  const secondArms = secondJudgeArmsLabel(run, s.cells as Record<string, unknown>);
+  const secondModel = typeof run.second_judge_model === 'string' && run.second_judge_model ? run.second_judge_model : 'claude-opus-5-5';
+  const secondJudgeText = secondArms === 'none' && ja.second_judge_correct.n === 0
+    ? 'Second judge: not run.'
+    : 'Second judge (' + secondModel + ' on particle-1 rows of ' + secondArms + ', paraphrase): ' + ja.second_judge_correct.agree + ' of ' + ja.second_judge_correct.n + ' agree on correct, kappa ' + (ja.second_judge_correct.kappa ?? 'n/a') + '.';
+  L.push(secondJudgeText + ' Owner audit: ' + (ja.audit ? ja.audit.agree + ' of ' + ja.audit.n : 'not run') + '.');
   L.push('', 'Judge versions: ' + (Object.entries(s.judges).map(([m, j]) => m + ' ' + j.rows + ' rows, ' + j.truncated + ' truncated (' + (j.versions.join(', ') || 'no version reported') + ')').join('; ') || 'none') + '.');
   const waivers = (s.run as { truncation_waivers?: Array<{ note: string; at: string }> }).truncation_waivers ?? [];
   if (waivers.length) L.push('', 'Truncation stop lifted by GBEV-3: ' + waivers.map(w => w.note + ' at ' + w.at).join('; ') + '. The truncated calls stay judge errors.');

@@ -78,10 +78,17 @@ export function redactTaskMarkdown(md: string, card?: { run?: Record<string, unk
     }
     if (line === '## Judges and cost') line = '## Judges';
     if (secondArms !== null && line.startsWith('Second judge (claude-opus-5-5 on particle-1 rows of ')) {
-      line = line.replace(
-        /^Second judge \(claude-opus-5-5 on particle-1 rows of [^)]+, paraphrase\):/,
-        'Second judge (claude-opus-5-5 on particle-1 rows of ' + secondArms + ', paraphrase):',
-      );
+      if (secondArms === 'none' && /^Second judge \(claude-opus-5-5 on particle-1 rows of [^)]+, paraphrase\): 0 of 0 agree on correct, kappa n\/a\./.test(line)) {
+        line = line.replace(
+          /^Second judge \(claude-opus-5-5 on particle-1 rows of [^)]+, paraphrase\): 0 of 0 agree on correct, kappa n\/a\./,
+          'Second judge: not run.',
+        );
+      } else if (secondArms !== 'none') {
+        line = line.replace(
+          /^Second judge \(claude-opus-5-5 on particle-1 rows of [^)]+, paraphrase\):/,
+          'Second judge (claude-opus-5-5 on particle-1 rows of ' + secondArms + ', paraphrase):',
+        );
+      }
     }
     line = line.replace(/Wintermute audit:/gi, 'Owner audit:').replace(/\bWintermute\b/gi, 'owner');
     if (line.startsWith('Custody:')) {
@@ -107,27 +114,71 @@ export function redactTaskMarkdown(md: string, card?: { run?: Record<string, unk
   return out.join('\n');
 }
 
-if (import.meta.main) {
-  const [jsonPath, mdPath, outDir] = process.argv.slice(2);
-  if (!jsonPath || !mdPath || !outDir) { console.error('usage: redact-scorecard.ts <scorecard.json> <scorecard.md> <out dir>'); process.exit(2); }
+/** Normalize only the two known pre-patch static renderer labels (Wintermute audit + hardcoded B, C and D arms) before strict Markdown verification. */
+function normalizeLegacyRendererLabels(md: string, card: { run?: Record<string, unknown>; cells?: Record<string, unknown> }): string {
+  const secondArms = secondJudgeArmsLabel(card.run ?? {}, card.cells);
+  return md.split('\n').map(line => {
+    let next = line.replace(/Wintermute audit:/gi, 'Owner audit:');
+    if (next.startsWith('Second judge (claude-opus-5-5 on particle-1 rows of B, C and D, paraphrase):')) {
+      if (secondArms === 'none' && next.startsWith('Second judge (claude-opus-5-5 on particle-1 rows of B, C and D, paraphrase): 0 of 0 agree on correct, kappa n/a.')) {
+        next = next.replace(
+          'Second judge (claude-opus-5-5 on particle-1 rows of B, C and D, paraphrase): 0 of 0 agree on correct, kappa n/a.',
+          'Second judge: not run.',
+        );
+      } else if (secondArms !== 'none') {
+        next = next.replace(
+          'Second judge (claude-opus-5-5 on particle-1 rows of B, C and D, paraphrase):',
+          'Second judge (claude-opus-5-5 on particle-1 rows of ' + secondArms + ', paraphrase):',
+        );
+      }
+    }
+    return next;
+  }).join('\n');
+}
+
+export function redactScorecardFiles(jsonPath: string, mdPath: string, outDir: string): {
+  sourceJsonSha: string;
+  sourceMdSha: string;
+  publicJsonSha: string;
+  publicMdSha: string;
+} {
   const text = readFileSync(jsonPath, 'utf8'), boxMd = readFileSync(mdPath, 'utf8');
   const card = JSON.parse(text);
   validateTaskScorecard(card);
   const redactedCard = redactTaskScorecard(card);
-  let md: string;
-  if (card.cost != null) {
-    if (renderTaskMarkdown(card) !== boxMd) { console.error('the Markdown is not what this repository renders from the JSON'); process.exit(1); }
-    md = redactTaskMarkdown(boxMd, redactedCard);
-  } else {
-    const normalized = redactTaskMarkdown(boxMd, redactedCard);
-    const expected = redactTaskMarkdown(renderTaskMarkdown(redactedCard), redactedCard);
-    if (normalized !== expected) { console.error('the Markdown is not what this repository renders from the JSON'); process.exit(1); }
-    md = normalized;
+  const expectedMd = card.cost != null
+    ? renderTaskMarkdown(card)
+    : redactTaskMarkdown(renderTaskMarkdown(redactedCard), redactedCard);
+  if (normalizeLegacyRendererLabels(boxMd, card) !== expectedMd) {
+    throw new Error('the Markdown is not what this repository renders from the JSON');
   }
+  const md = redactTaskMarkdown(boxMd, redactedCard);
   const json = JSON.stringify(redactedCard, null, 2) + '\n';
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'scorecard.json'), json);
   writeFileSync(join(outDir, 'scorecard.md'), md);
   const sha = (t: string) => createHash('sha256').update(t).digest('hex');
-  console.log(['source scorecard.json ' + sha(text), 'source scorecard.md ' + sha(boxMd), 'public scorecard.json ' + sha(json), 'public scorecard.md ' + sha(md)].join('\n'));
+  return {
+    sourceJsonSha: sha(text),
+    sourceMdSha: sha(boxMd),
+    publicJsonSha: sha(json),
+    publicMdSha: sha(md),
+  };
+}
+
+if (import.meta.main) {
+  const [jsonPath, mdPath, outDir] = process.argv.slice(2);
+  if (!jsonPath || !mdPath || !outDir) { console.error('usage: redact-scorecard.ts <scorecard.json> <scorecard.md> <out dir>'); process.exit(2); }
+  try {
+    const shas = redactScorecardFiles(jsonPath, mdPath, outDir);
+    console.log([
+      'source scorecard.json ' + shas.sourceJsonSha,
+      'source scorecard.md ' + shas.sourceMdSha,
+      'public scorecard.json ' + shas.publicJsonSha,
+      'public scorecard.md ' + shas.publicMdSha,
+    ].join('\n'));
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
 }

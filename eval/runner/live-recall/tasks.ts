@@ -1217,7 +1217,7 @@ export function scoreRunDir(dir: string, opts: { auditGrades?: string } = {}): {
  * n_tasks_checked counts the tasks whose every cell has its final answer and, when answered, its counted verdict and
  * both labels; a check is complete, and can pass, only when that is every planned task and no cap stop is outstanding.
  */
-export function writeJudgeCheck(dir: string) {
+function buildJudgeCheck(dir: string) {
   const run = readRun(dir);
   if (!run.identity.labellers) throw new Error(dir + ' is not a judge-check run');
   const { records } = loadRecords(paths(dir).records);
@@ -1252,6 +1252,11 @@ export function writeJudgeCheck(dir: string) {
   };
   const json = JSON.stringify(check, null, 2) + '\n';
   checkOutbound(json, '', taskNeedles(runTasksOf(run), records));
+  return { check, json };
+}
+
+export function writeJudgeCheck(dir: string) {
+  const { check, json } = buildJudgeCheck(dir);
   writeFileSync(paths(dir).judgeCheck, json);
   return check;
 }
@@ -1267,30 +1272,41 @@ export const labelsShort = (c: ReturnType<typeof judgeCheck>) => Object.values(c
  * check runs its tasks once, so the paid smoke stays inside its cap.
  */
 export async function runJudgeCheck(o: RunOptions, say: (line: string) => void, floor = !o.fixture): Promise<{ result: RunResult; check: ReturnType<typeof writeJudgeCheck> }> {
-  let n = Math.max(o.limit ?? JUDGE_CHECK_TASKS, existsSync(paths(o.out).run) ? readRun(o.out).kept_ids.length : 0);
+  mkdirSync(o.out, { recursive: true, mode: 0o700 });
   const session = emptyRunSession();
+  session.releaseRunLock = acquireRunDirLock(o.out);
   let runErr: unknown = null;
+  let resourcesClosed = false;
   try {
+    let n = Math.max(o.limit ?? JUDGE_CHECK_TASKS, existsSync(paths(o.out).run) ? readRun(o.out).kept_ids.length : 0);
+    rmSync(paths(o.out).judgeCheck, { force: true });
+    let finalResult: RunResult;
+    let finalBuilt: ReturnType<typeof buildJudgeCheck>;
     for (let first = true; ; first = false) {
-      rmSync(paths(o.out).judgeCheck, { force: true });
       const r = await runTaskSet(
         { ...o, forms: ['paraphrase'], judgeCheck: true, limit: n, resume: o.resume || !first, continuing: o.continuing || !first, truncationWaiver: first ? o.truncationWaiver : null },
         say,
         session,
       );
-      const c = writeJudgeCheck(o.out);
-      if (r.result !== 'complete' || !c.complete || !floor || !labelsShort(c) || n >= JUDGE_CHECK_MAX_TASKS || readRun(o.out).kept_ids.length < n) {
-        return { result: r.result, check: c };
+      const built = buildJudgeCheck(o.out);
+      if (r.result !== 'complete' || !built.check.complete || !floor || !labelsShort(built.check) || n >= JUDGE_CHECK_MAX_TASKS || readRun(o.out).kept_ids.length < n) {
+        finalResult = r.result;
+        finalBuilt = built;
+        break;
       }
       n = Math.min(n + JUDGE_CHECK_STEP, JUDGE_CHECK_MAX_TASKS);
       say('judge check: a judge has fewer than ' + JUDGE_CHECK_MIN_LABELS + ' labels on a primary metric; adding frozen tasks up to ' + n);
     }
+    resourcesClosed = true;
+    await closeRunSessionResources(o.out, session, null);
+    writeFileSync(paths(o.out).judgeCheck, finalBuilt.json);
+    return { result: finalResult, check: finalBuilt.check };
   } catch (e) {
     runErr = e;
     throw e;
   } finally {
     try {
-      await closeRunSessionResources(o.out, session, runErr);
+      if (!resourcesClosed) await closeRunSessionResources(o.out, session, runErr);
     } finally {
       session.releaseRunLock?.();
       session.releaseRunLock = null;
