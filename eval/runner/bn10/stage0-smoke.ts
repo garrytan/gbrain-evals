@@ -157,14 +157,20 @@ function readNdjson<T>(path: string): T[] {
   return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T);
 }
 
-function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments: JudgmentRecord[]; f6Build: Record<string, unknown> | null } {
+function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments: JudgmentRecord[]; f6Build: Record<string, unknown> | null; stopped: string[] } {
   const cellsDir = join(rootDir, 'cells');
   const answers: AnswerRecord[] = [];
   const judgments: JudgmentRecord[] = [];
+  const stopped: string[] = [];
   if (existsSync(cellsDir)) {
     for (const d of readdirSync(cellsDir).sort()) {
       answers.push(...readNdjson<AnswerRecord>(join(cellsDir, d, 'answers.ndjson')));
       judgments.push(...readNdjson<JudgmentRecord>(join(cellsDir, d, 'judgments.ndjson')));
+      const receiptPath = join(cellsDir, d, 'receipt.json');
+      if (existsSync(receiptPath)) {
+        const receipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as { stopped?: string | null };
+        if (receipt.stopped) stopped.push(receipt.stopped);
+      }
     }
   }
   let f6Build: Record<string, unknown> | null = null;
@@ -175,7 +181,7 @@ function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments:
       for (const e of events) if (e.event === 'ingested' && e.ingest?.finish?.f6_build) f6Build = e.ingest.finish.f6_build;
     }
   }
-  return { answers, judgments, f6Build };
+  return { answers, judgments, f6Build, stopped };
 }
 
 function accuracyFor(answers: AnswerRecord[], judgments: JudgmentRecord[], view: 'gating' | 'descriptive'): number | null {
@@ -197,6 +203,7 @@ export interface Stage0Report {
     unforced_tool_activation_rate: number | null;
     tool_calls: Record<string, { calls: number; failed: number }>;
     f6_build: Record<string, unknown> | null;
+    stopped: string[];
     gating_accuracy: number | null;
     canonical_accuracy: number | null;
     mean_input_tokens: number | null;
@@ -206,6 +213,7 @@ export interface Stage0Report {
   baseline_file_agent: {
     answers: number;
     scored: number;
+    stopped: string[];
     gating_accuracy: number | null;
     canonical_accuracy: number | null;
     mean_input_tokens: number | null;
@@ -217,6 +225,7 @@ export interface Stage0Report {
     tool_activation_ge_50pct: boolean;
     baseline_below_75pct: boolean | null;
     f6_build_ok: boolean;
+    all_cells_completed: boolean;
   };
   r139_verdict: 'PASS' | 'FAIL';
   reasons: string[];
@@ -274,17 +283,20 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
   })) : {};
   const bGating = b ? accuracyFor(b.answers, b.judgments, 'gating') : null;
   const f6Ok = g.f6Build?.ok === true;
+  const allStopped = [...g.stopped, ...(b?.stopped ?? [])];
   const gates = {
     under_25_usd: spendUsd < 25,
     tool_activation_ge_50pct: activation !== null && activation >= STAGE0_MIN_TOOL_ACTIVATION,
     baseline_below_75pct: b ? (bGating !== null && bGating < STAGE0_MAX_BASELINE_ACCURACY) : null,
     f6_build_ok: f6Ok,
+    all_cells_completed: allStopped.length === 0,
   };
   const reasons: string[] = [];
   if (!gates.under_25_usd) reasons.push(`spend $${spendUsd} is not under $25`);
   if (!gates.tool_activation_ge_50pct) reasons.push(`unforced gbrain tool activation ${activation ?? 'n/a'} < ${STAGE0_MIN_TOOL_ACTIVATION}`);
   if (gates.baseline_below_75pct === false) reasons.push(`baseline-file-agent gating accuracy ${bGating ?? 'n/a'} >= ${STAGE0_MAX_BASELINE_ACCURACY} (ceiling too high)`);
   if (!gates.f6_build_ok) reasons.push('F6 conversation fact extraction did not record ok=true');
+  if (!gates.all_cells_completed) reasons.push(`cell stopped before completion: ${allStopped.join('; ')}`);
   return {
     schema: STAGE0_SCHEMA,
     keyless: opts.keyless === true,
@@ -297,6 +309,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       unforced_tool_activation_rate: activation,
       tool_calls: toolTotals,
       f6_build: g.f6Build,
+      stopped: g.stopped,
       gating_accuracy: accuracyFor(g.answers, g.judgments, 'gating'),
       canonical_accuracy: accuracyFor(g.answers, g.judgments, 'descriptive'),
       mean_input_tokens: meanTok(g.answers, a => a.provider_input_tokens ?? a.usage.input),
@@ -306,6 +319,7 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
     baseline_file_agent: b ? {
       answers: b.answers.length,
       scored: b.answers.filter(a => a.outcome === 'scored').length,
+      stopped: b.stopped,
       gating_accuracy: bGating,
       canonical_accuracy: accuracyFor(b.answers, b.judgments, 'descriptive'),
       mean_input_tokens: meanTok(b.answers, a => a.provider_input_tokens ?? a.usage.input),

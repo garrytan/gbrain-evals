@@ -362,7 +362,9 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
     const report = await runStage0({ out: stage0Out, keyless: true, limit: 2 });
     expect(nonLoopbackAttempts).toEqual([]);
     expect(report.r139_verdict).toBe('PASS');
-    expect(report.gates).toEqual({ under_25_usd: true, tool_activation_ge_50pct: true, baseline_below_75pct: true, f6_build_ok: true });
+    expect(report.gates).toEqual({ under_25_usd: true, tool_activation_ge_50pct: true, baseline_below_75pct: true, f6_build_ok: true, all_cells_completed: true });
+    expect(report.gbrain_agent.stopped).toEqual([]);
+    expect(report.baseline_file_agent!.stopped).toEqual([]);
     expect(report.spend_usd).toBeGreaterThan(0);
     expect(report.spend_usd).toBeLessThan(25);
     expect(existsSync(join(stage0Out, 'usage.ndjson'))).toBe(true);
