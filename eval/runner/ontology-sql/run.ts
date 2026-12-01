@@ -205,27 +205,27 @@ export function billedAnyTurn(p: Pick<Prediction, 'usage' | 'model_turns'>): boo
 
 /**
  * True when a particle-1 attempt cannot be proven free of upstream billing (#287): a turn or tokens came back, or
- * the failure was not proven pre-send (a clean unbilled budget_refused from the proxy or HTTP 402 is safe to resume).
+ * `proven_pre_send` is not `true` (covering unproven transport/harness failures, post-response 402 unpriced-usage
+ * charges from the metering proxy, and any legacy paused entry lacking pre-send proof).
  */
-export function particleMayHaveBilled(p: Pick<Prediction, 'outcome' | 'proven_pre_send' | 'usage' | 'model_turns'>): boolean {
-  if (billedAnyTurn(p)) return true;
-  if (p.outcome === 'budget_refused') return p.proven_pre_send === false;
-  return p.proven_pre_send !== true;
+export function particleMayHaveBilled(p: Pick<Prediction, 'proven_pre_send' | 'usage' | 'model_turns'>): boolean {
+  return billedAnyTurn(p) || p.proven_pre_send !== true;
 }
 
 /**
  * Whether a gbrain unit finishing during a budget pause may be relabelled `budget_refused`. Non-Particle models
- * always relabel. For particle-1, unproven or unbilled non-pre-send outcomes fail closed and stay intact so they are
- * written to predictions.jsonl and never resent on resume (#287); billed answered/no_output/model_refusal outcomes
- * still relabel so gbrain-starved results are not scored and are persisted as billed refusals.
+ * always relabel. For particle-1, unproven unbilled `transport_error` and `harness_error` failures fail closed and
+ * keep their outcome so they are written to predictions.jsonl and never resent on resume (#287); proven pre-send
+ * failures, billed attempts, and non-error outcomes still relabel to `budget_refused` (with non-pre-send or billed
+ * Particle entries persisted to predictions.jsonl via `particleMayHaveBilled` so they are neither scored nor resent).
  */
 export function canRelabelPaused(model: string, p: Pick<Prediction, 'outcome' | 'proven_pre_send' | 'usage' | 'model_turns'>): boolean {
   if (p.outcome === 'budget_refused') return false;
   if (!model.startsWith('particle:')) return true;
   if (p.outcome === 'transport_error' || p.outcome === 'harness_error') {
-    return p.proven_pre_send === true && !billedAnyTurn(p);
+    return billedAnyTurn(p) || p.proven_pre_send === true;
   }
-  return billedAnyTurn(p);
+  return true;
 }
 
 export interface PilotCheck {
@@ -451,9 +451,11 @@ export async function execute(opts: RunOptions, ctx: Context): Promise<RunSummar
       if (gb && prediction.outcome !== 'budget_refused' && ctx.paused()) {
         paused = true;
         if (canRelabelPaused(opts.model, prediction)) {
+          const priorError = prediction.error;
+          const pauseNote = 'the run paused on a budget refusal while this gbrain unit ran, so its gbrain searches may have been refused';
           prediction.outcome = trace.outcome = 'budget_refused';
           prediction.sql = null;
-          prediction.error = trace.error = 'the run paused on a budget refusal while this gbrain unit ran, so its gbrain searches may have been refused';
+          prediction.error = trace.error = priorError ? `${pauseNote} (prior error: ${priorError})` : pauseNote;
           if (prediction.trace_path) writeFileSync(prediction.trace_path, JSON.stringify(trace, null, 2) + '\n');
         }
       }

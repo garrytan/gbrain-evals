@@ -176,19 +176,19 @@ describe('paused gbrain runs fail closed on unproven particle-1 failures (GST-46
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: false }))).toBe(false);
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: undefined }))).toBe(false);
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'harness_error', proven_pre_send: false }))).toBe(false);
-    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: true, model_turns: 1 }))).toBe(false);
-    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'no_output', proven_pre_send: undefined, model_turns: 0 }))).toBe(false);
-    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'model_refusal', proven_pre_send: undefined, model_turns: 0 }))).toBe(false);
 
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: true, model_turns: 0 }))).toBe(true);
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'harness_error', proven_pre_send: true, model_turns: 0 }))).toBe(true);
+    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: false, model_turns: 1 }))).toBe(true);
+    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'transport_error', proven_pre_send: true, model_turns: 1 }))).toBe(true);
     expect(canRelabelPaused('particle:particle-1', p({ outcome: 'answered', proven_pre_send: undefined, model_turns: 1 }))).toBe(true);
-    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'no_output', proven_pre_send: undefined, model_turns: 1 }))).toBe(true);
+    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'no_output', proven_pre_send: undefined, model_turns: 0 }))).toBe(true);
+    expect(canRelabelPaused('particle:particle-1', p({ outcome: 'model_refusal', proven_pre_send: undefined, model_turns: 0 }))).toBe(true);
 
-    expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: undefined, model_turns: 0 }))).toBe(false);
     expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: true, model_turns: 0 }))).toBe(false);
+    expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: undefined, model_turns: 0 }))).toBe(true);
     expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: false, model_turns: 0 }))).toBe(true);
-    expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: undefined, model_turns: 1 }))).toBe(true);
+    expect(particleMayHaveBilled(p({ outcome: 'budget_refused', proven_pre_send: true, model_turns: 1 }))).toBe(true);
     expect(particleMayHaveBilled(p({ outcome: 'transport_error', proven_pre_send: true, model_turns: 0 }))).toBe(false);
     expect(particleMayHaveBilled(p({ outcome: 'transport_error', proven_pre_send: false, model_turns: 0 }))).toBe(true);
     expect(particleMayHaveBilled(p({ outcome: 'transport_error', proven_pre_send: undefined, model_turns: 0 }))).toBe(true);
@@ -308,6 +308,100 @@ describe('paused gbrain runs fail closed on unproven particle-1 failures (GST-46
       expect(resumed.paused).toBe(false);
       expect(stub.count()).toBe(1);
       expect(jsonl(join(output, 'predictions.jsonl'))).toMatchObject([{ outcome: 'budget_refused', proven_pre_send: false }]);
+    } finally {
+      stub.stop();
+    }
+  }, 120_000);
+
+  test('a post-response proxy 402 charge on particle-1 is persisted and never resent, while a pre-send 402 resumes cleanly', async () => {
+    const chargedOut = join(work, 'particle-post-402');
+    const chargedOpts = parseArgs(['--dataset', 'ci-slice', '--arm', 'GB', '--model', 'particle:particle-1', '--output', chargedOut, '--limit', '1', '--concurrency', '1', '--scorer', STUB_SCORER]);
+    const chargedStub = startStub(n => n === 1
+      ? { status: 402, body: { type: 'error', error: { type: 'mpw_budget_refused', message: 'metering proxy charged particle:particle-1 for cell test (process agent) at its reservation and stops this cell\'s paid requests: unpriced tier' } } }
+      : { status: 200, body: particleSubmit });
+    try {
+      const first = await execute(chargedOpts, { clientEnv: chargedStub.env, hermetic: true, cost: null, paused: () => false, gbrainSearch: { kind: 'keyword-only' } });
+      expect(first.paused).toBe(true);
+      expect(jsonl(join(chargedOut, 'predictions.jsonl'))).toMatchObject([{ outcome: 'budget_refused', proven_pre_send: false, model_turns: 0 }]);
+
+      const resumed = await execute(chargedOpts, { clientEnv: chargedStub.env, hermetic: true, cost: null, paused: () => false, gbrainSearch: { kind: 'keyword-only' } });
+      expect(resumed.paused).toBe(false);
+      expect(chargedStub.count()).toBe(1);
+    } finally {
+      chargedStub.stop();
+    }
+
+    const refusedOut = join(work, 'particle-presend-402');
+    const refusedOpts = parseArgs(['--dataset', 'ci-slice', '--arm', 'GB', '--model', 'particle:particle-1', '--output', refusedOut, '--limit', '1', '--concurrency', '1', '--scorer', STUB_SCORER]);
+    const refusedStub = startStub(n => n === 1
+      ? { status: 402, body: { type: 'error', error: { type: 'mpw_budget_refused', message: 'metering proxy refused particle:particle-1 for cell test (process agent): over budget. Nothing was sent upstream.' } } }
+      : { status: 200, body: particleSubmit });
+    try {
+      const first = await execute(refusedOpts, { clientEnv: refusedStub.env, hermetic: true, cost: null, paused: () => false, gbrainSearch: { kind: 'keyword-only' } });
+      expect(first.paused).toBe(true);
+      expect(jsonl(join(refusedOut, 'attempts.jsonl'))).toMatchObject([{ outcome: 'budget_refused', proven_pre_send: true, model_turns: 0 }]);
+      expect(jsonl(join(refusedOut, 'predictions.jsonl'))).toHaveLength(0);
+
+      const resumed = await execute(refusedOpts, { clientEnv: refusedStub.env, hermetic: true, cost: null, paused: () => false, gbrainSearch: { kind: 'keyword-only' } });
+      expect(resumed.paused).toBe(false);
+      expect(refusedStub.count()).toBe(2);
+      expect(jsonl(join(refusedOut, 'predictions.jsonl'))).toMatchObject([{ outcome: 'answered', attempt: 2 }]);
+    } finally {
+      refusedStub.stop();
+    }
+  }, 120_000);
+
+  test('a paused particle-1 first-turn HTTP 400 context error is persisted as unscored budget_refused with prior reason and never resent', async () => {
+    const output = join(work, 'particle-turn0-400-pause');
+    const opts = parseArgs(['--dataset', 'ci-slice', '--arm', 'GB', '--model', 'particle:particle-1', '--output', output, '--limit', '1', '--concurrency', '1', '--scorer', STUB_SCORER]);
+    let isPaused = false;
+    const stub = startStub(n => {
+      if (n === 1) {
+        isPaused = true;
+        return { status: 400, body: '{"error":{"message":"prompt is too long for context window"}}' };
+      }
+      return { status: 200, body: particleSubmit };
+    });
+    try {
+      const first = await execute(opts, { clientEnv: stub.env, hermetic: true, cost: null, paused: () => isPaused, gbrainSearch: { kind: 'keyword-only' } });
+      expect(first.paused).toBe(true);
+      const preds = jsonl(join(output, 'predictions.jsonl')) as Prediction[];
+      expect(preds).toHaveLength(1);
+      expect(preds[0]).toMatchObject({ outcome: 'budget_refused', sql: null, model_turns: 0 });
+      expect(preds[0]!.error).toContain('prompt is too long');
+
+      isPaused = false;
+      const resumed = await execute(opts, { clientEnv: stub.env, hermetic: true, cost: null, paused: () => isPaused, gbrainSearch: { kind: 'keyword-only' } });
+      expect(resumed.paused).toBe(false);
+      expect(stub.count()).toBe(1);
+    } finally {
+      stub.stop();
+    }
+  }, 120_000);
+
+  test('resuming over a legacy budget_refused entry lacking proven_pre_send fails closed without resending', async () => {
+    const output = join(work, 'particle-legacy-unproven');
+    const opts = parseArgs(['--dataset', 'ci-slice', '--arm', 'GB', '--model', 'particle:particle-1', '--output', output, '--limit', '1', '--concurrency', '1', '--scorer', STUB_SCORER]);
+    let isPaused = false;
+    const stub = startStub(n => {
+      if (n === 1) {
+        isPaused = true;
+        return { status: 502, body: '{"error":{"type":"mpw_proxy_upstream_unreachable"}}' };
+      }
+      return { status: 200, body: particleSubmit };
+    });
+    try {
+      await execute(opts, { clientEnv: stub.env, hermetic: true, cost: null, paused: () => isPaused, gbrainSearch: { kind: 'keyword-only' } });
+      const attemptsPath = join(output, 'attempts.jsonl');
+      const [attempt] = jsonl(attemptsPath) as Prediction[];
+      const { proven_pre_send: _, ...legacy } = attempt;
+      writeFileSync(attemptsPath, JSON.stringify({ ...legacy, outcome: 'budget_refused' }) + '\n');
+
+      isPaused = false;
+      const resumed = await execute(opts, { clientEnv: stub.env, hermetic: true, cost: null, paused: () => isPaused, gbrainSearch: { kind: 'keyword-only' } });
+      expect(resumed.paused).toBe(false);
+      expect(stub.count()).toBe(1);
+      expect(jsonl(join(output, 'predictions.jsonl'))).toMatchObject([{ outcome: 'budget_refused' }]);
     } finally {
       stub.stop();
     }
