@@ -21,7 +21,14 @@
 Earlier evaluations only scored `gbrain dedupe --preview --json` (the read-only finder). This measurement evaluates the
 real write paths that landed through v0.60.791.0 (`gbrain dedupe auto --apply` and `gbrain dedupe reconcile`), using
 no API keys and zero model spend. Machine-readable summaries are in
-[2026-12-01-dedupe-auto-apply-v060791/summary.json](2026-12-01-dedupe-auto-apply-v060791/summary.json).
+[2026-12-01-dedupe-auto-apply-v060791/summary.json](2026-12-01-dedupe-auto-apply-v060791/summary.json), alongside the
+raw gbrain command outputs for both seeds
+([seed-20261117/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/auto-apply.json),
+[seed-20261117/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/identities-reconcile.json),
+[seed-20261117/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/imports.jsonl),
+[seed-1975418963/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/auto-apply.json),
+[seed-1975418963/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/identities-reconcile.json),
+and [seed-1975418963/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/imports.jsonl)).
 
 ## Setup and commands
 
@@ -37,7 +44,22 @@ initialized with `--db-only` and reporting `"store": "database"`.
 [`eval/runner/person-dedupe.ts`](../../eval/runner/person-dedupe.ts) now accepts `--auto-json <file>` (for
 `gbrain dedupe auto --apply --json`) and `--identities-json <file>` (for `gbrain entity-identity-list --json` after
 `gbrain dedupe reconcile`) alongside `--finder-json`, `--finder-build`, and `--finder-imports`, scoring every arm with
-the same transitive-closure scorer and import coverage guard.
+the same transitive-closure scorer and import coverage guard. Every `auto-apply:applied`,
+`reconcile:company-auto-link`, and `auto-apply+reconcile:applied` number below can be recounted directly from this
+checkout without running gbrain:
+
+```bash
+for seed in 20261117 1975418963; do
+  bun eval/runner/person-dedupe.ts --seed "$seed" --per-family 20 \
+    --auto-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/auto-apply.json" \
+    --identities-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/identities-reconcile.json" \
+    --finder-imports "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/imports.jsonl" \
+    --finder-build "v0.60.791.0 (13e70cb42)" --output "/tmp/pd-recount-$seed" || true
+done
+```
+
+(The runner exits 1 because `auto-apply+reconcile:applied` fails the 0-false-merge target; each receipt is written to
+`/tmp/pd-recount-<seed>/receipt.json`.)
 
 ## Results at gbrain v0.60.791.0
 

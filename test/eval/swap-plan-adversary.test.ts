@@ -102,4 +102,12 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
     expect(planDocument({ epoch_id: 'e', write_comparisons: { state: 'none' } }).write_comparisons.state).toBe('measured');
     expect(planDocument({ epoch_id: 'e' }).write_comparisons.write_windows_lost).toBeUndefined();
   });
+
+  test('the plan document preserves real measured write-comparison tallies from write-comparisons.json', () => {
+    const doc = planDocument({
+      epoch_id: 'e',
+      write_comparisons: { state: 'measured', sample_rate: 0.05, comparable: 10, unexplained_difference: 2, uncomparable: 1, capability_missing: 0 },
+    });
+    expect(doc.write_comparisons).toMatchObject({ state: 'measured', comparable: 10, unexplained_difference: 2, uncomparable: 1 });
+  });
 });

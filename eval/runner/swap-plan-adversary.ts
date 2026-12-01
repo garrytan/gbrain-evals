@@ -179,12 +179,18 @@ const SYNTHETIC_FIELDS: Doc = {
   privacy_diverged: 0, child: { panics: 0, faults: 0 },
 };
 
-/** The status document with the synthetic fields laid over it, keeping the write evidence gbrain reads from shadow files (lost windows, unresolved replays, pending markers). */
+/** The status document with the synthetic fields laid over it, preserving real file-derived write-comparison tallies and write-loss evidence read from the shadow directory. */
 export function planDocument(status: Doc): Doc {
   const files = status.write_comparisons ?? {};
+  const hasReal = typeof files.state === 'string' && files.state !== 'none';
+  if (hasReal) {
+    const wc = files.state === 'capability_missing' && !files.comparable
+      ? { ...SYNTHETIC_FIELDS.write_comparisons, ...files, comparable: SYNTHETIC_FIELDS.write_comparisons.comparable }
+      : { ...SYNTHETIC_FIELDS.write_comparisons, ...files };
+    return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: wc };
+  }
   const kept = Object.fromEntries(['unresolved_replays', 'write_windows_lost', 'pending_markers'].filter(k => files[k] !== undefined).map(k => [k, files[k]]));
-  const state = Object.keys(kept).length && files.state ? { state: files.state } : {};
-  return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...SYNTHETIC_FIELDS.write_comparisons, ...kept, ...state } };
+  return { ...status, ...SYNTHETIC_FIELDS, write_comparisons: { ...SYNTHETIC_FIELDS.write_comparisons, ...kept } };
 }
 
 export async function planRows(g: SwapGbrain, gut: GbrainUnderTest, home: string): Promise<CaseRow[]> {

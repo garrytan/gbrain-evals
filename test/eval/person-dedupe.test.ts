@@ -512,6 +512,27 @@ describe('type-split scoring', () => {
       { members: [sameCompany.a, sameCompany.b].sort(), kind: 'cross_source', class: 'clean', rules: ['dedupe:auto'] },
     ]);
 
+    const crossPerson = ledger.pairs.find(p => p.label === 'same' && p.a.split(':')[0] !== p.b.split(':')[0])!;
+    const [cpSrcA, cpSlugA] = crossPerson.a.split(':');
+    const [cpSrcB, cpSlugB] = crossPerson.b.split(':');
+    const linkRaw = {
+      mode: 'apply',
+      links: [
+        { decision: 'd1', class: 'C2', members: [{ source_id: cpSrcA, slug: `people/${cpSlugA}` }, { source_id: cpSrcB, slug: `people/${cpSlugB}` }] },
+        { decision: 'd2', class: 'C2', members: [{ source_id: cpSrcA, slug: `people/${cpSlugA}` }, { source_id: cpSrcB, slug: `people/${cpSlugB}` }] },
+      ],
+      collapses: [],
+      linked: ['d1'],
+      collapsed: [],
+    };
+    expect(parseAutoApplyOutput(linkRaw, known)).toEqual([
+      { members: [crossPerson.a, crossPerson.b].sort(), kind: 'cross_source', class: 'clean', rules: ['dedupe:auto:C2'] },
+    ]);
+    expect(() => parseAutoApplyOutput({
+      ...linkRaw,
+      links: [{ decision: 'd1', class: 'C2', members: [{ source_id: cpSrcA, slug: `people/${cpSlugA}` }] }],
+    }, known)).toThrow(/fewer than 2 members/);
+
     const arms = runPersonDedupe(ledger, { companies, autoJson: autoRaw, identitiesJson: identitiesRaw, finderBuild: 'test-v0.60.791.0' });
     expect(arms.find(a => a.id === 'auto-apply:applied')!.by_type.person.score.designed_recall.k).toBe(1);
     expect(arms.find(a => a.id === 'reconcile:company-auto-link')!.by_type.company!.score.designed_recall.k).toBe(1);
