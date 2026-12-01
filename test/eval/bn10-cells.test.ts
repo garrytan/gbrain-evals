@@ -2,9 +2,9 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BN10_ASSUMPTIONS, definitionProblems, estimateCell, frontierJudgesFor, PER_READER_JUDGE_SETTINGS, policyKey, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
-import { BN10_DRY_RUN_CAP_USD, BN10_MANIFEST_PATH, bn10ManifestText, buildBN10Manifest, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
-import { loadCellManifest, runCell } from '../../eval/runner/q1/cell.ts';
+import { BN10_AGENT_ASSUMPTIONS, BN10_ASSUMPTIONS, definitionProblems, estimateCell, frontierJudgesFor, PER_READER_JUDGE_SETTINGS, policyKey, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
+import { ASTRA, BN10_AGENT_CONFIGURATION, BN10_AGENT_STAGE0_CAP_USD, BN10_DRY_RUN_CAP_USD, BN10_MANIFEST_PATH, bn10ManifestText, buildBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
+import { campaignManifest, findCell, loadCellManifest, runCell } from '../../eval/runner/q1/cell.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import type { ChatLike, ChatResult } from '../../eval/runner/memory-qa/qa-v2.ts';
 import type { PublicQuestion, RetrievalPolicy } from '../../eval/runner/systems/types.ts';
@@ -99,5 +99,59 @@ describe('the whole arm\'s identity on the runner', () => {
     expect(new Set(of(whole).map(c => c.mode))).toEqual(new Set(['vendor-default']));
     expect(of(whole)[0].settings).toEqual({ op: 'query', args: {}, overlay: p.retrieval!.overlay });
     expect(new Set(of(p).map(c => c.mode))).toEqual(new Set(['fixed-evidence']));
+  });
+});
+
+describe('40-turn gbrain-agent BEAM-10M cells (bn10-agent)', () => {
+  test('addon_cells adds sealed S1 and public 1m-16 gbrain-agent cells plus paired file-agent baseline cleanly beside bn10-newest', () => {
+    const addons = m.addon_cells ?? [];
+    expect(addons.map(c => c.id)).toEqual([
+      's1.gbrain-defaults.bn10-agent',
+      's2b-ingest.gbrain-defaults.bn10-agent',
+      's2b-ingest.baseline-file-agent.baseline',
+    ]);
+    for (const c of addons) {
+      expect(definitionProblems(c, KINDS)).toEqual([]);
+      expect(c.runner).toBe('in-process');
+      expect(c.arms.map(a => [a.id, a.mode, a.readers])).toEqual([
+        ['whole-agent', 'agent', [OPUS, SOL, NEON]],
+        ['whole-agent-particle', 'agent', [PARTICLE]],
+      ]);
+      // Cross-family current-generation judges: never Google judging Neon, never particle-1 judging.
+      expect(frontierJudgesFor(c.arms[0]!, OPUS)).toEqual([ASTRA]);
+      expect(frontierJudgesFor(c.arms[0]!, SOL)).toEqual([OPUS]);
+      expect(frontierJudgesFor(c.arms[0]!, NEON)).toEqual([ASTRA]);
+      expect(frontierJudgesFor(c.arms[1]!, PARTICLE)).toEqual([OPUS]);
+      for (const a of c.arms) expect(a.frontier?.settings).toEqual(PER_READER_JUDGE_SETTINGS);
+    }
+    const [s1Agent, dryAgent] = addons;
+    expect(s1Agent.configuration).toBe(BN10_AGENT_CONFIGURATION);
+    expect(s1Agent.shards).toBe(10);
+    expect(dryAgent.shards).toBe(1);
+    for (const c of [s1Agent, dryAgent]) {
+      expect(c.launch?.config).toBe('in-process');
+      expect(c.launch?.env.GBRAIN_F6).toBe('1');
+      expect(Number(c.launch?.env.GBRAIN_F6_EXTRACT_CAP_USD)).toBeGreaterThan(0);
+      expect(c.launch?.env.GBRAIN_SHA).toBe(BN10_AGENT_ASSUMPTIONS.gbrain_sha);
+      expect(c.gbrain_build).toEqual({ release: BN10_AGENT_ASSUMPTIONS.gbrain_version, commit: BN10_AGENT_ASSUMPTIONS.gbrain_sha });
+      expect(c.estimate.lines.extraction).toBeGreaterThan(0);
+      expect(c.estimate.lines.agent).toBeGreaterThan(0);
+      expect(c.estimate.lines.system_queries).toBeGreaterThan(0);
+    }
+    const dryBlock = m.blocks.find(b => b.id === 'BN10-agent-dry')!;
+    expect(dryBlock.cap_usd).toBe(BN10_AGENT_STAGE0_CAP_USD);
+    expect(dryBlock.cap_usd).toBeLessThan(25);
+    expect(dryBlock.estimate_usd).toBeLessThanOrEqual(dryBlock.cap_usd);
+  });
+
+  test('findCell and campaignManifest resolve bn10-agent addon cells with valid waves, providers and pinned judge route caps', () => {
+    expect(findCell('s1.gbrain-defaults.bn10-agent', undefined, 'bn10').id).toBe('s1.gbrain-defaults.bn10-agent');
+    expect(findCell('s2b-ingest.gbrain-defaults.bn10-agent', undefined, 'bn10').id).toBe('s2b-ingest.gbrain-defaults.bn10-agent');
+    const camp = campaignManifest(m, { units: { campaign_id: 'q1-scoreboard-bn10-agent-dry', cap_usd: 22, units: ['s2b-ingest.gbrain-defaults.bn10-agent'], cell_manifest: 'bn10' } });
+    expect(camp.cells).toHaveLength(1);
+    expect(Number.isFinite(camp.cells[0]!.wave)).toBe(true);
+    expect(camp.cells[0]!.providers?.slice().sort()).toEqual(['anthropic', 'gemini', 'openai', 'particle', 'voyage']);
+    expect(camp.output_caps?.['judge@openai:gpt-6.2-astra']).toBe(8000);
+    expect(camp.output_caps?.['judge@anthropic:claude-opus-5-5']).toBe(8000);
   });
 });

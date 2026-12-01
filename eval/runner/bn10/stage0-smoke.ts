@@ -1,0 +1,509 @@
+/**
+ * R139 Stage-0 mechanical smoke for the 40-turn BEAM-10M gbrain-agent cell (A1 / GST-4551).
+ *
+ * Runs `s2b-ingest.gbrain-defaults.bn10-agent` (in-process GbrainAgentSystem with GBRAIN_F6=1, query facts block,
+ * search, get_page and recall on gbrain v0.60.791.0) beside `s2b-ingest.baseline-file-agent.baseline` on public
+ * BEAM-1M dev conversation `1m-16` (`S2b-ingest`) behind a single MeteringProxy + BudgetRun SQLite ledger capped
+ * strictly under $25, then checks R139's mechanical gates:
+ *   1. Total metered spend < $25 (R139 Stage-0 ceiling)
+ *   2. Unforced gbrain tool activation >= 50% (answers making >=1 call to query, search, get_page or recall)
+ *   3. Baseline headroom < 75% (`baseline-file-agent` gating accuracy on the same slice)
+ *   4. Clean F6 build (`f6_build.ok === true`, conversation facts extracted and queryable)
+ *
+ * Usage:
+ *   bun eval/runner/bn10/stage0-smoke.ts plan   [--readers <csv>] [--limit <N>] [--cap-usd <N>] [--out <dir>] [--json]
+ *   bun eval/runner/bn10/stage0-smoke.ts run    --out <dir> --keyless [--readers <csv>] [--limit <N>] [--cap-usd <N>] [--json]
+ *   bun eval/runner/bn10/stage0-smoke.ts run    --out <dir> --paid --paid-window <unit> --cap-usd <N> [--readers <csv>] [--limit <N>] [--json]
+ *   bun eval/runner/bn10/stage0-smoke.ts report --out <dir> [--json]
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../budget-ledger.ts';
+import { decideError } from '../decisions/errors.ts';
+import type { Corpus, MemoryQuestion } from '../memory-qa/corpus.ts';
+import type { AnswerRecord, JudgmentRecord } from '../memory-qa/records.ts';
+import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../metering-proxy.ts';
+import { requireRs1Window } from '../paid-arm.ts';
+import { runCell } from '../q1/cell.ts';
+import { BN10_AGENT_STAGE0_CAP_USD, loadBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../q1/cells/bn10.ts';
+import { ALL_SETS, BN10_AGENT_ASSUMPTIONS, estimateCell, pinnedJudgeRouteCaps, type CellDefinition } from '../q1/cells/definitions.ts';
+import { DEFAULT_ROUTE_CLASSES } from '../shootout-cell.ts';
+import { GBRAIN_AGENT_TOOLS } from '../systems/gbrain-agent.ts';
+
+export const STAGE0_SCHEMA = 'gbrain-evals/bn10-agent-stage0/v1';
+export const STAGE0_MAX_CAP_USD = 24.99;
+export const STAGE0_MIN_TOOL_ACTIVATION = 0.5;
+export const STAGE0_MAX_BASELINE_ACCURACY = 0.75;
+/** Default Stage-0 frontier reader set: all three frontier models on 6 questions (zero Particle calls, ~$11.30 est, $22 cap). */
+export const STAGE0_DEFAULT_READERS = [OPUS, SOL, NEON] as const;
+export const STAGE0_DEFAULT_LIMIT = 6;
+export const STAGE0_DEFAULT_CAP_USD = 22;
+
+const FRONT = ['bun', 'eval/runner/bn10/stage0-smoke.ts'];
+const REPO_ROOT = resolve(import.meta.dir, '../../..');
+const GBRAIN_TOOL_SET = new Set<string>(GBRAIN_AGENT_TOOLS);
+
+export interface Stage0PlanOptions {
+  readers?: string[];
+  limit?: number;
+  capUsd?: number;
+  out?: string;
+  gbrainOnly?: boolean;
+}
+
+export interface Stage0Plan {
+  schema: typeof STAGE0_SCHEMA;
+  gbrain_version: string;
+  gbrain_sha: string;
+  dataset: { set: string; benchmark: string; split: string; conversations: string[]; total_questions: number; limit: number };
+  readers: string[];
+  includes_particle: boolean;
+  cap_usd: number;
+  estimate_usd: number;
+  gbrain_estimate_usd: number;
+  baseline_estimate_usd: number;
+  gbrain_lines: Record<string, number>;
+  baseline_lines: Record<string, number>;
+  gbrain_cell: CellDefinition;
+  baseline_cell: CellDefinition | null;
+  gates: { max_spend_usd: number; min_tool_activation: number; max_baseline_accuracy: number };
+  run_command: string;
+}
+
+function round2(n: number): number { return Math.round(n * 100) / 100; }
+
+function subsetCellForReaders(cell: CellDefinition, readers: string[]): CellDefinition {
+  const wanted = new Set(readers);
+  const arms = cell.arms
+    .map(a => {
+      const kept = a.readers.filter(r => wanted.has(r));
+      if (!kept.length) return null;
+      const frontier = a.frontier ? {
+        ...a.frontier,
+        ...(a.frontier.judge_by_reader ? { judge_by_reader: Object.fromEntries(kept.map(r => [r, a.frontier!.judge_by_reader![r]])) } : {}),
+        judges: [...new Set(kept.map(r => a.frontier!.judge_by_reader?.[r] ?? a.frontier!.judges[0]))].sort(),
+      } : null;
+      return { ...a, readers: kept, frontier };
+    })
+    .filter((a): a is NonNullable<typeof a> => a !== null);
+  if (!arms.length) {
+    throw decideError({ code: 'SPEC_INVALID', message: `none of ${readers.join(', ')} is a reader of ${cell.id}`, why: 'Stage-0 readers must come from the bn10-agent cell definition', fix: { next: 'run', argv: [...FRONT, 'plan'], user_message: `use readers from ${[OPUS, SOL, NEON, PARTICLE].join(', ')}` } });
+  }
+  const base = { ...cell, arms };
+  return { ...base, estimate: estimateCell(base) };
+}
+
+function scaleEstimateForLimit(est: CellDefinition['estimate'], totalQuestions: number, limit: number): { usd: number; lines: Record<string, number> } {
+  const factor = Math.min(1, Math.max(1, limit) / Math.max(1, totalQuestions));
+  const fixedKeys = new Set(['ingest', 'ingest_probes', 'extraction', 'fact_embeddings']);
+  const lines: Record<string, number> = {};
+  for (const [k, v] of Object.entries(est.lines)) lines[k] = round2(fixedKeys.has(k) ? v : v * factor);
+  return { usd: round2(Object.values(lines).reduce((s, v) => s + v, 0)), lines };
+}
+
+/** Plans the R139 Stage-0 mechanical smoke and validates that the cap and projection stay strictly under $25. */
+export function buildStage0Plan(opts: Stage0PlanOptions = {}): Stage0Plan {
+  const manifest = loadBN10Manifest();
+  const addons = manifest.addon_cells ?? [];
+  const rawGbrain = addons.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent');
+  const rawBase = addons.find(c => c.id === 's2b-ingest.baseline-file-agent.baseline');
+  if (!rawGbrain || !rawBase) {
+    throw decideError({ code: 'SPEC_INVALID', message: 'bn10-cells.json is missing s2b-ingest.gbrain-defaults.bn10-agent or s2b-ingest.baseline-file-agent.baseline', why: 'Stage-0 plans directly from the committed BN10 manifest', fix: { next: 'run', argv: ['bun', 'eval/runner/q1/cells/bn10.ts'], user_message: 'regenerate bn10-cells.json' } });
+  }
+  const readers = opts.readers?.length ? opts.readers : [...STAGE0_DEFAULT_READERS];
+  const set = ALL_SETS['S2b-ingest'];
+  const limit = opts.limit ?? STAGE0_DEFAULT_LIMIT;
+  if (!(Number.isInteger(limit) && limit >= 1 && limit <= set.questions)) {
+    throw decideError({ code: 'SPEC_INVALID', message: `--limit must be an integer from 1 to ${set.questions}, got ${limit}`, why: 'S2b-ingest holds 10 stratified BEAM-1M questions on 1m-16', fix: { next: 'run', argv: [...FRONT, 'plan', '--limit', String(STAGE0_DEFAULT_LIMIT)] } });
+  }
+  const capUsd = opts.capUsd ?? Math.min(STAGE0_DEFAULT_CAP_USD, BN10_AGENT_STAGE0_CAP_USD);
+  if (!(Number.isFinite(capUsd) && capUsd > 0 && capUsd <= STAGE0_MAX_CAP_USD)) {
+    throw decideError({ code: 'BUDGET_CAP', message: `--cap-usd ${capUsd} violates R139 Stage-0 ceiling (must be > 0 and <= $${STAGE0_MAX_CAP_USD})`, why: 'R139 requires every Stage-0 mechanical smoke to stay strictly under $25', fix: { next: 'run', argv: [...FRONT, 'plan', '--cap-usd', String(STAGE0_DEFAULT_CAP_USD)] } });
+  }
+  const gbrainCell = subsetCellForReaders(rawGbrain, readers);
+  const baselineCell = opts.gbrainOnly ? null : subsetCellForReaders(rawBase, readers);
+  const gEst = scaleEstimateForLimit(gbrainCell.estimate, set.questions, limit);
+  const bEst = baselineCell ? scaleEstimateForLimit(baselineCell.estimate, set.questions, limit) : { usd: 0, lines: {} };
+  const estimateUsd = round2(gEst.usd + bEst.usd);
+  if (estimateUsd > capUsd) {
+    throw decideError({ code: 'BUDGET_CAP', message: `projected Stage-0 spend ($${estimateUsd}) exceeds --cap-usd ($${capUsd})`, why: 'Stage-0 must fit cleanly inside its <$25 cap with margin', fix: { next: 'run', argv: [...FRONT, 'plan', '--readers', OPUS, '--limit', '10', '--cap-usd', '22'], user_message: 'narrow --readers or --limit so the projection fits under --cap-usd' } });
+  }
+  const outArg = opts.out ?? 'eval/reports/bn10-agent-stage0';
+  const runCommand = [...FRONT, 'run', '--out', outArg, '--paid', '--paid-window', '<GRANTED_WINDOW>', '--window-cap-usd', String(capUsd), '--cap-usd', String(capUsd), '--readers', readers.join(','), '--limit', String(limit), ...(opts.gbrainOnly ? ['--gbrain-only'] : [])].join(' ');
+  return {
+    schema: STAGE0_SCHEMA,
+    gbrain_version: BN10_AGENT_ASSUMPTIONS.gbrain_version,
+    gbrain_sha: BN10_AGENT_ASSUMPTIONS.gbrain_sha,
+    dataset: { set: set.id, benchmark: set.benchmark, split: set.split, conversations: set.only_conversations ?? [], total_questions: set.questions, limit },
+    readers,
+    includes_particle: readers.includes(PARTICLE),
+    cap_usd: capUsd,
+    estimate_usd: estimateUsd,
+    gbrain_estimate_usd: gEst.usd,
+    baseline_estimate_usd: bEst.usd,
+    gbrain_lines: gEst.lines,
+    baseline_lines: bEst.lines,
+    gbrain_cell: gbrainCell,
+    baseline_cell: baselineCell,
+    gates: { max_spend_usd: STAGE0_MAX_CAP_USD, min_tool_activation: STAGE0_MIN_TOOL_ACTIVATION, max_baseline_accuracy: STAGE0_MAX_BASELINE_ACCURACY },
+    run_command: runCommand,
+  };
+}
+
+function readNdjson<T>(path: string): T[] {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T);
+}
+
+function loadCellRecords(rootDir: string): { answers: AnswerRecord[]; judgments: JudgmentRecord[]; f6Build: Record<string, unknown> | null } {
+  const cellsDir = join(rootDir, 'cells');
+  const answers: AnswerRecord[] = [];
+  const judgments: JudgmentRecord[] = [];
+  if (existsSync(cellsDir)) {
+    for (const d of readdirSync(cellsDir).sort()) {
+      answers.push(...readNdjson<AnswerRecord>(join(cellsDir, d, 'answers.ndjson')));
+      judgments.push(...readNdjson<JudgmentRecord>(join(cellsDir, d, 'judgments.ndjson')));
+    }
+  }
+  let f6Build: Record<string, unknown> | null = null;
+  const runsDir = join(rootDir, 'runs');
+  if (existsSync(runsDir)) {
+    for (const d of readdirSync(runsDir).sort()) {
+      const events = readNdjson<{ event?: string; ingest?: { finish?: { f6_build?: Record<string, unknown> } } }>(join(runsDir, d, 'realizations.ndjson'));
+      for (const e of events) if (e.event === 'ingested' && e.ingest?.finish?.f6_build) f6Build = e.ingest.finish.f6_build;
+    }
+  }
+  return { answers, judgments, f6Build };
+}
+
+function accuracyFor(answers: AnswerRecord[], judgments: JudgmentRecord[], view: 'gating' | 'descriptive'): number | null {
+  const scoredIds = new Set(answers.filter(a => a.outcome === 'scored').map(a => a.answer_id));
+  const rows = judgments.filter(j => scoredIds.has(j.answer_id) && j.outcome === 'scored' && typeof j.score === 'number' && (j.view === view || (view === 'descriptive' && !j.view)));
+  if (!rows.length) return null;
+  return Math.round((rows.reduce((s, r) => s + (r.score ?? 0), 0) / rows.length) * 10000) / 10000;
+}
+
+export interface Stage0Report {
+  schema: typeof STAGE0_SCHEMA;
+  keyless: boolean;
+  cap_usd: number | null;
+  spend_usd: number;
+  gbrain_agent: {
+    answers: number;
+    scored: number;
+    with_gbrain_tool_call: number;
+    unforced_tool_activation_rate: number | null;
+    tool_calls: Record<string, { calls: number; failed: number }>;
+    f6_build: Record<string, unknown> | null;
+    gating_accuracy: number | null;
+    canonical_accuracy: number | null;
+    mean_input_tokens: number | null;
+    mean_output_tokens: number | null;
+  };
+  baseline_file_agent: {
+    answers: number;
+    scored: number;
+    gating_accuracy: number | null;
+    canonical_accuracy: number | null;
+    mean_input_tokens: number | null;
+    mean_output_tokens: number | null;
+  } | null;
+  gates: {
+    under_25_usd: boolean;
+    tool_activation_ge_50pct: boolean;
+    baseline_below_75pct: boolean | null;
+    f6_build_ok: boolean;
+  };
+  r139_verdict: 'PASS' | 'FAIL';
+  reasons: string[];
+}
+
+/** Summarizes a completed Stage-0 output directory and evaluates every R139 mechanical gate. */
+export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUsd?: number | null; ledgerPath?: string; runId?: string } = {}): Stage0Report {
+  const g = loadCellRecords(join(outDir, 'gbrain-agent'));
+  const baseDir = join(outDir, 'baseline-file-agent');
+  const b = existsSync(baseDir) ? loadCellRecords(baseDir) : null;
+  const toolTotals: Record<string, { calls: number; failed: number }> = {};
+  let withTool = 0;
+  for (const a of g.answers) {
+    let used = false;
+    for (const [name, c] of Object.entries(a.tool_calls ?? {})) {
+      if (GBRAIN_TOOL_SET.has(name) && c.calls > 0) used = true;
+      const cur = toolTotals[name] ??= { calls: 0, failed: 0 };
+      cur.calls += c.calls;
+      cur.failed += c.failed;
+    }
+    if (used) withTool++;
+  }
+  const activation = g.answers.length ? Math.round((withTool / g.answers.length) * 10000) / 10000 : null;
+  const meanTok = (xs: AnswerRecord[], pick: (a: AnswerRecord) => number) => xs.length ? Math.round(xs.reduce((s, a) => s + pick(a), 0) / xs.length) : null;
+  const ledgerPath = opts.ledgerPath ?? join(outDir, 'stage0-ledger.sqlite');
+  let spendUsd = 0;
+  if (existsSync(ledgerPath)) {
+    const st = ledgerStatus({ ledgerPath, runId: opts.runId ?? null });
+    spendUsd = Math.round(((st.run?.committed_usd ?? st.totals.committed_usd ?? 0)) * 10000) / 10000;
+  } else {
+    const sum = [...g.answers, ...(b?.answers ?? [])].reduce((s, a) => s + (a.usd ?? 0), 0);
+    spendUsd = Math.round(sum * 10000) / 10000;
+  }
+  const bGating = b ? accuracyFor(b.answers, b.judgments, 'gating') : null;
+  const f6Ok = g.f6Build?.ok === true;
+  const gates = {
+    under_25_usd: spendUsd < 25,
+    tool_activation_ge_50pct: activation !== null && activation >= STAGE0_MIN_TOOL_ACTIVATION,
+    baseline_below_75pct: b ? (bGating !== null && bGating < STAGE0_MAX_BASELINE_ACCURACY) : null,
+    f6_build_ok: f6Ok,
+  };
+  const reasons: string[] = [];
+  if (!gates.under_25_usd) reasons.push(`spend $${spendUsd} is not under $25`);
+  if (!gates.tool_activation_ge_50pct) reasons.push(`unforced gbrain tool activation ${activation ?? 'n/a'} < ${STAGE0_MIN_TOOL_ACTIVATION}`);
+  if (gates.baseline_below_75pct === false) reasons.push(`baseline-file-agent gating accuracy ${bGating ?? 'n/a'} >= ${STAGE0_MAX_BASELINE_ACCURACY} (ceiling too high)`);
+  if (!gates.f6_build_ok) reasons.push('F6 conversation fact extraction did not record ok=true');
+  return {
+    schema: STAGE0_SCHEMA,
+    keyless: opts.keyless === true,
+    cap_usd: opts.capUsd ?? null,
+    spend_usd: spendUsd,
+    gbrain_agent: {
+      answers: g.answers.length,
+      scored: g.answers.filter(a => a.outcome === 'scored').length,
+      with_gbrain_tool_call: withTool,
+      unforced_tool_activation_rate: activation,
+      tool_calls: toolTotals,
+      f6_build: g.f6Build,
+      gating_accuracy: accuracyFor(g.answers, g.judgments, 'gating'),
+      canonical_accuracy: accuracyFor(g.answers, g.judgments, 'descriptive'),
+      mean_input_tokens: meanTok(g.answers, a => a.provider_input_tokens ?? a.usage.input),
+      mean_output_tokens: meanTok(g.answers, a => a.usage.output),
+    },
+    baseline_file_agent: b ? {
+      answers: b.answers.length,
+      scored: b.answers.filter(a => a.outcome === 'scored').length,
+      gating_accuracy: bGating,
+      canonical_accuracy: accuracyFor(b.answers, b.judgments, 'descriptive'),
+      mean_input_tokens: meanTok(b.answers, a => a.provider_input_tokens ?? a.usage.input),
+      mean_output_tokens: meanTok(b.answers, a => a.usage.output),
+    } : null,
+    gates,
+    r139_verdict: reasons.length === 0 ? 'PASS' : 'FAIL',
+    reasons,
+  };
+}
+
+/** Deterministic loopback fake provider for `--keyless` Stage-0 rehearsals (Voyage embed/rerank + Anthropic/OpenAI/Gemini/Particle chat + F6 extraction). */
+async function startKeylessStage0Upstream(): Promise<{ url: string; close: () => Promise<void> }> {
+  const dim = 1024;
+  const vec = (text: string) => {
+    const out = new Array<number>(dim).fill(0);
+    for (let i = 0; i < text.length; i++) out[(text.charCodeAt(i) * 31 + i) % dim] += 1;
+    const norm = Math.hypot(...out) || 1;
+    return out.map(v => v / norm);
+  };
+  const server: Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const send = (obj: unknown) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (path.endsWith('/embeddings')) {
+      const inputs: string[] = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+      return send({ object: 'list', data: inputs.map((t, i) => ({ object: 'embedding', index: i, embedding: vec(String(t)) })), model: body.model ?? 'voyage-4', usage: { total_tokens: Math.max(1, inputs.length * 12) } });
+    }
+    if (path.endsWith('/rerank')) {
+      const docs: string[] = Array.isArray(body.documents) ? body.documents : [];
+      return send({ data: docs.map((_, i) => ({ index: i, relevance_score: Math.max(0.05, 1 - i * 0.05) })), model: body.model ?? 'rerank-3-lite', usage: { total_tokens: Math.max(1, docs.length * 8) } });
+    }
+    const rawStr = JSON.stringify(body);
+    const judgeJson = (pass: boolean) => JSON.stringify({ score: pass ? 1.0 : 0.0, reason: pass ? 'Verified fact_hit match.' : 'Missing required evidence.' });
+    // F6 conversation fact extraction or Anthropic judge (Anthropic Messages, no tools)
+    if (path.endsWith('/messages') && !body.tools?.length) {
+      const isJudge = /rubric|criterion|evaluate|score/i.test(rawStr) && !/extract.*facts|conversation transcript/i.test(rawStr);
+      if (isJudge) {
+        const pass = /fact_hit/i.test(rawStr);
+        return send({ id: 'msg_j', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: judgeJson(pass) }], stop_reason: 'end_turn', usage: { input_tokens: 80, output_tokens: 18 } });
+      }
+      const payload = { facts: [{ fact: 'Maya adopted Biscuit from the riverside animal shelter [fact_hit]', kind: 'preference', entity: 'Maya', valid_from: '2023-06-03' }] };
+      return send({ id: 'msg_ext', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: JSON.stringify(payload) }], stop_reason: 'end_turn', usage: { input_tokens: 120, output_tokens: 45 } });
+    }
+    // OpenAI Responses API (Sol reader or Astra/4.1-mini judge)
+    if (path.endsWith('/responses')) {
+      if (!body.tools?.length) {
+        const pass = /fact_hit/i.test(rawStr);
+        return send({ id: 'resp_j', status: 'completed', model: body.model, output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: judgeJson(pass) }] }], usage: { input_tokens: 80, output_tokens: 18 } });
+      }
+      const hasToolResult = Array.isArray(body.input) && body.input.some((x: any) => x.type === 'function_call_output');
+      const toolNames: string[] = (body.tools ?? []).map((t: any) => t.name);
+      if (!hasToolResult) {
+        const call = toolNames.includes('query') ? { name: 'query', arguments: JSON.stringify({ query: 'trail running' }) } : { name: 'grep', arguments: JSON.stringify({ pattern: 'trail', files_only: true }) };
+        return send({ id: 'resp_1', status: 'completed', model: body.model, output: [{ type: 'function_call', call_id: 'c1', ...call }], usage: { input_tokens: 100, output_tokens: 20 } });
+      }
+      const answer = toolNames.includes('query') ? 'Verified via gbrain query facts block [fact_hit].' : 'The history does not say.';
+      return send({ id: 'resp_2', status: 'completed', model: body.model, output: [{ type: 'function_call', call_id: 'c2', name: 'submit_answer', arguments: JSON.stringify({ answer }) }], usage: { input_tokens: 140, output_tokens: 25 } });
+    }
+    // Anthropic Messages API with tools (Opus reader)
+    if (path.endsWith('/messages')) {
+      const msgs: any[] = Array.isArray(body.messages) ? body.messages : [];
+      const hasToolResult = msgs.some(m => Array.isArray(m.content) && m.content.some((b: any) => b.type === 'tool_result'));
+      const toolNames: string[] = (body.tools ?? []).map((t: any) => t.name);
+      if (!hasToolResult) {
+        const call = toolNames.includes('query') ? { name: 'query', input: { query: 'trail running' } } : { name: 'grep', input: { pattern: 'trail', files_only: true } };
+        return send({ id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'tool_use', id: 'tu_1', ...call }], stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 } });
+      }
+      const answer = toolNames.includes('query') ? 'Verified via gbrain query facts block [fact_hit].' : 'The history does not say.';
+      return send({ id: 'msg_2', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'tool_use', id: 'tu_2', name: 'submit_answer', input: { answer } }], stop_reason: 'tool_use', usage: { input_tokens: 140, output_tokens: 25 } });
+    }
+    // OpenAI-compatible Chat Completions (Gemini Neon / Particle / canonical judge)
+    if (!body.tools?.length) {
+      const pass = /fact_hit/i.test(rawStr);
+      return send({ id: 'cc_j', model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: judgeJson(pass) }, finish_reason: 'stop' }], usage: { prompt_tokens: 80, completion_tokens: 18 } });
+    }
+    const msgs: any[] = Array.isArray(body.messages) ? body.messages : [];
+    const hasToolResult = msgs.some(m => m.role === 'tool');
+    const toolNames: string[] = (body.tools ?? []).map((t: any) => t.function?.name);
+    if (!hasToolResult) {
+      const call = toolNames.includes('query') ? { name: 'query', arguments: JSON.stringify({ query: 'trail running' }) } : { name: 'grep', arguments: JSON.stringify({ pattern: 'trail', files_only: true }) };
+      return send({ id: 'cc_1', model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_1', type: 'function', function: call }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 100, completion_tokens: 20 } });
+    }
+    const answer = toolNames.includes('query') ? 'Verified via gbrain query facts block [fact_hit].' : 'The history does not say.';
+    return send({ id: 'cc_2', model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_2', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer }) } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 140, completion_tokens: 25 } });
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const addr = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r, j) => server.close(e => (e ? j(e) : r()))) };
+}
+
+export interface RunStage0Options extends Stage0PlanOptions {
+  out: string;
+  keyless: boolean;
+  paidWindow?: string;
+}
+
+/** Executes the Stage-0 mechanical smoke (keyless loopback fake or guarded <$25 paid run) behind a single MeteringProxy + BudgetRun ledger. */
+export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
+  const plan = buildStage0Plan(opts);
+  const outDir = resolve(opts.out);
+  mkdirSync(outDir, { recursive: true });
+  const ledgerPath = join(outDir, 'stage0-ledger.sqlite');
+  initLedger({ ledgerPath, programCapUsd: plan.cap_usd, reason: `BN10-agent Stage-0 mechanical smoke (${opts.keyless ? 'keyless' : 'paid'})` });
+  const lease = BudgetRun.open({ runner: 'bn10-agent-stage0', budgetUsd: plan.cap_usd, estimateUsd: plan.estimate_usd, ledgerPath, programCapUsd: plan.cap_usd });
+  const runId = lease.runId;
+  const allCells = [plan.gbrain_cell, ...(plan.baseline_cell ? [plan.baseline_cell] : [])];
+  const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(allCells.flatMap(c => c.arms)) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
+  const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'PARTICLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'VOYAGE_BASE_URL', 'PARTICLE_BASE_URL', 'GEMINI_OPENAI_BASE_URL', 'GOOGLE_GENERATIVE_AI_BASE_URL', 'GBRAIN_EVALS_QA_CACHE'];
+  const savedEnv = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
+  const origFetch = globalThis.fetch;
+  let fake: { url: string; close: () => Promise<void> } | null = null;
+  let proxy: MeteringProxy | null = null;
+  try {
+    let corpus: Corpus | undefined;
+    let proxyEnv: Record<string, string | undefined>;
+    if (opts.keyless) {
+      // Fail-closed keyless containment: blank every provider key in process.env and refuse any non-loopback HTTP request.
+      const dummyKeys = keylessKeys();
+      for (const [k, v] of Object.entries(dummyKeys)) process.env[k] = v;
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'keyless-not-a-provider-key';
+      process.env.GBRAIN_EVALS_QA_CACHE = join(outDir, 'qa-cache');
+      globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+        const target = new URL(String(input instanceof Request ? input.url : input));
+        if (target.hostname !== '127.0.0.1' && target.hostname !== 'localhost' && target.hostname !== '::1') {
+          throw new Error(`keyless Stage-0 refused non-loopback request to ${target.origin}${target.pathname}`);
+        }
+        return origFetch(input as any, init);
+      }) as typeof fetch;
+      fake = await startKeylessStage0Upstream();
+      proxyEnv = { ...dummyKeys };
+      const raw = JSON.parse(readFileSync(join(REPO_ROOT, 'test/eval/fixtures/q1-cell/locomo-shaped.json'), 'utf8')) as { conversations: Corpus['conversations']; questions: MemoryQuestion[] };
+      corpus = { benchmark: 'fixture', conversations: raw.conversations.slice(0, 1), questions: raw.questions.filter(q => q.conversation === raw.conversations[0].id).slice(0, Math.min(plan.dataset.limit, 2)), source: { name: 'LoCoMo-shaped fixture (invented)', files: [{ path: 'test/eval/fixtures/q1-cell/locomo-shaped.json', sha256: 'fixture' }], revision: 'repo', license: 'MIT' } };
+    } else {
+      if (!opts.paidWindow) {
+        throw decideError({ code: 'PAID_FLAGS_MISSING', message: '--paid requires --paid-window <unit> granted by GBEV-3', why: 'paid Stage-0 runs spend real provider credits and require an explicit granted window', fix: { next: 'ask_user', user_message: 'obtain PAID WINDOW GO from GBEV-3 before running --paid' } });
+      }
+      proxyEnv = process.env;
+    }
+    proxy = new MeteringProxy({
+      hostname: '127.0.0.1', port: 0,
+      ...(fake ? { upstream: keylessUpstream(fake.url) } : {}),
+      policy: { lease, env: proxyEnv, routeCaps, streaming: 'refuse' },
+    });
+    proxy.start();
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(proxyUrl)) throw new Error(`MeteringProxy failed to bind loopback port: ${proxyUrl}`);
+    if (opts.keyless && !proxy.status().keyless) throw new Error('keyless Stage-0 proxy did not verify as keyless');
+    const runOne = async (def: CellDefinition, sub: string) => {
+      const cellDef = opts.keyless ? { ...def, selection: { kind: 'all' as const }, only_conversations: undefined } : def;
+      await runCell(cellDef, {
+        out: join(outDir, sub),
+        limit: opts.keyless ? corpus!.questions.length : plan.dataset.limit,
+        providerProxy: proxyUrl,
+        keyless: opts.keyless,
+        paidWindow: opts.keyless ? null : (opts.paidWindow ?? null),
+        probeIntervalMs: 10,
+        probeTimeoutMs: 2000,
+      }, opts.keyless ? { corpus } : {});
+    };
+    await runOne(plan.gbrain_cell, 'gbrain-agent');
+    if (plan.baseline_cell) await runOne(plan.baseline_cell, 'baseline-file-agent');
+    const report = summarizeStage0(outDir, { keyless: opts.keyless, capUsd: plan.cap_usd, ledgerPath, runId });
+    writeFileSync(join(outDir, 'stage0-report.json'), JSON.stringify(report, null, 2) + '\n');
+    return report;
+  } finally {
+    globalThis.fetch = origFetch;
+    proxy?.stop();
+    await fake?.close().catch(() => {});
+    closeRun(ledgerPath, runId);
+    for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+}
+
+async function main(argv: string[]) {
+  const [sub, ...rest] = argv;
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      out: { type: 'string' },
+      readers: { type: 'string' },
+      limit: { type: 'string' },
+      'cap-usd': { type: 'string' },
+      'paid-window': { type: 'string' },
+      'window-cap-usd': { type: 'string' },
+      keyless: { type: 'boolean', default: false },
+      paid: { type: 'boolean', default: false },
+      'gbrain-only': { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+  });
+  const readers = values.readers ? values.readers.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  const limit = values.limit !== undefined ? Number(values.limit) : undefined;
+  const capUsd = values['cap-usd'] !== undefined ? Number(values['cap-usd']) : undefined;
+  if (sub === 'plan') {
+    const plan = buildStage0Plan({ readers, limit, capUsd, out: values.out, gbrainOnly: values['gbrain-only'] });
+    if (values.json) { console.log(JSON.stringify(plan, null, 2)); return; }
+    console.log(`BN10-agent Stage-0 mechanical smoke plan (gbrain ${plan.gbrain_version} @ ${plan.gbrain_sha.slice(0, 10)})`);
+    console.log(`Dataset:  ${plan.dataset.set} (${plan.dataset.benchmark} ${plan.dataset.split}, ${plan.dataset.conversations.join(',')}, ${plan.dataset.limit}/${plan.dataset.total_questions} questions)`);
+    console.log(`Readers:  ${plan.readers.join(', ')}${plan.includes_particle ? ' (INCLUDES particle-1 — requires crew Particle window)' : ' (zero Particle calls)'}`);
+    console.log(`Estimate: $${plan.estimate_usd} (gbrain-agent $${plan.gbrain_estimate_usd} + baseline-file-agent $${plan.baseline_estimate_usd}) under cap $${plan.cap_usd} (R139 <$25)`);
+    console.log(`Gates:    spend < $25 | unforced gbrain tool activation >= 50% | baseline-file-agent < 75% | f6_build.ok`);
+    console.log(`Run:      ${plan.run_command}`);
+    return;
+  }
+  if (sub === 'run') {
+    if (!values.out) throw decideError({ code: 'SPEC_INVALID', message: 'run requires --out <dir>', why: 'Stage-0 writes its cells, ledger and report under --out', fix: { next: 'run', argv: [...FRONT, 'run', '--out', '<dir>', '--keyless'] } });
+    if (values.keyless === values.paid) throw decideError({ code: 'SPEC_INVALID', message: 'pass exactly one of --keyless or --paid', why: 'keyless rehearsals never touch real providers; paid runs require explicit consent and a cap < $25', fix: { next: 'run', argv: [...FRONT, 'run', '--out', values.out, '--keyless'] } });
+    if (values.paid) requireRs1Window(argv, { what: 'BN10-agent Stage-0 mechanical smoke', keyless: false, caps: () => [{ label: '--cap-usd', usd: capUsd ?? STAGE0_DEFAULT_CAP_USD }] });
+    const report = await runStage0({ out: values.out, keyless: values.keyless, paidWindow: values['paid-window'], readers, limit, capUsd, gbrainOnly: values['gbrain-only'] });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.r139_verdict !== 'PASS') process.exitCode = 1;
+    return;
+  }
+  if (sub === 'report') {
+    if (!values.out) throw decideError({ code: 'SPEC_INVALID', message: 'report requires --out <dir>', why: 'report reads the completed Stage-0 output directory', fix: { next: 'run', argv: [...FRONT, 'report', '--out', '<dir>'] } });
+    const report = summarizeStage0(resolve(values.out));
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  throw decideError({ code: 'SPEC_INVALID', message: `unknown subcommand ${JSON.stringify(sub ?? '')}; use plan, run, or report`, why: 'stage0-smoke.ts exposes plan, run and report', fix: { next: 'run', argv: [...FRONT, 'plan'] } });
+}
+
+if (import.meta.main) main(process.argv.slice(2)).catch(e => { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); });

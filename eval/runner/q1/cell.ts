@@ -669,10 +669,20 @@ export function systemFor(def: CellDefinition, opts: CellOptions, sanitizer: San
     case 'baseline-hybrid': return new PlainHybridSystem(opts.embed === 'hash' ? async texts => texts.map(t => hashEmbed(t, PG_EMBED_DIMS))
       : cachedOpenAIEmbedder(uncachedCell(def) ? null : join(process.env.GBRAIN_EVALS_EMBED_CACHE ?? join(homedir(), '.cache', 'gbrain-evals', 'embed-cache'), opts.keyless === true ? 'keyless' : 'paid', 'plain-hybrid-te3l-1536.json'), fetch, opts.providerProxy ? `${opts.providerProxy}/${def.system}/openai/v1` : undefined), opts.embed === 'hash' ? `hash@${PG_EMBED_DIMS} (keyless control)` : undefined);
     case 'baseline-file-agent': return new FileAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'file-agent'), effort: def.effort });
-    case 'gbrain-defaults':
-      if (opts.providerProxy) throw refuse({ code: 'NOT_YET_AVAILABLE', message: `cell ${def.id} runs the gbrain agent in process, and a metering proxy was given`,
-        why: 'gbrain\'s own embedding and reranker calls go to the provider from this process, where the budget ledger reserves them; they would not reach the proxy', fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid', '--budget-run-id', '<id>'], user_message: 'run the cell under a budget ledger run, without --provider-proxy or SHOOTOUT_PROXY' } });
-      return new GbrainAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'gbrain-agent'), effort: def.effort, embed: opts.embed });
+    case 'gbrain-defaults': {
+      const f6 = def.launch?.env.GBRAIN_F6 === '1';
+      const extractCapUsd = f6 ? Number(def.launch?.env.GBRAIN_F6_EXTRACT_CAP_USD) : undefined;
+      const recordF6Problems = def.launch?.env.GBRAIN_F6_BUILD_PROBLEMS === 'record';
+      return new GbrainAgentSystem({
+        workDir: join(opts.out, 'runs', def.id, 'gbrain-agent'),
+        effort: def.effort,
+        embed: opts.embed,
+        providerProxy: opts.providerProxy ?? null,
+        f6,
+        extractCapUsd: Number.isFinite(extractCapUsd) && (extractCapUsd ?? 0) > 0 ? extractCapUsd : undefined,
+        recordF6Problems,
+      });
+    }
     case 'ext-agent-runtime': return new AgentRuntimeSystem();
     default: throw refuse({ code: 'NOT_YET_AVAILABLE', message: `no in-process system for ${def.system}`, why: 'only harness controls and answering systems run in process', fix: { next: 'report', user_message: `check ${def.id}'s runner in eval/runner/q1/cells/definitions.ts` } });
   }
@@ -1180,7 +1190,11 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           const liabilities = f.raw?.background_liabilities as BackgroundLiabilities | undefined;
           const build = f.raw?.f6_build as F6BuildSummary | undefined;
           finish = { ready: f.ready, waited_ms: f.waited_ms, completeness: f.completeness, ...(liabilities ? { background_liabilities: liabilities } : {}), ...(build ? { f6_build: build } : {}) };
-        } catch (e) { finish = { ready: false, waited_ms: 0, completeness: `error: ${(e as Error).message.slice(0, 200)}` }; }
+        } catch (e) {
+          const msg = String((e as Error).message ?? e);
+          if (/budget|BudgetExceeded|\b402\b/i.test(msg)) importError = `budget: ${msg.slice(0, 200)}`;
+          finish = { ready: false, waited_ms: 0, completeness: `error: ${msg.slice(0, 200)}` };
+        }
       }
       if (finish.ready) drained = true;
       bulkWallMs = Math.round(performance.now() - t0);
@@ -1235,8 +1249,12 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         }
         await meter.phase(slot, null);
       });
+      const heldLeaseRefusals = held.meter?.refused?.budget ?? 0;
+      if (heldLeaseRefusals) importError = `budget: the metering proxy refused ${heldLeaseRefusals} provider call(s) during held-back ingest (lease exhausted)`;
       if (held.error) importError ??= (held.error as Error).message.slice(0, 300);
     }
+    const ingestLeaseRefusals = ran.meter?.refused?.budget ?? 0;
+    if (ingestLeaseRefusals) importError = `budget: the metering proxy refused ${ingestLeaseRefusals} provider call(s) during ingest (lease exhausted)`;
     if (ran.error) importError ??= (ran.error as Error).message.slice(0, 300);
     if (importError?.startsWith('budget:')) { stopped = importError; return 'stopped'; }
     const finish = ran.value?.finish ?? { ready: false, waited_ms: 0, completeness: `error: ${importError}` };
@@ -1444,8 +1462,22 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           continue;
         }
         const pq = sanitizer.question(q, lastEventTime);
+        const t0 = performance.now();
         const res = await meter.around('agent', `answer:${aid.slice(0, 16)}`, 'reader', () => (system as AnsweringSystem).answer(ns, pq, { reader: rd, replicate: rep, answer_id: aid }));
-        if (res.error !== undefined) { appendAnswer(answerRecord(id, { text: '', outcome: 'reader_error', usage: zero, latency_ms: 0, provider_input_tokens: null }), String((res.error as Error).message)); continue; }
+        const leaseRefusals = res.meter?.refused?.budget ?? 0;
+        if (leaseRefusals) {
+          const why = `budget: the metering proxy refused ${leaseRefusals} provider call(s) during the agent answer (lease exhausted); the answer is not a measurement`;
+          stopped = why;
+          appendAnswer(answerRecord(id, { text: '', outcome: 'budget_not_run', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), why);
+          continue;
+        }
+        if (res.error !== undefined) {
+          const msg = String((res.error as Error).message ?? res.error);
+          const isBudget = /budget|BudgetExceeded|\b402\b/i.test(msg);
+          if (isBudget) stopped = `budget: ${msg.slice(0, 200)}`;
+          appendAnswer(answerRecord(id, { text: '', outcome: isBudget ? 'budget_not_run' : 'reader_error', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), msg);
+          continue;
+        }
         const { timed_out, ...a } = res.value!;
         const gold = q.gold.map(g => sanitizer.source(q.conversation, g));
         const opened = a.opened_source_ids.filter(s => gold.includes(s)).length;
@@ -1817,7 +1849,7 @@ const VM_VCPU = 4;
 /** The provider keys a cell's VM receives (ubi-runner --pass): only its metering proxy reads them; the cell sees dummy keys. */
 const PROVIDER_KEYS = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', voyage: 'VOYAGE_API_KEY', particle: COMPAT_PROVIDERS.particle.key_env, gemini: COMPAT_PROVIDERS.gemini.key_env } as const;
 /** Waves: T1 first (S1 shim shards packed under the overnight cap), then each T2 set after T1 settles, in the preregistered scope-reduction order reversed. */
-const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1, CS1: 1, 'CS1-pilot': 1, 'CS1-capacity': 1 };
+const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, 'BN10': 1, 'BN10-dry': 1, 'BN10-agent': 1, 'BN10-agent-dry': 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1, CS1: 1, 'CS1-pilot': 1, 'CS1-capacity': 1 };
 
 /** In-process systems whose adapter drives the bundle's own container: the unit builds it at setup and brings it up around the run like a shim stack (A19). */
 const IN_PROCESS_STACKS = new Set(['ext-agent-runtime']);
@@ -1904,7 +1936,7 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
     // F6's gbrain pin builds on a newer Bun image, named in its launch environment rather than in the bundle files.
     images: f6 ? Object.fromEntries(Object.entries({ ...pinnedImages(), 'gbrain-defaults/base:1.4.4-slim': F6_ASSUMPTIONS.bun_image.split('@')[1] }).sort(([a], [b]) => (a < b ? -1 : 1))) : pinnedImages(),
     blocks: Object.fromEntries(blocks.filter(b => cells.some(c => c.block === b.id)).map(b => [b.id, { estimate_usd: b.estimate_usd, cap_usd: b.cap_usd }])),
-    output_caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? [])].flatMap(c => c.arms)) }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
+    output_caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? []).filter(c => cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`)))].flatMap(c => c.arms)) }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
   };
 }
 
