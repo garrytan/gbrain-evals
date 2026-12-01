@@ -124,7 +124,7 @@ On seed `20261117`, `gbrain dedupe classes --json` classified 698 person pairs (
 
 ## Blocking keyless blind-spot gates at v0.60.793.0
 
-Both blocking blind-spot CI gates were re-run on clean commit `88ed9fb38` (`dirty: false`) against v0.60.793.0:
+Both blocking blind-spot CI gates were re-run on clean trees (`dirty: false`) against v0.60.793.0 (`people-merge-round-trip` at `88ed9fb38`, `swap-plan-adversary` at `940bbc338`):
 
 - **`people-merge-round-trip`:** PASS, 15 of 15 round trips effective across dev seeds 1 to 3 (0 pages changed, 0 trust tiers lowered, 0 pending proposals left, 0 orphaned edges, 0 owner edits lost, 0 tag sources changed, 0 privacy leaks). Receipt: [people-merge-round-trip.receipt.json](2026-12-01-dedupe-auto-apply-v060793/records/blind-spots/people-merge-round-trip.receipt.json).
 - **`swap-plan-adversary`:** PASS, 2 of 2 controls READY, 0 of 80 adversarial cases READY (50 evaluator, 30 plan-layer fixtures). Receipt: [swap-plan-adversary.receipt.json](2026-12-01-dedupe-auto-apply-v060793/records/blind-spots/swap-plan-adversary.receipt.json). Note: v0.60.793.0 updated gbrain's `src/shadow/eval-gates.ts` to parse the real `engine-bench.eval-gates/1` schema published by gbrain-evals (string `schema_version`, decimal-string `engine_format_version`, string `threshold`, array `rows` and `losses`); we updated the synthetic plan fixture in [`eval/runner/swap-plan-adversary.ts`](../../eval/runner/swap-plan-adversary.ts) and case `P10` in [`eval/generators/swap-plan-adversary-cases.ts`](../../eval/generators/swap-plan-adversary-cases.ts) to emit that published schema so `P00` passes and `P10` tests `eval_gates_not_run:E2`.

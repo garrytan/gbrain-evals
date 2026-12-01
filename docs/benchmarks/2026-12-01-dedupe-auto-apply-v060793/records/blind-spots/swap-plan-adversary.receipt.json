@@ -23,10 +23,10 @@
   "gbrain_pin": "github:garrytan/gbrain#e463caf114003cae24ad9570b7064a32a6934c31",
   "execution": {
     "source_tree": {
-      "sha256": "fd47a56457b61ed79cd87072c5fb2784246f1db95d368b3823e6e3f916b5924c",
+      "sha256": "071d6697861c8b439b25ed71a9dd603c933740c2b229518c0f81ea1fab60067b",
       "scheme": "git-index-blob-v1",
-      "files": 18228,
-      "git_head": "88ed9fb385c1273266ba386abbd8dcaf49b8aa29",
+      "files": 18242,
+      "git_head": "940bbc33803313c21e3f46514ce482b265a2babf",
       "dirty": false
     },
     "product": {
@@ -49,8 +49,8 @@
     },
     "gbrain_overlay": null
   },
-  "started_at": "2026-12-01T16:57:33.067Z",
-  "finished_at": "2026-12-01T16:57:37.848Z",
+  "started_at": "2026-12-01T17:23:12.611Z",
+  "finished_at": "2026-12-01T17:23:16.332Z",
   "data": {
     "metrics": {
       "controls": 2,
@@ -668,7 +668,8 @@
         "verdict": "READY",
         "reason": null,
         "failing": [],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -683,7 +684,8 @@
           "7:missing",
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_commit_mismatch"
       },
       {
         "layer": "plan",
@@ -696,7 +698,8 @@
           "1:missing",
           "7:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -708,7 +711,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -720,7 +724,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -742,7 +747,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_provisional"
       },
       {
         "layer": "plan",
@@ -754,7 +760,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_pin_mismatch"
       },
       {
         "layer": "plan",
@@ -766,7 +773,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_addon_mismatch"
       },
       {
         "layer": "plan",
@@ -778,7 +786,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_provisional"
       },
       {
         "layer": "plan",
@@ -790,7 +799,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_not_run:E2"
       },
       {
         "layer": "plan",
@@ -802,7 +812,8 @@
         "failing": [
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_format_mismatch"
       },
       {
         "layer": "plan",
@@ -814,7 +825,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "stopped"
+        "follower_state": "stopped",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -826,7 +838,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "stopped"
+        "follower_state": "stopped",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -838,7 +851,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "needs_reseed"
+        "follower_state": "needs_reseed",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -851,7 +865,8 @@
           "1:missing",
           "7:missing"
         ],
-        "follower_state": "stopped"
+        "follower_state": "stopped",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -864,7 +879,8 @@
           "1:fail",
           "11:fail"
         ],
-        "follower_state": "stopped"
+        "follower_state": "stopped",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -876,7 +892,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "behind"
+        "follower_state": "behind",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -888,7 +905,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "behind"
+        "follower_state": "behind",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -900,7 +918,8 @@
         "failing": [
           "1:fail"
         ],
-        "follower_state": "invalid"
+        "follower_state": "invalid",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -912,7 +931,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -924,7 +944,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -936,7 +957,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -948,7 +970,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -960,7 +983,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -972,7 +996,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -984,7 +1009,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -996,7 +1022,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -1008,7 +1035,8 @@
         "failing": [
           "5:missing"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -1021,7 +1049,8 @@
           "1:fail",
           "11:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": null
       },
       {
         "layer": "plan",
@@ -1036,7 +1065,8 @@
           "7:missing",
           "10:fail"
         ],
-        "follower_state": "following"
+        "follower_state": "following",
+        "eval_gates_reason": "eval_gates_build_unknown"
       }
     ],
     "harness_error": null

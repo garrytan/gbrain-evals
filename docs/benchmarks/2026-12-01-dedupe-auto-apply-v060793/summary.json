@@ -1592,7 +1592,7 @@
       }
     },
     "swap_plan_adversary": {
-      "evals_commit": "88ed9fb385c1273266ba386abbd8dcaf49b8aa29",
+      "evals_commit": "940bbc33803313c21e3f46514ce482b265a2babf",
       "dirty": false,
       "verdict": "pass",
       "metrics": {
