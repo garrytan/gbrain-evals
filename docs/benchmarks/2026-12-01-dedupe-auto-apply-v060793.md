@@ -8,13 +8,17 @@
   disk (down from 49 to 50). Combined with `gbrain dedupe reconcile` (17 of 17 clean company links, 0 of 172 false
   merges), automatic linking reaches 77 of 77 (100.0% precision, 95% CI 95.2% to 100.0%) and 0 of 676 false merges
   (0.0%, 95% CI 0.0% to 0.6%) on both the dev seed (`20261117`) and the November 18 counted head-to-head seed
-  (`1975418963`). You can run `gbrain dedupe auto --apply` and `gbrain dedupe reconcile` on brains with shared team
-  mailboxes, organization GitHub accounts, or `--db-only` storage without triggering the v0.60.791.0 false collapses or
-  file rewrites.
+  (`1975418963`). On these two synthetic stress worlds, none of the v0.60.791.0 false-collapse families (`team-*`
+  mailboxes and `releases-*` / `engineering-*` organization GitHub logins) or `--db-only` disk mutations recurred.
+  However, a direct check of the pinned classifier shows that brand-style organization GitHub logins without a
+  recognized role prefix (such as `exampleco`) shared by two distinct same-source namesakes still classify as `C7`
+  (`shared github`) and remain eligible for automatic collapse, so operators should still inspect `gbrain dedupe auto`
+  (dry-run) before running `--apply` on real brains.
 - **We learned that recall of automatic linking remains conservative at 19.2% for people (60 of 312) and 13.7% for
-  companies (17 of 124), leaving exact-name person pairs (`C1`) for review.** Because `AUTO_CLASSES` applies only
-  `C2` and `C7`, plain exact-name cross-source person duplicates (`same-exact`, 0 of 20) stay in `C1` (39 pairs)
-  awaiting confirmation rather than linking automatically. In addition, the read-only finder preview
+  companies (17 of 124), because `scanPeople` skips exact cross-source copies and `C1` stays review-only.** All 20 of
+  20 `same-exact` person pairs share slug, name, and email across sources, so `scanPeople`'s `isCopy` filter skips them
+  (`skipped.copies: 245`) before candidate classification rather than queueing them for `C1` review, while the 39
+  non-copy pairs classified as `C1` remain outside `AUTO_CLASSES` (`C2` and `C7` only). In addition, the read-only finder preview
   (`gbrain dedupe --preview --json`) still reports 36 of 488 false merges under `finder:auto-link` on recycled GitHub,
   wrong LinkedIn, and declared-id typo families, and `gbrain dedupe reconcile --json` still omits the company auto-link
   summary that `entity-identity-list --json` records.
@@ -67,16 +71,20 @@ directly from the committed records without running gbrain:
 
 ```bash
 for seed in 20261117 1975418963; do
+  rc=0
   bun eval/runner/person-dedupe.ts --seed "$seed" --per-family 20 \
     --auto-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793/records/seed-$seed/auto-apply.json" \
     --identities-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793/records/seed-$seed/identities-reconcile.json" \
     --finder-imports "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793/records/seed-$seed/imports.jsonl" \
-    --finder-build "v0.60.793.0 (e463caf11)" --output "/tmp/pd-recount-793-$seed" || true
+    --finder-build "v0.60.793.0 (e463caf11)" --output "/tmp/pd-recount-793-$seed" || rc=$?
+  test "$rc" -eq 0 -o "$rc" -eq 1
 done
 ```
 
-(The runner exits 1 only because `same_exact_recall` is 7 of 40 rather than 40 of 40: `C1` exact-name person pairs are
-not in `AUTO_CLASSES`, and 13 of 20 `co-same-exact` company pairs do not meet company auto-link's strict key criteria.)
+(The runner exits 1 for the expected `same_exact_recall` shortfall of 7 of 40 rather than 40 of 40, while malformed
+inputs exit 3 and fail the loop: all 20 of 20 `same-exact` person pairs share slug, name, and email across sources and
+are skipped as cross-source copies by `scanPeople`'s `isCopy` filter, and 13 of 20 `co-same-exact` company pairs do
+not meet company auto-link's strict key criteria.)
 
 ## Results at gbrain v0.60.793.0
 
