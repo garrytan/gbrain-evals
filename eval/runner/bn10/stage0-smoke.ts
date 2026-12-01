@@ -32,7 +32,7 @@ import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from 
 import { requireRs1Window } from '../paid-arm.ts';
 import { runCell } from '../q1/cell.ts';
 import { BN10_AGENT_JUDGES, BN10_AGENT_READERS, BN10_AGENT_STAGE0_CAP_USD, loadBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../q1/cells/bn10.ts';
-import { ALL_SETS, BN10_AGENT_ASSUMPTIONS, estimateCell, F6_EXTRACTION_OUTPUT_CAP, PER_READER_JUDGE_SETTINGS, pinnedJudgeRouteCaps, type ArmDefinition, type CellDefinition } from '../q1/cells/definitions.ts';
+import { ALL_SETS, BN10_AGENT_ASSUMPTIONS, estimateCell, PER_READER_JUDGE_SETTINGS, pinnedJudgeRouteCaps, type ArmDefinition, type CellDefinition } from '../q1/cells/definitions.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../shootout-cell.ts';
 import { GBRAIN_AGENT_F6_TOOLS } from '../systems/gbrain-agent.ts';
 
@@ -95,6 +95,7 @@ interface Stage0Meta {
   schema: typeof STAGE0_SCHEMA;
   keyless: boolean;
   paid_window: string | null;
+  run_id?: string | null;
   cap_usd: number;
   window_cap_usd: number | null;
   ledger_path: string;
@@ -297,6 +298,16 @@ function accuracyFor(answers: AnswerRecord[], judgments: JudgmentRecord[], view:
   return Math.round((rows.reduce((s, r) => s + (r.score ?? 0), 0) / rows.length) * 10000) / 10000;
 }
 
+function scoredGatingJudgmentCount(answers: AnswerRecord[], judgments: JudgmentRecord[]): number {
+  const scoredIds = new Set(answers.filter(a => a.outcome === 'scored').map(a => a.answer_id));
+  const judgedIds = new Set(
+    judgments
+      .filter(j => scoredIds.has(j.answer_id) && j.outcome === 'scored' && typeof j.score === 'number' && j.view === 'gating')
+      .map(j => j.answer_id),
+  );
+  return judgedIds.size;
+}
+
 /** True when an answer made at least one successful gbrain tool call (calls > failed). */
 function hasSucceededGbrainToolCall(a: AnswerRecord): boolean {
   return Object.entries(a.tool_calls ?? {}).some(([name, c]) => GBRAIN_TOOL_SET.has(name) && c.calls > (c.failed ?? 0));
@@ -308,7 +319,12 @@ export interface Stage0Report {
   evidence_kind: 'keyless-rehearsal' | 'paid-stage0';
   paid_window: string | null;
   cap_usd: number | null;
+  window_cap_usd: number | null;
   spend_usd: number | null;
+  reconciled_usd: number | null;
+  open_reservations_usd: number | null;
+  window_committed_usd: number | null;
+  run_committed_usd: number | null;
   gbrain_agent: {
     answers: number;
     scored: number;
@@ -356,11 +372,13 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
   }
   const g = loadCellRecords(join(outDir, 'gbrain-agent'));
   const baseDir = join(outDir, 'baseline-file-agent');
-  const b = existsSync(baseDir) ? loadCellRecords(baseDir) : null;
+  // Respect recorded gbrain_only metadata so a stale baseline-file-agent/ directory is never silently counted.
+  const b = meta?.gbrain_only === true ? null : (existsSync(baseDir) ? loadCellRecords(baseDir) : null);
   const allReceiptModes = [...g.receiptModes, ...(b?.receiptModes ?? [])];
   const recordedKeyless = [...new Set(allReceiptModes.map(r => r.keyless).filter((v): v is boolean => v !== null))];
   const keyless = opts.keyless ?? meta?.keyless ?? (recordedKeyless.length === 1 ? recordedKeyless[0] : false);
   const capUsd = opts.capUsd ?? meta?.cap_usd ?? null;
+  const windowCapUsd = meta?.window_cap_usd ?? null;
   const modeProblems: string[] = [];
   if (corruptMeta) modeProblems.push(`${STAGE0_META_FILE} is unreadable JSON`);
   if (recordedKeyless.length > 1) modeProblems.push('mixed keyless and paid cell receipts found in Stage-0 output directory');
@@ -384,15 +402,24 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
   const activation = g.answers.length ? Math.round((withTool / g.answers.length) * 10000) / 10000 : null;
   const meanTok = (xs: AnswerRecord[], pick: (a: AnswerRecord) => number) => xs.length ? Math.round(xs.reduce((s, a) => s + pick(a), 0) / xs.length) : null;
 
-  // Fail-closed SQLite ledger check: never fall back to summing answer rows when the ledger is missing or invalid.
+  // Fail-closed SQLite ledger check: separate reconciled spend from open reservations, and compare run spend vs run cap and window spend vs window cap.
+  const round4 = (n: number) => Math.round(n * 10000) / 10000;
   const ledgerPath = opts.ledgerPath ?? meta?.ledger_path ?? join(outDir, 'stage0-ledger.sqlite');
   let spendUsd: number | null = null;
+  let reconciledUsd: number | null = null;
+  let openReservationsUsd: number | null = null;
+  let windowCommittedUsd: number | null = null;
+  let runCommittedUsd: number | null = null;
   let ledgerMissing = false;
   if (existsSync(ledgerPath)) {
     try {
-      const st = ledgerStatus({ ledgerPath, runId: opts.runId ?? null });
+      const st = ledgerStatus({ ledgerPath, runId: opts.runId ?? meta?.run_id ?? null });
       if (st.state === 'sqlite') {
-        spendUsd = Math.round(((st.totals.committed_usd ?? st.run?.committed_usd ?? 0)) * 10000) / 10000;
+        reconciledUsd = round4(st.totals.reconciled_usd ?? 0);
+        openReservationsUsd = round4(st.totals.open_reservations_usd ?? 0);
+        windowCommittedUsd = round4(st.totals.committed_usd ?? 0);
+        runCommittedUsd = round4(st.run?.committed_usd ?? st.totals.committed_usd ?? 0);
+        spendUsd = openReservationsUsd > 0 ? null : reconciledUsd;
       } else {
         ledgerMissing = true;
       }
@@ -447,8 +474,9 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
       if (gr.unforced_tool_activation_rate === null || gr.unforced_tool_activation_rate < STAGE0_MIN_TOOL_ACTIVATION) {
         perReaderProblems.push(`gbrain-agent reader ${r} tool activation ${gr.unforced_tool_activation_rate ?? 'n/a'} < ${STAGE0_MIN_TOOL_ACTIVATION}`);
       }
-      if (gr.gating_accuracy === null) {
-        perReaderProblems.push(`gbrain-agent reader ${r} has no scored gating judgments`);
+      const gJudged = scoredGatingJudgmentCount(g.answers.filter(a => a.reader === r), g.judgments);
+      if (gr.gating_accuracy === null || gJudged < gr.scored) {
+        perReaderProblems.push(`gbrain-agent reader ${r} has ${gJudged}/${gr.scored} scored gating judgments`);
       }
       if (b) {
         const br = bPerReader[r];
@@ -461,8 +489,9 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
           if (expectedLimit !== null && br.scored < expectedLimit) {
             perReaderProblems.push(`baseline-file-agent reader ${r} scored ${br.scored} < expected ${expectedLimit} answers`);
           }
-          if (br.gating_accuracy === null) {
-            perReaderProblems.push(`baseline-file-agent reader ${r} has no scored gating judgments`);
+          const bJudged = scoredGatingJudgmentCount(b.answers.filter(a => a.reader === r), b.judgments);
+          if (br.gating_accuracy === null || bJudged < br.scored) {
+            perReaderProblems.push(`baseline-file-agent reader ${r} has ${bJudged}/${br.scored} scored gating judgments`);
           }
         }
       }
@@ -485,8 +514,10 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
     const gr = gPerReader[r];
     return !!gr && gr.unforced_tool_activation_rate !== null && gr.unforced_tool_activation_rate >= STAGE0_MIN_TOOL_ACTIVATION;
   });
+  const runCapOk = capUsd === null || (runCommittedUsd !== null && runCommittedUsd <= capUsd + 1e-6);
+  const windowCapOk = windowCapUsd === null || (windowCommittedUsd !== null && windowCommittedUsd <= windowCapUsd + 1e-6);
   const gates = {
-    under_25_usd: spendUsd !== null && spendUsd < 25 && (capUsd === null || spendUsd <= capUsd + 1e-6),
+    under_25_usd: !ledgerMissing && openReservationsUsd === 0 && windowCommittedUsd !== null && windowCommittedUsd < 25 && runCapOk && windowCapOk,
     tool_activation_ge_50pct: activation !== null && activation >= STAGE0_MIN_TOOL_ACTIVATION && gPerReaderToolOk,
     baseline_below_75pct: b ? (bGating !== null && bGating < STAGE0_MAX_BASELINE_ACCURACY) : null,
     f6_build_ok: f6Ok,
@@ -494,8 +525,9 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
     per_reader_ok: perReaderOk,
   };
   const reasons: string[] = [];
-  if (ledgerMissing || spendUsd === null) reasons.push('missing or unreadable Stage-0 SQLite ledger; total spend cannot be verified');
-  else if (!gates.under_25_usd) reasons.push(`spend $${spendUsd} exceeds R139 Stage-0 cap${capUsd !== null ? ` ($${capUsd})` : ' ($25)'}`);
+  if (ledgerMissing || windowCommittedUsd === null) reasons.push('missing or unreadable Stage-0 SQLite ledger; total spend cannot be verified');
+  else if (openReservationsUsd && openReservationsUsd > 0) reasons.push(`Stage-0 ledger holds $${openReservationsUsd} in unsettled open reservations; reconciled spend is unresolved`);
+  else if (!gates.under_25_usd) reasons.push(`spend (run $${runCommittedUsd}, window $${windowCommittedUsd}) exceeds R139 Stage-0 cap${capUsd !== null ? ` (run $${capUsd}${windowCapUsd !== null ? `, window $${windowCapUsd}` : ''})` : ' ($25)'}`);
   if (!gates.tool_activation_ge_50pct) reasons.push(`unforced gbrain tool activation ${activation ?? 'n/a'} < ${STAGE0_MIN_TOOL_ACTIVATION}`);
   if (gates.baseline_below_75pct === false) reasons.push(`baseline-file-agent gating accuracy ${bGating ?? 'n/a'} >= ${STAGE0_MAX_BASELINE_ACCURACY} (ceiling too high)`);
   if (!gates.f6_build_ok) reasons.push(`F6 conversation fact extraction did not record ok=true with facts_inserted > 0 (facts_inserted=${factsInserted})`);
@@ -518,7 +550,12 @@ export function summarizeStage0(outDir: string, opts: { keyless?: boolean; capUs
     evidence_kind: keyless ? 'keyless-rehearsal' : 'paid-stage0',
     paid_window: keyless ? null : (meta?.paid_window ?? null),
     cap_usd: capUsd,
+    window_cap_usd: windowCapUsd,
     spend_usd: spendUsd,
+    reconciled_usd: reconciledUsd,
+    open_reservations_usd: openReservationsUsd,
+    window_committed_usd: windowCommittedUsd,
+    run_committed_usd: runCommittedUsd,
     gbrain_agent: {
       answers: g.answers.length,
       scored: gScored,
@@ -663,9 +700,34 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
       });
     }
   }
+  if (!opts.keyless && opts.ledgerPath !== undefined) {
+    throw decideError({
+      code: 'SPEC_INVALID',
+      message: '--paid binds to the canonical window ledger and does not allow ledgerPath overrides',
+      why: 'allowing an alternate ledgerPath on a paid run could reopen an exhausted window allowance',
+      fix: { next: 'run', argv: [...FRONT, 'plan'], user_message: 'omit ledgerPath on paid runs so the window ledger enforces cumulative spend' },
+    });
+  }
   const outDir = resolve(opts.out);
+  const ledgerPath = opts.keyless ? (opts.ledgerPath ?? join(outDir, 'stage0-ledger.sqlite')) : stage0WindowLedgerPath(opts.paidWindow!, opts.windowLedgerRoot);
+  const metaPath = join(outDir, STAGE0_META_FILE);
+  if (existsSync(metaPath)) {
+    let prior: Stage0Meta;
+    try { prior = JSON.parse(readFileSync(metaPath, 'utf8')) as Stage0Meta; } catch {
+      throw decideError({ code: 'SPEC_INVALID', message: `existing ${STAGE0_META_FILE} in ${outDir} is corrupt JSON; refuse to overwrite or resume`, why: 'reusing a Stage-0 output directory requires intact run metadata', fix: { next: 'run', argv: [...FRONT, 'run', '--out', '<a fresh directory>'] } });
+    }
+    const wantWindow = opts.keyless ? null : (opts.paidWindow ?? null);
+    const wantGbrainOnly = opts.gbrainOnly === true;
+    if (prior.keyless !== opts.keyless || prior.paid_window !== wantWindow || prior.ledger_path !== ledgerPath || prior.gbrain_only !== wantGbrainOnly) {
+      throw decideError({
+        code: 'SPEC_INVALID',
+        message: `refusing to reuse ${outDir}: existing run metadata (keyless=${prior.keyless}, paid_window=${prior.paid_window}, gbrain_only=${prior.gbrain_only}) does not match this invocation`,
+        why: 'reusing an output directory across different windows, modes, or arm sets could mix receipts and misreport spend',
+        fix: { next: 'run', argv: [...FRONT, 'run', '--out', '<a fresh directory>'] },
+      });
+    }
+  }
   mkdirSync(outDir, { recursive: true });
-  const ledgerPath = opts.ledgerPath ?? (opts.keyless ? join(outDir, 'stage0-ledger.sqlite') : stage0WindowLedgerPath(opts.paidWindow!, opts.windowLedgerRoot));
   mkdirSync(resolve(ledgerPath, '..'), { recursive: true });
   const programCapUsd = opts.keyless ? plan.cap_usd : opts.windowCapUsd!;
   if (!existsSync(ledgerPath)) {
@@ -692,7 +754,7 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
   });
   const runId = lease.runId;
   const allCells = [plan.gbrain_cell, ...(plan.baseline_cell ? [plan.baseline_cell] : [])];
-  const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, extraction: F6_EXTRACTION_OUTPUT_CAP, ...pinnedJudgeRouteCaps(allCells.flatMap(c => c.arms)) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
+  const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(allCells.flatMap(c => c.arms)) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
   const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'PARTICLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'VOYAGE_BASE_URL', 'PARTICLE_BASE_URL', 'GEMINI_OPENAI_BASE_URL', 'GOOGLE_GENERATIVE_AI_BASE_URL', 'GBRAIN_EVALS_QA_CACHE', 'SHOOTOUT_CELL_TOKEN', 'SHOOTOUT_PROXY_CONTROL_TOKEN'];
   const savedEnv = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
   const origFetch = globalThis.fetch;
@@ -748,6 +810,7 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
       schema: STAGE0_SCHEMA,
       keyless: opts.keyless,
       paid_window: opts.keyless ? null : (opts.paidWindow ?? null),
+      run_id: runId,
       cap_usd: plan.cap_usd,
       window_cap_usd: opts.keyless ? null : (opts.windowCapUsd ?? null),
       ledger_path: ledgerPath,

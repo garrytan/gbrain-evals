@@ -107,7 +107,7 @@ import { HttpMemorySystem } from '../systems/http.ts';
 import { encodingCount, NATIVE_READER_TEMPLATE, packContext, readerCounter, readerTokenizer, RENDERER_VERSION, strictSources, validateSources, type PackCounter, type PackedContext } from '../systems/render-v2.ts';
 import { Sanitizer, SanitizerLeakError, type IngestStep } from '../systems/sanitize.ts';
 import { answerModes, passiveUnsupported, policyKnobs, type CapabilityRecord, type Item, type MemorySystem, type OwnAnswerSystem, type RetrievalPolicy, type SessionInput, type OwnAnswer } from '../systems/types.ts';
-import { ALL_SETS, CELL_VM_MAX_HOURS, cellVmHours, definitionProblems, weeklyUnitWorlds, estimateCell, F6_ASSUMPTIONS, F6_EXTRACTION_OUTPUT_CAP, frontierJudgesFor, launchPrefix, loadManifest, MANIFEST_PATH, pinnedJudgeRouteCaps, policyKey, shimLaunch, type ArmDefinition, type CellDefinition, type JudgeSettings, type Manifest, type RetrievalIdentity, type Selection } from './cells/definitions.ts';
+import { ALL_SETS, CELL_VM_MAX_HOURS, cellVmHours, definitionProblems, weeklyUnitWorlds, estimateCell, F6_ASSUMPTIONS, frontierJudgesFor, launchPrefix, loadManifest, MANIFEST_PATH, pinnedJudgeRouteCaps, policyKey, shimLaunch, type ArmDefinition, type CellDefinition, type JudgeSettings, type Manifest, type RetrievalIdentity, type Selection } from './cells/definitions.ts';
 import { F6_MANIFEST_PATH, loadF6Manifest } from './cells/f6.ts';
 import { loadRS1Manifest, stage1OverCap, type RS1Manifest } from './cells/rs1.ts';
 import { loadBN10Manifest } from './cells/bn10.ts';
@@ -886,8 +886,16 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
   const week = weekScope(def, env, shard);
   const custody = !deps.corpus && needsCustody(def);
   if (custody) custodyGate(def, out, env, `q1 cell ${def.id}`);
-  const keyless = opts.keyless ?? (opts.providerProxy ? verifiedProxyMode(await cellProxyStatus(opts.providerProxy))
-    : deps.corpus || (deps.reader && deps.judge) ? true : verifiedProxyMode(null));
+  const proxyKeyless = opts.providerProxy ? verifiedProxyMode(await cellProxyStatus(opts.providerProxy)) : null;
+  if (opts.keyless === true && proxyKeyless === false) {
+    throw refuse({
+      code: 'PREFLIGHT_FAILED',
+      message: `cell ${def.id} passed keyless=true against a provider proxy serving paid upstream`,
+      why: 'a keyless rehearsal cannot run against a paid metering proxy, or its receipts would mislabel paid traffic as keyless and skip paid-window checks',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid-window', '<granted unit>', '--window-cap-usd', '<granted cap>'] },
+    });
+  }
+  const keyless = opts.keyless ?? (proxyKeyless !== null ? proxyKeyless : (deps.corpus || (deps.reader && deps.judge) ? true : verifiedProxyMode(null)));
   const upstream: CellUpstream = { keyless, paid_window: keyless ? null : opts.paidWindow ?? null };
   if (!upstream.keyless && cellUsesParticle(def, opts.arms) && (!deps.corpus || def.block === 'BN10-agent-particle') && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(upstream.paid_window ?? '')) {
     throw refuse({
@@ -1256,11 +1264,11 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         } catch (e) {
           const msg = String((e as Error).message ?? e);
           if (isBudgetError(e)) importError = `budget: ${msg.slice(0, 200)}`;
-          else if (def.launch?.env.GBRAIN_F6 === '1') importError = `f6_build: ${msg.slice(0, 200)}`;
+          else if (def.runner === 'in-process' && def.system === 'gbrain-defaults' && def.launch?.env.GBRAIN_F6 === '1') importError = `f6_build: ${msg.slice(0, 200)}`;
           finish = { ready: false, waited_ms: 0, completeness: `error: ${msg.slice(0, 200)}` };
         }
       }
-      if (!importError && def.launch?.env.GBRAIN_F6 === '1' && !finish.ready) {
+      if (!importError && def.runner === 'in-process' && def.system === 'gbrain-defaults' && def.launch?.env.GBRAIN_F6 === '1' && !finish.ready) {
         importError = `f6_build: ${finish.completeness.slice(0, 200)}`;
       }
       if (finish.ready) drained = true;
@@ -1535,7 +1543,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         if (leaseRefusals) {
           const why = `${proxyBudgetRefusal(res.meter, leaseRefusals, 'the agent answer')}; the answer is not a measurement`;
           stopped = why;
-          appendAnswer(answerRecord(id, { text: '', outcome: 'budget_not_run', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), why);
+          appendAnswer(answerRecord(id, { text: '', outcome: 'budget_not_run', usage: res.value?.usage ?? zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: res.value?.provider_input_tokens ?? null }), why);
           continue;
         }
         if (res.error !== undefined) {
@@ -1981,12 +1989,13 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
   let paidWindow: { unit: string; cap_usd: number } | undefined;
   const candidateDefs = [...m.cells, ...(m.smoke_cells ?? []), ...(u ? (m.addon_cells ?? []) : [])];
   const selectedDefs = u ? candidateDefs.filter(c => u.units.some(id => id === c.id || id.startsWith(`${c.id}.c`))) : candidateDefs;
-  const needsParticleWindow = cellManifest === 'bn10' && selectedDefs.some(c => cellUsesParticle(c));
-  if (cellManifest === 'rs1' || needsParticleWindow) {
+  const hasParticleUnit = selectedDefs.some(c => cellUsesParticle(c));
+  const needsParticleWindow = cellManifest === 'bn10' && hasParticleUnit;
+  if (cellManifest === 'rs1' || needsParticleWindow || (hasParticleUnit && u?.paid_window !== undefined)) {
     if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(u.cap_usd > 0)) {
       throw new Error(cellManifest === 'rs1'
         ? 'an RS1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)'
-        : 'a BN10 particle-1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
+        : 'a particle-1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
     }
     paidWindow = { unit: u.paid_window, cap_usd: u.cap_usd };
   }
@@ -2012,7 +2021,6 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
     blocks: Object.fromEntries(blocks.filter(b => cells.some(c => c.block === b.id)).map(b => [b.id, { estimate_usd: b.estimate_usd, cap_usd: b.cap_usd }])),
     output_caps: {
       ...DEFAULT_ROUTE_CAPS,
-      ...([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? [])].some(c => (c.block === 'BN10-agent' || c.block === 'BN10-agent-dry' || c.block === 'BN10-agent-particle') && cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`))) ? { extraction: F6_EXTRACTION_OUTPUT_CAP } : {}),
       ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? []).filter(c => cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`)))].flatMap(c => c.arms)),
     }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
   };
@@ -2360,8 +2368,9 @@ export async function rs1CellWindow(argv: string[], def: CellDefinition, proxy: 
   const held = status?.mode === 'lease' && typeof status.lease_usd === 'number' && status.lease_usd > 0 ? status.lease_usd : null;
   const named = env.SHOOTOUT_LEASE_USD;
   const differs = !!named && held !== null && !(Math.abs(Number(named) - held) <= 1e-9);
+  const isRs1 = one('--manifest') === 'rs1';
   try {
-    const window = requireRs1Window(argv, { what: `RS1 cell ${def.id}`, keyless: status?.keyless === true,
+    const window = requireRs1Window(argv, { what: isRs1 ? `RS1 cell ${def.id}` : `particle-1 cell ${def.id}`, keyless: status?.keyless === true,
       caps: () => proxy ? [{ label: differs ? `the lease proxy's lease (its status reports ${held}, SHOOTOUT_LEASE_USD names ${named})` : "the lease proxy's lease (GET /__proxy/status in lease mode)", usd: differs ? null : held }] : ledgerCaps(budgetOptionsFrom(argv).ledgerPath, one('--budget-run-id')) });
     return { keyless: proxy ? verifiedProxyMode(status) : false, paidWindow: window?.unit ?? null };
   } catch (e) {

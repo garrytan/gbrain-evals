@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BN10_AGENT_ASSUMPTIONS, BN10_ASSUMPTIONS, definitionProblems, estimateCell, F6_EXTRACTION_OUTPUT_CAP, frontierJudgesFor, PER_READER_JUDGE_SETTINGS, policyKey, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
+import { BN10_AGENT_ASSUMPTIONS, BN10_ASSUMPTIONS, definitionProblems, estimateCell, frontierJudgesFor, PER_READER_JUDGE_SETTINGS, policyKey, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
 import { ASTRA, BN10_AGENT_CONFIGURATION, BN10_AGENT_DRY_BASELINE_LEASE_USD, BN10_AGENT_DRY_GBRAIN_LEASE_USD, BN10_AGENT_PARTICLE_CONFIGURATION, BN10_AGENT_STAGE0_CAP_USD, BN10_DRY_RUN_CAP_USD, BN10_MANIFEST_PATH, bn10ManifestText, buildBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
 import { campaignManifest, cellUsesParticle, findCell, loadCellManifest, runCell, runUpstreamOptions } from '../../eval/runner/q1/cell.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
@@ -171,7 +171,6 @@ describe('40-turn gbrain-agent BEAM-10M cells (bn10-agent)', () => {
       expect(u.pass).not.toContain('PARTICLE_API_KEY');
     }
     expect(dryCamp.cells.reduce((s, u) => s + u.lease_usd, 0)).toBe(24);
-    expect(dryCamp.output_caps?.extraction).toBe(F6_EXTRACTION_OUTPUT_CAP);
     expect(dryCamp.output_caps?.['judge@openai:gpt-6.2-astra']).toBe(8000);
     expect(dryCamp.output_caps?.['judge@anthropic:claude-opus-5-5']).toBe(8000);
 
@@ -182,7 +181,6 @@ describe('40-turn gbrain-agent BEAM-10M cells (bn10-agent)', () => {
     expect(p1Camp.cells[0]!.providers).toContain('particle');
     expect(p1Camp.cells[0]!.pass).toContain('PARTICLE_API_KEY');
     expect(p1Camp.cells[0]!.command).toContain('--paid-window bn10-p1-win --window-cap-usd 50');
-    expect(p1Camp.output_caps?.extraction).toBe(F6_EXTRACTION_OUTPUT_CAP);
 
     // CLI upstream guard refuses paid particle cell without --paid-window.
     const p1Def = findCell('s1.gbrain-defaults.bn10-agent-particle', undefined, 'bn10');

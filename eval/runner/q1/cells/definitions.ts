@@ -582,9 +582,6 @@ export const BN10_ASSUMPTIONS = {
  * recall at gbrain's pinned master release. Kept separate from BN10_ASSUMPTIONS so the frozen single-shot bn10-newest
  * cells stay unchanged, and from ASSUMPTIONS so q1-cells.json stays byte-identical.
  */
-/** Extraction route output cap for F6/bn10-agent cells: matches gbrain's 2x truncation retry (4,000 -> 8,000 tokens in facts/extract.ts). */
-export const F6_EXTRACTION_OUTPUT_CAP = 8192;
-
 export const BN10_AGENT_ASSUMPTIONS = {
   gbrain_sha: '13e70cb42366a43d1911a395679742c2de8dcbb7',
   gbrain_version: 'v0.60.791.0',

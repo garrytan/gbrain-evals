@@ -19,7 +19,9 @@ import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../../eval/runner
 import { buildStage0Plan, runStage0, stage0WindowLedgerPath, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
-import { runCell, systemFor } from '../../eval/runner/q1/cell.ts';
+import { campaignManifest, runCell, systemFor } from '../../eval/runner/q1/cell.ts';
+import { loadF6Manifest } from '../../eval/runner/q1/cells/f6.ts';
+import { FakeMemorySystem } from '../../eval/runner/systems/fake.ts';
 import { buildBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
 import { pinnedJudgeRouteCaps, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../../eval/runner/shootout-cell.ts';
@@ -315,14 +317,16 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
     proxy.start();
     const out = join(tmp, 'cap-tool-out');
     try {
-      await runCell(def, { out, providerProxy: `http://127.0.0.1:${proxy.port}`, keyless: true, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus });
+      await runCell(def, { out, providerProxy: `http://127.0.0.1:${proxy.port}`, keyless: true, maxAttempts: 1, probeIntervalMs: 5, probeTimeoutMs: 2000 }, { corpus: fixtureCorpus });
       const receipt = JSON.parse(readFileSync(join(out, 'cells', `${def.id}.whole-agent`, 'receipt.json'), 'utf8'));
       expect(String(receipt.stopped ?? '')).toMatch(/^budget:/);
-      expect(receipt.counts.answers).toBe(0);
       expect(proxy.counts.refused).toBeGreaterThan(0);
       const rEvents = readFileSync(join(out, 'runs', def.id, 'realizations.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
       const rid = rEvents[0]!.realization_id as string;
-      expect(existsSync(join(out, 'runs', def.id, 'r', rid, 'answers.ndjson'))).toBe(false);
+      const answers = readFileSync(join(out, 'runs', def.id, 'r', rid, 'answers.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      expect(answers).toHaveLength(1);
+      expect(answers[0]!.outcome).toBe('budget_not_run');
+      expect(answers[0]!.usage.input).toBeGreaterThan(0);
       const attempts = readFileSync(join(out, 'runs', def.id, 'r', rid, 'answer-attempts.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
       expect(attempts).toHaveLength(1);
       expect(attempts[0]!.outcome).toBe('budget_not_run');
@@ -423,11 +427,12 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
   }, 120_000);
 
   test('Stage-0 fails closed on paid guard bypasses, exhausted window ledger, partial receipts, 0 facts, 100%-failed tools, and corrupt NDJSON', async () => {
-    // 1. Exported runStage0 refuses paid runs without paidWindow or valid windowCapUsd (< $25 and >= capUsd).
+    // 1. Exported runStage0 refuses paid runs without paidWindow, valid windowCapUsd, or with ledgerPath overrides.
     await expect(runStage0({ out: join(tmp, 'paid-no-win'), keyless: false, capUsd: 20 })).rejects.toThrow(/--paid-window/);
     await expect(runStage0({ out: join(tmp, 'paid-no-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20 })).rejects.toThrow(/--window-cap-usd/);
     await expect(runStage0({ out: join(tmp, 'paid-low-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20, windowCapUsd: 15 })).rejects.toThrow(/--window-cap-usd/);
     await expect(runStage0({ out: join(tmp, 'paid-over-wcap'), keyless: false, paidWindow: 'win-a', capUsd: 20, windowCapUsd: 25 })).rejects.toThrow(/--window-cap-usd/);
+    await expect(runStage0({ out: join(tmp, 'paid-alt-ledger'), keyless: false, paidWindow: 'win-a', windowCapUsd: 20, capUsd: 20, ledgerPath: join(tmp, 'alt.sqlite') })).rejects.toThrow(/ledgerPath/);
 
     // 2. Window-bound SQLite ledger refuses a second run in a fresh --out when the window allowance is exhausted.
     const winRoot = join(tmp, 'window-ledgers');
@@ -468,6 +473,50 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
     expect(bad.reasons.some(r => r.includes('incomplete or invalid cell receipt'))).toBe(true);
     expect(bad.reasons.some(r => r.includes('corrupt or truncated NDJSON'))).toBe(true);
     expect(bad.reasons.some(r => r.includes(SOL))).toBe(true);
+
+    // 4. Reusing --out with mismatched mode/window/gbrainOnly refuses before overwriting metadata.
+    const reuseDir = join(tmp, 'stage0-reuse-refuse');
+    mkdirSync(reuseDir, { recursive: true });
+    writeFileSync(join(reuseDir, 'stage0-meta.json'), JSON.stringify({
+      schema: 'gbrain-evals/bn10-agent-stage0/v1', keyless: false, paid_window: 'win-old', cap_usd: 20, window_cap_usd: 20,
+      ledger_path: join(winRoot, 'win-old.sqlite'), expected_readers: [OPUS], expected_limit: 1, gbrain_only: false,
+    }));
+    await expect(runStage0({ out: reuseDir, keyless: false, paidWindow: 'win-new', windowCapUsd: 20, capUsd: 20, windowLedgerRoot: winRoot })).rejects.toThrow(/refusing to reuse/);
+    await expect(runStage0({ out: reuseDir, keyless: true, limit: 1 })).rejects.toThrow(/refusing to reuse/);
+
+    // 5. Partial gating judgments (judge_error dilution) and unsettled open reservations fail closed; gbrain_only ignores stale baseline dir.
+    const dilOut = join(tmp, 'stage0-dilution-openres');
+    const dilGCell = join(dilOut, 'gbrain-agent', 'cells', 's2b-ingest.gbrain-defaults.bn10-agent.whole-agent');
+    const dilGRun = join(dilOut, 'gbrain-agent', 'runs', 's2b-ingest.gbrain-defaults.bn10-agent');
+    const dilBaseCell = join(dilOut, 'baseline-file-agent', 'cells', 's2b-ingest.baseline-file-agent.baseline.whole-agent');
+    mkdirSync(dilGCell, { recursive: true });
+    mkdirSync(dilGRun, { recursive: true });
+    mkdirSync(dilBaseCell, { recursive: true });
+    const dilLedger = join(dilOut, 'stage0-ledger.sqlite');
+    initLedger({ ledgerPath: dilLedger, programCapUsd: 22, reason: 'open reservation test' });
+    const openRun = BudgetRun.open({ runner: 'open-res-test', budgetUsd: 22, estimateUsd: 5, ledgerPath: dilLedger, programCapUsd: 22 });
+    openRun.reserve(3.5, 'unsettled in-flight call');
+    writeFileSync(join(dilOut, 'stage0-meta.json'), JSON.stringify({
+      schema: 'gbrain-evals/bn10-agent-stage0/v1', keyless: true, paid_window: null, run_id: openRun.runId, cap_usd: 22, window_cap_usd: null,
+      ledger_path: dilLedger, expected_readers: [OPUS], expected_limit: 2, gbrain_only: true,
+    }));
+    writeFileSync(join(dilGCell, 'receipt.json'), JSON.stringify({ run_status: 'complete', stopped: null, upstream: { keyless: true, paid_window: null } }));
+    writeFileSync(join(dilGCell, 'answers.ndjson'), [
+      JSON.stringify({ answer_id: 'a1', reader: OPUS, outcome: 'scored', usage: { input: 10, output: 5 }, tool_calls: { query: { calls: 1, failed: 0 } } }),
+      JSON.stringify({ answer_id: 'a2', reader: OPUS, outcome: 'scored', usage: { input: 10, output: 5 }, tool_calls: { query: { calls: 1, failed: 0 } } }),
+    ].join('\n') + '\n');
+    // Only 1 of 2 scored answers has a scored gating judgment.
+    writeFileSync(join(dilGCell, 'judgments.ndjson'), JSON.stringify({ answer_id: 'a1', outcome: 'scored', score: 1.0, view: 'gating' }) + '\n');
+    writeFileSync(join(dilGRun, 'realizations.ndjson'), JSON.stringify({ event: 'ingested', ingest: { finish: { f6_build: { ok: true, totals: { facts_inserted: 3 } } } } }) + '\n');
+    const dilRep = summarizeStage0(dilOut);
+    closeRun(dilLedger, openRun.runId);
+    expect(dilRep.baseline_file_agent).toBeNull();
+    expect(dilRep.spend_usd).toBeNull();
+    expect(dilRep.open_reservations_usd).toBeCloseTo(3.5, 2);
+    expect(dilRep.gates.under_25_usd).toBe(false);
+    expect(dilRep.gates.per_reader_ok).toBe(false);
+    expect(dilRep.reasons.some(r => r.includes('open reservations'))).toBe(true);
+    expect(dilRep.reasons.some(r => r.includes('1/2 scored gating judgments'))).toBe(true);
   });
 });
 
@@ -524,6 +573,82 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
     const p1Def: CellDefinition = { ...rawP1, split: 'dev', shards: 1, selection: { kind: 'all' }, only_conversations: undefined };
     await expect(runCell(p1Def, { out: join(tmp, 'p1-paid-refuse'), keyless: false, embed: 'hash', limit: 1 }, { corpus: fixtureCorpus })).rejects.toThrow(/paid-window|paid particle-1/i);
   });
+
+  test('shim GBRAIN_F6=1 cell with degraded finish stays on existing ingest_degraded path (never trips in-process f6_build stop)', async () => {
+    const f6Shim = buildBN10Manifest().smoke_cells[0]!;
+    const def: CellDefinition = {
+      ...f6Shim,
+      selection: { kind: 'all' },
+      only_conversations: undefined,
+      arms: [{ ...f6Shim.arms[0]!, readers: [OPUS], frontier: null }],
+    };
+    class DegradedShim extends FakeMemorySystem {
+      async finishIngest() { return { ready: false, waited_ms: 1, completeness: 'degraded' as const }; }
+    }
+    const stubChat = { async chat() { return { text: 'The history does not say.', input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: null, attempt_errors: [] }; } };
+    const out = join(tmp, 'shim-f6-degraded');
+    const res = await runCell(def, { out, keyless: true, limit: 1, probeIntervalMs: 5, probeTimeoutMs: 500 }, { corpus: fixtureCorpus, system: new DegradedShim(), reader: stubChat, judge: stubChat });
+    expect(res.stopped).toBeNull();
+    expect(res.status).toBe('complete');
+    const ans = readFileSync(join(out, 'cells', def.arms[0]!.cell_id, 'answers.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    expect(ans).toHaveLength(1);
+    expect(ans[0]!.outcome).toBe('ingest_degraded');
+  });
+
+  test('runCell refuses keyless=true when providerProxy reports paid upstream, and campaignManifest forwards paid_window on F6 particle units', async () => {
+    const ledgerPath = join(tmp, 'paid-proxy-refuse.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'paid status proxy test' });
+    const lease = BudgetRun.open({ runner: 'paid-status-test', budgetUsd: 5, ledgerPath, programCapUsd: 10 });
+    // MeteringProxy without keylessUpstream reports status().keyless === false (paid upstream).
+    const paidProxy = new MeteringProxy({
+      hostname: '127.0.0.1', port: 0,
+      policy: { lease, env: { OPENAI_API_KEY: 'sk-test-not-real' }, streaming: 'refuse' },
+    });
+    paidProxy.start();
+    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const def: CellDefinition = { ...rawDef, selection: { kind: 'all' }, only_conversations: undefined };
+    try {
+      await expect(runCell(def, { out: join(tmp, 'keyless-vs-paid-proxy'), providerProxy: `http://127.0.0.1:${paidProxy.port}`, keyless: true, limit: 1 }, { corpus: fixtureCorpus })).rejects.toThrow(/keyless=true refused|paid upstream/i);
+    } finally {
+      paidProxy.stop();
+      closeRun(ledgerPath, lease.runId);
+    }
+
+    // F6 particle unit selection forwards paid_window when provided while staying unchanged when omitted.
+    const f6 = loadF6Manifest();
+    const withWin = campaignManifest(f6, { units: { campaign_id: 'q1-scoreboard-f6-p1-win', cap_usd: 20, units: ['s1.baseline-file-agent.particle'], cell_manifest: 'f6', paid_window: 'f6-p1-win' } });
+    expect(withWin.cells[0]!.command).toContain('--paid-window f6-p1-win --window-cap-usd 20');
+  });
+
+  test('injected fetchImpl alongside providerProxy still passes through containedProxiedFetch with proxied URLs and cell token', async () => {
+    const seen: Array<{ url: string; apiKey: string | null }> = [];
+    const recordingFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const h = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      seen.push({ url, apiKey: h.get('x-api-key') });
+      return Response.json({ id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'tool_use', id: 'tu1', name: 'submit_answer', input: { answer: 'Done.' } }], stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 5 } });
+    }) as unknown as typeof fetch;
+    const prevTok = process.env.SHOOTOUT_CELL_TOKEN;
+    process.env.SHOOTOUT_CELL_TOKEN = 'cell-tok-wrap-test';
+    const sys = new GbrainAgentSystem({
+      workDir: join(tmp, 'fetch-wrap-sys'),
+      embed: 'hash',
+      providerProxy: 'http://127.0.0.1:4321',
+      fetchImpl: recordingFetch,
+    });
+    try {
+      await sys.reset('ns-wrap');
+      await sys.answer('ns-wrap', { text: 'Test?', query_time: null }, { reader: OPUS, replicate: 0, answer_id: 'a1' });
+      expect(seen.length).toBeGreaterThanOrEqual(1);
+      for (const s of seen) {
+        expect(s.url.startsWith('http://127.0.0.1:4321/agent/anthropic/')).toBe(true);
+        expect(s.apiKey).toBe('cell-tok-wrap-test');
+      }
+    } finally {
+      if (prevTok === undefined) delete process.env.SHOOTOUT_CELL_TOKEN; else process.env.SHOOTOUT_CELL_TOKEN = prevTok;
+      await sys.close();
+    }
+  }, 60_000);
 
   test('non-F6 GbrainAgentSystem keeps legacy 3-tool surface while f6: true enables recall', async () => {
     const legacy = new GbrainAgentSystem({ workDir: join(tmp, 'legacy-cap'), embed: 'hash' });

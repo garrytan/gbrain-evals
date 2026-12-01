@@ -650,8 +650,9 @@ export class GbrainAgentSystem implements AnsweringSystem {
         return m.dispatchToolCall(engine, name, effective, dispatch);
       },
     }, activeTools);
-    const fetchImpl = this.opts.fetchImpl
-      ?? (this.providerProxy ? containedProxiedFetch(this.providerProxy, this.envSource()) : proxiedFetch(this.envSource()));
+    const fetchImpl = this.providerProxy
+      ? containedProxiedFetch(this.providerProxy, this.envSource(), this.opts.fetchImpl)
+      : (this.opts.fetchImpl ?? proxiedFetch(this.envSource()));
     return answerWithArm(ns, q, opts, {
       arm, system: this.activeSystemPrompt, maxTurns: this.opts.maxTurns ?? FILE_AGENT_MAX_TURNS, effort: this.opts.effort ?? FILE_AGENT_EFFORT,
       fetchImpl, scripted: this.opts.scripted?.(q), receipts: this.receipts,
