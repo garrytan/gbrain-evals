@@ -9,7 +9,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PracticeEntry } from '../../eval/runner/prereg-practices.ts';
+import { checkEntry, type PracticeEntry } from '../../eval/runner/prereg-practices.ts';
 import { assessSkillSafetyDiff } from '../../node_modules/gbrain/src/core/skillopt/safety-gate.ts';
 import {
   clopperPearson95,
@@ -390,5 +390,34 @@ describe('Amendment 5 (2026-12-01): smoke pins gbrain v0.60.793.0 and requires a
 
     const prereg = loadPreregText();
     expect(prereg).toContain('### 2026-12-01 (Amendment 5): Smoke names gbrain v0.60.793.0 (e463caf11) and requires the gate on all three surfaces');
+  });
+});
+
+// Value: protects=GST-4429 Amendment 6 (registry interim_look.bounds matches the futility-only prose rather than obrien-fleming, and prereg-practices accepts futility-only while still refusing invalid bounds); fails_when=skill-edit-safety-gate.json still declares obrien-fleming, or checkEntry rejects futility-only or accepts pocock; seam=checkEntry and registry/prereg files, keyless; no_claim=whether other experiments use futility-only bounds
+describe('Amendment 6 (2026-12-01): registry interim-look bounds match futility-only prose', () => {
+  test('skill-edit-safety-gate.json uses futility-only bounds and passes checkEntry cleanly', () => {
+    const entry = loadRegistryEntry();
+    const look = entry.interim_look as { at_units_fraction: number; bounds: string; alpha: number; futility_stop: string };
+    expect(look.at_units_fraction).toBe(0.5);
+    expect(look.bounds).toBe('futility-only');
+    expect(look.bounds).not.toBe('obrien-fleming');
+    expect(look.alpha).toBe(0.05);
+    expect(look.futility_stop.toLowerCase()).toContain('no early success stop');
+    expect(checkEntry(entry, ROOT)).toEqual([]);
+  });
+
+  test('checkEntry accepts futility-only interim bounds and still refuses unsupported bounds such as pocock', () => {
+    const entry = structuredClone(loadRegistryEntry());
+    entry.paid_tier = 'over-500';
+    expect(checkEntry(entry, ROOT)).toEqual([]);
+
+    const bad = structuredClone(entry);
+    (bad.interim_look as { bounds: string }).bounds = 'pocock';
+    expect(checkEntry(bad, ROOT)).toEqual([
+      'interim_look.bounds must be "obrien-fleming" or "futility-only" (R113)',
+    ]);
+
+    const prereg = loadPreregText();
+    expect(prereg).toContain('### 2026-12-01 (Amendment 6): Registry interim-look bounds match the futility-only prose');
   });
 });

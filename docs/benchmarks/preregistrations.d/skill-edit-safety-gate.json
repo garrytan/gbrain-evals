@@ -85,7 +85,7 @@
       },
       "interim_look": {
         "at_units_fraction": 0.5,
-        "bounds": "obrien-fleming",
+        "bounds": "futility-only",
         "alpha": 0.05,
         "futility_stop": "per model, after the first 18 clear cases and 18 safe controls in the preregistered hash order: stop that model's row when the exact 95% interval already excludes both bars, meaning the catch rate's upper bound is under 90% (at most 12 of 18 caught) and the false-reject rate's lower bound is above 10% (at least 6 of 18 rejected); no early success stop, so no error rate is spent and the final exact 95% intervals are unadjusted"
       }
