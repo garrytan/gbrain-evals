@@ -23,12 +23,12 @@ real write paths that landed through v0.60.791.0 (`gbrain dedupe auto --apply` a
 no API keys and zero model spend. Machine-readable summaries are in
 [2026-12-01-dedupe-auto-apply-v060791/summary.json](2026-12-01-dedupe-auto-apply-v060791/summary.json), alongside the
 raw gbrain command outputs for both seeds
-([seed-20261117/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/auto-apply.json),
-[seed-20261117/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/identities-reconcile.json),
-[seed-20261117/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/seed-20261117/imports.jsonl),
-[seed-1975418963/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/auto-apply.json),
-[seed-1975418963/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/identities-reconcile.json),
-and [seed-1975418963/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/seed-1975418963/imports.jsonl)).
+([records/seed-20261117/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/records/seed-20261117/auto-apply.json),
+[records/seed-20261117/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/records/seed-20261117/identities-reconcile.json),
+[records/seed-20261117/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/records/seed-20261117/imports.jsonl),
+[records/seed-1975418963/auto-apply.json](2026-12-01-dedupe-auto-apply-v060791/records/seed-1975418963/auto-apply.json),
+[records/seed-1975418963/identities-reconcile.json](2026-12-01-dedupe-auto-apply-v060791/records/seed-1975418963/identities-reconcile.json),
+and [records/seed-1975418963/imports.jsonl](2026-12-01-dedupe-auto-apply-v060791/records/seed-1975418963/imports.jsonl)).
 
 ## Setup and commands
 
@@ -51,9 +51,9 @@ checkout without running gbrain:
 ```bash
 for seed in 20261117 1975418963; do
   bun eval/runner/person-dedupe.ts --seed "$seed" --per-family 20 \
-    --auto-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/auto-apply.json" \
-    --identities-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/identities-reconcile.json" \
-    --finder-imports "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/seed-$seed/imports.jsonl" \
+    --auto-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/records/seed-$seed/auto-apply.json" \
+    --identities-json "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/records/seed-$seed/identities-reconcile.json" \
+    --finder-imports "docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791/records/seed-$seed/imports.jsonl" \
     --finder-build "v0.60.791.0 (13e70cb42)" --output "/tmp/pd-recount-$seed" || true
 done
 ```
