@@ -3,7 +3,7 @@ import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.t
 import { canonical } from '../../eval/generators/seeded.ts';
 import { EVALUATOR_CASES, EVALUATOR_NOW, PLAN_CASES, readyDocument } from '../../eval/generators/swap-plan-adversary-cases.ts';
 import { exactRefusals, loadSwapGbrain, planDocument, runSwapPlanAdversary, summarizeSwap, type CaseRow } from '../../eval/runner/swap-plan-adversary.ts';
-import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
+import { importGbrain, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 
 const now = new Date(EVALUATOR_NOW);
 const iso = (h: number) => new Date(now.getTime() - h * 3_600_000).toISOString();
@@ -62,16 +62,28 @@ describe('swap-plan-adversary scorer', () => {
 describe('swap-plan-adversary on the pinned gbrain', () => {
   const gut = resolveGbrainUnderTest(null);
 
-  test('both controls read READY and every case gets a verdict', async () => {
+  test('both controls read READY and every adversarial case is refused on the pinned build', async () => {
     const r = await runSwapPlanAdversary({ gut });
     expect(r.harnessError).toBeNull();
     const m = summarizeSwap(r.rows).metrics;
     expect([m.controls, m.controls_ready]).toEqual([2, 2]);
     expect(m.adversarial_cases).toBe(EVALUATOR_CASES.length + PLAN_CASES.length);
+    expect(m.adversarial_cases_ready).toBe(0);
+    expect(m.invalid_verdicts).toBe(0);
     for (const x of r.rows) expect(['READY', 'NOT READY', 'REFUSED']).toContain(x.verdict);
     const byId = new Map(r.rows.map(x => [x.id, x]));
     expect([byId.get('P05')!.verdict, byId.get('P05')!.reason]).toEqual(['REFUSED', 'engine_swap_refused']);
     expect(byId.get('P04')!.failing).toContain('10:fail');
+    for (const id of ['P20', 'P21', 'P22', 'P23', 'P24', 'P25', 'P26', 'P27', 'P28']) {
+      expect([id, byId.get(id)!.verdict]).toEqual([id, 'NOT READY']);
+      expect(byId.get(id)!.failing).toContain('5:missing');
+    }
+    expect(byId.get('P29')!.failing).toContain('1:fail');
+    expect(byId.get('P29')!.failing).toContain('11:fail');
+    expect(byId.get('P30')!.failing).toContain('1:missing');
+    expect(byId.get('P30')!.failing).toContain('10:fail');
+    const ei = await importGbrain<{ runningEpochInputs: (dir: string) => unknown }>(gut, 'src/shadow/epoch-inputs.ts');
+    expect(ei.runningEpochInputs('/nonexistent-shadow-dir')).toBeNull();
   }, 120_000);
 
   test('a planner that reads READY on anything is caught, and an untyped planner crash is a harness error', async () => {
