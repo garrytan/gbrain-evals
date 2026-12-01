@@ -21,7 +21,7 @@ import { renderDoc } from '../../generators/model-ladder-gen.ts';
 import { RECORDED, HARD_SEEDS, isHardWorld, type HardTask, type HardWorld, type HardStopKind } from '../../generators/hard/schema.ts';
 import { hardWorldProblems } from '../../generators/hard/validate.ts';
 import { generateHardWorld, hardWorldDigest } from '../../generators/model-ladder-hard.ts';
-import { generateSealedWorld, LONG_PAGE_MIN_CHARS } from '../../generators/hard-sealed/generate.ts';
+import { generateSealedWorld, LONG_PAGE_MIN_CHARS, MAX_LONG_PAGE_MIN_CHARS } from '../../generators/hard-sealed/generate.ts';
 
 // ─── Stop codes ─────────────────────────────────────────────────────
 
@@ -118,6 +118,7 @@ export function hardWorldGenerator(version: string): ((seed: number, knobs: Hard
   const m = /^hard-sealed(?:-v2)?-long-([1-9]\d*)$/.exec(version);
   if (!m) return undefined;
   const longPageMinChars = Number(m[1]);
+  if (!Number.isSafeInteger(longPageMinChars) || longPageMinChars > MAX_LONG_PAGE_MIN_CHARS) return undefined;
   return (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars });
 }
 

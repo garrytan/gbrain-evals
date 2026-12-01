@@ -82,20 +82,29 @@ export function cachedVoter(outDir: string, upstream: string | null, labels: rea
   const votesPath = join(outDir, upstream === null ? 'votes.jsonl' : 'votes.keyless.jsonl');
   const done = new Map<string, VoteLine>();
   const raw = existsSync(votesPath) ? readFileSync(votesPath) : Buffer.alloc(0);
-  let textToParse: string;
-  if (options.allowLegacyPromptKey) {
-    textToParse = raw.toString('utf8');
-  } else {
-    const whole = raw.lastIndexOf(0x0a) + 1;
-    if (whole < raw.length) {
-      console.error(`${votesPath}: cutting off a final line left short by an interrupted write`);
-      truncateSync(votesPath, whole);
+  const whole = raw.lastIndexOf(0x0a) + 1;
+  const tailBytes = raw.subarray(whole);
+  let trailingValidLine: string | null = null;
+  let hasTornTail = false;
+  if (tailBytes.length > 0) {
+    const tailText = tailBytes.toString('utf8');
+    if (tailText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(tailText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) trailingValidLine = tailText;
+        else hasTornTail = true;
+      } catch {
+        hasTornTail = true;
+      }
+    } else {
+      hasTornTail = true;
     }
-    textToParse = raw.subarray(0, whole).toString('utf8');
   }
+  const lines = raw.subarray(0, whole).toString('utf8').split('\n').filter(Boolean);
+  if (trailingValidLine !== null) lines.push(trailingValidLine);
   const configs = new Map<string, string>();
   const configFor = (model: string) => configs.get(model) ?? configs.set(model, routeConfig(route({ model, family: familyOf(model) }, '', upstream))).get(model)!;
-  for (const line of textToParse.split('\n').filter(Boolean)) {
+  for (const line of lines) {
     const v = JSON.parse(line) as VoteLine;
     if (v.config !== configFor(v.model)) throw new Error(`${votesPath} holds a ${v.model} vote made under ${v.config === undefined ? 'unrecorded' : 'other'} request settings; label into a fresh --out`);
     const isV2 = Boolean(v.prompt_sha256 && v.item && v.key === `${v.model}:${v.config}:${v.item}:${v.prompt_sha256}`);
@@ -108,6 +117,11 @@ export function cachedVoter(outDir: string, upstream: string | null, labels: rea
     }
     if (!v.error) done.set(v.key, v);
   }
+  if (!options.allowLegacyPromptKey && hasTornTail) {
+    console.error(`${votesPath}: cutting off a final line left short by an interrupted write`);
+    truncateSync(votesPath, whole);
+  }
+  let needsNewline = !options.allowLegacyPromptKey && trailingValidLine !== null;
   let sent = 0, capped = false;
   const voter: Voter = async (member: PanelMember, prompt: string, item: PanelItem): Promise<string> => {
     if (!item?.id) throw new Error('panel vote cache requires item identity (item.id)');
@@ -141,7 +155,8 @@ export function cachedVoter(outDir: string, upstream: string | null, labels: rea
       line = { ...line, error: `http ${res.status}: ${body.slice(0, 200)}` };
       if (res.status !== 429 && res.status < 500) break;
     }
-    appendFileSync(votesPath, JSON.stringify(line) + '\n', { mode: 0o600 });
+    appendFileSync(votesPath, (needsNewline ? '\n' : '') + JSON.stringify(line) + '\n', { mode: 0o600 });
+    needsNewline = false;
     if (line.text !== null) { if (!line.error) done.set(key, line); return line.text; }
     throw new Error(line.error!);
   };
@@ -174,7 +189,7 @@ export interface LabelRun {
 export async function labelRun(
   argv: readonly string[],
   out: string,
-  o: { what: string; runner: string; preregistration: string; root: string; labels: readonly string[]; sourceFingerprint: string; voters?: readonly PanelMember[]; verifySource?: (ctx: { upstream: string | null }) => void },
+  o: { what: string; runner: string; preregistration: string; root: string; labels: readonly string[]; sourceFingerprint: string; voters: readonly PanelMember[]; verifySource?: (ctx: { upstream: string | null }) => void },
   body: (r: LabelRun) => Promise<void>,
 ): Promise<void> {
   const upstream = flag(argv, '--keyless-upstream') ?? null;
@@ -183,11 +198,17 @@ export async function labelRun(
   const budgetUsd = Number(flag(argv, '--budget-usd'));
   if (!ledgerPath || !(budgetUsd > 0)) throw new Error(`${o.what} needs --budget-ledger <file> and --budget-usd <n>`);
   if (!/^[0-9a-f]{64}$/.test(o.sourceFingerprint)) throw new Error(`${o.what}: sourceFingerprint must be a 64-hex sha256 digest`);
-  if (o.voters) assertPanelRoutes(o.voters, upstream);
+  assertPanelRoutes(o.voters, upstream);
   const ledgerExists = existsSync(ledgerPaths(ledgerPath).ledger);
   const preflightCap = ledgerExists ? ledgerCaps(ledgerPath, undefined)[0] : { label: "the ledger's program cap", usd: budgetUsd };
   const window = requireRs1Window(argv, { what: o.what, keyless: upstream !== null, caps: () => [{ label: 'the run budget', usd: budgetUsd }, preflightCap] });
   o.verifySource?.({ upstream });
+  if (upstream === null) {
+    const families = new Set(o.voters.map(m => m.family));
+    if (families.size < 3) {
+      throw new Error(`${o.what}: R138 requires at least 3 distinct provider families on a paid panel run, got ${families.size} (${[...families].join(', ') || 'none'}); seat an authorized 4th-family backup voter (panelFor(..., { minFamilies: 3 }) with its provider route and ledger pricing) before opening a paid window`);
+    }
+  }
   const attestation = upstream ? null : attestPreregistration(o.preregistration, o.root);
   const lockPath = join(out, 'label.lock');
   try { closeSync(openSync(lockPath, 'wx')); } catch (e) {

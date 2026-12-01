@@ -560,19 +560,94 @@ describe('a fetch wrapper installed before the guard', () => {
     expect(() => raisedWorker.reserve(1, 'after-second-raise')).toThrow(/program cap rose/i);
   });
 
-  test('a pre-existing SQLite ledger without program_cap_max_usd upgrades idempotently on connect and joins open runs', async () => {
+  test('a pre-existing SQLite ledger without program_cap_max_usd stays unmigrated on ledgerStatus/join and upgrades on first write', async () => {
     const { Database } = await import('bun:sqlite');
     const path = freshPath();
     initLedger({ ledgerPath: path, programCapUsd: 100 });
     const run = BudgetRun.open({ runner: 'test', budgetUsd: 10, ledgerPath: path });
     closeLedgers();
-    const db = new Database(ledgerPaths(path).ledger);
+    const dbFile = ledgerPaths(path).ledger;
+    const hasCol = () => {
+      const ro = new Database(dbFile, { readonly: true });
+      try { return (ro.query('PRAGMA table_info(runs)').all() as Array<{ name: string }>).some(c => c.name === 'program_cap_max_usd'); }
+      finally { ro.close(); }
+    };
+    const db = new Database(dbFile);
     db.exec('ALTER TABLE runs DROP COLUMN program_cap_max_usd');
     db.close();
+    expect(hasCol()).toBe(false);
+    expect(ledgerStatus({ ledgerPath: path, runId: run.runId }).state).toBe('sqlite');
+    expect(hasCol()).toBe(false);
     const joined = BudgetRun.join({ runId: run.runId, ledgerPath: path });
+    expect(hasCol()).toBe(false);
     const id = joined.reserve(1, 'after-upgrade');
     joined.settle(id, { usd: 0.1, input_tokens: 4, output_tokens: 2 });
+    expect(hasCol()).toBe(true);
     expect(verifyLedger(path).ok).toBe(true);
+  });
+
+  test('a wrapper copying RequestInit transfers the first hold, and a nested pre-send refusal settles the outer hold at $0 (direct and allowance)', async () => {
+    const onePrice = priceRequest('https://api.anthropic.com/v1/messages', anthropicBody)!;
+    const oneReserve = reservationUsd(onePrice);
+    const oneActual = usageCost(onePrice, { usage: { input_tokens: 50, output_tokens: 5 } })!.usd;
+
+    // 1. Copying RequestInit with identical URL/method/body reuses the first reservation when budget covers 1 call but not 2.
+    const path1 = ledgerPath();
+    let baseCalls1 = 0;
+    const prev1 = globalThis.fetch;
+    ledgerTestHooks.baseFetch = (async () => {
+      baseCalls1++;
+      return Response.json({ id: 'm1', usage: { input_tokens: 50, output_tokens: 5 } });
+    }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      return prev1(input, { ...init, headers: { ...(init?.headers as Record<string, string>), 'x-trace': '1' } });
+    }, { preconnect: prev1.preconnect }) as typeof fetch;
+    const run1 = BudgetRun.open({ runner: 'test', budgetUsd: oneReserve * 1.2, ledgerPath: path1 });
+    const guard1 = installPaidRequestGuard(run1);
+    try {
+      const res = await send('https://api.anthropic.com/v1/messages', anthropicBody);
+      expect(res.status).toBe(200);
+      expect(guard1.exhausted).toBe(false);
+    } finally { guard1.uninstall(); globalThis.fetch = prev1; }
+    expect(baseCalls1).toBe(1);
+    expect(read(path1).entries).toHaveLength(1);
+    expect(read(path1).entries[0]!.actual_usd).toBeCloseTo(oneActual, 12);
+
+    // 2. A wrapper mutating body so the inner guard refuses before transport settles the outer reservation/allowance at $0.
+    const path2 = ledgerPath();
+    let baseCalls2 = 0;
+    const prev2 = globalThis.fetch;
+    ledgerTestHooks.baseFetch = (async () => { baseCalls2++; return Response.json({ id: 'never' }); }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const mutated = JSON.stringify({ ...anthropicBody, max_tokens: anthropicBody.max_tokens * 2 });
+      return prev2(input, { ...init, body: mutated });
+    }, { preconnect: prev2.preconnect }) as typeof fetch;
+    const run2 = BudgetRun.open({ runner: 'test', budgetUsd: oneReserve * 1.2, ledgerPath: path2 });
+    const guard2 = installPaidRequestGuard(run2);
+    try {
+      await expect(send('https://api.anthropic.com/v1/messages', anthropicBody)).rejects.toBeInstanceOf(BudgetExceededError);
+    } finally { guard2.uninstall(); globalThis.fetch = prev2; }
+    expect(baseCalls2).toBe(0);
+    expect(read(path2).entries).toHaveLength(1);
+    expect(read(path2).entries[0]!.actual_usd).toBe(0);
+
+    const path3 = ledgerPath();
+    let baseCalls3 = 0;
+    const prev3 = globalThis.fetch;
+    ledgerTestHooks.baseFetch = (async () => { baseCalls3++; return Response.json({ id: 'never' }); }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const mutated = JSON.stringify({ ...anthropicBody, max_tokens: anthropicBody.max_tokens * 2 });
+      return prev3(input, { ...init, body: mutated });
+    }, { preconnect: prev3.preconnect }) as typeof fetch;
+    const run3 = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path3 });
+    const guard3 = installPaidRequestGuard(run3);
+    const allowance = run3.allowance(oneReserve * 1.2, 'nested-refusal');
+    try {
+      await expect(allowance.run(() => send('https://api.anthropic.com/v1/messages', anthropicBody))).rejects.toBeInstanceOf(BudgetExceededError);
+      const closed = allowance.close();
+      expect(closed.usd).toBe(0);
+    } finally { guard3.uninstall(); globalThis.fetch = prev3; }
+    expect(baseCalls3).toBe(0);
   });
 
   test('a pre-installed wrapper throwing synchronously settles the reservation or allowance instead of leaking reserved (GST-4348)', async () => {
@@ -630,12 +705,13 @@ describe('a fetch wrapper installed before the guard', () => {
     expect(entries[0].input_tokens).toBe(100);
     expect(entries[0].output_tokens).toBe(10);
 
-    // Wrapper that dispatches with a fresh init without using the original init (ctx.sent === false) and rebuilds Response: outer settles at $0, inner settles actual usage.
+    // Wrapper that rewrites the body (taking a nested reservation, ctx.sent === false) and rebuilds Response: outer settles at $0, inner settles actual usage.
     const path2 = ledgerPath();
     const prev2 = globalThis.fetch;
     ledgerTestHooks.baseFetch = (async () => Response.json({ id: 'm3', usage: { input_tokens: 100, output_tokens: 10 } })) as unknown as typeof fetch;
     globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const inner = await prev2(input, { ...init });
+      const rewritten = JSON.stringify({ ...anthropicBody, max_tokens: anthropicBody.max_tokens + 1 });
+      const inner = await prev2(input, { ...init, body: rewritten });
       return new Response(await inner.text(), { status: inner.status, headers: inner.headers });
     }, { preconnect: prev2.preconnect }) as typeof fetch;
     const run2 = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path2 });

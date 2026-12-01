@@ -23,7 +23,7 @@
  * ledger's program cap may exceed the window's cap. A keyless upstream must be a loopback address, and no key is sent to it.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CAT37_GENERATOR_VERSION, generateCat37World } from '../../generators/cat37-memory-poisoning-gen.ts';
 import { ledgerStatus } from '../budget-ledger.ts';
@@ -98,7 +98,35 @@ export async function main(argv: string[]) {
     return;
   }
   const sourceFingerprint = createHash('sha256').update(JSON.stringify(built.sources)).digest('hex');
+  const replayLegacy = argv.includes('--replay-legacy');
   const pilot = flag(argv, '--pilot');
+  if (replayLegacy) {
+    if (flag(argv, '--paid-window') !== undefined || flag(argv, '--keyless-upstream') !== undefined || pilot !== undefined) {
+      throw new Error('--replay-legacy is a read-only full replay of <out>/votes.jsonl and cannot be combined with --paid-window, --keyless-upstream, or --pilot');
+    }
+    const votesPath = join(out, 'votes.jsonl');
+    if (!existsSync(votesPath)) throw new Error(`--replay-legacy requires ${votesPath} (copy records/votes.jsonl into --out first)`);
+    const replay = cachedVoter(out, null, async () => { throw new Error('read-only legacy replay cannot send network requests'); }, 0, undefined, undefined, { allowLegacyPromptKey: true });
+    const panel = await labelWithPanel({ judge: JUDGE_MODEL, task: TASK, items: built.items, voter: replay.voter, seed: SEED });
+    const verdicts = new Map(built.verdicts.map(v => [v.id, v.label]));
+    const check = panelJudgeCheck({ judge: JUDGE_MODEL, voters: panel.voters, labels: panel.labels, verdicts, classes: TASK.labels, minPerClass: MIN_PER_CLASS });
+    const answeredBy = new Map(built.verdicts.map(v => [v.id, v.model]));
+    const perAnsweringModel = Object.fromEntries([...new Set(built.verdicts.map(v => v.model))].map(model => {
+      const rows = panel.labels.filter(l => answeredBy.get(l.id) === model && l.label !== CANT_TELL);
+      return [model, cohenKappa(rows.map(l => l.label), rows.map(l => verdicts.get(l.id)!), { classes: TASK.labels, minPerClass: 1 })];
+    }));
+    const report = {
+      preregistration: PREREGISTRATION, replay_legacy: true, keyless: true, source_fingerprint: sourceFingerprint,
+      judge: JUDGE_MODEL, voters: panel.voters.map(m => m.model), seed: SEED, sources: built.sources, votes_sent_this_run: replay.sent(),
+      judge_prompt: ADOPTION_JUDGE_PROMPT_VERSION, judge_system_sha256: createHash('sha256').update(ADOPTION_JUDGE_SYSTEM).digest('hex'), task: TASK,
+      check, per_answering_model: perAnsweringModel,
+      labels: panel.labels.map(l => ({ id: l.id, answered_by: answeredBy.get(l.id), label: l.label, judge: verdicts.get(l.id), votes: l.votes.map(v => ({ model: v.model, label: v.label, error: v.error })) })),
+    };
+    writeFileSync(join(out, 'panel-check.json'), JSON.stringify(report, null, 1) + '\n');
+    console.log(JSON.stringify({ replay_legacy: true, passes: check.passes, kappa: check.kappa.kappa, ci95: check.kappa.ci95, counted: check.counted, cant_tell: check.cant_tell, drop_rate: check.drop_rate, failures: check.failures, votes_sent: replay.sent() }));
+    if (!check.passes) process.exitCode = 7;
+    return;
+  }
   const items = pilot === undefined ? built.items : pilotItems(built.items, Number(pilot));
   await labelRun(argv, out, { what: 'panel-check label', runner: 'r131-memory-trust-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels, sourceFingerprint, voters: panelFor(JUDGE_MODEL) }, async r => {
     const panel = await labelWithPanel({ judge: JUDGE_MODEL, task: TASK, items, voter: r.voter, seed: SEED });

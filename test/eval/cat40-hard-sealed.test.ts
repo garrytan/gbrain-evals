@@ -16,9 +16,9 @@ import { STAFF, STAFF_MORE } from '../../eval/generators/hard-sealed/pools.ts';
 import { hardWorldProblems } from '../../eval/generators/hard/validate.ts';
 import { normalizeValue } from '../../eval/runner/cat40/score.ts';
 import { scoreHardTask } from '../../eval/runner/cat40/score-hard.ts';
-import { HARD_WORLD_GENERATORS, checkHardWorld } from '../../eval/runner/cat40/hard.ts';
+import { HARD_WORLD_GENERATORS, checkHardWorld, hardWorldGenerator } from '../../eval/runner/cat40/hard.ts';
 import { generateHardWorld } from '../../eval/generators/model-ladder-hard.ts';
-import { assertH4LongPages, buildSealed, generateSealedWorld, h4LongPageSummary, LONG_PAGE_MIN_CHARS, resolveH5, sealedWorldDigest, SEALED_VERSION, SEALED_VERSION_LONG, SEALED_VERSION_V2, SEALED_VERSION_V2_LONG } from '../../eval/generators/hard-sealed/generate.ts';
+import { assertH4LongPages, buildSealed, generateSealedWorld, h4LongPageSummary, LONG_PAGE_MIN_CHARS, MAX_LONG_PAGE_MIN_CHARS, resolveH5, sealedWorldDigest, SEALED_VERSION, SEALED_VERSION_LONG, SEALED_VERSION_V2, SEALED_VERSION_V2_LONG } from '../../eval/generators/hard-sealed/generate.ts';
 
 const SEEDS = [101, 202, 303];
 const SMALL_LARGE: HardKnobs = { ...DEFAULT_HARD_KNOBS, large_extra_accounts: 300, large_nondeciding_per_account: 2 };
@@ -715,6 +715,12 @@ describe('sealed generator: long-page mode and pre-mint H4 document-length guard
     checkResolvable(wR3);
     checkOracle(wR3);
     expect(() => assertH4LongPages(wR3, { minCount: 21 })).toThrow(/H4 long-page pre-mint guard failed/i);
+    expect(() => generateSealedWorld(101, DEFAULT_HARD_KNOBS, 'v1', { longPageMinChars: MAX_LONG_PAGE_MIN_CHARS + 1 })).toThrow(/between 1 and/);
+    expect(hardWorldGenerator(`hard-sealed-long-${MAX_LONG_PAGE_MIN_CHARS + 1}`)).toBeUndefined();
+    expect(() => checkHardWorld({ ...world, version: 'hard-sealed-long-2000000000' }, 'sealed-unbounded')).toThrow(/HARD_WORLD_MISMATCH/);
+    const cli = Bun.spawnSync(['bun', 'eval/generators/hard-sealed/cli.ts', '--seed', '101', '--out', join(tmpdir(), 'unused'), '--digest-only', '--long-page-min-chars', '2000000000']);
+    expect(cli.exitCode).toBe(2);
+    expect(cli.stderr.toString()).toContain('between 1 and');
   }, 60_000);
 
   test('CLI --require-h4-long-pages fails closed without writing output on frozen knobs and succeeds with --long-page', () => {

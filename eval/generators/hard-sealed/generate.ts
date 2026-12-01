@@ -28,7 +28,7 @@ export const SEALED_VERSION_V2 = 'hard-sealed-v2';
 /** Version strings for sealed worlds rendered with long-page mode (>= 20,000-char H4 governing docs), keeping frozen v1/v2 digests untouched. */
 export const SEALED_VERSION_LONG = 'hard-sealed-long';
 export const SEALED_VERSION_V2_LONG = 'hard-sealed-v2-long';
-export { LONG_PAGE_MIN_CHARS, assertH4LongPages, h4LongPageSummary, type H4LongPageSummary } from './render.ts';
+export { LONG_PAGE_MIN_CHARS, MAX_LONG_PAGE_MIN_CHARS, assertH4LongPages, h4LongPageSummary, type H4LongPageSummary } from './render.ts';
 
 export interface SealedWorldOptions {
   /** Enable long-page rendering for H4 long governing docs (`true` uses 20,000 chars; omit/`false` keeps frozen v1/v2 rendering byte-identical). */
@@ -998,7 +998,9 @@ export function sealedWorldDigest(w: HardWorld): string {
 function resolveLongMinChars(opt: SealedWorldOptions['longPageMinChars']): number | undefined {
   if (opt === undefined || opt === false) return undefined;
   if (opt === true) return R.LONG_PAGE_MIN_CHARS;
-  if (!Number.isInteger(opt) || opt < 1) throw new Error(`longPageMinChars must be true, false, or a positive integer (got ${opt})`);
+  if (!Number.isInteger(opt) || opt < 1 || opt > R.MAX_LONG_PAGE_MIN_CHARS) {
+    throw new Error(`longPageMinChars must be true, false, or an integer between 1 and ${R.MAX_LONG_PAGE_MIN_CHARS} (got ${opt})`);
+  }
   return opt;
 }
 

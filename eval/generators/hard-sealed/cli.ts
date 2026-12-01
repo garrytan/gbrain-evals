@@ -15,7 +15,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { renderDoc } from '../model-ladder-gen.ts';
 import { DEFAULT_HARD_KNOBS, validateKnobs } from '../hard/schema.ts';
-import { generateSealedWorld, h4LongPageSummary, LONG_PAGE_MIN_CHARS, sealedWorldDigest, type SealedWorldOptions } from './generate.ts';
+import { generateSealedWorld, h4LongPageSummary, LONG_PAGE_MIN_CHARS, MAX_LONG_PAGE_MIN_CHARS, sealedWorldDigest, type SealedWorldOptions } from './generate.ts';
 
 const USAGE = `usage: bun eval/generators/hard-sealed/cli.ts --seed <non-negative integer> --out <dir> [--digest-only] [--knobs <file.json>] [--scale large] [--long-page] [--long-page-min-chars <n>] [--require-h4-long-pages <count>]`;
 
@@ -44,7 +44,9 @@ const knobs = typeof flags['--knobs'] === 'string' ? validateKnobs(JSON.parse(re
 const opts: SealedWorldOptions = {};
 if (typeof flags['--long-page-min-chars'] === 'string') {
   const n = Number(flags['--long-page-min-chars']);
-  if (!/^\d+$/.test(flags['--long-page-min-chars']) || !Number.isSafeInteger(n) || n < 1) fail('--long-page-min-chars must be a positive integer');
+  if (!/^\d+$/.test(flags['--long-page-min-chars']) || !Number.isSafeInteger(n) || n < 1 || n > MAX_LONG_PAGE_MIN_CHARS) {
+    fail(`--long-page-min-chars must be an integer between 1 and ${MAX_LONG_PAGE_MIN_CHARS}`);
+  }
   opts.longPageMinChars = n;
 } else if (flags['--long-page']) {
   opts.longPageMinChars = LONG_PAGE_MIN_CHARS;

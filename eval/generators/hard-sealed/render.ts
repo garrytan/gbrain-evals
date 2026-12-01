@@ -123,6 +123,8 @@ const BOILERPLATE = [
 
 /** Default rendered-body length floor (gbrain `search.long_page_min_chars`) for sealed long-page mode. */
 export const LONG_PAGE_MIN_CHARS = 20_000;
+/** Practical upper bound on custom long-page thresholds to prevent memory exhaustion on malformed worlds or CLI flags. */
+export const MAX_LONG_PAGE_MIN_CHARS = 1_000_000;
 
 const ORDER_FORM_SECTIONS = [
   '## Part A. General terms',

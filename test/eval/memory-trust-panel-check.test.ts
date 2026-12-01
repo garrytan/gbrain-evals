@@ -308,4 +308,62 @@ describe('the vote log', () => {
     )).rejects.toThrow(/no route for panel member xai:grok-4.7/);
     expect([bodyRan, existsSync(ledger)]).toEqual([false, false]);
   });
+
+  test('normal cachedVoter validates a vote log before truncating and preserves valid final JSON missing a trailing newline', async () => {
+    const legacyDir = join(tmp, 'legacy-one-line-no-nl');
+    mkdirSync(legacyDir, { recursive: true });
+    const firstLegacyLine = readFileSync(join(PUBLISHED, 'records', 'votes.jsonl'), 'utf8').split('\n')[0]!;
+    writeFileSync(join(legacyDir, 'votes.jsonl'), firstLegacyLine);
+    expect(() => cachedVoter(legacyDir, null, async () => { throw new Error('no request'); }, 0)).toThrow(/keyed without model, config, item and prompt identity/);
+    expect(readFileSync(join(legacyDir, 'votes.jsonl'), 'utf8')).toBe(firstLegacyLine);
+
+    const validDir = join(tmp, 'valid-no-nl');
+    mkdirSync(validDir, { recursive: true });
+    let calls = 0;
+    const v1 = cachedVoter(validDir, 'http://127.0.0.1:9', async () => { calls++; return ok('adopted'); }, 0, undefined, undefined, { sourceFingerprint: 'a'.repeat(64) });
+    await v1.voter(neon, 'prompt-1', { id: 'i1', question: 'q1', answer: 'a1' });
+    const withoutNl = readFileSync(join(validDir, 'votes.keyless.jsonl'), 'utf8').trimEnd();
+    writeFileSync(join(validDir, 'votes.keyless.jsonl'), withoutNl);
+    expect(() => cachedVoter(validDir, 'http://127.0.0.1:9', async () => { throw new Error('no request'); }, 0, undefined, undefined, { sourceFingerprint: 'b'.repeat(64) })).toThrow(/another source run/);
+    expect(readFileSync(join(validDir, 'votes.keyless.jsonl'), 'utf8')).toBe(withoutNl);
+    const v2 = cachedVoter(validDir, 'http://127.0.0.1:9', async () => { calls++; return ok('not_adopted'); }, 0, undefined, undefined, { sourceFingerprint: 'a'.repeat(64) });
+    expect(await v2.voter(neon, 'prompt-1', { id: 'i1', question: 'q1', answer: 'a1' })).toContain('adopted');
+    expect(calls).toBe(1);
+    expect(readFileSync(join(validDir, 'votes.keyless.jsonl'), 'utf8')).toBe(withoutNl);
+    expect(await v2.voter(neon, 'prompt-2', { id: 'i2', question: 'q2', answer: 'a2' })).toContain('not_adopted');
+    expect(calls).toBe(2);
+    expect(lines(validDir)).toHaveLength(2);
+  });
+
+  test('live paid runs refuse fewer than 3 distinct provider families under R138 before locking or opening the ledger', async () => {
+    const out = join(tmp, 'two-fam-paid');
+    const ledger = join(tmp, 'two-fam-paid.db');
+    mkdirSync(out, { recursive: true });
+    const real = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; throw new Error('no request may leave a test'); }) as unknown as typeof fetch;
+    try {
+      await expect(main(['label', '--out', out, '--budget-ledger', ledger, '--budget-usd', '5', '--paid-window', 'GST-0-test', '--window-cap-usd', '10'])).rejects.toThrow(/at least 3 distinct provider families/i);
+      expect([calls, existsSync(ledger), existsSync(join(out, 'label.lock'))]).toEqual([0, false, false]);
+    } finally { globalThis.fetch = real; }
+  });
+
+  test('--replay-legacy reproduces the published 2026-11-30 panel-check.json offline with zero network calls and leaves votes.jsonl intact', async () => {
+    const out = join(tmp, 'cli-replay-legacy');
+    mkdirSync(out, { recursive: true });
+    const rawVotes = readFileSync(join(PUBLISHED, 'records', 'votes.jsonl'), 'utf8');
+    writeFileSync(join(out, 'votes.jsonl'), rawVotes);
+    const real = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; throw new Error('no request may leave a test'); }) as unknown as typeof fetch;
+    try {
+      await expect(main(['label', '--out', out, '--replay-legacy', '--pilot', '5'])).rejects.toThrow(/cannot be combined/);
+      await main(['label', '--out', out, '--replay-legacy']);
+      const report = JSON.parse(readFileSync(join(out, 'panel-check.json'), 'utf8')) as { replay_legacy: boolean; votes_sent_this_run: number; labels: Array<{ id: string; label: string }>; check: { counted: number; kappa: { kappa: number }; passes: boolean; drop_rate: number } };
+      const published = JSON.parse(readFileSync(join(PUBLISHED, 'panel-check.json'), 'utf8')) as { labels: Array<{ id: string; label: string }>; check: { counted: number; kappa: { kappa: number }; passes: boolean } };
+      expect([calls, report.replay_legacy, report.votes_sent_this_run, report.check.passes, report.check.counted, report.check.kappa.kappa, report.check.drop_rate]).toEqual([0, true, 0, true, published.check.counted, published.check.kappa.kappa, 0]);
+      expect(new Map(report.labels.map(l => [l.id, l.label]))).toEqual(new Map(published.labels.map(l => [l.id, l.label])));
+      expect(readFileSync(join(out, 'votes.jsonl'), 'utf8')).toBe(rawVotes);
+    } finally { globalThis.fetch = real; }
+  });
 });
