@@ -386,12 +386,15 @@ extends the cap, with the extension id and the new cap ([`LR_CAP_STOP`](#lr_cap_
 ### Phase 2: grep+read baseline arm (Wintermute)
 
 The `grep` arm runs natively via `bun` (no Docker) against the dedicated read-only Postgres role
-(`default_transaction_read_only = on`). It exports only remote-accessible `default` pages from SQL into a
-mode-`0700` temporary directory under `/data/tmp/live-recall-grep-<id>/` (`umask 077`), strips signed storage URLs
-before writing Markdown to disk (R60), runs `/usr/bin/rg` without `-L` plus confined `read_file` and `list_files`
-tools under `--concurrency <= 8`, and deletes the export directory in `finally` and signal traps, recording
-`export_sha256`, `export_file_count`, `export_bytes` and `export_deleted: true` in `run.json`. It never reads
-`/data/brain` or runs `git` against any brain working tree.
+(`default_transaction_read_only = on`). Inside one consistent `REPEATABLE READ` read-only transaction, it exports
+only remote-accessible, trust-eligible `default`-source pages from SQL into a mode-`0700` temporary directory under
+`/data/tmp/live-recall-grep-<id>/` (`umask 077`), applies gbrain's remote fence sanitizer and private-key redaction
+projection, strips signed storage URLs before writing Markdown to disk (R60), runs `/usr/bin/rg` without `-L` plus
+confined `read_file` and `list_files` tools under `--concurrency <= 8`, reads citation judge snapshots strictly from
+the exported files, and reconciles and deletes every run-owned export directory in `finally` and signal traps,
+recording `export_sha256`, `export_file_count`, `export_bytes` and `export_deleted: true` in `run.json`. It never
+reads `/data/brain` or runs `git` against any brain working tree. For a resumable counted `grep` run, run against a
+frozen `snapshot.sh` copy so `export_sha256` stays constant across `--resume`.
 
 1. **Dry-run the export size first** (keyless, writes zero files, checks the 20 GiB export limit and 80% disk usage limit):
 
@@ -668,9 +671,15 @@ Phase 2 grep baseline: neither `/usr/bin/rg` nor `rg` on `PATH` could be execute
 
 ### LR_EXPORT_UNSAFE_SLUG
 
-Phase 2 grep baseline: a page row held a slug containing traversal segments, control characters, backslashes or a
-non-directory collision that could not be mapped safely inside the confined export root. Nothing was written outside
-the export root.
+Phase 2 grep baseline: a page row held a slug containing traversal segments, control characters, backslashes, a path
+segment over 255 UTF-8 bytes, or a file/directory collision that could not be mapped safely inside the confined export
+root. Nothing was written outside the export root.
+
+### LR_NON_DEFAULT_SOURCE
+
+Phase 2 grep baseline: the resolved gbrain source was not `default` (for example, `GBRAIN_SOURCE` or a worktree
+source binding pointed elsewhere). Unset `GBRAIN_SOURCE` and run from a checkout whose gbrain source resolves to
+`default`.
 
 ### Snapshot codes
 

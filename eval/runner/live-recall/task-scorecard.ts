@@ -277,7 +277,7 @@ const CHECK_METRICS = { correct: ALL_ARMS, correct_grounded: ALL_ARMS.filter(a =
  * calls at each effort (the medium-effort counted verdicts and the high-effort labels apart), a re-judged call's earlier
  * attempts included, so judging again never washes a truncation out.
  */
-export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>) {
+export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>, plannedModels?: readonly string[]) {
   const counted = new Map<string, JudgeRecord>(), labels = new Map<string, JudgeRecord>();
   for (const r of records) {
     if (r.kind === 'judge') counted.set(r.key, r);
@@ -307,7 +307,8 @@ export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>) {
   };
   const judges: Record<string, unknown> = {};
   let passed = answers.length > 0;
-  const checkModels: string[] = [...MODELS, ...[...new Set(answers.map(a => a.model))].filter(m => !(MODELS as readonly string[]).includes(m))];
+  const baseModels: readonly string[] = plannedModels && plannedModels.length > 0 ? plannedModels : MODELS;
+  const checkModels: string[] = [...baseModels, ...[...new Set(answers.map(a => a.model))].filter(m => !baseModels.includes(m))];
   for (const judge of [...new Set(checkModels.map(judgeFor))]) {
     const models = checkModels.filter(m => judgeFor(m) === judge);
     const rows = answers.filter(a => models.includes(a.model));

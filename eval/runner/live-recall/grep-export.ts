@@ -61,7 +61,7 @@ const SIGNED_QUERY_PARAMS = new Set([
 ]);
 
 const SUPABASE_SIGNED_PATH = /\/storage\/v1\/(?:object|render\/image)\/sign\//i;
-const URL_START_RE = /(?:https?:\/\/|\/storage\/v1\/(?:object|render\/image)\/sign\/)/gi;
+const URL_START_RE = /(?:https?:\/\/|\/\/(?:[^\s/@"'<>]+@)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::\d+)?\/|\/storage\/v1\/(?:object|render\/image)\/sign\/)/gi;
 
 function isUrlBoundary(ch: string): boolean {
   return ch === '' || /[\s<>"'`\]\}]/.test(ch);
@@ -95,7 +95,10 @@ function isSignedOrCredentialedUrl(rawUrl: string): boolean {
   const normalized = rawUrl.replace(/&amp;/gi, '&');
   let parsed: URL;
   try {
-    parsed = new URL(normalized.startsWith('/') ? 'https://placeholder.local' + normalized : normalized);
+    const parseable = normalized.startsWith('//')
+      ? 'https:' + normalized
+      : (normalized.startsWith('/') ? 'https://placeholder.local' + normalized : normalized);
+    parsed = new URL(parseable);
   } catch {
     return /(?:[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token|awsaccesskeyid|key-pair-id)=)/i.test(normalized);
   }
@@ -126,8 +129,10 @@ export function stripSignedUrls(text: string): { text: string; redactedCount: nu
   while ((match = URL_START_RE.exec(text)) !== null) {
     const start = match.index;
     if (start < cursor) continue;
-    // Skip a relative /storage/v1/... match when immediately preceded by scheme/host characters.
-    if (match[0].startsWith('/') && start > 0 && /[A-Za-z0-9._~-]/.test(text[start - 1]!)) continue;
+    // Skip protocol-relative //host/... when preceded by a scheme colon, slash, or URL token char,
+    // and skip relative /storage/v1/... when preceded by scheme/host characters.
+    if (match[0].startsWith('//') && start > 0 && /[:A-Za-z0-9._~\/-]/.test(text[start - 1]!)) continue;
+    if (match[0].startsWith('/') && !match[0].startsWith('//') && start > 0 && /[A-Za-z0-9._~-]/.test(text[start - 1]!)) continue;
     const end = scanUrlEnd(text, start);
     const candidate = text.slice(start, end);
     if (isSignedOrCredentialedUrl(candidate)) {
@@ -172,6 +177,8 @@ export function defaultExportRoot(): string {
   return tmpdir();
 }
 
+const MAX_FILENAME_BYTES = 255;
+
 export function slugToRelativeMdPath(slug: string): string {
   if (typeof slug !== 'string' || slug.length === 0 || slug.length > 512) {
     throw new LiveRecallAbort('LR_EXPORT_UNSAFE_SLUG', 'page slug is empty or too long');
@@ -183,10 +190,38 @@ export function slugToRelativeMdPath(slug: string): string {
   if (parts.some(p => p === '' || p === '.' || p === '..')) {
     throw new LiveRecallAbort('LR_EXPORT_UNSAFE_SLUG', 'page slug contains empty or traversal path segment');
   }
+  for (let i = 0; i < parts.length; i++) {
+    const seg = i === parts.length - 1 ? parts[i]! + '.md' : parts[i]!;
+    if (Buffer.byteLength(seg, 'utf8') > MAX_FILENAME_BYTES) {
+      throw new LiveRecallAbort('LR_EXPORT_UNSAFE_SLUG', 'page slug path segment exceeds 255 UTF-8 bytes');
+    }
+  }
   return slug + '.md';
 }
 
-export function filesystemUsagePct(dir: string): number {
+function registerExportPath(relPath: string, exportedFiles: Set<string>, exportedDirs: Set<string>): void {
+  if (exportedFiles.has(relPath) || exportedDirs.has(relPath)) {
+    throw new LiveRecallAbort('LR_EXPORT_UNSAFE_SLUG', 'slug collides with an existing exported file or directory');
+  }
+  const parts = relPath.split('/');
+  let prefix = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    prefix = prefix ? prefix + '/' + parts[i]! : parts[i]!;
+    if (exportedFiles.has(prefix)) {
+      throw new LiveRecallAbort('LR_EXPORT_UNSAFE_SLUG', 'slug directory prefix collides with an existing exported file');
+    }
+    exportedDirs.add(prefix);
+  }
+  exportedFiles.add(relPath);
+}
+
+export interface DiskSpaceInfo {
+  usedBytes: number;
+  usableBytes: number;
+  usedPct: number;
+}
+
+export function filesystemDiskSpace(dir: string): DiskSpaceInfo {
   let target = resolve(dir);
   while (!existsSync(target)) {
     const parent = dirname(target);
@@ -194,13 +229,30 @@ export function filesystemUsagePct(dir: string): number {
     target = parent;
   }
   const st = statfsSync(target);
+  const bsize = Number(st.bsize);
   const blocks = Number(st.blocks);
   const bfree = Number(st.bfree);
   const bavail = Number(st.bavail);
-  const used = blocks - bfree;
-  const usable = used + bavail;
-  if (!Number.isFinite(usable) || usable <= 0) return 100;
-  return (used / usable) * 100;
+  const usedBlocks = blocks - bfree;
+  const usableBlocks = usedBlocks + bavail;
+  if (!Number.isFinite(bsize) || bsize <= 0 || !Number.isFinite(usableBlocks) || usableBlocks <= 0) {
+    return { usedBytes: 0, usableBytes: 0, usedPct: 100 };
+  }
+  const usedBytes = Math.max(0, usedBlocks * bsize);
+  const usableBytes = usableBlocks * bsize;
+  return { usedBytes, usableBytes, usedPct: (usedBytes / usableBytes) * 100 };
+}
+
+export function filesystemUsagePct(dir: string): number {
+  return filesystemDiskSpace(dir).usedPct;
+}
+
+function projectedDiskPct(space: DiskSpaceInfo, additionalBytes: number): number {
+  if (!Number.isFinite(space.usedPct)) return 100;
+  if (Number.isFinite(space.usableBytes) && space.usableBytes > 0) {
+    return ((space.usedBytes + Math.max(0, additionalBytes)) / space.usableBytes) * 100;
+  }
+  return space.usedPct;
 }
 
 export function assertDiskUsageWithinCap(
@@ -246,7 +298,14 @@ export interface ConfinedExportDir {
  * register EXIT/SIGINT/SIGTERM cleanup traps. Call cleanup() in finally to
  * delete the directory, disarm traps and verify deletion.
  */
-export function createConfinedExportDir(exportRoot: string = defaultExportRoot()): ConfinedExportDir {
+export interface ConfinedDirOptions {
+  onSignalCleanup?: (deleted: boolean, signal: 'SIGINT' | 'SIGTERM') => void;
+}
+
+export function createConfinedExportDir(
+  exportRoot: string = defaultExportRoot(),
+  opts: ConfinedDirOptions = {},
+): ConfinedExportDir {
   const prevUmask = process.umask(0o077);
   let dir = '';
   try {
@@ -265,26 +324,31 @@ export function createConfinedExportDir(exportRoot: string = defaultExportRoot()
   let deleted = false;
   let disarmed = false;
 
-  const removeSync = () => {
-    if (deleted) return;
+  const removeSync = (): boolean => {
+    if (deleted) return true;
     try {
       rmSync(dir, { recursive: true, force: true });
-      deleted = true;
+      deleted = !existsSync(dir);
     } catch {
-      // Best-effort in signal/exit handlers; explicit cleanup() verifies deletion.
+      deleted = false;
     }
+    return deleted;
   };
-  const onExit = () => removeSync();
-  const onSigInt = () => {
-    disarm();
+  const onExit = () => {
     removeSync();
-    process.exit(130);
   };
-  const onSigTerm = () => {
+  const handleSignal = (signal: 'SIGINT' | 'SIGTERM', exitCode: number) => {
     disarm();
-    removeSync();
-    process.exit(143);
+    const ok = removeSync();
+    try {
+      opts.onSignalCleanup?.(ok, signal);
+    } catch {
+      // Best-effort custody flush before signal termination.
+    }
+    process.exit(exitCode);
   };
+  const onSigInt = () => handleSignal('SIGINT', 130);
+  const onSigTerm = () => handleSignal('SIGTERM', 143);
   const disarm = () => {
     if (disarmed) return;
     disarmed = true;
@@ -313,7 +377,7 @@ export function createConfinedExportDir(exportRoot: string = defaultExportRoot()
 // ─── Read-only SQL export ─────────────────────────────────────────────────────────────────────────────────────────
 
 interface PageRow {
-  id: number;
+  id: number | string;
   source_id: string;
   slug: string;
   type: string;
@@ -322,6 +386,8 @@ interface PageRow {
   timeline: string | null;
   frontmatter: Record<string, unknown> | null;
   body_storage?: string | null;
+  body_generation?: number | string | null;
+  body_bytes?: number | string | null;
 }
 
 export interface ExportStats {
@@ -329,8 +395,11 @@ export interface ExportStats {
   export_file_count: number;
   export_bytes: number;
   redacted_url_count: number;
+  redacted_credential_pages: number;
   skipped_private_or_unsafe: number;
+  trust_read_floor: string | null;
   disk_usage_pct: number;
+  projected_disk_usage_pct: number;
   within_export_cap: boolean;
   within_disk_cap: boolean;
   max_export_bytes: number;
@@ -342,6 +411,7 @@ export interface ExportPagesOptions {
   gut: GbrainUnderTest;
   engine: any;
   sourceId?: string;
+  allowNonDefaultSource?: boolean;
   exportRoot?: string;
   exportDir?: string;
   dryRun?: boolean;
@@ -349,6 +419,8 @@ export interface ExportPagesOptions {
   maxDiskUsagePct?: number;
   batchSize?: number;
   diskUsagePct?: (dir: string) => number;
+  diskSpace?: (dir: string) => DiskSpaceInfo;
+  loadGbrainModule?: (subpath: string) => Promise<any>;
   onAfterFile?: (writtenFiles: number, totalBytes: number) => void;
 }
 
@@ -399,15 +471,15 @@ function ensureConfinedParentDir(rootReal: string, relFilePath: string): string 
   return absFile;
 }
 
-async function queryPageTags(engine: any, pageIds: number[]): Promise<Map<number, string[]>> {
-  const out = new Map<number, string[]>();
+async function queryPageTags(engine: any, pageIds: string[]): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
   if (pageIds.length === 0) return out;
   const rows = await engine.executeRaw(
-    'SELECT page_id, tag FROM page_tags WHERE page_id = ANY($1::int[]) ORDER BY page_id ASC, tag ASC',
+    'SELECT page_id::text AS page_id, tag FROM tags WHERE page_id = ANY($1::bigint[]) ORDER BY page_id ASC, tag ASC',
     [pageIds],
-  ) as Array<{ page_id: number; tag: string }>;
+  ) as Array<{ page_id: string | number; tag: string }>;
   for (const r of rows) {
-    const id = Number(r.page_id);
+    const id = String(r.page_id);
     const list = out.get(id) ?? [];
     if (typeof r.tag === 'string') list.push(r.tag);
     out.set(id, list);
@@ -415,20 +487,52 @@ async function queryPageTags(engine: any, pageIds: number[]): Promise<Map<number
   return out;
 }
 
+async function loadRequiredGbrainModule(
+  loader: (subpath: string) => Promise<any>,
+  subpath: string,
+  requiredExports: readonly string[],
+): Promise<any> {
+  let mod: any;
+  try {
+    mod = await loader(subpath);
+  } catch (e) {
+    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'failed to load required gbrain module ' + subpath + ': ' + (e as Error).message);
+  }
+  for (const exp of requiredExports) {
+    if (mod?.[exp] === undefined || mod?.[exp] === null) {
+      throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain module ' + subpath + ' lacks required export ' + exp);
+    }
+  }
+  return mod;
+}
+
 /**
  * Stream remote-accessible pages from a guarded read-only Postgres/PGLite engine
- * using gbrain's exact remote visibility filter (privatePagesFilterFragment).
+ * inside a single consistent REPEATABLE READ snapshot using gbrain's exact remote
+ * visibility, trust-floor, fence-overlay, private-key redaction, and R60 signed-URL
+ * stripping rules.
  *
  * When dryRun is true, measures exact file count, UTF-8 bytes, deterministic
- * sha256 and cap compliance without writing a single file to disk.
+ * sha256, projected disk usage and cap compliance without writing a single file.
  */
 export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Promise<ExportStats> {
   const sourceId = opts.sourceId ?? 'default';
+  if (sourceId !== 'default' && opts.allowNonDefaultSource !== true) {
+    throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep export only authorizes source default, got ' + sourceId);
+  }
   const dryRun = opts.dryRun === true;
   const maxExportBytes = opts.maxExportBytes ?? DEFAULT_MAX_EXPORT_BYTES;
   const maxDiskUsagePct = opts.maxDiskUsagePct ?? DEFAULT_MAX_DISK_USAGE_PCT;
   const batchSize = Math.max(1, Math.min(2000, Math.floor(opts.batchSize ?? EXPORT_BATCH_SIZE)));
-  const measureDisk = opts.diskUsagePct ?? filesystemUsagePct;
+
+  const measureSpace = (dir: string): DiskSpaceInfo => {
+    if (opts.diskSpace) return opts.diskSpace(dir);
+    if (opts.diskUsagePct) {
+      const pct = opts.diskUsagePct(dir);
+      return { usedBytes: 0, usableBytes: 0, usedPct: pct };
+    }
+    return filesystemDiskSpace(dir);
+  };
 
   if (!Number.isFinite(maxExportBytes) || maxExportBytes <= 0) {
     throw new LiveRecallAbort('LR_EXPORT_CAP', 'max_export_bytes must be positive');
@@ -437,19 +541,32 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
     throw new LiveRecallAbort('LR_DISK_USAGE_CAP', 'max_disk_usage_pct must be between 1 and 100');
   }
 
-  // Always re-verify read-only session before reading any row.
+  // Always re-verify read-only session and transaction support before reading any row.
   await verifyReadOnly(opts.engine);
+  if (typeof opts.engine?.transaction !== 'function') {
+    throw new LiveRecallAbort('LR_READONLY_UNVERIFIED', 'engine lacks transaction() required for single-snapshot export');
+  }
 
   const diskTarget = dryRun ? (opts.exportRoot ?? defaultExportRoot()) : (opts.exportDir ?? opts.exportRoot ?? defaultExportRoot());
-  let diskPct: number;
+  let diskInfo: DiskSpaceInfo;
   if (dryRun) {
     try {
-      diskPct = measureDisk(diskTarget);
+      diskInfo = measureSpace(diskTarget);
     } catch {
-      diskPct = 100;
+      diskInfo = { usedBytes: 0, usableBytes: 0, usedPct: 100 };
     }
   } else {
-    diskPct = assertDiskUsageWithinCap(diskTarget, maxDiskUsagePct, measureDisk);
+    try {
+      diskInfo = measureSpace(diskTarget);
+    } catch {
+      throw new LiveRecallAbort('LR_DISK_USAGE_CAP', 'could not determine filesystem usage for export root');
+    }
+    if (!Number.isFinite(diskInfo.usedPct) || diskInfo.usedPct > maxDiskUsagePct) {
+      throw new LiveRecallAbort(
+        'LR_DISK_USAGE_CAP',
+        'filesystem usage ' + (Number.isFinite(diskInfo.usedPct) ? diskInfo.usedPct.toFixed(1) + '%' : 'unknown') + ' exceeds ' + maxDiskUsagePct + '% limit',
+      );
+    }
   }
 
   let rootReal = '';
@@ -462,189 +579,317 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
     rootReal = realpathSync(opts.exportDir);
   }
 
-  const [visibility, remoteBody, fenceOverlay, quarantine, ingest, eligibilitySql, markdownMod] = await Promise.all([
-    importGbrain<any>(opts.gut, 'src/core/search/private-visibility.ts'),
-    importGbrain<any>(opts.gut, 'src/core/remote-body.ts').catch(() => null),
-    importGbrain<any>(opts.gut, 'src/core/eligibility/fence-overlay.ts').catch(() => null),
-    importGbrain<any>(opts.gut, 'src/core/quarantine.ts').catch(() => null),
-    importGbrain<any>(opts.gut, 'src/core/page-body/ingest.ts').catch(() => null),
-    importGbrain<any>(opts.gut, 'src/core/eligibility/sql.ts').catch(() => null),
-    importGbrain<any>(opts.gut, 'src/core/markdown.ts').catch(() => null),
+  // Fail closed if ANY privacy, eligibility, credential-projection, or body module is missing.
+  const loader = opts.loadGbrainModule ?? ((subpath: string) => importGbrain<any>(opts.gut, subpath));
+  const [
+    visibility,
+    remoteBody,
+    credentialProj,
+    fenceOverlay,
+    quarantine,
+    ingest,
+    pageSizePolicy,
+    eligibilityPolicy,
+    eligibilitySql,
+    eligibilityStamp,
+    trustTier,
+    markdownMod,
+  ] = await Promise.all([
+    loadRequiredGbrainModule(loader, 'src/core/search/private-visibility.ts', ['privatePagesFilterFragment', 'isPrivatePage', 'isPrivatePageForCaller']),
+    loadRequiredGbrainModule(loader, 'src/core/remote-body.ts', ['sanitizeRemoteBody']),
+    loadRequiredGbrainModule(loader, 'src/core/credential-projection.ts', ['credentialSafeProjection']),
+    loadRequiredGbrainModule(loader, 'src/core/eligibility/fence-overlay.ts', ['loadFenceChunkOverlay']),
+    loadRequiredGbrainModule(loader, 'src/core/quarantine.ts', ['isQuarantined']),
+    loadRequiredGbrainModule(loader, 'src/core/page-body/ingest.ts', ['materializeSegmentedBody']),
+    loadRequiredGbrainModule(loader, 'src/core/page-size-policy.ts', ['PAGE_MAX_BYTES']),
+    loadRequiredGbrainModule(loader, 'src/core/eligibility/policy.ts', ['resolveReadEligibility']),
+    loadRequiredGbrainModule(loader, 'src/core/eligibility/sql.ts', ['pageEligibleSql', 'rederiveHiddenSql']),
+    loadRequiredGbrainModule(loader, 'src/core/eligibility/stamp.ts', ['loadPageTrust']),
+    loadRequiredGbrainModule(loader, 'src/core/trust/tier.ts', ['admitsTrust']),
+    loadRequiredGbrainModule(loader, 'src/core/markdown.ts', ['serializeMarkdown']),
   ]);
-  if (typeof visibility?.privatePagesFilterFragment !== 'function') {
-    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain lacks privatePagesFilterFragment');
-  }
-  if (
-    typeof opts.engine?.readFenceOverlayRows === 'function' &&
-    typeof fenceOverlay?.loadFenceChunkOverlay !== 'function' &&
-    typeof fenceOverlay?.heldRowsForCaller !== 'function'
-  ) {
-    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain lacks fence-overlay heldRowsForCaller/loadFenceChunkOverlay');
-  }
 
-  // Fail closed on relaxed remote privacy or disabled privacy aliases before reading any page row.
-  const policyRelaxed = typeof visibility.readRemotePolicyNow === 'function'
-    ? (await visibility.readRemotePolicyNow(opts.engine)).privacyRelaxed
-    : (typeof visibility.remotePrivacyRelaxed === 'function' ? await visibility.remotePrivacyRelaxed(opts.engine) : false);
-  if (policyRelaxed !== false) {
-    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'search.remote_private_pages relaxes remote private-page visibility');
+  const pageMaxBytes = Number(pageSizePolicy.PAGE_MAX_BYTES);
+  if (!Number.isFinite(pageMaxBytes) || pageMaxBytes <= 0) {
+    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain PAGE_MAX_BYTES is invalid');
   }
-  const aliasesKey = visibility.HONOR_ALIASES_KEY ?? 'visibility.honor_aliases';
-  const aliasesVal = await opts.engine.getConfig(aliasesKey).then((v: unknown) => String(v ?? '').trim().toLowerCase(), () => 'unreadable');
-  if (['false', '0', 'off', 'no', 'unreadable'].includes(aliasesVal)) {
-    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'visibility.honor_aliases is off or unreadable');
+  if (typeof opts.engine?.readFenceOverlayRows !== 'function') {
+    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'engine lacks readFenceOverlayRows required for fence-overlay redaction');
   }
 
   const runUnbound = <T>(fn: () => T): T =>
     typeof visibility.withoutCallerAccess === 'function' ? visibility.withoutCallerAccess(fn) : fn();
 
-  const [colRows, tableCheck] = await Promise.all([
-    opts.engine.executeRaw(
-      "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pages' AND column_name IN ('body_storage')",
-    ) as Promise<Array<{ column_name: string }>>,
-    opts.engine.executeRaw(
-      "SELECT to_regclass('public.page_tags') IS NOT NULL AS has_tags, to_regclass('public.needs_rederive') IS NOT NULL AS has_rederive",
-    ) as Promise<Array<{ has_tags: boolean; has_rederive: boolean }>>,
-  ]);
-  const hasBodyStorage = colRows.some(r => r.column_name === 'body_storage');
-  const hasTags = tableCheck[0]?.has_tags === true;
-  const hasRederive = tableCheck[0]?.has_rederive === true && typeof eligibilitySql?.rederiveHiddenSql === 'function';
-
-  const visClause = runUnbound(() => String(visibility.privatePagesFilterFragment('p')));
-  const rederiveClause = hasRederive ? ' AND ' + String(eligibilitySql.rederiveHiddenSql('pages', 'p')) : '';
-  const bodyStorageCol = hasBodyStorage ? ', p.body_storage' : '';
-  const batchSql =
-    'SELECT p.id, p.source_id, p.slug, p.type, p.title, p.compiled_truth, p.timeline, p.frontmatter' +
-    bodyStorageCol +
-    ' FROM pages p WHERE p.source_id = $1 AND p.deleted_at IS NULL AND (' +
-    visClause +
-    ')' +
-    rederiveClause +
-    ' AND (p.slug COLLATE "C", p.id) > ($2::text COLLATE "C", $3::bigint) ORDER BY p.slug COLLATE "C" ASC, p.id ASC LIMIT $4';
+  const baselineUsedBytes = diskInfo.usedBytes;
+  const effectiveProjectedPct = (space: DiskSpaceInfo, writtenBytes: number, pendingBytes: number): number => {
+    if (!Number.isFinite(space.usedPct)) return 100;
+    if (Number.isFinite(space.usableBytes) && space.usableBytes > 0) {
+      const effectiveUsed = Math.max(space.usedBytes, baselineUsedBytes + Math.max(0, writtenBytes));
+      return ((effectiveUsed + Math.max(0, pendingBytes)) / space.usableBytes) * 100;
+    }
+    return space.usedPct;
+  };
+  const assertProjectedDisk = (pendingBytes: number, forceRefresh = false) => {
+    const projected = effectiveProjectedPct(diskInfo, totalBytes, pendingBytes);
+    if (forceRefresh || projected > maxDiskUsagePct) {
+      try {
+        diskInfo = measureSpace(diskTarget);
+      } catch {
+        throw new LiveRecallAbort('LR_DISK_USAGE_CAP', 'could not determine filesystem usage for export root');
+      }
+      filesSinceDiskCheck = 0;
+      bytesSinceDiskCheck = 0;
+      const freshProjected = effectiveProjectedPct(diskInfo, totalBytes, pendingBytes);
+      if (!Number.isFinite(diskInfo.usedPct) || diskInfo.usedPct > maxDiskUsagePct || !Number.isFinite(freshProjected) || freshProjected > maxDiskUsagePct) {
+        throw new LiveRecallAbort(
+          'LR_DISK_USAGE_CAP',
+          'filesystem usage ' + freshProjected.toFixed(1) + '% (current ' + diskInfo.usedPct.toFixed(1) + '%) exceeds ' + maxDiskUsagePct + '% limit',
+        );
+      }
+    }
+  };
 
   const hash = createHash('sha256');
+  const exportedFiles = new Set<string>();
+  const exportedDirs = new Set<string>();
   let fileCount = 0;
   let totalBytes = 0;
   let redactedUrlCount = 0;
+  let redactedCredentialPages = 0;
   let skippedPrivateOrUnsafe = 0;
-  let lastSlug = '';
-  let lastId = 0;
+  let trustReadFloor: string | null = null;
   let bytesSinceDiskCheck = 0;
   let filesSinceDiskCheck = 0;
 
   const prevUmask = dryRun ? null : process.umask(0o077);
   try {
-    while (true) {
-      const rows = (await opts.engine.executeRaw(batchSql, [sourceId, lastSlug, lastId, batchSize])) as PageRow[];
-      if (rows.length === 0) break;
-      const tagsById = hasTags ? await queryPageTags(opts.engine, rows.map(r => Number(r.id))) : new Map<number, string[]>();
+    await opts.engine.transaction(async (tx: any) => {
+      await tx.executeRaw("SET LOCAL transaction_isolation = 'repeatable read'");
+      const isoRows = await tx.executeRaw('SHOW transaction_isolation') as Array<{ transaction_isolation?: string }>;
+      if (String(isoRows[0]?.transaction_isolation ?? '').toLowerCase() !== 'repeatable read') {
+        throw new LiveRecallAbort('LR_READONLY_UNVERIFIED', 'export transaction did not pin REPEATABLE READ isolation');
+      }
 
-      for (const row of rows) {
-        lastSlug = String(row.slug);
-        lastId = Number(row.id);
-        const frontmatter = (row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter : {}) as Record<string, unknown>;
+      // Fail closed on relaxed remote privacy or disabled privacy aliases INSIDE this snapshot.
+      const policyRelaxed = typeof visibility.readRemotePolicyNow === 'function'
+        ? (await visibility.readRemotePolicyNow(tx)).privacyRelaxed
+        : (typeof visibility.remotePrivacyRelaxed === 'function' ? await visibility.remotePrivacyRelaxed(tx) : true);
+      if (policyRelaxed !== false) {
+        throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'search.remote_private_pages relaxes remote private-page visibility');
+      }
+      const aliasesKey = visibility.HONOR_ALIASES_KEY ?? 'visibility.honor_aliases';
+      const aliasesVal = await tx.getConfig(aliasesKey).then((v: unknown) => String(v ?? '').trim().toLowerCase(), () => 'unreadable');
+      if (['false', '0', 'off', 'no', 'unreadable'].includes(aliasesVal)) {
+        throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'visibility.honor_aliases is off or unreadable');
+      }
 
-        // Belt-and-suspenders JS visibility check matching gbrain's unbound remote caller.
-        const isPriv = runUnbound(() =>
-          (typeof visibility.isPrivatePage === 'function' && visibility.isPrivatePage({ type: row.type, frontmatter }) === true) ||
-          (typeof visibility.isPrivatePageForCaller === 'function' && visibility.isPrivatePageForCaller({ type: row.type, frontmatter, source_id: row.source_id, slug: row.slug }) === true),
-        );
-        if (isPriv) {
-          skippedPrivateOrUnsafe++;
-          continue;
-        }
+      // Resolve effective read eligibility (trust.read_policy=filter -> floor='unknown') INSIDE this snapshot.
+      const eligibility = await eligibilityPolicy.resolveReadEligibility({ engine: tx });
+      trustReadFloor = eligibility?.floor ?? null;
 
-        const relPath = slugToRelativeMdPath(lastSlug);
-        let compiledTruth = String(row.compiled_truth ?? '');
-        let timeline = String(row.timeline ?? '');
+      const [colRows, tableCheck] = await Promise.all([
+        tx.executeRaw(
+          "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pages' AND column_name IN ('body_storage', 'body_generation', 'body_bytes')",
+        ) as Promise<Array<{ column_name: string }>>,
+        tx.executeRaw(
+          "SELECT to_regclass('public.tags') IS NOT NULL AS has_tags, to_regclass('public.needs_rederive') IS NOT NULL AS has_rederive",
+        ) as Promise<Array<{ has_tags: boolean; has_rederive: boolean }>>,
+      ]);
+      const colNames = new Set(colRows.map(r => r.column_name));
+      if (tableCheck[0]?.has_rederive !== true) {
+        throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'database lacks needs_rederive table required for remote eligibility');
+      }
+      if (tableCheck[0]?.has_tags !== true) {
+        throw new LiveRecallAbort('LR_SCHEMA_MISMATCH', 'database lacks tags table');
+      }
+      const hasBodyStorage = colNames.has('body_storage');
+      const hasBodyGeneration = colNames.has('body_generation');
+      const hasBodyBytes = colNames.has('body_bytes');
+      if (hasBodyStorage && (!hasBodyGeneration || !hasBodyBytes)) {
+        throw new LiveRecallAbort('LR_SCHEMA_MISMATCH', 'pages table has body_storage without body_generation/body_bytes');
+      }
 
-        if (quarantine?.isQuarantined?.(frontmatter) === true) {
-          compiledTruth = '';
-          timeline = '';
-        } else if (row.body_storage === 'segmented' && typeof ingest?.materializeSegmentedBody === 'function') {
-          const mat = await ingest.materializeSegmentedBody(opts.engine, Number(row.id), sourceId);
-          compiledTruth = String(mat?.compiled_truth ?? '');
-          timeline = String(mat?.timeline ?? '');
-        }
+      const visClause = runUnbound(() => String(visibility.privatePagesFilterFragment('p')));
+      const eligClause = String(eligibilitySql.pageEligibleSql('p', eligibility));
+      const rederiveClause = String(eligibilitySql.rederiveHiddenSql('pages', 'p'));
+      const segCols = hasBodyStorage ? ', p.body_storage, p.body_generation, p.body_bytes' : '';
+      const batchSql =
+        'SELECT p.id::text AS id, p.source_id, p.slug, p.type, p.title, p.compiled_truth, p.timeline, p.frontmatter' +
+        segCols +
+        ' FROM pages p WHERE p.source_id = $1 AND p.deleted_at IS NULL AND (' +
+        visClause +
+        ') AND (' +
+        eligClause +
+        ') AND (' +
+        rederiveClause +
+        ') AND (p.slug COLLATE "C", p.id) > ($2::text COLLATE "C", $3::bigint) ORDER BY p.slug COLLATE "C" ASC, p.id ASC LIMIT $4';
 
-        if (typeof remoteBody?.sanitizeRemoteBody === 'function') {
-          let omitRows: ReadonlySet<number> | undefined;
-          if (typeof opts.engine?.readFenceOverlayRows === 'function') {
-            if (typeof fenceOverlay?.loadFenceChunkOverlay === 'function') {
-              const overlay = await runUnbound(() =>
-                fenceOverlay.loadFenceChunkOverlay(
-                  opts.engine,
-                  { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
-                  { hideHeld: true },
-                ),
+      let lastSlug = '';
+      let lastId = '0';
+
+      while (true) {
+        const rows = (await tx.executeRaw(batchSql, [sourceId, lastSlug, lastId, batchSize])) as PageRow[];
+        if (rows.length === 0) break;
+
+        const batchIds = rows.map(r => String(r.id));
+        const tagsById = await queryPageTags(tx, batchIds);
+        const trustById = eligibility?.floor
+          ? (await eligibilityStamp.loadPageTrust(
+              tx,
+              rows.map(r => ({ page_id: Number(r.id), source_id: r.source_id, slug: String(r.slug) })),
+            )).byId
+          : null;
+
+        for (const row of rows) {
+          lastSlug = String(row.slug);
+          lastId = String(row.id);
+          const frontmatter = (row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter : {}) as Record<string, unknown>;
+
+          // Belt-and-suspenders JS visibility and trust-floor check matching gbrain's unbound remote caller.
+          const isPriv = runUnbound(() =>
+            visibility.isPrivatePage({ type: row.type, frontmatter }) === true ||
+            visibility.isPrivatePageForCaller({ type: row.type, frontmatter, source_id: row.source_id, slug: row.slug }) === true,
+          );
+          if (isPriv) {
+            skippedPrivateOrUnsafe++;
+            continue;
+          }
+          if (eligibility?.floor) {
+            const fields = trustById?.get(Number(row.id));
+            if (!fields || !trustTier.admitsTrust(fields.trust_tier, eligibility.floor)) {
+              skippedPrivateOrUnsafe++;
+              continue;
+            }
+          }
+
+          const relPath = slugToRelativeMdPath(lastSlug);
+          registerExportPath(relPath, exportedFiles, exportedDirs);
+
+          let compiledTruth = String(row.compiled_truth ?? '');
+          let timeline = String(row.timeline ?? '');
+
+          if (quarantine.isQuarantined(frontmatter) === true) {
+            compiledTruth = '';
+            timeline = '';
+          } else if (row.body_storage === 'segmented') {
+            const gen = Number(row.body_generation);
+            const segBytes = Number(row.body_bytes);
+            if (!Number.isInteger(gen) || gen < 0) {
+              throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'segmented page missing valid body_generation');
+            }
+            if (!Number.isFinite(segBytes) || segBytes < 0) {
+              throw new LiveRecallAbort('LR_EXPORT_CAP', 'segmented page missing valid body_bytes');
+            }
+            if (segBytes > pageMaxBytes) {
+              throw new LiveRecallAbort(
+                'LR_EXPORT_CAP',
+                'segmented page body_bytes (' + segBytes + ') exceeds single-string ceiling (' + pageMaxBytes + ')',
               );
-              omitRows = overlay?.omit;
-            } else if (typeof fenceOverlay?.heldRowsForCaller === 'function') {
-              omitRows = await runUnbound(() =>
-                fenceOverlay.heldRowsForCaller(
-                  opts.engine,
-                  true,
-                  { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
-                ),
+            }
+            if (!dryRun && totalBytes + segBytes > maxExportBytes) {
+              throw new LiveRecallAbort(
+                'LR_EXPORT_CAP',
+                'segmented page would exceed --max-export-bytes ' + maxExportBytes + ' before materialization',
               );
+            }
+            if (!dryRun) assertProjectedDisk(segBytes);
+            const mat = await ingest.materializeSegmentedBody(tx, Number(row.id), sourceId, { generation: gen, bodyBytes: segBytes });
+            compiledTruth = String(mat?.compiled_truth ?? '');
+            timeline = String(mat?.timeline ?? '');
+          }
+
+          const overlay = await runUnbound(() =>
+            fenceOverlay.loadFenceChunkOverlay(
+              tx,
+              { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
+              { hideHeld: true },
+            ),
+          );
+          if (overlay !== undefined && !(overlay?.omit instanceof Set)) {
+            throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loadFenceChunkOverlay returned an invalid overlay');
+          }
+          let omitRows: Set<number> | undefined = overlay?.omit ? new Set<number>(overlay.omit) : undefined;
+          if (eligibility?.floor && overlay?.demote instanceof Map) {
+            for (const [rowNum, rowTier] of overlay.demote.entries()) {
+              if (!trustTier.admitsTrust(rowTier, eligibility.floor)) {
+                (omitRows ??= new Set<number>()).add(Number(rowNum));
+              }
             }
           }
           const sanitizeOpts = { includeWithdrawn: true, keepMaterializedMarkers: false, ...(omitRows ? { omitRows } : {}) };
           compiledTruth = remoteBody.sanitizeRemoteBody(compiledTruth, sanitizeOpts);
           timeline = remoteBody.sanitizeRemoteBody(timeline, sanitizeOpts);
-        }
 
-        const tags = tagsById.get(Number(row.id)) ?? [];
-        const rawMarkdown = typeof markdownMod?.serializeMarkdown === 'function'
-          ? markdownMod.serializeMarkdown({ ...frontmatter, slug: lastSlug }, compiledTruth, timeline, { type: row.type || 'note', title: row.title || lastSlug, tags })
-          : renderFallbackMarkdown(frontmatter, compiledTruth, timeline, { slug: lastSlug, type: row.type || 'note', title: row.title || lastSlug, tags });
+          // Apply gbrain's private-key redaction projection matching remote reads/chunkers.
+          const projectedTruth = credentialProj.credentialSafeProjection(compiledTruth);
+          const projectedTimeline = credentialProj.credentialSafeProjection(timeline);
+          let pageRedactedCred = projectedTruth !== compiledTruth || projectedTimeline !== timeline;
+          compiledTruth = projectedTruth;
+          timeline = projectedTimeline;
 
-        // R60: strip signed storage / presigned URLs before hashing or writing to disk.
-        const stripped = stripSignedUrls(rawMarkdown);
-        redactedUrlCount += stripped.redactedCount;
-        const buf = Buffer.from(stripped.text, 'utf8');
+          const tags = tagsById.get(lastId) ?? [];
+          const rawMarkdown = typeof markdownMod.serializeMarkdown === 'function'
+            ? markdownMod.serializeMarkdown({ ...frontmatter, slug: lastSlug }, compiledTruth, timeline, { type: row.type || 'note', title: row.title || lastSlug, tags })
+            : renderFallbackMarkdown(frontmatter, compiledTruth, timeline, { slug: lastSlug, type: row.type || 'note', title: row.title || lastSlug, tags });
 
-        if (!dryRun && totalBytes + buf.length > maxExportBytes) {
-          throw new LiveRecallAbort(
-            'LR_EXPORT_CAP',
-            'export reached ' + (totalBytes + buf.length) + ' bytes after ' + fileCount + ' files, exceeding --max-export-bytes ' + maxExportBytes,
-          );
-        }
+          // Idempotent backstop covering frontmatter/title private-key spans as well.
+          const credSafeMarkdown = credentialProj.credentialSafeProjection(rawMarkdown);
+          if (credSafeMarkdown !== rawMarkdown) pageRedactedCred = true;
+          if (pageRedactedCred) redactedCredentialPages++;
 
-        if (!dryRun) {
-          if (filesSinceDiskCheck >= DISK_CHECK_INTERVAL_FILES || bytesSinceDiskCheck >= DISK_CHECK_INTERVAL_BYTES) {
-            diskPct = assertDiskUsageWithinCap(diskTarget, maxDiskUsagePct, measureDisk);
-            filesSinceDiskCheck = 0;
-            bytesSinceDiskCheck = 0;
+          // R60: strip signed storage / presigned URLs before hashing or writing to disk.
+          const stripped = stripSignedUrls(credSafeMarkdown);
+          redactedUrlCount += stripped.redactedCount;
+          const buf = Buffer.from(stripped.text, 'utf8');
+
+          if (!dryRun && totalBytes + buf.length > maxExportBytes) {
+            throw new LiveRecallAbort(
+              'LR_EXPORT_CAP',
+              'export reached ' + (totalBytes + buf.length) + ' bytes after ' + fileCount + ' files, exceeding --max-export-bytes ' + maxExportBytes,
+            );
           }
-          const absFile = ensureConfinedParentDir(rootReal, relPath);
-          writeFileSync(absFile, buf, { mode: 0o600 });
-          chmodSync(absFile, 0o600);
-          filesSinceDiskCheck++;
-          bytesSinceDiskCheck += buf.length;
+
+          if (!dryRun) {
+            const needPeriodicRefresh = filesSinceDiskCheck >= DISK_CHECK_INTERVAL_FILES || bytesSinceDiskCheck >= DISK_CHECK_INTERVAL_BYTES;
+            assertProjectedDisk(buf.length, needPeriodicRefresh);
+            const absFile = ensureConfinedParentDir(rootReal, relPath);
+            writeFileSync(absFile, buf, { mode: 0o600 });
+            chmodSync(absFile, 0o600);
+            filesSinceDiskCheck++;
+            bytesSinceDiskCheck += buf.length;
+          }
+
+          hash.update(relPath + '\0' + buf.length + '\0').update(buf).update('\0');
+          fileCount++;
+          totalBytes += buf.length;
+          opts.onAfterFile?.(fileCount, totalBytes);
         }
 
-        hash.update(relPath + '\0' + buf.length + '\0').update(buf).update('\0');
-        fileCount++;
-        totalBytes += buf.length;
-        opts.onAfterFile?.(fileCount, totalBytes);
+        if (rows.length < batchSize) break;
       }
+    }, { readOnly: true });
 
-      if (rows.length < batchSize) break;
+    // Re-measure actual post-write disk usage after the final write completes.
+    if (!dryRun) {
+      assertProjectedDisk(0, true);
     }
   } finally {
     if (prevUmask !== null) process.umask(prevUmask);
   }
 
+  const finalProjectedPct = dryRun ? projectedDiskPct(diskInfo, totalBytes) : diskInfo.usedPct;
   return {
     export_sha256: hash.digest('hex'),
     export_file_count: fileCount,
     export_bytes: totalBytes,
     redacted_url_count: redactedUrlCount,
+    redacted_credential_pages: redactedCredentialPages,
     skipped_private_or_unsafe: skippedPrivateOrUnsafe,
-    disk_usage_pct: Math.round(diskPct * 100) / 100,
+    trust_read_floor: trustReadFloor,
+    disk_usage_pct: Math.round(diskInfo.usedPct * 100) / 100,
+    projected_disk_usage_pct: Math.round(finalProjectedPct * 100) / 100,
     within_export_cap: totalBytes <= maxExportBytes,
-    within_disk_cap: Number.isFinite(diskPct) && diskPct <= maxDiskUsagePct,
+    within_disk_cap: Number.isFinite(diskInfo.usedPct) && diskInfo.usedPct <= maxDiskUsagePct && Number.isFinite(finalProjectedPct) && finalProjectedPct <= maxDiskUsagePct,
     max_export_bytes: maxExportBytes,
     max_disk_usage_pct: maxDiskUsagePct,
     dry_run: dryRun,
@@ -664,13 +909,23 @@ export interface ExportHandle {
  * If export fails (cap exceeded, disk full, privacy error), the directory is
  * deleted and verified gone before rethrowing.
  */
-export async function openExportedBrain(opts: Omit<ExportPagesOptions, 'dryRun' | 'exportDir'>): Promise<ExportHandle> {
+export interface OpenExportedBrainOptions extends Omit<ExportPagesOptions, 'dryRun' | 'exportDir'> {
+  onBeforeExport?: (dir: string) => void;
+  onSignalCleanup?: (deleted: boolean, signal: 'SIGINT' | 'SIGTERM') => void;
+}
+
+export async function openExportedBrain(opts: OpenExportedBrainOptions): Promise<ExportHandle> {
+  const sourceId = opts.sourceId ?? 'default';
+  if (sourceId !== 'default' && opts.allowNonDefaultSource !== true) {
+    throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep export only authorizes source default, got ' + sourceId);
+  }
   const exportRoot = opts.exportRoot ?? defaultExportRoot();
-  const measureDisk = opts.diskUsagePct ?? filesystemUsagePct;
+  const measureDisk = opts.diskSpace ? (d: string) => opts.diskSpace!(d).usedPct : (opts.diskUsagePct ?? filesystemUsagePct);
   const maxDiskUsagePct = opts.maxDiskUsagePct ?? DEFAULT_MAX_DISK_USAGE_PCT;
   assertDiskUsageWithinCap(exportRoot, maxDiskUsagePct, measureDisk);
-  const handle = createConfinedExportDir(exportRoot);
+  const handle = createConfinedExportDir(exportRoot, { onSignalCleanup: opts.onSignalCleanup });
   try {
+    opts.onBeforeExport?.(handle.dir);
     const stats = await exportRemoteAccessiblePages({ ...opts, dryRun: false, exportRoot, exportDir: handle.dir });
     return {
       dir: handle.dir,
@@ -733,14 +988,17 @@ export async function main(argv: string[]): Promise<number> {
       if (relaxed !== false) throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'search.remote_private_pages relaxes remote private-page visibility');
       const aliases = await engine.getConfig(visibility.HONOR_ALIASES_KEY ?? 'visibility.honor_aliases').then((v: unknown) => String(v ?? '').trim().toLowerCase(), () => 'unreadable');
       if (['false', '0', 'off', 'no', 'unreadable'].includes(aliases)) throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'visibility.honor_aliases is off or unreadable');
-      const caller = await importGbrain<any>(gut, 'src/core/access/caller.ts').catch(() => null);
-      const bound = String((await engine.getConfig(caller?.STDIO_MEMBER_KEY ?? 'mcp.stdio_member').catch(() => 'unreadable')) ?? '').trim();
-      const access = typeof caller?.remoteCallerAccess === 'function' ? await caller.remoteCallerAccess(engine, undefined, undefined, 'stdio') : null;
-      const wider = access && (('owner' in access && access.owner !== false) || access.hidePrivate !== true || [access.identity, access.audienceIdentities, access.privateReadableSources].some(l => !Array.isArray(l) || l.length > 0));
+      const caller = await loadRequiredGbrainModule(p => importGbrain<any>(gut, p), 'src/core/access/caller.ts', ['remoteCallerAccess']);
+      const bound = String((await engine.getConfig(caller.STDIO_MEMBER_KEY ?? 'mcp.stdio_member').catch(() => 'unreadable')) ?? '').trim();
+      const access = await caller.remoteCallerAccess(engine, undefined, undefined, 'stdio');
+      const wider = !access || ('owner' in access && access.owner !== false) || access.hidePrivate !== true || [access.identity, access.audienceIdentities, access.privateReadableSources].some(l => !Array.isArray(l) || l.length > 0);
       if (bound || wider) throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'stdio session is bound to a member or reads as the brain owner');
       const server = await importGbrain<any>(gut, 'src/mcp/server.ts');
       const scope = await server.resolveMcpStdioSourceScope(engine);
       const sourceId = String(scope?.sourceId ?? 'default');
+      if (sourceId !== 'default') {
+        throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep export only authorizes source default, got ' + sourceId);
+      }
       const stats = await exportRemoteAccessiblePages({ gut, engine, sourceId, exportRoot, dryRun: true, maxExportBytes, maxDiskUsagePct });
       const summary = {
         ...stats,

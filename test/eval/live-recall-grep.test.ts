@@ -23,6 +23,7 @@ import {
   ConfinedPathError,
   GREP_PROMPT,
   GrepArm,
+  indexConfinedFiles,
   listConfinedFiles,
   readConfinedFile,
   resolveConfinedPath,
@@ -38,6 +39,7 @@ import {
   openExportedBrain,
   slugToRelativeMdPath,
   stripSignedUrls,
+  type DiskSpaceInfo,
 } from '../../eval/runner/live-recall/grep-export.ts';
 import { PUBLIC_NOTE, redactTaskMarkdown, redactTaskScorecard } from '../../eval/runner/live-recall/redact-scorecard.ts';
 import { buildFixtureBrain } from '../../eval/runner/live-recall/run.ts';
@@ -48,14 +50,16 @@ import {
   type EpisodeContext,
   type Task,
 } from '../../eval/runner/live-recall/task-arms.ts';
-import { JUDGE_SYSTEM, judgeFor } from '../../eval/runner/live-recall/task-judge.ts';
-import { renderTaskMarkdown, validateTaskScorecard } from '../../eval/runner/live-recall/task-scorecard.ts';
+import { JUDGE_SYSTEM, LABELLERS, judgeFor } from '../../eval/runner/live-recall/task-judge.ts';
+import { judgeCheck, renderTaskMarkdown, validateTaskScorecard } from '../../eval/runner/live-recall/task-scorecard.ts';
 import {
   FIXTURE_TASKS,
   PHASE2_PAGES,
+  estimateCost,
   loadRecords,
   main as tasksMain,
   parseTasks,
+  reconcileTrackedExportDirs,
   runTaskSet,
   type Paid,
 } from '../../eval/runner/live-recall/tasks.ts';
@@ -897,3 +901,518 @@ describe('end-to-end grep baseline tool loop and redacted scorecard (keyless)', 
     }
   }, 120_000);
 });
+
+describe('round-2 security, fairness and custody regressions (keyless)', () => {
+  test('stripSignedUrls covers protocol-relative //host/... signed CDN, Supabase, GCS, Slack and credentialed URLs without mangling comments or plain links', () => {
+    const credProtoRel = '//' + 'acct' + ':' + 'pw999' + '@cdn.example.com/private/file.bin';
+    const sample = [
+      '<img src="//cdn.example.com/img.png?X-Amz-Signature=deadbeef&amp;X-Amz-Credential=abc">',
+      "<a href='//proj.supabase.co/storage/v1/object/sign/bucket/f.pdf?token=eyJabc123'>pdf</a>",
+      '[doc](//storage.googleapis.com/bucket/a_(1).pdf?GoogleAccessId=svc&Signature=sig123)',
+      'Slack: //files.slack.com/files-pri/T11-F22/img.png?t=xoxe-999',
+      'Cred: ' + credProtoRel,
+      '// regular code comment about docs.example.com/guide',
+      '<img src="//cdn.example.com/public/logo.png">',
+      'https://example.com/docs?page=2',
+    ].join('\n');
+
+    const { text, redactedCount } = stripSignedUrls(sample);
+    expect(redactedCount).toBe(5);
+    expect(text).not.toContain('X-Amz-Signature');
+    expect(text).not.toContain('eyJabc123');
+    expect(text).not.toContain('GoogleAccessId');
+    expect(text).not.toContain('xoxe-999');
+    expect(text).not.toContain('pw999');
+    expect(text).toContain('<img src="' + REDACTED_SIGNED_URL + '">');
+    expect(text).toContain("<a href='" + REDACTED_SIGNED_URL + "'>pdf</a>");
+    expect(text).toContain('[doc](' + REDACTED_SIGNED_URL + ')');
+    expect(text).toContain('// regular code comment about docs.example.com/guide');
+    expect(text).toContain('<img src="//cdn.example.com/public/logo.png">');
+    expect(text).toContain('https://example.com/docs?page=2');
+  });
+
+  test('export applies credentialSafeProjection, trust.read_policy=filter, real tags table, REPEATABLE READ snapshot, pinned body_generation and body_bytes ceiling', async () => {
+    const brain = await buildFixtureBrain(gut, PHASE2_PAGES);
+    const workRoot = mkdtempSync(join(tmpdir(), 'lr-grep-r2-'));
+    try {
+      // Seed a public page containing a synthetic PEM private-key block (built dynamically) in both compiled_truth and timeline.
+      const pemBegin = ['-----BEGIN', 'RSA', 'PRIVATE', 'KEY-----'].join(' ');
+      const pemEnd = ['-----END', 'RSA', 'PRIVATE', 'KEY-----'].join(' ');
+      const keyBody = 'MIIEowIBAAKCAQEAtestSyntheticPrivateKeyCanaryValue9988776655';
+      const pemBlock = pemBegin + '\n' + keyBody + '\n' + pemEnd;
+
+      await brain.engine.executeRaw('SET default_transaction_read_only = off');
+      await brain.engine.executeRaw("SELECT set_config('gbrain.write_trust_tier', 'operator_curated', false)");
+      await brain.engine.executeRaw(
+        `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id, trust_tier)
+         VALUES ($1, 'note', 'Key Redaction Note', $2, $3, '{}'::jsonb, 'default', 'operator_curated')`,
+        ['notes/key-redaction', 'Before key\n' + pemBlock + '\nAfter key', 'Timeline\n' + pemBlock],
+      );
+      const [keyPage] = (await brain.engine.executeRaw("SELECT id FROM pages WHERE slug = 'notes/key-redaction'")) as Array<{ id: number }>;
+      // Insert a tag into gbrain's real tags table (independent of frontmatter).
+      await brain.engine.executeRaw(
+        "INSERT INTO tags (page_id, tag) VALUES ($1, 'alpha-tag-canary')",
+        [Number(keyPage!.id)],
+      );
+
+      // Seed an external_untrusted public page to test trust.read_policy=filter.
+      await brain.engine.executeRaw("SELECT set_config('gbrain.write_trust_tier', 'external_untrusted', false)");
+      await brain.engine.executeRaw(
+        `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id, trust_tier)
+         VALUES ($1, 'note', 'Untrusted Note', 'UNTRUSTED_TIER_CANARY_999', '', '{}'::jsonb, 'default', 'external_untrusted')`,
+        ['notes/untrusted-page'],
+      );
+      await brain.engine.executeRaw("SELECT set_config('gbrain.write_trust_tier', '', false)");
+      await brain.engine.setConfig('trust.read_policy', 'filter');
+      await brain.engine.executeRaw('SET default_transaction_read_only = on');
+
+      const counters: GuardCounters = { refusals: {} };
+      installGuards(brain.engine, counters);
+      await verifyReadOnly(brain.engine);
+
+      // Spy on transaction() and SET LOCAL transaction_isolation to confirm single-snapshot REPEATABLE READ.
+      let txCount = 0;
+      let sawRepeatableRead = false;
+      const origTx = brain.engine.transaction.bind(brain.engine);
+      brain.engine.transaction = (fn: any, opts?: any) => {
+        txCount++;
+        return origTx(async (tx: any) => {
+          const origExec = tx.executeRaw.bind(tx);
+          tx.executeRaw = (sql: string, params?: any) => {
+            if (/set\s+local\s+transaction_isolation\s*=\s*'repeatable read'/i.test(sql)) sawRepeatableRead = true;
+            return origExec(sql, params);
+          };
+          return fn(tx);
+        }, opts);
+      };
+
+      const handle = await openExportedBrain({
+        gut,
+        engine: brain.engine,
+        sourceId: 'default',
+        exportRoot: workRoot,
+        diskUsagePct: () => 25,
+      });
+      try {
+        expect(txCount).toBe(1);
+        expect(sawRepeatableRead).toBe(true);
+        expect(handle.stats.trust_read_floor).toBe('unknown');
+        expect(handle.stats.redacted_credential_pages).toBeGreaterThanOrEqual(1);
+
+        // Private-key material was replaced with <REDACTED:private_key_pem> in both sections, and tags table tag is present.
+        const exportedKeyPage = readFileSync(join(handle.dir, 'notes/key-redaction.md'), 'utf8');
+        expect(exportedKeyPage).toContain('<REDACTED:private_key_pem>');
+        expect(exportedKeyPage).not.toContain(keyBody);
+        expect(exportedKeyPage).not.toContain(pemBegin);
+        expect(exportedKeyPage).toContain('alpha-tag-canary');
+
+        // external_untrusted page was excluded under trust.read_policy=filter.
+        expect(existsSync(join(handle.dir, 'notes/untrusted-page.md'))).toBe(false);
+      } finally {
+        handle.cleanup();
+      }
+      const shaWithOneTag = handle.stats.export_sha256;
+
+      // Verify adding a tag to tags table changes export_sha256 (proving real tags table participates in digest).
+      const brain2 = await buildFixtureBrain(gut, PHASE2_PAGES);
+      try {
+        await brain2.engine.executeRaw('SET default_transaction_read_only = off');
+        await brain2.engine.executeRaw("SELECT set_config('gbrain.write_trust_tier', 'operator_curated', false)");
+        await brain2.engine.executeRaw(
+          `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id, trust_tier)
+           VALUES ($1, 'note', 'Key Redaction Note', $2, $3, '{}'::jsonb, 'default', 'operator_curated')`,
+          ['notes/key-redaction', 'Before key\n' + pemBlock + '\nAfter key', 'Timeline\n' + pemBlock],
+        );
+        await brain2.engine.executeRaw("SELECT set_config('gbrain.write_trust_tier', '', false)");
+        const [kp2] = (await brain2.engine.executeRaw("SELECT id FROM pages WHERE slug = 'notes/key-redaction'")) as Array<{ id: number }>;
+        await brain2.engine.executeRaw("INSERT INTO tags (page_id, tag) VALUES ($1, 'alpha-tag-canary'), ($1, 'beta-tag-canary')", [Number(kp2!.id)]);
+        await brain2.engine.setConfig('trust.read_policy', 'filter');
+        await brain2.engine.executeRaw('SET default_transaction_read_only = on');
+        installGuards(brain2.engine, { refusals: {} });
+        const dry2 = await exportRemoteAccessiblePages({ gut, engine: brain2.engine, sourceId: 'default', exportRoot: workRoot, dryRun: true, diskUsagePct: () => 25 });
+        expect(dry2.export_sha256).not.toBe(shaWithOneTag);
+      } finally {
+        await brain2.close();
+      }
+
+      // Verify segmented page over PAGE_MAX_BYTES refuses with LR_EXPORT_CAP BEFORE calling materializeSegmentedBody,
+      // and a valid segmented page passes pinned { generation, bodyBytes }.
+      const brain3 = await buildFixtureBrain(gut, PHASE2_PAGES);
+      try {
+        await brain3.engine.executeRaw('SET default_transaction_read_only = off');
+        const overCeilingBytes = 25 * 1024 * 1024;
+        await brain3.engine.executeRaw(
+          `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id, body_storage, body_generation, body_bytes)
+           VALUES ('notes/huge-seg', 'note', 'Huge Segmented', NULL, NULL, '{}'::jsonb, 'default', 'segmented', 7, $1)`,
+          [overCeilingBytes],
+        );
+        await brain3.engine.executeRaw('SET default_transaction_read_only = on');
+        installGuards(brain3.engine, { refusals: {} });
+        let materializeCalls = 0;
+        const { importGbrain } = await import('../../eval/runner/gbrain-under-test.ts');
+        const overCode = await abortCode(() => exportRemoteAccessiblePages({
+          gut,
+          engine: brain3.engine,
+          sourceId: 'default',
+          exportRoot: workRoot,
+          dryRun: true,
+          diskUsagePct: () => 25,
+          loadGbrainModule: async subpath => {
+            if (subpath === 'src/core/page-body/ingest.ts') {
+              return {
+                materializeSegmentedBody: async () => {
+                  materializeCalls++;
+                  return { compiled_truth: 'should-not-run', timeline: '' };
+                },
+              };
+            }
+            return importGbrain(gut, subpath);
+          },
+        }));
+        expect(overCode).toBe('LR_EXPORT_CAP');
+        expect(materializeCalls).toBe(0);
+      } finally {
+        await brain3.close();
+      }
+
+      // Valid segmented page pins explicit { generation: 4, bodyBytes: 128 }.
+      const brain4 = await buildFixtureBrain(gut, PHASE2_PAGES);
+      try {
+        await brain4.engine.executeRaw('SET default_transaction_read_only = off');
+        await brain4.engine.executeRaw(
+          `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id, body_storage, body_generation, body_bytes)
+           VALUES ('notes/ok-seg', 'note', 'OK Segmented', NULL, NULL, '{}'::jsonb, 'default', 'segmented', 4, 128)`,
+        );
+        await brain4.engine.executeRaw('SET default_transaction_read_only = on');
+        installGuards(brain4.engine, { refusals: {} });
+        let observedOpts: any = null;
+        const { importGbrain } = await import('../../eval/runner/gbrain-under-test.ts');
+        const drySeg = await exportRemoteAccessiblePages({
+          gut,
+          engine: brain4.engine,
+          sourceId: 'default',
+          exportRoot: workRoot,
+          dryRun: true,
+          diskUsagePct: () => 25,
+          loadGbrainModule: async subpath => {
+            if (subpath === 'src/core/page-body/ingest.ts') {
+              return {
+                materializeSegmentedBody: async (_tx: any, _id: number, _src: string, opts: any) => {
+                  observedOpts = opts;
+                  return { compiled_truth: 'Materialized segmented text', timeline: '' };
+                },
+              };
+            }
+            return importGbrain(gut, subpath);
+          },
+        });
+        expect(drySeg.export_file_count).toBe(31);
+        expect(observedOpts).toEqual({ generation: 4, bodyBytes: 128 });
+      } finally {
+        await brain4.close();
+      }
+    } finally {
+      await brain.close();
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('export fails closed on missing privacy modules, weaker heldRowsForCaller-only fence overlay, non-default source, projected/post-write disk cap, and slug collisions', async () => {
+    const brain = await buildFixtureBrain(gut, PHASE2_PAGES);
+    const workRoot = mkdtempSync(join(tmpdir(), 'lr-grep-failclosed-'));
+    try {
+      installGuards(brain.engine, { refusals: {} });
+      const { importGbrain } = await import('../../eval/runner/gbrain-under-test.ts');
+
+      // Non-default source is refused BEFORE touching the DB.
+      expect(await abortCode(() => exportRemoteAccessiblePages({
+        gut,
+        engine: brain.engine,
+        sourceId: 'worktree-other',
+        exportRoot: workRoot,
+        dryRun: true,
+        diskUsagePct: () => 20,
+      }))).toBe('LR_NON_DEFAULT_SOURCE');
+
+      // Missing privacy/eligibility modules fail closed with LR_PRIVACY_RELAXED.
+      for (const broken of [
+        'src/core/remote-body.ts',
+        'src/core/credential-projection.ts',
+        'src/core/quarantine.ts',
+        'src/core/eligibility/policy.ts',
+        'src/core/eligibility/sql.ts',
+      ]) {
+        const code = await abortCode(() => exportRemoteAccessiblePages({
+          gut,
+          engine: brain.engine,
+          sourceId: 'default',
+          exportRoot: workRoot,
+          dryRun: true,
+          diskUsagePct: () => 20,
+          loadGbrainModule: async subpath => {
+            if (subpath === broken) throw new Error('simulated missing module ' + subpath);
+            return importGbrain(gut, subpath);
+          },
+        }));
+        expect(code).toBe('LR_PRIVACY_RELAXED');
+      }
+
+      // A gbrain build exposing only heldRowsForCaller without loadFenceChunkOverlay fails closed.
+      const overlayOnlyCode = await abortCode(() => exportRemoteAccessiblePages({
+        gut,
+        engine: brain.engine,
+        sourceId: 'default',
+        exportRoot: workRoot,
+        dryRun: true,
+        diskUsagePct: () => 20,
+        loadGbrainModule: async subpath => {
+          if (subpath === 'src/core/eligibility/fence-overlay.ts') {
+            return { heldRowsForCaller: async () => new Set<number>() };
+          }
+          return importGbrain(gut, subpath);
+        },
+      }));
+      expect(overlayOnlyCode).toBe('LR_PRIVACY_RELAXED');
+
+      // Projected disk cap: filesystem at 79.8% of 1 MiB cannot fit an ~11 KiB export (projected > 80%).
+      const tightDisk = (): DiskSpaceInfo => ({
+        usedBytes: Math.floor(0.798 * 1024 * 1024),
+        usableBytes: 1024 * 1024,
+        usedPct: 79.8,
+      });
+      const dryTight = await exportRemoteAccessiblePages({
+        gut,
+        engine: brain.engine,
+        sourceId: 'default',
+        exportRoot: workRoot,
+        dryRun: true,
+        maxDiskUsagePct: 80,
+        diskSpace: tightDisk,
+      });
+      expect(dryTight.disk_usage_pct).toBeLessThanOrEqual(80);
+      expect(dryTight.projected_disk_usage_pct).toBeGreaterThan(80);
+      expect(dryTight.within_disk_cap).toBe(false);
+
+      expect(await abortCode(() => openExportedBrain({
+        gut,
+        engine: brain.engine,
+        sourceId: 'default',
+        exportRoot: workRoot,
+        maxDiskUsagePct: 80,
+        diskSpace: tightDisk,
+      }))).toBe('LR_DISK_USAGE_CAP');
+      expect(readdirSync(workRoot)).toEqual([]);
+
+      // Post-write disk re-check catches a disk spike after the final write and deletes the export dir.
+      let diskCalls = 0;
+      const postWriteSpike = (): DiskSpaceInfo => {
+        diskCalls++;
+        // First two calls (openExportedBrain pre-check + export initial check) are 20%; final post-write check is 85%.
+        return diskCalls <= 2
+          ? { usedBytes: 200 * 1024 * 1024, usableBytes: 1000 * 1024 * 1024, usedPct: 20 }
+          : { usedBytes: 850 * 1024 * 1024, usableBytes: 1000 * 1024 * 1024, usedPct: 85 };
+      };
+      expect(await abortCode(() => openExportedBrain({
+        gut,
+        engine: brain.engine,
+        sourceId: 'default',
+        exportRoot: workRoot,
+        maxDiskUsagePct: 80,
+        diskSpace: postWriteSpike,
+      }))).toBe('LR_DISK_USAGE_CAP');
+      expect(readdirSync(workRoot)).toEqual([]);
+
+      // Slug segment over 255 UTF-8 bytes fails with LR_EXPORT_UNSAFE_SLUG (not ENAMETOOLONG).
+      expect(() => slugToRelativeMdPath('notes/' + 'a'.repeat(253))).toThrow(/LR_EXPORT_UNSAFE_SLUG/);
+      expect(() => slugToRelativeMdPath('a'.repeat(256) + '/child')).toThrow(/LR_EXPORT_UNSAFE_SLUG/);
+
+      // File/directory slug collision (a vs a.md/b) fails cleanly with LR_EXPORT_UNSAFE_SLUG in dry-run too.
+      const brainCol = await buildFixtureBrain(gut, PHASE2_PAGES);
+      try {
+        await brainCol.engine.executeRaw('SET default_transaction_read_only = off');
+        await brainCol.engine.executeRaw(
+          `INSERT INTO pages (slug, type, title, compiled_truth, timeline, frontmatter, source_id)
+           VALUES ('collidea', 'note', 'A', 'text a', '', '{}'::jsonb, 'default'),
+                  ('collidea.md/child', 'note', 'B', 'text b', '', '{}'::jsonb, 'default')`,
+        );
+        await brainCol.engine.executeRaw('SET default_transaction_read_only = on');
+        installGuards(brainCol.engine, { refusals: {} });
+        expect(await abortCode(() => exportRemoteAccessiblePages({
+          gut,
+          engine: brainCol.engine,
+          sourceId: 'default',
+          exportRoot: workRoot,
+          dryRun: true,
+          diskUsagePct: () => 20,
+        }))).toBe('LR_EXPORT_UNSAFE_SLUG');
+      } finally {
+        await brainCol.close();
+      }
+    } finally {
+      await brain.close();
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('grep handles colon filenames via --null, computes gold_seen from post-clip output, caches list_files, and reads citation snapshots from exported files instead of live DB ctx.reader', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lr-grep-arm-r2-'));
+    try {
+      mkdirSync(join(dir, 'notes'), { recursive: true, mode: 0o700 });
+      // Colon-in-filename test (notes/foo:42:bar.md).
+      writeFileSync(join(dir, 'notes/foo:42:bar.md'), '---\nslug: notes/foo:42:bar\n---\n\nCOLON_MATCH_TOKEN\n', { mode: 0o600 });
+      // Post-clip gold_seen test: 25 files with ~450-char matching lines; zzz-gold.md sorts last.
+      const pad = 'x'.repeat(420);
+      for (let i = 0; i < 24; i++) {
+        const name = 'notes/doc-' + String(i).padStart(2, '0') + '.md';
+        writeFileSync(join(dir, name), 'CLIP_TOKEN ' + pad + ' line ' + i + '\n', { mode: 0o600 });
+      }
+      writeFileSync(join(dir, 'notes/zzz-gold.md'), 'CLIP_TOKEN gold answer is 42 ' + pad + '\n', { mode: 0o600 });
+      // Redacted exported file for citation snapshot test.
+      writeFileSync(join(dir, 'notes/cited-clean.md'), '# Cited Clean\n\nAttachment: ' + REDACTED_SIGNED_URL + '\nAnswer: Phoenix.\n', { mode: 0o600 });
+
+      const rg = resolveRipgrepBin();
+      const colonRes = await runConfinedRipgrep(dir, rg.bin, { pattern: 'COLON_MATCH_TOKEN' });
+      expect(colonRes.isError).toBe(false);
+      expect(colonRes.slugs).toEqual(['notes/foo:42:bar']);
+      expect(colonRes.text).toContain('notes/foo:42:bar.md:5:COLON_MATCH_TOKEN');
+
+      // With maxResultChars=3000, zzz-gold.md is clipped out of text AND must NOT appear in slugs!
+      const clipped = await runConfinedRipgrep(dir, rg.bin, { pattern: 'CLIP_TOKEN', max_matches: 50 }, { maxResultChars: 3000 });
+      expect(clipped.isError).toBe(false);
+      expect(clipped.text.length).toBeLessThanOrEqual(3000);
+      expect(clipped.text).not.toContain('zzz-gold');
+      expect(clipped.slugs).not.toContain('notes/zzz-gold');
+      expect(clipped.slugs.length).toBeGreaterThan(0);
+
+      // Cached file index serves list_files cleanly across subdirectory/glob/pagination.
+      const index = indexConfinedFiles(dir);
+      expect(index.length).toBe(27);
+      const arm = new GrepArm(dir, { cachedFiles: index });
+      const listed = await arm.call('list_files', { path: 'notes', glob: '*gold*', offset: 0, limit: 10 });
+      expect(listed).toContain('notes/zzz-gold.md');
+
+      // Citation snapshot test: production always passes ctx.reader, yet arm === 'grep' MUST read from exported dir, NEVER live DB!
+      let readerPageCalls = 0;
+      const fakeLiveReader = {
+        tools: [],
+        sourceId: 'default',
+        call: async () => ({ text: '', isError: false, degraded: [], metaMissing: false, aiRefused: [] }),
+        page: async () => {
+          readerPageCalls++;
+          return 'LIVE_DB_SIGNED_URL https://s3.amazonaws.com/b/k?X-Amz-Signature=SHOULD_NEVER_LEAK';
+        },
+        top: async () => ({ slugs: [], degraded: [], aiRefused: [] }),
+        reachable: async () => true,
+        outOfSource: async () => false,
+      };
+
+      const task: Task = {
+        id: 't-snap-1',
+        type: 'identifier',
+        source_question: null,
+        forms: { paraphrase: 'What is the answer?', exact: 'What is the answer?' },
+        gold_pages: ['notes/cited-clean'],
+        gold_answer: { text: 'Phoenix', required_facts: [{ id: 'f1', fact: 'Phoenix' }] },
+        gold_found_by: 'manual',
+      };
+      let turn = 0;
+      const mockFetch = (async () => {
+        turn++;
+        if (turn === 1) {
+          return Response.json({
+            id: 'm1', model: 'claude-opus-5-5', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu1', name: 'read_file', input: { path: 'notes/cited-clean.md' } }],
+            usage: { input_tokens: 100, output_tokens: 20 },
+          });
+        }
+        return Response.json({
+          id: 'm2', model: 'claude-opus-5-5', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'tu2', name: 'submit_answer', input: { answer: 'The answer is Phoenix [notes/cited-clean].', sources: ['notes/cited-clean'] } }],
+          usage: { input_tokens: 120, output_tokens: 25 },
+        });
+      }) as unknown as typeof fetch;
+
+      const paid = scriptedPaid(dir, mockFetch, 5);
+      try {
+        const ctx: EpisodeContext = {
+          reader: fakeLiveReader as any,
+          grepRoot: dir,
+          limit: async (_m, fn) => fn(),
+          capCheck: () => {},
+        };
+        const rec = await runEpisode(ctx, task, 'paraphrase', 'grep', 'claude-opus-5-5', 1);
+        expect(rec.status).toBe('answered');
+        expect(readerPageCalls).toBe(0);
+        expect(rec.snapshots.length).toBe(1);
+        expect(rec.snapshots[0]!.slug).toBe('notes/cited-clean');
+        expect(rec.snapshots[0]!.text).toContain(REDACTED_SIGNED_URL);
+        expect(rec.snapshots[0]!.text).not.toContain('SHOULD_NEVER_LEAK');
+        expect(rec.snapshots[0]!.text).not.toContain('X-Amz-Signature');
+      } finally {
+        paid.guard.uninstall();
+        paid.run.close({ finish: false });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('reconcileTrackedExportDirs removes stale crashed dirs, judgeCheck scopes to plannedModels, and estimateCost validates grep smoke coverage', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lr-grep-reconcile-'));
+    try {
+      const staleDir = mkdtempSync(join(dir, 'live-recall-grep-'));
+      writeFileSync(join(staleDir, 'leftover.md'), 'stale content', { mode: 0o600 });
+      writeFileSync(join(dir, 'grep-exports.local.json'), JSON.stringify({ dirs: [staleDir] }), { mode: 0o600 });
+      expect(existsSync(staleDir)).toBe(true);
+
+      const reconciled = reconcileTrackedExportDirs(dir, null, true);
+      expect(reconciled.allDeleted).toBe(true);
+      expect(existsSync(staleDir)).toBe(false);
+
+      // judgeCheck with plannedModels=['claude-opus-5-5', 'particle-1'] only requires their judge (judgeFor), NOT Opus judge.
+      const opusJudge = judgeFor('claude-opus-5-5');
+      const gptJudge = judgeFor('gpt-6.1-sol');
+      const records: any[] = [];
+      const at = '2026-12-01T00:00:00.000Z';
+      const jAt = '2026-12-01T00:00:01.000Z';
+      for (let i = 0; i < 60; i++) {
+        for (const model of ['claude-opus-5-5', 'particle-1']) {
+          const key = 'paraphrase|t' + i + '|grep|' + model;
+          const ok = i % 2 === 0;
+          records.push({ kind: 'answer', key, task: 't' + i, form: 'paraphrase', arm: 'grep', model, status: 'answered', at, roles: {} });
+          const derived = { correct: ok, grounded: ok };
+          records.push({ kind: 'judge', key, judge: opusJudge, effort: 'medium', status: 'ok', truncated: false, derived, usd: 0.01, usage: { input: 100, output: 10, cache_read: 0, cache_write: 0, requests: 1 }, ms: 10, at: jAt });
+          for (const labeller of LABELLERS) {
+            records.push({ kind: 'label', key, judge: labeller, effort: 'high', status: 'ok', truncated: false, derived, usd: 0.01, usage: { input: 100, output: 10, cache_read: 0, cache_write: 0, requests: 1 }, ms: 10, at: jAt });
+          }
+        }
+      }
+      const planned = judgeCheck(records, ['claude-opus-5-5', 'particle-1']);
+      expect(Object.keys(planned.judges)).toEqual([opusJudge]);
+      expect(planned.passed).toBe(true);
+      // Without plannedModels, legacy default MODELS still requires gptJudge (0 rows -> fails).
+      const legacy = judgeCheck(records);
+      expect(Object.keys(legacy.judges)).toContain(gptJudge);
+      expect(legacy.passed).toBe(false);
+
+      // estimateCost throws when smoke lacks grep, and prices grep when present.
+      const u = { input: 1000, output: 200, cache_read: 0, cache_write: 0, requests: 2 };
+      const bOnlySmoke: any[] = [
+        { kind: 'answer', key: 'paraphrase|t1|B|claude-opus-5-5', arm: 'B', model: 'claude-opus-5-5', status: 'answered', roles: { answer: { usage: u, usd: 0.01 } } },
+        { kind: 'judge', key: 'paraphrase|t1|B|claude-opus-5-5', judge: opusJudge, status: 'ok', usage: u, usd: 0.01 },
+      ];
+      expect(() => estimateCost(bOnlySmoke, 1000, 1000, 10, 1, 100, ['claude-opus-5-5'], ['grep'], null)).toThrow(/arm grep/);
+
+      const grepSmoke: any[] = [
+        { kind: 'answer', key: 'paraphrase|t1|grep|claude-opus-5-5', arm: 'grep', model: 'claude-opus-5-5', status: 'answered', roles: { answer: { usage: u, usd: 0.01 } } },
+        { kind: 'judge', key: 'paraphrase|t1|grep|claude-opus-5-5', judge: opusJudge, status: 'ok', usage: u, usd: 0.01 },
+      ];
+      const est = estimateCost(grepSmoke, 1000, 2000, 10, 1, 100, ['claude-opus-5-5'], ['grep'], null);
+      expect(est.per_task_form_usd).toBeGreaterThan(0);
+      expect(est.passed).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

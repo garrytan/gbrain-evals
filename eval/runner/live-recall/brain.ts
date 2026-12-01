@@ -53,6 +53,7 @@ export const ABORT_CODES = {
   LR_EXPORT_CLEANUP: 'The temporary grep export directory still existed after deletion; remove it manually and inspect filesystem permissions.',
   LR_RIPGREP_MISSING: 'ripgrep (/usr/bin/rg or rg on PATH) is required for the grep baseline arm; install ripgrep and rerun.',
   LR_EXPORT_UNSAFE_SLUG: 'A page row held a slug that could not be mapped safely to a relative Markdown path inside the export root; nothing was written outside the root.',
+  LR_NON_DEFAULT_SOURCE: 'The grep baseline only exports source default; unset GBRAIN_SOURCE and run from a checkout whose gbrain source resolves to default.',
 } as const;
 export type AbortCode = keyof typeof ABORT_CODES;
 

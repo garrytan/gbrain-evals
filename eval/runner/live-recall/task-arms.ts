@@ -413,7 +413,7 @@ export async function runEpisode(ctx: EpisodeContext, task: Task, form: TaskForm
       run = await ask({ ...loopConfig(model), system: PROMPTS.C_ANSWERER, user, arm: NO_TOOLS, submitTool: ANSWER_TOOL });
     } else if (arm === 'grep') {
       if (!ctx.grepRoot) throw new HarnessError('grep arm requires an exported notes directory');
-      const g = new GrepArm(ctx.grepRoot, ctx.grepOptions);
+      const g = new GrepArm(ctx.grepRoot, { maxResultChars: TOOL_RESULT_CHARS, ...ctx.grepOptions });
       run = await ask({ ...loopConfig(model), system: GREP_PROMPT, user: question, arm: g, submitTool: ANSWER_TOOL });
       calls = calls.concat(g.calls);
     } else {
@@ -440,7 +440,9 @@ export async function runEpisode(ctx: EpisodeContext, task: Task, form: TaskForm
     const snapshots: AnswerRecord['snapshots'] = [];
     if (status === 'answered' && arm !== 'A') {
       for (const slug of cited.slice(0, JUDGED_CITATIONS)) {
-        const pageText = ctx.reader ? await ctx.reader.page(slug) : (ctx.grepRoot ? readExportedPage(ctx.grepRoot, slug) : null);
+        const pageText = arm === 'grep'
+          ? (ctx.grepRoot ? readExportedPage(ctx.grepRoot, slug) : null)
+          : (ctx.reader ? await ctx.reader.page(slug) : null);
         snapshots.push({ slug, text: pageText?.slice(0, JUDGE_PAGE_CHARS) ?? null });
       }
     }

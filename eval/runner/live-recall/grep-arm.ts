@@ -19,6 +19,7 @@ export const DEFAULT_GREP_MAX_MATCHES = 50;
 export const MAX_GREP_MAX_MATCHES = 200;
 export const DEFAULT_GREP_TIMEOUT_MS = 30_000;
 export const DEFAULT_GREP_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_GREP_MAX_RESULT_CHARS = 16_000;
 export const MAX_GREP_LINE_CHARS = 500;
 export const DEFAULT_READ_LIMIT = 250;
 export const MAX_READ_LIMIT = 1000;
@@ -276,7 +277,7 @@ export async function runConfinedRipgrep(
     files_only?: unknown;
     max_matches?: unknown;
   },
-  opts: { timeoutMs?: number; maxOutputBytes?: number } = {},
+  opts: { timeoutMs?: number; maxOutputBytes?: number; maxResultChars?: number } = {},
 ): Promise<GrepCallResult> {
   if (typeof args.pattern !== 'string' || args.pattern.length === 0) {
     return { text: 'Error: pattern must be a non-empty string.', slugs: [], isError: true };
@@ -303,8 +304,10 @@ export async function runConfinedRipgrep(
   const fixedStrings = args.fixed_strings === true;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GREP_TIMEOUT_MS;
   const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_GREP_MAX_OUTPUT_BYTES;
+  const maxResultChars = Math.max(256, Math.floor(opts.maxResultChars ?? DEFAULT_GREP_MAX_RESULT_CHARS));
 
   // Strictly no -L / --follow, --threads 1 for shared-host safety, argv array only.
+  // Use --null in line-match mode so filenames containing ':<digits>:' parse unambiguously.
   const argv: string[] = [
     '--no-config',
     '--no-ignore',
@@ -316,7 +319,7 @@ export async function runConfinedRipgrep(
     '--with-filename',
     ignoreCase ? '--ignore-case' : '--case-sensitive',
     ...(fixedStrings ? ['--fixed-strings'] : []),
-    ...(filesOnly ? ['--files-with-matches'] : ['--line-number']),
+    ...(filesOnly ? ['--files-with-matches'] : ['--null', '--line-number']),
     ...(glob ? ['--glob=' + glob] : []),
     '--regexp=' + args.pattern,
     '--',
@@ -370,28 +373,57 @@ export async function runConfinedRipgrep(
         return resolvePromise({ text: 'Error: ' + (stderr.trim().replace(/^rg:\s*/, '') || 'ripgrep exited with status ' + code), slugs: [], isError: true });
       }
 
-      const truncated = rawLines.length > maxMatches;
+      const truncatedByCount = rawLines.length > maxMatches;
       const kept = rawLines.slice(0, maxMatches);
       const safeLines: string[] = [];
       const slugs: string[] = [];
+      const footerReserve = 100;
+      let usedChars = 0;
+      let clippedByChars = false;
 
       for (const line of kept) {
-        const cleanLine = line.replace(/^\.\//, '');
-        const lineMatch = filesOnly ? null : /^(.+?):\d+:/.exec(cleanLine);
-        const matchPath = filesOnly ? cleanLine : (lineMatch ? lineMatch[1]! : cleanLine);
+        let matchPath: string;
+        let rendered: string;
+        if (filesOnly) {
+          matchPath = line.replace(/^\.\//, '');
+          rendered = matchPath;
+        } else {
+          const nul = line.indexOf('\0');
+          if (nul <= 0) continue;
+          matchPath = line.slice(0, nul).replace(/^\.\//, '');
+          rendered = matchPath + ':' + line.slice(nul + 1);
+        }
         // Defense-in-depth containment check on every matched file path.
         try {
           resolveConfinedPath(rootReal, matchPath, { allowRoot: false });
         } catch {
           continue;
         }
+        const clippedLine = rendered.length > MAX_GREP_LINE_CHARS ? rendered.slice(0, MAX_GREP_LINE_CHARS) + '…' : rendered;
+        const sepChars = safeLines.length > 0 ? 1 : 0;
+        if (safeLines.length > 0 && usedChars + sepChars + clippedLine.length + footerReserve > maxResultChars) {
+          clippedByChars = true;
+          break;
+        }
+        const delivered = safeLines.length === 0 && clippedLine.length + footerReserve > maxResultChars
+          ? clippedLine.slice(0, Math.max(1, maxResultChars - footerReserve)) + '…'
+          : clippedLine;
+        safeLines.push(delivered);
+        usedChars += sepChars + delivered.length;
         const slug = pathToSlug(matchPath);
         if (slug) slugs.push(slug);
-        safeLines.push(cleanLine.length > MAX_GREP_LINE_CHARS ? cleanLine.slice(0, MAX_GREP_LINE_CHARS) + '…' : cleanLine);
+        if (delivered !== clippedLine) {
+          clippedByChars = true;
+          break;
+        }
       }
 
       if (safeLines.length === 0) return resolvePromise({ text: 'No matches.', slugs: [], isError: false });
-      const body = safeLines.join('\n') + (truncated ? '\n... (truncated at ' + maxMatches + ' matches; narrow pattern/path or raise max_matches)' : '');
+      const footer = clippedByChars
+        ? '\n... (output clipped at ' + maxResultChars + ' chars; narrow pattern or path)'
+        : (truncatedByCount ? '\n... (truncated at ' + maxMatches + ' matches; narrow pattern/path or raise max_matches)' : '');
+      const joined = safeLines.join('\n');
+      const body = joined.length + footer.length <= maxResultChars ? joined + footer : joined.slice(0, maxResultChars);
       resolvePromise({ text: body, slugs: uniqueInOrder(slugs), isError: false });
     });
   });
@@ -436,9 +468,29 @@ export function readConfinedFile(
   return { text: header + '\n' + numbered + footer, slug, isError: false };
 }
 
+export function indexConfinedFiles(rootReal: string): string[] {
+  const files: string[] = [];
+  const walk = (absDir: string, relPrefix: string) => {
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const nextRel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
+      const nextAbs = join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(nextAbs, nextRel);
+      } else if (entry.isFile()) {
+        files.push(nextRel);
+      }
+    }
+  };
+  walk(rootReal, '');
+  return files;
+}
+
 export function listConfinedFiles(
   rootReal: string,
   args: { path?: unknown; glob?: unknown; offset?: unknown; limit?: unknown },
+  cachedFiles?: readonly string[],
 ): { text: string; slugs: string[]; isError: boolean } {
   let target: { abs: string; rel: string };
   let glob: string | null;
@@ -464,21 +516,33 @@ export function listConfinedFiles(
   const limit = Math.min(rawLimit, MAX_LIST_LIMIT);
   const matcher = glob ? globToRegExp(glob) : null;
 
-  const files: string[] = [];
-  const walk = (absDir: string, relPrefix: string) => {
-    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const nextRel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
-      const nextAbs = join(absDir, entry.name);
-      if (entry.isDirectory()) {
-        walk(nextAbs, nextRel);
-      } else if (entry.isFile()) {
-        if (!matcher || matcher.test(nextRel) || matcher.test(entry.name)) files.push(nextRel);
-      }
+  let files: string[];
+  if (cachedFiles) {
+    const prefix = target.rel === '.' ? '' : target.rel + '/';
+    files = [];
+    for (const rel of cachedFiles) {
+      if (prefix && !rel.startsWith(prefix)) continue;
+      const slash = rel.lastIndexOf('/');
+      const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+      if (!matcher || matcher.test(rel) || matcher.test(base)) files.push(rel);
     }
-  };
-  walk(target.abs, target.rel === '.' ? '' : target.rel);
+  } else {
+    files = [];
+    const walk = (absDir: string, relPrefix: string) => {
+      const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const nextRel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
+        const nextAbs = join(absDir, entry.name);
+        if (entry.isDirectory()) {
+          walk(nextAbs, nextRel);
+        } else if (entry.isFile()) {
+          if (!matcher || matcher.test(nextRel) || matcher.test(entry.name)) files.push(nextRel);
+        }
+      }
+    };
+    walk(target.abs, target.rel === '.' ? '' : target.rel);
+  }
 
   if (files.length === 0) return { text: 'No files found.', slugs: [], isError: false };
   const page = files.slice(rawOffset, rawOffset + limit);
@@ -514,6 +578,8 @@ export interface GrepArmOptions {
   rgBin?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
+  maxResultChars?: number;
+  cachedFiles?: readonly string[];
 }
 
 export class GrepArm implements Arm {
@@ -523,12 +589,16 @@ export class GrepArm implements Arm {
   readonly rg: RipgrepInfo;
   private readonly timeoutMs: number;
   private readonly maxOutputBytes: number;
+  private readonly maxResultChars: number;
+  private cachedFiles: readonly string[] | null;
 
   constructor(exportDir: string, opts: GrepArmOptions = {}) {
     this.rootReal = assertExportRoot(exportDir);
     this.rg = resolveRipgrepBin(opts.rgBin);
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_GREP_TIMEOUT_MS;
     this.maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_GREP_MAX_OUTPUT_BYTES;
+    this.maxResultChars = opts.maxResultChars ?? DEFAULT_GREP_MAX_RESULT_CHARS;
+    this.cachedFiles = opts.cachedFiles ?? null;
   }
 
   systemHint(): string {
@@ -548,6 +618,7 @@ export class GrepArm implements Arm {
       const r = await runConfinedRipgrep(this.rootReal, this.rg.bin, args as Parameters<typeof runConfinedRipgrep>[2], {
         timeoutMs: this.timeoutMs,
         maxOutputBytes: this.maxOutputBytes,
+        maxResultChars: this.maxResultChars,
       });
       this.calls.push({ name: 'grep', slug: null, ok: !r.isError, slugs: r.slugs });
       return r.text;
@@ -558,7 +629,8 @@ export class GrepArm implements Arm {
       return r.text;
     }
     if (name === 'list_files') {
-      const r = listConfinedFiles(this.rootReal, args as Parameters<typeof listConfinedFiles>[1]);
+      if (!this.cachedFiles) this.cachedFiles = indexConfinedFiles(this.rootReal);
+      const r = listConfinedFiles(this.rootReal, args as Parameters<typeof listConfinedFiles>[1], this.cachedFiles);
       this.calls.push({ name: 'list_files', slug: null, ok: !r.isError, slugs: r.slugs });
       return r.text;
     }
