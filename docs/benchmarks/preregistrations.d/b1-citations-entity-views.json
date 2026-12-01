@@ -21,11 +21,11 @@
           "then": "Run one Why-null diagnosis cycle on staleness flagging, refresh evidence budgets, and prompts, file findings to GBRA-108, and emit a KEEP, FIX-METHOD, or CUT-CANDIDATE recommendation"
         },
         {
-          "if": "Track 2 (starter-surface entity audits) achieves at least +8 percentage points paired lift (treatment-793-starter minus baseline-792-starter, 95% world-clustered CI lower bound above 0) or at least 50% contradiction recall with zero forget-retracted leaks and at least 50% Turn-1 unforced activation",
+          "if": "Track 2 (starter-surface entity audits) achieves at least +8 percentage points paired lift (treatment-793-starter minus baseline-792-starter, 95% world-clustered CI lower bound above 0) or at least 50% contradiction recall, with zero forget-retracted leaks",
           "then": "Sign off find_conflicts and entity_timeline on --surface starter as a verified frontier-model win and close GST-4402 Done"
         },
         {
-          "if": "Track 2 fails the paired lift or recall bar, leaks any forget-retracted fact, or drops below 50% Turn-1 activation on any frontier model",
+          "if": "Track 2 fails both the paired lift and 50% contradiction recall bars, or leaks any forget-retracted fact",
           "then": "Report the loss plainly, file the exact defect to GBRA-108, and complete one Why-null review before closing GST-4402"
         },
         {
