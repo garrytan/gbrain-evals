@@ -1428,7 +1428,10 @@ export function usageCost(price: RequestPrice, responseBody: unknown): { usd: nu
     + (usage.input_tokens === undefined && usage.prompt_tokens === undefined ? n('total_tokens') : 0);
   // Gemini's OpenAI-compatible usage may leave thinking out of completion_tokens while total_tokens counts it, so its
   // output is whichever of the two accounts is larger.
-  const outputTokens = price.provider === 'gemini' ? Math.max(n('completion_tokens'), n('total_tokens') - n('prompt_tokens'))
+  const outputTokens = price.provider === 'gemini'
+    ? (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens) && typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)
+      ? Math.max(n('completion_tokens'), n('total_tokens') - n('prompt_tokens'))
+      : n('completion_tokens'))
     : n('output_tokens') + n('completion_tokens');
   if (inputTokens === 0 && outputTokens === 0) return null;
   const reported = price.provider === 'openrouter' && typeof usage.cost === 'number' ? usage.cost as number : null;

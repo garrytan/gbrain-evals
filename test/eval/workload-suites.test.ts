@@ -297,6 +297,12 @@ describe('recorded fixed reader', () => {
       const refused = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'score', '--out', dir], { cwd: resolve(import.meta.dir, '../..') });
       expect([refused.exitCode, refused.stderr.toString().includes(problem)]).toEqual([2, true]);
       expect(readFileSync(join(dir, 'run.json'), 'utf8')).toBe(before);
+      const threeReader = JSON.stringify({ models: { ...MODEL_CONFIG, frontier_sweep: MODEL_CONFIG.frontier_sweep.filter(m => m.id !== 'gemini:gemini-4-neon') } });
+      writeFileSync(join(dir, 'run.json'), threeReader);
+      expect(recordedReaderProblem(dir)).toContain('was configured with frontier_sweep');
+      const refusedSweep = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'score', '--out', dir], { cwd: resolve(import.meta.dir, '../..') });
+      expect([refusedSweep.exitCode, refusedSweep.stderr.toString().includes('was configured with frontier_sweep')]).toEqual([2, true]);
+      expect(readFileSync(join(dir, 'run.json'), 'utf8')).toBe(threeReader);
       writeFileSync(join(dir, 'run.json'), JSON.stringify({ models: MODEL_CONFIG }));
       expect(recordedReaderProblem(dir)).toBeNull();
     } finally {

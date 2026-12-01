@@ -218,6 +218,23 @@ export const RETRYABLE_STATUS = [429, 500, 502, 503, 504, 529];
 export const isProviderFailure = (status: number) => status === 429 || (status >= 500 && status <= 599);
 const resendable = (status: number) => isProviderFailure(status) && status !== 501 && status !== 505;
 
+function hasPositiveUsage(usage: unknown): usage is Record<string, unknown> {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return false;
+  return Object.values(usage as Record<string, unknown>).some(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+}
+
+function parseUsageErrorBody(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && hasPositiveUsage((parsed as Record<string, unknown>).usage)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Up to 6 attempts with exponential backoff on retryable statuses. Every attempt is recorded, a network or body-read
  * failure included, before it propagates. `compat` names an OpenAI-compatible provider (Particle): its errors are
@@ -267,17 +284,11 @@ async function postJson(fetchImpl: typeof fetch, url: string, headers: Record<st
       throw answered;
     }
     last = new ProviderError(res.status, text);
-    let errResponse: Record<string, unknown> | null = null;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const u = (parsed as Record<string, unknown>).usage;
-        if (u && typeof u === 'object' && !Array.isArray(u)) errResponse = parsed as Record<string, unknown>;
-      }
-    } catch {}
+    const errResponse = parseUsageErrorBody(text);
     const info = compat ? classifyCompatError(compat, res.status, text, res.headers) : null;
     onAttempt?.({ status: 'error', response: errResponse, error: `${res.status}: ${text.slice(0, 500)}`, ms: Date.now() - t, ...(info ? { retry_after_ms: info.retryAfterMs } : {}) });
     if (info?.kind === 'credit_exhausted' || info?.kind === 'proxy_budget') throw compatError(info);
+    if (compat && errResponse) break;
     if (!(compat ? RETRYABLE_STATUS.includes(res.status) : resendable(res.status)) || (compat && (attempt === 5 || res.status === 504))) break;
     await new Promise(r => setTimeout(r, Math.max(info?.retryAfterMs ?? 0, Math.min(60_000, 2000 * 2 ** attempt) + Math.random() * 1000)));
   }
@@ -363,9 +374,14 @@ function addUsage(run: AgentRun, usage: unknown) {
 
 type Exec = (name: string, args: Record<string, unknown>) => Promise<{ text: string; submitted: boolean }>;
 
-/** cfg.onAttempt with the loop's turn and what the request sent added to every attempt. */
-function attemptHook(cfg: LoopConfig, run: AgentRun, request: () => ReceiptRequest): ((a: ProviderAttempt) => void) | undefined {
-  return cfg.onAttempt && (a => cfg.onAttempt!({ ...a, turn: run.turns, request: request() }));
+/** cfg.onAttempt with billed non-2xx usage accounting and the loop's turn and sent request attached to every attempt. */
+function attemptHook(cfg: LoopConfig, run: AgentRun, request: () => ReceiptRequest): (a: ProviderAttempt) => void {
+  return a => {
+    if (a.status === 'error' && hasPositiveUsage(a.response?.usage)) {
+      addUsage(run, a.response.usage);
+    }
+    cfg.onAttempt?.({ ...a, turn: run.turns, request: request() });
+  };
 }
 
 /** What an Anthropic or OpenAI request sent: the effort exactly as passed (these providers run the level they are sent) and the output limit. */
@@ -497,11 +513,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     const req = compatRequest(`${prov}:${cfg.model}`, messages, { effort: cfg.effort ?? 'high', maxOutputTokens: cfg.maxOutputTokens ?? 16_000, tools: currentTools(), toolChoice: 'auto', promptCacheKey });
     assertMetered(req);
     const s = Date.now();
-    const hook = attemptHook(cfg, run, () => req.sent);
-    const onAttempt = (a: ProviderAttempt) => {
-      if (a.status === 'error' && a.response?.usage && typeof a.response.usage === 'object' && !Array.isArray(a.response.usage)) addUsage(run, a.response.usage);
-      hook?.(a);
-    };
+    const onAttempt = attemptHook(cfg, run, () => req.sent);
     const res = parseCompatResponse(await postJson(fetchImpl, req.url, req.headers, req.body, onAttempt, req.provider).catch(e => {
       if (compatMayHaveBilled(e)) run.timed_out = true;
       throw e;

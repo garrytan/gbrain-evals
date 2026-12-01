@@ -515,7 +515,9 @@ if (import.meta.main) {
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv) ?? `${process.env.HOME}/.capy/work/gbrain@e8e1f66b8e5225b113cacd18931b627fca451bae`);
   const armIds = arg(argv, '--arms')?.split(',') ?? null;
   mkdirSync(dir, { recursive: true });
-  writeJson(join(dir, 'run.json'), { suite: suiteId, flags: BENCH_FLAGS, manifest_digest: committed.digest, gbrain: { root: gut.root.replace(REPO_ROOT + '/', ''), version: gut.version, overlay: gut.overlay ? { ref: gut.overlay.ref } : null }, smoke, scheduled: queries.map(q => q.id), target_tokens: TARGET_TOKENS, models: MODEL_CONFIG, not_supported: NOT_SUPPORTED.filter(n => n.suite === suiteId) });
+  if (phase !== 'score' || !existsSync(join(dir, 'run.json'))) {
+    writeJson(join(dir, 'run.json'), { suite: suiteId, flags: BENCH_FLAGS, manifest_digest: committed.digest, gbrain: { root: gut.root.replace(REPO_ROOT + '/', ''), version: gut.version, overlay: gut.overlay ? { ref: gut.overlay.ref } : null }, smoke, scheduled: queries.map(q => q.id), target_tokens: TARGET_TOKENS, models: MODEL_CONFIG, not_supported: NOT_SUPPORTED.filter(n => n.suite === suiteId) });
+  }
   const needsBench = phase !== 'score' || true;
   const bench = needsBench ? await startBench({ runner: `workload-${suiteId}-${phase}${smoke ? `-smoke${smoke}` : ''}`, budgetUsd: budget, outDir: dir, gut, stub }) : null;
   let code = 0;

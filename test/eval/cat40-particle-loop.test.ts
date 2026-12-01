@@ -406,13 +406,38 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
     }) as unknown as typeof fetch;
     const attempts: ProviderAttempt[] = [];
     const run = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: flaky, onAttempt: a => attempts.push(a) });
-    expect(run.stop).toBe('submitted');
-    expect(hit).toBe(2);
-    expect(run.usage).toEqual({ input: 800 + 800, output: 420 + 250, cache_read: 200 + 200, cache_write: 0, requests: 2 });
+    expect(run.stop).toBe('error');
+    expect(hit).toBe(1);
+    expect(run.usage).toEqual({ input: 800, output: 420, cache_read: 200, cache_write: 0, requests: 1 });
     expect(run.usd).toBeCloseTo(priceUsage('gemini-4-neon', run.usage), 12);
-    expect(attempts).toHaveLength(2);
+    expect(attempts).toHaveLength(1);
     const errRec = attemptReceipt('gemini-4-neon', attempts[0]!, { lane: 'test', role: 'reader', question_id: 'q-err', replicate: 0, attempt: 0 });
     expect(errRec.status).toBe('error');
     expect(errRec.usage).toEqual({ convention: 'openai-chat', input_total: 1000, input_uncached: 800, cache_read: 200, cache_write: 0, output_total: 420, reasoning: 400 });
+
+    let oaHits = 0;
+    const oaFlaky = (async () => {
+      oaHits++;
+      if (oaHits === 1) {
+        return new Response(JSON.stringify({
+          error: { message: 'overloaded after work' },
+          usage: { input_tokens: 500, output_tokens: 40, input_tokens_details: { cached_tokens: 100 } },
+        }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      return Response.json({
+        id: 'resp_ok',
+        model: 'gpt-6.2-sol',
+        status: 'completed',
+        output: [{ type: 'function_call', call_id: 'c1', name: 'submit_answer', arguments: '{"answer":"ok","sources":["a"],"notes":""}' }],
+        usage: { input_tokens: 600, output_tokens: 50, input_tokens_details: { cached_tokens: 100 } },
+      });
+    }) as unknown as typeof fetch;
+    const oaAttempts: ProviderAttempt[] = [];
+    const oaRun = await runAgent({ model: 'gpt-6.2-sol', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: oaFlaky, onAttempt: a => oaAttempts.push(a) });
+    expect(oaRun.stop).toBe('submitted');
+    expect(oaHits).toBe(2);
+    expect(oaAttempts).toHaveLength(2);
+    expect(oaRun.usage).toEqual({ input: 400 + 500, output: 40 + 50, cache_read: 100 + 100, cache_write: 0, requests: 2 });
+    expect(oaRun.usd).toBeCloseTo(priceUsage('gpt-6.2-sol', oaRun.usage), 12);
   });
 });

@@ -174,14 +174,15 @@ export function normalizeUsage(source: UsageSource, raw: unknown): NormalizedUsa
   const chat = u.prompt_tokens !== undefined || u.completion_tokens !== undefined;
   const responses = u.input_tokens !== undefined || u.output_tokens !== undefined;
   if (!chat && !responses) return null;
-  const total = num(chat ? u.prompt_tokens : u.input_tokens) ?? 0;
+  const promptTok = num(chat ? u.prompt_tokens : u.input_tokens);
+  const total = promptTok ?? 0;
   const inDetails = obj(chat ? u.prompt_tokens_details : u.input_tokens_details);
   const outDetails = obj(chat ? u.completion_tokens_details : u.output_tokens_details);
   const read = num(inDetails.cached_tokens) ?? 0;
   const write = num(inDetails.cache_write_tokens) ?? 0;
   const rawOut = num(chat ? u.completion_tokens : u.output_tokens) ?? 0;
   const totalTok = num(u.total_tokens);
-  const outputTotal = chat && totalTok !== null ? Math.max(rawOut, totalTok - total) : rawOut;
+  const outputTotal = chat && promptTok !== null && totalTok !== null ? Math.max(rawOut, totalTok - promptTok) : rawOut;
   const reasoning = num(outDetails.reasoning_tokens) ?? (chat && outputTotal > rawOut ? outputTotal - rawOut : null);
   return {
     convention: chat ? 'openai-chat' : 'openai-responses', input_total: total, input_uncached: Math.max(0, total - read - write), cache_read: read, cache_write: write,

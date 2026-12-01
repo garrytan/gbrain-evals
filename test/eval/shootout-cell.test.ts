@@ -192,32 +192,39 @@ describe('remote cell', () => {
     expect(ledgerStatus({ ledgerPath: join(out, 'lease.sqlite'), runId: 'remote-lease-1' }).run!.budget_usd).toBe(0.5);
   }, 30_000);
 
-  test('scrubs GEMINI_API_KEY and sets GEMINI_OPENAI_BASE_URL for standard cells, and deletes both keys when gemini_key_env is set', async () => {
-    const prevGem = process.env.GEMINI_API_KEY;
-    const prevBg1 = process.env.BG1_GEMINI_API_KEY;
+  test('scrubs all Gemini credential aliases and deletes BG1_GEMINI_API_KEY for standard cells, and deletes all four when gemini_key_env is set', async () => {
+    const saved = {
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+      GOOGLE_GENERATIVE_AI_API_KEY: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+      BG1_GEMINI_API_KEY: process.env.BG1_GEMINI_API_KEY,
+    };
     process.env.GEMINI_API_KEY = 'placeholder-real-gemini-key';
+    process.env.GOOGLE_API_KEY = 'placeholder-real-google-key';
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'placeholder-real-genai-key';
     process.env.BG1_GEMINI_API_KEY = 'placeholder-real-bg1-key';
     try {
       const outA = join(tmp, 'remote-gemini-std');
       const portA = await freePort(0);
       const codeA = await runRemote({
         lease_id: 'remote-gemini-std', lease_usd: 0.5, max_output_tokens: 64000, out: outA,
-        command: `if [ "$GEMINI_API_KEY" = dummy-key-the-proxy-replaces ]; then k=dummy; else k=NOT-DUMMY; fi; echo "$k $GEMINI_OPENAI_BASE_URL" > "$SHOOTOUT_OUT/seen.txt"`,
+        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} goog=${GOOGLE_API_KEY:-UNSET} genai=${GOOGLE_GENERATIVE_AI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET} url=${GEMINI_OPENAI_BASE_URL:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
       }, { port: portA });
       expect(codeA).toBe(0);
-      expect(readFileSync(join(outA, 'seen.txt'), 'utf8').trim()).toBe(`dummy http://127.0.0.1:${portA}/cell/gemini/v1beta/openai`);
+      expect(readFileSync(join(outA, 'seen.txt'), 'utf8').trim()).toBe(
+        `gem=dummy-key-the-proxy-replaces goog=dummy-key-the-proxy-replaces genai=dummy-key-the-proxy-replaces bg1=UNSET url=http://127.0.0.1:${portA}/cell/gemini/v1beta/openai`,
+      );
 
       const outB = join(tmp, 'remote-gemini-bg1');
       const portB = await freePort(0);
       const codeB = await runRemote({
         lease_id: 'remote-gemini-bg1', lease_usd: 0.5, max_output_tokens: 64000, out: outB, gemini_key_env: 'BG1_GEMINI_API_KEY',
-        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
+        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} goog=${GOOGLE_API_KEY:-UNSET} genai=${GOOGLE_GENERATIVE_AI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
       }, { port: portB });
       expect(codeB).toBe(0);
-      expect(readFileSync(join(outB, 'seen.txt'), 'utf8').trim()).toBe('gem=UNSET bg1=UNSET');
+      expect(readFileSync(join(outB, 'seen.txt'), 'utf8').trim()).toBe('gem=UNSET goog=UNSET genai=UNSET bg1=UNSET');
     } finally {
-      if (prevGem === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGem;
-      if (prevBg1 === undefined) delete process.env.BG1_GEMINI_API_KEY; else process.env.BG1_GEMINI_API_KEY = prevBg1;
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
     closeLedgers();
   }, 30_000);

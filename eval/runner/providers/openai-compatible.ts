@@ -424,8 +424,10 @@ export function compatConnectionLost(e: unknown): boolean {
  * metering proxies answer a particle request that failed this way 504, never the 502 a client sends again.
  */
 export function compatMayHaveBilled(e: unknown): boolean {
-  const status = (e as { status?: unknown } | null)?.status;
-  return compatTimedOut(e) || compatConnectionLost(e) || (typeof status === 'number' && status >= 200 && status < 300);
+  const err = e as { status?: unknown; usage?: unknown } | null;
+  const status = err?.status;
+  const hasBilledUsage = isObject(err?.usage) && Object.values(err.usage).some(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  return compatTimedOut(e) || compatConnectionLost(e) || (typeof status === 'number' && status >= 200 && status < 300) || hasBilledUsage;
 }
 
 /**
@@ -442,10 +444,10 @@ export class ParticleCreditExhausted extends BudgetExceededError {
 }
 
 /** The error to throw for a classified answer: the credit stop, a proxy's budget stop, or a CompatHttpError. */
-export function compatError(info: CompatErrorInfo): Error {
+export function compatError(info: CompatErrorInfo, usage: Record<string, unknown> | null = null): Error {
   if (info.kind === 'credit_exhausted') return new ParticleCreditExhausted(info.body, info.provider);
   if (info.kind === 'proxy_budget') return Object.assign(new BudgetExceededError(`budget: the metering proxy refused the ${info.provider} request (HTTP ${info.status}): ${info.body.slice(0, 300)}`), { status: info.status, body: info.body });
-  return new CompatHttpError(info);
+  return new CompatHttpError(info, usage);
 }
 
 /** A loopback host: a metering proxy slot or the keyless fake. */
@@ -482,7 +484,16 @@ export async function compatSend(req: CompatRequest, opts: { fetchImpl?: typeof 
   assertMetered(req);
   const res = await (opts.fetchImpl ?? fetch)(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: AbortSignal.timeout(opts.timeoutMs ?? 300_000), timeout: false } as RequestInit);
   const text = await res.text();
-  if (!res.ok) throw compatError(classifyCompatError(req.provider, res.status, text, res.headers));
+  if (!res.ok) {
+    let errUsage: Record<string, unknown> | null = null;
+    try {
+      const errJson: unknown = JSON.parse(text);
+      if (isObject(errJson) && isObject(errJson.usage)) errUsage = errJson.usage;
+    } catch {
+      errUsage = null;
+    }
+    throw compatError(classifyCompatError(req.provider, res.status, text, res.headers), errUsage);
+  }
   let json: unknown;
   try { json = JSON.parse(text); }
   catch { throw new CompatHttpError({ provider: req.provider, status: res.status, kind: 'server', retryable: false, retryAfterMs: null, body: `response body is not JSON: ${text.slice(0, 200)}` }); }

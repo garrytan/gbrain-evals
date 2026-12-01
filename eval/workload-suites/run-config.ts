@@ -89,9 +89,17 @@ export function modelRuleViolations(config: { fixed_reader: ModelRef; frontier_s
 export function recordedReaderProblem(dir: string): string | null {
   const path = join(dir, 'run.json');
   if (!existsSync(path)) return null;
-  const recorded = (JSON.parse(readFileSync(path, 'utf8')) as { models?: { fixed_reader?: { id?: string } } }).models?.fixed_reader?.id;
-  if (!recorded || recorded === MODEL_CONFIG.fixed_reader.id) return null;
-  return `${dir} was answered with fixed reader ${recorded}, and run-config.ts names ${MODEL_CONFIG.fixed_reader.id}; move the directory aside before a new run, or check out the commit that answered it to rescore or report it`;
+  const models = (JSON.parse(readFileSync(path, 'utf8')) as { models?: { fixed_reader?: { id?: string }; frontier_sweep?: Array<{ id?: string }> } }).models;
+  const fixed = models?.fixed_reader?.id;
+  if (fixed && fixed !== MODEL_CONFIG.fixed_reader.id) {
+    return `${dir} was answered with fixed reader ${fixed}, and run-config.ts names ${MODEL_CONFIG.fixed_reader.id}; move the directory aside before a new run, or check out the commit that answered it to rescore or report it`;
+  }
+  const recordedSweep = models?.frontier_sweep?.map(m => m.id).filter((id): id is string => typeof id === 'string');
+  const currentSweep = MODEL_CONFIG.frontier_sweep.map(m => m.id);
+  if (recordedSweep && recordedSweep.length > 0 && (recordedSweep.length !== currentSweep.length || recordedSweep.some((id, i) => id !== currentSweep[i]))) {
+    return `${dir} was configured with frontier_sweep [${recordedSweep.join(', ')}], and run-config.ts names [${currentSweep.join(', ')}]; move the directory aside before a new run, or check out the commit that answered it to rescore or report it`;
+  }
+  return null;
 }
 
 /** One measured configuration of a system on a suite. */

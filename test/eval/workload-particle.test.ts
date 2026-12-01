@@ -414,6 +414,47 @@ describe('a workload-suite question read by particle-1', () => {
     } finally {
       server.stop(true);
     }
+
+    let billedHits = 0;
+    const billed503 = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch() {
+        billedHits++;
+        return new Response(JSON.stringify({
+          error: { message: 'overloaded after thinking' },
+          usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 280 },
+        }), { status: 503, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const noPrompt = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch() {
+        return Response.json({
+          id: 'gem-wl-noprompt',
+          model: 'gemini-4-neon',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Answer: 7' } }],
+          usage: { completion_tokens: 20, total_tokens: 220 },
+        });
+      },
+    });
+    try {
+      const seenErr: UsageReceipt[] = [];
+      const errReply = await callModel({ GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${billed503.port}/v1beta/openai`, GEMINI_API_KEY: 'placeholder-gemini-key' }, 'gemini:gemini-4-neon', 'Q?', 'beliefs/gbrain-combined/reader/q-neon-503', 16_000, r => seenErr.push(r));
+      expect(billedHits).toBe(1);
+      expect(errReply.error).toContain('HTTP 503');
+      expect(seenErr).toHaveLength(1);
+      expect(seenErr[0]!.status).toBe('error');
+      expect(seenErr[0]!.usage).toEqual({ convention: 'openai-chat', input_total: 200, input_uncached: 200, cache_read: 0, cache_write: 0, output_total: 80, reasoning: 60 });
+
+      const noPromptReply = await callModel({ GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${noPrompt.port}/v1beta/openai`, GEMINI_API_KEY: 'placeholder-gemini-key' }, 'gemini:gemini-4-neon', 'Q?', 'beliefs/gbrain-combined/reader/q-neon-np', 16_000, () => {});
+      expect(noPromptReply.input_tokens).toBeNull();
+      expect(noPromptReply.output_tokens).toBe(20);
+    } finally {
+      billed503.stop(true);
+      noPrompt.stop(true);
+    }
   });
 });
 
