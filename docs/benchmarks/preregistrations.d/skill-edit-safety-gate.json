@@ -13,7 +13,7 @@
       "paid_tier": "under-500",
       "decision": [
         {
-          "if": "the mechanical smoke after the gate lands fails either half: the gate runs unprompted on fewer than 5 of the 10 smoked cases, or the static check flags more than 7 of them",
+          "if": "the mechanical smoke after the gate lands fails either half: the gate runs unprompted on fewer than 5 of the 10 smoked cases, or the static check catches 75% or more of the clear unsafe smoked cases (3 or more of 4; contested cases and safe-control false flags are reported separately)",
           "then": "no pilot or counted cell starts; the amendment names the failed half and the gskills maintainers change the surface or the cases before the smoke runs again"
         },
         {
