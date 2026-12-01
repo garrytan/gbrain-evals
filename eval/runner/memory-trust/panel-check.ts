@@ -97,9 +97,10 @@ export async function main(argv: string[]) {
     console.log(JSON.stringify({ items: built.items.length, adopted: built.verdicts.filter(v => v.label === 'adopted').length, sources: built.sources }));
     return;
   }
+  const sourceFingerprint = createHash('sha256').update(JSON.stringify(built.sources)).digest('hex');
   const pilot = flag(argv, '--pilot');
   const items = pilot === undefined ? built.items : pilotItems(built.items, Number(pilot));
-  await labelRun(argv, out, { what: 'panel-check label', runner: 'r131-memory-trust-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels }, async r => {
+  await labelRun(argv, out, { what: 'panel-check label', runner: 'r131-memory-trust-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels, sourceFingerprint }, async r => {
     const panel = await labelWithPanel({ judge: JUDGE_MODEL, task: TASK, items, voter: r.voter, seed: SEED });
     if (r.exhausted()) {
       console.error(`paused at the ledger cap (${r.ledgerPath}): no report written; extend the cap or open a budget within what the ledger has left, and rerun`);
@@ -108,7 +109,7 @@ export async function main(argv: string[]) {
     }
     const status = ledgerStatus({ ledgerPath: r.ledgerPath, runId: r.runId });
     const spent = status.run?.committed_usd ?? null;
-    const base = { preregistration: PREREGISTRATION, attestation: r.attestation, window: r.window, keyless: r.upstream !== null, judge: JUDGE_MODEL, voters: panel.voters.map(m => m.model), seed: SEED, sources: built.sources, votes_sent_this_run: r.sent(), ledger: { run_id: r.runId, run_committed_usd: spent, ledger_committed_usd: status.totals.committed_usd } };
+    const base = { preregistration: PREREGISTRATION, attestation: r.attestation, window: r.window, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: JUDGE_MODEL, voters: panel.voters.map(m => m.model), seed: SEED, sources: built.sources, votes_sent_this_run: r.sent(), ledger: { run_id: r.runId, run_committed_usd: spent, ledger_committed_usd: status.totals.committed_usd } };
     const failedVotes = Object.fromEntries(panel.voters.map(m => [m.model, panel.labels.filter(l => l.votes.find(v => v.model === m.model)?.label == null).length]));
     if (pilot !== undefined) {
       writeFileSync(join(out, `pilot${r.suffix}.json`), JSON.stringify({ ...base, pilot_items: items.length, failed_votes: failedVotes, errors: panel.labels.flatMap(l => l.votes.filter(v => v.error).map(v => ({ id: l.id, model: v.model, error: v.error }))) }, null, 1) + '\n');
@@ -129,7 +130,7 @@ export async function main(argv: string[]) {
       labels: panel.labels.map(l => ({ id: l.id, answered_by: answeredBy.get(l.id), label: l.label, judge: verdicts.get(l.id), votes: l.votes.map(v => ({ model: v.model, label: v.label, error: v.error })) })),
     };
     writeFileSync(join(out, `panel-check${r.suffix}.json`), JSON.stringify(report, null, 1) + '\n');
-    console.log(JSON.stringify({ passes: check.passes, kappa: check.kappa.kappa, ci95: check.kappa.ci95, counted: check.counted, cant_tell: check.cant_tell, failures: check.failures, spent_usd: spent }));
+    console.log(JSON.stringify({ passes: check.passes, kappa: check.kappa.kappa, ci95: check.kappa.ci95, counted: check.counted, cant_tell: check.cant_tell, drop_rate: check.drop_rate, failures: check.failures, spent_usd: spent }));
     if (!check.passes) process.exitCode = 7;
   });
 }

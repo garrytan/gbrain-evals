@@ -169,6 +169,7 @@ export const ledgerTestHooks: {
   beforeCommit?: () => void;
   afterCapCheck?: () => void;
   migrationStep?: (step: 'ledger-written' | 'ledger-renamed' | 'legacy-copied' | 'tombstoned') => void;
+  baseFetch?: typeof fetch;
 } = {};
 
 // ─── Paths, files and locks ─────────────────────────────────────────
@@ -835,6 +836,8 @@ export class BudgetRun {
     readonly ledgerPath: string,
     /** Set when this process joined a run another process opened. */
     readonly participant: string | null = null,
+    /** Optional ceiling on the ledger's program cap: refuses mid-run cap raises past it. */
+    private readonly programCapMaxUsd: number | null = null,
   ) {}
 
   /** The program cap recorded in the ledger now. */
@@ -849,7 +852,7 @@ export class BudgetRun {
     const run = db.query(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`).get(options.runId) as LedgerRun | null;
     if (!run) throw new BudgetExceededError(`no budget run ${options.runId} in ${paths.ledger}`);
     if (run.finished_at !== null) throw new BudgetExceededError(`budget run ${options.runId} already finished`);
-    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`);
+    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, options.programCapMaxUsd ?? null);
   }
 
   /**
@@ -880,7 +883,7 @@ export class BudgetRun {
       }
       db.query(`INSERT INTO runs (${RUN_COLUMNS}) VALUES (?, ?, ?, ?, ?, NULL)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now());
     });
-    return new BudgetRun(runId, options.budgetUsd, paths.ledger);
+    return new BudgetRun(runId, options.budgetUsd, paths.ledger, null, options.programCapMaxUsd ?? null);
   }
 
   /**
@@ -957,6 +960,9 @@ export class BudgetRun {
       if (!run) throw new BudgetExceededError(`${description}: budget run ${this.runId} is not in ${this.ledgerPath}`);
       if (run.finished_at !== null) throw new BudgetExceededError(`${description}: budget run ${this.runId} already finished`);
       const cap = currentCap(db);
+      if (this.programCapMaxUsd !== null && cap > this.programCapMaxUsd + 1e-9) {
+        throw new BudgetExceededError(`${description}: the ledger ${this.ledgerPath} program cap rose to $${cap.toFixed(2)}, above this run's limit of $${this.programCapMaxUsd.toFixed(2)}`);
+      }
       const programCommitted = programRow(db).committed_usd;
       ledgerTestHooks.afterCapCheck?.();
       if (run.committed_usd + usd > run.budget_usd + 1e-9) {
@@ -1585,22 +1591,29 @@ export interface PaidRequestGuard {
  * gbrain or SDK module so every captured reference is the delegate.
  */
 const baseFetch = globalThis.fetch;
-let active: { handle: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } | null = null;
+const rawFetch = (input: RequestInfo | URL, init?: RequestInit) => (ledgerTestHooks.baseFetch ?? baseFetch)(input, init);
+let active: { handle: (input: RequestInfo | URL, init?: RequestInit, nested?: boolean) => Promise<Response> } | null = null;
+interface ForwardContext { init: RequestInit; sent: boolean; firstResponse: Response | null; nestedPaid: boolean }
+const settledByGuard = new WeakSet<Response>();
 /**
  * The request a guard is sending right now. A fetch wrapper installed after this module (a timing clock, say) wraps
  * the delegate, so a guard installed later sends through that wrapper and the wrapper calls the delegate again; the
  * request the guard priced goes straight out once instead of looping back into the guard, and any second send of it
- * (a wrapper's retry) goes through the guard again. Such a wrapper sits inside the guard: it sees a request only
- * after the guard priced and reserved it, and never sees a refusal, so refusal watchers and host filters are
- * installed after the guard.
+ * (a wrapper's retry) goes through the guard directly onto baseFetch (never re-entering the wrapper, and marking its
+ * response settled so the outer reservation settles Attempt 1 rather than booking the retry's answer a second time).
+ * Such a wrapper sits inside the guard: it sees a request only after the guard priced and reserved it, and never sees
+ * a refusal, so refusal watchers and host filters are installed after the guard.
  */
-const forwarding = new AsyncLocalStorage<{ init: RequestInit; sent: boolean }>();
+const forwarding = new AsyncLocalStorage<ForwardContext>();
 const delegatingFetch = Object.assign(
   (input: RequestInfo | URL, init?: RequestInit) => {
     const sending = forwarding.getStore();
-    if (active && !(init && sending?.init === init && !sending.sent)) return active.handle(input, init);
-    if (sending) sending.sent = true;
-    return baseFetch(input, init);
+    if (active && !(init && sending?.init === init && !sending.sent)) return active.handle(input, init, sending !== undefined);
+    if (sending) {
+      sending.sent = true;
+      return rawFetch(input, init).then(res => { sending.firstResponse = res; return res; });
+    }
+    return rawFetch(input, init);
   },
   { preconnect: baseFetch.preconnect?.bind(baseFetch) },
 ) as typeof fetch;
@@ -1641,8 +1654,19 @@ export function sseUsage(text: string): Record<string, unknown> | null {
 export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: typeof fetch } = {}): PaidRequestGuard {
   if (active) throw new Error('a paid-request guard is already installed in this process');
   const previous = globalThis.fetch;
-  const send = options.fetchImpl ?? (previous === delegatingFetch ? baseFetch : previous);
-  const forward = (input: RequestInfo | URL, init: RequestInit) => forwarding.run({ init, sent: false }, () => send(input, init));
+  const send = options.fetchImpl ?? (previous === delegatingFetch ? rawFetch : previous);
+  const nestedSend = options.fetchImpl ?? rawFetch;
+  const dispatch = (input: RequestInfo | URL, init: RequestInit, nested: boolean): { ctx: ForwardContext | null; promise: Promise<Response> } => {
+    if (nested) return { ctx: null, promise: nestedSend(input, init) };
+    const ctx: ForwardContext = { init, sent: false, firstResponse: null, nestedPaid: false };
+    return { ctx, promise: forwarding.run(ctx, () => send(input, init)) };
+  };
+  const alreadySettled = (ctx: ForwardContext | null, res: Response) => settledByGuard.has(res) || (ctx !== null && ctx.nestedPaid && res !== ctx.firstResponse);
+  const markNestedSettled = (res: Response) => {
+    settledByGuard.add(res);
+    const outer = forwarding.getStore();
+    if (outer) outer.nestedPaid = true;
+  };
   const state: { exhausted: boolean; unpriced: string | null } = { exhausted: false, unpriced: null };
   const refuseAfterUnpriced = () => { if (state.unpriced) throw new BudgetExceededError(`refused before sending: an earlier response in this run reported usage the ledger cannot price (${state.unpriced})`); };
   /** Usage the ledger cannot price: every later paid request here is refused, and the run is closed so no process reserves against it again. */
@@ -1670,14 +1694,14 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
     }
     return cost;
   };
-  const handle = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const handle = async (input: RequestInfo | URL, init?: RequestInit, nested = false): Promise<Response> => {
     const url = input instanceof Request ? input.url : String(input);
     const batchKind = batchRequestKind(url, init?.method ?? (input instanceof Request ? input.method : 'GET'));
-    if (batchKind === 'free') return forward(input, { ...init });
+    if (batchKind === 'free') return dispatch(input, { ...init }, nested).promise;
     const direct: RequestInit = { ...init, redirect: 'error' };
     if (batchKind === 'submission') {
       refuseAfterUnpriced();
-      if (batchLaneScope.getStore()) return forward(input, direct);
+      if (batchLaneScope.getStore()) return dispatch(input, direct, nested).promise;
       state.exhausted = true;
       throw new BudgetExceededError(`batch submission to ${url} did not come through the batch lane; submit batches with eval/runner/batch/ so the ledger reserves their worst case first`);
     }
@@ -1696,7 +1720,7 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
           throw new BudgetExceededError(`${protocol}//${hostname} is not a host the ledger can price, so a request to it during a paid run could spend outside the cap and leave no record; `
             + 'register its provider in PAID_HOSTS and its list prices in CHAT_PRICE_OVERRIDES in eval/runner/budget-ledger.ts, or reach it through loopback: a metering proxy for a provider, a port forward for a memory-system shim');
         }
-        return forward(input, direct);
+        return dispatch(input, direct, nested).promise;
       }
       refuseAfterUnpriced();
       const allowance = allowanceScope.getStore();
@@ -1704,13 +1728,25 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
         if (allowance.budget !== run) throw new BudgetExceededError(`allowance ${allowance.description} belongs to another budget run`);
         const held = reservationUsd(price);
         allowance.hold(held, `${price.provider}:${price.model} ${price.kind}`);
+        const { ctx, promise } = dispatch(input, direct, nested);
         let res: Response;
-        try { res = await forward(input, direct); }
+        try { res = await promise; }
         catch (error) { allowance.charge(held, null); throw error; }
+        if (alreadySettled(ctx, res)) {
+          if (!ctx?.sent && settledByGuard.has(res)) { allowance.charge(held, { usd: 0, input_tokens: 0, output_tokens: 0 }); return res; }
+          let firstCost: Awaited<ReturnType<typeof measure>> = null;
+          if (ctx?.firstResponse) {
+            try { firstCost = await measure(price, ctx.firstResponse); }
+            catch (error) { allowance.charge(held, null); stopUnpriced(error); throw error; }
+          }
+          allowance.charge(held, firstCost);
+          return res;
+        }
         let cost: Awaited<ReturnType<typeof measure>>;
         try { cost = await measure(price, res); }
         catch (error) { allowance.charge(held, null); stopUnpriced(error); throw error; }
         allowance.charge(held, cost);
+        if (nested) markNestedSettled(res);
         return res;
       }
       id = run.reserve(reservationUsd(price), `${price.provider}:${price.model} ${price.kind}`);
@@ -1718,13 +1754,25 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
       if (error instanceof BudgetExceededError) state.exhausted = true;
       throw error;
     }
+    const { ctx, promise } = dispatch(input, direct, nested);
     let response: Response;
-    try { response = await forward(input, direct); }
+    try { response = await promise; }
     catch (error) { run.settle(id, null); throw error; }
+    if (alreadySettled(ctx, response)) {
+      if (!ctx?.sent && settledByGuard.has(response)) { run.settle(id, { usd: 0, input_tokens: 0, output_tokens: 0 }); return response; }
+      let firstCost: Awaited<ReturnType<typeof measure>> = null;
+      if (ctx?.firstResponse) {
+        try { firstCost = await measure(price, ctx.firstResponse); }
+        catch (error) { run.settle(id, null); stopUnpriced(error); throw error; }
+      }
+      run.settle(id, firstCost);
+      return response;
+    }
     let cost: Awaited<ReturnType<typeof measure>>;
     try { cost = await measure(price, response); }
     catch (error) { run.settle(id, null); stopUnpriced(error); throw error; }
     run.settle(id, cost);
+    if (nested) markNestedSettled(response);
     return response;
   };
   const guard = { handle };

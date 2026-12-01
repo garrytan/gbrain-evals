@@ -3,8 +3,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  BudgetExceededError, BudgetRun, budgetOptionsFrom, CHAT_PRICE_OVERRIDES, chatPrice, closeLedgers, closeRun, HARNESS_CHAT_PRICES, initLedger, installPaidRequestGuard, ledgerStatus,
-  ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, startPaidRun, UnpricedUsageError, usageCost, verifyLedger,
+  BudgetExceededError, BudgetRun, budgetOptionsFrom, CHAT_PRICE_OVERRIDES, chatPrice, closeLedgers, closeRun, HARNESS_CHAT_PRICES, initLedger, installPaidRequestGuard, ledgerStatus, ledgerTestHooks,
+  ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, setProgramCap, startPaidRun, UnpricedUsageError, usageCost, verifyLedger,
 } from '../../eval/runner/budget-ledger.ts';
 import { rowCost } from '../../eval/runner/batch/ledger.ts';
 import Anthropic from '@anthropic-ai/sdk';
@@ -482,24 +482,72 @@ describe('a fetch wrapper installed before the guard', () => {
     expect(side).toBeInstanceOf(BudgetExceededError);
   });
 
-  test('a second send of the same request through the wrapper, such as a retry, goes through the guard again', async () => {
+  test('a retry through a pre-installed wrapper goes through the guard without recursing into the wrapper or booking one answer twice (GST-4348)', async () => {
     const path = ledgerPath();
-    let hits = 0;
-    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => (++hits === 1 ? new Response('busy', { status: 503 }) : Response.json({ ok: true })) });
+    let baseCalls = 0;
+    let wrapperCalls = 0;
+    let retryUnpricedErr: unknown = null;
     const prev = globalThis.fetch;
-    const inits: unknown[] = [];
+    ledgerTestHooks.baseFetch = (async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.startsWith('https://api.anthropic.com/')) throw new Error(`unexpected URL in test: ${url}`);
+      baseCalls++;
+      if (baseCalls === 1) return new Response('busy', { status: 503 });
+      return Response.json({ id: 'm1', usage: { input_tokens: 100, output_tokens: 10 } });
+    }) as typeof fetch;
     globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      inits.push(init);
+      wrapperCalls++;
+      const first = await prev(input, init);
+      if (first.status === 503) {
+        retryUnpricedErr = await prev('https://unpriced.example/v1/x', { method: 'POST', body: '{}' }).then(() => 'sent', (e: unknown) => e);
+        return prev(input, init);
+      }
+      return first;
+    }, { preconnect: prev.preconnect }) as typeof fetch;
+    const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path });
+    const guard = installPaidRequestGuard(run);
+    try {
+      const res = await send('https://api.anthropic.com/v1/messages', anthropicBody);
+      expect(await res.json()).toEqual({ id: 'm1', usage: { input_tokens: 100, output_tokens: 10 } });
+    } finally { guard.uninstall(); globalThis.fetch = prev; ledgerTestHooks.baseFetch = undefined; }
+    expect(wrapperCalls).toBe(1);
+    expect(baseCalls).toBe(2);
+    expect(retryUnpricedErr).toBeInstanceOf(BudgetExceededError);
+    const entries = read(path).entries;
+    expect(entries.map(e => e.status)).toEqual(['charged-reservation', 'reconciled']);
+    expect(entries.map(e => e.input_tokens)).toEqual([null, 100]);
+  });
+
+  test('a pre-installed single-retry wrapper stops after two 503s instead of recursing until the run cap (GST-4348)', async () => {
+    const path = ledgerPath();
+    let baseCalls = 0;
+    let wrapperCalls = 0;
+    const prev = globalThis.fetch;
+    ledgerTestHooks.baseFetch = (async () => { baseCalls++; return new Response('busy', { status: 503 }); }) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      wrapperCalls++;
       const first = await prev(input, init);
       return first.status === 503 ? prev(input, init) : first;
     }, { preconnect: prev.preconnect }) as typeof fetch;
     const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: path });
     const guard = installPaidRequestGuard(run);
-    try { expect(await (await fetch(`http://127.0.0.1:${server.port}/v1/x`)).json()).toEqual({ ok: true }); }
-    finally { guard.uninstall(); globalThis.fetch = prev; server.stop(true); }
-    expect(hits).toBe(2);
-    expect(inits).toHaveLength(2);
-    expect(inits[1]).not.toBe(inits[0]);
+    try {
+      const res = await send('https://api.anthropic.com/v1/messages', anthropicBody);
+      expect(res.status).toBe(503);
+    } finally { guard.uninstall(); globalThis.fetch = prev; ledgerTestHooks.baseFetch = undefined; }
+    expect(wrapperCalls).toBe(1);
+    expect(baseCalls).toBe(2);
+    expect(read(path).entries.map(e => e.status)).toEqual(['charged-reservation', 'charged-reservation']);
+  });
+
+  test('BudgetRun.open with programCapMaxUsd refuses any mid-run ledger cap raise above the pinned cap (GST-4348)', () => {
+    const path = freshPath();
+    initLedger({ ledgerPath: path, programCapUsd: 100 });
+    const run = BudgetRun.open({ runner: 'test', budgetUsd: 10, programCapUsd: 100, programCapMaxUsd: 100, ledgerPath: path });
+    const first = run.reserve(1, 'ok');
+    run.settle(first, { usd: 0.5, input_tokens: 10, output_tokens: 5 });
+    setProgramCap({ ledgerPath: path, programCapUsd: 500, reason: 'test mid-run cap raise' });
+    expect(() => run.reserve(1, 'after-raise')).toThrow(/program cap rose/i);
   });
 });
 

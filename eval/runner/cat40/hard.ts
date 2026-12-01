@@ -21,7 +21,7 @@ import { renderDoc } from '../../generators/model-ladder-gen.ts';
 import { RECORDED, HARD_SEEDS, isHardWorld, type HardTask, type HardWorld, type HardStopKind } from '../../generators/hard/schema.ts';
 import { hardWorldProblems } from '../../generators/hard/validate.ts';
 import { generateHardWorld, hardWorldDigest } from '../../generators/model-ladder-hard.ts';
-import { generateSealedWorld } from '../../generators/hard-sealed/generate.ts';
+import { generateSealedWorld, LONG_PAGE_MIN_CHARS } from '../../generators/hard-sealed/generate.ts';
 
 // ─── Stop codes ─────────────────────────────────────────────────────
 
@@ -108,6 +108,8 @@ export const HARD_WORLD_GENERATORS: Record<string, (seed: number, knobs: HardWor
   'model-ladder-hard-v2': (seed, knobs, scale) => generateHardWorld(seed, knobs, { scale }),
   'hard-sealed': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale),
   'hard-sealed-v2': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale),
+  'hard-sealed-long': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars: LONG_PAGE_MIN_CHARS }),
+  'hard-sealed-v2-long': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars: LONG_PAGE_MIN_CHARS }),
 };
 
 /** Validate a Hard world and check it against its generator. */

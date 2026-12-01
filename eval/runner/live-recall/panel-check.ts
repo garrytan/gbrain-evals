@@ -6,9 +6,12 @@
  *       --budget-usd <n> (--paid-window <unit> --window-cap-usd <n> | --keyless-upstream <loopback url>) [--pilot <n>]
  *
  * It runs on the machine that holds the run, because the questions, gold answers and answers come from private
- * notes. From the run's records it draws, seeded, 50 answered claude-opus-5-5 episodes and 50 answered particle-1
- * episodes that Astra judged `ok` after the answer, and has the R131 panel less Astra's family (Gemini 4 Neon, Gemini 4
- * Carbon and Claude Opus 5.5) label each blind: correct or not, against the gold answer and its required facts. A voter
+ * notes. From the run's records it draws, seeded, 60 answered claude-opus-5-5 episodes and 60 answered particle-1
+ * episodes that Astra judged `ok` after the answer (oversampled from 100 so a handful of `cant_tell` ties still clears
+ * PANEL_MIN_LABELS = 100 under R138 family-weighted voting), and has the R131 panel less Astra's family (Gemini 4 Neon,
+ * Gemini 4 Carbon and Claude Opus 5.5) label each blind: correct or not, against the gold answer and its required facts.
+ * On paid runs it verifies `--run` matches the counted phase 2 scorecard before opening the ledger or sending any vote.
+ * A voter
  * sees the question, the gold answer and the answer with every page slug and bracketed citation replaced, and no page
  * text. The labelling runs through stats/panel-run.ts (paid window, ledger, lock, vote log).
  *
@@ -32,10 +35,11 @@ import { loadRecords, paths, readRun, runTasksOf } from './tasks.ts';
 
 const ROOT = resolve(import.meta.dir, '../../..');
 export const PREREGISTRATION = 'docs/benchmarks/2026-11-30-r131-live-recall-panel-check-preregistration.md';
+export const COUNTED_SCORECARD = 'docs/benchmarks/2026-11-09-live-recall-phase2/scorecard.json';
 export const JUDGE = 'gpt-6-astra';
 export const PANEL_JUDGE = 'openai:gpt-6-astra';
 export const MODELS = ['claude-opus-5-5', 'particle-1'] as const;
-export const PER_MODEL = 50;
+export const PER_MODEL = 60;
 export const SEED = 4259;
 export const MIN_PER_CLASS = 10;
 
@@ -93,6 +97,57 @@ export function drawItems(dir: string): Drawn {
   return { items, verdicts, eligible };
 }
 
+/** SHA-256 fingerprint of a live-recall source run directory's run.json and records.local.jsonl. */
+export function fingerprintSourceRun(dir: string): string {
+  const p = paths(dir);
+  const h = createHash('sha256');
+  h.update('run.json\0').update(readFileSync(p.run)).update('\0');
+  h.update('records.local.jsonl\0').update(readFileSync(p.records)).update('\0');
+  return h.digest('hex');
+}
+
+interface Phase2Scorecard {
+  run: { runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown };
+  tasks: { sha_prefix: string; kept_at_run: number };
+  cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number } } }>>>;
+}
+
+/**
+ * Verifies `--run` is the counted live-recall phase 2 run named in the published scorecard: identity hashes, task
+ * prefix and kept task count, non-control non-labeller mode, and eligible answered-and-judged episode counts per model.
+ */
+export function verifyCountedPhase2Run(dir: string, drawn: Pick<Drawn, 'eligible'>, scorecardPath = join(ROOT, COUNTED_SCORECARD)): void {
+  const run = readRun(dir);
+  const sc = JSON.parse(readFileSync(scorecardPath, 'utf8')) as Phase2Scorecard;
+  const id = (run.identity ?? {}) as Record<string, unknown>;
+  const problems: string[] = [];
+  if (id.control !== false) problems.push(`identity.control is ${JSON.stringify(id.control)}, expected false`);
+  if (id.labellers !== null) problems.push(`identity.labellers is ${JSON.stringify(id.labellers)}, expected null`);
+  for (const field of ['runner_commit', 'harness_digest', 'gbrain_loaded_commit', 'tool_defs_digest'] as const) {
+    if (id[field] !== sc.run[field]) problems.push(`identity.${field} is ${JSON.stringify(id[field])}, expected ${JSON.stringify(sc.run[field])}`);
+  }
+  if (typeof run.tasks_sha256 !== 'string' || !run.tasks_sha256.startsWith(sc.tasks.sha_prefix)) {
+    problems.push(`tasks_sha256 ${JSON.stringify(run.tasks_sha256)} does not match counted prefix ${sc.tasks.sha_prefix}`);
+  }
+  if (!Array.isArray(run.kept_ids) || run.kept_ids.length !== sc.tasks.kept_at_run) {
+    problems.push(`kept_ids has ${Array.isArray(run.kept_ids) ? run.kept_ids.length : 'invalid'} tasks, expected ${sc.tasks.kept_at_run}`);
+  }
+  const expectedEligible: Record<string, number> = {};
+  for (const form of ['paraphrase', 'exact']) {
+    for (const arm of Object.values(sc.cells[form] ?? {})) {
+      for (const [model, cell] of Object.entries(arm)) {
+        expectedEligible[model] = (expectedEligible[model] ?? 0) + (cell.counted - cell.rates.no_answer.k);
+      }
+    }
+  }
+  for (const model of MODELS) {
+    if (drawn.eligible[model] !== expectedEligible[model]) {
+      problems.push(`eligible[${model}] is ${drawn.eligible[model]}, expected ${expectedEligible[model]}`);
+    }
+  }
+  if (problems.length) throw new Error(`--run (${dir}) does not match the counted live recall phase 2 scorecard (${COUNTED_SCORECARD}): ${problems.join('; ')}`);
+}
+
 /** Summed numeric usage fields per voter, from the vote log. */
 function usageByVoter(path: string): Record<string, Record<string, number>> {
   const out: Record<string, Record<string, number>> = {};
@@ -115,9 +170,13 @@ export async function main(argv: string[]) {
   mkdirSync(out, { recursive: true, mode: 0o700 });
   chmodSync(out, 0o700);
   const drawn = drawItems(dir);
+  const sourceFingerprint = fingerprintSourceRun(dir);
   const pilot = flag(argv, '--pilot');
   const items = pilot === undefined ? drawn.items : pilotItems(drawn.items, Number(pilot));
-  await labelRun(argv, out, { what: 'live recall panel-check label', runner: 'r131-live-recall-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels }, async r => {
+  await labelRun(argv, out, {
+    what: 'live recall panel-check label', runner: 'r131-live-recall-panel', preregistration: PREREGISTRATION, root: ROOT, labels: TASK.labels,
+    sourceFingerprint, verifySource: ({ upstream }) => { if (upstream === null) verifyCountedPhase2Run(dir, drawn); },
+  }, async r => {
     local(join(out, `items${r.suffix}.local.json`), drawn.items);
     const panel = await labelWithPanel({ judge: PANEL_JUDGE, task: TASK, items, voter: r.voter, seed: SEED });
     if (r.exhausted()) {
@@ -128,7 +187,7 @@ export async function main(argv: string[]) {
     const status = ledgerStatus({ ledgerPath: r.ledgerPath, runId: r.runId });
     const failedVotes = Object.fromEntries(panel.voters.map(m => [m.model, panel.labels.filter(l => l.votes.find(v => v.model === m.model)?.label == null).length]));
     const base = {
-      preregistration: PREREGISTRATION, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, judge: PANEL_JUDGE, voters: panel.voters.map(m => m.model), seed: SEED,
+      preregistration: PREREGISTRATION, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: PANEL_JUDGE, voters: panel.voters.map(m => m.model), seed: SEED,
       eligible: drawn.eligible, items: items.length, failed_votes: failedVotes, votes_sent_this_run: r.sent(),
       usage: usageByVoter(join(out, r.upstream === null ? 'votes.jsonl' : 'votes.keyless.jsonl')),
     };
