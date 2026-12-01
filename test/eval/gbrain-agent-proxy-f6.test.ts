@@ -23,7 +23,7 @@ import { runCell } from '../../eval/runner/q1/cell.ts';
 import { buildBN10Manifest, NEON, OPUS, PARTICLE, SOL } from '../../eval/runner/q1/cells/bn10.ts';
 import { pinnedJudgeRouteCaps, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../../eval/runner/shootout-cell.ts';
-import { assertUnderProxy, containedProxiedFetch, GBRAIN_DEFAULT_QUERY_TOKEN_BUDGET } from '../../eval/runner/systems/gbrain-agent.ts';
+import { assertUnderProxy, containedProxiedFetch, GBRAIN_DEFAULT_QUERY_TOKEN_BUDGET, GbrainAgentSystem, renderConversationTranscript } from '../../eval/runner/systems/gbrain-agent.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const tmp = mkdtempSync(join(tmpdir(), 'gbrain-agent-proxy-f6-'));
@@ -309,6 +309,42 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
       closeRun(ledgerPath, lease.runId);
     }
   }, 120_000);
+});
+
+describe('imessage-slack transcript rendering for long multi-line BEAM sessions', () => {
+  test('parses 100% of long multi-line assistant turns without tripping bold-name-no-time 5% density floor', async () => {
+    const longReply = Array.from({ length: 80 }, (_, i) => `Line ${i + 1}: detailed step-by-step explanation of the plan.`).join('\n');
+    const session = {
+      source_id: 'beam-long-turn-1',
+      turns: [
+        { role: 'user' as const, speaker: 'User', content: 'Walk me through the training plan and note that I adopted Biscuit.' },
+        { role: 'assistant' as const, speaker: 'Assistant', content: longReply },
+      ],
+    };
+    const rendered = renderConversationTranscript(session, '2024-03-15T14:30:00Z');
+    expect(rendered).toContain('**User** (2024-03-15 2:30 PM): Walk me through');
+    expect(rendered).toContain('**Assistant** (2024-03-15 2:30 PM): Line 1:');
+    const sys = new GbrainAgentSystem({
+      workDir: join(tmp, 'long-turn-f6'),
+      embed: 'hash',
+      f6: true,
+      extractCapUsd: 1,
+      extractor: async () => [{ fact: 'User adopted Biscuit', kind: 'preference', entity: 'User', valid_from: new Date('2024-03-15T14:30:00Z') }],
+    });
+    try {
+      await sys.reset('ns-long');
+      await sys.ingestSession('ns-long', session, '2024-03-15T14:30:00Z');
+      const fin = await sys.finishIngest('ns-long');
+      expect(fin.ready).toBe(true);
+      const build = fin.raw?.f6_build as { ok: boolean; problems: string[]; totals: { pages_processed: number; facts_inserted: number } };
+      expect(build.ok).toBe(true);
+      expect(build.problems).toEqual([]);
+      expect(build.totals.pages_processed).toBe(1);
+      expect(build.totals.facts_inserted).toBeGreaterThanOrEqual(1);
+    } finally {
+      await sys.close();
+    }
+  }, 60_000);
 });
 
 describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {

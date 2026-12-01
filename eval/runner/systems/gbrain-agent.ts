@@ -80,6 +80,39 @@ export const AGENT_ARM_PARITY = {
 /** Keyless mode only: no reranker, since hash vectors stand in for the provider (the keyless convention of budgeted-delivery/c8k-product.ts). */
 const KEYLESS_SETTINGS: Readonly<Record<string, string>> = Object.freeze({ 'search.reranker.enabled': 'false' });
 const F6_POSTURE: Readonly<Record<string, string>> = Object.freeze({ 'facts.default_visibility': 'world' });
+const TRANSCRIPT_ANCHOR_RE = /^\*\*.+?\*\*\s*\(/;
+const TRANSCRIPT_DATE_HEADING_RE = /^#{1,3}\s+\d{4}-\d{2}-\d{2}/;
+
+function formatAnchorUtc(d: Date): string {
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const da = String(d.getUTCDate()).padStart(2, '0');
+  const h24 = d.getUTCHours();
+  const h12 = h24 % 12 || 12;
+  const mi = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${y}-${mo}-${da} ${h12}:${mi} ${h24 >= 12 ? 'PM' : 'AM'}`;
+}
+
+/**
+ * Renders a session in gbrain's native `imessage-slack` transcript format (`**Speaker** (YYYY-MM-DD h:mm AM): text`),
+ * matching `eval/systems/gbrain-defaults/shim.py`. Inline-dated anchors enable `score_continuations_as_body` in
+ * gbrain's conversation parser so long multi-line assistant turns never fall below `bold-name-no-time`'s 5% floor.
+ */
+export function renderConversationTranscript(s: SessionInput, eventTime: string | null): string {
+  const parsed = eventTime ? new Date(eventTime) : null;
+  if (!parsed || Number.isNaN(parsed.getTime())) {
+    return renderSessionPage({ id: s.source_id, date: eventTime ?? undefined, turns: s.turns.map(t => ({ speaker: t.speaker, content: t.content })) }, { as: 'conversation' });
+  }
+  const stamp = formatAnchorUtc(parsed);
+  const isoDate = parsed.toISOString().slice(0, 10);
+  const blocks = s.turns.map(t => {
+    const cleanSpeaker = String(t.speaker ?? '').replace(/[*():\n]/g, ' ').trim() || (t.role === 'user' ? 'User' : 'Assistant');
+    const escaped = String(t.content).split('\n').map(ln => (TRANSCRIPT_ANCHOR_RE.test(ln) || TRANSCRIPT_DATE_HEADING_RE.test(ln)) ? `\\${ln}` : ln);
+    const [head = '', ...rest] = escaped;
+    return [`**${cleanSpeaker}** (${stamp}): ${head}`, ...rest].join('\n');
+  });
+  return ['---', 'type: conversation', `title: Conversation ${stamp}`, `date: ${isoDate}`, '---', '', blocks.join('\n\n') + '\n'].join('\n');
+}
 const F6_DEFAULT_EXTRACT_PASSES = 3;
 const SAFETY_FILTER_REASONS = new Set(['content_filter', 'refusal']);
 const FAILED_PAGE_REASON = /extraction failed \(([a-z_]+)\)/;
@@ -456,7 +489,7 @@ export class GbrainAgentSystem implements AnsweringSystem {
     const m = await this.modules();
     this.syncGateway(m, 'gbrain-defaults');
     const slug = slugOf(s.source_id);
-    const page = renderSessionPage({ id: s.source_id, date: event_time ?? undefined, turns: s.turns.map(t => ({ speaker: t.speaker, content: t.content })) }, { as: 'conversation' });
+    const page = renderConversationTranscript(s, event_time);
     const res = await m.importFromContent(engine, slug, page, {});
     slugs.set(slug, s.source_id);
     return res?.embedding_deferred
