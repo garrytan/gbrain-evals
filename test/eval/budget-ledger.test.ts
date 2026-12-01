@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BudgetExceededError, BudgetRun, budgetOptionsFrom, CHAT_PRICE_OVERRIDES, chatPrice, closeLedgers, closeRun, HARNESS_CHAT_PRICES, initLedger, installPaidRequestGuard, ledgerStatus, ledgerTestHooks,
-  ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, setProgramCap, startPaidRun, UnpricedUsageError, usageCost, verifyLedger,
+  ledgerPaths, ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, setProgramCap, setRunBudget, startPaidRun, UnpricedUsageError, usageCost, verifyLedger,
 } from '../../eval/runner/budget-ledger.ts';
 import { rowCost } from '../../eval/runner/batch/ledger.ts';
 import Anthropic from '@anthropic-ai/sdk';
@@ -551,6 +551,28 @@ describe('a fetch wrapper installed before the guard', () => {
     expect(() => opener.reserve(1, 'after-raise-opener')).toThrow(/program cap rose/i);
     expect(() => worker.reserve(1, 'after-raise-worker')).toThrow(/program cap rose/i);
     expect(() => BudgetRun.join({ runId: opener.runId, ledgerPath: path })).toThrow(/above this campaign's limit/i);
+    // An approved campaign raise (setProgramCap + setRunBudget) raises the run's ceiling so later joins work, while still rejecting another unapproved cap raise.
+    setRunBudget({ ledgerPath: path, runId: opener.runId, budgetUsd: 500 });
+    const raisedWorker = BudgetRun.join({ runId: opener.runId, ledgerPath: path, programCapMaxUsd: 500 });
+    const afterRaise = raisedWorker.reserve(1, 'after-approved-raise');
+    raisedWorker.settle(afterRaise, { usd: 0.25, input_tokens: 5, output_tokens: 2 });
+    setProgramCap({ ledgerPath: path, programCapUsd: 900, reason: 'second unapproved raise' });
+    expect(() => raisedWorker.reserve(1, 'after-second-raise')).toThrow(/program cap rose/i);
+  });
+
+  test('a pre-existing SQLite ledger without program_cap_max_usd upgrades idempotently on connect and joins open runs', async () => {
+    const { Database } = await import('bun:sqlite');
+    const path = freshPath();
+    initLedger({ ledgerPath: path, programCapUsd: 100 });
+    const run = BudgetRun.open({ runner: 'test', budgetUsd: 10, ledgerPath: path });
+    closeLedgers();
+    const db = new Database(ledgerPaths(path).ledger);
+    db.exec('ALTER TABLE runs DROP COLUMN program_cap_max_usd');
+    db.close();
+    const joined = BudgetRun.join({ runId: run.runId, ledgerPath: path });
+    const id = joined.reserve(1, 'after-upgrade');
+    joined.settle(id, { usd: 0.1, input_tokens: 4, output_tokens: 2 });
+    expect(verifyLedger(path).ok).toBe(true);
   });
 
   test('a pre-installed wrapper throwing synchronously settles the reservation or allowance instead of leaking reserved (GST-4348)', async () => {

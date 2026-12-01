@@ -343,7 +343,10 @@ function connect(ledger: string): Conn {
   try {
     checkFormat(db, ledger);
     const runCols = db.query('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
-    if (!runCols.some(c => c.name === 'program_cap_max_usd')) db.exec('ALTER TABLE runs ADD COLUMN program_cap_max_usd REAL');
+    if (!runCols.some(c => c.name === 'program_cap_max_usd')) {
+      try { db.exec('ALTER TABLE runs ADD COLUMN program_cap_max_usd REAL'); }
+      catch (error) { if (!/duplicate column name/i.test((error as Error).message)) throw error; }
+    }
   } catch (error) { db.close(); throw error; }
   const conn = { db, dev: st.dev, ino: st.ino };
   conns.set(ledger, conn);
@@ -568,7 +571,8 @@ export function setRunBudget(options: { ledgerPath: string; runId: string; budge
     if (!run) throw new BudgetExceededError(`no run ${options.runId} in ${paths.ledger}`);
     if (options.budgetUsd < run.budget_usd) throw new BudgetExceededError(`refusing to lower run ${options.runId} from $${run.budget_usd.toFixed(2)} to $${options.budgetUsd.toFixed(2)}`);
     if (options.budgetUsd > currentCap(db) + 1e-9) throw new BudgetExceededError(`run budget $${options.budgetUsd.toFixed(2)} is above the program cap $${currentCap(db).toFixed(2)}; raise the cap first`);
-    db.query('UPDATE runs SET budget_usd = ? WHERE run_id = ?').run(options.budgetUsd, options.runId);
+    db.query('UPDATE runs SET budget_usd = ?, program_cap_max_usd = CASE WHEN program_cap_max_usd IS NOT NULL AND program_cap_max_usd < ? THEN ? ELSE program_cap_max_usd END WHERE run_id = ?')
+      .run(options.budgetUsd, options.budgetUsd, options.budgetUsd, options.runId);
     return { run_id: options.runId, budget_usd: options.budgetUsd, previous_budget_usd: run.budget_usd };
   });
 }
