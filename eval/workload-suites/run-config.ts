@@ -18,7 +18,7 @@ import { FRONTIER_READERS, SMOKE_ONLY_READERS } from '../runner/systems/baseline
 import { sha256 } from './common.ts';
 import type { SuiteBundle, SuiteId } from './types.ts';
 
-export interface ModelRef { id: string; family: 'sonnet' | 'opus' | 'gpt' | 'fable' | 'particle' }
+export interface ModelRef { id: string; family: 'sonnet' | 'opus' | 'gpt' | 'gemini' | 'fable' | 'particle' }
 
 /** The providers bench-infra.ts `callModel` sends reader and judge calls to: Anthropic, OpenAI and every COMPAT_PROVIDERS row. */
 export const ROUTED_PROVIDERS: readonly string[] = ['anthropic', 'openai', ...Object.keys(COMPAT_PROVIDERS)];
@@ -29,11 +29,12 @@ export const workloadModelsNotRun = (routed: readonly string[] = ROUTED_PROVIDER
 
 export const MODEL_CONFIG = {
   status: 'placeholder: confirm newest models and freeze in the preregistration before any paid cell',
-  checked: '2026-11-02',
+  checked: '2026-12-01',
   fixed_reader: { id: 'anthropic:claude-opus-5-5', family: 'opus' } as ModelRef,
   frontier_sweep: [
     { id: 'anthropic:claude-opus-5-5', family: 'opus' },
     { id: 'openai:gpt-6.2-sol', family: 'gpt' },
+    { id: 'gemini:gemini-4-neon', family: 'gemini' },
     { id: 'particle:particle-1', family: 'particle' },
   ] as ModelRef[],
   /** Readers allowed only in a labeled smoke run (`bench.ts --smoke N --models ...`), never in a counted cell: Fable (CLAUDE.md). */

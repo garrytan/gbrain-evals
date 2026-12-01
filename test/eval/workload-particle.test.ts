@@ -455,8 +455,9 @@ describe('the existing reader routes', () => {
     expect(fakeLines().length - before).toBe(1);
   });
 
-  test('the reader output limit: particle-1 gets its 16,000-token floor, OpenAI 4,000, Anthropic the shared 400', () => {
+  test('the reader output limit: particle-1 and gemini-4-neon get their 16,000-token floor, OpenAI 4,000, Anthropic the shared 400', () => {
     expect(maxTokensFor('particle:particle-1')).toBe(16_000);
+    expect(maxTokensFor('gemini:gemini-4-neon')).toBe(16_000);
     expect(maxTokensFor('openai:gpt-6.1-sol')).toBe(4000);
     expect(maxTokensFor('anthropic:claude-sonnet-5-5')).toBe(MODEL_CONFIG.reader.max_output_tokens);
   });
@@ -467,7 +468,7 @@ describe('the run config', () => {
     expect(MODEL_CONFIG.frontier_sweep).toContainEqual({ id: 'particle:particle-1', family: 'particle' });
     expect(modelRuleViolations()).toEqual([]);
     expect(modelRuleViolations({ ...MODEL_CONFIG, judge: { id: 'particle:particle-1', family: 'particle' } })).toEqual(['particle:particle-1 never judges a counted cell']);
-    expect(ROUTED_PROVIDERS).toEqual(['anthropic', 'openai', 'particle']);
+    expect(ROUTED_PROVIDERS).toEqual(['anthropic', 'openai', 'particle', 'gemini']);
     expect(MODEL_CONFIG.models_not_run).toEqual([]);
     expect(workloadModelsNotRun(['anthropic', 'openai'])).toEqual([{ model: 'particle:particle-1', reason: 'workload-suites has no particle: route' }]);
     const out = mkdtempSync(join(tmpdir(), 'wl-check-')); dirs.push(out);

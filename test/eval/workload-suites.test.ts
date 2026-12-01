@@ -199,7 +199,9 @@ describe('schema, model rule and frontier subset', () => {
     const old = { ...MODEL_CONFIG, fixed_reader: { id: 'anthropic:claude-sonnet-4-6', family: 'sonnet' as const } };
     expect(modelRuleViolations(old).join(' ')).toContain('claude-sonnet-4-6');
     expect(modelRuleViolations(old)).toContain('the fixed reader must be the newest frontier Opus');
-    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual(['anthropic:claude-opus-5-5', 'openai:gpt-6.2-sol', 'particle:particle-1']);
+    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual(['anthropic:claude-opus-5-5', 'openai:gpt-6.2-sol', 'gemini:gemini-4-neon', 'particle:particle-1']);
+    const withoutNeon = MODEL_CONFIG.frontier_sweep.filter(m => m.id !== 'gemini:gemini-4-neon');
+    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: withoutNeon })).toEqual(['frontier sweep has no gemini:gemini-4-neon, one of the newest frontier readers (FRONTIER_READERS)']);
   });
 
   test('the counted sweep reads with the newest frontier GPT, gpt-6.2-sol; gpt-6-astra is only an alternate reader, and a sweep without gpt-6.2-sol is flagged', () => {

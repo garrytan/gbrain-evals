@@ -24,7 +24,7 @@ import { assertNoSealedIds } from './sealed-guard.ts';
 
 export const SCORECARD_SCHEMA = 'sota-scorecard/1';
 export const MARGIN = 3.5;
-export const READERS = ['claude-opus-5-5', 'gpt-6.2-sol', 'particle-1'] as const;
+export const READERS = ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'] as const;
 export const RS1_FROZEN_READERS = ['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1'] as const;
 const REPO = resolve(import.meta.dir, '../../..');
 
@@ -51,7 +51,7 @@ export function status(d: Interval | null, margin = MARGIN): Status {
 }
 
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(x => b.includes(x)) && b.every(x => a.includes(x)) && new Set(a).size === a.length && new Set(b).size === b.length;
-const rosterFor = (row: ScoreRow) => (row.benchmark === 'beam-rs1' ? { readers: RS1_FROZEN_READERS, name: "RS1's frozen readers" } : { readers: READERS, name: 'the three under test' });
+const rosterFor = (row: ScoreRow) => (row.benchmark === 'beam-rs1' ? { readers: RS1_FROZEN_READERS, name: "RS1's frozen readers" } : { readers: READERS, name: 'the four under test' });
 
 /** A row's status, whether this month calls it, and its change since last month's row for the same benchmark and leader. */
 export function scoreRow(row: ScoreRow, o: { quarterCall: string | null; previous: readonly ScoreRow[] }): ScoredRow {

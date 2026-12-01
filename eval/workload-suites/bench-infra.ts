@@ -172,7 +172,7 @@ export async function callModel(env: Record<string, string>, modelId: string, pr
     usage: o.usage ? normalizeUsage(usageSourceOf(modelId), o.usage) : null, usage_raw: o.usage && typeof o.usage === 'object' ? o.usage as Record<string, unknown> : null, delivered: null,
     ...(o.request ? { request: o.request, response_meta: o.response_meta ?? responseMeta(null) } : {}),
   }));
-  if (Object.hasOwn(COMPAT_PROVIDERS, provider)) return callCompat(modelId, prompt, tag, maxTokens, env, fail, note, deadlineMs);
+  if (Object.hasOwn(COMPAT_PROVIDERS, provider) && Object.hasOwn(COMPAT_PROVIDERS[provider].models, model)) return callCompat(modelId, prompt, tag, maxTokens, env, fail, note, deadlineMs);
   if (provider !== 'anthropic' && provider !== 'openai') return fail(`unsupported reader provider ${provider}`);
   for (let attempt = 0; ; attempt++) {
     let res: Response;

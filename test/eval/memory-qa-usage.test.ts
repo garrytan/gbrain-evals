@@ -79,6 +79,10 @@ describe('provider conventions', () => {
     expect(usageSourceOf('claude-opus-5-5')).toBe('anthropic');
     expect(usageSourceOf('anthropic:claude-haiku-5-5')).toBe('anthropic');
     expect(usageSourceOf('gpt-6.1-sol')).toBe('openai');
+    expect(usageSourceOf('gemini-4-neon')).toBe('openai');
+    expect(usageSourceOf('gemini:gemini-4-neon')).toBe('openai');
+    expect(normalizeUsage('openai', { prompt_tokens: 200, completion_tokens: 20, total_tokens: 280 }))
+      .toEqual({ convention: 'openai-chat', input_total: 200, input_uncached: 200, cache_read: 0, cache_write: 0, output_total: 80, reasoning: 60 });
     expect(() => usageSourceOf('voyage:rerank-2.5')).toThrow('no usage convention');
   });
 });
