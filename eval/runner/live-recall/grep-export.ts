@@ -462,9 +462,10 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
     rootReal = realpathSync(opts.exportDir);
   }
 
-  const [visibility, remoteBody, quarantine, ingest, eligibilitySql, markdownMod] = await Promise.all([
+  const [visibility, remoteBody, fenceOverlay, quarantine, ingest, eligibilitySql, markdownMod] = await Promise.all([
     importGbrain<any>(opts.gut, 'src/core/search/private-visibility.ts'),
     importGbrain<any>(opts.gut, 'src/core/remote-body.ts').catch(() => null),
+    importGbrain<any>(opts.gut, 'src/core/eligibility/fence-overlay.ts').catch(() => null),
     importGbrain<any>(opts.gut, 'src/core/quarantine.ts').catch(() => null),
     importGbrain<any>(opts.gut, 'src/core/page-body/ingest.ts').catch(() => null),
     importGbrain<any>(opts.gut, 'src/core/eligibility/sql.ts').catch(() => null),
@@ -472,6 +473,13 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
   ]);
   if (typeof visibility?.privatePagesFilterFragment !== 'function') {
     throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain lacks privatePagesFilterFragment');
+  }
+  if (
+    typeof opts.engine?.readFenceOverlayRows === 'function' &&
+    typeof fenceOverlay?.loadFenceChunkOverlay !== 'function' &&
+    typeof fenceOverlay?.heldRowsForCaller !== 'function'
+  ) {
+    throw new LiveRecallAbort('LR_PRIVACY_RELAXED', 'loaded gbrain lacks fence-overlay heldRowsForCaller/loadFenceChunkOverlay');
   }
 
   // Fail closed on relaxed remote privacy or disabled privacy aliases before reading any page row.
@@ -560,7 +568,28 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
         }
 
         if (typeof remoteBody?.sanitizeRemoteBody === 'function') {
-          const sanitizeOpts = { includeWithdrawn: true, keepMaterializedMarkers: false };
+          let omitRows: ReadonlySet<number> | undefined;
+          if (typeof opts.engine?.readFenceOverlayRows === 'function') {
+            if (typeof fenceOverlay?.loadFenceChunkOverlay === 'function') {
+              const overlay = await runUnbound(() =>
+                fenceOverlay.loadFenceChunkOverlay(
+                  opts.engine,
+                  { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
+                  { hideHeld: true },
+                ),
+              );
+              omitRows = overlay?.omit;
+            } else if (typeof fenceOverlay?.heldRowsForCaller === 'function') {
+              omitRows = await runUnbound(() =>
+                fenceOverlay.heldRowsForCaller(
+                  opts.engine,
+                  true,
+                  { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
+                ),
+              );
+            }
+          }
+          const sanitizeOpts = { includeWithdrawn: true, keepMaterializedMarkers: false, ...(omitRows ? { omitRows } : {}) };
           compiledTruth = remoteBody.sanitizeRemoteBody(compiledTruth, sanitizeOpts);
           timeline = remoteBody.sanitizeRemoteBody(timeline, sanitizeOpts);
         }

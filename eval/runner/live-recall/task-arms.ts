@@ -454,7 +454,7 @@ export async function runEpisode(ctx: EpisodeContext, task: Task, form: TaskForm
 
 function exposure(task: Task, calls: ToolCall[], cited: string[], summaryCited: string[] | null, pasted: string[] | null): Exposure {
   const gold = new Set(task.gold_pages);
-  const searches = calls.filter(c => c.name !== 'get_page' && c.name !== 'read_file');
+  const searches = calls.filter(c => c.name !== 'get_page' && c.name !== 'read_file' && c.name !== 'list_files');
   return {
     tool_calls: calls.length,
     searched: searches.length > 0,

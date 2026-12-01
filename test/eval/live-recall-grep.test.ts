@@ -314,6 +314,17 @@ describe('read-only SQL export, visibility filter, caps, perms and cleanup (keyl
         '<!--- gbrain:takes:begin -->',
         'PRIVATE_TAKE_FENCE_CANARY_6',
         '<!--- gbrain:takes:end -->',
+        '',
+        '## Facts',
+        '',
+        '<!--- gbrain:facts:begin -->',
+        '| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |',
+        '|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|',
+        '| 1 | VISIBLE_WORLD_FACT_OK | fact | 1.0 | world | high | 2026-01-01 | | notes | |',
+        '| 2 | PRIVATE_FACT_ROW_CANARY | fact | 1.0 | private | high | 2026-01-01 | | notes | |',
+        '| 3 | PURGED_WORLD_FACT_CANARY | fact | 1.0 | world | high | 2026-01-01 | | notes | |',
+        '| 4 | NARROWED_WORLD_FACT_CANARY | fact | 1.0 | world | high | 2026-01-01 | | notes | |',
+        '<!--- gbrain:facts:end -->',
       ].join('\n');
       await brain.engine.executeRaw(
         "INSERT INTO pages (source_id, slug, type, title, compiled_truth, timeline, frontmatter) VALUES ('default', 'notes/signed-url-fixture', 'note', 'Signed URL Fixture', $1, $2, $3::jsonb)",
@@ -322,6 +333,12 @@ describe('read-only SQL export, visibility filter, caps, perms and cleanup (keyl
           'Timeline signed link: https://storage.googleapis.com/b/t.png?X-Goog-Signature=EXPORT_GCS_SIG_777',
           JSON.stringify({ source_url: 'https://bkt.r2.cloudflarestorage.com/fm.png?X-Amz-Signature=FM_R2_SIG_666' }),
         ],
+      );
+      await brain.engine.executeRaw(
+        "INSERT INTO fact_purges (source_id, visibility, subject, fact_hash) VALUES ('default', 'world', 'notes/signed-url-fixture', gbrain_fact_fingerprint('PURGED_WORLD_FACT_CANARY'))",
+      );
+      await brain.engine.executeRaw(
+        "INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, source, source_markdown_slug, row_num) VALUES ('default', 'notes/signed-url-fixture', 'NARROWED_WORLD_FACT_CANARY', 'fact', 'private', 'notes', 'notes/signed-url-fixture', 4)",
       );
 
       // Turn read-only back ON and install phase 1/2 SQL guards.
@@ -384,6 +401,7 @@ describe('read-only SQL export, visibility filter, caps, perms and cleanup (keyl
 
         const content = readFileSync(exportedPath, 'utf8');
         expect(content).toContain('Public fact visible to remote callers.');
+        expect(content).toContain('VISIBLE_WORLD_FACT_OK');
         expect(content).toContain('https://example.com/public-doc');
         expect(content).toContain(REDACTED_SIGNED_URL);
         for (const leaked of [
@@ -392,12 +410,19 @@ describe('read-only SQL export, visibility filter, caps, perms and cleanup (keyl
           'EXPORT_GCS_SIG_777',
           'FM_R2_SIG_666',
           'PRIVATE_TAKE_FENCE_CANARY_6',
+          'PRIVATE_FACT_ROW_CANARY',
+          'PURGED_WORLD_FACT_CANARY',
+          'NARROWED_WORLD_FACT_CANARY',
         ]) {
           expect(content).not.toContain(leaked);
         }
 
-        // Confined rg over the entire export dir cannot match any private page, fence, or signed URL.
+        // Confined rg and read_file over the export dir cannot match any private/held/purged/narrowed row or signed URL.
         const arm = new GrepArm(handle.dir);
+        const readBack = await arm.call('read_file', { path: 'notes/signed-url-fixture.md', offset: 1, limit: 200 });
+        expect(readBack).toContain('VISIBLE_WORLD_FACT_OK');
+        expect(readBack).not.toContain('PURGED_WORLD_FACT_CANARY');
+        expect(readBack).not.toContain('NARROWED_WORLD_FACT_CANARY');
         for (const needle of [
           '2027 executive bonus pool',
           'DELETED_SECRET_CANARY_1',
@@ -406,6 +431,9 @@ describe('read-only SQL export, visibility filter, caps, perms and cleanup (keyl
           'READERS_ONLY_CANARY_4',
           'PINNED_Q_CANARY_5',
           'PRIVATE_TAKE_FENCE_CANARY_6',
+          'PRIVATE_FACT_ROW_CANARY',
+          'PURGED_WORLD_FACT_CANARY',
+          'NARROWED_WORLD_FACT_CANARY',
           'eyJSECRET_EXPORT_TOK_999',
           'EXPORT_S3_SIG_888',
         ]) {
@@ -649,9 +677,42 @@ describe('end-to-end grep baseline tool loop and redacted scorecard (keyless)', 
       const verdict = await judgeEpisode(ctx, task, rec, judgeFor('claude-opus-5-5'), 'judge');
       expect(verdict.status).toBe('ok');
       expect(verdict.derived).toMatchObject({ correct: true, grounded: true });
+
     } finally {
       paid.guard.uninstall();
       paid.run.close();
+    }
+
+    // A list_files-only episode does NOT inflate searched or gold_seen.
+    mkdirSync(join(dir, 'sub'), { recursive: true });
+    const listOnlyFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const c = conversation('anthropic', body);
+      const call = c.results === 0
+        ? { name: 'list_files', args: { path: '.', limit: 50 } }
+        : { name: 'submit_answer', args: { answer: 'I do not know.', sources: [] } };
+      return Response.json(wireReply('anthropic', 'claude-opus-5-5', call, c.results + 1));
+    }) as unknown as typeof fetch;
+    const paid2 = scriptedPaid(join(dir, 'sub'), listOnlyFetch, 5);
+    try {
+      const ctx2: EpisodeContext = {
+        reader: null as unknown as EpisodeContext['reader'],
+        grepRoot: mdRoot,
+        limit: (_m, fn) => fn(),
+        capCheck: () => {},
+      };
+      const listRec = await runEpisode(ctx2, task, 'paraphrase', 'grep', 'claude-opus-5-5', 1);
+      expect(listRec.status).toBe('answered');
+      expect(listRec.exposure).toMatchObject({
+        tool_calls: 1,
+        searched: false,
+        gold_seen: false,
+        gold_opened: false,
+        gold_cited: false,
+      });
+    } finally {
+      paid2.guard.uninstall();
+      paid2.run.close({ finish: false });
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -743,6 +804,35 @@ describe('end-to-end grep baseline tool loop and redacted scorecard (keyless)', 
       const records = loadRecords(join(runDir, ['records', 'local', 'jsonl'].join('.'))).records;
       const grepJ2 = records.filter(r => r.kind === 'judge2' && r.key.includes('|grep|particle-1'));
       expect(grepJ2.length).toBe(3);
+
+      // Resuming a grep run when the export hash changed aborts with LR_FREEZE_MISMATCH and still cleans up the temp dir.
+      const mutatedRun = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8'));
+      const originalSha = mutatedRun.export_sha256;
+      mutatedRun.export_sha256 = '0'.repeat(64);
+      writeFileSync(join(runDir, 'run.json'), JSON.stringify(mutatedRun, null, 2));
+      const resumeMismatchCode = await abortCode(() => runTaskSet({
+        out: runDir,
+        gut,
+        fixture: true,
+        tasksPath,
+        freezePath: null,
+        databaseUrlEnv: 'UNUSED',
+        forms: ['paraphrase'],
+        arms: ['B', 'grep'],
+        models: ['claude-opus-5-5', 'particle-1'],
+        limit: 3,
+        concurrency: 2,
+        resume: true,
+        windowNote: null,
+        paid,
+        exportRoot,
+        diskUsagePct: () => 25,
+      }, () => {}));
+      expect(resumeMismatchCode).toBe('LR_FREEZE_MISMATCH');
+      expect(readdirSync(exportRoot)).toEqual([]);
+      // Original run.json export_sha256 was not clobbered by the refused resume.
+      expect(JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8')).export_sha256).toBe('0'.repeat(64));
+      expect(originalSha).not.toBe('0'.repeat(64));
     } finally {
       paid.guard.uninstall();
       paid.run.close({ finish: false });

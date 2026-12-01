@@ -90,7 +90,7 @@ export const SECOND_JUDGE_ARMS: readonly TaskArm[] = ['B', 'C', 'D', 'grep'];
  */
 const RESUME_IDENTITY = [
   'harness_digest', 'gbrain_loaded_version', 'gbrain_loaded_commit', 'schema_version', 'barrier', 'source_id', 'search_mode', 'reranker_enabled', 'reranker_model', 'embedding_model',
-  'crag_escalation', 'crag_think', 'result_cache', 'tool_defs_digest', 'models', 'arms', 'forms', 'kept_ids', 'judges', 'labellers', 'label_effort',
+  'crag_escalation', 'crag_think', 'result_cache', 'tool_defs_digest', 'export_sha256', 'models', 'arms', 'forms', 'kept_ids', 'judges', 'labellers', 'label_effort',
 ] as const;
 const AUDIT_ROWS = 30;
 const KEY_ENV = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', particle: 'PARTICLE_API_KEY' } as const;
@@ -756,7 +756,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
       truncation_waivers: waivers,
     };
     if (previous) {
-      const was: Record<string, unknown> = { ...previous.identity, kept_ids: previous.kept_ids, source_id: previous.source_id }, now: Record<string, unknown> = { ...run.identity, kept_ids: run.kept_ids, source_id: run.source_id };
+      const was: Record<string, unknown> = { ...previous.identity, kept_ids: previous.kept_ids, source_id: previous.source_id, export_sha256: previous.export_sha256 }, now: Record<string, unknown> = { ...run.identity, kept_ids: run.kept_ids, source_id: run.source_id, export_sha256: run.export_sha256 };
       const norm = (v: unknown) => JSON.stringify(Array.isArray(v) ? [...v].sort() : v);
       const changed = RESUME_IDENTITY.filter(k => !(o.judgeCheck && k === 'kept_ids') && norm(was[k]) !== norm(now[k]));
       if (changed.length) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resume differs from the first session in ' + changed.join(', '));
