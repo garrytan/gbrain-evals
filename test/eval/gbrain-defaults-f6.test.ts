@@ -374,3 +374,21 @@ describe('idle upkeep switch (GBRAIN_IDLE_UPKEEP=off, RS1 cells)', () => {
     expect(r.error.message).toContain('GBRAIN_IDLE_UPKEEP');
   });
 });
+
+describe('F6 fact rows in retrieve()', () => {
+  test('rows missing both fact_id and id receive distinct rank-based ids instead of colliding on fact:None', () => {
+    const body = `
+f = Fake()
+f.record["retrieval_policies"]["vendor-default"] = {"settings": {}}
+f.activate = lambda ns: None
+f.query_on_surface = lambda args: (
+    [{"result_type": "fact", "chunk_text": "first fact"}, {"result_type": "fact", "chunk_text": "second fact"}],
+    {"retrieval": {"returned_count": 2, "crag": {"confidence": "weak", "reason": "weak_semantic_top"}}},
+    [], 5, args, []
+)
+f.fact_source = lambda fid, row, index: None
+result = [it["id"] for it in f.retrieve("ns-a", "q?", None, {"mode": "vendor-default", "settings": {}})["items"]]
+`;
+    expect(f6(body).ok).toEqual(['fact:rank-1', 'fact:rank-2']);
+  });
+});

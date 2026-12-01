@@ -12,26 +12,30 @@ calibrated against people in the [2026-11-29 human-labelled judge check](2026-11
 All 3,600 verdicts, counted F6 records and offline recount scripts are in
 [`2026-12-01-cost-speed-frontier-rejudge/`](2026-12-01-cost-speed-frontier-rejudge/).
 
-- **We learned that turning on `GBRAIN_F6=1` conversation fact extraction lifts `gbrain` by +20.5 points on
-  `claude-opus-5-5` (73.5% to 94.0%) and +22.5 points on `particle-1` (70.5% to 93.0%) while adding only $0.12 a
-  month to a heavy user's system bill.** On a heavy month (2,000 messages saved, 300 questions asked, AWS m7i server),
-  `gbrain-defaults-f6` cuts cost per correct answer from $0.39 to **$0.31** ($0.30 to $0.32) with `claude-opus-5-5`
-  — matching `ext-extract-first` ($0.30, 97.0%) and beating `ext-memory-bank` ($0.33, 95.5%) — and from $0.35 to
-  **$0.27** ($0.26 to $0.28) with `particle-1`, tying `ext-memory-bank` ($0.27, 93.0%) and beating
+- **We learned that moving from shipped `gbrain v0.60.776.0` defaults to `gbrain v0.60.791.0` with `GBRAIN_F6=1`
+  conversation fact extraction and Arm P `search.query_facts_block` 8,000-token packed reads lifts accuracy by +20.5
+  points on `claude-opus-5-5` (73.5% to 94.0%) and +22.5 points on `particle-1` (70.5% to 93.0%) while adding $0.12 a
+  month to a heavy user's system bill.** Because the new row updates the build, the retrieval block and the F6 flag
+  together with no same-build no-F6 control, that gain belongs to the combined configuration rather than the flag alone.
+  On a heavy month (2,000 messages saved, 300 questions asked, AWS m7i server), `gbrain-defaults-f6` cuts cost per
+  correct answer from $0.39 to **$0.31** ($0.30 to $0.32) with `claude-opus-5-5` — close to `ext-extract-first`
+  ($0.30, 97.0%) and slightly below `ext-memory-bank` ($0.33, 95.5%) on marginal bootstrap intervals — and from $0.35
+  to **$0.27** ($0.26 to $0.28) with `particle-1`, matching `ext-memory-bank` ($0.27, 93.0%) and lower than
   `ext-extract-first` ($0.32, 83.5%). Write-to-queryable speed stays 1.3 s at the median and 1.8 s at p95 (210 of 210
   probes found), versus 2.1 min / 8.7 min for `ext-extract-first` and 17.8 s / 24.4 s for `ext-memory-bank`. You
-  should turn on `GBRAIN_F6=1` with `search.query_facts_block` whenever an agent answers changing-fact queries over
-  chat history.
-- **We learned that every remaining miss separating `gbrain-defaults-f6` from `ext-extract-first` and
-  `ext-memory-bank` comes from post-build writes that never ran fact extraction.** In `gbrain v0.60.791.0`,
-  `GBRAIN_F6=1` runs fact extraction once as a batch build (`gbrain_f6_build`) after bulk import rather than on each
-  incremental session write. On the 177 questions whose gold sessions were in the extracted bulk import,
-  `gbrain-defaults-f6` scores **97.2%** (172/177) on `claude-opus-5-5` and **96.6%** (171/177) on `particle-1` —
-  ahead of `ext-extract-first` (96.6% Opus, 85.9% `particle-1`) and `ext-memory-bank` (94.9% Opus, 92.1%
-  `particle-1`). On the 23 questions whose gold sessions arrived in the 21 held-back post-build writes,
-  `gbrain-defaults-f6` drops back to pre-F6 accuracy (**69.6%** Opus, 16/23; **65.2%** `particle-1`, 15/23), while
-  both external extraction servers score 100% (23/23 on Opus). Scaling F6's $1.39/Mtok extraction rate from 85.6% bulk
-  coverage to 100% of monthly writes would add only **$0.016 a month** on the heavy profile ($73.97 to $73.98), so
+  should run `gbrain v0.60.791.0` with `GBRAIN_F6=1` and `search.query_facts_block` whenever an agent answers
+  changing-fact queries over chat history.
+- **We learned that the net accuracy gap separating `gbrain-defaults-f6` from `ext-extract-first` and
+  `ext-memory-bank` — and 7 of its 12 Opus misses (8 of 14 on `particle-1`) — comes from post-build writes that never
+  ran fact extraction.** In `gbrain v0.60.791.0`, `GBRAIN_F6=1` runs fact extraction once as a batch build
+  (`gbrain_f6_build`) after bulk import rather than on each incremental session write. On the 177 questions whose gold
+  sessions were in the extracted bulk import, `gbrain-defaults-f6` scores **97.2%** (172/177) on `claude-opus-5-5`
+  and **96.6%** (171/177) on `particle-1` — statistically matching `ext-extract-first` (96.6% Opus, p = 1.0) and
+  `ext-memory-bank` (94.9% Opus, p = 0.39; 92.1% `particle-1`, p = 0.057) and beating `ext-extract-first` on
+  `particle-1` (85.9%, p = 0.00016). On the 23 questions whose gold sessions arrived in the 21 held-back post-build
+  writes, `gbrain-defaults-f6` drops back to pre-F6 accuracy (**69.6%** Opus, 16/23; **65.2%** `particle-1`, 15/23),
+  while both external extraction servers score 100% (23/23 on Opus). Scaling F6's $1.39/Mtok extraction rate from 85.6%
+  bulk coverage to 100% of monthly writes would add only **$0.016 a month** on the heavy profile ($73.97 to $73.98), so
   cost is not what blocks incremental or background F6 extraction in `gbrain`.
 - **We learned that exact key match broke the November 24 cost-per-correct ranking, and without a rented server
   `gbrain-defaults-f6` has the lowest `particle-1` cost per correct answer of any tested system ($0.0032, 95%
@@ -96,9 +100,10 @@ write/read API calls plus answer-model tokens set the entire bill.
 Two patterns stand out once hosting is removed:
 
 - **`gbrain-defaults-f6` cuts Opus API-only cost per correct answer by 17% relative to shipped defaults ($0.048 vs
-  $0.058) and beats `ext-memory-bank` by 34% ($0.048 vs $0.073).** Adding F6 extraction and the `query_facts_block`
-  context block raises monthly system API calls from $0.27 to $0.30 ($0.003 write + $0.097 background extraction +
-  $0.204 query rerank/embed) and Opus reader spend from $12.48 to $13.33, while lifting accuracy from 73.5% to 94.0%.
+  $0.058) and beats `ext-memory-bank` by 34% ($0.048 vs $0.073).** Moving to `gbrain v0.60.791.0` with F6 extraction and the `query_facts_block`
+  context block raises monthly system API calls from $0.21 to $0.30 (+$0.09: $0.003 write + $0.097 background
+  extraction + $0.204 query rerank/embed, alongside +$0.03 in hosting growth for +$0.12 total) and Opus reader spend
+  from $12.48 to $13.33, while lifting accuracy from 73.5% to 94.0%.
   `ext-extract-first` ($0.044) stays slightly cheaper on Opus because its reads average fewer tokens ($6.28/month on
   Opus), while `baseline-file-agent` ($0.024) stays lowest by searching raw files directly with no memory server.
 - **On `particle-1`, `gbrain-defaults-f6` achieves the lowest server-free cost per correct answer ($0.0032, 95%
@@ -186,7 +191,9 @@ quality of F6's extracted facts from the lack of incremental extraction:
 
 Seven of `gbrain-defaults-f6`'s 12 Opus misses (58%) and 8 of its 14 `particle-1` misses (57%) come from those 23
 unextracted held-back questions. On the 177 bulk-extracted questions, `gbrain-defaults-f6` reaches 97.2% Opus and
-96.6% `particle-1`, beating both external fact-extracting servers on both readers.
+96.6% `particle-1` — matching `ext-extract-first` (+0.6 pp, p = 1.0) and `ext-memory-bank` (+2.3 pp, p = 0.39) on
+Opus, matching `ext-memory-bank` (+4.5 pp, p = 0.057) on `particle-1`, and beating `ext-extract-first` by +10.7 pp
+(p = 0.00016) on `particle-1`.
 
 ### Scaled extraction `$/Mtok` sensitivity and batch-timing diagnostic
 
@@ -203,8 +210,10 @@ monthly spend would be if every ongoing session ran F6 extraction, holding accur
   (API-only: **$0.048** Opus, **$0.0033** `particle-1`).
 - **Heavy profile, Graviton m7g sensitivity ladder:** total system bill moves from $30.17 to **$30.18/month**; cost per
   correct answer stays **$0.15** Opus and **$0.11** `particle-1`.
-- **Light profile:** `write + background` moves from $0.011 to **$0.013/month** (+$0.002/month), leaving every rounded
-  monthly and per-correct figure unchanged.
+- **Light profile:** `write + background` moves from $0.011 to **$0.013/month** (+$0.002/month); the rounded system
+  bill nudges by one cent ($73.62 to $73.63/month on m7i, $29.82 to $29.83/month on m7g), while rounded monthly totals
+  with readers ($75.05 Opus / $73.69 `particle-1` on m7i) and every per-correct figure ($2.49 / $2.48 m7i; $1.04 /
+  $1.00 m7g) stay unchanged.
 - **History-growth diagnostic (187x timing artifact):** `cs1Load`'s first-quarter versus last-quarter write rate
   flags `gbrain-defaults-f6` at $0.031/Mtok in the first quarter versus $5.75/Mtok in the last quarter (ratio 187x).
   This is a batch-timing artifact rather than superlinear scaling: `f6_build` runs once in `finish()` after all bulk
@@ -221,11 +230,14 @@ monthly spend would be if every ongoing session ran F6 extraction, holding accur
   answers in `labels.json`, `gemini-4-neon` agreed with people on 145 of 148 non-withdrawn items (98.0%, 3 false
   passes and 0 false fails) and on 15 of 32 `s5_withdrawn` items (16 false fails and 1 false pass).
 - **Sensitivity excluding `s5_withdrawn` (180 of 200 questions):** Removing all 20 withdrawn-fact questions leaves
-  every ranking and conclusion unchanged. `gbrain-defaults-f6` moves from 94.0% to **95.0%** (171/180) on
-  `claude-opus-5-5` (still +18.9 pp over `gbrain-defaults` at 76.1%, p = 1.1e-9; -1.7 pp vs `ext-extract-first`
-  at 96.7%, p = 0.61; -2.2 pp vs `ext-memory-bank` at 97.2%, p = 0.42) and from 93.0% to **93.9%** (169/180) on
-  `particle-1` (+20.6 pp over `gbrain-defaults` at 73.3%, p = 7.8e-10; +10.0 pp over `ext-extract-first` at 83.9%,
-  p = 0.0021; tied with `ext-memory-bank` at 93.9%).
+  every `gbrain-defaults-f6` comparison against `gbrain-defaults` and both external extraction servers unchanged in
+  direction and significance (while `ext-memory-bank` at 175/180 edges past `ext-extract-first` at 174/180 on Opus,
+  and `gbrain-defaults-f6` versus `baseline-file-agent` narrows from -4.5 pp, p = 0.035 to -3.3 pp, 95% interval
+  -7.2 to +0.6, p = 0.146). `gbrain-defaults-f6` moves from 94.0% to **95.0%** (171/180) on `claude-opus-5-5`
+  (+18.9 pp over `gbrain-defaults` at 76.1%, p = 1.1e-9; -1.7 pp vs `ext-extract-first` at 96.7%, p = 0.61; -2.2 pp
+  vs `ext-memory-bank` at 97.2%, p = 0.42) and from 93.0% to **93.9%** (169/180) on `particle-1` (+20.6 pp over
+  `gbrain-defaults` at 73.3%, p = 7.8e-10; +10.0 pp over `ext-extract-first` at 83.9%, p = 0.0021; tied with
+  `ext-memory-bank` at 93.9%).
 - **Spot-check of withdrawn-fact failures and key-match disagreements:** Inspecting failed `s5_withdrawn` answers on
   `gbrain-defaults` (10 fails) and `ext-memory-bank` (4 fails) showed genuine retrieval misses where the answer
   reported a stale retracted value instead of the withdrawal. On `gbrain-defaults-f6`, 2 of the 3 `s5_withdrawn`

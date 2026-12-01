@@ -1332,7 +1332,8 @@ class GbrainDefaultsAdapter(Adapter):
             items = []
             for rank, row in enumerate(row_list, start=1):
                 if F6 and isinstance(row, dict) and row.get("result_type") == "fact":
-                    fid = str(row.get("fact_id") or row.get("id"))
+                    raw_fid = row.get("fact_id") if row.get("fact_id") is not None else row.get("id")
+                    fid = str(raw_fid) if raw_fid not in (None, "") else f"rank-{rank}"
                     entry = self.fact_source(fid, row, index)
                     sid = sources.get((entry or {}).get("slug") or "")
                     items.append({

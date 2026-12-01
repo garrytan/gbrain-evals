@@ -16,7 +16,7 @@ import {
   CS1_DRAWS, CS1_PROFILES, CS1_READERS, CS1_SEED, cs1Aggregate, cs1Draws, cs1Hosting,
   cs1IdleUsdPerMonth, cs1MonthlyLines, renderCs1Table, type Cs1PriceLadder, type Cs1Profile,
 } from '../../../eval/runner/cost-speed.ts';
-import { cs1Load, loadCs1Verdicts, type Cs1Unit } from '../../../eval/runner/cs1-load.ts';
+import { cs1CellSystem, cs1Load, loadCs1Verdicts, type Cs1Unit } from '../../../eval/runner/cs1-load.ts';
 import { collectCs1Answers, type Cs1VerdictRow } from '../../../eval/runner/cs1-rejudge.ts';
 import { matchAnswer, type MatchClass } from '../../../eval/runner/bg1/match.ts';
 import { loadCorpus } from '../../../eval/runner/memory-qa/corpus.ts';
@@ -108,11 +108,11 @@ try {
 
   const manifest = loadCS1Manifest();
   const defs = [...manifest.cells, ...(manifest.smoke_cells ?? []), ...(manifest.addon_cells ?? [])];
-  const cells = new Map(defs.map(c => [c.id, c.id === F6_CELL_ID ? F6_SYSTEM : c.system]));
+  const cells = new Map(defs.map(c => [c.id, cs1CellSystem(c)]));
   const stacks: Record<string, string> = {};
   for (const c of defs) {
     if (c.runner !== 'shim') continue;
-    const sysKey = c.id === F6_CELL_ID ? F6_SYSTEM : c.system;
+    const sysKey = cs1CellSystem(c);
     if (stacks[sysKey]) continue;
     const base = [join(ROOT, 'eval/systems', c.system), join(ROOT, 'docs/comparison-systems', c.system)].find(d => existsSync(join(d, 'docker-compose.yml')));
     if (!base) continue;
@@ -313,8 +313,12 @@ try {
         return { usd: fn(allIdx), ci95: bootInterval(fn) };
       };
 
+      const totalQuestions = perWorldAll.flat().length;
+      if (totalQuestions !== 200) {
+        throw new Error(`expected 200 judged questions for ${sys} / ${r}, got ${totalQuestions}`);
+      }
       accuracySummary[sys][r] = {
-        questions: perWorldAll.flat().length,
+        questions: totalQuestions,
         key_match_correct: kmCount,
         key_match_unclear: kmUnclear,
         frontier_correct: frCount,
@@ -347,9 +351,15 @@ try {
     const otWorlds = sortedWorlds.map(w => (bySysReaderWorld.get(`${otherSys}|${r}|${w}`) ?? []).filter(filterFn));
     let refOnly = 0, otOnly = 0, both = 0, neither = 0;
     for (let wi = 0; wi < sortedWorlds.length; wi++) {
+      if (refWorlds[wi].length !== otWorlds[wi].length) {
+        throw new Error(`paired question count mismatch in ${sortedWorlds[wi]} for ${refSys} (${refWorlds[wi].length}) vs ${otherSys} (${otWorlds[wi].length}) on ${r}`);
+      }
       const om = new Map(otWorlds[wi].map(x => [x.question_id, x.verdict]));
       for (const g of refWorlds[wi]) {
-        const o = om.get(g.question_id)!;
+        const o = om.get(g.question_id);
+        if (o === undefined) {
+          throw new Error(`missing paired answer for ${g.question_id} in ${otherSys} on ${r}`);
+        }
         if (g.verdict === 1 && o === 1) both++;
         else if (g.verdict === 1 && o === 0) refOnly++;
         else if (g.verdict === 0 && o === 1) otOnly++;
@@ -398,9 +408,15 @@ try {
     const partWorlds = sortedWorlds.map(w => bySysReaderWorld.get(`${sys}|particle-1|${w}`) ?? []);
     let opusOnly = 0, partOnly = 0, both = 0, neither = 0;
     for (let wi = 0; wi < sortedWorlds.length; wi++) {
+      if (opusWorlds[wi].length !== partWorlds[wi].length) {
+        throw new Error(`reader paired question count mismatch in ${sortedWorlds[wi]} for ${sys}: opus=${opusWorlds[wi].length} particle=${partWorlds[wi].length}`);
+      }
       const pm = new Map(partWorlds[wi].map(x => [x.question_id, x.verdict]));
       for (const o of opusWorlds[wi]) {
-        const p = pm.get(o.question_id)!;
+        const p = pm.get(o.question_id);
+        if (p === undefined) {
+          throw new Error(`missing particle-1 paired answer for ${o.question_id} in ${sys}`);
+        }
         if (o.verdict === 1 && p === 1) both++;
         else if (o.verdict === 1 && p === 0) opusOnly++;
         else if (o.verdict === 0 && p === 1) partOnly++;

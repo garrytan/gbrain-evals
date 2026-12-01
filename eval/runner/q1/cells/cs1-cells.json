@@ -268,14 +268,14 @@
       "label": "cost and speed pilot (R111): the eight rows on bg1-dev-11, its first 60 sessions written",
       "plan_usd": 10.63,
       "estimate_usd": 10.63,
-      "cap_usd": 36.69
+      "cap_usd": 35.58
     },
     {
       "id": "CS1-capacity",
       "label": "cost and speed keyless capacity check: every row that writes, on bg1-dev-12 against the fake upstream",
       "plan_usd": 0,
       "estimate_usd": 0,
-      "cap_usd": 53.57
+      "cap_usd": 50.54
     }
   ],
   "cells": [

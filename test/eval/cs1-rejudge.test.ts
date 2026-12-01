@@ -12,10 +12,10 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  assertCrossFamily, CS1_REJUDGE_CONFIG, CS1_REJUDGE_CONFIG_SHA256, CS1_REJUDGE_MODEL,
-  parseCs1RejudgeArgs, rejudgeCs1Answers, verdictUsageUsd, type Cs1AnswerTarget, type Cs1VerdictRow,
+  assertCrossFamily, CS1_REJUDGE_CONFIG, CS1_REJUDGE_CONFIG_SHA256, CS1_REJUDGE_MODEL, CS1_REJUDGE_SCHEMA,
+  estimateReservationUsd, parseCs1RejudgeArgs, rejudgeCs1Answers, verdictUsageUsd, type Cs1AnswerTarget, type Cs1VerdictRow,
 } from '../../eval/runner/cs1-rejudge.ts';
-import { cs1Load, loadCs1Verdicts } from '../../eval/runner/cs1-load.ts';
+import { cs1CellSystem, cs1Load, loadCs1Verdicts } from '../../eval/runner/cs1-load.ts';
 import { bg1JudgePrompt, instrumentFor } from '../../eval/runner/memory-qa/instruments.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 
@@ -285,18 +285,164 @@ describe('cs1-rejudge guards and client', () => {
     expect(summary.failures[0].error).toContain('non-STOP finish (MAX_TOKENS)');
   });
 
-  test('CLI argument parser fails closed on unknown flags or omitted --cap-usd on real calls', () => {
+  test('resume persists and counts billed spend from non-STOP, malformed, timeout and missing-usage attempts', async () => {
+    const outPath = join(tmp, 'failed-billed-resume.ndjson');
+    const fetchMaxTok = async () => Response.json({
+      modelVersion: 'gemini-4-neon',
+      candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'truncated' }] } }],
+      usageMetadata: { promptTokenCount: 1_000_000, candidatesTokenCount: 0, thoughtsTokenCount: 0 },
+    });
+    // First run spends $3.00 on 1M prompt tokens with MAX_TOKENS (no verdict written), under $5 cap
+    const r1 = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 5,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: fetchMaxTok,
+    });
+    expect(r1.spent_usd).toBeCloseTo(3, 4);
+    expect(r1.newly_judged).toBe(0);
+    // Second run on same output remembers the $3.00 spend, so cap $3.01 stops immediately without paying again
+    let calls2 = 0;
+    const r2 = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 3.01,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: async () => { calls2++; return fetchMaxTok(); },
+    });
+    expect(r2.stopped_on_cap).toBe(true);
+    expect(calls2).toBe(0);
+    expect(r2.spent_usd).toBeCloseTo(3, 4);
+
+    // Timeout retains the reservation instead of releasing it to $0
+    const timeoutOut = join(tmp, 'timeout-billed.ndjson');
+    const est = estimateReservationUsd(bg1JudgePrompt(Q1, TARGETS[0].text));
+    const rTimeout = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath: timeoutOut,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 5,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: async () => { throw new Error('timed out'); },
+    });
+    expect(rTimeout.spent_usd).toBeCloseTo(est, 6);
+    expect(rTimeout.failed).toBe(1);
+
+    // Missing usageMetadata retains the reservation and fails the attempt
+    const noUsageOut = join(tmp, 'no-usage.ndjson');
+    const rNoUsage = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath: noUsageOut,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 5,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: async () => Response.json({
+        candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"correct": 1}' }] } }],
+      }),
+    });
+    expect(rNoUsage.spent_usd).toBeCloseTo(est, 6);
+    expect(rNoUsage.newly_judged).toBe(0);
+    expect(rNoUsage.failed).toBe(1);
+  });
+
+  test('shares one cumulative spend ledger across distinct output files for the same --paid-window', async () => {
+    const dir = join(tmp, 'shared-window');
+    const shardA = join(dir, 'shard-a.ndjson');
+    const shardB = join(dir, 'shard-b.ndjson');
+    let calls = 0;
+    const paidFetch = async () => {
+      calls++;
+      return Response.json({
+        modelVersion: 'gemini-4-neon',
+        candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"correct": 1}' }] } }],
+        usageMetadata: { promptTokenCount: 1_000_000, candidatesTokenCount: 0, thoughtsTokenCount: 0 },
+      });
+    };
+    const a = await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath: shardA,
+      paidWindow: 'WIN-SHARED-1',
+      apiKey: 'fake-test-key',
+      capUsd: 3.5,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: paidFetch,
+    });
+    expect(a.newly_judged).toBe(1);
+    expect(a.spent_usd).toBeCloseTo(3, 4);
+    // Second shard in the same window sees the $3.00 already spent and stops under a $3.01 cap
+    const b = await rejudgeCs1Answers({
+      targets: [TARGETS[1]],
+      questions: QUESTIONS,
+      outPath: shardB,
+      paidWindow: 'WIN-SHARED-1',
+      apiKey: 'fake-test-key',
+      capUsd: 3.01,
+      maxAttempts: 1,
+      retryBaseMs: 0,
+      fetchImpl: paidFetch,
+    });
+    expect(b.stopped_on_cap).toBe(true);
+    expect(b.newly_judged).toBe(0);
+    expect(calls).toBe(1);
+  });
+
+  test('paid mode refuses to resume from keyless dry-run verdicts', async () => {
+    const outPath = join(tmp, 'keyless-then-paid.ndjson');
+    await rejudgeCs1Answers({
+      targets: [TARGETS[0]],
+      questions: QUESTIONS,
+      outPath,
+      upstream: 'http://127.0.0.1:1',
+      capUsd: 5,
+      fetchImpl: async () => Response.json({
+        modelVersion: 'gemini-4-neon',
+        candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"correct": 1}' }] } }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5, thoughtsTokenCount: 10 },
+      }),
+    });
+    await expect(rejudgeCs1Answers({
+      targets: TARGETS,
+      questions: QUESTIONS,
+      outPath,
+      paidWindow: 'WIN-NO-MIX',
+      apiKey: 'fake-test-key',
+      capUsd: 5,
+      fetchImpl: async () => { throw new Error('must not dispatch'); },
+    })).rejects.toThrow(/keyless dry-run verdict/);
+  });
+
+  test('CLI argument parser fails closed on unknown flags, non-integer --concurrency/--limit, or omitted --cap-usd', () => {
     expect(() => parseCs1RejudgeArgs([
       '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--budget-cap-usd', '1',
     ])).toThrow(/unknown argument: --budget-cap-usd/);
     expect(() => parseCs1RejudgeArgs([
       '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1',
     ])).toThrow(/require explicit --cap-usd/);
+    expect(() => parseCs1RejudgeArgs([
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--cap-usd', '5', '--concurrency', 'abc',
+    ])).toThrow(/--concurrency must be a positive integer/);
+    expect(() => parseCs1RejudgeArgs([
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--cap-usd', '5', '--limit', '0',
+    ])).toThrow(/--limit must be a positive integer/);
     const ok = parseCs1RejudgeArgs([
-      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--cap-usd', '5',
+      '--units-dir', '/tmp/u', '--out', '/tmp/o.ndjson', '--paid-window', 'W1', '--cap-usd', '5', '--concurrency', '4', '--limit', '10',
     ]);
     expect(ok.capUsd).toBe(5);
-    expect(ok.concurrency).toBe(8);
+    expect(ok.concurrency).toBe(4);
+    expect(ok.limit).toBe(10);
   });
 });
 
@@ -339,9 +485,16 @@ describe('cs1Load with frontier verdicts', () => {
 
     // With verified verdicts: TARGETS[0] becomes correct, TARGETS[1] becomes other (0 unclear)
     const vPath = join(tmp, 'verdicts.ndjson');
+    const baseMeta = {
+      schema: CS1_REJUDGE_SCHEMA,
+      instrument_sha256: instrumentFor('bg1-dev').sha256,
+      judge_model: CS1_REJUDGE_MODEL,
+      judge_config_sha256: CS1_REJUDGE_CONFIG_SHA256,
+      finish: 'STOP',
+    };
     writeFileSync(vPath, [
-      JSON.stringify({ answer_id: ans1Id, verdict: 1, prompt_sha256: sha256(bg1JudgePrompt(Q1, TARGETS[0].text)) }),
-      JSON.stringify({ answer_id: ans2Id, verdict: 0, prompt_sha256: sha256(bg1JudgePrompt(Q2, TARGETS[1].text)) }),
+      JSON.stringify({ ...baseMeta, answer_id: ans1Id, verdict: 1, prompt_sha256: sha256(bg1JudgePrompt(Q1, TARGETS[0].text)) }),
+      JSON.stringify({ ...baseMeta, answer_id: ans2Id, verdict: 0, prompt_sha256: sha256(bg1JudgePrompt(Q2, TARGETS[1].text)) }),
     ].join('\n') + '\n');
     const verdicts = loadCs1Verdicts(vPath);
     const judged = cs1Load([{ dir: unitDir, usage: [] }], {
@@ -376,5 +529,29 @@ describe('cs1Load with frontier verdicts', () => {
       verdicts: tampered,
     });
     expect(bad.missing_verdicts).toEqual([ans1Id]);
+
+    // loadCs1Verdicts fails closed on missing prompt_sha256, keyless rows, non-STOP finish, and mixed judges
+    const badNoHash = join(tmp, 'bad-no-hash.ndjson');
+    writeFileSync(badNoHash, JSON.stringify({ ...baseMeta, answer_id: ans1Id, verdict: 1 }) + '\n');
+    expect(() => loadCs1Verdicts(badNoHash)).toThrow(/missing required integrity hashes/);
+
+    const badKeyless = join(tmp, 'bad-keyless.ndjson');
+    writeFileSync(badKeyless, JSON.stringify({ ...baseMeta, execution_mode: 'keyless', answer_id: ans1Id, verdict: 1, prompt_sha256: 'abc' }) + '\n');
+    expect(() => loadCs1Verdicts(badKeyless)).toThrow(/keyless dry run/);
+
+    const badFinish = join(tmp, 'bad-finish.ndjson');
+    writeFileSync(badFinish, JSON.stringify({ ...baseMeta, finish: 'MAX_TOKENS', answer_id: ans1Id, verdict: 1, prompt_sha256: 'abc' }) + '\n');
+    expect(() => loadCs1Verdicts(badFinish)).toThrow(/non-STOP finish/);
+
+    const badMixed = join(tmp, 'bad-mixed.ndjson');
+    writeFileSync(badMixed, [
+      JSON.stringify({ ...baseMeta, answer_id: ans1Id, verdict: 1, prompt_sha256: 'abc' }),
+      JSON.stringify({ ...baseMeta, judge_model: 'openai:gpt-6.2-sol', answer_id: ans2Id, verdict: 0, prompt_sha256: 'def' }),
+    ].join('\n') + '\n');
+    expect(() => loadCs1Verdicts(badMixed)).toThrow(/mixed judge_model/);
+
+    // cs1CellSystem isolates f6-extract addon from shipped defaults
+    expect(cs1CellSystem({ id: 'cs1.gbrain-defaults.f6-extract', system: 'gbrain-defaults', configuration: 'f6-extract' })).toBe('gbrain-defaults-f6');
+    expect(cs1CellSystem({ id: 'cs1.gbrain-defaults.shipped-defaults', system: 'gbrain-defaults', configuration: 'shipped-defaults' })).toBe('gbrain-defaults');
   });
 });

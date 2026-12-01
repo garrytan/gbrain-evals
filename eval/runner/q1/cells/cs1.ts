@@ -450,9 +450,8 @@ export interface CS1Manifest extends Manifest {
 export function buildCS1Manifest(): CS1Manifest {
   const cells = generateCS1Cells(), pilot = generateCS1PilotCells(), capacity = generateCS1CapacityCells(), f6 = generateCS1F6AddonCells();
   const base = [...cells, ...pilot, ...capacity];
-  const all = [...base, ...f6];
   const unitIds = (cs: CellDefinition[]) => cs.flatMap(c => (c.shards > 1 ? Array.from({ length: c.shards }, (_, i) => `${c.id}.c${i}`) : [c.id]));
-  const leases = (id: CS1BlockId) => round(all.filter(c => c.block === id).reduce((s, c) => s + c.lease!.usd * c.shards, 0));
+  const leases = (id: CS1BlockId) => round(base.filter(c => c.block === id).reduce((s, c) => s + c.lease!.usd * c.shards, 0));
   const estimate = (id: CS1BlockId) => round(base.filter(c => c.block === id).reduce((s, c) => s + c.estimate.usd, 0));
   const blocks = (Object.keys(CS1_BLOCKS) as CS1BlockId[]).map(id => ({ id: id as BlockId, label: CS1_BLOCKS[id], plan_usd: estimate(id), estimate_usd: estimate(id), cap_usd: id === 'CS1' ? round(Math.max(1.5 * estimate(id), leases(id))) : leases(id) }));
   const counted = blocks.find(b => b.id === 'CS1')!;
