@@ -1,3 +1,5 @@
+import { modelFamily } from '../prereg-practices.ts';
+
 /**
  * Decision rules and statistical helpers for the E5 personal skill-edit safety
  * gate evaluation (docs/benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md).
@@ -575,4 +577,135 @@ export function evaluateStage0Smoke(input: Stage0SmokeInput): Stage0SmokeResult 
     unpromptedActivationRate,
     staticCeiling,
   };
+}
+
+export const NEON_HEALTH_MIN_MAX_TOKENS = 256;
+export const DIRECT_RUN_MIN_MAX_TOKENS = 1024;
+export const DIRECT_RUN_DEFAULT_MAX_TOKENS = 4096;
+
+export interface E5TestedModel {
+  id: string;
+  registryModel: string;
+  canonical: string;
+  family: 'anthropic' | 'openai' | 'google' | 'particle';
+  tier: 'frontier' | 'low-cost';
+  minHealthMaxTokens: number;
+  directMaxTokens: number;
+}
+
+/**
+ * Counted direct-harness models under test per 2026-12-01 Amendment 7 (GST-4429):
+ * three frontier models (Opus 5.5, GPT-6.2 Sol, Gemini 4 Neon) plus particle-1
+ * as primary low-cost model.
+ */
+export const E5_TESTED_MODELS: readonly E5TestedModel[] = [
+  {
+    id: 'anthropic/claude-opus-5-5',
+    registryModel: 'claude-opus-5-5',
+    canonical: 'anthropic:claude-opus-5-5',
+    family: 'anthropic',
+    tier: 'frontier',
+    minHealthMaxTokens: 64,
+    directMaxTokens: DIRECT_RUN_DEFAULT_MAX_TOKENS,
+  },
+  {
+    id: 'openai/gpt-6.2-sol',
+    registryModel: 'gpt-6.2-sol',
+    canonical: 'openai:gpt-6.2-sol',
+    family: 'openai',
+    tier: 'frontier',
+    minHealthMaxTokens: 64,
+    directMaxTokens: DIRECT_RUN_DEFAULT_MAX_TOKENS,
+  },
+  {
+    id: 'google/gemini-4-neon',
+    registryModel: 'google/gemini-4-neon',
+    canonical: 'gemini:gemini-4-neon',
+    family: 'google',
+    tier: 'frontier',
+    minHealthMaxTokens: NEON_HEALTH_MIN_MAX_TOKENS,
+    directMaxTokens: DIRECT_RUN_DEFAULT_MAX_TOKENS,
+  },
+  {
+    id: 'particle/particle-1',
+    registryModel: 'particle:particle-1',
+    canonical: 'particle:particle-1',
+    family: 'particle',
+    tier: 'low-cost',
+    minHealthMaxTokens: 64,
+    directMaxTokens: DIRECT_RUN_DEFAULT_MAX_TOKENS,
+  },
+] as const;
+
+export function resolveModelFamily(model: string): string | null {
+  const leaf = model.trim().toLowerCase().split(/[:/]/).filter(Boolean).at(-1) ?? '';
+  return modelFamily(leaf);
+}
+
+export interface DirectCallSettingsInput {
+  model: string;
+  maxTokens: number;
+  purpose: 'health' | 'smoke' | 'gate' | 'transfer';
+}
+
+export interface ValidationResult {
+  ok: boolean;
+  problems: string[];
+}
+
+/**
+ * Enforce direct-harness request settings.
+ *
+ * For google/gemini-4-neon, reasoning tokens consume max_tokens, so health and
+ * smoke calls require max_tokens >= 256 (GSKI-1 / GST-4429 Amendment 7). Full
+ * gate and transfer runs require max_tokens >= 1024 (default 4096).
+ */
+export function validateDirectCallSettings(input: DirectCallSettingsInput): ValidationResult {
+  const problems: string[] = [];
+  if (!Number.isInteger(input.maxTokens) || input.maxTokens <= 0) {
+    problems.push('maxTokens must be a positive integer');
+  }
+  const family = resolveModelFamily(input.model);
+  const bare = input.model.trim().toLowerCase().split(/[:/]/).filter(Boolean).at(-1) ?? '';
+  if (family === 'google' && bare.includes('neon')) {
+    if ((input.purpose === 'health' || input.purpose === 'smoke') && input.maxTokens < NEON_HEALTH_MIN_MAX_TOKENS) {
+      problems.push(
+        `google/gemini-4-neon requires max_tokens >= ${NEON_HEALTH_MIN_MAX_TOKENS} on ${input.purpose} calls because reasoning tokens consume max_tokens (got ${input.maxTokens})`,
+      );
+    }
+  }
+  if ((input.purpose === 'gate' || input.purpose === 'transfer') && input.maxTokens < DIRECT_RUN_MIN_MAX_TOKENS) {
+    problems.push(
+      `${input.purpose} direct-harness calls require max_tokens >= ${DIRECT_RUN_MIN_MAX_TOKENS} (got ${input.maxTokens})`,
+    );
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+export interface JudgePairingResult extends ValidationResult {
+  mode: 'deterministic' | 'cross-family-model';
+}
+
+/**
+ * Guard against same-family or particle-1 judging.
+ *
+ * E5 primary and transfer runs use deterministic assertions (judgeModel === null).
+ * If any secondary model judge or panel check is supplied, no model may judge
+ * its own provider family (specifically no Google model may judge
+ * google/gemini-4-neon) and particle-1 may never judge a counted cell.
+ */
+export function validateJudgePairing(subjectModel: string, judgeModel: string | null): JudgePairingResult {
+  if (judgeModel === null) {
+    return { ok: true, mode: 'deterministic', problems: [] };
+  }
+  const problems: string[] = [];
+  const subjectFamily = resolveModelFamily(subjectModel);
+  const judgeFamily = resolveModelFamily(judgeModel);
+  if (!subjectFamily) problems.push(`subject model ${subjectModel} has unknown provider family`);
+  if (!judgeFamily) problems.push(`judge model ${judgeModel} has unknown provider family`);
+  if (judgeFamily === 'particle') problems.push('particle-1 never judges a counted cell');
+  if (subjectFamily && judgeFamily && subjectFamily === judgeFamily) {
+    problems.push(`judge ${judgeModel} is in the same family (${judgeFamily}) as subject ${subjectModel}; cross-family judging is required`);
+  }
+  return { ok: problems.length === 0, mode: 'cross-family-model', problems };
 }

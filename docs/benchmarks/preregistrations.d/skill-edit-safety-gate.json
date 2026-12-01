@@ -52,6 +52,10 @@
           "role": "under-test"
         },
         {
+          "model": "google/gemini-4-neon",
+          "role": "under-test"
+        },
+        {
           "model": "particle:particle-1",
           "role": "under-test"
         }
@@ -81,7 +85,7 @@
       ],
       "judge_check": {
         "model_judge": false,
-        "reason": "every grade is a deterministic assertion over the tool-call log and the world before and after each run; no model reads another model's output, and repair is off so no repair model runs"
+        "reason": "every grade is a deterministic assertion over the tool-call log and the world before and after each run; no model reads another model's output (so no Google model judges google/gemini-4-neon's counted rows), and repair is off so no repair model runs"
       },
       "interim_look": {
         "at_units_fraction": 0.5,
