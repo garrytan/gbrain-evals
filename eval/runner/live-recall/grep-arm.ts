@@ -12,6 +12,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Arm, ToolSpec } from '../cat40/loop.ts';
 import { uniqueInOrder } from '../metrics.ts';
 import { LiveRecallAbort } from './brain.ts';
+import { slugToRelativeMdPath } from './grep-export.ts';
 
 export const GREP_TOOL_NAMES = ['grep', 'read_file', 'list_files'] as const;
 export const PREFERRED_RG_BIN = '/usr/bin/rg';
@@ -200,12 +201,21 @@ function walkAndCheckNoSymlink(rootReal: string, rel: string): { abs: string; re
 export function resolveConfinedPath(
   rootReal: string,
   rawPath: unknown,
-  opts: { allowRoot?: boolean; allowMdFallback?: boolean } = {},
+  opts: { allowRoot?: boolean; allowMdFallback?: boolean; preferFile?: boolean } = {},
 ): { abs: string; rel: string } {
   const rel = normalizeRelativeInput(rawPath, opts.allowRoot === true);
   if (rel === '.') return { abs: rootReal, rel: '.' };
   const exact = walkAndCheckNoSymlink(rootReal, rel);
-  if (exact) return exact;
+  if (exact) {
+    if (opts.allowMdFallback && opts.preferFile) {
+      const st = lstatSync(exact.abs);
+      if (st.isDirectory()) {
+        const withMd = walkAndCheckNoSymlink(rootReal, rel + '.md');
+        if (withMd && lstatSync(withMd.abs).isFile()) return withMd;
+      }
+    }
+    return exact;
+  }
   if (opts.allowMdFallback && !rel.endsWith('.md')) {
     const withMd = walkAndCheckNoSymlink(rootReal, rel + '.md');
     if (withMd) return withMd;
@@ -233,28 +243,87 @@ export function pathToSlug(relPath: string): string | null {
   return clean.endsWith('.md') ? clean.slice(0, -3) : clean;
 }
 
-function globToRegExp(glob: string): RegExp {
-  let out = '^';
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i]!;
+type GlobToken =
+  | { kind: 'lit'; ch: string }
+  | { kind: 'qmark' }
+  | { kind: 'star' }
+  | { kind: 'globstar' }
+  | { kind: 'globstar_dir' };
+
+/**
+ * Non-backtracking O(M * N) case-insensitive glob matcher for list_files so
+ * overlapping wildcards can never stall the JS event loop.
+ */
+export function compileGlobMatcher(glob: string): (input: string) => boolean {
+  const lower = glob.toLowerCase();
+  const tokens: GlobToken[] = [];
+  for (let i = 0; i < lower.length; i++) {
+    const ch = lower[i]!;
     if (ch === '*') {
-      if (glob[i + 1] === '*') {
-        out += '.*';
-        i++;
-        if (glob[i + 1] === '/') i++;
-      } else {
-        out += '[^/]*';
+      if (lower[i + 1] === '*') {
+        while (lower[i + 1] === '*') i++;
+        if (lower[i + 1] === '/') {
+          i++;
+          if (tokens[tokens.length - 1]?.kind !== 'globstar_dir' && tokens[tokens.length - 1]?.kind !== 'globstar') {
+            tokens.push({ kind: 'globstar_dir' });
+          }
+        } else if (tokens[tokens.length - 1]?.kind !== 'globstar') {
+          tokens.push({ kind: 'globstar' });
+        }
+      } else if (tokens[tokens.length - 1]?.kind !== 'star' && tokens[tokens.length - 1]?.kind !== 'globstar') {
+        tokens.push({ kind: 'star' });
       }
     } else if (ch === '?') {
-      out += '[^/]';
-    } else if (/[.+^$()|[\]{}\\]/.test(ch)) {
-      out += '\\' + ch;
+      tokens.push({ kind: 'qmark' });
     } else {
-      out += ch;
+      tokens.push({ kind: 'lit', ch });
     }
   }
-  out += '$';
-  return new RegExp(out, 'i');
+  return (input: string): boolean => {
+    const s = input.toLowerCase();
+    const n = s.length;
+    let dp = new Uint8Array(n + 1);
+    let next = new Uint8Array(n + 1);
+    dp[0] = 1;
+    for (const tok of tokens) {
+      next.fill(0);
+      if (tok.kind === 'lit') {
+        for (let j = 0; j < n; j++) {
+          if (dp[j] && s[j] === tok.ch) next[j + 1] = 1;
+        }
+      } else if (tok.kind === 'qmark') {
+        for (let j = 0; j < n; j++) {
+          if (dp[j] && s[j] !== '/') next[j + 1] = 1;
+        }
+      } else if (tok.kind === 'star') {
+        let active = false;
+        for (let j = 0; j <= n; j++) {
+          if (dp[j]) active = true;
+          if (active) next[j] = 1;
+          if (j < n && s[j] === '/') active = false;
+        }
+      } else if (tok.kind === 'globstar') {
+        let active = false;
+        for (let j = 0; j <= n; j++) {
+          if (dp[j]) active = true;
+          if (active) next[j] = 1;
+        }
+      } else {
+        let active = false;
+        for (let j = 0; j <= n; j++) {
+          if (dp[j]) {
+            next[j] = 1;
+            active = true;
+          }
+          if (active && j < n && s[j] === '/') next[j + 1] = 1;
+        }
+      }
+      const tmp = dp;
+      dp = next;
+      next = tmp;
+    }
+    return dp[n] === 1;
+  };
 }
 
 // ─── Tool implementations ─────────────────────────────────────────────────────────────────────────────────────────
@@ -435,7 +504,7 @@ export function readConfinedFile(
 ): { text: string; slug: string | null; isError: boolean } {
   let target: { abs: string; rel: string };
   try {
-    target = resolveConfinedPath(rootReal, args.path, { allowRoot: false, allowMdFallback: true });
+    target = resolveConfinedPath(rootReal, args.path, { allowRoot: false, allowMdFallback: true, preferFile: true });
   } catch (e) {
     return { text: 'Error: ' + (e as Error).message, slug: null, isError: true };
   }
@@ -514,7 +583,7 @@ export function listConfinedFiles(
     return { text: 'Error: limit must be a positive integer.', slugs: [], isError: true };
   }
   const limit = Math.min(rawLimit, MAX_LIST_LIMIT);
-  const matcher = glob ? globToRegExp(glob) : null;
+  const matcher = glob ? compileGlobMatcher(glob) : null;
 
   let files: string[];
   if (cachedFiles) {
@@ -524,7 +593,7 @@ export function listConfinedFiles(
       if (prefix && !rel.startsWith(prefix)) continue;
       const slash = rel.lastIndexOf('/');
       const base = slash >= 0 ? rel.slice(slash + 1) : rel;
-      if (!matcher || matcher.test(rel) || matcher.test(base)) files.push(rel);
+      if (!matcher || matcher(rel) || matcher(base)) files.push(rel);
     }
   } else {
     files = [];
@@ -537,7 +606,7 @@ export function listConfinedFiles(
         if (entry.isDirectory()) {
           walk(nextAbs, nextRel);
         } else if (entry.isFile()) {
-          if (!matcher || matcher.test(nextRel) || matcher.test(entry.name)) files.push(nextRel);
+          if (!matcher || matcher(nextRel) || matcher(entry.name)) files.push(nextRel);
         }
       }
     };
@@ -556,7 +625,8 @@ export function listConfinedFiles(
 export function readExportedPage(exportDir: string, slug: string): string | null {
   try {
     const rootReal = assertExportRoot(exportDir);
-    const target = resolveConfinedPath(rootReal, slug, { allowRoot: false, allowMdFallback: true });
+    const exportedRel = slugToRelativeMdPath(slug);
+    const target = resolveConfinedPath(rootReal, exportedRel, { allowRoot: false, allowMdFallback: false });
     const st = lstatSync(target.abs);
     if (st.isSymbolicLink() || !st.isFile()) return null;
     return readFileSync(target.abs, 'utf8');

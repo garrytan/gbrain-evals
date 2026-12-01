@@ -35,9 +35,9 @@
  * the steps, abort codes and recovery are in RUN-KIT.md, "Phase 2". Exit status: 0 complete, 1 incomplete, 2 usage error,
  * 3 abort, 4 unexpected error, 5 a freeze under 60 kept tasks, 6 cap stop, 7 a judge check that did not pass (R78).
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { budgetOptionsFrom, closeRun, readLedger, setRunBudget, type BudgetRun, type PaidRequestGuard } from '../budget-ledger.ts';
 import { priceUsage, provider, type Usage } from '../cat40/loop.ts';
@@ -558,6 +558,8 @@ export interface RunOptions {
   diskUsagePct?: (dir: string) => number;
   /** Test hook for deterministic projected disk space checks. */
   diskSpace?: (dir: string) => DiskSpaceInfo;
+  /** Test hook overriding deleteAndVerifyExportDir for cleanup-failure tests. */
+  deleteExportDir?: (dir: string) => boolean;
 }
 
 interface RunFile {
@@ -590,7 +592,94 @@ export const paths = (dir: string) => ({
   auditRows: join(dir, 'audit-rows.local.jsonl'),
   judgeCheck: join(dir, 'judge-check.json'),
   grepExports: join(dir, 'grep-exports.local.json'),
+  runLock: join(dir, '.run.lock'),
 });
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+const RUN_LOCK_CORRUPT_GRACE_MS = 5_000;
+
+/**
+ * Acquire an exclusive per-run-directory lock held across stale-export
+ * reconciliation, export creation, episode execution, scoring and cleanup.
+ * Reclaims locks left behind by dead PIDs; refuses overlapping live invocations
+ * with LR_RUN_LOCKED so two runs on the same --out can never delete each
+ * other's active export directory.
+ */
+export function acquireRunDirLock(dir: string): () => void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockPath = paths(dir).runLock;
+  const token = randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, token, started_at: new Date().toISOString() }) + '\n';
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(fd, payload, 'utf8');
+      closeSync(fd);
+      fd = null;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        process.off('exit', release);
+        try {
+          const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (cur?.token === token) unlinkSync(lockPath);
+        } catch {
+          // Lock already removed or no longer owned by this invocation.
+        }
+      };
+      process.on('exit', release);
+      return release;
+    } catch (err) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      let raw: string;
+      let mtimeMs: number;
+      try {
+        mtimeMs = statSync(lockPath).mtimeMs;
+        raw = readFileSync(lockPath, 'utf8');
+      } catch (readErr) {
+        if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' lock is unreadable');
+      }
+      let holderPid: number | null = null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) holderPid = parsed.pid;
+      } catch {
+        holderPid = null;
+      }
+      if (holderPid !== null && isPidAlive(holderPid)) {
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is locked by active process pid ' + holderPid);
+      }
+      if (holderPid === null && Date.now() - mtimeMs < RUN_LOCK_CORRUPT_GRACE_MS) {
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is currently being locked by another process');
+      }
+      const stalePath = lockPath + '.stale.' + process.pid + '.' + token;
+      try {
+        renameSync(lockPath, stalePath);
+        rmSync(stalePath, { force: true });
+      } catch (reclaimErr) {
+        if ((reclaimErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw new LiveRecallAbort('LR_RUN_LOCKED', 'could not reclaim stale run lock in ' + dir);
+        }
+      }
+    }
+  }
+  throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is locked by another invocation');
+}
 
 /** Read all run-owned export directories persisted across sessions/crashes for this run directory. */
 export function readTrackedExportDirs(dir: string, previous?: Pick<RunFile, 'export_dirs'> | null): string[] {
@@ -723,6 +812,8 @@ export type RunResult = 'complete' | 'incomplete' | 'cap_stop';
 export async function runTaskSet(o: RunOptions, say: (line: string) => void): Promise<{ result: RunResult; scorecard: string; markdown: string }> {
   const p = paths(o.out);
   mkdirSync(o.out, { recursive: true, mode: 0o700 });
+  const releaseRunLock = acquireRunDirLock(o.out);
+  try {
   const store = new RecordStore(p.records);
   const waivers = truncationWaivers(existsSync(p.run) ? readRun(o.out).truncation_waivers : null, o.truncationWaiver, store.calls), waived = waivedOf(waivers);
   checkTruncation(store.calls, TRUNCATION_FLOOR, waived);
@@ -751,6 +842,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
   let exported: ExportHandle | null = null;
   let runWritten = false;
   let trackedExportDirs = readTrackedExportDirs(o.out, previous);
+  let runErr: unknown = null;
   try {
     if (usesGrep && brain.reader.sourceId !== 'default') {
       throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep arm requires source default, got ' + brain.reader.sourceId);
@@ -815,6 +907,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
       exported = await openExportedBrain({
         gut: o.gut, engine: brain.engine, sourceId: brain.reader.sourceId,
         exportRoot: o.exportRoot, maxExportBytes: o.maxExportBytes, maxDiskUsagePct: o.maxDiskUsagePct, diskUsagePct: o.diskUsagePct, diskSpace: o.diskSpace,
+        deleteDir: o.deleteExportDir,
         onBeforeExport: dir => {
           trackedExportDirs = [...new Set([...trackedExportDirs, dir])];
           writeTrackedExportDirs(o.out, trackedExportDirs);
@@ -827,6 +920,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
             latest.custody.export_deleted = allDeleted;
             writeJson(p.run, latest);
           }
+          releaseRunLock();
         },
       });
       say('grep export ready: ' + exported.stats.export_file_count + ' files, ' + exported.stats.export_bytes + ' bytes, sha256 ' + exported.stats.export_sha256.slice(0, 12) + ' (' + exported.stats.redacted_url_count + ' signed URL(s) redacted)');
@@ -906,10 +1000,19 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
     run.identity.finished_at = new Date().toISOString();
     writeJson(p.run, run);
     if (!o.judgeCheck && !halt.cap) checkTruncation(store.calls, 1, waived);
+  } catch (e) {
+    runErr = e;
+    throw e;
   } finally {
+    let cleanupErr: unknown = null;
     try {
       if (exported) {
-        const currentDeleted = exported.cleanup();
+        let currentDeleted = false;
+        try {
+          currentDeleted = exported.cleanup();
+        } catch (ce) {
+          cleanupErr = ce;
+        }
         const { allDeleted } = reconcileTrackedExportDirs(o.out, previous, false);
         const deleted = currentDeleted && allDeleted;
         if (runWritten && existsSync(p.run)) {
@@ -924,10 +1027,26 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
       refusals.restore();
       await brain.close();
     }
+    if (cleanupErr) {
+      if (runErr !== null) {
+        const origMsg = runErr instanceof Error ? runErr.message : String(runErr);
+        const cleanMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        const combined = new LiveRecallAbort(
+          'LR_EXPORT_CLEANUP',
+          'failed to clean up export directory (' + cleanMsg + ') after run error: ' + origMsg,
+        );
+        (combined as Error & { cause?: unknown }).cause = runErr;
+        throw combined;
+      }
+      throw cleanupErr;
+    }
   }
   const scored = scoreRunDir(o.out);
   const result: RunResult = existsSync(p.capStop) ? 'cap_stop' : scored.complete ? 'complete' : 'incomplete';
   return { result, scorecard: scored.scorecard, markdown: scored.markdown };
+  } finally {
+    releaseRunLock();
+  }
 }
 
 // ─── judge, audit, score ───────────────────────────────────────────────────────────────────────────────────────────
@@ -1141,7 +1260,10 @@ export interface Estimate {
  * page; the judge and the labellers: a cited page); A, C's answerer and every output stay as measured. Each judge's cost
  * is shown on its own line. The smoke must have been judged by today's judges.
  */
-export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageChars: number, n: number, forms: number, capUsd: number, models: readonly string[] = MODELS, arms: readonly TaskArm[] = ARMS, check: RunRecord[] | null = null): Estimate {
+export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageChars: number, n: number, forms: number | readonly TaskForm[], capUsd: number, models: readonly string[] = MODELS, arms: readonly TaskArm[] = ARMS, check: RunRecord[] | null = null): Estimate {
+  const formsCount = typeof forms === 'number' ? forms : forms.length;
+  const hasParaphrase = typeof forms === 'number' ? forms > 0 : forms.includes('paraphrase');
+  const nonParaphraseCount = typeof forms === 'number' ? Math.max(0, forms - 1) : forms.filter(f => f !== 'paraphrase').length;
   const factor = (cap: number) => Math.max(1, Math.min(pageChars, cap) / Math.max(1, Math.min(smokePageChars, cap)));
   const f = { tool: factor(TOOL_RESULT_CHARS), paste: factor(PASTE_CHARS), judge: factor(JUDGE_PAGE_CHARS) };
   const scale = (u: Usage, k: number): Usage => ({ input: u.input * k, cache_read: u.cache_read * k, cache_write: u.cache_write * k, output: u.output, requests: u.requests });
@@ -1170,7 +1292,7 @@ export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageCha
     const judged = priceUsage(judgeFor(model), scale(judge, arm === 'A' ? 1 : f.judge));
     perTaskForm += judged;
     byJudge[judgeFor(model)] = (byJudge[judgeFor(model)] ?? 0) + judged;
-    const second = secondJudgeFor(model);
+    const second = hasParaphrase ? secondJudgeFor(model) : null;
     if (second && SECOND_JUDGE_ARMS.includes(arm)) {
       const j2 = judgesOf(smoke, 'judge2', keys, second);
       if (!j2) throw new Error('the smoke has no second-judge call for arm ' + arm);
@@ -1190,8 +1312,10 @@ export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageCha
   }
   const checkTasks = Math.min(JUDGE_CHECK_TASKS, n);
   const judgeCheckUsd = labels === null ? null : checkTasks * (perTaskForm + labels);
-  const paraphrase = n * (perTaskForm + secondJudge);
-  const total = paraphrase + (forms > 1 ? n * perTaskForm * (forms - 1) : 0);
+  const paraphrase = hasParaphrase ? n * (perTaskForm + secondJudge) : 0;
+  const total = hasParaphrase
+    ? paraphrase + (nonParaphraseCount > 0 ? n * perTaskForm * nonParaphraseCount : 0)
+    : n * perTaskForm * formsCount;
   const r2 = (x: number) => Math.round(x * 100) / 100;
   return {
     per_task_form_usd: r2(perTaskForm), judge_per_task_form_usd: Object.fromEntries(Object.entries(byJudge).map(([j, x]) => [j, r2(x)])), second_judge_per_task_usd: r2(secondJudge),
@@ -1306,7 +1430,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         const smokeDir = flag(argv, '--smoke')!, checkDir = flag(argv, '--smoke-check')!;
         const smokeRun = readRun(smokeDir);
-        const e = estimateCost(loadRecords(paths(smokeDir).records).records, smokeRun.gold_page_chars_mean, await goldPageChars(brain.reader, kept), kept.length, estForms.length, COUNTED_CAP_USD, estModels, estArms, loadRecords(paths(checkDir).records).records);
+        const e = estimateCost(loadRecords(paths(smokeDir).records).records, smokeRun.gold_page_chars_mean, await goldPageChars(brain.reader, kept), kept.length, estForms, COUNTED_CAP_USD, estModels, estArms, loadRecords(paths(checkDir).records).records);
         if (out) writeJson(out, e);
         say('estimate: $' + e.per_task_form_usd.toFixed(2) + ' per task form, of which judges ' + Object.entries(e.judge_per_task_form_usd).map(([j, x]) => j + ' $' + x.toFixed(2)).join(', ') + ' (+$' + e.second_judge_per_task_usd.toFixed(2) + ' second judge per paraphrase task), page factors ' + JSON.stringify(e.page_factor) + '; projected paraphrase pass $' + e.paraphrase_usd.toFixed(2) + ', total $' + e.total_usd.toFixed(2) + ' against the $' + e.cap_usd + ' cap');
         say('judge check: ' + e.judge_check_tasks + ' tasks at $' + (e.judge_check_labels_per_task_usd ?? 0).toFixed(2) + ' of labels per task, projected $' + (e.judge_check_usd ?? 0).toFixed(2) + ' ($' + (e.judge_check_max_usd ?? 0).toFixed(2) + ' if the label floor adds tasks up to ' + JUDGE_CHECK_MAX_TASKS + ') against its $' + e.judge_check_cap_usd + ' cap');

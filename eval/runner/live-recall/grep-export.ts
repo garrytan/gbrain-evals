@@ -61,18 +61,24 @@ const SIGNED_QUERY_PARAMS = new Set([
 ]);
 
 const SUPABASE_SIGNED_PATH = /\/storage\/v1\/(?:object|render\/image)\/sign\//i;
-const URL_START_RE = /(?:https?:\/\/|\/\/(?:[^\s/@"'<>]+@)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::\d+)?\/|\/storage\/v1\/(?:object|render\/image)\/sign\/)/gi;
+const URL_START_PATTERN =
+  /(?:[a-z][a-z0-9+.-]*:\/\/|\/\/(?:[^\s/@"'<>]+@)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::\d+)?\/|\/storage\/v1\/(?:object|render\/image)\/sign\/)/.source;
+const MAX_URL_INSPECT_DEPTH = 3;
+const MAX_URL_DECODE_LAYERS = 2;
+const MAX_QUERY_PARAMS_INSPECTED = 64;
+const MAX_EMBEDDED_URLS_INSPECTED = 16;
 
 function isUrlBoundary(ch: string): boolean {
   return ch === '' || /[\s<>"'`\]\}]/.test(ch);
 }
 
-function scanUrlEnd(text: string, start: number): number {
+function scanUrlEnd(text: string, start: number, stopAtWrapperDelims = false): number {
   let i = start;
   let openParens = 0;
   while (i < text.length) {
     const ch = text[i]!;
     if (isUrlBoundary(ch)) break;
+    if (stopAtWrapperDelims && ch === '_' && text[i + 1] === '_' && text[i + 2] === ';') break;
     if (ch === '(') {
       openParens++;
       i++;
@@ -90,7 +96,60 @@ function scanUrlEnd(text: string, start: number): number {
   return i;
 }
 
-function isSignedOrCredentialedUrl(rawUrl: string): boolean {
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value.replace(/%(?:2[0-9a-fA-F]|3[0-9a-fA-F]|4[0-9a-fA-F]|5[0-9a-fA-F]|6[0-9a-fA-F]|7[0-9a-eA-E])/g, m => decodeURIComponent(m));
+  }
+}
+
+function decodeProofpointV2(value: string): string {
+  const expanded = value.replace(/_+/g, m => '/'.repeat(m.length)).replace(/-([0-9A-Fa-f]{2})/g, '%$1');
+  return safeDecodeUriComponent(expanded);
+}
+
+function maybeContainsNestedUrl(value: string): boolean {
+  if (value.length < 8) return false;
+  return /(?:https?:|wss?:|ftp:|postgres(?:ql)?:|:\/\/|\/\/|%2f|%3a|storage\/v1\/|-3a__)/i.test(value);
+}
+
+function containsSignedNestedUrl(rawValue: string, nextDepth: number): boolean {
+  if (nextDepth > MAX_URL_INSPECT_DEPTH || !maybeContainsNestedUrl(rawValue)) return false;
+  const variants: string[] = [];
+  const pushUnique = (s: string) => {
+    if (s.length >= 8 && !variants.includes(s)) variants.push(s);
+  };
+  let cur = rawValue;
+  pushUnique(cur);
+  for (let i = 0; i < MAX_URL_DECODE_LAYERS; i++) {
+    const dec = safeDecodeUriComponent(cur);
+    if (dec === cur) break;
+    pushUnique(dec);
+    cur = dec;
+  }
+  if (/-3a__/i.test(rawValue)) {
+    pushUnique(decodeProofpointV2(rawValue));
+  }
+  for (const variant of variants) {
+    if (SUPABASE_SIGNED_PATH.test(variant)) return true;
+    const re = new RegExp(URL_START_PATTERN, 'gi');
+    let match: RegExpExecArray | null;
+    let inspected = 0;
+    while ((match = re.exec(variant)) !== null && inspected < MAX_EMBEDDED_URLS_INSPECTED) {
+      const start = match.index;
+      if (match[0].startsWith('//') && start > 0 && /[:A-Za-z0-9._~\/-]/.test(variant[start - 1]!)) continue;
+      if (match[0].startsWith('/') && !match[0].startsWith('//') && start > 0 && /[A-Za-z0-9._~-]/.test(variant[start - 1]!)) continue;
+      const end = scanUrlEnd(variant, start, true);
+      inspected++;
+      if (isSignedOrCredentialedUrl(variant.slice(start, end), nextDepth)) return true;
+      re.lastIndex = end;
+    }
+  }
+  return false;
+}
+
+function isSignedOrCredentialedUrl(rawUrl: string, depth = 0): boolean {
   if (SUPABASE_SIGNED_PATH.test(rawUrl)) return true;
   const normalized = rawUrl.replace(/&amp;/gi, '&');
   let parsed: URL;
@@ -100,33 +159,71 @@ function isSignedOrCredentialedUrl(rawUrl: string): boolean {
       : (normalized.startsWith('/') ? 'https://placeholder.local' + normalized : normalized);
     parsed = new URL(parseable);
   } catch {
-    return /(?:[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token|awsaccesskeyid|key-pair-id)=)/i.test(normalized);
+    if (/(?:[?&](?:x-amz-signature|x-goog-signature|signature|sig|token|access_token|awsaccesskeyid|key-pair-id)=)/i.test(normalized)) {
+      return true;
+    }
+    const q = normalized.indexOf('?');
+    if (depth < MAX_URL_INSPECT_DEPTH && q >= 0 && containsSignedNestedUrl(normalized.slice(q + 1), depth + 1)) {
+      return true;
+    }
+    return false;
   }
   if (parsed.password.length > 0) return true;
   const keys = new Set<string>();
-  for (const [k] of parsed.searchParams.entries()) keys.add(k.toLowerCase());
+  const values: string[] = [];
+  let paramCount = 0;
+  for (const [k, v] of parsed.searchParams.entries()) {
+    keys.add(k.toLowerCase());
+    if (paramCount < MAX_QUERY_PARAMS_INSPECTED) {
+      values.push(v);
+      paramCount++;
+    }
+  }
   for (const k of keys) {
     if (SIGNED_QUERY_PARAMS.has(k)) return true;
   }
   if (keys.has('ex') && keys.has('hm')) return true;
   if (keys.has('policy') && (keys.has('expires') || keys.has('signature') || keys.has('key-pair-id'))) return true;
   if (parsed.hostname.toLowerCase() === 'files.slack.com' && keys.has('t')) return true;
+
+  if (depth < MAX_URL_INSPECT_DEPTH) {
+    for (const v of values) {
+      if (containsSignedNestedUrl(v, depth + 1)) return true;
+    }
+    if (parsed.pathname.length > 8 && containsSignedNestedUrl(parsed.pathname, depth + 1)) {
+      return true;
+    }
+    if (parsed.hash.length > 8) {
+      const frag = parsed.hash.slice(1);
+      if (containsSignedNestedUrl(frag, depth + 1)) return true;
+      if (frag.includes('=')) {
+        const fragParams = new URLSearchParams(frag.startsWith('?') ? frag.slice(1) : frag);
+        let fragCount = 0;
+        for (const [fk, fv] of fragParams.entries()) {
+          if (SIGNED_QUERY_PARAMS.has(fk.toLowerCase())) return true;
+          if (fragCount < MAX_QUERY_PARAMS_INSPECTED && containsSignedNestedUrl(fv, depth + 1)) return true;
+          fragCount++;
+        }
+      }
+    }
+  }
   return false;
 }
 
 /**
  * R60 signed-URL hygiene: replace query-signed storage and presigned URLs
- * (S3/R2/GCS/Supabase/Azure SAS/CloudFront/Discord/Slack/token-bearing URLs)
- * with `[REDACTED_SIGNED_URL]` before writing Markdown to disk.
+ * (S3/R2/GCS/Supabase/Azure SAS/CloudFront/Discord/Slack/token-bearing URLs,
+ * credentialed non-HTTP schemes, and mail-security redirect wrappers carrying
+ * a signed URL) with `[REDACTED_SIGNED_URL]` before writing Markdown to disk.
  */
 export function stripSignedUrls(text: string): { text: string; redactedCount: number } {
   if (!text) return { text, redactedCount: 0 };
   let out = '';
   let cursor = 0;
   let redactedCount = 0;
-  URL_START_RE.lastIndex = 0;
+  const urlStartRe = new RegExp(URL_START_PATTERN, 'gi');
   let match: RegExpExecArray | null;
-  while ((match = URL_START_RE.exec(text)) !== null) {
+  while ((match = urlStartRe.exec(text)) !== null) {
     const start = match.index;
     if (start < cursor) continue;
     // Skip protocol-relative //host/... when preceded by a scheme colon, slash, or URL token char,
@@ -139,9 +236,9 @@ export function stripSignedUrls(text: string): { text: string; redactedCount: nu
       out += text.slice(cursor, start) + REDACTED_SIGNED_URL;
       cursor = end;
       redactedCount++;
-      URL_START_RE.lastIndex = end;
+      urlStartRe.lastIndex = end;
     } else {
-      URL_START_RE.lastIndex = end;
+      urlStartRe.lastIndex = end;
     }
   }
   if (redactedCount === 0) return { text, redactedCount: 0 };
@@ -300,6 +397,8 @@ export interface ConfinedExportDir {
  */
 export interface ConfinedDirOptions {
   onSignalCleanup?: (deleted: boolean, signal: 'SIGINT' | 'SIGTERM') => void;
+  /** Test hook overriding deleteAndVerifyExportDir. */
+  deleteDir?: (dir: string) => boolean;
 }
 
 export function createConfinedExportDir(
@@ -366,9 +465,10 @@ export function createConfinedExportDir(
     rootReal,
     isDeleted: () => deleted,
     cleanup: () => {
-      disarm();
-      const ok = deleteAndVerifyExportDir(dir);
+      const removeFn = opts.deleteDir ?? deleteAndVerifyExportDir;
+      const ok = removeFn(dir);
       deleted = ok;
+      if (ok) disarm();
       return ok;
     },
   };
@@ -786,13 +886,6 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
                 'segmented page body_bytes (' + segBytes + ') exceeds single-string ceiling (' + pageMaxBytes + ')',
               );
             }
-            if (!dryRun && totalBytes + segBytes > maxExportBytes) {
-              throw new LiveRecallAbort(
-                'LR_EXPORT_CAP',
-                'segmented page would exceed --max-export-bytes ' + maxExportBytes + ' before materialization',
-              );
-            }
-            if (!dryRun) assertProjectedDisk(segBytes);
             const mat = await ingest.materializeSegmentedBody(tx, Number(row.id), sourceId, { generation: gen, bodyBytes: segBytes });
             compiledTruth = String(mat?.compiled_truth ?? '');
             timeline = String(mat?.timeline ?? '');
@@ -912,6 +1005,7 @@ export interface ExportHandle {
 export interface OpenExportedBrainOptions extends Omit<ExportPagesOptions, 'dryRun' | 'exportDir'> {
   onBeforeExport?: (dir: string) => void;
   onSignalCleanup?: (deleted: boolean, signal: 'SIGINT' | 'SIGTERM') => void;
+  deleteDir?: (dir: string) => boolean;
 }
 
 export async function openExportedBrain(opts: OpenExportedBrainOptions): Promise<ExportHandle> {
@@ -923,7 +1017,7 @@ export async function openExportedBrain(opts: OpenExportedBrainOptions): Promise
   const measureDisk = opts.diskSpace ? (d: string) => opts.diskSpace!(d).usedPct : (opts.diskUsagePct ?? filesystemUsagePct);
   const maxDiskUsagePct = opts.maxDiskUsagePct ?? DEFAULT_MAX_DISK_USAGE_PCT;
   assertDiskUsageWithinCap(exportRoot, maxDiskUsagePct, measureDisk);
-  const handle = createConfinedExportDir(exportRoot, { onSignalCleanup: opts.onSignalCleanup });
+  const handle = createConfinedExportDir(exportRoot, { onSignalCleanup: opts.onSignalCleanup, deleteDir: opts.deleteDir });
   try {
     opts.onBeforeExport?.(handle.dir);
     const stats = await exportRemoteAccessiblePages({ ...opts, dryRun: false, exportRoot, exportDir: handle.dir });
@@ -937,8 +1031,15 @@ export async function openExportedBrain(opts: OpenExportedBrainOptions): Promise
   } catch (err) {
     try {
       handle.cleanup();
-    } catch {
-      // Preserve the original export failure while guaranteeing best-effort removal.
+    } catch (cleanupErr) {
+      const origMsg = err instanceof Error ? err.message : String(err);
+      const cleanMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      const combined = new LiveRecallAbort(
+        'LR_EXPORT_CLEANUP',
+        'failed to clean up partial export directory ' + handle.dir + ' (' + cleanMsg + ') after export failure: ' + origMsg,
+      );
+      (combined as Error & { cause?: unknown }).cause = err;
+      throw combined;
     }
     throw err;
   }

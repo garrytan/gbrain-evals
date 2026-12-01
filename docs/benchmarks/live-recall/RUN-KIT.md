@@ -681,6 +681,11 @@ Phase 2 grep baseline: the resolved gbrain source was not `default` (for example
 source binding pointed elsewhere). Unset `GBRAIN_SOURCE` and run from a checkout whose gbrain source resolves to
 `default`.
 
+### LR_RUN_LOCKED
+
+Another live-recall invocation currently holds the `.run.lock` file in `--out`. Wait for the active process to finish
+or pass a separate `--out` directory so overlapping runs cannot interfere with each other's export cleanup.
+
 ### Snapshot codes
 
 `snapshot.sh` aborts with exit status 3 and one of: `LR_SNAPSHOT_NO_SOURCE` (set `LIVE_RECALL_SOURCE_URL`),

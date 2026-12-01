@@ -23,9 +23,11 @@ import {
   ConfinedPathError,
   GREP_PROMPT,
   GrepArm,
+  compileGlobMatcher,
   indexConfinedFiles,
   listConfinedFiles,
   readConfinedFile,
+  readExportedPage,
   resolveConfinedPath,
   resolveRipgrepBin,
   runConfinedRipgrep,
@@ -55,6 +57,7 @@ import { judgeCheck, renderTaskMarkdown, validateTaskScorecard } from '../../eva
 import {
   FIXTURE_TASKS,
   PHASE2_PAGES,
+  acquireRunDirLock,
   estimateCost,
   loadRecords,
   main as tasksMain,
@@ -1412,6 +1415,305 @@ describe('round-2 security, fairness and custody regressions (keyless)', () => {
       expect(est.passed).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Pass 3 regressions: wrapped signed URLs & non-http schemes, hub-page shadowing, non-backtracking glob, run-dir lock, cleanup cause preservation, segmented dry-run parity, and exact-only estimateCost', async () => {
+    // 1. Wrapped redirect signed URLs (#1) and non-http schemes (red-team#1).
+    const innerS3 = 'https://bucket.s3.amazonaws.com/doc.pdf?X-Amz-Signature=deadbeef&X-Amz-Expires=60';
+    const safeLink = 'https://safelinks.protection.outlook.com/?url=' + encodeURIComponent(innerS3) + '&data=abc';
+    const doubleEncoded = 'https://mail.example.com/r?u=' + encodeURIComponent(encodeURIComponent('https://cdn.example.com/file?token=secret123'));
+    const ppV2 = 'https://urldefense.proofpoint.com/v2/url?u=https-3A__bucket.s3.amazonaws.com_doc.pdf-3FX-2DAmz-2DSignature-3Dabc123&d=DwMFAg';
+    const ppV3 = 'https://urldefense.com/v3/__https://bucket.s3.amazonaws.com/k?X-Amz-Signature=abc123__;!!xyz$';
+    const wssTok = 'wss://rt.example.com/sock?token=live_tok_123';
+    const credUser = 'admin';
+    const credPass = 'secretpw';
+    const pgUrl = 'postgres://' + credUser + ':' + credPass + '@db.example.com/app';
+    const ftpUrl = 'ftp://' + credUser + ':' + credPass + '@files.example.com/drop';
+    const benignWrap = 'https://safelinks.protection.outlook.com/?url=' + encodeURIComponent('https://example.com/public/docs') + '&data=ok';
+
+    const inputText = [safeLink, doubleEncoded, ppV2, ppV3, wssTok, pgUrl, ftpUrl, benignWrap].join('\n');
+    const stripped = stripSignedUrls(inputText);
+    expect(stripped.redactedCount).toBe(7);
+    expect(stripped.text).not.toContain('deadbeef');
+    expect(stripped.text).not.toContain('secret123');
+    expect(stripped.text).not.toContain('abc123');
+    expect(stripped.text).not.toContain('live_tok_123');
+    expect(stripped.text).not.toContain(credPass);
+    expect(stripped.text).toContain(benignWrap);
+
+    // 2. Hub page (acme.md) beside child folder (acme/board.md) (#5 + adversarial-native#1).
+    const hubRoot = mkdtempSync(join(tmpdir(), 'lr-grep-hub-'));
+    try {
+      mkdirSync(join(hubRoot, 'acme'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(hubRoot, 'acme.md'), '# Acme Hub\nHub summary text.\n', { mode: 0o600 });
+      writeFileSync(join(hubRoot, 'acme', 'board.md'), '# Acme Board\nBoard child text.\n', { mode: 0o600 });
+
+      const readHub = readConfinedFile(hubRoot, { path: 'acme' });
+      expect(readHub.isError).toBe(false);
+      expect(readHub.slug).toBe('acme');
+      expect(readHub.text).toContain('Hub summary text.');
+
+      expect(readExportedPage(hubRoot, 'acme')).toContain('Hub summary text.');
+      expect(readExportedPage(hubRoot, 'acme/board')).toContain('Board child text.');
+
+      const listedDir = listConfinedFiles(hubRoot, { path: 'acme' });
+      expect(listedDir.isError).toBe(false);
+      expect(listedDir.slugs).toEqual(['acme/board']);
+
+      // Symlink shadowing a directory still refuses (never followed).
+      mkdirSync(join(hubRoot, 'sym'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(hubRoot, 'outside.txt'), 'secret', { mode: 0o600 });
+      symlinkSync(join(hubRoot, 'outside.txt'), join(hubRoot, 'sym.md'));
+      const symRead = readConfinedFile(hubRoot, { path: 'sym' });
+      expect(symRead.isError).toBe(true);
+      expect(readExportedPage(hubRoot, 'sym')).toBeNull();
+    } finally {
+      rmSync(hubRoot, { recursive: true, force: true });
+    }
+
+    // 3. Non-backtracking glob matcher (#6): accurate matching + bounded worst-case latency.
+    const globMatch = compileGlobMatcher('a/**/b?.md');
+    expect(globMatch('a/b1.md')).toBe(true);
+    expect(globMatch('a/x/y/b2.md')).toBe(true);
+    expect(globMatch('a/xb1.md')).toBe(false);
+
+    const evilGlob = '*a'.repeat(40) + '*b';
+    const evilInput = 'a'.repeat(180) + 'c';
+    const t0 = performance.now();
+    const evilMatcher = compileGlobMatcher(evilGlob);
+    expect(evilMatcher(evilInput)).toBe(false);
+    // gstack-timing-ok: verifies O(M*N) non-backtracking glob avoids exponential ReDoS stall
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    // 4. Exclusive run-directory lock (#3): refuses overlapping live invocation, reclaims dead PID lock.
+    const lockDir = mkdtempSync(join(tmpdir(), 'lr-grep-lock-'));
+    try {
+      const release = acquireRunDirLock(lockDir);
+      try {
+        expect(await abortCode(async () => acquireRunDirLock(lockDir))).toBe('LR_RUN_LOCKED');
+      } finally {
+        release();
+      }
+      // Dead PID stale lock is automatically reclaimed.
+      writeFileSync(join(lockDir, '.run.lock'), JSON.stringify({ pid: 999_999_999, token: 'dead', started_at: '2020-01-01T00:00:00Z' }), { mode: 0o600 });
+      const reclaimed = acquireRunDirLock(lockDir);
+      reclaimed();
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+
+    // 5. Partial-export cleanup failure surfaces LR_EXPORT_CLEANUP with original error cause (#4),
+    //    and segmented dry-run vs live export share the exact same sanitized byte cap rule (#7).
+    const dir = mkdtempSync(join(tmpdir(), 'lr-grep-p3-'));
+    try {
+      const fixture = await buildFixtureBrain(gut, PHASE2_PAGES);
+      try {
+        const counters: GuardCounters = { refusals: {} };
+        installGuards(fixture.engine, counters);
+        await verifyReadOnly(fixture.engine);
+
+        const capFailRoot = join(dir, 'cap-cleanup');
+        mkdirSync(capFailRoot, { recursive: true, mode: 0o700 });
+        let recordedDir = '';
+        let caught: unknown = null;
+        try {
+          await openExportedBrain({
+            gut,
+            engine: fixture.engine,
+            sourceId: 'default',
+            exportRoot: capFailRoot,
+            maxExportBytes: 50,
+            diskUsagePct: () => 20,
+            onBeforeExport: d => { recordedDir = d; },
+            deleteDir: () => { throw new LiveRecallAbort('LR_EXPORT_CLEANUP', 'simulated rm refusal'); },
+          });
+        } catch (e) {
+          caught = e;
+        }
+        expect(caught).toBeInstanceOf(LiveRecallAbort);
+        expect((caught as LiveRecallAbort).code).toBe('LR_EXPORT_CLEANUP');
+        expect((caught as Error & { cause?: unknown }).cause).toBeInstanceOf(LiveRecallAbort);
+        expect(((caught as Error & { cause?: LiveRecallAbort }).cause)?.code).toBe('LR_EXPORT_CAP');
+        expect(recordedDir).not.toBe('');
+        expect(existsSync(recordedDir)).toBe(true);
+        rmSync(recordedDir, { recursive: true, force: true });
+
+        // Segmented page whose raw body_bytes > maxExportBytes (while < PAGE_MAX_BYTES) but shrinks under maxExportBytes
+        // after fence/sanitization passes BOTH dry-run and live export with identical sha256 and bytes (#7).
+        const segEngine = Object.create(fixture.engine);
+        segEngine.transaction = async (fn: (tx: any) => Promise<any>) => {
+          return fixture.engine.transaction(async (realTx: any) => {
+            const wrappedTx = Object.create(realTx);
+            wrappedTx.executeRaw = async (sql: string, params?: unknown[]) => {
+              if (/FROM pages p WHERE/i.test(sql)) {
+                const lastSlug = String(params?.[1] ?? '');
+                if (lastSlug !== '') return [];
+                return [{
+                  id: '99999',
+                  source_id: 'default',
+                  slug: 'notes/fenced-seg',
+                  type: 'note',
+                  title: 'Fenced Segmented',
+                  compiled_truth: null,
+                  timeline: null,
+                  frontmatter: {},
+                  body_storage: 'segmented',
+                  body_generation: 3,
+                  body_bytes: 4096,
+                }];
+              }
+              return realTx.executeRaw(sql, params);
+            };
+            return fn(wrappedTx);
+          }, { readOnly: true });
+        };
+        const segLoader = async (subpath: string) => {
+          const { importGbrain } = await import('../../eval/runner/gbrain-under-test.ts');
+          const mod = await importGbrain<any>(gut, subpath);
+          if (subpath === 'src/core/page-body/ingest.ts') {
+            return {
+              ...mod,
+              materializeSegmentedBody: async () => ({
+                compiled_truth: 'Short public line after fence removal.',
+                timeline: '',
+              }),
+            };
+          }
+          return mod;
+        };
+        const segDry = await exportRemoteAccessiblePages({
+          gut,
+          engine: segEngine,
+          sourceId: 'default',
+          dryRun: true,
+          exportRoot: dir,
+          maxExportBytes: 1024,
+          diskUsagePct: () => 20,
+          loadGbrainModule: segLoader,
+        });
+        expect(segDry.within_export_cap).toBe(true);
+        expect(segDry.within_disk_cap).toBe(true);
+        expect(segDry.export_bytes).toBeLessThan(1024);
+
+        const segLive = await openExportedBrain({
+          gut,
+          engine: segEngine,
+          sourceId: 'default',
+          exportRoot: dir,
+          maxExportBytes: 1024,
+          diskUsagePct: () => 20,
+          loadGbrainModule: segLoader,
+        });
+        try {
+          expect(segLive.stats.export_sha256).toBe(segDry.export_sha256);
+          expect(segLive.stats.export_bytes).toBe(segDry.export_bytes);
+        } finally {
+          segLive.cleanup();
+        }
+      } finally {
+        await fixture.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 6. estimateCost with --forms exact skips second-judge requirement/cost for particle grep rows (#8).
+    const opusJudge = judgeFor('particle-1');
+    const u = { input: 1000, output: 200, cache_read: 0, cache_write: 0, requests: 2 };
+    const exactOnlySmoke: any[] = [
+      { kind: 'answer', key: 'exact|t1|grep|particle-1', arm: 'grep', model: 'particle-1', status: 'answered', roles: { answer: { usage: u, usd: 0.01 } } },
+      { kind: 'judge', key: 'exact|t1|grep|particle-1', judge: opusJudge, status: 'ok', usage: u, usd: 0.01 },
+    ];
+    const exactEst = estimateCost(exactOnlySmoke, 1000, 1000, 10, ['exact'], 100, ['particle-1'], ['grep'], null);
+    expect(exactEst.second_judge_per_task_usd).toBe(0);
+    expect(exactEst.paraphrase_usd).toBe(0);
+    expect(exactEst.total_usd).toBeGreaterThan(0);
+    expect(exactEst.passed).toBe(true);
+    expect(() => estimateCost(exactOnlySmoke, 1000, 1000, 10, ['paraphrase'], 100, ['particle-1'], ['grep'], null)).toThrow(/second-judge/);
+
+    // 7. runTaskSet preserves both LR_EXPORT_CLEANUP and original in-flight run error cause in finally (adversarial-native#2),
+    //    and refuses an overlapping live invocation with LR_RUN_LOCKED without deleting tracked export dirs (#3).
+    const failRunDir = mkdtempSync(join(tmpdir(), 'lr-grep-fin-'));
+    try {
+      const runDir = join(failRunDir, 'run');
+      const expRoot = join(failRunDir, 'exp');
+      mkdirSync(expRoot, { recursive: true, mode: 0o700 });
+      const activeExport = mkdtempSync(join(expRoot, 'live-recall-grep-'));
+      writeFileSync(join(activeExport, 'live.md'), 'active run export', { mode: 0o600 });
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(runDir, 'grep-exports.local.json'), JSON.stringify({ dirs: [activeExport] }), { mode: 0o600 });
+
+      const deadFetch = (async () => new Response(JSON.stringify({ error: { message: 'unauthorized' } }), { status: 401, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+      const paid = scriptedPaid(failRunDir, deadFetch, 5);
+      try {
+        // While another invocation holds the run-dir lock, runTaskSet aborts LR_RUN_LOCKED without touching activeExport.
+        const holdLock = acquireRunDirLock(runDir);
+        try {
+          expect(await abortCode(() => runTaskSet({
+            out: runDir,
+            gut,
+            fixture: true,
+            tasksPath: FIXTURE_TASKS,
+            freezePath: null,
+            databaseUrlEnv: 'UNUSED',
+            forms: ['exact'],
+            arms: ['grep'],
+            models: ['claude-opus-5-5'],
+            limit: 1,
+            concurrency: 1,
+            resume: false,
+            windowNote: null,
+            paid,
+            exportRoot: expRoot,
+            diskUsagePct: () => 20,
+          }, () => {}))).toBe('LR_RUN_LOCKED');
+          expect(existsSync(activeExport)).toBe(true);
+        } finally {
+          holdLock();
+        }
+        rmSync(activeExport, { recursive: true, force: true });
+        rmSync(join(runDir, 'grep-exports.local.json'), { force: true });
+
+        // When BOTH an in-flight fatal error (LR_PROVIDER_REJECTED) AND finally cleanup failure occur,
+        // runTaskSet throws LR_EXPORT_CLEANUP with cause=LR_PROVIDER_REJECTED and records export_deleted: false.
+        let errCaught: unknown = null;
+        try {
+          await runTaskSet({
+            out: runDir,
+            gut,
+            fixture: true,
+            tasksPath: FIXTURE_TASKS,
+            freezePath: null,
+            databaseUrlEnv: 'UNUSED',
+            forms: ['exact'],
+            arms: ['grep'],
+            models: ['claude-opus-5-5'],
+            limit: 1,
+            concurrency: 1,
+            resume: false,
+            windowNote: null,
+            paid,
+            exportRoot: expRoot,
+            diskUsagePct: () => 20,
+            deleteExportDir: () => { throw new LiveRecallAbort('LR_EXPORT_CLEANUP', 'simulated finally cleanup refusal'); },
+          }, () => {});
+        } catch (e) {
+          errCaught = e;
+        }
+        expect(errCaught).toBeInstanceOf(LiveRecallAbort);
+        expect((errCaught as LiveRecallAbort).code).toBe('LR_EXPORT_CLEANUP');
+        expect((errCaught as Error & { cause?: unknown }).cause).toBeInstanceOf(LiveRecallAbort);
+        expect(((errCaught as Error & { cause?: LiveRecallAbort }).cause)?.code).toBe('LR_PROVIDER_REJECTED');
+        const savedRun = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8'));
+        expect(savedRun.export_deleted).toBe(false);
+        for (const d of savedRun.export_dirs ?? []) rmSync(d, { recursive: true, force: true });
+      } finally {
+        paid.guard.uninstall();
+        paid.run.close({ finish: false });
+      }
+    } finally {
+      rmSync(failRunDir, { recursive: true, force: true });
     }
   });
 });
