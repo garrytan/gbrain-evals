@@ -164,15 +164,24 @@ def scoreboard_publication_reference(root=ROOT):
         return [["README.md", f, "The paragraph above the scoreboard block quotes a figure that neither the block nor " + SCOREBOARD_RENDER + " shows; update it with the new render"]
                 for f in figures if not re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\d)", render)]
     errors = []
+    root_resolved = root.resolve()
     render_sources = ""
     if not (root / SCOREBOARD_RENDER).exists():
         errors.append([SCOREBOARD_RENDER, "Archived scoreboard table is missing"])
     else:
         render_sources += (root / SCOREBOARD_RENDER).read_text() + "\n"
     archived_targets = pub_doc.get("archived_render_targets")
-    if isinstance(archived_targets, dict):
+    if not isinstance(archived_targets, dict) or not isinstance(archived_targets.get("README.md"), str) or not archived_targets["README.md"].strip():
+        errors.append([SCOREBOARD_PUBLICATION, "README.md has no scoreboard markers and " + SCOREBOARD_PUBLICATION + " declares no archived_render_targets entry for README.md"])
+    else:
         for orig, archived_rel in archived_targets.items():
-            archived_path = root / archived_rel
+            if not isinstance(archived_rel, str) or not archived_rel.strip():
+                errors.append([SCOREBOARD_PUBLICATION, "archived_render_targets entry for " + str(orig) + " is not a non-empty path"])
+                continue
+            archived_path = (root / archived_rel).resolve()
+            if not archived_path.is_relative_to(root_resolved):
+                errors.append([archived_rel, "Archived render target for " + orig + " escapes repository root"])
+                continue
             if not archived_path.exists():
                 errors.append([archived_rel, "Archived render target for " + orig + " is missing"])
             else:
@@ -183,11 +192,20 @@ def scoreboard_publication_reference(root=ROOT):
                     render_sources += archived_text + "\n"
     current_state = readme.split("\n## Changelog\n", 1)[0]
     link_pattern = r'(?:\]\(|href=")' + re.escape(SCOREBOARD_RENDER) + r'(?:#[^)"]*)?[)"]'
-    linked_paras = [p for p in re.split(r"\n\s*\n", current_state) if re.search(link_pattern, p)]
-    if not linked_paras:
+    if not re.search(link_pattern, current_state):
         errors.append(["README.md", "README.md must link the archived October scoreboard (" + SCOREBOARD_RENDER + ") above Changelog"])
     else:
-        prose_paras = [p for p in linked_paras if not p.lstrip().startswith(("|", "<table")) and not re.match(r"^\d+\.\s", p.lstrip())]
+        prose_paras = []
+        for section in re.split(r"(?m)(?=^#{2,6}\s)", current_state):
+            sec_prose = [
+                p for p in re.split(r"\n\s*\n", section)
+                if p.strip()
+                and not re.match(r"^#{1,6}\s", p.lstrip())
+                and not p.lstrip().startswith(("|", "<table"))
+                and not re.match(r"^\d+\.\s", p.lstrip())
+            ]
+            if any(re.search(link_pattern, p) for p in sec_prose):
+                prose_paras.extend(sec_prose)
         if not prose_paras:
             errors.append(["README.md", "README.md must explain the archived October scoreboard (" + SCOREBOARD_RENDER + ") in prose above Changelog"])
         else:
@@ -199,16 +217,23 @@ def scoreboard_publication_reference(root=ROOT):
                 for c in named:
                     if c != commit:
                         errors.append(["README.md", c, "The archived scoreboard paragraph describes a publication other than " + SCOREBOARD_PUBLICATION + " records (" + commit + "); update it with the new render"])
-            linked_docs_text = render_sources
-            for href in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", explanation):
-                if not re.match(r"^https?://", href):
-                    doc_path = root / href
-                    if doc_path.exists() and doc_path.is_file():
-                        linked_docs_text += doc_path.read_text() + "\n"
-            figures = re.findall(r"(?<![\w.])\d+\.\d+(?!\w|\.\d)", explanation)
-            for f in figures:
-                if not re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\d)", linked_docs_text):
-                    errors.append(["README.md", f, "The archived scoreboard paragraph quotes a figure that neither " + SCOREBOARD_RENDER + " nor its linked sources show; update it with the new render"])
+            for para in prose_paras:
+                flat = " ".join(para.split())
+                for sent in re.split(r'(?<=[.!?])\s+(?=[A-Z0-9\[`"\x27(])', flat):
+                    allowed_text = render_sources
+                    for href in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", sent):
+                        if re.match(r"^https?://", href):
+                            continue
+                        doc_path = (root / href).resolve()
+                        if not doc_path.is_relative_to(root_resolved):
+                            errors.append(["README.md", href, "Archived scoreboard prose links outside repository root"])
+                            continue
+                        if doc_path.exists() and doc_path.is_file():
+                            allowed_text += doc_path.read_text() + "\n"
+                    figures = re.findall(r"(?<![\w.])\d+\.\d+(?!\w|\.\d)", sent)
+                    for f in figures:
+                        if not re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\d)", allowed_text):
+                            errors.append(["README.md", f, "The archived scoreboard paragraph quotes a figure that neither " + SCOREBOARD_RENDER + " nor its linked sources show; update it with the new render"])
     report_path = root / SCOREBOARD_REPORT
     if not report_path.exists():
         errors.append([SCOREBOARD_REPORT, "Archived scoreboard provenance report is missing"])

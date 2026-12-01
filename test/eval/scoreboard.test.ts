@@ -1044,6 +1044,52 @@ describe('archived_render_targets', () => {
     rmSync(work, { recursive: true });
   });
 
+  test('renderAll rejects colliding archived_render_targets destinations and receipt file overwrites', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-collide-'));
+    const readme = join(work, 'README.md');
+    const tables = join(work, 'bench', 'scoreboard.md');
+    mkdirSync(dirname(tables), { recursive: true });
+    writeFileSync(readme, '# README\n');
+    writeFileSync(tables, README_BEGIN + '\n' + README_END + '\n');
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-collide-'));
+    writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+    editJson(join(dir, 'campaign.json'), c => {
+      c.archived_render_targets = { [readme]: tables };
+    });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
+    editJson(join(dir, 'campaign.json'), c => {
+      c.archived_render_targets = { [readme]: join(dir, 'campaign.json') };
+    });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
+    rmSync(dir, { recursive: true });
+    rmSync(work, { recursive: true });
+  });
+
+  test('renderAll falls back to publication.json archived_render_targets for q1-scoreboard when campaign manifest omits it', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-fallback-'));
+    const readme = join(work, 'README.md');
+    const archive = join(work, 'bench', 'readme-headline-archive.txt');
+    const tables = join(work, 'bench', 'scoreboard.md');
+    const pub = join(work, 'publication.json');
+    mkdirSync(dirname(archive), { recursive: true });
+    writeFileSync(readme, '# README with no scoreboard markers\n');
+    writeFileSync(archive, 'Archived\n\n' + README_BEGIN + '\n' + README_END + '\n');
+    writeFileSync(pub, JSON.stringify({ published: { commit: null, sha256: null }, archived_render_targets: { [readme]: archive } }));
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-fallback-'));
+    writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+    editJson(join(dir, 'campaign.json'), c => {
+      c.campaign_id = 'q1-scoreboard';
+      c.tables = tables;
+      delete c.archived_render_targets;
+    });
+    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
+    for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+    expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
+    expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
+    rmSync(dir, { recursive: true });
+    rmSync(work, { recursive: true });
+  });
+
   test('committed October publication.json archived_render_targets keeps the byte-exact published headline block', () => {
     const pubPath = join(ROOT, 'docs/benchmarks/2026-10-06-scoreboard/publication.json');
     const pub = JSON.parse(readFileSync(pubPath, 'utf8')) as { archived_render_targets?: Record<string, string> };

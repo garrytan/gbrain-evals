@@ -1159,23 +1159,34 @@ export function strayHedgeFiles(receipt: string, campaign: CampaignManifest, ren
 }
 
 function resolveArchivedRenderTarget(target: string, campaign?: Pick<CampaignManifest, 'campaign_id' | 'archived_render_targets'>, publicationPath = join(ROOT, 'docs/benchmarks/2026-10-06-scoreboard/publication.json')): string {
-  if (campaign?.archived_render_targets?.[target]) return campaign.archived_render_targets[target];
+  const direct = campaign?.archived_render_targets?.[target];
+  if (typeof direct === 'string' && direct.trim()) return direct;
   if (campaign?.campaign_id === 'q1-scoreboard' && existsSync(publicationPath)) {
     const pub = JSON.parse(readFileSync(publicationPath, 'utf8')) as { archived_render_targets?: Record<string, string> };
-    if (pub.archived_render_targets?.[target]) return pub.archived_render_targets[target];
+    const fallback = pub.archived_render_targets?.[target];
+    if (typeof fallback === 'string' && fallback.trim()) return fallback;
   }
   return target;
 }
 
-export function renderAll(receipt: string, d: Derivation, campaign: CampaignManifest): Rendered {
+export function renderAll(receipt: string, d: Derivation, campaign: CampaignManifest, publicationPath = join(ROOT, 'docs/benchmarks/2026-10-06-scoreboard/publication.json')): Rendered {
   const sb = d.scoreboard;
   const files = [{ path: join(receipt, 'scoreboard.json'), text: scoreboardJson(sb) }, { path: join(receipt, 'scoreboard.md'), text: renderReport(sb) }, ...d.hedge.map(h => ({ path: join(receipt, HEDGE_FILE.replace('<cell_id>', h.cell_id)), text: h.text }))];
+  const reservedPaths = new Set<string>([
+    ...files.map(f => resolve(f.path)),
+    resolve(receipt, SUMS_FILE),
+    resolve(receipt, 'campaign.json'),
+    resolve(receipt, 'power.json'),
+  ]);
   const commitments: Array<{ name: string; text: string }> = [];
   const targetPaths = new Set<string>();
   for (const t of campaign.render_targets) {
     const logicalPath = resolve(ROOT, t);
-    const outTarget = resolveArchivedRenderTarget(t, campaign);
+    const outTarget = resolveArchivedRenderTarget(t, campaign, publicationPath);
     const path = resolve(ROOT, outTarget);
+    if (reservedPaths.has(path) || targetPaths.has(path)) {
+      throw invalid(receipt, `render target ${t} resolves to ${outTarget}, which collides with another rendered output`, 'two render targets or receipt outputs must not write to the same destination path', { next: 'report', user_message: `give ${t} its own destination path in archived_render_targets so no two outputs share ${outTarget}` });
+    }
     targetPaths.add(path);
     const base = campaign.receipt_base ?? relative(dirname(logicalPath), receipt);
     const tables = campaign.tables ? relative(dirname(logicalPath), resolve(ROOT, campaign.tables)) : null;

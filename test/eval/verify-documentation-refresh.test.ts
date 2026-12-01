@@ -139,14 +139,34 @@ describe('verify-documentation-refresh: the scoreboard explanation', () => {
     expect(references(unrelated, 'scoreboard_publication_reference')).toEqual([]);
   });
 
-  test('archived mode: a stale figure in the archived scoreboard paragraph fails, and a missing archive file fails', () => {
+  test('archived mode: a stale figure in the archived scoreboard section fails even across a paragraph break or when another sentence links a doc with that number', () => {
     const staleFig = copyWith('archived-stale-figure', 'README.md', t => t.replace('about 13.6 points;', 'about 13.85 points;'));
     expect(references(staleFig, 'scoreboard_publication_reference')).toEqual([
       ['README.md', '13.85', 'The archived scoreboard paragraph quotes a figure that neither ' + RENDER + ' nor its linked sources show; update it with the new render'],
     ]);
+    const splitPara = copyWith('archived-split-para', 'README.md', t => t.replace('\nIn that October run, BEAM-10M\'s preregistered power check detected only differences of about 13.6 points;', '\n\nIn that October run, BEAM-10M\'s preregistered power check detected only differences of about 13.85 points;'));
+    expect(references(splitPara, 'scoreboard_publication_reference')).toEqual([
+      ['README.md', '13.85', 'The archived scoreboard paragraph quotes a figure that neither ' + RENDER + ' nor its linked sources show; update it with the new render'],
+    ]);
+    expect(readFileSync(join(ROOT, JUDGE_ROBUSTNESS), 'utf8')).toContain('113.31');
+    const wrongSentenceDoc = copyWith('archived-wrong-sentence-doc', 'README.md', t => t.replace('about 13.6 points;', 'about 113.31 points;'));
+    expect(references(wrongSentenceDoc, 'scoreboard_publication_reference')).toEqual([
+      ['README.md', '113.31', 'The archived scoreboard paragraph quotes a figure that neither ' + RENDER + ' nor its linked sources show; update it with the new render'],
+    ]);
     const missingArchive = copyWith('archived-missing-file', ARCHIVE_HEADLINE, () => 'no markers here\n');
     expect(references(missingArchive, 'scoreboard_publication_reference')).toEqual([
       [ARCHIVE_HEADLINE, 'Archived render target for README.md is missing its scoreboard markers'],
+    ]);
+  });
+
+  test('archived mode: missing archived_render_targets entry for README.md or path escape fails', () => {
+    const noTarget = copyWith('archived-no-target', PUBLICATION, t => t.replace(/"archived_render_targets": \{[^}]*\}/, '"archived_render_targets": {}'));
+    expect(references(noTarget, 'scoreboard_publication_reference')).toEqual([
+      [PUBLICATION, 'README.md has no scoreboard markers and ' + PUBLICATION + ' declares no archived_render_targets entry for README.md'],
+    ]);
+    const escape = copyWith('archived-escape-target', PUBLICATION, t => t.replace(ARCHIVE_HEADLINE, '../escape.txt'));
+    expect(references(escape, 'scoreboard_publication_reference')).toEqual([
+      ['../escape.txt', 'Archived render target for README.md escapes repository root'],
     ]);
   });
 
