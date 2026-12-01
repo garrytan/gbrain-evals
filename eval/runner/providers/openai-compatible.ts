@@ -48,8 +48,6 @@ export interface CompatModel {
   default_effort: string;
   /** The smallest output limit sent outside the canary, so reasoning cannot use up the answer's room. */
   output_floor: number;
-  /** Optional per-effective-effort output floor overrides (e.g. low-thinking judging fits inside the 2,048-token judge route cap). */
-  effort_output_floors?: Readonly<Record<string, number>>;
   /** Every effort the provider lists, mapped to the level it runs at. */
   efforts: Readonly<Record<string, string>>;
 }
@@ -117,7 +115,6 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
         output_ceiling: 65_536,
         default_effort: 'high',
         output_floor: 16_000,
-        effort_output_floors: { low: 2_048 },
         efforts: { minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       },
     },
@@ -216,6 +213,8 @@ export interface CompatOptions {
   effort?: string;
   /** Raised to the model's output floor outside the canary; refused above its output ceiling. */
   maxOutputTokens?: number;
+  /** Calibrated judge override for the model's output floor (readers leave unset to keep the full model floor). */
+  outputFloor?: number;
   tools?: CompatTool[];
   /** Sent with `tools` only; `auto` when omitted. */
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -257,7 +256,10 @@ export function compatRequest(model: string, messages: CompatMessage[], opts: Co
   if (effective === undefined) throw new Error(`${model}: reasoning effort ${JSON.stringify(effort)} is not one ${provider.label} lists (${Object.keys(row.efforts).join(', ')})`);
   if (opts.sampling && opts.sampling.mode !== 'canary') throw new Error(`${model}: unknown sampling mode ${JSON.stringify(opts.sampling.mode)}`);
   const canary = opts.sampling ?? null;
-  const floor = (row.effort_output_floors ? own(row.effort_output_floors, effective) : undefined) ?? row.output_floor;
+  if (opts.outputFloor !== undefined && (!Number.isInteger(opts.outputFloor) || opts.outputFloor < 1 || opts.outputFloor > row.output_ceiling)) {
+    throw new Error(`${model}: output floor ${opts.outputFloor} is outside 1 to ${row.output_ceiling}`);
+  }
+  const floor = opts.outputFloor ?? row.output_floor;
   const limit = canary ? opts.maxOutputTokens ?? CANARY_MAX_OUTPUT_TOKENS : Math.max(opts.maxOutputTokens ?? floor, floor);
   if (canary && (effort !== 'none' || limit > CANARY_MAX_OUTPUT_TOKENS)) throw new Error(`${model}: canary sampling runs only at effort none with at most ${CANARY_MAX_OUTPUT_TOKENS} output tokens`);
   if (!Number.isInteger(limit) || limit < 1 || limit > row.output_ceiling) throw new Error(`${model}: output limit ${limit} is outside 1 to ${row.output_ceiling}`);

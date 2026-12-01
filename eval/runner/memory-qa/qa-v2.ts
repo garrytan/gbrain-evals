@@ -79,7 +79,7 @@ import {
 } from './instruments.ts';
 import { rawSha256, type JudgmentRecord } from './records.ts';
 import { normalizeUsage, responseMeta, usageSourceOf, type ReceiptRequest, type ResponseMeta, type UsageReceipt } from '../usage-receipt.ts';
-import { COMPAT_PROVIDERS, compatMayHaveBilled, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
+import { COMPAT_PROVIDERS, compatMayHaveBilled, compatModelRow, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
 import { paidProvider } from '../budget-ledger.ts';
 import { suspendedCallProblem } from '../suspended-models.ts';
@@ -151,6 +151,8 @@ export interface ChatOptions {
   system?: string;
   /** Retry of a malformed judgment: a fresh call, never the cached malformed reply. */
   attempt?: number;
+  /** Calibrated judge override for an OpenAI-compatible model's output floor; readers leave unset. */
+  outputFloor?: number;
   /** Finish reasons whose reply is returned but never written to the cache (outside the key; a pinned judge's truncations and refusals). */
   uncachedFinishes?: readonly string[];
   /** A reply is written to the cache only when this holds (outside the key; a yes-or-no judge reply that holds no verdict is not). */
@@ -191,6 +193,24 @@ const sentCompat = (model: string) => model.includes(':') && compatProviderRow(m
 /** Whether ChatClient has a transport for `provider:model`: Anthropic, OpenAI, or a provider in COMPAT_PROVIDERS. */
 export const hasChatRoute = (model: string) => model.startsWith('anthropic:') || model.startsWith('openai:') || isCompatModel(model);
 
+/** Whether ChatClient can route `provider:model` as a judge (Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS). */
+export const hasJudgeRoute = (model: string) => {
+  if (hasChatRoute(model)) return true;
+  const at = model.indexOf(':');
+  return at > 0 && compatModelRow(model.slice(0, at), model.slice(at + 1)) !== undefined;
+};
+
+/** Environment variable holding the API key for a chat/judge model, or null when the provider has no known route. */
+export function judgeKeyEnvFor(model: string): string | null {
+  const norm = normalizeChatModel(model);
+  if (norm.startsWith('anthropic:')) return 'ANTHROPIC_API_KEY';
+  if (norm.startsWith('openai:')) return 'OPENAI_API_KEY';
+  const at = norm.indexOf(':');
+  if (at <= 0) return null;
+  const found = compatModelRow(norm.slice(0, at), norm.slice(at + 1));
+  return found ? found.provider.key_env : null;
+}
+
 /** qa.ts's rule, except that an OpenAI-compatible provider is never sent a temperature (it samples at its own default). */
 export const sendsTemperature = (model: string) => !sentCompat(model) && baseSendsTemperature(model);
 
@@ -211,7 +231,7 @@ export function checkEffort(model: string, effort: string): void {
 
 /** The request a compat provider gets for one call; refuses a missing key, an unknown model or an unlisted effort before anything is sent. */
 const compatCall = (model: string, prompt: string, opts: ChatOptions, env: Record<string, string | undefined> = process.env): CompatRequest =>
-  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens, temperature: opts.temperature }, env);
+  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens, outputFloor: opts.outputFloor, temperature: opts.temperature }, env);
 
 /**
  * Anthropic `max_tokens` as sent. Claude models that take only their default temperature think adaptively and cannot
@@ -367,7 +387,7 @@ export async function judgeResponse(client: ChatLike, benchmark: string, judgeMo
     const opts: ChatOptions = {
       maxTokens: calibrated?.max_tokens ?? 10,
       replicate,
-      ...(calibrated ? { effort: calibrated.effort, temperature: calibrated.temperature } : {}),
+      ...(calibrated ? { effort: calibrated.effort, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}),
       cacheIf: r => judgeVerdict(r).path !== 'none',
     };
     const out = receipts ? await chatWithReceipts(client, ctx, p, opts, receipts) : await client.chat(judgeModel, p, opts);
@@ -430,7 +450,7 @@ export function tailVerdicts(paths: readonly VerdictPath[]): { qa_tail_verdicts?
 }
 
 /** The temperature a judge is sent: the instrument's (including calibrated Gemini 4 Neon at temperature 0), or null for a judge that accepts only its default. */
-export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'>): number | null =>
+export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'> = { temperature: CALIBRATED_JUDGE_SETTINGS[judge]?.temperature ?? 0 }): number | null =>
   sendsTemperature(judge) || Object.hasOwn(CALIBRATED_JUDGE_SETTINGS, judge) ? instrument.temperature : null;
 
 /**
@@ -466,7 +486,7 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
       const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
-        : calibrated ? { maxTokens: Math.max(call.max_tokens, calibrated.max_tokens), effort: calibrated.effort }
+        : calibrated ? { maxTokens: Math.max(call.max_tokens, calibrated.max_tokens), effort: calibrated.effort, outputFloor: calibrated.max_tokens, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
         : { maxTokens: call.max_tokens };
       const res = await client.chat(judge, call.prompt, { ...sent, replicate: opts.judgeReplicate, temperature, ...(call.system !== undefined ? { system: call.system } : {}), ...(attempt ? { attempt } : {}) });
       calls++;

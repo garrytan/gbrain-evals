@@ -82,7 +82,8 @@ import { gbrainSpecFrom, HELD_GBRAIN_DEFAULTS, importGbrain, overlaySummary, pro
 import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { isoSessionDate, loadCorpus, occurrenceId, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
-import { CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, crossFamilyJudgeProblem, defaultJudgeFor, factsReaderPrompt, hasChatRoute, isCompatModel, judgeResponse, normalizeChatModel, packSessions, readerPrompt, repeatsTrap, approxTokens, sessionDateKey, tailVerdicts, unresolvedRelativeTime, type SavedFact, type VerdictPath } from './qa-v2.ts';
+import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE } from './qa.ts';
+import { CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, crossFamilyJudgeProblem, defaultJudgeFor, factsReaderPrompt, hasChatRoute, hasJudgeRoute, isCompatModel, judgeResponse, normalizeChatModel, packSessions, readerPrompt, repeatsTrap, approxTokens, sessionDateKey, tailVerdicts, unresolvedRelativeTime, type SavedFact, type VerdictPath } from './qa-v2.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import type { UsageReceipt } from '../usage-receipt.ts';
 import { devConversations, loadSplit } from '../decisions/splits.ts';
@@ -137,7 +138,7 @@ export interface RunArgs {
   shard: { index: number; count: number };
   output: string;
   argv: string[];
-  qa: { mode: 'none' | 'reader' | 'think'; reader: string; judge: string; runs: number; sessions: number; budgetTokens: number | null; thinkModel: string; context: 'sessions' | 'facts' };
+  qa: { mode: 'none' | 'reader' | 'think'; reader: string; judge: string; judgeExplicit?: boolean; runs: number; sessions: number; budgetTokens: number | null; thinkModel: string; context: 'sessions' | 'facts' };
   facts: 'none' | 'conversation';
   /** `gbrain` (legacy, default), `gbrain-shootout`, `fake`, or a protocol v1 shim URL. */
   system: string;
@@ -282,9 +283,11 @@ export function parseRunArgs(argv: string[]): RunArgs {
       const reader = one('--reader') ?? DEFAULT_READER[benchmark] ?? ((one('--qa') ?? 'none') === 'none' || arms?.readers.length ? '' : noQaDefault(benchmark, '--reader'));
       const thinkModel = one('--think-model') ?? DEFAULT_THINK_MODEL;
       const answerModel = mode === 'think' ? thinkModel : reader;
-      const judge = one('--judge') ?? defaultJudgeFor(benchmark, answerModel) ?? (mode === 'none' ? '' : noQaDefault(benchmark, '--judge'));
+      const explicitJudge = one('--judge');
+      const judge = explicitJudge ?? (mode === 'none' ? (LEGACY_QA_DEFAULT_JUDGE[benchmark] ?? '') : (defaultJudgeFor(benchmark, answerModel) ?? noQaDefault(benchmark, '--judge')));
       return {
         mode, reader, judge,
+        ...(explicitJudge !== undefined ? { judgeExplicit: true } : {}),
         runs: Number(one('--qa-runs') ?? 1), sessions: Number(one('--qa-sessions') ?? 5),
         budgetTokens: (one('--budget-tokens') ?? one('--qa-budget-tokens')) ? Number(one('--budget-tokens') ?? one('--qa-budget-tokens')) : null,
         thinkModel,
@@ -394,10 +397,13 @@ export async function systemIdentity(a: RunArgs): Promise<SystemIdentity | null>
 }
 
 export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, identity: SystemIdentity | null = null): string {
-  const pre = { benchmark: a.benchmark, split: a.split, config: a.config, pins: a.pins, embed: a.embed, model: a.embeddingModel, dims: a.embeddingDims, qa: a.qa,
+  const { judgeExplicit: _je, ...qaForHash } = a.qa;
+  const singleJudgeSettings = !a.arms && a.qa.mode !== 'none' ? CALIBRATED_JUDGE_SETTINGS[normalizeChatModel(a.qa.judge)] : undefined;
+  const pre = { benchmark: a.benchmark, split: a.split, config: a.config, pins: a.pins, embed: a.embed, model: a.embeddingModel, dims: a.embeddingDims, qa: qaForHash,
     categories: a.categories, limit: a.limit, seed: a.seed, topK: a.topK, gbrain: gut.overlay?.build.commit ?? gut.version, data: corpus.source.files, ...(a.facts !== 'none' ? { facts: a.facts } : {}),
     ...(a.system !== 'gbrain' ? { system: a.system, context: a.context, policy: a.policy, identity: identity && { system: identity.system, config: identity.config, versions: identity.versions } } : {}),
     ...(a.arms ? { qa: null, context: null, policy: null, arms_policies: Object.keys(a.arms.policies).sort() } : {}),
+    ...(singleJudgeSettings ? { judge_settings: singleJudgeSettings } : {}),
     ...(a.ingestReplicate !== 1 ? { ingest_replicate: a.ingestReplicate } : {}),
     ...(Object.keys(a.policySettings).length ? { policy_settings: a.policySettings } : {}),
     ...(a.frozenFrom ? { frozen_from_sha256: createHash('sha256').update(readFileSync(a.frozenFrom)).digest('hex') } : {}),
@@ -512,14 +518,23 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   }
   const judgeForArm = (armReaderModel?: string) => {
     if (a.arms?.judge) return a.arms.judge === READER_ONLY ? READER_ONLY : normalizeChatModel(a.arms.judge);
+    if (a.qa.judgeExplicit) return a.qa.judge === READER_ONLY ? READER_ONLY : normalizeChatModel(a.qa.judge);
     if (armReaderModel) return defaultJudgeFor(a.benchmark, normalizeChatModel(armReaderModel)) ?? a.qa.judge;
     return a.qa.judge;
   };
+  const allReaders = [...new Set([...(a.qa.mode === 'reader' && !a.arms ? [a.qa.reader] : []), ...(a.arms?.readers.map(r => normalizeChatModel(r.model)) ?? [])])];
+  for (const reader of allReaders) {
+    if (!hasChatRoute(reader)) throw new Error(`${reader}: no chat route (not a registered Anthropic, OpenAI, or COMPAT_PROVIDERS reader model)`);
+  }
   const armPairs: Array<{ reader: string; judge: string }> = a.arms
     ? a.arms.readers.map(r => ({ reader: normalizeChatModel(r.model), judge: judgeForArm(r.model) }))
     : a.qa.mode === 'none' ? [] : [{ reader: a.qa.mode === 'think' ? a.qa.thinkModel : a.qa.reader, judge: a.qa.judge }];
-  const compatReaders = [...new Set([...(a.qa.mode === 'reader' && !a.arms ? [a.qa.reader] : []), ...(a.arms?.readers.map(r => normalizeChatModel(r.model)) ?? [])])].filter(isCompatModel);
-  const compatJudges = [...new Set(armPairs.map(p => p.judge))].filter(m => m && m !== READER_ONLY && m.includes(':') && compatProviderRow(m.slice(0, m.indexOf(':'))) !== undefined);
+  const allJudges = [...new Set(armPairs.map(p => p.judge))].filter(m => m && m !== READER_ONLY);
+  for (const judge of allJudges) {
+    if (!hasJudgeRoute(judge)) throw new Error(`${judge}: no judge route (not a registered Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS model)`);
+  }
+  const compatReaders = allReaders.filter(isCompatModel);
+  const compatJudges = allJudges.filter(m => m.includes(':') && compatProviderRow(m.slice(0, m.indexOf(':'))) !== undefined);
   const compatAll = [...new Set([...compatReaders, ...compatJudges])];
   const unproxied = compatAll.filter(m => !m.startsWith('gemini:'));
   if (unproxied.length && a.providerProxy) throw new Error(`${unproxied.join(', ')} cannot run behind --provider-proxy yet: this lane points only OpenAI, Anthropic, Voyage and Gemini at the proxy, so these requests would go straight to the provider and spend outside the lease (the lease proxy routes Particle for Q1 cells since particle-1 plan unit U5); run this cell without the proxy under --paid --budget-run-id`);
@@ -527,7 +542,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   for (const model of compatReaders) compatRequest(model, [], {}, preflightEnv);
   for (const model of compatJudges) {
     const calibrated = CALIBRATED_JUDGE_SETTINGS[model];
-    compatRequest(model, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, temperature: calibrated.temperature } : {}, preflightEnv);
+    compatRequest(model, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}, preflightEnv);
   }
   for (const { reader, judge } of armPairs) {
     const familyProblem = crossFamilyJudgeProblem(reader, judge);
@@ -695,7 +710,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     mkdirSync(dir, { recursive: true });
     const armJudge = judgeForArm(arm.reader?.model);
     const slice = arm.reader?.slice ? new Set(selectQuestions(questions, arm.reader.slice.limit, arm.reader.slice.seed).map(q => q.id)) : null;
-    const m = freezeManifest(dir, armHash(hash, arm, armJudge, a.qa.runs), manifest.expected.filter(id => !slice || slice.has(id)));
+    const m = freezeManifest(dir, armHash(hash, arm, armJudge, a.qa.runs, CALIBRATED_JUDGE_SETTINGS[armJudge]), manifest.expected.filter(id => !slice || slice.has(id)));
     const canon = canonicalize(m, readAttempts(dir), a.maxAttempts);
     return { arm, judge: armJudge, dir, manifest: m, pending: canon.pending, written: 0, latest: new Map(canon.rows.map(r => [r.id, r as unknown as MemoryQaRow])) };
   });
@@ -1124,7 +1139,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     retrieval_path: legacy ? 'hybridSearch (expansion off), chunks reduced to distinct sessions' : `MemorySystem.retrieve (${system.name}, policy ${policy.name}), strict sources in first-appearance order`,
     selection: { categories: a.categories, limit: a.limit, seed: a.seed, shard: a.shard, conversations: myConvs.length, questions_expected: manifest.expected.length },
     counts: sum.counts, summary: sum.summary,
-    qa: a.qa.mode === 'none' ? null : { ...a.qa, reader_prompt: readerPromptName(a.context), judge_prompts: judgePromptsFor(a.qa.judge) },
+    qa: a.qa.mode === 'none' ? null : (() => { const { judgeExplicit: _je, ...qaPublic } = a.qa; return { ...qaPublic, reader_prompt: readerPromptName(a.context), judge_prompts: judgePromptsFor(a.qa.judge) }; })(),
     rows_file: 'rows.ndjson',
     system: { name: system.name, capability_system: capabilities.system, context: a.context, policy, capabilities, identity: sysIdentity },
     context: a.context, policy: { name: policy.name, mode: policy.mode, settings: policy.settings, settings_source: knobsSource },

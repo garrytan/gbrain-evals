@@ -72,11 +72,7 @@ export interface Instrument {
    * names its judge. Outside `sha256`, so published hashes and scores don't move.
    */
   historical?: string;
-  /**
-   * Live default judge for new runs on non-Google readers (outside `sha256`, so pinned historical hashes stay exact).
-   * Google/Gemini readers use `defaultJudgeForReader` -> `CALIBRATED_JUDGE_FOR_GOOGLE`.
-   */
-  live_judge?: string;
+
   temperature: number;
   source: { repository: string; commit: string; files: string[] };
   templates: Record<string, string>;
@@ -106,9 +102,10 @@ export const JUDGE_RETIREMENT = { openai: '2027-01-14', azure: '2027-04-14', mod
  * retirement while keeping each instrument's pinned historical canonical_judge for recounts and explicit --bridge runs.
  */
 export const CALIBRATED_JUDGE_CALIBRATION_DOC = 'docs/benchmarks/2026-11-29-human-labelled-judge-check.md';
+/** Human-calibrated primary judge for non-Google readers (419 LME labels + 180 changing-facts labels, 2026-11-29). */
 export const CALIBRATED_JUDGE_PRIMARY = 'gemini:gemini-4-neon';
+/** Cross-family default judge for Google/Gemini readers (checked on the Nov 29 GPT-reader LME slice and 180 changing-facts labels; full >=100 Gemini-reader LME check pending Gemini-reader rows). */
 export const CALIBRATED_JUDGE_FOR_GOOGLE = 'anthropic:claude-opus-5-5';
-export const CALIBRATED_JUDGE_ALTERNATIVES = ['openai:gpt-6.2-astra'] as const;
 
 /** Request settings matching the Nov 29 human-labelled calibration check for gemini:gemini-4-neon. */
 export const CALIBRATED_JUDGE_SETTINGS: Readonly<Record<string, { effort: string; temperature: number; max_tokens: number }>> = Object.freeze({
@@ -170,18 +167,6 @@ export function crossFamilyJudgeProblem(reader: string, judge: string): string |
     return `judge ${judge} is from the same model family (${jf}) as reader ${reader}; pick a cross-family judge (default: ${defaultJudgeForReader(reader)}, calibrated in ${CALIBRATED_JUDGE_CALIBRATION_DOC})`;
   }
   return null;
-}
-
-/**
- * Live default judge for a registered instrument and optional reader: uses the Nov 29 calibrated cross-family pair for
- * historical instruments, and keeps a non-historical instrument's canonical judge unless it shares the reader's family.
- */
-export function liveDefaultJudgeFor(instrument: Pick<Instrument, 'id' | 'canonical_judge' | 'historical'>, reader?: string): string {
-  if (!instrument.historical) {
-    if (reader && crossFamilyJudgeProblem(reader, instrument.canonical_judge)) return defaultJudgeForReader(reader);
-    return instrument.canonical_judge;
-  }
-  return reader ? defaultJudgeForReader(reader) : CALIBRATED_JUDGE_PRIMARY;
 }
 
 const historicalNote = (judge: string) => `canonical judge ${judge} retires on OpenAI on ${JUDGE_RETIREMENT.openai} (Azure OpenAI: ${JUDGE_RETIREMENT.azure}); kept to re-score frozen and published runs, and a new run names its judge`;
@@ -262,7 +247,7 @@ function yesNoInstrument(id: string, family: 'lme' | 'locomo'): Instrument {
     templates: LME_TEMPLATES,
   };
   return {
-    ...base, historical: historicalNote(base.canonical_judge), live_judge: CALIBRATED_JUDGE_PRIMARY, sha256: instrumentHash({ ...base, family, ...settings }),
+    ...base, historical: historicalNote(base.canonical_judge), sha256: instrumentHash({ ...base, family, ...settings }),
     async score(q, response, ask) {
       const key = lmeTemplateKey(family, q);
       const { value } = await ask({ kind: 'verdict', prompt: pyFormat(LME_TEMPLATES[key], q.question, q.answer ?? '', response), max_tokens: settings.max_tokens, parse: parseYesNo });
@@ -359,7 +344,7 @@ function beamInstrument(id: string): Instrument {
     templates: { rubric: BEAM_UNIFIED_JUDGE_PROMPT, equivalence_system: BEAM_EQUIVALENCE_SYSTEM, equivalence_user: BEAM_EQUIVALENCE_USER },
   };
   return {
-    ...base, historical: historicalNote(base.canonical_judge), live_judge: CALIBRATED_JUDGE_PRIMARY, sha256: instrumentHash({ ...base, ...settings }),
+    ...base, historical: historicalNote(base.canonical_judge), sha256: instrumentHash({ ...base, ...settings }),
     async score(q, response, ask) {
       const rubric = q.rubric?.length ? q.rubric : [q.answer ?? ''];
       const items: number[] = [];
@@ -439,7 +424,7 @@ function bg1Instrument(id: string): Instrument {
     templates: { verdict: BG1_JUDGE_PROMPT, ordered: BG1_ORDERED_RULE, unordered: BG1_UNORDERED_RULE },
   };
   return {
-    ...base, live_judge: BG1_CANONICAL_JUDGE, sha256: instrumentHash({ ...base, ...settings }),
+    ...base, sha256: instrumentHash({ ...base, ...settings }),
     async score(q, response, ask) {
       const { value } = await ask({ kind: 'verdict', prompt: bg1JudgePrompt(q, response), max_tokens: settings.max_tokens, parse: parseBg1Verdict });
       return { score: value, detail: { stratum: q.bg1!.stratum, ordered: q.bg1!.ordered === true } };
