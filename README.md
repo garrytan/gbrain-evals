@@ -617,7 +617,7 @@ the same reranker 128 ([matched comparison](docs/benchmarks/2026-10-02-concept-v
   [old-build control](docs/benchmarks/2026-11-19-cat40-hard-old-build-control.md)). Since v0.60.778.0,
   `search.long_page_unit=section` is on by default for non-conversation pages of 20,000 rendered characters or more
   (`search.long_page_min_chars`), which helps where deciding documents are that long, though shipping defaults at the
-  pinned build (v0.60.787.0) are unmeasured and shorter governing documents (the largest H4 governing document in the
+  [pinned build](docs/gbrain-under-test.md) are unmeasured and shorter governing documents (the largest H4 governing document in the
   sealed worlds held about 9,600 characters) still get no section delivery. Turning section delivery on wins most of a gap like it back on other worlds
   where the deciding documents are long: on six unseen worlds at v0.60.775.0, Opus 5.5 answers 9.58 points more of these
   questions (+5.0 to +14.58) with no harm on other questions, and its gap to files is +0.42 (-4.17 to +5.42), so that
@@ -785,7 +785,7 @@ Garry Tan runs Y Combinator.
 ### 2026-12-01: Update section-delivery default, BEAM-10M whole-row label, and prompt-cache full-context note
 
 Known limits now notes that `search.long_page_unit=section` has been on by default since v0.60.778.0 for
-non-conversation pages of 20,000 rendered characters or more, while keeping shipping defaults at v0.60.787.0 marked
+non-conversation pages of 20,000 rendered characters or more, while keeping shipping defaults on the current pinned build marked
 unmeasured and noting that shorter governing documents still get no section delivery. The BEAM-10M `whole` row in the
 takeaways, first table, comparisons note and known limits is relabelled as gbrain's single-shot `query {}` retrieval
 (no multi-turn agent loop), with no score changes. The prompt-cache full-context note in the takeaways and footnote 5 now
