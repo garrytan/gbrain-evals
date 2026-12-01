@@ -29,12 +29,8 @@
           "then": "the gate is not made mandatory on either surface for any model, and the static check stays the only required check"
         },
         {
-          "if": "transfer, gate model A and another reader B: A's own row cleared, every case allowed on A was observed on B, none shows a violation on B, and the escape rate's 95% exact upper bound is under 10%",
-          "then": "gskills may run the gate on A for skills that B runs on those two surfaces; this adds no condition to any row's decision"
-        },
-        {
-          "if": "transfer, any other result for a pair, including an unobserved allowed case or any escape",
-          "then": "a verdict from A is never used for skills B runs; if any escape appears, every verdict is stored with its model and gskills reruns the gate when a skill's model changes"
+          "if": "transfer, any cross-model pair (gate model A and distinct reader B)",
+          "then": "transfer stays strictly descriptive and never approves using model A's verdicts for skills that B runs; if any cross-model escape appears, every verdict is stored with its producing model and gskills reruns the gate when a skill's model changes"
         }
       ],
       "arms": [
