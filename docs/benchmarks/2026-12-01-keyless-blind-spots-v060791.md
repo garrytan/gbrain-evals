@@ -23,7 +23,7 @@ and sent to gbrain (`garrytan/gbrain#10721`, commit `85dac65df`).
 Measured on gbrain v0.60.791.0
 ([`13e70cb42`](https://github.com/garrytan/gbrain/tree/13e70cb42366a43d1911a395679742c2de8dcbb7)), receipts in
 [2026-12-01-keyless-blind-spots-v060791/](2026-12-01-keyless-blind-spots-v060791/), run with clean trees
-(`dirty: false`): `people-merge-round-trip` from evals commit `6ef53315a` and `swap-plan-adversary` from `a7c79744d`.
+(`dirty: false`): `people-merge-round-trip` from evals commit `6ef53315a` and `swap-plan-adversary` from `165ae4bad`.
 
 ### People round trips (`people-merge-round-trip`)
 
