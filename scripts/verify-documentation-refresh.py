@@ -125,10 +125,12 @@ SCOREBOARD_END = "<!-- scoreboard:headline:end -->"
 def scoreboard_publication_reference(root=ROOT):
     """Verify the published October 2026 scoreboard provenance. When README.md embeds the generated scoreboard block
     between SCOREBOARD_BEGIN and SCOREBOARD_END, check the paragraph above it against publication.json's commit and
-    the rendered figures. Once the frozen October block is archived out of README.md, verify that scoreboard.md stays
-    intact and linked above README's Changelog, that scoreboard-report.md's provenance table matches publication.json's
-    commit, and that any results commit or `check --commit` cited in README matches publication.json."""
-    published = json.loads((root / SCOREBOARD_PUBLICATION).read_text()).get("published")
+    the rendered figures. Once the frozen October block is archived out of README.md, verify that scoreboard.md and
+    any archived render target stay intact, that README's archived scoreboard prose paragraph links scoreboard.md,
+    cites publication.json's commit and quotes only figures present in scoreboard.md or its linked sources, and that
+    scoreboard-report.md's provenance table matches publication.json's commit."""
+    pub_doc = json.loads((root / SCOREBOARD_PUBLICATION).read_text())
+    published = pub_doc.get("published")
     if not isinstance(published, dict):
         return [[SCOREBOARD_PUBLICATION, "published is not an object, so the publication commit cannot be read"]]
     if "commit" not in published:
@@ -162,16 +164,51 @@ def scoreboard_publication_reference(root=ROOT):
         return [["README.md", f, "The paragraph above the scoreboard block quotes a figure that neither the block nor " + SCOREBOARD_RENDER + " shows; update it with the new render"]
                 for f in figures if not re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\d)", render)]
     errors = []
+    render_sources = ""
     if not (root / SCOREBOARD_RENDER).exists():
         errors.append([SCOREBOARD_RENDER, "Archived scoreboard table is missing"])
+    else:
+        render_sources += (root / SCOREBOARD_RENDER).read_text() + "\n"
+    archived_targets = pub_doc.get("archived_render_targets")
+    if isinstance(archived_targets, dict):
+        for orig, archived_rel in archived_targets.items():
+            archived_path = root / archived_rel
+            if not archived_path.exists():
+                errors.append([archived_rel, "Archived render target for " + orig + " is missing"])
+            else:
+                archived_text = archived_path.read_text()
+                if SCOREBOARD_BEGIN not in archived_text or SCOREBOARD_END not in archived_text:
+                    errors.append([archived_rel, "Archived render target for " + orig + " is missing its scoreboard markers"])
+                else:
+                    render_sources += archived_text + "\n"
     current_state = readme.split("\n## Changelog\n", 1)[0]
     link_pattern = r'(?:\]\(|href=")' + re.escape(SCOREBOARD_RENDER) + r'(?:#[^)"]*)?[)"]'
-    if not re.search(link_pattern, current_state):
+    linked_paras = [p for p in re.split(r"\n\s*\n", current_state) if re.search(link_pattern, p)]
+    if not linked_paras:
         errors.append(["README.md", "README.md must link the archived October scoreboard (" + SCOREBOARD_RENDER + ") above Changelog"])
-    readme_commits = [c.strip("`'\"()[],.;:") for c in re.findall(r"(?:check --commit|results commit)\s+(\S+)", current_state)]
-    for c in readme_commits:
-        if c != commit:
-            errors.append(["README.md", c, "README.md cites a scoreboard publication commit other than " + SCOREBOARD_PUBLICATION + " records (" + commit + ")"])
+    else:
+        prose_paras = [p for p in linked_paras if not p.lstrip().startswith(("|", "<table")) and not re.match(r"^\d+\.\s", p.lstrip())]
+        if not prose_paras:
+            errors.append(["README.md", "README.md must explain the archived October scoreboard (" + SCOREBOARD_RENDER + ") in prose above Changelog"])
+        else:
+            explanation = "\n\n".join(prose_paras)
+            named = [c.strip("`'\"()[],.;:") for c in re.findall(r"(?:check --commit|results commit)\s+(\S+)", explanation)]
+            if not named:
+                errors.append(["README.md", "The archived scoreboard paragraph names no publication commit"])
+            else:
+                for c in named:
+                    if c != commit:
+                        errors.append(["README.md", c, "The archived scoreboard paragraph describes a publication other than " + SCOREBOARD_PUBLICATION + " records (" + commit + "); update it with the new render"])
+            linked_docs_text = render_sources
+            for href in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", explanation):
+                if not re.match(r"^https?://", href):
+                    doc_path = root / href
+                    if doc_path.exists() and doc_path.is_file():
+                        linked_docs_text += doc_path.read_text() + "\n"
+            figures = re.findall(r"(?<![\w.])\d+\.\d+(?!\w|\.\d)", explanation)
+            for f in figures:
+                if not re.search(r"(?<![\w.])" + re.escape(f) + r"(?!\d)", linked_docs_text):
+                    errors.append(["README.md", f, "The archived scoreboard paragraph quotes a figure that neither " + SCOREBOARD_RENDER + " nor its linked sources show; update it with the new render"])
     report_path = root / SCOREBOARD_REPORT
     if not report_path.exists():
         errors.append([SCOREBOARD_REPORT, "Archived scoreboard provenance report is missing"])
@@ -184,7 +221,6 @@ def scoreboard_publication_reference(root=ROOT):
                 if c != commit:
                     errors.append([SCOREBOARD_REPORT, c, "Archived scoreboard report records a publication commit other than " + SCOREBOARD_PUBLICATION + " records (" + commit + ")"])
     return errors
-
 
 def verify():
     manifest = json.loads(MANIFEST.read_text())

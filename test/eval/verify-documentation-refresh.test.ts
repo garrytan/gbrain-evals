@@ -12,7 +12,9 @@ import { dirname, join, resolve } from 'node:path';
 const ROOT = resolve(import.meta.dir, '../..');
 const PUBLICATION = 'docs/benchmarks/2026-10-06-scoreboard/publication.json';
 const RENDER = 'docs/benchmarks/2026-10-06-scoreboard/scoreboard.md';
+const ARCHIVE_HEADLINE = 'docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt';
 const REPORT = 'docs/benchmarks/2026-10-06-scoreboard-report.md';
+const JUDGE_ROBUSTNESS = 'docs/benchmarks/2026-11-05-gst-1365-judge-robustness.md';
 const PIN_PAGE = 'docs/gbrain-under-test.md';
 const tmp = mkdtempSync(join(tmpdir(), 'verify-docs-pin-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -34,7 +36,7 @@ function references(root: string, check = 'product_pin_references'): Array<strin
 /** A copy of the files the check reads, with `edit` applied to one of them. */
 function copyWith(name: string, file: string, edit: (text: string) => string): string {
   const root = join(tmp, name);
-  for (const f of ['package.json', 'bun.lock', PUBLICATION, RENDER, REPORT, 'README.md', PIN_PAGE]) {
+  for (const f of ['package.json', 'bun.lock', PUBLICATION, RENDER, ARCHIVE_HEADLINE, REPORT, JUDGE_ROBUSTNESS, 'README.md', PIN_PAGE]) {
     mkdirSync(dirname(join(root, f)), { recursive: true });
     cpSync(join(ROOT, f), join(root, f));
   }
@@ -126,11 +128,26 @@ describe('verify-documentation-refresh: the scoreboard explanation', () => {
     ]);
   });
 
-  test('archived mode: a stale or malformed commit reference in README fails', () => {
+  test('archived mode: a stale, malformed or missing commit reference in the archived paragraph fails, while an unrelated results commit elsewhere passes', () => {
     const longer = copyWith('archived-commit-overlong', 'README.md', t => t.replace(published, `${published}ab`));
     expect(references(longer, 'scoreboard_publication_reference').map(e => e.slice(0, 2))).toEqual([['README.md', `${published}ab`]]);
     const short = copyWith('archived-commit-short', 'README.md', t => t.replace(published, 'abc1234'));
     expect(references(short, 'scoreboard_publication_reference').map(e => e.slice(0, 2))).toEqual([['README.md', 'abc1234']]);
+    const missing = copyWith('archived-no-commit', 'README.md', t => t.replace(`check --commit ${published}`, 'check'));
+    expect(references(missing, 'scoreboard_publication_reference')).toEqual([['README.md', 'The archived scoreboard paragraph names no publication commit']]);
+    const unrelated = copyWith('archived-unrelated-commit', 'README.md', t => t.replace('## Changelog', `See results commit ${'a'.repeat(40)} for another experiment.\n\n## Changelog`));
+    expect(references(unrelated, 'scoreboard_publication_reference')).toEqual([]);
+  });
+
+  test('archived mode: a stale figure in the archived scoreboard paragraph fails, and a missing archive file fails', () => {
+    const staleFig = copyWith('archived-stale-figure', 'README.md', t => t.replace('about 13.6 points;', 'about 13.85 points;'));
+    expect(references(staleFig, 'scoreboard_publication_reference')).toEqual([
+      ['README.md', '13.85', 'The archived scoreboard paragraph quotes a figure that neither ' + RENDER + ' nor its linked sources show; update it with the new render'],
+    ]);
+    const missingArchive = copyWith('archived-missing-file', ARCHIVE_HEADLINE, () => 'no markers here\n');
+    expect(references(missingArchive, 'scoreboard_publication_reference')).toEqual([
+      [ARCHIVE_HEADLINE, 'Archived render target for README.md is missing its scoreboard markers'],
+    ]);
   });
 
   test('archived mode: a provenance report missing or disagreeing with publication.json fails', () => {
@@ -161,33 +178,47 @@ describe('verify-documentation-refresh: the scoreboard explanation', () => {
     expect(references(missing, 'scoreboard_publication_reference')).toEqual([[PUBLICATION, 'published has no commit; a publication pending its commit records null']]);
   });
 
-  test('embedded block mode: passes when commit and figures match, and catches missing commit, stale commit, stale figures and unbalanced markers', () => {
+  test('embedded block mode: passes when commit and figures match', () => {
     const ok = copyWith('embedded-ok', 'README.md', () => embeddedReadme());
     expect(references(ok, 'scoreboard_publication_reference')).toEqual([]);
+  });
 
+  test('embedded block mode: a README paragraph that names no publication commit fails', () => {
     const noCommit = copyWith('embedded-no-commit', 'README.md', () => embeddedReadme().replace(`check --commit ${published}`, 'check'));
     expect(references(noCommit, 'scoreboard_publication_reference')).toEqual([['README.md', 'The paragraph above the scoreboard block names no publication commit']]);
+  });
 
+  test('embedded block mode: every commit the paragraph names must match publication.json, including overlong or short hashes', () => {
     const stale = '0'.repeat(40);
     const secondCommit = copyWith('embedded-second-commit', 'README.md', () => embeddedReadme(` (replaced \`check --commit ${stale}\`)`));
     const secondErrors = references(secondCommit, 'scoreboard_publication_reference');
     expect(secondErrors).toHaveLength(1);
     expect(secondErrors[0].slice(0, 2)).toEqual(['README.md', stale]);
     expect(secondErrors[0][2]).toContain(`records (${published})`);
+    const longer = copyWith('embedded-commit-overlong', 'README.md', () => embeddedReadme().replace(published, `${published}ab`));
+    expect(references(longer, 'scoreboard_publication_reference').map(e => e.slice(0, 2))).toEqual([['README.md', `${published}ab`]]);
+    const short = copyWith('embedded-commit-short', 'README.md', () => embeddedReadme(` (replaced \`check --commit abc1234\`)`));
+    expect(references(short, 'scoreboard_publication_reference').map(e => e.slice(0, 2))).toEqual([['README.md', 'abc1234']]);
+  });
 
+  test('embedded block mode: a stale figure in the explanation, at sentence end, or in a second paragraph fails', () => {
     const staleFig = copyWith('embedded-stale-figure', 'README.md', () => embeddedReadme().replace('(13.6 points)', '(13.85 points)'));
     expect(references(staleFig, 'scoreboard_publication_reference')).toEqual([
       ['README.md', '13.85', 'The paragraph above the scoreboard block quotes a figure that neither the block nor ' + RENDER + ' shows; update it with the new render'],
     ]);
-
+    const atEnd = copyWith('embedded-stale-figure-end', 'README.md', () => embeddedReadme().replace('(13.6 points).', 'detects 13.85.'));
+    expect(references(atEnd, 'scoreboard_publication_reference')).toEqual([
+      ['README.md', '13.85', 'The paragraph above the scoreboard block quotes a figure that neither the block nor ' + RENDER + ' shows; update it with the new render'],
+    ]);
     const nextPara = copyWith('embedded-next-para', 'README.md', () => embeddedReadme('\n\nThe power check detects 13.85.'));
     expect(references(nextPara, 'scoreboard_publication_reference')).toEqual([
       ['README.md', '13.85', 'The paragraph above the scoreboard block quotes a figure that neither the block nor ' + RENDER + ' shows; update it with the new render'],
     ]);
+  });
 
+  test('embedded block mode: unbalanced begin or end markers fail', () => {
     const noEnd = copyWith('embedded-no-end', 'README.md', () => embeddedReadme().replace('<!-- scoreboard:headline:end -->\n', ''));
     expect(references(noEnd, 'scoreboard_publication_reference')).toEqual([['README.md', 'README.md has no <!-- scoreboard:headline:end --> line, so the scoreboard block cannot be told from the rest of README']]);
-
     const noBegin = copyWith('embedded-no-begin', 'README.md', () => embeddedReadme().replace('<!-- scoreboard:headline:begin -->\n', ''));
     expect(references(noBegin, 'scoreboard_publication_reference')).toEqual([['README.md', 'README.md has no <!-- scoreboard:headline:begin --> line, so the paragraph above the scoreboard block cannot be found']]);
   });

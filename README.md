@@ -379,13 +379,18 @@ them ([CLAUDE.md](CLAUDE.md#choose-the-gbrain-build)).
 | PrecisionMemBench search precision (tight mode with reranker) | `2efaaf8f`, reported 2026-09-09 | **0.586** mean precision, 0.825 recall | Three hosted memory products listed upstream: 0.22, 0.09 and 0.06; benchmark author's belief store: 1.00; `baseline-hybrid` cut to 1 result: 0.563 precision (level, p = 0.76) | More precise than hosted memory products listed upstream; level with 1-result plain hybrid search; upstream denominators differ | [Retrieval refresh](docs/benchmarks/2026-09-09-retrieval-refresh.md) · [Comparisons](docs/comparison-systems.md#precisionmembench-returning-fewer-distractions) |
 
 **Archived October 2026 head-to-head scoreboard (gbrain v0.60.138.0).** The full October 2026 Q1 scoreboard tables
-(sealed waves 2026-10-09 to 2026-10-27 at gbrain `f05943e6`, v0.60.138.0; re-rendered 2026-11-03 at results commit
-`bf902d9fdacd814940ab12ef4c453fb36ea1d4cb` after counting the file agent's 7 `context_overflow` stops as product
-failures, [corrections](docs/corrections.md#q1-head-to-head-scoreboard)) stay archived intact in
-[scoreboard.md](docs/benchmarks/2026-10-06-scoreboard/scoreboard.md) ([preregistration](docs/benchmarks/2026-10-06-scoreboard-preregistration.md),
+(sealed waves 2026-10-09 to 2026-10-27 at gbrain `f05943e6`, v0.60.138.0; re-rendered 2026-11-03, checked with
+`bun eval/runner/scoreboard.ts check --commit bf902d9fdacd814940ab12ef4c453fb36ea1d4cb` after counting the file
+agent's 7 `context_overflow` stops as product failures,
+[corrections](docs/corrections.md#q1-head-to-head-scoreboard)) stay archived intact in
+[scoreboard.md](docs/benchmarks/2026-10-06-scoreboard/scoreboard.md) with the archived headline block in
+[readme-headline-archive.txt](docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt)
+([preregistration](docs/benchmarks/2026-10-06-scoreboard-preregistration.md),
 [report layout and provenance](docs/benchmarks/2026-10-06-scoreboard-report.md), [scoreboard guide](docs/scoreboard.md)).
 In that October run, BEAM-10M's preregistered power check detected only differences of about 13.6 points;
-`ext-graph-pipeline` hit its 32 GiB store limit and `ext-markdown-kb` exceeded the 48-hour limit on BEAM-10M;
+`ext-graph-pipeline` was not run on BEAM-10M because its hard-coded 32 GiB graph-store limit and incremental
+re-extraction made ingest impractical (three shards ingested for 62 hours without finishing); `ext-markdown-kb` was not
+run because its projected ~61 h ingest exceeded the 48-hour limit per conversation;
 `ext-temporal-graph`'s pinned configuration called a retired provider model after 8 of 10 conversations; LoCoMo's
 full-context edge (84.2% against 80.0%) was graded by `gpt-4o-2024-08-06` (suspended 2026-11-21 for new runs); and the
 S2b full-context spend note overstated cost because its harness did not reuse OpenAI's prompt cache
@@ -739,7 +744,9 @@ already sit at the ceiling; their runners, receipts and regression tests stay in
 frozen October 2026 v0.60.138.0 (`f05943e6`) scoreboard block was replaced with one current cross-system summary table
 built from the latest committed results on `main` (each row labelled with its exact measured gbrain build), while
 keeping the archived October 2026 scoreboard intact and linked in
-[scoreboard.md](docs/benchmarks/2026-10-06-scoreboard/scoreboard.md). The duplicate-finder row and Known limits now
+[scoreboard.md](docs/benchmarks/2026-10-06-scoreboard/scoreboard.md) and preserving the archived headline block in
+[readme-headline-archive.txt](docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt) so
+`scoreboard.ts check --commit` still verifies the published `SHA256SUMS`. The duplicate-finder row and Known limits now
 include the committed keyless v0.60.791.0 (`13e70cb42`) results for `gbrain dedupe reconcile` (17 of 17 clean company
 links, 0 of 172 false merges) and `gbrain dedupe auto --apply` (0 C2 links, 29 of 488 = 5.9% and 30 of 488 = 6.1% C7
 false merges, rewriting retired Markdown files even on `--db-only` brains), replacing the earlier note that automatic
