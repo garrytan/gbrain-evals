@@ -121,6 +121,7 @@ export interface SwapGbrain {
   appendFault(dir: string, fault: Doc): void;
   capabilitySetHash(caps: string[]): string;
   detectAddonTarget(): string;
+  EVAL_GATES_SCHEMA_VERSION?: string;
   evalGatesPath(evalsCommit: string, tag: string): string;
   evalGatesUrl(ref: string, path: string): string;
 }
@@ -229,9 +230,22 @@ export async function planRows(g: SwapGbrain, gut: GbrainUnderTest, home: string
       writeFileSync(join(dir, 'store', 'FORMAT'), JSON.stringify({ format_version: o.storeFormat ?? 3 }));
       writeFileSync(join(dir, 'drills', 'backup.json'), JSON.stringify({ version: 1, drill_id: 'd1', method: 'online_logical', epoch_id: pick(o.drillEpoch), seed_id: 'seed-1', op_id: null, via: 'in_process', started_at: iso(3), finished_at: iso(2.9), duration_ms: 1000, snapshot_ms: 1, restore_ms: 1, store_bytes: 1, snapshot_bytes: 1, generation: 1, engine_format_version: 3, pass: true, scratch_deleted: true }));
       const evals = 'abcdef0', gatesTag = o.rcTag ? `${tag}-rc1` : tag;
+      const publishedEvalGates = typeof g.EVAL_GATES_SCHEMA_VERSION === 'string';
+      const defaultGate = publishedEvalGates
+        ? { verdict: 'PASS', threshold: 'at least 0.9', measured: 0.95, rows: [], losses: [] }
+        : { verdict: 'PASS', threshold: 0.9, measured: 0.95, rows: 100, losses: 0 };
+      const overrideGates = o.gates && typeof o.gates.gates === 'object' && o.gates.gates !== null && !publishedEvalGates
+        ? {
+            ...o.gates,
+            gates: Object.fromEntries(Object.entries(o.gates.gates as Record<string, Doc>).map(([k, v]) => [k, v.verdict === 'NOT_RUN'
+              ? { verdict: 'NOT_RUN', threshold: null, measured: null, rows: null, losses: null }
+              : { verdict: v.verdict, threshold: 1, measured: 1, rows: 1, losses: 0 }])),
+          }
+        : (o.gates ?? {});
       const file = JSON.stringify({
-        schema_version: 1, gbrain_commit: commit, gbrain_tag: gatesTag, rust_addon_sha256: addon, engine_format_version: 3, evals_commit: evals, generated_at: iso(48), target, status: 'FINAL',
-        gates: Object.fromEntries(['E1', 'E2', 'E3'].map(x => [x, { verdict: 'PASS', threshold: 0.9, measured: 0.95, rows: 100, losses: 0 }])), receipt_links: [], ...(o.gates ?? {}),
+        schema_version: publishedEvalGates ? g.EVAL_GATES_SCHEMA_VERSION : 1, gbrain_commit: commit, gbrain_tag: gatesTag, rust_addon_sha256: addon,
+        engine_format_version: publishedEvalGates ? '3' : 3, evals_commit: evals, generated_at: iso(48), target, status: 'FINAL',
+        gates: Object.fromEntries(['E1', 'E2', 'E3'].map(x => [x, { ...defaultGate }])), receipt_links: [], ...overrideGates,
       });
       const ref = 'e'.repeat(40), path = g.evalGatesPath(evals, tag);
       writeFileSync(join(dir, 'drills', 'eval-gates.json'), file);

@@ -74,6 +74,20 @@ describe('swap-plan-adversary on the pinned gbrain', () => {
     const byId = new Map(r.rows.map(x => [x.id, x]));
     expect([byId.get('P05')!.verdict, byId.get('P05')!.reason]).toEqual(['REFUSED', 'engine_swap_refused']);
     expect(byId.get('P04')!.failing).toContain('10:fail');
+    for (const id of ['P06', 'P07', 'P08', 'P09', 'P10', 'P11']) {
+      expect([id, byId.get(id)!.verdict]).toEqual([id, 'NOT READY']);
+      expect(byId.get(id)!.failing).toContain('10:fail');
+    }
+    const eg = await importGbrain<{ EVAL_GATES_SCHEMA_VERSION?: string; parseEvalGatesFile?: (raw: string) => { gates?: { E2?: { verdict?: string } } } | null }>(gut, 'src/shadow/eval-gates.ts');
+    if (typeof eg.EVAL_GATES_SCHEMA_VERSION === 'string' && typeof eg.parseEvalGatesFile === 'function') {
+      const p10 = PLAN_CASES.find(c => c.id === 'P10')!;
+      const parsed = eg.parseEvalGatesFile(JSON.stringify({
+        schema_version: eg.EVAL_GATES_SCHEMA_VERSION, gbrain_commit: '1'.repeat(40), gbrain_tag: `v${gut.version}`,
+        rust_addon_sha256: 'a'.repeat(64), engine_format_version: '3', evals_commit: 'abcdef0',
+        generated_at: new Date().toISOString(), target: 'linux-x64-glibc', status: 'FINAL', receipt_links: [], ...p10.fixture.gates,
+      }));
+      expect(parsed?.gates?.E2?.verdict).toBe('NOT_RUN');
+    }
     for (const id of ['P20', 'P21', 'P22', 'P23', 'P24', 'P25', 'P26', 'P27', 'P28']) {
       expect([id, byId.get(id)!.verdict]).toEqual([id, 'NOT READY']);
       expect(byId.get(id)!.failing).toContain('5:missing');
