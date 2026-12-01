@@ -66,18 +66,24 @@ verification, R111 per-arm pilots, and R138 blind judge calibration, never for c
   seed `q1-ingest-probe`, plus additional public BEAM-1M dev conversations as needed to supply 130 rubric items per
   judge for R138 calibration).
 
-### Prior Stage-0 mechanical smoke (R139, already passed)
+### Prior Stage-0 mechanical smoke (R139: mechanics verified, clean `PASS` receipt required at pilot)
 
-Before this preregistration was written, the Phase 1 harness (`#711`) completed live Stage-0 verification on public
-`1m-16` (`bn10-agent-stage0` and confirmation `bn10-agent-stage0-f6fix`, zero `particle-1` calls, all Ubicloud VMs
-destroyed):
+Before this preregistration was written, the Phase 1 harness (`#711`) ran live Stage-0 verification on public `1m-16`
+at `v0.60.791.0` (`bn10-agent-stage0` and confirmation `bn10-agent-stage0-f6fix`, zero `particle-1` calls, all
+Ubicloud VMs destroyed):
 
 - The first Stage-0 pass caught a real F6 conversation-page formatting bug (`bold-name-no-time` vs `shim.py`'s
   `imessage-slack` format skipping 574 of 928 sessions, 61.9%), which was fixed in `#711`.
-- The live confirmation pass (`bn10-agent-stage0-f6fix`) passed every mechanical check: `f6_build.ok = true` with
-  **928 of 928** `1m-16` pages processed, 0 skipped, 0 failed, and **4,726 facts** inserted in one pass; **100% unforced
-  gbrain tool activation** across `claude-opus-5-5`, `gpt-6.2-sol`, and `gemini-4-neon` (17 of 17 scored answers, 104
-  tool calls, 0 failed calls; the 18th answer cleanly stopped fail-closed on the smoke ledger limit).
+- The confirmation run (`bn10-agent-stage0-f6fix`) verified `f6_build.ok = true` with **928 of 928** `1m-16` pages
+  processed, 0 skipped, 0 failed, and **4,726 facts** inserted in one pass; **100% unforced gbrain tool activation**
+  across `claude-opus-5-5`, `gpt-6.2-sol`, and `gemini-4-neon` on all 17 scored answers (104 tool calls, 0 failed
+  calls); and fail-closed budget enforcement when Gemini's 6th question stopped against the smoke ledger limit.
+- **Actual Stage-0 runner verdict:** Because Gemini's 6th question stopped on the smoke cap (leaving 17 of 18 expected
+  answers scored), `eval/runner/bn10/stage0-smoke.ts` marks a stopped cell with fewer scored than expected answers as
+  `r139_verdict: "FAIL"`, not `PASS`. Keeping the cap intact proved fail-closed enforcement rather than end-to-end
+  completion. Therefore, the pre-counted `v0.60.793.0` `1m-16` pilot for `whole-agent` must finish every expected
+  answer across all three frontier readers with zero budget stops and emit a complete `r139_verdict: "PASS"` receipt
+  before Stage 0 is treated as cleared and before any counted S1 shard launches.
 - **Target-set baseline ceiling (R139 `<75%`):** On the sealed target set `S1`, published `baseline-file-agent` sits at
   **67.2%** (three-reader Q1 mean on 199/199, 95% interval `64.0%` to `70.7%`; `67.4%` on Opus 5.5 frontier view;
   `71.3%` on Opus 5.5 bridge view), well below the 75% ceiling.
@@ -173,16 +179,22 @@ No model judges its own provider family's counted rows, no Google model judges `
 judges any counted row, and neither `gpt-4o` nor `gpt-4o-mini` is used in any role. All primary frontier judgments run
 at `PER_READER_JUDGE_SETTINGS` (`effort: "medium"`, `max_tokens: 8000`) under BEAM's rubric instrument.
 
-| Reader under test | Primary gating judge | Optional historical bridge (non-gating) |
+| Reader under test | Primary gating judge | Historical bridge (descriptive only; decoupled before launch) |
 |---|---|---|
-| `anthropic:claude-opus-5-5` | `openai:gpt-6.2-astra` | `openai:gpt-4.1-mini` |
-| `openai:gpt-6.2-sol` | `anthropic:claude-opus-5-5` | `openai:gpt-4.1-mini` (descriptive bridge only; same provider family as Sol so never gating) |
-| `gemini:gemini-4-neon` | `openai:gpt-6.2-astra` | `openai:gpt-4.1-mini` |
-| `particle:particle-1` | `anthropic:claude-opus-5-5` | `openai:gpt-4.1-mini` |
+| `anthropic:claude-opus-5-5` | `openai:gpt-6.2-astra` | `openai:gpt-4.1-mini` (separate descriptive pass only) |
+| `openai:gpt-6.2-sol` | `anthropic:claude-opus-5-5` | `openai:gpt-4.1-mini` (separate descriptive pass only; same provider family as Sol so never gating) |
+| `gemini:gemini-4-neon` | `openai:gpt-6.2-astra` | `openai:gpt-4.1-mini` (separate descriptive pass only) |
+| `particle:particle-1` | `anthropic:claude-opus-5-5` | `openai:gpt-4.1-mini` (separate descriptive pass only) |
 
-- **`openai:gpt-4.1-mini` (optional bridge only):** Allowed solely as a secondary historical link to earlier Q1 / F6 /
-  `bn10-newest` bridge rows (carrying OpenAI's announced 2027-01-14 retirement caveat). It never decides any primary or
-  secondary confirmatory verdict.
+- **`openai:gpt-4.1-mini` decoupling requirement before launch:** In the current `eval/runner/q1/cells/bn10.ts`
+  definitions, `descriptive_view` is not yet disabled, so `eval/runner/q1/cell.ts` currently schedules
+  `openai:gpt-4.1-mini` on every scored answer and `requiredJudges` treats a missing bridge judgment as incomplete.
+  Before any counted S1 shard launches, the launch branch must set `descriptive_view: false` on both
+  `s1.gbrain-defaults.bn10-agent` and `s1.gbrain-defaults.bn10-agent-particle` so cell completeness depends solely on
+  each reader's cross-family frontier gating judge (`BN10_AGENT_JUDGES`) and a `gpt-4.1-mini` outage or OpenAI's
+  announced 2027-01-14 retirement can never strand otherwise complete cells. Any historical `gpt-4.1-mini` bridge link
+  to Q1 / F6 / `bn10-newest` runs as a separate, non-gating descriptive re-judge job only and never decides any primary
+  or secondary confirmatory verdict.
 
 ### Amended R138 blind model-panel calibration (before any counted S1 cell)
 
@@ -214,9 +226,15 @@ custody or enters Capy transcripts):
 4. **Pass gates (per judge, fail-closed):**
    - At least **100 decided items** with both a panel majority label and a judge verdict.
    - **`cant_tell` drop rate at most 15.0%** (calibration FAILS if `> 15%` of drawn items drop as `cant_tell`).
-   - **Cohen's `kappa >= 0.60`** against the family-weighted panel majority (checked on binary pass `>= 0.5` vs `0` and
-     reported beside 3-class agreement, with false-pass and false-fail rates read separately **per arm** and per reader,
-     `read_per_arm: true`).
+   - **3-class Cohen's `kappa >= 0.60`** against the family-weighted panel majority at BEAM's exact rubric score
+     resolution **`{complete (1.0), partial (0.5), none (0.0)}`** with at least **5 panel labels per class**
+     (`minPerClass = 5`, matching `eval/runner/ontology-sql/beam-judge-check.ts:200–208`), so a judge that swaps `0.5`
+     and `1.0` cannot pass calibration while reversing primary scores. Weighted kappa, binary `>= 0.5` vs `0`
+     agreement, and per-arm 3×3 confusion matrices (false-pass, false-fail, and `1.0`/`0.5` swap rates) are reported
+     separately **per arm** and per reader (`read_per_arm: true`).
+   - **`event_ordering` equivalence audit:** Because `event_ordering` (20 of 199 S1 questions) uses binary event-match
+     equivalence calls alongside rubric scoring, each primary judge's equivalence calls are also audited on public
+     BEAM-1M dev `event_ordering` answers and reported beside the 3-class rubric calibration receipt.
    - At most `1%` failed votes per voter and at most `1%` judge output-limit truncations.
 5. **Disclosure and stop rule:** Every results table citing this check carries the exact disclosure **"checked by a
    model panel, not people."** If either primary judge fails calibration, zero counted S1 shards launch until the judge
@@ -224,8 +242,19 @@ custody or enters Capy transcripts):
 
 ## Metric and denominator
 
-- **Primary metric:** BEAM rubric-averaged score per question (`0`, `0.5`, or `1` per rubric item, averaged per question
-  and multiplied by `100` to percentage points).
+- **Primary metric (production `beam-v1` instrument, `eval/runner/memory-qa/instruments.ts:345–355`):** Matches BEAM's
+  `report_results.py` and the frozen S1 `baseline-file-agent` and `bn10-newest` comparators on both sides of every
+  paired contrast:
+  - For the **179 non-`event_ordering` questions** (`abstention` 19, and 20 each for `contradiction_resolution`,
+    `information_extraction`, `instruction_following`, `knowledge_update`, `multi_session_reasoning`,
+    `preference_following`, `summarization`, and `temporal_reasoning`), the question score is the arithmetic mean of
+    its rubric-item scores (`0`, `0.5`, or `1`).
+  - For the **20 `event_ordering` questions**, the question score is **normalized Kendall's τ**
+    (`tau_norm = (tau_b + 1) / 2`, with `NaN` mapped to `0`) computed by `beamEventOrdering` over the reference event
+    sequence aligned by the same judge's equivalence check.
+  - Overall accuracy is the unweighted mean across all 199 scheduled questions multiplied by `100` to percentage points.
+    Both arms of every paired contrast (including custody re-judged frozen S1 `baseline-file-agent` and `bn10-newest`
+    answers) use this identical `beam-v1` rule so any recount reproduces the runner and frozen comparator exactly.
 - **Denominator:** All **199 scheduled confirmatory questions** across the 10 S1 conversations (`10m-1:abstention:0`
   excluded).
 - **Analysis and cluster unit:** Paired question-level differences clustered by **conversation** (10 clusters), because
@@ -234,8 +263,10 @@ custody or enters Capy transcripts):
   `0` and stay in the denominator. Harness failures (`reader_error`, `judge_error`, `harness_invalid`, `budget_not_run`,
   missing row) drop that question from the pair, are tallied by reason, and are bounded with best-case/worst-case
   sensitivity bounds. Provider safety-filter stops are tallied on their own line separate from model failures (R95). A
-  confirmatory claim requires at least **9 of 10 conversations** and at least **95% of scheduled questions** scored on
-  both sides of the pair.
+  confirmatory claim requires **at least 190 of 199 scheduled pairs (`>= 95%`)** scored on both sides (at most 9
+  unrecoverable harness-dropped questions across all 10 conversations). Because the smallest S1 conversation (`10m-1`)
+  has 19 scheduled questions (`199 − 19 = 180 < 190`), losing even one whole conversation makes a confirmatory claim
+  unattainable, so all 10 conversations must complete `f6_build.ok = true` and stay in the pair.
 - **First table and cost per correct answer (AGENTS.md / CLAUDE.md):** The results page's first table leads with
   `claude-opus-5-5` and `particle-1` (followed immediately by `gpt-6.2-sol` and `gemini-4-neon`), showing score, 95%
   conversation-cluster interval, questions scored, answers scoring `>= 0.5`, and **cost per correct answer** (the
@@ -254,46 +285,52 @@ custody or enters Capy transcripts):
   there is one primary confirmatory contrast, no multiple-comparison penalty applies to it; all cross-build single-shot
   comparisons and per-reader/per-ability breakdowns are secondary or descriptive (with Holm adjustment reported across
   the three cross-build single-shot `whole` comparisons on Opus, Sol, and `particle-1` if summarized jointly).
-- **Interval:** Conversation-cluster paired bootstrap, **10,000 resamples**, fixed seed `beam10m-agent-20261201`. At the
-  final look (`t = 1.0`), the percentile interval uses the O'Brien-Fleming final critical value `z_final = 1.98` (two-sided
-  `95.2%` interval, spending total `alpha <= 0.05` after the half-N look).
+- **Interval and preserved alpha:** Conversation-cluster paired bootstrap, **10,000 resamples**, fixed seed
+  `beam10m-agent-20261201`. Because the Half-1 interim look is **futility-only** (`alpha_1 = 0`, zero early efficacy
+  declarations on 5 clusters), the full two-sided `alpha = 0.05` is preserved for the 10-conversation final look
+  (`t = 1.0`, two-sided **95%** interval).
 - **Pre-stated minimum detectable difference (MDD):** Using S1's observed conversation-clustered paired standard error
   between gbrain `whole` and `baseline-file-agent` on Opus 5.5 (`SE = 3.18` percentage points in
-  [report.json](2026-11-19-beam10m-newest/results/report.json)), at 80% power and `z_final = 1.98` (`z_final + z_0.80 =
-  2.82`):
-  - **Pre-stated MDD:** **`9.0` percentage points** (`2.82 × 3.18`; matching `bn10-newest`'s frozen `9.3` pp frontier
-    SDD, and `10.0` pp under a conservative `df = 9` Student-`t` approximation).
+  [report.json](2026-11-19-beam10m-newest/results/report.json)), at two-sided `alpha = 0.05` and 80% power:
+  - **Pre-stated MDD:** **`8.9` percentage points** under the normal approximation (`(1.96 + 0.842) × 3.18`; matching
+    `bn10-newest`'s frozen `9.3` pp frontier SDD) and **`10.0` percentage points** under the exact `df = 9` Student-`t`
+    critical values (`(2.262 + 0.883) × 3.18`).
   - The gap this experiment tests closing is `12.2` pp (`55.2%` single-shot `whole` vs `67.4%` `baseline-file-agent`),
-    which exceeds the `9.0`–`10.0` pp MDD. Any measured difference smaller than `9.0`–`10.0` pp whose interval includes
-    `0` is reported plainly as smaller than 10 conversations were sized to resolve — never as proof of equivalence or a
-    ranking against the broader field.
+    which exceeds the `8.9`–`10.0` pp MDD.
+- **Pre-stated non-inferiority margin:** **`−5.0` percentage points** (smaller than half the historical `12.2` pp
+  single-shot deficit). Removing BEAM-10M's "where gbrain loses" caveat without a wholly positive interval requires the
+  primary 95% interval's lower bound to lie strictly above `−5.0` pp, ruling out any `>= 5` pp loss to
+  `baseline-file-agent`. An unresolved interval extending to or below `−5.0` pp keeps the caveat even if `whole-agent`
+  outscores the older `v0.60.748.0` single-shot build.
 
 ## What each outcome changes
 
-| If it wins (overturns `baseline-file-agent`) | If it closes the gap to parity | If it stays behind or fails to beat single-shot | If inconclusive or stopped for futility |
+| If it wins (overturns `baseline-file-agent`) | If it proves non-inferiority (within `−5.0` pp margin) | If unresolved (interval includes `0`, lower bound `<= −5.0` pp) | If still behind or stopped for futility |
 |---|---|---|---|
-| `whole-agent` minus `baseline-file-agent` (Opus 5.5) has its final 95.2% interval wholly above `0`: BEAM-10M leaves `README.md`'s "where gbrain loses" bullet and moves into the main results as a win for gbrain's 40-turn agent tools at `v0.60.793.0` (keeping the single-shot `55.2%` row labelled separately as passive one-shot retrieval). | The primary interval includes `0` **and** `whole-agent` beats frozen single-shot `bn10-newest` `whole` on Opus 5.5 with its interval wholly above `0`: BEAM-10M leaves "where gbrain loses" for parity ("could not tell apart at this sample size," naming the `9.0`–`9.3` pp MDD), `README.md` recommends interactive agent tools over single-shot `query {}` on long chats, and shows cost per correct answer beside accuracy. | The primary interval lies wholly below `0` (still behind `baseline-file-agent`) **or** fails to beat single-shot `whole`: BEAM-10M stays in `README.md`'s "where gbrain loses" section with the new 40-turn agent numbers and interval; run one R48/R61 "Why null / why behind?" cycle over aggregate tool usage, turn caps, `get_page` coverage, and per-ability deltas ending in a `KEEP`, `FIX-METHOD`, or `CUT-CANDIDATE` verdict. | The primary interval includes `0` without beating single-shot `whole`, or the run stops at the half-N futility bound: publish the interval and stop provenance plainly with no gap-closing claim, keep BEAM-10M's current caveat in `README.md`, and complete one R48/R61 diagnostic cycle before spending more on BEAM-10M agent runs. |
+| `whole-agent` minus `baseline-file-agent` (Opus 5.5) has its final 95% interval wholly above `0`: BEAM-10M leaves `README.md`'s "where gbrain loses" bullet and moves into the main results as a win for gbrain's 40-turn agent tools at `v0.60.793.0` (keeping the single-shot `55.2%` row labelled separately as passive one-shot retrieval). | The primary 95% interval includes `0` **and** its lower bound lies strictly above `−5.0` pp (ruling out a `>= 5` pp loss to `baseline-file-agent`): BEAM-10M leaves "where gbrain loses" as non-inferior / indistinguishable within `5` pp (naming the `8.9`–`10.0` pp MDD and cost per correct answer beside accuracy); the cross-build single-shot contrast (`v0.60.793.0` `whole-agent` vs `v0.60.748.0` `whole`) is reported beside it explicitly as a bundled cross-build comparison, never as proof of tool causation alone. | The primary 95% interval includes `0` **and** its lower bound lies at or below `−5.0` pp (even if `whole-agent` beats cross-build single-shot `bn10-newest` `whole`): **keep BEAM-10M's loss/uncertainty caveat in `README.md`** (do not promote an unresolved loss to parity), report both contrasts and intervals plainly, and run one R48/R61 diagnostic cycle before deciding whether to improve the agent or expand sample size. | The primary 95% interval lies wholly below `0` **or** the run stops at the Half-1 futility bound: BEAM-10M stays in `README.md`'s "where gbrain loses" section with the new 40-turn agent numbers, interval, and any early-stop provenance; complete one R48/R61 "Why null / why behind?" cycle over aggregate tool usage, turn caps, `get_page` coverage, and per-ability deltas ending in a `KEEP`, `FIX-METHOD`, or `CUT-CANDIDATE` verdict. |
 
 ## Pilot per arm (R111)
 
 Every arm runs a pilot on at most a tenth (`<= 0.1`) of that arm's planned budget before counted S1 shards launch,
-verifying three gates on that arm's own outputs: (a) the part under test ran, (b) the judge passed R138 calibration
-read per arm, and (c) tasks supplied cleanly at the planned rate. Before committing counted S1 spend, we also verify
-that the pre-stated S1 MDD (`9.0`–`10.0` pp) can resolve the `12.2` pp decision effect and the upper end of the pilot
-effect's interval.
+verifying three gates on that arm's own outputs: (a) the part under test ran, (b) the judge passed R138 3-class
+calibration read per arm, and (c) tasks supplied cleanly at the planned rate. Before committing counted S1 spend, we
+also verify that the pre-stated S1 MDD (`8.9`–`10.0` pp) can resolve the `12.2` pp decision effect and the upper end of
+the pilot effect's interval.
 
 - **`whole-agent`:** Run `s2b-ingest.gbrain-defaults.bn10-agent` (public BEAM-1M dev conversation `1m-16`, 10 stratified
-  questions) at pinned `v0.60.793.0` (`e463caf11400`). Must pass `f6_build.ok = true` (928/928 pages parsed, `>0`
-  facts), `>= 50%` unforced gbrain tool activation per frontier reader (Opus 5.5, GPT-6.2 Sol, Gemini 4 Neon), R138
-  blind-panel calibration for both `gpt-6.2-astra` and `claude-opus-5-5` read on this arm's outputs, and clean
-  completion with zero unbudgeted retries or rate-limit stops.
-- **`whole-agent-particle`:** Run a 10-question `1m-16` pilot for `particle-1` on `v0.60.793.0` inside its own
-  crew-granted paid Particle window. Must pass `>= 50%` unforced gbrain tool activation, `claude-opus-5-5` R138
-  calibration read on `particle-1`'s own outputs, and clean completion with zero unbudgeted retries or unapproved
-  Particle calls. An arm that fails its pilot is repaired or left out and reported as left out.
+  questions) at pinned `v0.60.793.0` (`e463caf11400`) with `descriptive_view: false`. Must complete every expected
+  answer across all three frontier readers with zero budget stops, emit a complete `r139_verdict: "PASS"` receipt from
+  `eval/runner/bn10/stage0-smoke.ts` (`f6_build.ok = true`, 928/928 pages parsed, `>0` facts, `>= 50%` unforced gbrain
+  tool activation per reader), and pass R138 3-class blind-panel calibration for both `gpt-6.2-astra` and
+  `claude-opus-5-5` read on this arm's outputs with zero unbudgeted retries or rate-limit stops.
+- **`whole-agent-particle`:** Run a 10-question `1m-16` pilot for `particle-1` on `v0.60.793.0` (with
+  `descriptive_view: false`) inside its own crew-granted paid Particle window. Must complete every expected answer with
+  zero budget stops, pass `f6_build.ok = true` and `>= 50%` unforced gbrain tool activation, pass `claude-opus-5-5` R138
+  3-class calibration read on `particle-1`'s own outputs, and finish with zero unbudgeted retries or unapproved Particle
+  calls. An arm that fails its pilot is repaired or left out and reported as left out.
 - **`baseline-file-agent`:** Because S1 `baseline-file-agent` answers are frozen and not re-run, its pilot verifies (1)
-  `s2b-ingest.baseline-file-agent.baseline` on `1m-16` (10 questions, already exercised in Stage-0 for mechanical
-  parity) supplies public outputs for `gpt-6.2-astra`'s per-arm R138 calibration, and (2) custody hash verification of
+  `s2b-ingest.baseline-file-agent.baseline` on `1m-16` (10 questions) supplies public outputs for `gpt-6.2-astra`'s
+  per-arm R138 3-class calibration and confirms `< 75%` baseline headroom cleanly, and (2) custody hash verification of
   the stored S1 Opus `s1.baseline-file-agent.baseline.whole-agent` receipts and a small custody re-judge dry check
   succeed cleanly before re-judging all 199 stored answers.
 
@@ -316,26 +353,32 @@ of 10 conversations)** in a fixed, pre-registered deterministic shard order comp
   9. `10m-8` (`f7f010afc6a7`, 20 questions)
   10. `10m-2` (`faa3fd391905`, 20 questions)
 
-### Stopping rules at the 5-conversation look (`t = 0.5`, `alpha = 0.05` two-sided, O'Brien-Fleming)
+### Stopping rules at the 5-conversation look (`t = 0.5`, futility-only; `alpha_1 = 0`, full `alpha = 0.05` at `t = 1.0`)
 
-1. **Efficacy / decisive-loss stop (O'Brien-Fleming `t = 0.5`):** Stop after Half 1 if the primary Opus-paired delta
-   (`whole-agent` minus frozen `baseline-file-agent`, judged by `gpt-6.2-astra`) reaches **`|z_1| >= 2.963`** (two-sided
-   `alpha_1 = 0.00305`, using conversation-clustered SE across the 5 completed conversations; a zero cluster SE takes no
-   early stop) **and** the paired `99.7%` conversation-cluster bootstrap interval excludes `0`. If stopped early, report
-   the Half-1 estimate plainly as an early stop on 5 of 10 conversations.
-2. **Futility stop:** Stop the remaining 5 shards of `whole-agent` (and hold `whole-agent-particle` unless the Captain
-   approves a diagnostic-only run) if at Half 1 **any** of the following hold:
-   - The primary Opus-paired delta has point estimate **`<= −10.0` percentage points** AND its 95% cluster-bootstrap
-     upper bound lies below `0` (at S1's empirical `SE_half ≈ 4.50` pp, leaving `< 10%` conditional power to overturn
-     `baseline-file-agent` at `z_final >= 1.98` even under a `+12.2` pp true effect, and `< 2%` conditional chance of a
-     non-negative final point estimate under a null effect); OR
+1. **No early efficacy declaration on 5 clusters (`alpha_1 = 0`):** With only `m = 5` independent conversation clusters
+   at Half 1 (`df = 4`), there are only `2^5 = 32` cluster sign patterns (the two all-same-sign patterns occur with
+   probability `2/32 = 6.25% > 5%`, where every cluster bootstrap resample excludes `0`), and applying a normal
+   O'Brien-Fleming bound `|z_1| >= 2.963` to `df = 4` yields a `4.14%` Gaussian false-positive rate rather than `0.305%`.
+   Therefore, **early efficacy stopping is explicitly disabled at Half 1** (conservative O'Brien-Fleming spending with
+   `alpha_1 = 0`). Any passing Half-1 run completes Half 2 and spends the full two-sided `alpha = 0.05` only at the
+   10-conversation final look (`t = 1.0`), preventing finite-cluster Type-I error inflation.
+2. **Non-binding futility and completeness stop at Half 1:** Stop the remaining 5 shards of `whole-agent` (and hold
+   `whole-agent-particle` unless the Captain approves a diagnostic-only run) if at Half 1 **any** of the following hold:
+   - The primary Opus-paired delta (`whole-agent` minus frozen `baseline-file-agent`, judged by `gpt-6.2-astra`) has
+     point estimate **`<= −10.0` percentage points** AND its exact `df = 4` Student-`t` one-sided 95% upper bound
+     (`delta + 2.132 × SE_cluster`, requiring `SE_cluster > 0`) lies strictly below `0` (using exact `df = 4` Student-`t`
+     rather than a 5-cluster bootstrap; at S1's empirical `SE_half ≈ 4.50` pp, conditional power to overturn
+     `baseline-file-agent` at `t = 1.0` is `< 10%` even under a `+12.2` pp true effect); OR
    - Unforced gbrain tool activation on `claude-opus-5-5` across the 5 completed conversations falls below **`50%`**; OR
-   - More than **1 of the 5** conversations fails `f6_build.ok = true` or suffers an unrecoverable harness failure,
-     making the `9/10` completeness requirement unattainable.
+   - Unrecoverable harness failures (including **even 1** failed conversation after retry/repair, or `> 9` cumulative
+     unrecoverable harness-dropped questions across completed shards) reduce the **maximum attainable scored pairs below
+     190 of 199** (since the smallest S1 conversation, `10m-1`, has 19 questions and `199 − 19 = 180 < 190`, making any
+     confirmatory outcome unattainable before paying for Half 2).
 3. **Isolated `whole-agent-particle` half-N look:** Scheduled after the frontier wave passes Half 1 (in its own paid
-   Particle window) using the identical Half 1 / Half 2 conversation order; stops for futility after Half 1 if
-   `particle-1` unforced tool activation falls below `50%` or `particle-1` trails frozen single-shot `bn10-newest`
-   `particle-1` `whole` (re-judged by `claude-opus-5-5`) with its 95% cluster-bootstrap upper bound below `0`.
+   Particle window) using the identical Half 1 / Half 2 conversation order (futility-only, `alpha_1 = 0`); stops for
+   futility after Half 1 if `particle-1` unforced tool activation falls below `50%`, attainable scored pairs fall below
+   `190` of `199`, or `particle-1` trails frozen single-shot `bn10-newest` `particle-1` `whole` (re-judged by
+   `claude-opus-5-5`) with exact `df = 4` one-sided 95% upper bound (`delta + 2.132 × SE_cluster`) below `0`.
 4. **No other peeks:** Outside this one Half-1 look, operators inspect only shard completion, `f6_build.ok`, tool-call
    activation counts, error/truncation counts, and ledger usage — never accuracy or arm deltas.
 
@@ -359,7 +402,7 @@ for [BEAM-10M newest](2026-11-19-beam10m-newest-preregistration.md#custody-and-e
 | Provider | Receives sealed S1 text for | Data-use status |
 |---|---|---|
 | Anthropic | `claude-opus-5-5` reads, `claude-opus-5-5` judging of Sol & `particle-1`, gbrain `claude-haiku-5-5` F6 extraction & expansion | No training on API data by default |
-| OpenAI | `gpt-6.2-sol` reads, `gpt-6.2-astra` judging (and custody re-judging of frozen Opus answers), optional `gpt-4.1-mini` bridge | No training on API data by default |
+| OpenAI | `gpt-6.2-sol` reads, `gpt-6.2-astra` judging (and custody re-judging of frozen Opus answers), separate non-gating `gpt-4.1-mini` bridge if run | No training on API data by default |
 | Google (Gemini API) | `gemini-4-neon` reads in `whole-agent` | Paid API tier (no training on paid API data; verified before sending S1 text) |
 | Particle | `particle-1` reads in isolated `whole-agent-particle` cell only | Zero data retention |
 | Voyage | gbrain `voyage:voyage-4` embeddings & `voyage:rerank-3-lite` reranking | Verified opt-out org key (2026-11-03 opt-out) checked before any S1 shard runs |
@@ -367,7 +410,7 @@ for [BEAM-10M newest](2026-11-19-beam10m-newest-preregistration.md#custody-and-e
 
 ## Known limitations
 
-- **Small cluster count (10 conversations):** 10 conversations detect differences of about `9.0`–`10.0` pp and cannot
+- **Small cluster count (10 conversations):** 10 conversations detect differences of about `8.9`–`10.0` pp and cannot
   rank gbrain against the broader field of memory servers.
 - **Cross-build single-shot comparison:** Comparing `v0.60.793.0` `whole-agent` against frozen `v0.60.748.0`
   single-shot `bn10-newest` bundles the 40-turn interactive agent harness with 45 releases of gbrain changes and clean F6
@@ -378,17 +421,20 @@ for [BEAM-10M newest](2026-11-19-beam10m-newest-preregistration.md#custody-and-e
 - **BEAM-10M reference-answer support noise:** About half (52.2%) of cited BEAM-10M questions had reference answers
   flagged as unsupported by at least one validator ([BEAM item support](2026-11-10-beam-item-support.md)). The results
   page reports the validator-supported 86-question subset descriptively beside the 199-question confirmatory denominator.
-- **OpenAI bridge judge retirement:** `gpt-4.1-mini` is scheduled for retirement on 2027-01-14; it is strictly optional
-  and non-gating here.
+- **OpenAI bridge judge decoupling and retirement:** `gpt-4.1-mini` is scheduled for retirement on 2027-01-14. Because
+  `eval/runner/q1/cells/bn10.ts` currently leaves `descriptive_view` enabled, the launch branch sets `descriptive_view: false`
+  on both counted agent cells before launch so no bridge outage or retirement can strand a counted cell.
 
 ## Freeze (recorded in Amendment A1 before the first counted S1 shard)
 
 - Confirmed gbrain release tag, commit SHA, and `package_sha256` (expected `v0.60.793.0`, `e463caf11400`).
-- Runner commit SHA and campaign manifest hash computed on and off the custody host.
-- R111 `1m-16` pilot pass receipts for `whole-agent`, `whole-agent-particle`, and `baseline-file-agent`, including the
-  pilot-to-MDD check.
-- R138 blind model-panel calibration receipts for `openai:gpt-6.2-astra` and `anthropic:claude-opus-5-5` (decided count,
-  `cant_tell` drop share, `kappa`, and per-arm error breakdown).
+- Runner commit SHA and campaign manifest hash computed on and off the custody host, confirming `descriptive_view: false`
+  on `s1.gbrain-defaults.bn10-agent` and `s1.gbrain-defaults.bn10-agent-particle`.
+- Complete `r139_verdict: "PASS"` Stage-0/pilot receipt at `v0.60.793.0` for `whole-agent` plus R111 `1m-16` pilot pass
+  receipts for `whole-agent-particle` and `baseline-file-agent`, including the pilot-to-MDD check.
+- R138 blind model-panel 3-class calibration receipts (`{complete, partial, none}`, `minPerClass = 5`, `kappa >= 0.60`)
+  for `openai:gpt-6.2-astra` and `anthropic:claude-opus-5-5`, plus per-arm error breakdown and `event_ordering`
+  equivalence audit.
 - Custody re-judge aggregates for frozen S1 Opus `baseline-file-agent` and `bn10-newest` rows.
 
 ## Amendments
