@@ -504,8 +504,10 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     raw.push(...tries);
     throw new MalformedJudgment(tries, reason);
   };
+  const calibratedDefault = CALIBRATED_JUDGE_SETTINGS[judge];
+  const effectiveSettings = pinned ?? (calibratedDefault ? { effort: calibratedDefault.effort, max_tokens: calibratedDefault.max_tokens } : undefined);
   const base = { instrument_id: instrument.id, instrument_sha256: instrument.sha256, judge, judge_replicate: opts.judgeReplicate, temperature };
-  const sent = () => ({ ...(pinned ? { settings: { ...pinned }, calls, cache_hits: hits } : {}), ...(opts.view ? { view: opts.view, judge_versions: [...versions] } : {}) });
+  const sent = () => ({ ...(effectiveSettings ? { settings: { ...effectiveSettings }, calls, cache_hits: hits } : {}), ...(opts.view ? { view: opts.view, judge_versions: [...versions] } : {}) });
   try {
     const r = await instrument.score(q, response, ask);
     return { ...base, score: r.score, parse_ok: true, raw_sha256: rawSha256(raw), outcome: 'scored', raw, ...(r.detail ? { detail: r.detail } : {}), ...sent() };

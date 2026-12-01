@@ -416,8 +416,15 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
 
     hit = 0;
     const hardBilled = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: flaky, classifyStops: true });
-    expect([hardBilled.stop, hardBilled.timed_out, hit]).toEqual(['error', true, 1]);
-    expect(hardBilled.provider_error).toEqual({ status: 503, billing: false });
+    expect([hardBilled.stop, hardBilled.timed_out, hit]).toEqual(['harness_error', true, 1]);
+
+    let unbilled504Hits = 0;
+    const unbilled504 = (async () => {
+      unbilled504Hits++;
+      return new Response(JSON.stringify({ error: { message: 'gateway timeout' } }), { status: 504, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const hard504 = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: unbilled504, classifyStops: true });
+    expect([hard504.stop, hard504.timed_out, unbilled504Hits]).toEqual(['harness_error', true, 1]);
 
     let unbilledHits = 0;
     const unbilled503 = (async () => {

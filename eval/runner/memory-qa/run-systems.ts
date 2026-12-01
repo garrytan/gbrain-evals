@@ -100,7 +100,7 @@ export const DEFAULT_THINK_MODEL = 'anthropic:claude-opus-5-5';
 
 /** A recipe context packed for one question: the prompt and its frozen meta. */
 interface RecipeBuild { prompt: string; meta: Record<string, unknown> }
-import { ProxyControl, upstreamTrouble, type Meter } from '../metering-proxy.ts';
+import { DEFAULT_ROUTE_CAPS, ProxyControl, upstreamTrouble, type Meter } from '../metering-proxy.ts';
 import { checkSealedDestinations, sealedPaths, type SealedPaths } from './sealed-profile.ts';
 import { FakeMemorySystem } from '../systems/fake.ts';
 import { FullContextSystem, NoMemorySystem, PlainHybridSystem } from '../systems/baselines.ts';
@@ -548,7 +548,11 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   for (const model of compatReaders) compatRequest(model, [], {}, preflightEnv);
   for (const model of compatJudges) {
     const calibrated = CALIBRATED_JUDGE_SETTINGS[model];
-    compatRequest(model, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}, preflightEnv);
+    const req = compatRequest(model, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}, preflightEnv);
+    if (model.startsWith('particle:')) throw new Error(`${model}: particle-1 never judges`);
+    if (a.providerProxy && req.sent.output_limit > DEFAULT_ROUTE_CAPS.judge) {
+      throw new Error(`${model}: effective output limit (${req.sent.output_limit}) exceeds proxy /judge/ cap (${DEFAULT_ROUTE_CAPS.judge})`);
+    }
   }
   if (!a.providerProxy) {
     for (const model of allJudges) {

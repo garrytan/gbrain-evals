@@ -30,6 +30,8 @@ import { armRunHash, parseRunArgs as parseSystemRunArgs } from '../../eval/runne
 import { compatRequest } from '../../eval/runner/providers/openai-compatible.ts';
 import { defaultP4JudgeFor, validateP4Judges } from '../../eval/runner/p4-stream/run.ts';
 import { resolveFeedbackJudge } from '../../eval/runner/feedback-think-replay.ts';
+import { checkJudgeRepeatCompatibility } from '../../eval/runner/judge-repeat.ts';
+import { rawSha256, type JudgmentRecord } from '../../eval/runner/memory-qa/records.ts';
 import { BudgetRun, initLedger } from '../../eval/runner/budget-ledger.ts';
 import { DEFAULT_ROUTE_CAPS, MeteringProxy, keylessKeys, keylessUpstream } from '../../eval/runner/metering-proxy.ts';
 import { DEFAULT_ROUTE_CLASSES } from '../../eval/runner/shootout-cell.ts';
@@ -98,36 +100,40 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(defaultP4JudgeFor('lme-s', 'gpt-6.2-sol')).toBe('gemini:gemini-4-neon');
     expect(defaultP4JudgeFor('lme-s', 'gemini-4-neon')).toBe('anthropic:claude-opus-5-5');
     const p4Dir = tmp();
-    expect(validateP4Judges('lme-s', ['claude-opus-5-5', 'gemini-4-neon'], undefined, p4Dir, { GEMINI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k' }))
-      .toEqual({ 'claude-opus-5-5': 'gemini:gemini-4-neon', 'gemini-4-neon': 'anthropic:claude-opus-5-5' });
+    expect(validateP4Judges('lme-s', ['claude-opus-5-5', 'gpt-6.2-sol'], undefined, p4Dir, { GEMINI_API_KEY: 'k' }))
+      .toEqual({ 'claude-opus-5-5': 'gemini:gemini-4-neon', 'gpt-6.2-sol': 'gemini:gemini-4-neon' });
+    // Unsupported p4-stream readers (no transport in p4-stream/model.ts) and particle judges fail before paid work.
+    expect(() => validateP4Judges('lme-s', ['gemini-4-neon'], undefined, p4Dir, { ANTHROPIC_API_KEY: 'k' })).toThrow(/unsupported p4-stream reader/);
+    expect(() => validateP4Judges('lme-s', ['particle-1'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/unsupported p4-stream reader/);
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], 'particle:particle-1', p4Dir, { PARTICLE_API_KEY: 'k' })).toThrow(/particle-1 never judges/);
     expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, {})).toThrow(/GEMINI_API_KEY/);
-    expect(() => validateP4Judges('lme-s', ['gemini-4-neon'], undefined, p4Dir, {})).toThrow(/ANTHROPIC_API_KEY/);
-    expect(() => validateP4Judges('lme-s', ['gemini-4-neon'], 'gemini:gemini-4-neon', p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/same model family/);
-    // Unverifiable pre-upgrade rows (no judge_models and no --judge-model in argv) refuse with a fresh-output-only error.
+    expect(() => validateP4Judges('lme-s', ['gpt-6.2-sol'], 'openai:gpt-4.1-mini', p4Dir, { OPENAI_API_KEY: 'k' })).toThrow(/same model family/);
+    // Unverifiable pre-upgrade rows (no judge_models and no space-separated --judge-model in argv) refuse for ANY model subset.
     writeFileSync(join(p4Dir, 'rows.ndjson'), '{"id":"q1__A__claude-opus-5-5"}\n');
     expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/no verifiable judge record; use a fresh --output/);
+    expect(() => validateP4Judges('lme-s', ['gpt-6.2-sol'], 'anthropic:claude-opus-5-5', p4Dir, { ANTHROPIC_API_KEY: 'k' })).toThrow(/no verifiable judge record; use a fresh --output/);
+    // Equals-form --judge-model=... was ignored by historical flag(), so it is NOT treated as verifiable.
+    writeFileSync(join(p4Dir, 'run.json'), JSON.stringify({ argv: ['--benchmark', 'lme-s', '--judge-model=openai:gpt-4.1-mini'] }));
     expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], 'openai:gpt-4.1-mini', p4Dir, { OPENAI_API_KEY: 'k' })).toThrow(/no verifiable judge record; use a fresh --output/);
-    // Pre-upgrade rows whose run.json argv recorded --judge-model ARE verifiable: matching judge resumes, mismatched refuses.
+    // Pre-upgrade rows whose run.json argv recorded space-separated --judge-model ARE verifiable and preserved even on another model's subset run.
     writeFileSync(join(p4Dir, 'run.json'), JSON.stringify({ argv: ['--benchmark', 'lme-s', '--judge-model', 'openai:gpt-4.1-mini'] }));
     expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4.1-mini/);
+    const legacySubset = validateP4Judges('lme-s', ['gpt-6.2-sol'], 'anthropic:claude-opus-5-5', p4Dir, { ANTHROPIC_API_KEY: 'k' });
+    expect(legacySubset).toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gpt-6.2-sol': 'anthropic:claude-opus-5-5' });
+    writeFileSync(join(p4Dir, 'run.json'), JSON.stringify({ argv: ['--models', 'gpt-6.2-sol', '--judge-model', 'anthropic:claude-opus-5-5'], judge_models: legacySubset }));
+    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], 'gemini:gemini-4-neon', p4Dir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4.1-mini/);
     expect(validateP4Judges('lme-s', ['claude-opus-5-5'], 'openai:gpt-4.1-mini', p4Dir, { OPENAI_API_KEY: 'k' }))
-      .toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini' });
-    // Subset resume preserves prior models' judge_models in the returned map and row-level judge_model prevents silent judge switching.
-    const subsetDir = tmp();
-    writeFileSync(join(subsetDir, 'run.json'), JSON.stringify({ judge_models: { 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gemini-4-neon': 'anthropic:claude-opus-5-5' } }));
-    writeFileSync(join(subsetDir, 'rows.ndjson'), '{"id":"q1__A__claude-opus-5-5","model":"claude-opus-5-5","judge_model":"openai:gpt-4.1-mini"}\n');
-    const mergedAfterSubset = validateP4Judges('lme-s', ['gemini-4-neon'], undefined, subsetDir, { ANTHROPIC_API_KEY: 'k' });
-    expect(mergedAfterSubset).toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gemini-4-neon': 'anthropic:claude-opus-5-5' });
-    writeFileSync(join(subsetDir, 'run.json'), JSON.stringify({ judge_models: mergedAfterSubset }));
-    expect(() => validateP4Judges('lme-s', ['claude-opus-5-5'], undefined, subsetDir, { GEMINI_API_KEY: 'k' })).toThrow(/judged by openai:gpt-4.1-mini/);
+      .toEqual({ 'claude-opus-5-5': 'openai:gpt-4.1-mini', 'gpt-6.2-sol': 'anthropic:claude-opus-5-5' });
 
-    // feedback-think-replay judge resolution, cross-family guard, and credential preflight.
+    // feedback-think-replay judge resolution, effective temperature, cross-family guard, particle refusal, and credential preflight.
     const fbOpus = resolveFeedbackJudge('anthropic:claude-opus-5-5', undefined, undefined, { GEMINI_API_KEY: 'k' });
     expect(fbOpus.judgeModel).toBe('gemini:gemini-4-neon');
     expect(fbOpus.judgeTemperature).toBe(0);
     const fbNeon = resolveFeedbackJudge('gemini:gemini-4-neon', undefined, undefined, { ANTHROPIC_API_KEY: 'k' });
     expect(fbNeon.judgeModel).toBe('anthropic:claude-opus-5-5');
-    expect(fbNeon.judgeTemperature).toBe(0.7);
+    expect(fbNeon.judgeTemperature).toBeNull();
+    expect(() => resolveFeedbackJudge('gemini:gemini-4-neon', 'anthropic:claude-opus-5-5', 0.5, { ANTHROPIC_API_KEY: 'k' })).toThrow(/does not accept a custom --judge-temperature/);
+    expect(() => resolveFeedbackJudge('anthropic:claude-opus-5-5', 'particle:particle-1', undefined, { PARTICLE_API_KEY: 'k' })).toThrow(/particle-1 never judges/);
     expect(() => resolveFeedbackJudge('anthropic:claude-opus-5-5', undefined, undefined, {})).toThrow(/GEMINI_API_KEY/);
     expect(() => resolveFeedbackJudge('gemini:gemini-4-neon', 'gemini:gemini-4-neon', undefined, { GEMINI_API_KEY: 'k' })).toThrow(/same model family/);
     expect(() => resolveFeedbackJudge('anthropic:claude-opus-5-5', 'bogus:model', undefined, { GEMINI_API_KEY: 'k' })).toThrow(/no judge route/);
@@ -206,7 +212,17 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
       const rPinned = await judgeAnswer(chat, INSTRUMENTS['lme-s']!, q, 'blue', { judge: 'gemini:gemini-4-neon', judgeReplicate: 3, settings: { effort: 'low', max_tokens: 2048 } });
       expect(r1).toBe(1);
       expect(r2.score).toBe(1);
+      expect(r2.settings).toEqual({ effort: 'low', max_tokens: 2048 });
       expect(rPinned.score).toBe(1);
+      // judge-repeat resume compatibility: matching calibrated row passes, pre-PR uncalibrated Neon row refuses.
+      const baseRec: JudgmentRecord = {
+        answer_id: 'a'.repeat(64), instrument_id: 'lme-s', instrument_sha256: INSTRUMENTS['lme-s']!.sha256,
+        judge: 'gemini:gemini-4-neon', judge_replicate: 0, temperature: 0, score: 1, parse_ok: true,
+        raw_sha256: rawSha256(['yes']), outcome: 'scored', settings: { effort: 'low', max_tokens: 2048 },
+      };
+      expect(() => checkJudgeRepeatCompatibility([baseRec], INSTRUMENTS['lme-s']!, 'gemini:gemini-4-neon', 'judgments.ndjson')).not.toThrow();
+      const preUpgradeRec: JudgmentRecord = { ...baseRec, temperature: null, settings: undefined };
+      expect(() => checkJudgeRepeatCompatibility([preUpgradeRec], INSTRUMENTS['lme-s']!, 'gemini:gemini-4-neon', 'judgments.ndjson')).toThrow(/incompatible settings/);
       expect(seenBodies).toHaveLength(3);
       for (const b of seenBodies) {
         expect(b.model).toBe('gemini-4-neon');
@@ -347,6 +363,29 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
     );
     expect(noOpenaiHashSys.code).not.toBe(0);
     expect(noOpenaiHashSys.err).toContain('OPENAI_API_KEY is not set');
+
+    // Keyed --judge particle:particle-1 fails closed in both run.ts and run-systems.ts (after key check).
+    const particleRun = await runCli(
+      ['--benchmark', 'fixture', '--qa', 'reader', '--reader', 'anthropic:claude-opus-5-5', '--judge', 'particle:particle-1', '--output', join(tmp(), 'particle-judge-run')],
+      { PARTICLE_API_KEY: 'keyless-test' },
+    );
+    expect(particleRun.code).not.toBe(0);
+    expect(particleRun.err).toContain('particle-1 never judges');
+
+    const particleSys = await runCli(
+      ['--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'anthropic:claude-opus-5-5', '--judge', 'particle:particle-1', '--output', join(tmp(), 'particle-judge-sys')],
+      { PARTICLE_API_KEY: 'keyless-test' },
+    );
+    expect(particleSys.code).not.toBe(0);
+    expect(particleSys.err).toContain('particle-1 never judges');
+
+    // --provider-proxy refuses a compat judge whose effective output floor exceeds the proxy /judge/ cap (Argon 8192 > 2048).
+    const argonProxy = await runCli(
+      ['--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'anthropic:claude-opus-5-5', '--judge', 'gemini:gemini-4-argon', '--provider-proxy', 'http://127.0.0.1:9', '--output', join(tmp(), 'argon-proxy')],
+      {},
+    );
+    expect(argonProxy.code).not.toBe(0);
+    expect(argonProxy.err).toContain('exceeds proxy /judge/ cap');
   });
 
   test('end-to-end: per-arm defaults, explicit --arms --judge none and --judge gpt-4.1-mini, receipt temperature_sent.judge=0, and /judge/ proxy slot', async () => {

@@ -40,7 +40,7 @@ import { McpClient, MeteringProxy, directGitPath, GBRAIN_EMBED_MODEL } from '../
 import { provider } from '../cat40/loop.ts';
 import { runCli, type RunEnv } from '../lifecycle/drivers.ts';
 import { loadCorpus, type MemoryQuestion, type Session } from '../memory-qa/corpus.ts';
-import { CALIBRATED_JUDGE_SETTINGS, ChatClient, crossFamilyJudgeProblem, defaultJudgeFor, defaultJudgeForReader, hasJudgeRoute, judgeKeyEnvFor, judgeResponse, normalizeChatModel, tailVerdicts, UnansweredJudgment, type VerdictPath } from '../memory-qa/qa-v2.ts';
+import { CALIBRATED_JUDGE_SETTINGS, ChatClient, crossFamilyJudgeProblem, defaultJudgeFor, defaultJudgeForReader, hasChatRoute, hasJudgeRoute, judgeKeyEnvFor, judgeResponse, normalizeChatModel, tailVerdicts, UnansweredJudgment, type VerdictPath } from '../memory-qa/qa-v2.ts';
 import { compatProviderRow, compatRequest } from '../providers/openai-compatible.ts';
 import { loadBeamSplit, type BeamSize } from './beam.ts';
 import { ClaudeTranscript } from './transcript.ts';
@@ -138,6 +138,12 @@ export function validateP4Judges(
   const normalizedExplicit = explicitJudge ? normalizeChatModel(explicitJudge) : undefined;
   const resolved: Record<string, string> = {};
   for (const m of models) {
+    let readerProv: 'anthropic' | 'openai' | 'particle' | 'gemini';
+    try { readerProv = provider(m); }
+    catch { throw new Error(`${m}: unsupported p4-stream reader model (p4-stream transports only priced unprefixed Anthropic claude-* and OpenAI gpt-*/o* models)`); }
+    if ((readerProv !== 'anthropic' && readerProv !== 'openai') || !hasChatRoute(`${readerProv}:${m}`)) {
+      throw new Error(`${m}: unsupported p4-stream reader model (p4-stream transports only priced Anthropic and OpenAI models)`);
+    }
     const judge = normalizedExplicit ?? defaultP4JudgeFor(benchmark, m);
     if (!hasJudgeRoute(judge)) throw new Error(`${judge}: no judge route (not a registered Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS model)`);
     const problem = crossFamilyJudgeProblem(m, judge);
@@ -146,6 +152,7 @@ export function validateP4Judges(
     if (compat) {
       const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
       compatRequest(judge, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}, env);
+      if (judge.startsWith('particle:')) throw new Error(`${judge}: particle-1 never judges`);
     } else {
       const keyEnv = judgeKeyEnvFor(judge);
       if (keyEnv && !env[keyEnv]) throw new Error(`${judge}: ${keyEnv} is not set`);
@@ -206,25 +213,18 @@ export function validateP4Judges(
   }
   const argvJudge = (() => {
     const argv = Array.isArray(priorRun.argv) ? priorRun.argv : [];
-    for (let i = 0; i < argv.length; i++) {
-      if (argv[i] === '--judge-model' && typeof argv[i + 1] === 'string' && argv[i + 1]!.trim()) return normalizeChatModel(argv[i + 1]!);
-      if (typeof argv[i] === 'string' && argv[i]!.startsWith('--judge-model=') && argv[i]!.slice('--judge-model='.length).trim()) {
-        return normalizeChatModel(argv[i]!.slice('--judge-model='.length));
-      }
-    }
-    return undefined;
+    const idx = argv.indexOf('--judge-model');
+    return idx >= 0 && typeof argv[idx + 1] === 'string' && argv[idx + 1]!.trim() && !argv[idx + 1]!.startsWith('--') ? normalizeChatModel(argv[idx + 1]!) : undefined;
   })();
-  for (const m of models) {
-    if (legacyRowModels.has(m) && !priorMap[m]) {
-      if (argvJudge) {
-        if (resolved[m] !== argvJudge) {
-          throw new Error(`${outDir} holds prior rows for ${m} judged by ${argvJudge} (from run.json argv), not ${resolved[m]}; pass --judge-model ${argvJudge} or use a fresh --output`);
-        }
-        priorMap[m] = argvJudge;
-      } else {
-        throw new Error(`${outDir} holds pre-upgrade rows for ${m} with no verifiable judge record; use a fresh --output`);
-      }
+  for (const legacyModel of legacyRowModels) {
+    if (priorMap[legacyModel]) continue;
+    if (argvJudge) {
+      priorMap[legacyModel] = argvJudge;
+    } else {
+      throw new Error(`${outDir} holds pre-upgrade rows for ${legacyModel} with no verifiable judge record; use a fresh --output`);
     }
+  }
+  for (const m of models) {
     if (priorMap[m] && priorMap[m] !== resolved[m]) {
       throw new Error(`${outDir} holds rows for ${m} judged by ${priorMap[m]}, not ${resolved[m]}; pass --judge-model ${priorMap[m]} or use a fresh --output`);
     }

@@ -511,7 +511,7 @@ export async function readAndJudge(p: {
   };
 }
 
-export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }> {
+export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean } = {}): Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }> {
   if ('system' in a) return systems.runArm(a as unknown as systems.RunArgs) as unknown as Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }>;
   const started = new Date().toISOString();
   mkdirSync(a.output, { recursive: true });
@@ -560,7 +560,8 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     if (judgeCompat) {
       const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
       compatRequest(judge, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {});
-    } else {
+      if (judge.startsWith('particle:')) throw new Error(`${judge}: particle-1 never judges`);
+    } else if (opts.checkNativeJudgeKey) {
       const keyEnv = judgeKeyEnvFor(judge);
       if (keyEnv && !process.env[keyEnv]) throw new Error(`${judge}: ${keyEnv} is not set`);
     }
@@ -847,7 +848,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
 if (import.meta.main) {
   try {
     const a = parseRunArgs(process.argv.slice(2));
-    const { receipt } = await runArm(a);
+    const { receipt } = await runArm(a, { checkNativeJudgeKey: true });
     const s = receipt.summary as Record<string, number | null>;
     process.stderr.write(`[memory-qa] ${a.benchmark} ${receipt.run_status}: ${(receipt.counts as Record<string, number>).scored} scored, recall_all@5 ${s.recall_all_at_5?.toFixed(4) ?? 'n/a'}; receipt ${join(a.output, 'receipt.json')}\n`);
     if (receipt.run_status === 'invalid') process.exit(4);

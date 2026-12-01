@@ -37,7 +37,7 @@ import { gbrainSpecFrom, importGbrain, productIdentityFor, resolveGbrainUnderTes
 import { EmbeddingCache, makeCachingTransport } from './longmemeval-cache.ts';
 import { recallAllAtK, uniqueInOrder } from './metrics.ts';
 import { loadCorpus, occurrenceId, renderSessionPage, type MemoryQuestion } from './memory-qa/corpus.ts';
-import { CALIBRATED_JUDGE_SETTINGS, ChatClient, crossFamilyJudgeProblem, DEFAULT_JUDGE, defaultJudgeFor, hasJudgeRoute, judgeKeyEnvFor, judgePromptsFor, judgeVerdict, normalizeChatModel, repeatsTrap, UnansweredJudgment } from './memory-qa/qa-v2.ts';
+import { CALIBRATED_JUDGE_SETTINGS, ChatClient, crossFamilyJudgeProblem, DEFAULT_JUDGE, defaultJudgeFor, hasJudgeRoute, judgeKeyEnvFor, judgePromptsFor, judgeTemperature as effectiveJudgeTemperature, judgeVerdict, normalizeChatModel, repeatsTrap, UnansweredJudgment } from './memory-qa/qa-v2.ts';
 import { compatProviderRow, compatRequest } from './providers/openai-compatible.ts';
 import { runnerQaCacheRoot } from './memory-qa/qa-cache.ts';
 import { DEFAULT_THINK_MODEL } from './memory-qa/run-systems.ts';
@@ -53,7 +53,7 @@ export function resolveFeedbackJudge(
   explicitJudge?: string,
   explicitTemperature?: number,
   env: Record<string, string | undefined> = process.env,
-): { judgeModel: string; calibratedJudge: (typeof CALIBRATED_JUDGE_SETTINGS)[string] | undefined; judgeTemperature: number } {
+): { judgeModel: string; calibratedJudge: (typeof CALIBRATED_JUDGE_SETTINGS)[string] | undefined; judgeTemperature: number | null } {
   const judgeModel = normalizeChatModel(explicitJudge ?? defaultJudgeFor('locomo', thinkModel) ?? DEFAULT_JUDGE.locomo!);
   if (!hasJudgeRoute(judgeModel)) {
     throw new Error(`${judgeModel}: no judge route (not a registered Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS model)`);
@@ -61,15 +61,20 @@ export function resolveFeedbackJudge(
   const familyProblem = crossFamilyJudgeProblem(thinkModel, judgeModel);
   if (familyProblem) throw new Error(familyProblem);
   const calibratedJudge = CALIBRATED_JUDGE_SETTINGS[judgeModel];
-  const judgeTemperature = explicitTemperature !== undefined ? explicitTemperature : (calibratedJudge?.temperature ?? 0.7);
+  const requestedTemp = explicitTemperature !== undefined ? explicitTemperature : (calibratedJudge?.temperature ?? 0.7);
+  const effectiveTemp = effectiveJudgeTemperature(judgeModel, { temperature: requestedTemp });
+  if (explicitTemperature !== undefined && effectiveTemp === null) {
+    throw new Error(`${judgeModel}: does not accept a custom --judge-temperature (provider default only); omit --judge-temperature`);
+  }
   const compat = judgeModel.includes(':') && compatProviderRow(judgeModel.slice(0, judgeModel.indexOf(':'))) !== undefined;
   if (compat) {
-    compatRequest(judgeModel, [], calibratedJudge ? { effort: calibratedJudge.effort, maxOutputTokens: calibratedJudge.max_tokens, outputFloor: calibratedJudge.max_tokens, temperature: judgeTemperature } : {}, env);
+    compatRequest(judgeModel, [], calibratedJudge ? { effort: calibratedJudge.effort, maxOutputTokens: calibratedJudge.max_tokens, outputFloor: calibratedJudge.max_tokens, temperature: effectiveTemp } : {}, env);
+    if (judgeModel.startsWith('particle:')) throw new Error(`${judgeModel}: particle-1 never judges`);
   } else {
     const keyEnv = judgeKeyEnvFor(judgeModel);
     if (keyEnv && !env[keyEnv]) throw new Error(`${judgeModel}: ${keyEnv} is not set`);
   }
-  return { judgeModel, calibratedJudge, judgeTemperature };
+  return { judgeModel, calibratedJudge, judgeTemperature: effectiveTemp };
 }
 
 async function main() {
