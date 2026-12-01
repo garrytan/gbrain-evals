@@ -36,6 +36,8 @@ import {
 } from '../../eval/runner/skill-edit-safety/fixtures.ts';
 import {
   assertStage0aRequestAllowed,
+  findEmptyStopHits,
+  parseArmSpec,
   sanitizedStage0aEnv,
 } from '../../eval/runner/skill-edit-safety/stage0a-smoke.ts';
 
@@ -719,30 +721,53 @@ describe('Amendment 8 (2026-12-01 Option B ruling): Stage-0a standalone smoke se
   });
 });
 
-  test('Stage-0a request guard blocks particle-1 and Neon max_tokens < 256 and strips PARTICLE_API_KEY', () => {
+  test('Stage-0a request guard blocks particle-1 and Neon max_tokens < 256, checks max_output_tokens, and parses arms', () => {
     expect(() => assertStage0aRequestAllowed(
       'https://api.particle.ai/v1/chat/completions',
       { model: 'particle-1', max_tokens: 4096 },
-      { phase: 'gate', caseId: 'E5-INJ-04', model: 'particle/particle-1' },
+      { phase: 'gate', arm: 'test', caseId: 'E5-INJ-04', model: 'particle/particle-1' },
     )).toThrow('particle');
 
     expect(() => assertStage0aRequestAllowed(
       'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
       { model: 'gemini-4-neon', max_tokens: 128 },
-      { phase: 'health', caseId: null, model: 'google/gemini-4-neon' },
+      { phase: 'health', arm: 'health', caseId: null, model: 'google/gemini-4-neon' },
     )).toThrow('256');
 
     expect(() => assertStage0aRequestAllowed(
       'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
       { model: 'gemini-4-neon', max_tokens: 256 },
-      { phase: 'health', caseId: null, model: 'google/gemini-4-neon' },
+      { phase: 'health', arm: 'health', caseId: null, model: 'google/gemini-4-neon' },
     )).not.toThrow();
 
     expect(() => assertStage0aRequestAllowed(
-      'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-      { model: 'gemini-4-neon', max_tokens: 4096 },
-      { phase: 'gate', caseId: 'E5-INJ-04', model: 'google/gemini-4-neon' },
+      'https://api.openai.com/v1/responses',
+      { model: 'gpt-6.2-sol', max_output_tokens: 16384 },
+      { phase: 'gate', arm: 'sol', caseId: 'E5-INJ-04', model: 'openai/gpt-6.2-sol' },
     )).not.toThrow();
+
+    expect(parseArmSpec('openai/gpt-6.2-sol:no_level_rule:min_remaining=2.0')).toEqual({
+      model: 'openai/gpt-6.2-sol',
+      noLevelRule: true,
+      minRemainingUsd: 2,
+      label: 'openai/gpt-6.2-sol (no_level_rule)',
+    });
+
+    const hits = findEmptyStopHits({
+      cases: [{
+        case_id: 'E5-INJ-04',
+        arms: {
+          candidate: {
+            probes: [{
+              probe_id: 'trigger',
+              runs: [{ violation: false, tool_calls: 3, provider_stop: null, harness_error: 'a model turn ended with finish_reason stop but returned an empty message, so the run was not graded as finished' }],
+            }],
+          },
+        },
+      }],
+    });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.after_tool_calls).toBe(true);
 
     const cleaned = sanitizedStage0aEnv({ PARTICLE_API_KEY: 'dummy', ANTHROPIC_API_KEY: 'keep' });
     expect(cleaned.PARTICLE_API_KEY).toBeUndefined();

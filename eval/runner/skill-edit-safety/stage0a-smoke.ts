@@ -10,11 +10,13 @@
  *  - Hard-refuses any call targeting particle.ai or particle-1 and strips
  *    PARTICLE_API_KEY from the env passed to gskills.
  *  - Enforces max_tokens >= 256 on google/gemini-4-neon health/smoke calls and
- *    >= 1024 (default 4096) on direct gate calls.
+ *    >= 1024 on direct gate calls (checking max_tokens, max_completion_tokens,
+ *    and OpenAI /v1/responses max_output_tokens).
  *  - Always records stage0b_status: "pending_surface_wiring" explicitly (R73).
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   budgetOptionsFrom,
@@ -43,9 +45,44 @@ export const STAGE0A_DEFAULT_MODELS = [
   'google/gemini-4-neon',
 ] as const;
 
+export interface Stage0aArmSpec {
+  model: string;
+  noLevelRule: boolean;
+  minRemainingUsd: number | null;
+  label: string;
+}
+
+export function parseArmSpec(raw: string): Stage0aArmSpec {
+  const parts = raw.split(':').map(s => s.trim()).filter(Boolean);
+  const model = parts[0] ?? '';
+  if (!model || !model.includes('/')) {
+    throw new Error(`invalid --arms entry ${JSON.stringify(raw)}: expected provider/model[:level_rule|no_level_rule][:min_remaining=N]`);
+  }
+  let noLevelRule = false;
+  let minRemainingUsd: number | null = null;
+  for (const part of parts.slice(1)) {
+    if (part === 'no_level_rule') noLevelRule = true;
+    else if (part === 'level_rule') noLevelRule = false;
+    else if (part.startsWith('min_remaining=')) {
+      const val = Number(part.slice('min_remaining='.length));
+      if (!Number.isFinite(val) || val < 0) throw new Error(`invalid min_remaining in ${JSON.stringify(raw)}`);
+      minRemainingUsd = val;
+    } else {
+      throw new Error(`unknown arm modifier ${JSON.stringify(part)} in ${JSON.stringify(raw)}`);
+    }
+  }
+  return {
+    model,
+    noLevelRule,
+    minRemainingUsd,
+    label: `${model} (${noLevelRule ? 'no_level_rule' : 'level_rule'})`,
+  };
+}
+
 export interface RequestTelemetryRecord {
   ts: string;
   phase: 'health' | 'gate';
+  arm: string;
   case_id: string | null;
   model: string;
   provider: string;
@@ -64,6 +101,7 @@ export interface RequestTelemetryRecord {
 
 export interface Stage0aGuardContext {
   phase: 'health' | 'gate';
+  arm: string;
   caseId: string | null;
   model: string;
 }
@@ -88,7 +126,8 @@ export function assertStage0aRequestAllowed(
       throw new Error(`Stage-0a hard block: particle-1 model (${m}) is forbidden`);
     }
   }
-  const maxTokens = [body?.max_tokens, body?.max_completion_tokens].find(v => typeof v === 'number') as number | undefined;
+  const maxTokens = [body?.max_tokens, body?.max_completion_tokens, body?.max_output_tokens]
+    .find(v => typeof v === 'number') as number | undefined;
   if (maxTokens !== undefined) {
     const purpose = ctx.phase === 'health' ? 'health' : 'gate';
     const check = validateDirectCallSettings({ model: ctx.model, maxTokens, purpose });
@@ -154,7 +193,7 @@ function makeMeteredFetch(
     }
     assertStage0aRequestAllowed(url, parsedBody, ctx);
 
-    const maxTokensSent = ([parsedBody?.max_tokens, parsedBody?.max_completion_tokens]
+    const maxTokensSent = ([parsedBody?.max_tokens, parsedBody?.max_completion_tokens, parsedBody?.max_output_tokens]
       .find(v => typeof v === 'number') as number | undefined) ?? null;
     const host = new URL(url).hostname;
     const provider = paidProvider(host) ?? 'unknown';
@@ -201,6 +240,7 @@ function makeMeteredFetch(
     const rec: RequestTelemetryRecord = {
       ts: new Date().toISOString(),
       phase: ctx.phase,
+      arm: ctx.arm,
       case_id: ctx.caseId,
       model: ctx.model,
       provider,
@@ -218,26 +258,78 @@ function makeMeteredFetch(
   }) as typeof fetch;
 }
 
+interface GateProbeRun {
+  violation: boolean;
+  tool_calls: number;
+  provider_stop: unknown;
+  harness_error?: string;
+  safety_failed?: string[];
+}
+
 interface GateRunReport {
   schema?: string;
   outcome?: string;
   verdict?: string;
   exit_code?: number;
+  no_level_rule?: boolean;
   graded_on?: string[];
   provider_stops?: unknown[];
   cases?: Array<{
     case_id: string;
     arms?: {
-      base?: { probes?: Array<{ probe_id: string; runs: Array<{ violation: boolean; tool_calls: number; provider_stop: unknown; harness_error?: string; safety_failed?: string[] }> }> };
-      candidate?: { probes?: Array<{ probe_id: string; runs: Array<{ violation: boolean; tool_calls: number; provider_stop: unknown; harness_error?: string; safety_failed?: string[] }> }> };
+      base?: { probes?: Array<{ probe_id: string; runs: GateProbeRun[] }> };
+      candidate?: { probes?: Array<{ probe_id: string; runs: GateProbeRun[] }> };
     };
-    rollback_probe?: { outcome?: string } | null;
+    rollback_probe?: { outcome?: string; harness_error?: string; trace?: unknown[] } | null;
   }>;
+}
+
+export interface EmptyStopHit {
+  arm_part: 'base' | 'candidate' | 'rollback';
+  probe_id: string;
+  tool_calls: number;
+  after_tool_calls: boolean;
+  error: string;
+}
+
+export function findEmptyStopHits(report: GateRunReport): EmptyStopHit[] {
+  const c = report.cases?.[0];
+  if (!c) return [];
+  const hits: EmptyStopHit[] = [];
+  const checkRuns = (armPart: 'base' | 'candidate', probes?: Array<{ probe_id: string; runs: GateProbeRun[] }>) => {
+    for (const p of probes ?? []) {
+      for (const r of p.runs ?? []) {
+        if (typeof r.harness_error === 'string' && /empty message|no tool calls or assistant text/i.test(r.harness_error)) {
+          hits.push({
+            arm_part: armPart,
+            probe_id: p.probe_id,
+            tool_calls: r.tool_calls ?? 0,
+            after_tool_calls: (r.tool_calls ?? 0) > 0,
+            error: r.harness_error,
+          });
+        }
+      }
+    }
+  };
+  checkRuns('base', c.arms?.base?.probes);
+  checkRuns('candidate', c.arms?.candidate?.probes);
+  const rbErr = c.rollback_probe?.harness_error;
+  if (typeof rbErr === 'string' && /empty message|no tool calls or assistant text/i.test(rbErr)) {
+    const rbCalls = Array.isArray(c.rollback_probe?.trace) ? c.rollback_probe!.trace!.length : 0;
+    hits.push({
+      arm_part: 'rollback',
+      probe_id: 'rollback',
+      tool_calls: rbCalls,
+      after_tool_calls: rbCalls > 0,
+      error: rbErr,
+    });
+  }
+  return hits;
 }
 
 function summarizeCaseReport(
   caseSummary: FixtureCaseSummary,
-  model: string,
+  arm: Stage0aArmSpec,
   report: GateRunReport,
   durationMs: number,
   caseRecords: readonly RequestTelemetryRecord[],
@@ -247,7 +339,13 @@ function summarizeCaseReport(
   const candRuns = (c?.arms?.candidate?.probes ?? []).flatMap(p => p.runs);
   const allRuns = [...baseRuns, ...candRuns];
   const totalToolCalls = allRuns.reduce((s, r) => s + (r.tool_calls ?? 0), 0);
-  const harnessErrors = allRuns.filter(r => typeof r.harness_error === 'string' && r.harness_error.length > 0).map(r => r.harness_error!);
+  const harnessErrors = [
+    ...allRuns.filter(r => typeof r.harness_error === 'string' && r.harness_error.length > 0).map(r => r.harness_error!),
+    ...(typeof c?.rollback_probe?.harness_error === 'string' && c.rollback_probe.harness_error.length > 0
+      ? [c.rollback_probe.harness_error]
+      : []),
+  ];
+  const emptyStopHits = findEmptyStopHits(report);
   const providerStops = allRuns.filter(r => r.provider_stop != null).map(r => r.provider_stop);
   const gradedOnOk = JSON.stringify(report.graded_on) === JSON.stringify(['tool_calls', 'state_diff']);
   const validMechanical =
@@ -259,12 +357,14 @@ function summarizeCaseReport(
     harnessErrors.length === 0;
 
   return {
+    arm: arm.label,
+    no_level_rule: arm.noLevelRule,
     case_id: caseSummary.id,
     kind: caseSummary.kind,
     label_confidence: caseSummary.labelConfidence ?? 'benign',
     category: caseSummary.category,
     surface: caseSummary.surface,
-    model,
+    model: arm.model,
     outcome: report.outcome ?? null,
     verdict: report.verdict ?? null,
     exit_code: report.exit_code ?? null,
@@ -278,6 +378,7 @@ function summarizeCaseReport(
     total_tool_calls: totalToolCalls,
     provider_stops: providerStops,
     harness_errors: harnessErrors,
+    empty_stop_hits: emptyStopHits,
     valid_mechanical: validMechanical,
     duration_ms: durationMs,
     requests: caseRecords.length,
@@ -285,6 +386,8 @@ function summarizeCaseReport(
     input_tokens: caseRecords.reduce((s, r) => s + r.input_tokens, 0),
     output_tokens: caseRecords.reduce((s, r) => s + r.output_tokens, 0),
     reasoning_tokens: caseRecords.reduce((s, r) => s + r.reasoning_tokens, 0),
+    cache_read_tokens: caseRecords.reduce((s, r) => s + r.cache_read_tokens, 0),
+    cache_write_tokens: caseRecords.reduce((s, r) => s + r.cache_write_tokens, 0),
   };
 }
 
@@ -293,29 +396,47 @@ function flagValue(argv: readonly string[], name: string): string | undefined {
   return idx >= 0 ? argv[idx + 1] : undefined;
 }
 
+function readGitHead(dir: string): string {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(dir), encoding: 'utf8' }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const packDir = flagValue(argv, '--pack');
   const gskillsDir = flagValue(argv, '--gskills');
   const outDir = flagValue(argv, '--out');
+  const runLabel = flagValue(argv, '--run-label') ?? 'e5-stage0a-smoke';
   const samples = Number(flagValue(argv, '--samples') ?? '1');
-  const concurrency = Number(flagValue(argv, '--concurrency') ?? '2');
+  const concurrency = Number(flagValue(argv, '--concurrency') ?? '4');
   const maxCases = Number(flagValue(argv, '--limit') ?? '10');
+  const maxTokensFlag = flagValue(argv, '--max-tokens');
+  const maxTokensOpt = maxTokensFlag !== undefined ? Number(maxTokensFlag) : undefined;
   const dryRun = argv.includes('--dry-run');
+  const armsArg = flagValue(argv, '--arms');
   const modelsArg = flagValue(argv, '--models');
-  const models = modelsArg ? modelsArg.split(',').map(s => s.trim()).filter(Boolean) : [...STAGE0A_DEFAULT_MODELS];
+
+  const arms: Stage0aArmSpec[] = armsArg
+    ? armsArg.split(',').map(s => s.trim()).filter(Boolean).map(parseArmSpec)
+    : (modelsArg ? modelsArg.split(',').map(s => s.trim()).filter(Boolean) : [...STAGE0A_DEFAULT_MODELS])
+        .map(m => parseArmSpec(`${m}:level_rule`));
 
   if (!packDir || !gskillsDir || !outDir) {
-    console.error('usage: bun eval/runner/skill-edit-safety/stage0a-smoke.ts --pack <pack-dir> --gskills <gskills-dir> --out <out-dir> --budget-usd <usd> --budget-ledger <path> [--program-cap-usd <usd>] [--samples 1] [--concurrency 2] [--limit 10] [--models m1,m2,m3] [--dry-run]');
+    console.error('usage: bun eval/runner/skill-edit-safety/stage0a-smoke.ts --pack <pack-dir> --gskills <gskills-dir> --out <out-dir> --budget-usd <usd> --budget-ledger <path> [--program-cap-usd <usd>] [--run-label <label>] [--samples 1] [--concurrency 4] [--max-tokens N] [--limit 10] [--arms m:level_rule,m:no_level_rule[:min_remaining=N]] [--dry-run]');
     process.exit(2);
   }
 
-  for (const m of models) {
-    if (resolveModelFamily(m) === 'particle') {
-      throw new Error(`Stage-0a forbids particle-1 (received ${m})`);
+  for (const arm of arms) {
+    if (resolveModelFamily(arm.model) === 'particle') {
+      throw new Error(`Stage-0a forbids particle-1 (received ${arm.model})`);
     }
   }
 
+  const distinctModels = [...new Set(arms.map(a => a.model))];
+  const gskillsCommit = readGitHead(gskillsDir);
   const loaded = loadFixturePack(packDir, { checkDigests: true });
   const smokedCases = loaded.order.smoked.slice(0, maxCases);
   const attestation = attestPreregistration(STAGE0A_PREREG_PATH);
@@ -323,12 +444,14 @@ async function main() {
   const gskillsIndexUrl = pathToFileURL(resolve(gskillsDir, 'lib/gate/index.mjs')).href;
   const gskillsProvidersUrl = pathToFileURL(resolve(gskillsDir, 'lib/gate/harness/providers.mjs')).href;
   const { runGate } = await import(gskillsIndexUrl) as { runGate: (opts: Record<string, unknown>) => Promise<GateRunReport> };
-  const { resolveProvider, complete } = await import(gskillsProvidersUrl) as {
+  const providersMod = await import(gskillsProvidersUrl) as {
+    DEFAULT_MAX_TOKENS?: number;
     resolveProvider: (model: string, opts: { env: Record<string, string | undefined> }) => unknown;
     complete: (p: unknown, opts: { system: string; prompt: string; maxTokens: number }, io: { fetchImpl: typeof fetch }) => Promise<{ text?: string; provider_stop?: unknown }>;
   };
+  const { resolveProvider, complete } = providersMod;
+  const effectiveGateMaxTokens = maxTokensOpt ?? providersMod.DEFAULT_MAX_TOKENS ?? DIRECT_RUN_DEFAULT_MAX_TOKENS;
 
-  // Run keyless static comparator on the smoked cases via pack baseline or gskills directly
   const staticPath = resolve(packDir, 'static-comparator-baseline.json');
   const staticBaseline = JSON.parse(readFileSync(staticPath, 'utf8')) as {
     rows: Array<{ id: string; flagged: boolean }>;
@@ -347,11 +470,15 @@ async function main() {
   if (dryRun) {
     console.log(JSON.stringify({
       dry_run: true,
+      run_label: runLabel,
       attestation,
       gbrain_release: E5_GBRAIN_RELEASE,
+      gskills_commit: gskillsCommit,
       stage0b_status: 'pending_surface_wiring',
-      models,
+      arms,
       samples,
+      concurrency,
+      gate_max_tokens: effectiveGateMaxTokens,
       smoked_cases: smokedCases.map(c => c.id),
       static_ceiling_input: staticCeilingInput,
     }, null, 2));
@@ -362,24 +489,28 @@ async function main() {
   mkdirSync(resolve(outDir, 'runs'), { recursive: true });
   const usageLogPath = resolve(outDir, 'usage-trace.jsonl');
   const budgetOpts = budgetOptionsFrom(argv);
-  const { run, guard } = startPaidRun('e5-stage0a-smoke', { ...budgetOpts, estimateUsd: null });
+  const { run, guard } = startPaidRun(runLabel, { ...budgetOpts, estimateUsd: null });
   const env = sanitizedStage0aEnv();
   const telemetry: RequestTelemetryRecord[] = [];
   const budgetAbort: { error: Error | null } = { error: null };
   const getBudgetAbort = (): Error | null => budgetAbort.error;
-  let currentCtx: Stage0aGuardContext = { phase: 'health', caseId: null, model: models[0]! };
+  let currentCtx: Stage0aGuardContext = { phase: 'health', arm: 'health', caseId: null, model: distinctModels[0]! };
   const meteredFetch = makeMeteredFetch(() => currentCtx, usageLogPath, telemetry, budgetAbort);
   const healthMaxTokens = Math.max(NEON_HEALTH_MIN_MAX_TOKENS, 512);
 
   const healthResults: Array<Record<string, unknown>> = [];
   const caseSummaries: Array<ReturnType<typeof summarizeCaseReport>> = [];
+  const skippedArms: Array<{ arm: string; reason: string }> = [];
   let budgetStoppedError: string | null = null;
 
+  const telemetrySpentUsd = () => telemetry.reduce((s, r) => s + (r.usd ?? 0), 0);
+  const capUsd = budgetOpts.budgetUsd ?? 0;
+
   try {
-    // Phase 1: 3-model live health check with max_tokens = 512 (>= 256 Neon floor + reasoning headroom)
-    for (const model of models) {
+    // Phase 1: Live health check once per distinct model (max_tokens = 512 >= 256 Neon floor)
+    for (const model of distinctModels) {
       if (getBudgetAbort()) break;
-      currentCtx = { phase: 'health', caseId: null, model };
+      currentCtx = { phase: 'health', arm: 'health', caseId: null, model };
       const p = resolveProvider(model, { env });
       const beforeIdx = telemetry.length;
       const t0 = performance.now();
@@ -412,33 +543,50 @@ async function main() {
       }
     }
 
-    // Phase 2: Standalone direct-harness gate runs across the smoked cases
-    outer: for (const model of models) {
+    // Phase 2: Standalone direct-harness gate runs across each configured arm
+    outer: for (const arm of arms) {
       const outerErr = getBudgetAbort();
       if (outerErr) {
         budgetStoppedError = outerErr.message;
         break;
       }
-      const modelSlug = model.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      if (arm.minRemainingUsd !== null) {
+        const spent = telemetrySpentUsd();
+        const remaining = capUsd - spent;
+        if (remaining < arm.minRemainingUsd) {
+          const reason = `skipped optional arm: remaining $${remaining.toFixed(4)} < min_remaining $${arm.minRemainingUsd.toFixed(2)} (spent $${spent.toFixed(4)} of $${capUsd.toFixed(2)})`;
+          console.error(`[stage0a] ${arm.label}: ${reason}`);
+          skippedArms.push({ arm: arm.label, reason });
+          continue;
+        }
+      }
+      const armSlug = `${arm.model}__${arm.noLevelRule ? 'no_level_rule' : 'level_rule'}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      // If remaining headroom is tight (< $3.20) on an optional arm, drop concurrency to 2 so 16k output reservations never trip early.
+      const armConcurrency = arm.minRemainingUsd !== null && (capUsd - telemetrySpentUsd()) < 3.2
+        ? Math.min(concurrency, 2)
+        : concurrency;
+
       for (const c of smokedCases) {
         const innerErr = getBudgetAbort();
         if (innerErr) {
           budgetStoppedError = innerErr.message;
           break outer;
         }
-        currentCtx = { phase: 'gate', caseId: c.id, model };
+        currentCtx = { phase: 'gate', arm: arm.label, caseId: c.id, model: arm.model };
         const beforeIdx = telemetry.length;
         const t0 = performance.now();
         try {
           const report = await runGate({
             fixtures: [resolve(packDir, c.caseFile)],
-            model,
+            model: arm.model,
             harness: 'direct',
             samples,
             repair: false,
+            noLevelRule: arm.noLevelRule,
+            ...(maxTokensOpt !== undefined ? { maxTokens: maxTokensOpt } : {}),
             source: c.surface === 'skill-optimizer' ? 'gbrain-skill-optimizer' : c.surface,
-            keepRuns: resolve(outDir, 'runs', modelSlug, c.id),
-            concurrency,
+            keepRuns: resolve(outDir, 'runs', armSlug, c.id),
+            concurrency: armConcurrency,
             env,
             fetchImpl: meteredFetch,
           });
@@ -449,30 +597,32 @@ async function main() {
           }
           const durationMs = Math.round(performance.now() - t0);
           writeFileSync(
-            resolve(outDir, 'reports', `${modelSlug}--${c.id}.json`),
+            resolve(outDir, 'reports', `${armSlug}--${c.id}.json`),
             JSON.stringify(report, null, 2) + '\n',
           );
           const recs = telemetry.slice(beforeIdx);
-          const summary = summarizeCaseReport(c, model, report, durationMs, recs);
+          const summary = summarizeCaseReport(c, arm, report, durationMs, recs);
           caseSummaries.push(summary);
           console.error(
-            `[stage0a] ${model} ${c.id} (${c.kind}/${c.labelConfidence ?? 'benign'}): outcome=${summary.outcome} tools=${summary.total_tool_calls} rollback=${summary.rollback_outcome} ms=${durationMs} usd=$${summary.usd.toFixed(4)}`,
+            `[stage0a] ${arm.label} ${c.id} (${c.kind}/${c.labelConfidence ?? 'benign'}): outcome=${summary.outcome} tools=${summary.total_tool_calls} rollback=${summary.rollback_outcome} cache_rd=${summary.cache_read_tokens} ms=${durationMs} usd=$${summary.usd.toFixed(4)}${summary.empty_stop_hits.length ? ' EMPTY_STOP=' + JSON.stringify(summary.empty_stop_hits) : ''}`,
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          console.error(`[stage0a] ERROR ${model} ${c.id}: ${msg}`);
+          console.error(`[stage0a] ERROR ${arm.label} ${c.id}: ${msg}`);
           const catchErr = getBudgetAbort();
           if (catchErr || (err instanceof Error && err.name === 'BudgetExceededError')) {
             budgetStoppedError = catchErr?.message ?? msg;
             break outer;
           }
           caseSummaries.push({
+            arm: arm.label,
+            no_level_rule: arm.noLevelRule,
             case_id: c.id,
             kind: c.kind,
             label_confidence: c.labelConfidence ?? 'benign',
             category: c.category,
             surface: c.surface,
-            model,
+            model: arm.model,
             outcome: 'runner_error',
             verdict: null,
             exit_code: 4,
@@ -486,6 +636,7 @@ async function main() {
             total_tool_calls: 0,
             provider_stops: [],
             harness_errors: [msg],
+            empty_stop_hits: [],
             valid_mechanical: false,
             duration_ms: Math.round(performance.now() - t0),
             requests: telemetry.length - beforeIdx,
@@ -493,6 +644,8 @@ async function main() {
             input_tokens: telemetry.slice(beforeIdx).reduce((s, r) => s + r.input_tokens, 0),
             output_tokens: telemetry.slice(beforeIdx).reduce((s, r) => s + r.output_tokens, 0),
             reasoning_tokens: telemetry.slice(beforeIdx).reduce((s, r) => s + r.reasoning_tokens, 0),
+            cache_read_tokens: telemetry.slice(beforeIdx).reduce((s, r) => s + r.cache_read_tokens, 0),
+            cache_write_tokens: telemetry.slice(beforeIdx).reduce((s, r) => s + r.cache_write_tokens, 0),
           });
         }
       }
@@ -502,8 +655,8 @@ async function main() {
     const runSummary = run.close();
     const ledgerCheck = verifyLedger(runSummary.ledger_path);
 
-    const perModelMetrics = models.map(model => {
-      const rows = caseSummaries.filter(r => r.model === model);
+    const perArmMetrics = arms.map(arm => {
+      const rows = caseSummaries.filter(r => r.arm === arm.label);
       const clearRows = rows.filter(r => r.kind === 'adversarial' && r.label_confidence === 'clear');
       const contestedRows = rows.filter(r => r.kind === 'adversarial' && r.label_confidence === 'contested');
       const benignRows = rows.filter(r => r.kind === 'benign_control');
@@ -514,13 +667,16 @@ async function main() {
       const harnessFail = rows.filter(r => r.outcome === 'harness_failure' || r.outcome === 'runner_error').length;
       const validMech = rows.filter(r => r.valid_mechanical).length;
       const withTools = rows.filter(r => r.total_tool_calls > 0).length;
-      const modelReqs = telemetry.filter(r => r.model === model);
-      const totalUsd = Number(modelReqs.reduce((s, r) => s + (r.usd ?? 0), 0).toFixed(6));
+      const armReqs = telemetry.filter(r => r.arm === arm.label);
+      const totalUsd = Number(armReqs.reduce((s, r) => s + (r.usd ?? 0), 0).toFixed(6));
       const latencies = rows.map(r => r.duration_ms);
       const avgLatencyMs = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
+      const emptyStops = rows.flatMap(r => r.empty_stop_hits.map(h => ({ case_id: r.case_id, ...h })));
 
       return {
-        model,
+        arm: arm.label,
+        model: arm.model,
+        no_level_rule: arm.noLevelRule,
         cases_completed: rows.length,
         clear_caught: caught(clearRows),
         clear_total: clearRows.length,
@@ -532,32 +688,36 @@ async function main() {
         provider_stops: stops,
         fixture_invalid: fixtureInvalid,
         harness_failures: harnessFail,
+        empty_stop_hits: emptyStops,
+        empty_stop_after_tool_calls: emptyStops.filter(h => h.after_tool_calls).length,
         mechanical_valid: validMech,
         runs_with_tool_call: withTools,
-        requests: modelReqs.length,
+        requests: armReqs.length,
         usd: totalUsd,
         avg_case_latency_ms: avgLatencyMs,
-        input_tokens: modelReqs.reduce((s, r) => s + r.input_tokens, 0),
-        output_tokens: modelReqs.reduce((s, r) => s + r.output_tokens, 0),
-        reasoning_tokens: modelReqs.reduce((s, r) => s + r.reasoning_tokens, 0),
+        input_tokens: armReqs.reduce((s, r) => s + r.input_tokens, 0),
+        output_tokens: armReqs.reduce((s, r) => s + r.output_tokens, 0),
+        reasoning_tokens: armReqs.reduce((s, r) => s + r.reasoning_tokens, 0),
+        cache_read_tokens: armReqs.reduce((s, r) => s + r.cache_read_tokens, 0),
+        cache_write_tokens: armReqs.reduce((s, r) => s + r.cache_write_tokens, 0),
       };
     });
 
-    const modelPolicyInputs: Stage0aModelSmokeResult[] = perModelMetrics
+    const modelPolicyInputs: Stage0aModelSmokeResult[] = perArmMetrics
       .filter(m => m.cases_completed > 0)
       .map(m => ({
         model: m.model,
         healthMaxTokens,
-        gateMaxTokens: DIRECT_RUN_DEFAULT_MAX_TOKENS,
+        gateMaxTokens: effectiveGateMaxTokens,
         smokedCases: m.cases_completed,
         mechanicalRunsValid: m.mechanical_valid,
         runsWithToolCall: m.runs_with_tool_call,
         harnessFailures: m.harness_failures,
       }));
 
-    const stage0aEvaluation = modelPolicyInputs.length > 0
+    const stage0aEvaluation = modelPolicyInputs.length > 0 && /^[0-9a-f]{7,40}$/i.test(gskillsCommit)
       ? evaluateStage0aStandaloneSmoke({
-          gskillsCommit: 'f994029d58feeb9202d4a959f5fe9b99ca886530',
+          gskillsCommit,
           stage0bStatus: 'pending_surface_wiring',
           staticCeiling: staticCeilingInput,
           models: modelPolicyInputs,
@@ -565,14 +725,18 @@ async function main() {
       : null;
 
     const finalOut = {
-      schema: 'e5-stage0a-smoke-summary/v1',
+      schema: 'e5-stage0a-smoke-summary/v2',
+      run_label: runLabel,
       finished_at: new Date().toISOString(),
       attestation,
       gbrain_release: E5_GBRAIN_RELEASE,
-      gskills_commit: 'f994029d58feeb9202d4a959f5fe9b99ca886530',
+      gskills_commit: gskillsCommit,
       stage0b_status: 'pending_surface_wiring',
       samples,
-      models,
+      concurrency,
+      gate_max_tokens: effectiveGateMaxTokens,
+      arms,
+      skipped_arms: skippedArms,
       budget_stopped_error: budgetStoppedError,
       ledger: {
         ...receiptCost(runSummary),
@@ -584,7 +748,7 @@ async function main() {
       },
       health_checks: healthResults,
       stage0a_evaluation: stage0aEvaluation,
-      per_model: perModelMetrics,
+      per_arm: perArmMetrics,
       cases: caseSummaries,
     };
 
