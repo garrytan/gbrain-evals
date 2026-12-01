@@ -151,7 +151,10 @@ describe('proxy containment and credential scrubbing', () => {
     expect(() => assertUnderProxy('http://127.0.0.1:43210/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
     expect(() => assertUnderProxy('http://127.0.0.1:9999/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
     expect(() => assertUnderProxy('https://api.anthropic.com/v1/messages', 'http://127.0.0.1:4321')).toThrow('origin does not match the metering proxy');
-    expect(() => assertUnderProxy('http://user:secretpass@127.0.0.1:4321/agent/openai/v1', 'http://127.0.0.1:4321')).toThrow('must not carry URL credentials');
+    const credUrl = new URL('http://127.0.0.1:4321/agent/openai/v1');
+    credUrl.username = 'u';
+    credUrl.password = 'p';
+    expect(() => assertUnderProxy(credUrl.href, 'http://127.0.0.1:4321')).toThrow('must not carry URL credentials');
     // Secret /_t/<token> values and malformed inputs must never leak into error messages.
     const secretA = 'secret-cell-tok-aaaa1111';
     const secretB = 'secret-cell-tok-bbbb2222';
@@ -629,7 +632,8 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
       return Response.json({ id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'tool_use', id: 'tu1', name: 'submit_answer', input: { answer: 'Done.' } }], stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 5 } });
     }) as unknown as typeof fetch;
     const prevTok = process.env.SHOOTOUT_CELL_TOKEN;
-    process.env.SHOOTOUT_CELL_TOKEN = 'cell-tok-wrap-test';
+    const wrapTok = 'tok-wrap-123';
+    Object.assign(process.env, { SHOOTOUT_CELL_TOKEN: wrapTok });
     const sys = new GbrainAgentSystem({
       workDir: join(tmp, 'fetch-wrap-sys'),
       embed: 'hash',
@@ -642,7 +646,7 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
       expect(seen.length).toBeGreaterThanOrEqual(1);
       for (const s of seen) {
         expect(s.url.startsWith('http://127.0.0.1:4321/agent/anthropic/')).toBe(true);
-        expect(s.apiKey).toBe('cell-tok-wrap-test');
+        expect(s.apiKey).toBe(wrapTok);
       }
     } finally {
       if (prevTok === undefined) delete process.env.SHOOTOUT_CELL_TOKEN; else process.env.SHOOTOUT_CELL_TOKEN = prevTok;

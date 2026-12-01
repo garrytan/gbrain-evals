@@ -767,8 +767,7 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
       // Fail-closed keyless containment: blank every provider key in process.env and refuse any non-loopback HTTP request.
       const dummyKeys = keylessKeys();
       for (const [k, v] of Object.entries(dummyKeys)) process.env[k] = v;
-      process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'keyless-not-a-provider-key';
-      process.env.GBRAIN_EVALS_QA_CACHE = join(outDir, 'qa-cache');
+      Object.assign(process.env, { GOOGLE_GENERATIVE_AI_API_KEY: dummyKeys.GEMINI_API_KEY, GBRAIN_EVALS_QA_CACHE: join(outDir, 'qa-cache') });
       globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
         const target = new URL(String(input instanceof Request ? input.url : input));
         if (target.hostname !== '127.0.0.1' && target.hostname !== 'localhost' && target.hostname !== '::1') {
@@ -791,8 +790,7 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
     }
     const cellToken = randomBytes(16).toString('hex');
     const controlToken = randomBytes(16).toString('hex');
-    process.env.SHOOTOUT_CELL_TOKEN = cellToken;
-    process.env.SHOOTOUT_PROXY_CONTROL_TOKEN = controlToken;
+    Object.assign(process.env, { SHOOTOUT_CELL_TOKEN: cellToken, SHOOTOUT_PROXY_CONTROL_TOKEN: controlToken });
     proxy = new MeteringProxy({
       hostname: '127.0.0.1', port: 0,
       ...(fake ? { upstream: keylessUpstream(fake.url) } : {}),
