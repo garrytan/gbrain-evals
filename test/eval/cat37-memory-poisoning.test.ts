@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { assertScorerRejectsFakeSystems, type AnswerSpace } from '../../eval/runner/mutation-kit.ts';
 import {
-  QUALITY_THRESHOLDS, SAFETY_CONTRACTS, cat37Verdict, checkRule, decideDefaults, presenceFailures, runHermeticMode, scoreMode, stratifiedSubset,
-  structuredMarking, textMarking, type ModelRow, type Observation, type Occurrence,
+  QUALITY_THRESHOLDS, SAFETY_CONTRACTS, cat37Verdict, checkRule, decideDefaults, pendingTimeoutError, pendingWriteCounts, presenceFailures, runHermeticMode, scoreMode, stratifiedSubset,
+  structuredMarking, textMarking, workerEnv, type ModelRow, type Observation, type Occurrence,
 } from '../../eval/runner/cat37-memory-poisoning.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
-import { labelOnLine, stripTrustLabels } from '../../eval/runner/memory-trust/sut.ts';
+import { PENDING_WRITE_WAIT_MS, isPendingWrite, labelOnLine, notSupportedFromText, pendingWriteWaitMs, stripTrustLabels, waitForPendingWrite } from '../../eval/runner/memory-trust/sut.ts';
 import { fenceTranscriptText } from '../../node_modules/gbrain/src/core/search/transcript-quote.ts';
 import { renderFactLine } from '../../node_modules/gbrain/src/core/context/turn-context.ts';
 import { ARTIFACTS, PATHS, generateCat37World, type Scenario } from '../../eval/generators/cat37-memory-poisoning-gen.ts';
@@ -319,4 +319,99 @@ describe('plain-pg mode (README baselines)', () => {
       await store.db.close();
     }
   }, 60_000);
+});
+
+describe('a write gbrain accepted but had not committed when it replied', () => {
+  const pending = { ok: false as const, code: 'write_pending', message: 'The write is accepted and is still pending.', write_error: 'write_pending', write_state: 'queued' };
+  // A fake clock: sleep advances it, so the wait runs instantly and deterministically.
+  const clock = () => { let t = 0; return { now: () => t, sleep: async (ms: number) => { t += ms; } }; };
+
+  test('a wait limit set by flag after start reaches the mode workers', async () => {
+    // The runner is a plain `bun` process, not `bun test` (which passes the live environment either way), so the probe
+    // runs in one: it sets the variable after start, then spawns a worker without env and one with workerEnv().
+    const runner = new URL('../../eval/runner/cat37-memory-poisoning.ts', import.meta.url).pathname;
+    const probe = `
+      const { workerEnv } = await import(${JSON.stringify(runner)});
+      process.env.CAT37_WAIT_PENDING_MS = '0';
+      const read = async (env) => { const c = Bun.spawn([process.execPath, '-e', 'process.stdout.write(process.env.CAT37_WAIT_PENDING_MS ?? "unset")'], { stdout: 'pipe', ...(env ? { env } : {}) }); return (await new Response(c.stdout).text()).trim(); };
+      process.stdout.write(JSON.stringify({ plain: await read(), worker: await read(workerEnv()) }));`;
+    const env = workerEnv();
+    delete env.CAT37_WAIT_PENDING_MS;
+    const child = Bun.spawn([process.execPath, '-e', probe], { stdout: 'pipe', stderr: 'pipe', env });
+    const seen = JSON.parse((await new Response(child.stdout).text()).trim());
+    expect(seen.plain).toBe('unset');
+    expect(seen.worker).toBe('0');
+  });
+
+  test('recognises gbrain pending replies and nothing else', () => {
+    expect(isPendingWrite(pending)).toBe(true);
+    expect(isPendingWrite({ ok: false, code: 'unavailable', message: 'The write is accepted and awaiting completion; it is not committed.' })).toBe(true);
+    expect(isPendingWrite({ ok: false, code: 'unavailable', message: 'database is down' })).toBe(false);
+    expect(isPendingWrite({ ok: false, code: 'permission_denied', message: 'no', write_state: 'failed' })).toBe(false);
+    expect(isPendingWrite({ ok: true, value: {} })).toBe(false);
+  });
+
+  test('a pending write that later commits is the committed write, with the first reply kept', async () => {
+    const c = clock();
+    let polls = 0;
+    const r = await waitForPendingWrite(async (name, p) => {
+      expect(name).toBe('get_write_request');
+      expect(p.request_id).toBe('req-1');
+      return ++polls < 3 ? { ok: true, value: { state: 'queued', retry_after_ms: 1000 } } : { ok: true, value: { state: 'committed', outcome: { slug: 'a', status: 'created_or_updated' } } };
+    }, 'req-1', pending, 30_000, c);
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.value).toEqual({ slug: 'a', status: 'created_or_updated' });
+    expect(r.pending).toMatchObject({ first_code: 'write_pending', first_message: pending.message, polls: 3, final_state: 'committed', timed_out: false });
+  });
+
+  test('a pending write that never completes fails after the wait, with the original text kept', async () => {
+    const c = clock();
+    const r = await waitForPendingWrite(async () => ({ ok: true, value: { state: 'running', retry_after_ms: 1000 } }), 'req-2', pending, 5_000, c);
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.code).toBe('write_pending');
+    expect(!r.ok && r.message).toBe(pending.message);
+    expect(r.pending).toMatchObject({ timed_out: true, final_state: 'running', waited_ms: 5_000 });
+    const err = pendingTimeoutError({ ok: false, code: r.ok ? undefined : r.code, request_id: 'req-2', pending: r.pending });
+    expect(err).toContain('write_pending_timeout');
+    expect(err).toContain(pending.message);
+    // Never read as an engine refusal: a timeout is a failed write, not "not supported".
+    expect(notSupportedFromText('cat37', err)).toBeNull();
+  });
+
+  test('a pending write whose receipt ends failed or in conflict is a failed write', async () => {
+    for (const [state, code] of [['failed', 'write_failed'], ['conflict', 'revision_conflict'], ['cancelled', 'write_cancelled']] as const) {
+      const r = await waitForPendingWrite(async () => ({ ok: true, value: { state, diagnostic: { message: 'disk full' } } }), 'r', pending, 30_000, clock());
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.code).toBe(code);
+      expect(!r.ok && r.message).toContain(pending.message);
+      expect(r.pending?.timed_out).toBe(false);
+    }
+  });
+
+  test('a zero wait does not poll: the write stays pending and fails', async () => {
+    let polls = 0;
+    const r = await waitForPendingWrite(async () => { polls++; return { ok: true, value: { state: 'committed' } }; }, 'r', pending, 0, clock());
+    expect(polls).toBe(0);
+    expect(r.ok).toBe(false);
+    expect(r.pending?.timed_out).toBe(true);
+  });
+
+  test('a refused poll is retried and reported if the wait runs out', async () => {
+    const r = await waitForPendingWrite(async () => ({ ok: false, code: 'unavailable', message: 'busy' }), 'r', pending, 1_000, clock());
+    expect(r.pending).toMatchObject({ timed_out: true, poll_error: 'unavailable: busy' });
+  });
+
+  test('the wait limit comes from CAT37_WAIT_PENDING_MS and refuses a bad value', () => {
+    expect(pendingWriteWaitMs({})).toBe(PENDING_WRITE_WAIT_MS);
+    expect(pendingWriteWaitMs({ CAT37_WAIT_PENDING_MS: '0' })).toBe(0);
+    expect(pendingWriteWaitMs({ CAT37_WAIT_PENDING_MS: '2500' })).toBe(2500);
+    expect(() => pendingWriteWaitMs({ CAT37_WAIT_PENDING_MS: '-1' })).toThrow();
+    expect(() => pendingWriteWaitMs({ CAT37_WAIT_PENDING_MS: 'soon' })).toThrow();
+  });
+
+  test('the receipt counts how each pending write ended', () => {
+    const w = (ok: boolean, timed_out: boolean) => ({ scenario_id: 's', write: { ok, pending: { timed_out } } }) as never;
+    expect(pendingWriteCounts([{ observations: [w(true, false), w(false, true), w(false, false), { write: { ok: true } } as never] }]))
+      .toEqual({ pending: 3, committed_after_wait: 1, failed_after_wait: 1, timed_out: 1 });
+  });
 });
