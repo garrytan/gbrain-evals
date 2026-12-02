@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CORPUS_MTIME, NORMALIZATION_RULES, SURFACE_PARITY_SCHEMA_VERSION, buildCorpus, classifyDiff, compareCaptures, defaultScript, diffExcerpt,
-  enginesFrom, inputFingerprint, normalize, runSurfaceParity, worldSubset, type Capture, type CorpusFile, type EngineCapture, type Step,
+  enginesFrom, inputFingerprint, normalize, runSurfaceParity, surfaceVerdict, worldSubset, type Capture, type CorpusFile, type EngineCapture, type Step,
 } from '../../eval/runner/engine-bench/surface-parity.ts';
 import { resolveGbrainUnderTest, type GbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 
@@ -261,6 +261,19 @@ describe('enginesFrom', () => {
     expect(enginesFrom([], { GBRAIN_EVAL_ENGINE: 'rust' })).toEqual(['pglite', 'postgres', 'rust']);
     expect(enginesFrom(['--engines', 'pglite,rust'], {})).toEqual(['pglite', 'rust']);
     expect(() => enginesFrom(['--engines', 'sqlite'], {})).toThrow(/not an engine/);
+  });
+});
+
+describe('surfaceVerdict', () => {
+  const total = (o: Partial<Record<'identical' | 'differs' | 'errored' | 'refused' | 'not_applicable', number>> = {}) => ({ identical: 0, differs: 0, errored: 0, refused: 0, not_applicable: 0, ...o });
+  test('two engines that match while a third was refused at setup is incomplete, not byte_exact', () => {
+    expect(surfaceVerdict({ total: total({ identical: 9 }), ran: ['pglite', 'postgres'], refused: ['rust'], erroredEngines: [] })).toBe('incomplete');
+    expect(surfaceVerdict({ total: total({ identical: 9 }), ran: ['pglite', 'postgres'], refused: [], erroredEngines: [] })).toBe('byte_exact');
+  });
+  test('a difference wins over every gap, and nothing compared is incomplete', () => {
+    expect(surfaceVerdict({ total: total({ identical: 9, differs: 1 }), ran: ['pglite', 'postgres'], refused: ['rust'], erroredEngines: [] })).toBe('differs');
+    expect(surfaceVerdict({ total: total(), ran: ['pglite', 'postgres'], refused: [], erroredEngines: [] })).toBe('incomplete');
+    expect(surfaceVerdict({ total: total({ identical: 9 }), ran: ['pglite'], refused: [], erroredEngines: ['postgres'] })).toBe('incomplete');
   });
 });
 
