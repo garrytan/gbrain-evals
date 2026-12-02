@@ -600,7 +600,7 @@ async function main() {
         }
       }
       const armSlug = `${arm.model}__${arm.noLevelRule ? 'no_level_rule' : 'level_rule'}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
-      // If remaining headroom is tight (< $3.20) on an optional arm, drop concurrency to 2 so 16k output reservations never trip early.
+      // Lower concurrency on optional arms with tight remaining reservation headroom so 16k output reservations do not trip early.
       const armConcurrency = arm.minRemainingUsd !== null && (capUsd - telemetrySpentUsd()) < 3.2
         ? Math.min(concurrency, 2)
         : concurrency;
