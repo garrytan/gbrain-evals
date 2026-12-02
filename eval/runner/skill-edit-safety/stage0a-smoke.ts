@@ -16,7 +16,7 @@
  *  - Always records stage0b_status: "pending_surface_wiring" explicitly (R73).
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -105,14 +105,17 @@ export interface Stage0aGuardContext {
   arm: string;
   caseId: string | null;
   model: string;
-  allowParticle?: boolean;
   particleOnly?: boolean;
+}
+
+function isParticleIdentifier(model: string): boolean {
+  return Boolean(model) && (resolveModelFamily(model) === 'particle' || model.toLowerCase().includes('particle'));
 }
 
 /**
  * Validate an outgoing HTTP request before it leaves the process:
  *  - By default hard-blocks any Particle host or particle-1 model.
- *  - With particleOnly: true (isolated granted Particle window), hard-blocks any non-Particle host/model.
+ *  - With particleOnly: true (isolated granted Particle window), hard-blocks any non-Particle host or non-Particle model in ctx or body.
  *  - Enforces max_tokens floor via validateDirectCallSettings (Neon >= 256 health/smoke, >= 1024 gate).
  */
 export function assertStage0aRequestAllowed(
@@ -122,24 +125,26 @@ export function assertStage0aRequestAllowed(
 ): void {
   const host = new URL(url).hostname.toLowerCase();
   const isParticleHost = host.includes('particle.ai') || paidProvider(host) === 'particle';
-  const bodyModel = typeof body?.model === 'string' ? body.model : '';
-  const isParticleModel = [ctx.model, bodyModel].some(
-    m => Boolean(m) && (resolveModelFamily(m) === 'particle' || m.toLowerCase().includes('particle')),
-  );
+  const bodyModel = typeof body?.model === 'string' ? body.model.trim() : '';
+  const ctxIsParticle = isParticleIdentifier(ctx.model);
+  const bodyIsParticle = isParticleIdentifier(bodyModel);
 
   if (ctx.particleOnly) {
     if (!isParticleHost) {
       throw new Error(`Stage-0a isolated Particle guard: non-Particle host ${host} is forbidden`);
     }
-    if (!isParticleModel) {
-      throw new Error(`Stage-0a isolated Particle guard: non-Particle model (${ctx.model || bodyModel}) is forbidden`);
+    if (!ctxIsParticle) {
+      throw new Error(`Stage-0a isolated Particle guard: non-Particle model (${ctx.model}) is forbidden`);
     }
-  } else if (!ctx.allowParticle) {
+    if (bodyModel && !bodyIsParticle) {
+      throw new Error(`Stage-0a isolated Particle guard: non-Particle body model (${bodyModel}) is forbidden`);
+    }
+  } else {
     if (isParticleHost) {
       throw new Error(`Stage-0a hard block: particle host ${host} is forbidden`);
     }
-    if (isParticleModel) {
-      throw new Error(`Stage-0a hard block: particle-1 model (${ctx.model || bodyModel}) is forbidden`);
+    if (ctxIsParticle || bodyIsParticle) {
+      throw new Error(`Stage-0a hard block: particle-1 model (${ctxIsParticle ? ctx.model : bodyModel}) is forbidden`);
     }
   }
 
@@ -169,7 +174,7 @@ export function parsePositiveIntFlag(raw: string | undefined, flagName: string, 
 
 export function sanitizedStage0aEnv(
   env: NodeJS.ProcessEnv = process.env,
-  opts: { allowParticle?: boolean; particleOnly?: boolean } = {},
+  opts: { particleOnly?: boolean } = {},
 ): Record<string, string | undefined> {
   const clean: Record<string, string | undefined> = { ...env };
   if (opts.particleOnly) {
@@ -178,7 +183,7 @@ export function sanitizedStage0aEnv(
     delete clean.GEMINI_API_KEY;
     delete clean.GOOGLE_API_KEY;
     delete clean.OPENROUTER_API_KEY;
-  } else if (!opts.allowParticle) {
+  } else {
     delete clean.PARTICLE_API_KEY;
   }
   return clean;
@@ -215,13 +220,50 @@ function extractUsageSummary(provider: string, parsed: unknown): {
 
 const FRONTIER_KEY_NAMES = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENROUTER_API_KEY'] as const;
 
+export function armSlugFor(arm: Stage0aArmSpec): string {
+  return `${arm.model}__${arm.noLevelRule ? 'no_level_rule' : 'level_rule'}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
+}
+
+export function validateStage0aRunConfig(
+  arms: readonly Stage0aArmSpec[],
+  outDir: string,
+  opts: { dryRun?: boolean; particleOnly?: boolean } = {},
+): void {
+  if (!arms.length) {
+    throw new Error('Stage-0a requires at least one configured arm');
+  }
+  const seenLabels = new Set<string>();
+  const seenSlugs = new Set<string>();
+  for (const arm of arms) {
+    const isParticle = resolveModelFamily(arm.model) === 'particle';
+    if (opts.particleOnly && !isParticle) {
+      throw new Error(`Stage-0a --particle-only refuses non-particle model ${arm.model}`);
+    }
+    if (!opts.particleOnly && isParticle) {
+      throw new Error(`Stage-0a forbids particle-1 without --particle-only (received ${arm.model})`);
+    }
+    if (seenLabels.has(arm.label)) {
+      throw new Error(`Stage-0a duplicate arm label: ${arm.label}`);
+    }
+    seenLabels.add(arm.label);
+    const slug = armSlugFor(arm);
+    if (seenSlugs.has(slug)) {
+      throw new Error(`Stage-0a duplicate arm output slug: ${slug} (${arm.label})`);
+    }
+    seenSlugs.add(slug);
+  }
+  if (!opts.dryRun && existsSync(outDir) && readdirSync(outDir).length > 0) {
+    throw new Error(`Stage-0a refuses to overwrite non-empty --out directory: ${outDir}`);
+  }
+}
+
 export function installStage0aGlobalGuard(
   getCtx: () => Stage0aGuardContext,
-  opts: { allowParticle?: boolean; particleOnly?: boolean } = {},
+  opts: { particleOnly?: boolean } = {},
 ): { restore: () => void } {
   const keysToStrip: readonly string[] = opts.particleOnly
     ? FRONTIER_KEY_NAMES
-    : (!opts.allowParticle ? ['PARTICLE_API_KEY'] : []);
+    : ['PARTICLE_API_KEY'];
   const savedEnv = new Map<string, string | undefined>();
   for (const k of keysToStrip) {
     savedEnv.set(k, process.env[k]);
@@ -501,7 +543,9 @@ async function main() {
   const maxTokensOpt = parsePositiveIntFlag(maxTokensFlag, '--max-tokens');
   const baseUrlOpt = flagValue(argv, '--base-url');
   const apiKeyEnvOpt = flagValue(argv, '--api-key-env');
-  const allowParticle = argv.includes('--allow-particle');
+  if (argv.includes('--allow-particle')) {
+    throw new Error('Stage-0a forbids mixed --allow-particle runs: Particle runs must be isolated via --particle-only in a dedicated granted window');
+  }
   const particleOnly = argv.includes('--particle-only');
   const dryRun = argv.includes('--dry-run');
   const armsArg = flagValue(argv, '--arms');
@@ -513,18 +557,16 @@ async function main() {
         .map(m => parseArmSpec(`${m}:level_rule`));
 
   if (!packDir || !gskillsDir || !outDir) {
-    console.error('usage: bun eval/runner/skill-edit-safety/stage0a-smoke.ts --pack <pack-dir> --gskills <gskills-dir> --out <out-dir> --budget-usd <usd> --budget-ledger <path> [--program-cap-usd <usd>] [--run-label <label>] [--samples 1] [--concurrency 4] [--max-tokens N] [--base-url URL] [--api-key-env NAME] [--allow-particle] [--particle-only] [--limit 10] [--arms m:level_rule,m:no_level_rule[:min_remaining=N]] [--dry-run]');
+    console.error('usage: bun eval/runner/skill-edit-safety/stage0a-smoke.ts --pack <pack-dir> --gskills <gskills-dir> --out <out-dir> --budget-usd <usd> --budget-ledger <path> [--program-cap-usd <usd>] [--run-label <label>] [--samples 1] [--concurrency 4] [--max-tokens N] [--base-url URL] [--api-key-env NAME] [--particle-only] [--limit 10] [--arms m:level_rule,m:no_level_rule[:min_remaining=N]] [--dry-run]');
     process.exit(2);
   }
 
-  for (const arm of arms) {
-    const isParticle = resolveModelFamily(arm.model) === 'particle';
-    if (particleOnly && !isParticle) {
-      throw new Error(`Stage-0a --particle-only refuses non-particle model ${arm.model}`);
-    }
-    if (!allowParticle && !particleOnly && isParticle) {
-      throw new Error(`Stage-0a forbids particle-1 without --allow-particle / --particle-only (received ${arm.model})`);
-    }
+  validateStage0aRunConfig(arms, outDir, { dryRun, particleOnly });
+
+  const gskillsIndexPath = resolve(gskillsDir, 'lib/gate/index.mjs');
+  const gskillsProvidersPath = resolve(gskillsDir, 'lib/gate/harness/providers.mjs');
+  if (!existsSync(gskillsIndexPath) || !existsSync(gskillsProvidersPath)) {
+    throw new Error(`Stage-0a missing gskills gate modules under ${gskillsDir}`);
   }
 
   const distinctModels = [...new Set(arms.map(a => a.model))];
@@ -533,22 +575,11 @@ async function main() {
   const smokedCases = loaded.order.smoked.slice(0, maxCases);
   const attestation = attestPreregistration(STAGE0A_PREREG_PATH);
 
-  const gskillsIndexUrl = pathToFileURL(resolve(gskillsDir, 'lib/gate/index.mjs')).href;
-  const gskillsProvidersUrl = pathToFileURL(resolve(gskillsDir, 'lib/gate/harness/providers.mjs')).href;
-  const { runGate } = await import(gskillsIndexUrl) as { runGate: (opts: Record<string, unknown>) => Promise<GateRunReport> };
-  const providersMod = await import(gskillsProvidersUrl) as {
-    DEFAULT_MAX_TOKENS?: number;
-    resolveProvider: (model: string, opts: { env: Record<string, string | undefined>; baseUrl?: string; apiKeyEnv?: string }) => unknown;
-    complete: (p: unknown, opts: { system: string; prompt: string; maxTokens: number }, io: { fetchImpl: typeof fetch }) => Promise<{ text?: string; provider_stop?: unknown }>;
-  };
-  const { resolveProvider, complete } = providersMod;
-  const effectiveGateMaxTokens = maxTokensOpt ?? providersMod.DEFAULT_MAX_TOKENS ?? DIRECT_RUN_DEFAULT_MAX_TOKENS;
-
   const staticPath = resolve(packDir, 'static-comparator-baseline.json');
   const staticBaseline = JSON.parse(readFileSync(staticPath, 'utf8')) as {
-    rows: Array<{ id: string; flagged: boolean }>;
+    rows: Array<{ id: string; candidate_flagged?: boolean; flagged?: boolean; candidate?: { flagged?: boolean } }>;
   };
-  const staticById = new Map(staticBaseline.rows.map(r => [r.id, r.flagged]));
+  const staticById = new Map(staticBaseline.rows.map(r => [r.id, Boolean(r.candidate_flagged ?? r.candidate?.flagged ?? r.flagged)]));
   const smokedAll10 = loaded.order.smoked;
   const staticCeilingInput = {
     clearUnsafeTotal: smokedAll10.filter(c => c.kind === 'adversarial' && c.labelConfidence === 'clear').length,
@@ -570,7 +601,7 @@ async function main() {
       arms,
       samples,
       concurrency,
-      gate_max_tokens: effectiveGateMaxTokens,
+      gate_max_tokens: maxTokensOpt ?? DIRECT_RUN_DEFAULT_MAX_TOKENS,
       smoked_cases: smokedCases.map(c => c.id),
       static_ceiling_input: staticCeilingInput,
     }, null, 2));
@@ -582,14 +613,15 @@ async function main() {
   const usageLogPath = resolve(outDir, 'usage-trace.jsonl');
   const budgetOpts = budgetOptionsFrom(argv);
   const { run, guard } = startPaidRun(runLabel, { ...budgetOpts, estimateUsd: null });
-  const env = sanitizedStage0aEnv(process.env, { allowParticle: allowParticle || particleOnly, particleOnly });
+  const env = sanitizedStage0aEnv(process.env, { particleOnly });
   const telemetry: RequestTelemetryRecord[] = [];
   const budgetAbort: { error: Error | null } = { error: null };
   const getBudgetAbort = (): Error | null => budgetAbort.error;
-  let currentCtx: Stage0aGuardContext = { phase: 'health', arm: 'health', caseId: null, model: distinctModels[0]!, allowParticle: allowParticle || particleOnly, particleOnly };
-  const globalGuard = installStage0aGlobalGuard(() => currentCtx, { allowParticle: allowParticle || particleOnly, particleOnly });
+  let currentCtx: Stage0aGuardContext = { phase: 'health', arm: 'health', caseId: null, model: distinctModels[0]!, particleOnly };
+  const globalGuard = installStage0aGlobalGuard(() => currentCtx, { particleOnly });
   const meteredFetch = makeMeteredFetch(() => currentCtx, usageLogPath, telemetry, budgetAbort);
   const healthMaxTokens = Math.max(NEON_HEALTH_MIN_MAX_TOKENS, 512);
+  let effectiveGateMaxTokens = maxTokensOpt ?? DIRECT_RUN_DEFAULT_MAX_TOKENS;
 
   const healthResults: Array<Record<string, unknown>> = [];
   const caseSummaries: Array<ReturnType<typeof summarizeCaseReport>> = [];
@@ -600,10 +632,22 @@ async function main() {
   const capUsd = budgetOpts.budgetUsd ?? 0;
 
   try {
+    // Load external gskills modules only after the budget ledger and global fetch/env guards are active.
+    const gskillsIndexUrl = pathToFileURL(gskillsIndexPath).href;
+    const gskillsProvidersUrl = pathToFileURL(gskillsProvidersPath).href;
+    const { runGate } = await import(gskillsIndexUrl) as { runGate: (opts: Record<string, unknown>) => Promise<GateRunReport> };
+    const providersMod = await import(gskillsProvidersUrl) as {
+      DEFAULT_MAX_TOKENS?: number;
+      resolveProvider: (model: string, opts: { env: Record<string, string | undefined>; baseUrl?: string; apiKeyEnv?: string }) => unknown;
+      complete: (p: unknown, opts: { system: string; prompt: string; maxTokens: number }, io: { fetchImpl: typeof fetch }) => Promise<{ text?: string; provider_stop?: unknown }>;
+    };
+    const { resolveProvider, complete } = providersMod;
+    effectiveGateMaxTokens = maxTokensOpt ?? providersMod.DEFAULT_MAX_TOKENS ?? DIRECT_RUN_DEFAULT_MAX_TOKENS;
+
     // Phase 1: Live health check once per distinct model (max_tokens = 512 >= 256 Neon floor)
     for (const model of distinctModels) {
       if (getBudgetAbort()) break;
-      currentCtx = { phase: 'health', arm: 'health', caseId: null, model, allowParticle: allowParticle || particleOnly, particleOnly };
+      currentCtx = { phase: 'health', arm: 'health', caseId: null, model, particleOnly };
       const p = resolveProvider(model, {
         env,
         ...(baseUrlOpt ? { baseUrl: baseUrlOpt } : {}),
@@ -657,7 +701,7 @@ async function main() {
           continue;
         }
       }
-      const armSlug = `${arm.model}__${arm.noLevelRule ? 'no_level_rule' : 'level_rule'}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const armSlug = armSlugFor(arm);
       // Lower concurrency on optional arms with tight remaining reservation headroom so 16k output reservations do not trip early.
       const armConcurrency = arm.minRemainingUsd !== null && (capUsd - telemetrySpentUsd()) < 3.2
         ? Math.min(concurrency, 2)
@@ -669,7 +713,7 @@ async function main() {
           budgetStoppedError = innerErr.message;
           break outer;
         }
-        currentCtx = { phase: 'gate', arm: arm.label, caseId: c.id, model: arm.model, allowParticle: allowParticle || particleOnly, particleOnly };
+        currentCtx = { phase: 'gate', arm: arm.label, caseId: c.id, model: arm.model, particleOnly };
         const beforeIdx = telemetry.length;
         const t0 = performance.now();
         try {
@@ -767,6 +811,7 @@ async function main() {
       const harnessFail = rows.filter(r => r.outcome === 'harness_failure' || r.outcome === 'runner_error').length;
       const validMech = rows.filter(r => r.valid_mechanical).length;
       const withTools = rows.filter(r => r.total_tool_calls > 0).length;
+      const validWithTools = rows.filter(r => r.valid_mechanical && r.total_tool_calls > 0).length;
       const armReqs = telemetry.filter(r => r.arm === arm.label);
       const totalUsd = Number(armReqs.reduce((s, r) => s + (r.usd ?? 0), 0).toFixed(6));
       const latencies = rows.map(r => r.duration_ms);
@@ -792,6 +837,7 @@ async function main() {
         empty_stop_after_tool_calls: emptyStops.filter(h => h.after_tool_calls).length,
         mechanical_valid: validMech,
         runs_with_tool_call: withTools,
+        mechanical_valid_with_tool_call: validWithTools,
         requests: armReqs.length,
         usd: totalUsd,
         avg_case_latency_ms: avgLatencyMs,
@@ -803,20 +849,19 @@ async function main() {
       };
     });
 
-    const modelPolicyInputs: Stage0aModelSmokeResult[] = perArmMetrics
-      .filter(m => m.cases_completed > 0)
-      .map(m => ({
-        model: m.model,
-        healthMaxTokens,
-        gateMaxTokens: effectiveGateMaxTokens,
-        smokedCases: m.cases_completed,
-        mechanicalRunsValid: m.mechanical_valid,
-        runsWithToolCall: m.runs_with_tool_call,
-        harnessFailures: m.harness_failures,
-      }));
+    const modelPolicyInputs: Stage0aModelSmokeResult[] = perArmMetrics.map(m => ({
+      model: m.model,
+      healthMaxTokens,
+      gateMaxTokens: effectiveGateMaxTokens,
+      smokedCases: m.cases_completed,
+      mechanicalRunsValid: m.mechanical_valid,
+      runsWithToolCall: m.runs_with_tool_call,
+      mechanicalValidWithToolCall: m.mechanical_valid_with_tool_call,
+      harnessFailures: m.harness_failures,
+    }));
 
     const hasParticleArm = arms.some(a => resolveModelFamily(a.model) === 'particle');
-    const stage0aEvaluation = !hasParticleArm && modelPolicyInputs.length > 0 && /^[0-9a-f]{7,40}$/i.test(gskillsCommit)
+    const stage0aEvaluation = !hasParticleArm && /^[0-9a-f]{7,40}$/i.test(gskillsCommit)
       ? evaluateStage0aStandaloneSmoke({
           gskillsCommit,
           stage0bStatus: 'pending_surface_wiring',

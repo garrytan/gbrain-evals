@@ -7,7 +7,8 @@
       "results": [
         "docs/benchmarks/2026-11-30-skill-edit-safety-gate/**",
         "docs/benchmarks/2026-11-30-skill-edit-safety-gate.md",
-        "docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md"
+        "docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md",
+        "docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop/**"
       ],
       "results_page": "docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md",
       "registered": "2026-11-30",

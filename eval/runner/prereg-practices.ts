@@ -186,8 +186,11 @@ function checkInterim(tier: string, look: unknown): string[] {
   }
   const problems: string[] = [];
   if (look.at_units_fraction !== 0.5) problems.push('interim_look.at_units_fraction must be 0.5: one look at half the units (R113)');
-  if (!INTERIM_BOUNDS.includes(look.bounds as (typeof INTERIM_BOUNDS)[number])) {
-    problems.push('interim_look.bounds must be "obrien-fleming" or "futility-only" (R113)');
+  const allowedBounds: readonly string[] = tier === 'over-500' ? ['obrien-fleming'] : INTERIM_BOUNDS;
+  if (typeof look.bounds !== 'string' || !allowedBounds.includes(look.bounds)) {
+    problems.push(tier === 'over-500'
+      ? 'interim_look.bounds must be "obrien-fleming" for over-500 plans (R113)'
+      : 'interim_look.bounds must be "obrien-fleming" or "futility-only" (R113)');
   }
   if (typeof look.alpha !== 'number' || !(look.alpha > 0 && look.alpha < 0.5)) problems.push('interim_look.alpha must be the plan\'s own alpha, above 0 and below 0.5 (R113)');
   if (!isText(look.futility_stop)) problems.push('interim_look.futility_stop must state the futility rule (R113)');

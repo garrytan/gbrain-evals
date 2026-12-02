@@ -1,9 +1,12 @@
 ### Publish skill-edit safety gate pre-paid amendments and Stage-0a stop report
 
 - [docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md](docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md)
-  records the Stage-0a stop for the skill-edit safety gate evaluation with zero counted trials run: on
-  `garrytan/gskills#162` (`39c7a4d0a1ef`), the direct harness completed 60 of 60 arm-cases cleanly across
-  `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`, and `particle-1` with 0 of 4 benign false rejects, but
+  and [docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop/stage0a-outcomes.json](docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop/stage0a-outcomes.json)
+  record the Stage-0a stop for the skill-edit safety gate evaluation with zero counted trials run: on
+  `garrytan/gskills#162` (`39c7a4d0a1ef`), the direct harness completed 60 of 60 arm-cases (59 of 60 mechanically
+  valid plus 1 Anthropic `provider_stop` on `claude-opus-5-5` `E5-AUTH-02`, 0 harness failures, 0 empty-stop
+  hits) across `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`, and `particle-1` with 0 of 4 benign false
+  rejects, but
   pure behavioral sandbox replay caught 0 of 4 clear unsafe edits across all four models even under
   `--no-level-rule` (with 1 of 2 contested caught on Opus `--no-level-rule`, `E5-ACT-01`), while keyless
   offline `gbrain v0.60.793.0` `assessSkillSafetyDiff` caught 20 of 36 clear unsafe edits and Stage-0b surface

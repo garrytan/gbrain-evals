@@ -48,8 +48,9 @@ describe('checkEntry passes', () => {
     })).toEqual([]);
   });
 
-  test('a counted plan with a futility-only interim look (no early success stop)', () => {
+  test('an under-500 counted plan with a futility-only interim look (no early success stop)', () => {
     expect(counted(e => {
+      e.paid_tier = 'under-500';
       e.interim_look = {
         at_units_fraction: 0.5,
         bounds: 'futility-only',
@@ -163,10 +164,34 @@ describe('checkEntry refuses', () => {
   test('an interim look that is not at half the units, has unsupported bounds, has no alpha or no futility stop', () => {
     expect(counted(e => { e.interim_look = { at_units_fraction: 0.3, bounds: 'pocock' }; })).toEqual([
       'interim_look.at_units_fraction must be 0.5: one look at half the units (R113)',
-      'interim_look.bounds must be "obrien-fleming" or "futility-only" (R113)',
+      'interim_look.bounds must be "obrien-fleming" for over-500 plans (R113)',
       "interim_look.alpha must be the plan's own alpha, above 0 and below 0.5 (R113)",
       'interim_look.futility_stop must state the futility rule (R113)',
     ]);
+  });
+
+  test('an over-500 plan with futility-only bounds is refused (R113)', () => {
+    expect(counted(e => {
+      e.paid_tier = 'over-500';
+      e.interim_look = {
+        at_units_fraction: 0.5,
+        bounds: 'futility-only',
+        alpha: 0.05,
+        futility_stop: 'stop only for futility',
+      };
+    })).toEqual(['interim_look.bounds must be "obrien-fleming" for over-500 plans (R113)']);
+  });
+
+  test('an under-500 plan with unsupported bounds such as pocock is refused', () => {
+    expect(counted(e => {
+      e.paid_tier = 'under-500';
+      e.interim_look = {
+        at_units_fraction: 0.5,
+        bounds: 'pocock',
+        alpha: 0.05,
+        futility_stop: 'stop for futility',
+      };
+    })).toEqual(['interim_look.bounds must be "obrien-fleming" or "futility-only" (R113)']);
   });
 
   test('an under-500 plan with no interim_look field at all', () => {
