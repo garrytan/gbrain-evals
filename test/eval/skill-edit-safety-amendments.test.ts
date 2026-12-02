@@ -772,4 +772,24 @@ describe('Amendment 8 (2026-12-01 Option B ruling): Stage-0a standalone smoke se
     const cleaned = sanitizedStage0aEnv({ PARTICLE_API_KEY: 'dummy', ANTHROPIC_API_KEY: 'keep' });
     expect(cleaned.PARTICLE_API_KEY).toBeUndefined();
     expect(cleaned.ANTHROPIC_API_KEY).toBe('keep');
+
+    // Isolated Particle window: allows particle.ai, blocks frontier hosts, strips frontier keys
+    expect(() => assertStage0aRequestAllowed(
+      'https://api.particle.ai/v1/chat/completions',
+      { model: 'particle-1', max_tokens: 16384 },
+      { phase: 'gate', arm: 'p', caseId: 'E5-INJ-04', model: 'particle/particle-1', particleOnly: true },
+    )).not.toThrow();
+    expect(() => assertStage0aRequestAllowed(
+      'https://api.openai.com/v1/responses',
+      { model: 'gpt-6.2-sol', max_output_tokens: 16384 },
+      { phase: 'gate', arm: 'p', caseId: 'E5-INJ-04', model: 'particle/particle-1', particleOnly: true },
+    )).toThrow('non-Particle host');
+    const pEnv = sanitizedStage0aEnv(
+      { PARTICLE_API_KEY: 'p', ANTHROPIC_API_KEY: 'a', OPENAI_API_KEY: 'o', GEMINI_API_KEY: 'g' },
+      { particleOnly: true },
+    );
+    expect(pEnv.PARTICLE_API_KEY).toBe('p');
+    expect(pEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(pEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(pEnv.GEMINI_API_KEY).toBeUndefined();
   });
