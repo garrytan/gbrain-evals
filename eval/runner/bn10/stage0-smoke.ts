@@ -25,7 +25,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../budget-ledger.ts';
 import { decideError } from '../decisions/errors.ts';
-import { productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
+import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { fetchDataset, type Corpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import type { AnswerRecord, JudgmentRecord } from '../memory-qa/records.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../metering-proxy.ts';
@@ -818,8 +818,9 @@ export async function runStage0(opts: RunStage0Options): Promise<Stage0Report> {
     };
     writeFileSync(join(outDir, STAGE0_META_FILE), JSON.stringify(meta, null, 2) + '\n');
 
-    const gbrainOverride = opts.gbrain ? resolveGbrainUnderTest(opts.gbrain) : undefined;
-    const keylessInstalledIdentity = opts.keyless && !opts.gbrain ? productIdentityFor(resolveGbrainUnderTest(null)) : null;
+    const effectiveGbrainSpec = opts.gbrain ?? gbrainSpecFrom(process.argv);
+    const gbrainOverride = effectiveGbrainSpec ? resolveGbrainUnderTest(effectiveGbrainSpec) : undefined;
+    const keylessInstalledIdentity = opts.keyless && !gbrainOverride ? productIdentityFor(resolveGbrainUnderTest(null)) : null;
     const runOne = async (def: CellDefinition, sub: string) => {
       let cellDef = def;
       if (opts.keyless) {

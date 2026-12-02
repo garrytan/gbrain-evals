@@ -43,6 +43,7 @@ import {
   CHAT_PRICE_OVERRIDES,
   chatPrice,
   priceRequest,
+  responseUsd,
 } from '../../eval/runner/budget-ledger.ts';
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -59,7 +60,8 @@ const GUARDED_ENV_VARS = [
   'GROQ_API_KEY',
   'GBRAIN_F6',
   'GBRAIN_F6_EXTRACT_CAP_USD',
-  'GBRAIN_F6_EXTRACT_TIMEOUT_MS',
+  'GBRAIN_F6_INCREMENTAL_TIMEOUT_MS',
+  'GBRAIN_F6_INCREMENTAL_MAX_SYNC_SLUGS',
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -415,15 +417,17 @@ describe('gbrain v0.60.794.0 #10867: strictly opt-in GBRAIN_F6=1 inline extracti
       expect(rec.isError).toBeFalsy();
       expect(rec.content[0]?.text ?? '').toContain('Zurich');
 
-      // 3. Fail closed on HTTP transport
+      // 3. Fail closed on HTTP transport: write commits cleanly while inline extraction makes 0 LLM calls
       chatCalls = 0;
-      await dispatchToolCall(
+      const rHttp = await dispatchToolCall(
         engine,
         'put_page',
         { slug: 'conversations/2026-04-13/inc-http', content: conv(3) },
         { remote: true, sourceId: 'default', transport: 'http' } as Parameters<typeof dispatchToolCall>[3],
       );
+      expect(rHttp.isError).toBeFalsy();
       expect(chatCalls).toBe(0);
+      expect(await engine.getPage('conversations/2026-04-13/inc-http')).not.toBeNull();
 
       // 4. Fail closed on zero extraction cap
       process.env.GBRAIN_F6_EXTRACT_CAP_USD = '0';
@@ -580,5 +584,20 @@ describe('gbrain v0.60.794.0 #10876: Dec 1 pricing, BudgetMeter, Gemini 4 thinki
     expect(hydrogenReq).not.toBeNull();
     expect(hydrogenReq!.provider).toBe('gemini');
     expect(hydrogenReq!.model).toBe('gemini-4-hydrogen');
+    const hydrogenSettled = responseUsd('gemini', 'gemini-4-hydrogen', {
+      usage: { prompt_tokens: 1_000_000, completion_tokens: 100_000, prompt_tokens_details: { cached_tokens: 500_000 } },
+    });
+    expect(hydrogenSettled).toBeCloseTo(0.5 * 1.5 + 0.5 * 0.075 + 0.1 * 7.5, 6);
+
+    const fableReq = priceRequest('https://api.anthropic.com/v1/messages', {
+      model: 'claude-fable-5-2',
+      max_tokens: 1000,
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+    expect(fableReq).not.toBeNull();
+    const fableSettled = responseUsd('anthropic', 'claude-fable-5-2', {
+      usage: { input_tokens: 500_000, output_tokens: 100_000, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 100_000 },
+    });
+    expect(fableSettled).toBeCloseTo(0.5 * 8 + 0.5 * 0.2 + 0.1 * 10 + 0.1 * 40, 6);
   });
 });

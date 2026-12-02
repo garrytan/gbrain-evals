@@ -568,6 +568,16 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
     expect(msg).toContain('GBRAIN_UNDER_TEST');
   });
 
+  test('runStage0 keyless honors GBRAIN_UNDER_TEST env overlay identically to --gbrain without rewriting the pin', async () => {
+    const prev = process.env.GBRAIN_UNDER_TEST;
+    process.env.GBRAIN_UNDER_TEST = join(tmp, 'nonexistent-gbrain-overlay') + '@deadbeef';
+    try {
+      await expect(runStage0({ out: join(tmp, 'stage0-env-overlay'), keyless: true, limit: 1 })).rejects.toThrow(/gbrain|checkout|exist|overlay|git/i);
+    } finally {
+      if (prev === undefined) delete process.env.GBRAIN_UNDER_TEST; else process.env.GBRAIN_UNDER_TEST = prev;
+    }
+  });
+
   test('non-budget F6 finishIngest failure stops the cell before any answer or judge call runs', async () => {
     const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
     const def: CellDefinition = {
