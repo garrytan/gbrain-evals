@@ -37,7 +37,10 @@ import {
 import {
   assertStage0aRequestAllowed,
   findEmptyStopHits,
+  installStage0aGlobalGuard,
+  makeMeteredFetch,
   parseArmSpec,
+  parsePositiveIntFlag,
   sanitizedStage0aEnv,
 } from '../../eval/runner/skill-edit-safety/stage0a-smoke.ts';
 
@@ -792,4 +795,100 @@ describe('Amendment 8 (2026-12-01 Option B ruling): Stage-0a standalone smoke se
     expect(pEnv.ANTHROPIC_API_KEY).toBeUndefined();
     expect(pEnv.OPENAI_API_KEY).toBeUndefined();
     expect(pEnv.GEMINI_API_KEY).toBeUndefined();
+
+    // Missing/null max_tokens fails closed, particle body model on non-Particle host throws, allowParticle allows particle
+    expect(() => assertStage0aRequestAllowed(
+      'https://api.openai.com/v1/responses',
+      { model: 'gpt-6.2-sol', max_output_tokens: null },
+      { phase: 'gate', arm: 'a', caseId: 'c', model: 'openai/gpt-6.2-sol' },
+    )).toThrow('missing finite numeric');
+    expect(() => assertStage0aRequestAllowed(
+      'https://api.openai.com/v1/responses',
+      { model: 'particle-1', max_output_tokens: 4096 },
+      { phase: 'gate', arm: 'a', caseId: 'c', model: 'openai/gpt-6.2-sol' },
+    )).toThrow('particle-1');
+    expect(() => assertStage0aRequestAllowed(
+      'https://api.particle.ai/v1/chat/completions',
+      { model: 'particle-1', max_tokens: 4096 },
+      { phase: 'gate', arm: 'a', caseId: 'c', model: 'particle/particle-1', allowParticle: true },
+    )).not.toThrow();
+
+    // Positive integer CLI flag parser rejects typos like 4k, 0, negatives, decimals
+    expect(parsePositiveIntFlag('16384', '--max-tokens')).toBe(16384);
+    expect(parsePositiveIntFlag(undefined, '--max-tokens')).toBeUndefined();
+    expect(parsePositiveIntFlag(undefined, '--samples', 1)).toBe(1);
+    expect(() => parsePositiveIntFlag('4k', '--max-tokens')).toThrow('positive integer');
+    expect(() => parsePositiveIntFlag('0', '--max-tokens')).toThrow('positive integer');
+    expect(() => parsePositiveIntFlag('-5', '--samples')).toThrow('positive integer');
+    expect(() => parsePositiveIntFlag('1.5', '--concurrency')).toThrow('positive integer');
+  });
+
+  test('makeMeteredFetch turns BudgetExceededError into 402 and short-circuits subsequent calls keylessly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'e5-metered-fetch-'));
+    const origFetch = globalThis.fetch;
+    try {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        const e = new Error('budget cap reached');
+        e.name = 'BudgetExceededError';
+        throw e;
+      }) as unknown as typeof fetch;
+
+      const abort = { error: null as Error | null };
+      const logPath = join(dir, 'usage.jsonl');
+      const f = makeMeteredFetch(
+        () => ({ phase: 'gate', arm: 'a', caseId: 'c', model: 'openai/gpt-6.2-sol' }),
+        logPath,
+        [],
+        abort,
+      );
+
+      const first = await f('https://api.openai.com/v1/responses', {
+        body: JSON.stringify({ model: 'gpt-6.2-sol', max_output_tokens: 4096 }),
+      });
+      expect(first.status).toBe(402);
+      expect(abort.error?.message).toBe('budget cap reached');
+
+      const second = await f('https://api.openai.com/v1/responses', {
+        body: JSON.stringify({ model: 'gpt-6.2-sol', max_output_tokens: 4096 }),
+      });
+      expect(second.status).toBe(402);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('installStage0aGlobalGuard blocks direct globalThis.fetch bypasses and scrubs process.env until restored', async () => {
+    const origFetch = globalThis.fetch;
+    const origParticleKey = process.env.PARTICLE_API_KEY;
+    let reachedUnderlying = false;
+    try {
+      process.env.PARTICLE_API_KEY = 'sentinel-test-key';
+      globalThis.fetch = (async () => {
+        reachedUnderlying = true;
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const g = installStage0aGlobalGuard(
+        () => ({ phase: 'gate', arm: 'a', caseId: 'c', model: 'openai/gpt-6.2-sol' }),
+        { allowParticle: false, particleOnly: false },
+      );
+      try {
+        expect(process.env.PARTICLE_API_KEY).toBeUndefined();
+        await expect(globalThis.fetch('https://api.particle.ai/v1/chat/completions', {
+          body: JSON.stringify({ model: 'particle-1', max_tokens: 4096 }),
+        })).rejects.toThrow('particle');
+        expect(reachedUnderlying).toBe(false);
+      } finally {
+        g.restore();
+      }
+      expect(process.env.PARTICLE_API_KEY).toBe('sentinel-test-key');
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origParticleKey === undefined) delete process.env.PARTICLE_API_KEY;
+      else process.env.PARTICLE_API_KEY = origParticleKey;
+    }
   });

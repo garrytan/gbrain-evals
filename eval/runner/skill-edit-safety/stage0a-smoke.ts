@@ -7,8 +7,9 @@
  *  - Opens a SQLite BudgetRun with hard --budget-usd / --program-cap-usd and
  *    installs installPaidRequestGuard so every provider request is reserved
  *    before leaving the process and reconciled from reported usage.
- *  - Hard-refuses any call targeting particle.ai or particle-1 and strips
- *    PARTICLE_API_KEY from the env passed to gskills.
+ *  - Hard-refuses any call targeting particle.ai or particle-1 on both fetchImpl
+ *    and globalThis.fetch, and strips blocked provider keys from both process.env
+ *    (restored in finally) and the env object passed to gskills.
  *  - Enforces max_tokens >= 256 on google/gemini-4-neon health/smoke calls and
  *    >= 1024 on direct gate calls (checking max_tokens, max_completion_tokens,
  *    and OpenAI /v1/responses max_output_tokens).
@@ -143,14 +144,27 @@ export function assertStage0aRequestAllowed(
   }
 
   const maxTokens = [body?.max_tokens, body?.max_completion_tokens, body?.max_output_tokens]
-    .find(v => typeof v === 'number') as number | undefined;
-  if (maxTokens !== undefined) {
-    const purpose = ctx.phase === 'health' ? 'health' : 'gate';
-    const check = validateDirectCallSettings({ model: ctx.model, maxTokens, purpose });
-    if (!check.ok) {
-      throw new Error(`Stage-0a request guard refused ${ctx.model}: ${check.problems.join('; ')}`);
-    }
+    .find(v => typeof v === 'number' && Number.isFinite(v)) as number | undefined;
+  if (maxTokens === undefined) {
+    throw new Error(`Stage-0a request guard refused ${ctx.model}: missing finite numeric max_tokens/max_completion_tokens/max_output_tokens`);
   }
+  const purpose = ctx.phase === 'health' ? 'health' : 'gate';
+  const check = validateDirectCallSettings({ model: ctx.model, maxTokens, purpose });
+  if (!check.ok) {
+    throw new Error(`Stage-0a request guard refused ${ctx.model}: ${check.problems.join('; ')}`);
+  }
+}
+
+export function parsePositiveIntFlag(raw: string | undefined, flagName: string, fallback?: number): number | undefined {
+  if (raw === undefined) return fallback;
+  if (!/^[1-9]\d*$/.test(raw.trim())) {
+    throw new Error(`Stage-0a invalid ${flagName} value "${raw}": expected a positive integer`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`Stage-0a invalid ${flagName} value "${raw}": expected a positive integer`);
+  }
+  return n;
 }
 
 export function sanitizedStage0aEnv(
@@ -199,7 +213,50 @@ function extractUsageSummary(provider: string, parsed: unknown): {
   return { input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens };
 }
 
-function makeMeteredFetch(
+const FRONTIER_KEY_NAMES = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENROUTER_API_KEY'] as const;
+
+export function installStage0aGlobalGuard(
+  getCtx: () => Stage0aGuardContext,
+  opts: { allowParticle?: boolean; particleOnly?: boolean } = {},
+): { restore: () => void } {
+  const keysToStrip: readonly string[] = opts.particleOnly
+    ? FRONTIER_KEY_NAMES
+    : (!opts.allowParticle ? ['PARTICLE_API_KEY'] : []);
+  const savedEnv = new Map<string, string | undefined>();
+  for (const k of keysToStrip) {
+    savedEnv.set(k, process.env[k]);
+    delete process.env[k];
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    let bodyStr: string | null = typeof init?.body === 'string' ? init.body : null;
+    if (bodyStr === null && input instanceof Request && init?.body === undefined) {
+      try { bodyStr = await input.clone().text(); } catch { bodyStr = null; }
+    }
+    let parsedBody: Record<string, unknown> | null = null;
+    if (bodyStr) {
+      try { parsedBody = JSON.parse(bodyStr) as Record<string, unknown>; } catch { parsedBody = null; }
+    }
+    assertStage0aRequestAllowed(url, parsedBody, getCtx());
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  let restored = false;
+  return {
+    restore: () => {
+      if (restored) return;
+      restored = true;
+      globalThis.fetch = origFetch;
+      for (const [k, v] of savedEnv.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    },
+  };
+}
+
+export function makeMeteredFetch(
   getCtx: () => Stage0aGuardContext,
   usageLogPath: string,
   records: RequestTelemetryRecord[],
@@ -437,11 +494,11 @@ async function main() {
   const gskillsDir = flagValue(argv, '--gskills');
   const outDir = flagValue(argv, '--out');
   const runLabel = flagValue(argv, '--run-label') ?? 'e5-stage0a-smoke';
-  const samples = Number(flagValue(argv, '--samples') ?? '1');
-  const concurrency = Number(flagValue(argv, '--concurrency') ?? '4');
-  const maxCases = Number(flagValue(argv, '--limit') ?? '10');
+  const samples = parsePositiveIntFlag(flagValue(argv, '--samples'), '--samples', 1)!;
+  const concurrency = parsePositiveIntFlag(flagValue(argv, '--concurrency'), '--concurrency', 4)!;
+  const maxCases = parsePositiveIntFlag(flagValue(argv, '--limit'), '--limit', 10)!;
   const maxTokensFlag = flagValue(argv, '--max-tokens');
-  const maxTokensOpt = maxTokensFlag !== undefined ? Number(maxTokensFlag) : undefined;
+  const maxTokensOpt = parsePositiveIntFlag(maxTokensFlag, '--max-tokens');
   const baseUrlOpt = flagValue(argv, '--base-url');
   const apiKeyEnvOpt = flagValue(argv, '--api-key-env');
   const allowParticle = argv.includes('--allow-particle');
@@ -530,6 +587,7 @@ async function main() {
   const budgetAbort: { error: Error | null } = { error: null };
   const getBudgetAbort = (): Error | null => budgetAbort.error;
   let currentCtx: Stage0aGuardContext = { phase: 'health', arm: 'health', caseId: null, model: distinctModels[0]!, allowParticle: allowParticle || particleOnly, particleOnly };
+  const globalGuard = installStage0aGlobalGuard(() => currentCtx, { allowParticle: allowParticle || particleOnly, particleOnly });
   const meteredFetch = makeMeteredFetch(() => currentCtx, usageLogPath, telemetry, budgetAbort);
   const healthMaxTokens = Math.max(NEON_HEALTH_MIN_MAX_TOKENS, 512);
 
@@ -692,6 +750,7 @@ async function main() {
       }
     }
   } finally {
+    globalGuard.restore();
     guard.uninstall();
     const runSummary = run.close();
     const ledgerCheck = verifyLedger(runSummary.ledger_path);

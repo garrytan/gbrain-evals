@@ -95,7 +95,7 @@ function sha256File(filePath: string): string {
 function listFilesRecursive(root: string, relDir = ''): string[] {
   const dir = relDir ? join(root, relDir) : root;
   const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
     if (entry.isDirectory()) out.push(...listFilesRecursive(root, rel));
     else if (entry.isFile()) out.push(rel);
