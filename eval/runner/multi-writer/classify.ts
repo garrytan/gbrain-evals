@@ -60,6 +60,18 @@ export function isOwnerOnlyRefusal(l: { ok: boolean; code?: string | null; messa
 }
 
 /**
+ * Check 7's recorded-only note for a credential setup an engine may refuse by design (Ember's multi-user changelog: a
+ * multi-user Rust store admits no OAuth client key as a member key, and opens no member session on a brain with no
+ * owner member). The outcome is kept in the receipt and compared across engines; it is never a pass or a fail.
+ */
+export function knownRefusalNote(l: { ok: boolean; code?: string | null; message?: string | null }): string {
+  if (l.ok) return 'admitted';
+  const text = (l.message ?? '').replace(/\s+/g, ' ');
+  const message = /"message"\s*:\s*"([^"]*)"/.exec(text)?.[1] ?? text;
+  return `refused:${l.code ?? 'error'}: ${message.replace(/gbrain_[a-z0-9_]+/g, '<redacted>').slice(0, 160)}`;
+}
+
+/**
  * When the owner-only gate refused any non-owner call, an accepted call from a non-owner key means the gate let a
  * caller through that it says it keeps out: a finding (wrong access), never a refusal.
  */

@@ -157,7 +157,7 @@ export function startWorker(brain: Brain, gut: GbrainUnderTest, plan: Omit<Worke
       else if (line.kind === 'done') { onDone(ops); if (!plan.hold) child.stdin!.end(); }
     }
   });
-  child.on('close', () => { const text = stderr.replace(/gbrain_[a-z]{2}_[0-9a-f]+/g, '<redacted>').trim(); if (text) brain.stderrLog.push(text); });
+  child.on('close', () => { const text = stderr.replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').trim(); if (text) brain.stderrLog.push(text); });
   child.on('close', code => fail(Object.assign(new Error(`worker exited ${code} before it finished: ${stderr.trim().split('\n').slice(-4).join(' | ').slice(0, 600)}`), { code: 'worker_exit', exit: code })));
   return {
     ready, done, ops, child,

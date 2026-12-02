@@ -5,7 +5,7 @@
  * switch-on run passes only when the running engine proved multi-user mode.
  */
 import { describe, expect, test } from 'bun:test';
-import { combineStatus, isConflict, isOwnerOnlyRefusal, judgeSwitch, mergeTally, MOVED_UNDER_WRITE, normalizeForParity, outcomeClass, ownerGateFindings, percentile, phaseStatus, recordReadFailure, tallyOps } from '../../eval/runner/multi-writer/classify.ts';
+import { combineStatus, isConflict, isOwnerOnlyRefusal, judgeSwitch, knownRefusalNote, mergeTally, MOVED_UNDER_WRITE, normalizeForParity, outcomeClass, ownerGateFindings, percentile, phaseStatus, recordReadFailure, tallyOps } from '../../eval/runner/multi-writer/classify.ts';
 import { childEnv } from '../../eval/runner/multi-writer/brain.ts';
 import { errorCodeOf, type OpLine } from '../../eval/runner/multi-writer/worker.ts';
 import { asJson, failoverFindings } from '../../eval/runner/multi-writer/scenarios.ts';
@@ -95,6 +95,12 @@ describe('check 7 and the owner-only gate', () => {
     expect(phaseStatus(t, f)).toBe('fail');
     expect(phaseStatus(t, ["another member's keyword search returned a private page"])).toBe('fail');
   });
+  test('a known refusal is recorded with its code and message, never a key, and an admitted setup says so', () => {
+    const refused = { ok: false, code: 'permission_denied', message: '{ "error": "permission_denied", "code": "permission_denied", "message": "This credential cannot open a multi-user session on this brain.", "suggestion": "x" }' };
+    expect(knownRefusalNote(refused)).toBe('refused:permission_denied: This credential cannot open a multi-user session on this brain.');
+    expect(knownRefusalNote({ ok: true })).toBe('admitted');
+    expect(knownRefusalNote({ ok: false, code: 'token_invalid', message: `key gbrain_${'a'.repeat(64)} is bad` })).toBe('refused:token_invalid: key <redacted> is bad');
+  });
 });
 
 describe('check 8 (draft): a confirmed save survives a crash', () => {
@@ -171,5 +177,20 @@ describe('helpers', () => {
     });
     expect(renderReport([r('pglite', 'ok:0'), r('postgres', 'refused:invalid_params')])).toContain('**DIFFERENT**');
     expect(renderReport([r('pglite', 'ok:0'), r('postgres', 'ok:0')])).not.toContain('**DIFFERENT**');
+  });
+
+  test('renderReport lists check 7 known refusals apart, and they never change the check status', () => {
+    const r = (engine: 'pglite' | 'rust', v: string): Receipt => ({
+      schema: 'gbrain-evals.multi-writer-behavior.v1', started_at: '', finished_at: '', engine, switch_requested: null,
+      gbrain: { version: '1', commit: 'abcdef1234567', overlay: null, rust_addon: null }, gbrain_evals_commit: null, writers: 2, rounds: 1, config: {},
+      switch_proof: { requested: 'off', probes: [], verdict: 'not_applicable', reason: '' }, status_by_check: {},
+      checks: [{ id: 'c7_access', title: 'Access', status: 'pass', phases: [], cross_engine: {}, known_refusals: { 'note:oauth-client-member-key': v } }],
+      latency: {}, write_lock_bug_failures: 0, serial: { sha256: '', transcript: null },
+    });
+    const md = renderReport([r('pglite', 'admitted'), r('rust', 'refused:permission_denied: This credential cannot open a multi-user session on this brain.')]);
+    expect(md).toContain('## Check 7 known refusals (recorded, not judged)');
+    expect(md).toContain('| oauth-client-member-key | admitted | refused:permission_denied');
+    expect(md).not.toContain('**DIFFERENT**');
+    expect(md).toContain('**pass**');
   });
 });

@@ -185,6 +185,11 @@ export function renderReport(receipts: Receipt[], parity?: { a: string; b: strin
       out.push(`| ${k} | ${vals.map(v => v.replace(/\|/g, '/')).join(' | ')} | ${new Set(ran).size <= 1 ? 'yes' : '**DIFFERENT**'} |`);
     }
   }
+  const knownKeys = [...new Set(receipts.flatMap(r => Object.keys(r.checks.find(c => c.id === 'c7_access')?.known_refusals ?? {})))];
+  if (knownKeys.length) {
+    out.push('', '## Check 7 known refusals (recorded, not judged)', '', 'Credential setups a multi-user Rust store refuses by design (its changelog): an OAuth client key bound to a member, and a member key on a brain with no owner member. Never a pass or a fail.', '', `| Setup | ${receipts.map(armLabel).join(' | ')} |`, `|---|${receipts.map(() => '---').join('|')}|`);
+    for (const k of knownKeys) out.push(`| ${k.replace(/^note:/, '')} | ${receipts.map(r => (r.checks.find(c => c.id === 'c7_access')?.known_refusals?.[k] ?? 'not run').replace(/\|/g, '/')).join(' | ')} |`);
+  }
   out.push('', '## Findings (wrong data and errors)', '');
   for (const r of receipts) for (const c of r.checks) for (const p of c.phases) {
     const errs = Object.entries(p.tally.errors).map(([k, v]) => `${k} x${v.count}: ${v.sample.slice(0, 160)}`);

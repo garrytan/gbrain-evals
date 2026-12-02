@@ -12,7 +12,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import type { GbrainUnderTest } from '../gbrain-under-test.ts';
 import { operatorCalls, runWriters, killGroup, type Brain, type WritersRun } from './brain.ts';
-import { combineStatus, isConflict, isHandoff, isOwnerOnlyRefusal, mergeTally, outcomeClass, ownerGateFindings, percentile, phaseStatus, recordReadFailure, REFUSAL_CODES, tallyOps, type OpTally, type Status } from './classify.ts';
+import { combineStatus, isConflict, isHandoff, isOwnerOnlyRefusal, knownRefusalNote, mergeTally, outcomeClass, ownerGateFindings, percentile, phaseStatus, recordReadFailure, REFUSAL_CODES, tallyOps, type OpTally, type Status } from './classify.ts';
 import { CAS_PUT, LEASE_FENCE_RE, type OpLine, type WorkerOp } from './worker.ts';
 
 export interface PhaseResult {
@@ -31,6 +31,11 @@ export interface CheckResult {
   phases: PhaseResult[];
   /** Values compared across engines in the matrix report (check 7's numeric outcomes and refusal texts). */
   cross_engine?: Record<string, string>;
+  /**
+   * Check 7 only: credential setups an engine may refuse by design (an OAuth client key bound to a member; a member key
+   * on a brain with no owner member). Recorded and compared across engines, never judged.
+   */
+  known_refusals?: Record<string, string>;
   /**
    * The distinct stderr texts of the worker processes this check started (last 4,000 characters of each, tokens
    * redacted, at most 40), so a receipt keeps the error text behind its counts. Best effort: a process that ends after
@@ -559,12 +564,15 @@ async function freePort(): Promise<number> {
 
 interface Remote { call(client: string, op: string, args: Record<string, unknown>): Promise<OpLine & { decoded: string }>; stop(): Promise<void> }
 
-async function startRemote(ctx: Ctx, clients: Record<string, { id: string; secret: string }>): Promise<Remote> {
+/** A remote caller's key: an access-token key used as the bearer, or an OAuth client exchanged at /token. */
+type RemoteKey = { bearer: string } | { id: string; secret: string };
+
+async function startRemote(ctx: Ctx, clients: Record<string, RemoteKey>): Promise<Remote> {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const proc = spawn(process.execPath, [join(ctx.gut.root, 'src/cli.ts'), 'serve', '--http', '--bind', '127.0.0.1', '--port', String(port), '--public-url', base], { env: ctx.brain.env, cwd: ctx.brain.home, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   const log: string[] = [];
-  const keep = (d: Buffer) => { log.push(d.toString().replace(/gbrain_[a-z]{2}_[0-9a-f]+/g, '<redacted>')); if (log.length > 100) log.shift(); };
+  const keep = (d: Buffer) => { log.push(d.toString().replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>')); if (log.length > 100) log.shift(); };
   proc.stdout?.on('data', keep); proc.stderr?.on('data', keep);
   const stop = async () => { killGroup(proc); await Bun.sleep(300); };
   for (const t0 = Date.now(); ;) {
@@ -579,6 +587,7 @@ async function startRemote(ctx: Ctx, clients: Record<string, { id: string; secre
   const token = async (client: string) => {
     if (tokens.has(client)) return tokens.get(client)!;
     const c = clients[client]!;
+    if ('bearer' in c) { tokens.set(client, c.bearer); return c.bearer; }
     const res = await fetch(`${base}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'client_credentials', client_id: c.id, client_secret: c.secret, scope: 'read write', resource: `${base}/mcp` }) });
     const j = await res.json().catch(() => ({})) as { access_token?: string };
     if (!j.access_token) throw new Error(`token endpoint HTTP ${res.status} for ${client}`);
@@ -632,11 +641,17 @@ export async function checkAccess(ctx: Ctx): Promise<CheckResult> {
   const cross: Record<string, string> = {};
   const must = async (args: string[]) => {
     const r = await ctx.brain.cli(args);
-    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 3).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_[a-z]{2}_[0-9a-f]+/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing|raw_sql/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
+    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 3).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing|raw_sql/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
     return r;
   };
-  const done = (status: Status): CheckResult => ({ id: 'c7_access', title: 'Access rules for remote callers under concurrent writes', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross });
-  const clients: Record<string, { id: string; secret: string }> = {};
+  const known: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c7_access', title: 'Access rules for remote callers under concurrent writes', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross, known_refusals: known });
+  // Member keys are access-token keys (gbrain auth create --member), and the brain has an owner member: the setup a
+  // multi-user Rust store admits. The OAuth client key and the no-owner case are recorded apart (known_refusals).
+  const clients: Record<string, RemoteKey> = {};
+  const OWNER = 'owner-example';
+  const oauthNote = 'note:oauth-client-member-key';
+  const noOwnerNote = 'note:member-key-no-owner-member';
   const open = 'notes/mw-c7-open';
   const priv = 'private/mw-c7-alice';
   const word = 'zephyrquill';
@@ -650,12 +665,17 @@ export async function checkAccess(ctx: Ctx): Promise<CheckResult> {
     for (const m of MEMBERS) await must(['access', 'member', 'add', m, '--name', m.split('-')[0]!]);
     await must(['access', 'member', 'labelled-only', 'carol-example', 'on']);
     for (const m of MEMBERS) {
-      const r = await must(['auth', 'register-client', `mw-${m}`, '--grant-types', 'client_credentials', '--scopes', 'read write', '--source', 'default', '--member', m]);
-      const id = /gbrain_cl_[0-9a-f]+/.exec(r.stdout)?.[0];
-      const secret = /gbrain_cs_[0-9a-f]+/.exec(r.stdout)?.[0];
-      if (!id || !secret) throw Object.assign(new Error(`could not read the OAuth client for ${m}`), { code: 'setup_failed' });
-      clients[m] = { id, secret };
+      const r = await must(['auth', 'create', `mw-${m}`, '--member', m]);
+      const bearer = /gbrain_[0-9a-f]{64}/.exec(r.stdout + r.stderr)?.[0];
+      if (!bearer) throw Object.assign(new Error(`could not read the access-token key for ${m}`), { code: 'setup_failed' });
+      clients[m] = { bearer };
     }
+    clients[noOwnerNote] = clients['alice-example']!;
+    const oc = await must(['auth', 'register-client', 'mw-oauth-alice-example', '--grant-types', 'client_credentials', '--scopes', 'read write', '--source', 'default', '--member', 'alice-example']);
+    const id = /gbrain_cl_[0-9a-f]+/.exec(oc.stdout)?.[0];
+    const secret = /gbrain_cs_[0-9a-f]+/.exec(oc.stdout)?.[0];
+    if (!id || !secret) throw Object.assign(new Error('could not read the OAuth client for alice-example'), { code: 'setup_failed' });
+    clients[oauthNote] = { id, secret };
   } catch (e) {
     const code = String((e as { code?: unknown }).code ?? 'setup_failed');
     notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
@@ -665,9 +685,16 @@ export async function checkAccess(ctx: Ctx): Promise<CheckResult> {
   }
   const before = await read(ctx, [{ op: 'get_page', params: { slug: open }, tag: 'open' }]);
   let remote: Remote;
-  try { remote = await startRemote(ctx, clients); } catch (e) {
+  try {
+    // Recorded only: a member's access-token key while the brain has no owner member, on a server of its own.
+    const first = await startRemote(ctx, clients);
+    try { known[noOwnerNote] = knownRefusalNote(await first.call(noOwnerNote, 'get_page', { slug: open })); } finally { await first.stop(); }
+    await must(['access', 'member', 'add', OWNER, '--name', 'owner']);
+    await must(['access', 'owner', 'set', OWNER]);
+    remote = await startRemote(ctx, clients);
+  } catch (e) {
     const code = String((e as { code?: unknown }).code ?? 'serve_failed');
-    notes.push(`serve --http: ${(e as Error).message.slice(0, 400)}`);
+    notes.push(`serve --http or the owner member setup: ${(e as Error).message.slice(0, 400)}`);
     if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
     tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
     return done('fail');
@@ -713,6 +740,8 @@ export async function checkAccess(ctx: Ctx): Promise<CheckResult> {
       ['list_pages offset -5', 'list_pages', { offset: -5 }],
     ];
     const numericOut = await Promise.all(numeric.map(([, op, a]) => probe('bob-example', op, a)));
+    // Recorded only: an OAuth client key bound to a member, with the owner member set.
+    known[oauthNote] = knownRefusalNote(await probe(oauthNote, 'get_page', { slug: open }));
     const writes = await writers;
     await remote.stop();
     const after = await read(ctx, [{ op: 'get_page', params: { slug: open }, tag: 'open' }], tally);
