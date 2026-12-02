@@ -19,6 +19,7 @@ import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../../eval/runner
 import { buildStage0Plan, runStage0, stage0WindowLedgerPath, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
+import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { campaignManifest, runCell, systemFor } from '../../eval/runner/q1/cell.ts';
 import { loadF6Manifest } from '../../eval/runner/q1/cells/f6.ts';
 import { FakeMemorySystem } from '../../eval/runner/systems/fake.ts';
@@ -63,6 +64,25 @@ const fixtureCorpus: Corpus = {
   questions: rawFixture.questions.filter(q => q.conversation === rawFixture.conversations[0].id).slice(0, 1),
   source: { name: 'LoCoMo-shaped fixture (invented)', files: [{ path: 'test/eval/fixtures/q1-cell/locomo-shaped.json', sha256: 'fixture' }], revision: 'repo', license: 'MIT' },
 };
+
+function forInstalledGbrain(def: CellDefinition): CellDefinition {
+  const id = productIdentityFor(resolveGbrainUnderTest(null));
+  const sha = id.loaded_git_head ?? id.declared_sha;
+  return {
+    ...def,
+    ...(id.version && sha ? { gbrain_build: { release: `v${id.version}`, commit: sha } } : {}),
+    ...(def.launch ? {
+      launch: {
+        ...def.launch,
+        env: {
+          ...def.launch.env,
+          ...(sha ? { GBRAIN_SHA: sha } : {}),
+          ...(id.package_sha256 ? { GBRAIN_PACKAGE_SHA256: id.package_sha256 } : {}),
+        },
+      },
+    } : {}),
+  };
+}
 
 interface RecordedReq { path: string; model?: string; auth?: string | null; apiKey?: string | null; body: any }
 
@@ -199,8 +219,8 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
     initLedger({ ledgerPath, programCapUsd: 20, reason: 'keyless A1 proxy + F6 integration test' });
     const lease = BudgetRun.open({ runner: 'a1-test', budgetUsd: 20, ledgerPath, programCapUsd: 20 });
     const manifest = buildBN10Manifest();
-    const rawDef = manifest.addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
-    const rawParticle = manifest.addon_cells!.find(c => c.id === 's1.gbrain-defaults.bn10-agent-particle')!;
+    const rawDef = forInstalledGbrain(manifest.addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!);
+    const rawParticle = forInstalledGbrain(manifest.addon_cells!.find(c => c.id === 's1.gbrain-defaults.bn10-agent-particle')!);
     const def: CellDefinition = { ...rawDef, selection: { kind: 'all' }, only_conversations: undefined };
     const particleDef: CellDefinition = { ...rawParticle, split: 'dev', shards: 1, selection: { kind: 'all' }, only_conversations: undefined };
     const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, extraction: 8192, ...pinnedJudgeRouteCaps([...def.arms, ...particleDef.arms]) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
@@ -281,7 +301,7 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
     const ledgerPath = join(tmp, 'cap-ingest.sqlite');
     initLedger({ ledgerPath, programCapUsd: 0.00001, reason: 'ingest 402 cap test' });
     const lease = BudgetRun.open({ runner: 'a1-cap-ingest', budgetUsd: 0.00001, ledgerPath, programCapUsd: 0.00001 });
-    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const rawDef = forInstalledGbrain(buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!);
     const def: CellDefinition = { ...rawDef, selection: { kind: 'all' }, only_conversations: undefined, arms: [rawDef.arms[0]!] };
     const routeCaps = { caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps(def.arms) }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' };
     const proxy = new MeteringProxy({ hostname: '127.0.0.1', port: 0, upstream: keylessUpstream(fake.url), policy: { lease, env: keylessKeys(), routeCaps, streaming: 'refuse' } });
@@ -310,7 +330,7 @@ describe('GbrainAgentSystem behind MeteringProxy + BudgetRun with GBRAIN_F6=1, q
         if (r.path === '/v1/messages' && r.model === 'claude-opus-5-5') closeRun(ledgerPath, lease.runId);
       },
     });
-    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const rawDef = forInstalledGbrain(buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!);
     const def: CellDefinition = {
       ...rawDef, selection: { kind: 'all' }, only_conversations: undefined,
       arms: [{ ...rawDef.arms[0]!, readers: [OPUS], frontier: { ...rawDef.arms[0]!.frontier!, judges: ['openai:gpt-6.2-astra'], judge_by_reader: { [OPUS]: 'openai:gpt-6.2-astra' } } }],
@@ -525,8 +545,13 @@ describe('R139 Stage-0 mechanical smoke command (stage0-smoke.ts)', () => {
 
 describe('review hardening: GBRAIN_SHA pin guard, non-budget error classification, proxy refusal reason, and SOTA-dev isolation', () => {
   test('systemFor enforces fail-closed installed package_sha256, version, and GBRAIN_SHA pin checks and names both --gbrain and GBRAIN_UNDER_TEST', () => {
-    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const frozenDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const rawDef = forInstalledGbrain(frozenDef);
     const sanitizer = new Sanitizer(fixtureCorpus, 'pin-guard-test');
+    const installedVer = productIdentityFor(resolveGbrainUnderTest(null)).version;
+    if (frozenDef.gbrain_build?.release && installedVer && frozenDef.gbrain_build.release.replace(/^v/, '') !== installedVer) {
+      expect(() => systemFor(frozenDef, { out: join(tmp, 'pin-mismatch-frozen'), embed: 'hash' }, sanitizer)).toThrow(/gbrain build pin mismatch/);
+    }
     const badSha: CellDefinition = { ...rawDef, launch: { ...rawDef.launch!, env: { ...rawDef.launch!.env, GBRAIN_SHA: '0000000000000000000000000000000000000000' } } };
     expect(() => systemFor(badSha, { out: join(tmp, 'pin-mismatch-sha'), embed: 'hash' }, sanitizer)).toThrow(/gbrain build pin mismatch/);
 
@@ -699,7 +724,7 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
     initLedger({ ledgerPath, programCapUsd: 10, reason: 'missing key test' });
     const lease = BudgetRun.open({ runner: 'test-missing-key', budgetUsd: 5, estimateUsd: 1, ledgerPath, programCapUsd: 10 });
     const fake = await startFakeUpstream();
-    const rawDef = buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!;
+    const rawDef = forInstalledGbrain(buildBN10Manifest().addon_cells!.find(c => c.id === 's2b-ingest.gbrain-defaults.bn10-agent')!);
     const def: CellDefinition = {
       ...rawDef, selection: { kind: 'all' }, only_conversations: undefined,
       arms: [{ ...rawDef.arms[0]!, readers: [OPUS], frontier: { ...rawDef.arms[0]!.frontier!, judges: ['openai:gpt-6.2-astra'], judge_by_reader: { [OPUS]: 'openai:gpt-6.2-astra' } } }],
