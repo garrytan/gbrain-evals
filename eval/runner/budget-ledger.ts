@@ -1170,6 +1170,7 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'anthropic:claude-opus-5': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5-5': { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
   'anthropic:claude-fable-5-1': { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 },
+  'anthropic:claude-fable-5-2': { input: 8, output: 40, cache_read: 0.2, cache_write: 10 },
   // OpenAI standard rates from developers.openai.com/api/docs/pricing.md ("Standard pricing data"), checked 2026-11-09
   // (gpt-4.1-nano and o4-mini from their developers.openai.com/api/docs/models/<model> pages). Cache writes: models before
   // GPT-5.6 bill them as ordinary input ("No additional cache-write charge"), so cache_write equals input; GPT-5.6 and later
@@ -1210,6 +1211,12 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   // to 64K output (ai.google.dev/gemini-api/docs/models, read 2026-11-30); long-decode up to 1M is opt-in and not reserved here.
   'gemini:gemini-4-carbon': { input: 4, output: 20, cache_read: 0.2, max_output: 65_536 },
   'gemini:gemini-4-neon': { input: 3, output: 15, cache_read: 0.15, max_output: 65_536 },
+  'gemini:gemini-4-hydrogen': { input: 1.5, output: 7.5, cache_read: 0.075, max_output: 65_536 },
+  // DeepSeek peak cache-miss rates, xAI Grok 4.7, and Meta Muse Spark 1.3 (synced to gbrain v0.60.794.0, checked 2026-12-01).
+  'deepseek:deepseek-v4-pro': { input: 1.32, output: 3.96, cache_read: 0.044 },
+  'deepseek:deepseek-v4.1-flash-1017': { input: 0.3, output: 1.2, cache_read: 0.006 },
+  'xai:grok-4.7': { input: 2, output: 6, cache_read: 0.5 },
+  'meta:muse-spark-1.3': { input: 1.25, output: 4.25, cache_read: 0.15 },
 };
 
 /**
