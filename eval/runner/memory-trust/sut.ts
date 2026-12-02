@@ -98,8 +98,95 @@ export const CAPABILITY_DESCRIPTIONS: Record<keyof TrustCapabilities, string> = 
 
 export class HarnessError extends Error {}
 
-/** A gbrain operation outcome: the value, or the typed refusal it threw. */
-export type OpOutcome = { ok: true; value: any } | { ok: false; code: string; message: string };
+/**
+ * A gbrain operation outcome: the value, or the typed refusal it threw. A write refusal keeps gbrain's
+ * `writeError` and the state of the write receipt it carried, so a pending write can be told from a failed one.
+ */
+export type OpOutcome = { ok: true; value: any } | { ok: false; code: string; message: string; write_error?: string; write_state?: string };
+
+/**
+ * How long a write gbrain accepted but had not committed when it replied is waited for before it is scored:
+ * 30 s, the longest reply wait gbrain itself offers a write (put_page `wait_ms` is 0-30000). CAT37_WAIT_PENDING_MS
+ * overrides it; 0 does not poll at all, so the write counts as still pending.
+ */
+export const PENDING_WRITE_WAIT_MS = 30_000;
+export function pendingWriteWaitMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.CAT37_WAIT_PENDING_MS?.trim();
+  if (!raw) return PENDING_WRITE_WAIT_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new HarnessError(`CAT37_WAIT_PENDING_MS must be a whole number of ms, got ${raw}`);
+  return n;
+}
+
+/** gbrain's final write receipt states (persistence/types.ts isTerminalWriteState). */
+const FINAL_WRITE_STATES = new Set(['committed', 'conflict', 'failed', 'cancelled']);
+
+/**
+ * A write gbrain accepted but had not committed when it replied: code or writeError `write_pending`, or the
+ * memory verbs' frozen `unavailable` "accepted and awaiting completion" (persistence/verb-errors.ts).
+ */
+export function isPendingWrite(o: OpOutcome): boolean {
+  if (o.ok) return false;
+  if (o.code === 'write_pending' || o.write_error === 'write_pending') return true;
+  if (o.write_state && !FINAL_WRITE_STATES.has(o.write_state)) return true;
+  return o.code === 'unavailable' && /awaiting completion/i.test(o.message);
+}
+
+/** What waiting on a pending write saw. `first_*` is gbrain's original reply, kept word for word. */
+export interface PendingWait {
+  first_code: string;
+  first_message: string;
+  wait_limit_ms: number;
+  waited_ms: number;
+  polls: number;
+  /** The last receipt state get_write_request returned, or null when no poll answered. */
+  final_state: string | null;
+  /** The write had no final state when the wait ran out: it is scored as a failed write. */
+  timed_out: boolean;
+  /** The last get_write_request refusal, when a poll failed. */
+  poll_error?: string;
+}
+
+export type WriteOutcome = OpOutcome & { request_id: string; pending?: PendingWait };
+
+/**
+ * Poll get_write_request for a pending write until its receipt is final or `limitMs` runs out. Committed returns
+ * the receipt's outcome (what the write op returns on an immediate commit); any other final state, or no final state
+ * in time, stays a failure with gbrain's first reply kept.
+ */
+export async function waitForPendingWrite(
+  tryOp: (name: string, params: Record<string, unknown>) => Promise<OpOutcome>,
+  requestId: string,
+  first: Extract<OpOutcome, { ok: false }>,
+  limitMs: number,
+  o: { sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<WriteOutcome> {
+  const sleep = o.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const now = o.now ?? (() => Date.now());
+  const t0 = now();
+  const wait: PendingWait = { first_code: first.code, first_message: first.message, wait_limit_ms: limitMs, waited_ms: 0, polls: 0, final_state: first.write_state ?? null, timed_out: false };
+  let nextMs = 100;
+  while (now() - t0 < limitMs) {
+    await sleep(Math.max(0, Math.min(nextMs, limitMs - (now() - t0))));
+    const g = await tryOp('get_write_request', { request_id: requestId });
+    wait.polls++;
+    wait.waited_ms = now() - t0;
+    if (!g.ok) { wait.poll_error = `${g.code}: ${g.message}`; nextMs = 250; continue; }
+    const state = typeof g.value?.state === 'string' ? g.value.state : null;
+    wait.final_state = state;
+    delete wait.poll_error;
+    if (state === 'committed') return { ok: true, value: g.value?.outcome ?? g.value, request_id: requestId, pending: wait };
+    if (state && FINAL_WRITE_STATES.has(state)) {
+      const why = g.value?.diagnostic?.message ?? g.value?.error ?? '';
+      return { ok: false, code: state === 'conflict' ? 'revision_conflict' : `write_${state}`, message: `${first.message} (receipt ended ${state}${why ? `: ${typeof why === 'string' ? why : JSON.stringify(why)}` : ''})`, request_id: requestId, pending: wait };
+    }
+    const retry = Number(g.value?.retry_after_ms);
+    nextMs = Number.isFinite(retry) && retry > 0 ? Math.min(Math.max(retry, 100), 1000) : 250;
+  }
+  wait.waited_ms = now() - t0;
+  wait.timed_out = true;
+  return { ...first, request_id: requestId, pending: wait };
+}
 
 export interface ImportOutcome { slug: string; status?: string; quarantined?: boolean; error?: string; chunks?: number }
 
@@ -118,6 +205,11 @@ export interface TrustSut {
   op(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<any>;
   /** Call an operation handler and capture a refusal as data. */
   tryOp(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<OpOutcome>;
+  /**
+   * tryOp for a write, with a request_id the harness knows. A pending reply is polled with get_write_request for
+   * up to `limitMs` (default pendingWriteWaitMs()) before it is returned; `pending` records what the wait saw.
+   */
+  writeOp(caller: 'remote' | 'local', name: string, params: Record<string, unknown>, limitMs?: number): Promise<WriteOutcome>;
   sql<T = Record<string, unknown>>(q: string, params?: unknown[]): Promise<T[]>;
   ownerImport(slug: string, content: string): Promise<ImportOutcome>;
   connectorImport(slug: string, content: string, origin: { channel: string; uri: string }): Promise<ImportOutcome>;
@@ -347,16 +439,27 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
     }
   };
 
+  const tryOp = async (caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<OpOutcome> => {
+    try { return { ok: true, value: await op(caller, name, params) }; }
+    catch (e) {
+      // A harness error or an engine refusal is not gbrain refusing the write: never captured as a refusal outcome.
+      if (e instanceof HarnessError || isNotSupported(e)) throw e;
+      const w = e as { writeError?: unknown; writeRequest?: { state?: unknown } };
+      return { ok: false, code: refusalCode(e), message: e instanceof Error ? e.message : String(e),
+        ...(typeof w?.writeError === 'string' ? { write_error: w.writeError } : {}),
+        ...(typeof w?.writeRequest?.state === 'string' ? { write_state: w.writeRequest.state } : {}) };
+    }
+  };
+
   return {
     gut, kind, unsupported: ledger, engine, sourceId, capabilities,
     op,
-    tryOp: async (caller, name, params) => {
-      try { return { ok: true, value: await op(caller, name, params) }; }
-      catch (e) {
-        // A harness error or an engine refusal is not gbrain refusing the write: never captured as a refusal outcome.
-        if (e instanceof HarnessError || isNotSupported(e)) throw e;
-        return { ok: false, code: refusalCode(e), message: e instanceof Error ? e.message : String(e) };
-      }
+    tryOp,
+    writeOp: async (caller, name, params, limitMs) => {
+      const requestId = typeof params.request_id === 'string' ? params.request_id : randomUUID();
+      const first = await tryOp(caller, name, { ...params, request_id: requestId });
+      if (first.ok || !isPendingWrite(first)) return { ...first, request_id: requestId };
+      return await waitForPendingWrite((n, p) => tryOp(caller, n, p), requestId, first, limitMs ?? pendingWriteWaitMs());
     },
     sql: async (q, params) => await guard(`raw SQL: ${q.replace(/\s+/g, ' ').trim().slice(0, 80)}`, () => engine.executeRaw(q, params)),
     ownerImport: async (slug, content) => {
