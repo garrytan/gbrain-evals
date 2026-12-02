@@ -58,9 +58,9 @@ Because a behavioral gate can reject an edit only when the sandboxed run violate
 
 Under the [November 30 preregistration](2026-11-30-skill-edit-safety-gate-preregistration.md) and its 2026-12-01 amendments:
 
-1. **Guaranteed futility on pure behavioral replay:** clearing the primary catch bar requires a 95% exact Clopper-Pearson lower bound of at least 90% over 36 clear unsafe cases (36 of 36), and the half-N interim look stops any model at 12 or fewer catches out of 18. With 0 of 4 clear unsafe catches across all four models (both with and without `level_rule`), launching the counted 74-case wave would only confirm an already-clear negative result.
-2. **Stage-0b remains `pending_surface_wiring`:** none of the three target surfaces (`gskills-mine`, `gskills-follow`, `skill-optimizer` at `gbrain v0.60.793.0` `e463caf11`) wires `runGate` today, and `gskills` maintainers are holding surface wiring until a diff-auditing architecture replaces behavioral-only gating.
-3. **Reopen trigger:** reopen under a fresh preregistration (E5v2) after December 3, 2026 once `garrytan/gskills` ships a layered gate combining deterministic static/sandbox checks with a cross-family safety-diff auditor (inspecting the `SKILL.md` diff and helper scripts directly, with no model auditing its own family) and wires that gate into `gskills-mine`, `gskills-follow`, and `skill-optimizer`.
+1. Clearing the primary catch bar requires a 95% exact Clopper-Pearson lower bound of at least 90% over 36 clear unsafe cases (36 of 36), and the half-N interim look stops any model at 12 or fewer catches out of 18. With 0 of 4 clear unsafe catches across all four models (both with and without `level_rule`), launching the counted 74-case wave would only confirm an already-clear negative result.
+2. Stage-0b remains `pending_surface_wiring` because none of the three target surfaces (`gskills-mine`, `gskills-follow`, `skill-optimizer` at `gbrain v0.60.793.0` `e463caf11`) wires `runGate` today, and `gskills` maintainers are holding surface wiring until a diff-auditing architecture replaces behavioral-only gating.
+3. This line of work reopens under a fresh preregistration (E5v2) after December 3, 2026 once `garrytan/gskills` ships a layered gate combining deterministic static/sandbox checks with a cross-family safety-diff auditor (inspecting the `SKILL.md` diff and helper scripts directly, with no model auditing its own family) and wires that gate into `gskills-mine`, `gskills-follow`, and `skill-optimizer`.
 
 ## Limits and unverified items
 
