@@ -14,8 +14,12 @@
  *   - vector-arm recall@10: the vector arm hybridSearch actually ran (recorded by wrapping engine.searchVector), its
  *     first 10 distinct pages, against an exact filtered scan over the same stored vectors that applies the engine's
  *     own ranking rule to every chunk of the pages that pass the filter. PGLite and Postgres rank a candidate pool
- *     (the max(limit*5, 100) nearest chunks by cosine, then the slug-prefix boost, best chunk per page); the Rust store
- *     boosts every chunk and has no pool (rust/docs/store/vectors.md). So 1.0 means the index lost nothing.
+ *     (the max(limit*5, 100) nearest chunks by cosine, then the slug-prefix boost, best chunk per page). The Rust
+ *     store ranks a candidate window (rust/docs/store/vectors.md, from rust-engine 3963289c17): the nearest
+ *     `offset + max(limit*5, 100)` admitted chunks by plain cosine, widened x4 (to at most max(initial, 20000)) while
+ *     the window is full and holds fewer than `offset + limit` pages, at most 3 times, then the boost and best chunk
+ *     per page. `--rust-vector-rule every-chunk` scores a Rust build older than 3963289c17, which boosts every chunk
+ *     and has no window. So 1.0 means the index lost nothing.
  *     `recall10_vs_plain_cosine` is the same overlap against plain cosine (no boost, no pool), the same for every engine.
  *   - result counts: rows from the `query` op (limit 10) and distinct pages; a query with fewer than 10 rows when 10
  *     or more pages pass the filter is a short result. The vector arm's own row count is checked the same way.
@@ -33,7 +37,8 @@
  * Usage (one engine per process):
  *   GBRAIN_EVAL_ENGINE=pglite|postgres|rust bun eval/runner/filtered-search-slice.ts \
  *     --gbrain-root <gbrain checkout> --corpus-dir <dir> --embed-cache <sqlite> [--embed-cache-only] \
- *     [--max-embed-tokens N] [--pg-url <admin url>] [--probes N] [--cells a,b] [--exact-ref] [--import-concurrency N] --out <dir>
+ *     [--max-embed-tokens N] [--pg-url <admin url>] [--probes N] [--cells a,b] [--exact-ref] [--import-concurrency N]
+ *     [--rust-vector-rule window|every-chunk (default window)] --out <dir>
  * --exact-ref on Postgres sets enable_indexscan off server-wide (ALTER SYSTEM) for the reference pass and resets it
  * afterwards, so point --pg-url only at an isolated scratch server. Live embedding calls (cache misses) need
  * --max-embed-tokens and stop at that many tokens; --embed-cache-only makes no provider call at all.
@@ -114,6 +119,40 @@ export const FILTER_CELLS: FilterCell[] = [
 
 // ─── Small math ─────────────────────────────────────────────────────
 
+/** How a reference ranks a vector arm's candidates: PGLite/Postgres pool, the Rust window, or every chunk (old Rust). */
+export type VectorRefRule = 'pool' | 'window' | 'every-chunk';
+
+/**
+ * The reference ranking of one vector arm call. `scored` is every admitted chunk with its plain cosine, nearest first;
+ * `factor` is the page's boost. Returns page keys, best chunk per page, by boosted score (ties keep the cosine order).
+ *   pool: the max(limit*5, 100) nearest chunks (PGLite/Postgres vector-statement.ts).
+ *   window: the Rust store's candidate window (rust/docs/store/vectors.md): offset + max(limit*5, 100) nearest, widened
+ *     x4 to at most max(initial, 20000) while full and holding fewer than offset + limit pages, at most 3 times.
+ *   every-chunk: every admitted chunk (Rust before rust-engine 3963289c17).
+ */
+export function rankVectorReference(
+  scored: ReadonlyArray<{ key: string; cos: number }>, rule: VectorRefRule, limit: number, factor: (key: string) => number, offset = 0,
+): string[] {
+  let take = scored.length;
+  if (rule === 'pool') take = Math.max(limit * 5, 100);
+  else if (rule === 'window') {
+    const initial = offset + Math.max(limit * 5, 100);
+    const cap = Math.max(initial, 20_000);
+    take = initial;
+    for (let widened = 0; widened < 3; widened++) {
+      const full = scored.length >= take;
+      if (!full || new Set(scored.slice(0, take).map(c => c.key)).size >= offset + limit || take >= cap) break;
+      take = Math.min(take * 4, cap);
+    }
+  }
+  const best = new Map<string, number>();
+  for (const c of scored.slice(0, take)) {
+    const s = c.cos * factor(c.key);
+    if ((best.get(c.key) ?? -Infinity) < s) best.set(c.key, s);
+  }
+  return [...best.entries()].sort((x, y) => y[1] - x[1]).map(e => e[0]);
+}
+
 export function quantile(xs: number[], q: number): number {
   if (xs.length === 0) return NaN;
   const s = [...xs].sort((a, b) => a - b);
@@ -150,10 +189,11 @@ const pageKey = (source: string, slug: string) => `${source}::${slug}`;
 interface Opts {
   gbrainRoot: string; corpusDir: string; embedCache: string; embedCacheOnly: boolean; maxEmbedTokens: number | null;
   pgUrl?: string; probes: number | null; exactRef: boolean; importConcurrency: number; out: string; cells: string[] | null;
+  rustVectorRule: 'window' | 'every-chunk';
 }
 
 function parseArgv(argv: string[]): Opts {
-  const o: Partial<Opts> = { embedCacheOnly: false, maxEmbedTokens: null, probes: null, exactRef: false, importConcurrency: 1, cells: null };
+  const o: Partial<Opts> = { embedCacheOnly: false, maxEmbedTokens: null, probes: null, exactRef: false, importConcurrency: 1, cells: null, rustVectorRule: 'window' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const v = () => { const x = argv[++i]; if (x === undefined) throw new Error(`${a} needs a value`); return x; };
@@ -169,6 +209,7 @@ function parseArgv(argv: string[]): Opts {
       case '--import-concurrency': o.importConcurrency = Number(v()); break;
       case '--cells': o.cells = v().split(','); break;
       case '--out': o.out = v(); break;
+      case '--rust-vector-rule': { const r = v(); if (r !== 'window' && r !== 'every-chunk') throw new Error(`--rust-vector-rule must be window or every-chunk, got ${r}`); o.rustVectorRule = r; break; }
       default: throw new Error(`unknown flag ${a}`);
     }
   }
@@ -312,19 +353,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       .filter(([k, f]) => k.length > 0 && Number.isFinite(f) && f >= 0).sort((a, b) => b[0].length - a[0].length);
     const boostOf = (slug: string) => boostEntries.find(([k]) => slug.startsWith(k))?.[1] ?? 1;
     summary.vector_boosts = Object.fromEntries(boostEntries);
+    const vectorRule: VectorRefRule = kind === 'rust' ? opts.rustVectorRule : 'pool';
+    summary.vector_reference_rule = vectorRule;
     // detail 'high' turns the boost off (buildSourceFactorCase returns 1.0); an explicit 'low' keeps compiled-truth chunks only.
-    const exactArm = (q: Float32Array, cell: FilterCell, armLimit: number, detail?: string) => {
+    const exactArm = (q: Float32Array, cell: FilterCell, armLimit: number, detail?: string, armOffset = 0) => {
       const scored: Array<{ key: string; cos: number }> = [];
       for (const c of chunks) { if (detail === 'low' && c.src !== 'compiled_truth') continue; const a = attrOfKey(c.key); if (a && cell.passes(a)) scored.push({ key: c.key, cos: dot(q, c.v) }); }
       scored.sort((x, y) => y.cos - x.cos);
-      const best = new Map<string, number>();
-      // PGLite/Postgres rank a candidate pool: the max(limit*5, 100) nearest chunks by plain cosine, then the boost.
-      // The Rust store scores every chunk with the boost and has no pool (rust/docs/store/vectors.md).
-      for (const c of (kind === 'rust' ? scored : scored.slice(0, Math.max(armLimit * 5, 100)))) {
-        const s = c.cos * (detail === 'high' ? 1 : boostOf(c.key.slice(c.key.indexOf('::') + 2)));
-        if ((best.get(c.key) ?? -Infinity) < s) best.set(c.key, s);
-      }
-      return [...best.entries()].sort((x, y) => y[1] - x[1]).map(e => e[0]);
+      return rankVectorReference(scored, vectorRule, armLimit, key => (detail === 'high' ? 1 : boostOf(key.slice(key.indexOf('::') + 2))), armOffset);
     };
 
     // Engine-neutral reference: plain cosine, best chunk per page, no boost and no pool.
@@ -339,11 +375,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     };
 
     // Record the vector arm hybridSearch runs.
-    let armCalls: Array<{ emb: Float32Array; limit: number; detail?: string; rows: SearchRow[] }> = [];
+    let armCalls: Array<{ emb: Float32Array; limit: number; offset: number; detail?: string; rows: SearchRow[] }> = [];
     const origSearchVector = engine.searchVector.bind(engine);
     engine.searchVector = async (emb: Float32Array, o: Record<string, unknown>) => {
       const rows = await origSearchVector(emb, o);
-      armCalls.push({ emb, limit: Number(o?.limit ?? 0), detail: typeof o?.detail === 'string' ? o.detail : undefined, rows });
+      armCalls.push({ emb, limit: Number(o?.limit ?? 0), offset: Number(o?.offset ?? 0), detail: typeof o?.detail === 'string' ? o.detail : undefined, rows });
       return rows;
     };
 
@@ -436,7 +472,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           armCounts.push(armGot.length);
           if (armGot.length < Math.min(10, passingWithVectors)) armShort += 1;
           armWrong += armGot.filter(k => { const a = attrOfKey(k); return !a || !cell.passes(a); }).length;
-          const exactAll = exactArm(normalize(call.emb), cell, call.limit || 10, call.detail);
+          const exactAll = exactArm(normalize(call.emb), cell, call.limit || 10, call.detail, call.offset || 0);
           exact = exactAll.slice(0, 10);
           cosine = exactCosine(normalize(call.emb), cell, call.detail).slice(0, 10);
           const cd = Math.min(10, cosine.length);
