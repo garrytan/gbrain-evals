@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetRun, closeRun, initLedger, ledgerStatus } from '../../eval/runner/budget-ledger.ts';
-import { buildStage0Plan, runStage0, stage0WindowLedgerPath, summarizeStage0 } from '../../eval/runner/bn10/stage0-smoke.ts';
+import { buildStage0Plan, runStage0, stage0WindowLedgerPath, summarizeStage0, verifiedInstalledGbrainIdentity } from '../../eval/runner/bn10/stage0-smoke.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { DEFAULT_ROUTE_CAPS, keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
@@ -568,14 +568,18 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
     expect(msg).toContain('GBRAIN_UNDER_TEST');
   });
 
-  test('runStage0 keyless honors GBRAIN_UNDER_TEST env overlay identically to --gbrain without rewriting the pin', async () => {
+  test('runStage0 keyless honors GBRAIN_UNDER_TEST env overlay without rewriting the pin and fails closed on stale node_modules', async () => {
     const prev = process.env.GBRAIN_UNDER_TEST;
-    process.env.GBRAIN_UNDER_TEST = join(tmp, 'nonexistent-gbrain-overlay') + '@deadbeef';
+    const missingOverlay = join(tmp, 'nonexistent-gbrain-overlay');
+    process.env.GBRAIN_UNDER_TEST = missingOverlay + '@deadbeef';
     try {
-      await expect(runStage0({ out: join(tmp, 'stage0-env-overlay'), keyless: true, limit: 1 })).rejects.toThrow(/gbrain|checkout|exist|overlay|git/i);
+      await expect(runStage0({ out: join(tmp, 'stage0-env-overlay'), keyless: true, limit: 1 })).rejects.toThrow(/nonexistent-gbrain-overlay/);
     } finally {
       if (prev === undefined) delete process.env.GBRAIN_UNDER_TEST; else process.env.GBRAIN_UNDER_TEST = prev;
     }
+
+    const installed = productIdentityFor(resolveGbrainUnderTest(null));
+    expect(() => verifiedInstalledGbrainIdentity({ ...installed, version: '0.0.0.0', loaded_git_head: null })).toThrow(/stale node_modules\/gbrain/);
   });
 
   test('non-budget F6 finishIngest failure stops the cell before any answer or judge call runs', async () => {

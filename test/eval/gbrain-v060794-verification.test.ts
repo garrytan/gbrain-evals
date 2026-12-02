@@ -237,8 +237,10 @@ describe('gbrain v0.60.794.0 #10865: 10-slot vocabulary and general temporal his
       expect(slotHistoryDimensions("List Alice Okafor's salaries, oldest first.")).toContain('compensation');
       const compHist = await readSlotHistory(engine, "List Alice Okafor's salaries, oldest first.", scope, readScope, '2026-12-01');
       expect(compHist).not.toBeNull();
-      expect(compHist!.rows.map(r => r.fact).join(' | ')).toContain('$140,000');
-      expect(compHist!.rows.map(r => r.fact).join(' | ')).toContain('$185,000');
+      expect(compHist!.rows.map(r => r.fact)).toEqual([
+        'Alice Okafor salary increased to $185,000 a year.',
+        'Alice Okafor earns $140,000 a year.',
+      ]);
 
       const mgrHist = await readSlotHistory(engine, 'Which managers has Alice Okafor reported to over time?', scope, readScope, '2026-12-01');
       expect(mgrHist).not.toBeNull();
@@ -255,10 +257,14 @@ describe('gbrain v0.60.794.0 #10865: 10-slot vocabulary and general temporal his
       expect(isTemporalHistoryQuery(opsQuery)).toBe(true);
       const opsHist = await readSlotHistory(engine, opsQuery, scope, readScope, '2026-12-01');
       expect(opsHist).not.toBeNull();
-      const opsText = opsHist!.rows.map(r => r.fact).join(' | ');
-      expect(opsText).toContain('Wanjiru Tanaka');
-      expect(opsText).toContain('Hiro Vance');
-      expect(opsText).toContain('Soren Yeboah');
+      const opsByDate = [...opsHist!.rows]
+        .sort((a, b) => new Date(a.valid_from!).getTime() - new Date(b.valid_from!).getTime())
+        .map(r => r.fact);
+      expect(opsByDate).toEqual([
+        'Wanjiru Tanaka runs operations at Vantor Biotech.',
+        'Hiro Vance took over operations at Vantor Biotech.',
+        'Soren Yeboah became head of operations at Vantor Biotech.',
+      ]);
 
       const hqHist = await readSlotHistory(engine, 'List the cities Vantor Biotech has been headquartered in, oldest first.', scope, readScope, '2026-12-01');
       expect(hqHist).not.toBeNull();
@@ -395,7 +401,7 @@ describe('gbrain v0.60.794.0 #10867: strictly opt-in GBRAIN_F6=1 inline extracti
         engine,
         'put_page',
         { slug: 'conversations/2026-04-12/inc-on-stdio', content: conv(2) },
-        { remote: true, sourceId: 'default' },
+        { remote: true, transport: 'stdio', sourceId: 'default' } as Parameters<typeof dispatchToolCall>[3],
       );
       expect(rStdio.isError).toBeFalsy();
       expect(chatCalls).toBeGreaterThanOrEqual(1);
@@ -412,7 +418,7 @@ describe('gbrain v0.60.794.0 #10867: strictly opt-in GBRAIN_F6=1 inline extracti
         engine,
         'recall',
         { query: 'Nadia Holm Zurich' },
-        { remote: true, sourceId: 'default' },
+        { remote: true, transport: 'stdio', sourceId: 'default' } as Parameters<typeof dispatchToolCall>[3],
       );
       expect(rec.isError).toBeFalsy();
       expect(rec.content[0]?.text ?? '').toContain('Zurich');
