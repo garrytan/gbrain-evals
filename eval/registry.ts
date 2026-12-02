@@ -1544,6 +1544,8 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'cost-speed.ts': { role: 'head-to-head scoreboard cost and speed columns from rows and proxy usage, and the campaign progress page (--watch)' },
   'stub-upstream.ts': { role: 'deterministic stand-in for paid model providers in keyless tests' },
   'structure-aware-chunks.ts': { role: 'heading-path prefix and heading-led chunk experiment on messy-company dev and Qasper dev (docs/benchmarks/2026-10-28-structure-aware-chunks-preregistration.md); live embeddings, not dispatched' },
+  'engine-edge-checks.ts': { role: 'keyless per-engine behavior checks (overlapping undo, a later save under a shadow) with shared step and result helpers; not dispatched' },
+  'rust-swap-checks.ts': { role: 'keyless checks for the opt-in Rust swap (addon build identity, backup round trip, older-format restore, zero-row readiness, one-shot put coverage, save pauses at 10,000 pages); needs a built Rust addon and, for one check, a local Postgres; not dispatched' },
   'synthetic-corpus-loader.ts': { role: 'synthetic-v1 corpus loader' },
   'tool-bridge.ts': { role: 'agent tool bridge' },
   'types.ts': { role: 'shared types' },
