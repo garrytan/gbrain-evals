@@ -1,7 +1,7 @@
 /** Hermetic tests for the engine edge-check runner's scoring: no gbrain engine, no database, no network. */
 import { describe, expect, test } from 'bun:test';
 import type { BrainEngine } from 'gbrain/engine';
-import { checkStatus, EDGE_CHECKS, overlappingUndoCheck, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
+import { changeListCovers, checkStatus, EDGE_CHECKS, overlappingUndoCheck, uncoveredSaves, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
 
 const stubEngine = {} as BrainEngine;
 let closed = 0;
@@ -130,3 +130,34 @@ describe('engine edge checks: overlapping undo scoring', () => {
   });
 });
 
+
+describe('engine edge checks: change-list coverage after gbrain PR #10801', () => {
+  // The item shapes gbrain master publishes: a table-level item, and a row-level item with before_keys null.
+  const pagesTable = { kind: 'relation', relation: 'pages', reason: 'pre_read_busy' };
+  const pageRow = { kind: 'rows', relation: 'pages', selector: { source_id: 'default', slug: 'notes/sibling' }, before_keys: null };
+  const tagRow = { kind: 'rows', relation: 'tags', selector: { page_id: '1', tag: 'beside-sync' }, before_keys: null };
+
+  test('a table-level item covers every row of its table, and a row-level item covers only the row its selector names', () => {
+    expect(changeListCovers([pagesTable], 'pages', { slug: 'notes/anything' })).toBe(true);
+    expect(changeListCovers([pageRow], 'pages', { slug: 'notes/sibling' })).toBe(true);
+    expect(changeListCovers([pageRow], 'pages', { slug: 'notes/synced' })).toBe(false);
+    expect(changeListCovers([tagRow], 'tags', { tag: 'beside-sync' })).toBe(true);
+    expect(changeListCovers([tagRow], 'tags', { tag: 'first' })).toBe(false);
+    expect(changeListCovers([pageRow, tagRow], 'content_chunks', { slug: 'notes/sibling' })).toBe(false);
+  });
+
+  test('a row-level item with before_keys null passes, so a build without pre-reads is not failed for its design', () => {
+    expect(uncoveredSaves([pageRow, tagRow], [
+      { label: 'page notes/sibling', relation: 'pages', match: { slug: 'notes/sibling' } },
+      { label: 'tag beside-sync', relation: 'tags', match: { tag: 'beside-sync' } },
+    ])).toEqual([]);
+  });
+
+  test('a change list that leaves out a saved row names that row, so a follower that would miss a save fails the check', () => {
+    expect(uncoveredSaves([pageRow, tagRow], [
+      { label: 'page notes/synced', relation: 'pages', match: { slug: 'notes/synced' } },
+      { label: 'tag beside-sync', relation: 'tags', match: { tag: 'beside-sync' } },
+    ])).toEqual(['page notes/synced']);
+    expect(uncoveredSaves([], [{ label: 'page notes/sibling', relation: 'pages', match: { slug: 'notes/sibling' } }])).toEqual(['page notes/sibling']);
+  });
+});
