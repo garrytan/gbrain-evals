@@ -1703,6 +1703,24 @@ describe('13. Step-11 voice audit regressions (17 findings)', () => {
     expect(() => createVoyageReranker({ env: { VOYAGE_API_KEY: 'dummy' } })).toThrow(/requires providerProxy/i);
     expect(() => createAnthropicL1Extractor({ env: { ANTHROPIC_API_KEY: 'dummy' } })).toThrow(/requires providerProxy/i);
     await expect(buildS7StaleCloneBrain({ world: compact, embed: 'real' })).rejects.toThrow(/requires providerProxy/i);
+    await expect(buildS7StaleCloneBrain({ world: compact, embed: 'hash' })).rejects.toThrow(/requires providerProxy/i);
+    await expect(buildTrackBSystem({ arm: 'gbrain-raw', world: compact, embed: 'real' })).rejects.toThrow(/requires providerProxy/i);
+    await expect(buildTrackBSystem({ arm: 'gbrain-f6', world: compact, embed: 'hash' })).rejects.toThrow(/requires providerProxy/i);
+
+    const detExt = async () => [{ fact: 'keyless', kind: 'fact', entity: 'Harbor Freightway', valid_from: new Date('2026-10-01T00:00:00Z') }];
+    const unproxiedRaw = await buildTrackBSystem({ arm: 'gbrain-raw', world: compact, workDir: join(tmpRoot, 'fc02-raw'), embed: 'hash' });
+    try {
+      await expect(unproxiedRaw.answerQuestion(compact.questions[0]!, { reader: 'anthropic:claude-opus-5-5' })).rejects.toThrow(/requires providerProxy/i);
+    } finally {
+      await unproxiedRaw.close();
+    }
+    const unproxiedS7 = await buildS7StaleCloneBrain({ world: compact, embed: 'hash', extractor: detExt });
+    try {
+      await expect(unproxiedS7.answerQuestion(compact.questions[0]!, { reader: 'anthropic:claude-opus-5-5' })).rejects.toThrow(/requires providerProxy/i);
+    } finally {
+      await unproxiedS7.close();
+      unproxiedS7.cleanup();
+    }
 
     const fcReceipts = new AttemptReceipts(join(tmpRoot, 'fc02-receipts.ndjson'), 'blm-fc02');
     const stores = await buildTrackAWorldStores({ world: compact, workDir: join(tmpRoot, 'fc02-a'), needEmbeddings: false, needL1: false });
@@ -1715,7 +1733,7 @@ describe('13. Step-11 voice audit regressions (17 findings)', () => {
       receipts: fcReceipts,
     })).rejects.toThrow(/requires providerProxy/i);
     stores.close();
-  });
+  }, { timeout: 60_000 });
 
   test('createVoyageReranker reorders L2-hybrid RRF candidates and throws BudgetExceededError on HTTP 402', async () => {
     const compact = generateBlmWorld({ worldId: 'blm-rr01', split: 'dev', sessionCount: 12, targetTokensPerSession: 150 });

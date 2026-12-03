@@ -219,7 +219,7 @@ function configureContainedGateway(
   gateway.configureGateway({
     embedding_model: defaults.DEFAULT_EMBEDDING_MODEL,
     embedding_dimensions: defaults.DEFAULT_EMBEDDING_DIMENSIONS,
-    env: { ...srcEnv, [keyEnv]: 'hash-embed-transport-no-provider-call' },
+    env: { [keyEnv]: 'hash-embed-transport-no-provider-call' },
   });
 }
 
@@ -279,6 +279,9 @@ export async function buildTrackBSystem(opts: BuildTrackBOptions): Promise<Track
     if (embed !== 'real') {
       throw new Error(`buildTrackBSystem(${opts.arm}, paidMode=true) refuses embed=${JSON.stringify(embed)}; use embed='real'`);
     }
+  }
+  if (!opts.providerProxy && (embed === 'real' || (f6 && !opts.extractor))) {
+    throw new Error(`buildTrackBSystem(${opts.arm}) requires providerProxy for real embeddings or live F6 extraction; pass embed='hash' and an explicit extractor for keyless tests`);
   }
 
   const evidenceCap = opts.evidenceCapTokens ?? BLM_MAX_EVIDENCE_TOKENS;
@@ -475,6 +478,9 @@ export async function buildTrackBSystem(opts: BuildTrackBOptions): Promise<Track
     populationReceipt,
     flushReceipt,
     answerQuestion: async (q, aOpts) => {
+      if (!aOpts.scripted && !opts.providerProxy && !aOpts.fetchImpl) {
+        throw new Error(`Track B (${opts.arm}) answerQuestion requires providerProxy for live readers; pass scripted or fetchImpl for keyless tests`);
+      }
       activeQuestionId = q.question_id;
       activeScripted = aOpts.scripted;
       const pubQ: PublicQuestion = { text: q.prompt, query_time: q.query_time };
@@ -566,6 +572,9 @@ export async function buildS7StaleCloneBrain(opts: {
   const embed: 'hash' | 'real' = opts.embed ?? 'hash';
   if (embed === 'real' && !opts.providerProxy) {
     throw new Error('buildS7StaleCloneBrain(embed=real) requires providerProxy (MeteringProxy); refusing unproxied real transport');
+  }
+  if (!opts.providerProxy && !opts.extractor) {
+    throw new Error('buildS7StaleCloneBrain requires providerProxy for live F6 extraction; pass an explicit extractor for keyless tests');
   }
   const [defaults, gateway, pg, imp, extractMod, repairCore, safeChunks, disp, defs, manifest, srv] = await Promise.all([
     importGbrain<any>(gut, 'src/core/ai/defaults.ts'),
@@ -781,6 +790,9 @@ export async function buildS7StaleCloneBrain(opts: {
           entityViewMisses.push({ question_id: q.question_id, tool, args });
         },
       });
+      if (!aOpts.scripted && !proxy && !aOpts.fetchImpl) {
+        throw new Error('S7 stale clone answerQuestion requires providerProxy for live readers; pass scripted or fetchImpl for keyless tests');
+      }
       const resolvedFetch = proxy
         ? containedProxiedFetch(proxy, srcEnv, aOpts.fetchImpl)
         : (aOpts.fetchImpl ?? proxiedFetch(srcEnv));
