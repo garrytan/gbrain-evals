@@ -1,7 +1,7 @@
 /** Hermetic tests for the engine edge-check runner's scoring: no gbrain engine, no database, no network. */
 import { describe, expect, test } from 'bun:test';
 import type { BrainEngine } from 'gbrain/engine';
-import { changeListCovers, checkStatus, EDGE_CHECKS, overlappingUndoCheck, uncoveredSaves, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
+import { changeListCovers, checkStatus, EDGE_CHECKS, overlappingUndoCheck, restampRunLine, restampWindowCheck, uncoveredSaves, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
 
 const stubEngine = {} as BrainEngine;
 let closed = 0;
@@ -159,5 +159,23 @@ describe('engine edge checks: change-list coverage after gbrain PR #10801', () =
       { label: 'tag beside-sync', relation: 'tags', match: { tag: 'beside-sync' } },
     ])).toEqual(['page notes/synced']);
     expect(uncoveredSaves([], [{ label: 'page notes/sibling', relation: 'pages', match: { slug: 'notes/sibling' } }])).toEqual(['page notes/sibling']);
+  });
+});
+
+describe('engine edge checks: embedding restamp on a large Postgres brain (gbrain PR #10838)', () => {
+  test('a run line names an error, or the pages stamped and the scan cursor when the build reports one', () => {
+    expect(restampRunLine(1, { pages: 0, chunks: 0, capped: false, failed_runs: 2, error: 'canceling statement due to statement timeout' }))
+      .toBe('run 1: error "canceling statement due to statement timeout", failed_runs 2');
+    expect(restampRunLine(5, { pages: 4, chunks: 4, capped: false, scanned: 5, cursor: 0, failed_runs: 0 }))
+      .toBe('run 5: 4 stamped, scanned 5, cursor 0, failed_runs 0');
+    expect(restampRunLine(2, null)).toBe('run 2: off');
+  });
+
+  test('the check is registered, Postgres-only, and refuses other engines without a pass', async () => {
+    expect(EDGE_CHECKS).toContain(restampWindowCheck);
+    const steps: EdgeStep[] = [];
+    const load = async () => { throw new Error('must not load gbrain on an engine the check refuses'); };
+    await restampWindowCheck.run({ kind: 'pglite', engine: {} as BrainEngine, load: load as EdgeContext['load'], expectFixed: false }, (s) => steps.push(s));
+    expect(checkStatus(steps)).toBe('engine_not_supported_by_runner');
   });
 });
