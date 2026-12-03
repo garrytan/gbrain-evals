@@ -123,9 +123,18 @@ export function extractNormalizedContent(value: unknown): string {
   return '';
 }
 
+const TRAILING_GBRAIN_NOTICE_RE = /\r?\n\[gbrain notice[\s:]/;
+
+/** Strips trailing plain-text gbrain coaching/backup notice blocks appended after JSON tool output. */
+export function stripTrailingGbrainNotice(raw: string): string {
+  const m = TRAILING_GBRAIN_NOTICE_RE.exec(raw);
+  return m ? raw.slice(0, m.index).trim() : raw.trim();
+}
+
 /** Counts normalized content-payload tokens for any Track A or Track B tool output. */
 export function countNormalizedPayloadTokens(rawResult: string): number {
-  const trimmed = rawResult.trim();
+  const cleaned = stripTrailingGbrainNotice(rawResult);
+  const trimmed = cleaned;
   if (!trimmed) return 0;
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
@@ -136,7 +145,7 @@ export function countNormalizedPayloadTokens(rawResult: string): number {
       // Fall through to text handling.
     }
   }
-  return estimateBlmTokens(stripTranscriptQuoteBanner(rawResult));
+  return estimateBlmTokens(stripTranscriptQuoteBanner(cleaned));
 }
 
 function truncateLinesToBudget(text: string, maxTokens: number): { text: string; truncated: boolean } {
@@ -190,7 +199,7 @@ export function truncateToEvidenceBudget(
   if (remainingTokens <= 0) {
     return { text: TRUNCATION_MARKER, tokens: 0, truncated: true };
   }
-  const trimmed = rawResult.trim();
+  const trimmed = stripTrailingGbrainNotice(rawResult);
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const parsed: unknown = JSON.parse(trimmed);

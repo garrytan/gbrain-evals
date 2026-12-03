@@ -186,17 +186,12 @@ export const BLM_SUBMIT_TOOL: ToolSpec = {
     type: 'object',
     properties: {
       canonical_value: {
-        description: 'The exact canonical value (string, number, array of strings for sets/lists, or null if abstained).',
-        oneOf: [
-          { type: 'string' },
-          { type: 'number' },
-          { type: 'array', items: { type: 'string' } },
-          { type: 'null' },
-        ],
+        type: 'string',
+        description: 'The exact canonical value as a string (for numbers, write the number; for sets/lists, write a comma-separated list or JSON array string; omit or pass empty string when abstained is true).',
       },
       abstained: {
         type: 'boolean',
-        description: 'True only when the archive genuinely does not contain the requested information. When true, canonical_value must be null.',
+        description: 'True only when the archive genuinely does not contain the requested information. When true, omit canonical_value or pass empty string.',
       },
       answer_prose: {
         type: 'string',
@@ -213,7 +208,7 @@ export const BLM_SUBMIT_TOOL: ToolSpec = {
         description: 'Optional event references ("<session_id>#<seq>") when available.',
       },
     },
-    required: ['canonical_value', 'abstained', 'answer_prose', 'cited_sessions'],
+    required: ['abstained', 'answer_prose', 'cited_sessions'],
   },
 };
 
@@ -224,7 +219,19 @@ export function parseBlmSubmission(raw: Record<string, unknown> | null | undefin
   if (!hasStructured) return undefined;
   const cv = raw.canonical_value;
   let canonical_value: BlmSubmission['canonical_value'] = null;
-  if (typeof cv === 'string' || typeof cv === 'number') {
+  if (typeof cv === 'string') {
+    const trimmed = cv.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        canonical_value = Array.isArray(parsed) ? parsed.map(x => String(x)) : cv;
+      } catch {
+        canonical_value = cv;
+      }
+    } else {
+      canonical_value = cv;
+    }
+  } else if (typeof cv === 'number') {
     canonical_value = cv;
   } else if (Array.isArray(cv)) {
     canonical_value = cv.map(x => String(x));
@@ -234,7 +241,7 @@ export function parseBlmSubmission(raw: Record<string, unknown> | null | undefin
     canonical_value = String(cv);
   }
   const abstained = raw.abstained === true;
-  if (abstained && typeof canonical_value === 'string' && canonical_value.trim() === '') {
+  if (abstained && typeof canonical_value === 'string' && (canonical_value.trim() === '' || canonical_value.trim().toLowerCase() === 'null')) {
     canonical_value = null;
   }
   const answer_prose = typeof raw.answer_prose === 'string'

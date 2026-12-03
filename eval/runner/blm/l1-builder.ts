@@ -18,8 +18,12 @@
  */
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
+import { BudgetExceededError } from '../budget-ledger.ts';
+import { proxiedFetch } from '../systems/file-agent.ts';
+import { containedProxiedFetch } from '../systems/gbrain-agent.ts';
 import { estimateBlmTokens } from './evidence-meter.ts';
 import type { BlmCanonicalSession, BlmQuestion } from './types.ts';
 
@@ -276,6 +280,265 @@ export const scriptedL1Extractor: L1WindowExtractor = ({ sessions }) => {
   return { session_cards, entities, claims };
 };
 
+const L1_EXTRACT_SYSTEM_PROMPT = [
+  'You are a question-blind L1 memory indexer building a compact, high-signal structured index over multi-channel workplace conversations.',
+  'For each 3-session window, call record_l1_window once with:',
+  '1) session_cards: exactly one terse <=18-word summary per session.',
+  '2) entities: ONLY organizations, projects, accounts, or teams that carry a durable fact, policy, alias, or codename in this window (include @handles, emails, and Project codenames in aliases; reuse existing entity_id from the running table when matching). Skip incidental background chatter entities.',
+  '3) claims: at most 6 highest-salience durable factual claims per window (entity_ref, predicate, value, valid_from ISO timestamp, session_id, seq, salience 1..5). Focus ONLY on non-routine durable facts: policy/bank/tier/SLA/port/terminal/budget/cap/owner/threshold/code/date decisions, changes/supersessions, and alias mappings. Omit routine shift/dock/maintenance logs.',
+  'Be extremely concise and faithful to exact values in the transcript; never invent facts.',
+].join('\n');
+
+const L1_EXTRACT_TOOL = {
+  name: 'record_l1_window',
+  description: 'Record extracted session cards, entities/aliases, and dated factual claims for this 3-session window.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      session_cards: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            session_id: { type: 'string' },
+            summary: { type: 'string' },
+            salience: { type: 'number' },
+          },
+          required: ['session_id', 'summary'],
+        },
+      },
+      entities: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            entity_id: { type: 'string' },
+            canonical_name: { type: 'string' },
+            aliases: { type: 'array', items: { type: 'string' } },
+            kind: { type: 'string' },
+            salience: { type: 'number' },
+            last_seen: { type: 'string' },
+          },
+          required: ['canonical_name'],
+        },
+      },
+      claims: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            entity_ref: { type: 'string' },
+            predicate: { type: 'string' },
+            value: { type: 'string' },
+            valid_from: { type: 'string' },
+            session_id: { type: 'string' },
+            seq: { type: 'integer' },
+            salience: { type: 'number' },
+          },
+          required: ['entity_ref', 'predicate', 'value', 'session_id', 'seq'],
+        },
+      },
+    },
+    required: ['session_cards', 'entities', 'claims'],
+  },
+};
+
+export interface AnthropicL1ExtractorOptions {
+  model?: string;
+  env?: Record<string, string | undefined>;
+  providerProxy?: string | null;
+  fetchImpl?: typeof fetch;
+  maxRetries?: number;
+  maxRunningEntities?: number;
+  onWindowComplete?: (info: { window_index: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number }) => void;
+}
+
+/**
+ * Live Anthropic Messages API temperature-0 JSON extractor for frozen Pass-1 L1 builds.
+ * Routes every request through MeteringProxy (via containedProxiedFetch when providerProxy
+ * is set, else proxiedFetch) and stops immediately without retrying on HTTP 402 refusals.
+ */
+export function createAnthropicL1Extractor(opts: AnthropicL1ExtractorOptions = {}): L1WindowExtractor {
+  const model = (opts.model ?? 'claude-opus-5-5').replace(/^anthropic:/, '');
+  const srcEnv = opts.env ?? process.env;
+  const maxRetries = opts.maxRetries ?? 3;
+  const maxRunning = opts.maxRunningEntities ?? 150;
+  const fetcher = opts.providerProxy
+    ? containedProxiedFetch(opts.providerProxy, srcEnv, opts.fetchImpl)
+    : proxiedFetch(srcEnv, opts.fetchImpl);
+
+  return async ({ window_index, sessions, running_entities }) => {
+    const apiKey = srcEnv.ANTHROPIC_API_KEY ?? srcEnv.SHOOTOUT_CELL_TOKEN ?? '';
+    if (!apiKey) {
+      throw new Error('createAnthropicL1Extractor requires ANTHROPIC_API_KEY (or proxy token) in env');
+    }
+
+    const sessionMap = new Map(sessions.map(s => [s.session_id, s]));
+    const compactEntities = running_entities.slice(-maxRunning).map(e => ({
+      id: e.entity_id,
+      name: e.canonical_name,
+      aliases: e.aliases.slice(0, 8),
+    }));
+    const transcriptBlock = sessions.map(s => [
+      `### Session ${s.session_id} | date=${s.date} | channel=${s.channel} | title=${s.title}`,
+      ...s.turns.map(t => `[${t.seq}] ${t.speaker} (${t.ts}): ${t.text}`),
+    ].join('\n')).join('\n\n');
+    const userPrompt = [
+      `Window ${window_index} (${sessions.length} sessions).`,
+      compactEntities.length
+        ? `Running entities table (read-only; reuse matching id):\n${JSON.stringify(compactEntities)}`
+        : 'Running entities table: []',
+      '',
+      'Transcripts:',
+      transcriptBlock,
+    ].join('\n');
+
+    const fitted = fitAnthropicRequest({
+      model,
+      temperature: 0,
+      max_tokens: withThinkingRoom(model, 4096),
+      system: [{ type: 'text', text: L1_EXTRACT_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
+      tools: [L1_EXTRACT_TOOL] as any,
+      tool_choice: { type: 'tool', name: 'record_l1_window' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: userPrompt }] }],
+    });
+    const body = {
+      ...fitted,
+      ...(model.includes('-5-') ? { output_config: { effort: 'low' } } : {}),
+    };
+
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const res = await fetcher('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'anthropic-version': '2023-06-01',
+          'x-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+      });
+      const rawText = await res.text();
+      if (res.status === 402 || rawText.includes('mpw_budget_refused')) {
+        throw new BudgetExceededError(`budget: L1 extractor window ${window_index} refused (HTTP ${res.status}): ${rawText.slice(0, 400)}`);
+      }
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`L1 extractor window ${window_index} transient HTTP ${res.status}: ${rawText.slice(0, 300)}`);
+        if (attempt < maxRetries) {
+          await Bun.sleep(Math.min(10_000, 500 * 2 ** attempt));
+          continue;
+        }
+        throw lastErr;
+      }
+      if (!res.ok) {
+        throw new Error(`L1 extractor window ${window_index} failed (HTTP ${res.status}): ${rawText.slice(0, 400)}`);
+      }
+
+      const data = JSON.parse(rawText) as {
+        content?: Array<{ type?: string; name?: string; input?: Record<string, unknown> }>;
+        usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+      };
+      if ((window_index + 1) % 20 === 0) {
+        console.error(`[blm-l1] window ${window_index + 1} done (in=${data.usage?.input_tokens ?? 0}, out=${data.usage?.output_tokens ?? 0}, cache_read=${data.usage?.cache_read_input_tokens ?? 0})`);
+      }
+      opts.onWindowComplete?.({
+        window_index,
+        input_tokens: Number(data.usage?.input_tokens ?? 0),
+        output_tokens: Number(data.usage?.output_tokens ?? 0),
+        cache_read_tokens: Number(data.usage?.cache_read_input_tokens ?? 0),
+        cache_write_tokens: Number(data.usage?.cache_creation_input_tokens ?? 0),
+      });
+
+      const toolBlock = (data.content ?? []).find(c => c.type === 'tool_use' && c.name === 'record_l1_window');
+      if (!toolBlock || !toolBlock.input || typeof toolBlock.input !== 'object') {
+        lastErr = new Error(`L1 extractor window ${window_index} returned no record_l1_window tool call`);
+        if (attempt < maxRetries) continue;
+        throw lastErr;
+      }
+      const parsed = toolBlock.input;
+      const rawCards = Array.isArray(parsed.session_cards) ? parsed.session_cards : [];
+      const rawEntities = Array.isArray(parsed.entities) ? parsed.entities : [];
+      const rawClaims = Array.isArray(parsed.claims) ? parsed.claims : [];
+
+      const cardsBySession = new Map<string, L1SessionCardDraft>();
+      for (const c of rawCards as Array<Record<string, unknown>>) {
+        const sid = String(c.session_id ?? '').trim();
+        const sess = sessionMap.get(sid);
+        if (!sess) continue;
+        const summary = capWords(String(c.summary ?? '').trim() || sess.title, 25);
+        const sal = Number(c.salience ?? 1);
+        cardsBySession.set(sid, {
+          session_id: sid,
+          date: sess.date,
+          channel: sess.channel,
+          summary,
+          salience: Number.isFinite(sal) ? Math.max(0.1, Math.min(10, sal)) : 1.0,
+        });
+      }
+      for (const s of sessions) {
+        if (!cardsBySession.has(s.session_id)) {
+          cardsBySession.set(s.session_id, {
+            session_id: s.session_id,
+            date: s.date,
+            channel: s.channel,
+            summary: capWords(`${s.date} ${s.channel}: ${s.title}`, 22),
+            salience: 1.0,
+          });
+        }
+      }
+
+      const defaultLastSeen = sessions[sessions.length - 1]?.turns.at(-1)?.ts ?? `${sessions[sessions.length - 1]?.date ?? '2026-01-01'}T00:00:00Z`;
+      const entities: L1EntityDraft[] = [];
+      for (const e of rawEntities as Array<Record<string, unknown>>) {
+        const name = String(e.canonical_name ?? '').trim();
+        if (!name) continue;
+        const aliases = Array.isArray(e.aliases) ? e.aliases.map(a => String(a).trim()).filter(Boolean) : [];
+        const sal = Number(e.salience ?? 2.5);
+        entities.push({
+          ...(typeof e.entity_id === 'string' && e.entity_id.trim() ? { entity_id: e.entity_id.trim() } : {}),
+          canonical_name: name,
+          aliases,
+          kind: typeof e.kind === 'string' && e.kind.trim() ? e.kind.trim() : 'org',
+          salience: Number.isFinite(sal) ? Math.max(0.1, Math.min(10, sal)) : 2.5,
+          last_seen: typeof e.last_seen === 'string' && e.last_seen.trim() ? e.last_seen.trim() : defaultLastSeen,
+        });
+      }
+
+      const claims: L1ClaimDraft[] = [];
+      for (const cl of rawClaims as Array<Record<string, unknown>>) {
+        const entityRef = String(cl.entity_ref ?? '').trim();
+        const predicate = String(cl.predicate ?? '').trim();
+        const value = String(cl.value ?? '').trim();
+        const sid = String(cl.session_id ?? '').trim();
+        const sess = sessionMap.get(sid);
+        if (!entityRef || !predicate || !value || !sess) continue;
+        const seqNum = Math.max(1, Math.floor(Number(cl.seq ?? 1)));
+        const turn = sess.turns.find(t => t.seq === seqNum) ?? sess.turns[0];
+        const validFrom = typeof cl.valid_from === 'string' && /^\d{4}-\d{2}-\d{2}/.test(cl.valid_from.trim())
+          ? cl.valid_from.trim()
+          : (turn?.ts ?? `${sess.date}T00:00:00Z`);
+        const sal = Number(cl.salience ?? 3.0);
+        claims.push({
+          entity_ref: entityRef,
+          predicate,
+          value,
+          valid_from: validFrom,
+          session_id: sid,
+          seq: turn?.seq ?? seqNum,
+          salience: Number.isFinite(sal) ? Math.max(0.1, Math.min(10, sal)) : 3.0,
+        });
+      }
+
+      return {
+        session_cards: sessions.map(s => cardsBySession.get(s.session_id)!),
+        entities,
+        claims,
+      };
+    }
+    throw lastErr ?? new Error(`L1 extractor window ${window_index} exhausted retries`);
+  };
+}
+
 export interface BuildL1Options {
   dbPath: string;
   receiptPath?: string;
@@ -285,6 +548,8 @@ export interface BuildL1Options {
   rawTokensOverride?: number;
   writerModel?: string;
   extractor?: L1WindowExtractor;
+  /** When true, fails closed if extractor is omitted or points at scriptedL1Extractor. */
+  paidMode?: boolean;
   /** Optional post-hoc ONLY gold diagnostic (computed strictly AFTER l1.db is written). */
   postHocQuestions?: readonly BlmQuestion[];
 }
@@ -301,6 +566,14 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
 }> {
   const budgetPct: L1BudgetPct = opts.budgetPct ?? 5;
   const writerModel = opts.writerModel ?? 'scripted:deterministic-l1';
+  if (opts.paidMode) {
+    if (!opts.extractor || opts.extractor === scriptedL1Extractor) {
+      throw new Error('buildL1Database(paidMode=true) refuses scriptedL1Extractor fallback; pass a live model extractor (e.g. createAnthropicL1Extractor)');
+    }
+    if (writerModel.startsWith('scripted:') || writerModel.startsWith('fake:')) {
+      throw new Error(`buildL1Database(paidMode=true) refuses scripted writerModel ${JSON.stringify(writerModel)}`);
+    }
+  }
   const extractor = opts.extractor ?? scriptedL1Extractor;
 
   const rawTokens = opts.rawTokensOverride ?? opts.sessions.reduce(
@@ -309,25 +582,48 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
   );
   const budgets = computeL1Budgets(rawTokens, budgetPct);
 
-  // ── Pass 1: Non-overlapping 3-session windows with read-only running entity view ──
+  // ── Pass 1: Non-overlapping 3-session windows with read-only running entity view + crash checkpoint ──
   const draftCards: L1SessionCardDraft[] = [];
   const draftEntities: L1EntityDraft[] = [];
   const draftClaims: L1ClaimDraft[] = [];
   const runningByKey = new Map<string, L1RunningEntity>();
   let windowsProcessed = 0;
 
+  const checkpointPath = opts.paidMode ? join(dirname(opts.dbPath), 'l1-pass1-windows.jsonl') : null;
+  const cachedWindows = new Map<string, L1WindowOutput>();
+  if (checkpointPath && existsSync(checkpointPath)) {
+    for (const line of readFileSync(checkpointPath, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line) as { key: string; out: L1WindowOutput };
+        if (row?.key && row?.out) cachedWindows.set(row.key, row.out);
+      } catch {}
+    }
+  }
+  if (checkpointPath) mkdirSync(dirname(checkpointPath), { recursive: true });
+
   for (let i = 0; i < opts.sessions.length; i += 3) {
     const windowSessions = opts.sessions.slice(i, i + 3);
+    const winKey = createHash('sha256')
+      .update(`${writerModel}|${windowsProcessed}|${windowSessions.map(s => s.session_id).join(',')}`)
+      .digest('hex')
+      .slice(0, 24);
     const snapshot: L1RunningEntity[] = [...new Set(runningByKey.values())].map(e => ({
       entity_id: e.entity_id,
       canonical_name: e.canonical_name,
       aliases: [...e.aliases],
     }));
-    const out = await extractor({
-      window_index: windowsProcessed,
-      sessions: windowSessions,
-      running_entities: snapshot,
-    });
+    let out = cachedWindows.get(winKey);
+    if (!out) {
+      out = await extractor({
+        window_index: windowsProcessed,
+        sessions: windowSessions,
+        running_entities: snapshot,
+      });
+      if (checkpointPath) {
+        appendFileSync(checkpointPath, JSON.stringify({ key: winKey, window_index: windowsProcessed, out }) + '\n');
+      }
+    }
     windowsProcessed++;
     draftCards.push(...out.session_cards);
     draftEntities.push(...out.entities);
@@ -376,18 +672,28 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
   }
   const mergedList: MergedEntityAcc[] = [];
   const nameToAcc = new Map<string, MergedEntityAcc>();
+  const idToAcc = new Map<string, MergedEntityAcc>();
 
   const registerEntityAcc = (draft: L1EntityDraft): MergedEntityAcc => {
     const allNames = [draft.canonical_name, ...draft.aliases].filter(Boolean);
+    const draftSlug = slugifyEntity(draft.canonical_name);
+    const candidateIds = [draft.entity_id, draftSlug].filter((x): x is string => Boolean(x && x.trim()));
     const matching = new Set<MergedEntityAcc>();
     for (const n of allNames) {
       const hit = nameToAcc.get(normKey(n));
       if (hit) matching.add(hit);
     }
+    for (const cid of candidateIds) {
+      const hit = idToAcc.get(normKey(cid));
+      if (hit) matching.add(hit);
+    }
+
+    const rankName = (s: string) => (s.startsWith('@') || s.includes('@') ? 2 : s.startsWith('Project ') ? 1 : 0);
     let primary: MergedEntityAcc;
     if (matching.size === 0) {
+      const chosenId = (draft.entity_id && draft.entity_id.trim()) ? slugifyEntity(draft.entity_id) : draftSlug;
       primary = {
-        entity_id: draft.entity_id ?? slugifyEntity(draft.canonical_name),
+        entity_id: chosenId,
         canonical_name: draft.canonical_name,
         aliases: new Set(draft.aliases.filter(a => normKey(a) !== normKey(draft.canonical_name))),
         kind: draft.kind ?? 'org',
@@ -398,13 +704,19 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
     } else {
       const candidates = [...matching];
       // Deterministic representative: prefer proper canonical name (not @handle, not email, not Project), then earliest entity_id.
-      const rankName = (s: string) => (s.startsWith('@') || s.includes('@') ? 2 : s.startsWith('Project ') ? 1 : 0);
       candidates.sort((a, b) => rankName(a.canonical_name) - rankName(b.canonical_name) || (a.entity_id < b.entity_id ? -1 : 1));
       primary = candidates[0]!;
+      const prevIds = new Set<string>([primary.entity_id, ...candidateIds]);
       if (rankName(draft.canonical_name) < rankName(primary.canonical_name)) {
         primary.aliases.add(primary.canonical_name);
         primary.canonical_name = draft.canonical_name;
-        primary.entity_id = draft.entity_id ?? slugifyEntity(draft.canonical_name);
+        const promotedId = (draft.entity_id && draft.entity_id.trim()) ? slugifyEntity(draft.entity_id) : draftSlug;
+        const colliding = idToAcc.get(normKey(promotedId));
+        if (colliding && colliding !== primary && !candidates.includes(colliding)) {
+          candidates.push(colliding);
+        }
+        primary.entity_id = promotedId;
+        prevIds.add(promotedId);
       } else if (normKey(draft.canonical_name) !== normKey(primary.canonical_name)) {
         primary.aliases.add(draft.canonical_name);
       }
@@ -414,9 +726,10 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
       primary.salience = Math.max(primary.salience, draft.salience);
       if (draft.last_seen > primary.last_seen) primary.last_seen = draft.last_seen;
 
-      // Merge any secondary clusters into primary.
+      // Merge any secondary clusters into primary and redirect all their name/id indices.
       for (let k = 1; k < candidates.length; k++) {
         const sec = candidates[k]!;
+        prevIds.add(sec.entity_id);
         if (normKey(sec.canonical_name) !== normKey(primary.canonical_name)) primary.aliases.add(sec.canonical_name);
         for (const a of sec.aliases) {
           if (normKey(a) !== normKey(primary.canonical_name)) primary.aliases.add(a);
@@ -425,21 +738,29 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
         if (sec.last_seen > primary.last_seen) primary.last_seen = sec.last_seen;
         const idx = mergedList.indexOf(sec);
         if (idx >= 0) mergedList.splice(idx, 1);
+        for (const [key, val] of idToAcc) {
+          if (val === sec) idToAcc.set(key, primary);
+        }
+        for (const [key, val] of nameToAcc) {
+          if (val === sec) nameToAcc.set(key, primary);
+        }
       }
+      for (const pid of prevIds) idToAcc.set(normKey(pid), primary);
     }
     primary.aliases.delete(primary.canonical_name);
     for (const n of [primary.canonical_name, ...primary.aliases]) {
       nameToAcc.set(normKey(n), primary);
     }
+    idToAcc.set(normKey(primary.entity_id), primary);
+    idToAcc.set(normKey(slugifyEntity(primary.canonical_name)), primary);
     return primary;
   };
 
   for (const d of draftEntities) registerEntityAcc(d);
 
-  // Resolve claims onto merged entities, sort by (valid_from, session_id, seq), and compute supersession.
+  // Resolve claims onto merged entity accumulators first so any claim-only entity is registered before final ID uniqueness.
   interface ClaimSortable {
-    entity_id: string;
-    entity_name: string;
+    acc: MergedEntityAcc;
     predicate: string;
     value: string;
     valid_from: string;
@@ -448,7 +769,7 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
     salience: number;
   }
   const resolvedClaims: ClaimSortable[] = draftClaims.map(c => {
-    let acc = nameToAcc.get(normKey(c.entity_ref));
+    let acc = nameToAcc.get(normKey(c.entity_ref)) ?? idToAcc.get(normKey(slugifyEntity(c.entity_ref)));
     if (!acc) {
       acc = registerEntityAcc({
         canonical_name: c.entity_ref,
@@ -459,8 +780,7 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
       });
     }
     return {
-      entity_id: acc.entity_id,
-      entity_name: acc.canonical_name,
+      acc,
       predicate: c.predicate.trim().toLowerCase(),
       value: c.value.trim(),
       valid_from: c.valid_from,
@@ -469,6 +789,19 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
       salience: c.salience,
     };
   });
+
+  // Final deterministic entity_id uniqueness guarantee across mergedList (prevents any SQLite PK collision).
+  const seenEntityIds = new Set<string>();
+  for (const acc of mergedList) {
+    const baseId = slugifyEntity(acc.entity_id || acc.canonical_name);
+    let candidate = baseId;
+    let suffix = 2;
+    while (seenEntityIds.has(candidate)) {
+      candidate = `${baseId}-${suffix++}`;
+    }
+    acc.entity_id = candidate;
+    seenEntityIds.add(candidate);
+  }
 
   resolvedClaims.sort((a, b) =>
     (a.valid_from < b.valid_from ? -1 : a.valid_from > b.valid_from ? 1 : 0)
@@ -479,7 +812,7 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
   // Group by (entity_id, predicate) and mark superseded claims deterministically.
   const claimGroups = new Map<string, ClaimSortable[]>();
   for (const c of resolvedClaims) {
-    const key = `${c.entity_id}\u0000${c.predicate}`;
+    const key = `${c.acc.entity_id}\u0000${c.predicate}`;
     const list = claimGroups.get(key) ?? [];
     list.push(c);
     claimGroups.set(key, list);
@@ -494,11 +827,11 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
       const superseded = next !== undefined && normKey(next.value) !== normKey(cur.value);
       claimSeq++;
       const claimId = `clm-${String(claimSeq).padStart(4, '0')}`;
-      const tokens = estimateBlmTokens(`${cur.entity_name} ${cur.predicate} ${cur.value} ${cur.valid_from} ${cur.session_id}`);
+      const tokens = estimateBlmTokens(`${cur.acc.canonical_name} ${cur.predicate} ${cur.value} ${cur.valid_from} ${cur.session_id}`);
       allFinalClaims.push({
         claim_id: claimId,
-        entity_id: cur.entity_id,
-        entity_name: cur.entity_name,
+        entity_id: cur.acc.entity_id,
+        entity_name: cur.acc.canonical_name,
         predicate: cur.predicate,
         value: cur.value,
         valid_from: cur.valid_from,
@@ -513,9 +846,15 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
   }
 
   // Deterministic recency + salience eviction to enforce exact per-table token caps.
-  // 1) session_cards
-  const maxTokensPerCard = Math.max(8, Math.floor(budgets.session_cards_cap_tokens / Math.max(1, draftCards.length)));
-  const scoredCards: L1FinalSessionCard[] = draftCards
+  // 1) session_cards (deduplicate by session_id deterministically before budget eviction)
+  const dedupCardsMap = new Map<string, L1SessionCardDraft>();
+  for (const c of draftCards) {
+    const prev = dedupCardsMap.get(c.session_id);
+    if (!prev || c.salience > prev.salience) dedupCardsMap.set(c.session_id, c);
+  }
+  const dedupCards = [...dedupCardsMap.values()];
+  const maxTokensPerCard = Math.max(8, Math.floor(budgets.session_cards_cap_tokens / Math.max(1, dedupCards.length)));
+  const scoredCards: L1FinalSessionCard[] = dedupCards
     .map(c => {
       const trimmedSummary = capWords(c.summary, Math.min(25, maxTokensPerCard));
       const tokens = estimateBlmTokens(`${c.session_id} ${c.date} ${c.channel} ${trimmedSummary}`);

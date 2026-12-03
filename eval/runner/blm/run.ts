@@ -18,12 +18,14 @@
  *     with frontier readers; strips PARTICLE_API_KEY in frontier runs), refuses suspended
  *     models and same-family judging, and attests preregistration on --counted runs.
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { budgetOptionsFrom } from '../budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, budgetOptionsFrom, ledgerStatus, verifyLedger } from '../budget-ledger.ts';
 import type { ScriptedModel } from '../cat40/loop.ts';
+import type { GbrainUnderTest } from '../gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from '../gbrain-version.ts';
+import { readRequestLog, startMeteringProxy, type MeteredProvider, type ProxyStats } from '../harness-metering-proxy.ts';
 import { productIdentity, sourceTreeIdentity } from '../receipt.ts';
 import {
   BENCHMARK_VERSION,
@@ -38,13 +40,15 @@ import { ledgerCaps, PaidArmRefusal, requirePaidArm, requireRs1Window, WindowRef
 import { attestPreregistration } from '../prereg.ts';
 import { AttemptReceipts } from '../systems/file-agent.ts';
 import { auditWorldCorpus, generateBlmWorld } from '../../generators/bitter-lesson-memory-gen.ts';
+import { createAnthropicL1Extractor, type L1BudgetPct, type L1BuildReceipt } from './l1-builder.ts';
 import { buildBlmManifest, isSmokeOnlyModel, isSuspendedModel, modelFamilyOf, validateBlmManifest } from './manifest.ts';
-import { scoreBlmAnswer, selectJudgeForReader, summarizeArmTelemetry } from './scorer.ts';
+import { buildBlmProxyEnv, withScopedProcessEnv } from './proxy-env.ts';
+import { scoreBlmAnswer, selectJudgeForReader, summarizeArmTelemetry, type BlmScoreResult } from './scorer.ts';
 import { checkBlmReadOnlySql, openBlmSqliteReadOnly, runBlmSql } from './sql-contract.ts';
-import { answerTrackAQuestion, buildTrackAWorldStores } from './track-a.ts';
-import { buildS7StaleCloneBrain, buildTrackBSystem } from './track-b.ts';
+import { answerTrackAQuestion, buildTrackAWorldStores, createVoyageEmbedder, type TrackAWorldStores } from './track-a.ts';
+import { buildS7StaleCloneBrain, buildTrackBSystem, type PopulationReceipt, type S7StaleCloneResult, type TrackBSystemHandle } from './track-b.ts';
 import { blmSessionSlug, canonicalStreamSha256 } from './codec.ts';
-import { BLM_ALL_ARMS, type BlmArmId, type BlmQuestion, type BlmWorld } from './types.ts';
+import { BLM_ALL_ARMS, BLM_TRACK_A_ARMS, type BlmArmId, type BlmQuestion, type BlmStratum, type BlmWorld } from './types.ts';
 
 export const CATEGORY = 'bitter-lesson-memory';
 
@@ -508,6 +512,545 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
   });
 }
 
+export interface RunBlmPaidOptions {
+  argv: readonly string[];
+  outputDir: string;
+  worldFile?: string;
+  world?: BlmWorld;
+  worldId?: string;
+  readers: readonly string[];
+  arms: readonly BlmArmId[];
+  stage0aPlan?: boolean;
+  includeS7Stale?: boolean;
+  strata?: readonly BlmStratum[];
+  maxQuestions?: number;
+  storeDir?: string;
+  reuseStores?: boolean;
+  l1WriterModel?: string;
+  l1BudgetPct?: L1BudgetPct;
+  f6ExtractCapUsd?: number;
+  verifyRoundTripSample?: number;
+  judgeOverride?: string;
+  counted?: boolean;
+  preregPath?: string;
+  env?: Record<string, string | undefined>;
+  upstreams?: Partial<Record<MeteredProvider, string>>;
+  /** Keyless stub-upstream tests only: allows compact sessionCount worlds when upstreams is set. */
+  allowCompactStubWorld?: boolean;
+  gbrain?: GbrainUnderTest;
+}
+
+export interface BlmPaidItemRecord {
+  question_id: string;
+  stratum: BlmStratum;
+  arm: BlmArmId | 'gbrain-f6-s7-stale';
+  reader: string;
+  outcome: string;
+  stop_reason: string;
+  error?: string;
+  turns: number;
+  physical_tool_calls: number;
+  evidence_tokens_delivered: number;
+  hit_evidence_cap: boolean;
+  deterministic_score: 0 | 1;
+  final_score: 0 | 1;
+  failure_class: string | null;
+  reason: string;
+  citation_precision: number | null;
+  citation_recall: number | null;
+  gold_mentioned: boolean;
+  sufficient_evidence_delivered: boolean;
+  latency_ms: number;
+  canonical_value: unknown;
+  abstained: boolean | null;
+  expected_answer: unknown;
+}
+
+export interface RunBlmPaidResult {
+  ok: boolean;
+  window_unit: string;
+  budget_run_id: string;
+  world_id: string;
+  world_sha256: string;
+  stream_sha256: string;
+  particle_only: boolean;
+  readers: string[];
+  arms: string[];
+  items: BlmPaidItemRecord[];
+  unforced_tool_activation_rate: number;
+  retrieval_items_total: number;
+  retrieval_items_with_tool_call: number;
+  http_400_count: number;
+  http_400_details: Array<{ provider: string; model: string | null; path: string; status: number; error: string | null }>;
+  wrap_up_triggers: number;
+  cache_read_requests: number;
+  total_provider_requests: number;
+  budget_exhausted: boolean;
+  budget_refusal: string | null;
+  l1_receipt: L1BuildReceipt | null;
+  gbrain_raw_receipt: PopulationReceipt | null;
+  gbrain_f6_receipt: PopulationReceipt | null;
+  s7_clone: {
+    early_session_count: number;
+    late_session_count: number;
+    early_facts_count: number;
+    stale_facts_count: number;
+    late_pages_searchable: boolean;
+    late_facts_extracted: number;
+    temporal_coverage: PopulationReceipt['temporal_coverage'];
+    entity_view_miss_count: number;
+  } | null;
+  by_arm_reader: Record<string, {
+    items: number;
+    scored: number;
+    accuracy: number;
+    activation_rate: number;
+    mean_turns: number;
+    mean_tool_calls: number;
+    mean_evidence_tokens: number;
+  }>;
+  proxy_stats: ProxyStats;
+  ledger_committed_usd: number | null;
+  ledger_verified: boolean;
+  summary_path: string;
+  items_path: string;
+  attempts_path: string;
+  proxy_log_path: string;
+}
+
+interface ScheduledCell {
+  arm: BlmArmId | 'gbrain-f6-s7-stale';
+  question: BlmQuestion;
+}
+
+/**
+ * Selects the compact Stage-0a Mechanical Canary schedule for one world (~15 loops per reader):
+ * proves every arm family (L2-sql, L2-hybrid, L1+L2-pointers, gbrain-raw, gbrain-f6,
+ * gbrain-f6-s7-stale, baseline-full-context) and key strata (S1, S2-zero, S3, S4-changed,
+ * S5, S7) end-to-end well inside the <$25 Stage-0 R139 cap.
+ */
+function buildStage0aSchedule(world: BlmWorld, requestedArms: readonly BlmArmId[], includeS7Stale: boolean): ScheduledCell[] {
+  const byStratum = (s: BlmStratum, pred?: (q: BlmQuestion) => boolean): BlmQuestion | undefined =>
+    world.questions.find(q => q.stratum === s && (!pred || pred(q)));
+  const qS1 = byStratum('S1');
+  const qS2Zero = byStratum('S2', q => q.s2_overlap_bucket === 'zero') ?? byStratum('S2');
+  const qS3 = byStratum('S3');
+  const qS4Changed = byStratum('S4', q => q.s4_changed === true) ?? byStratum('S4');
+  const qS5 = byStratum('S5');
+  const qS7 = byStratum('S7');
+  const armSet = new Set<string>(requestedArms);
+
+  const plan: Array<{ arm: BlmArmId | 'gbrain-f6-s7-stale'; question?: BlmQuestion }> = [
+    ...(armSet.has('L2-sql') ? [{ arm: 'L2-sql' as const, question: qS2Zero }] : []),
+    ...(armSet.has('L2-hybrid') ? [{ arm: 'L2-hybrid' as const, question: qS2Zero }] : []),
+    ...(armSet.has('L1-no-L2') ? [{ arm: 'L1-no-L2' as const, question: qS1 }] : []),
+    ...(armSet.has('L1+L2-pointers') ? [{ arm: 'L1+L2-pointers' as const, question: qS3 }] : []),
+    ...(armSet.has('L1+L2-full') ? [{ arm: 'L1+L2-full' as const, question: qS2Zero }] : []),
+    ...(armSet.has('gbrain-raw') ? [{ arm: 'gbrain-raw' as const, question: qS5 }] : []),
+    ...(armSet.has('gbrain-f6') ? [{ arm: 'gbrain-f6' as const, question: qS4Changed }, { arm: 'gbrain-f6' as const, question: qS7 }] : []),
+    ...(includeS7Stale && qS7 ? [{ arm: 'gbrain-f6-s7-stale' as const, question: qS7 }] : []),
+    ...(armSet.has('baseline-full-context') ? [{ arm: 'baseline-full-context' as const, question: qS1 }] : []),
+    ...(armSet.has('baseline-none') ? [{ arm: 'baseline-none' as const, question: qS1 }] : []),
+  ];
+  return plan.filter((x): x is ScheduledCell => x.question !== undefined);
+}
+
+/**
+ * Live paid (and stub-upstream test) runner for bitter-lesson-memory.
+ * Routes every single provider call (Voyage embeddings, Anthropic L1 extractor,
+ * gbrain Haiku F6 extractor, and all frontier/Particle reader loops) through
+ * MeteringProxy + BudgetRun with fail-closed URL containment and real-key scrubbing.
+ */
+export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidResult> {
+  const guard = enforceBlmPaidGuards({
+    argv: opts.argv,
+    readers: opts.readers,
+    arms: opts.arms,
+    judgeOverride: opts.judgeOverride,
+    counted: opts.counted,
+    preregPath: opts.preregPath,
+    env: opts.env,
+  });
+
+  const world: BlmWorld = opts.world
+    ? opts.world
+    : opts.worldFile
+      ? (JSON.parse(readFileSync(opts.worldFile, 'utf8')) as BlmWorld)
+      : generateBlmWorld({ worldId: opts.worldId ?? 'blm-dev01', split: 'dev' });
+
+  const audit = opts.allowCompactStubWorld && opts.upstreams
+    ? auditWorldCorpus(world, { allowCompactGeometry: true })
+    : auditWorldCorpus(world);
+  if (!audit.ok) {
+    throw new BlmGuardRefusal(
+      'WORLD_AUDIT_FAILED',
+      `world ${world.world_id} failed corpus audit before spend: ${audit.errors.slice(0, 5).join('; ')}`,
+      'fix or re-render the world corpus and re-verify auditWorldCorpus',
+    );
+  }
+
+  mkdirSync(opts.outputDir, { recursive: true });
+  const proxyLogPath = join(opts.outputDir, 'proxy-requests.jsonl');
+  const proxyBodiesDir = join(opts.outputDir, 'proxy-bodies');
+  const itemsPath = join(opts.outputDir, 'items.ndjson');
+  const attemptsPath = join(opts.outputDir, 'attempts.ndjson');
+  const summaryPath = join(opts.outputDir, 'summary.json');
+
+  const budgetOpts = budgetOptionsFrom(opts.argv, guard.sanitizedEnv);
+  const run = BudgetRun.join({ runId: guard.budgetRunId, ledgerPath: budgetOpts.ledgerPath });
+  const proxy = await startMeteringProxy({
+    run,
+    cellId: `${guard.window.unit}:${world.world_id}`,
+    requestLogPath: proxyLogPath,
+    bodiesDir: proxyBodiesDir,
+    labels: ['l1_builder', 'voyage_embed', 'gbrain_build', 'reader', 'judge'],
+    realKeys: guard.sanitizedEnv,
+    ...(opts.upstreams ? { upstreams: opts.upstreams } : {}),
+  });
+
+  const receipts = new AttemptReceipts(attemptsPath, `blm-${guard.window.unit}`);
+  const trackASet = new Set<string>(BLM_TRACK_A_ARMS);
+  const needsTrackA = opts.arms.some(a => trackASet.has(a));
+  const needsGbRaw = opts.arms.includes('gbrain-raw');
+  const needsGbF6 = opts.arms.includes('gbrain-f6');
+  const needsS7Stale = Boolean(opts.includeS7Stale);
+  const reuse = Boolean(opts.reuseStores);
+  const reuseOrResume = reuse || Boolean(opts.storeDir);
+  const baseStoreDir = opts.storeDir ?? join(opts.outputDir, 'stores', world.world_id);
+  mkdirSync(baseStoreDir, { recursive: true });
+
+  let stores: TrackAWorldStores | null = null;
+  let gbRaw: TrackBSystemHandle | null = null;
+  let gbF6: TrackBSystemHandle | null = null;
+  let s7Clone: S7StaleCloneResult | null = null;
+  const items: BlmPaidItemRecord[] = [];
+  const scoreResults: Array<{ arm: string; reader: string; score: BlmScoreResult }> = [];
+  let budgetExhausted = false;
+  let budgetRefusal: string | null = null;
+
+  try {
+    // 1. Build or reuse Track A stores (raw.db, Voyage voyage-4 raw_chunks, Opus 5.5 2-pass l1.db).
+    if (needsTrackA) {
+      console.error(`[blm-paid] Track A stores (${reuse ? 'reuse' : 'build'}) for ${world.world_id}...`);
+      const voyageEnv = buildBlmProxyEnv(proxy, 'voyage_embed');
+      const l1Env = buildBlmProxyEnv(proxy, 'l1_builder');
+      const docEmbedder = createVoyageEmbedder({
+        model: 'voyage-4',
+        env: voyageEnv,
+        providerProxy: proxy.url,
+        inputType: 'document',
+      });
+      const queryEmbedder = createVoyageEmbedder({
+        model: 'voyage-4',
+        env: voyageEnv,
+        providerProxy: proxy.url,
+        inputType: 'query',
+      });
+      const l1Writer = opts.l1WriterModel ?? 'anthropic:claude-opus-5-5';
+      const l1Extractor = createAnthropicL1Extractor({
+        model: l1Writer,
+        env: l1Env,
+        providerProxy: proxy.url,
+      });
+      stores = await withScopedProcessEnv({ ...voyageEnv, ...l1Env }, () =>
+        buildTrackAWorldStores({
+          world,
+          workDir: join(baseStoreDir, 'track-a'),
+          embedder: docEmbedder,
+          queryEmbedder,
+          l1BudgetPct: opts.l1BudgetPct ?? 5,
+          l1WriterModel: l1Writer,
+          l1Extractor,
+          paidMode: true,
+          reuseExisting: reuseOrResume,
+        }),
+      );
+    }
+
+    // 2. Build or reuse Track B stores (S7 clone first so gbrain-f6 seeds from earlyDb without double Haiku extraction).
+    console.error(`[blm-paid] Track B stores (${reuse ? 'reuse' : 'build/resume'}) for ${world.world_id} (proxy spent so far: $${proxy.stats().total.actual_usd.toFixed(4)})...`);
+    const gbrainBuildEnv = buildBlmProxyEnv(proxy, 'gbrain_build');
+    if (needsS7Stale || needsGbF6) {
+      if (needsS7Stale) {
+        s7Clone = await withScopedProcessEnv(gbrainBuildEnv, () =>
+          buildS7StaleCloneBrain({
+            world,
+            workDir: join(baseStoreDir, 's7-stale-clone'),
+            reuseExisting: reuseOrResume,
+            gbrain: opts.gbrain,
+            embed: 'real',
+            providerProxy: proxy.url,
+            env: gbrainBuildEnv,
+            extractCapUsd: opts.f6ExtractCapUsd ?? 3.0,
+          }),
+        );
+      }
+      if (needsGbF6) {
+        gbF6 = await withScopedProcessEnv(gbrainBuildEnv, () =>
+          buildTrackBSystem({
+            arm: 'gbrain-f6',
+            world,
+            workDir: join(baseStoreDir, 'gbrain-f6'),
+            embed: 'real',
+            paidMode: true,
+            reuseExisting: reuseOrResume,
+            seedFromEarlyDb: !reuse && s7Clone ? s7Clone.early_db_path : undefined,
+            gbrain: opts.gbrain,
+            providerProxy: proxy.url,
+            env: gbrainBuildEnv,
+            extractCapUsd: opts.f6ExtractCapUsd ?? 3.0,
+            verifyRoundTripSample: opts.verifyRoundTripSample ?? Math.min(30, world.sessions.length),
+            receipts,
+          }),
+        );
+      }
+    }
+    if (needsGbRaw) {
+      gbRaw = await withScopedProcessEnv(gbrainBuildEnv, () =>
+        buildTrackBSystem({
+          arm: 'gbrain-raw',
+          world,
+          workDir: join(baseStoreDir, 'gbrain-raw'),
+          embed: 'real',
+          paidMode: true,
+          reuseExisting: reuseOrResume,
+          gbrain: opts.gbrain,
+          providerProxy: proxy.url,
+          env: gbrainBuildEnv,
+          verifyRoundTripSample: opts.verifyRoundTripSample ?? Math.min(30, world.sessions.length),
+          receipts,
+        }),
+      );
+    }
+
+    // 3. Build execution schedule.
+    let schedule: ScheduledCell[];
+    if (opts.stage0aPlan) {
+      schedule = buildStage0aSchedule(world, opts.arms, needsS7Stale);
+    } else {
+      let qs = world.questions;
+      if (opts.strata?.length) {
+        const sSet = new Set(opts.strata);
+        qs = qs.filter(q => sSet.has(q.stratum));
+      }
+      if (opts.maxQuestions !== undefined && opts.maxQuestions > 0) {
+        qs = qs.slice(0, opts.maxQuestions);
+      }
+      schedule = [];
+      for (const arm of opts.arms) {
+        for (const q of qs) schedule.push({ arm, question: q });
+      }
+      if (needsS7Stale) {
+        for (const q of qs.filter(x => x.stratum === 'S7')) {
+          schedule.push({ arm: 'gbrain-f6-s7-stale', question: q });
+        }
+      }
+    }
+
+    // 4. Execute reader loops strictly through MeteringProxy with scrubbed process.env.
+    // Run all retrieval arms across every reader first, then baseline-full-context last so high-input baselines never starve retrieval checks.
+    const readerEnv = buildBlmProxyEnv(proxy, 'reader');
+    const retrievalSchedule = schedule.filter(c => c.arm !== 'baseline-full-context');
+    const fullContextSchedule = schedule.filter(c => c.arm === 'baseline-full-context');
+    const orderedPairs: Array<{ reader: string; cell: ScheduledCell }> = [];
+    for (const reader of opts.readers) {
+      for (const cell of retrievalSchedule) orderedPairs.push({ reader, cell });
+    }
+    for (const reader of opts.readers) {
+      for (const cell of fullContextSchedule) orderedPairs.push({ reader, cell });
+    }
+    outer: for (const { reader, cell } of orderedPairs) {
+        if (proxy.exhausted) {
+          budgetExhausted = true;
+          budgetRefusal = proxy.lastRefusal;
+          break outer;
+        }
+        try {
+          const ans = await withScopedProcessEnv(readerEnv, async () => {
+            if (cell.arm === 'gbrain-f6-s7-stale') {
+              if (!s7Clone) throw new Error('s7Clone not initialized');
+              return s7Clone.answerQuestion(cell.question, {
+                reader,
+                providerProxy: proxy.url,
+                env: readerEnv,
+                receipts,
+              });
+            }
+            if (cell.arm === 'gbrain-raw') {
+              if (!gbRaw) throw new Error('gbrain-raw not initialized');
+              // Ensure Track B uses the active reader proxy label env during answering.
+              (gbRaw.system as any).opts.env = readerEnv;
+              return gbRaw.answerQuestion(cell.question, { reader });
+            }
+            if (cell.arm === 'gbrain-f6') {
+              if (!gbF6) throw new Error('gbrain-f6 not initialized');
+              (gbF6.system as any).opts.env = readerEnv;
+              return gbF6.answerQuestion(cell.question, { reader });
+            }
+            if (!stores) throw new Error('Track A stores not initialized');
+            return answerTrackAQuestion({
+              armId: cell.arm,
+              stores,
+              question: cell.question,
+              reader,
+              providerProxy: proxy.url,
+              env: readerEnv,
+              receipts,
+            });
+          });
+          const sc = await scoreBlmAnswer(cell.question, ans);
+          scoreResults.push({ arm: cell.arm, reader, score: sc });
+          const rec: BlmPaidItemRecord = {
+            question_id: cell.question.question_id,
+            stratum: cell.question.stratum,
+            arm: cell.arm,
+            reader,
+            outcome: ans.outcome,
+            stop_reason: ans.stop_reason ?? 'unknown',
+            ...(ans.error ? { error: ans.error } : {}),
+            turns: ans.turns,
+            physical_tool_calls: sc.delivery.physical_tool_calls,
+            evidence_tokens_delivered: sc.delivery.evidence_tokens_delivered,
+            hit_evidence_cap: sc.delivery.hit_evidence_cap,
+            deterministic_score: sc.deterministic_score,
+            final_score: sc.final_score,
+            failure_class: sc.failure_class,
+            reason: sc.reason,
+            citation_precision: sc.citations.precision,
+            citation_recall: sc.citations.recall,
+            gold_mentioned: sc.delivery.gold_mentioned,
+            sufficient_evidence_delivered: sc.delivery.sufficient_evidence_delivered,
+            latency_ms: ans.latency_ms,
+            canonical_value: ans.blm_submission?.canonical_value ?? null,
+            abstained: ans.blm_submission?.abstained ?? null,
+            expected_answer: cell.question.canonical_answer,
+          };
+          items.push(rec);
+          appendFileSync(itemsPath, JSON.stringify(rec) + '\n');
+          console.error(`[blm-paid] [${items.length}/${opts.readers.length * schedule.length}] ${reader} | ${cell.arm} | ${cell.question.question_id} (${cell.question.stratum}): score=${sc.final_score} turns=${ans.turns} tools=${sc.delivery.physical_tool_calls} stop=${ans.stop_reason} spent=$${proxy.stats().total.actual_usd.toFixed(4)}`);
+        } catch (err) {
+          if (err instanceof BudgetExceededError || proxy.exhausted) {
+            budgetExhausted = true;
+            budgetRefusal = proxy.lastRefusal ?? (err as Error).message;
+            break outer;
+          }
+          throw err;
+        }
+    }
+  } finally {
+    gbRaw?.flushReceipt();
+    gbF6?.flushReceipt();
+    await gbRaw?.close();
+    await gbF6?.close();
+    await s7Clone?.close();
+    stores?.close();
+    await proxy.close();
+  }
+
+  const proxyStats = proxy.stats();
+  const logged = existsSync(proxyLogPath) ? readRequestLog(proxyLogPath, proxyBodiesDir) : [];
+  const http400s = logged
+    .filter(r => r.status === 400)
+    .map(r => ({ provider: r.provider, model: r.model, path: r.path, status: r.status, error: r.error }));
+
+  const attemptLines = existsSync(attemptsPath)
+    ? readFileSync(attemptsPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, any>)
+    : [];
+  const cacheReadReqs = attemptLines.filter(a => Number(a.usage?.cache_read ?? a.usage?.cache_read_tokens ?? 0) > 0).length;
+
+  const isRetrievalArm = (arm: string) => arm !== 'baseline-none' && arm !== 'baseline-full-context';
+  const retrievalItems = items.filter(i => isRetrievalArm(i.arm));
+  const retrievalActivated = retrievalItems.filter(i => i.physical_tool_calls >= 1);
+  const activationRate = retrievalItems.length > 0 ? retrievalActivated.length / retrievalItems.length : 1;
+  const wrapUpTriggers = items.filter(i => i.stop_reason === 'turn_cap' || (isRetrievalArm(i.arm) && i.turns > 40)).length;
+
+  const byArmReader: RunBlmPaidResult['by_arm_reader'] = {};
+  const groups = new Map<string, BlmPaidItemRecord[]>();
+  for (const it of items) {
+    const k = `${it.arm} | ${it.reader}`;
+    const arr = groups.get(k) ?? [];
+    arr.push(it);
+    groups.set(k, arr);
+  }
+  for (const [k, grp] of groups) {
+    const scored = grp.filter(g => g.outcome === 'scored').length;
+    const correct = grp.reduce((s, g) => s + g.final_score, 0);
+    const active = grp.filter(g => g.physical_tool_calls >= 1).length;
+    byArmReader[k] = {
+      items: grp.length,
+      scored,
+      accuracy: grp.length ? Number((correct / grp.length).toFixed(4)) : 0,
+      activation_rate: grp.length ? Number((active / grp.length).toFixed(4)) : 0,
+      mean_turns: grp.length ? Number((grp.reduce((s, g) => s + g.turns, 0) / grp.length).toFixed(2)) : 0,
+      mean_tool_calls: grp.length ? Number((grp.reduce((s, g) => s + g.physical_tool_calls, 0) / grp.length).toFixed(2)) : 0,
+      mean_evidence_tokens: grp.length ? Math.round(grp.reduce((s, g) => s + g.evidence_tokens_delivered, 0) / grp.length) : 0,
+    };
+  }
+
+  const st = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: guard.budgetRunId });
+  let ledgerOk = false;
+  try {
+    verifyLedger(budgetOpts.ledgerPath);
+    ledgerOk = true;
+  } catch {
+    ledgerOk = false;
+  }
+
+  const ok = !budgetExhausted
+    && http400s.length === 0
+    && activationRate >= 0.5
+    && ledgerOk
+    && items.length > 0;
+
+  const result: RunBlmPaidResult = {
+    ok,
+    window_unit: guard.window.unit,
+    budget_run_id: guard.budgetRunId,
+    world_id: world.world_id,
+    world_sha256: world.world_sha256,
+    stream_sha256: canonicalStreamSha256(world.sessions),
+    particle_only: guard.particleOnly,
+    readers: [...opts.readers],
+    arms: [...opts.arms, ...(needsS7Stale ? ['gbrain-f6-s7-stale'] : [])],
+    items,
+    unforced_tool_activation_rate: Number(activationRate.toFixed(4)),
+    retrieval_items_total: retrievalItems.length,
+    retrieval_items_with_tool_call: retrievalActivated.length,
+    http_400_count: http400s.length,
+    http_400_details: http400s,
+    wrap_up_triggers: wrapUpTriggers,
+    cache_read_requests: cacheReadReqs,
+    total_provider_requests: proxyStats.total.requests,
+    budget_exhausted: budgetExhausted,
+    budget_refusal: budgetRefusal,
+    l1_receipt: stores?.l1_receipt ?? null,
+    gbrain_raw_receipt: gbRaw?.populationReceipt ?? null,
+    gbrain_f6_receipt: gbF6?.populationReceipt ?? null,
+    s7_clone: s7Clone
+      ? {
+        early_session_count: s7Clone.early_session_count,
+        late_session_count: s7Clone.late_session_count,
+        early_facts_count: s7Clone.early_facts_count,
+        stale_facts_count: s7Clone.stale_facts_count,
+        late_pages_searchable: s7Clone.late_pages_searchable,
+        late_facts_extracted: s7Clone.late_facts_extracted,
+        temporal_coverage: s7Clone.temporal_coverage,
+        entity_view_miss_count: s7Clone.entityViewMisses.length,
+      }
+      : null,
+    by_arm_reader: byArmReader,
+    proxy_stats: proxyStats,
+    ledger_committed_usd: st.run?.committed_usd ?? null,
+    ledger_verified: ledgerOk,
+    summary_path: summaryPath,
+    items_path: itemsPath,
+    attempts_path: attemptsPath,
+    proxy_log_path: proxyLogPath,
+  };
+  writeFileSync(summaryPath, JSON.stringify(result, null, 2) + '\n');
+  return result;
+}
+
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const flag = (name: string): string | undefined => {
@@ -529,17 +1072,48 @@ if (import.meta.main) {
   // Paid invocation fails closed unless all paid, budget-ledger, window, and Particle isolation guards pass.
   try {
     const readers = (flag('--readers') ?? '').split(',').map(s => s.trim()).filter(Boolean);
-    const arms = ((flag('--arms') ?? 'L2-sql').split(',').map(s => s.trim()).filter(Boolean)) as BlmArmId[];
-    const guard = enforceBlmPaidGuards({
+    const stage0a = argv.includes('--stage0a');
+    const defaultArms: BlmArmId[] = stage0a
+      ? ['L2-sql', 'L2-hybrid', 'L1+L2-pointers', 'gbrain-raw', 'gbrain-f6', 'baseline-full-context']
+      : ['L2-sql'];
+    const arms = (flag('--arms')
+      ? flag('--arms')!.split(',').map(s => s.trim()).filter(Boolean)
+      : defaultArms) as BlmArmId[];
+    const strata = flag('--strata')
+      ? flag('--strata')!.split(',').map(s => s.trim()).filter(Boolean) as BlmStratum[]
+      : undefined;
+    const result = await runBlmPaid({
       argv,
+      outputDir: output,
+      worldFile: flag('--world-file') ? resolve(flag('--world-file')!) : undefined,
+      worldId: flag('--world-id') ?? 'blm-dev01',
       readers,
       arms,
+      stage0aPlan: stage0a,
+      includeS7Stale: argv.includes('--include-s7-stale') || stage0a,
+      strata,
+      maxQuestions: flag('--max-questions') ? Number(flag('--max-questions')) : undefined,
+      storeDir: flag('--store-dir') ? resolve(flag('--store-dir')!) : undefined,
+      reuseStores: argv.includes('--reuse-stores'),
+      l1WriterModel: flag('--l1-writer') ?? 'anthropic:claude-opus-5-5',
+      l1BudgetPct: (flag('--l1-budget-pct') ? Number(flag('--l1-budget-pct')) : 5) as L1BudgetPct,
+      f6ExtractCapUsd: flag('--f6-extract-cap-usd') ? Number(flag('--f6-extract-cap-usd')) : 3.0,
       judgeOverride: flag('--judge'),
       counted: argv.includes('--counted'),
       preregPath: flag('--prereg'),
     });
-    console.error(`[bitter-lesson-memory] Guards passed for budgetRunId=${guard.budgetRunId}, window=${guard.window.unit}; paid wave execution awaits Stage-0 window activation.`);
-    process.exit(0);
+    console.log(JSON.stringify({
+      ok: result.ok,
+      window: result.window_unit,
+      world_id: result.world_id,
+      items_completed: result.items.length,
+      http_400_count: result.http_400_count,
+      unforced_tool_activation_rate: result.unforced_tool_activation_rate,
+      budget_exhausted: result.budget_exhausted,
+      proxy_total_actual_usd: result.proxy_stats.total.actual_usd,
+      summary_path: result.summary_path,
+    }, null, 2));
+    process.exit(result.ok ? 0 : 1);
   } catch (error) {
     if (error instanceof BlmGuardRefusal) {
       console.error(`[bitter-lesson-memory] STOP ${error.code}: ${error.message}\n  fix: ${error.fix}`);

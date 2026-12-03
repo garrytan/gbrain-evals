@@ -16,7 +16,7 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { stripTranscriptQuoteBanner } from './evidence-meter.ts';
+import { stripTrailingGbrainNotice, stripTranscriptQuoteBanner } from './evidence-meter.ts';
 import {
   BLM_ASYNC_CHANNELS,
   BLM_ASYNC_SEGMENT_GAP_MINUTES,
@@ -121,6 +121,8 @@ export function renderBlmGbrainPage(session: BlmCanonicalSession): string {
  * transcript-quote.ts marker banner and dynamic outer backtick fence from
  * compiled_truth, timeline, and content fields.
  */
+export { stripTrailingGbrainNotice };
+
 export function unwrapRemoteGetPage(rawToolText: string): {
   slug: string;
   title: string;
@@ -129,7 +131,7 @@ export function unwrapRemoteGetPage(rawToolText: string): {
   timeline: string;
   content: string | null;
 } {
-  const parsed = JSON.parse(rawToolText) as Record<string, unknown>;
+  const parsed = JSON.parse(stripTrailingGbrainNotice(rawToolText)) as Record<string, unknown>;
   const compiled = typeof parsed.compiled_truth === 'string'
     ? stripTranscriptQuoteBanner(parsed.compiled_truth)
     : '';
@@ -386,7 +388,8 @@ export async function verifyGbrainRoundTrip(input: {
     if (remoteRes.isError) {
       errors.push(`remote get_page returned error: ${remoteRes.content.map(c => c.text ?? '').join(' ')}`);
     } else {
-      const rawText = remoteRes.content.filter(c => c.type === 'text').map(c => c.text ?? '').join('\n');
+      const textBlocks = remoteRes.content.filter(c => c.type === 'text').map(c => c.text ?? '');
+      const rawText = textBlocks.find(t => t.trim().startsWith('{')) ?? textBlocks.join('\n');
       const unwrapped = unwrapRemoteGetPage(rawText);
       remoteQuoted = unwrapped.quoted;
       if (remoteQuoted !== 'transcript') {

@@ -20,16 +20,18 @@
  *   - Math.max(8192, provider.output_floor) output tokens
  *   - Shared-prefix-only prompt_cache_key (excluding per-question user text).
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BudgetExceededError } from '../budget-ledger.ts';
 import { effectiveMaxOutputTokens, type Arm, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
 import { hashEmbed } from '../memory-qa/run-systems.ts';
-import { AttemptReceipts, answerWithArm, FILE_AGENT_EFFORT, type AgentAnswer, type AnswerOptions } from '../systems/file-agent.ts';
+import { AttemptReceipts, answerWithArm, FILE_AGENT_EFFORT, proxiedFetch, type AgentAnswer, type AnswerOptions } from '../systems/file-agent.ts';
+import { assertUnderProxy, containedProxiedFetch } from '../systems/gbrain-agent.ts';
 import type { PublicQuestion } from '../systems/types.ts';
 import { buildRawSqliteDb, canonicalStreamSha256, renderFullContextArchive } from './codec.ts';
 import { createMeteredArm, estimateBlmTokens, truncateToEvidenceBudget } from './evidence-meter.ts';
-import { buildL1Database, type L1BudgetPct, type L1BuildReceipt, type L1WindowExtractor } from './l1-builder.ts';
+import { buildL1Database, scriptedL1Extractor, type L1BudgetPct, type L1BuildReceipt, type L1WindowExtractor } from './l1-builder.ts';
 import { formatBlmSqlResult, openBlmSqliteReadOnly, runBlmSql } from './sql-contract.ts';
 import {
   BLM_BASELINE_MAX_TURNS,
@@ -49,6 +51,88 @@ export type BlmEmbedder = (texts: readonly string[]) => Promise<number[][]>;
 
 /** Default deterministic keyless embedder (hash vectors, zero network calls). */
 export const keylessHashEmbedder: BlmEmbedder = async texts => texts.map(t => hashEmbed(t, 256));
+
+export interface VoyageEmbedderOptions {
+  model?: string;
+  env?: Record<string, string | undefined>;
+  providerProxy?: string | null;
+  fetchImpl?: typeof fetch;
+  batchSize?: number;
+  inputType?: 'document' | 'query';
+  maxRetries?: number;
+}
+
+/**
+ * Live Voyage dense embedder (default voyage-4, matching gbrain v0.60.797.0).
+ * Routes strictly through VOYAGE_BASE_URL + containedProxiedFetch when providerProxy is set
+ * and stops immediately on HTTP 402 budget refusals.
+ */
+export function createVoyageEmbedder(opts: VoyageEmbedderOptions = {}): BlmEmbedder {
+  const model = (opts.model ?? 'voyage-4').replace(/^voyage:/, '');
+  const srcEnv = opts.env ?? process.env;
+  const batchSize = Math.max(1, Math.min(128, opts.batchSize ?? 64));
+  const maxRetries = opts.maxRetries ?? 3;
+  const rawBase = srcEnv.VOYAGE_BASE_URL?.trim()?.replace(/\/+$/, '');
+  const apiKey = srcEnv.VOYAGE_API_KEY ?? srcEnv.SHOOTOUT_CELL_TOKEN ?? '';
+  if (!apiKey) {
+    throw new Error('createVoyageEmbedder requires VOYAGE_API_KEY (or proxy token) in env');
+  }
+  const baseUrl = opts.providerProxy
+    ? (rawBase ? assertUnderProxy(rawBase, opts.providerProxy, 'VOYAGE_BASE_URL') : `${opts.providerProxy.replace(/\/+$/, '')}/voyage/v1`)
+    : (rawBase || 'https://api.voyageai.com/v1');
+  const fetcher = opts.providerProxy
+    ? containedProxiedFetch(opts.providerProxy, srcEnv, opts.fetchImpl)
+    : (opts.fetchImpl ?? globalThis.fetch);
+
+  return async texts => {
+    if (!texts.length) return [];
+    const all: number[][] = [];
+    for (let i = 0; i < texts.length; i += batchSize) {
+      const batch = texts.slice(i, i + batchSize);
+      let done = false;
+      let lastErr: Error | null = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const res = await fetcher(`${baseUrl}/embeddings`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            input: batch,
+            ...(opts.inputType ? { input_type: opts.inputType } : {}),
+          }),
+        });
+        const rawText = await res.text();
+        if (res.status === 402 || rawText.includes('mpw_budget_refused')) {
+          throw new BudgetExceededError(`budget: Voyage embedder refused (HTTP ${res.status}): ${rawText.slice(0, 400)}`);
+        }
+        if (res.status === 429 || res.status >= 500) {
+          lastErr = new Error(`Voyage embedder transient HTTP ${res.status}: ${rawText.slice(0, 300)}`);
+          if (attempt < maxRetries) {
+            await Bun.sleep(Math.min(10_000, 500 * 2 ** attempt));
+            continue;
+          }
+          throw lastErr;
+        }
+        if (!res.ok) {
+          throw new Error(`Voyage embedder failed (HTTP ${res.status}): ${rawText.slice(0, 400)}`);
+        }
+        const parsed = JSON.parse(rawText) as { data?: Array<{ index: number; embedding: number[] }> };
+        const items = [...(parsed.data ?? [])].sort((a, b) => a.index - b.index);
+        if (items.length !== batch.length) {
+          throw new Error(`Voyage embedder returned ${items.length} vectors for batch of ${batch.length}`);
+        }
+        for (const item of items) all.push(item.embedding);
+        done = true;
+        break;
+      }
+      if (!done) throw lastErr ?? new Error('Voyage embedder exhausted retries');
+    }
+    return all;
+  };
+}
 
 export interface RawChunk {
   chunk_id: string;
@@ -291,29 +375,88 @@ export interface BuildTrackAStoresOptions {
   world: BlmWorld;
   workDir?: string;
   embedder?: BlmEmbedder;
+  /** Optional separate embedder for live search queries (for example input_type='query' when reusing prebuilt chunks). */
+  queryEmbedder?: BlmEmbedder;
   l1BudgetPct?: L1BudgetPct;
   l1Extractor?: L1WindowExtractor;
   l1WriterModel?: string;
+  /** When true, refuses keylessHashEmbedder and scriptedL1Extractor unless reusing immutable prebuilt stores. */
+  paidMode?: boolean;
+  /** When true and workDir already holds matching immutable raw.db, l1.db, raw_chunks.json, and l1-build-receipt.json, reuse them directly. */
+  reuseExisting?: boolean;
   /** When true (S7 stale-view protocol), L1 extracts ONLY phase='early' sessions while raw.db + raw_chunks hold all 100%. */
   l1StaleEarlyOnly?: boolean;
 }
 
-/** Builds the physically isolated Track A stores (raw.db, raw_chunks, l1.db) over one canonical world stream. */
+/** Builds or reuses the physically isolated Track A stores (raw.db, raw_chunks, l1.db) over one canonical world stream. */
 export async function buildTrackAWorldStores(opts: BuildTrackAStoresOptions): Promise<TrackAWorldStores> {
   const owned = !opts.workDir;
   const workDir = opts.workDir ?? mkdtempSync(join(tmpdir(), `blm-track-a-${opts.world.world_id}-`));
+  mkdirSync(workDir, { recursive: true });
   const rawDbPath = join(workDir, 'raw.db');
   const l1DbPath = join(workDir, 'l1.db');
   const receiptPath = join(workDir, 'l1-build-receipt.json');
+  const chunksPath = join(workDir, 'raw_chunks.json');
+  const shaPath = join(workDir, 'stream.sha256');
+  const expectedSha = canonicalStreamSha256(opts.world.sessions);
+  const fullContextText = renderFullContextArchive(opts.world.sessions);
+
+  const queryEmbedder = opts.queryEmbedder ?? opts.embedder ?? keylessHashEmbedder;
+  if (opts.paidMode && queryEmbedder === keylessHashEmbedder) {
+    throw new Error('buildTrackAWorldStores(paidMode=true) refuses keylessHashEmbedder; pass createVoyageEmbedder');
+  }
+
+  if (
+    opts.reuseExisting
+    && existsSync(rawDbPath)
+    && existsSync(l1DbPath)
+    && existsSync(receiptPath)
+    && existsSync(chunksPath)
+    && existsSync(shaPath)
+    && readFileSync(shaPath, 'utf8').trim() === expectedSha
+  ) {
+    const rawChunks = JSON.parse(readFileSync(chunksPath, 'utf8')) as RawChunk[];
+    const l1Receipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as L1BuildReceipt;
+    return {
+      world_id: opts.world.world_id,
+      work_dir: workDir,
+      raw_db_path: rawDbPath,
+      l1_db_path: l1DbPath,
+      stream_sha256: expectedSha,
+      raw_chunks: rawChunks,
+      l1_receipt: l1Receipt,
+      full_context_text: fullContextText,
+      embedder: queryEmbedder,
+      close: () => {
+        if (owned) rmSync(workDir, { recursive: true, force: true });
+      },
+    };
+  }
+
   const embedder = opts.embedder ?? keylessHashEmbedder;
+  if (opts.paidMode && embedder === keylessHashEmbedder) {
+    throw new Error('buildTrackAWorldStores(paidMode=true) refuses keylessHashEmbedder; pass createVoyageEmbedder');
+  }
 
   const builtRaw = buildRawSqliteDb(rawDbPath, opts.world.sessions);
-  const rawChunks = await buildRawChunks(opts.world.sessions, embedder, 400);
+  let rawChunks: RawChunk[];
+  if (opts.workDir && existsSync(chunksPath) && existsSync(shaPath) && readFileSync(shaPath, 'utf8').trim() === expectedSha) {
+    rawChunks = JSON.parse(readFileSync(chunksPath, 'utf8')) as RawChunk[];
+  } else {
+    rawChunks = await buildRawChunks(opts.world.sessions, embedder, 400);
+    if (opts.workDir) {
+      writeFileSync(chunksPath, JSON.stringify(rawChunks));
+      writeFileSync(shaPath, `${builtRaw.streamSha256}\n`);
+    }
+  }
 
   const l1Sessions = opts.l1StaleEarlyOnly
     ? opts.world.sessions.filter(s => s.phase === 'early')
     : opts.world.sessions;
   const writerModel = opts.l1WriterModel ?? 'scripted:deterministic-l1';
+  if (opts.paidMode && (!opts.l1Extractor || opts.l1Extractor === scriptedL1Extractor)) {
+    throw new Error('buildTrackAWorldStores(paidMode=true) refuses scriptedL1Extractor; pass createAnthropicL1Extractor');
+  }
   if (!opts.l1Extractor && !writerModel.startsWith('scripted:') && !writerModel.startsWith('fake:')) {
     throw new Error(`buildTrackAWorldStores refused silent scripted L1 fallback for non-scripted writer ${writerModel}; pass an explicit l1Extractor`);
   }
@@ -325,10 +468,14 @@ export async function buildTrackAWorldStores(opts: BuildTrackAStoresOptions): Pr
     rawTokensOverride: opts.world.total_tokens_est,
     writerModel,
     extractor: opts.l1Extractor,
+    paidMode: opts.paidMode,
     postHocQuestions: opts.world.questions,
   });
 
-  const fullContextText = renderFullContextArchive(opts.world.sessions);
+  if (opts.workDir) {
+    writeFileSync(chunksPath, JSON.stringify(rawChunks));
+    writeFileSync(shaPath, `${builtRaw.streamSha256}\n`);
+  }
 
   return {
     world_id: opts.world.world_id,
@@ -339,7 +486,7 @@ export async function buildTrackAWorldStores(opts: BuildTrackAStoresOptions): Pr
     raw_chunks: rawChunks,
     l1_receipt: builtL1.receipt,
     full_context_text: fullContextText,
-    embedder,
+    embedder: queryEmbedder,
     close: () => {
       if (owned) rmSync(workDir, { recursive: true, force: true });
     },
@@ -355,7 +502,7 @@ export function trackASystemPrompt(
   const sharedRules = [
     'You answer factual questions about a multi-channel archive of past work conversations (chat, email, meetings, and tickets).',
     'When finished, call submit_answer exactly once with canonical_value, abstained, answer_prose, and cited_sessions.',
-    'If the archive genuinely does not contain the answer, set abstained=true and canonical_value=null. Never guess or invent facts.',
+    'If the archive genuinely does not contain the answer, set abstained=true and omit canonical_value (or pass an empty string). Never guess or invent facts.',
     `Evidence budget: you may inspect at most ${evidenceCapTokens.toLocaleString('en-US')} normalized content tokens across all tool calls.`,
   ];
 
@@ -656,6 +803,8 @@ export interface RunTrackAQuestionOptions {
   effort?: string;
   evidenceCapTokens?: number;
   maxTurns?: number;
+  providerProxy?: string | null;
+  env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   scripted?: ScriptedModel;
   receipts: AttemptReceipts;
@@ -677,13 +826,17 @@ export async function answerTrackAQuestion(opts: RunTrackAQuestionOptions): Prom
   };
   const bareModel = opts.reader.includes(':') ? opts.reader.slice(opts.reader.indexOf(':') + 1) : opts.reader;
   const maxOutputTokens = opts.scripted ? undefined : effectiveMaxOutputTokens(bareModel);
+  const srcEnv = opts.env ?? process.env;
+  const resolvedFetch = opts.providerProxy
+    ? containedProxiedFetch(opts.providerProxy, srcEnv, opts.fetchImpl)
+    : (opts.fetchImpl ?? proxiedFetch(srcEnv));
 
   return answerWithArm(opts.stores.world_id, q, answerOpts, {
     arm: metered.arm,
     system,
     maxTurns,
     effort: opts.effort ?? FILE_AGENT_EFFORT,
-    fetchImpl: opts.fetchImpl ?? globalThis.fetch,
+    fetchImpl: resolvedFetch,
     scripted: opts.scripted,
     receipts: opts.receipts,
     submitTool: BLM_SUBMIT_TOOL,
