@@ -1,0 +1,13 @@
+{
+  "about": "Rust backups made by older gbrain builds, for eval/runner/rust-swap-checks.ts older-format-restore. Copied byte for byte from gbrain commit 0bdfa73d5ff3f51c2653b7365406d87aea0f7cea (test/fixtures/goldens/rust-older-format-backup/), which built them with bun scripts/rust/build-older-format-backup-fixture.ts. The brain holds invented pages only (notes/a, title Alpha note, body with the word zebra).",
+  "archives": [
+    {
+      "file": "format-7.gbrain-backup",
+      "engine_format_version": 7,
+      "schema_version": 347,
+      "made_by": "gbrain 0.60.791.0, engine_build e22c087d8b4fb39e3b6bf631d8b0018ba2406d4f8470eb94d1b80204a3ad16ea",
+      "size": 66597,
+      "sha256": "15c1391cdd6b0215e50ae80c0098fb9cd5e3bcd4240f4b5a3469ed0fee40ab6e"
+    }
+  ]
+}
