@@ -20,7 +20,6 @@
  * Retry-After (capped at 120 s), and an empty Particle balance (HTTP 402) stops the run as a budget stop.
  */
 import { createHash } from 'node:crypto';
-import { CLAUDE5_THINKING_FLOOR } from '../anthropic-request.ts';
 import { CHAT_PRICE_OVERRIDES, responseUsd } from '../budget-ledger.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
 import { COMPAT_PROVIDERS, assertMetered, classifyCompatError, compatError, compatMayHaveBilled, compatModelRow, compatRequest, parseCompatResponse, type CompatMessage, type CompatToolCall } from '../providers/openai-compatible.ts';
@@ -223,7 +222,7 @@ export function effectiveMaxOutputTokens(model: string, requested?: number): num
     const floor = compatModelRow(p, model)?.row.output_floor ?? 16_000;
     return Math.max(base, floor);
   }
-  if (p === 'anthropic') return Math.max(base, CLAUDE5_THINKING_FLOOR);
+  if (p === 'anthropic') return Math.max(base, 4096);
   return base;
 }
 
