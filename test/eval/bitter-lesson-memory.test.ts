@@ -331,6 +331,7 @@ describe('3. Canonical dual-store codec and killable read-only SQLite child', ()
     const elapsed = Date.now() - t0;
     expect(killed.ok).toBe(false);
     if (!killed.ok) expect(killed.timed_out).toBe(true);
+    // gstack-timing-ok: verifies SIGKILL terminates a runaway recursive CTE well inside the 3s kill contract
     expect(elapsed).toBeLessThan(3_000);
   });
 });
@@ -498,8 +499,8 @@ describe('5. Shared harness extensions (cache key, symmetric wrap-up, max output
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
     };
-    process.env.OPENAI_API_KEY = 'sk-keyless-wire-test';
-    process.env.ANTHROPIC_API_KEY = 'sk-ant-keyless-wire-test';
+    process.env.OPENAI_API_KEY = 'dummy';
+    process.env.ANTHROPIC_API_KEY = 'dummy';
     try {
       const oaiBodies: Array<Record<string, unknown>> = [];
       let oaiStep = 0;
