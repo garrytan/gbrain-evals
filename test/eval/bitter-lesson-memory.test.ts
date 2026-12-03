@@ -19,7 +19,7 @@
  *  11. Empirical power simulation (G=24, G=36, C4 G=12) + cross-check against eval/runner/stats/paired.ts.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -44,7 +44,7 @@ import {
   TRUNCATION_MARKER,
   truncateToEvidenceBudget,
 } from '../../eval/runner/blm/evidence-meter.ts';
-import { buildL1Database, computeL1Budgets } from '../../eval/runner/blm/l1-builder.ts';
+import { buildL1Database, computeL1Budgets, createAnthropicL1Extractor } from '../../eval/runner/blm/l1-builder.ts';
 import {
   BLM_C4_READERS_DEFAULT,
   BLM_C4_READERS_WITH_SONNET,
@@ -68,7 +68,7 @@ import {
   summarizeArmTelemetry,
 } from '../../eval/runner/blm/scorer.ts';
 import { checkBlmReadOnlySql, runBlmSql } from '../../eval/runner/blm/sql-contract.ts';
-import { answerTrackAQuestion, buildTrackAWorldStores, createVoyageEmbedder } from '../../eval/runner/blm/track-a.ts';
+import { answerTrackAQuestion, buildTrackAWorldStores, createVoyageEmbedder, createVoyageReranker } from '../../eval/runner/blm/track-a.ts';
 import { startStubUpstream } from '../../eval/runner/stub-upstream.ts';
 import {
   BLM_GBRAIN_F6_TOOLS,
@@ -77,6 +77,8 @@ import {
   buildTrackBSystem,
 } from '../../eval/runner/blm/track-b.ts';
 import {
+  assertPathContained,
+  assertSafeWorldId,
   BLM_ALL_ARMS,
   BLM_BASELINE_MAX_TURNS,
   BLM_C5A_STRATA,
@@ -87,7 +89,7 @@ import {
   type BlmQuestion,
   type BlmWorld,
 } from '../../eval/runner/blm/types.ts';
-import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, CHAT_PRICE_OVERRIDES, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
 import {
   effectiveMaxOutputTokens,
   runAgent,
@@ -1666,6 +1668,377 @@ describe('12. Live paid MeteringProxy / Voyage / Opus-L1 / S7-clone keyless stub
       expect(res3.items).toHaveLength(1);
       expect(stub.requests.length).toBe(reqsBeforeResume);
       expect(readFileSync(res3.items_path, 'utf8').trim().split('\n')).toHaveLength(1);
+    } finally {
+      await stub.close();
+      globalThis.fetch = prevTestFetch;
+    }
+  }, { timeout: 60_000 });
+});
+describe('13. Step-11 voice audit regressions (17 findings)', () => {
+  test('openai:gpt-6.1-terra pricing is registered in CHAT_PRICE_OVERRIDES for C4 ladder billing', () => {
+    const terra = CHAT_PRICE_OVERRIDES['openai:gpt-6.1-terra'];
+    expect(terra).toBeDefined();
+    expect(terra!.input).toBe(1.0);
+    expect(terra!.output).toBe(5.0);
+    expect(terra!.cache_read).toBe(0.05);
+  });
+
+  test('assertSafeWorldId and assertPathContained reject traversal across generator and Track A/B entrypoints', async () => {
+    for (const bad of ['../escape', 'foo/bar', 'a\\b', '..\\etc', '/abs', 'bad id', '']) {
+      expect(() => assertSafeWorldId(bad)).toThrow(/invalid world_id/i);
+    }
+    expect(() => generateBlmWorld({ worldId: '../escape', split: 'dev', sessionCount: 10 })).toThrow(/invalid world_id/i);
+    expect(() => assertPathContained('/tmp/base', '/tmp/other')).toThrow(/outside parent directory/i);
+    expect(assertPathContained('/tmp/base', '/tmp/base/blm-w01')).toBe('/tmp/base/blm-w01');
+
+    const badWorld = { ...generateBlmWorld({ worldId: 'blm-safe1', split: 'dev', sessionCount: 10, targetTokensPerSession: 120 }), world_id: '../evil' };
+    await expect(buildTrackAWorldStores({ world: badWorld })).rejects.toThrow(/invalid world_id/i);
+    await expect(buildTrackBSystem({ arm: 'gbrain-raw', world: badWorld, embed: 'hash' })).rejects.toThrow(/invalid world_id/i);
+    await expect(buildS7StaleCloneBrain({ world: badWorld, embed: 'hash' })).rejects.toThrow(/invalid world_id/i);
+  });
+
+  test('all live network helpers fail closed without providerProxy or explicit test fetchImpl', async () => {
+    const compact = generateBlmWorld({ worldId: 'blm-fc02', split: 'dev', sessionCount: 10, targetTokensPerSession: 120 });
+    expect(() => createVoyageEmbedder({ env: { VOYAGE_API_KEY: 'dummy' } })).toThrow(/requires providerProxy/i);
+    expect(() => createVoyageReranker({ env: { VOYAGE_API_KEY: 'dummy' } })).toThrow(/requires providerProxy/i);
+    expect(() => createAnthropicL1Extractor({ env: { ANTHROPIC_API_KEY: 'dummy' } })).toThrow(/requires providerProxy/i);
+    await expect(buildS7StaleCloneBrain({ world: compact, embed: 'real' })).rejects.toThrow(/requires providerProxy/i);
+
+    const fcReceipts = new AttemptReceipts(join(tmpRoot, 'fc02-receipts.ndjson'), 'blm-fc02');
+    const stores = await buildTrackAWorldStores({ world: compact, workDir: join(tmpRoot, 'fc02-a'), needEmbeddings: false, needL1: false });
+    await expect(answerTrackAQuestion({
+      armId: 'L2-sql',
+      stores,
+      question: compact.questions[0]!,
+      reader: 'anthropic:claude-opus-5-5',
+      env: { ANTHROPIC_API_KEY: 'dummy' },
+      receipts: fcReceipts,
+    })).rejects.toThrow(/requires providerProxy/i);
+    stores.close();
+  });
+
+  test('createVoyageReranker reorders L2-hybrid RRF candidates and throws BudgetExceededError on HTTP 402', async () => {
+    const compact = generateBlmWorld({ worldId: 'blm-rr01', split: 'dev', sessionCount: 12, targetTokensPerSession: 150 });
+    let rerankCalls = 0;
+    const reranker = createVoyageReranker({
+      env: { VOYAGE_API_KEY: 'dummy' },
+      fetchImpl: Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        rerankCalls++;
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { documents: string[]; top_k: number };
+        const reversed = parsed.documents.map((_, i) => ({ index: parsed.documents.length - 1 - i, relevance_score: 1 - i * 0.01 })).slice(0, parsed.top_k);
+        return new Response(JSON.stringify({ data: reversed }), { status: 200 });
+      }, { preconnect: () => {} }) as typeof fetch,
+    });
+    const stores = await buildTrackAWorldStores({
+      world: compact,
+      workDir: join(tmpRoot, 'rr01-a'),
+      reranker,
+    });
+    const rrReceipts = new AttemptReceipts(join(tmpRoot, 'rr01-receipts.ndjson'), 'blm-rr01');
+    const q = compact.questions[0]!;
+    await answerTrackAQuestion({
+      armId: 'L2-hybrid',
+      stores,
+      question: q,
+      reader: 'fake:scripted',
+      receipts: rrReceipts,
+      scripted: history => history.length === 0
+        ? { name: 'semantic_search', args: { query: q.primary_entity ?? 'status', limit: 3 } }
+        : { name: 'submit_answer', args: { canonical_value: q.canonical_answer, abstained: false, answer_prose: String(q.canonical_answer), cited_sessions: q.gold_sessions } },
+    });
+    expect(rerankCalls).toBe(1);
+    stores.close();
+
+    const budget402Reranker = createVoyageReranker({
+      env: { VOYAGE_API_KEY: 'dummy' },
+      fetchImpl: Object.assign(async () => new Response('{"error":"mpw_budget_refused"}', { status: 402 }), { preconnect: () => {} }) as typeof fetch,
+    });
+    await expect(budget402Reranker('q', ['a', 'b'], 1)).rejects.toThrow(BudgetExceededError);
+  });
+
+  test('Track A build-meta.json rejects mismatched l1BudgetPct reuse and supports lazy embed/L1 builds', async () => {
+    const compact = generateBlmWorld({ worldId: 'blm-meta1', split: 'dev', sessionCount: 12, targetTokensPerSession: 150 });
+    const dir = join(tmpRoot, 'meta1-store');
+    const lazy = await buildTrackAWorldStores({ world: compact, workDir: dir, needEmbeddings: false, needL1: false });
+    expect(lazy.raw_chunks).toHaveLength(0);
+    expect(lazy.l1_receipt).toBeNull();
+    expect(existsSync(join(dir, 'build-meta.json'))).toBe(true);
+
+    const b5 = await buildTrackAWorldStores({ world: compact, workDir: dir, l1BudgetPct: 5, reuseExisting: true });
+    expect(b5.l1_receipt?.budget_pct).toBe(5);
+    const b2 = await buildTrackAWorldStores({ world: compact, workDir: dir, l1BudgetPct: 2, reuseExisting: true });
+    expect(b2.l1_receipt?.budget_pct).toBe(2);
+    expect(b2.l1_receipt!.realized.total_tokens).toBeLessThanOrEqual(b2.l1_receipt!.budgets.total_cap_tokens);
+  });
+
+  test('S3 generator injects >= 3 competing distractor sessions per attribute phrase to block 1-hop shortcuts', () => {
+    const compact = generateBlmWorld({ worldId: 'blm-s3c1', split: 'dev', sessionCount: 30, targetTokensPerSession: 180 });
+    const audit = auditWorldCorpus(compact, { allowCompactGeometry: true });
+    expect(audit.ok).toBe(true);
+    for (const s3q of compact.questions.filter(q => q.stratum === 'S3')) {
+      const m = /^What is the (.+?) for /.exec(s3q.prompt);
+      expect(m).not.toBeNull();
+      const phrase = m![1]!.toLowerCase();
+      const competing = compact.sessions.filter(
+        s => !s3q.gold_sessions.includes(s.session_id) && s.turns.some(t => t.text.toLowerCase().includes(phrase)),
+      ).length;
+      expect(competing).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  test('S4 allows explaining old->new transition in prose while blocking stale-only contradiction; S8 removes substring bypass', async () => {
+    const compact = generateBlmWorld({ worldId: 'blm-s4s8', split: 'dev', sessionCount: 30, targetTokensPerSession: 180 });
+    const qS4 = compact.questions.find(q => q.stratum === 'S4' && q.s4_changed)!;
+    const explainAns = makeAnswer({
+      text: String(qS4.canonical_answer),
+      blm_submission: {
+        canonical_value: qS4.canonical_answer,
+        abstained: false,
+        answer_prose: 'Updated from ' + String(qS4.stale_values![0]) + ' to ' + String(qS4.canonical_answer) + '.',
+        cited_sessions: qS4.gold_sessions,
+      },
+    });
+    const scExplain = await scoreBlmAnswer(qS4, explainAns);
+    expect(scExplain.deterministic_hard_fail).toBe(false);
+    expect(scExplain.final_score).toBe(1);
+
+    const qS8: BlmQuestion = {
+      ...compact.questions.find(q => q.stratum === 'S8')!,
+      answer_kind: 'free_text',
+      canonical_answer: 'yes',
+      acceptable_aliases: [],
+    };
+    const verboseWrong = makeAnswer({
+      text: 'yes or no, actually maybe not',
+      blm_submission: {
+        canonical_value: 'yes or no, actually maybe not',
+        abstained: false,
+        answer_prose: 'yes or no, actually maybe not',
+        cited_sessions: qS8.gold_sessions,
+      },
+    });
+    const scS8 = await scoreBlmAnswer(qS8, verboseWrong);
+    expect(scS8.deterministic_score).toBe(0);
+    expect(scS8.judge_eligible).toBe(true);
+  });
+
+  test('L1 Pass-1 checkpoint invalidates on changed session text and post_hoc_gold_survival requires exact entity-scoped value match', async () => {
+    const compact = generateBlmWorld({ worldId: 'blm-l1ck', split: 'dev', sessionCount: 6, targetTokensPerSession: 120 });
+    const ckDir = join(tmpRoot, 'l1-ck');
+    let extractCalls = 0;
+    const ext = async ({ sessions }: { sessions: readonly BlmWorld['sessions'][number][] }) => {
+      extractCalls++;
+      return {
+        session_cards: sessions.map(s => ({ session_id: s.session_id, date: s.date, channel: s.channel, summary: s.title, salience: 2 })),
+        entities: [{ canonical_name: 'Other Org', aliases: [], kind: 'org', salience: 3, last_seen: '2026-10-01T00:00:00Z' }],
+        claims: [{ entity_ref: 'Other Org', predicate: 'note', value: 'a', valid_from: '2026-10-01T00:00:00Z', session_id: sessions[0]!.session_id, seq: 1, salience: 3 }],
+      };
+    };
+    const res1 = await buildL1Database({
+      dbPath: join(ckDir, 'l1.db'),
+      sessions: compact.sessions,
+      rawTokensOverride: 20_000,
+      writerModel: 'anthropic:claude-opus-5-5',
+      extractor: ext,
+      paidMode: true,
+      postHocQuestions: compact.questions,
+    });
+    const callsAfterFirst = extractCalls;
+    expect(callsAfterFirst).toBe(2);
+    expect(res1.receipt.post_hoc_gold_survival!.gold_answers_in_claims).toBe(0);
+
+    // Identical sessions reuse Pass-1 checkpoint with 0 extra extractor calls.
+    await buildL1Database({
+      dbPath: join(ckDir, 'l1-same.db'),
+      sessions: compact.sessions,
+      rawTokensOverride: 20_000,
+      writerModel: 'anthropic:claude-opus-5-5',
+      extractor: ext,
+      paidMode: true,
+    });
+    expect(extractCalls).toBe(callsAfterFirst);
+
+    // Mutated turn text with identical session_ids MUST invalidate Pass-1 checkpoint and re-extract.
+    const mutated = compact.sessions.map((s, idx) => idx === 0
+      ? { ...s, turns: s.turns.map((t, ti) => ti === 0 ? { ...t, text: t.text + ' [mutated]' } : t) }
+      : s);
+    await buildL1Database({
+      dbPath: join(ckDir, 'l1-mut.db'),
+      sessions: mutated,
+      rawTokensOverride: 20_000,
+      writerModel: 'anthropic:claude-opus-5-5',
+      extractor: ext,
+      paidMode: true,
+    });
+    expect(extractCalls).toBeGreaterThan(callsAfterFirst);
+  });
+
+  test('manifest includes baseline-none, baseline-full-context, and C4 blm-w01..12 cells', () => {
+    const m = buildBlmManifest({ sealedWorlds: 24, devWorlds: 3 });
+    expect(m.cells.some(c => c.arm === 'baseline-none')).toBe(true);
+    expect(m.cells.some(c => c.arm === 'baseline-full-context')).toBe(true);
+    const c4OnlyReaders = new Set(['openai:gpt-6-luna', 'openai:gpt-6.1-terra', 'anthropic:claude-haiku-5-5']);
+    const c4Cells = m.cells.filter(c => c4OnlyReaders.has(c.reader));
+    expect(c4Cells.length).toBe(12 * 3 * 2);
+    expect(new Set(c4Cells.map(c => c.world_id)).size).toBe(12);
+    expect(c4Cells.every(c => /^blm-w(0[1-9]|1[0-2])$/.test(c.world_id))).toBe(true);
+    expect(validateBlmManifest(m).ok).toBe(true);
+  });
+
+  test('paid guard binds env ledgerPath, validates readers before spend, enforces BLM prereg path + resume identity + timed_out + judge_error', async () => {
+    const envLedger = join(tmpRoot, 'env-guard-ledger.sqlite');
+    initLedger({ ledgerPath: envLedger, programCapUsd: 25, reason: 'env ledger binding test' });
+    const run = BudgetRun.open({ runner: 'blm-env-ledger', budgetUsd: 10, ledgerPath: envLedger });
+    try {
+      const g = enforceBlmPaidGuards({
+        argv: ['--paid', '--budget-run-id', run.runId, '--paid-window', 'w-env', '--window-cap-usd', '25'],
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        env: { BRAINBENCH_BUDGET_LEDGER: envLedger, ANTHROPIC_API_KEY: 'dummy' },
+      });
+      expect(g.ledgerPath).toBe(envLedger);
+
+      expect(() => enforceBlmPaidGuards({
+        argv: ['--paid', '--budget-run-id', run.runId, '--paid-window', 'w-env', '--window-cap-usd', '25'],
+        readers: ['bogus:nonexistent-model'],
+        arms: ['L2-sql'],
+        env: { BRAINBENCH_BUDGET_LEDGER: envLedger },
+      })).toThrow(/INVALID_READER|unsupported or malformed reader/i);
+
+      expect(() => enforceBlmPaidGuards({
+        argv: ['--paid', '--budget-run-id', run.runId, '--paid-window', 'w-env', '--window-cap-usd', '25'],
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        counted: true,
+        preregPath: 'README.md',
+        env: { BRAINBENCH_BUDGET_LEDGER: envLedger },
+      })).toThrow(/bitter-lesson-memory preregistration/i);
+    } finally {
+      run.close();
+    }
+
+    const prevTestFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (/^(file|data|blob):/.test(url) || /^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
+          return realFetch(input, init);
+        }
+        blockedOutboundUrls.push(url);
+        throw new Error('keyless stub test refused non-loopback fetch: ' + url);
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch;
+
+    const stub = await startStubUpstream();
+    stub.respond('anthropic.messages', req => {
+      const msgs = (req.body.messages ?? []) as Array<{ role: string; content: unknown }>;
+      const hasToolResult = msgs.some(m => Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'tool_result'));
+      if (!hasToolResult) {
+        return {
+          status: 200,
+          body: {
+            id: 'msg_je_1', type: 'message', role: 'assistant', model: req.model,
+            content: [{ type: 'tool_use', id: 'tu_je_1', name: 'search_raw_fts', input: { query: 'ops', limit: 1 } }],
+            stop_reason: 'tool_use', stop_sequence: null,
+            usage: { input_tokens: 60, output_tokens: 15 },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          id: 'msg_je_2', type: 'message', role: 'assistant', model: req.model,
+          content: [{ type: 'tool_use', id: 'tu_je_2', name: 'submit_answer', input: {
+            canonical_value: 'paraphrase requiring judge',
+            abstained: false,
+            answer_prose: 'Paid reader prose preserved despite judge failure.',
+            cited_sessions: ['blm-je01-s001'],
+          } }],
+          stop_reason: 'tool_use', stop_sequence: null,
+          usage: { input_tokens: 70, output_tokens: 20 },
+        },
+      };
+    });
+    stub.respond('openai.responses', req => ({
+      status: 200,
+      body: {
+        id: 'resp_bad_judge', object: 'response', status: 'completed', model: req.model,
+        output_text: 'NOT VALID JSON OUTPUT',
+        usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 },
+      },
+    }));
+
+    const jeDir = join(tmpRoot, 'judge-err-test');
+    const jeLedger = join(jeDir, 'ledger.sqlite');
+    const jeOut = join(jeDir, 'out');
+    const jeWorld = generateBlmWorld({ worldId: 'blm-je01', split: 'dev', sessionCount: 12, targetTokensPerSession: 150 });
+    const s8q = jeWorld.questions.find(q => q.stratum === 'S8')!;
+    s8q.answer_kind = 'free_text';
+    s8q.canonical_answer = 'distinct expected string requiring judge';
+    initLedger({ ledgerPath: jeLedger, programCapUsd: 10, reason: 'judge_error + resume identity test' });
+    const stubEnv = { ANTHROPIC_API_KEY: 'stub-a', OPENAI_API_KEY: 'stub-o', BRAINBENCH_BUDGET_LEDGER: jeLedger };
+    try {
+      const r1 = BudgetRun.open({ runner: 'blm-je', budgetUsd: 2, ledgerPath: jeLedger });
+      const res1 = await runBlmPaid({
+        argv: ['--paid', '--budget-run-id', r1.runId, '--paid-window', 'blm-je', '--window-cap-usd', '10'],
+        outputDir: jeOut,
+        world: jeWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      });
+      r1.close();
+      expect(res1.ok).toBe(false);
+      expect(res1.items).toHaveLength(1);
+      expect(res1.items[0]!.outcome).toBe('judge_error');
+      expect(res1.items[0]!.answer_prose).toBe('Paid reader prose preserved despite judge failure.');
+
+      const otherWorld = generateBlmWorld({ worldId: 'blm-je02', split: 'dev', sessionCount: 12, targetTokensPerSession: 150 });
+      const r2 = BudgetRun.open({ runner: 'blm-je', budgetUsd: 2, ledgerPath: jeLedger });
+      await expect(runBlmPaid({
+        argv: ['--paid', '--budget-run-id', r2.runId, '--paid-window', 'blm-je', '--window-cap-usd', '10'],
+        outputDir: jeOut,
+        world: otherWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        resume: true,
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      })).rejects.toThrow(/RESUME_IDENTITY_MISMATCH|does not match current run/i);
+      r2.close();
+
+      const toDir = join(tmpRoot, 'timed-out-resume');
+      mkdirSync(toDir, { recursive: true });
+      const toItem = { ...res1.items[0]!, outcome: 'reader_error', timed_out: true as const };
+      writeFileSync(join(toDir, 'items.ndjson'), JSON.stringify(toItem) + '\n');
+      const reqsBeforeTo = stub.requests.length;
+      const r3 = BudgetRun.open({ runner: 'blm-to', budgetUsd: 2, ledgerPath: jeLedger });
+      const res3 = await runBlmPaid({
+        argv: ['--paid', '--budget-run-id', r3.runId, '--paid-window', 'blm-to', '--window-cap-usd', '10'],
+        outputDir: toDir,
+        world: jeWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        resume: true,
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      });
+      r3.close();
+      expect(stub.requests.length).toBe(reqsBeforeTo);
+      expect(res3.items).toHaveLength(1);
+      expect(res3.items[0]!.timed_out).toBe(true);
+      expect(res3.ok).toBe(false);
     } finally {
       await stub.close();
       globalThis.fetch = prevTestFetch;

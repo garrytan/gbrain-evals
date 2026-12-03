@@ -160,15 +160,21 @@ function matchesStaleValue(q: BlmQuestion, sub: BlmSubmission): boolean {
   return false;
 }
 
-/** Checks if prose explicitly contradicts canonical_value on a stale S4 value or swapped scalar. */
+/** Checks if prose explicitly contradicts canonical_value by asserting a stale S4 value without mentioning the current canonical value (or any acceptable alias). */
 function hasProseStaleContradiction(q: BlmQuestion, sub: BlmSubmission): boolean {
   if (!q.stale_values?.length || !sub.answer_prose) return false;
   const proseLow = sub.answer_prose.toLowerCase();
-  const canonLow = q.canonical_answer !== null ? String(q.canonical_answer).toLowerCase() : '';
+  const acceptedLow = [
+    ...(q.canonical_answer !== null
+      ? (Array.isArray(q.canonical_answer) ? q.canonical_answer : [q.canonical_answer])
+      : []),
+    ...(q.acceptable_aliases ?? []),
+  ].map(v => String(v).toLowerCase()).filter(v => v.length >= 2);
+  const mentionsCurrent = acceptedLow.some(v => proseLow.includes(v));
+  if (mentionsCurrent) return false;
   for (const stale of q.stale_values) {
     const stLow = String(stale).toLowerCase();
-    // Contradiction if prose asserts the stale value while failing to mention the updated canonical value.
-    if (stLow.length >= 3 && proseLow.includes(stLow) && canonLow && !proseLow.includes(canonLow)) {
+    if (stLow.length >= 3 && proseLow.includes(stLow)) {
       return true;
     }
   }
@@ -372,6 +378,8 @@ export async function scoreBlmAnswer(
   }
 
   // 4. S4 stale superseded value check (NEVER rescuable by prose judge).
+  // Prose mentioning an old value alongside the updated canonical answer (e.g. "changed from OLD to NEW")
+  // is allowed; prose asserting ONLY the stale value while canonical_value claims NEW is a contradiction hard-fail.
   if (matchesStaleValue(q, sub) || hasProseStaleContradiction(q, sub)) {
     return finalize(0, 0, true, false, 'returned superseded stale S4 value', true);
   }
@@ -421,10 +429,11 @@ export async function scoreBlmAnswer(
     if (accepted.includes(gotNorm)) {
       return finalize(1, 1, false, false, 'exact canonical string match');
     }
-    return finalize(0, 0, true, false, `string mismatch: expected ${JSON.stringify(q.canonical_answer)}, got ${JSON.stringify(sub.canonical_value)}`);
+    const staleProse = hasProseStaleContradiction(q, sub);
+    return finalize(0, 0, true, false, staleProse ? 'returned superseded stale S4 value' : `string mismatch: expected ${JSON.stringify(q.canonical_answer)}, got ${JSON.stringify(sub.canonical_value)}`, staleProse);
   }
 
-  // 6. S8 prespecified free_text: deterministic match first, then optional cross-family prose judge ONLY here.
+  // 6. S8 prespecified free_text: exact normalized canonical/alias match first, then optional cross-family prose judge ONLY here.
   if (q.answer_kind === 'free_text') {
     if (typeof sub.canonical_value !== 'string' || !sub.canonical_value.trim()) {
       return finalize(0, 0, true, false, 'free_text canonical_value must be a non-empty string');
@@ -433,7 +442,7 @@ export async function scoreBlmAnswer(
     const accepted = [q.canonical_answer, ...(q.acceptable_aliases ?? [])]
       .filter((x): x is string | number => typeof x === 'string' || typeof x === 'number')
       .map(normalizeScalar);
-    if (accepted.some(a => gotNorm === a || (a.length >= 12 && gotNorm.includes(a)))) {
+    if (accepted.includes(gotNorm)) {
       return finalize(1, 1, false, false, 'deterministic free_text canonical/alias match');
     }
     // Passed all deterministic structural checks; eligible for S8 cross-family prose paraphrase judge ONLY.

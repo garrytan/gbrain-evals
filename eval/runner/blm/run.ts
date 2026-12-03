@@ -37,21 +37,36 @@ import {
 } from '../receipt.ts';
 import { DECIDE_OFF, withHermeticEnv } from '../hermetic-env.ts';
 import { ledgerCaps, PaidArmRefusal, requirePaidArm, requireRs1Window, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
-import { attestPreregistration } from '../prereg.ts';
+import { attestPreregistration, type Attestation } from '../prereg.ts';
 import { containedProxiedFetch } from '../systems/gbrain-agent.ts';
-import { AttemptReceipts } from '../systems/file-agent.ts';
+import { AttemptReceipts, parseReader } from '../systems/file-agent.ts';
 import { auditWorldCorpus, generateBlmWorld } from '../../generators/bitter-lesson-memory-gen.ts';
 import { createAnthropicL1Extractor, type L1BudgetPct, type L1BuildReceipt } from './l1-builder.ts';
 import { buildBlmManifest, isSmokeOnlyModel, isSuspendedModel, modelFamilyOf, validateBlmManifest } from './manifest.ts';
 import { buildBlmProxyEnv, withScopedProcessEnv } from './proxy-env.ts';
 import { scoreBlmAnswer, selectJudgeForReader, summarizeArmTelemetry, type BlmScoreResult, type ProseJudgeFn } from './scorer.ts';
 import { checkBlmReadOnlySql, openBlmSqliteReadOnly, runBlmSql } from './sql-contract.ts';
-import { answerTrackAQuestion, buildTrackAWorldStores, createVoyageEmbedder, type TrackAWorldStores } from './track-a.ts';
+import {
+  answerTrackAQuestion,
+  buildTrackAWorldStores,
+  createVoyageEmbedder,
+  createVoyageReranker,
+  type TrackAWorldStores,
+} from './track-a.ts';
 import { buildS7StaleCloneBrain, buildTrackBSystem, type PopulationReceipt, type S7StaleCloneResult, type TrackBSystemHandle } from './track-b.ts';
 import { blmSessionSlug, canonicalStreamSha256 } from './codec.ts';
-import { BLM_ALL_ARMS, BLM_TRACK_A_ARMS, type BlmArmId, type BlmQuestion, type BlmStratum, type BlmWorld } from './types.ts';
+import {
+  assertSafeWorldId,
+  BLM_ALL_ARMS,
+  BLM_TRACK_A_ARMS,
+  type BlmArmId,
+  type BlmQuestion,
+  type BlmStratum,
+  type BlmWorld,
+} from './types.ts';
 
 export const CATEGORY = 'bitter-lesson-memory';
+export const BLM_PREREG_PATH = 'docs/benchmarks/2026-12-02-bitter-lesson-memory-preregistration.md';
 
 export class BlmGuardRefusal extends Error {
   constructor(readonly code: string, message: string, readonly fix: string) {
@@ -72,10 +87,12 @@ export interface PaidGuardInput {
 
 export interface PaidGuardOutcome {
   budgetRunId: string;
+  ledgerPath: string;
   window: PaidWindow;
   particleOnly: boolean;
   sanitizedEnv: Record<string, string | undefined>;
   judgesByReader: Record<string, { primary_judge: string; referee_judge: string }>;
+  preregAttestation: Attestation | null;
 }
 
 /**
@@ -119,6 +136,11 @@ export function enforceBlmPaidGuards(input: PaidGuardInput): PaidGuardOutcome {
 
   const judgesByReader: Record<string, { primary_judge: string; referee_judge: string }> = {};
   for (const r of input.readers) {
+    try {
+      parseReader(r);
+    } catch (e) {
+      throw new BlmGuardRefusal('INVALID_READER', `unsupported or malformed reader ${r}: ${(e as Error).message}`, 'use provider:model format supported by the runner');
+    }
     if (isSuspendedModel(r)) {
       throw new BlmGuardRefusal('SUSPENDED_MODEL', `suspended model refused: ${r}`, 'use current frontier models or particle-1');
     }
@@ -133,11 +155,20 @@ export function enforceBlmPaidGuards(input: PaidGuardInput): PaidGuardOutcome {
     }
   }
 
+  // Resolve ledger path once against the caller's env so cap checks, BudgetRun.join, and verifyLedger always read the exact same file.
+  const srcEnv = { ...(input.env ?? process.env) };
+  if (particleReaders.length === 0) {
+    delete srcEnv.PARTICLE_API_KEY;
+    delete srcEnv.PARTICLE_BASE_URL;
+  }
+  const ledgerPath = budgetOptionsFrom(input.argv, srcEnv).ledgerPath;
+
   let budgetRunId: string;
   try {
     budgetRunId = requirePaidArm(input.argv, {
       arm: `bitter-lesson-memory (${input.arms.join('+')} on ${input.readers.join(',')})`,
       estimateUsd: null,
+      ledgerPath,
     }).budgetRunId;
   } catch (e) {
     if (e instanceof PaidArmRefusal) {
@@ -151,7 +182,7 @@ export function enforceBlmPaidGuards(input: PaidGuardInput): PaidGuardOutcome {
     window = requireRs1Window(input.argv, {
       what: `bitter-lesson-memory (${input.readers.join(',')})`,
       keyless: false,
-      caps: () => ledgerCaps(budgetOptionsFrom(input.argv).ledgerPath, budgetRunId),
+      caps: () => ledgerCaps(ledgerPath, budgetRunId),
     });
   } catch (e) {
     if (e instanceof WindowRefusal) {
@@ -163,26 +194,30 @@ export function enforceBlmPaidGuards(input: PaidGuardInput): PaidGuardOutcome {
     throw new BlmGuardRefusal('PAID_WINDOW', 'paid window grant missing', 'pass --paid-window <unit> --window-cap-usd <n>');
   }
 
+  let preregAttestation: Attestation | null = null;
   if (input.counted) {
     if (!input.preregPath) {
-      throw new BlmGuardRefusal('PREREG_REQUIRED', '--counted requires --prereg <path>', 'commit and push the preregistration file first');
+      throw new BlmGuardRefusal('PREREG_REQUIRED', '--counted requires --prereg <path>', `pass --prereg ${BLM_PREREG_PATH}`);
     }
-    attestPreregistration(input.preregPath);
-  }
-
-  // Strip PARTICLE_API_KEY from frontier runs so no key can ever be touched accidentally.
-  const srcEnv = { ...(input.env ?? process.env) };
-  if (particleReaders.length === 0) {
-    delete srcEnv.PARTICLE_API_KEY;
-    delete srcEnv.PARTICLE_BASE_URL;
+    const expectedPrereg = resolve(process.cwd(), BLM_PREREG_PATH);
+    if (resolve(process.cwd(), input.preregPath) !== expectedPrereg) {
+      throw new BlmGuardRefusal(
+        'PREREG_MISMATCH',
+        `--counted requires the bitter-lesson-memory preregistration (${BLM_PREREG_PATH}), got ${input.preregPath}`,
+        `pass --prereg ${BLM_PREREG_PATH}`,
+      );
+    }
+    preregAttestation = attestPreregistration(input.preregPath);
   }
 
   return {
     budgetRunId,
+    ledgerPath,
     window,
     particleOnly: particleReaders.length > 0,
     sanitizedEnv: srcEnv,
     judgesByReader,
+    preregAttestation,
   };
 }
 
@@ -268,6 +303,10 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
     }, { preconnect: () => {} }) as typeof fetch;
 
     const scratch = mkdtempSync(join(tmpdir(), 'blm-ci-slice-'));
+    let stores: TrackAWorldStores | null = null;
+    let gbRaw: TrackBSystemHandle | null = null;
+    let gbF6: TrackBSystemHandle | null = null;
+    let s7Clone: S7StaleCloneResult | null = null;
     try {
       mkdirSync(outputDir, { recursive: true });
       // 1. Full 300-session ~240K-token world + manifest invariants (S2 FTS5=0, S2 shortcut < 75%, banlist, no-dollars).
@@ -280,7 +319,7 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
       const ciWorld = generateBlmWorld({ worldId: 'blm-ci01', split: 'dev', sessionCount: 30, targetTokensPerSession: 240 });
       const ciAudit = auditWorldCorpus(ciWorld, { allowCompactGeometry: true });
 
-      const stores = await buildTrackAWorldStores({ world: ciWorld, workDir: join(scratch, 'track-a'), l1BudgetPct: 5 });
+      stores = await buildTrackAWorldStores({ world: ciWorld, workDir: join(scratch, 'track-a'), l1BudgetPct: 5 });
       const receipts = new AttemptReceipts(join(scratch, 'receipts.ndjson'), 'blm-ci');
 
       // 3. Killable read-only SQLite child check (runaway recursive CTE timeout + PRAGMA escape refusal).
@@ -326,14 +365,14 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
         entity: 'Harbor Freightway',
         valid_from: new Date('2026-10-01T00:00:00Z'),
       }];
-      const gbRaw = await buildTrackBSystem({
+      gbRaw = await buildTrackBSystem({
         arm: 'gbrain-raw',
         world: ciWorld,
         workDir: join(scratch, 'gb-raw'),
         embed: 'hash',
         verifyRoundTripSample: 6,
       });
-      const gbF6 = await buildTrackBSystem({
+      gbF6 = await buildTrackBSystem({
         arm: 'gbrain-f6',
         world: ciWorld,
         workDir: join(scratch, 'gb-f6'),
@@ -394,16 +433,11 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
         && gbF6.populationReceipt.segment_verification.ok;
 
       // 6. S7 two-stage PGLite mkdtempSync clone verification.
-      const s7Clone = await buildS7StaleCloneBrain({
+      s7Clone = await buildS7StaleCloneBrain({
         world: ciWorld,
         embed: 'hash',
         extractor: deterministicF6Extractor,
       });
-
-      await gbRaw.close();
-      await gbF6.close();
-      stores.close();
-      s7Clone.cleanup();
 
       const gates: GateOutcome[] = [
         {
@@ -494,7 +528,7 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
           full_world_tokens_est: fullWorld.total_tokens_est,
           s2_min_distractors: fullAudit.s2_min_distractors,
           s2_max_sequential_shortcut: fullAudit.shortcuts.s2_max_sequential_accuracy,
-          l1_realized_rate_pct: stores.l1_receipt.realized.realized_rate_pct,
+          l1_realized_rate_pct: stores.l1_receipt?.realized.realized_rate_pct ?? null,
           gbrain_f6_posture: gbF6.populationReceipt.f6_posture,
         },
         started_at: started.toISOString(),
@@ -507,6 +541,11 @@ export async function runCiSlice(outputDir: string): Promise<CiSliceResult> {
       });
       return { receiptPath, verdict, gates, blockedFetches };
     } finally {
+      try { await gbRaw?.close(); } catch { /* ignore cleanup errors */ }
+      try { await gbF6?.close(); } catch { /* ignore cleanup errors */ }
+      try { await s7Clone?.close(); } catch { /* ignore cleanup errors */ }
+      try { s7Clone?.cleanup(); } catch { /* ignore cleanup errors */ }
+      try { stores?.close(); } catch { /* ignore cleanup errors */ }
       globalThis.fetch = prevFetch;
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -553,6 +592,8 @@ export interface BlmPaidItemRecord {
   outcome: string;
   stop_reason: string;
   error?: string;
+  /** True when the turn timed out on a provider (e.g. Particle) that may have billed it; never re-asked on --resume. */
+  timed_out?: true;
   turns: number;
   physical_tool_calls: number;
   evidence_tokens_delivered: number;
@@ -568,6 +609,7 @@ export interface BlmPaidItemRecord {
   latency_ms: number;
   canonical_value: unknown;
   abstained: boolean | null;
+  answer_prose?: string;
   expected_answer: unknown;
 }
 
@@ -575,6 +617,7 @@ export interface RunBlmPaidResult {
   ok: boolean;
   window_unit: string;
   budget_run_id: string;
+  prereg_attestation: Attestation | null;
   world_id: string;
   world_sha256: string;
   stream_sha256: string;
@@ -683,12 +726,39 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
       ? (JSON.parse(readFileSync(opts.worldFile, 'utf8')) as BlmWorld)
       : generateBlmWorld({ worldId: opts.worldId ?? 'blm-dev01', split: 'dev' });
 
-  if (opts.counted && !opts.allowCompactStubWorld && (!world.renderer_model || world.renderer_model.startsWith('template:'))) {
-    throw new BlmGuardRefusal(
-      'TEMPLATE_WORLD_IN_COUNTED_RUN',
-      `counted world ${world.world_id} has renderer_model=${JSON.stringify(world.renderer_model)}; counted waves require offline non-template prose rendering`,
-      'render the world offline with xai/grok-4.7 and pass it via --world-file <path>',
-    );
+  assertSafeWorldId(world.world_id);
+  const l1Writer = opts.l1WriterModel ?? 'anthropic:claude-opus-5-5';
+  const l1BudgetPct: L1BudgetPct = opts.l1BudgetPct ?? 5;
+
+  if (opts.counted && !(opts.allowCompactStubWorld && opts.upstreams)) {
+    if (world.split !== 'sealed' || !/^blm-w(0[1-9]|1[0-9]|2[0-4])$/.test(world.world_id)) {
+      throw new BlmGuardRefusal(
+        'COUNTED_WORLD_SPLIT_MISMATCH',
+        `counted run requires a sealed world blm-w01..blm-w24 (split=sealed); got world_id=${world.world_id} split=${world.split}`,
+        'pass a sealed world rendered from blm-w01..blm-w24 via --world-file <path>',
+      );
+    }
+    if (world.renderer_model !== 'xai:grok-4.7') {
+      throw new BlmGuardRefusal(
+        'TEMPLATE_WORLD_IN_COUNTED_RUN',
+        `counted world ${world.world_id} has renderer_model=${JSON.stringify(world.renderer_model)}; counted waves require offline renderer_model='xai:grok-4.7'`,
+        'render the sealed world offline with xai:grok-4.7 and pass it via --world-file <path>',
+      );
+    }
+    if (l1Writer !== 'anthropic:claude-opus-5-5') {
+      throw new BlmGuardRefusal(
+        'COUNTED_L1_WRITER_MISMATCH',
+        `counted run requires pinned L1 writer anthropic:claude-opus-5-5, got ${l1Writer}`,
+        'omit --l1-writer or pass --l1-writer anthropic:claude-opus-5-5',
+      );
+    }
+    if (l1BudgetPct !== 5 && l1BudgetPct !== 2) {
+      throw new BlmGuardRefusal(
+        'COUNTED_L1_BUDGET_MISMATCH',
+        `counted run permits only preregistered L1 budgets 5% or 2%, got ${l1BudgetPct}%`,
+        'pass --l1-budget-pct 5 or --l1-budget-pct 2',
+      );
+    }
   }
 
   const audit = opts.allowCompactStubWorld && opts.upstreams
@@ -702,12 +772,24 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
     );
   }
 
+  const streamSha = canonicalStreamSha256(world.sessions);
   mkdirSync(opts.outputDir, { recursive: true });
   const proxyLogPath = join(opts.outputDir, 'proxy-requests.jsonl');
   const proxyBodiesDir = join(opts.outputDir, 'proxy-bodies');
   const itemsPath = join(opts.outputDir, 'items.ndjson');
   const attemptsPath = join(opts.outputDir, 'attempts.ndjson');
   const summaryPath = join(opts.outputDir, 'summary.json');
+  const runMetaPath = join(opts.outputDir, 'run-meta.json');
+
+  const expectedMeta = {
+    schema_version: 'blm-run-meta/v1',
+    world_id: world.world_id,
+    world_sha256: world.world_sha256,
+    stream_sha256: streamSha,
+    counted: Boolean(opts.counted),
+    l1_writer_model: l1Writer,
+    l1_budget_pct: l1BudgetPct,
+  };
 
   const priorItems: BlmPaidItemRecord[] = [];
   const completedKeys = new Set<string>();
@@ -721,19 +803,36 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
           'pass --resume to skip completed cells or point --output at a fresh directory',
         );
       }
+      if (existsSync(runMetaPath)) {
+        const priorMeta = JSON.parse(readFileSync(runMetaPath, 'utf8')) as Partial<typeof expectedMeta>;
+        if (
+          priorMeta.world_id !== expectedMeta.world_id
+          || priorMeta.stream_sha256 !== expectedMeta.stream_sha256
+          || Boolean(priorMeta.counted) !== expectedMeta.counted
+          || (priorMeta.l1_writer_model && priorMeta.l1_writer_model !== expectedMeta.l1_writer_model)
+          || (priorMeta.l1_budget_pct !== undefined && priorMeta.l1_budget_pct !== expectedMeta.l1_budget_pct)
+        ) {
+          throw new BlmGuardRefusal(
+            'RESUME_IDENTITY_MISMATCH',
+            `--resume refused: existing ${runMetaPath} (${priorMeta.world_id}, stream=${priorMeta.stream_sha256?.slice(0, 12)}, counted=${priorMeta.counted}, L1=${priorMeta.l1_writer_model}@${priorMeta.l1_budget_pct}%) does not match current run (${expectedMeta.world_id}, stream=${expectedMeta.stream_sha256.slice(0, 12)}, counted=${expectedMeta.counted}, L1=${expectedMeta.l1_writer_model}@${expectedMeta.l1_budget_pct}%)`,
+            'point --output at a fresh directory or resume with identical world and run parameters',
+          );
+        }
+      }
       for (const line of rawExisting.split('\n')) {
         if (!line.trim()) continue;
         const parsed = JSON.parse(line) as BlmPaidItemRecord;
         priorItems.push(parsed);
-        if (parsed.outcome !== 'reader_error' && parsed.outcome !== 'budget_not_run') {
+        // Never re-ask a timed-out (possibly billed) turn, a scored/product-outcome cell, or a judge_error cell whose reader already ran.
+        if (parsed.timed_out || (parsed.outcome !== 'reader_error' && parsed.outcome !== 'budget_not_run')) {
           completedKeys.add(`${parsed.reader}\0${parsed.arm}\0${parsed.question_id}`);
         }
       }
     }
   }
+  writeFileSync(runMetaPath, JSON.stringify(expectedMeta, null, 2) + '\n');
 
-  const budgetOpts = budgetOptionsFrom(opts.argv, guard.sanitizedEnv);
-  const run = BudgetRun.join({ runId: guard.budgetRunId, ledgerPath: budgetOpts.ledgerPath });
+  const run = BudgetRun.join({ runId: guard.budgetRunId, ledgerPath: guard.ledgerPath });
   const proxy = await startMeteringProxy({
     run,
     cellId: `${guard.window.unit}:${world.world_id}`,
@@ -747,6 +846,8 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
   const receipts = new AttemptReceipts(attemptsPath, `blm-${guard.window.unit}`);
   const trackASet = new Set<string>(BLM_TRACK_A_ARMS);
   const needsTrackA = opts.arms.some(a => trackASet.has(a));
+  const needEmbeddings = opts.arms.some(a => a === 'L2-hybrid' || a === 'L1+L2-full');
+  const needL1 = opts.arms.some(a => a === 'L1-no-L2' || a === 'L1+L2-pointers' || a === 'L1+L2-full');
   const needsGbRaw = opts.arms.includes('gbrain-raw');
   const needsGbF6 = opts.arms.includes('gbrain-f6');
   const needsS7Stale = Boolean(opts.includeS7Stale);
@@ -765,36 +866,51 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
   let budgetRefusal: string | null = null;
 
   try {
-    // 1. Build or reuse Track A stores (raw.db, Voyage voyage-4 raw_chunks, Opus 5.5 2-pass l1.db).
+    // 1. Build or reuse Track A stores lazily: skip Voyage when no hybrid arm runs, skip Opus L1 when no L1 arm runs.
     if (needsTrackA) {
-      console.error(`[blm-paid] Track A stores (${reuse ? 'reuse' : 'build'}) for ${world.world_id}...`);
-      const voyageEnv = buildBlmProxyEnv(proxy, 'voyage_embed');
-      const l1Env = buildBlmProxyEnv(proxy, 'l1_builder');
-      const docEmbedder = createVoyageEmbedder({
-        model: 'voyage-4',
-        env: voyageEnv,
-        providerProxy: proxy.url,
-        inputType: 'document',
-      });
-      const queryEmbedder = createVoyageEmbedder({
-        model: 'voyage-4',
-        env: voyageEnv,
-        providerProxy: proxy.url,
-        inputType: 'query',
-      });
-      const l1Writer = opts.l1WriterModel ?? 'anthropic:claude-opus-5-5';
-      const l1Extractor = createAnthropicL1Extractor({
-        model: l1Writer,
-        env: l1Env,
-        providerProxy: proxy.url,
-      });
+      console.error(`[blm-paid] Track A stores (${reuse ? 'reuse' : 'build'}, embed=${needEmbeddings}, l1=${needL1}) for ${world.world_id}...`);
+      const voyageEnv = needEmbeddings ? buildBlmProxyEnv(proxy, 'voyage_embed') : {};
+      const l1Env = needL1 ? buildBlmProxyEnv(proxy, 'l1_builder') : {};
+      const docEmbedder = needEmbeddings
+        ? createVoyageEmbedder({
+          model: 'voyage-4',
+          env: voyageEnv,
+          providerProxy: proxy.url,
+          inputType: 'document',
+        })
+        : undefined;
+      const queryEmbedder = needEmbeddings
+        ? createVoyageEmbedder({
+          model: 'voyage-4',
+          env: voyageEnv,
+          providerProxy: proxy.url,
+          inputType: 'query',
+        })
+        : undefined;
+      const reranker = needEmbeddings
+        ? createVoyageReranker({
+          model: 'rerank-3-lite',
+          env: voyageEnv,
+          providerProxy: proxy.url,
+        })
+        : undefined;
+      const l1Extractor = needL1
+        ? createAnthropicL1Extractor({
+          model: l1Writer,
+          env: l1Env,
+          providerProxy: proxy.url,
+        })
+        : undefined;
       stores = await withScopedProcessEnv({ ...voyageEnv, ...l1Env }, () =>
         buildTrackAWorldStores({
           world,
           workDir: join(baseStoreDir, 'track-a'),
           embedder: docEmbedder,
           queryEmbedder,
-          l1BudgetPct: opts.l1BudgetPct ?? 5,
+          reranker,
+          needEmbeddings,
+          needL1,
+          l1BudgetPct,
           l1WriterModel: l1Writer,
           l1Extractor,
           paidMode: true,
@@ -905,22 +1021,36 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
           `Submitted answer_prose: ${JSON.stringify(submission.answer_prose)}`,
         ].join('\n');
         let text = '';
+        const checkJudgeStatus = async (res: Response): Promise<void> => {
+          if (res.ok) return;
+          const body = (await res.text()).slice(0, 300);
+          if (res.status === 402 || body.includes('mpw_budget_refused')) {
+            throw new BudgetExceededError(`budget: S8 judge refused (HTTP ${res.status}): ${body}`);
+          }
+          throw new Error(`S8 judge HTTP ${res.status}: ${body}`);
+        };
         if (family === 'openai') {
           const res = await judgeFetch('https://api.openai.com/v1/responses', {
             method: 'POST',
             headers: { 'content-type': 'application/json', authorization: `Bearer ${judgeEnv.OPENAI_API_KEY ?? ''}` },
-            body: JSON.stringify({ model: bareModel, input: prompt, max_output_tokens: 256, store: false }),
+            body: JSON.stringify({
+              model: bareModel,
+              input: prompt,
+              max_output_tokens: 2048,
+              reasoning: { effort: 'low' },
+              store: false,
+            }),
           });
-          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          await checkJudgeStatus(res);
           const data = (await res.json()) as { output_text?: string; output?: Array<{ content?: Array<{ text?: string }> }> };
           text = data.output_text ?? data.output?.flatMap(o => o.content ?? []).map(c => c.text ?? '').join('') ?? '';
         } else if (family === 'google') {
           const res = await judgeFetch('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', {
             method: 'POST',
             headers: { 'content-type': 'application/json', authorization: `Bearer ${judgeEnv.GEMINI_API_KEY ?? ''}` },
-            body: JSON.stringify({ model: bareModel, messages: [{ role: 'user', content: prompt }], max_tokens: 256 }),
+            body: JSON.stringify({ model: bareModel, messages: [{ role: 'user', content: prompt }], max_tokens: 16_000 }),
           });
-          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          await checkJudgeStatus(res);
           const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
           text = data.choices?.[0]?.message?.content ?? '';
         } else if (family === 'anthropic') {
@@ -931,9 +1061,9 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
               'x-api-key': judgeEnv.ANTHROPIC_API_KEY ?? '',
               'anthropic-version': '2023-06-01',
             },
-            body: JSON.stringify({ model: bareModel, max_tokens: 256, messages: [{ role: 'user', content: prompt }] }),
+            body: JSON.stringify({ model: bareModel, max_tokens: 2048, messages: [{ role: 'user', content: prompt }] }),
           });
-          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          await checkJudgeStatus(res);
           const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
           text = data.content?.filter(b => b.type === 'text').map(b => b.text ?? '').join('') ?? '';
         } else {
@@ -1001,18 +1131,30 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
               receipts,
             });
           });
-          const sc = await scoreBlmAnswer(cell.question, ans, {
-            ...(cell.question.stratum === 'S8' ? { proseJudge: makeCrossFamilyProseJudge(reader) } : {}),
-          });
+          let sc: BlmScoreResult;
+          let recOutcome: string = ans.outcome;
+          let recError: string | undefined = ans.error;
+          try {
+            sc = await scoreBlmAnswer(cell.question, ans, {
+              ...(cell.question.stratum === 'S8' ? { proseJudge: makeCrossFamilyProseJudge(reader) } : {}),
+            });
+          } catch (judgeErr) {
+            if (judgeErr instanceof BudgetExceededError || proxy.exhausted) throw judgeErr;
+            // Preserve the completed paid reader answer so a transient prose-judge failure never aborts the whole wave.
+            sc = await scoreBlmAnswer(cell.question, ans);
+            recOutcome = 'judge_error';
+            recError = `S8 prose judge error: ${(judgeErr as Error).message}`;
+          }
           scoreResults.push({ arm: cell.arm, reader, score: sc });
           const rec: BlmPaidItemRecord = {
             question_id: cell.question.question_id,
             stratum: cell.question.stratum,
             arm: cell.arm,
             reader,
-            outcome: ans.outcome,
+            outcome: recOutcome,
             stop_reason: ans.stop_reason ?? 'unknown',
-            ...(ans.error ? { error: ans.error } : {}),
+            ...(recError ? { error: recError } : {}),
+            ...(ans.timed_out ? { timed_out: true as const } : {}),
             turns: ans.turns,
             physical_tool_calls: sc.delivery.physical_tool_calls,
             evidence_tokens_delivered: sc.delivery.evidence_tokens_delivered,
@@ -1020,7 +1162,7 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
             deterministic_score: sc.deterministic_score,
             final_score: sc.final_score,
             failure_class: sc.failure_class,
-            reason: sc.reason,
+            reason: recOutcome === 'judge_error' ? (recError ?? sc.reason) : sc.reason,
             citation_precision: sc.citations.precision,
             citation_recall: sc.citations.recall,
             gold_mentioned: sc.delivery.gold_mentioned,
@@ -1028,11 +1170,17 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
             latency_ms: ans.latency_ms,
             canonical_value: ans.blm_submission?.canonical_value ?? null,
             abstained: ans.blm_submission?.abstained ?? null,
+            ...(ans.blm_submission?.answer_prose ? { answer_prose: ans.blm_submission.answer_prose } : {}),
             expected_answer: cell.question.canonical_answer,
           };
           items.push(rec);
           appendFileSync(itemsPath, JSON.stringify(rec) + '\n');
-          console.error(`[blm-paid] [${items.length}/${opts.readers.length * schedule.length}] ${reader} | ${cell.arm} | ${cell.question.question_id} (${cell.question.stratum}): score=${sc.final_score} turns=${ans.turns} tools=${sc.delivery.physical_tool_calls} stop=${ans.stop_reason} spent=$${proxy.stats().total.actual_usd.toFixed(4)}`);
+          console.error(`[blm-paid] [${items.length}/${opts.readers.length * schedule.length}] ${reader} | ${cell.arm} | ${cell.question.question_id} (${cell.question.stratum}): outcome=${rec.outcome} score=${sc.final_score} turns=${ans.turns} tools=${sc.delivery.physical_tool_calls} stop=${ans.stop_reason} spent=$${proxy.stats().total.actual_usd.toFixed(4)}`);
+          if (rec.outcome === 'budget_not_run' || proxy.exhausted) {
+            budgetExhausted = true;
+            budgetRefusal = proxy.lastRefusal ?? rec.error ?? 'budget_not_run';
+            break outer;
+          }
         } catch (err) {
           if (err instanceof BudgetExceededError || proxy.exhausted) {
             budgetExhausted = true;
@@ -1063,15 +1211,27 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
     : [];
   const cacheReadReqs = attemptLines.filter(a => Number(a.usage?.cache_read ?? a.usage?.cache_read_tokens ?? 0) > 0).length;
 
+  if (proxy.exhausted && !budgetExhausted) {
+    budgetExhausted = true;
+    budgetRefusal = proxy.lastRefusal ?? 'proxy budget exhausted';
+  }
+
+  // Deduplicate append-only items.ndjson by (reader, arm, question_id), keeping the newest outcome for resumed retries.
+  const dedupMap = new Map<string, BlmPaidItemRecord>();
+  for (const it of items) {
+    dedupMap.set(`${it.reader}\0${it.arm}\0${it.question_id}`, it);
+  }
+  const effectiveItems = [...dedupMap.values()];
+
   const isRetrievalArm = (arm: string) => arm !== 'baseline-none' && arm !== 'baseline-full-context';
-  const retrievalItems = items.filter(i => isRetrievalArm(i.arm));
+  const retrievalItems = effectiveItems.filter(i => isRetrievalArm(i.arm));
   const retrievalActivated = retrievalItems.filter(i => i.physical_tool_calls >= 1);
   const activationRate = retrievalItems.length > 0 ? retrievalActivated.length / retrievalItems.length : 1;
-  const wrapUpTriggers = items.filter(i => i.stop_reason === 'turn_cap' || (isRetrievalArm(i.arm) && i.turns > 40)).length;
+  const wrapUpTriggers = effectiveItems.filter(i => i.stop_reason === 'turn_cap' || (isRetrievalArm(i.arm) && i.turns > 40)).length;
 
   const byArmReader: RunBlmPaidResult['by_arm_reader'] = {};
   const groups = new Map<string, BlmPaidItemRecord[]>();
-  for (const it of items) {
+  for (const it of effectiveItems) {
     const k = `${it.arm} | ${it.reader}`;
     const arr = groups.get(k) ?? [];
     arr.push(it);
@@ -1092,32 +1252,44 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
     };
   }
 
-  const st = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: guard.budgetRunId });
+  const st = ledgerStatus({ ledgerPath: guard.ledgerPath, runId: guard.budgetRunId });
   let ledgerOk = false;
   try {
-    verifyLedger(budgetOpts.ledgerPath);
-    ledgerOk = true;
+    ledgerOk = verifyLedger(guard.ledgerPath).ok;
   } catch {
     ledgerOk = false;
   }
 
+  const scoredCount = effectiveItems.filter(i => i.outcome === 'scored').length;
+  const hardFailureItems = effectiveItems.filter(
+    i => i.outcome === 'budget_not_run' || i.outcome === 'reader_error' || i.outcome === 'judge_error',
+  ).length;
+  const trackBInvariantsOk = (!gbRaw || gbRaw.populationReceipt.segment_verification.ok)
+    && (!gbF6 || gbF6.populationReceipt.segment_verification.ok)
+    && (!s7Clone || (s7Clone.late_pages_searchable && s7Clone.late_facts_extracted === 0 && s7Clone.stale_facts_count === s7Clone.early_facts_count));
+
   const ok = !budgetExhausted
+    && !proxy.exhausted
     && http400s.length === 0
     && activationRate >= 0.5
     && ledgerOk
-    && items.length > 0;
+    && effectiveItems.length > 0
+    && scoredCount > 0
+    && hardFailureItems === 0
+    && trackBInvariantsOk;
 
   const result: RunBlmPaidResult = {
     ok,
     window_unit: guard.window.unit,
     budget_run_id: guard.budgetRunId,
+    prereg_attestation: guard.preregAttestation,
     world_id: world.world_id,
     world_sha256: world.world_sha256,
-    stream_sha256: canonicalStreamSha256(world.sessions),
+    stream_sha256: streamSha,
     particle_only: guard.particleOnly,
     readers: [...opts.readers],
     arms: [...opts.arms, ...(needsS7Stale ? ['gbrain-f6-s7-stale'] : [])],
-    items,
+    items: effectiveItems,
     unforced_tool_activation_rate: Number(activationRate.toFixed(4)),
     retrieval_items_total: retrievalItems.length,
     retrieval_items_with_tool_call: retrievalActivated.length,

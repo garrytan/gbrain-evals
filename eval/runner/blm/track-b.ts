@@ -31,6 +31,8 @@ import {
   BLM_DEFAULT_MAX_TURNS,
   BLM_MAX_EVIDENCE_TOKENS,
   BLM_SUBMIT_TOOL,
+  assertPathContained,
+  assertSafeWorldId,
   parseBlmSubmission,
   type BlmCanonicalSession,
   type BlmQuestion,
@@ -210,11 +212,14 @@ function configureContainedGateway(
     });
     return;
   }
+  if (!hash) {
+    throw new Error('configureGatewayForS7(embed=real) requires providerProxy (MeteringProxy); refusing unproxied ambient credentials');
+  }
   const keyEnv = `${String(defaults.DEFAULT_EMBEDDING_MODEL).split(':')[0]!.toUpperCase()}_API_KEY`;
   gateway.configureGateway({
     embedding_model: defaults.DEFAULT_EMBEDDING_MODEL,
     embedding_dimensions: defaults.DEFAULT_EMBEDDING_DIMENSIONS,
-    env: hash ? { ...srcEnv, [keyEnv]: 'hash-embed-transport-no-provider-call' } : srcEnv,
+    env: { ...srcEnv, [keyEnv]: 'hash-embed-transport-no-provider-call' },
   });
 }
 
@@ -264,6 +269,7 @@ export interface BuildTrackBOptions {
  * using the verified canonical dual-store page codec and pinned BLM_F6_POSTURE.
  */
 export async function buildTrackBSystem(opts: BuildTrackBOptions): Promise<TrackBSystemHandle> {
+  assertSafeWorldId(opts.world.world_id);
   const f6 = opts.arm === 'gbrain-f6';
   const embed: 'hash' | 'real' = opts.embed ?? (opts.paidMode ? 'real' : 'hash');
   if (opts.paidMode) {
@@ -365,7 +371,7 @@ export async function buildTrackBSystem(opts: BuildTrackBOptions): Promise<Track
     if (resumedPartial) {
       // Partial F6 brain already has all pages imported; finishIngest resumes remaining unextracted pages.
     } else if (f6 && opts.seedFromEarlyDb && existsSync(opts.seedFromEarlyDb)) {
-      const nsDir = join(workDir, opts.world.world_id);
+      const nsDir = assertPathContained(workDir, join(workDir, opts.world.world_id));
       rmSync(nsDir, { recursive: true, force: true });
       mkdirSync(nsDir, { recursive: true });
       cpSync(opts.seedFromEarlyDb, dbPath, { recursive: true });
@@ -555,8 +561,12 @@ export async function buildS7StaleCloneBrain(opts: {
   maxTurns?: number;
   extractor?: (input: unknown) => Promise<unknown[]>;
 }): Promise<S7StaleCloneResult> {
+  assertSafeWorldId(opts.world.world_id);
   const gut = opts.gbrain ?? resolveGbrainUnderTest(null);
   const embed: 'hash' | 'real' = opts.embed ?? 'hash';
+  if (embed === 'real' && !opts.providerProxy) {
+    throw new Error('buildS7StaleCloneBrain(embed=real) requires providerProxy (MeteringProxy); refusing unproxied real transport');
+  }
   const [defaults, gateway, pg, imp, extractMod, repairCore, safeChunks, disp, defs, manifest, srv] = await Promise.all([
     importGbrain<any>(gut, 'src/core/ai/defaults.ts'),
     importGbrain<any>(gut, 'src/core/ai/gateway.ts'),

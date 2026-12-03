@@ -363,9 +363,12 @@ export function createAnthropicL1Extractor(opts: AnthropicL1ExtractorOptions = {
   const srcEnv = opts.env ?? process.env;
   const maxRetries = opts.maxRetries ?? 3;
   const maxRunning = opts.maxRunningEntities ?? 150;
+  if (!opts.providerProxy && !opts.fetchImpl) {
+    throw new Error('createAnthropicL1Extractor requires providerProxy (MeteringProxy) for live extraction; pass fetchImpl only for keyless unit tests');
+  }
   const fetcher = opts.providerProxy
     ? containedProxiedFetch(opts.providerProxy, srcEnv, opts.fetchImpl)
-    : proxiedFetch(srcEnv, opts.fetchImpl);
+    : opts.fetchImpl!;
 
   return async ({ window_index, sessions, running_entities }) => {
     const apiKey = srcEnv.ANTHROPIC_API_KEY ?? srcEnv.SHOOTOUT_CELL_TOKEN ?? '';
@@ -604,15 +607,25 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
 
   for (let i = 0; i < opts.sessions.length; i += 3) {
     const windowSessions = opts.sessions.slice(i, i + 3);
-    const winKey = createHash('sha256')
-      .update(`${writerModel}|${windowsProcessed}|${windowSessions.map(s => s.session_id).join(',')}`)
-      .digest('hex')
-      .slice(0, 24);
     const snapshot: L1RunningEntity[] = [...new Set(runningByKey.values())].map(e => ({
       entity_id: e.entity_id,
       canonical_name: e.canonical_name,
       aliases: [...e.aliases],
     }));
+    const winKey = createHash('sha256')
+      .update(JSON.stringify({
+        writerModel,
+        window_index: windowsProcessed,
+        running_entities: snapshot.map(e => [e.entity_id, e.canonical_name, ...e.aliases]),
+        sessions: windowSessions.map(s => ({
+          id: s.session_id,
+          date: s.date,
+          channel: s.channel,
+          turns: s.turns.map(t => [t.seq, t.speaker, t.ts, t.text]),
+        })),
+      }))
+      .digest('hex')
+      .slice(0, 32);
     let out = cachedWindows.get(winKey);
     if (!out) {
       out = await extractor({
@@ -959,12 +972,12 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
         insCardFts.run(c.summary, c.session_id, c.date, c.channel);
       }
       for (const e of keptEntities) {
-        insEnt.run(e.entity_id, e.canonical_name, JSON.stringify(e.aliases), e.kind, e.salience, e.last_seen);
+        insEnt.run(e.entity_id, e.canonical_name, JSON.stringify(e.aliases), e.kind ?? 'other', e.salience ?? 1, e.last_seen ?? '');
         insAlias.run(e.canonical_name.toLowerCase(), e.entity_id);
         for (const a of e.aliases) insAlias.run(a.toLowerCase(), e.entity_id);
       }
       for (const cl of keptClaims) {
-        insClaim.run(cl.claim_id, cl.entity_id, cl.entity_name, cl.predicate, cl.value, cl.valid_from, cl.valid_until, cl.status, cl.session_id, cl.seq, cl.salience);
+        insClaim.run(cl.claim_id, cl.entity_id, cl.entity_name, cl.predicate, cl.value, cl.valid_from ?? '', cl.valid_until ?? null, cl.status, cl.session_id, cl.seq, cl.salience ?? 1);
         insClaimFts.run(cl.entity_name, cl.predicate, cl.value, cl.claim_id, cl.entity_id, cl.status, cl.valid_from, cl.session_id, cl.seq);
       }
     })();
@@ -979,17 +992,36 @@ export async function buildL1Database(opts: BuildL1Options): Promise<{
     .digest('hex');
 
   // Optional strictly post-hoc diagnostic (never affects build).
+  // Matches active claims by entity relevance + exact normalized value (never arbitrary short substrings).
   let postHoc: L1BuildReceipt['post_hoc_gold_survival'];
   if (opts.postHocQuestions?.length) {
     const cardSet = new Set(keptCards.map(c => c.session_id));
-    const claimValsLower = keptClaims.filter(c => c.status === 'active').map(c => c.value.toLowerCase());
+    const activeClaims = keptClaims.filter(c => c.status === 'active');
+    const entityAliasMap = new Map<string, Set<string>>();
+    for (const e of keptEntities) {
+      entityAliasMap.set(e.entity_id, new Set([e.canonical_name, ...e.aliases].map(normKey).filter(Boolean)));
+    }
     let goldInCards = 0;
     let goldInClaims = 0;
     const positive = opts.postHocQuestions.filter(q => q.canonical_answer !== null);
     for (const q of positive) {
       if (q.gold_sessions.some(sid => cardSet.has(sid))) goldInCards++;
-      const needle = String(q.canonical_answer).toLowerCase();
-      if (claimValsLower.some(v => v.includes(needle) || needle.includes(v))) goldInClaims++;
+      const primaryKey = q.primary_entity ? normKey(q.primary_entity) : '';
+      const acceptedTargets = (Array.isArray(q.canonical_answer)
+        ? q.canonical_answer
+        : [q.canonical_answer, ...(q.acceptable_aliases ?? [])]
+      ).map(v => normKey(String(v))).filter(Boolean);
+      const relevantClaims = primaryKey
+        ? activeClaims.filter(cl => {
+          const eKey = normKey(cl.entity_name);
+          const aliases = entityAliasMap.get(cl.entity_id);
+          return eKey === primaryKey || Boolean(aliases?.has(primaryKey)) || q.gold_sessions.includes(cl.session_id);
+        })
+        : activeClaims;
+      const matched = Array.isArray(q.canonical_answer)
+        ? acceptedTargets.every(t => relevantClaims.some(cl => normKey(cl.value) === t))
+        : relevantClaims.some(cl => acceptedTargets.includes(normKey(cl.value)));
+      if (matched) goldInClaims++;
     }
     postHoc = {
       evaluated_questions: positive.length,

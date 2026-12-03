@@ -12,6 +12,7 @@
  * the index writer could not have guessed in advance?
  */
 import type { ToolSpec } from '../cat40/loop.ts';
+import { resolve, sep } from 'node:path';
 import type { BlmSubmission, DeliveryEvent } from '../systems/file-agent.ts';
 
 export type { BlmSubmission, DeliveryEvent };
@@ -262,4 +263,23 @@ export function parseBlmSubmission(raw: Record<string, unknown> | null | undefin
     cited_sessions,
     ...(cited_events !== undefined ? { cited_events } : {}),
   };
+}
+
+/** Single-component safe world_id pattern (prevents path traversal before any filesystem write/delete). */
+export const BLM_WORLD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function assertSafeWorldId(worldId: string): string {
+  if (typeof worldId !== 'string' || !BLM_WORLD_ID_RE.test(worldId) || worldId.includes('..')) {
+    throw new Error(`invalid world_id ${JSON.stringify(worldId)}: must be a single safe path component matching ${BLM_WORLD_ID_RE}`);
+  }
+  return worldId;
+}
+
+export function assertPathContained(parentDir: string, childPath: string): string {
+  const parentAbs = resolve(parentDir);
+  const childAbs = resolve(childPath);
+  if (childAbs === parentAbs || !childAbs.startsWith(parentAbs + sep)) {
+    throw new Error(`refused filesystem path outside parent directory: ${childAbs} is not contained in ${parentAbs}`);
+  }
+  return childAbs;
 }

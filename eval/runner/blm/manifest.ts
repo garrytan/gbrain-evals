@@ -311,10 +311,12 @@ export function buildBlmManifest(opts: BuildManifestOptions = {}): BlmManifest {
   // Expand sealed cells cleanly: world x arm x reader with exact per-stratum question weights.
   const cells: BlmManifestCell[] = [];
   const sealedIds = worlds.filter(w => w.split === 'sealed').map(w => w.world_id);
-  const coreTrackAArms: readonly BlmArmId[] = ['L2-sql', 'L2-hybrid', 'L1-no-L2', 'L1+L2-pointers', 'L1+L2-full'];
+  const coreTrackAArms: readonly BlmArmId[] = ['baseline-none', 'baseline-full-context', 'L2-sql', 'L2-hybrid', 'L1-no-L2', 'L1+L2-pointers', 'L1+L2-full'];
   const c5aQuestionWeights = Object.fromEntries(
     BLM_C5A_STRATA.map(s => [s, (1 / BLM_C5A_STRATA.length) / BLM_STRATUM_COUNTS[s]]),
   );
+  const c4WorldIds = sealedIds.slice(0, 12);
+  const c4OnlyReaders = c4Readers.filter(r => !(BLM_PRIMARY_READERS as readonly string[]).includes(r));
 
   for (const wid of sealedIds) {
     for (const reader of BLM_PRIMARY_READERS) {
@@ -346,6 +348,28 @@ export function buildBlmManifest(opts: BuildManifestOptions = {}): BlmManifest {
           strata: [...BLM_C5A_STRATA, 'S5', 'S7'],
           question_weights: c5aQuestionWeights,
           particle_isolated_window: isParticle,
+        });
+      }
+    }
+  }
+
+  // Secondary C4 capability-scaling cells (G = 12 worlds: blm-w01..blm-w12 across C4 tier readers).
+  const c4Strata: readonly BlmStratum[] = ['S2', 'S3', 'S4', 'S8'];
+  const c4Weights = Object.fromEntries(c4Strata.map(s => [s, (1 / c4Strata.length) / BLM_STRATUM_COUNTS[s]]));
+  for (const wid of c4WorldIds) {
+    for (const reader of c4OnlyReaders) {
+      for (const arm of ['L2-sql', 'L1+L2-full'] as const) {
+        cells.push({
+          cell_id: `${wid}.${arm}.${reader.replace(':', '_')}`,
+          split: 'sealed',
+          world_id: wid,
+          arm,
+          reader,
+          writer: arm === 'L1+L2-full' ? 'anthropic:claude-opus-5-5' : null,
+          l1_budget_pct: arm === 'L1+L2-full' ? 5 : null,
+          strata: [...c4Strata],
+          question_weights: c4Weights,
+          particle_isolated_window: false,
         });
       }
     }

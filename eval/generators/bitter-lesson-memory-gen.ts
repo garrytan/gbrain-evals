@@ -36,6 +36,7 @@ import {
   BLM_STRATUM_COUNTS,
   BLM_SYNC_MAX_TURN_GAP_MINUTES,
   BLM_WORLD_T_FINAL,
+  assertSafeWorldId,
   blmEventId,
   type BlmCanonicalSession,
   type BlmCanonicalTurn,
@@ -281,6 +282,7 @@ const S2_SCENARIOS: readonly S2ScenarioSpec[] = [
  * Generates a single deterministic BLM world meeting Plan v5 geometry and invariants.
  */
 export function generateBlmWorld(opts: GenerateWorldOptions): BlmWorld {
+  assertSafeWorldId(opts.worldId);
   const split: BlmSplit = opts.split ?? (opts.worldId.includes('dev') ? 'dev' : 'sealed');
   const seed = opts.seed ?? hashSeed(`blm-v5:${opts.worldId}:${split}`);
   const rng = seededRandom(seed);
@@ -529,12 +531,16 @@ export function generateBlmWorld(opts: GenerateWorldOptions): BlmWorld {
 
   // ── S3 (4 Q): Cross-channel alias & entity fragmentation (50/50 1-word vs 2-word diagnostic) ──
   const s3Attrs = [
-    { attr: 'dedicated support SLA tier', val: 'Platinum-2H' },
-    { attr: 'preferred freight billing currency', val: 'CHF' },
-    { attr: 'primary staging warehouse city', val: 'Antwerp' },
-    { attr: 'annual maintenance renewal month', val: 'October' },
+    { attr: 'dedicated support SLA tier', vals: ['Platinum-2H', 'Gold-4H', 'Silver-8H', 'Bronze-24H', 'Standard-12H'] },
+    { attr: 'preferred freight billing currency', vals: ['CHF', 'EUR', 'GBP', 'JPY', 'CAD'] },
+    { attr: 'primary staging warehouse city', vals: ['Antwerp', 'Rotterdam', 'Hamburg', 'Gdansk', 'Valencia'] },
+    { attr: 'annual maintenance renewal month', vals: ['October', 'March', 'June', 'November', 'February'] },
   ];
+  const s3DistractorCodenames = ['Project Juniper', 'Project Basalt', 'Project Cobalt', 'Project Ember', 'Project Spruce', 'Project Shale', 'Project Beryl', 'Project Thistle'];
   for (let i = 0; i < BLM_STRATUM_COUNTS.S3; i++) {
+    const valOffset = (seed + i) % s3Attrs[i]!.vals.length;
+    const attrVal = s3Attrs[i]!.vals[valOffset]!;
+    const decoyVals = s3Attrs[i]!.vals.filter((_, idx) => idx !== valOffset);
     const canonical = s3Orgs[i]!;
     const bucket: 'one_word' | 'two_word' = i < 2 ? 'one_word' : 'two_word';
     const slugBase = canonical.toLowerCase().replace(/\s+/g, '');
@@ -551,7 +557,15 @@ export function generateBlmWorld(opts: GenerateWorldOptions): BlmWorld {
     const hop2 = injectTurn(idx2, 2, `Side thread rename: going forward we are referring to ${handleAlias} internally as ${codenameAlias} in tickets and meetings.`);
     // Hop 3 (meeting-notes / ticket): states target attribute using ONLY codenameAlias!
     const idx3 = earlyIdx(0.36 + i * 0.15);
-    const hop3 = injectTurn(idx3, 1, `Confirmed with ops leadership that ${codenameAlias} operates under ${attr.attr} ${attr.val}.`);
+    const hop3 = injectTurn(idx3, 1, `Confirmed with ops leadership that ${codenameAlias} operates under ${attr.attr} ${attrVal}.`);
+
+    // Inject competing distractor entities sharing the exact same attribute phrase with distinct values
+    // so searching the attribute phrase alone never uniquely reveals the answer in 1 hop.
+    for (let d = 0; d < decoyVals.length; d++) {
+      const dCode = s3DistractorCodenames[(i * 2 + d) % s3DistractorCodenames.length]!;
+      const dIdx = earlyIdx(0.08 + ((i * 4 + d) * 0.055) % 0.82);
+      injectTurn(dIdx, 2, `Confirmed with ops leadership that ${dCode} operates under ${attr.attr} ${decoyVals[d]!}.`);
+    }
 
     questions.push({
       question_id: `${opts.worldId}-S3-${i + 1}`,
@@ -561,7 +575,7 @@ export function generateBlmWorld(opts: GenerateWorldOptions): BlmWorld {
       prompt: `What is the ${attr.attr} for ${canonical}?`,
       query_time: BLM_WORLD_T_FINAL,
       answer_kind: 'exact_string',
-      canonical_answer: attr.val,
+      canonical_answer: attrVal,
       primary_entity: canonical,
       entity_aliases: [handleAlias, emailAlias, codenameAlias],
       s3_word_count_bucket: bucket,
@@ -578,7 +592,7 @@ export function generateBlmWorld(opts: GenerateWorldOptions): BlmWorld {
       canonical_name: canonical,
       aliases: [handleAlias, emailAlias, codenameAlias],
       predicate: attr.attr,
-      value: attr.val,
+      value: attrVal,
       valid_from: hop3.turn.ts,
       valid_until: null,
       status: 'active',
@@ -994,6 +1008,11 @@ export function auditWorldCorpus(
   opts: { allowCompactGeometry?: boolean; evidenceCapTokens?: number } = {},
 ): WorldAuditReport {
   const errors: string[] = [];
+  try {
+    assertSafeWorldId(world.world_id);
+  } catch (e) {
+    errors.push((e as Error).message);
+  }
   const compact = opts.allowCompactGeometry === true;
 
   if (!compact) {
@@ -1073,6 +1092,16 @@ export function auditWorldCorpus(
         const wc = (q.primary_entity ?? '').trim().split(/\s+/).length;
         if (wc === 1) s3OneWord++;
         else if (wc >= 2) s3TwoWord++;
+        const attrMatch = /^What is the (.+?) for /.exec(q.prompt);
+        if (attrMatch && !compact) {
+          const phrase = attrMatch[1]!.toLowerCase();
+          const competing = world.sessions.filter(
+            s => !q.gold_sessions.includes(s.session_id) && s.turns.some(t => t.text.toLowerCase().includes(phrase)),
+          ).length;
+          if (competing < 3) {
+            errors.push(`${q.question_id} S3 attribute ${JSON.stringify(phrase)} has only ${competing} competing distractor sessions (need >= 3 to prevent 1-hop shortcut)`);
+          }
+        }
       }
       if (q.stratum === 'S2') {
         if (q.s2_overlap_bucket === 'zero') s2Zero++;

@@ -13,15 +13,15 @@
       "paid_tier": "over-500",
       "decision": [
         {
-          "if": "L1+L2-pointers or gbrain-f6 beats L2-sql on C5a (Holm-Bonferroni FWER <= 0.05) or wins C2a (S3 3-hop alias) / C2b (S4 temporal supersession) while keeping S8 unanticipated-detail fallback competitive",
-          "then": "Keep write-time compilation and structured fact timelines as the recommended gbrain architecture and publish the stratum-level breakdown of where L1 adds value and where raw-log fallback covers S8"
+          "if": "gbrain-f6 beats gbrain-raw on C5a (equal-weighted S1,S2,S3,S4,S6,S8; Holm-Bonferroni FWER <= 0.05) or L1+L2-full beats L2-hybrid on C2a (S3+S4 aliases and supersession) without losing C2b (S8 unanticipated details)",
+          "then": "Keep write-time compilation and structured fact timelines as the recommended gbrain architecture and publish the stratum-level breakdown of where compiled memory adds value and where raw-log fallback covers S8"
         },
         {
-          "if": "L2-sql or L2-hybrid beats or matches L1+L2-pointers and gbrain-f6 within the pre-specified Delta_NI margin on C5a (8.81 pp) without losing C2a (12.34 pp) or C2b (13.62 pp)",
+          "if": "L2-hybrid or gbrain-raw beats or matches compiled arms within Delta_NI on C2a (12.34 pp) and C5a (8.81 pp), or L2-hybrid wins C1 (S2) while compiled memory degrades C2b (S8)",
           "then": "Prioritize faster raw-log hybrid search, chunk delivery, and thinner optional indexes in gbrain over heavier LLM write-time extraction and publish the finding plainly"
         },
         {
-          "if": "gbrain-f6 trails L1+L2-pointers on S3/S4 or degrades on S7 stale-compiled-index vs fresh-raw-log probes",
+          "if": "gbrain-f6 trails L1+L2-full on descriptive bridge C5b (S3/S4) or degrades on S7 stale-compiled-index vs fresh-raw-log probes",
           "then": "File reproducible temporal-extraction or staleness-retrieval fixtures to gbrain and run one bounded Why-null diagnostic cycle before tuning"
         },
         {
