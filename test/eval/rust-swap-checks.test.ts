@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   RUST_SWAP_DATA, SAVE_PAUSE, SWAP_CHECKS, ZERO_ROW_CASES, ZERO_ROW_NOT_GATING, engineBuildDigest, latencySummary, oneshotCoverageVerdict,
-  pausePage, readPinnedArchives, readyStatus, tallyDelta,
+  EXACT_NUMBER_TEXTS, LEDGER_BLOCKED_READS, faultLines, ledgerRowCount, numberMismatches, pausePage, readPinnedArchives, readyStatus,
+  tallyDelta,
 } from '../../eval/runner/rust-swap-checks.ts';
 
 function tree(files: Record<string, string>): string {
@@ -90,5 +91,45 @@ describe('save pause measurement', () => {
   });
   test('the 10,000-page check is slow and runs only when named', () => {
     expect(SWAP_CHECKS.filter(c => c.slow).map(c => c.id)).toEqual(['save-pause-10k']);
+  });
+});
+
+describe('exact JSON numbers comparison', () => {
+  const pg = { bytes: 154, needles: { '1.50': true, '98765432109876543210': true, '100': true } };
+  test('the same bytes and purge hits agree', () => {
+    expect(numberMismatches({ bytes: 154, needles: { ...pg.needles } }, pg)).toEqual([]);
+  });
+  test('a byte count off by one and missed purge needles are each named (the pre-fix Rust seed)', () => {
+    const off = numberMismatches({ bytes: 153, needles: { '1.50': false, '98765432109876543210': false, '100': true } }, pg);
+    expect(off).toEqual([
+      'export bytes 153 where Postgres counts 154',
+      'a purge scan for "1.50" misses the version Postgres finds',
+      'a purge scan for "98765432109876543210" misses the version Postgres finds',
+    ]);
+  });
+  test('a build without the purge member compares bytes only', () => {
+    expect(numberMismatches({ bytes: 154, needles: null }, { bytes: 154, needles: null })).toEqual([]);
+    expect(numberMismatches({ bytes: 153, needles: null }, pg)).toEqual(['export bytes 153 where Postgres counts 154']);
+  });
+  test('the expected texts are the Postgres jsonb::text forms', () => {
+    expect(EXACT_NUMBER_TEXTS.map(n => n.text)).toEqual(['1.50', '98765432109876543210', '100']);
+  });
+});
+
+describe('shadow ledger and fault files', () => {
+  test('rows are counted from day files only, and a day path that is a directory counts nothing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rust-swap-ledger-'));
+    try {
+      expect(ledgerRowCount(dir)).toBe(0);
+      expect(faultLines(dir)).toEqual([]);
+      mkdirSync(join(dir, 'ledger'));
+      writeFileSync(join(dir, 'ledger', '2026-12-01.jsonl'), '{"a":1}\n{"a":2}\n');
+      writeFileSync(join(dir, 'ledger', '2026-12-02.jsonl.kept'), '{"a":3}\n');
+      mkdirSync(join(dir, 'ledger', '2026-12-03.jsonl'));
+      expect(ledgerRowCount(dir)).toBe(2);
+      writeFileSync(join(dir, 'faults.jsonl'), '{"kind":"child_exit"}\n\n');
+      expect(faultLines(dir)).toEqual(['{"kind":"child_exit"}']);
+      expect(LEDGER_BLOCKED_READS).toBeGreaterThan(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
