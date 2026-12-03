@@ -38,12 +38,13 @@ import {
 import { DECIDE_OFF, withHermeticEnv } from '../hermetic-env.ts';
 import { ledgerCaps, PaidArmRefusal, requirePaidArm, requireRs1Window, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
 import { attestPreregistration } from '../prereg.ts';
+import { containedProxiedFetch } from '../systems/gbrain-agent.ts';
 import { AttemptReceipts } from '../systems/file-agent.ts';
 import { auditWorldCorpus, generateBlmWorld } from '../../generators/bitter-lesson-memory-gen.ts';
 import { createAnthropicL1Extractor, type L1BudgetPct, type L1BuildReceipt } from './l1-builder.ts';
 import { buildBlmManifest, isSmokeOnlyModel, isSuspendedModel, modelFamilyOf, validateBlmManifest } from './manifest.ts';
 import { buildBlmProxyEnv, withScopedProcessEnv } from './proxy-env.ts';
-import { scoreBlmAnswer, selectJudgeForReader, summarizeArmTelemetry, type BlmScoreResult } from './scorer.ts';
+import { scoreBlmAnswer, selectJudgeForReader, summarizeArmTelemetry, type BlmScoreResult, type ProseJudgeFn } from './scorer.ts';
 import { checkBlmReadOnlySql, openBlmSqliteReadOnly, runBlmSql } from './sql-contract.ts';
 import { answerTrackAQuestion, buildTrackAWorldStores, createVoyageEmbedder, type TrackAWorldStores } from './track-a.ts';
 import { buildS7StaleCloneBrain, buildTrackBSystem, type PopulationReceipt, type S7StaleCloneResult, type TrackBSystemHandle } from './track-b.ts';
@@ -526,6 +527,10 @@ export interface RunBlmPaidOptions {
   maxQuestions?: number;
   storeDir?: string;
   reuseStores?: boolean;
+  /** Resume into an existing outputDir, loading completed rows from items.ndjson and skipping them. */
+  resume?: boolean;
+  /** Optional override for S8 free-text prose arbitration; defaults to cross-family MeteringProxy judge. */
+  proseJudge?: ProseJudgeFn;
   l1WriterModel?: string;
   l1BudgetPct?: L1BudgetPct;
   f6ExtractCapUsd?: number;
@@ -678,6 +683,14 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
       ? (JSON.parse(readFileSync(opts.worldFile, 'utf8')) as BlmWorld)
       : generateBlmWorld({ worldId: opts.worldId ?? 'blm-dev01', split: 'dev' });
 
+  if (opts.counted && !opts.allowCompactStubWorld && (!world.renderer_model || world.renderer_model.startsWith('template:'))) {
+    throw new BlmGuardRefusal(
+      'TEMPLATE_WORLD_IN_COUNTED_RUN',
+      `counted world ${world.world_id} has renderer_model=${JSON.stringify(world.renderer_model)}; counted waves require offline non-template prose rendering`,
+      'render the world offline with xai/grok-4.7 and pass it via --world-file <path>',
+    );
+  }
+
   const audit = opts.allowCompactStubWorld && opts.upstreams
     ? auditWorldCorpus(world, { allowCompactGeometry: true })
     : auditWorldCorpus(world);
@@ -695,6 +708,29 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
   const itemsPath = join(opts.outputDir, 'items.ndjson');
   const attemptsPath = join(opts.outputDir, 'attempts.ndjson');
   const summaryPath = join(opts.outputDir, 'summary.json');
+
+  const priorItems: BlmPaidItemRecord[] = [];
+  const completedKeys = new Set<string>();
+  if (existsSync(itemsPath)) {
+    const rawExisting = readFileSync(itemsPath, 'utf8').trim();
+    if (rawExisting.length > 0) {
+      if (!opts.resume) {
+        throw new BlmGuardRefusal(
+          'ITEMS_EXIST_NO_RESUME',
+          `${itemsPath} already contains prior item records; refusing to duplicate rows without --resume`,
+          'pass --resume to skip completed cells or point --output at a fresh directory',
+        );
+      }
+      for (const line of rawExisting.split('\n')) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line) as BlmPaidItemRecord;
+        priorItems.push(parsed);
+        if (parsed.outcome !== 'reader_error' && parsed.outcome !== 'budget_not_run') {
+          completedKeys.add(`${parsed.reader}\0${parsed.arm}\0${parsed.question_id}`);
+        }
+      }
+    }
+  }
 
   const budgetOpts = budgetOptionsFrom(opts.argv, guard.sanitizedEnv);
   const run = BudgetRun.join({ runId: guard.budgetRunId, ledgerPath: budgetOpts.ledgerPath });
@@ -723,7 +759,7 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
   let gbRaw: TrackBSystemHandle | null = null;
   let gbF6: TrackBSystemHandle | null = null;
   let s7Clone: S7StaleCloneResult | null = null;
-  const items: BlmPaidItemRecord[] = [];
+  const items: BlmPaidItemRecord[] = [...priorItems];
   const scoreResults: Array<{ arm: string; reader: string; score: BlmScoreResult }> = [];
   let budgetExhausted = false;
   let budgetRefusal: string | null = null;
@@ -850,6 +886,71 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
     // 4. Execute reader loops strictly through MeteringProxy with scrubbed process.env.
     // Run all retrieval arms across every reader first, then baseline-full-context last so high-input baselines never starve retrieval checks.
     const readerEnv = buildBlmProxyEnv(proxy, 'reader');
+    const judgeEnv = buildBlmProxyEnv(proxy, 'judge');
+    const judgeFetch = containedProxiedFetch(proxy.url, judgeEnv);
+    const makeCrossFamilyProseJudge = (readerId: string): ProseJudgeFn => {
+      if (opts.proseJudge) return opts.proseJudge;
+      const judgeModel = guard.judgesByReader[readerId]?.primary_judge
+        ?? selectJudgeForReader(readerId, opts.judgeOverride).primary_judge;
+      return async ({ question, submission }) => {
+        const bareModel = judgeModel.includes(':') ? judgeModel.slice(judgeModel.indexOf(':') + 1) : judgeModel;
+        const family = modelFamilyOf(judgeModel);
+        const prompt = [
+          'Grade whether the submitted answer conveys the same core factual answer as the expected canonical answer for an unanticipated-detail question.',
+          'Respond ONLY with JSON: {"pass": true|false, "reason": "short explanation"}.',
+          `Question: ${question.prompt}`,
+          `Expected canonical answer: ${JSON.stringify(question.canonical_answer)}`,
+          ...(question.acceptable_aliases?.length ? [`Acceptable aliases: ${JSON.stringify(question.acceptable_aliases)}`] : []),
+          `Submitted canonical_value: ${JSON.stringify(submission.canonical_value)}`,
+          `Submitted answer_prose: ${JSON.stringify(submission.answer_prose)}`,
+        ].join('\n');
+        let text = '';
+        if (family === 'openai') {
+          const res = await judgeFetch('https://api.openai.com/v1/responses', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${judgeEnv.OPENAI_API_KEY ?? ''}` },
+            body: JSON.stringify({ model: bareModel, input: prompt, max_output_tokens: 256, store: false }),
+          });
+          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          const data = (await res.json()) as { output_text?: string; output?: Array<{ content?: Array<{ text?: string }> }> };
+          text = data.output_text ?? data.output?.flatMap(o => o.content ?? []).map(c => c.text ?? '').join('') ?? '';
+        } else if (family === 'google') {
+          const res = await judgeFetch('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${judgeEnv.GEMINI_API_KEY ?? ''}` },
+            body: JSON.stringify({ model: bareModel, messages: [{ role: 'user', content: prompt }], max_tokens: 256 }),
+          });
+          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+          text = data.choices?.[0]?.message?.content ?? '';
+        } else if (family === 'anthropic') {
+          const res = await judgeFetch('https://api.anthropic.com/v1/messages', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-api-key': judgeEnv.ANTHROPIC_API_KEY ?? '',
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify({ model: bareModel, max_tokens: 256, messages: [{ role: 'user', content: prompt }] }),
+          });
+          if (!res.ok) throw new Error(`S8 judge HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+          const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+          text = data.content?.filter(b => b.type === 'text').map(b => b.text ?? '').join('') ?? '';
+        } else {
+          throw new Error(`unsupported S8 judge model ${judgeModel}`);
+        }
+        const jsonMatch = /\{[\s\S]*\}/.exec(text);
+        if (!jsonMatch) throw new Error(`S8 judge returned non-JSON output: ${text.slice(0, 200)}`);
+        const parsed = JSON.parse(jsonMatch[0]) as { pass?: unknown; reason?: unknown };
+        if (typeof parsed.pass !== 'boolean') throw new Error(`S8 judge JSON missing boolean pass: ${jsonMatch[0].slice(0, 200)}`);
+        return {
+          pass: parsed.pass,
+          reason: typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : 'prose judge verdict',
+          judge_model: judgeModel,
+        };
+      };
+    };
+
     const retrievalSchedule = schedule.filter(c => c.arm !== 'baseline-full-context');
     const fullContextSchedule = schedule.filter(c => c.arm === 'baseline-full-context');
     const orderedPairs: Array<{ reader: string; cell: ScheduledCell }> = [];
@@ -860,6 +961,8 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
       for (const cell of fullContextSchedule) orderedPairs.push({ reader, cell });
     }
     outer: for (const { reader, cell } of orderedPairs) {
+        const cellKey = `${reader}\0${cell.arm}\0${cell.question.question_id}`;
+        if (completedKeys.has(cellKey)) continue;
         if (proxy.exhausted) {
           budgetExhausted = true;
           budgetRefusal = proxy.lastRefusal;
@@ -898,7 +1001,9 @@ export async function runBlmPaid(opts: RunBlmPaidOptions): Promise<RunBlmPaidRes
               receipts,
             });
           });
-          const sc = await scoreBlmAnswer(cell.question, ans);
+          const sc = await scoreBlmAnswer(cell.question, ans, {
+            ...(cell.question.stratum === 'S8' ? { proseJudge: makeCrossFamilyProseJudge(reader) } : {}),
+          });
           scoreResults.push({ arm: cell.arm, reader, score: sc });
           const rec: BlmPaidItemRecord = {
             question_id: cell.question.question_id,
@@ -1095,6 +1200,7 @@ if (import.meta.main) {
       maxQuestions: flag('--max-questions') ? Number(flag('--max-questions')) : undefined,
       storeDir: flag('--store-dir') ? resolve(flag('--store-dir')!) : undefined,
       reuseStores: argv.includes('--reuse-stores'),
+      resume: argv.includes('--resume'),
       l1WriterModel: flag('--l1-writer') ?? 'anthropic:claude-opus-5-5',
       l1BudgetPct: (flag('--l1-budget-pct') ? Number(flag('--l1-budget-pct')) : 5) as L1BudgetPct,
       f6ExtractCapUsd: flag('--f6-extract-cap-usd') ? Number(flag('--f6-extract-cap-usd')) : 3.0,

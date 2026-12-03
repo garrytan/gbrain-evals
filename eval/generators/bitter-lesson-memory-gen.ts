@@ -46,7 +46,7 @@ import {
   type BlmWorld,
 } from '../runner/blm/types.ts';
 
-export const DEFAULT_RENDERER_MODEL = 'xai:grok-4.7';
+export const DEFAULT_RENDERER_MODEL = 'template:blm-gen/1';
 
 /** Cue words forbidden in S4 prompts so S4 questions cannot be distinguished from S1/S2 by wording. */
 export const S4_FORBIDDEN_CUE_RE = /\b(changed|still|latest|updated|superseded|retracted|replaced|previously|currently|nowadays|revised|former|original|most recent|anymore|as of now)\b/i;

@@ -24,9 +24,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   auditWorldCorpus,
+  DEFAULT_RENDERER_MODEL,
   generateBlmWorld,
   S4_FORBIDDEN_CUE_RE,
 } from '../../eval/generators/bitter-lesson-memory-gen.ts';
+import { buildBlmProxyEnv, withScopedProcessEnv } from '../../eval/runner/blm/proxy-env.ts';
 import {
   blmSessionSlug,
   canonicalStreamSha256,
@@ -1334,4 +1336,339 @@ describe('12. Live paid MeteringProxy / Voyage / Opus-L1 / S7-clone keyless stub
     expect(unwrapRemoteGetPage(remoteWithSpaceNotice).compiled_truth).toBe(rawBody);
     expect(countNormalizedPayloadTokens(remoteWithSpaceNotice)).toBe(countNormalizedPayloadTokens(payload));
   });
+
+  test('Pass-1 review fixes: prereg local links resolve, template renderer provenance is honest, proxy-env isolates keys, S8 judge & --resume checkpoint work, and live wrapUpTurn rejects non-submit across all 3 provider adapters', async () => {
+    // 1. Every relative Markdown link in the preregistration resolves on disk.
+    const preregPath = resolve('docs/benchmarks/2026-12-02-bitter-lesson-memory-preregistration.md');
+    const preregText = readFileSync(preregPath, 'utf8');
+    const localLinks = [...preregText.matchAll(/\]\((\.\.\/[^)#]+)\)/g)].map(m => m[1]!);
+    expect(localLinks.length).toBeGreaterThanOrEqual(4);
+    for (const href of localLinks) {
+      expect(existsSync(resolve('docs/benchmarks', href))).toBe(true);
+    }
+
+    // 2. Deterministic template worlds declare template:blm-gen/1 (never xai:grok-4.7).
+    expect(DEFAULT_RENDERER_MODEL).toBe('template:blm-gen/1');
+    const tmplWorld = generateBlmWorld({ worldId: 'blm-tmpl01', split: 'dev', sessionCount: 6, targetTokensPerSession: 120 });
+    expect(tmplWorld.renderer_model).toBe('template:blm-gen/1');
+
+    // 3. proxy-env scrubs unlisted keys and restores process.env even on throw.
+    const fakeProxy = {
+      tokens: { reader: 'tok-reader-1' },
+      baseUrls: { voyage: 'http://127.0.0.1:9/voyage', gemini: 'http://127.0.0.1:9/gemini' },
+      envFor: () => ({ OPENAI_API_KEY: 'tok-reader-1', VOYAGE_API_KEY: 'tok-reader-1', GEMINI_API_KEY: 'tok-reader-1' }),
+    } as any;
+    const pEnv = buildBlmProxyEnv(fakeProxy, 'reader');
+    expect(pEnv.SHOOTOUT_CELL_TOKEN).toBe('tok-reader-1');
+    expect(pEnv.VOYAGE_BASE_URL).toBe('http://127.0.0.1:9/voyage');
+    expect(pEnv.GOOGLE_GENERATIVE_AI_BASE_URL).toBe('http://127.0.0.1:9/gemini/v1beta');
+    expect(() => buildBlmProxyEnv(fakeProxy, 'unknown-label')).toThrow(/unknown metering proxy label/);
+
+    const savedPart = process.env.PARTICLE_API_KEY;
+    process.env.PARTICLE_API_KEY = 'dummy-before';
+    try {
+      await expect(withScopedProcessEnv({ OPENAI_API_KEY: 'dummy-scoped' }, async () => {
+        expect(process.env.PARTICLE_API_KEY).toBeUndefined();
+        expect(process.env.OPENAI_API_KEY).toBe('dummy-scoped');
+        throw new Error('boom');
+      })).rejects.toThrow('boom');
+      expect(process.env.PARTICLE_API_KEY).toBe('dummy-before');
+    } finally {
+      if (savedPart === undefined) delete process.env.PARTICLE_API_KEY;
+      else process.env.PARTICLE_API_KEY = savedPart;
+    }
+
+    // 4. Live-provider fetch-stubbed wrapUpTurn tests across Anthropic, OpenAI Responses, and OpenAI-compatible (Particle/Gemini).
+    const wrapArm: Arm = {
+      name: 'wrap-live-arm',
+      tools: () => [{ name: 'search_raw', description: 'search', input_schema: { type: 'object', properties: { q: { type: 'string' } } } }],
+      writeTools: () => [],
+      systemHint: () => '',
+      call: async () => 'raw hit',
+    };
+    const prevKeys = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    };
+    process.env.OPENAI_API_KEY = 'dummy';
+    process.env.ANTHROPIC_API_KEY = 'dummy';
+    process.env.GEMINI_API_KEY = 'dummy';
+    try {
+      // 4a. Anthropic Messages: turn 1 search_raw -> wrap-up rejected search_raw -> submit_answer.
+      const anthBodies: any[] = [];
+      let anthStep = 0;
+      const anthEvents: string[] = [];
+      const anthRes = await runAgent({
+        model: 'claude-opus-5-5',
+        system: 'sys',
+        user: 'usr',
+        arm: wrapArm,
+        submitTool: BLM_SUBMIT_TOOL,
+        maxTurns: 1,
+        wrapUpTurn: true,
+        promptCachePrefix: 'blm:wrap:anth',
+        onToolEvent: ev => anthEvents.push(`${ev.name}:${ev.error ?? 'ok'}`),
+        fetchImpl: (async (_u: any, init: any) => {
+          anthStep++;
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          anthBodies.push(body);
+          const block = anthStep === 1
+            ? { type: 'tool_use', id: 'tu1', name: 'search_raw', input: { q: 'a' } }
+            : anthStep === 2
+              ? { type: 'tool_use', id: 'tu2', name: 'search_raw', input: { q: 'blocked' } }
+              : { type: 'tool_use', id: 'tu3', name: 'submit_answer', input: { canonical_value: 'A', abstained: false, answer_prose: 'A', cited_sessions: ['s1'] } };
+          return new Response(JSON.stringify({
+            id: `msg_${anthStep}`,
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-opus-5-5',
+            content: [block],
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 50, output_tokens: 20 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch,
+      });
+      expect(anthRes.stop).toBe('submitted');
+      expect(anthEvents).toEqual(['search_raw:ok', 'search_raw:wrap_up_rejected', 'submit_answer:ok']);
+      expect(anthBodies[1].tool_choice).toEqual({ type: 'auto' });
+      expect(JSON.stringify(anthBodies[2])).toContain('Turn limit reached');
+
+      // 4b. OpenAI Responses: turn 1 search_raw -> wrap-up rejected search_raw -> submit_answer.
+      const oaiBodies: any[] = [];
+      let oaiStep = 0;
+      const oaiEvents: string[] = [];
+      const oaiRes = await runAgent({
+        model: 'gpt-6.2-sol',
+        system: 'sys',
+        user: 'usr',
+        arm: wrapArm,
+        submitTool: BLM_SUBMIT_TOOL,
+        maxTurns: 1,
+        wrapUpTurn: true,
+        promptCachePrefix: 'blm:wrap:shared-prefix',
+        onToolEvent: ev => oaiEvents.push(`${ev.name}:${ev.error ?? 'ok'}`),
+        fetchImpl: (async (_u: any, init: any) => {
+          oaiStep++;
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          oaiBodies.push(body);
+          const fc = oaiStep === 1
+            ? { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'search_raw', arguments: '{"q":"a"}' }
+            : oaiStep === 2
+              ? { type: 'function_call', id: 'fc2', call_id: 'c2', name: 'search_raw', arguments: '{"q":"blocked"}' }
+              : { type: 'function_call', id: 'fc3', call_id: 'c3', name: 'submit_answer', arguments: '{"canonical_value":"B","abstained":false,"answer_prose":"B","cited_sessions":["s1"]}' };
+          return new Response(JSON.stringify({
+            id: `resp_${oaiStep}`,
+            model: 'gpt-6.2-sol',
+            output: [fc],
+            usage: { input_tokens: 50, output_tokens: 20 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch,
+      });
+      expect(oaiRes.stop).toBe('submitted');
+      expect(oaiEvents).toEqual(['search_raw:ok', 'search_raw:wrap_up_rejected', 'submit_answer:ok']);
+      expect(oaiBodies[1].tool_choice).toBe('auto');
+      expect(oaiBodies[0].prompt_cache_key).toBe(sharedPromptCacheKey('gpt-6.2-sol', 'sys', 'blm:wrap:shared-prefix'));
+      expect(JSON.stringify(oaiBodies[2])).toContain('Turn limit reached');
+
+      // 4c. OpenAI-compatible (Gemini / Particle): turn 1 search_raw -> wrap-up rejected search_raw -> submit_answer.
+      const gemBodies: any[] = [];
+      let gemStep = 0;
+      const gemEvents: string[] = [];
+      const gemRes = await runAgent({
+        model: 'gemini-4-neon',
+        system: 'sys',
+        user: 'usr',
+        arm: wrapArm,
+        submitTool: BLM_SUBMIT_TOOL,
+        maxTurns: 1,
+        wrapUpTurn: true,
+        promptCachePrefix: 'blm:wrap:gem',
+        onToolEvent: ev => gemEvents.push(`${ev.name}:${ev.error ?? 'ok'}`),
+        fetchImpl: (async (_u: any, init: any) => {
+          gemStep++;
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          gemBodies.push(body);
+          const tc = gemStep === 1
+            ? { id: 'tc1', type: 'function', function: { name: 'search_raw', arguments: '{"q":"a"}' } }
+            : gemStep === 2
+              ? { id: 'tc2', type: 'function', function: { name: 'search_raw', arguments: '{"q":"blocked"}' } }
+              : { id: 'tc3', type: 'function', function: { name: 'submit_answer', arguments: '{"canonical_value":"C","abstained":false,"answer_prose":"C","cited_sessions":["s1"]}' } };
+          return new Response(JSON.stringify({
+            id: `cc_${gemStep}`,
+            model: 'gemini-4-neon',
+            choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [tc] } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch,
+      });
+      expect(gemRes.stop).toBe('submitted');
+      expect(gemEvents).toEqual(['search_raw:ok', 'search_raw:wrap_up_rejected', 'submit_answer:ok']);
+      expect(gemBodies[1].tool_choice).toBe('auto');
+      expect(JSON.stringify(gemBodies[2])).toContain('Turn limit reached');
+    } finally {
+      for (const [k, v] of Object.entries(prevKeys)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    // 5. runBlmPaid: S8 cross-family judge via MeteringProxy 'judge' label + --resume skips completed cells without duplicates.
+    const prevTestFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (/^http:\/\/(127\.0\.0\.1|localhost)(:|\/)/.test(url) || /^(file|data|blob):/.test(url)) {
+          return realFetch(input, init);
+        }
+        blockedOutboundUrls.push(url);
+        throw new Error(`stub test refused non-loopback fetch: ${url}`);
+      },
+      { preconnect: realFetch.preconnect },
+    ) as typeof fetch;
+    const stub = await startStubUpstream();
+    stub.respond('voyage.embeddings', req => {
+      const inputs = Array.isArray(req.body.input) ? req.body.input : [req.body.input];
+      return {
+        status: 200,
+        body: {
+          object: 'list',
+          model: req.model,
+          data: inputs.map((_: unknown, index: number) => ({
+            object: 'embedding',
+            index,
+            embedding: Array.from({ length: 1024 }, (_, k) => (k === index % 1024 ? 1 : 0)),
+          })),
+          usage: { total_tokens: inputs.length * 12 },
+        },
+      };
+    });
+    stub.respond('anthropic.messages', req => {
+      const tools = (req.body.tools ?? []) as Array<{ name: string }>;
+      if (tools.some(t => t.name === 'record_l1_window')) {
+        return {
+          status: 200,
+          body: {
+            id: 'msg_l1_stub', type: 'message', role: 'assistant', model: req.model,
+            content: [{ type: 'tool_use', id: 'tu_l1', name: 'record_l1_window', input: { entities: [], claims: [], session_cards: [] } }],
+            stop_reason: 'tool_use', stop_sequence: null,
+            usage: { input_tokens: 40, output_tokens: 15 },
+          },
+        };
+      }
+      const msgs = (req.body.messages ?? []) as Array<{ role: string; content: unknown }>;
+      const hasToolResult = msgs.some(m => Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'tool_result'));
+      if (!hasToolResult) {
+        return {
+          status: 200,
+          body: {
+            id: 'msg_s8_1', type: 'message', role: 'assistant', model: req.model,
+            content: [{ type: 'tool_use', id: 'tu_s8_1', name: 'search_raw_fts', input: { query: 'ops', limit: 1 } }],
+            stop_reason: 'tool_use', stop_sequence: null,
+            usage: { input_tokens: 80, output_tokens: 20 },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          id: 'msg_s8_2', type: 'message', role: 'assistant', model: req.model,
+          content: [{ type: 'tool_use', id: 'tu_s8_2', name: 'submit_answer', input: {
+            canonical_value: 'paraphrased free-text answer needing cross-family judge',
+            abstained: false,
+            answer_prose: 'paraphrased free-text answer needing cross-family judge',
+            cited_sessions: ['blm-res01-s001'],
+          } }],
+          stop_reason: 'tool_use', stop_sequence: null,
+          usage: { input_tokens: 90, output_tokens: 25 },
+        },
+      };
+    });
+    stub.respond('openai.responses', req => ({
+      status: 200,
+      body: {
+        id: 'resp_judge_1', object: 'response', status: 'completed', model: req.model,
+        output_text: '{"pass": true, "reason": "paraphrase matches canonical answer"}',
+        usage: { input_tokens: 70, output_tokens: 18, total_tokens: 88 },
+      },
+    }));
+    const resumeDir = join(tmpRoot, 'paid-resume-s8');
+    const resumeLedger = join(resumeDir, 'ledger.sqlite');
+    const resumeOut = join(resumeDir, 'out');
+    const resumeWorld = generateBlmWorld({ worldId: 'blm-res01', split: 'dev', sessionCount: 15, targetTokensPerSession: 150 });
+    // Force first S8 question to free_text so cross-family prose judge runs.
+    const s8q = resumeWorld.questions.find(q => q.stratum === 'S8')!;
+    s8q.answer_kind = 'free_text';
+    s8q.canonical_answer = 'distinct canonical string that requires semantic paraphrase judge';
+    initLedger({ ledgerPath: resumeLedger, programCapUsd: 10, reason: 'blm resume + s8 judge test' });
+    const stubEnv = { ANTHROPIC_API_KEY: 'stub-anth', OPENAI_API_KEY: 'stub-oai', VOYAGE_API_KEY: 'stub-voy', GEMINI_API_KEY: 'stub-gem' };
+    try {
+      const r1 = BudgetRun.open({ runner: 'blm-resume-test', budgetUsd: 2, ledgerPath: resumeLedger });
+      const res1 = await runBlmPaid({
+        argv: ['--paid', '--budget-ledger', resumeLedger, '--budget-run-id', r1.runId, '--paid-window', 'blm-resume-test', '--window-cap-usd', '10'],
+        outputDir: resumeOut,
+        world: resumeWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        storeDir: join(resumeDir, 'stores'),
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      });
+      r1.close();
+      expect(res1.ok).toBe(true);
+      expect(res1.items).toHaveLength(1);
+      expect(res1.items[0]!.deterministic_score).toBe(0);
+      expect(res1.items[0]!.final_score).toBe(1);
+      // Confirm OpenAI cross-family judge was called via MeteringProxy!
+      expect(stub.requests.filter(r => r.provider === 'openai').length).toBe(1);
+
+      // Re-running into same outputDir without resume refuses with ITEMS_EXIST_NO_RESUME.
+      const r2 = BudgetRun.open({ runner: 'blm-resume-test', budgetUsd: 2, ledgerPath: resumeLedger });
+      await expect(runBlmPaid({
+        argv: ['--paid', '--budget-ledger', resumeLedger, '--budget-run-id', r2.runId, '--paid-window', 'blm-resume-test', '--window-cap-usd', '10'],
+        outputDir: resumeOut,
+        world: resumeWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        storeDir: join(resumeDir, 'stores'),
+        reuseStores: true,
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      })).rejects.toThrow(/ITEMS_EXIST_NO_RESUME|already contains prior item records/);
+      r2.close();
+
+      // Re-running with resume: true skips completed cell with 0 extra provider requests and 0 duplicate lines!
+      const reqsBeforeResume = stub.requests.length;
+      const r3 = BudgetRun.open({ runner: 'blm-resume-test', budgetUsd: 2, ledgerPath: resumeLedger });
+      const res3 = await runBlmPaid({
+        argv: ['--paid', '--budget-ledger', resumeLedger, '--budget-run-id', r3.runId, '--paid-window', 'blm-resume-test', '--window-cap-usd', '10'],
+        outputDir: resumeOut,
+        world: resumeWorld,
+        readers: ['anthropic:claude-opus-5-5'],
+        arms: ['L2-sql'],
+        strata: ['S8'],
+        maxQuestions: 1,
+        storeDir: join(resumeDir, 'stores'),
+        reuseStores: true,
+        resume: true,
+        env: stubEnv,
+        upstreams: stub.upstreams,
+        allowCompactStubWorld: true,
+      });
+      r3.close();
+      expect(res3.ok).toBe(true);
+      expect(res3.items).toHaveLength(1);
+      expect(stub.requests.length).toBe(reqsBeforeResume);
+      expect(readFileSync(res3.items_path, 'utf8').trim().split('\n')).toHaveLength(1);
+    } finally {
+      await stub.close();
+      globalThis.fetch = prevTestFetch;
+    }
+  }, { timeout: 60_000 });
 });
