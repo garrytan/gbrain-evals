@@ -149,16 +149,37 @@ interface ShadowModules {
   WRITE_MAP: Record<string, unknown>;
 }
 
+type FollowItem = { kind: string; relation?: string; reason?: string; selector?: Record<string, string> };
+
 /**
- * Shadow mode with change following on keeps a list of what each write changed. Before a write it may read the rows the
- * write will touch (a "pre-read"). gbrain PR #10524 fixed a bug where a pre-read that failed inside a transaction rolled
- * back other statements of the same save, which had already reported success. This check makes every pre-read fail on
- * the database and requires that every save is kept and that the change list never claims row-level detail it could
- * not read.
+ * Whether a change list tells a follower to recheck one saved row: a table-level item for the relation, or a row-level item
+ * for the relation whose selector names that row (`match` holds the selector values the row must have, for example its slug).
+ * A row-level item with `before_keys: null` is a valid answer: the follower re-reads the rows the selector names.
+ */
+export function changeListCovers(items: readonly FollowItem[], relation: string, match: Record<string, string>): boolean {
+  return items.some((i) => i.relation === relation && (i.kind === 'relation'
+    || (i.kind === 'rows' && !!i.selector && Object.entries(match).every(([k, v]) => i.selector![k] === v))));
+}
+
+/** The saves of a step the change list does not cover, as readable labels (empty when every save is covered). */
+export function uncoveredSaves(items: readonly FollowItem[], saves: ReadonlyArray<{ label: string; relation: string; match: Record<string, string> }>): string[] {
+  return saves.filter((s) => !changeListCovers(items, s.relation, s.match)).map((s) => s.label);
+}
+
+/**
+ * Shadow mode with change following on keeps a list of what each write changed, so the Rust copy can recheck those rows.
+ * gbrain PR #10524 fixed a bug where a read the follower sent inside a transaction (a "pre-read") failed and rolled back
+ * other statements of the same save, which had already reported success. gbrain PR #10801 then removed the pre-read on
+ * purpose: a row-level item now carries `before_keys: null`, and the follower re-reads the rows its selector names.
+ *
+ * This check tests what a user sees on either design. It still makes any pre-read fail on the database (on a build with
+ * no pre-read nothing is sent, and the count says so), then requires that every save is kept and that the change list
+ * covers every saved row, by a table-level item or a row-level item whose selector names the row. It does not judge
+ * `before_keys` or whether an item is row-level or table-level.
  */
 export const shadowPreReadFailureCheck: EdgeCheck = {
   id: 'shadow-preread-failure-keeps-saves',
-  title: 'With shadow mode following changes, a failed pre-read loses no save (sync and multi-statement saves)',
+  title: 'With shadow mode following changes, every save is kept and the change list covers it, even when a pre-read fails',
   async run(ctx, record) {
     const { kind, engine: primary } = ctx;
     const control = await step(kind, record, 'control: a page saved without shadow mode reads back', async () => {
@@ -173,7 +194,8 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
       ctx.load<Pick<ShadowModules, 'WRITE_MAP'>>('src/shadow/write-map.ts'),
       ctx.load<{ importFromContent(e: BrainEngine, slug: string, content: string, o: Record<string, unknown>): Promise<unknown> }>('src/core/import-file.ts'),
     ]);
-    // Every pre-read the follower sends goes to the database as a statement that fails after a while.
+    // Every pre-read the follower sends goes to the database as a statement that fails after a while. A build without
+    // pre-reads (gbrain PR #10801 and later) sends none, and the count in the step detail is 0.
     const engineObj = primary as unknown as { executeRaw: (sql: string, ...rest: unknown[]) => Promise<unknown> };
     const original = engineObj.executeRaw;
     const preReads: string[] = [];
@@ -182,22 +204,21 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
       preReads.push(sql);
       return original.call(this, FAILING_PRE_READ);
     };
-    // A write member whose pre-read plan targets a page, as gbrain's own regression test adds, so a pre-read is planned.
+    // A write member whose plan targets a page, as gbrain's own regression test adds. On a build with pre-reads, a pre-read is
+    // planned for it; on a later build it is one more write the change list must cover.
     const proto = Object.getPrototypeOf(primary) as Record<string, unknown>;
     proto.edgeCheckPreReadMember = async () => undefined;
     writeMap.WRITE_MAP.edgeCheckPreReadMember = { tables: ['pages'], plan: () => [{ relation: 'pages', sel: { slug: 'notes/sibling' }, del: true }] };
-    const batches: Array<{ items: Array<{ kind: string; relation?: string; reason?: string }> }> = [];
+    const batches: Array<{ items: FollowItem[] }> = [];
+    const pageRow = (slug: string) => ({ label: `page ${slug}`, relation: 'pages', match: { slug } });
+    const tagRow = (slug: string, tag: string) => ({ label: `tag ${tag} on ${slug}`, relation: 'tags', match: { tag } });
     try {
       const sink = { counters: mirror.newMirrorCounters(), offer: () => {}, active: () => true };
       const shadow = wrapper.wrapShadowEngine(primary, sink, { sampleRate: 0, follow: { sink: { publish: (b: (typeof batches)[number]) => { batches.push(b); } } } });
-      // Every pre-read of a page fails, so the change list may name the pages table only as a whole ("relation" items). A row-level
-      // item for pages would be detail no read produced, and a follower that trusts it would miss a change. Items for other tables
-      // (a config key named by the write itself) need no pre-read and are not judged here.
-      const items = () => batches.flatMap((b) => b.items);
-      const pageRowItems = () => items().filter((i) => i.kind === 'rows' && i.relation === 'pages');
-      const pagesTableLevel = () => items().some((i) => i.kind === 'relation' && i.relation === 'pages');
+      const itemsSince = (n: number) => batches.slice(n).flatMap((b) => b.items);
 
-      await step(kind, record, 'one transaction: saves beside a failing pre-read are all kept', async () => {
+      await step(kind, record, 'one transaction: every save is kept and the change list covers it', async () => {
+        const before = batches.length;
         await shadow.transaction(async (tx) => {
           await Promise.all([
             tx.putPage('notes/sibling-two', page('Sibling Two')),
@@ -222,12 +243,16 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
           ...((await primary.getPage('notes/sibling'))?.compiled_truth?.includes('edited in the same save') ? [] : ['the edit of notes/sibling']),
         ];
         expectThat(lost.length === 0, `saves that reported success were lost: ${lost.join(', ')}`);
-        expectThat(pageRowItems().length === 0, `the change list claims row-level page detail no pre-read could read: ${JSON.stringify(pageRowItems()).slice(0, 300)}`);
-        expectThat(pagesTableLevel(), `the change list never marked the pages table as changed, so a follower would miss these saves: ${JSON.stringify(items()).slice(0, 300)}`);
+        const items = itemsSince(before);
+        // The raw SQL update goes around the wrapper, so it is the caller's to report; only the wrapped saves are judged.
+        const missing = uncoveredSaves(items, [pageRow('notes/sibling-two'), pageRow('notes/sibling'), tagRow('notes/sibling', 'first'), tagRow('notes/sibling', 'second')]);
+        expectThat(missing.length === 0, `the change list does not cover ${missing.join(', ')}, so a follower would miss these saves: ${JSON.stringify(items).slice(0, 300)}`);
+        return { step: 'one transaction: every save is kept and the change list covers it', status: 'pass', detail: `held; ${items.length} change-list items cover all 4 saved rows; ${preReads.length} pre-reads sent (each failed on purpose)` };
       });
 
-      await step(kind, record, 'sync-shaped import outside a transaction: the imported page and a save beside it are kept', async () => {
+      await step(kind, record, 'sync-shaped import outside a transaction: the imported page and a save beside it are kept and covered', async () => {
         const before = batches.length;
+        const sent = preReads.length;
         const md = '---\ntype: note\ntitle: Synced Note\n---\n\nThe synced note says the widget ships in March.\n';
         await Promise.all([
           importer.importFromContent(shadow, 'notes/synced', md, { noEmbed: true }),
@@ -236,11 +261,13 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
         const got = await primary.getPage('notes/synced');
         expectThat(!!got?.compiled_truth?.includes('widget ships in March'), `the imported page was not saved as written (got ${JSON.stringify(got?.compiled_truth ?? null)})`);
         expectThat((await primary.getTags('notes/sibling')).includes('beside-sync'), 'the tag saved beside the import was lost');
-        expectThat(pageRowItems().length === 0, `the change list claims row-level page detail no pre-read could read: ${JSON.stringify(pageRowItems()).slice(0, 300)}`);
+        // A row-level item is published once its write resolves, so give the follower a moment before reading the list.
+        await wait(100);
         expectThat(batches.length > before, 'shadow mode published no change list for the import, so the check saw nothing');
-        const fresh = batches.slice(before).flatMap((b) => b.items);
-        expectThat(fresh.some((i) => i.kind === 'relation' && i.relation === 'pages'), `the import's change list never marked the pages table as changed: ${JSON.stringify(fresh).slice(0, 300)}`);
-        return { step: 'sync-shaped import outside a transaction: the imported page and a save beside it are kept', status: 'pass', detail: `held; ${preReads.length} pre-reads failed on purpose, no row-level page item` };
+        const items = itemsSince(before);
+        const missing = uncoveredSaves(items, [pageRow('notes/synced'), tagRow('notes/sibling', 'beside-sync')]);
+        expectThat(missing.length === 0, `the change list does not cover ${missing.join(', ')}, so a follower would miss these saves: ${JSON.stringify(items).slice(0, 300)}`);
+        return { step: 'sync-shaped import outside a transaction: the imported page and a save beside it are kept and covered', status: 'pass', detail: `held; ${items.length} change-list items cover both saved rows; ${preReads.length - sent} pre-reads sent (each failed on purpose)` };
       });
     } finally {
       engineObj.executeRaw = original;
