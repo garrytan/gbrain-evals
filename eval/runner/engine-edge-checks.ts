@@ -47,6 +47,8 @@ export interface EdgeCheck {
   title: string;
   /** Hard limit for the whole check; past it the check fails as a hang. */
   timeoutMs?: number;
+  /** Postgres pool size for this check's brain (default 4). */
+  poolSize?: number;
   run(ctx: EdgeContext, record: (s: EdgeStep) => void): Promise<void>;
 }
 
@@ -147,16 +149,37 @@ interface ShadowModules {
   WRITE_MAP: Record<string, unknown>;
 }
 
+type FollowItem = { kind: string; relation?: string; reason?: string; selector?: Record<string, string> };
+
 /**
- * Shadow mode with change following on keeps a list of what each write changed. Before a write it may read the rows the
- * write will touch (a "pre-read"). gbrain PR #10524 fixed a bug where a pre-read that failed inside a transaction rolled
- * back other statements of the same save, which had already reported success. This check makes every pre-read fail on
- * the database and requires that every save is kept and that the change list never claims row-level detail it could
- * not read.
+ * Whether a change list tells a follower to recheck one saved row: a table-level item for the relation, or a row-level item
+ * for the relation whose selector names that row (`match` holds the selector values the row must have, for example its slug).
+ * A row-level item with `before_keys: null` is a valid answer: the follower re-reads the rows the selector names.
+ */
+export function changeListCovers(items: readonly FollowItem[], relation: string, match: Record<string, string>): boolean {
+  return items.some((i) => i.relation === relation && (i.kind === 'relation'
+    || (i.kind === 'rows' && !!i.selector && Object.entries(match).every(([k, v]) => i.selector![k] === v))));
+}
+
+/** The saves of a step the change list does not cover, as readable labels (empty when every save is covered). */
+export function uncoveredSaves(items: readonly FollowItem[], saves: ReadonlyArray<{ label: string; relation: string; match: Record<string, string> }>): string[] {
+  return saves.filter((s) => !changeListCovers(items, s.relation, s.match)).map((s) => s.label);
+}
+
+/**
+ * Shadow mode with change following on keeps a list of what each write changed, so the Rust copy can recheck those rows.
+ * gbrain PR #10524 fixed a bug where a read the follower sent inside a transaction (a "pre-read") failed and rolled back
+ * other statements of the same save, which had already reported success. gbrain PR #10801 then removed the pre-read on
+ * purpose: a row-level item now carries `before_keys: null`, and the follower re-reads the rows its selector names.
+ *
+ * This check tests what a user sees on either design. It still makes any pre-read fail on the database (on a build with
+ * no pre-read nothing is sent, and the count says so), then requires that every save is kept and that the change list
+ * covers every saved row, by a table-level item or a row-level item whose selector names the row. It does not judge
+ * `before_keys` or whether an item is row-level or table-level.
  */
 export const shadowPreReadFailureCheck: EdgeCheck = {
   id: 'shadow-preread-failure-keeps-saves',
-  title: 'With shadow mode following changes, a failed pre-read loses no save (sync and multi-statement saves)',
+  title: 'With shadow mode following changes, every save is kept and the change list covers it, even when a pre-read fails',
   async run(ctx, record) {
     const { kind, engine: primary } = ctx;
     const control = await step(kind, record, 'control: a page saved without shadow mode reads back', async () => {
@@ -171,7 +194,8 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
       ctx.load<Pick<ShadowModules, 'WRITE_MAP'>>('src/shadow/write-map.ts'),
       ctx.load<{ importFromContent(e: BrainEngine, slug: string, content: string, o: Record<string, unknown>): Promise<unknown> }>('src/core/import-file.ts'),
     ]);
-    // Every pre-read the follower sends goes to the database as a statement that fails after a while.
+    // Every pre-read the follower sends goes to the database as a statement that fails after a while. A build without
+    // pre-reads (gbrain PR #10801 and later) sends none, and the count in the step detail is 0.
     const engineObj = primary as unknown as { executeRaw: (sql: string, ...rest: unknown[]) => Promise<unknown> };
     const original = engineObj.executeRaw;
     const preReads: string[] = [];
@@ -180,22 +204,21 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
       preReads.push(sql);
       return original.call(this, FAILING_PRE_READ);
     };
-    // A write member whose pre-read plan targets a page, as gbrain's own regression test adds, so a pre-read is planned.
+    // A write member whose plan targets a page, as gbrain's own regression test adds. On a build with pre-reads, a pre-read is
+    // planned for it; on a later build it is one more write the change list must cover.
     const proto = Object.getPrototypeOf(primary) as Record<string, unknown>;
     proto.edgeCheckPreReadMember = async () => undefined;
     writeMap.WRITE_MAP.edgeCheckPreReadMember = { tables: ['pages'], plan: () => [{ relation: 'pages', sel: { slug: 'notes/sibling' }, del: true }] };
-    const batches: Array<{ items: Array<{ kind: string; relation?: string; reason?: string }> }> = [];
+    const batches: Array<{ items: FollowItem[] }> = [];
+    const pageRow = (slug: string) => ({ label: `page ${slug}`, relation: 'pages', match: { slug } });
+    const tagRow = (slug: string, tag: string) => ({ label: `tag ${tag} on ${slug}`, relation: 'tags', match: { tag } });
     try {
       const sink = { counters: mirror.newMirrorCounters(), offer: () => {}, active: () => true };
       const shadow = wrapper.wrapShadowEngine(primary, sink, { sampleRate: 0, follow: { sink: { publish: (b: (typeof batches)[number]) => { batches.push(b); } } } });
-      // Every pre-read of a page fails, so the change list may name the pages table only as a whole ("relation" items). A row-level
-      // item for pages would be detail no read produced, and a follower that trusts it would miss a change. Items for other tables
-      // (a config key named by the write itself) need no pre-read and are not judged here.
-      const items = () => batches.flatMap((b) => b.items);
-      const pageRowItems = () => items().filter((i) => i.kind === 'rows' && i.relation === 'pages');
-      const pagesTableLevel = () => items().some((i) => i.kind === 'relation' && i.relation === 'pages');
+      const itemsSince = (n: number) => batches.slice(n).flatMap((b) => b.items);
 
-      await step(kind, record, 'one transaction: saves beside a failing pre-read are all kept', async () => {
+      await step(kind, record, 'one transaction: every save is kept and the change list covers it', async () => {
+        const before = batches.length;
         await shadow.transaction(async (tx) => {
           await Promise.all([
             tx.putPage('notes/sibling-two', page('Sibling Two')),
@@ -220,12 +243,16 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
           ...((await primary.getPage('notes/sibling'))?.compiled_truth?.includes('edited in the same save') ? [] : ['the edit of notes/sibling']),
         ];
         expectThat(lost.length === 0, `saves that reported success were lost: ${lost.join(', ')}`);
-        expectThat(pageRowItems().length === 0, `the change list claims row-level page detail no pre-read could read: ${JSON.stringify(pageRowItems()).slice(0, 300)}`);
-        expectThat(pagesTableLevel(), `the change list never marked the pages table as changed, so a follower would miss these saves: ${JSON.stringify(items()).slice(0, 300)}`);
+        const items = itemsSince(before);
+        // The raw SQL update goes around the wrapper, so it is the caller's to report; only the wrapped saves are judged.
+        const missing = uncoveredSaves(items, [pageRow('notes/sibling-two'), pageRow('notes/sibling'), tagRow('notes/sibling', 'first'), tagRow('notes/sibling', 'second')]);
+        expectThat(missing.length === 0, `the change list does not cover ${missing.join(', ')}, so a follower would miss these saves: ${JSON.stringify(items).slice(0, 300)}`);
+        return { step: 'one transaction: every save is kept and the change list covers it', status: 'pass', detail: `held; ${items.length} change-list items cover all 4 saved rows; ${preReads.length} pre-reads sent (each failed on purpose)` };
       });
 
-      await step(kind, record, 'sync-shaped import outside a transaction: the imported page and a save beside it are kept', async () => {
+      await step(kind, record, 'sync-shaped import outside a transaction: the imported page and a save beside it are kept and covered', async () => {
         const before = batches.length;
+        const sent = preReads.length;
         const md = '---\ntype: note\ntitle: Synced Note\n---\n\nThe synced note says the widget ships in March.\n';
         await Promise.all([
           importer.importFromContent(shadow, 'notes/synced', md, { noEmbed: true }),
@@ -234,11 +261,13 @@ export const shadowPreReadFailureCheck: EdgeCheck = {
         const got = await primary.getPage('notes/synced');
         expectThat(!!got?.compiled_truth?.includes('widget ships in March'), `the imported page was not saved as written (got ${JSON.stringify(got?.compiled_truth ?? null)})`);
         expectThat((await primary.getTags('notes/sibling')).includes('beside-sync'), 'the tag saved beside the import was lost');
-        expectThat(pageRowItems().length === 0, `the change list claims row-level page detail no pre-read could read: ${JSON.stringify(pageRowItems()).slice(0, 300)}`);
+        // A row-level item is published once its write resolves, so give the follower a moment before reading the list.
+        await wait(100);
         expectThat(batches.length > before, 'shadow mode published no change list for the import, so the check saw nothing');
-        const fresh = batches.slice(before).flatMap((b) => b.items);
-        expectThat(fresh.some((i) => i.kind === 'relation' && i.relation === 'pages'), `the import's change list never marked the pages table as changed: ${JSON.stringify(fresh).slice(0, 300)}`);
-        return { step: 'sync-shaped import outside a transaction: the imported page and a save beside it are kept', status: 'pass', detail: `held; ${preReads.length} pre-reads failed on purpose, no row-level page item` };
+        const items = itemsSince(before);
+        const missing = uncoveredSaves(items, [pageRow('notes/synced'), tagRow('notes/sibling', 'beside-sync')]);
+        expectThat(missing.length === 0, `the change list does not cover ${missing.join(', ')}, so a follower would miss these saves: ${JSON.stringify(items).slice(0, 300)}`);
+        return { step: 'sync-shaped import outside a transaction: the imported page and a save beside it are kept and covered', status: 'pass', detail: `held; ${items.length} change-list items cover both saved rows; ${preReads.length - sent} pre-reads sent (each failed on purpose)` };
       });
     } finally {
       engineObj.executeRaw = original;
@@ -420,7 +449,96 @@ export const overlappingUndoCheck: EdgeCheck = {
   },
 };
 
-export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck];
+// ─── Check: with shadow write comparison on, a later save to the same page is kept ──────────────────────────────────
+
+const ORDER_SLUG = 'notes/order-example';
+type RawSql = { unsafe(q: string): Promise<unknown>; reserve(): Promise<{ unsafe(q: string): Promise<unknown>; release(): void }>; begin(run: (t: { unsafe(q: string): Promise<unknown> }) => Promise<unknown>): Promise<unknown> };
+const rawPool = (e: BrainEngine): RawSql => (e as unknown as { connectionManager: { read(): RawSql } }).connectionManager.read();
+const SECOND_TITLE = `UPDATE pages SET title = 'second' WHERE slug = '${ORDER_SLUG}'`;
+const SECOND_SIG = `UPDATE pages SET embedding_signature = 'second' WHERE slug = '${ORDER_SLUG}'`;
+interface OrderPath { sig: boolean; later(e: BrainEngine): Promise<unknown> }
+/** The write paths of gbrain's own write-order test (PR #10623, test/e2e/shadow-write-order.test.ts): the first write goes through the shadow, the later one from another caller does not. */
+const POSTGRES_ORDER_PATHS: Record<string, OrderPath> = {
+  'setPageEmbeddingSignature, then a reserved connection': { sig: true, later: async (e) => { const r = await rawPool(e).reserve(); try { await r.unsafe(SECOND_SIG); } finally { r.release(); } } },
+  'putPage, then a pool statement': { sig: false, later: (e) => rawPool(e).unsafe(SECOND_TITLE) },
+  'putPage, then an unwrapped putPage': { sig: false, later: (e) => e.putPage(ORDER_SLUG, page('second')) },
+  'putPage, then a pool transaction': { sig: false, later: (e) => rawPool(e).begin((t) => t.unsafe(SECOND_TITLE)) },
+  'setPageEmbeddingSignature, then a pool statement': { sig: true, later: (e) => rawPool(e).unsafe(SECOND_SIG) },
+};
+/** PGLite has no pool to reach around the engine, so the later write goes through the unwrapped engine. */
+const PGLITE_ORDER_PATHS: Record<string, OrderPath> = {
+  'putPage, then an unwrapped putPage': { sig: false, later: (e) => e.putPage(ORDER_SLUG, page('second')) },
+  'putPage, then an unwrapped raw statement': { sig: false, later: (e) => e.executeRaw(SECOND_TITLE) },
+  'setPageEmbeddingSignature, then an unwrapped raw statement': { sig: true, later: (e) => e.executeRaw(SECOND_SIG) },
+};
+
+/**
+ * Shadow mode can compare each write against the Rust copy. To do that, the write sampler reads a page before a sampled
+ * write. gbrain PR #10623 reports that on Postgres this read let a later write from another caller in the same process
+ * save first, so the brain kept the earlier value (on master since PR #10350). The fix turns write sampling off on
+ * Postgres. This check runs gbrain's five write paths on a one-connection Postgres pool (where the call order is the only
+ * order) and three paths on PGLite, each with every write sampled. The later save must be the stored value. On PGLite
+ * and Postgres a loss scores known_ts_bug until the fix lands (`--expect-fixed` makes it a fail). Rust is the shadow's
+ * copy, never the shadowed primary, so the check does not run on it.
+ */
+export const shadowLaterSaveCheck: EdgeCheck = {
+  id: 'shadow-later-save-kept',
+  title: 'With shadow write comparison on, a later save to the same page is the one stored',
+  poolSize: 1,
+  async run(ctx, record) {
+    const { kind, engine } = ctx;
+    if (kind === 'rust') {
+      record({ step: 'all paths', status: ENGINE_NOT_SUPPORTED_BY_RUNNER, detail: 'The Rust engine is the copy shadow mode compares against, never the shadowed primary, so a shadowed Rust write order does not exist to check.' });
+      return;
+    }
+    const [wrapper, mirror, capture] = await Promise.all([
+      ctx.load<Pick<ShadowModules, 'wrapShadowEngine'>>('src/shadow/wrapper.ts'),
+      ctx.load<Pick<ShadowModules, 'newMirrorCounters'>>('src/shadow/mirror.ts'),
+      ctx.load<{ createWriteSampler(o: Record<string, unknown>): { settle(ms: number): Promise<unknown> }; samplePostgresWritesForTests?: (on: boolean) => void }>('src/shadow/write-capture.ts'),
+    ]);
+    capture.samplePostgresWritesForTests?.(false); // the shipped default, on a build that has the switch
+    const paths = kind === 'postgres' ? POSTGRES_ORDER_PATHS : PGLITE_ORDER_PATHS;
+    const pause = () => new Promise<void>((r) => setImmediate(r));
+    const runPath = async (name: string, rate: 0 | 1) => {
+      const { sig, later } = paths[name]!;
+      await engine.putPage(ORDER_SLUG, page('initial'));
+      await engine.setPageEmbeddingSignature(ORDER_SLUG, { signature: 'initial' });
+      const events: string[] = [];
+      const sampler = capture.createWriteSampler({ rate, active: () => true, send: (line: string) => { try { events.push(JSON.parse(line).reason ?? 'sampled'); } catch { /* count nothing */ } return true; } });
+      const shadow = wrapper.wrapShadowEngine(engine, { counters: mirror.newMirrorCounters(), offer: () => {}, active: () => true }, { sampleRate: 0, writes: sampler });
+      const first = sig ? shadow.setPageEmbeddingSignature(ORDER_SLUG, { signature: 'first' }) : shadow.putPage(ORDER_SLUG, page('first'));
+      for (let i = 0; i < 3; i++) await pause();
+      await later(engine);
+      await first;
+      await sampler.settle(2_200);
+      const rows = await engine.executeRaw<{ title: string; embedding_signature: string }>('SELECT title, embedding_signature FROM pages WHERE slug = $1', [ORDER_SLUG]);
+      return { saved: sig ? rows[0]?.embedding_signature : rows[0]?.title, events };
+    };
+
+    const control = await step(kind, record, 'control: with no write sampled, every path keeps the later save', async () => {
+      const wrong: string[] = [];
+      for (const name of Object.keys(paths)) {
+        const { saved } = await runPath(name, 0);
+        if (saved !== 'second') wrong.push(`${name} kept ${JSON.stringify(saved)}`);
+      }
+      expectThat(wrong.length === 0, `the later save was lost with sampling off, so this path has no call order to check: ${wrong.join('; ')}`);
+    });
+    if (control.status !== 'pass') return;
+
+    for (const name of Object.keys(paths)) {
+      const label = `every write sampled: ${name}`;
+      await step(kind, record, label, async () => {
+        const { saved, events } = await runPath(name, 1);
+        const booked = events.length ? `sampler booked ${[...new Set(events)].join(', ')}` : 'sampler booked nothing';
+        if (saved === 'second') return { step: label, status: 'pass', detail: `kept the later save; ${booked}` };
+        const status: EdgeStep['status'] = ctx.expectFixed ? 'fail' : 'known_ts_bug';
+        return { step: label, status, detail: `stored ${JSON.stringify(saved)}, not the later save; ${booked}${status === 'known_ts_bug' ? ' (known: write-order race since gbrain PR #10350, fix in PR #10623)' : ''}` };
+      });
+    }
+  },
+};
+
+export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck];
 
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -439,7 +557,7 @@ async function main(argv: string[]): Promise<number> {
     throw e;
   }
   const open: OpenEngine = async (check) => {
-    const s = await openScratchEvalEngine({ gut, kind, label: `edge_${check.id.slice(0, 20)}`, pgAdminUrl, poolSize: 4 });
+    const s = await openScratchEvalEngine({ gut, kind, label: `edge_${check.id.slice(0, 20)}`, pgAdminUrl, poolSize: check.poolSize ?? 4 });
     return { engine: s.engine, close: () => s.close() };
   };
   let results: EdgeCheckResult[];
