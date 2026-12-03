@@ -21,6 +21,16 @@
  *                            processes (each opens the brain for one write and exits) are compared with the Rust shadow.
  *                            Coverage is compared saves over saves made; the check fails while coverage is 0. Needs
  *                            LIFECYCLE_PG_URL (a Postgres it may create and drop databases on) as well as the addon.
+ *   exact-json-numbers       frontmatter numbers written as 1.50, 1e2 and a 20-digit integer keep the digits Postgres
+ *                            prints (1.50, 100, every digit) through PGLite, Postgres and the Rust shadow seed. The
+ *                            Rust store is compared with the Postgres brain it was seeded from on the export byte count
+ *                            (listExportPageKeys) and, where the build has it, the purge needle scan
+ *                            (listPurgeVersionBodies). The numbers are written with SQL: a number that passes through
+ *                            JavaScript is already a double. Needs LIFECYCLE_PG_URL as well as the addon.
+ *   ledger-append-fault      with the shadow on at sample rate 1 on a Postgres brain, the day's ledger file is made
+ *                            unwritable (a directory stands in its place) for three compared reads. The check fails
+ *                            unless a fault is recorded and swap readiness criterion 9 stops passing. Needs
+ *                            LIFECYCLE_PG_URL as well as the addon.
  *
  *   save-pause-10k           (slow, run only when --only names it) on a 10,000-page Rust brain, the share of single
  *                            saves through gbrain's import path that take over 0.5 s. The threshold (no such save) is a
@@ -31,11 +41,11 @@
  * Statuses, exit codes and the step format follow engine-edge-checks.ts. No model or embedding call is made.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gbrainSpecFrom, importGbrain, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
-import { ENGINE_NOT_SUPPORTED_BY_RUNNER } from './eval-engine.ts';
+import { ENGINE_NOT_SUPPORTED_BY_RUNNER, openEvalEngine } from './eval-engine.ts';
 import { checkStatus, expectThat, exitCodeFor, renderEdgeResults, step, type EdgeCheckResult, type EdgeStep } from './engine-edge-checks.ts';
 
 export const RUST_SWAP_DATA = join(import.meta.dir, '..', 'data', 'rust-swap');
@@ -452,6 +462,250 @@ export const oneshotPutCoverageCheck: SwapCheck = {
   },
 };
 
+// ─── shared: a throwaway Postgres brain driven through the gbrain CLI ─────────────────────────────────────────────
+
+interface PgBrain {
+  url: string;
+  home: string;
+  cli(args: string[], input?: string): { rc: number | null; stdout: string; stderr: string };
+  must(args: string[], input?: string): { rc: number | null; stdout: string; stderr: string };
+  sql: InstanceType<typeof Bun.SQL>;
+}
+
+/**
+ * Runs `body` on a new Postgres database initialised as a gbrain brain by `gbrain init`, in a throwaway home, and
+ * drops the database afterwards. Records engine_not_supported_by_runner when LIFECYCLE_PG_URL names no Postgres.
+ */
+async function withPgBrain(ctx: SwapContext, record: (s: EdgeStep) => void, tag: string, body: (b: PgBrain) => Promise<void>): Promise<void> {
+  const base = process.env.LIFECYCLE_PG_URL?.trim();
+  if (!base) { record({ step: 'Postgres', status: ENGINE_NOT_SUPPORTED_BY_RUNNER, detail: 'LIFECYCLE_PG_URL names no Postgres, so this check did not run' }); return; }
+  const database = `gbrain_eval_${tag}_${process.pid}_${Date.now()}`;
+  const url = new URL(base); url.pathname = `/${database}`;
+  const home = join(ctx.scratch, `${tag}-home`);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const env = cliEnv(home, ctx.addonPath!);
+  const cli = (args: string[], input?: string) => {
+    const r = Bun.spawnSync(['bun', '--no-env-file', join(ctx.gut.root, 'src', 'cli.ts'), ...args], { cwd: ctx.gut.root, env, stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout: 'pipe', stderr: 'pipe', timeout: 120_000 });
+    return { rc: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+  };
+  const must = (args: string[], input?: string) => {
+    const r = cli(args, input);
+    if (r.rc !== 0) throw new Error(`gbrain ${args.slice(0, 3).join(' ')} exited ${r.rc}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
+    return r;
+  };
+  const admin = new Bun.SQL(base, { max: 1 });
+  let sql: InstanceType<typeof Bun.SQL> | null = null;
+  try {
+    await admin.unsafe(`CREATE DATABASE ${database}`);
+    sql = new Bun.SQL(url.toString(), { max: 1 });
+    await body({ url: url.toString(), home, cli, must, sql });
+  } finally {
+    await sql?.close().catch(() => undefined);
+    await admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`).catch(() => undefined);
+    await admin.close();
+  }
+}
+
+/** The shadow directory `gbrain engine shadow seed` made in a home: the one directory under .gbrain/shadow/ with a seed.json. */
+function shadowDirOf(home: string): string {
+  const root = join(home, '.gbrain', 'shadow');
+  const dirs = existsSync(root) ? readdirSync(root).sort().map(d => join(root, d)).filter(d => existsSync(join(d, 'seed.json'))) : [];
+  if (dirs.length !== 1) throw new Error(`expected one seeded shadow directory under ${root}, found ${dirs.length}`);
+  return dirs[0]!;
+}
+
+// ─── exact JSON numbers ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Frontmatter numbers whose digits a double cannot keep, as a jsonb literal, and the text Postgres prints for each. */
+export const EXACT_NUMBERS_LITERAL = '{"price":1.50,"big":98765432109876543210,"sci":1e2}';
+export const EXACT_NUMBER_TEXTS: ReadonlyArray<{ key: string; literal: string; text: string }> = [
+  { key: 'price', literal: '1.50', text: '1.50' },
+  { key: 'big', literal: '98765432109876543210', text: '98765432109876543210' },
+  { key: 'sci', literal: '1e2', text: '100' },
+];
+const EXACT_SLUG = 'notes/exact-numbers';
+
+/** What one engine prints for the page: its export byte count and, where the engine has the member, which number texts a purge scan of its versions finds. */
+export interface NumberObservation { bytes: number | null; needles: Record<string, boolean> | null }
+
+/** The differences between what an engine printed and what Postgres printed; empty when they agree. */
+export function numberMismatches(got: NumberObservation, want: NumberObservation): string[] {
+  const out: string[] = [];
+  if (got.bytes !== want.bytes) out.push(`export bytes ${got.bytes} where Postgres counts ${want.bytes}`);
+  if (got.needles && want.needles) {
+    for (const [text, hit] of Object.entries(want.needles)) if (got.needles[text] !== hit) out.push(`a purge scan for "${text}" ${got.needles[text] ? 'finds' : 'misses'} the version Postgres ${hit ? 'finds' : 'misses'}`);
+  }
+  return out;
+}
+
+type ObservableEngine = {
+  listExportPageKeys(q: { afterId: string; sourceId: string | null; type: string | null; slugPrefix: string | null }): Promise<Array<{ slug: string; bytes: number | string }>>;
+  listPurgeVersionBodies?: (q: { sourceId: string; pageIds: number[]; after: number; needle: string; escaped: string }) => Promise<Array<{ slug: string; metadata: boolean }>>;
+};
+
+async function observeNumbers(engine: ObservableEngine): Promise<NumberObservation> {
+  const keys = await engine.listExportPageKeys({ afterId: '0', sourceId: 'default', type: null, slugPrefix: EXACT_SLUG });
+  const key = keys.find(k => k.slug === EXACT_SLUG);
+  let needles: Record<string, boolean> | null = null;
+  if (typeof engine.listPurgeVersionBodies === 'function') {
+    needles = {};
+    for (const { text } of EXACT_NUMBER_TEXTS) {
+      const rows = await engine.listPurgeVersionBodies({ sourceId: 'default', pageIds: [], after: 0, needle: text, escaped: text });
+      needles[text] = rows.some(r => r.slug === EXACT_SLUG && r.metadata === true);
+    }
+  }
+  return { bytes: key ? Number(key.bytes) : null, needles };
+}
+
+/** Stores the literal as the page's and its version's frontmatter by SQL, as a jsonb value written by another client would be. */
+const EXACT_UPDATE_PAGE = `UPDATE pages SET frontmatter = frontmatter || '${EXACT_NUMBERS_LITERAL}'::jsonb WHERE slug = '${EXACT_SLUG}'`;
+const EXACT_UPDATE_VERSIONS = `UPDATE page_versions SET frontmatter = frontmatter || '${EXACT_NUMBERS_LITERAL}'::jsonb WHERE page_id = (SELECT id FROM pages WHERE slug = '${EXACT_SLUG}')`;
+const EXACT_READ_TEXT = `SELECT frontmatter::text AS t FROM pages WHERE slug = '${EXACT_SLUG}'`;
+
+export const exactJsonNumbersCheck: SwapCheck = {
+  id: 'exact-json-numbers',
+  title: 'frontmatter numbers 1.50, 1e2 and a 20-digit integer keep the digits Postgres stored, on PGLite, Postgres and the Rust shadow seed',
+  needsAddon: true,
+  async run(ctx, record) {
+    const want = EXACT_NUMBER_TEXTS.map(n => n.text);
+    const printsDigits = (text: string) => want.filter(t => !new RegExp(`(^|[^0-9.])${t.replace('.', '\\.')}([^0-9]|$)`).test(text));
+    const control = await step(KIND, record, 'control: PGLite keeps the digits of a jsonb literal written by SQL', async () => {
+      const pg = await openEvalEngine({ gut: ctx.gut, kind: 'pglite' });
+      try {
+        await pg.engine.putPage(EXACT_SLUG, { type: 'note', title: 'Exact numbers', compiled_truth: 'Prices and counts.', timeline: '' } as never);
+        await pg.engine.createVersion(EXACT_SLUG);
+        await pg.engine.executeRaw(EXACT_UPDATE_PAGE);
+        await pg.engine.executeRaw(EXACT_UPDATE_VERSIONS);
+        const [row] = await pg.engine.executeRaw<{ t: string }>(EXACT_READ_TEXT);
+        const lost = printsDigits(row?.t ?? '');
+        expectThat(lost.length === 0, `PGLite printed ${row?.t} and lost ${lost.join(', ')}`);
+        const o = await observeNumbers(pg.engine as unknown as ObservableEngine);
+        return { step: 'control: PGLite keeps the digits of a jsonb literal written by SQL', status: 'pass', detail: `frontmatter::text ${row!.t}; export bytes ${o.bytes}; purge scan ${o.needles ? JSON.stringify(o.needles) : 'member not in this build'}` };
+      } finally { await pg.engine.disconnect(); }
+    });
+    if (control.status !== 'pass') return;
+    await withPgBrain(ctx, record, 'exactnum', async (b) => {
+      let pgSeen: NumberObservation | null = null;
+      const pgStep = await step(KIND, record, 'Postgres keeps the digits, and its export and purge reads print them', async () => {
+        b.must(['init', '--url', b.url, '--no-embedding', '--non-interactive', '--db-only']);
+        b.must(['put', EXACT_SLUG], '---\ntitle: Exact numbers\n---\n# Exact numbers\n\nPrices and counts.\n');
+        const pg = await openEvalEngine({ gut: ctx.gut, kind: 'postgres', databaseUrl: b.url, poolSize: 2, initSchema: false });
+        let row: { t: string } | undefined;
+        try {
+          await pg.engine.createVersion(EXACT_SLUG);
+          await b.sql.unsafe(EXACT_UPDATE_PAGE);
+          await b.sql.unsafe(EXACT_UPDATE_VERSIONS);
+          [row] = await b.sql.unsafe(EXACT_READ_TEXT) as Array<{ t: string }>;
+          const lost = printsDigits(row?.t ?? '');
+          expectThat(lost.length === 0, `Postgres printed ${row?.t} and lost ${lost.join(', ')}`);
+          pgSeen = await observeNumbers(pg.engine as unknown as ObservableEngine);
+        } finally { await pg.engine.disconnect(); }
+        expectThat(pgSeen.bytes !== null, 'the Postgres export listed no key for the page');
+        if (pgSeen.needles) expectThat(Object.values(pgSeen.needles).every(Boolean), `a Postgres purge scan missed a number it stored: ${JSON.stringify(pgSeen.needles)}`);
+        return { step: 'Postgres keeps the digits, and its export and purge reads print them', status: 'pass', detail: `frontmatter::text ${row!.t}; export bytes ${pgSeen.bytes}; purge scan ${pgSeen.needles ? JSON.stringify(pgSeen.needles) : 'member not in this build'}` };
+      });
+      if (pgStep.status !== 'pass' || !pgSeen) return;
+      await step(KIND, record, 'the Rust store seeded from that Postgres brain prints the same digits (export bytes, purge scan)', async () => {
+        b.must(['engine', 'shadow', 'seed']);
+        const store = join(shadowDirOf(b.home), 'store');
+        const rust = await openEvalEngine({ gut: ctx.gut, kind: 'rust', databasePath: store, initSchema: false });
+        let got: NumberObservation;
+        try { got = await observeNumbers(rust.engine as unknown as ObservableEngine); } finally { await rust.engine.disconnect(); }
+        const off = numberMismatches(got, pgSeen!);
+        expectThat(off.length === 0, `the seeded Rust store printed other digits than Postgres: ${off.join('; ')}`);
+        return { step: 'the Rust store seeded from that Postgres brain prints the same digits (export bytes, purge scan)', status: 'pass', detail: `export bytes ${got.bytes} (Postgres ${pgSeen!.bytes}); purge scan ${got.needles ? JSON.stringify(got.needles) : 'member not in this build'}` };
+      });
+    });
+  },
+};
+
+// ─── a failed shadow ledger write is a fault ────────────────────────────────────────────────────────────────────────
+
+/** The number of reads a ledger check makes while the day's ledger file cannot be written; each `gbrain search` is one compared read. */
+export const LEDGER_BLOCKED_READS = 3;
+
+/** Counts lines in the shadow faults file (0 when it is missing). */
+export function faultLines(dir: string): string[] {
+  const f = join(dir, 'faults.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(l => l.trim() !== '') : [];
+}
+
+/** Ledger rows on disk in a shadow directory (day files only). */
+export function ledgerRowCount(dir: string): number {
+  const d = join(dir, 'ledger');
+  if (!existsSync(d)) return 0;
+  let n = 0;
+  for (const f of readdirSync(d).sort()) {
+    const p = join(d, f);
+    if (f.endsWith('.jsonl') && statSync(p).isFile()) n += readFileSync(p, 'utf8').split('\n').filter(l => l.trim() !== '').length;
+  }
+  return n;
+}
+
+export const ledgerFaultCheck: SwapCheck = {
+  id: 'ledger-append-fault',
+  title: 'a shadow ledger write that fails is recorded as a fault, and swap readiness does not stay clean',
+  needsAddon: true,
+  async run(ctx, record) {
+    const { evaluateReadiness } = await ctx.load<{ evaluateReadiness: Evaluate }>('src/core/engine-swap/readiness.ts');
+    await withPgBrain(ctx, record, 'ledgerfault', async (b) => {
+      const status = () => JSON.parse(b.must(['engine', 'shadow', 'status', '--json']).stdout) as Record<string, any>;
+      let started = false;
+      try {
+        let dir = '';
+        const control = await step(KIND, record, 'control: with the shadow on, one compared read writes one ledger row', async () => {
+          b.must(['init', '--url', b.url, '--no-embedding', '--non-interactive', '--db-only']);
+          b.must(['put', 'notes/ledger-probe'], '---\ntitle: Ledger probe\n---\n# Ledger probe\n\nThe probe page mentions the harbour survey.\n');
+          b.must(['engine', 'shadow', 'seed']);
+          const plan = b.cli(['engine', 'shadow', 'start', '--plan', '--sample-rate', '1']);
+          const hash = /plan_hash:?\s+(\S+)/.exec(plan.stdout + plan.stderr)?.[1];
+          expectThat(!!hash, `shadow start --plan printed no plan hash: ${(plan.stdout + plan.stderr).trim().slice(-300)}`);
+          b.must(['engine', 'shadow', 'start', '--yes', '--expect', hash!, '--sample-rate', '1']);
+          started = true;
+          dir = String(status().directory);
+          const before = ledgerRowCount(dir);
+          b.must(['search', 'harbour']);
+          const rows = ledgerRowCount(dir) - before;
+          expectThat(rows >= 1, `a compared read wrote ${rows} ledger rows, so this build records reads elsewhere and a blocked ledger proves nothing`);
+          return { step: 'control: with the shadow on, one compared read writes one ledger row', status: 'pass', detail: `${rows} ledger row(s); ${faultLines(dir).length} fault line(s)` };
+        });
+        if (control.status !== 'pass') return;
+        await step(KIND, record, `the day's ledger file cannot be written (a directory stands for a full disk): ${LEDGER_BLOCKED_READS} compared reads leave a fault`, async () => {
+          const day = new Date().toISOString().slice(0, 10);
+          const file = join(dir, 'ledger', `${day}.jsonl`);
+          const kept = `${file}.kept`;
+          if (existsSync(file)) renameSync(file, kept);
+          mkdirSync(file, { recursive: true });
+          const faultsBefore = faultLines(dir).length;
+          const s0 = status();
+          const childFaultsBefore = Number(s0.child?.faults ?? 0);
+          try {
+            for (let i = 0; i < LEDGER_BLOCKED_READS; i++) b.must(['search', 'harbour']);
+          } finally {
+            rmSync(file, { recursive: true, force: true });
+            if (existsSync(kept)) renameSync(kept, file);
+          }
+          const doc = status();
+          const newFaults = faultLines(dir).slice(faultsBefore);
+          const childFaults = Number(doc.child?.faults ?? 0) - childFaultsBefore;
+          // gbrain's own evaluator, on the real status document and on a READY fixture that takes this brain's child counters.
+          const real = evaluateReadiness(doc, new Date());
+          const c9 = real.criteria.find(c => c.n === 9);
+          const fixture = readyStatus(); fixture.child = { ...(fixture.child ?? {}), ...(doc.child ?? {}) };
+          const spliced = evaluateReadiness(fixture, READINESS_NOW);
+          const seen = `${newFaults.length} new fault line(s), child faults +${childFaults}; criterion 9 on the real status: ${c9?.state ?? 'absent'}; a READY fixture with this brain's child counters: ${spliced.verdict}`;
+          expectThat(newFaults.length > 0 || childFaults > 0, `${LEDGER_BLOCKED_READS} compared reads could not be written to the ledger and no fault was recorded (${seen})`);
+          expectThat(c9?.state !== 'pass', `criterion 9 (no panics or child faults) passes after ledger rows were lost (${seen})`);
+          expectThat(spliced.verdict !== 'READY', `a status that is READY except for this brain's counters stays READY after ledger rows were lost (${seen})`);
+          return { step: `the day's ledger file cannot be written (a directory stands for a full disk): ${LEDGER_BLOCKED_READS} compared reads leave a fault`, status: 'pass', detail: seen };
+        });
+      } finally {
+        if (started) b.cli(['engine', 'shadow', 'stop', '--delete']);
+      }
+    });
+  },
+};
+
 // ─── save pause on a 10k-page brain ─────────────────────────────────────────────────────────────────────────────────
 
 export const SAVE_PAUSE = { pages: 10_000, saves: 210, slowMs: 500 } as const;
@@ -520,7 +774,7 @@ export const savePause10kCheck: SwapCheck = {
   },
 };
 
-export const SWAP_CHECKS: readonly SwapCheck[] = [addonMatchesBuildCheck, backupRoundtripCheck, olderFormatRestoreCheck, zeroRowReadinessCheck, oneshotPutCoverageCheck, savePause10kCheck];
+export const SWAP_CHECKS: readonly SwapCheck[] = [addonMatchesBuildCheck, backupRoundtripCheck, olderFormatRestoreCheck, zeroRowReadinessCheck, oneshotPutCoverageCheck, exactJsonNumbersCheck, ledgerFaultCheck, savePause10kCheck];
 
 export async function runSwapChecks(ctx: SwapContext, checks: readonly SwapCheck[]): Promise<EdgeCheckResult[]> {
   const results: EdgeCheckResult[] = [];
