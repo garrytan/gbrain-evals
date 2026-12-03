@@ -538,7 +538,116 @@ export const shadowLaterSaveCheck: EdgeCheck = {
   },
 };
 
-export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck];
+// ─── embedding restamp on a large Postgres brain ────────────────────────────────────────────────────────────────────
+
+/** Pages ahead of the restampable pages: each has a chunk with no vector, so the restamp must look at it and skip it. */
+export const RESTAMP_FILLER_PAGES = 200_000;
+/** The per-statement limit the restamp runs under. The whole-brain scan before gbrain PR #10838 takes about 240 ms here. */
+export const RESTAMP_STATEMENT_TIMEOUT = '60ms';
+/** Runs the maintenance cycle gets before the check gives up; a bounded scan needs 5 here (4 full windows, then the tail). */
+export const RESTAMP_MAX_RUNS = 8;
+const RESTAMP_TAIL = ['notes/restamp-tail-0', 'notes/restamp-tail-1', 'notes/restamp-tail-2', 'notes/restamp-tail-3'];
+
+interface RestampRun { pages: number; chunks: number; capped: boolean; scanned?: number; cursor?: number; failed_runs: number; error?: string }
+
+/** One line per restamp run, for the step detail. */
+export function restampRunLine(i: number, r: RestampRun | null): string {
+  if (!r) return `run ${i}: off`;
+  const scan = r.scanned !== undefined ? `, scanned ${r.scanned}, cursor ${r.cursor}` : '';
+  return `run ${i}: ${r.error ? `error "${r.error}"` : `${r.pages} stamped`}${scan}, failed_runs ${r.failed_runs}`;
+}
+
+/**
+ * gbrain's maintenance cycle restamps pages whose chunks already hold vectors of the current model but whose page
+ * signature is missing, so they stop costing a paid re-embed. Before gbrain PR #10838 it found them with one query over
+ * every page; on a large Postgres brain that query hits the statement timeout, every run fails, and the pages are never
+ * stamped. The fix scans in bounded windows and keeps a cursor, so the pages are stamped after a few runs.
+ *
+ * The brain: 200,000 filler pages, each with one chunk and no vector (looked at, never stamped), then four pages whose
+ * one chunk holds a current-model vector. The restamp runs on a one-connection pool under a 60 ms statement timeout, up
+ * to eight times, as eight maintenance cycles would. Postgres only: the reported failure is a Postgres statement timeout.
+ */
+export const restampWindowCheck: EdgeCheck = {
+  id: 'restamp-large-brain',
+  title: 'On a large Postgres brain, embedding restamp finishes under a statement timeout and stamps every ready page',
+  poolSize: 1,
+  timeoutMs: 240_000,
+  async run(ctx, record) {
+    const { kind, engine } = ctx;
+    if (kind !== 'postgres') {
+      record({ step: 'restamp under a statement timeout', status: ENGINE_NOT_SUPPORTED_BY_RUNNER, detail: 'The reported failure is a Postgres statement timeout on a large brain; this engine has no such limit to run under.' });
+      return;
+    }
+    const [{ resolveActiveEmbeddingColumnFromEngine }, { installFixtureChunks }, restamp] = await Promise.all([
+      ctx.load<{ resolveActiveEmbeddingColumnFromEngine(e: BrainEngine, o: { fallbackToLegacy: boolean }): Promise<{ name: string }> }>('src/core/search/embedding-column.ts'),
+      ctx.load<{ installFixtureChunks(e: BrainEngine, slug: string, chunks: Array<Record<string, unknown>>): Promise<void> }>('test/helpers/page-projection.ts'),
+      ctx.load<{ restampCurrentSpaceSignatures(e: BrainEngine, signature: string): Promise<RestampRun | null> }>('src/core/embedding-restamp.ts'),
+    ]);
+    const col = (await resolveActiveEmbeddingColumnFromEngine(engine, { fallbackToLegacy: true })).name;
+    const [{ dim }] = await engine.executeRaw<{ dim: number }>(`SELECT atttypmod AS dim FROM pg_attribute WHERE attrelid = 'content_chunks'::regclass AND attname = $1 AND attnum > 0`, [col]);
+    const dims = Number(dim);
+    const model = 'openai:example-embedding';
+    const signature = `${model}:${dims}`;
+    const stamped = async () => Number((await engine.executeRaw<{ n: number }>(
+      `SELECT count(*)::int AS n FROM pages WHERE slug = ANY($1::text[]) AND embedding_signature = $2`, [RESTAMP_TAIL, signature]))[0]!.n);
+
+    const seeded = await step(kind, record, `seed ${RESTAMP_FILLER_PAGES} filler pages, then ${RESTAMP_TAIL.length} pages ready to stamp`, async () => {
+      await engine.putPage('filler/template', { type: 'note', title: 'filler', compiled_truth: '# filler\n\nbody', timeline: '' } as never);
+      await installFixtureChunks(engine, 'filler/template', [{ chunk_index: 0, chunk_text: 'filler c0', chunk_source: 'compiled_truth' }]);
+      const columns = async (table: string, skip: string[]) => (await engine.executeRaw<{ c: string }>(
+        `SELECT column_name AS c FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND is_generated = 'NEVER' AND is_identity = 'NO' ORDER BY column_name`, [table]))
+        .map(r => r.c).filter(c => !skip.includes(c)).map(c => `"${c}"`);
+      const pageCols = await columns('pages', ['id', 'slug']);
+      const chunkCols = await columns('content_chunks', ['id', 'page_id']);
+      // Copies of the template page and its chunk, written in bulk with triggers off (session_replication_role) so the
+      // seed takes seconds; each copy keeps the template's revision and projection seal, so the restamp rule reads it.
+      await engine.executeRaw(`SET session_replication_role = replica;
+        INSERT INTO pages (slug, ${pageCols.join(', ')}) SELECT 'filler/p-' || g, ${pageCols.join(', ')} FROM pages, generate_series(1, ${RESTAMP_FILLER_PAGES}) g WHERE slug = 'filler/template';
+        INSERT INTO content_chunks (page_id, ${chunkCols.join(', ')}) SELECT p.id, ${chunkCols.map(c => `c.${c}`).join(', ')}
+          FROM pages p, pages t, content_chunks c WHERE p.slug LIKE 'filler/p-%' AND t.slug = 'filler/template' AND c.page_id = t.id;
+        SET session_replication_role = origin`);
+      for (const slug of RESTAMP_TAIL) {
+        await engine.putPage(slug, { type: 'note', title: slug, compiled_truth: `# ${slug}\n\nbody`, timeline: '' } as never);
+        await installFixtureChunks(engine, slug, [{ chunk_index: 0, chunk_text: `${slug} c0`, chunk_source: 'compiled_truth', embedding: new Float32Array(dims).fill(0.25), model }]);
+      }
+      await engine.executeRaw('ANALYZE pages');
+      await engine.executeRaw('ANALYZE content_chunks');
+      const [{ n }] = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE slug LIKE 'filler/p-%'`);
+      expectThat(Number(n) === RESTAMP_FILLER_PAGES, `seeded ${n} filler pages, not ${RESTAMP_FILLER_PAGES}`);
+      expectThat(await stamped() === 0, 'a ready page was stamped before the restamp ran');
+      return { step: `seed ${RESTAMP_FILLER_PAGES} filler pages, then ${RESTAMP_TAIL.length} pages ready to stamp`, status: 'pass', detail: `${n} filler pages with a vectorless chunk; ${RESTAMP_TAIL.length} pages with a ${dims}-wide current-model vector and no signature` };
+    });
+    if (seeded.status !== 'pass') return;
+
+    const label = `restamp under a ${RESTAMP_STATEMENT_TIMEOUT} statement timeout stamps all ${RESTAMP_TAIL.length} ready pages within ${RESTAMP_MAX_RUNS} runs`;
+    const timed = await step(kind, record, label, async () => {
+      const lines: string[] = [];
+      let errors = 0;
+      await engine.executeRaw(`SET statement_timeout = '${RESTAMP_STATEMENT_TIMEOUT}'`);
+      try {
+        for (let i = 1; i <= RESTAMP_MAX_RUNS && await stamped() < RESTAMP_TAIL.length; i++) {
+          const r = await restamp.restampCurrentSpaceSignatures(engine, signature);
+          if (r?.error) errors++;
+          lines.push(restampRunLine(i, r));
+        }
+      } finally { await engine.executeRaw('SET statement_timeout = 0'); }
+      const n = await stamped();
+      expectThat(n === RESTAMP_TAIL.length, `${n} of ${RESTAMP_TAIL.length} ready pages stamped after ${lines.length} runs (${errors} ended in an error): ${lines.join('; ')}`);
+      return { step: label, status: 'pass', detail: `${n} of ${RESTAMP_TAIL.length} stamped after ${lines.length} run(s): ${lines.join('; ')}` };
+    });
+    if (timed.status === 'pass') return;
+
+    // Proves the fixture, not the fix: with no timeout, one run stamps the same pages, so the failure above is the scan.
+    await step(kind, record, 'control: with no statement timeout, one restamp run stamps the ready pages', async () => {
+      const r = await restamp.restampCurrentSpaceSignatures(engine, signature);
+      const n = await stamped();
+      expectThat(n === RESTAMP_TAIL.length, `${n} of ${RESTAMP_TAIL.length} stamped with no timeout (${restampRunLine(1, r)}), so the brain, not the scan, is wrong`);
+      return { step: 'control: with no statement timeout, one restamp run stamps the ready pages', status: 'pass', detail: `${restampRunLine(1, r)}; ${n} of ${RESTAMP_TAIL.length} stamped` };
+    });
+  },
+};
+
+export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck, restampWindowCheck];
 
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
