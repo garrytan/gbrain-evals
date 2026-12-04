@@ -1,0 +1,5 @@
+### Run CI on free ubuntu-latest and default Ubicloud eval VMs to standard-4
+
+- Moves all 11 jobs in `.github/workflows/ci.yml` from paid Ubicloud runners to GitHub-hosted `ubuntu-latest` (keeping `cancel-in-progress: true`, six sharded test jobs, and all 19 checks intact) and updates `test/eval/ci-workflow.test.ts` to verify every CI job uses `ubuntu-latest`.
+- Defaults `scripts/ubicloud/ubi-runner.sh` to `standard-4` VMs and a 4-hour owner-age sweep (`UBI_GC_HOURS=4`, with 24-hour unkept TTL guidance), preserving repository-specific `push`/`detach`/`follow`/`stop`/`ttl` commands and vCPU quota lines, and adds tests in `test/eval/ubi-runner-quota.test.ts`.
+- Defaults API-bound eval harnesses (`eval/runner/scoreboard-cli.ts`, `eval/runner/shootout-cell.ts`, `eval/runner/entity-h2h/ubicloud/run.sh`, and `eval/harness-provider/mpw*-vm.sh`) to `standard-4` when no VM size is set, and defaults `UBI_GC_HOURS=0` on multi-hour campaign/dev-loop runners (`shootout-cell.ts`, `bg1/dev-loop.ts`) so explicit per-cell `-t<hours>` TTLs govern live waves.
