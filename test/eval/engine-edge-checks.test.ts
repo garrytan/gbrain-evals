@@ -1,7 +1,7 @@
 /** Hermetic tests for the engine edge-check runner's scoring: no gbrain engine, no database, no network. */
 import { describe, expect, test } from 'bun:test';
 import type { BrainEngine } from 'gbrain/engine';
-import { changeListCovers, checkStatus, EDGE_CHECKS, overlappingUndoCheck, uncoveredSaves, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
+import { changeListCovers, checkStatus, EDGE_CHECKS, factRows, memberReadPage, memberViewProblems, overlappingUndoCheck, uncoveredSaves, exitCodeFor, renderEdgeResults, runEdgeChecks, step, type EdgeCheck, type EdgeContext, type EdgeStep } from '../../eval/runner/engine-edge-checks.ts';
 
 const stubEngine = {} as BrainEngine;
 let closed = 0;
@@ -159,5 +159,39 @@ describe('engine edge checks: change-list coverage after gbrain PR #10801', () =
       { label: 'tag beside-sync', relation: 'tags', match: { tag: 'beside-sync' } },
     ])).toEqual(['page notes/synced']);
     expect(uncoveredSaves([], [{ label: 'page notes/sibling', relation: 'pages', match: { slug: 'notes/sibling' } }])).toEqual(['page notes/sibling']);
+  });
+});
+
+describe('engine edge checks: member read view', () => {
+  const v2 = memberReadPage('v2');
+  const owner = `${v2.compiled_truth}\n${v2.timeline}`;
+  const hiddenRow = /^\| 2 \| (private claim|timeline private) .*$/gm;
+  const takes = /<!--- gbrain:takes:begin -->[\s\S]*?<!--- gbrain:takes:end -->/g;
+
+  test('fact rows are read with their visibility from both the page text and the timeline', () => {
+    expect(factRows(owner)).toEqual([
+      { claim: 'world claim v2canaryworld', visibility: 'world' }, { claim: 'private claim v2canarypriv', visibility: 'private' },
+      { claim: 'timeline world v2canarytlworld', visibility: 'world' }, { claim: 'timeline private v2canarytlpriv', visibility: 'private' },
+    ]);
+  });
+
+  test('the owner view minus private rows and takes has no problems', () => {
+    expect(memberViewProblems(owner, owner.replace(hiddenRow, '').replace(takes, ''), 'v2', 'v1')).toEqual([]);
+  });
+
+  test('the unchanged owner view fails: it shows private rows and the take', () => {
+    const problems = memberViewProblems(owner, owner, 'v2', 'v1');
+    expect(problems).toContain('shows hidden v2canarypriv');
+    expect(problems).toContain('shows hidden v2canarytake');
+    expect(problems).toContain('shows hidden v2canarytlpriv');
+    expect(problems.some((p) => p.startsWith('fact rows'))).toBe(true);
+  });
+
+  test('a view that drops allowed text or returns the text from before the rewrite fails', () => {
+    const member = owner.replace(hiddenRow, '').replace(takes, '');
+    expect(memberViewProblems(owner, member.replace(/^.*canarytlworld.*$/m, ''), 'v2', 'v1')).toEqual([
+      'misses allowed v2canarytlworld', 'fact rows ["world claim v2canaryworld"] instead of the owner\'s world rows ["timeline world v2canarytlworld","world claim v2canaryworld"]',
+    ]);
+    expect(memberViewProblems(owner, `${member}\nOpen text v1canaryopen.`, 'v2', 'v1')).toEqual(['shows text from before the rewrite (v1)']);
   });
 });

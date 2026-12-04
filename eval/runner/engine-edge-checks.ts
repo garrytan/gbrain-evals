@@ -538,7 +538,142 @@ export const shadowLaterSaveCheck: EdgeCheck = {
   },
 };
 
-export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck];
+// ─── Check: a member's read of a rewritten page hides what the member may not read ─────────────────────────────────
+
+const FACTS_BEGIN = '<!--- gbrain:facts:begin -->';
+const FACTS_END = '<!--- gbrain:facts:end -->';
+const FACTS_HEAD = ['| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |', '|---|---|---|---|---|---|---|---|---|---|'];
+const factsFence = (rows: ReadonlyArray<[string, 'world' | 'private']>) =>
+  [FACTS_BEGIN, ...FACTS_HEAD, ...rows.map(([claim, vis], i) => `| ${i + 1} | ${claim} | fact | 1.0 | ${vis} | high | 2026-01-01 |  | note |  |`), FACTS_END].join('\n');
+const takesFence = (claim: string) =>
+  ['<!--- gbrain:takes:begin -->', '| # | claim | kind | who | weight | since | source |', '|---|---|---|---|---|---|---|', `| 1 | ${claim} | take | owner-example | 0.8 | 2026-04 | note |`, '<!--- gbrain:takes:end -->'].join('\n');
+
+/** Invented canary words: every reader may see the first group, only the owner the second. */
+export const MEMBER_READ_SHOWN = ['canaryopen', 'canaryworld', 'canaryevent', 'canarytlworld'] as const;
+export const MEMBER_READ_HIDDEN = ['canarypriv', 'canarytake', 'canarytlpriv'] as const;
+
+/** The page body at one version: open text, one world and one private fact, and one take; the timeline has the same split. */
+export function memberReadPage(v: string) {
+  return {
+    compiled_truth: `Open text ${v}canaryopen.\n\n${factsFence([[`world claim ${v}canaryworld`, 'world'], [`private claim ${v}canarypriv`, 'private']])}\n\n${takesFence(`take ${v}canarytake`)}\n`,
+    timeline: `- 2026-01-02 event ${v}canaryevent\n\n${factsFence([[`timeline world ${v}canarytlworld`, 'world'], [`timeline private ${v}canarytlpriv`, 'private']])}\n`,
+  };
+}
+
+/** The claims of every facts-fence row in `text`, with their visibility column, in order. */
+export function factRows(text: string): Array<{ claim: string; visibility: string }> {
+  const out: Array<{ claim: string; visibility: string }> = [];
+  let inside = false;
+  for (const line of text.split('\n')) {
+    if (line.includes(FACTS_BEGIN)) { inside = true; continue; }
+    if (line.includes(FACTS_END)) { inside = false; continue; }
+    const cells = inside ? line.split('|').map((c) => c.trim()) : [];
+    if (cells.length > 5 && /^\d+$/.test(cells[1])) out.push({ claim: cells[2], visibility: cells[5] });
+  }
+  return out;
+}
+
+/**
+ * What a member's read shows that it should not, or misses that it should: hidden canaries present, shown canaries
+ * missing, text from the version before the rewrite, and fact rows that differ from the owner's world rows. Empty when the
+ * member view is the owner view minus the hidden parts.
+ */
+export function memberViewProblems(ownerText: string, memberText: string, version: string, stale: string): string[] {
+  const problems: string[] = [];
+  for (const c of MEMBER_READ_HIDDEN) if (memberText.includes(`${version}${c}`)) problems.push(`shows hidden ${version}${c}`);
+  for (const c of MEMBER_READ_SHOWN) if (!memberText.includes(`${version}${c}`)) problems.push(`misses allowed ${version}${c}`);
+  if (memberText.includes(`${stale}canary`)) problems.push(`shows text from before the rewrite (${stale})`);
+  // A read can return the body twice (page fields and Markdown content), so rows compare as sets.
+  const want = [...new Set(factRows(ownerText).filter((r) => r.visibility === 'world').map((r) => r.claim))].sort();
+  const got = [...new Set(factRows(memberText).map((r) => r.claim))].sort();
+  if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`fact rows ${JSON.stringify(got)} instead of the owner's world rows ${JSON.stringify(want)}`);
+  return problems;
+}
+
+type OpHandler = { handler(c: unknown, p: unknown): Promise<unknown> };
+type ToolResult = { isError?: boolean; content?: Array<{ type: string; text?: string }> };
+
+/**
+ * A page that names its readers (`readable_by`) is read by a member on three paths: a remote credential bound to the
+ * member (an access token or OAuth client after `gbrain auth rescope --member`), a stdio MCP server bound to the member
+ * (config `mcp.stdio_member`), and the owner's local preview `gbrain get <slug> --as <member>`. Each must apply the
+ * member's view: the body as the owner reads it, minus private fact rows and takes, in both the page text and the
+ * timeline. The owner first writes the page and then rewrites it, so a read that returns the earlier text also fails.
+ * A member the page does not name must get page_not_found and no text. Leaked or missing text is a fail; an engine
+ * refusal is engine_not_supported_by_runner.
+ */
+export const memberReadRewriteCheck: EdgeCheck = {
+  id: 'member-read-hides-private',
+  title: 'A member reading a rewritten page sees the owner view minus private facts and takes, on every member read path',
+  timeoutMs: 120_000,
+  async run(ctx, record) {
+    const { kind, engine } = ctx;
+    const [ops, members, dispatch, preview] = await Promise.all([
+      ctx.load<{ operationsByName: Map<string, OpHandler> | Record<string, OpHandler> }>('src/core/operations.ts'),
+      ctx.load<{ addMember(e: BrainEngine, id: string, o?: Record<string, unknown>): Promise<unknown> }>('src/core/access/members.ts'),
+      ctx.load<{ dispatchToolCall(e: BrainEngine, name: string, p: Record<string, unknown>, o: Record<string, unknown>): Promise<ToolResult> }>('src/mcp/dispatch.ts'),
+      ctx.load<{ openAsPreview(e: BrainEngine, member: string, command: string, readOnly: boolean): Promise<{ run<T>(fn: () => Promise<T>): Promise<T>; context<C>(c: C): C }> }>('src/cli/as-preview.ts'),
+    ]);
+    const byName = ops.operationsByName as unknown as { get?(n: string): OpHandler } & Record<string, OpHandler>;
+    const getPage = (typeof byName.get === 'function' ? byName.get('get_page') : byName.get_page) as OpHandler;
+    const config = { engine: kind === 'rust' ? 'pglite' : kind };
+    const local = { engine, config, remote: false, transport: 'cli', dryRun: false, sourceId: 'default', logger: { info() {}, warn() {}, error() {} }, emitNotice() {} };
+    const slug = 'notes/shared-plan';
+    const params = { slug, include_content: true, include_timeline_entries: true };
+    const text = (x: unknown) => JSON.stringify(x);
+    const viaTool = async (opts: Record<string, unknown>) => {
+      const r = await dispatch.dispatchToolCall(engine, 'get_page', { ...params }, { remote: true, config, sourceId: 'default', ...opts });
+      const body = (r.content ?? []).map((c) => c.text ?? '').join('\n');
+      if (r.isError) {
+        let code = 'error';
+        try { code = (JSON.parse(body) as { code?: string }).code ?? code; } catch { /* plain text error */ }
+        if (code === 'engine_capability_missing') throw Object.assign(new Error(body.slice(0, 300)), { code });
+        return { error: code, text: body };
+      }
+      return { text: body };
+    };
+    const readers: Record<string, (m: string) => Promise<{ error?: string; text: string }>> = {
+      'member-bound access token': (m) => viaTool({ transport: 'http', auth: { token: 'eval-token', clientId: `eval-${m}`, principal: { kind: 'legacy_token', id: `eval-${m}` }, member: { id: m, groups: [] }, scopes: ['read'], mayActFor: null, attest: null } }),
+      'stdio server bound to the member': (m) => viaTool({ transport: 'stdio', stdioMember: m }),
+      'local preview get --as <member>': async (m) => {
+        const pv = await preview.openAsPreview(engine, m, 'get', true);
+        try { return { text: text(await pv.run(() => getPage.handler(pv.context({ ...local }), { ...params }))) }; } catch (e) {
+          if (isCapabilityMissing(e)) throw e;
+          return { error: (e as { code?: string }).code ?? 'error', text: oneLine(e) };
+        }
+      },
+    };
+
+    let owner = '';
+    const control = await step(kind, record, 'control: the owner reads the rewritten page with every part', async () => {
+      for (const id of ['alice-example', 'bob-example']) await members.addMember(engine, id, {});
+      for (const v of ['v1', 'v2']) await engine.putPage(slug, page('Shared plan', '', { ...memberReadPage(v), frontmatter: { readable_by: ['alice-example'] } }), { sourceId: 'default' });
+      owner = text(await getPage.handler(local, { ...params }));
+      const missing = [...MEMBER_READ_SHOWN, ...MEMBER_READ_HIDDEN].filter((c) => !owner.includes(`v2${c}`));
+      expectThat(missing.length === 0 && !owner.includes('v1canary'), `the owner read is not the rewritten page: missing ${missing.join(', ') || 'none'}; earlier text ${owner.includes('v1canary')}`);
+    });
+    if (control.status !== 'pass') return;
+    const ownerText = JSON.parse(owner) as { compiled_truth?: string; timeline?: string };
+    const ownerBody = `${ownerText.compiled_truth ?? ''}\n${ownerText.timeline ?? ''}`;
+
+    for (const [path, read] of Object.entries(readers)) {
+      await step(kind, record, `the named reader through the ${path} sees the owner view minus private facts and takes`, async () => {
+        const got = await read('alice-example');
+        expectThat(!got.error, `the named reader got ${got.error}: ${got.text.slice(0, 200)}`);
+        // Tool results quote each text field and escape newlines once more than the local JSON does.
+        const body = got.text.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n');
+        const problems = memberViewProblems(ownerBody, body, 'v2', 'v1');
+        expectThat(problems.length === 0, `the member view is wrong: ${problems.join('; ')}`);
+      });
+      await step(kind, record, `a member the page does not name gets page_not_found through the ${path}`, async () => {
+        const got = await read('bob-example');
+        expectThat(got.error === 'page_not_found' && !got.text.includes('canary'), `the unnamed member got ${got.error ?? 'the page'}: ${got.text.slice(0, 200)}`);
+      });
+    }
+  },
+};
+
+export const EDGE_CHECKS: readonly EdgeCheck[] = [shadowPreReadFailureCheck, backlinkHiddenPageCheck, overlappingUndoCheck, shadowLaterSaveCheck, memberReadRewriteCheck];
 
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
