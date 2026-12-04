@@ -201,10 +201,14 @@ describe('test-shards jobs', () => {
     expect(() => jobShards(1, 6, 0)).toThrow();
   });
 
-  test('CI runs four processes per test job on an 8-vCPU runner, in six jobs', () => {
+  test('every CI job runs on free ubuntu-latest with cancel-in-progress, and tests run four processes across six shards', () => {
+    const runners = [...workflow.matchAll(/^\s+runs-on:\s*(\S+)$/gm)].map(m => m[1]);
+    expect(runners.length).toBe(11);
+    expect([...new Set(runners)]).toEqual(['ubuntu-latest']);
+    expect(workflow).toContain('cancel-in-progress: true');
     const job = workflow.slice(workflow.indexOf('\n  tests:'), workflow.indexOf('\n  tested-tree:'));
     expect(job).toContain("TEST_SHARDS: '4'");
-    expect(job).toContain('runs-on: ubicloud-standard-8-');
+    expect(job).toContain('runs-on: ubuntu-latest');
     expect(job).toContain('shard: [1, 2, 3, 4, 5, 6]');
   });
 });
