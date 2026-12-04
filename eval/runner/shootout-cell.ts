@@ -1466,7 +1466,7 @@ export const localPort = (leaseId: string) => 9000 + parseInt(createHash('sha256
 export const BACKSTOP_HOURS = 4;
 export function ubiRunner(campaign?: Campaign): Runner {
   return async (argv, ctx) => {
-    const p = Bun.spawn(argv, { stdout: 'inherit', stderr: 'inherit', env: { UBI_GC_HOURS: '0', ...process.env } });
+    const p = Bun.spawn(argv, { stdout: 'inherit', stderr: 'inherit', env: { ...process.env, UBI_GC_HOURS: '0' } });
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     // The VM enforces the cell's timeout itself (from the cell's start); this backstop allows for VM setup and the
     // snapshot, and its SIGTERM makes ubi-runner stop the command and pull its output before the VM is destroyed (A22).

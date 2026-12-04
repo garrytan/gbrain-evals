@@ -153,7 +153,7 @@ describe('campaign leases', () => {
     expect(JSON.parse(Buffer.from(argv.at(-1)!.split('--cell-b64 ')[1], 'base64').toString('utf8')).sealed).toBe(true);
   });
 
-  test('cells omitting vm.size default to standard-4 (4 vCPUs), and ubiRunner defaults UBI_GC_HOURS=0 so long waves keep their TTL', async () => {
+  test('cells omitting vm.size default to standard-4 (4 vCPUs), and ubiRunner forces UBI_GC_HOURS=0 so long waves keep their TTL', async () => {
     const cell = { id: 'default-vm', system: 'ext-extract-first', benchmark: 'locomo', config: 'common', lease_usd: 2, command: 'echo hi' };
     const { manifestPath, state } = campaign({ cells: [cell] });
     const c = new Campaign(manifestPath, state);
@@ -166,13 +166,13 @@ describe('campaign leases', () => {
     const saved = process.env.UBI_GC_HOURS;
     delete process.env.UBI_GC_HOURS;
     try {
-      const ctx = { lease: l, resultsDir: c.resultsDir(l), remoteOut: '', runner: '', vm: null, timeoutMs: null, pullEveryMs: null };
+      const ctx = { cell, lease: l, resultsDir: c.resultsDir(l), remoteOut: '', runner: '', vm: null, timeoutMs: null, pullEveryMs: null };
       const cmd = 'printf "%s" "${UBI_GC_HOURS:-unset}" > "$1"';
       const code = await ubiRunner()(['bash', '-c', cmd, '_', out], ctx);
       expect([code, readFileSync(out, 'utf8')]).toEqual([0, '0']);
       process.env.UBI_GC_HOURS = '6';
       const code2 = await ubiRunner()(['bash', '-c', cmd, '_', out], ctx);
-      expect([code2, readFileSync(out, 'utf8')]).toEqual([0, '6']);
+      expect([code2, readFileSync(out, 'utf8')]).toEqual([0, '0']);
     } finally {
       if (saved === undefined) delete process.env.UBI_GC_HOURS; else process.env.UBI_GC_HOURS = saved;
     }
