@@ -6,5 +6,9 @@
 - Adds keyless offline verification tests (`test/eval/gbrain-v060801-verification.test.ts`) covering the `#10976`
   temporal-history and self-correction fixes across all BG1-C dev worlds: `120/120` dev20 (`156/156` all-dev)
   `CHANGE_CUE` self-correction recall with `0` static false positives, `300/300` dev20 (`392/392` all-dev)
-  single-valued `S6+S7` `DIMENSION_CUES` routing, `0/160` `s5_withdrawn` venue leaks, `in charge of` scope
-  narrowing across `160/160` unslotted `S8` queries, and structurally gated unslotted fact cues.
+  single-valued `S6+S7` `DIMENSION_CUES` routing, `0/160` `s5_withdrawn` venue leaks, `13/13` dev20
+  (`20/20` all-dev) `in charge of operations` paraphrase queries narrowed to `lead:ops` with `0` scope leaks
+  across `160/160` dev20 (`208/208` all-dev) unslotted `S8` queries, and structurally gated unslotted fact cues.
+- Opts `live-recall`, `gbrain_provider.py`, and `person-isolation-fuzz.ts` into full MCP metadata
+  (`includeMeta: true` / `_meta.include_meta: true`) so `_meta.access`, `_meta.retrieval.delivery`, and
+  `_meta.brain_hot_memory` remain available under gbrain `v0.60.801.0`'s lean remote MCP payload default (`#10989`).
