@@ -796,8 +796,8 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
               }
               return origSearchKeyword(q, ...rest);
             };
-            const schema = (await checkSchema(brain.engine, gut)).schema_version;
-            return { engine: brain.engine, barrier: 'no_write_privilege', connection: 'direct_or_local', schema_version: schema, close: brain.close };
+            const { schema_version, code_schema_version } = await checkSchema(brain.engine, gut);
+            return { engine: brain.engine, barrier: 'no_write_privilege', connection: 'direct_or_local', schema_version, code_schema_version, close: brain.close };
           },
         }, () => {});
       } finally {
