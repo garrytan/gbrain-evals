@@ -50,6 +50,26 @@ export const PASTE_CHARS = 8_000;
 export const SUMMARY_WORDS = 300;
 const CALL_TIMEOUT_MS = 120_000;
 const RERANK_FAILURE_STAGES = new Set(['rerank_failed', 'rerank_passthrough']);
+export const KEYWORD_TIMEOUT_STAGE = 'keyword_arm_timeout';
+const KEYWORD_TIMEOUT_REASONS: ReadonlySet<string> = new Set(['timeout', 'skipped_after_timeout']);
+
+export function extractDegradedStages(meta: unknown, options?: { countKeywordTimeouts?: boolean }): string[] {
+  const countTimeouts = options?.countKeywordTimeouts === true;
+  const raw = (meta as { degraded?: unknown } | null | undefined)?.degraded;
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const d of raw) {
+    if (!d || typeof d !== 'object') continue;
+    const entry = d as { stage?: unknown; reason?: unknown };
+    if (typeof entry.stage !== 'string' || !/^[a-z_]+$/.test(entry.stage)) continue;
+    if (countTimeouts && entry.stage === 'keyword_arm_failed' && typeof entry.reason === 'string' && KEYWORD_TIMEOUT_REASONS.has(entry.reason)) {
+      out.push(KEYWORD_TIMEOUT_STAGE);
+    } else {
+      out.push(entry.stage);
+    }
+  }
+  return out;
+}
 
 export interface Task {
   id: string;
@@ -105,11 +125,13 @@ export const SUMMARY_TOOL: ToolSpec = {
 
 type Kind = 'chat' | 'embedding' | 'rerank' | 'multimodal' | 'decide' | 'transcription';
 export interface CallOutcome { text: string; isError: boolean; degraded: string[]; metaMissing: boolean; aiRefused: string[] }
+export interface ReaderCallOptions { countKeywordTimeouts?: boolean }
+export interface OpenReaderOptions { countKeywordTimeouts?: boolean }
 
 export interface GbrainReader {
   readonly tools: ToolSpec[];
   readonly sourceId: string;
-  call(name: string, args: Record<string, unknown>): Promise<CallOutcome>;
+  call(name: string, args: Record<string, unknown>, options?: ReaderCallOptions): Promise<CallOutcome>;
   /** get_page as the remote caller sees it; null when gbrain does not return the page. */
   page(slug: string): Promise<string | null>;
   /** The page is returned to a remote caller and has at least one chunk it may read. */
@@ -117,7 +139,7 @@ export interface GbrainReader {
   /** The page is live in another source and not in the reader's, so no call from the reader's source can reach it. */
   outOfSource(slug: string): Promise<boolean>;
   /** D's search: phase 1's configured arm with private pages excluded, in the reader's source. */
-  top(text: string): Promise<{ slugs: string[]; degraded: string[]; aiRefused: string[] }>;
+  top(text: string, options?: ReaderCallOptions): Promise<{ slugs: string[]; degraded: string[]; aiRefused: string[] }>;
   /** The wider view a gbrain response reported (see openReader), or null while every response was an unbound caller's. */
   breach(): string | null;
   /** get_page on one page gbrain's own privacy predicate hides from a remote caller in the reader's source, chosen afresh on each call; 'none' when there is none. */
@@ -134,7 +156,7 @@ export interface GbrainReader {
  * HarnessError before its text reaches a model, and a wider view is kept as the reader's breach, which assertPrivate
  * turns into LR_PRIVACY_RELAXED.
  */
-export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnabled: boolean, capped: () => boolean = () => false): Promise<GbrainReader> {
+export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnabled: boolean, capped: () => boolean = () => false, options?: OpenReaderOptions): Promise<GbrainReader> {
   const [dispatch, ops, toolDefs, server, invocation, hybrid, visibility, caller] = await Promise.all([
     importGbrain<any>(gut, 'src/mcp/dispatch.ts'), importGbrain<any>(gut, 'src/core/operations.ts'), importGbrain<any>(gut, 'src/mcp/tool-defs.ts'),
     importGbrain<any>(gut, 'src/mcp/server.ts'), importGbrain<any>(gut, 'src/core/ai/invocation-guard.ts'), importGbrain<any>(gut, 'src/core/search/hybrid.ts'),
@@ -161,7 +183,8 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
       ]);
     } finally { clearTimeout(timer); }
   };
-  const stages = (meta: any) => ((meta?.degraded ?? []) as Array<{ stage?: unknown }>).map(d => String(d?.stage)).filter(s => /^[a-z_]+$/.test(s));
+  const countKeywordTimeouts = options?.countKeywordTimeouts === true;
+  const stages = (meta: unknown, callOpts?: ReaderCallOptions) => extractDegradedStages(meta, { countKeywordTimeouts: callOpts?.countKeywordTimeouts ?? countKeywordTimeouts });
   const accessMeta = typeof caller?.appliedAccessSummary === 'function';
   let breach: string | null = null;
   const checkAccess = (r: { _meta?: { access?: { member?: unknown; groups?: unknown; audience?: unknown; relaxation?: unknown } } }) => {
@@ -175,7 +198,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
     breach ??= wider;
     throw new HarnessError('gbrain answered under ' + wider);
   };
-  const call = async (name: string, args: Record<string, unknown>): Promise<CallOutcome> => {
+  const call = async (name: string, args: Record<string, unknown>, callOpts?: ReaderCallOptions): Promise<CallOutcome> => {
     if (!(TOOL_NAMES as readonly string[]).includes(name)) return { text: 'Error: unknown tool ' + name, isError: true, degraded: [], metaMissing: false, aiRefused: [] };
     const params: Record<string, unknown> = Object.fromEntries(Object.entries(args).filter(([k]) => !DROPPED_PARAMS.includes(k)));
     if (name === 'query') params.expand = false;
@@ -197,7 +220,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
     if (capped()) throw new HarnessError('the budget guard refused a provider call inside gbrain');
     const text = (r.content ?? []).filter(c => c.type === 'text').map(c => c.text ?? '').join('\n');
     const isError = r.isError === true;
-    return { text: isError ? 'Error: ' + text : text, isError, degraded: stages(meta), metaMissing: name !== 'get_page' && !isError && meta === null, aiRefused: refused };
+    return { text: isError ? 'Error: ' + text : text, isError, degraded: stages(meta, callOpts), metaMissing: name !== 'get_page' && !isError && meta === null, aiRefused: refused };
   };
   const page = async (slug: string) => {
     const r = await call('get_page', { slug });
@@ -229,7 +252,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
       const [row] = await engine.executeRaw('SELECT bool_or(source_id = $2) AS own, bool_or(source_id <> $2) AS other FROM pages WHERE slug = $1 AND deleted_at IS NULL', [slug, sourceId]) as Array<{ own: boolean | null; other: boolean | null }>;
       return row?.other === true && row.own !== true;
     },
-    top: async (text: string) => {
+    top: async (text: string, callOpts?: ReaderCallOptions) => {
       let meta: unknown = null;
       const refused: string[] = [];
       let results: Array<{ slug: string; rerank_score?: unknown }>;
@@ -240,7 +263,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
         throw new HarnessError('gbrain search failed: ' + (e as Error).message);
       }
       if (capped()) throw new HarnessError('the budget guard refused a provider call inside gbrain');
-      const degraded = stages(meta);
+      const degraded = stages(meta, callOpts);
       if (rerankerEnabled && results.length > 0 && !results.some(x => typeof x.rerank_score === 'number') && !degraded.some(s => RERANK_FAILURE_STAGES.has(s))) degraded.push('rerank_passthrough');
       return { slugs: uniqueInOrder(results.map(x => String(x.slug))).slice(0, PASTE_PAGES), degraded, aiRefused: refused };
     },

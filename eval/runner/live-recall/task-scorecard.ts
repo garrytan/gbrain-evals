@@ -447,7 +447,7 @@ const KEY_WORDS = new Set<string>([
   'schema_version', 'engine', 'barrier', 'connection', 'control', 'search_mode', 'reranker_enabled', 'reranker_model', 'embedding_model', 'source_scope_default',
   'privacy_posture', 'remote_private_pages', 'crag_escalation', 'crag_think', 'models', 'arms', 'forms', 'judges', 'second_judge_model', 'effort', 'max_output_tokens', 'max_turns',
   'tool_result_chars', 'paste_pages', 'paste_chars', 'budget_usd', 'final_cap_usd', 'cap_extensions', 'window_note', 'concurrency', 'openai_store', 'result_cache', 'tool_defs_digest',
-  'worse_tasks', 'reading', 'label', 'rows', 'versions', 'judge_check', 'judge_profile', 'mode', 'labellers', 'label_effort', ...LABELLERS, ...SUPPORTED_JUDGES,
+  'worse_tasks', 'reading', 'label', 'rows', 'versions', 'judge_check', 'judge_profile', 'count_keyword_timeouts', 'mode', 'labellers', 'label_effort', ...LABELLERS, ...SUPPORTED_JUDGES,
   'passed', 'waiver', 'thresholds', 'min_labels', 'n_answers', 'n_tasks_checked', 'answer_models', 'by_model', 'n_rows', 'unusable', 'labeller_agree', 'labeller_kappa',
   'n_labelled', 'n_bad', 'n_good', 'caught', 'false_fails', 'catch_rate', 'false_fail_rate', 'tasks_sha256', 'judge_check_sha256',
   'truncated', 'truncation', 'rate', 'steps', 'labels', 'stop', 'complete', 'medium', 'high', 'truncation_waivers', 'note', 'by', 'at', 'waived',
@@ -588,6 +588,9 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
     : s.custody.export_deleted !== undefined && s.custody.export_deleted !== null
       ? '; grep export deleted ' + s.custody.export_deleted
       : '';
-  L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + expCustody + '.', '');
+  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && 'keyword_arm_timeout' in s.custody.degraded_stages)
+    ? '; degraded stages ' + JSON.stringify(s.custody.degraded_stages ?? {})
+    : '';
+  L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + degradedCustody + expCustody + '.', '');
   return L.join('\n');
 }
