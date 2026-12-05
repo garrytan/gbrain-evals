@@ -157,7 +157,7 @@ describe('live-recall R54 readers and R138 cross-family judges (GST-5195)', () =
   });
 
   test('readOnlyUrl preserves sslmode=require and checkSchema aborts cleanly on schema v348 vs older build', async () => {
-    const ro = readOnlyUrl('postgresql://ro_temp@db.internal:5432/gbrain?sslmode=require');
+    const ro = readOnlyUrl('postgresql://db.example.com:5432/gbrain?sslmode=require');
     expect(ro.url).toContain('sslmode=require');
     expect(ro.url).toContain('default_transaction_read_only=on');
     expect(ro.loopback).toBe(false);
