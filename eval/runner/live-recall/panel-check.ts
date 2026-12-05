@@ -33,7 +33,7 @@ import { ledgerStatus } from '../budget-ledger.ts';
 import { loadManifest } from '../prereg.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, familyOf, labelWithPanel, panelFor, panelJudgeCheck, panelPrompt, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
+import { CANT_TELL, familyOf, labelWithPanel, PANEL_MAX_FAILED_SHARE, panelFor, panelJudgeCheck, panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import type { AnswerRecord, JudgeRecord, Task } from './task-arms.ts';
 import { assertJudge, judgeFor, normalizeModelId, SUPPORTED_MODELS } from './task-judge.ts';
@@ -228,16 +228,17 @@ export function fingerprintSourceRuns(dirs: readonly string[]): string {
 }
 
 interface Phase2Scorecard {
-  run: { started_at: string; finished_at: string | null; runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown; status?: string; stop?: string | null };
+  status?: string;
+  stop?: string | null;
+  run: { started_at: string; finished_at: string | null; runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown };
   tasks: { sha_prefix: string; kept_at_run: number };
   cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number }; correct: { k: number } } }>>>;
 }
 
 /**
- * Verifies `--run` matches the counted live-recall phase 2 scorecard: complete unstopped status, run timestamps,
- * identity hashes, task prefix and kept task count, non-control non-labeller mode, and per-cell eligible and correct
- * counts across every form, arm and selected model present in that scorecard (skipping only models absent from that
- * scorecard when split across multiple `--run` dirs, never a model listed in that scorecard with zero drawn answers).
+ * Verifies `--run` matches the counted live-recall phase 2 scorecard: top-level complete unstopped status, run
+ * timestamps, identity hashes, task prefix and kept task count, non-control non-labeller mode, and per-cell eligible
+ * and correct counts across every form, arm and selected model present in that scorecard or drawn from that dir.
  */
 export function verifyCountedPhase2Run(
   dir: string,
@@ -245,14 +246,14 @@ export function verifyCountedPhase2Run(
   scorecardPath = join(ROOT, COUNTED_SCORECARD),
   models: readonly string[] = MODELS,
   allowSubset = false,
-): { ref: string; sha256: string } {
+): { ref: string; sha256: string; checkedModels: string[] } {
   const run = readRun(dir);
   const raw = readFileSync(scorecardPath, 'utf8');
   const sc = JSON.parse(raw) as Phase2Scorecard;
   const id = (run.identity ?? {}) as Record<string, unknown>;
   const problems: string[] = [];
-  if (sc.run.status !== undefined && sc.run.status !== 'complete') problems.push('scorecard run.status is ' + JSON.stringify(sc.run.status) + ', expected "complete"');
-  if (sc.run.stop !== undefined && sc.run.stop !== null) problems.push('scorecard run.stop is ' + JSON.stringify(sc.run.stop) + ', expected null');
+  if (sc.status !== 'complete') problems.push('scorecard status is ' + JSON.stringify(sc.status) + ', expected "complete"');
+  if (sc.stop !== undefined && sc.stop !== null) problems.push('scorecard stop is ' + JSON.stringify(sc.stop) + ', expected null');
   if (typeof sc.run.finished_at !== 'string' || !sc.run.finished_at) problems.push('scorecard run.finished_at is missing');
   if (id.control !== false) problems.push('identity.control is ' + JSON.stringify(id.control) + ', expected false');
   if (id.labellers !== null) problems.push('identity.labellers is ' + JSON.stringify(id.labellers) + ', expected null');
@@ -271,9 +272,14 @@ export function verifyCountedPhase2Run(
       for (const m of Object.keys(arm)) scorecardModels.add(m);
     }
   }
-  const checkedModels = allowSubset ? models.filter(m => scorecardModels.has(m)) : models;
-  if (allowSubset && checkedModels.length === 0) {
-    problems.push('scorecard lists none of the selected models (' + models.join(', ') + ')');
+  const checkedModels = allowSubset ? models.filter(m => scorecardModels.has(m)) : [...models];
+  if (allowSubset) {
+    if (checkedModels.length === 0) problems.push('scorecard lists none of the selected models (' + models.join(', ') + ')');
+    for (const m of models) {
+      if ((drawn.eligible[m] ?? 0) > 0 && !scorecardModels.has(m)) {
+        problems.push('dir has ' + drawn.eligible[m] + ' eligible answers for ' + m + ' not listed in its scorecard');
+      }
+    }
   }
   const expectedEligible: Record<string, number> = {};
   for (const form of ['paraphrase', 'exact']) {
@@ -302,7 +308,7 @@ export function verifyCountedPhase2Run(
   }
   const rel = relative(ROOT, resolve(scorecardPath));
   const ref = !rel.startsWith('..') && !rel.startsWith('/') ? rel : 'local:' + basename(scorecardPath);
-  return { ref, sha256: createHash('sha256').update(raw).digest('hex') };
+  return { ref, sha256: createHash('sha256').update(raw).digest('hex'), checkedModels };
 }
 
 /** Verifies every seated voter appears in the preregistration registry entry when that entry declares a model list. */
@@ -386,6 +392,7 @@ export function loadExternalVoter(path: string, expectedModels: readonly string[
   }
   const verifyCoverage = (items: readonly PanelItem[], sourceFingerprint: string, requireSourceFingerprint: boolean): void => {
     for (const model of expectedModels) {
+      let failed = 0;
       for (const item of items) {
         const entry = byModelItem.get(model + '\0' + item.id);
         if (!entry) throw new Error('--external-votes is missing vote for ' + model + ' on item ' + item.id);
@@ -399,6 +406,13 @@ export function loadExternalVoter(path: string, expectedModels: readonly string[
         if (entry.source_fingerprint !== null && entry.source_fingerprint !== sourceFingerprint) {
           throw new Error('--external-votes source_fingerprint mismatch for ' + model + ' on item ' + item.id);
         }
+        if (entry.error !== null) { failed++; continue; }
+        if (parsePanelReply(entry.text ?? '', TASK.labels) === null) {
+          throw new Error('--external-votes reply for ' + model + ' on item ' + item.id + ' fails the strict JSON panel contract (needs {label, reason} or explicit error)');
+        }
+      }
+      if (items.length > 0 && failed / items.length > PANEL_MAX_FAILED_SHARE) {
+        throw new Error('--external-votes for ' + model + ' already has ' + failed + '/' + items.length + ' failed votes (above ' + (PANEL_MAX_FAILED_SHARE * 100) + '% cap)');
       }
     }
   };
@@ -489,12 +503,17 @@ export async function main(argv: string[]) {
 
   const verifyAllScorecards = (): Array<{ ref: string; sha256: string }> => {
     const verified: Array<{ ref: string; sha256: string }> = [];
+    const covered = new Set<string>();
     for (let i = 0; i < dirs.length; i++) {
       const d = dirs[i]!;
       const scPath = scorecards[i] ? resolve(scorecards[i]!) : join(ROOT, COUNTED_SCORECARD);
       const sub = drawn.byRunDir[d]!;
-      verified.push(verifyCountedPhase2Run(d, sub, scPath, selectedModels, dirs.length > 1));
+      const res = verifyCountedPhase2Run(d, sub, scPath, selectedModels, dirs.length > 1);
+      for (const m of res.checkedModels) covered.add(m);
+      verified.push({ ref: res.ref, sha256: res.sha256 });
     }
+    const uncovered = selectedModels.filter(m => !covered.has(m));
+    if (uncovered.length > 0) throw new Error('selected model(s) not verified by any --scorecard: ' + uncovered.join(', '));
     return verified;
   };
 

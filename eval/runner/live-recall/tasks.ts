@@ -935,6 +935,9 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void, sha
     if (previous && previous.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resumed run was made on another task file');
     if (o.r138PanelCheck && o.judgeCheckPath) throw new LiveRecallAbort('LR_JUDGE_CHECK', 'pass either --judge-check or --r138-panel-check, not both');
     if (o.r138PanelCheck && profile !== 'r138') throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check requires --judge-profile r138');
+    if (profile === 'r138' && (o.judgeCheck || (!o.fixture && !previous && !o.r138PanelCheck))) {
+      throw new LiveRecallAbort('LR_JUDGE_CHECK', '--judge-profile r138 cannot use legacy 2-family judge-check; pass --r138-panel-check <note> and run eval/runner/live-recall/panel-check.ts post-run');
+    }
     if (o.r138PanelCheck && !NOTE.test(o.r138PanelCheck)) throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check takes a preregistration or window note id');
     const judgeCheckRef = o.fixture || o.judgeCheck
       ? null

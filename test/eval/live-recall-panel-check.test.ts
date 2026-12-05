@@ -232,7 +232,7 @@ describe('labelling', () => {
       }
       writeFileSync(join(dir, 'records.local.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n');
       const scPath = join(dir, 'scorecard.json');
-      writeFileSync(scPath, JSON.stringify({ run: identity, tasks: { sha_prefix: createHash('sha256').update(source).digest('hex').slice(0, 12), kept_at_run: tasks.length }, cells }));
+      writeFileSync(scPath, JSON.stringify({ status: 'complete', stop: null, run: identity, tasks: { sha_prefix: createHash('sha256').update(source).digest('hex').slice(0, 12), kept_at_run: tasks.length }, cells }));
       return { dir, scPath };
     };
     const stage2a = makeR138Dir('r138-stage2a', ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-4-neon'], { 'claude-opus-5-5': 'gpt-6.2-astra', 'gpt-6.2-sol': 'gemini-4-neon', 'gemini-4-neon': 'gpt-6.2-astra' });
@@ -365,21 +365,34 @@ describe('labelling', () => {
     const drawn = drawItems(dir);
     const fp = fingerprintSourceRuns([dir]);
     const scPath = join(tmp, 'incomplete-scorecard.json');
-    const id = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')).identity;
+    const id = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')).identity ?? { control: false, labellers: null, started_at: '2026-12-05T15:00:00Z', finished_at: '2026-12-05T16:00:00Z', runner_commit: '97c4997ba149', harness_digest: 'a'.repeat(64), gbrain_loaded_commit: '754180980e9f', tool_defs_digest: 'b'.repeat(64) };
     writeFileSync(scPath, JSON.stringify({
-      run: { ...id, status: 'incomplete', stop: 'LR_CAP_STOP' },
+      status: 'incomplete',
+      stop: 'LR_CAP_STOP',
+      run: id,
       tasks: { sha_prefix: createHash('sha256').update(source).digest('hex').slice(0, 12), kept_at_run: tasks.length },
       cells: { paraphrase: { B: { 'claude-opus-5-5': { counted: 1, rates: { no_answer: { k: 0 }, correct: { k: 1 } } } } } },
     }));
-    expect(() => verifyCountedPhase2Run(dir, drawn, scPath, ['claude-opus-5-5'])).toThrow(/status.*incomplete/);
+    expect(() => verifyCountedPhase2Run(dir, drawn, scPath, ['claude-opus-5-5'])).toThrow(/status is "incomplete"/);
 
     const scMissingModel = join(tmp, 'missing-model-scorecard.json');
     writeFileSync(scMissingModel, JSON.stringify({
-      run: { ...id, status: 'complete', stop: null },
+      status: 'complete',
+      stop: null,
+      run: id,
       tasks: { sha_prefix: createHash('sha256').update(source).digest('hex').slice(0, 12), kept_at_run: tasks.length },
       cells: { paraphrase: { B: { 'claude-opus-5-5': { counted: 5, rates: { no_answer: { k: 0 }, correct: { k: 5 } } } } } },
     }));
     expect(() => verifyCountedPhase2Run(dir, { eligible: {}, cellCounts: {} }, scMissingModel, ['claude-opus-5-5', 'particle-1'], true)).toThrow(/eligible\[claude-opus-5-5\] is 0, expected 5/);
+    // Multi-run dir holding drawn eligible answers for a model omitted from that dir's scorecard must fail
+    expect(() => verifyCountedPhase2Run(dir, { eligible: { 'claude-opus-5-5': 5, 'particle-1': 3 }, cellCounts: { 'paraphrase|B|claude-opus-5-5': { eligible: 5, correct: 5 } } }, scMissingModel, ['claude-opus-5-5', 'particle-1'], true)).toThrow(/eligible answers for particle-1 not listed in its scorecard/);
+
+    // Invalid external ballot (missing reason) fails at preflight before opening ledger
+    const badReplyFile = join(tmp, 'bad-reply-ext.jsonl');
+    const item0Sha = createHash('sha256').update(panelPrompt(TASK, drawn.items[0]!)).digest('hex');
+    writeFileSync(badReplyFile, JSON.stringify({ id: drawn.items[0]!.id, model: 'xai:grok-4.7', prompt_sha256: item0Sha, source_fingerprint: fp, label: 'correct' }) + '\n');
+    const loadedBadReply = loadExternalVoter(badReplyFile, ['xai:grok-4.7']);
+    expect(() => loadedBadReply.verifyCoverage([drawn.items[0]!], fp, true)).toThrow(/strict JSON panel contract/);
 
     const badItemsOut = join(tmp, 'bad-items-out');
     await expect(main(['items', '--run', dir, '--scorecard', scPath, '--out', badItemsOut])).rejects.toThrow(/status.*incomplete/);
