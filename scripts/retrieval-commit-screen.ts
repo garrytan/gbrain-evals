@@ -24,7 +24,8 @@
  *  1. Each changed file gets the FIRST matching rule's class:
  *       ignore  -> tests, docs, changelog fragments, generated bundles, CI/guards
  *       strong  -> search/ranking, embedding, chunking code (retrieval path itself)
- *       engine  -> storage-engine code that is not the retrieval path by name
+ *       engine  -> storage-engine code that is not the retrieval path by name,
+ *                  shadow mode (src/shadow/) and the import modules, Rust ones included
  *       context -> read-path inputs (visibility/trust filters, import/sync, ops)
  *       harness -> eval harness / adapters / corpora / gbrain pin (evals repo)
  *  2. engine/context files are upgraded to strong when a changed (+/-) line
@@ -59,12 +60,18 @@ export const RULES: Rule[] = [
   // ---- engine: storage engine code, upgraded when a changed line is retrieval SQL
   { cls: 'engine', area: 'engine:postgres', re: /^src\/core\/postgres-engine(\.ts|\/)/ },
   { cls: 'engine', area: 'engine:pglite', re: /^src\/core\/pglite-engine(\.ts|\/)|^src\/core\/pglite-/ },
+  // Rust import modules before the general Rust rule, so the reason names the import path
+  { cls: 'engine', area: 'engine:rust import', re: /^rust\/(.*\/)?[^/]*import[^/]*\.(rs|ts)$/ },
   { cls: 'engine', area: 'engine:rust', re: /^src\/core\/rust-engine(\.ts|\/)|^rust\/crates\/|^rust\/Cargo|^Cargo\.(toml|lock)$/ },
+  // shadow mode: follows and compares a brain's writes against a second engine (engine swap), wraps every engine call
+  { cls: 'engine', area: 'engine:shadow', re: /^src\/shadow\// },
   { cls: 'engine', area: 'engine:shared sql', re: /^src\/core\/engine-sql\/|^src\/core\/engine(-factory|-capabilities)?\.ts$|^src\/core\/(statement-deadline|db|migrate|function-search-path)\.ts$/ },
   { cls: 'engine', area: 'schema', re: /^src\/schema[^/]*\.(sql|ts)$|^src\/core\/schema-migrations\/|^src\/core\/schema-fragments?\// },
   { cls: 'engine', area: 'deps', re: /^(package\.json|bun\.lock)$/ },
   // ---- context: decides what gets indexed or what a search may see
   { cls: 'context', area: 'read-path context', re: /^src\/core\/(trust|access|page-state|ops|verbs|facts|persistence)\/|^src\/core\/(import-file|operations|config|search-config)\.ts$|^src\/commands\/(sync|import|embed|query|search)[^/]*(\.ts|\/)/ },
+  // every other import module: the import path decides per engine, Rust included, how a page is written (CLI help text excluded)
+  { cls: 'engine', area: 'engine:import path', re: /^src\/(?!cli\/help\/)(.*\/)?import[^/]*\.ts$/ },
   // ---- evals harness (only meaningful with --kind evals)
   { cls: 'harness', area: 'retrieval bench harness', re: /^eval\/runner\/(engine-bench\/|longmemeval|lme-plain-hybrid|plain-baseline|retrieval-baselines|systems\/baselines|metrics|cat13|cat18|cat21|cat22|cat26|cat27|perf|multi-adapter|before-after|smoke|types)[^/]*|^eval\/runner\/(adapters|loaders|queries)\/|^eval\/adapters\/(?!er-h2h)|^eval\/data\/(longmemeval|world|source-swamp|gold|qrels)/ },
   { cls: 'harness', area: 'shared harness', re: /^eval\/runner\/(hermetic-env|lifecycle\/|recorder|llm-budget|judge|tool-bridge|eval-engine\.ts$|gbrain-under-test\.ts$)/ },
