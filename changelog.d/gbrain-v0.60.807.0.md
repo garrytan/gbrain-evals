@@ -6,3 +6,6 @@
 - Opts `eval/systems/gbrain-defaults/shim.py` MCP `tools/call` requests into full retrieval metadata
   (`_meta: { include_meta: true, hot_memory: "off" }`) so gbrain `v0.60.801.0+` lean MCP responses (`#10989`) preserve
   the full `_meta.retrieval` block checked by `classify_query_meta` without enabling hot-memory injection.
+- Adds `types/node-tls-compat.d.ts` declaring `tls.getCACertificates` and qualifying `TLSSocket` on `node:tls`
+  so `gbrain v0.60.806.0+`'s Postgres TLS 1.3 helpers (`pg-tls-roots.ts`, `pg-tls.ts`) type-check cleanly
+  against the hoisted `@types/node@18` and `bun-types@1.4.2` declarations.
