@@ -258,6 +258,8 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
       const flips = a.k !== b.k ? [] : pass.common.filter(i => { const x = p.per_item[i]!, y = t.per_item[i]!; return x.n === y.n && x.c === x.n && y.c === 0; });
       if (flips.length) flags.push({ kind: 'strong_flip', against, suite: id, reader, detail: `${flips.length} items went from all trials passing to none`, items: flips });
       hold('cost', cost, w => costRise(w.baseline.cost_per_correct, w.baseline.pass1));
+      // Same digest but no item scored on both nights (skipped or harness rows differ): nothing was paired, so say so.
+      if (pass.common.length === 0) { suites.push({ suite: id, reader, compared: false, reason: `no item scored on both nights (${Object.keys(t.per_item).length} tonight, ${Object.keys(p.per_item).length} on ${otherNight(against)}, 0 paired)` }); continue; }
       suites.push({ suite: id, reader, compared: true, pass_diff: { ...pass.boot, items: pass.common.length }, strong_flips: flips, cost_ratio: cost.ratio, ...(a.k !== b.k ? { trials: { tonight: a.k, other: b.k } } : {}) });
     }
   }
