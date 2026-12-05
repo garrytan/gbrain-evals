@@ -148,6 +148,8 @@ describe('e6-locomo-refresh', () => {
     expect(() => parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:9999'], 'answer')).toThrow(/does not support --keyless-upstream/);
     expect(() => parsePaidAuth(['--keyless-upstream', 'https://api.openai.com'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/loopback/);
     expect(() => parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:9999', '--paid-window', 'w1'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/cannot be combined/);
+    expect(() => parsePaidAuth(['--paid-window', 'w1', '--budget-usd', '5', '--program-cap-usd', '75', '--keyless-upstream'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/requires a loopback URL/);
+    expect(() => parsePaidAuth(['--keyless-upstream', '--paid-window', 'w1', '--budget-usd', '5', '--program-cap-usd', '75'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/requires a loopback URL/);
     const okPaid = parsePaidAuth(['--paid-window', 'row6-w1', '--budget-usd', '10', '--program-cap-usd', '75'], 'answer');
     expect(okPaid).toEqual({ keylessUpstream: null, paidWindow: 'row6-w1', budgetUsd: 10, programCapUsd: 75 });
     const okKeyless = parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:4321/'], 'panel-label', { allowKeylessUpstream: true });
@@ -197,15 +199,26 @@ describe('e6-locomo-refresh', () => {
     expect(() => parsePositiveInt('1.5', 4, '--concurrency')).toThrow(/positive integer/);
     const failGate = validatePublicationGate({
       expectedQuestions: 200,
-      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 199, judgeErrors: 0 }],
+      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 199, readerErrors: 0, judgeErrors: 0 }],
       panelReports: { 'gemini:gemini-4-neon': { check: { passes: false } } },
       requiredJudges: ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra'],
     });
     expect(failGate.passes).toBe(false);
     expect(failGate.reasons.length).toBe(3);
+    const failReaderErr = validatePublicationGate({
+      expectedQuestions: 200,
+      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 200, readerErrors: 3, judgeErrors: 0 }],
+      panelReports: {
+        'gemini:gemini-4-neon': { check: { passes: true } },
+        'openai:gpt-6.2-astra': { check: { passes: true } },
+      },
+      requiredJudges: ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra'],
+    });
+    expect(failReaderErr.passes).toBe(false);
+    expect(failReaderErr.reasons[0]).toMatch(/unresolved reader errors/);
     const okGate = validatePublicationGate({
       expectedQuestions: 200,
-      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 200, judgeErrors: 0 }],
+      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 200, readerErrors: 0, judgeErrors: 0 }],
       panelReports: {
         'gemini:gemini-4-neon': { check: { passes: true } },
         'openai:gpt-6.2-astra': { check: { passes: true } },

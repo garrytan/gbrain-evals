@@ -334,7 +334,11 @@ export function parsePaidAuth(
   cmd: string,
   opts: { allowKeylessUpstream?: boolean } = {},
 ): PaidAuth {
+  const hasKeylessFlag = argv.includes('--keyless-upstream') || argv.some(a => a.startsWith('--keyless-upstream='));
   const keylessUpstream = flag(argv, '--keyless-upstream') ?? null;
+  if (hasKeylessFlag && (!keylessUpstream || keylessUpstream.startsWith('--'))) {
+    throw new Error(`${cmd}: --keyless-upstream requires a loopback URL (refusing to fall back to paid providers)`);
+  }
   const paidWindow = flag(argv, '--paid-window') ?? null;
   if (keylessUpstream !== null) {
     if (!opts.allowKeylessUpstream) {
@@ -403,7 +407,7 @@ export function completedPanelVoteIds(
 
 export function validatePublicationGate(input: {
   expectedQuestions: number;
-  armCoverage: ReadonlyArray<{ reader: string; arm: ArmName; accounted: number; judgeErrors: number }>;
+  armCoverage: ReadonlyArray<{ reader: string; arm: ArmName; accounted: number; readerErrors: number; judgeErrors: number }>;
   panelReports: Readonly<Record<string, { check?: { passes?: boolean } }>>;
   requiredJudges: readonly string[];
 }): { passes: boolean; reasons: string[] } {
@@ -411,6 +415,9 @@ export function validatePublicationGate(input: {
   for (const c of input.armCoverage) {
     if (c.accounted < input.expectedQuestions) {
       reasons.push(`incomplete coverage for ${c.reader} / ${c.arm}: ${c.accounted}/${input.expectedQuestions}`);
+    }
+    if (c.readerErrors > 0) {
+      reasons.push(`unresolved reader errors for ${c.reader} / ${c.arm}: ${c.readerErrors}`);
     }
     if (c.judgeErrors > 0) {
       reasons.push(`judge errors present for ${c.reader} / ${c.arm}: ${c.judgeErrors}`);
@@ -806,6 +813,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
             const t0 = performance.now();
             let row: AnswerRow;
             if (arm === 'whole-conversation-paste') {
+              let pasteBudgetStop: Error | null = null;
               try {
                 const res = await answerFullContext({
                   reader,
@@ -848,8 +856,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   ...(res.error ? { error: res.error } : {}),
                 };
                 if (outcome === 'budget_not_run') {
-                  appendJsonl(outPath, row);
-                  throw new Error(res.error ?? 'budget_not_run');
+                  pasteBudgetStop = new Error(res.error ?? 'budget_not_run');
                 }
               } catch (e) {
                 const msg = String((e as Error)?.message ?? e);
@@ -874,6 +881,10 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   context_sha256: ctx.context_sha256,
                   error: msg.slice(0, 400),
                 };
+              }
+              if (pasteBudgetStop) {
+                appendJsonl(outPath, row);
+                throw pasteBudgetStop;
               }
             } else {
               try {
@@ -1162,7 +1173,7 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
     }));
     const manifestPath = join(panelDir, 'manifest.json');
     const existingVotes = existsSync(panelDir)
-      ? readdirSync(panelDir).filter(f => /^votes-.*\.jsonl$/.test(f))
+      ? readdirSync(panelDir).sort().filter(f => /^votes-.*\.jsonl$/.test(f))
       : [];
     if (existingVotes.length > 0) {
       const prevSha = existsSync(manifestPath)
@@ -1446,7 +1457,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
   }
 
   const perReader: Record<string, unknown> = {};
-  const armCoverage: Array<{ reader: string; arm: ArmName; accounted: number; judgeErrors: number }> = [];
+  const armCoverage: Array<{ reader: string; arm: ArmName; accounted: number; readerErrors: number; judgeErrors: number }> = [];
   const pooledPairs: PairedItem[] = [];
   let pooledGbrainCorrect = 0, pooledPasteCorrect = 0, pooledN = 0;
 
@@ -1505,7 +1516,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
         adversarial: { n: advTotal, correct: advCorrect, accuracy: advTotal ? advCorrect / advTotal : null, qa_trap_count: advTrap, qa_trap_rate: advTotal ? advTrap / advTotal : null },
         by_category: byCat,
       };
-      armCoverage.push({ reader, arm, accounted: n, judgeErrors });
+      armCoverage.push({ reader, arm, accounted: n, readerErrors, judgeErrors });
     }
 
     const pairs: PairedItem[] = [];
