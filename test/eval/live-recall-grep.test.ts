@@ -34,9 +34,9 @@ import {
   runConfinedRipgrep,
 } from '../../eval/runner/live-recall/grep-arm.ts';
 import {
+  EXPORT_DIGEST_VERSION_PREFIX,
   REDACTED_SIGNED_URL,
   assertDiskUsageWithinCap,
-  compareUtf8Bytes,
   computeExportDigest,
   createConfinedExportDir,
   deleteAndVerifyExportDir,
@@ -1563,8 +1563,7 @@ describe('round-2 security, fairness and custody regressions (keyless)', () => {
             const wrappedTx = Object.create(realTx);
             wrappedTx.executeRaw = async (sql: string, params?: unknown[]) => {
               if (/FROM pages p WHERE/i.test(sql)) {
-                const lastId = String(params?.[1] ?? '0');
-                if (lastId !== '0') return [];
+                if ((params?.length ?? 0) >= 3) return [];
                 return [{
                   id: '99999',
                   source_id: 'default',
@@ -1972,96 +1971,223 @@ describe('round-2 security, fairness and custody regressions (keyless)', () => {
       };
 
       const brainA = await seedBrain(pages, 0);
-      const brainB = await seedBrain([...pages].reverse(), 17);
       try {
-        const seenBatchQueries: Array<{ sql: string; params: unknown[] }> = [];
-        const spyEngine = Object.create(brainA.engine);
-        spyEngine.transaction = (fn: any, opts?: any) =>
-          brainA.engine.transaction(async (realTx: any) => {
-            const wrappedTx = Object.create(realTx);
-            wrappedTx.executeRaw = (sql: string, params?: unknown[]) => {
-              if (/FROM pages p WHERE/i.test(sql)) {
-                seenBatchQueries.push({ sql, params: [...(params ?? [])] });
-              }
-              return realTx.executeRaw(sql, params);
-            };
-            return fn(wrappedTx);
-          }, opts);
-
-        const dryA = await exportRemoteAccessiblePages({
-          gut,
-          engine: spyEngine,
-          sourceId: 'default',
-          exportRoot: workRoot,
-          dryRun: true,
-          batchSize: 2,
-          diskUsagePct: () => 20,
-        });
-
-        expect(seenBatchQueries.length).toBeGreaterThanOrEqual(4);
-        let prevCursor = -1n;
-        for (const q of seenBatchQueries) {
-          expect(q.sql).not.toMatch(/COLLATE\s+"?C"?/i);
-          expect(q.sql).toMatch(/AND\s+p\.id\s*>\s*\$2::bigint\s+ORDER\s+BY\s+p\.id\s+ASC\s+LIMIT\s+\$3/i);
-          expect(q.params).toHaveLength(3);
-          expect(q.params[0]).toBe('default');
-          expect(q.params[2]).toBe(2);
-          const cursor = BigInt(String(q.params[1]));
-          expect(cursor).toBeGreaterThan(prevCursor);
-          prevCursor = cursor;
-        }
-
-        const dryB = await exportRemoteAccessiblePages({
-          gut,
-          engine: brainB.engine,
-          sourceId: 'default',
-          exportRoot: workRoot,
-          dryRun: true,
-          batchSize: 2,
-          diskUsagePct: () => 20,
-        });
-
-        const liveA = await openExportedBrain({
-          gut,
-          engine: brainA.engine,
-          sourceId: 'default',
-          exportRoot: workRoot,
-          batchSize: 2,
-          diskUsagePct: () => 20,
-        });
-        const liveB = await openExportedBrain({
-          gut,
-          engine: brainB.engine,
-          sourceId: 'default',
-          exportRoot: workRoot,
-          batchSize: 3,
-          diskUsagePct: () => 20,
-        });
+        const brainB = await seedBrain([...pages].reverse(), 17);
         try {
-          expect(dryA.export_file_count).toBe(pages.length);
-          expect(dryB.export_file_count).toBe(pages.length);
-          expect(dryA.export_bytes).toBe(dryB.export_bytes);
-          expect(dryA.export_sha256).toBe(dryB.export_sha256);
-          expect(liveA.stats.export_sha256).toBe(dryA.export_sha256);
-          expect(liveB.stats.export_sha256).toBe(dryA.export_sha256);
+          const seenBatchQueries: Array<{ sql: string; params: unknown[] }> = [];
+          const spyEngine = Object.create(brainA.engine);
+          spyEngine.transaction = (fn: any, opts?: any) =>
+            brainA.engine.transaction(async (realTx: any) => {
+              const wrappedTx = Object.create(realTx);
+              wrappedTx.executeRaw = (sql: string, params?: unknown[]) => {
+                if (/FROM pages p WHERE/i.test(sql)) {
+                  seenBatchQueries.push({ sql, params: [...(params ?? [])] });
+                }
+                return realTx.executeRaw(sql, params);
+              };
+              return fn(wrappedTx);
+            }, opts);
 
-          // Verify compareUtf8Bytes uses UTF-8 / POSIX C byte order (BMP U+FF00 0xEF < astral U+1F600 0xF0, unlike UTF-16).
-          expect('😀' < '＀').toBe(true);
-          expect(compareUtf8Bytes('notes/u-＀.md', 'notes/u-😀.md')).toBeLessThan(0);
-          expect(compareUtf8Bytes('notes/a-hyphen.md', 'notes/a.md')).toBeLessThan(0);
-
-          // Verify computeExportDigest matches the exported disk tree regardless of input order.
-          const manifestEntries = pages.map(p => {
-            const relPath = slugToRelativeMdPath(p.slug);
-            const buf = readFileSync(join(liveA.dir, relPath));
-            return { relPath, sha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length };
+          const dryA = await exportRemoteAccessiblePages({
+            gut,
+            engine: spyEngine,
+            sourceId: 'default',
+            exportRoot: workRoot,
+            dryRun: true,
+            batchSize: 2,
+            diskUsagePct: () => 20,
           });
-          expect(computeExportDigest(manifestEntries)).toBe(dryA.export_sha256);
-          expect(computeExportDigest([...manifestEntries].reverse())).toBe(dryA.export_sha256);
-        } finally {
-          liveA.cleanup();
-          liveB.cleanup();
-        }
+
+          expect(seenBatchQueries.length).toBeGreaterThanOrEqual(4);
+          expect(seenBatchQueries[0]!.sql).not.toMatch(/COLLATE\s+"?C"?/i);
+          expect(seenBatchQueries[0]!.sql).toMatch(/ORDER\s+BY\s+p\.id\s+ASC\s+LIMIT\s+\$2/i);
+          expect(seenBatchQueries[0]!.params).toEqual(['default', 2]);
+          let prevCursor: bigint | null = null;
+          for (const q of seenBatchQueries.slice(1)) {
+            expect(q.sql).not.toMatch(/COLLATE\s+"?C"?/i);
+            expect(q.sql).toMatch(/AND\s+p\.id\s*>\s*\$2::bigint\s+ORDER\s+BY\s+p\.id\s+ASC\s+LIMIT\s+\$3/i);
+            expect(q.params).toHaveLength(3);
+            expect(q.params[0]).toBe('default');
+            expect(q.params[2]).toBe(2);
+            const cursor = BigInt(String(q.params[1]));
+            if (prevCursor !== null) expect(cursor).toBeGreaterThan(prevCursor);
+            prevCursor = cursor;
+          }
+
+          const dryB = await exportRemoteAccessiblePages({
+            gut,
+            engine: brainB.engine,
+            sourceId: 'default',
+            exportRoot: workRoot,
+            dryRun: true,
+            batchSize: 2,
+            diskUsagePct: () => 20,
+          });
+
+          const liveA = await openExportedBrain({
+            gut,
+            engine: brainA.engine,
+            sourceId: 'default',
+            exportRoot: workRoot,
+            batchSize: 2,
+            diskUsagePct: () => 20,
+          });
+          try {
+            const liveB = await openExportedBrain({
+              gut,
+              engine: brainB.engine,
+              sourceId: 'default',
+              exportRoot: workRoot,
+              batchSize: 3,
+              diskUsagePct: () => 20,
+            });
+            try {
+              expect(dryA.export_file_count).toBe(pages.length);
+              expect(dryB.export_file_count).toBe(pages.length);
+              expect(dryA.export_bytes).toBe(dryB.export_bytes);
+              expect(dryA.export_sha256).toBe(dryB.export_sha256);
+              expect(liveA.stats.export_sha256).toBe(dryA.export_sha256);
+              expect(liveB.stats.export_sha256).toBe(dryA.export_sha256);
+
+              // Independently compute expected manifest digest in exact UTF-8 / POSIX C byte order:
+              // notes/a-hyphen.md ('-' 0x2D) precedes notes/a.md ('.' 0x2E), and
+              // notes/u-＀.md (0xEF) precedes notes/u-😀.md (0xF0), opposite UTF-16 order.
+              expect('😀' < '＀').toBe(true);
+              const expectedUtf8Order = [
+                'a/alpha.md',
+                'm/middle.md',
+                'notes/a-hyphen.md',
+                'notes/a.md',
+                'notes/u-＀.md',
+                'notes/u-😀.md',
+                'z/zeta.md',
+              ];
+              const entryByPath = new Map(
+                pages.map(p => {
+                  const relPath = slugToRelativeMdPath(p.slug);
+                  const buf = readFileSync(join(liveA.dir, relPath));
+                  return [relPath, { relPath, sha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length }];
+                }),
+              );
+              const manualUtf8Hash = createHash('sha256').update(EXPORT_DIGEST_VERSION_PREFIX);
+              for (const relPath of expectedUtf8Order) {
+                const e = entryByPath.get(relPath)!;
+                manualUtf8Hash.update(Buffer.from(e.relPath, 'utf8')).update('\0' + e.bytes + '\0' + e.sha256 + '\0');
+              }
+              const expectedHex = manualUtf8Hash.digest('hex');
+
+              const manualUtf16Hash = createHash('sha256').update(EXPORT_DIGEST_VERSION_PREFIX);
+              for (const relPath of [...expectedUtf8Order].sort()) {
+                const e = entryByPath.get(relPath)!;
+                manualUtf16Hash.update(Buffer.from(e.relPath, 'utf8')).update('\0' + e.bytes + '\0' + e.sha256 + '\0');
+              }
+              expect(expectedHex).not.toBe(manualUtf16Hash.digest('hex'));
+
+              const manifestEntries = [...entryByPath.values()];
+              expect(dryA.export_sha256).toBe(expectedHex);
+              expect(computeExportDigest(manifestEntries)).toBe(expectedHex);
+              expect(computeExportDigest([...manifestEntries].reverse())).toBe(expectedHex);
+            } finally {
+              liveB.cleanup();
+            }
+          } finally {
+            liveA.cleanup();
+          }
+
+          // Verify zero and negative primary keys are NOT dropped by the first batch.
+          const brainNonPos = await buildFixtureBrain(gut, PHASE2_PAGES);
+          try {
+            await brainNonPos.engine.executeRaw('SET default_transaction_read_only = off');
+            await brainNonPos.engine.executeRaw('DELETE FROM pages');
+            await brainNonPos.engine.executeRaw(
+              `INSERT INTO pages (id, slug, type, title, compiled_truth, timeline, frontmatter, source_id)
+               VALUES (-5, 'notes/neg', 'note', 'Neg', 'neg body', '', '{}'::jsonb, 'default'),
+                      (0, 'notes/zero', 'note', 'Zero', 'zero body', '', '{}'::jsonb, 'default'),
+                      (1, 'notes/one', 'note', 'One', 'one body', '', '{}'::jsonb, 'default'),
+                      (2, 'notes/two', 'note', 'Two', 'two body', '', '{}'::jsonb, 'default')`,
+            );
+            await brainNonPos.engine.executeRaw('SET default_transaction_read_only = on');
+            installGuards(brainNonPos.engine, { refusals: {} });
+            await verifyReadOnly(brainNonPos.engine);
+
+            const nonPosDry = await exportRemoteAccessiblePages({
+              gut,
+              engine: brainNonPos.engine,
+              sourceId: 'default',
+              exportRoot: workRoot,
+              dryRun: true,
+              batchSize: 2,
+              diskUsagePct: () => 20,
+            });
+            expect(nonPosDry.export_file_count).toBe(4);
+            const nonPosLive = await openExportedBrain({
+              gut,
+              engine: brainNonPos.engine,
+              sourceId: 'default',
+              exportRoot: workRoot,
+              batchSize: 2,
+              diskUsagePct: () => 20,
+            });
+            try {
+              expect(nonPosLive.stats.export_file_count).toBe(4);
+              expect(nonPosLive.stats.export_sha256).toBe(nonPosDry.export_sha256);
+              expect(existsSync(join(nonPosLive.dir, 'notes/neg.md'))).toBe(true);
+              expect(existsSync(join(nonPosLive.dir, 'notes/zero.md'))).toBe(true);
+            } finally {
+              nonPosLive.cleanup();
+            }
+          } finally {
+            await brainNonPos.close();
+          }
+
+          // Verify exclusive file creation ('wx') aborts with LR_EXPORT_UNSAFE_SLUG on an existing-file collision and cleans up.
+          const wxRoot = join(workRoot, 'wx-collision');
+          mkdirSync(wxRoot, { recursive: true, mode: 0o700 });
+          expect(await abortCode(() => openExportedBrain({
+            gut,
+            engine: brainA.engine,
+            sourceId: 'default',
+            exportRoot: wxRoot,
+            batchSize: 2,
+            diskUsagePct: () => 20,
+            onBeforeExport: exportDir => {
+              mkdirSync(join(exportDir, 'a'), { recursive: true, mode: 0o700 });
+              writeFileSync(join(exportDir, 'a/alpha.md'), 'pre-existing collision', { mode: 0o600 });
+            },
+          }))).toBe('LR_EXPORT_UNSAFE_SLUG');
+          expect(readdirSync(wxRoot)).toEqual([]);
+
+          // Verify non-decimal integer syntax (e.g., hex '0x5') is refused with LR_SCHEMA_MISMATCH.
+          const hexIdEngine = Object.create(brainA.engine);
+          hexIdEngine.transaction = (fn: any, opts?: any) =>
+            brainA.engine.transaction(async (realTx: any) => {
+              const wrappedTx = Object.create(realTx);
+              wrappedTx.executeRaw = (sql: string, params?: unknown[]) => {
+                if (/FROM pages p WHERE/i.test(sql)) {
+                  return Promise.resolve([{
+                    id: '0x5',
+                    source_id: 'default',
+                    slug: 'notes/hex-id',
+                    type: 'note',
+                    title: 'Hex',
+                    compiled_truth: 'body',
+                    timeline: '',
+                    frontmatter: {},
+                  }]);
+                }
+                return realTx.executeRaw(sql, params);
+              };
+              return fn(wrappedTx);
+            }, opts);
+          expect(await abortCode(() => exportRemoteAccessiblePages({
+            gut,
+            engine: hexIdEngine,
+            sourceId: 'default',
+            exportRoot: workRoot,
+            dryRun: true,
+            batchSize: 1,
+            diskUsagePct: () => 20,
+          }))).toBe('LR_SCHEMA_MISMATCH');
 
         // Verify an entire JS-skipped middle batch still advances p.id cursor and exports later rows without dropping or looping.
         const brainSkip = await buildFixtureBrain(gut, PHASE2_PAGES);
@@ -2162,9 +2288,11 @@ describe('round-2 security, fairness and custody regressions (keyless)', () => {
           batchSize: 1,
           diskUsagePct: () => 20,
         }))).toBe('LR_SCHEMA_MISMATCH');
+        } finally {
+          await brainB.close();
+        }
       } finally {
         await brainA.close();
-        await brainB.close();
       }
     } finally {
       rmSync(workRoot, { recursive: true, force: true });
