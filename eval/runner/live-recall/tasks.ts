@@ -305,7 +305,7 @@ const isPreflightFailure = (s: string) => FAILURE_STAGES.has(s) || s === KEYWORD
 export async function preflight(reader: GbrainReader): Promise<void> {
   const top = await reader.top(PREFLIGHT_PROBE, { countKeywordTimeouts: false });
   const failed = top.degraded.filter(isPreflightFailure);
-  if (failed.length) throw new LiveRecallAbort(failed.some(s => s.startsWith('embed')) ? 'LR_EMBEDDING_UNAVAILABLE' : 'LR_ARM_PREFLIGHT', 'phase 2 search on the public probe query reported ' + failed.join(','));
+  if (top.metaMissing || failed.length) throw new LiveRecallAbort(failed.some(s => s.startsWith('embed')) ? 'LR_EMBEDDING_UNAVAILABLE' : 'LR_ARM_PREFLIGHT', 'phase 2 search on the public probe query reported ' + (top.metaMissing ? 'missing or malformed retrieval meta' : failed.join(',')));
   const q = await reader.call('query', { query: PREFLIGHT_PROBE }, { countKeywordTimeouts: false });
   const qFailed = q.degraded.filter(isPreflightFailure);
   if (q.isError || q.metaMissing || qFailed.length) throw new LiveRecallAbort('LR_ARM_PREFLIGHT', 'the query tool on the public probe query: ' + (q.isError ? 'error' : q.metaMissing ? 'no retrieval meta' : qFailed.join(',')));
@@ -1084,7 +1084,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void, sha
           if (stopped()) return;
           a = await runEpisode(ctx, task, form, arm, model, (a?.attempt ?? 0) + 1);
           await assertPrivate(o.gut, brain.engine, brain.reader);
-          if (a.status === 'degraded') await preflight(brain.reader).catch(e => { ctx.capCheck(); throw e; });
+          if (a.status === 'degraded' || a.stages.includes(KEYWORD_TIMEOUT_STAGE)) await preflight(brain.reader).catch(e => { ctx.capCheck(); throw e; });
           store.write(a);
         }
         if (a.status !== 'answered') return;

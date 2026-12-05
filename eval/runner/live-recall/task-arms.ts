@@ -53,22 +53,32 @@ const RERANK_FAILURE_STAGES = new Set(['rerank_failed', 'rerank_passthrough']);
 export const KEYWORD_TIMEOUT_STAGE = 'keyword_arm_timeout';
 const KEYWORD_TIMEOUT_REASONS: ReadonlySet<string> = new Set(['timeout', 'skipped_after_timeout']);
 
-export function extractDegradedStages(meta: unknown, options?: { countKeywordTimeouts?: boolean }): string[] {
+export function parseDegradedStages(meta: unknown, options?: { countKeywordTimeouts?: boolean }): { stages: string[]; malformed: boolean } {
+  if (meta === null || meta === undefined) return { stages: [], malformed: false };
+  if (typeof meta !== 'object' || Array.isArray(meta)) return { stages: [], malformed: true };
+  const raw = (meta as { degraded?: unknown }).degraded;
+  if (raw === undefined || raw === null) return { stages: [], malformed: false };
+  if (!Array.isArray(raw)) return { stages: [], malformed: true };
   const countTimeouts = options?.countKeywordTimeouts === true;
-  const raw = (meta as { degraded?: unknown } | null | undefined)?.degraded;
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
+  const stages: string[] = [];
+  let malformed = false;
   for (const d of raw) {
-    if (!d || typeof d !== 'object') continue;
+    if (!d || typeof d !== 'object' || Array.isArray(d)) { malformed = true; continue; }
     const entry = d as { stage?: unknown; reason?: unknown };
-    if (typeof entry.stage !== 'string' || !/^[a-z_]+$/.test(entry.stage)) continue;
+    if (typeof entry.stage !== 'string' || !/^[a-z_]+$/.test(entry.stage)) { malformed = true; continue; }
     if (countTimeouts && entry.stage === 'keyword_arm_failed' && typeof entry.reason === 'string' && KEYWORD_TIMEOUT_REASONS.has(entry.reason)) {
-      out.push(KEYWORD_TIMEOUT_STAGE);
+      stages.push(KEYWORD_TIMEOUT_STAGE);
     } else {
-      out.push(entry.stage);
+      stages.push(entry.stage);
     }
   }
-  return out;
+  return { stages, malformed };
+}
+
+export function extractDegradedStages(meta: unknown, options?: { countKeywordTimeouts?: boolean }): string[] {
+  const parsed = parseDegradedStages(meta, options);
+  if (parsed.malformed) throw new HarnessError('gbrain returned malformed retrieval metadata');
+  return parsed.stages;
 }
 
 export interface Task {
@@ -139,7 +149,7 @@ export interface GbrainReader {
   /** The page is live in another source and not in the reader's, so no call from the reader's source can reach it. */
   outOfSource(slug: string): Promise<boolean>;
   /** D's search: phase 1's configured arm with private pages excluded, in the reader's source. */
-  top(text: string, options?: ReaderCallOptions): Promise<{ slugs: string[]; degraded: string[]; aiRefused: string[] }>;
+  top(text: string, options?: ReaderCallOptions): Promise<{ slugs: string[]; degraded: string[]; metaMissing?: boolean; aiRefused: string[] }>;
   /** The wider view a gbrain response reported (see openReader), or null while every response was an unbound caller's. */
   breach(): string | null;
   /** get_page on one page gbrain's own privacy predicate hides from a remote caller in the reader's source, chosen afresh on each call; 'none' when there is none. */
@@ -184,7 +194,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
     } finally { clearTimeout(timer); }
   };
   const countKeywordTimeouts = options?.countKeywordTimeouts === true;
-  const stages = (meta: unknown, callOpts?: ReaderCallOptions) => extractDegradedStages(meta, { countKeywordTimeouts: callOpts?.countKeywordTimeouts ?? countKeywordTimeouts });
+  const parseMeta = (meta: unknown, callOpts?: ReaderCallOptions) => parseDegradedStages(meta, { countKeywordTimeouts: callOpts?.countKeywordTimeouts ?? countKeywordTimeouts });
   const accessMeta = typeof caller?.appliedAccessSummary === 'function';
   let breach: string | null = null;
   const checkAccess = (r: { _meta?: { access?: { member?: unknown; groups?: unknown; audience?: unknown; relaxation?: unknown } } }) => {
@@ -220,7 +230,8 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
     if (capped()) throw new HarnessError('the budget guard refused a provider call inside gbrain');
     const text = (r.content ?? []).filter(c => c.type === 'text').map(c => c.text ?? '').join('\n');
     const isError = r.isError === true;
-    return { text: isError ? 'Error: ' + text : text, isError, degraded: stages(meta, callOpts), metaMissing: name !== 'get_page' && !isError && meta === null, aiRefused: refused };
+    const parsed = parseMeta(meta, callOpts);
+    return { text: isError ? 'Error: ' + text : text, isError, degraded: parsed.stages, metaMissing: name !== 'get_page' && !isError && (meta === null || parsed.malformed), aiRefused: refused };
   };
   const page = async (slug: string) => {
     const r = await call('get_page', { slug });
@@ -263,9 +274,11 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
         throw new HarnessError('gbrain search failed: ' + (e as Error).message);
       }
       if (capped()) throw new HarnessError('the budget guard refused a provider call inside gbrain');
-      const degraded = stages(meta, callOpts);
+      const parsed = parseMeta(meta, callOpts);
+      const degraded = parsed.stages;
+      const metaMissing = meta === null || parsed.malformed;
       if (rerankerEnabled && results.length > 0 && !results.some(x => typeof x.rerank_score === 'number') && !degraded.some(s => RERANK_FAILURE_STAGES.has(s))) degraded.push('rerank_passthrough');
-      return { slugs: uniqueInOrder(results.map(x => String(x.slug))).slice(0, PASTE_PAGES), degraded, aiRefused: refused };
+      return { slugs: uniqueInOrder(results.map(x => String(x.slug))).slice(0, PASTE_PAGES), degraded, metaMissing, aiRefused: refused };
     },
   };
 }
@@ -326,7 +339,7 @@ export interface Exposure {
 }
 export interface AnswerRecord {
   kind: 'answer'; key: string; task: string; form: TaskForm; arm: TaskArm; model: string; attempt: number; status: Status;
-  answer: string; cited: string[]; exposure: Exposure; stages: string[]; meta_missing: number; ai_refused: string[];
+  answer: string; cited: string[]; exposure: Exposure; stages: string[]; stage_counts?: Record<string, number>; meta_missing: number; ai_refused: string[];
   roles: { answer?: RoleUse; summariser?: RoleUse };
   /** Cited pages as gbrain returned them right after the answer, for the judge. */
   snapshots: Array<{ slug: string; text: string | null }>;
@@ -396,11 +409,17 @@ export async function runEpisode(ctx: EpisodeContext, task: Task, form: TaskForm
   let summaryCited: string[] | null = null;
   let pasted: string[] | null = null;
   const gather = (g: GbrainArm) => { stages.push(...g.stages); refused.push(...g.refused); metaMissing += g.metaMissing; calls = calls.concat(g.calls); };
-  const record = (status: Status, run: AgentRun | null, extra: Partial<AnswerRecord> = {}): AnswerRecord => ({
-    kind: 'answer', key: episodeKey(form, task.id, arm, model), task: task.id, form, arm, model, attempt, status,
-    answer: '', cited: [], exposure: exposure(task, calls, [], summaryCited, pasted), stages: uniqueInOrder(stages), meta_missing: metaMissing, ai_refused: refused, roles,
-    snapshots: [], slugs_seen: uniqueInOrder([...calls.flatMap(c => c.slugs), ...(pasted ?? [])]), ms: Date.now() - t0, at: new Date().toISOString(), error: run?.error ?? null, ...extra,
-  });
+  const record = (status: Status, run: AgentRun | null, extra: Partial<AnswerRecord> = {}): AnswerRecord => {
+    const stageCounts: Record<string, number> = {};
+    for (const s of stages) stageCounts[s] = (stageCounts[s] ?? 0) + 1;
+    return {
+      kind: 'answer', key: episodeKey(form, task.id, arm, model), task: task.id, form, arm, model, attempt, status,
+      answer: '', cited: [], exposure: exposure(task, calls, [], summaryCited, pasted), stages: uniqueInOrder(stages),
+      ...(Object.keys(stageCounts).length > 0 ? { stage_counts: stageCounts } : {}),
+      meta_missing: metaMissing, ai_refused: refused, roles,
+      snapshots: [], slugs_seen: uniqueInOrder([...calls.flatMap(c => c.slugs), ...(pasted ?? [])]), ms: Date.now() - t0, at: new Date().toISOString(), error: run?.error ?? null, ...extra,
+    };
+  };
 
   const ask = async (cfg: Parameters<typeof runAgent>[0]) => {
     const r = await ctx.limit(model, () => runAgent(cfg));
@@ -445,8 +464,9 @@ export async function runEpisode(ctx: EpisodeContext, task: Task, form: TaskForm
       const top = await ctx.reader.top(question);
       stages.push(...top.degraded);
       refused.push(...top.aiRefused);
+      if (top.metaMissing) metaMissing++;
       pasted = top.slugs;
-      if (top.degraded.some(s => FAILURE_STAGES.has(s))) return record('degraded', null);
+      if (top.metaMissing || top.degraded.some(s => FAILURE_STAGES.has(s))) return record('degraded', null);
       const pages: string[] = [];
       for (const slug of top.slugs) {
         const text = await ctx.reader.page(slug);

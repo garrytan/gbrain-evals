@@ -11,7 +11,7 @@ import { clusteredPairedDelta, exactMcNemar, holmAdjusted, normalQuantile, power
 import { clusterBootstrapProportion, wilson } from '../q2/stats.ts';
 import { ABORT_CODES, LiveRecallAbort } from './brain.ts';
 import { scanForLeaks } from './scorecard.ts';
-import { ALL_ARMS, ARMS, COUNTED, FORMS, MAX_ATTEMPTS, SECOND_JUDGE_ARMS, STATUSES, type AnswerRecord, type JudgeRecord, type Task, type TaskArm, type TaskForm } from './task-arms.ts';
+import { ALL_ARMS, ARMS, COUNTED, FORMS, KEYWORD_TIMEOUT_STAGE, MAX_ATTEMPTS, SECOND_JUDGE_ARMS, STATUSES, type AnswerRecord, type JudgeRecord, type Task, type TaskArm, type TaskForm } from './task-arms.ts';
 import { LABELLERS, MODELS, SUPPORTED_JUDGES, SUPPORTED_MODELS, judgeFor, type JudgeProfile } from './task-judge.ts';
 
 export const TASK_SCHEMA = 'live-recall-task-scorecard/v1';
@@ -423,12 +423,30 @@ export function buildTaskScorecard(s: ScoreInput) {
     judge_agreement: { second_judge_correct: kappa(second), audit: s.audit },
     judges: judgeVersions(s.records.filter((r): r is JudgeRecord => r.kind === 'judge' || r.kind === 'judge2')),
     judge_check: s.judge_check ?? null,
-    custody: { ...s.custody, ai_refusals: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.ai_refused : [])).filter(k => /^[a-z_]+$/.test(k))), degraded_stages: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.stages : [])).filter(k => /^[a-z_]+$/.test(k))) },
+    custody: { ...s.custody, ai_refusals: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.ai_refused : [])).filter(k => /^[a-z_]+$/.test(k))), degraded_stages: aggregateDegradedStages(idx.answers.values()) },
   };
   return card;
 }
 
 const countBy = (xs: string[]) => xs.reduce<Record<string, number>>((m, x) => { m[x] = (m[x] ?? 0) + 1; return m; }, {});
+
+function aggregateDegradedStages(answers: Iterable<AnswerRecord>): Record<string, number> {
+  const out: Record<string, number> = {};
+  let keywordTimeoutEpisodes = 0;
+  for (const r of answers) {
+    const counts = r.stage_counts && typeof r.stage_counts === 'object' && Object.keys(r.stage_counts).length > 0
+      ? r.stage_counts
+      : countBy(r.stages);
+    for (const [k, n] of Object.entries(counts)) {
+      if (/^[a-z_]+$/.test(k) && typeof n === 'number' && Number.isFinite(n) && n > 0) {
+        out[k] = (out[k] ?? 0) + n;
+      }
+    }
+    if ((counts[KEYWORD_TIMEOUT_STAGE] ?? 0) > 0) keywordTimeoutEpisodes++;
+  }
+  if (keywordTimeoutEpisodes > 0) out.keyword_arm_timeout_episodes = keywordTimeoutEpisodes;
+  return out;
+}
 
 // ─── Custody: structural allowlist and leak scan ───────────────────────────────────────────────────────────────────
 
@@ -588,7 +606,7 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
     : s.custody.export_deleted !== undefined && s.custody.export_deleted !== null
       ? '; grep export deleted ' + s.custody.export_deleted
       : '';
-  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && 'keyword_arm_timeout' in s.custody.degraded_stages)
+  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && KEYWORD_TIMEOUT_STAGE in s.custody.degraded_stages)
     ? '; degraded stages ' + JSON.stringify(s.custody.degraded_stages ?? {})
     : '';
   L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + degradedCustody + expCustody + '.', '');

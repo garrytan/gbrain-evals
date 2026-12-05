@@ -9,10 +9,10 @@ import { checkSchema, installGuards, LiveRecallAbort, readOnlyUrl } from '../../
 import { openBudgetItem } from '../../eval/runner/refresh-barrier/ledger.ts';
 import { redactScorecardFiles, redactTaskMarkdown, redactTaskScorecard } from '../../eval/runner/live-recall/redact-scorecard.ts';
 import { buildFixtureBrain, FAILURE_STAGES, useFixtureTransports } from '../../eval/runner/live-recall/run.ts';
-import { episodeKey, extractDegradedStages, judgeEpisode, KEYWORD_TIMEOUT_STAGE, openReader, runEpisode, type AnswerRecord, type GbrainReader, type JudgeRecord, type Task } from '../../eval/runner/live-recall/task-arms.ts';
+import { episodeKey, extractDegradedStages, judgeEpisode, KEYWORD_TIMEOUT_STAGE, openReader, parseDegradedStages, runEpisode, type AnswerRecord, type GbrainReader, type JudgeRecord, type Task } from '../../eval/runner/live-recall/task-arms.ts';
 import { judgeFor, normalizeModelId, secondJudgeFor, SUPPORTED_JUDGES, SUPPORTED_MODELS } from '../../eval/runner/live-recall/task-judge.ts';
 import { buildTaskScorecard, renderTaskMarkdown, validateTaskScorecard } from '../../eval/runner/live-recall/task-scorecard.ts';
-import { FIXTURE_TASKS, harnessDigest, ledgerRunner, main as tasksMain, parseTasks, PHASE2_PAGES, preflight, readJudgeCheck, runTaskSet, type Paid } from '../../eval/runner/live-recall/tasks.ts';
+import { FIXTURE_TASKS, harnessDigest, ledgerRunner, loadRecords, main as tasksMain, parseTasks, PHASE2_PAGES, preflight, readJudgeCheck, runTaskSet, type Paid } from '../../eval/runner/live-recall/tasks.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'lr-r54-r138-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -300,6 +300,16 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     // Legacy default (off / omitted): keyword timeouts stay keyword_arm_failed.
     expect(extractDegradedStages({ degraded: [{ stage: 'keyword_arm_failed', reason: 'timeout' }] })).toEqual(['keyword_arm_failed']);
     expect(extractDegradedStages({ degraded: [{ stage: 'keyword_arm_failed', reason: 'skipped_after_timeout' }] }, { countKeywordTimeouts: false })).toEqual(['keyword_arm_failed']);
+
+    // Absent optional degraded field is clean; malformed metadata fails closed (both flag on and off).
+    expect(parseDegradedStages({})).toEqual({ stages: [], malformed: false });
+    expect(parseDegradedStages({ degraded: undefined })).toEqual({ stages: [], malformed: false });
+    expect(parseDegradedStages({ degraded: [] })).toEqual({ stages: [], malformed: false });
+    for (const bad of ['corrupt', [], { degraded: 'keyword_arm_failed' }, { degraded: { stage: 'keyword_arm_failed' } }, { degraded: [null] }, { degraded: [{ stage: 123 }] }, { degraded: [{ stage: 'BAD!' }] }]) {
+      expect(parseDegradedStages(bad, { countKeywordTimeouts: false }).malformed).toBe(true);
+      expect(parseDegradedStages(bad, { countKeywordTimeouts: true }).malformed).toBe(true);
+      expect(() => extractDegradedStages(bad, { countKeywordTimeouts: true })).toThrow(/malformed retrieval metadata/);
+    }
   });
 
   test('openReader + runEpisode count keyword timeouts when opted in, stay fail-closed on non-timeout errors and legacy default, and keep preflight strict', async () => {
@@ -437,7 +447,47 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
         expect((err as LiveRecallAbort).code).toBe('LR_ARM_PREFLIGHT');
         expect((err as LiveRecallAbort).detail).toContain('keyword_arm_failed');
       }
-      // Even a custom reader that ignores call options and returns keyword_arm_timeout fails preflight strictly.
+      // Multi-call episode hitting timeout then skipped_after_timeout preserves exact occurrence count in stage_counts.
+      const twoTimeoutReader: GbrainReader = {
+        ...readerOn,
+        call: async (name, args) => {
+          const r = await readerOn.call(name, args);
+          return name === 'query' ? { ...r, degraded: ['keyword_arm_timeout'] } : r;
+        },
+      };
+      const twoCallServer = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        async fetch(req) {
+          reqCount++;
+          const body = await req.json() as { messages: Array<{ role: string }>; tools?: Array<{ function: { name: string } }> };
+          const toolMsgs = body.messages.filter(m => m.role === 'tool').length;
+          const call = toolMsgs < 2
+            ? { name: 'query', args: { query: task.forms.paraphrase + ' ' + toolMsgs } }
+            : { name: 'submit_answer', args: { answer: task.gold_answer.text + ' [' + gold + ']', sources: [gold] } };
+          return Response.json({
+            id: 'chatcmpl-' + reqCount,
+            model: 'gemini-4-neon',
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_' + reqCount, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }] },
+            }],
+            usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 },
+          });
+        },
+      });
+      try {
+        process.env.GEMINI_OPENAI_BASE_URL = 'http://127.0.0.1:' + twoCallServer.port;
+        mode = 'ok';
+        const multiTimeout = await runEpisode({ reader: twoTimeoutReader, limit, capCheck: () => {} }, task, 'paraphrase', 'B', 'gemini-4-neon', 1);
+        expect(multiTimeout.status).toBe('answered');
+        expect(multiTimeout.stages).toEqual(['keyword_arm_timeout']);
+        expect(multiTimeout.stage_counts).toEqual({ keyword_arm_timeout: 2 });
+      } finally {
+        twoCallServer.stop(true);
+        process.env.GEMINI_OPENAI_BASE_URL = 'http://127.0.0.1:' + server.port;
+      }
+
+      // Even a custom reader that ignores call options and returns keyword_arm_timeout or metaMissing fails preflight strictly.
       const leakyTimeoutReader: GbrainReader = {
         ...readerOn,
         top: async () => ({ slugs: [], degraded: ['keyword_arm_timeout'], aiRefused: [] }),
@@ -447,6 +497,18 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
       expect(leakyErr).toBeInstanceOf(LiveRecallAbort);
       expect((leakyErr as LiveRecallAbort).code).toBe('LR_ARM_PREFLIGHT');
       expect((leakyErr as LiveRecallAbort).detail).toContain('keyword_arm_timeout');
+
+      const missingTopMetaReader: GbrainReader = {
+        ...readerOn,
+        top: async () => ({ slugs: [], degraded: [], metaMissing: true, aiRefused: [] }),
+      };
+      let missingTopErr: unknown = null;
+      try { await preflight(missingTopMetaReader); } catch (e) { missingTopErr = e; }
+      expect(missingTopErr).toBeInstanceOf(LiveRecallAbort);
+      expect((missingTopErr as LiveRecallAbort).code).toBe('LR_ARM_PREFLIGHT');
+      const dMissingMeta = await runEpisode({ reader: missingTopMetaReader, limit, capCheck: () => {} }, task, 'paraphrase', 'D', 'gemini-4-neon', 1);
+      expect(dMissingMeta.status).toBe('degraded');
+      expect(dMissingMeta.meta_missing).toBe(1);
 
       mode = 'ok';
       await expect(preflight(readerOn)).resolves.toBeUndefined();
@@ -468,11 +530,19 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     }];
     const key = episodeKey('paraphrase', 't1', 'B', 'claude-opus-5-5');
     const records: Array<AnswerRecord | JudgeRecord> = [
+      // Superseded attempt 1 (harness_error) must NOT inflate final-attempt timeout counts.
       {
-        kind: 'answer', key, task: 't1', form: 'paraphrase', arm: 'B', model: 'claude-opus-5-5', attempt: 1, status: 'answered',
+        kind: 'answer', key, task: 't1', form: 'paraphrase', arm: 'B', model: 'claude-opus-5-5', attempt: 1, status: 'harness_error',
+        answer: '', cited: [],
+        exposure: { tool_calls: 1, searched: true, gold_seen: false, gold_opened: false, gold_cited: false, summary_gold_cited: null, pasted_gold: null },
+        stages: ['keyword_arm_timeout'], stage_counts: { keyword_arm_timeout: 5 }, meta_missing: 0, ai_refused: [],
+        roles: {}, snapshots: [], slugs_seen: [], ms: 100, at: '2026-12-05T14:59:59Z', error: 'transient',
+      },
+      {
+        kind: 'answer', key, task: 't1', form: 'paraphrase', arm: 'B', model: 'claude-opus-5-5', attempt: 2, status: 'answered',
         answer: 'Alpha is ready [notes/alpha]', cited: ['notes/alpha'],
         exposure: { tool_calls: 2, searched: true, gold_seen: true, gold_opened: true, gold_cited: true, summary_gold_cited: null, pasted_gold: null },
-        stages: ['keyword_arm_timeout', 'keyword_arm_timeout'], meta_missing: 0, ai_refused: [],
+        stages: ['keyword_arm_timeout'], stage_counts: { keyword_arm_timeout: 2 }, meta_missing: 0, ai_refused: [],
         roles: { answer: { usage: { input: 500, output: 100, cache_read: 0, cache_write: 0, requests: 1 }, usd: 0.02, turns: 2, ms: 500, stop: 'submitted', tool_calls: 2 } },
         snapshots: [{ slug: 'notes/alpha', text: 'Alpha is ready' }],
         slugs_seen: ['notes/alpha'], ms: 500, at: '2026-12-05T15:00:00Z', error: null,
@@ -506,11 +576,11 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     expect(card.cells.paraphrase!.B!['claude-opus-5-5']!.counted).toBe(1);
     expect(card.cells.paraphrase!.B!['claude-opus-5-5']!.excluded.degraded).toBe(0);
     expect(card.cells.paraphrase!.B!['claude-opus-5-5']!.invalid).toBe(false);
-    expect(card.custody.degraded_stages).toEqual({ keyword_arm_timeout: 2 });
+    expect(card.custody.degraded_stages).toEqual({ keyword_arm_timeout: 2, keyword_arm_timeout_episodes: 1 });
     expect(() => validateTaskScorecard(card)).not.toThrow();
 
     const md = renderTaskMarkdown(card);
-    expect(md).toContain('degraded stages {"keyword_arm_timeout":2}');
+    expect(md).toContain('degraded stages {"keyword_arm_timeout":2,"keyword_arm_timeout_episodes":1}');
 
     const jsonPath = join(tmp, 'kw-timeout-scorecard.json');
     const mdPath = join(tmp, 'kw-timeout-scorecard.md');
@@ -522,9 +592,9 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     const pubCard = JSON.parse(readFileSync(join(pubDir, 'scorecard.json'), 'utf8'));
     const pubMd = readFileSync(join(pubDir, 'scorecard.md'), 'utf8');
     expect(pubCard.run.count_keyword_timeouts).toBe(true);
-    expect(pubCard.custody.degraded_stages).toEqual({ keyword_arm_timeout: 2 });
-    expect(pubMd).toContain('degraded stages {"keyword_arm_timeout":2}');
-    expect(redactTaskScorecard(card).custody.degraded_stages).toEqual({ keyword_arm_timeout: 2 });
+    expect(pubCard.custody.degraded_stages).toEqual({ keyword_arm_timeout: 2, keyword_arm_timeout_episodes: 1 });
+    expect(pubMd).toContain('degraded stages {"keyword_arm_timeout":2,"keyword_arm_timeout_episodes":1}');
+    expect(redactTaskScorecard(card).custody.degraded_stages).toEqual({ keyword_arm_timeout: 2, keyword_arm_timeout_episodes: 1 });
     // Re-redacting the public pair is idempotent.
     redactScorecardFiles(join(pubDir, 'scorecard.json'), join(pubDir, 'scorecard.md'), pubDir2);
     expect(readFileSync(join(pubDir2, 'scorecard.md'), 'utf8')).toBe(pubMd);
@@ -646,6 +716,115 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
         process.stdout.write = prevStdoutWrite;
         globalThis.fetch = prevFetch;
       }
+    } finally {
+      if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+      if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
+    }
+  }, 60_000);
+
+  test('post-timeout strict preflight probe aborts on sustained keyword outage and counts isolated timeouts', async () => {
+    const gut = resolveGbrainUnderTest(null);
+    await useFixtureTransports(gut);
+    const fixtureTasks = parseTasks(readFileSync(FIXTURE_TASKS, 'utf8')).map(t => t.task);
+    const gold = fixtureTasks[0]!.gold_pages[0]!;
+    const ledgerPath = join(tmp, 'post-timeout-probe-ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 100 });
+    const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+    const prevOpenai = process.env.OPENAI_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'test-key-local';
+    process.env.OPENAI_API_KEY = 'test-key-local';
+
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.includes('anthropic.com')) {
+        const blocks = (body.messages as any[]).flatMap((m: any) => Array.isArray(m.content) ? m.content : []);
+        const results = blocks.filter((b: any) => b.type === 'tool_result').length;
+        const call = results === 0
+          ? { name: 'query', input: { query: fixtureTasks[0]!.forms.paraphrase } }
+          : { name: 'submit_answer', input: { answer: fixtureTasks[0]!.gold_answer.text + ' [' + gold + ']', sources: [gold] } };
+        return Response.json({
+          id: 'msg_' + results, type: 'message', role: 'assistant', model: String(body.model),
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'tu_' + results, name: call.name, input: call.input }],
+          usage: { input_tokens: 50, output_tokens: 20 },
+        });
+      }
+      const promptText = Array.isArray(body.input) ? body.input.map((m: any) => typeof m.content === 'string' ? m.content : '').join('\n') : String(body.input ?? '');
+      const ids = [...promptText.matchAll(/^- ([A-Za-z0-9_-]+): <<<QUOTED/gm)].map(m => m[1]!);
+      return Response.json({
+        id: 'resp_1', status: 'completed', model: String(body.model),
+        output: [{ type: 'function_call', call_id: 'fc_1', name: 'submit_answer', arguments: JSON.stringify({ facts: ids.map(id => ({ id, verdict: 'present' })), abstained: false, citations: [{ slug: gold, verdict: 'supported' }] }) }],
+        usage: { input_tokens: 50, output_tokens: 20, total_tokens: 70 },
+      });
+    }) as unknown as typeof fetch;
+
+    const runWithKeywordMode = async (out: string, failProbeAfterTimeout: boolean) => {
+      const freezePath = join(tmp, 'post-timeout-freeze.json');
+      const tasksPath = join(tmp, 'post-timeout-tasks.jsonl');
+      const fixtureSrc = readFileSync(FIXTURE_TASKS, 'utf8');
+      writeFileSync(tasksPath, fixtureSrc);
+      writeFileSync(freezePath, JSON.stringify({
+        schema: 'live-recall-task-freeze/v1',
+        tasks_sha256: createHash('sha256').update(fixtureSrc).digest('hex'),
+        n_submitted: fixtureTasks.length, n_kept: 1, dropped_unreachable: 0,
+        kept_lines: [1],
+      }));
+      const runner = ledgerRunner(out, false);
+      const item = openBudgetItem({ runner, cap_usd: 5 }, { budgetUsd: 5, ledgerPath, programCapUsd: null, programCapSource: null, runId: null });
+      item.guard.uninstall();
+      const paid: Paid = { run: item.run, guard: installPaidRequestGuard(item.run, { fetchImpl }), runner, capUsd: 5, ledgerPath };
+      let sawEpisodeTimeout = false;
+      try {
+        return await runTaskSet({
+          out, gut, fixture: false, tasksPath, freezePath, databaseUrlEnv: 'UNUSED',
+          forms: ['paraphrase'], arms: ['B'], models: ['claude-opus-5-5'],
+          limit: 1, concurrency: 1, resume: false, windowNote: 'test-probe', paid,
+          judgeProfile: 'r138', r138PanelCheck: 'test-probe', countKeywordTimeouts: true,
+          openPostgres: async () => {
+            const brain = await buildFixtureBrain(gut, PHASE2_PAGES);
+            installGuards(brain.engine, { refusals: {} });
+            const origSearchKeyword = brain.engine.searchKeyword.bind(brain.engine);
+            brain.engine.searchKeyword = async (q: string, ...rest: unknown[]) => {
+              const isProbe = q === 'zqxjvk wfpqyz';
+              if (!isProbe) {
+                sawEpisodeTimeout = true;
+                throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+              }
+              if (failProbeAfterTimeout && sawEpisodeTimeout) {
+                throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+              }
+              return origSearchKeyword(q, ...rest);
+            };
+            const schema = (await checkSchema(brain.engine, gut)).schema_version;
+            return { engine: brain.engine, barrier: 'no_write_privilege', connection: 'direct_or_local', schema_version: schema, close: brain.close };
+          },
+        }, () => {});
+      } finally {
+        paid.guard.uninstall();
+        paid.run.close({ finish: false });
+      }
+    };
+
+    try {
+      // Sustained keyword outage (public probe also times out after the episode) aborts with LR_ARM_PREFLIGHT and leaves episode unwritten.
+      const dirOutage = join(tmp, 'post-timeout-outage');
+      let outageErr: unknown = null;
+      try { await runWithKeywordMode(dirOutage, true); } catch (e) { outageErr = e; }
+      expect(outageErr).toBeInstanceOf(LiveRecallAbort);
+      expect((outageErr as LiveRecallAbort).code).toBe('LR_ARM_PREFLIGHT');
+      expect((outageErr as LiveRecallAbort).detail).toContain('keyword_arm_failed');
+      expect(loadRecords(join(dirOutage, 'records.local.jsonl')).records.filter(r => r.kind === 'answer')).toEqual([]);
+
+      // Isolated query timeout (public probe stays healthy) writes and counts the episode with exact timeout counts.
+      const dirIsolated = join(tmp, 'post-timeout-isolated');
+      const okRes = await runWithKeywordMode(dirIsolated, false);
+      expect(okRes.result).toBe('complete');
+      const card = JSON.parse(readFileSync(okRes.scorecard, 'utf8'));
+      expect(card.cells.paraphrase.B['claude-opus-5-5'].counted).toBe(1);
+      expect(card.cells.paraphrase.B['claude-opus-5-5'].excluded.degraded).toBe(0);
+      expect(card.custody.degraded_stages.keyword_arm_timeout).toBe(1);
+      expect(card.custody.degraded_stages.keyword_arm_timeout_episodes).toBe(1);
     } finally {
       if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic;
       if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
