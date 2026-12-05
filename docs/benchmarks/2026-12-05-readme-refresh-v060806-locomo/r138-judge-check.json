@@ -11,6 +11,7 @@
     "attested_at": "2026-12-05T14:57:45.624Z"
   },
   "disclosure": "checked by a model panel, not people",
+  "protocol_deviation": "Seating deepseek:deepseek-v4-pro on openai:gpt-6.2-astra's blind panel (weight 1.0) deviates from the frozen registry's voter list so the panel maintains three independent non-OpenAI, non-Google provider families (anthropic, xai, deepseek) on gemini-4-neon counted rows per R138.",
   "external_family_routes": {
     "xai:grok-4.7": "blind Capy subagents labelling shuffled 30-item chunks (4 chunks x 30 items per judge)",
     "deepseek:deepseek-v4-pro": "blind Capy subagents labelling shuffled 30-item chunks (4 chunks x 30 items for openai:gpt-6.2-astra check on gemini-4-neon rows, seated per R138 after excluding both OpenAI judge and Google reader families so zero Google models touch Neon rows)"

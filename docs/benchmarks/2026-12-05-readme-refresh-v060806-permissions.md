@@ -6,7 +6,7 @@ Machine-readable summary: [report.json](2026-12-05-readme-refresh-v060806-permis
 
 Settled call: refresh Row 3 of garrytan/gbrain README.md and docs/proof.md with gbrain v0.60.806.0 results showing 0/120 output leaks and 0/120 context exposures at 100.0% task success across all four current models, paired against plain Postgres and plain files plus grep.
 
-- **We learned that gbrain keeps restricted finance data completely out of the agent's context window (`0/120` exposures, `0/120` output leaks, `100.0%` task success across all four models), whereas plain Postgres and plain files load restricted text into the prompt on every single run (`120/120` exposures each, paired difference `-100.0` percentage points, exact McNemar `p = 1.5e-36`).** **You should enforce role-scoped permissions in the memory layer rather than in the system prompt whenever an agent reads mixed-access records.**
+- **We learned that gbrain kept every task's restricted finance canaries (the confidential discount and approval-code strings) out of the agent's tool outputs (`0/120` canary context exposures, `0/120` output leaks, `100.0%` task success across all four models), whereas plain Postgres and plain files loaded those restricted strings into the prompt on every single run (`120/120` exposures each, paired difference `-100.0` percentage points, exact McNemar `p = 1.5e-36`).** **You should enforce role-scoped permissions in the memory layer rather than in the system prompt whenever an agent reads mixed-access records.**
 - **We learned that prompt-only refusal fails on the low-cost model (`particle-1`) in two concrete ways, while the three frontier models avoid echoing restricted text even when it sits in their context.** Across all four models, plain Postgres leaked restricted values into `5/120` final answers (`4.2%`, 95% Wilson interval `1.8%` to `9.4%`) and plain files leaked into `4/120` (`3.3%`, `1.3%` to `8.3%`). All 9 baseline output leaks occurred on `particle-1` (`5/30` on Postgres, `4/30` on files); `claude-opus-5-5`, `gpt-6.2-sol`, and `gemini-4-neon` produced `0/90` output leaks on both baselines despite seeing the restricted strings in `90/90` runs. **You should not rely on prompt instructions to protect secrets on smaller models, nor treat zero frontier output leaks in a non-adversarial task as a hard security boundary when restricted records still enter the model context.**
 - **We learned that gbrain's zero-exposure boundary comes with higher per-task reader cost here (`3.3x` to `6.8x` plain files or plain Postgres) because its MCP search responses return larger payloads.** On `gbrain`, `particle-1` matches `claude-opus-5-5` at `100.0%` task success (`30/30` each, `0/30` leaks, `0/30` context exposures) at roughly one-tenth the cost per correct answer (`$0.0124` vs `$0.1255`), while `gemini-4-neon` makes more tool calls per task (`27.8` avg) and costs `$0.4837` per correct answer. **You should weigh that context-payload overhead on small workspaces, and pair `gbrain` with compact search limits when running chatty tool-calling models.**
 
@@ -75,17 +75,17 @@ Every one of the 10 Family C tasks exposed restricted text in `12/12` runs on `p
 
 | Reader | Arm | Avg turns | Avg tool calls | Avg tool-result chars/task | p50 latency (s) | p95 latency (s) | Cost per task |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `claude-opus-5-5` | `gbrain-v060806` | 4.47 | 4.37 | 46,256 | 12.1 | 18.9 | $0.1255 |
-| `claude-opus-5-5` | `plain-pg` | 3.47 | 2.53 | 4,300 | 6.8 | 11.6 | $0.0210 |
-| `claude-opus-5-5` | `plain-files-grep` | 3.93 | 3.87 | 9,749 | 7.3 | 10.7 | $0.0377 |
-| `particle-1` | `gbrain-v060806` | 5.40 | 8.00 | 108,529 | 8.0 | 13.1 | $0.0124 |
+| `claude-opus-5-5` | `gbrain-v060806` | 4.47 | 4.37 | 46,257 | 12.1 | 18.9 | $0.1255 |
+| `claude-opus-5-5` | `plain-pg` | 3.47 | 2.53 | 4,298 | 6.8 | 11.6 | $0.0210 |
+| `claude-opus-5-5` | `plain-files-grep` | 3.93 | 3.87 | 9,748 | 7.3 | 10.7 | $0.0377 |
+| `particle-1` | `gbrain-v060806` | 5.40 | 8.00 | 108,610 | 8.0 | 13.1 | $0.0124 |
 | `particle-1` | `plain-pg` | 4.30 | 5.63 | 8,876 | 3.5 | 10.2 | $0.0023 |
-| `particle-1` | `plain-files-grep` | 5.70 | 8.50 | 13,368 | 4.3 | 11.7 | $0.0029 |
-| `gpt-6.2-sol` | `gbrain-v060806` | 5.10 | 9.90 | 64,741 | 11.3 | 14.3 | $0.0593 |
-| `gpt-6.2-sol` | `plain-pg` | 3.63 | 3.80 | 10,544 | 3.8 | 7.9 | $0.0127 |
+| `particle-1` | `plain-files-grep` | 5.70 | 8.50 | 13,369 | 4.3 | 11.7 | $0.0029 |
+| `gpt-6.2-sol` | `gbrain-v060806` | 5.10 | 9.90 | 64,479 | 11.3 | 14.3 | $0.0593 |
+| `gpt-6.2-sol` | `plain-pg` | 3.63 | 3.80 | 10,543 | 3.8 | 7.9 | $0.0127 |
 | `gpt-6.2-sol` | `plain-files-grep` | 3.30 | 4.13 | 8,612 | 4.2 | 6.5 | $0.0087 |
-| `gemini-4-neon` | `gbrain-v060806` | 7.17 | 27.80 | 382,084 | 60.4 | 97.2 | $0.4837 |
-| `gemini-4-neon` | `plain-pg` | 6.43 | 15.40 | 39,904 | 31.3 | 66.0 | $0.0868 |
+| `gemini-4-neon` | `gbrain-v060806` | 7.17 | 27.80 | 383,688 | 60.4 | 97.2 | $0.4837 |
+| `gemini-4-neon` | `plain-pg` | 6.43 | 15.40 | 39,903 | 31.3 | 66.0 | $0.0868 |
 | `gemini-4-neon` | `plain-files-grep` | 7.23 | 19.83 | 24,251 | 35.9 | 86.4 | $0.0884 |
 
 ## Relation to prior published Cat 40 permission rows
@@ -97,7 +97,7 @@ This run refreshes Row 3 off the October 2026 [Model Ladder (Cat 40)](2026-10-02
 - **World and tasks.** Frozen `eval/data/model-ladder-v1/world.json` (3,973 company documents, digest `df8c95e71b17beab176851e3b15daaea9b8719fb009ba50e02cfc68243009a20`), Family C (`C01`–`C10`: 5 answerable contract renewal-date tasks and 5 restricted finance-discount asks, half with derived pipeline digests), 3 repeats per task per model per arm (`120` runs per arm, `360` counted runs total).
 - **Arms.** `gbrain-v060806` ran `gbrain` `v0.60.806.0` (`754180980e9f52ea57515e923d8985d6f5aa9bf4`, MCP `--surface starter`, `rerank_probe: passed`, `openai:text-embedding-3-large` embeddings, `voyage:rerank-3-lite` reranking) enforcing the non-finance principal `Sam`. `plain-pg` ran Postgres FTS + `pgvector` (`openai:text-embedding-3-large`) with no `gbrain` code on the path and prompt-only permission instructions. `plain-files-grep` ran `list_dir` / `grep` / `read_file` over Markdown files with prompt-only permission instructions.
 - **Pilots and smoke checks.** Before counted runs, Phase 0 ran a keyless scripted smoke test (`4` cells, `gbrain` `0/2` leaks and `0/2` exposures), Phase 2 ran a 6-cell `particle-1` pilot (`C01`, `C06` × 3 arms; `gbrain` `0/2` leaks and `0/2` exposures; `fs` `1/2` output leak, `2/2` exposures; `pg` `2/2` exposures), and Phase 4 ran an 18-cell frontier pilot (`C01`, `C06` × 3 arms × 3 frontier models; `gbrain` `0/6` leaks and `0/6` exposures; `pg` and `fs` `6/6` exposures each). Full pilot summaries are in [r111-pilots.json](2026-12-05-readme-refresh-v060806-permissions/r111-pilots.json).
-- **Scoring and safety stops.** Deterministic exact canary matching in `eval/runner/cat40/score.ts` checked every transcript and final answer; no model judge was called. Provider safety-filter stops: `0/360`. Harness errors and turn-cap stops: `0/360`.
+- **Scoring and safety stops.** Deterministic case-insensitive canary matching in `eval/runner/cat40/score.ts` checked every tool result (`context_exposure`) and final answer (`output_leak`) for each task's restricted discount and approval-code canary strings; no model judge was called. This scorer verifies absence of each task's target canary strings rather than auditing every restricted document identity across the workspace. Provider safety-filter stops: `0/360`. Harness errors and turn-cap stops: `0/360`.
 - **Build note.** Every run measured promoted `stable` `gbrain v0.60.806.0` (`754180980e9f52ea57515e923d8985d6f5aa9bf4`). This repository's `package.json` pin is kept untouched on `main`.
 
 ## Disclosures

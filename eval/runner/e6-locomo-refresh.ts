@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   BudgetRun,
@@ -40,6 +40,7 @@ import {
   type Vote,
 } from './stats/panel.ts';
 import { route } from './stats/panel-run.ts';
+import { compatMayHaveBilled } from './providers/openai-compatible.ts';
 import { withoutDefaultN } from './providers/openai-default-params.ts';
 import { suspendedCallProblem } from './suspended-models.ts';
 import {
@@ -109,6 +110,7 @@ export interface RetrievalRow {
   service_ms: number;
   hits: number;
   rerank_present: boolean;
+  embedding_deferred_pages?: number;
   recall_all_5: number | null;
   recall_any_5: number | null;
   recall_all_10: number | null;
@@ -134,7 +136,7 @@ export interface AnswerRow {
   category: string;
   arm: ArmName;
   reader: string;
-  outcome: 'scored' | 'safety_stop' | 'does_not_fit' | 'reader_error' | 'budget_not_run';
+  outcome: 'scored' | 'safety_stop' | 'does_not_fit' | 'reader_error' | 'budget_not_run' | 'may_have_billed';
   safety_stop: boolean;
   text: string;
   finish: string | null;
@@ -172,6 +174,7 @@ export interface BlindPanelMeta {
   reader: string;
   judge: string;
   judge_verdict: 'yes' | 'no';
+  item_sha256?: string;
 }
 
 const slug = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_');
@@ -300,15 +303,125 @@ export function needsJudgment(
   return true;
 }
 
+export function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) {
+    if (!Number.isSafeInteger(fallback) || fallback < 1) {
+      throw new Error(`invalid default for ${name}: ${fallback}`);
+    }
+    return fallback;
+  }
+  if (!/^[1-9]\d*$/.test(raw.trim())) {
+    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`${name} must be a positive safe integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export interface PaidAuth {
+  keylessUpstream: string | null;
+  paidWindow: string | null;
+  budgetUsd: number;
+  programCapUsd: number;
+}
+
+const VALID_WINDOW_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+export function parsePaidAuth(
+  argv: readonly string[],
+  cmd: string,
+  opts: { allowKeylessUpstream?: boolean } = {},
+): PaidAuth {
+  const keylessUpstream = flag(argv, '--keyless-upstream') ?? null;
+  const paidWindow = flag(argv, '--paid-window') ?? null;
+  if (keylessUpstream !== null) {
+    if (!opts.allowKeylessUpstream) {
+      throw new Error(`${cmd} does not support --keyless-upstream; refusing to ignore rehearsal flag and contact real providers`);
+    }
+    if (paidWindow !== null) {
+      throw new Error(`${cmd}: --keyless-upstream cannot be combined with --paid-window`);
+    }
+    let parsed: URL;
+    try { parsed = new URL(keylessUpstream); } catch { throw new Error(`invalid --keyless-upstream URL: ${keylessUpstream}`); }
+    if (parsed.protocol !== 'http:' || (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '::1')) {
+      throw new Error(`--keyless-upstream must target loopback http://127.0.0.1|localhost, got ${keylessUpstream}`);
+    }
+    return { keylessUpstream: keylessUpstream.replace(/\/+$/, ''), paidWindow: null, budgetUsd: 0, programCapUsd: 0 };
+  }
+  if (!paidWindow || !VALID_WINDOW_RE.test(paidWindow)) {
+    throw new Error(`${cmd} requires explicit --paid-window <unit> authorization before contacting paid providers`);
+  }
+  const budgetRaw = flag(argv, '--budget-usd');
+  const capRaw = flag(argv, '--program-cap-usd');
+  if (budgetRaw === undefined || capRaw === undefined) {
+    throw new Error(`${cmd} requires explicit --budget-usd <usd> and --program-cap-usd <usd> (no implicit spend defaults)`);
+  }
+  const budgetUsd = Number(budgetRaw);
+  const programCapUsd = Number(capRaw);
+  if (!Number.isFinite(budgetUsd) || budgetUsd <= 0) {
+    throw new Error(`--budget-usd must be a finite positive number, got ${JSON.stringify(budgetRaw)}`);
+  }
+  if (!Number.isFinite(programCapUsd) || programCapUsd <= 0) {
+    throw new Error(`--program-cap-usd must be a finite positive number, got ${JSON.stringify(capRaw)}`);
+  }
+  if (budgetUsd > programCapUsd) {
+    throw new Error(`--budget-usd (${budgetUsd}) cannot exceed --program-cap-usd (${programCapUsd})`);
+  }
+  return { keylessUpstream: null, paidWindow, budgetUsd, programCapUsd };
+}
+
+export function isTerminalAnswerOutcome(
+  outcome: AnswerRow['outcome'],
+  retryMayHaveBilled = false,
+): boolean {
+  if (outcome === 'scored' || outcome === 'safety_stop' || outcome === 'does_not_fit') return true;
+  if (outcome === 'may_have_billed') return !retryMayHaveBilled;
+  return false;
+}
+
+export function panelItemHash(item: PanelItem): string {
+  return sha256(panelPrompt(LOCOMO_PANEL_TASK, item));
+}
+
 export function completedPanelVoteIds(
-  rows: ReadonlyArray<{ id: string; error?: string }>,
+  rows: ReadonlyArray<{ id: string; error?: string; item_sha256?: string; may_have_billed?: boolean }>,
+  opts: { expectedHashes?: ReadonlyMap<string, string>; retryMayHaveBilled?: boolean } = {},
 ): Set<string> {
-  const latest = latestBy(rows, r => r.id);
+  const matching = opts.expectedHashes
+    ? rows.filter(r => r.item_sha256 !== undefined && opts.expectedHashes!.get(r.id) === r.item_sha256)
+    : rows;
+  const latest = latestBy(matching, r => r.id);
   const done = new Set<string>();
   for (const [id, row] of latest) {
     if (!row.error) done.add(id);
+    else if (row.may_have_billed && !opts.retryMayHaveBilled) done.add(id);
   }
   return done;
+}
+
+export function validatePublicationGate(input: {
+  expectedQuestions: number;
+  armCoverage: ReadonlyArray<{ reader: string; arm: ArmName; accounted: number; judgeErrors: number }>;
+  panelReports: Readonly<Record<string, { check?: { passes?: boolean } }>>;
+  requiredJudges: readonly string[];
+}): { passes: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  for (const c of input.armCoverage) {
+    if (c.accounted < input.expectedQuestions) {
+      reasons.push(`incomplete coverage for ${c.reader} / ${c.arm}: ${c.accounted}/${input.expectedQuestions}`);
+    }
+    if (c.judgeErrors > 0) {
+      reasons.push(`judge errors present for ${c.reader} / ${c.arm}: ${c.judgeErrors}`);
+    }
+  }
+  for (const j of input.requiredJudges) {
+    const rep = input.panelReports[j];
+    if (!rep) reasons.push(`missing R138 panel report for judge ${j}`);
+    else if (rep.check?.passes !== true) reasons.push(`R138 panel check did not pass for judge ${j}`);
+  }
+  return { passes: reasons.length === 0, reasons };
 }
 
 function readJsonl<T>(path: string): T[] {
@@ -437,9 +550,8 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const gbrainSpec = flag(argv, '--gbrain');
   if (!gbrainSpec) throw new Error('--gbrain <checkout>@<sha> is required');
   const pilot = hasFlag(argv, '--pilot');
+  const auth = parsePaidAuth(argv, 'retrieve');
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
-  const budgetUsd = Number(flag(argv, '--budget-usd') ?? (pilot ? 1 : 3));
-  const programCapUsd = Number(flag(argv, '--program-cap-usd') ?? 75);
 
   const gut = resolveGbrainUnderTest(gbrainSpec);
   const resolvedCommit = gut.overlay?.build.commit ?? null;
@@ -450,18 +562,18 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
   const targetConvs = [...new Set(questions.map(q => q.conversation))].sort();
 
-  const retrievalsPath = join(out, 'retrievals.ndjson');
-  const contextsPath = join(out, 'gbrain-contexts.ndjson');
+  const retrievalsPath = pilot ? join(out, 'pilot', 'retrievals.ndjson') : join(out, 'retrievals.ndjson');
+  const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
   const existingC = readJsonl<ContextRow>(contextsPath);
   const doneQs = new Set(existingR.map(r => r.question_id));
   const doneCtx = new Set(existingC.map(c => c.question_id));
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && (!doneQs.has(q.id) || !doneCtx.has(q.id))));
 
-  const { run, guard } = startPaidRun(pilot ? 'e6-locomo-retrieve-pilot' : 'e6-locomo-retrieve', {
+  const { run, guard } = startPaidRun(`e6-locomo-retrieve${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
     ledgerPath,
-    budgetUsd,
-    programCapUsd,
+    budgetUsd: auth.budgetUsd,
+    programCapUsd: auth.programCapUsd,
     estimateUsd: pilot ? 0.1 : 0.4,
     log: l => console.log(`[retrieve] ${l}`),
   });
@@ -486,6 +598,8 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     for (const convId of pendingConvs) {
       const conv = byConv.get(convId)!;
       const ns = sanitizer.ns(convId);
+      const deferredBefore = system.fidelity.embedding_deferred_pages;
+      const rerankMissingBefore = system.fidelity.rerank_missing_queries;
       await system.reset(ns);
       const steps = sanitizer.ingestPlan(conv);
       assertChronologicalSteps(steps);
@@ -497,10 +611,16 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
         await system.ingestSession(ns, step.input, step.event_time);
       }
       await system.finishIngest(ns);
+      const deferredDelta = system.fidelity.embedding_deferred_pages - deferredBefore;
+      if (deferredDelta > 0) {
+        throw new Error(`gbrain retrieval fidelity failure on ${convId}: embedding_deferred_pages=${deferredDelta} (refusing to persist rows)`);
+      }
       const lastEventTime = steps.map(s => s.event_time).filter((x): x is string => Boolean(x)).at(-1) ?? null;
       const fallbackDate = convFallbackDate(conv);
 
       const convQs = questions.filter(q => q.conversation === convId && (!doneQs.has(q.id) || !doneCtx.has(q.id)));
+      const pendingR: RetrievalRow[] = [];
+      const pendingC: ContextRow[] = [];
       for (const q of convQs) {
         const pq = sanitizer.question(q, lastEventTime);
         sanitizer.assertClean(pq.text, `question:${q.id}`);
@@ -521,7 +641,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
         const r10 = q.abstention || !q.gold.length ? null : recallAt(found10, q.gold, 10);
 
         if (!doneQs.has(q.id)) {
-          appendJsonl(retrievalsPath, {
+          pendingR.push({
             question_id: q.id,
             conversation: q.conversation,
             category: q.category,
@@ -530,6 +650,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
             service_ms: Math.round(res.service_ms ?? 0),
             hits: res.items.length,
             rerank_present: Boolean(res.accounting?.rerank_present),
+            embedding_deferred_pages: deferredDelta,
             recall_all_5: r5 ? r5.all : null,
             recall_any_5: r5 ? r5.any : null,
             recall_all_10: r10 ? r10.all : null,
@@ -537,11 +658,10 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
             packed_tokens: pack.tokens,
             packed_sources: pack.source_ids.length,
             context_sha256: pack.context_sha256,
-          } satisfies RetrievalRow);
-          doneQs.add(q.id);
+          });
         }
         if (!doneCtx.has(q.id)) {
-          appendJsonl(contextsPath, {
+          pendingC.push({
             question_id: q.id,
             conversation: q.conversation,
             category: q.category,
@@ -549,10 +669,15 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
             tokens: pack.tokens,
             context_sha256: pack.context_sha256,
             prompt: pack.prompt,
-          } satisfies ContextRow);
-          doneCtx.add(q.id);
+          });
         }
       }
+      const rerankMissingDelta = system.fidelity.rerank_missing_queries - rerankMissingBefore;
+      if (rerankMissingDelta > 0) {
+        throw new Error(`gbrain retrieval fidelity failure on ${convId}: rerank_missing_queries=${rerankMissingDelta} (refusing to persist rows)`);
+      }
+      for (const row of pendingR) { appendJsonl(retrievalsPath, row); doneQs.add(row.question_id); }
+      for (const row of pendingC) { appendJsonl(contextsPath, row); doneCtx.add(row.question_id); }
       console.log(`[retrieve] ${convId}: ${convQs.length} questions retrieved (reranked=${system.fidelity.reranked_queries}, deferred=${system.fidelity.embedding_deferred_pages})`);
     }
     totalDeferred = system.fidelity.embedding_deferred_pages;
@@ -567,8 +692,13 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     closeRun(ledgerPath, run.runId);
   }
 
-  const allR = readJsonl<RetrievalRow>(retrievalsPath);
-  const scopedR = allR.filter(r => questions.some(q => q.id === r.question_id));
+  const allR = latestBy(readJsonl<RetrievalRow>(retrievalsPath), r => r.question_id);
+  const scopedR = questions.map(q => allR.get(q.id)).filter((r): r is RetrievalRow => Boolean(r));
+  const persistedDeferred = scopedR.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0);
+  const persistedRerankMissing = scopedR.filter(r => !r.rerank_present).length;
+  if (scopedR.length !== questions.length || persistedDeferred > 0 || persistedRerankMissing > 0) {
+    throw new Error(`gbrain retrieval receipt check failed: rows=${scopedR.length}/${questions.length}, deferred=${persistedDeferred}, rerank_missing=${persistedRerankMissing}`);
+  }
   const answerable = scopedR.filter(r => r.recall_all_5 !== null);
   const receipt = {
     schema: 'e6-locomo-retrieve-receipt/v1',
@@ -583,23 +713,39 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     recall_any_5: answerable.length ? answerable.reduce((s, r) => s + r.recall_any_5!, 0) / answerable.length : null,
     recall_all_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_all_10!, 0) / answerable.length : null,
     recall_any_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_any_10!, 0) / answerable.length : null,
-    fidelity: { embedding_deferred_pages: totalDeferred, rerank_missing_queries: totalRerankMissing, reranked_queries: scopedR.filter(r => r.rerank_present).length },
+    fidelity: { embedding_deferred_pages: persistedDeferred, rerank_missing_queries: persistedRerankMissing, reranked_queries: scopedR.filter(r => r.rerank_present).length },
     ledger_status: ledgerStatus({ ledgerPath, runId: run.runId }),
+    program_ledger_status: ledgerStatus({ ledgerPath }),
   };
   writeFileSync(join(out, pilot ? 'pilot-retrieve-receipt.json' : 'retrieve-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify(receipt, null, 2));
 }
 
-async function runPool<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+export async function runPool<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error(`concurrency must be a positive safe integer, got ${concurrency}`);
+  }
+  if (!items.length) return;
   let idx = 0;
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
-    while (true) {
+  let failed = false;
+  let firstError: unknown = undefined;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (!failed) {
       const i = idx++;
       if (i >= items.length) return;
-      await fn(items[i]);
+      try {
+        await fn(items[i]);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
     }
   });
-  await Promise.all(workers);
+  await Promise.allSettled(workers);
+  if (failed) throw firstError;
 }
 
 async function cmdAnswer(argv: readonly string[], out: string) {
@@ -609,25 +755,22 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   const readers = (flag(argv, '--readers') ?? READERS.join(',')).split(',').filter(Boolean);
   for (const r of readers) judgeForReader(r);
   const pilot = hasFlag(argv, '--pilot');
-  const paidWindow = flag(argv, '--paid-window');
-  if (readers.some(r => r.startsWith('particle:')) && (!paidWindow || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(paidWindow))) {
-    throw new Error('particle:particle-1 requires --paid-window <unit>');
-  }
-  const concurrency = Number(flag(argv, '--concurrency') ?? 4);
+  const retryMayHaveBilled = hasFlag(argv, '--retry-may-have-billed');
+  const auth = parsePaidAuth(argv, 'answer');
+  const concurrency = parsePositiveInt(flag(argv, '--concurrency'), 4, '--concurrency');
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
-  const budgetUsd = Number(flag(argv, '--budget-usd') ?? (pilot ? 5 : 25));
-  const programCapUsd = Number(flag(argv, '--program-cap-usd') ?? 75);
 
   const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
   const qIds = new Set(questions.map(q => q.id));
 
-  const gbrainCtxMap = new Map(readJsonl<ContextRow>(join(out, 'gbrain-contexts.ndjson')).map(c => [c.question_id, c]));
+  const gbrainCtxPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
+  const gbrainCtxMap = new Map(readJsonl<ContextRow>(gbrainCtxPath).map(c => [c.question_id, c]));
   const pasteCtxMap = new Map(readJsonl<ContextRow>(join(out, 'paste-contexts.ndjson')).map(c => [c.question_id, c]));
 
-  const { run, guard } = startPaidRun(`e6-locomo-answer${pilot ? '-pilot' : ''}`, {
+  const { run, guard } = startPaidRun(`e6-locomo-answer${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
     ledgerPath,
-    budgetUsd,
-    programCapUsd,
+    budgetUsd: auth.budgetUsd,
+    programCapUsd: auth.programCapUsd,
     estimateUsd: null,
     log: l => console.log(`[answer] ${l}`),
   });
@@ -639,10 +782,10 @@ async function cmdAnswer(argv: readonly string[], out: string) {
     for (const reader of readers) {
       for (const arm of arms) {
         const outPath = join(baseDir, arm, `${slug(reader)}.ndjson`);
-        const existing = readJsonl<AnswerRow>(outPath);
+        const existing = latestBy(readJsonl<AnswerRow>(outPath), r => r.question_id);
         const done = new Set(
-          existing
-            .filter(r => r.outcome === 'scored' || r.outcome === 'safety_stop' || r.outcome === 'does_not_fit')
+          [...existing.values()]
+            .filter(r => isTerminalAnswerOutcome(r.outcome, retryMayHaveBilled))
             .map(r => r.question_id),
         );
         const todo = questions.filter(q => qIds.has(q.id) && !done.has(q.id));
@@ -663,41 +806,75 @@ async function cmdAnswer(argv: readonly string[], out: string) {
             const t0 = performance.now();
             let row: AnswerRow;
             if (arm === 'whole-conversation-paste') {
-              const res = await answerFullContext({
-                reader,
-                prompt: ctx.prompt,
-                conversation: convId,
-                maxOutputTokens: readerMaxTokens(reader),
-                effort: FULL_CONTEXT_EFFORT,
-                tokenizer: readerFitTokenizer(reader),
-                fetchImpl: withoutDefaultN(),
-              });
-              const safety = isSafetyStop(res.finish, res.error);
-              const usage: NormalizedUsage = {
-                input: res.usage.input,
-                output: res.usage.output,
-                cache_read: res.usage.cache_read,
-                cache_write: res.usage.cache_write,
-              };
-              const usd = priceFromUsage(reader, usage);
-              const respModel = res.attempts?.find(a => a.status === 'ok')?.response_model ?? null;
-              row = {
-                question_id: q.id,
-                conversation: q.conversation,
-                category: q.category,
-                arm,
-                reader,
-                outcome: safety ? 'safety_stop' : (res.outcome as AnswerRow['outcome']),
-                safety_stop: safety,
-                text: res.text,
-                finish: res.finish ?? null,
-                response_model: respModel,
-                usage,
-                usd,
-                latency_ms: Math.round(res.latency_ms),
-                context_sha256: ctx.context_sha256,
-                ...(res.error ? { error: res.error } : {}),
-              };
+              try {
+                const res = await answerFullContext({
+                  reader,
+                  prompt: ctx.prompt,
+                  conversation: convId,
+                  maxOutputTokens: readerMaxTokens(reader),
+                  effort: FULL_CONTEXT_EFFORT,
+                  tokenizer: readerFitTokenizer(reader),
+                  fetchImpl: withoutDefaultN(),
+                });
+                const safety = isSafetyStop(res.finish, res.error);
+                const usage: NormalizedUsage = {
+                  input: res.usage.input,
+                  output: res.usage.output,
+                  cache_read: res.usage.cache_read,
+                  cache_write: res.usage.cache_write,
+                };
+                const usd = priceFromUsage(reader, usage);
+                const respModel = res.attempts?.find(a => a.status === 'ok')?.response_model ?? null;
+                const outcome: AnswerRow['outcome'] = safety
+                  ? 'safety_stop'
+                  : res.timed_out
+                    ? 'may_have_billed'
+                    : (res.outcome as AnswerRow['outcome']);
+                row = {
+                  question_id: q.id,
+                  conversation: q.conversation,
+                  category: q.category,
+                  arm,
+                  reader,
+                  outcome,
+                  safety_stop: safety,
+                  text: res.text,
+                  finish: res.finish ?? null,
+                  response_model: respModel,
+                  usage,
+                  usd,
+                  latency_ms: Math.round(res.latency_ms),
+                  context_sha256: ctx.context_sha256,
+                  ...(res.error ? { error: res.error } : {}),
+                };
+                if (outcome === 'budget_not_run') {
+                  appendJsonl(outPath, row);
+                  throw new Error(res.error ?? 'budget_not_run');
+                }
+              } catch (e) {
+                const msg = String((e as Error)?.message ?? e);
+                const safety = isSafetyStop(null, msg);
+                const isBudget = (e as Error)?.name === 'BudgetExceededError' || /budget_not_run|^budget:/i.test(msg);
+                const mayBilled = !safety && !isBudget && compatMayHaveBilled(e);
+                if (isBudget) throw e;
+                row = {
+                  question_id: q.id,
+                  conversation: q.conversation,
+                  category: q.category,
+                  arm,
+                  reader,
+                  outcome: safety ? 'safety_stop' : mayBilled ? 'may_have_billed' : 'reader_error',
+                  safety_stop: safety,
+                  text: '',
+                  finish: null,
+                  response_model: null,
+                  usage: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+                  usd: 0,
+                  latency_ms: Math.round(performance.now() - t0),
+                  context_sha256: ctx.context_sha256,
+                  error: msg.slice(0, 400),
+                };
+              }
             } else {
               try {
                 const res = await chatClient.chat(reader, ctx.prompt, {
@@ -728,13 +905,14 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                 const msg = String((e as Error)?.message ?? e);
                 const safety = isSafetyStop(null, msg);
                 const isBudget = (e as Error)?.name === 'BudgetExceededError' || /^budget:/i.test(msg);
+                const mayBilled = !safety && !isBudget && compatMayHaveBilled(e);
                 row = {
                   question_id: q.id,
                   conversation: q.conversation,
                   category: q.category,
                   arm,
                   reader,
-                  outcome: safety ? 'safety_stop' : isBudget ? 'budget_not_run' : 'reader_error',
+                  outcome: safety ? 'safety_stop' : isBudget ? 'budget_not_run' : mayBilled ? 'may_have_billed' : 'reader_error',
                   safety_stop: safety,
                   text: '',
                   finish: null,
@@ -776,10 +954,9 @@ function latestBy<T>(rows: readonly T[], key: (r: T) => string): Map<string, T> 
 async function cmdJudge(argv: readonly string[], out: string) {
   const readers = (flag(argv, '--readers') ?? READERS.join(',')).split(',').filter(Boolean);
   const pilot = hasFlag(argv, '--pilot');
-  const concurrency = Number(flag(argv, '--concurrency') ?? 6);
+  const auth = parsePaidAuth(argv, 'judge');
+  const concurrency = parsePositiveInt(flag(argv, '--concurrency'), 6, '--concurrency');
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
-  const budgetUsd = Number(flag(argv, '--budget-usd') ?? (pilot ? 2 : 12));
-  const programCapUsd = Number(flag(argv, '--program-cap-usd') ?? 75);
 
   const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
   const qById = new Map(questions.map(q => [q.id, q]));
@@ -788,10 +965,10 @@ async function cmdJudge(argv: readonly string[], out: string) {
   const ansBase = pilot ? join(out, 'pilot', 'answers') : join(out, 'answers');
   const jdgBase = pilot ? join(out, 'pilot', 'judgments') : join(out, 'judgments');
 
-  const { run, guard } = startPaidRun(`e6-locomo-judge${pilot ? '-pilot' : ''}`, {
+  const { run, guard } = startPaidRun(`e6-locomo-judge${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
     ledgerPath,
-    budgetUsd,
-    programCapUsd,
+    budgetUsd: auth.budgetUsd,
+    programCapUsd: auth.programCapUsd,
     estimateUsd: null,
     log: l => console.log(`[judge] ${l}`),
   });
@@ -884,9 +1061,10 @@ async function cmdJudge(argv: readonly string[], out: string) {
 }
 
 async function cmdPanelExport(argv: readonly string[], out: string) {
-  const perJudge = Number(flag(argv, '--per-judge') ?? 120);
+  const perJudge = parsePositiveInt(flag(argv, '--per-judge'), 120, '--per-judge');
   const seed = Number(flag(argv, '--seed') ?? 20261205);
-  const chunkSize = Number(flag(argv, '--chunk-size') ?? 30);
+  if (!Number.isSafeInteger(seed)) throw new Error(`--seed must be an integer, got ${flag(argv, '--seed')}`);
+  const chunkSize = parsePositiveInt(flag(argv, '--chunk-size'), 30, '--chunk-size');
 
   const questions = JSON.parse(readFileSync(join(out, 'questions.json'), 'utf8')) as MemoryQuestion[];
   const qById = new Map(questions.map(q => [q.id, q]));
@@ -954,12 +1132,13 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
       const q = qById.get(r.question_id)!;
       const ans = ansMap.get(`${r.arm}|${r.reader}|${r.question_id}`)!;
       const id = `item-${String(idx + 1).padStart(3, '0')}`;
-      items.push({
+      const item: PanelItem = {
         id,
         question: `[${q.category}${q.abstention ? ' / adversarial unanswerable' : ''}] ${q.question}`,
         reference: q.answer ?? '',
         answer: ans.text,
-      });
+      };
+      items.push(item);
       metas.push({
         id,
         question_id: r.question_id,
@@ -969,14 +1148,40 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
         reader: r.reader,
         judge: grp.judge,
         judge_verdict: r.verdict!,
+        item_sha256: panelItemHash(item),
       });
     });
 
-    writeFileSync(join(panelDir, 'items.jsonl'), items.map(x => JSON.stringify(x)).join('\n') + '\n');
-    writeFileSync(join(panelDir, 'meta.jsonl'), metas.map(x => JSON.stringify(x)).join('\n') + '\n');
-
     const panelOpts = panelOptionsFor(grp.judge);
     const voters = panelFor(grp.judge, 'family', panelOpts);
+    const exportSha = sha256(JSON.stringify({
+      judge: grp.judge,
+      seed,
+      voters: voters.map(v => v.model),
+      items: metas.map(m => [m.id, m.item_sha256]),
+    }));
+    const manifestPath = join(panelDir, 'manifest.json');
+    const existingVotes = existsSync(panelDir)
+      ? readdirSync(panelDir).filter(f => /^votes-.*\.jsonl$/.test(f))
+      : [];
+    if (existingVotes.length > 0) {
+      const prevSha = existsSync(manifestPath)
+        ? (JSON.parse(readFileSync(manifestPath, 'utf8')) as { export_sha256?: string }).export_sha256
+        : null;
+      if (prevSha !== exportSha) {
+        throw new Error(`refusing to overwrite ${panelDir} with changed export while vote files exist (${existingVotes.join(', ')}); use a fresh output directory`);
+      }
+    }
+
+    writeFileSync(join(panelDir, 'items.jsonl'), items.map(x => JSON.stringify(x)).join('\n') + '\n');
+    writeFileSync(join(panelDir, 'meta.jsonl'), metas.map(x => JSON.stringify(x)).join('\n') + '\n');
+    writeFileSync(manifestPath, JSON.stringify({
+      schema: 'e6-locomo-panel-manifest/v1',
+      judge: grp.judge,
+      seed,
+      voters: voters.map(v => v.model),
+      export_sha256: exportSha,
+    }, null, 2) + '\n');
     const externalVoters = voters.filter(v => v.family !== 'openai' && v.family !== 'anthropic' && v.family !== 'google');
     for (const v of externalVoters) {
       const vDir = join(panelDir, 'chunks', slug(v.model));
@@ -1009,29 +1214,36 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
 async function cmdPanelLabel(argv: readonly string[], out: string) {
   const judge = flag(argv, '--judge');
   if (!judge) throw new Error('--judge <provider:model> is required');
-  const concurrency = Number(flag(argv, '--concurrency') ?? 4);
+  const auth = parsePaidAuth(argv, 'panel-label', { allowKeylessUpstream: true });
+  const retryMayHaveBilled = hasFlag(argv, '--retry-may-have-billed');
+  const concurrency = parsePositiveInt(flag(argv, '--concurrency'), 4, '--concurrency');
   const seed = Number(flag(argv, '--seed') ?? 20261205);
+  if (!Number.isSafeInteger(seed)) throw new Error(`--seed must be an integer, got ${flag(argv, '--seed')}`);
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
-  const budgetUsd = Number(flag(argv, '--budget-usd') ?? 4);
-  const programCapUsd = Number(flag(argv, '--program-cap-usd') ?? 75);
 
   const panelDir = join(out, 'panel', slug(judge));
   const items = readJsonl<PanelItem>(join(panelDir, 'items.jsonl'));
+  const expectedHashes = new Map(items.map(it => [it.id, panelItemHash(it)]));
   const voters = panelFor(judge, 'family', panelOptionsFor(judge));
   const apiVoters = voters.filter(v => v.family === 'openai' || v.family === 'anthropic' || v.family === 'google');
 
-  const { run, guard } = startPaidRun(`e6-locomo-panel-${slug(judge)}`, {
-    ledgerPath,
-    budgetUsd,
-    programCapUsd,
-    estimateUsd: null,
-    log: l => console.log(`[panel-label] ${l}`),
-  });
+  const paid = auth.keylessUpstream === null
+    ? startPaidRun(`e6-locomo-panel-${slug(judge)}:${auth.paidWindow}`, {
+        ledgerPath,
+        budgetUsd: auth.budgetUsd,
+        programCapUsd: auth.programCapUsd,
+        estimateUsd: null,
+        log: l => console.log(`[panel-label] ${l}`),
+      })
+    : null;
 
   try {
     for (const v of apiVoters) {
-      const vPath = join(panelDir, `votes-${slug(v.model)}.jsonl`);
-      const existing = completedPanelVoteIds(readJsonl<{ id: string; error?: string }>(vPath));
+      const vPath = join(panelDir, auth.keylessUpstream ? `votes-${slug(v.model)}.keyless.jsonl` : `votes-${slug(v.model)}.jsonl`);
+      const existing = completedPanelVoteIds(
+        readJsonl<{ id: string; error?: string; item_sha256?: string; may_have_billed?: boolean }>(vPath),
+        { expectedHashes, retryMayHaveBilled },
+      );
       const todo = items.filter(it => !existing.has(it.id));
       if (!todo.length) {
         console.log(`[panel-label] ${judge} voter ${v.model}: all ${items.length} done`);
@@ -1046,11 +1258,13 @@ async function cmdPanelLabel(argv: readonly string[], out: string) {
       let done = 0;
       await runPool(todo, concurrency, async item => {
         const prompt = panelPrompt(LOCOMO_PANEL_TASK, item);
+        const itemHash = expectedHashes.get(item.id)!;
         let text = '';
         let error: string | undefined;
+        let mayHaveBilled = false;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            const req = route(v, prompt, null);
+            const req = route(v, prompt, auth.keylessUpstream);
             const res = await fetch(req.url, {
               method: 'POST',
               headers: { 'content-type': 'application/json', ...req.headers },
@@ -1060,6 +1274,10 @@ async function cmdPanelLabel(argv: readonly string[], out: string) {
             const json = await res.json().catch(() => ({}));
             if (!res.ok) {
               error = `HTTP ${res.status}: ${JSON.stringify(json).slice(0, 300)}`;
+              if (res.status === 504) {
+                mayHaveBilled = true;
+                break;
+              }
               if (res.status === 429 || res.status >= 500) {
                 await new Promise(r => setTimeout(r, 2000 * 2 ** attempt));
                 continue;
@@ -1072,19 +1290,34 @@ async function cmdPanelLabel(argv: readonly string[], out: string) {
             error = 'reply breaks the JSON contract';
           } catch (e) {
             error = String((e as Error)?.message ?? e);
+            if (compatMayHaveBilled(e)) {
+              mayHaveBilled = true;
+              break;
+            }
             await new Promise(r => setTimeout(r, 2000 * 2 ** attempt));
           }
         }
-        appendJsonl(vPath, { id: item.id, model: v.model, text, ...(error ? { error } : {}) });
+        appendJsonl(vPath, {
+          id: item.id,
+          model: v.model,
+          item_sha256: itemHash,
+          text,
+          ...(error ? { error } : {}),
+          ...(mayHaveBilled ? { may_have_billed: true } : {}),
+        });
         done++;
         if (done % 30 === 0 || done === todo.length) console.log(`[panel-label] ${v.model}: ${done}/${todo.length}`);
       });
     }
   } finally {
-    guard.uninstall();
-    closeRun(ledgerPath, run.runId);
+    if (paid) {
+      paid.guard.uninstall();
+      closeRun(ledgerPath, paid.run.runId);
+    }
   }
-  console.log('[panel-label] ledger:', JSON.stringify(ledgerStatus({ ledgerPath, runId: run.runId })));
+  if (paid) {
+    console.log('[panel-label] ledger:', JSON.stringify(ledgerStatus({ ledgerPath, runId: paid.run.runId })));
+  }
 }
 
 function cmdPanelCheck(argv: readonly string[], out: string) {
@@ -1097,12 +1330,21 @@ function cmdPanelCheck(argv: readonly string[], out: string) {
   const panelOpts = panelOptionsFor(judge);
   const voters: PanelMember[] = panelFor(judge, 'family', panelOpts);
 
-  const votesByVoter = new Map<string, Map<string, { text?: string; label?: string; reason?: string; error?: string }>>();
+  const expectedHashes = new Map(items.map(it => [it.id, panelItemHash(it)]));
+  const requireHash = existsSync(join(panelDir, 'manifest.json'));
+  const votesByVoter = new Map<string, Map<string, { text?: string; label?: string; reason?: string; error?: string; item_sha256?: string }>>();
   for (const v of voters) {
     const vPath = join(panelDir, `votes-${slug(v.model)}.jsonl`);
     if (!existsSync(vPath)) throw new Error(`missing voter file ${vPath}`);
-    const map = new Map<string, { text?: string; label?: string; reason?: string; error?: string }>();
-    for (const row of readJsonl<{ id: string; text?: string; label?: string; reason?: string; error?: string }>(vPath)) {
+    const map = new Map<string, { text?: string; label?: string; reason?: string; error?: string; item_sha256?: string }>();
+    for (const row of readJsonl<{ id: string; text?: string; label?: string; reason?: string; error?: string; item_sha256?: string }>(vPath)) {
+      const expected = expectedHashes.get(row.id);
+      if (row.item_sha256 !== undefined && expected !== undefined && row.item_sha256 !== expected) {
+        throw new Error(`stale vote digest mismatch for ${v.model} ${row.id}: expected ${expected}, got ${row.item_sha256}`);
+      }
+      if (requireHash && row.item_sha256 === undefined) {
+        throw new Error(`unhashed vote row for ${v.model} ${row.id} under manifest-bound export`);
+      }
       map.set(row.id, row);
     }
     votesByVoter.set(v.model, map);
@@ -1168,9 +1410,13 @@ function cmdPanelCheck(argv: readonly string[], out: string) {
   };
   writeFileSync(join(panelDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report, null, 2));
+  if (!check.passes) {
+    throw new Error(`R138 panel check failed for ${judge}: ${JSON.stringify(check.failures ?? check)}`);
+  }
 }
 
-function cmdAnalyze(out: string) {
+function cmdAnalyze(argv: readonly string[], out: string) {
+  const allowPartial = hasFlag(argv, '--allow-partial');
   const questions = JSON.parse(readFileSync(join(out, 'questions.json'), 'utf8')) as MemoryQuestion[];
   const retrievals = readJsonl<RetrievalRow>(join(out, 'retrievals.ndjson'));
   const retrieveReceipt = existsSync(join(out, 'retrieve-receipt.json'))
@@ -1191,13 +1437,16 @@ function cmdAnalyze(out: string) {
   };
 
   const judgmentsByKey = new Map<string, JudgmentRow>();
-  for (const j of ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra']) {
+  const requiredJudges = [...new Set(READERS.map(r => judgeForReader(r)))];
+  for (const j of requiredJudges) {
     for (const r of readJsonl<JudgmentRow>(join(out, 'judgments', `${slug(j)}.ndjson`))) {
+      if (r.judge !== j || !JUDGE_FOR_READER[r.reader] || JUDGE_FOR_READER[r.reader] !== j) continue;
       judgmentsByKey.set(`${r.arm}|${r.reader}|${r.question_id}`, r);
     }
   }
 
   const perReader: Record<string, unknown> = {};
+  const armCoverage: Array<{ reader: string; arm: ArmName; accounted: number; judgeErrors: number }> = [];
   const pooledPairs: PairedItem[] = [];
   let pooledGbrainCorrect = 0, pooledPasteCorrect = 0, pooledN = 0;
 
@@ -1256,6 +1505,7 @@ function cmdAnalyze(out: string) {
         adversarial: { n: advTotal, correct: advCorrect, accuracy: advTotal ? advCorrect / advTotal : null, qa_trap_count: advTrap, qa_trap_rate: advTotal ? advTrap / advTotal : null },
         by_category: byCat,
       };
+      armCoverage.push({ reader, arm, accounted: n, judgeErrors });
     }
 
     const pairs: PairedItem[] = [];
@@ -1298,19 +1548,30 @@ function cmdAnalyze(out: string) {
   }
 
   const pooledDelta = pooledPairs.length ? clusteredPairedDelta(pooledPairs, { draws: 10_000, seed: 20261205 }) : null;
-  const panelReports: Record<string, unknown> = {};
-  for (const j of ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra']) {
+  const panelReports: Record<string, { check?: { passes?: boolean } }> = {};
+  for (const j of requiredJudges) {
     const p = join(out, 'panel', slug(j), 'report.json');
     if (existsSync(p)) panelReports[j] = JSON.parse(readFileSync(p, 'utf8'));
+  }
+  const gate = validatePublicationGate({
+    expectedQuestions: questions.length,
+    armCoverage,
+    panelReports,
+    requiredJudges,
+  });
+  if (!gate.passes && !allowPartial) {
+    throw new Error(`publication gate failed (pass --allow-partial for diagnostic-only output): ${gate.reasons.join('; ')}`);
   }
 
   const analysis = {
     schema: 'e6-locomo-analysis/v1',
+    partial: !gate.passes,
+    publication_gate: gate,
     gbrain_commit: retrieveReceipt?.gbrain_commit ?? TARGET_GBRAIN_COMMIT,
     gbrain_version: retrieveReceipt?.gbrain_version ?? TARGET_GBRAIN_VERSION,
     retrieval: retrievalSummary,
     per_reader: perReader,
-    pooled_4_readers: pooledDelta
+    pooled_4_readers: gate.passes && pooledDelta
       ? {
           n_pairs: pooledN,
           n_clusters: pooledDelta.n_clusters,
@@ -1330,14 +1591,14 @@ function cmdAnalyze(out: string) {
 export async function main(argv = process.argv.slice(2)) {
   const cmd = argv[0];
   const out = resolve(flag(argv, '--out') ?? '.');
-  if (cmd === 'prepare') return cmdPrepare(out, Number(flag(argv, '--pilot-count') ?? 10));
+  if (cmd === 'prepare') return cmdPrepare(out, parsePositiveInt(flag(argv, '--pilot-count'), 10, '--pilot-count'));
   if (cmd === 'retrieve') return cmdRetrieve(argv, out);
   if (cmd === 'answer') return cmdAnswer(argv, out);
   if (cmd === 'judge') return cmdJudge(argv, out);
   if (cmd === 'panel-export') return cmdPanelExport(argv, out);
   if (cmd === 'panel-label') return cmdPanelLabel(argv, out);
   if (cmd === 'panel-check') return cmdPanelCheck(argv, out);
-  if (cmd === 'analyze') return cmdAnalyze(out);
+  if (cmd === 'analyze') return cmdAnalyze(argv, out);
   throw new Error(`unknown command ${cmd ?? '(none)'}; expected prepare|retrieve|answer|judge|panel-export|panel-label|panel-check|analyze`);
 }
 

@@ -11,6 +11,10 @@
     "on_origin": true,
     "attested_at": "2026-12-05T14:57:45.624Z"
   },
+  "executed_runner": {
+    "path": "eval/runner/e6-locomo-refresh.ts",
+    "note": "Committed on this results branch after preregistration commit 97c4997ba1498998392b863e82feae855694d64a."
+  },
   "judge_disclosure": "checked by a model panel, not people",
   "gbrain_build": {
     "version": "v0.60.806.0",

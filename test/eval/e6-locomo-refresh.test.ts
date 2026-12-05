@@ -7,11 +7,17 @@ import {
   completedPanelVoteIds,
   exactMcNemar,
   isSafetyStop,
+  isTerminalAnswerOutcome,
   judgeForReader,
   needsJudgment,
+  panelItemHash,
   panelOptionsFor,
+  parsePaidAuth,
+  parsePositiveInt,
   priceFromUsage,
+  runPool,
   selectPilotQuestions,
+  validatePublicationGate,
 } from '../../eval/runner/e6-locomo-refresh.ts';
 import { panelFor } from '../../eval/runner/stats/panel.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
@@ -133,5 +139,79 @@ describe('e6-locomo-refresh', () => {
     expect(done.has('item-2')).toBe(true);
     expect(done.has('item-3')).toBe(true);
     expect(done.has('item-4')).toBe(false);
+  });
+
+  test('requires explicit spend authorization and rejects unsupported keyless rehearsal flags', () => {
+    expect(() => parsePaidAuth([], 'answer')).toThrow(/--paid-window/);
+    expect(() => parsePaidAuth(['--paid-window', 'row6-test'], 'answer')).toThrow(/--budget-usd/);
+    expect(() => parsePaidAuth(['--paid-window', 'row6-test', '--budget-usd', '100', '--program-cap-usd', '75'], 'answer')).toThrow(/cannot exceed/);
+    expect(() => parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:9999'], 'answer')).toThrow(/does not support --keyless-upstream/);
+    expect(() => parsePaidAuth(['--keyless-upstream', 'https://api.openai.com'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/loopback/);
+    expect(() => parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:9999', '--paid-window', 'w1'], 'panel-label', { allowKeylessUpstream: true })).toThrow(/cannot be combined/);
+    const okPaid = parsePaidAuth(['--paid-window', 'row6-w1', '--budget-usd', '10', '--program-cap-usd', '75'], 'answer');
+    expect(okPaid).toEqual({ keylessUpstream: null, paidWindow: 'row6-w1', budgetUsd: 10, programCapUsd: 75 });
+    const okKeyless = parsePaidAuth(['--keyless-upstream', 'http://127.0.0.1:4321/'], 'panel-label', { allowKeylessUpstream: true });
+    expect(okKeyless.keylessUpstream).toBe('http://127.0.0.1:4321');
+  });
+
+  test('drains all active runPool workers before rejecting and starts no queued items after failure', async () => {
+    const events: string[] = [];
+    let settled = false;
+    await expect(
+      runPool([0, 1, 2], 2, async item => {
+        events.push(`start:${item}`);
+        if (item === 0) {
+          await new Promise(r => setTimeout(r, 5));
+          throw new Error('boom-0');
+        }
+        await new Promise(r => setTimeout(r, 30));
+        events.push(`end:${item}`);
+      }),
+    ).rejects.toThrow('boom-0');
+    settled = true;
+    await new Promise(r => setTimeout(r, 50));
+    expect(settled).toBe(true);
+    expect(events).toEqual(['start:0', 'start:1', 'end:1']);
+  });
+
+  test('preserves may_have_billed outcomes across resumes unless explicitly opted in', () => {
+    expect(isTerminalAnswerOutcome('scored')).toBe(true);
+    expect(isTerminalAnswerOutcome('reader_error')).toBe(false);
+    expect(isTerminalAnswerOutcome('may_have_billed')).toBe(true);
+    expect(isTerminalAnswerOutcome('may_have_billed', true)).toBe(false);
+    const h1 = panelItemHash({ id: 'item-001', question: 'Q1', reference: 'A1', answer: 'A1' });
+    const h2 = panelItemHash({ id: 'item-001', question: 'Q2', reference: 'A2', answer: 'A2' });
+    const expected = new Map([['item-001', h2]]);
+    expect(completedPanelVoteIds([{ id: 'item-001', item_sha256: h1 }], { expectedHashes: expected }).has('item-001')).toBe(false);
+    expect(completedPanelVoteIds([{ id: 'item-001', item_sha256: h2 }], { expectedHashes: expected }).has('item-001')).toBe(true);
+    expect(completedPanelVoteIds([{ id: 'item-001', item_sha256: h2, error: 'timeout', may_have_billed: true }], { expectedHashes: expected }).has('item-001')).toBe(true);
+    expect(completedPanelVoteIds([{ id: 'item-001', item_sha256: h2, error: 'timeout', may_have_billed: true }], { expectedHashes: expected, retryMayHaveBilled: true }).has('item-001')).toBe(false);
+  });
+
+  test('validates positive integers and enforces publication gate before counted pooling', () => {
+    expect(parsePositiveInt(undefined, 30, '--chunk-size')).toBe(30);
+    expect(parsePositiveInt('4', 30, '--chunk-size')).toBe(4);
+    expect(() => parsePositiveInt('0', 30, '--chunk-size')).toThrow(/positive integer/);
+    expect(() => parsePositiveInt('-5', 30, '--chunk-size')).toThrow(/positive integer/);
+    expect(() => parsePositiveInt('NaN', 4, '--concurrency')).toThrow(/positive integer/);
+    expect(() => parsePositiveInt('1.5', 4, '--concurrency')).toThrow(/positive integer/);
+    const failGate = validatePublicationGate({
+      expectedQuestions: 200,
+      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 199, judgeErrors: 0 }],
+      panelReports: { 'gemini:gemini-4-neon': { check: { passes: false } } },
+      requiredJudges: ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra'],
+    });
+    expect(failGate.passes).toBe(false);
+    expect(failGate.reasons.length).toBe(3);
+    const okGate = validatePublicationGate({
+      expectedQuestions: 200,
+      armCoverage: [{ reader: 'anthropic:claude-opus-5-5', arm: 'gbrain-v060806', accounted: 200, judgeErrors: 0 }],
+      panelReports: {
+        'gemini:gemini-4-neon': { check: { passes: true } },
+        'openai:gpt-6.2-astra': { check: { passes: true } },
+      },
+      requiredJudges: ['gemini:gemini-4-neon', 'openai:gpt-6.2-astra'],
+    });
+    expect(okGate.passes).toBe(true);
   });
 });
