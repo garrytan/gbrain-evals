@@ -28,11 +28,12 @@
  */
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { ledgerStatus } from '../budget-ledger.ts';
+import { loadManifest } from '../prereg.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, labelWithPanel, panelFor, panelJudgeCheck, panelPrompt, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
+import { CANT_TELL, familyOf, labelWithPanel, panelFor, panelJudgeCheck, panelPrompt, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import type { AnswerRecord, JudgeRecord, Task } from './task-arms.ts';
 import { assertJudge, judgeFor, normalizeModelId, SUPPORTED_MODELS } from './task-judge.ts';
@@ -48,6 +49,36 @@ export const PER_MODEL = 60;
 export const SEED = 4259;
 export const MIN_PER_CLASS = 10;
 const API_FAMILIES = new Set(['google', 'openai', 'anthropic']);
+const KNOWN_FAMILIES = new Set(['anthropic', 'openai', 'google', 'xai', 'deepseek', 'meta', 'particle']);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Validates --judge <provider>:<model> so a mismatched provider prefix can never misclassify the judge's family. */
+export function validatePanelJudge(spec: string): string {
+  const at = spec.indexOf(':');
+  if (at <= 0 || at === spec.length - 1) throw new Error('--judge must be <provider>:<model>, got ' + JSON.stringify(spec));
+  const prefix = spec.slice(0, at);
+  const bareModel = spec.slice(at + 1);
+  const prefixFamily = familyOf(prefix + ':');
+  const modelFamily = familyOf(bareModel);
+  if (!KNOWN_FAMILIES.has(prefixFamily)) {
+    throw new Error('--judge has unknown provider ' + JSON.stringify(prefix) + '; expected one of ' + [...KNOWN_FAMILIES].join(', '));
+  }
+  if (KNOWN_FAMILIES.has(modelFamily) && prefixFamily !== modelFamily) {
+    throw new Error('--judge provider ' + JSON.stringify(prefix) + ' (' + prefixFamily + ') does not match model ' + JSON.stringify(bareModel) + ' (' + modelFamily + ')');
+  }
+  return spec;
+}
+
+/** Validates --exclude-family entries so typos like "gemini" instead of "google" never silently exclude nothing. */
+export function validateExcludeFamilies(families: readonly string[]): string[] {
+  for (const f of families) {
+    if (!KNOWN_FAMILIES.has(f)) {
+      const hint = f === 'gemini' ? ' (use "google")' : '';
+      throw new Error('--exclude-family contains unknown provider family ' + JSON.stringify(f) + hint + '; expected one of ' + [...KNOWN_FAMILIES].join(', '));
+    }
+  }
+  return [...families];
+}
 
 export const TASK: PanelTask = {
   instructions: [
@@ -197,26 +228,32 @@ export function fingerprintSourceRuns(dirs: readonly string[]): string {
 }
 
 interface Phase2Scorecard {
-  run: { started_at: string; finished_at: string | null; runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown };
+  run: { started_at: string; finished_at: string | null; runner_commit: string; harness_digest: string; gbrain_loaded_commit: string; tool_defs_digest: string; control: boolean; labellers: unknown; status?: string; stop?: string | null };
   tasks: { sha_prefix: string; kept_at_run: number };
   cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number }; correct: { k: number } } }>>>;
 }
 
 /**
- * Verifies `--run` matches the counted live-recall phase 2 scorecard: run timestamps, identity hashes, task prefix and
- * kept task count, non-control non-labeller mode, and per-cell eligible and correct counts across every form, arm and
- * checked model.
+ * Verifies `--run` matches the counted live-recall phase 2 scorecard: complete unstopped status, run timestamps,
+ * identity hashes, task prefix and kept task count, non-control non-labeller mode, and per-cell eligible and correct
+ * counts across every form, arm and selected model present in that scorecard (skipping only models absent from that
+ * scorecard when split across multiple `--run` dirs, never a model listed in that scorecard with zero drawn answers).
  */
 export function verifyCountedPhase2Run(
   dir: string,
   drawn: Pick<Drawn, 'eligible' | 'cellCounts'>,
   scorecardPath = join(ROOT, COUNTED_SCORECARD),
   models: readonly string[] = MODELS,
-): void {
+  allowSubset = false,
+): { ref: string; sha256: string } {
   const run = readRun(dir);
-  const sc = JSON.parse(readFileSync(scorecardPath, 'utf8')) as Phase2Scorecard;
+  const raw = readFileSync(scorecardPath, 'utf8');
+  const sc = JSON.parse(raw) as Phase2Scorecard;
   const id = (run.identity ?? {}) as Record<string, unknown>;
   const problems: string[] = [];
+  if (sc.run.status !== undefined && sc.run.status !== 'complete') problems.push('scorecard run.status is ' + JSON.stringify(sc.run.status) + ', expected "complete"');
+  if (sc.run.stop !== undefined && sc.run.stop !== null) problems.push('scorecard run.stop is ' + JSON.stringify(sc.run.stop) + ', expected null');
+  if (typeof sc.run.finished_at !== 'string' || !sc.run.finished_at) problems.push('scorecard run.finished_at is missing');
   if (id.control !== false) problems.push('identity.control is ' + JSON.stringify(id.control) + ', expected false');
   if (id.labellers !== null) problems.push('identity.labellers is ' + JSON.stringify(id.labellers) + ', expected null');
   for (const field of ['started_at', 'finished_at', 'runner_commit', 'harness_digest', 'gbrain_loaded_commit', 'tool_defs_digest'] as const) {
@@ -228,10 +265,20 @@ export function verifyCountedPhase2Run(
   if (!Array.isArray(run.kept_ids) || run.kept_ids.length !== sc.tasks.kept_at_run) {
     problems.push('kept_ids has ' + (Array.isArray(run.kept_ids) ? run.kept_ids.length : 'invalid') + ' tasks, expected ' + sc.tasks.kept_at_run);
   }
+  const scorecardModels = new Set<string>();
+  for (const form of ['paraphrase', 'exact']) {
+    for (const arm of Object.values(sc.cells[form] ?? {})) {
+      for (const m of Object.keys(arm)) scorecardModels.add(m);
+    }
+  }
+  const checkedModels = allowSubset ? models.filter(m => scorecardModels.has(m)) : models;
+  if (allowSubset && checkedModels.length === 0) {
+    problems.push('scorecard lists none of the selected models (' + models.join(', ') + ')');
+  }
   const expectedEligible: Record<string, number> = {};
   for (const form of ['paraphrase', 'exact']) {
     for (const [armName, arm] of Object.entries(sc.cells[form] ?? {})) {
-      for (const model of models) {
+      for (const model of checkedModels) {
         const cell = arm[model];
         if (!cell) continue;
         const wantEligible = cell.counted - cell.rates.no_answer.k;
@@ -243,23 +290,72 @@ export function verifyCountedPhase2Run(
       }
     }
   }
-  for (const model of models) {
-    if (drawn.eligible[model] !== expectedEligible[model]) {
-      problems.push('eligible[' + model + '] is ' + drawn.eligible[model] + ', expected ' + expectedEligible[model]);
+  for (const model of checkedModels) {
+    const gotEligible = drawn.eligible[model] ?? 0;
+    if (gotEligible !== expectedEligible[model]) {
+      problems.push('eligible[' + model + '] is ' + gotEligible + ', expected ' + expectedEligible[model]);
     }
   }
   if (problems.length) {
     const label = scorecardPath === join(ROOT, COUNTED_SCORECARD) ? COUNTED_SCORECARD : scorecardPath;
     throw new Error('--run (' + dir + ') does not match the counted live recall phase 2 scorecard (' + label + '): ' + problems.join('; '));
   }
+  const rel = relative(ROOT, resolve(scorecardPath));
+  const ref = !rel.startsWith('..') && !rel.startsWith('/') ? rel : 'local:' + basename(scorecardPath);
+  return { ref, sha256: createHash('sha256').update(raw).digest('hex') };
 }
 
-/** Load external votes JSONL ({id, model, label, reason} or {id, model, text}) for non-API seated backup voters. */
-export function loadExternalVoter(path: string, expectedModels: readonly string[]): Voter {
+/** Verifies every seated voter appears in the preregistration registry entry when that entry declares a model list. */
+export function verifyRegisteredVoters(preregistration: string, voters: readonly PanelMember[], root = ROOT): void {
+  if (!existsSync(join(root, 'docs/benchmarks/preregistrations.json'))) return;
+  const repoPath = (p: string) => relative(root, resolve(root, p));
+  const target = repoPath(preregistration).replace(/-addenda.md$/i, '.md');
+  const matches = loadManifest(root).filter(e => repoPath(e.preregistration) === target);
+  if (matches.length === 0) return;
+  const entry = (matches.find(e => e.id.includes('live-recall')) ?? matches[0]) as { id: string; models?: Array<{ model: string; role?: string }> };
+  if (!Array.isArray(entry.models) || entry.models.length === 0) return;
+  const registered = new Set<string>();
+  for (const m of entry.models) {
+    if (typeof m?.model !== 'string') continue;
+    registered.add(m.model);
+    if (!m.model.includes(':')) {
+      const fam = familyOf(m.model);
+      if (fam) registered.add(fam + ':' + m.model);
+      if (fam === 'google') registered.add('gemini:' + m.model);
+    }
+  }
+  const missing = voters.map(v => v.model).filter(m => !registered.has(m));
+  if (missing.length > 0) {
+    throw new Error('panel seats voter(s) not listed in preregistration registry ' + entry.id + ': ' + missing.join(', ') + '; amend docs/benchmarks/preregistrations.d/ before running');
+  }
+}
+
+interface ExternalVoteEntry {
+  prompt_sha256: string;
+  source_fingerprint: string | null;
+  text: string | null;
+  error: string | null;
+}
+
+export interface LoadedExternalVotes {
+  voter: Voter;
+  sha256: string;
+  models: string[];
+  verifyCoverage: (items: readonly PanelItem[], sourceFingerprint: string, requireSourceFingerprint: boolean) => void;
+}
+
+/**
+ * Loads external votes JSONL ({id, model, prompt_sha256, source_fingerprint?, label, reason} | {..., text} | {..., error})
+ * for non-API seated backup voters. Rejects duplicate (model, id) rows, pins every vote to its exact prompt_sha256
+ * (and source_fingerprint when present or required on paid runs), and verifies complete coverage before any paid API call.
+ */
+export function loadExternalVoter(path: string, expectedModels: readonly string[]): LoadedExternalVotes {
   if (!existsSync(path)) throw new Error('--external-votes file does not exist: ' + path);
+  const raw = readFileSync(path, 'utf8');
+  const fileSha = createHash('sha256').update(raw).digest('hex');
   const allowed = new Set(expectedModels);
-  const byModelItem = new Map<string, string>();
-  const lines = readFileSync(path, 'utf8').split('\n').filter(l => l.trim());
+  const byModelItem = new Map<string, ExternalVoteEntry>();
+  const lines = raw.split('\n').filter(l => l.trim());
   for (let i = 0; i < lines.length; i++) {
     let row: Record<string, unknown>;
     try { row = JSON.parse(lines[i]!) as Record<string, unknown>; } catch {
@@ -270,16 +366,53 @@ export function loadExternalVoter(path: string, expectedModels: readonly string[
     const model = typeof row.model === 'string' ? row.model : null;
     if (!id || !model) throw new Error('--external-votes line ' + (i + 1) + ' requires string id and model');
     if (!allowed.has(model)) continue;
-    const text = typeof row.text === 'string'
-      ? row.text
-      : (typeof row.label === 'string' && typeof row.reason === 'string' ? JSON.stringify({ label: row.label, reason: row.reason }) : '');
-    byModelItem.set(model + '\0' + id, text);
+    const key = model + '\0' + id;
+    if (byModelItem.has(key)) throw new Error('--external-votes line ' + (i + 1) + ' duplicates (' + model + ', ' + id + ')');
+    const promptSha = typeof row.prompt_sha256 === 'string' ? row.prompt_sha256 : null;
+    if (!promptSha || !SHA256_HEX.test(promptSha)) {
+      throw new Error('--external-votes line ' + (i + 1) + ' requires 64-hex prompt_sha256 matching prompts.local.jsonl');
+    }
+    const sourceFp = typeof row.source_fingerprint === 'string' ? row.source_fingerprint : null;
+    if (sourceFp !== null && !SHA256_HEX.test(sourceFp)) {
+      throw new Error('--external-votes line ' + (i + 1) + ' has invalid source_fingerprint');
+    }
+    const err = typeof row.error === 'string' && row.error.length > 0 ? row.error : null;
+    const text = err !== null
+      ? null
+      : typeof row.text === 'string'
+        ? row.text
+        : (typeof row.label === 'string' && typeof row.reason === 'string' ? JSON.stringify({ label: row.label, reason: row.reason }) : '');
+    byModelItem.set(key, { prompt_sha256: promptSha, source_fingerprint: sourceFp, text, error: err });
   }
-  return async (member: PanelMember, _prompt: string, item: PanelItem): Promise<string> => {
-    const text = byModelItem.get(member.model + '\0' + item.id);
-    if (text === undefined) throw new Error('no external vote for ' + member.model + ' on item ' + item.id);
-    return text;
+  const verifyCoverage = (items: readonly PanelItem[], sourceFingerprint: string, requireSourceFingerprint: boolean): void => {
+    for (const model of expectedModels) {
+      for (const item of items) {
+        const entry = byModelItem.get(model + '\0' + item.id);
+        if (!entry) throw new Error('--external-votes is missing vote for ' + model + ' on item ' + item.id);
+        const wantPromptSha = createHash('sha256').update(panelPrompt(TASK, item)).digest('hex');
+        if (entry.prompt_sha256 !== wantPromptSha) {
+          throw new Error('--external-votes prompt_sha256 mismatch for ' + model + ' on item ' + item.id + ' (stale or mismatched prompts.local.jsonl)');
+        }
+        if (requireSourceFingerprint && entry.source_fingerprint === null) {
+          throw new Error('--external-votes line for ' + model + ' on item ' + item.id + ' must include source_fingerprint on paid runs');
+        }
+        if (entry.source_fingerprint !== null && entry.source_fingerprint !== sourceFingerprint) {
+          throw new Error('--external-votes source_fingerprint mismatch for ' + model + ' on item ' + item.id);
+        }
+      }
+    }
   };
+  const voter: Voter = async (member: PanelMember, prompt: string, item: PanelItem): Promise<string> => {
+    const entry = byModelItem.get(member.model + '\0' + item.id);
+    if (!entry) throw new Error('no external vote for ' + member.model + ' on item ' + item.id);
+    const wantPromptSha = createHash('sha256').update(prompt).digest('hex');
+    if (entry.prompt_sha256 !== wantPromptSha) {
+      throw new Error('external vote prompt_sha256 mismatch for ' + member.model + ' on item ' + item.id);
+    }
+    if (entry.error !== null) throw new Error('external voter failed: ' + entry.error);
+    return entry.text ?? '';
+  };
+  return { voter, sha256: fileSha, models: [...expectedModels], verifyCoverage };
 }
 
 /** Summed numeric usage fields per voter, from the vote log. */
@@ -310,7 +443,7 @@ export async function main(argv: string[]) {
   if ((cmd !== 'label' && cmd !== 'items') || dirs.length === 0 || !out) {
     throw new Error('usage: panel-check.ts (items|label) --run <run dir> [--run <dir2>] --out <dir> ...');
   }
-  const panelJudge = flag(argv, '--judge') ?? PANEL_JUDGE;
+  const panelJudge = validatePanelJudge(flag(argv, '--judge') ?? PANEL_JUDGE);
   const rawModels = flag(argv, '--models');
   const selectedModels = rawModels === undefined
     ? [...MODELS]
@@ -323,10 +456,12 @@ export async function main(argv: string[]) {
   }
   const perModelRaw = flag(argv, '--per-model');
   const totalRaw = flag(argv, '--total');
-  const excludeFamilies = flags(argv, '--exclude-family')
-    .flatMap(v => v.split(','))
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
+  const excludeFamilies = validateExcludeFamilies(
+    flags(argv, '--exclude-family')
+      .flatMap(v => v.split(','))
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
   const minFamiliesRaw = flag(argv, '--min-families');
   const minFamilies = minFamiliesRaw !== undefined ? Number(minFamiliesRaw) : undefined;
   const panelOptions: PanelForOptions = {
@@ -336,14 +471,13 @@ export async function main(argv: string[]) {
   const voters = panelFor(panelJudge, 'family', panelOptions);
   const externalVoters = voters.filter(m => !API_FAMILIES.has(m.family));
   const apiVoters = voters.filter(m => API_FAMILIES.has(m.family));
-  const preregistration = flag(argv, '--preregistration') ?? PREREGISTRATION;
+  const preregistrationArg = flag(argv, '--preregistration');
+  const preregistration = preregistrationArg ?? PREREGISTRATION;
   const scorecards = flags(argv, '--scorecard');
   if (scorecards.length > 0 && scorecards.length !== dirs.length) {
     throw new Error('--scorecard count (' + scorecards.length + ') must match --run count (' + dirs.length + ')');
   }
 
-  mkdirSync(out, { recursive: true, mode: 0o700 });
-  chmodSync(out, 0o700);
   const drawOpts: DrawOptions = {
     ...(flag(argv, '--judge') !== undefined ? { judge: panelJudge } : {}),
     models: selectedModels,
@@ -353,9 +487,28 @@ export async function main(argv: string[]) {
   const drawn = drawItems(dirs, drawOpts);
   const sourceFingerprint = fingerprintSourceRuns(dirs);
 
+  const verifyAllScorecards = (): Array<{ ref: string; sha256: string }> => {
+    const verified: Array<{ ref: string; sha256: string }> = [];
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i]!;
+      const scPath = scorecards[i] ? resolve(scorecards[i]!) : join(ROOT, COUNTED_SCORECARD);
+      const sub = drawn.byRunDir[d]!;
+      verified.push(verifyCountedPhase2Run(d, sub, scPath, selectedModels, dirs.length > 1));
+    }
+    return verified;
+  };
+
   if (cmd === 'items') {
+    if (preregistrationArg !== undefined) verifyRegisteredVoters(preregistration, voters);
+    const verifiedScorecards = scorecards.length > 0 ? verifyAllScorecards() : [];
+    mkdirSync(out, { recursive: true, mode: 0o700 });
+    chmodSync(out, 0o700);
     local(join(out, 'items.local.json'), drawn.items);
-    const promptsBody = drawn.items.map(item => JSON.stringify({ id: item.id, prompt: panelPrompt(TASK, item) })).join('\n') + '\n';
+    const promptsBody = drawn.items.map(item => {
+      const prompt = panelPrompt(TASK, item);
+      const prompt_sha256 = createHash('sha256').update(prompt).digest('hex');
+      return JSON.stringify({ id: item.id, source_fingerprint: sourceFingerprint, prompt_sha256, prompt });
+    }).join('\n') + '\n';
     writeFileSync(join(out, 'prompts.local.jsonl'), promptsBody, { mode: 0o600 });
     const promptsSha = createHash('sha256').update(promptsBody).digest('hex');
     console.log(JSON.stringify({
@@ -367,6 +520,7 @@ export async function main(argv: string[]) {
       external_voters: externalVoters.map(m => m.model),
       ...(excludeFamilies.length ? { exclude_families: excludeFamilies } : {}),
       ...(minFamilies !== undefined ? { min_families: minFamilies } : {}),
+      ...(verifiedScorecards.length ? { scorecards: verifiedScorecards } : {}),
       seed: SEED,
       eligible: drawn.eligible,
       items: drawn.items.length,
@@ -376,15 +530,18 @@ export async function main(argv: string[]) {
     return;
   }
 
+  mkdirSync(out, { recursive: true, mode: 0o700 });
+  chmodSync(out, 0o700);
   const extVotesPath = flag(argv, '--external-votes');
   if (externalVoters.length > 0 && !extVotesPath) {
     throw new Error('panel seats non-API backup voter(s) (' + externalVoters.map(m => m.model).join(', ') + '); pass --external-votes <jsonl> generated from items/prompts.local.jsonl');
   }
-  const extVoter = externalVoters.length > 0 ? loadExternalVoter(extVotesPath!, externalVoters.map(m => m.model)) : null;
+  const extLoaded = externalVoters.length > 0 ? loadExternalVoter(extVotesPath!, externalVoters.map(m => m.model)) : null;
   const externalSet = new Set(externalVoters.map(m => m.model));
 
   const pilot = flag(argv, '--pilot');
   const items = pilot === undefined ? drawn.items : pilotItems(drawn.items, Number(pilot));
+  let verifiedScorecards: Array<{ ref: string; sha256: string }> = [];
   await labelRun(argv, out, {
     what: 'live recall panel-check label',
     runner: 'r131-live-recall-panel',
@@ -395,17 +552,14 @@ export async function main(argv: string[]) {
     voters,
     externalVoters,
     verifySource: ({ upstream }) => {
+      if (extLoaded) extLoaded.verifyCoverage(items, sourceFingerprint, upstream === null);
       if (upstream !== null) return;
-      for (let i = 0; i < dirs.length; i++) {
-        const d = dirs[i]!;
-        const scPath = scorecards[i] ? resolve(scorecards[i]!) : join(ROOT, COUNTED_SCORECARD);
-        const sub = drawn.byRunDir[d]!;
-        verifyCountedPhase2Run(d, sub, scPath, sub.models.length ? sub.models : selectedModels);
-      }
+      verifyRegisteredVoters(preregistration, voters);
+      verifiedScorecards = verifyAllScorecards();
     },
   }, async r => {
     local(join(out, 'items' + r.suffix + '.local.json'), drawn.items);
-    const combinedVoter: Voter = (member, prompt, item) => (externalSet.has(member.model) ? extVoter!(member, prompt, item) : r.voter(member, prompt, item));
+    const combinedVoter: Voter = (member, prompt, item) => (externalSet.has(member.model) ? extLoaded!.voter(member, prompt, item) : r.voter(member, prompt, item));
     const panel = await labelWithPanel({ judge: panelJudge, task: TASK, items, voter: combinedVoter, seed: SEED, panelOptions });
     if (r.exhausted()) {
       console.error('paused at the ledger cap (' + r.ledgerPath + '): no report written; extend the cap or open a budget within what the ledger has left, and rerun');
@@ -414,8 +568,11 @@ export async function main(argv: string[]) {
     }
     const status = ledgerStatus({ ledgerPath: r.ledgerPath, runId: r.runId });
     const failedVotes = Object.fromEntries(panel.voters.map(m => [m.model, panel.labels.filter(l => l.votes.find(v => v.model === m.model)?.label == null).length]));
+    const voterSources = Object.fromEntries(panel.voters.map(m => [m.model, externalSet.has(m.model) ? 'external' : 'api']));
     const base = {
-      preregistration, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: panelJudge, voters: panel.voters.map(m => m.model),
+      preregistration, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: panelJudge, voters: panel.voters.map(m => m.model), voter_sources: voterSources,
+      ...(extLoaded ? { external_votes: { sha256: extLoaded.sha256, models: extLoaded.models } } : {}),
+      ...(verifiedScorecards.length ? { scorecards: verifiedScorecards } : {}),
       ...(excludeFamilies.length ? { exclude_families: excludeFamilies } : {}),
       ...(minFamilies !== undefined ? { min_families: minFamilies } : {}),
       seed: SEED, eligible: drawn.eligible, items: items.length, failed_votes: failedVotes, votes_sent_this_run: r.sent(),

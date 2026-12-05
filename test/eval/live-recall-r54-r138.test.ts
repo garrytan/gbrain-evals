@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,7 @@ import { redactScorecardFiles, redactTaskMarkdown, redactTaskScorecard } from '.
 import { episodeKey, judgeEpisode, type AnswerRecord, type JudgeRecord, type Task } from '../../eval/runner/live-recall/task-arms.ts';
 import { judgeFor, normalizeModelId, secondJudgeFor, SUPPORTED_JUDGES, SUPPORTED_MODELS } from '../../eval/runner/live-recall/task-judge.ts';
 import { buildTaskScorecard, renderTaskMarkdown, validateTaskScorecard } from '../../eval/runner/live-recall/task-scorecard.ts';
-import { main as tasksMain } from '../../eval/runner/live-recall/tasks.ts';
+import { FIXTURE_TASKS, harnessDigest, main as tasksMain, readJudgeCheck, runTaskSet } from '../../eval/runner/live-recall/tasks.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'lr-r54-r138-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -178,8 +179,63 @@ describe('live-recall R54 readers and R138 cross-family judges (GST-5195)', () =
     expect((caught as LiveRecallAbort).detail).toBe('brain schema 348, loaded gbrain expects 296');
   });
 
-  test('tasks CLI rejects invalid --judge-profile with exit 2', async () => {
+  test('tasks CLI rejects invalid --judge-profile, legacy judge-check on r138, legacy --r138-panel-check, and validates estimate --judge-profile', async () => {
     const code = await tasksMain(['run', '--fixture', '--judge-profile', 'bogus', '--budget-usd', '1', '--budget-ledger', join(tmp, 'b.db')]);
     expect(code).toBe(2);
+
+    const fakeTasks = '{"id":"t1"}\n';
+    const jcPath = join(tmp, 'legacy-jc.json');
+    writeFileSync(jcPath, JSON.stringify({
+      schema: 'live-recall-judge-check/v1',
+      tasks_sha256: createHash('sha256').update(fakeTasks).digest('hex'),
+      complete: true,
+      passed: true,
+      stop: null,
+      n_tasks_checked: 20,
+      judges: { 'gpt-6-astra': { correct: { n_labelled: 120 }, correct_grounded: { n_labelled: 120 } } },
+      run: { harness_digest: harnessDigest(), control: false, judge_profile: 'legacy', models: ['claude-opus-5-5'], arms: ['A', 'B'] },
+    }));
+    expect(() => readJudgeCheck(jcPath, fakeTasks, null, { models: ['claude-opus-5-5'], arms: ['A', 'B'], judgeProfile: 'legacy' })).not.toThrow();
+    expect(() => readJudgeCheck(jcPath, fakeTasks, null, { models: ['claude-opus-5-5'], arms: ['A', 'B'], judgeProfile: 'r138' })).toThrow(/certified profile legacy, expected r138/);
+
+    const jcOldPath = join(tmp, 'old-jc.json');
+    writeFileSync(jcOldPath, JSON.stringify({
+      schema: 'live-recall-judge-check/v1',
+      tasks_sha256: createHash('sha256').update(fakeTasks).digest('hex'),
+      complete: true,
+      passed: true,
+      stop: null,
+      n_tasks_checked: 20,
+      judges: { 'gpt-6-astra': { correct: { n_labelled: 120 }, correct_grounded: { n_labelled: 120 } } },
+      run: { harness_digest: harnessDigest(), control: false, models: ['claude-opus-5-5'], arms: ['A', 'B'] },
+    }));
+    expect(() => readJudgeCheck(jcOldPath, fakeTasks, null, { models: ['claude-opus-5-5'], arms: ['A', 'B'], judgeProfile: 'r138' })).toThrow(/missing counted judge.*gpt-6\.2-astra/);
+
+    const freezePath = join(tmp, 'freeze.json');
+    const tasksPath = join(tmp, 'tasks.jsonl');
+    const fixtureSrc = readFileSync(FIXTURE_TASKS, 'utf8');
+    writeFileSync(tasksPath, fixtureSrc);
+    writeFileSync(freezePath, JSON.stringify({ schema: 'live-recall-task-freeze/v1', tasks_sha256: createHash('sha256').update(fixtureSrc).digest('hex'), kept_lines: [1] }));
+    let r138Err: unknown = null;
+    try {
+      await runTaskSet({
+        out: join(tmp, 'legacy-r138-reject'),
+        gut: { root: '.', version: '0.60.806.0', overlay: null },
+        fixture: false, tasksPath, freezePath, databaseUrlEnv: 'LIVE_RECALL_DATABASE_URL',
+        forms: ['paraphrase'], arms: ['A', 'B'], models: ['claude-opus-5-5'],
+        limit: 1, concurrency: 1, resume: false, windowNote: 'note-1',
+        paid: null as any,
+        judgeProfile: 'legacy',
+        r138PanelCheck: 'note-1',
+      }, () => {});
+    } catch (e) { r138Err = e; }
+    expect(r138Err).toBeInstanceOf(LiveRecallAbort);
+    expect((r138Err as LiveRecallAbort).code).toBe('LR_JUDGE_CHECK');
+    expect((r138Err as LiveRecallAbort).detail).toContain('--r138-panel-check requires --judge-profile r138');
+
+    const legacyEst = await tasksMain(['estimate', '--fixture', '--freeze', freezePath, '--smoke', join(tmp, 'missing-smoke')]);
+    expect(legacyEst).toBe(2);
+    const badProfileEst = await tasksMain(['estimate', '--fixture', '--freeze', freezePath, '--smoke', join(tmp, 'missing-smoke'), '--judge-profile', 'nope']);
+    expect(badProfileEst).toBe(2);
   });
 });
