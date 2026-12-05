@@ -1,0 +1,1 @@
+- Live recall grep export now paginates `pages` with a `p.id` primary-key cursor (`p.id > $2::bigint ORDER BY p.id ASC LIMIT $3`) instead of `COLLATE "C"` slug sorting, and sorts per-file `(relPath, sha256, bytes)` entries in UTF-8/C byte order in JavaScript before computing `export_sha256` (GST-5211).

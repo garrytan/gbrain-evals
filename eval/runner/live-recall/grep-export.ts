@@ -312,6 +312,35 @@ function registerExportPath(relPath: string, exportedFiles: Set<string>, exporte
   exportedFiles.add(relPath);
 }
 
+export interface ExportHashEntry {
+  relPath: string;
+  sha256: string;
+  bytes: number;
+}
+
+export function compareUtf8Bytes(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+export function computeExportDigest(entries: readonly ExportHashEntry[]): string {
+  const sorted = entries
+    .map(entry => ({
+      relPathBytes: Buffer.from(entry.relPath, 'utf8'),
+      sha256: entry.sha256,
+      bytes: entry.bytes,
+    }))
+    .sort((a, b) =>
+      Buffer.compare(a.relPathBytes, b.relPathBytes) ||
+      a.bytes - b.bytes ||
+      (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0),
+    );
+  const hash = createHash('sha256');
+  for (const entry of sorted) {
+    hash.update(entry.relPathBytes).update('\0' + entry.bytes + '\0' + entry.sha256 + '\0');
+  }
+  return hash.digest('hex');
+}
+
 export interface DiskSpaceInfo {
   usedBytes: number;
   usableBytes: number;
@@ -749,7 +778,7 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
     }
   };
 
-  const hash = createHash('sha256');
+  const hashEntries: ExportHashEntry[] = [];
   const exportedFiles = new Set<string>();
   const exportedDirs = new Set<string>();
   let fileCount = 0;
@@ -822,13 +851,13 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
         eligClause +
         ') AND (' +
         rederiveClause +
-        ') AND (p.slug COLLATE "C", p.id) > ($2::text COLLATE "C", $3::bigint) ORDER BY p.slug COLLATE "C" ASC, p.id ASC LIMIT $4';
+        ') AND p.id > $2::bigint ORDER BY p.id ASC LIMIT $3';
 
-      let lastSlug = '';
       let lastId = '0';
+      let lastIdBig = 0n;
 
       while (true) {
-        const rows = (await tx.executeRaw(batchSql, [sourceId, lastSlug, lastId, batchSize])) as PageRow[];
+        const rows = (await tx.executeRaw(batchSql, [sourceId, lastId, batchSize])) as PageRow[];
         if (rows.length === 0) break;
 
         const batchIds = rows.map(r => String(r.id));
@@ -841,8 +870,19 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
           : null;
 
         for (const row of rows) {
-          lastSlug = String(row.slug);
-          lastId = String(row.id);
+          const rowId = String(row.id);
+          const slug = String(row.slug);
+          let rowIdBig: bigint;
+          try {
+            rowIdBig = BigInt(rowId);
+          } catch {
+            throw new LiveRecallAbort('LR_SCHEMA_MISMATCH', 'pages.id returned non-integer value: ' + rowId);
+          }
+          if (rowIdBig <= lastIdBig) {
+            throw new LiveRecallAbort('LR_SCHEMA_MISMATCH', 'pages.id cursor did not advance past ' + lastId + ' (got ' + rowId + ')');
+          }
+          lastId = rowId;
+          lastIdBig = rowIdBig;
           const frontmatter = (row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter : {}) as Record<string, unknown>;
 
           // Belt-and-suspenders JS visibility and trust-floor check matching gbrain's unbound remote caller.
@@ -862,7 +902,7 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
             }
           }
 
-          const relPath = slugToRelativeMdPath(lastSlug);
+          const relPath = slugToRelativeMdPath(slug);
           registerExportPath(relPath, exportedFiles, exportedDirs);
 
           let compiledTruth = String(row.compiled_truth ?? '');
@@ -894,7 +934,7 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
           const overlay = await runUnbound(() =>
             fenceOverlay.loadFenceChunkOverlay(
               tx,
-              { sourceId: row.source_id, slug: lastSlug, compiled_truth: compiledTruth, timeline },
+              { sourceId: row.source_id, slug, compiled_truth: compiledTruth, timeline },
               { hideHeld: true },
             ),
           );
@@ -920,10 +960,10 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
           compiledTruth = projectedTruth;
           timeline = projectedTimeline;
 
-          const tags = tagsById.get(lastId) ?? [];
+          const tags = tagsById.get(rowId) ?? [];
           const rawMarkdown = typeof markdownMod.serializeMarkdown === 'function'
-            ? markdownMod.serializeMarkdown({ ...frontmatter, slug: lastSlug }, compiledTruth, timeline, { type: row.type || 'note', title: row.title || lastSlug, tags })
-            : renderFallbackMarkdown(frontmatter, compiledTruth, timeline, { slug: lastSlug, type: row.type || 'note', title: row.title || lastSlug, tags });
+            ? markdownMod.serializeMarkdown({ ...frontmatter, slug }, compiledTruth, timeline, { type: row.type || 'note', title: row.title || slug, tags })
+            : renderFallbackMarkdown(frontmatter, compiledTruth, timeline, { slug, type: row.type || 'note', title: row.title || slug, tags });
 
           // Idempotent backstop covering frontmatter/title private-key spans as well.
           const credSafeMarkdown = credentialProj.credentialSafeProjection(rawMarkdown);
@@ -952,7 +992,11 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
             bytesSinceDiskCheck += buf.length;
           }
 
-          hash.update(relPath + '\0' + buf.length + '\0').update(buf).update('\0');
+          hashEntries.push({
+            relPath,
+            sha256: createHash('sha256').update(buf).digest('hex'),
+            bytes: buf.length,
+          });
           fileCount++;
           totalBytes += buf.length;
           opts.onAfterFile?.(fileCount, totalBytes);
@@ -972,7 +1016,7 @@ export async function exportRemoteAccessiblePages(opts: ExportPagesOptions): Pro
 
   const finalProjectedPct = dryRun ? projectedDiskPct(diskInfo, totalBytes) : diskInfo.usedPct;
   return {
-    export_sha256: hash.digest('hex'),
+    export_sha256: computeExportDigest(hashEntries),
     export_file_count: fileCount,
     export_bytes: totalBytes,
     redacted_url_count: redactedUrlCount,
