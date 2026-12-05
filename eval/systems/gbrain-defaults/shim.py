@@ -550,6 +550,7 @@ class GbrainDefaultsAdapter(Adapter):
         self.lock = threading.RLock()
         self.active: str | None = self.read_active_mark()
         self.mcp: McpStdio | None = None
+        self.mcp_lean_meta: bool = False
         self.serve_session: dict[str, Any] | None = None
         self.reference: dict[str, Any] | None = None
         self.reference_error: str | None = None
@@ -802,19 +803,32 @@ class GbrainDefaultsAdapter(Adapter):
         return mcp
 
     @staticmethod
-    def list_tools(mcp: McpStdio) -> list[str]:
-        names, cursor = [], None
+    def list_tool_defs(mcp: McpStdio) -> list[dict[str, Any]]:
+        defs: list[dict[str, Any]] = []
+        cursor = None
         while True:
             page = mcp.request("tools/list", {"cursor": cursor} if cursor else {})
-            names += [t["name"] for t in page.get("tools") or []]
+            defs += [t for t in page.get("tools") or [] if isinstance(t, dict) and "name" in t]
             cursor = page.get("nextCursor")
             if not cursor:
-                return names
+                return defs
+
+    @classmethod
+    def list_tools(cls, mcp: McpStdio) -> list[str]:
+        return [t["name"] for t in cls.list_tool_defs(mcp)]
+
+    @staticmethod
+    def supports_lean_meta(tool_defs: list[dict[str, Any]]) -> bool:
+        return any(
+            t.get("name") == "query" and "include_meta" in ((t.get("inputSchema") or {}).get("properties") or {})
+            for t in tool_defs
+        )
 
     def stop_serve(self) -> None:
         if self.mcp is not None:
             self.mcp.close()
             self.mcp = None
+            self.mcp_lean_meta = False
             self.serve_session = None
 
     def start_serve(self) -> None:
@@ -826,13 +840,15 @@ class GbrainDefaultsAdapter(Adapter):
         surface = ["--surface", "full" if FULL_SURFACE or F6 else "starter"]
         t0 = time.perf_counter()
         mcp = self.start_mcp(surface)
-        tools = self.list_tools(mcp)
+        tool_defs = self.list_tool_defs(mcp)
+        tools = [t["name"] for t in tool_defs]
         needed = STARTER_CALLS + (FULL_SURFACE_CALLS if FULL_SURFACE else ()) + (F6_CALLS if F6 else ())
         missing = [op for op in needed if op not in tools]
         if missing:
             mcp.close(5)
             raise ShimError("product_error", f"gbrain serve {' '.join(surface)} does not list {missing}")
         self.mcp = mcp
+        self.mcp_lean_meta = self.supports_lean_meta(tool_defs)
         self.serve_session = {"id": uuid.uuid4().hex[:12], "surface": surface[1], "started_at": now_iso(), "start_ms": round((time.perf_counter() - t0) * 1000, 1),
                               "tools_sha256": sha256_text(canonical(sorted(tools))), "resolved_sha256": ref["resolved_sha256"]}
 
@@ -885,8 +901,11 @@ class GbrainDefaultsAdapter(Adapter):
             raise ShimError("invalid_request", "the shim never sends token_budget: it switches gbrain's query to chunk delivery", 400)
         assert self.mcp is not None
         self.called_ops.add(name)
+        params: dict[str, Any] = {"name": name, "arguments": args}
+        if getattr(self, "mcp_lean_meta", False):
+            params["_meta"] = dict(MCP_REQUEST_META)
         t0 = time.perf_counter()
-        result = self.mcp.request("tools/call", {"name": name, "arguments": args, "_meta": MCP_REQUEST_META}, timeout_s=timeout_s)
+        result = self.mcp.request("tools/call", params, timeout_s=timeout_s)
         ms = round((time.perf_counter() - t0) * 1000, 3)
         body, meta, notices = tool_payload(result)
         return body, meta, notices, ms
