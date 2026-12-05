@@ -91,6 +91,7 @@ BUN_IMAGE = os.environ.get("GBRAIN_BUN_IMAGE", "")
 CALL_TIMEOUT_S = float(os.environ.get("GBRAIN_CALL_TIMEOUT_S", "900"))
 WRITE_POLL_LIMIT_S = float(os.environ.get("GBRAIN_WRITE_POLL_S", "600"))
 REQUEST_NS = uuid.UUID("6f1c3d4e-5a2b-4c8d-9e0f-1a2b3c4d5e6f")
+MCP_REQUEST_META: dict[str, Any] = {"include_meta": True, "hot_memory": "off"}
 
 # The ops this shim calls. Every one must appear in the starter surface's tools/list (checked at every install and
 # at every serve start); `think` is called only on the labeled full surface.
@@ -885,7 +886,7 @@ class GbrainDefaultsAdapter(Adapter):
         assert self.mcp is not None
         self.called_ops.add(name)
         t0 = time.perf_counter()
-        result = self.mcp.request("tools/call", {"name": name, "arguments": args}, timeout_s=timeout_s)
+        result = self.mcp.request("tools/call", {"name": name, "arguments": args, "_meta": MCP_REQUEST_META}, timeout_s=timeout_s)
         ms = round((time.perf_counter() - t0) * 1000, 3)
         body, meta, notices = tool_payload(result)
         return body, meta, notices, ms

@@ -442,3 +442,31 @@ describe('POST /trigger', () => {
     expect(o.other).toEqual([]);
   });
 });
+
+describe('MCP request metadata opt-in (#10989)', () => {
+  test('call() sends _meta { include_meta: true, hot_memory: "off" } so gbrain v0.60.801+ returns full _meta.retrieval without hot-memory side effects', () => {
+    const code = [
+      'import importlib.util, json, types',
+      `spec = importlib.util.spec_from_file_location("gbrain_defaults_shim", ${JSON.stringify(`${ROOT}/${BUNDLE}/shim.py`)})`,
+      'shim = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(shim)',
+      'seen = []',
+      'def request(method, params, timeout_s=60):',
+      '    seen.append({"method": method, "params": params, "timeout_s": timeout_s})',
+      '    return {"content": [{"type": "text", "text": "[]"}], "_meta": {"retrieval": {"returned_count": 0, "vector_enabled": True}}}',
+      'stub = types.SimpleNamespace(mcp=types.SimpleNamespace(request=request), called_ops=set())',
+      'body, meta, notices, _ms = shim.GbrainDefaultsAdapter.call(stub, "query", {"query": "hi"})',
+      'print(json.dumps({"seen": seen, "body": body, "meta": meta, "called": sorted(stub.called_ops)}))',
+    ].join('\n');
+    const r = Bun.spawnSync(['python3', '-c', code], { cwd: ROOT });
+    if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    const o = JSON.parse(r.stdout.toString());
+    expect(o.called).toEqual(['query']);
+    expect(o.seen).toEqual([{
+      method: 'tools/call',
+      params: { name: 'query', arguments: { query: 'hi' }, _meta: { include_meta: true, hot_memory: 'off' } },
+      timeout_s: 900,
+    }]);
+    expect(o.meta).toEqual({ retrieval: { returned_count: 0, vector_enabled: true } });
+  });
+});

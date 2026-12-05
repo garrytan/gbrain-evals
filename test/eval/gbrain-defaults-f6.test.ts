@@ -236,7 +236,7 @@ g = Fake(results=[mcp_result([${J(factRow)}]), mcp_result({"facts": []})])
 b = g.f6_retrieve("ns-a", "q?", policy("query", {"limit": 50}, overlay(query_facts_block=True)))
 result = {"a": a["items"][0], "recall": f.mcp_calls[1], "indexed": f.st["fact_index"]["4"]["slug"], "b": b["items"][0], "unresolved": b["raw"]["fact_rows_unresolved"]}`).ok;
     expect(r.a).toMatchObject({ source_ids: ['src-1'], provenance_status: 'exact' });
-    expect(r.recall).toEqual({ name: 'recall', arguments: { grep: 'alice-example moves to city-a', limit: 100, include_expired: true } });
+    expect(r.recall).toEqual({ name: 'recall', arguments: { grep: 'alice-example moves to city-a', limit: 100, include_expired: true }, _meta: { include_meta: true, hot_memory: 'off' } });
     expect(r.indexed).toBe('conversations/2026-04-10/src-1');
     expect(r.b).toMatchObject({ source_ids: [], provenance_status: 'unavailable' });
     expect(r.unresolved).toBe(1);
