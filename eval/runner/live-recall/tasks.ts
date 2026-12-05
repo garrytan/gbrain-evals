@@ -1084,8 +1084,9 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void, sha
           if (stopped()) return;
           a = await runEpisode(ctx, task, form, arm, model, (a?.attempt ?? 0) + 1);
           await assertPrivate(o.gut, brain.engine, brain.reader);
+          if (a.status === 'timed_out') store.write(a);
           if (a.status === 'degraded' || a.stages.includes(KEYWORD_TIMEOUT_STAGE)) await preflight(brain.reader).catch(e => { ctx.capCheck(); throw e; });
-          store.write(a);
+          if (a.status !== 'timed_out') store.write(a);
         }
         if (a.status !== 'answered') return;
         const judged = (r: JudgeRecord) => { store.write(r); checkTruncation(store.calls, TRUNCATION_FLOOR, waived); };

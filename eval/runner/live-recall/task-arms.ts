@@ -57,7 +57,7 @@ export function parseDegradedStages(meta: unknown, options?: { countKeywordTimeo
   if (meta === null || meta === undefined) return { stages: [], malformed: false };
   if (typeof meta !== 'object' || Array.isArray(meta)) return { stages: [], malformed: true };
   const raw = (meta as { degraded?: unknown }).degraded;
-  if (raw === undefined || raw === null) return { stages: [], malformed: false };
+  if (raw === undefined) return { stages: [], malformed: false };
   if (!Array.isArray(raw)) return { stages: [], malformed: true };
   const countTimeouts = options?.countKeywordTimeouts === true;
   const stages: string[] = [];
@@ -231,7 +231,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
     const text = (r.content ?? []).filter(c => c.type === 'text').map(c => c.text ?? '').join('\n');
     const isError = r.isError === true;
     const parsed = parseMeta(meta, callOpts);
-    return { text: isError ? 'Error: ' + text : text, isError, degraded: parsed.stages, metaMissing: name !== 'get_page' && !isError && (meta === null || parsed.malformed), aiRefused: refused };
+    return { text: isError ? 'Error: ' + text : text, isError, degraded: parsed.stages, metaMissing: name !== 'get_page' && !isError && (meta == null || parsed.malformed), aiRefused: refused };
   };
   const page = async (slug: string) => {
     const r = await call('get_page', { slug });
@@ -276,7 +276,7 @@ export async function openReader(gut: GbrainUnderTest, engine: any, rerankerEnab
       if (capped()) throw new HarnessError('the budget guard refused a provider call inside gbrain');
       const parsed = parseMeta(meta, callOpts);
       const degraded = parsed.stages;
-      const metaMissing = meta === null || parsed.malformed;
+      const metaMissing = meta == null || parsed.malformed;
       if (rerankerEnabled && results.length > 0 && !results.some(x => typeof x.rerank_score === 'number') && !degraded.some(s => RERANK_FAILURE_STAGES.has(s))) degraded.push('rerank_passthrough');
       return { slugs: uniqueInOrder(results.map(x => String(x.slug))).slice(0, PASTE_PAGES), degraded, metaMissing, aiRefused: refused };
     },

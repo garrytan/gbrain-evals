@@ -433,17 +433,23 @@ const countBy = (xs: string[]) => xs.reduce<Record<string, number>>((m, x) => { 
 function aggregateDegradedStages(answers: Iterable<AnswerRecord>): Record<string, number> {
   const out: Record<string, number> = {};
   let keywordTimeoutEpisodes = 0;
+  let keywordTimeoutCallsMissing = false;
   for (const r of answers) {
-    const counts = r.stage_counts && typeof r.stage_counts === 'object' && Object.keys(r.stage_counts).length > 0
-      ? r.stage_counts
-      : countBy(r.stages);
+    const hasStageCounts = !!(r.stage_counts && typeof r.stage_counts === 'object' && Object.keys(r.stage_counts).length > 0);
+    const counts = hasStageCounts ? r.stage_counts! : countBy(r.stages);
+    const kwCount = hasStageCounts ? r.stage_counts![KEYWORD_TIMEOUT_STAGE] : undefined;
+    const hasKwCallCount = typeof kwCount === 'number' && Number.isFinite(kwCount) && kwCount > 0;
+    if (hasKwCallCount || r.stages.includes(KEYWORD_TIMEOUT_STAGE)) {
+      keywordTimeoutEpisodes++;
+      if (!hasKwCallCount) keywordTimeoutCallsMissing = true;
+    }
     for (const [k, n] of Object.entries(counts)) {
       if (/^[a-z_]+$/.test(k) && typeof n === 'number' && Number.isFinite(n) && n > 0) {
         out[k] = (out[k] ?? 0) + n;
       }
     }
-    if ((counts[KEYWORD_TIMEOUT_STAGE] ?? 0) > 0) keywordTimeoutEpisodes++;
   }
+  if (keywordTimeoutCallsMissing) delete out[KEYWORD_TIMEOUT_STAGE];
   if (keywordTimeoutEpisodes > 0) out.keyword_arm_timeout_episodes = keywordTimeoutEpisodes;
   return out;
 }
@@ -606,7 +612,7 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
     : s.custody.export_deleted !== undefined && s.custody.export_deleted !== null
       ? '; grep export deleted ' + s.custody.export_deleted
       : '';
-  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && KEYWORD_TIMEOUT_STAGE in s.custody.degraded_stages)
+  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && (KEYWORD_TIMEOUT_STAGE in s.custody.degraded_stages || 'keyword_arm_timeout_episodes' in s.custody.degraded_stages))
     ? '; degraded stages ' + JSON.stringify(s.custody.degraded_stages ?? {})
     : '';
   L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + degradedCustody + expCustody + '.', '');

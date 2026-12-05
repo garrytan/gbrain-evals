@@ -305,7 +305,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     expect(parseDegradedStages({})).toEqual({ stages: [], malformed: false });
     expect(parseDegradedStages({ degraded: undefined })).toEqual({ stages: [], malformed: false });
     expect(parseDegradedStages({ degraded: [] })).toEqual({ stages: [], malformed: false });
-    for (const bad of ['corrupt', [], { degraded: 'keyword_arm_failed' }, { degraded: { stage: 'keyword_arm_failed' } }, { degraded: [null] }, { degraded: [{ stage: 123 }] }, { degraded: [{ stage: 'BAD!' }] }]) {
+    for (const bad of ['corrupt', [], { degraded: null }, { degraded: 'keyword_arm_failed' }, { degraded: { stage: 'keyword_arm_failed' } }, { degraded: [null] }, { degraded: [{ stage: 123 }] }, { degraded: [{ stage: 'BAD!' }] }]) {
       expect(parseDegradedStages(bad, { countKeywordTimeouts: false }).malformed).toBe(true);
       expect(parseDegradedStages(bad, { countKeywordTimeouts: true }).malformed).toBe(true);
       expect(() => extractDegradedStages(bad, { countKeywordTimeouts: true })).toThrow(/malformed retrieval metadata/);
@@ -314,7 +314,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
 
   test('openReader + runEpisode count keyword timeouts when opted in, stay fail-closed on non-timeout errors and legacy default, and keep preflight strict', async () => {
     const gut = resolveGbrainUnderTest(null);
-    await useFixtureTransports(gut);
+    const restoreTransports = await useFixtureTransports(gut);
     const { KeywordSkippedAfterTimeoutError } = await importGbrain<any>(gut, 'src/core/postgres-engine/keyword-timeout-cache.ts');
     const brain = await buildFixtureBrain(gut, PHASE2_PAGES);
     installGuards(brain.engine, { refusals: {} });
@@ -517,6 +517,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
       if (prevKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevKey;
       if (prevBase === undefined) delete process.env.GEMINI_OPENAI_BASE_URL; else process.env.GEMINI_OPENAI_BASE_URL = prevBase;
       await brain.close();
+      restoreTransports();
     }
   }, 60_000);
 
@@ -599,6 +600,24 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     redactScorecardFiles(join(pubDir, 'scorecard.json'), join(pubDir, 'scorecard.md'), pubDir2);
     expect(readFileSync(join(pubDir2, 'scorecard.md'), 'utf8')).toBe(pubMd);
 
+    // Rescoring records that lack stage_counts omits unrecoverable call count while keeping exact episode count.
+    const noStageCountsRecords: Array<AnswerRecord | JudgeRecord> = records.map(r => {
+      if (r.kind !== 'answer') return r;
+      const copy = { ...r };
+      delete copy.stage_counts;
+      return copy;
+    });
+    const legacyTimeoutCard = buildTaskScorecard({
+      tasks, forms: ['paraphrase'], arms: ['B'], models: ['claude-opus-5-5'], records: noStageCountsRecords,
+      task_summary: { submitted: 1, kept_at_freeze: 1, dropped_unreachable: 0, gold_missing_at_run: 0, sha_prefix: '0b849b89178b', n_frozen: 1 },
+      custody: { readonly_verified_start: true, readonly_verified_end: true, guard_refusals: {} },
+      identity: { ...card.run, count_keyword_timeouts: true },
+      stop: null, ledger_usd: 0.03, audit: null,
+      judge_check: { mode: 'r138-panel', passed: false, waiver: 'readme-refresh-v060806' },
+    });
+    expect(legacyTimeoutCard.custody.degraded_stages).toEqual({ keyword_arm_timeout_episodes: 1 });
+    expect(renderTaskMarkdown(legacyTimeoutCard)).toContain('degraded stages {"keyword_arm_timeout_episodes":1}');
+
     // Legacy scorecards without count_keyword_timeouts or keyword_arm_timeout keep Custody line unchanged.
     const legacyCard = structuredClone(card);
     delete (legacyCard.run as Record<string, unknown>).count_keyword_timeouts;
@@ -608,7 +627,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
 
   test('run.json identity, --resume parity, and CLI --count-keyword-timeouts propagation work end to end', async () => {
     const gut = resolveGbrainUnderTest(null);
-    await useFixtureTransports(gut);
+    const restoreTransports = await useFixtureTransports(gut);
     const dirOn = join(tmp, 'resume-kw-on');
     const dirOff = join(tmp, 'resume-kw-off');
     const ledgerPath = join(tmp, 'resume-kw-ledger.sqlite');
@@ -719,24 +738,42 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     } finally {
       if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic;
       if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
+      restoreTransports();
     }
   }, 60_000);
 
   test('post-timeout strict preflight probe aborts on sustained keyword outage and counts isolated timeouts', async () => {
     const gut = resolveGbrainUnderTest(null);
-    await useFixtureTransports(gut);
+    const restoreTransports = await useFixtureTransports(gut);
     const fixtureTasks = parseTasks(readFileSync(FIXTURE_TASKS, 'utf8')).map(t => t.task);
     const gold = fixtureTasks[0]!.gold_pages[0]!;
     const ledgerPath = join(tmp, 'post-timeout-probe-ledger.sqlite');
     initLedger({ ledgerPath, programCapUsd: 100 });
     const prevAnthropic = process.env.ANTHROPIC_API_KEY;
     const prevOpenai = process.env.OPENAI_API_KEY;
+    const prevParticle = process.env.PARTICLE_API_KEY;
     process.env.ANTHROPIC_API_KEY = 'test-key-local';
     process.env.OPENAI_API_KEY = 'test-key-local';
+    process.env.PARTICLE_API_KEY = 'test-key-local';
 
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.includes('particle')) {
+        const toolMsgs = (body.messages as Array<{ role: string }>).filter(m => m.role === 'tool').length;
+        if (toolMsgs > 0) return new Response('gateway timeout', { status: 504 });
+        return Response.json({
+          id: 'chatcmpl-p0', model: 'particle-1',
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant', content: null,
+              tool_calls: [{ id: 'tc_p0', type: 'function', function: { name: 'query', arguments: JSON.stringify({ query: fixtureTasks[0]!.forms.paraphrase }) } }],
+            },
+          }],
+          usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
+        });
+      }
       if (url.includes('anthropic.com')) {
         const blocks = (body.messages as any[]).flatMap((m: any) => Array.isArray(m.content) ? m.content : []);
         const results = blocks.filter((b: any) => b.type === 'tool_result').length;
@@ -759,7 +796,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
       });
     }) as unknown as typeof fetch;
 
-    const runWithKeywordMode = async (out: string, failProbeAfterTimeout: boolean) => {
+    const runWithKeywordMode = async (out: string, failProbeAfterTimeout: boolean, model: string = 'claude-opus-5-5') => {
       const freezePath = join(tmp, 'post-timeout-freeze.json');
       const tasksPath = join(tmp, 'post-timeout-tasks.jsonl');
       const fixtureSrc = readFileSync(FIXTURE_TASKS, 'utf8');
@@ -778,7 +815,7 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
       try {
         return await runTaskSet({
           out, gut, fixture: false, tasksPath, freezePath, databaseUrlEnv: 'UNUSED',
-          forms: ['paraphrase'], arms: ['B'], models: ['claude-opus-5-5'],
+          forms: ['paraphrase'], arms: ['B'], models: [model],
           limit: 1, concurrency: 1, resume: false, windowNote: 'test-probe', paid,
           judgeProfile: 'r138', r138PanelCheck: 'test-probe', countKeywordTimeouts: true,
           openPostgres: async () => {
@@ -816,6 +853,17 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
       expect((outageErr as LiveRecallAbort).detail).toContain('keyword_arm_failed');
       expect(loadRecords(join(dirOutage, 'records.local.jsonl')).records.filter(r => r.kind === 'answer')).toEqual([]);
 
+      // Terminal Particle 504 (timed_out) + failing post-timeout probe MUST persist the terminal exclusion before aborting so --resume never re-bills it.
+      const dirTimedOut = join(tmp, 'post-timeout-particle-504');
+      let timedOutErr: unknown = null;
+      try { await runWithKeywordMode(dirTimedOut, true, 'particle-1'); } catch (e) { timedOutErr = e; }
+      expect(timedOutErr).toBeInstanceOf(LiveRecallAbort);
+      expect((timedOutErr as LiveRecallAbort).code).toBe('LR_ARM_PREFLIGHT');
+      const timedOutAnswers = loadRecords(join(dirTimedOut, 'records.local.jsonl')).records.filter((r): r is AnswerRecord => r.kind === 'answer');
+      expect(timedOutAnswers).toHaveLength(1);
+      expect(timedOutAnswers[0]!.status).toBe('timed_out');
+      expect(timedOutAnswers[0]!.stages).toEqual(['keyword_arm_timeout']);
+
       // Isolated query timeout (public probe stays healthy) writes and counts the episode with exact timeout counts.
       const dirIsolated = join(tmp, 'post-timeout-isolated');
       const okRes = await runWithKeywordMode(dirIsolated, false);
@@ -828,6 +876,8 @@ describe('live-recall --count-keyword-timeouts (GST-5224)', () => {
     } finally {
       if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic;
       if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
+      if (prevParticle === undefined) delete process.env.PARTICLE_API_KEY; else process.env.PARTICLE_API_KEY = prevParticle;
+      restoreTransports();
     }
   }, 60_000);
 });
