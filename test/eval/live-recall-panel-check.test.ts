@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeLedgers, priceRequest } from '../../eval/runner/budget-ledger.ts';
@@ -206,5 +206,119 @@ describe('labelling', () => {
     await expect(main([...base, '--budget-usd', '5'])).rejects.toThrow(/needs --paid-window/);
     await expect(main([...base, '--budget-usd', '16', '--paid-window', 'GST-0-test', '--window-cap-usd', '15'])).rejects.toThrow(/above paid window GST-0-test's cap/);
     await expect(main([...base, '--budget-usd', '5', '--paid-window', 'GST-0-test', '--window-cap-usd', '15'])).rejects.toThrow(/does not match the counted live recall phase 2 scorecard/);
+  });
+
+  test('R138 --exclude-family google + --min-families 3 spans split frontier/particle runs, seats zero Google voters, and reports per_arm', async () => {
+    const makeR138Dir = (name: string, models: string[], judgeMap: Record<string, string>) => {
+      const dir = join(tmp, name);
+      mkdirSync(dir, { recursive: true });
+      const startedAt = '2026-12-05T15:00:00Z', finishedAt = '2026-12-05T16:00:00Z';
+      const identity = { control: false, labellers: null, started_at: startedAt, finished_at: finishedAt, runner_commit: '97c4997ba149', harness_digest: 'a'.repeat(64), gbrain_loaded_commit: '754180980e9f', tool_defs_digest: 'b'.repeat(64) };
+      writeFileSync(join(dir, 'run.json'), JSON.stringify({ identity, tasks_path: FIXTURE_TASKS, tasks_sha256: createHash('sha256').update(source).digest('hex'), kept_ids: tasks.map(t => t.id) }));
+      const lines: unknown[] = [];
+      const cells: Record<string, Record<string, Record<string, { counted: number; rates: { no_answer: { k: number }; correct: { k: number } } }>>> = { paraphrase: {}, exact: {} };
+      let n = 0;
+      for (const task of tasks) for (const form of ['paraphrase', 'exact'] as const) for (const arm of ['A', 'B', 'grep'] as const) for (const model of models) {
+        n++;
+        const key = episodeKey(form, task.id, arm, model);
+        const correct = n % 3 !== 0;
+        const slug = 'people/p-' + n;
+        lines.push({ kind: 'answer', key, task: task.id, form, arm, model, attempt: 1, status: 'answered', answer: task.gold_answer.text + ' [' + slug + ']', cited: [slug], snapshots: [{ slug, text: PAGE_TEXT }], slugs_seen: [slug], at: '2026-12-05T15:05:00Z' });
+        lines.push({ kind: 'judge', key, judge: judgeMap[model], status: 'ok', derived: { correct }, at: '2026-12-05T15:06:00Z' });
+        cells[form]![arm] ??= {};
+        cells[form]![arm]![model] ??= { counted: 0, rates: { no_answer: { k: 0 }, correct: { k: 0 } } };
+        cells[form]![arm]![model]!.counted++;
+        if (correct) cells[form]![arm]![model]!.rates.correct.k++;
+      }
+      writeFileSync(join(dir, 'records.local.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n');
+      const scPath = join(dir, 'scorecard.json');
+      writeFileSync(scPath, JSON.stringify({ run: identity, tasks: { sha_prefix: createHash('sha256').update(source).digest('hex').slice(0, 12), kept_at_run: tasks.length }, cells }));
+      return { dir, scPath };
+    };
+    const stage2a = makeR138Dir('r138-stage2a', ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-4-neon'], { 'claude-opus-5-5': 'gpt-6.2-astra', 'gpt-6.2-sol': 'gemini-4-neon', 'gemini-4-neon': 'gpt-6.2-astra' });
+    const stage2b = makeR138Dir('r138-stage2b', ['particle-1'], { 'particle-1': 'gpt-6.2-astra' });
+
+    // 1. Export blind prompts with items subcommand
+    const astraOut = join(tmp, 'r138-astra-out');
+    await main([
+      'items', '--run', stage2a.dir, '--run', stage2b.dir, '--out', astraOut,
+      '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle:particle-1,gemini-4-neon', '--total', '120',
+      '--exclude-family', 'google', '--min-families', '3',
+      '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
+    ]);
+    const promptLines = readFileSync(join(astraOut, 'prompts.local.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; prompt: string });
+    expect(promptLines).toHaveLength(120);
+    expect(statSync(join(astraOut, 'prompts.local.jsonl')).mode & 0o777).toBe(0o600);
+    expect(promptLines.some(p => p.prompt.includes(PAGE_TEXT))).toBe(false);
+
+    // 2. Missing --external-votes fails closed before opening ledger
+    const missingLedger = join(tmp, 'r138-missing.db');
+    await expect(main([
+      'label', '--run', stage2a.dir, '--run', stage2b.dir, '--out', join(tmp, 'r138-missing-out'),
+      '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle-1,gemini-4-neon', '--total', '120',
+      '--exclude-family', 'google', '--min-families', '3',
+      '--budget-ledger', missingLedger, '--budget-usd', '5', '--keyless-upstream', 'http://127.0.0.1:9',
+    ])).rejects.toThrow(/--external-votes/);
+    expect(existsSync(missingLedger)).toBe(false);
+
+    // 3. Generate verified external votes for xai:grok-4.7 and deepseek:deepseek-v4-pro and run full keyless label
+    const drawnAstra = drawItems([stage2a.dir, stage2b.dir], { judge: 'openai:gpt-6.2-astra', models: ['claude-opus-5-5', 'particle-1', 'gemini-4-neon'], total: 120 });
+    expect(drawnAstra.items).toHaveLength(120);
+    // Verify custom scorecards pass verifyCountedPhase2Run for both split dirs
+    verifyCountedPhase2Run(stage2a.dir, drawnAstra.byRunDir[stage2a.dir]!, stage2a.scPath, drawnAstra.byRunDir[stage2a.dir]!.models);
+    verifyCountedPhase2Run(stage2b.dir, drawnAstra.byRunDir[stage2b.dir]!, stage2b.scPath, drawnAstra.byRunDir[stage2b.dir]!.models);
+    const extPath = join(astraOut, 'external-votes.local.jsonl');
+    const extRows = drawnAstra.verdicts.flatMap(v => [
+      { id: v.id, model: 'xai:grok-4.7', label: v.label, reason: 'matches' },
+      { id: v.id, model: 'deepseek:deepseek-v4-pro', text: JSON.stringify({ label: v.label, reason: 'matches' }) },
+    ]);
+    writeFileSync(extPath, extRows.map(r => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+
+    const up = upstream(t => t, drawnAstra);
+    try {
+      await main([
+        'label', '--run', stage2a.dir, '--run', stage2b.dir, '--scorecard', stage2a.scPath, '--scorecard', stage2b.scPath,
+        '--out', astraOut, '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle:particle-1,gemini-4-neon',
+        '--total', '120', '--exclude-family', 'google', '--min-families', '3', '--external-votes', extPath,
+        '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
+        '--budget-ledger', join(tmp, 'r138-astra.db'), '--budget-usd', '5', '--keyless-upstream', up.url,
+      ]);
+      const summaryText = readFileSync(join(astraOut, 'summary.keyless.json'), 'utf8');
+      const summary = JSON.parse(summaryText);
+      expect(summary.voters).toEqual(['anthropic:claude-opus-5-5', 'xai:grok-4.7', 'deepseek:deepseek-v4-pro']);
+      expect(summary.voters.some((m: string) => m.includes('gemini'))).toBe(false);
+      expect(summary.exclude_families).toEqual(['google']);
+      expect(summary.min_families).toBe(3);
+      expect([summary.check.passes, summary.check.counted, summary.check.kappa.kappa, process.exitCode ?? 0]).toEqual([true, 120, 1, 0]);
+      expect(Object.keys(summary.per_answering_model).sort()).toEqual(['claude-opus-5-5', 'gemini-4-neon', 'particle-1']);
+      expect(Object.keys(summary.per_arm).sort()).toEqual(['A', 'B', 'grep']);
+      expect(summary.per_arm.B.error_rate).toBe(0);
+      expect(summaryText).not.toMatch(/"id"|_usd|"ledger"|"disclosure"/);
+      // Only Anthropic went to the API upstream; xAI and DeepSeek came from --external-votes
+      expect(new Set(up.seen.map(s => s.model))).toEqual(new Set(['claude-opus-5-5']));
+    } finally { up.stop(); }
+
+    // 4. Gemini 4 Neon judge grading gpt-6.2-sol seats Astra + Opus + Grok (zero Google) and refuses same-family gemini-4-neon
+    await expect(main([
+      'items', '--run', stage2a.dir, '--out', join(tmp, 'r138-same-fam'),
+      '--judge', 'gemini:gemini-4-neon', '--models', 'gemini-4-neon', '--total', '10', '--min-families', '3',
+    ])).rejects.toThrow(/same family/);
+
+    const drawnSol = drawItems(stage2a.dir, { judge: 'gemini:gemini-4-neon', models: ['gpt-6.2-sol'], total: 60 });
+    const solOut = join(tmp, 'r138-sol-out');
+    mkdirSync(solOut, { recursive: true });
+    const solExt = join(solOut, 'external-votes.local.jsonl');
+    writeFileSync(solExt, drawnSol.verdicts.map(v => JSON.stringify({ id: v.id, model: 'xai:grok-4.7', label: v.label, reason: 'ok' })).join('\n') + '\n', { mode: 0o600 });
+    const upSol = upstream(t => t, drawnSol);
+    try {
+      await main([
+        'label', '--run', stage2a.dir, '--scorecard', stage2a.scPath, '--out', solOut,
+        '--judge', 'gemini:gemini-4-neon', '--models', 'gpt-6.2-sol', '--total', '60', '--min-families', '3',
+        '--external-votes', solExt, '--budget-ledger', join(tmp, 'r138-sol.db'), '--budget-usd', '5', '--keyless-upstream', upSol.url, '--pilot', '6',
+      ]);
+      const pilot = JSON.parse(readFileSync(join(solOut, 'pilot-summary.keyless.json'), 'utf8'));
+      expect(pilot.voters).toEqual(['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5', 'xai:grok-4.7']);
+      expect([pilot.items, pilot.votes_sent_this_run, process.exitCode ?? 0]).toEqual([6, 12, 0]);
+    } finally { upSol.stop(); }
   });
 });
