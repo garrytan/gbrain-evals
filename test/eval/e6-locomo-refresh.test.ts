@@ -4,9 +4,11 @@ import {
   TARGET_GBRAIN_VERSION,
   assertChronologicalSteps,
   assertGbrainTarget,
+  completedPanelVoteIds,
   exactMcNemar,
   isSafetyStop,
   judgeForReader,
+  needsJudgment,
   panelOptionsFor,
   priceFromUsage,
   selectPilotQuestions,
@@ -107,5 +109,29 @@ describe('e6-locomo-refresh', () => {
     });
     expect('n' in sentBody).toBe(false);
     expect(sentBody.model).toBe('gpt-6.2-sol');
+  });
+
+  test('re-judges an answer rerun from reader_error to scored after skipped_non_scored', () => {
+    expect(needsJudgment(undefined, undefined)).toBe(false);
+    expect(needsJudgment({ outcome: 'scored' }, undefined)).toBe(true);
+    expect(needsJudgment({ outcome: 'scored' }, { outcome: 'scored' })).toBe(false);
+    expect(needsJudgment({ outcome: 'reader_error' }, { outcome: 'skipped_non_scored' })).toBe(false);
+    expect(needsJudgment({ outcome: 'scored' }, { outcome: 'skipped_non_scored' })).toBe(true);
+    expect(needsJudgment({ outcome: 'scored' }, { outcome: 'judge_error' })).toBe(true);
+  });
+
+  test('retries failed panel vote error rows on resume and honors later clean votes', () => {
+    const done = completedPanelVoteIds([
+      { id: 'item-1', error: 'HTTP 500: upstream error' },
+      { id: 'item-2' },
+      { id: 'item-3', error: 'reply breaks the JSON contract' },
+      { id: 'item-3' },
+      { id: 'item-4' },
+      { id: 'item-4', error: 'timeout' },
+    ]);
+    expect(done.has('item-1')).toBe(false);
+    expect(done.has('item-2')).toBe(true);
+    expect(done.has('item-3')).toBe(true);
+    expect(done.has('item-4')).toBe(false);
   });
 });

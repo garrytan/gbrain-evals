@@ -289,6 +289,28 @@ export function exactMcNemar(bOnly: number, cOnly: number): number {
   return Math.min(1, 2 * tail);
 }
 
+export function needsJudgment(
+  ans: Pick<AnswerRow, 'outcome'> | undefined,
+  prev: Pick<JudgmentRow, 'outcome'> | undefined,
+): boolean {
+  if (!ans) return false;
+  if (!prev) return true;
+  if (prev.outcome === 'scored') return false;
+  if (prev.outcome === 'skipped_non_scored' && ans.outcome !== 'scored') return false;
+  return true;
+}
+
+export function completedPanelVoteIds(
+  rows: ReadonlyArray<{ id: string; error?: string }>,
+): Set<string> {
+  const latest = latestBy(rows, r => r.id);
+  const done = new Set<string>();
+  for (const [id, row] of latest) {
+    if (!row.error) done.add(id);
+  }
+  return done;
+}
+
 function readJsonl<T>(path: string): T[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8')
@@ -795,9 +817,8 @@ async function cmdJudge(argv: readonly string[], out: string) {
         for (const q of questions) {
           const k = `${arm}|${reader}|${q.id}`;
           const prev = existing.get(k);
-          if (prev && (prev.outcome === 'scored' || prev.outcome === 'skipped_non_scored')) continue;
           const ans = answers.get(q.id);
-          if (!ans) continue;
+          if (!ans || !needsJudgment(ans, prev)) continue;
           todo.push({ ans, q });
         }
       }
@@ -1010,7 +1031,7 @@ async function cmdPanelLabel(argv: readonly string[], out: string) {
   try {
     for (const v of apiVoters) {
       const vPath = join(panelDir, `votes-${slug(v.model)}.jsonl`);
-      const existing = new Set(readJsonl<{ id: string }>(vPath).map(x => x.id));
+      const existing = completedPanelVoteIds(readJsonl<{ id: string; error?: string }>(vPath));
       const todo = items.filter(it => !existing.has(it.id));
       if (!todo.length) {
         console.log(`[panel-label] ${judge} voter ${v.model}: all ${items.length} done`);
