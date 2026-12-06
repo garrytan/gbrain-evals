@@ -11,7 +11,10 @@
 - **Measured build:** `gbrain v0.60.809.0` (commit `2006bf8fa90e10c44f173e8a0519f7d5f7966708`)
 - **Dataset:** [eval/benchmarks/negation-pairs/dataset.json](../../../eval/benchmarks/negation-pairs/dataset.json) (`50` pairs = `25` explicit negations + `25` implicit contradictions, `15` domain-matched same-entity distractors, `115` corpus items, `100` pairwise decisions; SHA-256 `64f04f91082ac31ddc8e77009f7a2ce3e2a20b7853cb61618de9fb6fcac16c28`)
 - **Live calibration invariants:** `publishable = true`, `pre_rerank_coverage_measured = true`, `reranker_calls_succeeded = 200`, `reranker_fallbacks_observed = 0`, `reranker_fail_open_aborted = false`
-- **Machine-readable results:** [calibration-results.json](calibration-results.json)
+- **Run ID:** `negation-pairs-2026-12-06T21-39-03-634Z-acf0c6d5` (208 metered requests, 123,973 input tokens, 0 reservations charged on missing usage)
+- **Raw runner report (per-question decisions & full S9 sweep):** [report.json](report.json) (SHA-256 `5499ac1bf3ecd6fe9d3598fcccfb984f9f6285a9340451d6aed3d70930852ee6`)
+- **Public receipt (spend-redacted):** [receipt-public.json](receipt-public.json) (SHA-256 `3574a72580e5771f48e5069cf35f5098c06debf011753418c3f7655e6e971604`; raw unredacted receipt SHA-256 `21c2ede0cc83b269968debfd540d4ef10f2ffe34f4e43667687ba359ae4967ae` archived privately)
+- **Summary calibration handoff (derived from `report.json`):** [calibration-results.json](calibration-results.json)
 
 ## S9 Conflict Band Calibration (`LIMIT 5` Same-Entity Selector)
 

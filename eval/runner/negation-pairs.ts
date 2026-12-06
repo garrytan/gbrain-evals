@@ -1651,11 +1651,15 @@ export const MODEL_REPORT_CHECKPOINT_SCHEMA_VERSION = 'negation-pairs-model-chec
 export interface EmbeddingsCheckpoint {
   schema_version: typeof EMBEDDINGS_CHECKPOINT_SCHEMA_VERSION;
   saved_at: string;
+  benchmark_version: string;
+  gbrain_pin: string;
+  source_run_id?: string;
   dataset_sha256: string;
   embedding_model: EmbeddingModelId;
   embedding_dimensions: number;
   embedder_mode: 'keyless' | 'live';
   provider_origin?: string;
+  provenance_blockers?: string[];
   doc_ids: string[];
   query_ids: string[];
   doc_embeddings: number[][];
@@ -1665,6 +1669,9 @@ export interface EmbeddingsCheckpoint {
 export interface ModelReportCheckpoint {
   schema_version: typeof MODEL_REPORT_CHECKPOINT_SCHEMA_VERSION;
   saved_at: string;
+  benchmark_version: string;
+  gbrain_pin: string;
+  source_run_id?: string;
   mode: 'keyless' | 'paid';
   dataset_sha256: string;
   embedding_model: EmbeddingModelId;
@@ -1675,7 +1682,10 @@ export interface ModelReportCheckpoint {
   pool_k: number;
   bootstrap_seed: number;
   bootstrap_draws: number;
+  embed_provider_origin?: string;
+  rerank_provider_origin?: string;
   provider_origins?: Record<string, string>;
+  provenance_blockers?: string[];
   model_report: ModelEvaluationReport;
 }
 
@@ -1726,6 +1736,8 @@ function loadEmbeddingsCheckpoint(params: {
   dataset: NegationPairsDataset;
   spec: EmbeddingModelSpec;
   embedderMode: 'keyless' | 'live';
+  benchmarkVersion: string;
+  gbrainPin: string;
   docIds: readonly string[];
   queryIds: readonly string[];
 }): EmbeddingsCheckpoint | null {
@@ -1734,6 +1746,12 @@ function loadEmbeddingsCheckpoint(params: {
   const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<EmbeddingsCheckpoint> | null;
   if (!parsed || typeof parsed !== 'object' || parsed.schema_version !== EMBEDDINGS_CHECKPOINT_SCHEMA_VERSION) {
     throw new Error(`invalid embeddings checkpoint schema at ${filePath}`);
+  }
+  if (parsed.benchmark_version !== params.benchmarkVersion) {
+    throw new Error(`embeddings checkpoint benchmark_version mismatch at ${filePath} (expected ${params.benchmarkVersion}, got ${String(parsed.benchmark_version)})`);
+  }
+  if (parsed.gbrain_pin !== params.gbrainPin) {
+    throw new Error(`embeddings checkpoint gbrain_pin mismatch at ${filePath} (expected ${params.gbrainPin}, got ${String(parsed.gbrain_pin)})`);
   }
   if (parsed.dataset_sha256 !== params.dataset.dataset_sha256) {
     throw new Error(`embeddings checkpoint dataset_sha256 mismatch at ${filePath}`);
@@ -1773,12 +1791,20 @@ function loadModelReportCheckpoint(params: {
   poolK: number;
   bootstrapSeed: number;
   bootstrapDraws: number;
+  benchmarkVersion: string;
+  gbrainPin: string;
 }): ModelReportCheckpoint | null {
   const filePath = join(params.dir, `${checkpointModelSlug(params.spec.id)}.model-report.json`);
   if (!existsSync(filePath)) return null;
   const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<ModelReportCheckpoint> | null;
   if (!parsed || typeof parsed !== 'object' || parsed.schema_version !== MODEL_REPORT_CHECKPOINT_SCHEMA_VERSION) {
     throw new Error(`invalid model-report checkpoint schema at ${filePath}`);
+  }
+  if (parsed.benchmark_version !== params.benchmarkVersion) {
+    throw new Error(`model-report checkpoint benchmark_version mismatch at ${filePath} (expected ${params.benchmarkVersion}, got ${String(parsed.benchmark_version)})`);
+  }
+  if (parsed.gbrain_pin !== params.gbrainPin) {
+    throw new Error(`model-report checkpoint gbrain_pin mismatch at ${filePath} (expected ${params.gbrainPin}, got ${String(parsed.gbrain_pin)})`);
   }
   if (parsed.mode !== params.mode) {
     throw new Error(`model-report checkpoint mode mismatch at ${filePath} (expected ${params.mode}, got ${String(parsed.mode)})`);
@@ -1830,6 +1856,13 @@ function checkOriginBlocker(origin: string | undefined, expectedProvider: 'voyag
 
 // ─── Core Model Evaluation Pipeline ──────────────────────────────────
 
+export interface EmbeddingsProvenance {
+  resumed: boolean;
+  origin?: string;
+  blockers: string[];
+  sourceRunId?: string;
+}
+
 export async function evaluateNegationPairsModel(params: {
   dataset: NegationPairsDataset;
   embedder: Embedder;
@@ -1837,6 +1870,9 @@ export async function evaluateNegationPairsModel(params: {
   poolK?: number;
   bootstrapSeed?: number;
   bootstrapDraws?: number;
+  benchmarkVersion?: string;
+  gbrainPin?: string;
+  sourceRunId?: string;
   /** Directory to atomically persist this model's embeddings before reranking starts. */
   checkpointDir?: string;
   /** Optional directory to resume previously completed embeddings for this model. */
@@ -1845,6 +1881,8 @@ export async function evaluateNegationPairsModel(params: {
   providerOrigin?: string;
   /** Optional callback fired if a resumed embeddings checkpoint carries non-publishable provenance. */
   onCheckpointBlocker?: (blocker: string) => void;
+  /** Optional callback receiving the exact embeddings origin, blockers, and source run id used by this model. */
+  onEmbeddingsProvenance?: (provenance: EmbeddingsProvenance) => void;
   /** Optional lifecycle hook fired strictly after pre-rerank coverage is computed and before any reranker call. */
   onPreRerankCoverage?: (coverage: PreRerankPoolCoverage) => void;
 }): Promise<ModelEvaluationReport> {
@@ -1854,13 +1892,17 @@ export async function evaluateNegationPairsModel(params: {
   const poolK = Math.min(params.poolK ?? DEFAULT_POOL_K, corpusDocs.length);
   const bootstrapSeed = params.bootstrapSeed ?? DEFAULT_BOOTSTRAP_SEED;
   const bootstrapDraws = params.bootstrapDraws ?? DEFAULT_BOOTSTRAP_DRAWS;
+  const benchmarkVersion = params.benchmarkVersion ?? BENCHMARK_VERSION;
+  const gbrainPin = params.gbrainPin ?? 'unknown';
 
   // 1. Embed all 115 corpus documents and 100 queries (or resume validated embeddings checkpoint)
   const docIds = corpusDocs.map(d => d.id);
   const queryIds = queries.map(q => q.id);
   let docEmbeddings: number[][];
   let queryEmbeddings: number[][];
-  let resumedEmbOrigin: string | undefined;
+  let effectiveEmbOrigin: string | undefined;
+  let effectiveSourceRunId: string | undefined;
+  const embProvenanceBlockers = new Set<string>();
 
   const existingEmb = params.resumeCheckpointsDir
     ? loadEmbeddingsCheckpoint({
@@ -1868,6 +1910,8 @@ export async function evaluateNegationPairsModel(params: {
         dataset,
         spec: embedder.spec,
         embedderMode: embedder.mode,
+        benchmarkVersion,
+        gbrainPin,
         docIds,
         queryIds,
       })
@@ -1876,10 +1920,18 @@ export async function evaluateNegationPairsModel(params: {
   if (existingEmb) {
     docEmbeddings = existingEmb.doc_embeddings;
     queryEmbeddings = existingEmb.query_embeddings;
-    resumedEmbOrigin = existingEmb.provider_origin;
+    // Preserve exact resumed origin (including undefined when missing) — never overwrite with current origin.
+    effectiveEmbOrigin = existingEmb.provider_origin;
+    effectiveSourceRunId = existingEmb.source_run_id;
+    for (const prior of existingEmb.provenance_blockers ?? []) {
+      embProvenanceBlockers.add(prior);
+    }
     if (embedder.mode === 'live') {
       const originBlocker = checkOriginBlocker(existingEmb.provider_origin, embedder.spec.provider, `${embedder.spec.provider}_embed`);
-      if (originBlocker) params.onCheckpointBlocker?.(originBlocker);
+      if (originBlocker) embProvenanceBlockers.add(originBlocker);
+    }
+    for (const blocker of embProvenanceBlockers) {
+      params.onCheckpointBlocker?.(blocker);
     }
   } else {
     docEmbeddings = await embedder.embed(corpusDocs.map(d => d.text), 'document');
@@ -1893,7 +1945,20 @@ export async function evaluateNegationPairsModel(params: {
     // Validate non-zero finite vectors before checkpointing or scoring
     validateEmbeddingMatrix(docEmbeddings, corpusDocs.length, embedder.spec.dimensions, `${embedder.spec.id} doc_embeddings`);
     validateEmbeddingMatrix(queryEmbeddings, queries.length, embedder.spec.dimensions, `${embedder.spec.id} query_embeddings`);
+    effectiveEmbOrigin = params.providerOrigin;
+    effectiveSourceRunId = params.sourceRunId;
+    if (embedder.mode === 'live') {
+      const originBlocker = checkOriginBlocker(effectiveEmbOrigin, embedder.spec.provider, `${embedder.spec.provider}_embed`);
+      if (originBlocker) embProvenanceBlockers.add(originBlocker);
+    }
   }
+
+  params.onEmbeddingsProvenance?.({
+    resumed: existingEmb !== null,
+    ...(effectiveEmbOrigin !== undefined ? { origin: effectiveEmbOrigin } : {}),
+    blockers: [...embProvenanceBlockers],
+    ...(effectiveSourceRunId !== undefined ? { sourceRunId: effectiveSourceRunId } : {}),
+  });
 
   // Persist embeddings checkpoint atomically before any reranker call so a reranker/later-model
   // failure never discards completed embeddings.
@@ -1901,11 +1966,15 @@ export async function evaluateNegationPairsModel(params: {
     const embCheckpoint: EmbeddingsCheckpoint = {
       schema_version: EMBEDDINGS_CHECKPOINT_SCHEMA_VERSION,
       saved_at: new Date().toISOString(),
+      benchmark_version: benchmarkVersion,
+      gbrain_pin: gbrainPin,
+      ...(effectiveSourceRunId ? { source_run_id: effectiveSourceRunId } : {}),
       dataset_sha256: dataset.dataset_sha256,
       embedding_model: embedder.spec.id,
       embedding_dimensions: embedder.spec.dimensions,
       embedder_mode: embedder.mode,
-      ...((resumedEmbOrigin ?? params.providerOrigin) ? { provider_origin: resumedEmbOrigin ?? params.providerOrigin } : {}),
+      ...(effectiveEmbOrigin !== undefined ? { provider_origin: effectiveEmbOrigin } : {}),
+      ...(embProvenanceBlockers.size > 0 ? { provenance_blockers: [...embProvenanceBlockers] } : {}),
       doc_ids: docIds,
       query_ids: queryIds,
       doc_embeddings: docEmbeddings,
@@ -2152,6 +2221,9 @@ export async function runNegationPairsBenchmark(params: {
   poolK?: number;
   bootstrapSeed?: number;
   bootstrapDraws?: number;
+  benchmarkVersion?: string;
+  gbrainPin?: string;
+  sourceRunId?: string;
   /** Optional directory where per-model embeddings & model-report checkpoints are atomically persisted. */
   checkpointDir?: string;
   /** Optional directory to resume previously completed model checkpoints from. */
@@ -2160,12 +2232,15 @@ export async function runNegationPairsBenchmark(params: {
   providerOrigins?: Readonly<Record<string, string>>;
   /** Optional callback fired whenever a resumed checkpoint carries non-publishable provenance. */
   onCheckpointBlocker?: (blocker: string) => void;
-  onModelResumed?: (modelId: EmbeddingModelId) => void;
+  onModelResumed?: (modelId: EmbeddingModelId, sourceRunId?: string) => void;
+  onEmbeddingsResumed?: (modelId: EmbeddingModelId, sourceRunId?: string) => void;
   onPreRerankCoverage?: (modelId: EmbeddingModelId, coverage: PreRerankPoolCoverage) => void;
 }): Promise<BenchmarkRunReport> {
   const poolK = params.poolK ?? DEFAULT_POOL_K;
   const bootstrapSeed = params.bootstrapSeed ?? DEFAULT_BOOTSTRAP_SEED;
   const bootstrapDraws = params.bootstrapDraws ?? DEFAULT_BOOTSTRAP_DRAWS;
+  const benchmarkVersion = params.benchmarkVersion ?? BENCHMARK_VERSION;
+  const gbrainPin = params.gbrainPin ?? 'unknown';
 
   const models: Record<string, ModelEvaluationReport> = {};
   const decisionSummary: BenchmarkRunReport['decision_summary'] = [];
@@ -2186,6 +2261,8 @@ export async function runNegationPairsBenchmark(params: {
           poolK,
           bootstrapSeed,
           bootstrapDraws,
+          benchmarkVersion,
+          gbrainPin,
         })
       : null;
 
@@ -2193,25 +2270,42 @@ export async function runNegationPairsBenchmark(params: {
       modelReport = resumedReport.model_report;
       preRerankCoverageCount++;
       params.onPreRerankCoverage?.(embedder.spec.id, modelReport.pre_rerank_coverage);
-      params.onModelResumed?.(embedder.spec.id);
+      params.onModelResumed?.(embedder.spec.id, resumedReport.source_run_id);
+      const carriedBlockers = new Set<string>(resumedReport.provenance_blockers ?? []);
       if (params.mode === 'paid') {
+        const embedOriginToCheck =
+          'embed_provider_origin' in resumedReport
+            ? resumedReport.embed_provider_origin
+            : resumedReport.provider_origins?.[embedder.spec.provider];
         const embBlocker = checkOriginBlocker(
-          resumedReport.provider_origins?.[embedder.spec.provider],
+          embedOriginToCheck,
           embedder.spec.provider,
           `${embedder.spec.provider}_model`,
         );
-        if (embBlocker) params.onCheckpointBlocker?.(embBlocker);
-        const rerankBlocker = checkOriginBlocker(resumedReport.provider_origins?.voyage, 'voyage', 'voyage_rerank');
-        if (rerankBlocker) params.onCheckpointBlocker?.(rerankBlocker);
+        if (embBlocker) carriedBlockers.add(embBlocker);
+        const rerankOriginToCheck =
+          'rerank_provider_origin' in resumedReport
+            ? resumedReport.rerank_provider_origin
+            : resumedReport.provider_origins?.voyage;
+        const rerankBlocker = checkOriginBlocker(rerankOriginToCheck, 'voyage', 'voyage_rerank');
+        if (rerankBlocker) carriedBlockers.add(rerankBlocker);
+      }
+      for (const blocker of carriedBlockers) {
+        params.onCheckpointBlocker?.(blocker);
       }
       if (params.checkpointDir) {
+        const forwarded: ModelReportCheckpoint = {
+          ...resumedReport,
+          ...(carriedBlockers.size > 0 ? { provenance_blockers: [...carriedBlockers] } : {}),
+        };
         writeAtomicCheckpoint(
           params.checkpointDir,
           `${checkpointModelSlug(embedder.spec.id)}.model-report.json`,
-          resumedReport,
+          forwarded,
         );
       }
     } else {
+      let embProvenance: EmbeddingsProvenance | undefined;
       modelReport = await evaluateNegationPairsModel({
         dataset: params.dataset,
         embedder,
@@ -2219,19 +2313,49 @@ export async function runNegationPairsBenchmark(params: {
         poolK,
         bootstrapSeed,
         bootstrapDraws,
+        benchmarkVersion,
+        gbrainPin,
+        sourceRunId: params.sourceRunId,
         checkpointDir: params.checkpointDir,
         resumeCheckpointsDir: params.resumeCheckpointsDir,
         providerOrigin: params.providerOrigins?.[embedder.spec.provider],
         onCheckpointBlocker: params.onCheckpointBlocker,
+        onEmbeddingsProvenance: prov => {
+          embProvenance = prov;
+          if (prov.resumed) {
+            params.onEmbeddingsResumed?.(embedder.spec.id, prov.sourceRunId);
+          }
+        },
         onPreRerankCoverage: cov => {
           preRerankCoverageCount++;
           params.onPreRerankCoverage?.(embedder.spec.id, cov);
         },
       });
       if (params.checkpointDir) {
+        const actualEmbedOrigin = embProvenance?.resumed
+          ? embProvenance.origin
+          : params.providerOrigins?.[embedder.spec.provider];
+        const actualRerankOrigin = params.providerOrigins?.voyage;
+        const modelBlockers = new Set<string>(embProvenance?.blockers ?? []);
+        if (params.mode === 'paid') {
+          const eb = checkOriginBlocker(actualEmbedOrigin, embedder.spec.provider, `${embedder.spec.provider}_embed`);
+          if (eb) modelBlockers.add(eb);
+          const rb = checkOriginBlocker(actualRerankOrigin, 'voyage', 'voyage_rerank');
+          if (rb) modelBlockers.add(rb);
+        }
+        const recordedOrigins: Record<string, string> = {};
+        if (actualEmbedOrigin !== undefined) recordedOrigins[embedder.spec.provider] = actualEmbedOrigin;
+        if (actualRerankOrigin !== undefined && embedder.spec.provider !== 'voyage') {
+          recordedOrigins.voyage = actualRerankOrigin;
+        }
         const ckpt: ModelReportCheckpoint = {
           schema_version: MODEL_REPORT_CHECKPOINT_SCHEMA_VERSION,
           saved_at: new Date().toISOString(),
+          benchmark_version: benchmarkVersion,
+          gbrain_pin: gbrainPin,
+          ...(embProvenance?.sourceRunId ?? params.sourceRunId
+            ? { source_run_id: embProvenance?.sourceRunId ?? params.sourceRunId }
+            : {}),
           mode: params.mode,
           dataset_sha256: params.dataset.dataset_sha256,
           embedding_model: embedder.spec.id,
@@ -2242,9 +2366,10 @@ export async function runNegationPairsBenchmark(params: {
           pool_k: poolK,
           bootstrap_seed: bootstrapSeed,
           bootstrap_draws: bootstrapDraws,
-          ...(params.providerOrigins && Object.keys(params.providerOrigins).length > 0
-            ? { provider_origins: { ...params.providerOrigins } }
-            : {}),
+          ...(actualEmbedOrigin !== undefined ? { embed_provider_origin: actualEmbedOrigin } : {}),
+          ...(actualRerankOrigin !== undefined ? { rerank_provider_origin: actualRerankOrigin } : {}),
+          ...(Object.keys(recordedOrigins).length > 0 ? { provider_origins: recordedOrigins } : {}),
+          ...(modelBlockers.size > 0 ? { provenance_blockers: [...modelBlockers] } : {}),
           model_report: modelReport,
         };
         writeAtomicCheckpoint(params.checkpointDir, `${checkpointModelSlug(embedder.spec.id)}.model-report.json`, ckpt);
@@ -2586,7 +2711,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const ckptDir = join(dir, 'checkpoints');
     if (!existsSync(ckptDir)) return false;
     try {
-      return readdirSync(ckptDir).some(name => name.endsWith('.json'));
+      return readdirSync(ckptDir).sort().some(name => name.endsWith('.json'));
     } catch {
       return true;
     }
@@ -2644,6 +2769,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   };
 
   const resumedModels: EmbeddingModelId[] = [];
+  const resumedSourceRunIds: Record<string, string> = {};
+  let anyResumedCheckpoint = false;
+  let explicitRunId: string | undefined;
   const checkpointBlockers = new Set<string>();
 
   const closePaidOnce = () => {
@@ -2673,7 +2801,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       publishableBlockers.push('keyless_mode');
       claimedOutputDir = true;
     } else {
-      const explicitRunId = readFlag(argv, '--budget-run-id');
+      explicitRunId = readFlag(argv, '--budget-run-id');
       if (!explicitRunId) {
         throw new PaidArmRefusal(
           'negation-pairs live mode requires explicit --budget-run-id <id> alongside --paid-window <unit> --window-cap-usd <n>',
@@ -2769,14 +2897,23 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       poolK: opts.poolK,
       bootstrapSeed: opts.bootstrapSeed,
       bootstrapDraws: opts.bootstrapDraws,
+      benchmarkVersion: BENCHMARK_VERSION,
+      gbrainPin: product.declared_pin ?? 'unknown',
+      ...(explicitRunId ? { sourceRunId: explicitRunId } : {}),
       ...(opts.keyless ? {} : { checkpointDir: join(opts.outputDir, 'checkpoints') }),
       ...(opts.resumeCheckpointsDir ? { resumeCheckpointsDir: opts.resumeCheckpointsDir } : {}),
       ...(Object.keys(providerOrigins).length > 0 ? { providerOrigins } : {}),
       onCheckpointBlocker: blocker => {
         checkpointBlockers.add(blocker);
       },
-      onModelResumed: modelId => {
+      onModelResumed: (modelId, sourceRunId) => {
         resumedModels.push(modelId);
+        anyResumedCheckpoint = true;
+        if (sourceRunId) resumedSourceRunIds[modelId] = sourceRunId;
+      },
+      onEmbeddingsResumed: (modelId, sourceRunId) => {
+        anyResumedCheckpoint = true;
+        if (sourceRunId && !resumedSourceRunIds[modelId]) resumedSourceRunIds[modelId] = sourceRunId;
       },
       onPreRerankCoverage: () => {
         preRerankCoverageMeasured = true;
@@ -2788,6 +2925,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     // so every artifact agrees on publishable status and blockers.
     const paidSummary = closePaidOnce();
     for (const b of checkpointBlockers) publishableBlockers.push(b);
+    if (!opts.keyless && anyResumedCheckpoint) {
+      publishableBlockers.push('cost_from_resumed_runs_not_included');
+    }
     if (!opts.keyless && (!paidSummary || paidSummary.requests <= 0) && resumedModels.length === 0) {
       publishableBlockers.push('zero_paid_ledger_requests');
     }
@@ -2826,6 +2966,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         dataset_matches_committed: datasetMatchesCommitted,
         ...(Object.keys(providerOrigins).length > 0 ? { provider_origins: providerOrigins } : {}),
         ...(resumedModels.length > 0 ? { resumed_models: resumedModels } : {}),
+        ...(Object.keys(resumedSourceRunIds).length > 0 ? { resumed_source_run_ids: resumedSourceRunIds } : {}),
         ...(publishableBlockers.length > 0 ? { publishable_blockers: publishableBlockers } : {}),
         ...(paidWindowUnit ? { paid_window: paidWindowUnit } : {}),
       },

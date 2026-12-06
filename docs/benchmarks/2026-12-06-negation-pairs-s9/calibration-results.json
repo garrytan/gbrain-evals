@@ -1,5 +1,10 @@
 {
   "schema_version": "gbrain-s9-band-calibration/v1",
+  "run_id": "negation-pairs-2026-12-06T21-39-03-634Z-acf0c6d5",
+  "derived_from": "report.json",
+  "report_sha256": "5499ac1bf3ecd6fe9d3598fcccfb984f9f6285a9340451d6aed3d70930852ee6",
+  "public_receipt_sha256": "3574a72580e5771f48e5069cf35f5098c06debf011753418c3f7655e6e971604",
+  "raw_receipt_sha256": "21c2ede0cc83b269968debfd540d4ef10f2ffe34f4e43667687ba359ae4967ae",
   "gbrain_version": "0.60.809.0",
   "gbrain_commit": "2006bf8fa90e10c44f173e8a0519f7d5f7966708",
   "dataset_sha256": "64f04f91082ac31ddc8e77009f7a2ce3e2a20b7853cb61618de9fb6fcac16c28",
