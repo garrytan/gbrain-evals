@@ -39,8 +39,10 @@ import {
   RERANKER_FAIL_OPEN_EXIT_CODE,
   RerankerFailOpenAbortError,
   SHIPPED_S9_BAND,
+  MAX_BOOTSTRAP_DRAWS,
   assertSecureProviderBaseUrl,
   computePairedContrast,
+  isLoopbackHostname,
   computePreRerankCoverage,
   cosineSimilarity,
   createKeylessEmbedder,
@@ -890,6 +892,8 @@ describe('Round 2 hardening regressions', () => {
     const md = renderSummaryMarkdown({
       schema_version: 'negation-pairs-report/v1',
       mode: 'keyless',
+      publishable: false,
+      publishable_blockers: ['keyless_mode'],
       reranker_model: 'voyage:rerank-2.5',
       dataset_sha256: ds.dataset_sha256,
       dataset_counts: ds.counts,
@@ -1024,6 +1028,19 @@ describe('Round 2 hardening regressions', () => {
       expect(cfg.publishable_blockers).toContain('non_canonical_dataset_sha256');
       expect(cfg.publishable_blockers).toContain('loopback_voyage_base_url');
       expect(cfg.publishable_blockers).toContain('zero_paid_ledger_requests');
+
+      // Summary markdown and report.json carry the same finalized provenance (never claim "live provider calibration" on a stub)
+      const repJson = JSON.parse(readFileSync(join(outDir, 'report.json'), 'utf8'));
+      expect(repJson.publishable).toBe(false);
+      expect(repJson.publishable_blockers).toContain('loopback_voyage_base_url');
+      const summaryMd = readFileSync(join(outDir, 'summary.md'), 'utf8');
+      expect(summaryMd).toContain('non-publishable calibration');
+      expect(summaryMd).not.toContain('live provider calibration (publishable=true)');
+
+      // Keyless run pointed at an existing paid directory must refuse (exit 2) and preserve paid report.json
+      const keylessClobber = await runCli(['--keyless', '--output', outDir, '--simulate-reranker-fallback', 'fallback_signaled']);
+      expect(keylessClobber).toBe(2);
+      expect(existsSync(join(outDir, 'report.json'))).toBe(true);
     } finally {
       if (savedVoyageKey !== undefined) process.env.VOYAGE_API_KEY = savedVoyageKey;
       else delete process.env.VOYAGE_API_KEY;
@@ -1033,4 +1050,169 @@ describe('Round 2 hardening regressions', () => {
       await stub.close();
     }
   }, 30_000);
+
+  test('Pass 2 hardening: fallback_reason without boolean aborts, HTTP errors scrub bodies, embedder checks model, 127/8 loopback parity, S9 nearest-5-before-band, bootstrap cap, and lockfile exclusivity', async () => {
+    // 1. Non-empty fallback_reason without boolean flag must abort fail-closed
+    const reasonOnlyFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          model: 'rerank-3-lite',
+          fallback_reason: 'upstream_unavailable',
+          data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+    const r1 = createLiveVoyageReranker({
+      env: { VOYAGE_API_KEY: 'dummy-key' },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: reasonOnlyFetch,
+    });
+    await expect(runStrictRerank('q-reason', 'query', ['doc a', 'doc b'], r1)).rejects.toBeInstanceOf(
+      RerankerFailOpenAbortError,
+    );
+
+    // 2. Upstream 401 echoing a secret in its body must NOT leak the secret into error messages
+    const secretToken = 'sk-secret-canary-do-not-echo-98765';
+    const echo401Fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: { type: 'authentication_error', code: 'invalid_api_key', message: `Bad key: ${secretToken}` } }),
+        { status: 401, headers: { 'content-type': 'application/json', 'x-request-id': 'req_abc123' } },
+      )) as unknown as typeof fetch;
+    const r401 = createLiveVoyageReranker({
+      env: { VOYAGE_API_KEY: secretToken },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: echo401Fetch,
+    });
+    let rerankErrMsg = '';
+    try {
+      await runStrictRerank('q-401', 'query', ['doc a'], r401);
+    } catch (err) {
+      rerankErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(rerankErrMsg).toContain('HTTP 401');
+    expect(rerankErrMsg).toContain('request_id=req_abc123');
+    expect(rerankErrMsg).toContain('code=invalid_api_key');
+    expect(rerankErrMsg).not.toContain(secretToken);
+
+    const e401 = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+      env: { VOYAGE_API_KEY: secretToken },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: echo401Fetch,
+    });
+    let embErrMsg = '';
+    try {
+      await e401.embed(['hello'], 'document');
+    } catch (err) {
+      embErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(embErrMsg).toContain('HTTP 401');
+    expect(embErrMsg).not.toContain(secretToken);
+
+    // 3. Embedder rejects mismatched response model before consuming vectors
+    const dim = EMBEDDING_MODEL_SPECS['voyage-4@1024'].dimensions;
+    const wrongModelFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          model: 'voyage-3',
+          data: [{ index: 0, embedding: new Array<number>(dim).fill(0.01) }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+    const eWrong = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+      env: { VOYAGE_API_KEY: 'dummy-key' },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: wrongModelFetch,
+    });
+    await expect(eWrong.embed(['hello'], 'document')).rejects.toThrow(/model mismatch/);
+
+    // 4. Loopback classification matches budget-ledger across all 127/8, 0.0.0.0, ::1, and IPv4-mapped loopback
+    expect(isLoopbackHostname('127.0.0.2')).toBe(true);
+    expect(isLoopbackHostname('127.255.255.254')).toBe(true);
+    expect(isLoopbackHostname('0.0.0.0')).toBe(true);
+    expect(isLoopbackHostname('[::ffff:7f00:1]')).toBe(true);
+    expect(assertSecureProviderBaseUrl('https://127.0.0.2/v1', 'VOYAGE_BASE_URL').isLoopback).toBe(true);
+    expect(isLoopbackHostname('api.voyageai.com')).toBe(false);
+
+    // 5. S9 LIMIT 5 takes nearest 5 same-entity neighbors BEFORE band screen (matching proposals-store.ts:103-105),
+    //    while s9_limit5_sql_band_partner_recall reports the proposed SQL-pushed backfilling variant separately
+    const pair: NegationMinimalPair = {
+      id: 'np-01',
+      kind: 'implicit_contradiction',
+      domain: 'infra',
+      entity: 'EntityBand',
+      affirmative_doc_id: 'np-01-pos',
+      affirmative_doc: 'EntityBand uses Go.',
+      negated_doc_id: 'np-01-neg',
+      negated_doc: 'EntityBand uses Rust.',
+      affirmative_query_id: 'np-01-q-pos',
+      affirmative_query: 'Note stating EntityBand uses Go.',
+      negated_query_id: 'np-01-q-neg',
+      negated_query: 'Note stating EntityBand uses Rust.',
+      contrast_cue: 'Go vs Rust',
+    };
+    const docs: CorpusDocument[] = [
+      { id: 'np-01-pos', text: pair.affirmative_doc, role: 'affirmative', pair_id: 'np-01', pair_kind: 'implicit_contradiction', domain: 'infra', entity: 'EntityBand' },
+      { id: 'np-01-neg', text: pair.negated_doc, role: 'negated', pair_id: 'np-01', pair_kind: 'implicit_contradiction', domain: 'infra', entity: 'EntityBand' },
+      // 5 same-entity near-duplicates with cosine ~0.95 (above 0.75 upper bound) plus partner at 0.65 (6th nearest!)
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: `near-dup-${i}`,
+        text: `Near dup ${i}`,
+        role: 'distractor' as const,
+        pair_id: null,
+        pair_kind: null,
+        domain: 'infra',
+        entity: 'EntityBand',
+      })),
+    ];
+    const vecs = new Map<string, readonly number[]>([
+      ['np-01-pos', [1, 0]],
+      ['np-01-neg', [0.65, Math.sqrt(1 - 0.65 ** 2)]],
+      ...Array.from({ length: 5 }, (_, i): [string, readonly number[]] => [
+        `near-dup-${i}`,
+        [0.95, Math.sqrt(1 - 0.95 ** 2)],
+      ]),
+    ]);
+    const bandRes = evaluateS9Band({
+      band: DOOBIDOO_PROPOSED_BAND, // [0.40, 0.75)
+      explicitSims: [],
+      implicitSims: [0.65],
+      hardDistractorSims: [],
+      allDistractorSims: [],
+      corpusDocs: docs,
+      docVectors: vecs,
+      pairs: [pair],
+    });
+    // For both np-01-pos (cos 0.95) and np-01-neg (cos ~0.85), all 5 near-dups sit above 0.75 and fill LIMIT 5,
+    // so pinned proposals-store cannot return the 0.65 partner (0/2 = 0), whereas SQL-pushed band backfilling returns it in both directions (2/2 = 1.0)!
+    expect(bandRes.s9_limit5_partner_recall).toBe(0);
+    expect(bandRes.s9_limit5_sql_band_partner_recall).toBe(1);
+
+    // 6. --bootstrap-draws enforces practical upper bound (MAX_BOOTSTRAP_DRAWS) at CLI preflight
+    expect(() => parseNegationPairsCli(['--keyless', '--bootstrap-draws', '4294967296'])).toThrow(
+      new RegExp(`between 1000 and ${MAX_BOOTSTRAP_DRAWS}`),
+    );
+    expect(parseNegationPairsCli(['--keyless', '--bootstrap-draws', String(MAX_BOOTSTRAP_DRAWS)]).bootstrapDraws).toBe(
+      MAX_BOOTSTRAP_DRAWS,
+    );
+
+    // 7. Paid launch refuses an output directory already locked by another active run (exit 2)
+    const lockedDir = join(tmpRoot, 'paid-locked');
+    mkdirSync(lockedDir, { recursive: true });
+    writeFileSync(join(lockedDir, '.negation-pairs.lock'), '{"pid":999999}\n', 'utf8');
+    const lockLedger = join(tmpRoot, 'lock-ledger.sqlite');
+    initLedger({ ledgerPath: lockLedger, programCapUsd: 10, reason: 'lock test' });
+    const lockRun = BudgetRun.open({ runner: 'negation-pairs-lock', budgetUsd: 5, estimateUsd: 1, ledgerPath: lockLedger });
+    try {
+      const code = await runCli([
+        '--output', lockedDir,
+        '--paid-window', 'np-lock-unit',
+        '--window-cap-usd', '10',
+        '--budget-ledger', lockLedger,
+        '--budget-run-id', lockRun.runId,
+      ]);
+      expect(code).toBe(2);
+    } finally {
+      lockRun.close();
+    }
+  });
 });

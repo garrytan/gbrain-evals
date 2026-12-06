@@ -33,7 +33,7 @@
  *       --budget-ledger <path> --budget-run-id <id>
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   COMMITTED_DATASET_SHA256,
@@ -51,6 +51,7 @@ import {
 import {
   BudgetExceededError,
   budgetOptionsFrom,
+  paidProvider,
   receiptCost,
   startPaidRun,
 } from './budget-ledger.ts';
@@ -127,6 +128,7 @@ export const RRF_K = 60;
 export const S9_CONFLICT_NEIGHBOURS_LIMIT = 5;
 export const DEFAULT_BOOTSTRAP_SEED = 20261206;
 export const DEFAULT_BOOTSTRAP_DRAWS = 5000;
+export const MAX_BOOTSTRAP_DRAWS = 100_000;
 export const DEFAULT_OUTPUT_DIR = join(process.cwd(), 'eval/reports/negation-pairs');
 export const DEFAULT_KEYLESS_OUTPUT_DIR = join(process.cwd(), 'eval/reports/negation-pairs-ci');
 
@@ -134,9 +136,46 @@ export function isGovernanceRefusalError(err: unknown): err is BudgetExceededErr
   return err instanceof BudgetExceededError || err instanceof WindowRefusal || err instanceof PaidArmRefusal;
 }
 
+/** Matches eval/runner/budget-ledger.ts local/loopback host classification (localhost, ::1, 0.0.0.0, 127/8, IPv4-mapped 127/8). */
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+  return (
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0' ||
+    /^127(?:\.\d{1,3}){3}$/.test(normalized) ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(normalized) ||
+    /^::ffff:127(?:\.\d{1,3}){3}$/.test(normalized)
+  );
+}
+
+const SAFE_ERROR_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+/**
+ * Extracts only non-sensitive HTTP failure metadata (status, request ID, and structured
+ * short error code/type tokens) — never echoing raw upstream body text or error messages
+ * that might reflect Bearer credentials into stderr or receipt.json.
+ */
+export async function summarizeHttpErrorSafely(resp: Response): Promise<string> {
+  const parts: string[] = [`HTTP ${resp.status}`];
+  const reqId = (resp.headers.get('x-request-id') ?? resp.headers.get('request-id') ?? '').trim();
+  if (reqId && SAFE_ERROR_TOKEN_RE.test(reqId)) {
+    parts.push(`request_id=${reqId}`);
+  }
+  try {
+    const raw = await resp.text();
+    const parsed = JSON.parse(raw) as { error?: { code?: unknown; type?: unknown } | string; code?: unknown; type?: unknown } | null;
+    if (parsed && typeof parsed === 'object') {
+      const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+      const code = typeof errObj.code === 'string' && SAFE_ERROR_TOKEN_RE.test(errObj.code) ? errObj.code : null;
+      const type = typeof errObj.type === 'string' && SAFE_ERROR_TOKEN_RE.test(errObj.type) ? errObj.type : null;
+      if (type) parts.push(`type=${type}`);
+      if (code) parts.push(`code=${code}`);
+    }
+  } catch {
+    // Deliberately drop non-JSON / free-form upstream body text.
+  }
+  return parts.join(' ');
 }
 
 /**
@@ -290,11 +329,15 @@ export interface S9BandEvaluation {
   precision: number;
   f1: number;
   f2: number;
-  /** Exact proposals-store.ts:97 same-entity eligibility (`entity === doc.entity && id !== doc.id`) before LIMIT 5. */
+  /** Exact pinned proposals-store.ts:97-105 behavior: nearest LIMIT 5 same-entity neighbors first, then cosine-band screen. */
   s9_limit5_partner_hits: number;
   s9_limit5_partner_total: number;
   s9_limit5_partner_recall: number;
-  /** Corpus-wide stress diagnostic across all 114 other corpus documents before LIMIT 5. */
+  /** Proposed SQL-pushed band variant: screen same-entity neighbors by band BEFORE applying LIMIT 5 (backfills past out-of-band neighbors). */
+  s9_limit5_sql_band_partner_hits: number;
+  s9_limit5_sql_band_partner_total: number;
+  s9_limit5_sql_band_partner_recall: number;
+  /** Corpus-wide stress diagnostic: nearest LIMIT 5 across all 114 other documents first, then cosine-band screen. */
   s9_limit5_corpus_partner_hits: number;
   s9_limit5_corpus_partner_total: number;
   s9_limit5_corpus_partner_recall: number;
@@ -423,6 +466,8 @@ export interface ModelEvaluationReport {
 export interface BenchmarkRunReport {
   schema_version: 'negation-pairs-report/v1';
   mode: 'keyless' | 'paid';
+  publishable: boolean;
+  publishable_blockers: string[];
   reranker_model: string;
   dataset_sha256: string;
   dataset_counts: NegationPairsDataset['counts'];
@@ -711,34 +756,36 @@ export function evaluateS9Band(params: {
   const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
   const f2 = 4 * precision + recall > 0 ? (5 * precision * recall) / (4 * precision + recall) : 0;
 
-  // Simulate S9's `WHERE entity = doc.entity AND id <> doc.id AND min <= sim < max ORDER BY sim DESC LIMIT 5`
-  // matching pinned `proposals-store.ts:97`, alongside the corpus-wide stress diagnostic.
+  // Simulate pinned `proposals-store.ts:97-105`: take the nearest `LIMIT 5` same-entity
+  // neighbors FIRST, then apply application-level cosine-band screening, while also reporting
+  // the SQL-pushed-band backfilling variant and corpus-wide nearest-5 stress diagnostic.
   const neighbors = params.precomputedNeighbors ?? precomputeS9Neighbors(corpusDocs, docVectors, pairs);
   const partnerTotal = neighbors.length;
   let sameEntityPartnerHits = 0;
+  let sameEntitySqlBandHits = 0;
   let corpusPartnerHits = 0;
 
   for (const item of neighbors) {
-    let seenSameEntity = 0;
-    for (const c of item.sameEntitySorted) {
-      if (!inCosineBand(c.sim, band)) continue;
-      seenSameEntity++;
-      if (c.id === item.partnerId) {
-        sameEntityPartnerHits++;
-        break;
-      }
-      if (seenSameEntity >= limitK) break;
+    // 1. Exact pinned proposals-store.ts:103-105: nearest LIMIT 5 same-entity neighbors, then band filter
+    if (item.sameEntitySorted.slice(0, limitK).some(c => c.id === item.partnerId && inCosineBand(c.sim, band))) {
+      sameEntityPartnerHits++;
     }
 
-    let seenCorpus = 0;
-    for (const c of item.corpusSorted) {
+    // 2. Proposed SQL-pushed band variant: band filter BEFORE LIMIT 5 (allows backfilling past out-of-band neighbors)
+    let seenSameEntityBand = 0;
+    for (const c of item.sameEntitySorted) {
       if (!inCosineBand(c.sim, band)) continue;
-      seenCorpus++;
+      seenSameEntityBand++;
       if (c.id === item.partnerId) {
-        corpusPartnerHits++;
+        sameEntitySqlBandHits++;
         break;
       }
-      if (seenCorpus >= limitK) break;
+      if (seenSameEntityBand >= limitK) break;
+    }
+
+    // 3. Corpus-wide stress diagnostic: nearest LIMIT 5 across all 114 other docs, then band filter
+    if (item.corpusSorted.slice(0, limitK).some(c => c.id === item.partnerId && inCosineBand(c.sim, band))) {
+      corpusPartnerHits++;
     }
   }
 
@@ -765,6 +812,9 @@ export function evaluateS9Band(params: {
     s9_limit5_partner_hits: sameEntityPartnerHits,
     s9_limit5_partner_total: partnerTotal,
     s9_limit5_partner_recall: round6(partnerTotal > 0 ? sameEntityPartnerHits / partnerTotal : 0),
+    s9_limit5_sql_band_partner_hits: sameEntitySqlBandHits,
+    s9_limit5_sql_band_partner_total: partnerTotal,
+    s9_limit5_sql_band_partner_recall: round6(partnerTotal > 0 ? sameEntitySqlBandHits / partnerTotal : 0),
     s9_limit5_corpus_partner_hits: corpusPartnerHits,
     s9_limit5_corpus_partner_total: partnerTotal,
     s9_limit5_corpus_partner_recall: round6(partnerTotal > 0 ? corpusPartnerHits / partnerTotal : 0),
@@ -934,12 +984,14 @@ export async function runStrictRerank(
   if (!raw || typeof raw !== 'object') {
     throw new RerankerFailOpenAbortError('malformed_shape', queryId, 'reranker returned non-object response');
   }
-  if (raw.fallback || raw.degraded || raw.passThrough || raw.skipped) {
+  const hasFallbackReason = typeof raw.fallbackReason === 'string' && raw.fallbackReason.trim().length > 0;
+  if (raw.fallback || raw.degraded || raw.passThrough || raw.skipped || hasFallbackReason) {
     const flags = [
       raw.fallback && 'fallback',
       raw.degraded && 'degraded',
       raw.passThrough && 'passThrough',
       raw.skipped && 'skipped',
+      hasFallbackReason && !raw.fallback && 'fallbackReason',
     ].filter(Boolean).join(',');
     throw new RerankerFailOpenAbortError(
       'fallback_signaled',
@@ -1172,12 +1224,25 @@ export function createLiveEmbedder(
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (!resp.ok) {
-          const text = await resp.text().catch(() => '');
-          throw new Error(`${spec.id} embeddings HTTP ${resp.status}: ${text.slice(0, 300)}`);
+          const safeMeta = await summarizeHttpErrorSafely(resp);
+          throw new Error(`${spec.id} embeddings ${safeMeta}`);
         }
         const json = (await resp.json()) as {
+          model?: unknown;
           data?: Array<{ index?: unknown; embedding?: unknown }>;
         };
+        if (json?.model !== undefined) {
+          if (typeof json.model !== 'string' || json.model.trim().length === 0) {
+            throw new Error(`${spec.id} embeddings returned invalid model field: ${JSON.stringify(json.model)}`);
+          }
+          const returnedModel = json.model.trim();
+          const prefixed = `${spec.provider}:${spec.model}`;
+          if (returnedModel !== spec.model && returnedModel !== prefixed) {
+            throw new Error(
+              `${spec.id} embeddings model mismatch: requested "${spec.model}", got "${returnedModel}"`,
+            );
+          }
+        }
         const dataItems: Array<{ index?: unknown; embedding?: unknown }> | undefined = json?.data;
         if (!Array.isArray(dataItems) || dataItems.length !== batch.length) {
           throw new Error(
@@ -1274,11 +1339,11 @@ export function createLiveVoyageReranker(options: {
       }
 
       if (!resp.ok) {
-        const bodyText = await resp.text().catch(() => '');
+        const safeMeta = await summarizeHttpErrorSafely(resp);
         throw new RerankerFailOpenAbortError(
           'http_error',
           'http',
-          `${fullModel} HTTP ${resp.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ''}`,
+          `${fullModel} ${safeMeta}`,
         );
       }
 
@@ -1321,8 +1386,9 @@ export function createLiveVoyageReranker(options: {
             ? parsed.fallback_reason
             : undefined;
 
+      const hasFallbackReason = fallbackReason !== undefined && fallbackReason.trim().length > 0;
       // Preserve upstream fail-open metadata directly so runStrictRerank always rejects it.
-      if (fallbackFlag || degradedFlag || passThroughFlag || skippedFlag) {
+      if (fallbackFlag || degradedFlag || passThroughFlag || skippedFlag || hasFallbackReason) {
         return {
           model: typeof parsed.model === 'string' ? parsed.model : fullModel,
           results: Array.isArray(parsed.data)
@@ -1330,7 +1396,7 @@ export function createLiveVoyageReranker(options: {
             : Array.isArray(parsed.results)
               ? (parsed.results as RerankScoredItem[])
               : [],
-          fallback: fallbackFlag,
+          fallback: fallbackFlag || hasFallbackReason,
           degraded: degradedFlag,
           passThrough: passThroughFlag,
           skipped: skippedFlag,
@@ -1792,6 +1858,8 @@ export async function runNegationPairsBenchmark(params: {
   return {
     schema_version: 'negation-pairs-report/v1',
     mode: params.mode,
+    publishable: false,
+    publishable_blockers: params.mode === 'keyless' ? ['keyless_mode'] : ['unfinalized_provenance'],
     reranker_model: params.reranker.model,
     dataset_sha256: params.dataset.dataset_sha256,
     dataset_counts: params.dataset.counts,
@@ -1818,10 +1886,16 @@ function fmtBand(b: CosineBand): string {
 }
 
 export function renderSummaryMarkdown(report: BenchmarkRunReport): string {
+  const modeDesc =
+    report.mode === 'keyless'
+      ? 'deterministic offline dry-run; proves plumbing and invariants only (publishable=false)'
+      : report.publishable
+        ? 'live provider calibration (publishable=true)'
+        : `non-publishable calibration (publishable=false; blockers: ${report.publishable_blockers.join(', ') || 'unverified'})`;
   const lines: string[] = [
     '# 50x2 Negation & Contradiction Minimal-Pairs Benchmark',
     '',
-    `- **Mode:** \`${report.mode}\` (${report.mode === 'keyless' ? 'deterministic offline dry-run; proves plumbing and invariants only' : 'live provider calibration'})`,
+    `- **Mode:** \`${report.mode}\` (${modeDesc})`,
     `- **Dataset SHA-256:** \`${report.dataset_sha256}\``,
     `- **Counts:** ${report.dataset_counts.pairs_total} pairs (${report.dataset_counts.explicit_negation_pairs} explicit negation + ${report.dataset_counts.implicit_contradiction_pairs} implicit contradiction), ${report.dataset_counts.distractors} distractors (${report.dataset_counts.corpus_items} corpus items, ${report.dataset_counts.pairwise_decisions} pairwise decisions)`,
     `- **Invariants:** pre-rerank coverage measured = \`${report.invariants.pre_rerank_coverage_measured}\`, silent reranker fallbacks = \`${report.invariants.reranker_fallbacks_observed}\`, reranker calls succeeded = \`${report.invariants.reranker_calls_succeeded}\``,
@@ -1981,8 +2055,10 @@ export function parseNegationPairsCli(argv: readonly string[]): NegationPairsCli
 
   const rawDraws = readFlag(argv, '--bootstrap-draws');
   const bootstrapDraws = rawDraws !== undefined ? Number(rawDraws) : DEFAULT_BOOTSTRAP_DRAWS;
-  if (!Number.isSafeInteger(bootstrapDraws) || bootstrapDraws < 1000) {
-    throw new Error(`--bootstrap-draws must be an integer >= 1000 (got ${JSON.stringify(rawDraws)})`);
+  if (!Number.isSafeInteger(bootstrapDraws) || bootstrapDraws < 1000 || bootstrapDraws > MAX_BOOTSTRAP_DRAWS) {
+    throw new Error(
+      `--bootstrap-draws must be an integer between 1000 and ${MAX_BOOTSTRAP_DRAWS} (got ${JSON.stringify(rawDraws)})`,
+    );
   }
 
   const rawSim = readFlag(argv, '--simulate-reranker-fallback');
@@ -2063,8 +2139,25 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   let paidClosed = false;
   let paidWindowUnit: string | null = null;
   let preRerankCoverageMeasured = false;
+  let lockFilePath: string | null = null;
+  let claimedOutputDir = false;
   const providerOrigins: Record<string, string> = {};
   const publishableBlockers: string[] = [];
+
+  const isExistingPaidDir = (dir: string): boolean => {
+    const existingReceipt = join(dir, 'receipt.json');
+    if (!existsSync(existingReceipt)) return false;
+    try {
+      const parsed = JSON.parse(readFileSync(existingReceipt, 'utf8')) as {
+        category?: unknown;
+        data?: { mode?: unknown };
+        publishable?: unknown;
+      };
+      return parsed?.category === 'negation-pairs' || parsed?.data?.mode === 'paid' || parsed?.publishable === true;
+    } catch {
+      return true;
+    }
+  };
 
   const closePaidOnce = () => {
     if (!paidSession || paidClosed) return null;
@@ -2075,8 +2168,16 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   try {
     dataset = loadNegationPairsDataset(opts.datasetPath);
     const datasetMatchesCommitted = dataset.dataset_sha256 === COMMITTED_DATASET_SHA256;
+
+    // Protect existing paid directories even from accidental --keyless runs.
     if (opts.keyless) {
+      if (isExistingPaidDir(opts.outputDir)) {
+        throw new PaidArmRefusal(
+          `refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode; pass a fresh --output directory`,
+        );
+      }
       publishableBlockers.push('keyless_mode');
+      claimedOutputDir = true;
     } else {
       const explicitRunId = readFlag(argv, '--budget-run-id');
       if (!explicitRunId) {
@@ -2092,22 +2193,46 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       })!;
       paidWindowUnit = window.unit;
 
-      // Refuse overwriting prior paid evidence in an already-populated output directory.
+      // Atomically claim the destination directory before any provider calls so concurrent runs
+      // cannot race or delete each other's completed paid evidence.
+      mkdirSync(opts.outputDir, { recursive: true });
+      const candidateLock = join(opts.outputDir, '.negation-pairs.lock');
+      try {
+        writeFileSync(
+          candidateLock,
+          JSON.stringify({ pid: process.pid, started_at: startedAt, run_id: explicitRunId }) + '\n',
+          { encoding: 'utf8', flag: 'wx' },
+        );
+        lockFilePath = candidateLock;
+      } catch (lockErr) {
+        const code = (lockErr as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST') {
+          throw new PaidArmRefusal(
+            `output directory ${opts.outputDir} is already claimed by another active run (${candidateLock}); pass a fresh --output directory`,
+          );
+        }
+        throw lockErr;
+      }
+
       if (existsSync(join(opts.outputDir, 'receipt.json')) || existsSync(join(opts.outputDir, 'report.json'))) {
         throw new PaidArmRefusal(
           `refusing to overwrite existing paid artifacts in ${opts.outputDir}; pass a fresh --output directory`,
         );
       }
+      claimedOutputDir = true;
 
       if (!datasetMatchesCommitted) {
         publishableBlockers.push('non_canonical_dataset_sha256');
       }
 
-      // Validate provider base URLs before any credentials are attached or ledger run is opened.
+      // Validate provider base URLs and metered-provider provenance before attaching credentials or spending.
       const voyageBase = process.env.VOYAGE_BASE_URL ?? 'https://api.voyageai.com/v1';
       const checkedVoyage = assertSecureProviderBaseUrl(voyageBase, 'VOYAGE_BASE_URL');
       providerOrigins.voyage = checkedVoyage.origin;
       if (checkedVoyage.isLoopback) publishableBlockers.push('loopback_voyage_base_url');
+      else if (paidProvider(checkedVoyage.url.hostname) !== 'voyage') {
+        publishableBlockers.push('unmetered_voyage_base_url');
+      }
 
       const usesOpenAi = opts.models.some(id => EMBEDDING_MODEL_SPECS[id].provider === 'openai');
       if (usesOpenAi) {
@@ -2115,6 +2240,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const checkedOpenAi = assertSecureProviderBaseUrl(openaiBase, 'OPENAI_BASE_URL');
         providerOrigins.openai = checkedOpenAi.origin;
         if (checkedOpenAi.isLoopback) publishableBlockers.push('loopback_openai_base_url');
+        else if (paidProvider(checkedOpenAi.url.hostname) !== 'openai') {
+          publishableBlockers.push('unmetered_openai_base_url');
+        }
       }
 
       // Fail-closed preflight: validate all required provider keys before opening/spending
@@ -2161,15 +2289,20 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     });
 
     const finishedAt = new Date().toISOString();
-    mkdirSync(opts.outputDir, { recursive: true });
-    writeScrubbedJson(join(opts.outputDir, 'report.json'), report);
-    writeFileSync(join(opts.outputDir, 'summary.md'), renderSummaryMarkdown(report), 'utf8');
-
+    // Finalize paid ledger & provenance decision BEFORE writing report.json, summary.md, and receipt.json
+    // so every artifact agrees on publishable status and blockers.
     const paidSummary = closePaidOnce();
     if (!opts.keyless && (!paidSummary || paidSummary.requests <= 0)) {
       publishableBlockers.push('zero_paid_ledger_requests');
     }
     const publishable = !opts.keyless && publishableBlockers.length === 0;
+    report.publishable = publishable;
+    report.publishable_blockers = [...publishableBlockers];
+
+    mkdirSync(opts.outputDir, { recursive: true });
+    writeScrubbedJson(join(opts.outputDir, 'report.json'), report);
+    writeFileSync(join(opts.outputDir, 'summary.md'), renderSummaryMarkdown(report), 'utf8');
+
     const costBlock = paidSummary
       ? { cost: receiptCost(paidSummary), delivered_tokens: null }
       : noModelSpend('keyless deterministic dry-run (synthetic embeddings and mock reranker; zero provider requests)');
@@ -2232,11 +2365,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (err instanceof RerankerFailOpenAbortError) {
       const finishedAt = new Date().toISOString();
       mkdirSync(opts.outputDir, { recursive: true });
-      // Remove any stale report artifacts from outDir so old passing outputs never sit beside an abort receipt.
-      for (const stale of ['report.json', 'summary.md']) {
-        const stalePath = join(opts.outputDir, stale);
-        if (existsSync(stalePath)) {
-          try { unlinkSync(stalePath); } catch { /* ignore cleanup failure */ }
+      // Remove stale report artifacts only when this run claimed the directory (never delete another run's files).
+      if (claimedOutputDir) {
+        for (const stale of ['report.json', 'summary.md']) {
+          const stalePath = join(opts.outputDir, stale);
+          if (existsSync(stalePath)) {
+            try { unlinkSync(stalePath); } catch { /* ignore cleanup failure */ }
+          }
         }
       }
       const paidSummary = closePaidOnce();
@@ -2289,6 +2424,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (paidSession) {
       paidSession.guard.uninstall();
       closePaidOnce();
+    }
+    if (lockFilePath && existsSync(lockFilePath)) {
+      try { unlinkSync(lockFilePath); } catch { /* ignore lock cleanup failure */ }
     }
   }
 }
