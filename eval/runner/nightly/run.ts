@@ -19,7 +19,7 @@
  *   nightly  tool-contract-replay, concurrent-writers and system-smokes, all keyless. The two write-agent suites
  *            (refresh-barrier-agents, refused-write-agents) passed every trial night after night, so they run weekly, on
  *            the matrix tier only
- *   matrix   every suite; claude-opus-5-5 and gpt-6.2-sol; k = 3 on agent suites, 1 on QA, except that a suite whose config
+ *   matrix   every suite; claude-opus-5-5 and gemini-4-neon; k = 3 on agent suites, 1 on QA, except that a suite whose config
  *            names stable_trials runs that many on --ref stable (Cat 40 world M runs one trial on stable and three on
  *            master; report.ts then compares the two at pass^1 and files no strong flip between unequal trial counts).
  *            The stable leg is skipped when stable is within STABLE_SKIP_RELEASES releases of master (stableLegSkip): it
@@ -73,10 +73,10 @@ const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
 /** Retries of one night (resumes after the first invocation). */
 export const MAX_RETRIES = 2;
-const FRONTIER = ['claude-opus-5-5', 'gpt-6.2-sol'];
+const FRONTIER = ['claude-opus-5-5', 'gemini-4-neon'];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
-  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes'], readers: ['gpt-6.2-sol'], k: null },
+  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes'], readers: ['gemini-4-neon'], k: null },
   matrix: { suites: null, readers: FRONTIER, k: null },
   smoke: { suites: null, readers: FRONTIER, k: 1 },
   bisect: { suites: null, readers: null, k: null },
@@ -115,10 +115,10 @@ export function parseArgs(argv: readonly string[]): NightArgs {
 }
 
 /**
- * Whether a suite's runner can run a reader. Agent suites take Claude and GPT readers only: Part C's worker refuses any
- * other provider, and the Cat 40 Hard runner refuses particle-1 (amendment A6) and would fail the whole cell run with it.
+ * Whether a suite's runner can run a reader. Agent suites take Claude, Gemini and GPT readers only: Part C's worker
+ * refuses any other provider, and the Cat 40 Hard runner refuses particle-1 (amendment A6) and would fail the whole cell run with it.
  */
-export const runsReader = (s: Pick<DevSet['suites'][number], 'kind'>, reader: string) => s.kind !== 'agent' || /^(anthropic|openai):/.test(qualifiedModel(reader));
+export const runsReader = (s: Pick<DevSet['suites'][number], 'kind'>, reader: string) => s.kind !== 'agent' || /^(anthropic|openai|gemini):/.test(qualifiedModel(reader));
 
 /** A suite's trial count on a matrix night's stable leg (its config's stable_trials), or null when it runs the tier's k. */
 export const stableTrials = (s: Pick<DevSet['suites'][number], 'config'>, a: { tier: Tier; ref?: string }): number | null =>
