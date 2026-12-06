@@ -79,7 +79,7 @@ export const COUNTED_TASKS_MAX = 60;
 /** Stops that measured the provider, not the agent: a provider error or a network failure (cat40/loop.ts classifyStops). They are rerun. */
 export const ERRORED_STOPS: ReadonlySet<AgentRun['stop']> = new Set(['error', 'harness_error']);
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
-const KEY_ENV = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY' } as const;
+const KEY_ENV = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY' } as const;
 /** The loop route the fake answers: the Anthropic Messages format. Its usage is zero, so the loop prices it at $0. */
 const FAKE_LOOP_MODEL = 'claude-opus-5-5';
 
@@ -624,7 +624,7 @@ export async function runEpisode(task: AgentTask, o: EpisodeOptions): Promise<Re
     const attempts: unknown[] = [];
     const onAttempt = (a: ProviderAttempt) => attempts.push(attemptReceipt(loopModel, a, { lane: 'refresh-barrier-agent', role: 'reader', question_id: `task-${task.id}`, replicate: 0, attempt: attempts.length }));
     const run = await runAgent({ model: loopModel, system, user: task.user, arm, maxTurns: MAX_TURNS, maxOutputTokens: MAX_OUTPUT_TOKENS, effort: EFFORT, submitTool: REPORT_TOOL, classifyStops: true,
-      fetchImpl: fake ? fakeProvider(task) : o.providerFetch!, onAttempt });
+      fetchImpl: fake ? fakeProvider(task) : o.providerFetch!, compatKeyInjected: !fake, onAttempt });
     timings.loop_ms = Date.now() - t0;
     if (arm.fault) await arm.fault.done;
     timings.refresh_wait_ms = Date.now() - t0 - timings.loop_ms;
@@ -743,7 +743,7 @@ async function main(argv: string[]): Promise<number> {
   let freshness: EpisodeOptions['model_freshness'] = null;
   if (!fake) {
     const prov = model.slice(0, Math.max(0, model.indexOf(':'))) as keyof typeof KEY_ENV;
-    if (!(prov in KEY_ENV) || provider(model.slice(model.indexOf(':') + 1)) !== prov) throw new Error(`--model takes provider:id (anthropic or openai), got ${JSON.stringify(model)}`);
+    if (!(prov in KEY_ENV) || provider(model.slice(model.indexOf(':') + 1)) !== prov) throw new Error(`--model takes provider:id (anthropic, openai or gemini), got ${JSON.stringify(model)}`);
     const item = smoke ? SMOKE_ITEM : BUDGET_ITEMS[model];
     if (!item) throw new Error(`${model} has no Part C budget item; the preregistration budgets ${Object.keys(BUDGET_ITEMS).join(', ')}`);
     if (!process.env[KEY_ENV[prov]]) throw new Error(`${KEY_ENV[prov]} is not set`);

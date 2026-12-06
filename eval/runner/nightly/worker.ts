@@ -47,7 +47,7 @@ async function agents(): Promise<number> {
   let providerFetch: typeof fetch | undefined, paid: ReturnType<typeof startPaidRun> | null = null, budget: EpisodeOptions['budget'] = null;
   if (model !== 'fake') {
     const prov = model.slice(0, model.indexOf(':'));
-    if (prov !== 'anthropic' && prov !== 'openai') throw new Error(`Part C's loop runs anthropic and openai models; got ${model}`);
+    if (prov !== 'anthropic' && prov !== 'openai' && prov !== 'gemini') throw new Error(`Part C's loop runs anthropic, openai and gemini models; got ${model}`);
     const key = process.env[PROVIDER_KEY_ENV[prov]];
     if (!key) throw new Error(`${PROVIDER_KEY_ENV[prov]} is not set`);
     if (!flag('--budget-run-id') || !flag('--budget-ledger')) throw new Error('a paid episode joins the night\'s ledger run: pass --budget-run-id and --budget-ledger');
