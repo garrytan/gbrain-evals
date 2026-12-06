@@ -1,0 +1,720 @@
+/**
+ * Offline unit tests for eval/runner/transcript-context-metrics.ts (GST-5402).
+ *
+ * Covers:
+ *   - Residual Context Occupancy (RCO): multi-turn tool residence, gbrain vs other
+ *     split, compaction/explicit eviction, provider usage vs structural fallback,
+ *     and strict isolation of assistant redacted/empty thinking gaps.
+ *   - Explore Sufficiency: subsequent-turn reaction classification
+ *     (answered_or_moved_on, queried_again, read_file_or_grep, unresolved),
+ *     strict exclusion of same-turn parallel tool calls, and thinking-gap isolation.
+ *   - Allocation Efficiency: byte share from grounded citations, matched spans,
+ *     and distinctive identifiers, duplicate re-delivery accounting, multi-unit
+ *     JSON/text splitting, and refusal to credit error/empty tool responses.
+ *   - Multi-dialect parsing, aggregation, deterministic JSON/Markdown formatters,
+ *     and CLI execution. $0, zero network.
+ */
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  TRANSCRIPT_CONTEXT_AGGREGATE_SCHEMA,
+  TRANSCRIPT_CONTEXT_METRICS_SCHEMA,
+  TranscriptParseError,
+  aggregateTranscriptContextMetrics,
+  classifyToolCall,
+  computeTranscriptContextMetrics,
+  defaultTokenCounter,
+  estimateTokensCharDiv4,
+  formatTranscriptContextMetricsJson,
+  formatTranscriptContextMetricsMarkdown,
+  parseStreamJsonTranscript,
+} from '../../eval/runner/transcript-context-metrics.ts';
+
+function jsonl(...events: unknown[]): string {
+  return `${events.map(e => JSON.stringify(e)).join('\n')}\n`;
+}
+
+// Deterministic 1-token-per-4-chars counter for exact math assertions where helpful.
+const fixedCounter = (s: string) => estimateTokensCharDiv4(s);
+
+describe('transcript-context-metrics: Residual Context Occupancy (RCO)', () => {
+  test('computes resident gbrain and non-gbrain tool tokens and provider RCO ratio across turns', () => {
+    const gbrainPayload = JSON.stringify({
+      results: [
+        { slug: 'people/ada-lin', content: 'Ada Lin leads core storage engineering and owns the WAL migration schedule.' },
+      ],
+    });
+    const readPayload = 'export const MAX_RETRIES = 4;\nexport function computeBackoff(attempt: number) { return attempt * 250; }\n';
+
+    const log = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'sess-rco-1', model: 'claude-opus-5-5' },
+      {
+        type: 'user',
+        message: { role: 'user', content: 'Who owns the WAL migration and what is MAX_RETRIES?' },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_1', name: 'mcp__gbrain__query', input: { query: 'WAL migration owner' } }],
+          usage: { input_tokens: 100, cache_creation_input_tokens: 200, cache_read_input_tokens: 0, output_tokens: 30 },
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: gbrainPayload }],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_2', name: 'Read', input: { file_path: 'src/retry.ts' } }],
+          usage: { input_tokens: 150, cache_creation_input_tokens: 50, cache_read_input_tokens: 300, output_tokens: 25 },
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_2', content: readPayload }],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_3',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Ada Lin (people/ada-lin) owns the WAL migration, and MAX_RETRIES is 4 in src/retry.ts.' }],
+          usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 900, output_tokens: 40 },
+        },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    const expectedGbrainTok = fixedCounter(gbrainPayload);
+    const expectedReadTok = fixedCounter(readPayload);
+    const expectedTotalTok = expectedGbrainTok + expectedReadTok;
+
+    expect(report.schema).toBe(TRANSCRIPT_CONTEXT_METRICS_SCHEMA);
+    expect(report.session_id).toBe('sess-rco-1');
+    expect(report.model).toBe('claude-opus-5-5');
+    expect(report.rco.resident_gbrain_tool_tokens).toBe(expectedGbrainTok);
+    expect(report.rco.resident_other_tool_tokens).toBe(expectedReadTok);
+    expect(report.rco.resident_tool_tokens).toBe(expectedTotalTok);
+    expect(report.rco.evicted_tool_tokens).toBe(0);
+    expect(report.rco.turn_end_context_tokens).toBe(1000);
+    expect(report.rco.context_tokens_source).toBe('provider_usage');
+    expect(report.rco.rco_ratio).toBeCloseTo(expectedTotalTok / 1000, 5);
+    expect(report.rco.gbrain_rco_ratio).toBeCloseTo(expectedGbrainTok / 1000, 5);
+    expect(report.rco.per_turn).toHaveLength(3);
+    expect(report.rco.per_turn[0]!.resident_tool_tokens_entering).toBe(0);
+    expect(report.rco.per_turn[0]!.resident_tool_tokens_at_turn_end).toBe(expectedGbrainTok);
+    expect(report.rco.per_turn[1]!.resident_tool_tokens_entering).toBe(expectedGbrainTok);
+    expect(report.rco.per_turn[1]!.resident_tool_tokens_at_turn_end).toBe(expectedTotalTok);
+    expect(report.rco.per_turn[2]!.resident_tool_tokens_at_turn_end).toBe(expectedTotalTok);
+  });
+
+  test('strictly isolates redacted_thinking and empty thinking gaps so tool results are never mischarged', () => {
+    const toolPayload = JSON.stringify({ slug: 'projects/aurora', content: 'Aurora launches on 2026-09-15.' });
+    const hugeRedactedBlob = 'R'.repeat(8000); // 2000 estimated tokens of opaque redacted_thinking
+
+    const log = jsonl(
+      { type: 'system', subtype: 'init', session_id: 'sess-thinking-gaps' },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [{ type: 'thinking', thinking: '' }],
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [
+            { type: 'redacted_thinking', data: hugeRedactedBlob },
+            { type: 'tool_use', id: 'toolu_1', name: 'mcp__gbrain__get_page', input: { slug: 'projects/aurora' } },
+          ],
+          usage: { input_tokens: 400, output_tokens: 20 },
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: toolPayload }],
+        },
+      },
+      // Standalone redacted_thinking gap between tool_result and substantive answer!
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_gap_1',
+          role: 'assistant',
+          content: [{ type: 'redacted_thinking', data: hugeRedactedBlob }],
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      },
+      // Standalone empty content gap!
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_gap_2',
+          role: 'assistant',
+          content: [{ type: 'text', text: '   \n  ' }],
+        },
+      },
+      // Real substantive answer turn (split: thinking frame holds usage, text frame omits usage)
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'thinking', thinking: 'Checking launch date for Aurora.' }],
+          usage: { input_tokens: 600, output_tokens: 15 },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Aurora (projects/aurora) launches on 2026-09-15.' }],
+        },
+      },
+      // Trailing zero-usage redacted gap after final turn must NOT clobber turn_end_context_tokens or final answer
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_trailing_gap',
+          role: 'assistant',
+          content: [{ type: 'redacted_thinking', data: hugeRedactedBlob }],
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    const expectedToolTokens = fixedCounter(toolPayload);
+
+    expect(report.turns_count).toBe(2);
+    expect(report.rco.resident_tool_tokens).toBe(expectedToolTokens);
+    expect(report.rco.resident_gbrain_tool_tokens).toBe(expectedToolTokens);
+    expect(report.rco.isolated_thinking_gap_events).toBe(5);
+    expect(report.rco.isolated_thinking_tokens).toBeGreaterThanOrEqual(6000);
+    // Turn-end context uses msg_2's real 600 context tokens, never clobbered by trailing 0-usage gap
+    expect(report.rco.turn_end_context_tokens).toBe(600);
+    expect(report.rco.context_tokens_source).toBe('provider_usage');
+    // Thinking gap did NOT swallow the answer
+    expect(report.allocation_efficiency.final_answer_source).toBe('last_assistant_text');
+    expect(report.allocation_efficiency.allocation_efficiency).toBe(1);
+    expect(report.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+  });
+
+  test('evicts pre-compaction and explicitly cleared tool results from resident RCO', () => {
+    const oldPayload = 'old pre-compaction context payload '.repeat(20);
+    const clearedPayload = 'explicitly cleared tool output '.repeat(15);
+    const freshPayload = 'fresh post-compaction payload for final answer';
+
+    const log = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'mcp__gbrain__query', input: { query: 'old' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: oldPayload }] },
+      },
+      { type: 'system', subtype: 'compact_boundary' },
+      {
+        type: 'assistant',
+        message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 't2', name: 'Read', input: { file_path: 'a.ts' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: clearedPayload, cleared: true }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm3', role: 'assistant', content: [{ type: 'tool_use', id: 't3', name: 'mcp__gbrain__get_page', input: { slug: 'notes/fresh' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't3', content: freshPayload }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm4', role: 'assistant', content: [{ type: 'text', text: 'Done with notes/fresh.' }] },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    expect(report.rco.compaction_events).toBe(1);
+    expect(report.rco.resident_tool_tokens).toBe(fixedCounter(freshPayload));
+    expect(report.rco.evicted_tool_tokens).toBe(fixedCounter(oldPayload) + fixedCounter(clearedPayload));
+    expect(report.rco.total_delivered_tool_tokens).toBe(
+      fixedCounter(oldPayload) + fixedCounter(clearedPayload) + fixedCounter(freshPayload),
+    );
+    expect(report.rco.context_tokens_source).toBe('estimated_from_transcript');
+    expect(report.rco.rco_ratio).toBeGreaterThan(0);
+    expect(report.rco.rco_ratio!).toBeLessThanOrEqual(1);
+  });
+
+  test('ignores child subagent events by default and handles tiktoken special tokens safely', () => {
+    const specialPayload = 'contains <|endoftext|> and <|fim_prefix|> tokens safely';
+    const subagentPayload = 'subagent private payload '.repeat(40);
+    const log = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'mcp__gbrain__query', input: { query: 'special' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: specialPayload }] },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_sub_parent',
+        message: { id: 'sub1', role: 'assistant', content: [{ type: 'tool_use', id: 'sub_t1', name: 'Read', input: { file_path: 'x.ts' } }] },
+      },
+      {
+        type: 'user',
+        parent_tool_use_id: 'toolu_sub_parent',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sub_t1', content: subagentPayload }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Handled special token payload.' }] },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log); // uses defaultTokenCounter (@dqbd/tiktoken)
+    expect(report.rco.skipped_subagent_events).toBe(2);
+    expect(report.rco.resident_tool_tokens).toBe(defaultTokenCounter(specialPayload));
+    expect(report.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+  });
+});
+
+describe('transcript-context-metrics: Explore Sufficiency', () => {
+  test('strictly ignores parallel tool calls in the same assistant turn (single event and split frames)', () => {
+    const log = jsonl(
+      // Turn 0: gbrain lookup + Read + second gbrain lookup issued in PARALLEL in the same assistant turn
+      // (split across two assistant stream-json events with a redacted_thinking gap between them, no intervening user/tool_result)
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 't_gb1', name: 'mcp__gbrain__query', input: { query: 'auth middleware' } },
+            { type: 'tool_use', id: 't_read_parallel', name: 'Read', input: { file_path: 'src/auth.ts' } },
+          ],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [{ type: 'redacted_thinking', data: 'parallel gap' }],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 't_gb2', name: 'mcp__gbrain__get_page', input: { slug: 'arch/auth' } }],
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't_gb1', content: '{"results":[{"slug":"arch/auth","content":"JWT verification"}]}' },
+            { type: 'tool_result', tool_use_id: 't_read_parallel', content: 'export function verifyJwt() {}' },
+            { type: 'tool_result', tool_use_id: 't_gb2', content: '{"slug":"arch/auth","content":"Auth uses RS256."}' },
+          ],
+        },
+      },
+      // Turn 1: subsequent assistant turn answers directly -> both parallel gbrain lookups are answered_or_moved_on!
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Auth uses RS256 JWT verification per arch/auth.' }],
+        },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    expect(report.explore_sufficiency.total_gbrain_lookups).toBe(2);
+    expect(report.explore_sufficiency.resolved_lookups).toBe(2);
+    expect(report.explore_sufficiency.counts.answered_or_moved_on).toBe(2);
+    expect(report.explore_sufficiency.counts.queried_again).toBe(0);
+    expect(report.explore_sufficiency.counts.read_file_or_grep).toBe(0);
+    expect(report.explore_sufficiency.sufficiency_rate).toBe(1);
+    expect(report.explore_sufficiency.ignored_same_turn_parallel_calls).toBe(2);
+    expect(report.explore_sufficiency.lookups[0]!.same_turn_parallel_tools).toEqual(['Read', 'mcp__gbrain__get_page']);
+  });
+
+  test('classifies queried_again, read_file_or_grep (through thinking gaps), answered_or_moved_on, and unresolved', () => {
+    const log = jsonl(
+      // Lookup 1 -> followed by another gbrain lookup -> queried_again
+      {
+        type: 'assistant',
+        message: { id: 'm0', role: 'assistant', content: [{ type: 'tool_use', id: 'l1', name: 'mcp__gbrain__query', input: { query: 'deploy' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'l1', content: '{"results":[{"slug":"ops/deploy","content":"summary"}]}' }] },
+      },
+      // Lookup 2 -> followed by redacted thinking gap, then Bash rg -> read_file_or_grep
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'l2', name: 'mcp__gbrain__get_page', input: { slug: 'ops/deploy' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'l2', content: '{"slug":"ops/deploy","content":"see scripts/deploy.sh"}' }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'gap', role: 'assistant', content: [{ type: 'redacted_thinking', data: 'still checking' }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 'sh1', name: 'Bash', input: { command: 'rg "RELEASE_CHANNEL" scripts/' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sh1', content: 'scripts/deploy.sh:12:RELEASE_CHANNEL=stable' }] },
+      },
+      // Lookup 3 -> followed by Edit (moved on to action) -> answered_or_moved_on
+      {
+        type: 'assistant',
+        message: { id: 'm3', role: 'assistant', content: [{ type: 'tool_use', id: 'l3', name: 'recall', input: { query: 'release owner' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'l3', content: '{"results":[{"slug":"ops/owners","content":"Mateo owns releases"}]}' }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm4', role: 'assistant', content: [{ type: 'tool_use', id: 'ed1', name: 'Edit', input: { file_path: 'README.md' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ed1', content: 'ok' }] },
+      },
+      // gbrain write tool (put_page) is NOT a retrieval lookup
+      {
+        type: 'assistant',
+        message: { id: 'm5', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'mcp__gbrain__put_page', input: { slug: 'ops/log' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w1', content: '{"ok":true}' }] },
+      },
+      // Lookup 4 at end with only a trailing empty thinking gap -> unresolved (not answered_or_moved_on!)
+      {
+        type: 'assistant',
+        message: { id: 'm6', role: 'assistant', content: [{ type: 'tool_use', id: 'l4', name: 'mcp__gbrain__search', input: { query: 'rollback' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'l4', content: '{"results":[]}' }] },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm7_empty', role: 'assistant', content: [{ type: 'thinking', thinking: '' }] },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    expect(report.explore_sufficiency.total_gbrain_lookups).toBe(4);
+    expect(report.explore_sufficiency.resolved_lookups).toBe(3);
+    expect(report.explore_sufficiency.unresolved_lookups).toBe(1);
+    expect(report.explore_sufficiency.counts).toEqual({
+      answered_or_moved_on: 1,
+      queried_again: 1,
+      read_file_or_grep: 1,
+      unresolved: 1,
+    });
+    expect(report.explore_sufficiency.sufficiency_rate).toBeCloseTo(1 / 3, 5);
+    expect(report.explore_sufficiency.lookups.map(l => l.reaction)).toEqual([
+      'queried_again',
+      'read_file_or_grep',
+      'answered_or_moved_on',
+      'unresolved',
+    ]);
+  });
+
+  test('classifies mixed subsequent turn (gbrain + Read) as read_file_or_grep with mixed_followup=true', () => {
+    const log = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm0', role: 'assistant', content: [{ type: 'tool_use', id: 'l1', name: 'mcp__gbrain__query', input: { query: 'x' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'l1', content: '{"results":[]}' }] },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'l2', name: 'mcp__gbrain__get_page', input: { slug: 'a' } },
+            { type: 'tool_use', id: 'r1', name: 'Grep', input: { pattern: 'foo' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'l2', content: '{"slug":"a","content":"alpha"}' },
+            { type: 'tool_result', tool_use_id: 'r1', content: 'src/a.ts:1:foo' },
+          ],
+        },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    expect(report.explore_sufficiency.lookups[0]!.reaction).toBe('read_file_or_grep');
+    expect(report.explore_sufficiency.lookups[0]!.mixed_followup).toBe(true);
+    expect(report.explore_sufficiency.lookups[1]!.reaction).toBe('answered_or_moved_on');
+  });
+});
+
+describe('transcript-context-metrics: Allocation Efficiency', () => {
+  test('measures byte share across citation, matched span, identifier, unused chunks, duplicates, and errors', () => {
+    const chunkCited = { slug: 'people/nadia-chen', content: 'Nadia Chen directs infrastructure reliability.' };
+    const chunkSpan = { slug: 'notes/q4-migration', content: 'The cluster cutover finishes before Friday midnight Pacific time.' };
+    const chunkIdent = { slug: 'code/retry-policy', content: 'Set exponentialBackoffWindowMs to 1500 during drain.' };
+    const chunkUnused = { slug: 'notes/catering', content: 'Ordered oat milk, espresso beans, and sparkling water for Tuesday.' };
+
+    const queryResult = JSON.stringify({
+      results: [chunkCited, chunkSpan, chunkIdent, chunkUnused],
+    });
+    // Exact duplicate re-delivery of chunkCited in a later turn (exposes duplicate allocation waste)
+    const dupGetPage = JSON.stringify(chunkCited);
+    const failedResult = JSON.stringify({ error: 'page not found: people/nadia-chen' });
+    const emptyResult = JSON.stringify({ results: [] });
+
+    const log = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'mcp__gbrain__query', input: { query: 'cutover' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: queryResult }] },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'm2',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 't2', name: 'mcp__gbrain__get_page', input: { slug: 'people/nadia-chen' } },
+            { type: 'tool_use', id: 't3', name: 'mcp__gbrain__get_page', input: { slug: 'people/nadia-chen' } },
+            { type: 'tool_use', id: 't4', name: 'mcp__gbrain__search', input: { query: 'missing' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't2', content: dupGetPage },
+            { type: 'tool_result', tool_use_id: 't3', content: failedResult, is_error: true },
+            { type: 'tool_result', tool_use_id: 't4', content: emptyResult },
+          ],
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        result: 'Per people/nadia-chen, the cluster cutover finishes before Friday midnight Pacific time using `exponentialBackoffWindowMs`.',
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    const ae = report.allocation_efficiency;
+
+    const bCited = Buffer.byteLength(JSON.stringify(chunkCited), 'utf8');
+    const bSpan = Buffer.byteLength(JSON.stringify(chunkSpan), 'utf8');
+    const bIdent = Buffer.byteLength(JSON.stringify(chunkIdent), 'utf8');
+    const bUnused = Buffer.byteLength(JSON.stringify(chunkUnused), 'utf8');
+    const bErr = Buffer.byteLength(failedResult, 'utf8');
+    const bEmpty = Buffer.byteLength(emptyResult, 'utf8');
+
+    expect(ae.final_answer_source).toBe('result_event');
+    expect(ae.units_total).toBe(7); // 4 query results + 1 dup get_page + 1 error + 1 empty
+    expect(ae.units_used).toBe(4); // chunkCited, chunkSpan, chunkIdent, and dup chunkCited
+    expect(ae.units_unused).toBe(3); // chunkUnused, failedResult, emptyResult
+
+    expect(ae.units[0]!.match_kind).toBe('citation');
+    expect(ae.units[1]!.match_kind).toBe('span');
+    expect(ae.units[2]!.match_kind).toBe('identifier');
+    expect(ae.units[3]!.match_kind).toBe('none');
+    expect(ae.units[4]!.duplicate_of).toBe(ae.units[0]!.unit_key);
+    expect(ae.units[5]!.used).toBe(false); // is_error must NOT be credited
+    expect(ae.units[6]!.used).toBe(false); // empty results:[] must NOT be credited
+
+    const expectedTotal = bCited + bSpan + bIdent + bUnused + bCited + bErr + bEmpty;
+    const expectedUsed = bCited + bSpan + bIdent + bCited;
+    const expectedUniqueUsed = bCited + bSpan + bIdent;
+
+    expect(ae.total_delivered_bytes).toBe(expectedTotal);
+    expect(ae.used_bytes).toBe(expectedUsed);
+    expect(ae.unique_used_bytes).toBe(expectedUniqueUsed);
+    expect(ae.duplicate_delivered_bytes).toBe(bCited);
+    expect(ae.allocation_efficiency).toBeCloseTo(expectedUsed / expectedTotal, 5);
+    expect(ae.unique_allocation_efficiency).toBeCloseTo(expectedUniqueUsed / expectedTotal, 5);
+    expect(ae.unique_allocation_efficiency!).toBeLessThan(ae.allocation_efficiency!);
+  });
+
+  test('splits multi-file grep output and supports submit_answer + [K] card citations', () => {
+    const grepOut = [
+      'src/auth/verify.ts:14:export function verifySignature(token: string) {',
+      'src/auth/verify.ts:18:  return checkHmacDigest(token);',
+      'src/utils/unrelated.ts:9:export const UNRELATED_FLAG = false;',
+      'src/utils/unrelated.ts:10:export function noopHelper() { return null; }',
+    ].join('\n');
+
+    const log = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'g1', name: 'Grep', input: { pattern: 'verifySignature' } }] },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'g1', content: grepOut }] },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'm2',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'ans1', name: 'submit_answer', input: { answer: 'Signature verification lives in [1] via verifySignature.' } }],
+        },
+      },
+    );
+
+    const report = computeTranscriptContextMetrics(log, { tokenCounter: fixedCounter });
+    expect(report.allocation_efficiency.final_answer_source).toBe('submit_answer');
+    expect(report.allocation_efficiency.units_total).toBe(2);
+    expect(report.allocation_efficiency.units_used).toBe(1);
+    expect(report.allocation_efficiency.units[0]!.unit_id).toBe('src/auth/verify.ts');
+    expect(report.allocation_efficiency.units[0]!.used).toBe(true);
+    expect(report.allocation_efficiency.units[1]!.unit_id).toBe('src/utils/unrelated.ts');
+    expect(report.allocation_efficiency.units[1]!.used).toBe(false);
+  });
+});
+
+describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', () => {
+  test('parses agent-runtime stream-json dialect and handles malformed lines cleanly', () => {
+    const raw = [
+      'not valid json at all',
+      JSON.stringify({ type: 'message', message_type: 'reasoning_message', reasoning: 'Thinking privately' }),
+      JSON.stringify({ type: 'message', message_type: 'tool_call_message', tool_call: { tool_call_id: 'c1', name: 'query', arguments: '{"q":"budget"}' } }),
+      JSON.stringify({ type: 'message', message_type: 'tool_return_message', tool_call_id: 'c1', status: 'success', tool_return: '{"results":[{"slug":"fin/plan","content":"Quarterly roadmap approved."}]}' }),
+      JSON.stringify({ type: 'message', message_type: 'assistant_message', content: 'See fin/plan: quarterly roadmap approved.' }),
+      JSON.stringify({ type: 'result', subtype: 'success', result: 'See fin/plan: quarterly roadmap approved.' }),
+    ].join('\n');
+
+    expect(() => parseStreamJsonTranscript(raw, { strict: true })).toThrow(TranscriptParseError);
+
+    const report = computeTranscriptContextMetrics(raw, { tokenCounter: fixedCounter });
+    expect(report.malformed_lines).toBe(1);
+    expect(report.rco.isolated_thinking_gap_events).toBe(1);
+    expect(report.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(report.allocation_efficiency.allocation_efficiency).toBe(1);
+  });
+
+  test('classifies gbrain CLI, MCP, and honest bash commands accurately', () => {
+    expect(classifyToolCall('mcp__gbrain__query')).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__put_page')).toBe('gbrain_write');
+    expect(classifyToolCall('Bash', { command: 'rg "gbrain" src/' })).toBe('read_file_or_grep');
+    expect(classifyToolCall('Bash', { command: 'gbrain query "roadmap"' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: 'bun test test/eval/foo.test.ts' })).toBe('other');
+  });
+
+  test('produces byte-identical deterministic JSON and Markdown for single and aggregated runs + CLI', () => {
+    const tA = computeTranscriptContextMetrics(
+      jsonl(
+        { type: 'assistant', message: { id: 'a1', role: 'assistant', content: [{ type: 'tool_use', id: 'u1', name: 'mcp__gbrain__query', input: { query: 'a' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u1', content: '{"results":[{"slug":"doc/a","content":"Alpha detail"}]}' }] } },
+        { type: 'assistant', message: { id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'From doc/a.' }], usage: { input_tokens: 200, output_tokens: 10 } } },
+      ),
+      { transcriptId: 'run-a', tokenCounter: fixedCounter },
+    );
+    const tB = computeTranscriptContextMetrics(
+      jsonl(
+        { type: 'assistant', message: { id: 'b1', role: 'assistant', content: [{ type: 'tool_use', id: 'u2', name: 'mcp__gbrain__query', input: { query: 'b' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u2', content: '{"results":[{"slug":"doc/b","content":"Beta detail"}]}' }] } },
+        { type: 'assistant', message: { id: 'b2', role: 'assistant', content: [{ type: 'tool_use', id: 'u3', name: 'Read', input: { file_path: 'b.ts' } }], usage: { input_tokens: 250, output_tokens: 10 } } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u3', content: 'const beta = 2;' }] } },
+        { type: 'assistant', message: { id: 'b3', role: 'assistant', content: [{ type: 'text', text: 'Unrelated answer.' }], usage: { input_tokens: 300, output_tokens: 10 } } },
+      ),
+      { transcriptId: 'run-b', tokenCounter: fixedCounter },
+    );
+
+    const agg1 = aggregateTranscriptContextMetrics([tA, tB]);
+    const agg2 = aggregateTranscriptContextMetrics([tB, tA]);
+    expect(agg1.schema).toBe(TRANSCRIPT_CONTEXT_AGGREGATE_SCHEMA);
+    expect(formatTranscriptContextMetricsJson(agg1)).toBe(formatTranscriptContextMetricsJson(agg2));
+    expect(formatTranscriptContextMetricsMarkdown(agg1)).toBe(formatTranscriptContextMetricsMarkdown(agg2));
+
+    const mdSingle = formatTranscriptContextMetricsMarkdown(tA);
+    expect(mdSingle).toContain('Residual Context Occupancy (RCO)');
+    expect(mdSingle).toContain('Explore Sufficiency');
+    expect(mdSingle).toContain('Allocation Efficiency');
+
+    // Verify CLI works end-to-end on a temp file
+    const dir = mkdtempSync(join(tmpdir(), 'tcm-cli-'));
+    try {
+      const f = join(dir, 'sample.jsonl');
+      writeFileSync(
+        f,
+        jsonl(
+          { type: 'assistant', message: { id: 'c1', role: 'assistant', content: [{ type: 'tool_use', id: 'tc1', name: 'mcp__gbrain__query', input: { query: 'k' } }] } },
+          { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tc1', content: '{"results":[{"slug":"kb/k","content":"Key detail"}]}' }] } },
+          { type: 'assistant', message: { id: 'c2', role: 'assistant', content: [{ type: 'text', text: 'From kb/k.' }], usage: { input_tokens: 100, output_tokens: 5 } } },
+        ),
+      );
+      const res = spawnSync('bun', ['eval/runner/transcript-context-metrics.ts', '--input', f, '--format', 'json'], {
+        encoding: 'utf8',
+      });
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.schema).toBe(TRANSCRIPT_CONTEXT_METRICS_SCHEMA);
+      expect(parsed.explore_sufficiency.sufficiency_rate).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,682 @@
+/**
+ * Offline unit tests for eval/runner/eval-hygiene.ts (GST-5402).
+ *
+ * Covers:
+ *   - Memory-probe pre-warm gate: pass, retry-on-cold-start, fail-closed timeout
+ *     (AbortSignal + zero unhandled rejections), error/unhealthy/missing-tools/
+ *     missing-sentinel/invalid-config failures, plus real local MCP stdio JSON-RPC,
+ *     HTTP daemon (mock fetch), and CLI health probes.
+ *   - CLI-blocking in no-gbrain control arms: live PATH shim blocking `gbrain`
+ *     (exit 126 + JSONL audit log with quote/backslash/newline escaping) while
+ *     explicitly allowing real `grep`/`cat`/`head`/`rg` baseline commands; live
+ *     PreToolUse hook script; command/tool-call bypass matrix; and post-hoc
+ *     transcript contamination audit (including subagents).
+ *   - Harness split enforcement: strict typed + runtime separation between
+ *     `ab-new-vs-baseline` (both arms gbrain-on) and `with-vs-without` adoption
+ *     runs, combined pre-flight gate, deterministic formatters, and CLI.
+ * $0, zero network.
+ */
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  EVAL_HYGIENE_SCHEMA,
+  EvalHygieneError,
+  assertControlArmToolCallAllowed,
+  assertControlArmTranscriptClean,
+  assertHarnessSplit,
+  assertMemoryProbeReady,
+  assertRunModeMatch,
+  auditControlArmCommand,
+  auditControlArmToolCall,
+  auditControlArmTranscript,
+  createCliHealthProbe,
+  createHttpDaemonProbe,
+  createMcpStdioProbe,
+  createNoGbrainCliGuard,
+  formatEvalHygieneJson,
+  formatEvalHygieneMarkdown,
+  isAbNewVsBaselineRun,
+  isWithVsWithoutRun,
+  runEvalHygienePreflight,
+  runMemoryProbeGate,
+  validateHarnessSplit,
+  type AbNewVsBaselineRunConfig,
+  type WithVsWithoutRunConfig,
+} from '../../eval/runner/eval-hygiene.ts';
+
+function jsonl(...events: unknown[]): string {
+  return `${events.map(e => JSON.stringify(e)).join('\n')}\n`;
+}
+
+function validAbConfig(): AbNewVsBaselineRunConfig {
+  return {
+    mode: 'ab-new-vs-baseline',
+    run_id: 'ab-max-rrf-01',
+    baseline: {
+      id: 'gbrain-baseline',
+      role: 'baseline',
+      gbrain_enabled: true,
+      gbrain_ref: 'v0.60.812.0',
+      config_label: 'legacy_sum',
+      memory_probe_required: true,
+      model: 'claude-opus-5-5',
+    },
+    treatment: {
+      id: 'gbrain-treatment',
+      role: 'treatment',
+      gbrain_enabled: true,
+      gbrain_ref: 'v0.60.813.0',
+      config_label: 'max_rrf',
+      memory_probe_required: true,
+      model: 'claude-opus-5-5',
+    },
+  };
+}
+
+function validWithVsWithoutConfig(): WithVsWithoutRunConfig {
+  return {
+    mode: 'with-vs-without',
+    run_id: 'adopt-code-01',
+    with_gbrain: {
+      id: 'arm-with-gbrain',
+      role: 'with_gbrain',
+      gbrain_enabled: true,
+      gbrain_ref: 'v0.60.812.0',
+      memory_probe_required: true,
+      model: 'gemini-4-neon',
+    },
+    without_gbrain: {
+      id: 'arm-without-gbrain',
+      role: 'without_gbrain',
+      gbrain_enabled: false,
+      baseline_kind: 'grep+read',
+      cli_block_enabled: true,
+      preserve_grep_read: true,
+      model: 'gemini-4-neon',
+    },
+  };
+}
+
+describe('eval-hygiene: Gate 1 — Memory-probe pre-warm gate', () => {
+  test('passes on healthy probe and verifies required tools and sentinel', async () => {
+    let tick = 1_700_000_000_000;
+    const result = await assertMemoryProbeReady({
+      probeKind: 'custom',
+      requiredTools: ['query', 'get_page'],
+      expectedSentinel: 'sentinel-ok',
+      minResponseBytes: 10,
+      now: () => {
+        tick += 5;
+        return tick;
+      },
+      probe: async () => ({
+        ok: true,
+        ready: true,
+        server_version: '0.60.812.0',
+        advertised_tools: ['mcp__gbrain__query', 'mcp__gbrain__get_page', 'mcp__gbrain__search'],
+        response_text: '{"status":"sentinel-ok","pages":12}',
+      }),
+    });
+
+    expect(result.passed).toBe(true);
+    expect(result.warmed).toBe(true);
+    expect(result.code).toBe('OK');
+    expect(result.attempts).toBe(1);
+    expect(result.server_version).toBe('0.60.812.0');
+    expect(result.missing_tools).toEqual([]);
+  });
+
+  test('retries transient cold-start error and succeeds before timed turns start', async () => {
+    let calls = 0;
+    const result = await runMemoryProbeGate({
+      maxAttempts: 3,
+      retryDelayMs: 5,
+      timeoutMs: 500,
+      probe: async () => {
+        calls++;
+        if (calls < 2) return { ok: false, ready: false, error: 'daemon warming up' };
+        return { ok: true, ready: true, server_version: '0.60.812.0', advertised_tools: ['query'] };
+      },
+    });
+    expect(result.passed).toBe(true);
+    expect(result.attempts).toBe(2);
+    expect(calls).toBe(2);
+  });
+
+  test('fails closed on timeout and aborts via AbortSignal', async () => {
+    let sawAbort = false;
+    const res = await runMemoryProbeGate({
+      timeoutMs: 30,
+      maxAttempts: 1,
+      probe: async signal =>
+        new Promise(resolve => {
+          signal.addEventListener('abort', () => {
+            sawAbort = true;
+          });
+          setTimeout(() => resolve({ ok: true, ready: true }), 5_000);
+        }),
+    });
+
+    expect(res.passed).toBe(false);
+    expect(res.warmed).toBe(false);
+    expect(res.code).toBe('PROBE_TIMEOUT');
+    expect(sawAbort).toBe(true);
+
+    await expect(
+      assertMemoryProbeReady({
+        timeoutMs: 25,
+        probe: async () => new Promise(() => {}),
+      }),
+    ).rejects.toMatchObject({ name: 'EvalHygieneError', code: 'PROBE_TIMEOUT' });
+  });
+
+  test('fails closed on thrown error, unhealthy status, missing tools, missing sentinel, and invalid config', async () => {
+    const threw = await runMemoryProbeGate({
+      probe: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    expect(threw.passed).toBe(false);
+    expect(threw.code).toBe('PROBE_ERROR');
+
+    const unhealthy = await runMemoryProbeGate({
+      probe: async () => ({ ok: true, ready: false, error: 'index hydrating' }),
+    });
+    expect(unhealthy.passed).toBe(false);
+    expect(unhealthy.code).toBe('PROBE_UNHEALTHY');
+
+    const missingTools = await runMemoryProbeGate({
+      requiredTools: ['query', 'traverse_graph'],
+      probe: async () => ({ ok: true, advertised_tools: ['query'] }),
+    });
+    expect(missingTools.passed).toBe(false);
+    expect(missingTools.code).toBe('PROBE_MISSING_TOOLS');
+    expect(missingTools.missing_tools).toEqual(['traverse_graph']);
+
+    const missingSentinel = await runMemoryProbeGate({
+      expectedSentinel: 'canary-slug-42',
+      probe: async () => ({ ok: true, response_text: '{"results":[]}' }),
+    });
+    expect(missingSentinel.passed).toBe(false);
+    expect(missingSentinel.code).toBe('PROBE_MISSING_SENTINEL');
+
+    const badConfig = await runMemoryProbeGate({
+      timeoutMs: 0,
+      probe: async () => ({ ok: true }),
+    });
+    expect(badConfig.passed).toBe(false);
+    expect(badConfig.code).toBe('INVALID_PROBE_CONFIG');
+  });
+
+  test('createMcpStdioProbe completes initialize -> tools/list -> tools/call against local stub and fails closed on error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-probe-test-'));
+    try {
+      const okServer = join(dir, 'ok-mcp.ts');
+      writeFileSync(
+        okServer,
+        `
+const decoder = new TextDecoder();
+let buf = '';
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let nl = buf.indexOf('\\n');
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'stub-gbrain', version: '0.60.812.0' } } }) + '\\n');
+      } else if (msg.method === 'tools/list') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'query' }, { name: 'get_page' }] } }) + '\\n');
+      } else if (msg.method === 'tools/call') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'probe-sentinel-ready' }] } }) + '\\n');
+      }
+    }
+    nl = buf.indexOf('\\n');
+  }
+}
+`,
+      );
+
+      const passRes = await assertMemoryProbeReady({
+        probeKind: 'mcp-stdio',
+        timeoutMs: 5_000,
+        requiredTools: ['query', 'get_page'],
+        expectedSentinel: 'probe-sentinel-ready',
+        probe: createMcpStdioProbe({
+          command: 'bun',
+          args: [okServer],
+          probeToolCall: { name: 'query', arguments: { q: 'ping' } },
+        }),
+      });
+      expect(passRes.passed).toBe(true);
+      expect(passRes.server_version).toBe('0.60.812.0');
+      expect(passRes.advertised_tools).toEqual(['query', 'get_page']);
+
+      // Crash-on-boot server fails closed
+      const failRes = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        timeoutMs: 5_000,
+        probe: createMcpStdioProbe({
+          command: 'bun',
+          args: ['-e', 'process.exit(1)'],
+        }),
+      });
+      expect(failRes.passed).toBe(false);
+      expect(failRes.code).toBe('PROBE_ERROR');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('createHttpDaemonProbe and createCliHealthProbe pass when healthy and fail closed otherwise', async () => {
+    const okFetch = (async () =>
+      new Response(JSON.stringify({ ok: true, version: '0.60.812.0', tools: ['query'] }), { status: 200 })) as unknown as typeof fetch;
+    const errFetch = (async () => new Response('service unavailable', { status: 503 })) as unknown as typeof fetch;
+
+    const httpOk = await runMemoryProbeGate({
+      probeKind: 'http-daemon',
+      requiredTools: ['query'],
+      probe: createHttpDaemonProbe({ url: 'http://127.0.0.1:9999/health', fetchImpl: okFetch }),
+    });
+    expect(httpOk.passed).toBe(true);
+
+    const httpFail = await runMemoryProbeGate({
+      probeKind: 'http-daemon',
+      probe: createHttpDaemonProbe({ url: 'http://127.0.0.1:9999/health', fetchImpl: errFetch }),
+    });
+    expect(httpFail.passed).toBe(false);
+    expect(httpFail.code).toBe('PROBE_UNHEALTHY');
+
+    const cliOk = await runMemoryProbeGate({
+      probeKind: 'cli',
+      probe: createCliHealthProbe({
+        command: 'bun',
+        args: ['-e', 'console.log(JSON.stringify({ ok: true, version: "0.60.812.0" }))'],
+        parseJson: true,
+      }),
+    });
+    expect(cliOk.passed).toBe(true);
+
+    const cliFail = await runMemoryProbeGate({
+      probeKind: 'cli',
+      probe: createCliHealthProbe({ command: 'bun', args: ['-e', 'process.exit(2)'], parseJson: true }),
+    });
+    expect(cliFail.passed).toBe(false);
+    expect(cliFail.code).toBe('PROBE_UNHEALTHY');
+  });
+});
+
+describe('eval-hygiene: Gate 2 — CLI-blocking in no-gbrain control arms (preserving grep+read, R44)', () => {
+  test('PATH shim blocks gbrain CLI (exit 126 + JSONL log) while real grep/cat/rg still work on files mentioning gbrain', () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), 'hygiene-fixture-'));
+    const guard = createNoGbrainCliGuard();
+    try {
+      const sampleFile = join(fixtureDir, 'gbrain-notes.md');
+      writeFileSync(sampleFile, 'gbrain stores compiled truth alongside raw markdown notes.\n');
+
+      const guardedEnv = guard.buildEnv({
+        ...process.env,
+        GBRAIN_BIN: '/usr/local/bin/gbrain',
+        GBRAIN_HOME: '/tmp/fake-gbrain-home',
+        GBRAIN_IPC_SOCKET: '/tmp/fake.sock',
+      });
+
+      expect(guardedEnv.GBRAIN_BIN).toBeUndefined();
+      expect(guardedEnv.GBRAIN_HOME).toBeUndefined();
+      expect(guardedEnv.GBRAIN_IPC_SOCKET).toBeUndefined();
+      expect(guardedEnv.GBRAIN_CLI_DISABLED).toBe('1');
+      expect(guardedEnv.GBRAIN_CONTROL_ARM).toBe('1');
+
+      const verification = guard.verifyGuardActive(guardedEnv);
+      expect(verification.passed).toBe(true);
+      expect(verification.gbrain_blocked).toBe(true);
+      expect(verification.gbrain_exit_code).toBe(126);
+      expect(verification.baseline_commands_checked.grep?.available).toBe(true);
+      expect(verification.baseline_commands_checked.cat?.available).toBe(true);
+      expect(verification.baseline_commands_checked.head?.available).toBe(true);
+
+      // Real gbrain CLI invocation with tricky args is blocked and logged verbatim
+      const blocked = spawnSync('gbrain', ['query', 'find "quoted"', 'a\\b', 'line1\nline2'], {
+        env: guardedEnv,
+        encoding: 'utf8',
+      });
+      expect(blocked.status).toBe(126);
+      expect(blocked.stderr).toContain('[eval-hygiene] BLOCKED:');
+
+      // Honest R44 baseline: grep and cat succeed even when searching for "gbrain"!
+      const grepRun = spawnSync('grep', ['-n', 'gbrain', sampleFile], { env: guardedEnv, encoding: 'utf8' });
+      expect(grepRun.status).toBe(0);
+      expect(grepRun.stdout).toContain('compiled truth');
+
+      const catRun = spawnSync('cat', [sampleFile], { env: guardedEnv, encoding: 'utf8' });
+      expect(catRun.status).toBe(0);
+      expect(catRun.stdout).toContain('gbrain stores');
+
+      if (verification.baseline_commands_checked.rg?.available) {
+        const rgRun = spawnSync('rg', ['gbrain', fixtureDir], { env: guardedEnv, encoding: 'utf8' });
+        expect(rgRun.status).toBe(0);
+        expect(rgRun.stdout).toContain('compiled truth');
+      }
+
+      const attempts = guard.readBlockedAttempts();
+      expect(attempts.length).toBeGreaterThanOrEqual(2); // verifyGuardActive + explicit query
+      const explicitAttempt = attempts[attempts.length - 1]!;
+      expect(explicitAttempt.binary).toBe('gbrain');
+      expect(explicitAttempt.argv).toEqual(['query', 'find "quoted"', 'a\\b', 'line1\nline2']);
+
+      // Live PreToolUse hook blocks gbrain and allows honest grep/read
+      const hookAllow = spawnSync('bun', [guard.preToolUseHookPath], {
+        input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rg "gbrain" src/' } }),
+        encoding: 'utf8',
+      });
+      expect(hookAllow.status).toBe(0);
+
+      const hookBlockCli = spawnSync('bun', [guard.preToolUseHookPath], {
+        input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: '/usr/local/bin/gbrain query foo' } }),
+        encoding: 'utf8',
+      });
+      expect(hookBlockCli.status).toBe(2);
+      expect(hookBlockCli.stderr).toContain('[eval-hygiene] BLOCKED:');
+
+      const hookBlockMcp = spawnSync('bun', [guard.preToolUseHookPath], {
+        input: JSON.stringify({ tool_name: 'mcp__gbrain__query', tool_input: { query: 'foo' } }),
+        encoding: 'utf8',
+      });
+      expect(hookBlockMcp.status).toBe(2);
+
+      const hookBadJson = spawnSync('bun', [guard.preToolUseHookPath], {
+        input: 'not-json',
+        encoding: 'utf8',
+      });
+      expect(hookBadJson.status).toBe(2);
+    } finally {
+      const dirToVerifyGone = guard.guardDir;
+      guard.cleanup();
+      expect(existsSync(dirToVerifyGone)).toBe(false);
+      rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects unsafe binary names fail-closed', () => {
+    expect(() => createNoGbrainCliGuard({ blockedBinaries: ['../sh'] })).toThrow(EvalHygieneError);
+    expect(() => createNoGbrainCliGuard({ blockedBinaries: ['gbrain;id'] })).toThrow(EvalHygieneError);
+  });
+
+  test('command and tool-call auditors block gbrain bypasses while allowing honest grep+read', () => {
+    const blockedCommands = [
+      'gbrain query "architecture"',
+      '/usr/local/bin/gbrain search auth',
+      './node_modules/.bin/gbrain status',
+      'gbrain-cli query foo',
+      'gbrain-mcp --stdio',
+      'PATH=/usr/local/bin:/usr/bin gbrain query foo',
+      'env -u PATH gbrain status',
+      'command -p gbrain search foo',
+      'timeout 10 gbrain query foo',
+      'bunx gbrain query foo',
+      'npx gbrain search bar',
+      'pnpm exec gbrain status',
+      'bun /opt/gbrain/src/cli.ts query foo',
+      'node ./node_modules/gbrain/dist/cli.js search bar',
+      'sh -c "gbrain query foo"',
+      "bash -lc '/usr/local/bin/gbrain status'",
+      'echo $(gbrain query foo)',
+      'echo `gbrain status`',
+      'ls -la && gbrain query foo',
+      'cat .gbrain/gbrain.db',
+      'sqlite3 ~/.gbrain/index.sqlite "SELECT 1"',
+    ];
+
+    for (const cmd of blockedCommands) {
+      const res = auditControlArmCommand(cmd);
+      expect([cmd, res.allowed]).toEqual([cmd, false]);
+      expect(res.violation_kind).not.toBeNull();
+    }
+
+    const allowedBaselineCommands = [
+      'rg "gbrain" src/',
+      'grep -rn "gbrain" docs/ eval/',
+      'cat docs/gbrain-guide.md',
+      'head -n 40 src/gbrain-client.ts',
+      'tail -n 20 README.md',
+      'sed -n "1,50p" eval/runner/cat21-code-retrieval.ts',
+      'find src/ -name "*.ts"',
+      'ls -la docs/',
+      'git grep "gbrain" src/',
+      'cat src/auth.ts | grep -n "token"',
+    ];
+
+    for (const cmd of allowedBaselineCommands) {
+      const res = auditControlArmCommand(cmd);
+      expect([cmd, res.allowed, res.is_honest_baseline]).toEqual([cmd, true, true]);
+    }
+
+    expect(auditControlArmToolCall('Read', { file_path: 'docs/gbrain-guide.md' }).allowed).toBe(true);
+    expect(auditControlArmToolCall('Grep', { pattern: 'gbrain', path: 'src/' }).allowed).toBe(true);
+    expect(auditControlArmToolCall('Glob', { pattern: '**/*.ts' }).allowed).toBe(true);
+    expect(auditControlArmToolCall('Read', { file_path: '.gbrain/index.sqlite' }).allowed).toBe(false);
+    expect(auditControlArmToolCall('mcp__gbrain__query', { query: 'x' }).allowed).toBe(false);
+    expect(auditControlArmToolCall('get_page', { slug: 'people/ada' }).allowed).toBe(false);
+    expect(() => assertControlArmToolCallAllowed('mcp__gbrain__search', { query: 'x' })).toThrow(EvalHygieneError);
+  });
+
+  test('post-hoc transcript auditor passes clean grep+read arm and catches main + subagent gbrain leaks', () => {
+    const cleanLog = jsonl(
+      {
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 't1', name: 'Grep', input: { pattern: 'gbrain', path: 'src/' } },
+            { type: 'tool_use', id: 't2', name: 'Read', input: { file_path: 'src/index.ts' } },
+            { type: 'tool_use', id: 't3', name: 'Bash', input: { command: 'rg -n "gbrain" docs/' } },
+          ],
+        },
+      },
+      { type: 'assistant', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Answered from files.' }] } },
+    );
+
+    const cleanAudit = assertControlArmTranscriptClean(cleanLog);
+    expect(cleanAudit.clean).toBe(true);
+    expect(cleanAudit.honest_baseline_calls).toBe(3);
+
+    const leakedSubagentLog = jsonl(
+      {
+        type: 'assistant',
+        message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'README.md' } }] },
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_subagent_1',
+        message: { id: 'sub1', role: 'assistant', content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'gbrain query "secret"' } }] },
+      },
+    );
+
+    const leakedAudit = auditControlArmTranscript(leakedSubagentLog);
+    expect(leakedAudit.clean).toBe(false);
+    expect(leakedAudit.violations).toHaveLength(1);
+    expect(leakedAudit.violations[0]!.parent_tool_use_id).toBe('toolu_subagent_1');
+    expect(leakedAudit.violations[0]!.violation_kind).toBe('gbrain_cli_invocation');
+    expect(() => assertControlArmTranscriptClean(leakedSubagentLog)).toThrow(EvalHygieneError);
+  });
+});
+
+describe('eval-hygiene: Gate 3 — Harness split enforcement (ab-new-vs-baseline vs with-vs-without)', () => {
+  test('accepts valid ab-new-vs-baseline and with-vs-without configs and enforces mode separation', () => {
+    const ab = assertHarnessSplit(validAbConfig());
+    expect(isAbNewVsBaselineRun(ab)).toBe(true);
+    expect(isWithVsWithoutRun(ab)).toBe(false);
+    expect(assertRunModeMatch(ab, 'ab-new-vs-baseline').mode).toBe('ab-new-vs-baseline');
+    expect(() => assertRunModeMatch(ab, 'with-vs-without')).toThrow(EvalHygieneError);
+
+    const wvw = assertHarnessSplit(validWithVsWithoutConfig());
+    expect(isWithVsWithoutRun(wvw)).toBe(true);
+    expect(isAbNewVsBaselineRun(wvw)).toBe(false);
+    expect(assertRunModeMatch(wvw, 'with-vs-without').mode).toBe('with-vs-without');
+    expect(() => assertRunModeMatch(wvw, 'ab-new-vs-baseline')).toThrow(EvalHygieneError);
+  });
+
+  test('rejects every cross-mode leak and broken arm invariant fail-closed', () => {
+    // 1. gbrain off in ab-new-vs-baseline
+    const abWithControl = {
+      ...validAbConfig(),
+      baseline: { ...validAbConfig().baseline, gbrain_enabled: false },
+    };
+    expect(validateHarnessSplit(abWithControl).violations.map(v => v.code)).toContain('GBRAIN_OFF_IN_AB_RUN');
+
+    // 2. Mixed mode fields
+    const mixedAb = { ...validAbConfig(), without_gbrain: validWithVsWithoutConfig().without_gbrain };
+    expect(validateHarnessSplit(mixedAb).violations.map(v => v.code)).toContain('MIXED_MODE_ARMS');
+
+    const mixedWvw = { ...validWithVsWithoutConfig(), baseline: validAbConfig().baseline };
+    expect(validateHarnessSplit(mixedWvw).violations.map(v => v.code)).toContain('MIXED_MODE_ARMS');
+
+    // 3. Identical A/B arms refused unless allow_identical_arms: true
+    const identicalAb = {
+      ...validAbConfig(),
+      treatment: { ...validAbConfig().treatment, gbrain_ref: 'v0.60.812.0', config_label: 'legacy_sum' },
+    };
+    expect(validateHarnessSplit(identicalAb).violations.map(v => v.code)).toContain('IDENTICAL_AB_ARMS');
+    expect(validateHarnessSplit({ ...identicalAb, allow_identical_arms: true }).valid).toBe(true);
+
+    // 4. Missing memory probe or wrong CLI block on gbrain arm
+    const noProbe = {
+      ...validAbConfig(),
+      treatment: { ...validAbConfig().treatment, memory_probe_required: false },
+    };
+    expect(validateHarnessSplit(noProbe).violations.map(v => v.code)).toContain('GBRAIN_ARM_MISSING_MEMORY_PROBE');
+
+    const cliBlockOnGbrain = {
+      ...validAbConfig(),
+      baseline: { ...validAbConfig().baseline, cli_block_enabled: true },
+    };
+    expect(validateHarnessSplit(cliBlockOnGbrain).violations.map(v => v.code)).toContain('CLI_BLOCK_ON_GBRAIN_ARM');
+
+    // 5. with-vs-without control arm violations
+    const controlGbrainOn = {
+      ...validWithVsWithoutConfig(),
+      without_gbrain: { ...validWithVsWithoutConfig().without_gbrain, gbrain_enabled: true },
+    };
+    expect(validateHarnessSplit(controlGbrainOn).violations.map(v => v.code)).toContain('GBRAIN_ON_IN_CONTROL_ARM');
+
+    const controlNoCliBlock = {
+      ...validWithVsWithoutConfig(),
+      without_gbrain: { ...validWithVsWithoutConfig().without_gbrain, cli_block_enabled: false },
+    };
+    expect(validateHarnessSplit(controlNoCliBlock).violations.map(v => v.code)).toContain('CONTROL_ARM_MISSING_CLI_BLOCK');
+
+    const controlNoGrepRead = {
+      ...validWithVsWithoutConfig(),
+      without_gbrain: { ...validWithVsWithoutConfig().without_gbrain, preserve_grep_read: false },
+    };
+    expect(validateHarnessSplit(controlNoGrepRead).violations.map(v => v.code)).toContain('CONTROL_ARM_MISSING_GREP_READ');
+
+    // 6. Model mismatch & duplicate arm IDs
+    const modelMismatch = {
+      ...validAbConfig(),
+      treatment: { ...validAbConfig().treatment, model: 'gemini-4-neon' },
+    };
+    expect(validateHarnessSplit(modelMismatch).violations.map(v => v.code)).toContain('MODEL_MISMATCH');
+
+    const dupIds = {
+      ...validWithVsWithoutConfig(),
+      without_gbrain: { ...validWithVsWithoutConfig().without_gbrain, id: 'arm-with-gbrain' },
+    };
+    expect(validateHarnessSplit(dupIds).violations.map(v => v.code)).toContain('DUPLICATE_ARM_ID');
+
+    expect(() => assertHarnessSplit({ mode: 'hybrid-anything' })).toThrow(EvalHygieneError);
+  });
+});
+
+describe('eval-hygiene: Combined pre-flight gate, formatters & CLI', () => {
+  test('runs end-to-end pre-flight for both modes and fails closed when a probe fails', async () => {
+    const fixedNow = () => 1_700_000_000_000;
+    const healthyProbe = {
+      now: fixedNow,
+      probe: async () => ({ ok: true, ready: true, server_version: '0.60.812.0', advertised_tools: ['query'] }),
+    };
+
+    const abRes = await runEvalHygienePreflight({
+      config: validAbConfig(),
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: {
+        'gbrain-baseline': healthyProbe,
+        'gbrain-treatment': healthyProbe,
+      },
+    });
+    expect(abRes.report.schema).toBe(EVAL_HYGIENE_SCHEMA);
+    expect(abRes.report.passed).toBe(true);
+    expect(abRes.report.control_arm_cli_guard).toBeNull();
+    expect(Object.keys(abRes.report.memory_probes).sort()).toEqual(['gbrain-baseline', 'gbrain-treatment']);
+
+    const wvwRes = await runEvalHygienePreflight({
+      config: validWithVsWithoutConfig(),
+      expectedMode: 'with-vs-without',
+      memoryProbes: { 'arm-with-gbrain': healthyProbe },
+    });
+    expect(wvwRes.report.passed).toBe(true);
+    expect(wvwRes.report.control_arm_cli_guard?.passed).toBe(true);
+    expect(wvwRes.cliGuard).toBeNull(); // cleaned up automatically
+
+    const json1 = formatEvalHygieneJson(wvwRes.report);
+    const json2 = formatEvalHygieneJson(wvwRes.report);
+    expect(json1).toBe(json2);
+    const md = formatEvalHygieneMarkdown(wvwRes.report);
+    expect(md).toContain('Harness Split');
+    expect(md).toContain('Memory Probe (arm-with-gbrain)');
+    expect(md).toContain('No-Gbrain CLI Block (R44)');
+
+    // Missing probe for treatment arm fails closed
+    const missingProbeRes = await runEvalHygienePreflight({
+      config: validAbConfig(),
+      memoryProbes: { 'gbrain-baseline': healthyProbe },
+    });
+    expect(missingProbeRes.report.passed).toBe(false);
+    expect(missingProbeRes.report.errors.some(e => e.includes('gbrain-treatment'))).toBe(true);
+  });
+
+  test('CLI check-split and audit-control-transcript exit 0 on valid inputs and 1 on violations', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hygiene-cli-'));
+    try {
+      const cfgFile = join(dir, 'run.json');
+      writeFileSync(cfgFile, JSON.stringify(validWithVsWithoutConfig()));
+
+      const okSplit = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'check-split', '--config', cfgFile, '--expected-mode', 'with-vs-without'],
+        { encoding: 'utf8' },
+      );
+      expect(okSplit.status).toBe(0);
+
+      const mismatchSplit = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'check-split', '--config', cfgFile, '--expected-mode', 'ab-new-vs-baseline'],
+        { encoding: 'utf8' },
+      );
+      expect(mismatchSplit.status).toBe(1);
+
+      const badTranscript = join(dir, 'leaked.jsonl');
+      writeFileSync(
+        badTranscript,
+        jsonl({
+          type: 'assistant',
+          message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gbrain query foo' } }] },
+        }),
+      );
+      const badAudit = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'audit-control-transcript', '--input', badTranscript],
+        { encoding: 'utf8' },
+      );
+      expect(badAudit.status).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
