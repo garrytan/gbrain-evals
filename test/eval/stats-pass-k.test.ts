@@ -101,10 +101,24 @@ describe('stats/pass-k bootstrap CIs, paired comparisons, and formatters', () =>
     ];
     const ci1 = clusterBootstrapCI(items, { draws: 2000, seed: 42, clamp: [0, 1] });
     const ci2 = clusterBootstrapCI([...items].reverse(), { draws: 2000, seed: 42, clamp: [0, 1] });
+    expect(ci1).not.toBeNull();
     expect(ci1).toEqual(ci2);
-    expect(ci1[0]).toBeGreaterThanOrEqual(0);
-    expect(ci1[1]).toBeLessThanOrEqual(1);
-    expect(ci1[0]).toBeLessThan(ci1[1]);
+    expect(ci1![0]).toBeGreaterThanOrEqual(0);
+    expect(ci1![1]).toBeLessThanOrEqual(1);
+    expect(ci1![0]).toBeLessThan(ci1![1]);
+
+    // Single-cluster inputs return null CI instead of false zero-width certainty
+    expect(clusterBootstrapCI([{ cluster: 'only', value: 1 }, { cluster: 'only', value: 0 }])).toBeNull();
+    const oneWorld = summarizePassK([
+      { task_id: 'q1', cluster: 'w1', outcomes: [true, true, true] },
+      { task_id: 'q2', cluster: 'w1', outcomes: [false, true, true] },
+    ]);
+    expect(oneWorld.pass_at_1.ci95).toBeNull();
+    expect(oneWorld.pass_hat_k.unbiased_ci95).toBeNull();
+    expect(formatPassKMarkdownTable([{ label: 'pilot', summary: oneWorld }])).toContain('n/a <2 clusters');
+
+    // Non-0.05 alpha is rejected on ci95-emitting APIs so 80% intervals cannot be mislabeled 95% CI
+    expect(() => summarizePassK([{ task_id: 'q1', cluster: 'w1', successes: 1, trials: 1 }, { task_id: 'q2', cluster: 'w2', successes: 0, trials: 1 }], { alpha: 0.2 })).toThrow(/alpha === 0.05/);
   });
 
   test('paired comparison detects improvement in pass^3 with paired bootstrap CI and refuses mismatched sets', () => {
@@ -125,13 +139,13 @@ describe('stats/pass-k bootstrap CIs, paired comparisons, and formatters', () =>
     expect(cmp.pass_at_1.baseline).toBeCloseTo(2 / 3, 10);
     expect(cmp.pass_at_1.candidate).toBeCloseTo((8 + 4 * (2 / 3)) / 12, 10);
     expect(cmp.pass_at_1.delta).toBeGreaterThan(0);
-    expect(cmp.pass_at_1.ci95[0]).toBeGreaterThan(0);
+    expect(cmp.pass_at_1.ci95![0]).toBeGreaterThan(0);
 
     expect(cmp.pass_hat_k_unbiased).not.toBeNull();
     expect(cmp.pass_hat_k_unbiased!.baseline).toBe(0);
     expect(cmp.pass_hat_k_unbiased!.candidate).toBeCloseTo(8 / 12, 10);
     expect(cmp.pass_hat_k_unbiased!.delta_pp).toBeCloseTo(66.6667, 3);
-    expect(cmp.pass_hat_k_unbiased!.ci95[0]).toBeGreaterThan(0);
+    expect(cmp.pass_hat_k_unbiased!.ci95![0]).toBeGreaterThan(0);
 
     const pairedMd = formatPairedPassKMarkdown(cmp, { baseline: 'v1', candidate: 'v2' });
     expect(pairedMd).toContain('| Metric | v1 | v2 | Delta (95% paired CI) |');

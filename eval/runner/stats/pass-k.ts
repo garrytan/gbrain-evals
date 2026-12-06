@@ -56,7 +56,8 @@ export interface PassHatCurvePoint {
 
 export interface RateWithCI {
   point: number;
-  ci95: [number, number];
+  /** 95% cluster-bootstrap CI, or null when fewer than 2 clusters exist. */
+  ci95: [number, number] | null;
 }
 
 export interface PassHatKSummary {
@@ -64,7 +65,7 @@ export interface PassHatKSummary {
   unbiased: number | null;
   unbiased_ci95: [number, number] | null;
   exact_pk: number;
-  exact_pk_ci95: [number, number];
+  exact_pk_ci95: [number, number] | null;
 }
 
 export interface PassKSummary {
@@ -91,8 +92,9 @@ export interface PairedMetricDelta {
   candidate: number;
   delta: number;
   delta_pp: number;
-  ci95: [number, number];
-  ci95_pp: [number, number];
+  /** 95% paired cluster-bootstrap CI, or null when fewer than 2 clusters exist. */
+  ci95: [number, number] | null;
+  ci95_pp: [number, number] | null;
 }
 
 export interface PairedPassKComparison {
@@ -321,7 +323,7 @@ export function passHatCurve(
 export function clusterBootstrapCI(
   items: readonly { cluster: string; value: number }[],
   options: BootstrapOptions & { clamp?: [number, number] } = {},
-): [number, number] {
+): [number, number] | null {
   if (items.length === 0) throw new Error('clusterBootstrapCI requires at least one item');
   const draws = options.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
   const seed = options.seed ?? DEFAULT_BOOTSTRAP_SEED;
@@ -351,9 +353,9 @@ export function clusterBootstrapCI(
     return Math.max(options.clamp[0], Math.min(options.clamp[1], v));
   };
 
-  if (g === 1) {
-    const mean = clamp(clusters[0]!.sum / clusters[0]!.count);
-    return [mean, mean];
+  if (g < 2) {
+    // Cannot estimate between-cluster uncertainty with a single cluster; return null instead of a false zero-width CI.
+    return null;
   }
 
   const rng = seededRandom(seed);
@@ -375,12 +377,19 @@ export function clusterBootstrapCI(
 }
 
 /** Build a complete pass@1 + pass^k JSON summary with bootstrap 95% CIs and unit cost metrics. */
+function assertAlpha95(alpha: number | undefined, caller: string): void {
+  if (alpha !== undefined && (!Number.isFinite(alpha) || Math.abs(alpha - 0.05) > 1e-12)) {
+    throw new Error(`${caller} emits 95% confidence intervals (ci95) and requires alpha === 0.05, got ${String(alpha)}`);
+  }
+}
+
 export function summarizePassK(
   tasks: readonly TaskTrialsInput[],
   options: SummarizePassKOptions = {},
 ): PassKSummary {
   const k = options.k ?? DEFAULT_PASS_HAT_K;
   assertPositiveInt(k, 'k');
+  assertAlpha95(options.alpha, 'summarizePassK');
   const rows = normalizeTaskTrials(tasks);
   const clusters = new Set(rows.map(r => r.cluster)).size;
   const minTrials = Math.min(...rows.map(r => r.trials));
@@ -465,6 +474,7 @@ export function comparePassK(
 ): PairedPassKComparison {
   const k = options.k ?? DEFAULT_PASS_HAT_K;
   assertPositiveInt(k, 'k');
+  assertAlpha95(options.alpha, 'comparePassK');
   const baseRows = normalizeTaskTrials(baseline);
   const candRows = normalizeTaskTrials(candidate);
 
@@ -510,7 +520,7 @@ export function comparePassK(
       delta,
       delta_pp: roundTo(delta * 100, 4),
       ci95: ci,
-      ci95_pp: [roundTo(ci[0] * 100, 4), roundTo(ci[1] * 100, 4)],
+      ci95_pp: ci ? [roundTo(ci[0] * 100, 4), roundTo(ci[1] * 100, 4)] : null,
     };
   };
 
@@ -541,7 +551,8 @@ function fmtPct(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
-function fmtPctCI(rate: number, ci: [number, number]): string {
+function fmtPctCI(rate: number, ci: [number, number] | null): string {
+  if (!ci) return `${fmtPct(rate)} (n/a <2 clusters)`;
   return `${fmtPct(rate)} (${(ci[0] * 100).toFixed(1)}% to ${(ci[1] * 100).toFixed(1)}%)`;
 }
 
@@ -599,7 +610,7 @@ export function formatPassKMarkdownTable(
   for (const row of rows) {
     const s = row.summary;
     const trialStr = s.min_trials === s.max_trials ? String(s.min_trials) : `${s.min_trials}-${s.max_trials}`;
-    const passHatStr = s.pass_hat_k.unbiased !== null && s.pass_hat_k.unbiased_ci95 !== null
+    const passHatStr = s.pass_hat_k.unbiased !== null
       ? fmtPctCI(s.pass_hat_k.unbiased, s.pass_hat_k.unbiased_ci95)
       : `n/a (min trials ${s.min_trials} < ${k})`;
     const cells = [
@@ -639,7 +650,9 @@ export function formatPairedPassKMarkdown(
       lines.push(`| ${name} | n/a | n/a | n/a (trials < ${k}) |`);
       continue;
     }
-    const ciStr = `${fmtSignedPp(delta.delta_pp)} (${fmtSignedPp(delta.ci95_pp[0])} to ${fmtSignedPp(delta.ci95_pp[1])})`;
+    const ciStr = delta.ci95_pp
+      ? `${fmtSignedPp(delta.delta_pp)} (${fmtSignedPp(delta.ci95_pp[0])} to ${fmtSignedPp(delta.ci95_pp[1])})`
+      : `${fmtSignedPp(delta.delta_pp)} (n/a <2 clusters)`;
     lines.push(`| ${name} | ${fmtPct(delta.baseline)} | ${fmtPct(delta.candidate)} | ${ciStr} |`);
   }
   return lines.join('\n');

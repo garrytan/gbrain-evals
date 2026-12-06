@@ -108,6 +108,39 @@ describe('slice-matrix capability x cost x latency emitter', () => {
         { task_id: 'q2', slice: 'S1', correct: true, latency_ms: 10, cost_usd: null },
       ]),
     ).toThrow(/partial cost logging/);
+
+    // Per-slice consistent costs (paid S1 + keyless S2) still build the matrix with null overall cost
+    const mixedSlices = buildSliceMatrix([
+      { task_id: 'q1', slice: 'S1', correct: true, latency_ms: 10, cost_usd: 0.02 },
+      { task_id: 'q2', slice: 'S2', correct: true, latency_ms: 10, cost_usd: null },
+    ]);
+    expect(mixedSlices.slices[0]!.cost_per_correct_usd).toBe(0.02);
+    expect(mixedSlices.slices[1]!.cost_per_correct_usd).toBeNull();
+    expect(mixedSlices.overall.cost_per_correct_usd).toBeNull();
+
+    // Duplicate explicit trial indices fail closed rather than fabricating pass^3
+    expect(() =>
+      buildSliceMatrix([
+        { task_id: 'q1', slice: 'S1', trial: 1, correct: true, latency_ms: 10, cost_usd: 0.01 },
+        { task_id: 'q1', slice: 'S1', trial: 1, correct: true, latency_ms: 10, cost_usd: 0.01 },
+      ]),
+    ).toThrow(/duplicate trial index/);
+
+    // Explicitly passing an empty {} baseline object fails closed instead of silently passing
+    expect(() =>
+      buildSliceMatrix(
+        [{ task_id: 'q1', slice: 'S1', correct: true, latency_ms: 10, cost_usd: 0.01 }],
+        { baselines: {} },
+      ),
+    ).toThrow(/non-empty object/);
+
+    // Regression comparison uses unrounded raw cost so a 20.4% sub-microdollar spike is not rounded down to 20.0%
+    const unrounded = buildSliceMatrix(
+      [{ task_id: 'q1', slice: 'S1', correct: true, latency_ms: 10, cost_usd: 0.0001204 }],
+      { baselines: { S1: { rate: 1, n: 1, usd_per_task: 0.0001 } } },
+    );
+    expect(unrounded.passed).toBe(false);
+    expect(unrounded.alerts.map(a => a.kind)).toEqual(['cost_spike']);
   });
 
   test('nearestRankPercentile computes exact p95 values', () => {

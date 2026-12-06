@@ -16,11 +16,13 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import {
+  assertValidRegressionThresholds,
   compareRegressionRun,
   DEFAULT_LANES_REGISTRY_PATH,
   DEFAULT_REGRESSION_THRESHOLDS,
   loadLaneRegistry,
   policyToRegressionThresholds,
+  validateLaneRegistry,
   type RegressionThresholds,
   type SliceBaseline,
   type SliceObserved,
@@ -111,17 +113,28 @@ function roundTo(n: number, decimals: number): number {
   return Math.round((n + Number.EPSILON) * factor) / factor;
 }
 
+interface AggregatedGroup {
+  row: Omit<SliceMatrixRow, 'regression'>;
+  raw: {
+    pass_at_1: number;
+    mean_latency_ms: number;
+    mean_cost_per_task_usd: number | null;
+    cost_per_correct_usd: number | null;
+  };
+}
+
 function aggregateGroup(
   sliceName: string,
   records: readonly SliceTrialRecord[],
   k: number,
   scopeTaskBySlice = false,
-): Omit<SliceMatrixRow, 'regression'> {
+  allowMixedCostAcrossSlices = false,
+): AggregatedGroup {
   if (records.length === 0) {
     throw new Error(`slice "${sliceName}" has zero records`);
   }
 
-  const byTask = new Map<string, { successes: number; trials: number }>();
+  const byTask = new Map<string, { successes: number; trials: number; seenTrials: Set<number> }>();
   const latencies: number[] = [];
   let hasAnyNullCost = false;
   let hasAnyNumericCost = false;
@@ -134,6 +147,9 @@ function aggregateGroup(
     }
     if (typeof r.correct !== 'boolean') {
       throw new Error(`slice "${sliceName}" task ${r.task_id} has non-boolean correct flag`);
+    }
+    if (r.trial !== undefined && (!Number.isInteger(r.trial) || r.trial < 0)) {
+      throw new Error(`slice "${sliceName}" task ${r.task_id} has invalid trial index: ${String(r.trial)}`);
     }
     if (typeof r.latency_ms !== 'number' || !Number.isFinite(r.latency_ms) || r.latency_ms < 0) {
       throw new Error(`slice "${sliceName}" task ${r.task_id} has invalid latency_ms: ${String(r.latency_ms)}`);
@@ -152,15 +168,21 @@ function aggregateGroup(
     if (r.correct) totalCorrect += 1;
 
     const taskKey = scopeTaskBySlice ? `${r.slice}\0${r.task_id}` : r.task_id;
-    const entry = byTask.get(taskKey);
-    if (entry) {
-      entry.trials += 1;
-      if (r.correct) entry.successes += 1;
-    } else {
-      byTask.set(taskKey, { successes: r.correct ? 1 : 0, trials: 1 });
+    let entry = byTask.get(taskKey);
+    if (!entry) {
+      entry = { successes: 0, trials: 0, seenTrials: new Set<number>() };
+      byTask.set(taskKey, entry);
     }
+    if (r.trial !== undefined) {
+      if (entry.seenTrials.has(r.trial)) {
+        throw new Error(`slice "${r.slice}" task ${r.task_id} has duplicate trial index ${r.trial}`);
+      }
+      entry.seenTrials.add(r.trial);
+    }
+    entry.trials += 1;
+    if (r.correct) entry.successes += 1;
   }
-  if (hasAnyNullCost && hasAnyNumericCost) {
+  if (hasAnyNullCost && hasAnyNumericCost && !allowMixedCostAcrossSlices) {
     throw new Error(`slice "${sliceName}" mixes null and numeric cost_usd values (partial cost logging is refused)`);
   }
 
@@ -187,21 +209,29 @@ function aggregateGroup(
   const meanLatency = latencies.reduce((s, x) => s + x, 0) / latencies.length;
   const p95Latency = nearestRankPercentile(latencies, 0.95);
 
-  const meanCostPerTask = hasAnyNullCost ? null : roundTo(totalCost / records.length, 6);
-  const costPerCorrect = hasAnyNullCost || totalCorrect === 0 ? null : roundTo(totalCost / totalCorrect, 6);
+  const rawMeanCostPerTask = hasAnyNullCost ? null : totalCost / records.length;
+  const rawCostPerCorrect = hasAnyNullCost || totalCorrect === 0 ? null : totalCost / totalCorrect;
 
   return {
-    slice: sliceName,
-    n,
-    total_trials: records.length,
-    trials_per_task_min: minTrials,
-    trials_per_task_max: maxTrials,
-    pass_at_1: roundTo(pass1, 6),
-    pass_hat_k: passHatK,
-    mean_latency_ms: roundTo(meanLatency, 2),
-    p95_latency_ms: roundTo(p95Latency, 2),
-    mean_cost_per_task_usd: meanCostPerTask,
-    cost_per_correct_usd: costPerCorrect,
+    row: {
+      slice: sliceName,
+      n,
+      total_trials: records.length,
+      trials_per_task_min: minTrials,
+      trials_per_task_max: maxTrials,
+      pass_at_1: roundTo(pass1, 6),
+      pass_hat_k: passHatK,
+      mean_latency_ms: roundTo(meanLatency, 2),
+      p95_latency_ms: roundTo(p95Latency, 2),
+      mean_cost_per_task_usd: rawMeanCostPerTask === null ? null : roundTo(rawMeanCostPerTask, 6),
+      cost_per_correct_usd: rawCostPerCorrect === null ? null : roundTo(rawCostPerCorrect, 6),
+    },
+    raw: {
+      pass_at_1: pass1,
+      mean_latency_ms: meanLatency,
+      mean_cost_per_task_usd: rawMeanCostPerTask,
+      cost_per_correct_usd: rawCostPerCorrect,
+    },
   };
 }
 
@@ -221,6 +251,14 @@ export function buildSliceMatrix(
     throw new Error(`k must be an integer >= 1, got ${k}`);
   }
   const thresholds = options.thresholds ?? DEFAULT_REGRESSION_THRESHOLDS;
+  assertValidRegressionThresholds(thresholds);
+
+  const hasBaselines = options.baselines !== undefined;
+  if (hasBaselines) {
+    if (!options.baselines || typeof options.baselines !== 'object' || Array.isArray(options.baselines) || Object.keys(options.baselines).length === 0) {
+      throw new Error('buildSliceMatrix baselines must be a non-empty object when provided');
+    }
+  }
 
   const grouped = new Map<string, SliceTrialRecord[]>();
   for (const r of records) {
@@ -233,25 +271,26 @@ export function buildSliceMatrix(
   }
 
   const sliceNames = [...grouped.keys()].sort();
-  const rawRows = sliceNames.map(name => aggregateGroup(name, grouped.get(name)!, k));
-  const rawOverall = aggregateGroup('ALL', records, k, true);
+  const aggRows = sliceNames.map(name => aggregateGroup(name, grouped.get(name)!, k));
+  const aggOverall = aggregateGroup('ALL', records, k, true, true);
 
+  // Compare using unrounded measured metrics so rounding never hides a >20% spike or >2% drop
   const observedMap: Record<string, SliceObserved> = {};
-  for (const row of rawRows) {
-    observedMap[row.slice] = {
-      rate: row.pass_at_1,
-      n: row.n,
-      usd_per_correct: row.cost_per_correct_usd,
-      usd_per_task: row.mean_cost_per_task_usd,
-      mean_latency_ms: row.mean_latency_ms,
+  for (const agg of aggRows) {
+    observedMap[agg.row.slice] = {
+      rate: agg.raw.pass_at_1,
+      n: agg.row.n,
+      usd_per_correct: agg.raw.cost_per_correct_usd,
+      usd_per_task: agg.raw.mean_cost_per_task_usd,
+      mean_latency_ms: agg.raw.mean_latency_ms,
     };
   }
 
   let allAlerts: SliceRegressionAlert[] = [];
   const regBySlice = new Map<string, SliceMatrixRow['regression']>();
 
-  if (options.baselines && Object.keys(options.baselines).length > 0) {
-    const cmp = compareRegressionRun(options.baselines, observedMap, thresholds);
+  if (hasBaselines) {
+    const cmp = compareRegressionRun(options.baselines!, observedMap, thresholds);
     allAlerts = cmp.alerts;
     for (const s of cmp.slices) {
       regBySlice.set(s.slice, {
@@ -268,7 +307,7 @@ export function buildSliceMatrix(
     }
   }
 
-  const rows: SliceMatrixRow[] = rawRows.map(row => ({
+  const rows: SliceMatrixRow[] = aggRows.map(({ row }) => ({
     ...row,
     regression: regBySlice.get(row.slice) ?? {
       status: 'no_baseline',
@@ -280,8 +319,8 @@ export function buildSliceMatrix(
   }));
 
   const overall: SliceMatrixRow = {
-    ...rawOverall,
-    regression: options.baselines && Object.keys(options.baselines).length > 0
+    ...aggOverall.row,
+    regression: hasBaselines
       ? {
           status: allAlerts.length > 0 ? 'regressed' : 'pass',
           accuracy_delta_pp: null,
@@ -403,10 +442,22 @@ if (import.meta.main) {
     ? (JSON.parse(readFileSync(baselinePath, 'utf8')) as Record<string, SliceBaseline>)
     : undefined;
 
-  const registryPath = argValue(argv, '--registry') ?? DEFAULT_LANES_REGISTRY_PATH;
-  const thresholds = existsSync(registryPath)
-    ? policyToRegressionThresholds(loadLaneRegistry(registryPath).policy)
-    : DEFAULT_REGRESSION_THRESHOLDS;
+  const explicitRegistry = argValue(argv, '--registry');
+  const registryPath = explicitRegistry ?? DEFAULT_LANES_REGISTRY_PATH;
+  if (explicitRegistry && !existsSync(explicitRegistry)) {
+    console.error(`[slice-matrix] explicit --registry path not found: ${explicitRegistry}`);
+    process.exit(2);
+  }
+  let thresholds = DEFAULT_REGRESSION_THRESHOLDS;
+  if (explicitRegistry || existsSync(registryPath)) {
+    const reg = loadLaneRegistry(registryPath);
+    const val = validateLaneRegistry(reg, { checkFilesOnDisk: false, checkCategoryRefs: false });
+    if (!val.valid) {
+      console.error(`[slice-matrix] invalid registry ${registryPath}: ${val.errors.join('; ')}`);
+      process.exit(1);
+    }
+    thresholds = policyToRegressionThresholds(reg.policy);
+  }
   const report = buildSliceMatrix(records, { k, baselines, thresholds });
   if (format === 'json') {
     process.stdout.write(formatSliceMatrixJson(report));

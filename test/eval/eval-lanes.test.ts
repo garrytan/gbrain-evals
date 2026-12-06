@@ -7,6 +7,7 @@ import {
   evaluateGraduation,
   formatLanesMarkdown,
   loadLaneRegistry,
+  policyToRegressionThresholds,
   validateLaneRegistry,
   type LaneRegistry,
 } from '../../eval/runner/lanes.ts';
@@ -24,15 +25,28 @@ describe('eval/lanes/registry.json committed contract', () => {
 
     const byId = new Map(reg.suites.map(s => [s.id, s]));
 
-    // #724 B1 standing-question refresh graduated at 240/240 into Regression Lane
+    // #724 B1 Track 1B paid (240/240) and Track 1A keyless (150/150) graduated cleanly as separate Regression suites
     const b1 = byId.get('b1-standing-question-refresh');
     expect(b1).toBeDefined();
     expect(b1!.lane).toBe('regression');
     expect(b1!.status).toBe('graduated');
+    expect(b1!.keyless_ci).toBe(false);
     expect(b1!.baseline.numerator).toBe(240);
     expect(b1!.baseline.denominator).toBe(240);
     expect(b1!.baseline.rate).toBe(1.0);
     expect(b1!.source_pr).toBe('garrytan/gbrain-evals#724');
+
+    const b1Keyless = byId.get('b1-standing-question-keyless-flags');
+    expect(b1Keyless).toBeDefined();
+    expect(b1Keyless!.lane).toBe('regression');
+    expect(b1Keyless!.keyless_ci).toBe(true);
+    expect(b1Keyless!.baseline.numerator).toBe(150);
+    expect(b1Keyless!.baseline.denominator).toBe(150);
+
+    // M23 slice labels match the evidence doc (S6 cross-channel counts, S8 unanticipated details)
+    const m23 = byId.get('bitter-lesson-memory-m23')!;
+    expect(m23.baseline.slices!.S6_cross_channel_counts).toEqual({ rate: 0.992, n: 384 });
+    expect(m23.baseline.slices!.S8_unanticipated_details).toEqual({ rate: 0.814, n: 576 });
 
     // Active capability benchmarks with >=95% graduation threshold
     for (const id of [
@@ -217,6 +231,33 @@ describe('lane graduation and per-slice regression comparator', () => {
     expect(mismatchedCostKind.passed).toBe(false);
     expect(mismatchedCostKind.slices[0]!.cost_delta_pct).toBeNull();
     expect(mismatchedCostKind.alerts.map(a => a.kind)).toEqual(['missing_metric']);
+
+    // Truncated or zero-observation runs cannot pass a regression baseline
+    const truncated = compareRegressionRun(
+      { S1: { rate: 1.0, n: 240 } },
+      { S1: { rate: 1.0, n: 1 } },
+    );
+    expect(truncated.passed).toBe(false);
+    expect(truncated.alerts.map(a => a.kind)).toEqual(['incomplete_slice']);
+
+    const zeroN = compareRegressionRun(
+      { S1: { rate: 1.0, n: 240 } },
+      { S1: { rate: 1.0, n: 0 } },
+    );
+    expect(zeroN.passed).toBe(false);
+    expect(zeroN.alerts.map(a => a.kind)).toEqual(['invalid_slice']);
+
+    // When both usd_per_correct and usd_per_task are in baseline, BOTH are checked (flat $/correct cannot hide a 25% $/task spike)
+    const dualCost = compareRegressionRun(
+      { S1: { rate: 0.5, n: 20, usd_per_task: 0.5, usd_per_correct: 1.0 } },
+      { S1: { rate: 0.625, n: 20, usd_per_task: 0.625, usd_per_correct: 1.0 } },
+    );
+    expect(dualCost.passed).toBe(false);
+    expect(dualCost.alerts.map(a => a.kind)).toEqual(['cost_spike']);
+
+    // Malformed / missing thresholds fail closed rather than silently passing NaN comparisons
+    expect(() => policyToRegressionThresholds({ regression_thresholds: { max_slice_accuracy_drop_pp: 2 } } as any)).toThrow(/positive finite/);
+    expect(() => compareRegressionRun({ S1: { rate: 1, n: 10 } }, { S1: { rate: 0, n: 10 } }, { maxSliceAccuracyDropPp: Number.NaN, maxCostSpikePct: 20, maxLatencySpikePct: 20 })).toThrow(/positive finite/);
   });
 
   test('lanes.ts CLI check and list execute cleanly', () => {

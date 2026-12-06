@@ -15,18 +15,18 @@
   "suites": [
     {
       "id": "b1-standing-question-refresh",
-      "name": "B1 standing-question refresh & paragraph citations",
+      "name": "B1 standing-question refresh (Track 1B paid)",
       "lane": "regression",
       "status": "graduated",
       "category_ref": "pinned-questions",
       "source_pr": "garrytan/gbrain-evals#724",
       "evidence_doc": "docs/benchmarks/b1-citations-entity-views-results.md",
       "gbrain_build": "v0.60.793.0",
-      "keyless_ci": true,
-      "metric": "refreshed standing-question accuracy (Track 1B conflict-aware) and sentence-flag recall (Track 1A keyless)",
+      "keyless_ci": false,
+      "metric": "Track 1B paid conflict-aware refreshed standing-question accuracy (seeds 31-40)",
       "graduation_threshold": 0.95,
       "graduated_at": "2026-12-06",
-      "graduation_reason": "Saturated at 240/240 (100.0%) on claude-opus-5-5 and gemini-4-neon, 239/240 (99.6%) on particle-1, and 150/150 (100.0%) keyless sentence-flag TP with 0/120 false flags at v0.60.793.0 (#724).",
+      "graduation_reason": "Track 1B paid refresh saturated at 240/240 (100.0%) on claude-opus-5-5 and gemini-4-neon, and 239/240 (99.6%) on particle-1 at v0.60.793.0 (#724); tracked separately from Track 1A keyless CI.",
       "baseline": {
         "rate": 1,
         "numerator": 240,
@@ -35,14 +35,6 @@
         "usd_per_correct": null,
         "mean_latency_ms": null,
         "slices": {
-          "contradiction_sentence_flag_recall": {
-            "rate": 1,
-            "n": 60
-          },
-          "edit_delete_sentence_flag_recall": {
-            "rate": 1,
-            "n": 90
-          },
           "opus_refreshed_correct": {
             "rate": 1,
             "n": 240
@@ -52,8 +44,41 @@
             "n": 240
           },
           "particle_refreshed_correct": {
-            "rate": 0.9958,
+            "rate": 0.995833,
             "n": 240
+          }
+        }
+      }
+    },
+    {
+      "id": "b1-standing-question-keyless-flags",
+      "name": "B1 paragraph-citation staleness flags (Track 1A keyless CI)",
+      "lane": "regression",
+      "status": "graduated",
+      "category_ref": "pinned-questions",
+      "source_pr": "garrytan/gbrain-evals#724",
+      "evidence_doc": "docs/benchmarks/b1-citations-entity-views-results.md",
+      "gbrain_build": "v0.60.793.0",
+      "keyless_ci": true,
+      "metric": "Track 1A keyless sentence-flag true-positive recall (150/150 TP, 0/120 unrelated-edit false flags)",
+      "graduation_threshold": 0.95,
+      "graduated_at": "2026-12-06",
+      "graduation_reason": "Track 1A keyless sentence flagging saturated at 150/150 (100.0%) TP (60/60 contradiction + 90/90 edit/delete) with 0/120 false flags at v0.60.793.0 (#724).",
+      "baseline": {
+        "rate": 1,
+        "numerator": 150,
+        "denominator": 150,
+        "model": "keyless-deterministic",
+        "usd_per_correct": 0,
+        "mean_latency_ms": null,
+        "slices": {
+          "contradiction_sentence_flag_recall": {
+            "rate": 1,
+            "n": 60
+          },
+          "edit_delete_sentence_flag_recall": {
+            "rate": 1,
+            "n": 90
           }
         }
       }
@@ -223,9 +248,9 @@
       "evidence_doc": "docs/benchmarks/2026-12-02-bitter-lesson-memory.md",
       "gbrain_build": "v0.60.799.0",
       "keyless_ci": false,
-      "metric": "gbrain-f6 pooled 4-reader accuracy across all 8 strata (3,456 questions over 24 sealed workplace histories; C5b macro-stratum rate is 75.2%, -6.2 pp vs L2-hybrid)",
+      "metric": "gbrain-f6 pooled 4-reader accuracy across all 8 strata (3,456 questions over 24 sealed workplace histories; C5a is 75.2% vs gbrain-raw 73.7%, C5b is -6.2 pp vs L2-hybrid)",
       "graduation_threshold": 0.95,
-      "headroom_note": "Active frontier headroom target: gbrain-f6 scores 79.3% across all strata (75.2% on C5b, -6.2 pp vs L2-hybrid; Opus 74.3%, Particle 68.9%), with deep headroom on S3 renamed entities (35.7%) and S4 changed facts (29.7% changed subset; 63.8% S4 overall).",
+      "headroom_note": "Active frontier headroom target: gbrain-f6 scores 79.3% across all strata (75.2% on C5a vs gbrain-raw 73.7%; -6.2 pp on C5b vs L2-hybrid; Opus 74.3%, Particle 68.9%), with deep headroom on S3 renamed entities (35.7%) and S4 changed facts (29.7% changed subset; 63.8% S4 overall).",
       "baseline": {
         "rate": 0.793,
         "denominator": 3456,
@@ -245,7 +270,11 @@
             "rate": 0.638,
             "n": 384
           },
-          "S8_aggregation": {
+          "S6_cross_channel_counts": {
+            "rate": 0.992,
+            "n": 384
+          },
+          "S8_unanticipated_details": {
             "rate": 0.814,
             "n": 576
           }

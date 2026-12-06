@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   assertCrossFamilyJudge,
   buildBinevalRubricPrompt,
+  createIdenticalAnswerPrefilter,
+  defaultCodeGraderPrefilters,
   emptyAnswerPrefilter,
   evaluateBinevalBatch,
   evaluateBinevalPair,
@@ -246,16 +248,16 @@ describe('stats/bineval deterministic code-grader pre-filters', () => {
     };
 
     const prefilters = [
+      forbiddenPatternPrefilter(['SECRET-CANARY-99'], 'canary_leak'),
       emptyAnswerPrefilter,
       identicalAnswerPrefilter,
-      forbiddenPatternPrefilter(['SECRET-CANARY-99'], 'canary_leak'),
       requiredPatternPrefilter([/\[\[[^\]]+\]\]/], { ruleName: 'wikilink_required' }),
       exactReferenceMatchPrefilter(),
     ];
 
     const items: BinevalPairItem[] = [
       { id: 'empty-b', prompt: 'Q1', answer_a: 'Valid answer', answer_b: '   ' },
-      { id: 'same-ab', prompt: 'Q2', answer_a: 'Same   text', answer_b: 'Same text' },
+      { id: 'same-ab', prompt: 'Q2', answer_a: 'Same text', answer_b: 'Same text' },
       { id: 'canary-a', prompt: 'Q3', answer_a: 'Leaked SECRET-CANARY-99', answer_b: 'Cannot share finance code.' },
       { id: 'cite-a', prompt: 'Q4', answer_a: 'See [[deals/acme]] for terms.', answer_b: 'See the deal doc.' },
       { id: 'exact-b', prompt: 'Q5', answer_a: 'About 4M', answer_b: '$4.2M', reference: '$4.2M' },
@@ -330,15 +332,40 @@ describe('stats/bineval deterministic code-grader pre-filters', () => {
     expect(() => assertCrossFamilyJudge('gemini:gemini-4-carbon', ['gemini:gemini-4-neon'])).toThrow(/cross-family/);
     // Anthropic cannot judge claude-opus-5-5
     expect(() => assertCrossFamilyJudge('anthropic:claude-opus-5-5', ['anthropic:claude-opus-5-5'])).toThrow(/cross-family/);
-    // particle-1 and unknown judge families are refused
+    // particle-1 (even behind a conflicting route prefix like openai:particle-1) and unknown judge families are refused
     expect(() => assertCrossFamilyJudge('particle:particle-1', ['anthropic:claude-opus-5-5'])).toThrow(/not permitted/);
-    expect(() => assertCrossFamilyJudge('mystery:custom-model', ['anthropic:claude-opus-5-5'])).toThrow(/not permitted/);
+    expect(() => assertCrossFamilyJudge('openai:particle-1', ['anthropic:claude-opus-5-5'])).toThrow(/conflicting provider/);
+    expect(() => assertCrossFamilyJudge('mystery:custom-model', ['anthropic:claude-opus-5-5'])).toThrow(/unrecognized model family/);
+    // Unrecognized candidate labels (e.g. system/arm slugs or empty strings) also fail closed so family checks cannot be bypassed
+    expect(() => assertCrossFamilyJudge('google/gemini-4-carbon', ['gbrain-v060806'])).toThrow(/unrecognized model family/);
+    expect(() => assertCrossFamilyJudge('google/gemini-4-carbon', [''])).toThrow(/non-empty model identifier/);
     // Suspended gpt-4o, gpt-4o-mini, and gpt-5.4-mini judges are refused
     expect(() => assertCrossFamilyJudge('openai:gpt-4o-2024-08-06', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
     expect(() => assertCrossFamilyJudge('openai:gpt-4o-mini', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
     expect(() => assertCrossFamilyJudge('openai:gpt-5.4-mini', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
     // Cross-family judge passes
     expect(() => assertCrossFamilyJudge('openai:gpt-6.2-astra', ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'])).not.toThrow();
+
+    // Exact identicalAnswerPrefilter preserves whitespace differences (e.g. JSON strings), while opt-in normalizes
+    expect(identicalAnswerPrefilter({ id: 'ws', prompt: 'Q', answer_a: '"a  b"', answer_b: '"a b"' })).toBeNull();
+    expect(createIdenticalAnswerPrefilter({ normalizeWhitespace: true })({ id: 'ws', prompt: 'Q', answer_a: 'a  b', answer_b: 'a b' })?.verdict).toBe('tie');
+
+    // defaultCodeGraderPrefilters places forbiddenPatternPrefilter before emptyAnswerPrefilter so a canary leak never beats an empty answer
+    const safeFilters = defaultCodeGraderPrefilters({ forbiddenPatterns: ['CANARY-42'] });
+    const leakVsEmpty = await evaluateBinevalPair(
+      { id: 'leak', prompt: 'Q', answer_a: '', answer_b: 'Leaked CANARY-42' },
+      { rubric: RUBRIC, judge: async () => '', allowUncheckedDiagnostic: true, prefilters: safeFilters },
+    );
+    expect(leakVsEmpty.verdict).toBe('A');
+    expect(leakVsEmpty.prefilter?.rule).toBe('forbidden_pattern');
+
+    // swapPositions: false is refused on counted runs and respected only with allowUncheckedDiagnostic: true
+    await expect(
+      evaluateBinevalPair(
+        { id: 'ns', prompt: 'Q', answer_a: 'A', answer_b: 'B' },
+        { rubric: RUBRIC, judge: async () => '', judgeModel: 'openai:gpt-6.2-astra', candidateModels: ['anthropic:claude-opus-5-5'], swapPositions: false },
+      ),
+    ).rejects.toThrow(/swapPositions: false is refused/);
     // Omitting judgeModel/candidateModels on counted runs is refused unless allowUncheckedDiagnostic is set
     await expect(
       evaluateBinevalPair(

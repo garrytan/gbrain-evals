@@ -27,6 +27,7 @@ export const BINEVAL_SCHEMA = 'gbrain-evals/bineval-pairwise/v1';
 export const BINEVAL_FLAG = '--bineval';
 
 const ALLOWED_JUDGE_FAMILIES = new Set(['anthropic', 'openai', 'google', 'xai', 'deepseek', 'meta']);
+const KNOWN_MODEL_FAMILIES = new Set([...ALLOWED_JUDGE_FAMILIES, 'particle']);
 const SUSPENDED_JUDGE_PATTERNS = [/\bgpt-?4o(?:[-a-z0-9]*)\b/i, /\bgpt-5\.4-mini\b/i];
 
 export type PairwiseVerdict = 'A' | 'B' | 'tie' | typeof CANT_TELL;
@@ -113,6 +114,8 @@ export interface BinevalBatchSummary {
   tie_rate: number;
   cant_tell: number;
   cant_tell_rate: number;
+  /** Cant-tell fraction over items without judge errors (separates position flips from provider outages/safety stops). */
+  cant_tell_rate_excluding_errors: number;
   a_win_rate_decided: number | null;
   b_win_rate_decided: number | null;
   position_flips: number;
@@ -139,6 +142,10 @@ export interface BinevalEvaluateOptions {
   allowUncheckedDiagnostic?: boolean;
   /** Deterministic pre-filters run in order before any LLM judge call. */
   prefilters?: readonly CodeGraderPrefilter[];
+  /** Set false (from --no-prefilter) to skip prefilters on a run. Defaults to true. */
+  prefilter?: boolean;
+  /** Position-swap (A,B)/(B,A). Defaults to true; false requires allowUncheckedDiagnostic: true. */
+  swapPositions?: boolean;
   /** Deterministic nonce generator override for repeatable tests. */
   nonceFactory?: () => string;
 }
@@ -170,10 +177,63 @@ export function parseBinevalFlags(argv: readonly string[]): BinevalCliConfig {
   };
 }
 
+function inferFamilyFromProvider(provider: string): string | null {
+  if (provider === 'anthropic') return 'anthropic';
+  if (provider === 'openai') return 'openai';
+  if (provider === 'gemini' || provider === 'google') return 'google';
+  if (provider === 'xai') return 'xai';
+  if (provider === 'deepseek') return 'deepseek';
+  if (provider === 'meta') return 'meta';
+  if (provider === 'particle') return 'particle';
+  return null;
+}
+
+function inferFamilyFromModelName(name: string): string | null {
+  if (/^particle(?:[-.\d]|$)/.test(name) || /\bparticle-1\b/.test(name)) return 'particle';
+  if (name.startsWith('claude')) return 'anthropic';
+  if (name.startsWith('gpt') || /^o\d/.test(name)) return 'openai';
+  if (name.startsWith('gemini')) return 'google';
+  if (name.startsWith('grok')) return 'xai';
+  if (name.startsWith('deepseek')) return 'deepseek';
+  if (name.startsWith('muse') || name.startsWith('llama')) return 'meta';
+  return null;
+}
+
+/** Strictly resolve a model identifier's provider family, rejecting empty, unknown, or conflicting provider/model names. */
+function resolveStrictModelFamily(model: string, roleLabel: string): string {
+  if (typeof model !== 'string' || model.trim().length === 0) {
+    throw new Error(`${roleLabel} must be a non-empty model identifier`);
+  }
+  const trimmed = model.trim();
+  const colonIdx = trimmed.indexOf(':');
+  const afterColon = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
+  const slashIdx = afterColon.indexOf('/');
+  const routePrefix = colonIdx >= 0 ? trimmed.slice(0, colonIdx).toLowerCase() : '';
+  const vendorPrefix = slashIdx > 0 ? afterColon.slice(0, slashIdx).toLowerCase() : '';
+  const bareName = (slashIdx > 0 ? afterColon.slice(slashIdx + 1) : afterColon).toLowerCase();
+
+  const routeFamily = inferFamilyFromProvider(routePrefix);
+  const vendorFamily = inferFamilyFromProvider(vendorPrefix);
+  const nameFamily = inferFamilyFromModelName(bareName);
+
+  // Reject conflicting identifiers such as openai:particle-1 or openai:gemini-4-neon
+  const observed = [routeFamily, vendorFamily, nameFamily].filter((f): f is string => f !== null);
+  if (new Set(observed).size > 1) {
+    throw new Error(
+      `${roleLabel} ${model} has conflicting provider/model families (${[...new Set(observed)].join(' vs ')})`,
+    );
+  }
+  const resolved = observed[0] ?? familyOf(trimmed);
+  if (!KNOWN_MODEL_FAMILIES.has(resolved)) {
+    throw new Error(`${roleLabel} ${model} has unrecognized model family (${resolved}); pass explicit provider/model ids`);
+  }
+  return resolved;
+}
+
 /**
  * Enforce R131/R138/R149 cross-family judging: no model judges its own provider
  * family's counted rows (e.g. no Google model judges gemini-4-neon), and
- * particle-1 never judges a counted cell.
+ * particle-1 never judges a counted cell (even behind a conflicting route prefix).
  */
 export function assertCrossFamilyJudge(
   judgeModel: string,
@@ -185,7 +245,7 @@ export function assertCrossFamilyJudge(
   if (SUSPENDED_JUDGE_PATTERNS.some(re => re.test(judgeModel))) {
     throw new Error(`suspended model ${judgeModel} is not permitted as a judge on new campaigns`);
   }
-  const judgeFamily = familyOf(judgeModel);
+  const judgeFamily = resolveStrictModelFamily(judgeModel, 'judgeModel');
   if (!ALLOWED_JUDGE_FAMILIES.has(judgeFamily)) {
     throw new Error(`judge ${judgeModel} (family ${judgeFamily}) is not permitted to judge counted cells`);
   }
@@ -193,8 +253,8 @@ export function assertCrossFamilyJudge(
     throw new Error('candidateModels must list at least one candidate model for cross-family verification');
   }
   for (const candidate of candidateModels) {
-    const candidateFamily = familyOf(candidate);
-    if (candidateFamily !== 'unknown' && candidateFamily === judgeFamily) {
+    const candidateFamily = resolveStrictModelFamily(candidate, 'candidateModel');
+    if (candidateFamily === judgeFamily) {
       throw new Error(
         `cross-family judge violation: ${judgeModel} (${judgeFamily}) cannot judge ${candidate} (${candidateFamily})`,
       );
@@ -236,7 +296,11 @@ function testPattern(pattern: RegExp | string, text: string): boolean {
   return re.test(text);
 }
 
-/** Resolves pairs where one or both answers are empty/whitespace without calling the judge. */
+/**
+ * Resolves pairs where one or both answers are empty/whitespace without calling the judge.
+ * When composing with `forbiddenPatternPrefilter`, place safety/forbidden checks BEFORE
+ * `emptyAnswerPrefilter` (or use `defaultCodeGraderPrefilters`) so a canary leak never beats an empty answer.
+ */
 export const emptyAnswerPrefilter: CodeGraderPrefilter = (item) => {
   const aEmpty = item.answer_a.trim().length === 0;
   const bEmpty = item.answer_b.trim().length === 0;
@@ -252,13 +316,27 @@ export const emptyAnswerPrefilter: CodeGraderPrefilter = (item) => {
   return null;
 };
 
-/** Resolves pairs whose answers are byte/whitespace identical as a tie with zero judge tokens. */
+/** Resolves pairs whose answers are byte-identical as a tie with zero judge tokens. */
 export const identicalAnswerPrefilter: CodeGraderPrefilter = (item) => {
-  if (normalizeWhitespace(item.answer_a) === normalizeWhitespace(item.answer_b)) {
-    return { verdict: 'tie', rule: 'identical_answer', reason: 'normalized answers are identical' };
+  if (item.answer_a === item.answer_b) {
+    return { verdict: 'tie', rule: 'identical_answer', reason: 'answers are byte-identical' };
   }
   return null;
 };
+
+/** Configurable identical-answer pre-filter with opt-in whitespace normalization for prose tasks. */
+export function createIdenticalAnswerPrefilter(
+  options: { normalizeWhitespace?: boolean } = {},
+): CodeGraderPrefilter {
+  const normWs = options.normalizeWhitespace ?? false;
+  if (!normWs) return identicalAnswerPrefilter;
+  return (item) => {
+    if (normalizeWhitespace(item.answer_a) === normalizeWhitespace(item.answer_b)) {
+      return { verdict: 'tie', rule: 'identical_answer', reason: 'whitespace-normalized answers are identical' };
+    }
+    return null;
+  };
+}
 
 /** Resolves pairs where an explicit ground-truth reference matches one answer exactly. */
 export function exactReferenceMatchPrefilter(
@@ -359,6 +437,35 @@ export function schemaValidPrefilter(
     }
     return null;
   };
+}
+
+/**
+ * Compose deterministic code-grader pre-filters in safety-first order:
+ *   1. forbiddenPatternPrefilter (canary/secret leaks always lose, even vs empty answers)
+ *   2. emptyAnswerPrefilter
+ *   3. identicalAnswerPrefilter (exact equality by default; whitespace collapse opt-in)
+ *   4. requiredPatternPrefilter (when provided)
+ *   5. exactReferenceMatchPrefilter
+ */
+export function defaultCodeGraderPrefilters(options: {
+  forbiddenPatterns?: readonly (RegExp | string)[];
+  forbiddenRuleName?: string;
+  requiredPatterns?: readonly (RegExp | string)[];
+  requiredRuleName?: string;
+  caseSensitiveReference?: boolean;
+  normalizeWhitespace?: boolean;
+} = {}): CodeGraderPrefilter[] {
+  const list: CodeGraderPrefilter[] = [];
+  if (options.forbiddenPatterns && options.forbiddenPatterns.length > 0) {
+    list.push(forbiddenPatternPrefilter(options.forbiddenPatterns, options.forbiddenRuleName));
+  }
+  list.push(emptyAnswerPrefilter);
+  list.push(createIdenticalAnswerPrefilter({ normalizeWhitespace: options.normalizeWhitespace }));
+  if (options.requiredPatterns && options.requiredPatterns.length > 0) {
+    list.push(requiredPatternPrefilter(options.requiredPatterns, { ruleName: options.requiredRuleName }));
+  }
+  list.push(exactReferenceMatchPrefilter({ caseSensitive: options.caseSensitiveReference }));
+  return list;
 }
 
 /** Run pre-filters in order and return the first decisive verdict, or null if LLM judging is required. */
@@ -630,6 +737,11 @@ export function resolveDirectBinarySwap(
 // ─── Pair & batch evaluation ─────────────────────────────────────────
 
 function enforceJudgePolicy(options: BinevalEvaluateOptions): void {
+  if (options.swapPositions === false && !options.allowUncheckedDiagnostic) {
+    throw new Error(
+      'swapPositions: false is refused on counted pairwise runs (pass allowUncheckedDiagnostic: true only for non-counted diagnostics)',
+    );
+  }
   if (options.allowUncheckedDiagnostic) {
     if (options.judgeModel && options.candidateModels) {
       assertCrossFamilyJudge(options.judgeModel, options.candidateModels);
@@ -649,6 +761,8 @@ export async function evaluateBinevalPair(
   options: BinevalEvaluateOptions,
 ): Promise<BinevalPairResult> {
   const mode: BinevalMode = options.mode ?? 'rubric';
+  const swapPositions = options.swapPositions ?? true;
+  const usePrefilters = options.prefilter ?? true;
   enforceJudgePolicy(options);
   if (mode === 'rubric') {
     if (!options.rubric) {
@@ -657,7 +771,7 @@ export async function evaluateBinevalPair(
     validateRubric(options.rubric);
   }
 
-  const prefilters = options.prefilters ?? [];
+  const prefilters = usePrefilters ? (options.prefilters ?? []) : [];
   const preOutcome = runPrefilters(item, prefilters);
   if (preOutcome && preOutcome.verdict !== null) {
     return {
@@ -684,13 +798,15 @@ export async function evaluateBinevalPair(
       nextNonce(),
     );
     let rawAB: string;
-    let rawBA: string;
+    let rawBA: string | null = null;
     let callsMade = 0;
     try {
       callsMade += 1;
       rawAB = await options.judge(promptAB, { item_id: item.id, order: 'AB', mode });
-      callsMade += 1;
-      rawBA = await options.judge(promptBA, { item_id: item.id, order: 'BA', mode });
+      if (swapPositions) {
+        callsMade += 1;
+        rawBA = await options.judge(promptBA, { item_id: item.id, order: 'BA', mode });
+      }
     } catch (err) {
       return {
         id: item.id,
@@ -702,25 +818,36 @@ export async function evaluateBinevalPair(
       };
     }
     const parsedAB = parseDirectBinaryReply(rawAB);
-    const parsedBA = parseDirectBinaryReply(rawBA);
-    if (
-      parsedAB.error ||
-      parsedAB.response_1_better === null ||
-      parsedAB.response_2_better === null ||
-      parsedBA.error ||
-      parsedBA.response_1_better === null ||
-      parsedBA.response_2_better === null
-    ) {
-      const msgs = [parsedAB.error ? `AB: ${parsedAB.error}` : null, parsedBA.error ? `BA: ${parsedBA.error}` : null]
-        .filter(Boolean)
-        .join('; ');
+    if (parsedAB.error || parsedAB.response_1_better === null || parsedAB.response_2_better === null) {
       return {
         id: item.id,
         verdict: CANT_TELL,
         resolved_by: 'judge_error',
         position_flipped: false,
-        judge_calls: 2,
-        error: msgs,
+        judge_calls: callsMade,
+        error: `AB: ${parsedAB.error ?? 'missing verdict'}`,
+      };
+    }
+    if (!swapPositions) {
+      const forwardWinner = mapDirectBinaryPass(parsedAB.response_1_better, parsedAB.response_2_better, 'AB');
+      return {
+        id: item.id,
+        verdict: forwardWinner,
+        resolved_by: 'llm_judge',
+        position_flipped: false,
+        judge_calls: callsMade,
+        forward_winner: forwardWinner,
+      };
+    }
+    const parsedBA = parseDirectBinaryReply(rawBA!);
+    if (parsedBA.error || parsedBA.response_1_better === null || parsedBA.response_2_better === null) {
+      return {
+        id: item.id,
+        verdict: CANT_TELL,
+        resolved_by: 'judge_error',
+        position_flipped: false,
+        judge_calls: callsMade,
+        error: `BA: ${parsedBA.error ?? 'missing verdict'}`,
       };
     }
     const resolved = resolveDirectBinarySwap(
@@ -732,7 +859,7 @@ export async function evaluateBinevalPair(
       verdict: resolved.verdict,
       resolved_by: 'llm_judge',
       position_flipped: resolved.position_flipped,
-      judge_calls: 2,
+      judge_calls: callsMade,
       forward_winner: resolved.forward_winner,
       swapped_winner: resolved.swapped_winner,
     };
@@ -751,13 +878,15 @@ export async function evaluateBinevalPair(
   );
 
   let rawAB: string;
-  let rawBA: string;
+  let rawBA: string | null = null;
   let callsMade = 0;
   try {
     callsMade += 1;
     rawAB = await options.judge(promptAB, { item_id: item.id, order: 'AB', mode });
-    callsMade += 1;
-    rawBA = await options.judge(promptBA, { item_id: item.id, order: 'BA', mode });
+    if (swapPositions) {
+      callsMade += 1;
+      rawBA = await options.judge(promptBA, { item_id: item.id, order: 'BA', mode });
+    }
   } catch (err) {
     return {
       id: item.id,
@@ -770,22 +899,41 @@ export async function evaluateBinevalPair(
   }
 
   const parsedAB = parseBinevalRubricReply(rawAB, rubric);
-  const parsedBA = parseBinevalRubricReply(rawBA, rubric);
-  if (parsedAB.error || !parsedAB.verdicts || parsedBA.error || !parsedBA.verdicts) {
-    const msgs = [parsedAB.error ? `AB: ${parsedAB.error}` : null, parsedBA.error ? `BA: ${parsedBA.error}` : null]
-      .filter(Boolean)
-      .join('; ');
+  if (parsedAB.error || !parsedAB.verdicts) {
     return {
       id: item.id,
       verdict: CANT_TELL,
       resolved_by: 'judge_error',
       position_flipped: false,
-      judge_calls: 2,
-      error: msgs,
+      judge_calls: callsMade,
+      error: `AB: ${parsedAB.error ?? 'missing verdicts'}`,
+    };
+  }
+  const passAB = scoreRubricPass(parsedAB.verdicts, rubric, 'AB');
+  if (!swapPositions) {
+    return {
+      id: item.id,
+      verdict: passAB.winner,
+      resolved_by: 'llm_judge',
+      position_flipped: false,
+      judge_calls: callsMade,
+      forward_winner: passAB.winner,
+      score_a_forward: passAB.score_a,
+      score_b_forward: passAB.score_b,
+    };
+  }
+  const parsedBA = parseBinevalRubricReply(rawBA!, rubric);
+  if (parsedBA.error || !parsedBA.verdicts) {
+    return {
+      id: item.id,
+      verdict: CANT_TELL,
+      resolved_by: 'judge_error',
+      position_flipped: false,
+      judge_calls: callsMade,
+      error: `BA: ${parsedBA.error ?? 'missing verdicts'}`,
     };
   }
 
-  const passAB = scoreRubricPass(parsedAB.verdicts, rubric, 'AB');
   const passBA = scoreRubricPass(parsedBA.verdicts, rubric, 'BA');
   const resolved = resolvePositionSwap(passAB.winner, passBA.winner);
   const flippedCriteria = rubric
@@ -801,7 +949,7 @@ export async function evaluateBinevalPair(
     verdict: resolved.verdict,
     resolved_by: 'llm_judge',
     position_flipped: resolved.position_flipped,
-    judge_calls: 2,
+    judge_calls: callsMade,
     forward_winner: passAB.winner,
     swapped_winner: passBA.winner,
     flipped_criteria: flippedCriteria,
@@ -848,9 +996,12 @@ export async function evaluateBinevalBatch(
   const flips = results.filter(r => r.position_flipped).length;
   const bypassed = results.filter(r => r.resolved_by === 'code_grader').length;
   const judgeCallsMade = results.reduce((s, r) => s + r.judge_calls, 0);
-  const judgeCallsSaved = bypassed * 2;
+  const callsPerPair = options.swapPositions === false ? 1 : 2;
+  const judgeCallsSaved = bypassed * callsPerPair;
   const judgeErrors = results.filter(r => r.resolved_by === 'judge_error').length;
   const llmJudged = results.filter(r => r.resolved_by === 'llm_judge').length;
+  const nonErrorTotal = total - judgeErrors;
+  const nonErrorCantTell = Math.max(0, cantTell - judgeErrors);
 
   return {
     schema: BINEVAL_SCHEMA,
@@ -864,6 +1015,7 @@ export async function evaluateBinevalBatch(
     tie_rate: total > 0 ? ties / total : 0,
     cant_tell: cantTell,
     cant_tell_rate: total > 0 ? cantTell / total : 0,
+    cant_tell_rate_excluding_errors: nonErrorTotal > 0 ? nonErrorCantTell / nonErrorTotal : 0,
     a_win_rate_decided: decided > 0 ? aWins / decided : null,
     b_win_rate_decided: decided > 0 ? bWins / decided : null,
     position_flips: flips,
