@@ -1,7 +1,7 @@
 /**
  * R138 blind 3-family model-panel calibration for BG1-C2's two gating judges:
- *   - openai:gpt-6.2-astra (grading claude-opus-5-5, particle-1, and gemini-4-neon answers)
- *   - anthropic:claude-opus-5-5 (grading gpt-6.2-sol answers)
+ *   - openai:gpt-6.2-astra (grading claude-opus-5-5, particle-1, and gemini-4-neon answers; excludes OpenAI + Google)
+ *   - anthropic:claude-opus-5-5 (grading gpt-6.2-sol answers; excludes Anthropic + OpenAI)
  *
  *   bun eval/runner/bg1/panel-check.ts items --receipts <out dir>... --judge <provider:model> --out <dir>
  *       [--benchmark bg1-dev|bg1c2] [--readers <csv>] [--total <n>] [--seed <n>]
@@ -20,33 +20,41 @@
  * are supplied via --external-votes (strict JSONL pinned to each item's prompt_sha256 and source_fingerprint).
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
-import { BG1_ORDERED_RULE, BG1_UNORDERED_RULE } from '../memory-qa/instruments.ts';
+import { BG1_ORDERED_RULE, BG1_UNORDERED_RULE, instrumentFor } from '../memory-qa/instruments.ts';
 import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-qa/records.ts';
 import { loadManifest } from '../prereg.ts';
+import { OPUS } from '../q1/cells/bg1.ts';
 import { BG1C2_ALL_READERS, BG1C2_PREREGISTRATION } from '../q1/cells/bg1c2.ts';
 import { bg1c2JudgeOf } from '../q1/cells/definitions.ts';
+import { REREAD_RECEIPT_SCHEMA } from '../q1/reread-cell.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
 import {
-  CANT_TELL, familyOf, labelWithPanel, PANEL_DISCLOSURE, PANEL_MAX_FAILED_SHARE, panelFor, panelJudgeCheck,
-  panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter,
+  CANT_TELL, familyOf, labelWithPanel, majority, PANEL_DISCLOSURE, PANEL_MAX_FAILED_SHARE, panelFor, panelJudgeCheck,
+  panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelLabel, type PanelMember, type PanelTask, type Voter,
 } from '../stats/panel.ts';
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
-import { CONFIRM2_GATING_JUDGES, CONFIRM2_PANEL_SCHEMA } from './confirm.ts';
+import {
+  CONFIRM2_GATING_JUDGES, CONFIRM2_PANEL_EXCLUDE_FAMILIES, CONFIRM2_PANEL_MIN_DRAWN,
+  CONFIRM2_PANEL_SCHEMA, CONFIRM2_SYSTEM_ARMS,
+} from './confirm.ts';
+import { BG1_PRIMARY, BG1_SECONDARY, type Bg1Stratum } from './types.ts';
 
 export const SCHEMA = CONFIRM2_PANEL_SCHEMA;
 export const DEFAULT_PREREGISTRATION = BG1C2_PREREGISTRATION;
-export const DEFAULT_TOTAL = 120;
+export const DEFAULT_TOTAL = CONFIRM2_PANEL_MIN_DRAWN;
 export const DEFAULT_SEED = 20261206;
 export const DEFAULT_MIN_FAMILIES = 3;
 export const MIN_PER_CLASS = 1;
 const ROOT = resolve(import.meta.dir, '../../..');
 const API_FAMILIES = new Set(['google', 'openai', 'anthropic']);
 const KNOWN_FAMILIES = new Set(['google', 'openai', 'anthropic', 'xai', 'deepseek', 'meta', 'particle']);
+const PRIMARY_STRATA = new Set<string>(BG1_PRIMARY);
+const SECONDARY_STRATA = new Set<string>(BG1_SECONDARY);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export const BG1_PANEL_TASK: PanelTask = {
@@ -54,8 +62,9 @@ export const BG1_PANEL_TASK: PanelTask = {
     'Decide whether a candidate answer to a question about a long chat history where facts change over time is correct against the reference answer.',
     'The answer is correct when it gives the correct answer as its answer, in an accepted form or a clear paraphrase.',
     'It is not_correct when it gives a wrong/stale value or any other value as its answer, hedges between the correct value and a wrong one without choosing, or does not answer.',
-    'Naming a wrong value as past history is fine when the response clearly gives the correct answer as the answer to the question.',
-    'For ordered-list questions, the response is correct only when it lists every value of the correct answer in order with no wrong value.',
+    'When the reference answer specifies an ordered sequence rule, the candidate must include every required item in that order.',
+    'Ignore formatting, markdown, extra explanation, or citation style; judge only the stated factual answer.',
+    'Reply cant_tell only if the question or reference answer is too ambiguous to judge.',
   ].join(' '),
   labels: ['correct', 'not_correct'],
 };
@@ -83,6 +92,10 @@ export function defaultReadersForJudge(judge: string): string[] {
   return BG1C2_ALL_READERS.filter(r => bg1c2JudgeOf(r) === judge);
 }
 
+export function requiredExcludeFamiliesForJudge(judge: string): readonly string[] {
+  return CONFIRM2_PANEL_EXCLUDE_FAMILIES[validateJudge(judge)] ?? [];
+}
+
 export function validateExcludeFamilies(families: readonly string[]): string[] {
   for (const f of families) {
     if (!KNOWN_FAMILIES.has(f)) {
@@ -91,6 +104,44 @@ export function validateExcludeFamilies(families: readonly string[]): string[] {
     }
   }
   return [...families];
+}
+
+function realResolve(target: string): string {
+  const abs = resolve(target);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+    cur = parent;
+  }
+  const base = existsSync(cur) ? realpathSync(cur) : cur;
+  return parts.length ? join(base, ...parts) : base;
+}
+
+/** Sealed benchmark data (items.local.json, prompts.local.jsonl) must never be written inside the git checkout. */
+export function assertSealedOutSafe(out: string, benchmark: string, root = ROOT): void {
+  if (benchmark === 'bg1-dev') return;
+  const realOut = realResolve(out);
+  const realRoot = realResolve(root);
+  if (realOut === realRoot || realOut.startsWith(realRoot + sep)) {
+    throw new Error(`--out (${out}) must be outside the repository checkout when reading sealed ${benchmark} receipts so sealed questions and answers can never be staged in git`);
+  }
+}
+
+/** Extract the system kind string from either real receipt.system ({ kind, configuration }) or a plain string. */
+export function receiptSystemKind(receipt: Record<string, unknown>): string {
+  const pick = (v: unknown): string | null => {
+    if (typeof v === 'string' && v.length > 0) return v;
+    if (v && typeof v === 'object' && typeof (v as { kind?: unknown }).kind === 'string' && (v as { kind: string }).kind.length > 0) {
+      return (v as { kind: string }).kind;
+    }
+    return null;
+  };
+  return pick(receipt.system)
+    ?? pick((receipt.source as Record<string, unknown> | undefined)?.system)
+    ?? (typeof receipt.cell_id === 'string' && receipt.cell_id.length > 0 ? receipt.cell_id : 'unknown');
 }
 
 export interface Bg1Candidate {
@@ -143,6 +194,60 @@ export function fingerprintReceiptDirs(receiptDirs: readonly string[]): string {
 }
 
 /**
+ * On paid panel runs (upstream === null), verify every contributing source cell receipt is a valid paid BG1/BG1-C2
+ * receipt under the pinned bg1 instrument and matching benchmark (never keyless rehearsal or dev/smoke on sealed bg1c2).
+ */
+export function verifyPaidSourceReceipts(
+  receiptDirs: readonly string[],
+  judge: string,
+  readers: readonly string[],
+  benchmark: string,
+): void {
+  const readerSet = new Set(readers);
+  const expectedInst = instrumentFor(benchmark === 'bg1-dev' ? 'bg1-dev' : 'bg1');
+  let checked = 0;
+  for (const { dir, receipt } of collectCellDirs(receiptDirs)) {
+    const answers = readRecords(join(dir, 'answers.ndjson'), 'answer')
+      .filter((a: AnswerRecord) => a.replicate === 0 && readerSet.has(a.reader) && a.outcome === 'scored');
+    if (answers.length === 0) continue;
+    const judgments = readRecords(join(dir, 'judgments.ndjson'), 'judgment')
+      .filter((j: JudgmentRecord) => j.judge_replicate === 0 && j.view === 'gating' && j.judge === judge && typeof j.score === 'number');
+    const judgedIds = new Set(judgments.map(j => j.answer_id));
+    const contributing = answers.filter(a => judgedIds.has(a.answer_id));
+    if (contributing.length === 0) continue;
+    checked++;
+    if (receipt.run_status === 'invalid') {
+      throw new Error(`paid panel check refuses invalid source receipt ${dir}`);
+    }
+    const isReread = receipt.schema === REREAD_RECEIPT_SCHEMA || 'keyless' in receipt;
+    const paid = isReread ? receipt.keyless === false : receipt.upstream?.keyless === false;
+    if (!paid) {
+      throw new Error(`paid panel check refuses keyless or unverified source receipt ${dir}; only paid receipts may be calibrated`);
+    }
+    if (receipt.benchmark !== benchmark) {
+      throw new Error(`paid panel check for benchmark ${benchmark} refuses source receipt ${dir} (benchmark=${String(receipt.benchmark ?? 'none')})`);
+    }
+    if (receipt.instrument?.id !== expectedInst.id) {
+      throw new Error(`paid panel check requires ${expectedInst.id} instrument on ${dir}, got ${String(receipt.instrument?.id ?? 'none')}`);
+    }
+    if (receipt.instrument?.sha256 !== undefined && receipt.instrument.sha256 !== expectedInst.sha256) {
+      throw new Error(`paid panel check found instrument sha256 mismatch on ${dir}`);
+    }
+    if (benchmark === 'bg1c2') {
+      if (receipt.block && receipt.block !== 'BG1C2') {
+        throw new Error(`paid panel check for sealed bg1c2 refuses source receipt ${dir} from block ${String(receipt.block)}`);
+      }
+      if (contributing.some(a => a.conversation.startsWith('bg1-dev-'))) {
+        throw new Error(`paid panel check for sealed bg1c2 refuses dev-world answers in ${dir}`);
+      }
+    }
+  }
+  if (checked === 0) {
+    throw new Error(`paid panel check found no eligible source cell receipts for ${judge}`);
+  }
+}
+
+/**
  * Draws a deterministic stratified sample of scored answers graded by `judge` across arms, readers, and strata.
  * Excludes any answer whose reader shares the judge's provider family (GST-767) and deduplicates by answer_id.
  */
@@ -153,6 +258,7 @@ export function drawBg1Items(opts: {
   questions: readonly MemoryQuestion[];
   total?: number;
   seed?: number;
+  allowSmallTotal?: boolean;
 }): Bg1Drawn {
   const judge = validateJudge(opts.judge);
   const judgeFamily = familyOf(judge);
@@ -162,13 +268,16 @@ export function drawBg1Items(opts: {
   }
   const total = opts.total ?? DEFAULT_TOTAL;
   if (!Number.isInteger(total) || total < 1) throw new Error(`--total must be a positive integer, got ${total}`);
+  if (!opts.allowSmallTotal && total < CONFIRM2_PANEL_MIN_DRAWN) {
+    throw new Error(`--total must be at least ${CONFIRM2_PANEL_MIN_DRAWN} under BG1-C2 preregistration, got ${total}`);
+  }
   const seed = opts.seed ?? DEFAULT_SEED;
   const qById = new Map(opts.questions.map(q => [q.id, q]));
   const cells = collectCellDirs(opts.receiptDirs);
   const seen = new Set<string>();
   const pool: Bg1Candidate[] = [];
   for (const { dir, receipt } of cells) {
-    const arm = String(receipt.system ?? receipt.source?.system ?? receipt.cell_id ?? 'unknown');
+    const arm = receiptSystemKind(receipt);
     const answers = readRecords(join(dir, 'answers.ndjson'), 'answer').filter((a: AnswerRecord) => a.replicate === 0 && readers.has(a.reader) && a.outcome === 'scored');
     const judgments = readRecords(join(dir, 'judgments.ndjson'), 'judgment').filter((j: JudgmentRecord) => j.judge_replicate === 0 && j.view === 'gating' && j.judge === judge && typeof j.score === 'number');
     const byAnswer = new Map(judgments.map(j => [j.answer_id, j]));
@@ -226,7 +335,60 @@ export function drawBg1Items(opts: {
     by_reader[c.reader] = (by_reader[c.reader] ?? 0) + 1;
     by_stratum[c.stratum] = (by_stratum[c.stratum] ?? 0) + 1;
   }
+  const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(by_arm[a] > 0));
+  if (missingArms.length > 0) {
+    throw new Error(`panel draw for ${judge} must cover all three systems (${CONFIRM2_SYSTEM_ARMS.join(', ')}); missing ${missingArms.join(', ')}`);
+  }
+  const missingReaders = [...readers].filter(r => !(by_reader[r] > 0));
+  if (missingReaders.length > 0) {
+    throw new Error(`panel draw for ${judge} is missing reader(s): ${missingReaders.join(', ')}`);
+  }
+  const hasPrimary = Object.keys(by_stratum).some(s => PRIMARY_STRATA.has(s));
+  const hasSecondary = Object.keys(by_stratum).some(s => SECONDARY_STRATA.has(s));
+  if (!hasPrimary || !hasSecondary) {
+    throw new Error(`panel draw for ${judge} must cover both question classes (primary S1-S5 and secondary S6-S8); got strata [${Object.keys(by_stratum).sort().join(', ')}]`);
+  }
   return { items, verdicts, eligible: pool.length, by_arm, by_reader, by_stratum };
+}
+
+/**
+ * Preregistered sensitivity on claude-opus-5-5 rows inside openai:gpt-6.2-astra's panel: recompute the weighted
+ * family majority label excluding anthropic:claude-opus-5-5's own vote (leaving Grok 4.7 + DeepSeek V4 Pro, weight 1.0 each).
+ */
+export function opusSelfVoteExcludedSensitivity(
+  labels: readonly PanelLabel[],
+  voters: readonly PanelMember[],
+  verdictById: ReadonlyMap<string, { label: 'correct' | 'not_correct'; reader: string }>,
+) {
+  const active = voters.filter(v => v.model !== OPUS);
+  const activeModels = new Set(active.map(v => v.model));
+  const opusLabels = labels.filter(l => verdictById.get(l.id)?.reader === OPUS);
+  const decided: Array<{ panel: string; judge: string }> = [];
+  for (const l of opusLabels) {
+    const label = majority(l.votes.filter(v => activeModels.has(v.model)), active);
+    if (label !== CANT_TELL) decided.push({ panel: label, judge: verdictById.get(l.id)!.label });
+  }
+  const dropped = opusLabels.length - decided.length;
+  const k = cohenKappa(decided.map(d => d.panel), decided.map(d => d.judge), { classes: BG1_PANEL_TASK.labels, minPerClass: 1 });
+  const fp = decided.filter(d => d.panel === 'not_correct' && d.judge === 'correct').length;
+  const fn = decided.filter(d => d.panel === 'correct' && d.judge === 'not_correct').length;
+  const agree = decided.filter(d => d.panel === d.judge).length;
+  return {
+    excluded_voter: OPUS,
+    active_voters: active.map(v => v.model),
+    total: opusLabels.length,
+    decided: decided.length,
+    dropped,
+    drop_rate: opusLabels.length ? Math.round((dropped / opusLabels.length) * 1e4) / 1e4 : null,
+    agree,
+    judge_false_pos: fp,
+    judge_false_neg: fn,
+    error_rate: decided.length ? Math.round(((fp + fn) / decided.length) * 1e4) / 1e4 : null,
+    kappa: k.kappa,
+    ci95: k.ci95,
+    counts: k.counts,
+    refusal: k.refusal,
+  };
 }
 
 export function verifyRegisteredVoters(preregistration: string, voters: readonly PanelMember[], root = ROOT): void {
@@ -319,13 +481,13 @@ function usageByVoter(path: string): Record<string, Record<string, number>> {
   for (const line of readFileSync(path, 'utf8').split('\n').filter(Boolean)) {
     const v = JSON.parse(line) as { model: string; usage: Record<string, unknown> | null };
     const sum = (out[v.model] ??= { votes: 0 });
-    sum.votes!++;
-    for (const [k, n] of Object.entries(v.usage ?? {})) if (typeof n === 'number') sum[k] = (sum[k] ?? 0) + n;
+    sum.votes++;
+    for (const [k, val] of Object.entries(v.usage ?? {})) if (typeof val === 'number') sum[k] = (sum[k] ?? 0) + val;
   }
   return out;
 }
 
-function flags(argv: readonly string[], name: string): string[] {
+function flags(argv: string[], name: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === name && argv[i + 1] !== undefined) out.push(argv[i + 1]!);
   return out;
@@ -343,14 +505,16 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   }
   const judge = validateJudge(judgeArg);
   const benchmark = flag(argv, '--benchmark') ?? 'bg1-dev';
+  assertSealedOutSafe(out, benchmark);
   const rawReaders = flag(argv, '--readers');
   const readers = rawReaders ? rawReaders.split(',').map(s => s.trim()).filter(Boolean) : defaultReadersForJudge(judge);
   const total = flag(argv, '--total') !== undefined ? Number(flag(argv, '--total')) : DEFAULT_TOTAL;
   const seed = flag(argv, '--seed') !== undefined ? Number(flag(argv, '--seed')) : DEFAULT_SEED;
-  const excludeFamilies = validateExcludeFamilies(flags(argv, '--exclude-family').flatMap(v => v.split(',')).map(s => s.trim().toLowerCase()).filter(Boolean));
+  const userExcluded = validateExcludeFamilies(flags(argv, '--exclude-family').flatMap(v => v.split(',')).map(s => s.trim().toLowerCase()).filter(Boolean));
+  const excludeFamilies = [...new Set([...requiredExcludeFamiliesForJudge(judge), ...userExcluded])].sort();
   const minFamilies = flag(argv, '--min-families') !== undefined ? Number(flag(argv, '--min-families')) : DEFAULT_MIN_FAMILIES;
   if (!Number.isInteger(minFamilies) || minFamilies < 3) throw new Error(`--min-families must be an integer >= 3 under R138, got ${minFamilies}`);
-  const panelOptions: PanelForOptions = { ...(excludeFamilies.length ? { excludeFamilies } : {}), minFamilies };
+  const panelOptions: PanelForOptions = { excludeFamilies, minFamilies };
   const voters = panelFor(judge, 'family', panelOptions);
   const apiVoters = voters.filter(m => API_FAMILIES.has(m.family));
   const externalVoters = voters.filter(m => !API_FAMILIES.has(m.family));
@@ -373,7 +537,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
     console.log(JSON.stringify({
       schema: SCHEMA, preregistration, benchmark, judge, readers,
       voters: voters.map(m => m.model), api_voters: apiVoters.map(m => m.model), external_voters: externalVoters.map(m => m.model),
-      ...(excludeFamilies.length ? { exclude_families: excludeFamilies } : {}), min_families: minFamilies,
+      exclude_families: excludeFamilies, min_families: minFamilies,
       seed, eligible: drawn.eligible, items: drawn.items.length, by_arm: drawn.by_arm, by_reader: drawn.by_reader, by_stratum: drawn.by_stratum,
       source_fingerprint: sourceFingerprint, prompts_sha256: createHash('sha256').update(promptsBody).digest('hex'),
     }));
@@ -403,6 +567,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
     verifySource: ({ upstream }) => {
       if (extLoaded) extLoaded.verifyCoverage(items, sourceFingerprint, upstream === null);
       if (upstream !== null) return;
+      verifyPaidSourceReceipts(receiptDirs, judge, readers, benchmark);
       verifyRegisteredVoters(preregistration, voters);
     },
   }, async r => {
@@ -422,7 +587,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
       keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge, readers,
       voters: panel.voters.map(m => m.model), voter_sources: voterSources,
       ...(extLoaded ? { external_votes: { sha256: extLoaded.sha256, models: extLoaded.models } } : {}),
-      ...(excludeFamilies.length ? { exclude_families: excludeFamilies } : {}), min_families: minFamilies,
+      exclude_families: excludeFamilies, min_families: minFamilies,
       seed, eligible: drawn.eligible, items: items.length, failed_votes: failedVotes, votes_sent_this_run: r.sent(),
       usage: usageByVoter(join(out, r.upstream === null ? 'votes.jsonl' : 'votes.keyless.jsonl')),
     };
@@ -447,6 +612,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
     }));
     const arms = [...new Set(drawn.verdicts.map(v => v.arm))].sort();
     const strata = [...new Set(drawn.verdicts.map(v => v.stratum))].sort();
+    const includeOpusSens = judge === 'openai:gpt-6.2-astra' && panel.voters.some(v => v.model === OPUS) && drawn.verdicts.some(v => v.reader === OPUS);
     const summary = {
       ...base,
       disclosure: PANEL_DISCLOSURE,
@@ -457,6 +623,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
       per_arm: groupMetrics(arms, id => verdictById.get(id)!.arm),
       per_reader: groupMetrics(readers, id => verdictById.get(id)!.reader),
       per_stratum: groupMetrics(strata, id => verdictById.get(id)!.stratum),
+      ...(includeOpusSens ? { opus_self_vote_excluded: opusSelfVoteExcludedSensitivity(panel.labels, panel.voters, verdictById) } : {}),
     };
     local(join(out, `panel-check${r.suffix}.local.json`), { ...summary, ledger: { run_committed_usd: status.run?.committed_usd ?? null }, labels: panel.labels.map(l => ({ id: l.id, ...verdictById.get(l.id), panel_label: l.label, votes: l.votes })) });
     writeFileSync(join(out, `summary${r.suffix}.json`), JSON.stringify(summary, null, 2) + '\n');

@@ -34,12 +34,13 @@ export const SUPPLY_LIMIT = SUPPLY_MULTIPLE * DEV_MINT_GEMINI_PER_WORLD;
  * Each set's R111 baseline, in Gemini requests per world: BG1-C's and W1's are the dev mint's 336 (limit 504). W1-long's
  * is null until the requests its first batch's first five slots used are recorded here, in a dated change.
  */
-export const SUPPLY_BASELINES: Readonly<Record<string, number | null>> = { 'BG1-C': DEV_MINT_GEMINI_PER_WORLD, 'BG1-C2': DEV_MINT_GEMINI_PER_WORLD, W1: DEV_MINT_GEMINI_PER_WORLD, 'W1-long': null };
+export const SUPPLY_BASELINES: Readonly<Record<string, number | null>> = { 'BG1-C': DEV_MINT_GEMINI_PER_WORLD, W1: DEV_MINT_GEMINI_PER_WORLD, 'W1-long': null };
 
 /** A set's supply limit: 1.5 times its recorded baseline, or null while none is recorded. Refuses a set with no entry. */
 export function supplyLimitOf(set: string): number | null {
-  if (!Object.hasOwn(SUPPLY_BASELINES, set)) throw new RenderRefusal(`set ${set} has no supply baseline entry (supply.ts SUPPLY_BASELINES), so its mint has no supply check`);
-  const baseline = SUPPLY_BASELINES[set];
+  const key = set === 'BG1-C2' ? 'BG1-C' : set;
+  if (!Object.hasOwn(SUPPLY_BASELINES, key)) throw new RenderRefusal(`set ${set} has no supply baseline entry (supply.ts SUPPLY_BASELINES), so its mint has no supply check`);
+  const baseline = SUPPLY_BASELINES[key];
   return baseline === null ? null : SUPPLY_MULTIPLE * baseline;
 }
 
@@ -47,7 +48,7 @@ export function supplyCheck(argv: string[]): { pass: boolean; line: string } {
   const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
   const out = flag('--out'), bgw = argv.includes('--bgw'), bg1c2 = argv.includes('--bg1c2'), batch = flag('--batch');
   if (bgw && bg1c2) throw new RenderRefusal('--bgw and --bg1c2 name two different sealed sets; give one');
-  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bg1c | --bg1c2 | --bgw --batch <first slot>] --out <mint.sh --bg1c, --bg1c2 or --bgw --out>');
+  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bgw --batch <first slot>] [--bg1c2] --out <mint.sh --bg1c, --bg1c2 or --bgw --out>');
   let first = bg1c2 ? BG1C2_FIRST_SLOT : BG1C_FIRST_SLOT;
   if (bgw) { try { first = bgwBatchSlots(Number(batch))[0]; } catch (e) { throw new RenderRefusal((e as Error).message); } }
   const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : bg1c2 ? 'BG1-C2' : 'BG1-C');

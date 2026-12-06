@@ -58,7 +58,7 @@ import { resolve } from 'node:path';
 import { tCdf, tQuantile } from '../power/risk-ratio.ts';
 import { BG1C_MANIFEST, BG1C2_MANIFEST } from '../memory-qa/corpus.ts';
 import { OPUS, PARTICLE } from '../q1/cells/bg1.ts';
-import { BG1C_MANIFEST_PATH, BG1C_RATES, BG1C_READERS, BG1C_SOL } from '../q1/cells/bg1c.ts';
+import { BG1C_GBRAIN_BUILD, BG1C_MANIFEST_PATH, BG1C_RATES, BG1C_READERS, BG1C_SOL } from '../q1/cells/bg1c.ts';
 import { BG1C2_ALL_READERS, BG1C2_NEON, BG1C2_RATES, BG1C2_READERS, BG1C2_REREAD_READERS } from '../q1/cells/bg1c2.ts';
 import { BG1C_SETS, bg1c2JudgeOf, type CellDefinition } from '../q1/cells/definitions.ts';
 import { normalQuantile } from '../stats/paired.ts';
@@ -97,7 +97,15 @@ export const CONFIRM2_REREAD_READERS: readonly string[] = BG1C2_REREAD_READERS;
 export const CONFIRM2_READERS: readonly string[] = BG1C2_ALL_READERS;
 export const CONFIRM2_TABLE_READERS: readonly string[] = [OPUS, PARTICLE, CONFIRM_SOL, CONFIRM2_NEON];
 export const CONFIRM2_PANEL_SCHEMA = 'gbrain-evals/bg1-panel-check/v1';
+export const CONFIRM2_PANEL_MIN_DRAWN = 120;
+export const CONFIRM2_SYSTEM_ARMS: readonly string[] = ['gbrain-defaults', 'ext-memory-bank', 'ext-extract-first'];
 export const CONFIRM2_GATING_JUDGES: readonly string[] = ['openai:gpt-6.2-astra', OPUS];
+/** Preregistered voter-family exclusions beyond the judge's own family for BG1-C2's R138 blind 3-family panels:
+ * Astra excludes Google (zero Google voters on gemini-4-neon); Opus excludes OpenAI (zero OpenAI voters on gpt-6.2-sol). */
+export const CONFIRM2_PANEL_EXCLUDE_FAMILIES: Readonly<Record<string, readonly string[]>> = {
+  'openai:gpt-6.2-astra': ['google'],
+  [OPUS]: ['openai'],
+};
 export const CONFIRM_ROWS: readonly Bg1Row[] = ['gbrain', 'memory-bank', 'extract-first'];
 /** The build BG1's published rows measured, which they stay labelled with (R100). */
 export const BG1_RELEASE = 'v0.60.593.0';
@@ -367,7 +375,7 @@ export function confirmOutcome(readings: readonly ConfirmReading[], o: { release
   const set = o.set ?? 'BG1-C';
   const label = `gbrain ${o.release}, ${set}`;
   const below = set === 'BG1-C2'
-    ? `BG1-C1's rows (v0.60.750.0) and BG1's rows (gbrain ${BG1_RELEASE}, BG1) stay published below it`
+    ? `BG1-C's rows (gbrain ${BG1C_GBRAIN_BUILD.release}, BG1-C) and BG1's rows (gbrain ${BG1_RELEASE}, BG1) stay published below it`
     : `BG1's rows stay published below it, labelled "gbrain ${BG1_RELEASE}, BG1"`;
   const next = (text: string, keys: readonly string[]) => {
     const sent = keys.filter(k => !rs.find(r => r.key === k)!.notRun);
@@ -383,7 +391,7 @@ export function confirmOutcome(readings: readonly ConfirmReading[], o: { release
     case 1: {
       const reasons = [...new Set(rs.flatMap(r => (r.descriptive ? [r.descriptive] : [])))];
       return { row, result: CONFIRM_RESULTS[row], headline: null, publish: [...first, ...rs.map(line), ...last],
-        readme: { line: `A confirmation on new sealed worlds (gbrain ${o.release}) was incomplete: ${reasons.join('; ')}.`, label: null, bg1_rows: "BG1's rows stay as they are", replaces: [] },
+        readme: { line: `A confirmation on new sealed worlds (gbrain ${o.release}) was incomplete: ${reasons.join('; ')}.`, label: null, bg1_rows: set === 'BG1-C2' ? "Prior BG1-C and BG1 rows stay as they are" : "BG1's rows stay as they are", replaces: [] },
         next: next('The cause is named and repaired by dated amendment. A rerun is never used to change a verdict.', []), lesson: confirmLesson(row), caveat: CONFIRM_LESSON_CAVEAT };
     }
     case 2: {

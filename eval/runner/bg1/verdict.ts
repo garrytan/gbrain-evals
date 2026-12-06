@@ -106,17 +106,17 @@ import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-q
 import { frontierInstrumentId, runConfigIdentity, runConfigText } from '../q1/cell.ts';
 import { loadBG1Manifest, OPUS, PARTICLE, SOL } from '../q1/cells/bg1.ts';
 import { bg1cRereadPlans } from '../q1/cells/bg1c.ts';
-import { bg1c2RereadPlans, buildBG1C2Manifest } from '../q1/cells/bg1c2.ts';
+import { BG1C2_ALL_READERS, bg1c2RereadPlans, buildBG1C2Manifest } from '../q1/cells/bg1c2.ts';
 import { bg1JudgeOf, bg1c2JudgeOf, PER_READER_JUDGE_SETTINGS, type CellDefinition } from '../q1/cells/definitions.ts';
 import { rereadCellId } from '../q1/reread-cell.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { holmAdjusted, seededRandom } from '../stats/paired.ts';
-import { familyOf, PANEL_KAPPA_MIN, PANEL_MAX_DROP_SHARE, PANEL_MIN_LABELS } from '../stats/panel.ts';
+import { PANEL_KAPPA_MIN, PANEL_MAX_DROP_SHARE, PANEL_MAX_FAILED_SHARE, PANEL_MIN_LABELS, panelFor } from '../stats/panel.ts';
 import { wildTest } from '../stats/wild-cluster.ts';
 import {
   CONFIRM_BG1_VERDICT_PATH, CONFIRM_BG1_VERDICT_SHA256, CONFIRM_BOUND_ALPHA, CONFIRM_CELLS_PATH, CONFIRM_CLASSES, CONFIRM_COMPARISONS, CONFIRM_CONVERSATIONS, CONFIRM_DEV_MINT_REQUESTS, CONFIRM_JUDGE_CHECKS, CONFIRM_LIVE_READERS, CONFIRM_LOOK_N, CONFIRM_MANIFEST_PATH,
   CONFIRM_MANIFEST_REL, CONFIRM_MINT_FACTOR, CONFIRM_MINT_LINE, CONFIRM_MINT_SLOTS, CONFIRM_N, CONFIRM_PILOT_QUESTIONS, CONFIRM_PILOT_WORLD, CONFIRM_READERS, CONFIRM_ROWS, CONFIRM_TABLE_READERS,
-  CONFIRM2_CONVERSATIONS, CONFIRM2_GATING_JUDGES, CONFIRM2_LIVE_READERS, CONFIRM2_MANIFEST_PATH, CONFIRM2_MANIFEST_REL, CONFIRM2_PANEL_SCHEMA, CONFIRM2_PLANNED_EFFECTS, CONFIRM2_READERS, CONFIRM2_REREAD_READERS, CONFIRM2_TABLE_READERS,
+  CONFIRM2_CONVERSATIONS, CONFIRM2_GATING_JUDGES, CONFIRM2_LIVE_READERS, CONFIRM2_MANIFEST_PATH, CONFIRM2_MANIFEST_REL, CONFIRM2_PANEL_EXCLUDE_FAMILIES, CONFIRM2_PANEL_MIN_DRAWN, CONFIRM2_PANEL_SCHEMA, CONFIRM2_PLANNED_EFFECTS, CONFIRM2_READERS, CONFIRM2_REREAD_READERS, CONFIRM2_SYSTEM_ARMS, CONFIRM2_TABLE_READERS,
   confirm2PilotSpendLine, confirmFinal, confirmKeptProblems, confirmLook, confirmOutcome, confirmPilotSpendLine, confirmRow, holmAlphas, leftOutProblems, obfBounds,
   type ConfirmClass, type ConfirmComparison, type ConfirmReading, type ConfirmWord, type LookStatus,
 } from './confirm.ts';
@@ -171,6 +171,8 @@ export interface Bg1Input {
   /** The readers and system rows the analysis reads, BG1's (READERS, SYSTEM_ROWS) when absent. */
   readers?: readonly string[];
   systemRows?: readonly Bg1Row[];
+  /** SHA-256 of the filled manifest loaded for this input, when a manifest was checked. */
+  manifest_sha256?: string | null;
 }
 
 const isDrop = (v: ReaderValue | undefined): v is { drop: string } | undefined => !v || 'drop' in v;
@@ -389,12 +391,12 @@ export function confirmBrainCounts(x: unknown): BrainCounts {
   return Object.fromEntries(BRAIN_COUNTS.map(k => [k, c![k] as number])) as BrainCounts;
 }
 
-/** What confirm reads beside the receipts: the gbrain release under test, the server rows left out after a failed pilot with each one's reason (R111), the judge check's summary, and the counts from gbrain's kept brains. */
-export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; brainCounts?: BrainCounts }
+/** What confirm reads beside the receipts: the gbrain release under test, the server rows left out after a failed pilot with each one's reason (R111), the judge check's summary (or BG1-C2's R138 panel checks), and the counts from gbrain's kept brains. */
+export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; brainCounts?: BrainCounts }
 
 const leftOutList = (leftOut: Readonly<Record<string, string>>) => CONFIRM_ROWS.filter(r => r in leftOut).map(row => ({ row, reason: leftOut[row] }));
 
-/** The comparisons that run on a BG1-C or BG1-C2 input that must hold the given number of worlds: their world differences, paired t's and why each is descriptive (the drop cap and fill gate per comparison, a class's drops counting against both of its comparisons). */
+/** The comparisons that run on a BG1-C or BG1-C2 input that must hold the given number of worlds: their world differences, paired t's and why each is descriptive (the drop cap and fill gate per comparison, plus R138 judge panel checks on BG1-C2). */
 function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   if (raw.set !== 'BG1-C' && raw.set !== 'BG1-C2') refuse(`the confirm mode reads set BG1-C only, not ${raw.set}`);
   const isBg1c2 = raw.set === 'BG1-C2';
@@ -414,11 +416,13 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   const diffs = run.map(c => worldDifferences(input, c.server, strataOf(c.cls), { keep }));
   const tests = testsOf(diffs);
   const fillOf = (row: Bg1Row) => (input.fill[row] === undefined || input.fill[row] === null ? null : r4(input.fill[row]!));
+  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks) : [];
   const descriptive = run.map(c => {
     const d = classDrops[c.cls]!;
     return [
       ...(d.share > DROP_CAP ? [`${d.dropped} of ${d.planned} planned questions on ${CONFIRM_CLASSES[c.cls].name} dropped (${(d.share * 100).toFixed(1)}%, above the 5% cap)`] : []),
       ...(['gbrain', c.server] as Bg1Row[]).filter(row => !((input.fill[row] ?? 0) >= FILL_GATE)).map(row => `${row} failed the delivered-context gate (mean fill rate ${fillOf(row) ?? 'unknown'}, below ${FILL_GATE})`),
+      ...(panelIssues.length ? [`R138 judge panel check failed (${panelIssues.join('; ')})`] : []),
       ...(tests ? [] : ['too few worlds for a test']),
     ].join('; ') || null;
   });
@@ -475,7 +479,7 @@ function confirmReport(p: ConfirmPrep, o: ConfirmOptions, stage: 'look' | 'final
     brain_counts: o.brainCounts ?? null,
     cost_per_correct: costPerCorrect(input, keep, { rows, comparators: servers, tableReaders }),
     judges: { versions: input.snapshots, mixed_snapshot: Object.entries(input.snapshots).filter(([, vs]) => vs.length > 1).map(([j]) => j) },
-    judge_check: o.judgeCheck ?? null,
+    judge_check: o.judgeChecks?.length ? o.judgeChecks.map(c => c.report) : (o.judgeCheck ?? null),
   };
 }
 export type ConfirmAnalysis = ReturnType<typeof confirmReport>;
@@ -507,7 +511,7 @@ export function lookConfirm(raw: Bg1Input, o: ConfirmOptions) {
     if (i < 0) return { key: c.key, z: null, cp: null, status: 'not run', reason: `pilot failed: ${p.leftOut[c.server]}` };
     return { key: c.key, z: l ? r4(l.z) : null, cp: l ? r4(l.cp) : null, status: l?.status ?? 'descriptive', reason: p.descriptive[i] };
   });
-  const record = { schema: p.isBg1c2 ? 'gbrain-evals/bg1c2-look/v1' : 'gbrain-evals/bg1c-look/v1', release: o.release, worlds: CONFIRM_LOOK_N, left_out: leftOutList(p.leftOut), comparisons };
+  const record = { schema: p.isBg1c2 ? 'gbrain-evals/bg1c2-look/v1' : 'gbrain-evals/bg1c-look/v1', release: o.release, ...(p.input.manifest_sha256 ? { manifest_sha256: p.input.manifest_sha256 } : {}), worlds: CONFIRM_LOOK_N, left_out: leftOutList(p.leftOut), comparisons };
   if (!look?.stop) return { ...record, decision: 'continue' as const, verdict: null };
   const worst = p.worst();
   return { ...record, decision: 'stop' as const, verdict: confirmReport(p, o, 'look', look.comparisons, worst ? confirmLook(worst, plannedEffects).comparisons.map(w => w.word) : null) };
@@ -846,7 +850,7 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     return { id, conversation, stratum: bg1!.stratum, rows, exposure: of(exposures), ...(entities ? { scoped_exposure: of(scopedExposures) } : {}) };
   });
   if (wave) { const absent = [...wave].filter(c => !rowWorlds.has(c)); if (absent.length) refuse(`the pilot needs every wave A world; ${absent.join(', ')} has no rows`); }
-  return { set: o.set, questions, fill, costs, snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])) };
+  return { set: o.set, questions, fill, costs, snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])), ...(manifestSha ? { manifest_sha256: manifestSha } : {}) };
 }
 
 // ─── BG1-C pilot ─────────────────────────────────────────────────────
@@ -863,22 +867,85 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
     && r.stop === false && Array.isArray(r.gates) && r.gates.length > 0 && r.gates.every(g => (g as { pass?: unknown } | null)?.pass === true);
 };
 
-/** What the BG1-C pilot reads beside the smoke's receipts: gbrain's brain counts and each server's stored memories (condition 1), the judge checks (condition 2), the mint's supply check (condition 3), and the cell set's smoke cells (by default the committed BG1-C cell set's). */
-const panelCheckPasses = (c: PilotJudgeCheck): string | null => {
-  const r = c.report as { schema?: unknown; keyless?: unknown; judge?: unknown; voters?: unknown; check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; kappa?: { kappa?: unknown } } } | null;
-  if (!r || r.schema !== CONFIRM2_PANEL_SCHEMA || r.keyless !== false) return null;
-  if ((c.upstream as { keyless?: unknown } | null | undefined)?.keyless === true) return null;
-  if (typeof r.judge !== 'string' || !CONFIRM2_GATING_JUDGES.includes(r.judge)) return null;
-  if (!Array.isArray(r.voters) || !r.voters.every(v => typeof v === 'string')) return null;
-  const judgeFam = familyOf(r.judge);
-  const fams = new Set((r.voters as string[]).map(familyOf));
-  if (fams.has(judgeFam) || fams.size < 3) return null;
+/** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
+export function panelCheckProblems(c: PilotJudgeCheck): string[] {
+  const r = c.report as {
+    schema?: unknown; keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
+    exclude_families?: unknown; items?: unknown; failed_votes?: unknown; per_arm?: unknown;
+    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; kappa?: { kappa?: unknown } };
+  } | null;
+  if (!r || typeof r !== 'object') return ['panel check report is missing'];
+  const problems: string[] = [];
+  if (r.schema !== CONFIRM2_PANEL_SCHEMA) problems.push(`schema is ${String(r.schema ?? 'none')}, expected ${CONFIRM2_PANEL_SCHEMA}`);
+  if (r.keyless !== false) problems.push('panel check is not a paid run (keyless !== false)');
+  if ((c.upstream as { keyless?: unknown } | null | undefined)?.keyless === true) problems.push('adjacent upstream.json marks run keyless');
+  if (typeof r.judge !== 'string' || !CONFIRM2_GATING_JUDGES.includes(r.judge)) {
+    problems.push(`judge ${String(r.judge ?? 'none')} is not a BG1-C2 gating judge`);
+    return problems;
+  }
+  const reqExcl = CONFIRM2_PANEL_EXCLUDE_FAMILIES[r.judge] ?? [];
+  const gotExcl = Array.isArray(r.exclude_families) ? r.exclude_families.filter((x): x is string => typeof x === 'string') : [];
+  const missingExcl = reqExcl.filter(f => !gotExcl.includes(f));
+  if (missingExcl.length) problems.push(`${r.judge} panel did not exclude required family ${missingExcl.join(', ')}`);
+  const wantVoters = panelFor(r.judge, 'family', { excludeFamilies: [...reqExcl], minFamilies: 3 }).map(m => m.model).sort();
+  const gotVoters = Array.isArray(r.voters) && r.voters.every(v => typeof v === 'string') ? [...(r.voters as string[])].sort() : null;
+  if (!gotVoters || JSON.stringify(gotVoters) !== JSON.stringify(wantVoters)) {
+    problems.push(`${r.judge} panel voters [${(gotVoters ?? []).join(', ')}] do not match preregistered [${wantVoters.join(', ')}]`);
+  }
+  const wantReaders = BG1C2_ALL_READERS.filter(rd => bg1c2JudgeOf(rd) === r.judge).sort();
+  const gotReaders = Array.isArray(r.readers) && r.readers.every(v => typeof v === 'string') ? [...(r.readers as string[])].sort() : null;
+  if (!gotReaders || JSON.stringify(gotReaders) !== JSON.stringify(wantReaders)) {
+    problems.push(`${r.judge} panel readers [${(gotReaders ?? []).join(', ')}] do not match [${wantReaders.join(', ')}]`);
+  }
+  if (typeof r.items !== 'number' || !Number.isFinite(r.items) || r.items < CONFIRM2_PANEL_MIN_DRAWN) {
+    problems.push(`${r.judge} panel drew ${String(r.items ?? 'unknown')} items, below ${CONFIRM2_PANEL_MIN_DRAWN}`);
+  }
   const ck = r.check;
-  if (!ck || ck.passes !== true || typeof ck.counted !== 'number' || ck.counted < PANEL_MIN_LABELS) return null;
-  if (typeof ck.drop_rate !== 'number' || ck.drop_rate > PANEL_MAX_DROP_SHARE) return null;
-  if (typeof ck.kappa?.kappa !== 'number' || ck.kappa.kappa < PANEL_KAPPA_MIN) return null;
-  return r.judge;
+  if (!ck || ck.passes !== true) problems.push(`${r.judge} panel check.passes is not true`);
+  if (typeof ck?.counted !== 'number' || ck.counted < PANEL_MIN_LABELS) problems.push(`${r.judge} panel counted ${String(ck?.counted ?? 'unknown')} < ${PANEL_MIN_LABELS}`);
+  if (typeof ck?.drop_rate !== 'number' || ck.drop_rate > PANEL_MAX_DROP_SHARE) problems.push(`${r.judge} panel drop_rate ${String(ck?.drop_rate ?? 'unknown')} > ${PANEL_MAX_DROP_SHARE}`);
+  if (typeof ck?.kappa?.kappa !== 'number' || ck.kappa.kappa < PANEL_KAPPA_MIN) problems.push(`${r.judge} panel kappa ${String(ck?.kappa?.kappa ?? 'unknown')} < ${PANEL_KAPPA_MIN}`);
+  const fv = r.failed_votes as Record<string, unknown> | null | undefined;
+  if (!fv || typeof fv !== 'object' || Array.isArray(fv)) {
+    problems.push(`${r.judge} panel missing failed_votes per voter`);
+  } else if (typeof r.items === 'number' && r.items > 0) {
+    for (const v of wantVoters) {
+      const n = fv[v];
+      if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n / r.items > PANEL_MAX_FAILED_SHARE) {
+        problems.push(`${r.judge} panel voter ${v} failed share exceeds ${PANEL_MAX_FAILED_SHARE * 100}%`);
+      }
+    }
+  }
+  const perArm = r.per_arm as Record<string, { n?: unknown } | undefined> | null | undefined;
+  if (!perArm || typeof perArm !== 'object' || Array.isArray(perArm)) {
+    problems.push(`${r.judge} panel missing per_arm breakdown`);
+  } else {
+    const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
+    if (missingArms.length) problems.push(`${r.judge} panel per_arm missing ${missingArms.join(', ')}`);
+  }
+  return problems;
+}
+
+const panelCheckPasses = (c: PilotJudgeCheck): string | null => {
+  const problems = panelCheckProblems(c);
+  return problems.length === 0 ? (c.report as { judge: string }).judge : null;
 };
+
+/** Why BG1-C2's pair of R138 judge panel checks is incomplete or failing; empty when both gating judges pass. */
+export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefined): string[] {
+  const list = checks ?? [];
+  if (list.length === 0) return [`missing passing R138 panel checks for ${CONFIRM2_GATING_JUDGES.join(' and ')}`];
+  const problems: string[] = [];
+  const passed = new Set<string>();
+  for (const c of list) {
+    const ps = panelCheckProblems(c);
+    if (ps.length) problems.push(...ps);
+    else passed.add((c.report as { judge: string }).judge);
+  }
+  const missing = CONFIRM2_GATING_JUDGES.filter(j => !passed.has(j));
+  if (missing.length) problems.push(`missing passing panel check for ${missing.join(', ')}`);
+  return problems;
+}
 
 export interface PilotInputs { set?: 'BG1-C' | 'BG1-C2'; brainCounts?: unknown; memoryCounts?: unknown; mintRate?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; cells?: readonly CellDefinition[] }
 
@@ -921,9 +988,35 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     line: 'each above 0', pass: BRAIN_COUNTS.every(k => typeof counts[k] === 'number' && (counts[k] as number) > 0) };
   const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
   const memories = (o.memoryCounts ?? {}) as Record<string, unknown>;
-  const supplied = (o.mintRate as { per_kept_world?: unknown } | null | undefined)?.per_kept_world, requests = num(supplied);
-  const mint: PilotCheck = { condition: 3, check: 'Gemini requests per kept world', value: o.mintRate === undefined ? null : requests ?? (supplied === null ? 'no kept world' : 'missing'),
-    line: `at most ${CONFIRM_MINT_LINE}, ${CONFIRM_MINT_FACTOR} times the dev mint's ${CONFIRM_DEV_MINT_REQUESTS}, over ${convs[0]} to ${convs[CONFIRM_MINT_SLOTS - 1]}`, pass: requests !== null && requests <= CONFIRM_MINT_LINE };
+  const wantMintSlots = convs.slice(0, CONFIRM_MINT_SLOTS);
+  let mintValue: number | string | null;
+  let mintPass: boolean;
+  if (isBg1c2) {
+    const mr = o.mintRate as { slots?: unknown; per_kept_world?: unknown } | null | undefined;
+    const rawSlots = Array.isArray(mr?.slots) ? mr!.slots as Array<{ world?: unknown; kept?: unknown; requests?: unknown }> : null;
+    const validShape = !!rawSlots && rawSlots.length === CONFIRM_MINT_SLOTS
+      && rawSlots.every((s, i) => s?.world === wantMintSlots[i] && typeof s?.kept === 'boolean' && typeof s?.requests === 'number' && Number.isInteger(s.requests) && s.requests >= 0);
+    if (o.mintRate === undefined) {
+      mintValue = null;
+      mintPass = false;
+    } else if (!validShape) {
+      const gotWorlds = rawSlots ? rawSlots.map(s => String(s?.world ?? '?')).join(', ') : 'missing slots';
+      mintValue = `wrong slots (${gotWorlds})`;
+      mintPass = false;
+    } else {
+      const kept = rawSlots!.filter(s => s.kept === true).length;
+      const totalReqs = rawSlots!.reduce((n, s) => n + (s.requests as number), 0);
+      const recomputed = kept > 0 ? totalReqs / kept : null;
+      mintValue = recomputed === null ? 'no kept world' : Math.round(recomputed * 10) / 10;
+      mintPass = recomputed !== null && recomputed <= CONFIRM_MINT_LINE;
+    }
+  } else {
+    const supplied = (o.mintRate as { per_kept_world?: unknown } | null | undefined)?.per_kept_world, requests = num(supplied);
+    mintValue = o.mintRate === undefined ? null : requests ?? (supplied === null ? 'no kept world' : 'missing');
+    mintPass = requests !== null && requests <= CONFIRM_MINT_LINE;
+  }
+  const mint: PilotCheck = { condition: 3, check: 'Gemini requests per kept world', value: mintValue,
+    line: `at most ${CONFIRM_MINT_LINE}, ${CONFIRM_MINT_FACTOR} times the dev mint's ${CONFIRM_DEV_MINT_REQUESTS}, over ${convs[0]} to ${convs[CONFIRM_MINT_SLOTS - 1]}`, pass: mintPass };
   const rows = smoke.map(c => {
     const row = ROLES[c.system], cell = c.arms[0].cell_id;
     const live = found.filter(f => f.receipt.cell_id === cell);
@@ -1062,7 +1155,17 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
     if (look && existsSync(marker)) refuse(`this run already took its look (${marker}); Amendment 1 allows one look, and no second look counts`);
     if (confirm && !look) {
       if (!existsSync(marker)) refuse(`the final analysis comes after the look, and ${marker} does not exist; run confirm --look on the first ${CONFIRM_LOOK_N} kept worlds into the same --out first`);
-      const record = JSON.parse(readFileSync(marker, 'utf8')) as { decision?: string; left_out?: Array<{ row: string; reason: string }> };
+      const record = JSON.parse(readFileSync(marker, 'utf8')) as { schema?: string; release?: string; manifest_sha256?: string | null; decision?: string; left_out?: Array<{ row: string; reason: string }> };
+      const wantSchema = set === 'BG1-C2' ? 'gbrain-evals/bg1c2-look/v1' : 'gbrain-evals/bg1c-look/v1';
+      if ((set === 'BG1-C2' && record.schema !== wantSchema) || (record.schema !== undefined && record.schema !== wantSchema)) {
+        refuse(`the look record (${marker}) is ${record.schema ?? 'untagged'}, not ${wantSchema}; each confirmation runs its own look`);
+      }
+      if ((set === 'BG1-C2' && record.release !== release) || (record.release !== undefined && record.release !== release)) {
+        refuse(`the look record (${marker}) is for ${record.release ?? 'unknown'}, not ${release}`);
+      }
+      if (input.manifest_sha256 && ((set === 'BG1-C2' && record.manifest_sha256 !== input.manifest_sha256) || (record.manifest_sha256 && record.manifest_sha256 !== input.manifest_sha256))) {
+        refuse(`the look record (${marker}) pinned manifest ${record.manifest_sha256 ?? 'none'}, not ${input.manifest_sha256}`);
+      }
       if (record.decision !== 'continue') refuse(`the run stopped at its look (${marker}), so the look's verdict stands and no final analysis counts`);
       if (JSON.stringify(record.left_out ?? []) !== JSON.stringify(leftOutList(leftOut))) refuse(`the final analysis leaves out ${rowsOut(leftOutList(leftOut))}, but the look left out ${rowsOut(record.left_out ?? [])}; both read the same rows, with the same reasons`);
     }
@@ -1073,14 +1176,23 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
       process.stdout.write(`pilot: ${pilot.worlds} worlds; N_required ${sizing.n_required_max}, N_final ${sizing.n_final}${sizing.pause ? ' (above the cap: pause for GBEV-3)' : ''}\n`);
       return sizing.pause ? 3 : 0;
     }
-    const judgeCheck = one('--judge-check') ? JSON.parse(readFileSync(one('--judge-check')!, 'utf8')) : undefined;
+    const judgeCheckPaths = argv.flatMap((a, i) => (a === '--judge-check' && argv[i + 1] ? [argv[i + 1]] : []));
+    const judgeCheck = judgeCheckPaths[0] ? JSON.parse(readFileSync(judgeCheckPaths[0], 'utf8')) : undefined;
+    const judgeChecks: PilotJudgeCheck[] | undefined = confirm && set === 'BG1-C2'
+      ? judgeCheckPaths.map(p => {
+        const abs = resolve(p);
+        if (!existsSync(abs)) refuse(`${p} does not exist`);
+        const upstreamPath = join(dirname(abs), 'upstream.json');
+        return { report: JSON.parse(readFileSync(abs, 'utf8')), upstream: existsSync(upstreamPath) ? JSON.parse(readFileSync(upstreamPath, 'utf8')) : undefined };
+      })
+      : undefined;
     if (confirm) {
       const wordsOf = (c: ConfirmAnalysis) => CONFIRM_COMPARISONS.map(k => {
         const x = c.comparisons.find(y => y.key === k.key);
         return x ? `${x.key} ${x.word ?? 'no test'}${x.descriptive ? ' (descriptive)' : ''}` : `${k.key} ${c.not_run.find(y => y.key === k.key)!.status}`;
       }).join('; ');
       if (look) {
-        const l = lookConfirm(input, { release: release!, leftOut, judgeCheck, brainCounts });
+        const l = lookConfirm(input, { release: release!, leftOut, judgeCheck, judgeChecks, brainCounts });
         writeFileSync(marker, JSON.stringify(l, null, 2) + '\n', { flag: 'wx' });
         if (l.verdict) writeFileSync(join(dir, 'confirm.json'), JSON.stringify(l.verdict, null, 2) + '\n');
         const stats = l.comparisons.map(x => `${x.key} ${x.status}${x.z === null ? '' : `, z ${x.z.toFixed(2)}, CP ${x.cp!.toFixed(2)}`}`).join('; ');
@@ -1088,7 +1200,7 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
           : `${set} look: continue to ${CONFIRM_N} worlds; ${stats}\n`);
         return 0;
       }
-      const c = analyzeConfirm(input, { release: release!, leftOut, judgeCheck, brainCounts });
+      const c = analyzeConfirm(input, { release: release!, leftOut, judgeCheck, judgeChecks, brainCounts });
       writeFileSync(join(dir, 'confirm.json'), JSON.stringify(c, null, 2) + '\n');
       process.stdout.write(`${set}: row ${c.outcome.row} (${c.outcome.result}); ${wordsOf(c)}; ${c.worlds} worlds, ${c.common} of ${c.planned} questions in the common set${c.worst_case.disagrees ? '; the worst case disagrees' : ''}\n`);
       return 0;

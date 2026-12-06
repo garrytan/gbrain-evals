@@ -172,9 +172,10 @@ export function validateSlot(argv: string[]): { pass: boolean; line: string } {
   const set = flag('--set'), seedFile = flag('--seed-file'), phrasingFile = flag('--phrasing'), slot = Number(flag('--slot'));
   const batch = bgwBatchOf(argv);
   const bg1c = argv.includes('--bg1c'), bg1c2 = argv.includes('--bg1c2');
+  if (batch !== null && bg1c && !bg1c2) throw new RenderRefusal('--bgw and --bg1c name two different sealed sets; give one');
   if ([batch !== null, bg1c, bg1c2].filter(Boolean).length > 1) throw new RenderRefusal('--bgw, --bg1c and --bg1c2 name different sealed sets; give one');
   const kind: SealedKind = batch === null ? 'bg1' : 'bgw';
-  if (!bg1c && !bg1c2 && batch === null) throw new RenderRefusal('--slot is BG1-C\'s check of one minted world (mint.sh --bg1c), so it needs --bg1c (or --bg1c2 for BG1-C2, or --bgw --batch <first slot> for Set W)');
+  if (!bg1c && !bg1c2 && batch === null) throw new RenderRefusal("--slot is BG1-C's check of one minted world (mint.sh --bg1c), so it needs --bg1c, or Set W's (mint.sh --bgw), which needs --bgw --batch <first slot> (or --bg1c2 for BG1-C2)");
   if (!set || !seedFile || !phrasingFile) throw new RenderRefusal(`usage: (--bg1c | --bg1c2 | --bgw --batch <first slot>) --slot <n> --set <dir> --seed-file <path>.${kind}-seed --phrasing <path>.${kind}-phrasing.json [--target-tokens <n>] [--tolerance <x>]`);
   const ids: readonly string[] = batch === null ? (bg1c2 ? BG1C2_CONVERSATIONS : BG1C_CONVERSATIONS) : bgwBatchIds(batch);
   const id = ids.find(c => slotOf(c) === slot);

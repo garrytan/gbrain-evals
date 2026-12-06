@@ -200,6 +200,7 @@ fi
 # (bg1-names.ts BG1C_FIRST_SLOT, BG1C_LAST_SLOT and BG1C_N_FINAL); or a Set W batch's 56 slots from --batch with 34 kept
 # and a cap of two drops (BGW_BATCH_SLOTS, BGW_BATCH_KEPT and BGW_DROP_CAP). GATED marks the two sets that validate each
 # slot and carry the drop cap, the kept stop and the supply check. KIND names the seed and phrasing files.
+if [ "$BGW" = 1 ] && [ "$BG1C" = 1 ]; then die "--bgw and --bg1c name two different sealed sets; give one"; fi
 [ "$((BGW + BG1C + BG1C2))" -le 1 ] || die "--bgw, --bg1c and --bg1c2 name different sealed sets; give one"
 [ "$BGW" = 1 ] || [ -z "$BATCH$PREVIOUS" ] || die "--batch and --previous name a Set W batch, so they need --bgw"
 if [ "$BGW" = 1 ]; then

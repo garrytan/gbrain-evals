@@ -16,19 +16,21 @@ import { bg1c2WorldIdOf, worldIdOf } from '../../eval/custody/bg1/render.ts';
 import {
   CONFIRM_COMPARISONS, CONFIRM_LOOK_N, CONFIRM_N, CONFIRM_PILOT_QUESTIONS, CONFIRM_PILOT_WORLD,
   CONFIRM2_CONVERSATIONS, CONFIRM2_GATING_JUDGES, CONFIRM2_LIVE_READERS, CONFIRM2_MANIFEST_REL, CONFIRM2_NEON,
-  CONFIRM2_PANEL_SCHEMA, CONFIRM2_PLANNED_EFFECTS, CONFIRM2_READERS, CONFIRM2_REREAD_READERS, CONFIRM2_TABLE_READERS,
+  CONFIRM2_PANEL_EXCLUDE_FAMILIES, CONFIRM2_PANEL_MIN_DRAWN, CONFIRM2_PANEL_SCHEMA, CONFIRM2_PLANNED_EFFECTS,
+  CONFIRM2_READERS, CONFIRM2_REREAD_READERS, CONFIRM2_SYSTEM_ARMS, CONFIRM2_TABLE_READERS,
   confirmKeptProblems, confirmLook, confirmOutcome,
 } from '../../eval/runner/bg1/confirm.ts';
 import { bg1LaunchProblems } from '../../eval/runner/bg1/launch.ts';
 import {
-  BG1_PANEL_TASK, drawBg1Items, main as panelMain, verifyRegisteredVoters,
+  assertSealedOutSafe, BG1_PANEL_TASK, defaultReadersForJudge, drawBg1Items, loadExternalVoter,
+  main as panelMain, requiredExcludeFamiliesForJudge, verifyPaidSourceReceipts, verifyRegisteredVoters,
 } from '../../eval/runner/bg1/panel-check.ts';
 import {
   BG1_CONVERSATIONS, BG1_STRATA, BG1C_CONVERSATIONS, BG1C2_CAMPAIGN, BG1C2_CONVERSATIONS, BG1C2_DATASET,
   BG1C2_FIRST_SLOT, BG1C2_LAST_SLOT, BG1C2_N_FINAL, type Bg1Stratum,
 } from '../../eval/runner/bg1/types.ts';
 import {
-  analyzeConfirm, confirmPilot, loadInput, lookConfirm, main as verdictMain,
+  analyzeConfirm, bg1c2PanelProblems, confirmPilot, loadInput, lookConfirm, main as verdictMain,
   type WorldPlan,
 } from '../../eval/runner/bg1/verdict.ts';
 import {
@@ -44,7 +46,7 @@ import { BG1C_SOL } from '../../eval/runner/q1/cells/bg1c.ts';
 import { BG1C_CAMPAIGN } from '../../eval/runner/memory-qa/bg1-names.ts';
 import {
   BG1C2_ALL_READERS, BG1C2_GBRAIN_BUILD, BG1C2_PREREGISTRATION, BG1C2_READERS, BG1C2_REREAD_READERS,
-  bg1c2RereadPlans, buildBG1C2Manifest,
+  bg1c2ManifestText, bg1c2RereadPlans, buildBG1C2Manifest,
 } from '../../eval/runner/q1/cells/bg1c2.ts';
 import {
   ALL_SETS, BG1C2_JUDGE_BY_READER, BG1C2_SETS, bg1c2JudgeOf, definitionProblems, isBg1Benchmark,
@@ -247,9 +249,11 @@ describe('BG1-C2 cell definitions, reread wiring, and launch gate', () => {
     }
     const gb = m.cells.find(c => c.system === 'gbrain-defaults')!;
     expect(gb.launch?.env).toMatchObject({ GBRAIN_F6: '1', GBRAIN_SHA: BG1C2_GBRAIN_BUILD.commit });
+    // Deterministic manifest hash pin: detects unintended drift in leases, commands, or cell definitions.
+    expect(sha(bg1c2ManifestText(m))).toBe('d642a339cbab0e4538e2ef8f0104ad9e39cd6db9d8bb6f53b035f4cd86dc6ee9');
   });
 
-  test('cross-family gating judge map, Gemini reader key pass-through, and route caps', () => {
+  test('cross-family gating judge map, BG1_GEMINI_API_KEY enforcement, and route caps', () => {
     expect(BG1C2_ALL_READERS).toEqual([OPUS, PARTICLE, BG1C_SOL, CONFIRM2_NEON]);
     expect(CONFIRM2_TABLE_READERS).toEqual([OPUS, PARTICLE, BG1C_SOL, CONFIRM2_NEON]);
     expect(BG1C2_JUDGE_BY_READER).toEqual({
@@ -260,10 +264,15 @@ describe('BG1-C2 cell definitions, reread wiring, and launch gate', () => {
     });
     for (const r of BG1C2_ALL_READERS) expect(familyOf(bg1c2JudgeOf(r))).not.toBe(familyOf(r));
     const cell = m.cells[0]!;
-    const fakeEnv = { GEMINI_API_KEY: 'test-key-present', OPENAI_API_KEY: 'test-oai', ANTHROPIC_API_KEY: 'test-ant', PARTICLE_API_KEY: 'test-par' };
+    const bg1cCell = loadCellManifest('bg1c').cells[0]!;
+    const fakeEnv = { GEMINI_API_KEY: 'shell-key-never-used', BG1_GEMINI_API_KEY: 'bg1-custody-key', OPENAI_API_KEY: 'test-oai', ANTHROPIC_API_KEY: 'test-ant', PARTICLE_API_KEY: 'test-par' };
     expect(rereadKeys(cell, false, fakeEnv, PARTICLE).GEMINI_API_KEY).toBeUndefined();
     expect(rereadKeys(cell, false, fakeEnv, BG1C_SOL).GEMINI_API_KEY).toBeUndefined();
-    expect(rereadKeys(cell, false, fakeEnv, CONFIRM2_NEON).GEMINI_API_KEY).toBe('test-key-present');
+    // BG1-C2 gemini reader strictly uses BG1_GEMINI_API_KEY (never shell GEMINI_API_KEY) and fails closed if unset
+    expect(rereadKeys(cell, false, fakeEnv, CONFIRM2_NEON).GEMINI_API_KEY).toBe('bg1-custody-key');
+    expect(() => rereadKeys(cell, false, { GEMINI_API_KEY: 'shell-only' }, CONFIRM2_NEON)).toThrow('BG1_GEMINI_API_KEY');
+    // BG1-C never passes Gemini key even if given a gemini: reader
+    expect(rereadKeys(bg1cCell, false, fakeEnv, CONFIRM2_NEON).GEMINI_API_KEY).toBeUndefined();
     expect(rereadKeys(cell, true, fakeEnv, CONFIRM2_NEON).GEMINI_API_KEY).toBe('keyless-not-a-provider-key');
     const capsSol = rereadRouteCaps({ arm: cell.arms[0]!, gating: null, reader: BG1C_SOL });
     expect(capsSol[`judge@${OPUS}`]).toBe(PER_READER_JUDGE_SETTINGS.max_tokens);
@@ -377,9 +386,13 @@ function writeSyntheticUnit(
   writeFileSync(join(cellDir, 'judgments.ndjson'), liveJudgLines.join('\n') + '\n');
   writeFileSync(join(runDir, 'meters.ndjson'), meterLines.join('\n') + '\n');
   writeFileSync(join(cellDir, 'receipt.json'), JSON.stringify({
+    schema: 'gbrain-evals/q1-cell-receipt/v1',
     cell_id: arm.cell_id,
     run_cell: def.id,
-    system: def.system,
+    benchmark: def.benchmark,
+    block: def.block,
+    system: { kind: def.system, configuration: def.configuration },
+    upstream: { keyless: opts.keylessReread ? true : false, paid_window: opts.keylessReread ? null : 'test-win' },
     config_sha256: configSha,
     run_status: 'complete',
     instrument: { id: instrument.id, sha256: instrument.sha256 },
@@ -418,8 +431,11 @@ function writeSyntheticUnit(
     writeFileSync(join(rrDir, 'answers.ndjson'), ansLines.join('\n') + '\n');
     writeFileSync(join(rrDir, 'judgments.ndjson'), judgLines.join('\n') + '\n');
     writeFileSync(join(rrDir, 'receipt.json'), JSON.stringify({
+      schema: 'gbrain-evals/q1-reread-receipt/v1',
       cell_id: rrId,
-      system: def.system,
+      benchmark: def.benchmark,
+      block: def.block,
+      system: { kind: def.system, configuration: def.configuration },
       reader,
       keyless: opts.keylessReread ? true : false,
       run_status: 'complete',
@@ -466,22 +482,63 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       writeSyntheticUnit(h2Dir, c, half2, dataset, scoreFor, { half: 2 });
     }
 
+    const makePassingPanel = (judge: string) => {
+      const exclude_families = [...(CONFIRM2_PANEL_EXCLUDE_FAMILIES[judge] ?? [])];
+      const voters = panelFor(judge, 'family', { excludeFamilies: exclude_families, minFamilies: 3 }).map(v => v.model);
+      return {
+        report: {
+          schema: CONFIRM2_PANEL_SCHEMA,
+          keyless: false,
+          judge,
+          readers: defaultReadersForJudge(judge),
+          exclude_families,
+          voters,
+          items: CONFIRM2_PANEL_MIN_DRAWN,
+          failed_votes: Object.fromEntries(voters.map(v => [v, 0])),
+          per_arm: Object.fromEntries(CONFIRM2_SYSTEM_ARMS.map(a => [a, { n: 40 }])),
+          check: { passes: true, counted: 120, drop_rate: 0.04, kappa: { kappa: 0.82 } },
+        },
+        upstream: { keyless: false },
+      };
+    };
+    const passingJudgeChecks = CONFIRM2_GATING_JUDGES.map(makePassingPanel);
+
     const inputH1 = loadInput([h1Dir], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 });
     expect(inputH1.set).toBe('BG1-C2');
-    const look = lookConfirm(inputH1, { release: BG1C2_GBRAIN_BUILD.release });
+    expect(inputH1.manifest_sha256).toBe(manifestSha);
+    const look = lookConfirm(inputH1, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: passingJudgeChecks });
     expect(look.schema).toBe('gbrain-evals/bg1c2-look/v1');
+    expect(look.manifest_sha256).toBe(manifestSha);
     expect(look.worlds).toBe(20);
     expect(look.comparisons).toHaveLength(4);
 
-    // Final analysis over all 40 worlds
+    // Without passing R138 judge panel checks, analyzeConfirm MUST force Row 1 (Incomplete) with headline: null
     const inputAll = loadInput([h1Dir, h2Dir], { set: 'BG1-C2' }, { questions: qs40, manifestBytes, plans: plans40 });
-    const final = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release });
+    const unchecked = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release });
+    expect(unchecked.outcome.row).toBe(1);
+    expect(unchecked.outcome.headline).toBeNull();
+    expect(unchecked.outcome.readme.line).toContain('R138 judge panel check failed');
+    expect(unchecked.outcome.readme.bg1_rows).toContain('Prior BG1-C and BG1');
+
+    // With passing R138 panel checks for both gating judges, final analysis reaches Row 3
+    const final = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: passingJudgeChecks });
     expect(final.schema).toBe('gbrain-evals/bg1c2-verdict/v1');
     expect(final.worlds).toBe(40);
     expect(final.outcome.row).toBe(3);
     expect(final.outcome.readme.label).toBe('gbrain v0.60.809.0, BG1-C2');
+    expect(final.outcome.readme.bg1_rows).toContain('v0.60.753.0');
     expect(final.per_reader.map(r => r.reader)).toEqual([...CONFIRM2_READERS]);
     expect(final.cost_per_correct.table.map(r => r.reader)).toEqual([...CONFIRM2_TABLE_READERS]);
+
+    // CLI confirm refuses a BG1-C look.json (wrong schema/release) from unlocking BG1-C2 final analysis
+    const staleOut = join(dir, 'stale-look-out');
+    mkdirSync(staleOut, { recursive: true });
+    writeFileSync(join(staleOut, 'look.json'), JSON.stringify({ schema: 'gbrain-evals/bg1c-look/v1', release: 'v0.60.753.0', decision: 'continue', left_out: [] }));
+    const staleCode = verdictMain(
+      ['confirm', '--set', 'BG1-C2', '--receipts', h1Dir, '--receipts', h2Dir, '--out', staleOut],
+      { questions: qs40, manifestBytes, plans: plans40 },
+    );
+    expect(staleCode).toBe(2);
 
     // Refuses when any of the 3 re-read readers (e.g., gemini-4-neon) is missing
     const missDir = join(dir, 'miss-neon');
@@ -496,7 +553,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       { release: 'v0.60.809.0', set: 'BG1-C2' },
     );
     expect(outcome.readme.label).toBe('gbrain v0.60.809.0, BG1-C2');
-    expect(outcome.readme.bg1_rows).toContain('BG1-C1');
+    expect(outcome.readme.bg1_rows).toContain('v0.60.753.0');
   });
 
   test('BG1-C2 pilot passes with all 4 readers + paid R138 panel checks for both gating judges and refuses keyless/missing checks', () => {
@@ -505,22 +562,42 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
     const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
     const devDataset = { revision: 'dev', files: [] };
     for (const c of m.smoke_cells) writeSyntheticUnit(smokeDir, c, qsDev1, devDataset, () => 1);
-    const makePanelReport = (judge: string, keyless = false, passes = true, voters?: string[]) => ({
-      report: {
-        schema: CONFIRM2_PANEL_SCHEMA,
-        keyless,
-        judge,
-        voters: voters ?? panelFor(judge, 'family', { minFamilies: 3 }).map(v => v.model),
-        check: { passes, counted: 120, drop_rate: 0.04, kappa: { kappa: 0.82 } },
-      },
-      upstream: { keyless },
-    });
+    const makePanelReport = (judge: string, overrides: Record<string, unknown> = {}) => {
+      const exclude_families = [...(CONFIRM2_PANEL_EXCLUDE_FAMILIES[judge] ?? [])];
+      const voters = (overrides.voters as string[] | undefined)
+        ?? panelFor(judge, 'family', { excludeFamilies: exclude_families, minFamilies: 3 }).map(v => v.model);
+      const keyless = (overrides.keyless as boolean | undefined) ?? false;
+      return {
+        report: {
+          schema: CONFIRM2_PANEL_SCHEMA,
+          keyless,
+          judge,
+          readers: defaultReadersForJudge(judge),
+          exclude_families,
+          voters,
+          items: CONFIRM2_PANEL_MIN_DRAWN,
+          failed_votes: Object.fromEntries(voters.map(v => [v, 0])),
+          per_arm: Object.fromEntries(CONFIRM2_SYSTEM_ARMS.map(a => [a, { n: 40 }])),
+          check: { passes: true, counted: 120, drop_rate: 0.04, kappa: { kappa: 0.82 } },
+          ...overrides,
+        },
+        upstream: { keyless },
+      };
+    };
+    const validMintRate = {
+      slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })),
+      gemini_requests: 1600,
+      kept: 5,
+      per_kept_world: 320,
+      limit: 504,
+      status: 'pass',
+    };
     const ok = confirmPilot([smokeDir], {
       set: 'BG1-C2',
       brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
       memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
-      mintRate: { per_kept_world: 320 },
-      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanelReport(j, false, true)),
+      mintRate: validMintRate,
+      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanelReport(j)),
     });
     expect(ok.schema).toBe('gbrain-evals/bg1c2-pilot/v1');
     expect(ok.pass).toBe(true);
@@ -531,23 +608,35 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       set: 'BG1-C2',
       brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
       memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
-      mintRate: { per_kept_world: 320 },
-      judgeChecks: [makePanelReport('openai:gpt-6.2-astra', true, true), makePanelReport(OPUS, false, true)],
+      mintRate: validMintRate,
+      judgeChecks: [makePanelReport('openai:gpt-6.2-astra', { keyless: true }), makePanelReport(OPUS)],
     });
     expect(keylessFail.pass).toBe(false);
 
-    // Fails if panel has fewer than 3 distinct provider families (R138)
-    const twoFamFail = confirmPilot([smokeDir], {
+    // Fails if Astra panel does not exclude Google (seating Neon/Carbon on Neon answers)
+    const wrongExclFail = confirmPilot([smokeDir], {
       set: 'BG1-C2',
       brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
       memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
-      mintRate: { per_kept_world: 320 },
+      mintRate: validMintRate,
       judgeChecks: [
-        makePanelReport('openai:gpt-6.2-astra', false, true, ['gemini:gemini-4-neon', 'gemini:gemini-4-carbon', OPUS]),
-        makePanelReport(OPUS, false, true),
+        makePanelReport('openai:gpt-6.2-astra', { exclude_families: [], voters: ['gemini:gemini-4-neon', 'gemini:gemini-4-carbon', OPUS, 'xai:grok-4.7'] }),
+        makePanelReport(OPUS),
       ],
     });
-    expect(twoFamFail.pass).toBe(false);
+    expect(wrongExclFail.pass).toBe(false);
+    expect(bg1c2PanelProblems([makePanelReport('openai:gpt-6.2-astra', { items: 100 }), makePanelReport(OPUS)]).join(' ')).toContain('below 120');
+
+    // Fails if supply.json carries BG1-C slots (bg1-031..bg1-035) instead of BG1-C2 (bg1-101..bg1-105)
+    const wrongSlotsMint = confirmPilot([smokeDir], {
+      set: 'BG1-C2',
+      brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
+      memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
+      mintRate: { slots: BG1C_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 300 })), per_kept_world: 300 },
+      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanelReport(j)),
+    });
+    expect(wrongSlotsMint.pass).toBe(false);
+    expect(wrongSlotsMint.mint.pass).toBe(false);
 
     // CLI mode accepts --set BG1-C2
     const outCli = join(dir, 'pilot-cli-out');
@@ -555,7 +644,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
     const j1Path = join(dir, 'j1.json'), j2Path = join(dir, 'j2.json');
     writeFileSync(brainPath, JSON.stringify({ tagged_facts: 120, slotted_facts: 95, changing_slots: 40 }));
     writeFileSync(memPath, JSON.stringify({ 'memory-bank': 80, 'extract-first': 90 }));
-    writeFileSync(mintPath, JSON.stringify({ per_kept_world: 320 }));
+    writeFileSync(mintPath, JSON.stringify(validMintRate));
     writeFileSync(j1Path, JSON.stringify(makePanelReport('openai:gpt-6.2-astra').report));
     writeFileSync(j2Path, JSON.stringify(makePanelReport(OPUS).report));
     const code = verdictMain([
@@ -576,13 +665,18 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
       const chunks: Buffer[] = [];
       req.on('data', c => chunks.push(c));
       req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ content: string }> };
-        const prompt = body.messages?.[0]?.content ?? '';
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages?: Array<{ content: string }>;
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const prompt = body.messages?.[0]?.content ?? body.contents?.[0]?.parts?.[0]?.text ?? '';
         const isCorrect = !prompt.includes('Answer to label:\nwrong');
         const reply = JSON.stringify({ label: isCorrect ? 'correct' : 'not_correct', reason: 'Matches reference answer check.' });
         res.setHeader('content-type', 'application/json');
         if (req.url?.includes('/v1/messages')) {
           res.end(JSON.stringify({ content: [{ type: 'text', text: reply }], usage: { input_tokens: 100, output_tokens: 20 } }));
+        } else if (req.url?.includes('generateContent')) {
+          res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: reply }] } }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } }));
         } else {
           res.end(JSON.stringify({ choices: [{ message: { content: reply } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }));
         }
@@ -607,9 +701,11 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
     const mock = await startMockUpstream();
     try {
       for (const judge of CONFIRM2_GATING_JUDGES) {
-        const voters = panelFor(judge, 'family', { minFamilies: 3 });
-        expect(new Set(voters.map(v => v.family)).size).toBeGreaterThanOrEqual(3);
+        const reqExcl = [...requiredExcludeFamiliesForJudge(judge)];
+        const voters = panelFor(judge, 'family', { excludeFamilies: reqExcl, minFamilies: 3 });
+        expect(new Set(voters.map(v => v.family)).size).toBe(3);
         expect(voters.some(v => v.family === familyOf(judge))).toBe(false);
+        for (const ex of reqExcl) expect(voters.some(v => v.family === ex)).toBe(false);
         expect(() => verifyRegisteredVoters(BG1C2_PREREGISTRATION, voters)).not.toThrow();
 
         const slug = judge.replace(/[^a-z0-9]+/gi, '-');
@@ -627,13 +723,14 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
           expect(pr.prompt).not.toContain('gpt-6.2-astra');
         }
 
-        // Write external votes for xai:grok-4.7 pinned to exact prompt_sha256 & source_fingerprint
-        const extModel = voters.find(v => v.family === 'xai')!.model;
+        // Write external votes for ALL seated non-API voters (xai:grok-4.7 & deepseek:deepseek-v4-pro)
+        const extModels = voters.filter(v => !['google', 'openai', 'anthropic'].includes(v.family)).map(v => v.model);
+        expect(extModels).toEqual(['xai:grok-4.7', 'deepseek:deepseek-v4-pro']);
         const extPath = join(dir, `ext-${slug}.jsonl`);
-        writeFileSync(extPath, promptRows.map(pr => {
+        writeFileSync(extPath, extModels.flatMap(extModel => promptRows.map(pr => {
           const isCorrect = !pr.prompt.includes('Answer to label:\nwrong');
           return JSON.stringify({ id: pr.id, model: extModel, prompt_sha256: pr.prompt_sha256, source_fingerprint: pr.source_fingerprint, label: isCorrect ? 'correct' : 'not_correct', reason: 'External voter matches reference.' });
-        }).join('\n') + '\n');
+        })).join('\n') + '\n');
 
         const ledger = join(dir, `ledger-${slug}.jsonl`);
         await panelMain([
@@ -646,16 +743,61 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
         expect(summary.schema).toBe(CONFIRM2_PANEL_SCHEMA);
         expect(summary.disclosure).toBe(PANEL_DISCLOSURE);
         expect(summary.keyless).toBe(true);
+        expect(summary.exclude_families).toEqual(reqExcl);
+        expect(summary.voters).toEqual(voters.map(v => v.model));
         expect(summary.check.passes).toBe(true);
         expect(summary.check.counted).toBe(120);
         expect(summary.check.drop_rate).toBe(0);
         expect(summary.check.kappa.kappa).toBe(1);
         expect(Object.keys(summary.per_arm).sort()).toEqual(['ext-extract-first', 'ext-memory-bank', 'gbrain-defaults']);
         expect(Object.keys(summary.per_stratum)).toHaveLength(8);
+        if (judge === 'openai:gpt-6.2-astra') {
+          expect(summary.opus_self_vote_excluded).toBeDefined();
+          expect(summary.opus_self_vote_excluded.excluded_voter).toBe(OPUS);
+          expect(summary.opus_self_vote_excluded.active_voters).toEqual(['xai:grok-4.7', 'deepseek:deepseek-v4-pro']);
+          expect(summary.opus_self_vote_excluded.decided).toBeGreaterThan(0);
+          expect(summary.opus_self_vote_excluded.kappa).toBe(1);
+        }
       }
 
-      // Draw refuses same-family reader for judge
-      expect(() => drawBg1Items({ receiptDirs: [receiptsDir], judge: OPUS, readers: [OPUS], questions: qs, total: 10 })).toThrow('shares judge');
+      // Guard checks: same-family reader, undersized draw (<120), sealed --out inside repo, keyless source on paid run, loadExternalVoter refusals
+      expect(() => drawBg1Items({ receiptDirs: [receiptsDir], judge: OPUS, readers: [OPUS], questions: qs, total: 120 })).toThrow('shares judge');
+      expect(() => drawBg1Items({ receiptDirs: [receiptsDir], judge: OPUS, questions: qs, total: 100 })).toThrow('at least 120');
+      expect(() => assertSealedOutSafe(join(REPO, 'docs', 'leak-panel'), 'bg1c2', REPO)).toThrow('outside the repository checkout');
+      expect(() => assertSealedOutSafe(join(dir, 'outside-repo-panel'), 'bg1c2', REPO)).not.toThrow();
+
+      // Paid source receipt verification refuses keyless rehearsal receipts and benchmark mismatches
+      const keylessDir = join(dir, 'keyless-receipts');
+      for (const c of m.smoke_cells) writeSyntheticUnit(keylessDir, c, qs, devDataset, scoreFor, { keylessReread: true });
+      expect(() => verifyPaidSourceReceipts([keylessDir], 'openai:gpt-6.2-astra', defaultReadersForJudge('openai:gpt-6.2-astra'), 'bg1-dev')).toThrow('keyless');
+      expect(() => verifyPaidSourceReceipts([receiptsDir], 'openai:gpt-6.2-astra', defaultReadersForJudge('openai:gpt-6.2-astra'), 'bg1c2')).toThrow('benchmark=bg1-dev');
+      expect(() => verifyPaidSourceReceipts([receiptsDir], 'openai:gpt-6.2-astra', defaultReadersForJudge('openai:gpt-6.2-astra'), 'bg1-dev')).not.toThrow();
+
+      // loadExternalVoter negative tests: duplicate (model, id), prompt_sha256 mismatch, missing source_fingerprint on paid run, invalid JSON reply, >1% error cap
+      const sampleDrawn = drawBg1Items({ receiptDirs: [receiptsDir], judge: OPUS, questions: qs, total: 120 });
+      const sampleItem = sampleDrawn.items[0]!;
+      const samplePromptSha = sha(panelPrompt(BG1_PANEL_TASK, sampleItem));
+      const goodFp = sha('fp-good');
+      const dupFile = join(dir, 'ext-dup.jsonl');
+      const dupLine = JSON.stringify({ id: sampleItem.id, model: 'xai:grok-4.7', prompt_sha256: samplePromptSha, source_fingerprint: goodFp, label: 'correct', reason: 'ok' });
+      writeFileSync(dupFile, dupLine + '\n' + dupLine + '\n');
+      expect(() => loadExternalVoter(dupFile, ['xai:grok-4.7'])).toThrow('duplicates');
+
+      const badHashFile = join(dir, 'ext-badhash.jsonl');
+      writeFileSync(badHashFile, JSON.stringify({ id: sampleItem.id, model: 'xai:grok-4.7', prompt_sha256: sha('wrong'), source_fingerprint: goodFp, label: 'correct', reason: 'ok' }) + '\n');
+      expect(() => loadExternalVoter(badHashFile, ['xai:grok-4.7']).verifyCoverage([sampleItem], goodFp, true)).toThrow('prompt_sha256 mismatch');
+
+      const noFpFile = join(dir, 'ext-nofp.jsonl');
+      writeFileSync(noFpFile, JSON.stringify({ id: sampleItem.id, model: 'xai:grok-4.7', prompt_sha256: samplePromptSha, label: 'correct', reason: 'ok' }) + '\n');
+      expect(() => loadExternalVoter(noFpFile, ['xai:grok-4.7']).verifyCoverage([sampleItem], goodFp, true)).toThrow('must include source_fingerprint');
+
+      const badReplyFile = join(dir, 'ext-badreply.jsonl');
+      writeFileSync(badReplyFile, JSON.stringify({ id: sampleItem.id, model: 'xai:grok-4.7', prompt_sha256: samplePromptSha, source_fingerprint: goodFp, text: 'not json at all' }) + '\n');
+      expect(() => loadExternalVoter(badReplyFile, ['xai:grok-4.7']).verifyCoverage([sampleItem], goodFp, true)).toThrow('breaks the JSON panel contract');
+
+      const errCapFile = join(dir, 'ext-errcap.jsonl');
+      writeFileSync(errCapFile, JSON.stringify({ id: sampleItem.id, model: 'xai:grok-4.7', prompt_sha256: samplePromptSha, source_fingerprint: goodFp, error: 'timeout' }) + '\n');
+      expect(() => loadExternalVoter(errCapFile, ['xai:grok-4.7']).verifyCoverage([sampleItem], goodFp, true)).toThrow('failed votes');
     } finally {
       await mock.close();
     }

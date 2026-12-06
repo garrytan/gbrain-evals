@@ -5,7 +5,7 @@
  * arm with a per-reader frontier plan (RS1), the new reader's frontier judge. Nothing is retrieved or packed again.
  *
  *   bun eval/runner/q1/reread-cell.ts --cell <source cell id> --arm <arm id> --source <out>/runs/<cell id>... --reader particle:particle-1
- *     --out <dir> --budget-ledger <file> --run-id <id> --lease-usd <n> --ledger-cap-usd <n> [--manifest q1|f6|rs1|bg1|bg1c] [--half 1|2]
+ *     --out <dir> --budget-ledger <file> --run-id <id> --lease-usd <n> --ledger-cap-usd <n> [--manifest q1|f6|rs1|bg1|bg1c|bg1c2] [--half 1|2]
  *     (--keyless-upstream <url> | --paid-window <unit> --window-cap-usd <n>)
  *
  * A re-read that would spend real keys needs the granted paid window's unit and cap, and its --ledger-cap-usd never
@@ -92,13 +92,14 @@ export const rereadCellId = (armCellId: string, reader: string) => `${armCellId}
 
 /**
  * The provider keys a re-read's lease proxy holds: placeholders when keyless; otherwise the shell's keys, and for a
- * windowed cell (BG1, BG1-C, Set W) Gemini's only from BG1_GEMINI_API_KEY and only when its answers get the Gemini view,
- * so no BG1-C or Set W re-read carries a Gemini key.
+ * windowed cell (BG1, BG1-C, BG1-C2, Set W) Gemini's only from BG1_GEMINI_API_KEY (never shell GEMINI_API_KEY) and
+ * only when its answers get the Gemini view or a BG1-C2 re-read runs a gemini: reader, so no BG1-C or Set W re-read
+ * carries a Gemini key.
  */
-export function rereadKeys(def: Pick<CellDefinition, 'benchmark' | 'descriptive_view'>, keyless: boolean, env: Record<string, string | undefined> = process.env, reader?: string): Record<string, string | undefined> {
+export function rereadKeys(def: Pick<CellDefinition, 'benchmark' | 'descriptive_view'> & { block?: string }, keyless: boolean, env: Record<string, string | undefined> = process.env, reader?: string): Record<string, string | undefined> {
   if (keyless) return keylessKeys();
-  const geminiReader = !!reader && reader.startsWith('gemini:');
-  return { ...env, ...(isWindowedBenchmark(def.benchmark) ? { GEMINI_API_KEY: def.descriptive_view === false ? (geminiReader ? env.GEMINI_API_KEY : undefined) : bg1GeminiKey(env) } : {}) };
+  const bg1c2GeminiReader = !!reader && reader.startsWith('gemini:') && (def.benchmark === 'bg1c2' || def.block === 'BG1C2' || def.block === 'BG1C2-smoke');
+  return { ...env, ...(isWindowedBenchmark(def.benchmark) ? { GEMINI_API_KEY: def.descriptive_view === false ? (bg1c2GeminiReader ? bg1GeminiKey(env) : undefined) : bg1GeminiKey(env) } : {}) };
 }
 
 /** The arm a re-read reads: one whose readers read frozen packed contexts (packed or native-default). */
@@ -458,7 +459,7 @@ if (import.meta.main) {
   const sources = argv.flatMap((a, i) => (a === '--source' && argv[i + 1] ? [argv[i + 1]] : []));
   const [cellArg, armArg, reader, outArg, ledger, runId, leaseUsd, ledgerCap] = [one('--cell'), one('--arm'), one('--reader'), one('--out'), one('--budget-ledger'), one('--run-id'), Number(one('--lease-usd')), Number(one('--ledger-cap-usd'))];
   if (!cellArg || !armArg || !sources.length || !reader || !outArg || !ledger || !runId || !(leaseUsd > 0) || !(ledgerCap > 0)) {
-    console.error(`usage: ${FRONT.join(' ')} --cell <source cell id> --arm <arm id> --source <out>/runs/<cell id>... --reader <provider:model> --out <dir> --budget-ledger <file> --run-id <id> --lease-usd <n> --ledger-cap-usd <n> [--manifest q1|f6|rs1|bg1|bg1c] [--half 1|2] (--keyless-upstream <url> | --paid-window <unit> --window-cap-usd <n>)`);
+    console.error(`usage: ${FRONT.join(' ')} --cell <source cell id> --arm <arm id> --source <out>/runs/<cell id>... --reader <provider:model> --out <dir> --budget-ledger <file> --run-id <id> --lease-usd <n> --ledger-cap-usd <n> [--manifest q1|f6|rs1|bg1|bg1c|bg1c2] [--half 1|2] (--keyless-upstream <url> | --paid-window <unit> --window-cap-usd <n>)`);
     process.exit(2);
   }
   let keyless: string | null;

@@ -68,7 +68,8 @@ export function bg1LaunchProblems(m: Pick<CampaignManifest, 'cap_usd' | 'cells' 
   const which = setOf(m, prices), { file } = SETS[which];
   const own = which === 'weekly' ? priced(which) : which === 'weekly-pilot' ? priced(which, pilotBuildEnv(m)) : prices[which];
   const others = which === 'bg1c2' ? m.cells.filter(c => !prices.bg1c2.has(c.id)) : which === 'bg1c' ? m.cells.filter(c => prices.bg1.has(c.id) || prices.bg1c2.has(c.id)) : which === 'cs1' ? m.cells.filter(c => !prices.cs1.has(c.id)) : which === 'weekly' ? m.cells.filter(c => c.benchmark !== 'bgw') : which === 'weekly-pilot' ? m.cells.filter(c => !inPilot(c)) : [];
-  const problems = others.length ? [`the campaign holds ${SETS[which].label} units and ${others.length} ${which === 'bg1c' ? 'BG1 unit(s)' : 'unit(s) of another set'} (${others.map(c => c.id).slice(0, 3).join(', ')}); each set runs in its own campaign`] : [];
+  const otherLabel = which === 'bg1c' && others.every(c => prices.bg1.has(c.id)) ? 'BG1 unit(s)' : 'unit(s) of another set';
+  const problems = others.length ? [`the campaign holds ${SETS[which].label} units and ${others.length} ${otherLabel} (${others.map(c => c.id).slice(0, 3).join(', ')}); each set runs in its own campaign`] : [];
   problems.push(...m.cells.flatMap(c => {
     const lease = own.get(c.id), cap = /--window-cap-usd (\S+)/.exec(c.command)?.[1];
     return [
