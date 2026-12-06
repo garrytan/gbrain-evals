@@ -14,14 +14,14 @@ import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import type { HardTask } from '../../eval/generators/hard/schema.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { classify, nightlyFailure } from '../../eval/runner/failure-causes/index.ts';
-import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, toolErrorFromText,
+import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, suiteJudges, toolErrorFromText,
   trialRows, type NightContext, type SuiteRun } from '../../eval/runner/nightly/adapters.ts';
 import { canonicalDigest, loadDevSet } from '../../eval/runner/nightly/devset.ts';
 import { NightlyCache } from '../../eval/runner/nightly/judge-cache.ts';
 import { buildDevSet } from '../../eval/runner/nightly/select-devset.ts';
 import { keylessEnv } from '../../eval/runner/nightly/keyless.ts';
 import { harnessCause, qualifiedModel, readOutcomes, resumable, type Outcome } from '../../eval/runner/nightly/outcome.ts';
-import { main, nightCommit, parseArgs, planSuites, remoteTags, requirementGap, resolveRef, resolveStable, runsReader, STABLE_SKIP_RELEASES, stableLegSkip, TIERS } from '../../eval/runner/nightly/run.ts';
+import { main, nightCommit, parseArgs, planSuites, remoteTags, requirementGap, resolveRef, resolveStable, resumePlan, runsReader, STABLE_SKIP_RELEASES, stableLegSkip, TIERS } from '../../eval/runner/nightly/run.ts';
 import { isContentMiss, isExpectedRefusal, recordedCalls, replayItems } from '../../eval/runner/nightly/tool-contract.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -59,6 +59,9 @@ describe('tiers and the ancestor check', () => {
     expect(TIERS.nightly.readers).toEqual(['gemini-4-neon']);
     expect(runsReader({ kind: 'agent' }, 'gemini-4-neon')).toBe(true);
     expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
+    const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: 'd', k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
+    expect(resumePlan(m, saved).find(r => r.suite.id === 'cat40-hard-m')?.readers).toEqual(['claude-opus-5-5', 'gpt-6.2-sol']);
+    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' });
   });
 
   test('matrix on stable: Cat 40 world M runs one trial (its config\'s stable_trials), the write-agent suites keep three, master keeps three, and --k still wins', () => {

@@ -68,6 +68,15 @@ export const judgeFor = (reader: string) => (qualifiedModel(reader).startsWith('
 /** The Cat 40 claims judge for a reader's cells: GPT-6.2 Astra for every family's (Anthropic, Google, Particle) except OpenAI's, which Claude Opus 5.5 judges. */
 export const cat40JudgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'claude-opus-5-5' : 'gpt-6.2-astra');
 
+/** Per-reader judge map recorded in night.json so compareNights starts a new baseline whenever a suite's judge changes. */
+export function suiteJudges(suite: Pick<Suite, 'id' | 'kind'>, readers: ReadonlyArray<string | null>): Record<string, string> | undefined {
+  const real = readers.filter((r): r is string => r !== null && r !== 'fake');
+  if (!real.length) return undefined;
+  if (suite.id === 'cat40-hard-m') return Object.fromEntries(real.map(r => [r, cat40JudgeFor(r)]));
+  if (suite.kind === 'qa') return Object.fromEntries(real.map(r => [r, judgeFor(r)]));
+  return undefined;
+}
+
 const providerOf = (model: string) => model.slice(0, model.indexOf(':')) as Provider;
 const slug = (s: string) => s.replace(/[^A-Za-z0-9.-]+/g, '_');
 

@@ -653,7 +653,12 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
   const promptCacheKey = cfg.promptCachePrefix !== undefined
     ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix)
     : createHash('sha256').update(`cat40\u0000${cfg.model}\u0000${cfg.system}\u0000${cfg.user}`).digest('hex').slice(0, 32);
-  const reqEnv = cfg.compatKeyInjected && cfg.fetchImpl && !process.env[table.key_env]
+  const KEYED_FETCH_PROVIDER = Symbol.for('gbrain-evals.keyedFetch.provider');
+  if (cfg.compatKeyInjected) {
+    const bound = (cfg.fetchImpl as { [KEYED_FETCH_PROVIDER]?: string } | undefined)?.[KEYED_FETCH_PROVIDER];
+    if (bound !== prov) throw new Error(`${prov}:${cfg.model}: compatKeyInjected requires keyedFetch('${prov}', ...)`);
+  }
+  const reqEnv = cfg.compatKeyInjected && !process.env[table.key_env]
     ? { ...process.env, [table.key_env]: 'injected-by-fetch' }
     : process.env;
   let nudged = false;

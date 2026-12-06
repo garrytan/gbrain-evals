@@ -144,4 +144,11 @@ describe('paid flags without a ledger run are refused', () => {
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('calls models: pass --fake for a keyless run, or --paid --budget-ledger <path>');
   }, 60_000);
+
+  test('worker.ts refuses a mismatched provider:model prefix before reading any API key', () => {
+    const r = spawnSync('bun', ['--no-env-file', join(ROOT, 'eval/runner/nightly/worker.ts'), 'agents', '--suite', 'refresh-barrier-agents', '--arm', 'off', '--tasks', '1', '--model', 'openai:gemini-4-neon', '--gbrain-root', tmp(), '--out', tmp()],
+      { cwd: ROOT, env: keylessEnv(), encoding: 'utf8', timeout: 30_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('provider prefix openai does not match model route gemini');
+  });
 });

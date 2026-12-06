@@ -61,7 +61,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
-import { ADAPTERS, callsModels, skippedRows, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
+import { ADAPTERS, callsModels, skippedRows, suiteJudges, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
 import { DEVSET_PATH, loadDevSet, suiteDigest, type DevSet } from './devset.ts';
 import { NightlyCache } from './judge-cache.ts';
 import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun, reconcileNightRun } from './ledger.ts';
@@ -135,6 +135,18 @@ export function planSuites(devset: DevSet, a: Pick<NightArgs, 'tier' | 'suites' 
     .map(s => ({ suite: s, digest: suiteDigest(s), items: s.items.filter(i => a.items === null || a.items.some(x => x === i.id || x.endsWith(`:${i.id}`))),
       readers: callsModels(s) ? (a.readers ?? tier.readers ?? devset.readers).filter(r => runsReader(s, r)) : [null], k: a.k ?? stableTrials(s, a) ?? tier.k ?? devset.k[s.kind] }))
     .filter(r => r.items.length > 0 && r.readers.length > 0);
+}
+
+/** On --resume, keep each model-calling suite's recorded readers so a default-roster change never swaps readers mid-night. */
+export function resumePlan(plan: SuiteRun[], saved: Pick<NightManifest, 'suites' | 'fake'> | null): SuiteRun[] {
+  if (!saved || saved.fake) return plan;
+  const byId = new Map(saved.suites.map(s => [s.id, s]));
+  return plan.map(r => {
+    const prev = byId.get(r.suite.id);
+    if (!prev || !callsModels(r.suite)) return r;
+    const kept = prev.readers.filter((x): x is string => typeof x === 'string' && x !== 'fake');
+    return kept.length ? { ...r, readers: kept } : r;
+  });
 }
 
 /**
@@ -287,7 +299,7 @@ export async function main(argv: readonly string[]): Promise<number> {
 
   const { sha, stable } = nightCommit(a.clone, a.ref, saved);
   const devset = a.devset ? loadDevSet(dirname(a.devset), basename(a.devset)) : loadDevSet();
-  const plan = planSuites(devset, a);
+  const plan = resumePlan(planSuites(devset, a), saved);
   if (!plan.length) throw new Error('no suite and item matches the tier, --suites and --items');
   const dir = a.nightDir ?? join(a.out!, a.night, refLabel(a.ref, sha));
   if (!saved && existsSync(join(dir, 'night.json'))) throw new Error(`${dir} already holds a night; resume it with \`bun eval/runner/nightly/run.ts --resume ${dir}\`, or pass another --out or --night`);
@@ -329,8 +341,9 @@ export async function main(argv: readonly string[]): Promise<number> {
     const statuses: SuiteStatus[] = plan.map(r => {
       const gap = requirementGap(a.clone, sha, r.suite.requires?.gbrain_commit);
       const before = saved?.suites.find(s => s.id === r.suite.id);
-      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, items: r.items.length, status: 'skipped', reason: gap }
-        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
+      const judges = a.fake ? undefined : (before?.judges ?? suiteJudges(r.suite, r.readers));
+      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: 'skipped', reason: gap }
+        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
     });
     const manifest: NightManifest = {
       schema: 'nightly-night/1', night: a.night, ref: a.ref, sha, version: gut.version, stable, tier: a.tier, fake: a.fake,

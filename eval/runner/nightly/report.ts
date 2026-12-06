@@ -81,6 +81,8 @@ export function signalRose(name: keyof Signals, x: number, ranT: number, y: numb
 
 export interface SuiteStatus {
   id: string; digest: string; k: number; readers: Array<string | null>;
+  /** Per-reader judge recorded when the night ran; when this changes between nights, compareNights starts a new baseline for that reader. */
+  judges?: Record<string, string>;
   /** How many items the plan scheduled; nights recorded before this field existed lack it. */
   items?: number;
   /** pending while the suite runs; a night that stops leaves it pending, and a finished night records it as error. */
@@ -226,6 +228,9 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
     if (why) { skip(why); continue; }
     if (a.digest !== b.digest) { skip(`suite digest changed (${b.digest.slice(0, 12)} to ${a.digest.slice(0, 12)}), so tonight starts a new baseline`); continue; }
     for (const reader of readers) {
+      const judgeT = reader !== null ? a.judges?.[reader] : undefined;
+      const judgeP = reader !== null ? b.judges?.[reader] : undefined;
+      if (judgeT !== judgeP) { suites.push({ suite: id, reader, compared: false, reason: `judge changed (${judgeP ?? 'unrecorded'} to ${judgeT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
       const t = mine.find(c => c.suite === id && c.reader === reader), p = theirs.find(c => c.suite === id && c.reader === reader);
       if (!t || !p) { suites.push({ suite: id, reader, compared: false, reason: `no ${reader ?? 'keyless'} rows ${!t ? 'tonight' : `on ${otherNight(against)}`}` }); continue; }
       const ranT = t.trials + t.harness, ranP = p.trials + p.harness;

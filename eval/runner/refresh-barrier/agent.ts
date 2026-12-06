@@ -576,13 +576,17 @@ export function fakeProvider(task: AgentTask): typeof fetch {
   }) as unknown as typeof fetch;
 }
 
+const KEYED_FETCH_PROVIDER = Symbol.for('gbrain-evals.keyedFetch.provider');
+
 /** The loop's requests with the model's key set, so the key never enters the environment gbrain runs in. The guard sees every request. */
 export function keyedFetch(prov: keyof typeof KEY_ENV, key: string): typeof fetch {
-  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  const fn = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     if (prov === 'anthropic') headers.set('x-api-key', key); else headers.set('authorization', `Bearer ${key}`);
     return globalThis.fetch(input, { ...init, headers });
   }) as unknown as typeof fetch;
+  Object.defineProperty(fn, KEYED_FETCH_PROVIDER, { value: prov });
+  return fn;
 }
 
 // ─── Episodes ───────────────────────────────────────────────────────
@@ -604,8 +608,16 @@ export interface EpisodeOptions {
 
 export async function runEpisode(task: AgentTask, o: EpisodeOptions): Promise<Record<string, unknown>> {
   const fake = o.model === 'fake';
-  const loopModel = fake ? FAKE_LOOP_MODEL : o.model.slice(o.model.indexOf(':') + 1);
-  if (!fake && !o.providerFetch) throw new Error(`${o.model}: no provider fetch`);
+  const colon = o.model.indexOf(':');
+  const prov = fake ? null : colon > 0 ? o.model.slice(0, colon) : '';
+  const loopModel = fake ? FAKE_LOOP_MODEL : colon > 0 ? o.model.slice(colon + 1) : '';
+  if (!fake) {
+    if (!prov || !(prov in KEY_ENV) || !loopModel) throw new Error(`${o.model}: expected provider:model with provider in ${Object.keys(KEY_ENV).join(', ')}`);
+    if (provider(loopModel) !== prov) throw new Error(`${o.model}: provider prefix ${prov} does not match model route ${provider(loopModel)}`);
+    if (!o.providerFetch) throw new Error(`${o.model}: no provider fetch`);
+    const bound = (o.providerFetch as { [KEYED_FETCH_PROVIDER]?: string })[KEYED_FETCH_PROVIDER];
+    if (bound !== undefined && bound !== prov) throw new Error(`${o.model}: providerFetch is bound to ${bound}, not ${prov}`);
+  }
   const dir = join(o.out, 'work', `${modelSlug(o.model)}-${o.arm}-${task.id}`);
   const started = Date.now();
   const b = await openBrain({ arm: o.arm, engine: 'pglite', gbrainRoot: o.gbrainRoot }, dir, `agent_${o.arm}_${task.id}`);
@@ -635,7 +647,7 @@ export async function runEpisode(task: AgentTask, o: EpisodeOptions): Promise<Re
     const report = parseReport(run.final as Record<string, unknown> | null, run.text);
     const behavior = writeBehavior(arm.calls.filter(c => c.write));
     const score = scoreEpisode(counts, report, behavior.reissues);
-    const request = (attempts[0] as { request?: { effort_sent: string | null; effort_effective: string | null } } | undefined)?.request;
+    const request = (attempts[0] as { request?: { effort_sent: string | null; effort_effective: string | null; output_limit?: number | null } } | undefined)?.request;
     const held = arm.fault ? arm.calls[arm.fault.record.held_call] ?? null : null;
     const byName: Record<string, number> = {};
     for (const c of run.tools) byName[c.name] = (byName[c.name] ?? 0) + 1;
@@ -648,7 +660,7 @@ export async function runEpisode(task: AgentTask, o: EpisodeOptions): Promise<Re
       provenance: { gbrain_sha: commit, harness_digest: harnessDigest() },
       flag: { GBRAIN_REFRESH_BARRIER: process.env.GBRAIN_REFRESH_BARRIER ?? null },
       tools: { sha256: sha, file: toolsFile, count: catalog.tools.length, surface: catalog.surface, write_tools: [...writes] },
-      loop: { effort: EFFORT, effort_sent: request?.effort_sent ?? null, effort_effective: request?.effort_effective ?? null, max_output_tokens: MAX_OUTPUT_TOKENS, max_turns: MAX_TURNS, stop: run.stop, turns: run.turns, error: run.error ?? null, text: run.text ?? null },
+      loop: { effort: EFFORT, effort_sent: request?.effort_sent ?? null, effort_effective: request?.effort_effective ?? null, max_output_tokens: MAX_OUTPUT_TOKENS, max_output_tokens_sent: request?.output_limit ?? null, max_turns: MAX_TURNS, stop: run.stop, turns: run.turns, error: run.error ?? null, text: run.text ?? null },
       system_sha256: createHash('sha256').update(system).digest('hex'), user: task.user, facts: task.facts,
       report: { raw: run.final ?? null, ...report }, score, tokens: counts, behavior, ...(o.inspect ? { inspect: inspected } : {}),
       fault: arm.fault ? { ...arm.fault.record, pause_ms: PAUSE_MS, held_first_answer: held } : null,

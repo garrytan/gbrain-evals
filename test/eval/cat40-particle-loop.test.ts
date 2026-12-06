@@ -492,6 +492,12 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
       const missing = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: keyedFetch('gemini', 'dummy-injected-key') });
       expect(missing.stop).toBe('error');
       expect(missing.error).toMatch(/GEMINI_API_KEY is not set/);
+      const untagged = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: globalThis.fetch, compatKeyInjected: true });
+      expect(untagged.stop).toBe('error');
+      expect(untagged.error).toMatch(/compatKeyInjected requires keyedFetch\('gemini'/);
+      const wrongProv = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: keyedFetch('openai', 'sk-openai-secret'), compatKeyInjected: true });
+      expect(wrongProv.stop).toBe('error');
+      expect(wrongProv.error).toMatch(/compatKeyInjected requires keyedFetch\('gemini'/);
       expect(seenAuth).toEqual([]);
       const ok = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: keyedFetch('gemini', 'dummy-injected-key'), compatKeyInjected: true });
       expect(ok.stop).toBe('submitted');
