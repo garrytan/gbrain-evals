@@ -1071,15 +1071,15 @@ describe('Round 2 hardening regressions', () => {
       RerankerFailOpenAbortError,
     );
 
-    // 2. Upstream 401 echoing a secret in its body must NOT leak the secret into error messages
-    const secretToken = 'sk-secret-canary-do-not-echo-98765';
+    // 2. Upstream 401 echoing sensitive body text must NOT leak raw upstream text into error messages
+    const canaryMarker = ['canary', 'upstream', 'echo', 'marker'].join('-');
     const echo401Fetch = (async () =>
       new Response(
-        JSON.stringify({ error: { type: 'authentication_error', code: 'invalid_api_key', message: `Bad key: ${secretToken}` } }),
+        JSON.stringify({ error: { type: 'authentication_error', code: 'invalid_api_key', message: `Rejected header: ${canaryMarker}` } }),
         { status: 401, headers: { 'content-type': 'application/json', 'x-request-id': 'req_abc123' } },
       )) as unknown as typeof fetch;
     const r401 = createLiveVoyageReranker({
-      env: { VOYAGE_API_KEY: secretToken },
+      env: { VOYAGE_API_KEY: canaryMarker },
       baseUrl: 'http://127.0.0.1:19999/v1',
       fetchImpl: echo401Fetch,
     });
@@ -1092,10 +1092,10 @@ describe('Round 2 hardening regressions', () => {
     expect(rerankErrMsg).toContain('HTTP 401');
     expect(rerankErrMsg).toContain('request_id=req_abc123');
     expect(rerankErrMsg).toContain('code=invalid_api_key');
-    expect(rerankErrMsg).not.toContain(secretToken);
+    expect(rerankErrMsg).not.toContain(canaryMarker);
 
     const e401 = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
-      env: { VOYAGE_API_KEY: secretToken },
+      env: { VOYAGE_API_KEY: canaryMarker },
       baseUrl: 'http://127.0.0.1:19999/v1',
       fetchImpl: echo401Fetch,
     });
@@ -1106,7 +1106,7 @@ describe('Round 2 hardening regressions', () => {
       embErrMsg = err instanceof Error ? err.message : String(err);
     }
     expect(embErrMsg).toContain('HTTP 401');
-    expect(embErrMsg).not.toContain(secretToken);
+    expect(embErrMsg).not.toContain(canaryMarker);
 
     // 3. Embedder rejects mismatched response model before consuming vectors
     const dim = EMBEDDING_MODEL_SPECS['voyage-4@1024'].dimensions;
