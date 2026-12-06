@@ -298,32 +298,61 @@ export function drawBg1Items(opts: {
   if (pool.length < total) {
     throw new Error(`only ${pool.length} eligible scored answers graded by ${judge} for readers [${[...readers].join(', ')}]; requested ${total}`);
   }
-  // Stratify round-robin across (arm, reader, stratum, judge_label) buckets so every class, arm, reader, and stratum is balanced.
-  const buckets = new Map<string, Bg1Candidate[]>();
-  for (const c of pool.sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    const k = `${c.arm}|${c.reader}|${c.stratum}|${c.judge_label}`;
-    (buckets.get(k) ?? (buckets.set(k, []), buckets.get(k)!)).push(c);
-  }
+  // Two-level balanced stratification: rotate across (arm, reader) pairs first so every arm and every (arm, reader)
+  // cell gets an equal share (never skewed by alphabetical bucket count > total), and within each pair rotate across
+  // seeded-shuffled (stratum, judge_label) sub-buckets.
   const rng = seededRandom(seed);
-  const bucketKeys = [...buckets.keys()].sort();
-  for (const k of bucketKeys) {
-    const xs = buckets.get(k)!;
+  const shuffle = <T>(xs: T[]) => {
     for (let i = xs.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [xs[i], xs[j]] = [xs[j]!, xs[i]!]; }
+    return xs;
+  };
+  const byPair = new Map<string, Map<string, Bg1Candidate[]>>();
+  for (const c of pool.sort((a, b) => (a.id < b.id ? -1 : 1))) {
+    const pairKey = `${c.arm}|${c.reader}`;
+    let sub = byPair.get(pairKey);
+    if (!sub) { sub = new Map(); byPair.set(pairKey, sub); }
+    const subKey = `${c.stratum}|${c.judge_label}`;
+    (sub.get(subKey) ?? (sub.set(subKey, []), sub.get(subKey)!)).push(c);
+  }
+  // Interleave pairs by reader round-robin across arms so partial passes always balance arms AND readers evenly.
+  const sortedArms = [...new Set(pool.map(c => c.arm))].sort();
+  const sortedReaders = [...new Set(pool.map(c => c.reader))].sort();
+  const pairOrder: string[] = [];
+  for (let d = 0; d < sortedArms.length; d++) {
+    for (let r = 0; r < sortedReaders.length; r++) {
+      const key = `${sortedArms[(r + d) % sortedArms.length]}|${sortedReaders[r]}`;
+      if (byPair.has(key)) pairOrder.push(key);
+    }
+  }
+  const pairQueues = new Map<string, { keys: string[]; cursor: number; sub: Map<string, Bg1Candidate[]> }>();
+  for (const pk of pairOrder) {
+    const sub = byPair.get(pk)!;
+    const keys = shuffle([...sub.keys()].sort());
+    for (const sk of keys) shuffle(sub.get(sk)!);
+    pairQueues.set(pk, { keys, cursor: 0, sub });
   }
   const picked: Bg1Candidate[] = [];
-  let cursor = 0;
   while (picked.length < total) {
     let advanced = false;
-    for (let i = 0; i < bucketKeys.length && picked.length < total; i++) {
-      const k = bucketKeys[(cursor + i) % bucketKeys.length]!;
-      const xs = buckets.get(k)!;
-      if (xs.length > 0) { picked.push(xs.shift()!); advanced = true; }
+    for (const pk of pairOrder) {
+      if (picked.length >= total) break;
+      const qState = pairQueues.get(pk)!;
+      for (let tries = 0; tries < qState.keys.length; tries++) {
+        const sk = qState.keys[(qState.cursor + tries) % qState.keys.length]!;
+        const xs = qState.sub.get(sk)!;
+        if (xs.length > 0) {
+          picked.push(xs.shift()!);
+          qState.cursor = (qState.cursor + tries + 1) % qState.keys.length;
+          advanced = true;
+          break;
+        }
+      }
     }
-    cursor++;
     if (!advanced) break;
   }
   const by_arm: Record<string, number> = {};
   const by_reader: Record<string, number> = {};
+  const by_arm_reader: Record<string, number> = {};
   const by_stratum: Record<string, number> = {};
   const items: PanelItem[] = [];
   const verdicts: Bg1Drawn['verdicts'] = [];
@@ -333,6 +362,7 @@ export function drawBg1Items(opts: {
     verdicts.push({ id: c.id, label: c.judge_label, arm: c.arm, reader: c.reader, stratum: c.stratum, conversation: c.conversation, question_id: c.question_id });
     by_arm[c.arm] = (by_arm[c.arm] ?? 0) + 1;
     by_reader[c.reader] = (by_reader[c.reader] ?? 0) + 1;
+    by_arm_reader[`${c.arm}|${c.reader}`] = (by_arm_reader[`${c.arm}|${c.reader}`] ?? 0) + 1;
     by_stratum[c.stratum] = (by_stratum[c.stratum] ?? 0) + 1;
   }
   const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(by_arm[a] > 0));
@@ -342,6 +372,10 @@ export function drawBg1Items(opts: {
   const missingReaders = [...readers].filter(r => !(by_reader[r] > 0));
   if (missingReaders.length > 0) {
     throw new Error(`panel draw for ${judge} is missing reader(s): ${missingReaders.join(', ')}`);
+  }
+  const missingPairs = CONFIRM2_SYSTEM_ARMS.flatMap(a => [...readers].filter(r => !(by_arm_reader[`${a}|${r}`] > 0)).map(r => `${a}|${r}`));
+  if (missingPairs.length > 0) {
+    throw new Error(`panel draw for ${judge} is missing (arm, reader) pairing(s): ${missingPairs.join(', ')}`);
   }
   const hasPrimary = Object.keys(by_stratum).some(s => PRIMARY_STRATA.has(s));
   const hasSecondary = Object.keys(by_stratum).some(s => SECONDARY_STRATA.has(s));

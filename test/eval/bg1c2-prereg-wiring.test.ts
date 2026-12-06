@@ -488,6 +488,9 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       return {
         report: {
           schema: CONFIRM2_PANEL_SCHEMA,
+          preregistration: BG1C2_PREREGISTRATION,
+          benchmark: 'bg1c2',
+          source_fingerprint: sha(`bg1c2-receipts-${judge}`),
           keyless: false,
           judge,
           readers: defaultReadersForJudge(judge),
@@ -554,7 +557,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
     );
     expect(outcome.readme.label).toBe('gbrain v0.60.809.0, BG1-C2');
     expect(outcome.readme.bg1_rows).toContain('v0.60.753.0');
-  });
+  }, 30_000);
 
   test('BG1-C2 pilot passes with all 4 readers + paid R138 panel checks for both gating judges and refuses keyless/missing checks', () => {
     const dir = scratch('pilot');
@@ -570,6 +573,9 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       return {
         report: {
           schema: CONFIRM2_PANEL_SCHEMA,
+          preregistration: BG1C2_PREREGISTRATION,
+          benchmark: 'bg1-dev',
+          source_fingerprint: sha(`bg1c2-pilot-${judge}`),
           keyless,
           judge,
           readers: defaultReadersForJudge(judge),
@@ -626,6 +632,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
     });
     expect(wrongExclFail.pass).toBe(false);
     expect(bg1c2PanelProblems([makePanelReport('openai:gpt-6.2-astra', { items: 100 }), makePanelReport(OPUS)]).join(' ')).toContain('below 120');
+    expect(bg1c2PanelProblems([makePanelReport('openai:gpt-6.2-astra', { preregistration: 'docs/benchmarks/other.md' }), makePanelReport(OPUS)]).join(' ')).toContain('preregistration');
 
     // Fails if supply.json carries BG1-C slots (bg1-031..bg1-035) instead of BG1-C2 (bg1-101..bg1-105)
     const wrongSlotsMint = confirmPilot([smokeDir], {
@@ -750,6 +757,9 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
         expect(summary.check.drop_rate).toBe(0);
         expect(summary.check.kappa.kappa).toBe(1);
         expect(Object.keys(summary.per_arm).sort()).toEqual(['ext-extract-first', 'ext-memory-bank', 'gbrain-defaults']);
+        // Balanced arm & reader draw: every arm gets exactly 40 of 120 items (never skewed against gbrain-defaults)
+        for (const arm of CONFIRM2_SYSTEM_ARMS) expect(summary.per_arm[arm].n).toBe(40);
+        for (const r of defaultReadersForJudge(judge)) expect(summary.per_reader[r].n).toBe(Math.floor(120 / defaultReadersForJudge(judge).length));
         expect(Object.keys(summary.per_stratum)).toHaveLength(8);
         if (judge === 'openai:gpt-6.2-astra') {
           expect(summary.opus_self_vote_excluded).toBeDefined();

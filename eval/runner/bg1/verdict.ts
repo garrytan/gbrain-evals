@@ -106,7 +106,7 @@ import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-q
 import { frontierInstrumentId, runConfigIdentity, runConfigText } from '../q1/cell.ts';
 import { loadBG1Manifest, OPUS, PARTICLE, SOL } from '../q1/cells/bg1.ts';
 import { bg1cRereadPlans } from '../q1/cells/bg1c.ts';
-import { BG1C2_ALL_READERS, bg1c2RereadPlans, buildBG1C2Manifest } from '../q1/cells/bg1c2.ts';
+import { BG1C2_ALL_READERS, BG1C2_PREREGISTRATION, bg1c2RereadPlans, buildBG1C2Manifest } from '../q1/cells/bg1c2.ts';
 import { bg1JudgeOf, bg1c2JudgeOf, PER_READER_JUDGE_SETTINGS, type CellDefinition } from '../q1/cells/definitions.ts';
 import { rereadCellId } from '../q1/reread-cell.ts';
 import { cohenKappa } from '../stats/agreement.ts';
@@ -868,15 +868,24 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
 };
 
 /** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
-export function panelCheckProblems(c: PilotJudgeCheck): string[] {
+export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2'): string[] {
   const r = c.report as {
-    schema?: unknown; keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
+    schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
+    keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
     exclude_families?: unknown; items?: unknown; failed_votes?: unknown; per_arm?: unknown;
     check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; kappa?: { kappa?: unknown } };
   } | null;
   if (!r || typeof r !== 'object') return ['panel check report is missing'];
   const problems: string[] = [];
   if (r.schema !== CONFIRM2_PANEL_SCHEMA) problems.push(`schema is ${String(r.schema ?? 'none')}, expected ${CONFIRM2_PANEL_SCHEMA}`);
+  if (r.preregistration !== BG1C2_PREREGISTRATION) problems.push(`preregistration is ${String(r.preregistration ?? 'none')}, expected ${BG1C2_PREREGISTRATION}`);
+  const allowedBench = expectedBenchmark ? [expectedBenchmark] : ['bg1-dev', 'bg1c2'];
+  if (typeof r.benchmark !== 'string' || !allowedBench.includes(r.benchmark)) {
+    problems.push(`benchmark is ${String(r.benchmark ?? 'none')}, expected ${allowedBench.join(' or ')}`);
+  }
+  if (typeof r.source_fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(r.source_fingerprint)) {
+    problems.push('panel check missing 64-hex source_fingerprint');
+  }
   if (r.keyless !== false) problems.push('panel check is not a paid run (keyless !== false)');
   if ((c.upstream as { keyless?: unknown } | null | undefined)?.keyless === true) problems.push('adjacent upstream.json marks run keyless');
   if (typeof r.judge !== 'string' || !CONFIRM2_GATING_JUDGES.includes(r.judge)) {
