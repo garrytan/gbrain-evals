@@ -1639,4 +1639,43 @@ describe('Pass 3 hardening regressions (Ex 14)', () => {
     ]);
     expect(missingResumeCode).toBe(2);
   }, 30_000);
+
+  test('published 2026-12-06 S9 calibration artifacts stay spend-free, machine-path-free, disclosed, and internally consistent', () => {
+    const pubDir = join(import.meta.dir, '../../docs/benchmarks/2026-12-06-negation-pairs-s9');
+    const jsonRaw = readFileSync(join(pubDir, 'calibration-results.json'), 'utf8');
+    const mdRaw = readFileSync(join(pubDir, 'summary.md'), 'utf8');
+
+    // R79 spend-free & machine-path-free hygiene
+    for (const content of [jsonRaw, mdRaw]) {
+      expect(/\$\s?\d/.test(content)).toBe(false);
+      expect(/\b(?:usd|budget)\b/i.test(content)).toBe(false);
+      expect(/\/(?:home|workspace|Users)\//.test(content)).toBe(false);
+      expect(/\.capy\//.test(content)).toBe(false);
+    }
+
+    const parsed = JSON.parse(jsonRaw) as {
+      gbrain_version: string;
+      dataset_sha256: string;
+      publishable: boolean;
+      invariants: { pre_rerank_coverage_measured: boolean; reranker_fallbacks_observed: number; reranker_calls_succeeded: number };
+      embedders: Record<string, { recommended_band: { min: number; max: number | null }; limit5_partner_recall: number; limit5_precision: number; limit5_f2: number }>;
+    };
+    expect(parsed.dataset_sha256).toBe(COMMITTED_DATASET_SHA256);
+    expect(parsed.publishable).toBe(true);
+    expect(parsed.invariants.pre_rerank_coverage_measured).toBe(true);
+    expect(parsed.invariants.reranker_fallbacks_observed).toBe(0);
+    expect(parsed.invariants.reranker_calls_succeeded).toBe(200);
+    expect(parsed.embedders['voyage-4@1024']!.recommended_band).toEqual({ min: 0.70, max: null });
+    expect(parsed.embedders['text-embedding-3-large@1536']!.recommended_band).toEqual({ min: 0.65, max: null });
+
+    // Summary markdown cites the exact dataset SHA, recommended bands, and exact disclosures
+    expect(mdRaw).toContain(COMMITTED_DATASET_SHA256);
+    expect(mdRaw).toContain('[0.70, ∞)');
+    expect(mdRaw).toContain('[0.65, ∞)');
+    expect(mdRaw).toContain("## Disclosures");
+    expect(mdRaw).toContain("gbrain is Garry Tan's own project.");
+    expect(mdRaw).toContain(
+      'Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.',
+    );
+  });
 });
