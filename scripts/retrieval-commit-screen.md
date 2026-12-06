@@ -57,7 +57,7 @@ When the script cannot run, it prints `retrieval-commit-screen: <CODE>: <what ha
    |---|---|
    | `ignore` | tests, docs, `changelog.d/`, skills, plugin and template trees, any `*.md`, `llms*.txt`, `VERSION`, `.github/`, `.gstack/`, `*.generated.ts`, the error registry, published evals results |
    | `strong` | search and ranking (`src/core/search/`, the search, keyword, vector and graph-rank engine SQL, query expansion, reranking), Rust search code, embedding code, chunkers |
-   | `engine` | the Postgres, PGLite and Rust engines, shared engine SQL, `engine*.ts`, statement deadlines, `db.ts`, `migrate.ts`, the schema and migrations, `package.json` and `bun.lock` dependency changes |
+   | `engine` | the Postgres, PGLite and Rust engines, shared engine SQL, `engine*.ts`, statement deadlines, `db.ts`, `migrate.ts`, the schema and migrations, `package.json` and `bun.lock` dependency changes, shadow mode (`src/shadow/`, which wraps every engine call while a brain is compared against a second engine), Rust import modules (`rust/**/*import*`, area `engine:rust import`) and every other `src/**/import*` module (area `engine:import path`; CLI help text excluded) |
    | `context` | inputs that decide what is indexed or visible: trust, access, ops, verbs, facts, persistence, `import-file.ts`, `operations.ts`, config, and the sync, import, embed, query and search commands |
    | `harness` | with `--kind evals` only: retrieval bench runners (including the plain and hybrid baselines, `eval/runner/systems/baselines.ts`, the shared `eval/runner/metrics.ts` scoring and the scorers under `eval/runner/evaluator/`), adapters, loaders and corpora, and the shared harness |
 
