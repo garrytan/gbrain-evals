@@ -344,7 +344,9 @@ describe('Part C analysis (analyzePartC)', () => {
       await expect(runEpisode(generateTask(1), { arm: 'off', gbrainRoot: out, out, model: 'openai:gemini-4-neon', smoke: true, providerFetch: keyedFetch('openai', 'sk-wrong') }))
         .rejects.toThrow(/provider prefix openai does not match model route gemini/);
       await expect(runEpisode(generateTask(1), { arm: 'off', gbrainRoot: out, out, model: 'gemini:gemini-4-neon', smoke: true, providerFetch: keyedFetch('openai', 'sk-wrong') }))
-        .rejects.toThrow(/providerFetch is bound to openai, not gemini/);
+        .rejects.toThrow(/providerFetch must come from keyedFetch\('gemini'/);
+      await expect(runEpisode(generateTask(1), { arm: 'off', gbrainRoot: out, out, model: 'anthropic:claude-opus-5-5', smoke: true, providerFetch: globalThis.fetch }))
+        .rejects.toThrow(/providerFetch must come from keyedFetch\('anthropic'/);
     } finally {
       rmSync(out, { recursive: true, force: true });
     }

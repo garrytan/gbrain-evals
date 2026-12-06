@@ -87,9 +87,9 @@ so it is part of the suite digest, and memory-qa's receipt records the limit it 
 the file agent (a model with list, grep and read tools over the sessions as files) give Claude on every turn, and at
 half that no frontier answer on BEAM-1M dev reached the limit ([S1 fixes](benchmarks/2026-10-12-beam-1m-s1-fixes.md)). memory-qa's own default is 1,024 tokens, and Claude's
 adaptive thinking counts against it. On the 2026-11-10 master night, at that default, 19 of Opus's 25 BEAM failures
-were answers cut off before they finished. `gemini-4-neon` and `particle-1` each keep their 16,000-token thinking
-output floor on both QA and write-agent suites (write-agent episode records log both the 4,096 suite request and the
-sent `max_output_tokens_sent`). Each night's manifest also records the per-reader judge for judged suites, so
+were answers cut off before they finished. `gemini-4-neon` keeps its 16,000-token thinking output floor on both QA and write-agent suites (write-agent episode
+records log both the 4,096 suite request and the sent `max_output_tokens_sent`), and `particle-1` keeps its
+16,000-token floor on QA suites. Each night's manifest also records the per-reader judge for judged suites, so
 `compareNights` starts a new baseline automatically whenever a suite's judge changes.
 
 ## What the report shows

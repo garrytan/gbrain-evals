@@ -616,7 +616,7 @@ export async function runEpisode(task: AgentTask, o: EpisodeOptions): Promise<Re
     if (provider(loopModel) !== prov) throw new Error(`${o.model}: provider prefix ${prov} does not match model route ${provider(loopModel)}`);
     if (!o.providerFetch) throw new Error(`${o.model}: no provider fetch`);
     const bound = (o.providerFetch as { [KEYED_FETCH_PROVIDER]?: string })[KEYED_FETCH_PROVIDER];
-    if (bound !== undefined && bound !== prov) throw new Error(`${o.model}: providerFetch is bound to ${bound}, not ${prov}`);
+    if (bound !== prov) throw new Error(`${o.model}: providerFetch must come from keyedFetch('${prov}', ...)`);
   }
   const dir = join(o.out, 'work', `${modelSlug(o.model)}-${o.arm}-${task.id}`);
   const started = Date.now();

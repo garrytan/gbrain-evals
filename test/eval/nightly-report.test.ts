@@ -598,6 +598,13 @@ describe('a matrix night whose stable leg was skipped compares master with last 
     expect(cmp.flags).toEqual([]);
     expect(cmp.watches).toEqual([]);
     expect(cmp.suites).toEqual([{ suite: 'cat40-hard-m', reader: 'claude-opus-5-5', compared: false, reason: 'judge changed (unrecorded to gpt-6.2-astra), so tonight starts a new baseline' }]);
+    const withToolErr = {
+      ...next,
+      rows: [row({ suite: 'cat40-hard-m', reader: 'claude-opus-5-5', item: 'item-0', trial: 1, pass: false, score: 0, cost_usd: 1.0, tool_errors: [{ tool: 'get_page', code: null, refused: false, message: 'boom' }] }), ...next.rows.slice(1)],
+    };
+    const cmpErr = compareNights(withToolErr, prev, 'previous');
+    expect(cmpErr.flags.map(f => f.kind)).toEqual(['signal']);
+    expect(cmpErr.watches).toEqual([]);
     const sameJudge = {
       manifest: manifest([{ id: 'cat40-hard-m', readers: ['claude-opus-5-5'], judges: { 'claude-opus-5-5': 'gpt-6.2-astra' } }], { night: '2026-12-07', sha: 'c'.repeat(40) }),
       rows: trials(Array(20).fill(3), 3, { suite: 'cat40-hard-m', reader: 'claude-opus-5-5', cost_usd: 1.0 }),

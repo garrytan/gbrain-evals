@@ -303,6 +303,21 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (!plan.length) throw new Error('no suite and item matches the tier, --suites and --items');
   const dir = a.nightDir ?? join(a.out!, a.night, refLabel(a.ref, sha));
   if (!saved && existsSync(join(dir, 'night.json'))) throw new Error(`${dir} already holds a night; resume it with \`bun eval/runner/nightly/run.ts --resume ${dir}\`, or pass another --out or --night`);
+  const plannedJudges = new Map<string, Record<string, string> | undefined>();
+  if (!a.fake) {
+    for (const r of plan) {
+      const expected = suiteJudges(r.suite, r.readers);
+      const before = saved?.suites.find(s => s.id === r.suite.id);
+      if (saved) {
+        if (before?.judges && expected && JSON.stringify(before.judges) !== JSON.stringify(expected)) {
+          throw new Error(`--resume ${dir}: ${r.suite.id} recorded judges ${JSON.stringify(before.judges)}, but current rules select ${JSON.stringify(expected)}; start a fresh night instead of mixing judges`);
+        }
+        plannedJudges.set(r.suite.id, before?.judges);
+      } else {
+        plannedJudges.set(r.suite.id, expected);
+      }
+    }
+  }
   mkdirSync(dir, { recursive: true });
   if (!saved && a.tier === 'matrix' && a.ref === 'stable') {
     const remote = spawnSync('git', ['-C', a.clone, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).stdout.trim();
@@ -341,7 +356,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     const statuses: SuiteStatus[] = plan.map(r => {
       const gap = requirementGap(a.clone, sha, r.suite.requires?.gbrain_commit);
       const before = saved?.suites.find(s => s.id === r.suite.id);
-      const judges = a.fake ? undefined : (before?.judges ?? suiteJudges(r.suite, r.readers));
+      const judges = plannedJudges.get(r.suite.id);
       return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: 'skipped', reason: gap }
         : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
     });
