@@ -12,14 +12,15 @@
  *   2. Explore Sufficiency: classifies the agent's reaction in a *subsequent*
  *      substantive assistant message after each gbrain lookup
  *      (`answered_or_moved_on` | `queried_again` | `read_file_or_grep`, plus
- *      `unresolved` when the transcript ends before any subsequent turn),
- *      strictly ignoring parallel tool calls issued in the same assistant turn.
+ *      `unresolved` when the transcript ends or compacts before any subsequent
+ *      turn), strictly ignoring parallel tool calls issued in the same
+ *      assistant turn (including split frames interleaved with tool results).
  *   3. Allocation Efficiency: share of delivered tool-response bytes coming
  *      from pages/chunks the final answer actually drew on (grounded citations,
- *      matched contiguous spans, or distinctive identifiers), plus duplicate
- *      re-delivery accounting.
+ *      `submit_answer.sources`, matched contiguous spans, or distinctive
+ *      identifiers), plus duplicate re-delivery accounting.
  *
- *   bun eval/runner/transcript-context-metrics.ts --input <file.jsonl|dir> [--format markdown|json|both]
+ *   bun eval/runner/transcript-context-metrics.ts --input <file.jsonl|dir> [--format markdown|json|both] [--strict]
  *
  * Pure local parser: makes zero network or provider calls and never writes
  * into gbrain's entity-KPI `src/core/trajectory.ts`.
@@ -33,6 +34,7 @@ export const TRANSCRIPT_CONTEXT_METRICS_SCHEMA = 'gbrain-evals/transcript-contex
 export const TRANSCRIPT_CONTEXT_AGGREGATE_SCHEMA = 'gbrain-evals/transcript-context-metrics-aggregate/v1' as const;
 
 export type TokenCounter = (text: string) => number;
+export type TokenCounterKind = 'cl100k_base' | 'char_div4' | 'custom';
 
 export class TranscriptParseError extends Error {
   constructor(
@@ -76,6 +78,14 @@ export function defaultTokenCounter(text: string): number {
   const enc = getTiktokenEncoder();
   if (!enc) return estimateTokensCharDiv4(text);
   return enc.encode(text, [], []).length;
+}
+
+export function resolveTokenCounterKind(counter?: TokenCounter): TokenCounterKind {
+  if (!counter || counter === defaultTokenCounter) {
+    return getTiktokenEncoder() ? 'cl100k_base' : 'char_div4';
+  }
+  if (counter === estimateTokensCharDiv4) return 'char_div4';
+  return 'custom';
 }
 
 // ─── Tool Classification ─────────────────────────────────────────────
@@ -131,6 +141,12 @@ const SHELL_WRAPPERS = new Set([
   'env', 'command', 'exec', 'nohup', 'nice', 'sudo', 'time', 'xargs', 'timeout',
 ]);
 
+const SHELL_CONTROL_KEYWORDS = new Set([
+  '!', '{', '}', '(', ')', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'coproc',
+]);
+
+const FS_MCP_SERVER_RE = /(?:^|[_-])(?:fs|file|files|filesystem|workspace|repo|code)(?:$|[_-])/i;
+
 function extractShellCommandString(input: Record<string, unknown>): string {
   const raw = input.command ?? input.cmd ?? input.script;
   if (typeof raw === 'string') return raw;
@@ -171,11 +187,19 @@ function splitShellSegments(command: string): string[] {
       if (ch === '|' && command[i + 1] === '|') i++;
       continue;
     }
-    if (ch === '&' && command[i + 1] === '&') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      i++;
-      continue;
+    if (ch === '&') {
+      const prev = i > 0 ? command[i - 1] : '';
+      if (command[i + 1] === '&') {
+        if (cur.trim()) segments.push(cur.trim());
+        cur = '';
+        i++;
+        continue;
+      }
+      if (prev !== '>' && prev !== '<') {
+        if (cur.trim()) segments.push(cur.trim());
+        cur = '';
+        continue;
+      }
     }
     cur += ch;
   }
@@ -208,6 +232,21 @@ function tokenizeSimpleShellSegment(segment: string): string[] {
       quote = ch;
       continue;
     }
+    if (ch === '(' || ch === ')' || ch === '{' || ch === '}' || ch === '>' || ch === '<') {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      if (ch === '>' || ch === '<') {
+        if (segment[i + 1] === ch || segment[i + 1] === '&') i++;
+        // Skip redirection target token cleanly
+        while (i + 1 < segment.length && /\s/.test(segment[i + 1]!)) i++;
+        while (i + 1 < segment.length && !/[\s;|&()]/.test(segment[i + 1]!)) i++;
+      } else {
+        tokens.push(ch);
+      }
+      continue;
+    }
     if (/\s/.test(ch)) {
       if (cur) {
         tokens.push(cur);
@@ -225,6 +264,10 @@ function unwrapCommandTokens(tokens: string[]): string[] {
   let idx = 0;
   while (idx < tokens.length) {
     const tok = tokens[idx]!;
+    if (SHELL_CONTROL_KEYWORDS.has(tok)) {
+      idx++;
+      continue;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
       idx++;
       continue;
@@ -235,7 +278,7 @@ function unwrapCommandTokens(tokens: string[]): string[] {
     while (idx < tokens.length && tokens[idx]!.startsWith('-')) {
       const flag = tokens[idx]!;
       idx++;
-      if ((base === 'timeout' || base === 'env' || base === 'nice') && (flag === '-u' || flag === '-s' || flag === '-k' || flag === '-n' || flag === '-C')) {
+      if ((base === 'timeout' || base === 'env' || base === 'nice' || base === 'exec') && /^-[uskncCa]$/.test(flag)) {
         idx++;
       }
     }
@@ -244,6 +287,20 @@ function unwrapCommandTokens(tokens: string[]): string[] {
     }
   }
   return tokens.slice(idx);
+}
+
+function stripPackageVersion(spec: string): string {
+  const s = spec.trim().toLowerCase();
+  if (s.startsWith('@')) {
+    const slash = s.indexOf('/');
+    if (slash > 0) {
+      const rest = s.slice(slash + 1);
+      const at = rest.indexOf('@');
+      return at > 0 ? rest.slice(0, at) : rest;
+    }
+  }
+  const at = s.indexOf('@');
+  return at > 0 ? s.slice(0, at) : s;
 }
 
 function classifyShellCommand(command: string): ToolCategory {
@@ -256,13 +313,13 @@ function classifyShellCommand(command: string): ToolCategory {
     const rawBin = tokens[0]!;
     const bin = rawBin.slice(rawBin.lastIndexOf('/') + 1).toLowerCase();
 
-    if (bin === 'gbrain' || bin === 'gbrain-cli') {
+    if (bin === 'gbrain' || bin === 'gbrain-cli' || /(?:^|\/)gbrain(?:\/|$).*cli\.(?:ts|js|mjs)$/i.test(rawBin)) {
       const sub = (tokens.find((t, i) => i > 0 && !t.startsWith('-')) ?? '').toLowerCase();
       if (GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub)) return 'gbrain_write';
       if (GBRAIN_CLI_LOOKUP_SUBCOMMANDS.has(sub) || sub === '') return 'gbrain_lookup';
       return 'gbrain_lookup';
     }
-    if ((bin === 'bunx' || bin === 'npx') && tokens[1]?.toLowerCase() === 'gbrain') {
+    if ((bin === 'bunx' || bin === 'npx') && tokens[1] && stripPackageVersion(tokens[1]) === 'gbrain') {
       const sub = (tokens.find((t, i) => i > 1 && !t.startsWith('-')) ?? '').toLowerCase();
       return GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub) ? 'gbrain_write' : 'gbrain_lookup';
     }
@@ -301,15 +358,29 @@ export function parseToolNamespace(toolName: string): { server: string | null; v
   return { server: null, verb: trimmed.toLowerCase() };
 }
 
+/** True when a parsed MCP server identifier names a gbrain server (e.g., `gbrain`, `gbrain-io`, `claude_ai_gbrain`). */
+export function isGbrainMcpServer(server: string | null): boolean {
+  if (server === null) return false;
+  return /(?:^|[_-])gbrain(?:$|[_-])/i.test(server);
+}
+
 /** Default deterministic classifier for gbrain lookups, gbrain writes, file/grep reads, and other tools. */
 export function classifyToolCall(toolName: string, input: Record<string, unknown> = {}): ToolCategory {
   const { server, verb } = parseToolNamespace(toolName);
-  const isGbrainServer = server !== null && (server === 'gbrain' || server === 'gbrain-io' || server === 'gbrain_io' || server.startsWith('gbrain'));
 
-  if (isGbrainServer) {
+  if (isGbrainMcpServer(server)) {
     if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
     return 'gbrain_lookup';
   }
+  // Explicitly namespaced non-gbrain MCP server (e.g. mcp__exa__search, mcp__docs__search):
+  // never match bare gbrain verbs against another server's tools.
+  if (server !== null) {
+    if (FS_MCP_SERVER_RE.test(server) && READ_FILE_OR_GREP_TOOLS.has(verb)) {
+      return 'read_file_or_grep';
+    }
+    return 'other';
+  }
+
   if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
   if (GBRAIN_LOOKUP_VERBS.has(verb)) return 'gbrain_lookup';
   if (READ_FILE_OR_GREP_TOOLS.has(verb)) return 'read_file_or_grep';
@@ -326,7 +397,7 @@ export function isGbrainToolCategory(category: ToolCategory): boolean {
 // ─── Parsed Transcript Structures ────────────────────────────────────
 
 export interface NormalizedUsage {
-  /** Total prompt/context tokens reported by the provider for this turn. */
+  /** Total prompt/context tokens reported by the provider entering this turn. */
   context_tokens: number;
   input_tokens: number;
   cache_creation_input_tokens: number;
@@ -356,6 +427,8 @@ export interface ParsedToolResult {
   evicted: boolean;
   eviction_reason: 'compaction' | 'explicit_flag' | 'cleared_stub' | null;
   delivered_after_turn_index: number;
+  /** Turn index at which an explicit clear/eviction occurred (null if never cleared or evicted at delivery). */
+  evicted_after_turn_index: number | null;
   compaction_epoch: number;
   event_index: number;
   parent_tool_use_id: string | null;
@@ -371,10 +444,19 @@ export interface LogicalAssistantTurn {
   compaction_epoch: number;
 }
 
+export interface UserTextEvent {
+  epoch: number;
+  /** Substantive turn count already emitted when this user prompt arrived. */
+  before_turn_index: number;
+  tokens: number;
+}
+
 export interface ParsedTranscript {
   session_id: string | null;
   model: string | null;
+  token_counter: TokenCounterKind;
   events_total: number;
+  recognized_events: number;
   malformed_lines: number;
   malformed_line_numbers: number[];
   skipped_subagent_events: number;
@@ -385,7 +467,7 @@ export interface ParsedTranscript {
   turns: LogicalAssistantTurn[];
   tool_uses: ParsedToolUse[];
   tool_results: ParsedToolResult[];
-  user_text_tokens_by_epoch: Record<number, number>;
+  user_text_events: UserTextEvent[];
   result_event_text: string | null;
   result_event_usage: NormalizedUsage | null;
 }
@@ -506,25 +588,35 @@ function parseRawEvents(raw: string, strict: boolean): { events: Array<{ line: n
   const trimmed = raw.trim();
   if (!trimmed) return { events: [], malformed: [] };
 
+  // 1. JSON array transcript
   if (trimmed.startsWith('[')) {
     try {
       const arr = JSON.parse(trimmed);
       if (Array.isArray(arr)) {
-        const events = arr
-          .map((item, i) => ({ line: i + 1, obj: asRecord(item) }))
-          .filter((x): x is { line: number; obj: Record<string, unknown> } => x.obj !== null);
-        return { events, malformed: [] };
+        const events: Array<{ line: number; obj: Record<string, unknown> }> = [];
+        const malformed: number[] = [];
+        for (let i = 0; i < arr.length; i++) {
+          const rec = asRecord(arr[i]);
+          if (rec) events.push({ line: i + 1, obj: rec });
+          else {
+            malformed.push(i + 1);
+            if (strict) throw new TranscriptParseError(`Expected JSON object at array index ${i}`, i + 1);
+          }
+        }
+        return { events, malformed };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof TranscriptParseError) throw err;
       if (strict) throw new TranscriptParseError('Invalid JSON array transcript', 1);
       return { events: [], malformed: [1] };
     }
   }
 
-  const lines = raw.split(/\r?\n/);
-  if (lines.length === 1 && trimmed.startsWith('{')) {
+  // 2. Whole-file JSON object (compact with trailing newline OR pretty-printed multi-line wrapper)
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
-      const single = asRecord(JSON.parse(trimmed));
+      const whole = JSON.parse(trimmed);
+      const single = asRecord(whole);
       if (single) {
         const nested = Array.isArray(single.events)
           ? single.events
@@ -534,19 +626,27 @@ function parseRawEvents(raw: string, strict: boolean): { events: Array<{ line: n
               ? single.transcript
               : null;
         if (nested) {
-          const events = nested
-            .map((item, i) => ({ line: i + 1, obj: asRecord(item) }))
-            .filter((x): x is { line: number; obj: Record<string, unknown> } => x.obj !== null);
-          return { events, malformed: [] };
+          const events: Array<{ line: number; obj: Record<string, unknown> }> = [];
+          const malformed: number[] = [];
+          for (let i = 0; i < nested.length; i++) {
+            const rec = asRecord(nested[i]);
+            if (rec) events.push({ line: i + 1, obj: rec });
+            else {
+              malformed.push(i + 1);
+              if (strict) throw new TranscriptParseError(`Expected JSON object at wrapper index ${i}`, i + 1);
+            }
+          }
+          return { events, malformed };
         }
         return { events: [{ line: 1, obj: single }], malformed: [] };
       }
     } catch {
-      if (strict) throw new TranscriptParseError('Malformed JSON on line 1', 1);
-      return { events: [], malformed: [1] };
+      // Multi-line JSONL stream-json falls through cleanly below.
     }
   }
 
+  // 3. Newline-delimited JSONL (stream-json)
+  const lines = raw.split(/\r?\n/);
   const events: Array<{ line: number; obj: Record<string, unknown> }> = [];
   const malformed: number[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -571,7 +671,8 @@ function parseRawEvents(raw: string, strict: boolean): { events: Array<{ line: n
 }
 
 /**
- * Parses a stream-json transcript into logical assistant turns, tool calls,
+ * Parses a stream-json transcript (Claude Code, Anthropic messages, OpenAI chat/responses,
+ * agent-runtime, or Codex `exec --json`) into logical assistant turns, tool calls,
  * tool results, compaction boundaries, and isolated thinking/empty gap counts.
  */
 export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOptions = {}): ParsedTranscript {
@@ -579,11 +680,13 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   const strict = opts.strict ?? false;
   const classifier = opts.toolClassifier ?? classifyToolCall;
   const countTokens = opts.tokenCounter ?? defaultTokenCounter;
+  const tokenCounterKind = resolveTokenCounterKind(opts.tokenCounter);
 
   const { events, malformed } = parseRawEvents(raw, strict);
 
   let sessionId: string | null = null;
   let model: string | null = null;
+  let recognizedEvents = 0;
   let skippedSubagentEvents = 0;
   let compactionEvents = 0;
   let compactionEpoch = 0;
@@ -598,8 +701,9 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   const toolUseById = new Map<string, ParsedToolUse>();
   const toolResults: ParsedToolResult[] = [];
   const toolResultIndexById = new Map<string, number>();
-  const userTextTokensByEpoch: Record<number, number> = {};
+  const userTextEvents: UserTextEvent[] = [];
   const pendingUsageByMessageId = new Map<string, NormalizedUsage>();
+  const turnByMessageId = new Map<string, LogicalAssistantTurn>();
 
   let currentTurn: LogicalAssistantTurn | null = null;
   let syntheticToolSeq = 0;
@@ -608,7 +712,17 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     currentTurn = null;
   };
 
-  const ensureCurrentTurn = (eventIndex: number, messageId: string | null): LogicalAssistantTurn => {
+  const ensureTurnForAssistant = (eventIndex: number, messageId: string | null): LogicalAssistantTurn => {
+    // Reattach to an existing turn in the current compaction epoch when stream-json
+    // interleaves a tool_result between split frames of the same assistant message.id.
+    if (messageId) {
+      const existing = turnByMessageId.get(messageId);
+      if (existing && existing.compaction_epoch === compactionEpoch) {
+        if (!existing.event_indices.includes(eventIndex)) existing.event_indices.push(eventIndex);
+        currentTurn = existing;
+        return existing;
+      }
+    }
     if (!currentTurn) {
       currentTurn = {
         turn_index: turns.length,
@@ -628,6 +742,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         currentTurn.event_indices.push(eventIndex);
       }
     }
+    if (messageId) turnByMessageId.set(messageId, currentTurn);
     return currentTurn;
   };
 
@@ -682,9 +797,24 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       : clearedStub
         ? 'cleared_stub'
         : null;
+    const currentLastTurnIdx = turns.length > 0 ? turns.length - 1 : -1;
+
+    const existingIdx = toolResultIndexById.get(toolUseId);
+    if (existingIdx !== undefined) {
+      duplicateToolResultEvents++;
+      const prev = toolResults[existingIdx]!;
+      // Preserve original delivered payload & bytes when a later event only clears/evicts it.
+      if (evicted && !prev.evicted && prev.bytes > 0) {
+        prev.evicted = true;
+        prev.eviction_reason = evictionReason;
+        prev.evicted_after_turn_index = currentLastTurnIdx;
+        return;
+      }
+    }
+
     const bytes = Buffer.byteLength(content, 'utf8');
     const tokens = countTokens(content);
-    const deliveredAfterTurnIndex = turns.length > 0 ? turns.length - 1 : -1;
+    const deliveredAfterTurnIndex = linked ? linked.turn_index : currentLastTurnIdx;
 
     const record: ParsedToolResult = {
       tool_use_id: toolUseId,
@@ -698,14 +828,13 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       evicted,
       eviction_reason: evictionReason,
       delivered_after_turn_index: deliveredAfterTurnIndex,
+      evicted_after_turn_index: evicted ? currentLastTurnIdx : null,
       compaction_epoch: compactionEpoch,
       event_index: eventIndex,
       parent_tool_use_id: parentToolUseId,
     };
 
-    const existingIdx = toolResultIndexById.get(toolUseId);
     if (existingIdx !== undefined) {
-      duplicateToolResultEvents++;
       toolResults[existingIdx] = record;
     } else {
       toolResultIndexById.set(toolUseId, toolResults.length);
@@ -715,6 +844,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
 
   const markCompaction = () => {
     closeCurrentTurn();
+    turnByMessageId.clear();
     compactionEvents++;
     compactionEpoch++;
     for (const r of toolResults) {
@@ -787,8 +917,6 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
 
     isolatedThinkingTokens += eventThinkingTokens;
 
-    // Strictly isolate assistant redacted/empty thinking gaps so they never create
-    // spurious turn boundaries, corrupt RCO, or satisfy Explore Sufficiency.
     if (textParts.length === 0 && extractedToolUses.length === 0) {
       isolatedThinkingGapEvents++;
       if (messageId && usage && usage.context_tokens > 0 && !pendingUsageByMessageId.has(messageId)) {
@@ -797,7 +925,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       return;
     }
 
-    const turn = ensureCurrentTurn(eventIndex, messageId);
+    const turn = ensureTurnForAssistant(eventIndex, messageId);
     if (textParts.length > 0) {
       const joined = textParts.join('\n');
       turn.text = turn.text ? `${turn.text}\n${joined}` : joined;
@@ -817,6 +945,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   for (let i = 0; i < events.length; i++) {
     const ev = events[i]!.obj;
     if (!sessionId && typeof ev.session_id === 'string') sessionId = ev.session_id;
+    if (!sessionId && typeof ev.thread_id === 'string') sessionId = ev.thread_id;
     if (!model && typeof ev.model === 'string') model = ev.model;
 
     const parentToolUseId = typeof ev.parent_tool_use_id === 'string' && ev.parent_tool_use_id.length > 0
@@ -838,26 +967,95 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       || evType === 'context_compaction'
       || (evType === 'summary' && ev.isCompactSummary === true)
     ) {
+      recognizedEvents++;
       markCompaction();
       continue;
     }
 
+    if (evType === 'system' || evType === 'thread.started' || evType === 'turn.started') {
+      recognizedEvents++;
+      continue;
+    }
+
+    if (evType === 'turn.completed') {
+      recognizedEvents++;
+      const u = normalizeProviderUsage(ev.usage);
+      if (u && turns.length > 0) {
+        const last = turns[turns.length - 1]!;
+        if (!last.usage || u.context_tokens >= last.usage.context_tokens) last.usage = u;
+      }
+      closeCurrentTurn();
+      continue;
+    }
+
+    // Codex `exec --json` item.completed dialect (eval/runner/cat41/transcript.ts)
+    if (evType === 'item.completed' && asRecord(ev.item)) {
+      recognizedEvents++;
+      const item = ev.item as Record<string, unknown>;
+      const itemType = typeof item.type === 'string' ? item.type : '';
+      if (itemType === 'reasoning') {
+        isolatedThinkingGapEvents++;
+        isolatedThinkingTokens += countTokens(String(item.text ?? item.reasoning ?? ''));
+      } else if (itemType === 'agent_message') {
+        const text = String(item.text ?? '');
+        if (text.trim().length === 0) {
+          isolatedThinkingGapEvents++;
+        } else {
+          const turn = ensureTurnForAssistant(i, typeof item.id === 'string' ? item.id : null);
+          turn.text = turn.text ? `${turn.text}\n${text}` : text;
+        }
+      } else if (itemType === 'command_execution') {
+        const cmd = String(item.command ?? '');
+        const id = typeof item.id === 'string' && item.id ? item.id : `codex_cmd_${++syntheticToolSeq}`;
+        const turn = ensureTurnForAssistant(i, null);
+        recordToolUse(turn, id, 'Bash', { command: cmd }, i, parentToolUseId);
+        closeCurrentTurn();
+        const out = String(item.aggregated_output ?? item.output ?? '');
+        const isErr = item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0);
+        recordToolResult(id, out, isErr, false, i, parentToolUseId, 'Bash');
+      } else if (itemType === 'mcp_tool_call') {
+        const server = typeof item.server === 'string' && item.server.trim() ? item.server.trim() : null;
+        const tool = String(item.tool ?? item.name ?? '');
+        const fullName = server ? `mcp__${server}__${tool}` : tool;
+        const id = typeof item.id === 'string' && item.id ? item.id : `codex_mcp_${++syntheticToolSeq}`;
+        const args = parseJsonObjectSafe(item.arguments);
+        const turn = ensureTurnForAssistant(i, null);
+        recordToolUse(turn, id, fullName, args, i, parentToolUseId);
+        closeCurrentTurn();
+        const resObj = asRecord(item.result);
+        const errText = item.error ? flattenToolResultContent(asRecord(item.error)?.message ?? item.error) : '';
+        const body = resObj ? flattenToolResultContent(resObj.content ?? resObj) : errText;
+        const isErr = item.status === 'failed' || Boolean(item.error) || resObj?.is_error === true || resObj?.isError === true;
+        recordToolResult(id, body, isErr, false, i, parentToolUseId, fullName);
+      } else if (itemType === 'web_search') {
+        const id = typeof item.id === 'string' && item.id ? item.id : `codex_web_${++syntheticToolSeq}`;
+        const turn = ensureTurnForAssistant(i, null);
+        recordToolUse(turn, id, 'web_search', { query: item.query ?? '' }, i, parentToolUseId);
+      }
+      continue;
+    }
+
     if (evType === 'assistant' || (evType === null && evRole === 'assistant')) {
+      recognizedEvents++;
       const msg = asRecord(ev.message) ?? ev;
       processAssistantPayload(msg, i, parentToolUseId);
       continue;
     }
 
     if (evType === 'user' || (evType === null && evRole === 'user')) {
+      recognizedEvents++;
       closeCurrentTurn();
       const msg = asRecord(ev.message) ?? ev;
       const content = msg.content;
+      const beforeTurnIdx = turns.length;
       if (typeof content === 'string') {
-        userTextTokensByEpoch[compactionEpoch] = (userTextTokensByEpoch[compactionEpoch] ?? 0) + countTokens(content);
+        const tok = countTokens(content);
+        if (tok > 0) userTextEvents.push({ epoch: compactionEpoch, before_turn_index: beforeTurnIdx, tokens: tok });
       } else if (Array.isArray(content)) {
         for (const rawBlock of content) {
           if (typeof rawBlock === 'string') {
-            userTextTokensByEpoch[compactionEpoch] = (userTextTokensByEpoch[compactionEpoch] ?? 0) + countTokens(rawBlock);
+            const tok = countTokens(rawBlock);
+            if (tok > 0) userTextEvents.push({ epoch: compactionEpoch, before_turn_index: beforeTurnIdx, tokens: tok });
             continue;
           }
           const block = asRecord(rawBlock);
@@ -870,7 +1068,8 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
             const explicitEvicted = block.evicted === true || block.cleared === true || block.pruned === true;
             recordToolResult(toolUseId, body, block.is_error === true, explicitEvicted, i, parentToolUseId);
           } else if (block.type === 'text' && typeof block.text === 'string') {
-            userTextTokensByEpoch[compactionEpoch] = (userTextTokensByEpoch[compactionEpoch] ?? 0) + countTokens(block.text);
+            const tok = countTokens(block.text);
+            if (tok > 0) userTextEvents.push({ epoch: compactionEpoch, before_turn_index: beforeTurnIdx, tokens: tok });
           }
         }
       }
@@ -878,6 +1077,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     }
 
     if (evRole === 'tool' || evType === 'function_call_output') {
+      recognizedEvents++;
       closeCurrentTurn();
       const toolUseId = typeof ev.tool_call_id === 'string'
         ? ev.tool_call_id
@@ -899,9 +1099,10 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     }
 
     if (evType === 'function_call') {
+      recognizedEvents++;
       const name = typeof ev.name === 'string' ? ev.name : '';
       if (name) {
-        const turn = ensureCurrentTurn(i, null);
+        const turn = ensureTurnForAssistant(i, null);
         const id = typeof ev.call_id === 'string' && ev.call_id ? ev.call_id : `toolu_synth_${++syntheticToolSeq}`;
         recordToolUse(turn, id, name, parseJsonObjectSafe(ev.arguments ?? ev.input), i, parentToolUseId);
       }
@@ -910,31 +1111,35 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
 
     if (evType === 'message' && typeof ev.message_type === 'string') {
       if (ev.message_type === 'reasoning_message') {
+        recognizedEvents++;
         isolatedThinkingGapEvents++;
         isolatedThinkingTokens += countTokens(String(ev.reasoning ?? ev.content ?? ''));
         continue;
       }
       if (ev.message_type === 'assistant_message') {
+        recognizedEvents++;
         const text = String(ev.content ?? '');
         if (text.trim().length === 0) {
           isolatedThinkingGapEvents++;
         } else {
-          const turn = ensureCurrentTurn(i, typeof ev.id === 'string' ? ev.id : null);
+          const turn = ensureTurnForAssistant(i, typeof ev.id === 'string' ? ev.id : null);
           turn.text = turn.text ? `${turn.text}\n${text}` : text;
         }
         continue;
       }
       if (ev.message_type === 'tool_call_message' && asRecord(ev.tool_call)) {
+        recognizedEvents++;
         const tc = ev.tool_call as Record<string, unknown>;
         const name = String(tc.name ?? '');
         if (name) {
-          const turn = ensureCurrentTurn(i, typeof ev.id === 'string' ? ev.id : null);
+          const turn = ensureTurnForAssistant(i, typeof ev.id === 'string' ? ev.id : null);
           const id = typeof tc.tool_call_id === 'string' && tc.tool_call_id ? tc.tool_call_id : `toolu_synth_${++syntheticToolSeq}`;
           recordToolUse(turn, id, name, parseJsonObjectSafe(tc.arguments), i, parentToolUseId);
         }
         continue;
       }
       if (ev.message_type === 'tool_return_message') {
+        recognizedEvents++;
         closeCurrentTurn();
         const toolUseId = typeof ev.tool_call_id === 'string' && ev.tool_call_id
           ? ev.tool_call_id
@@ -943,9 +1148,40 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         recordToolResult(toolUseId, body, String(ev.status ?? '') === 'error', false, i, parentToolUseId);
         continue;
       }
+      if (ev.message_type === 'usage_statistics') {
+        recognizedEvents++;
+        // Skip cumulative multi-step session totals (step_count > 1); only attach per-step usage.
+        const isCumulativeTotal = typeof ev.step_count === 'number' && ev.step_count > 1;
+        if (!isCumulativeTotal) {
+          const stepUsage = normalizeProviderUsage(ev.usage ?? ev);
+          if (stepUsage && stepUsage.context_tokens > 0 && turns.length > 0) {
+            const target = currentTurn ?? turns[turns.length - 1]!;
+            if (!target.usage || stepUsage.context_tokens >= target.usage.context_tokens) {
+              target.usage = stepUsage;
+            }
+          }
+        }
+        continue;
+      }
+    }
+
+    if (evType === 'usage_statistics') {
+      recognizedEvents++;
+      const isCumulativeTotal = typeof ev.step_count === 'number' && ev.step_count > 1;
+      if (!isCumulativeTotal) {
+        const stepUsage = normalizeProviderUsage(ev.usage ?? ev);
+        if (stepUsage && stepUsage.context_tokens > 0 && turns.length > 0) {
+          const target = currentTurn ?? turns[turns.length - 1]!;
+          if (!target.usage || stepUsage.context_tokens >= target.usage.context_tokens) {
+            target.usage = stepUsage;
+          }
+        }
+      }
+      continue;
     }
 
     if (evType === 'result') {
+      recognizedEvents++;
       closeCurrentTurn();
       if (typeof ev.result === 'string' && ev.result.trim().length > 0) {
         resultEventText = ev.result;
@@ -959,7 +1195,9 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   return {
     session_id: sessionId,
     model,
+    token_counter: tokenCounterKind,
     events_total: events.length,
+    recognized_events: recognizedEvents,
     malformed_lines: malformed.length,
     malformed_line_numbers: malformed,
     skipped_subagent_events: skippedSubagentEvents,
@@ -970,7 +1208,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     turns,
     tool_uses: toolUses,
     tool_results: toolResults,
-    user_text_tokens_by_epoch: userTextTokensByEpoch,
+    user_text_events: userTextEvents,
     result_event_text: resultEventText,
     result_event_usage: resultEventUsage,
   };
@@ -988,6 +1226,8 @@ export interface PerTurnRcoSnapshot {
 }
 
 export interface ResidualContextOccupancyMetrics {
+  token_counter: TokenCounterKind;
+  rco_ratio_basis: 'cross_tokenizer_approx' | 'same_tokenizer_estimated';
   resident_tool_tokens: number;
   resident_gbrain_tool_tokens: number;
   resident_other_tool_tokens: number;
@@ -1008,6 +1248,21 @@ function roundRatio(n: number): number {
   return Math.round(n * 1_000_000) / 1_000_000;
 }
 
+function visibleAssistantTokens(turn: LogicalAssistantTurn, countTokens: TokenCounter): number {
+  let total = turn.text ? countTokens(turn.text) : 0;
+  for (const tu of turn.tool_uses) {
+    total += countTokens(tu.name) + countTokens(JSON.stringify(tu.input));
+  }
+  return total;
+}
+
+function isResidentAtTurn(tr: ParsedToolResult, epoch: number, turnIdx: number): boolean {
+  if (tr.compaction_epoch !== epoch) return false;
+  if (tr.delivered_after_turn_index > turnIdx) return false;
+  if (tr.evicted_after_turn_index !== null && tr.evicted_after_turn_index <= turnIdx) return false;
+  return true;
+}
+
 function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): ResidualContextOccupancyMetrics {
   let residentToolTokens = 0;
   let residentGbrainToolTokens = 0;
@@ -1026,14 +1281,14 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
   const totalDeliveredToolTokens = residentToolTokens + evictedToolTokens;
 
   const latestEpoch = parsed.compaction_events;
-  let estimatedContextTokens = parsed.user_text_tokens_by_epoch[latestEpoch] ?? 0;
-  estimatedContextTokens += residentToolTokens;
+  const latestEpochUserTokens = parsed.user_text_events
+    .filter(e => e.epoch === latestEpoch)
+    .reduce((acc, e) => acc + e.tokens, 0);
+
+  let estimatedContextTokens = latestEpochUserTokens + residentToolTokens;
   for (const turn of parsed.turns) {
     if (turn.compaction_epoch !== latestEpoch) continue;
-    if (turn.text) estimatedContextTokens += countTokens(turn.text);
-    for (const tu of turn.tool_uses) {
-      estimatedContextTokens += countTokens(tu.name) + countTokens(JSON.stringify(tu.input));
-    }
+    estimatedContextTokens += visibleAssistantTokens(turn, countTokens);
   }
 
   let lastSubstantiveTurnWithUsage: LogicalAssistantTurn | null = null;
@@ -1051,11 +1306,20 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
 
   if (lastSubstantiveTurnWithUsage?.usage) {
     const lastTurnIdx = lastSubstantiveTurnWithUsage.turn_index;
+    // Include visible non-thinking assistant completion tokens for the last turn
+    // (and any later turns lacking usage) plus trailing resident tool results,
+    // strictly excluding thinking/redacted_thinking blocks.
+    let postPromptTokens = visibleAssistantTokens(lastSubstantiveTurnWithUsage, countTokens);
+    for (const later of parsed.turns) {
+      if (later.compaction_epoch === latestEpoch && later.turn_index > lastTurnIdx) {
+        postPromptTokens += visibleAssistantTokens(later, countTokens);
+      }
+    }
     const trailingResidentTokens = parsed.tool_results
       .filter(tr => !tr.evicted && tr.delivered_after_turn_index >= lastTurnIdx)
       .reduce((acc, tr) => acc + tr.tokens, 0);
     turnEndContextTokens = Math.max(
-      lastSubstantiveTurnWithUsage.usage.context_tokens + trailingResidentTokens,
+      lastSubstantiveTurnWithUsage.usage.context_tokens + postPromptTokens + trailingResidentTokens,
       residentToolTokens,
     );
     contextTokensSource = 'provider_usage';
@@ -1067,18 +1331,12 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
     const entering = parsed.tool_results
       .filter(tr =>
         tr.compaction_epoch === epoch
-        && tr.eviction_reason !== 'explicit_flag'
-        && tr.eviction_reason !== 'cleared_stub'
-        && tr.delivered_after_turn_index < turn.turn_index,
+        && tr.delivered_after_turn_index < turn.turn_index
+        && (tr.evicted_after_turn_index === null || tr.evicted_after_turn_index >= turn.turn_index),
       )
       .reduce((acc, tr) => acc + tr.tokens, 0);
 
-    const endResults = parsed.tool_results.filter(tr =>
-      tr.compaction_epoch === epoch
-      && tr.eviction_reason !== 'explicit_flag'
-      && tr.eviction_reason !== 'cleared_stub'
-      && tr.delivered_after_turn_index <= turn.turn_index,
-    );
+    const endResults = parsed.tool_results.filter(tr => isResidentAtTurn(tr, epoch, turn.turn_index));
     const atEndTotal = endResults.reduce((acc, tr) => acc + tr.tokens, 0);
     const atEndGbrain = endResults
       .filter(tr => isGbrainToolCategory(tr.category))
@@ -1087,19 +1345,20 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
     const afterThisTurnTokens = endResults
       .filter(tr => tr.delivered_after_turn_index === turn.turn_index)
       .reduce((acc, tr) => acc + tr.tokens, 0);
+    const thisTurnVisibleOut = visibleAssistantTokens(turn, countTokens);
 
     let turnCtx: number;
     if (turn.usage && turn.usage.context_tokens > 0) {
-      turnCtx = Math.max(turn.usage.context_tokens + afterThisTurnTokens, atEndTotal);
+      turnCtx = Math.max(turn.usage.context_tokens + thisTurnVisibleOut + afterThisTurnTokens, atEndTotal);
     } else {
-      let structCtx = parsed.user_text_tokens_by_epoch[epoch] ?? 0;
+      // Sum only user prompts that had arrived at or before this turn (never future prompts).
+      let structCtx = parsed.user_text_events
+        .filter(e => e.epoch === epoch && e.before_turn_index <= turn.turn_index)
+        .reduce((acc, e) => acc + e.tokens, 0);
       structCtx += atEndTotal;
       for (const prev of parsed.turns) {
         if (prev.compaction_epoch !== epoch || prev.turn_index > turn.turn_index) continue;
-        if (prev.text) structCtx += countTokens(prev.text);
-        for (const tu of prev.tool_uses) {
-          structCtx += countTokens(tu.name) + countTokens(JSON.stringify(tu.input));
-        }
+        structCtx += visibleAssistantTokens(prev, countTokens);
       }
       turnCtx = Math.max(structCtx, atEndTotal);
     }
@@ -1118,6 +1377,8 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
   const gbrainRcoRatio = turnEndContextTokens > 0 ? roundRatio(Math.min(1, residentGbrainToolTokens / turnEndContextTokens)) : null;
 
   return {
+    token_counter: parsed.token_counter,
+    rco_ratio_basis: contextTokensSource === 'provider_usage' ? 'cross_tokenizer_approx' : 'same_tokenizer_estimated',
     resident_tool_tokens: residentToolTokens,
     resident_gbrain_tool_tokens: residentGbrainToolTokens,
     resident_other_tool_tokens: residentOtherToolTokens,
@@ -1187,11 +1448,14 @@ function computeExploreSufficiency(parsed: ParsedTranscript): ExploreSufficiency
     if (gbrainLookupsInTurn.length === 0) continue;
 
     if (turn.tool_uses.length > 1) {
-      ignoredSameTurnParallelCalls += turn.tool_uses.filter(tu => tu.category !== 'gbrain_lookup').length
-        + Math.max(0, gbrainLookupsInTurn.length - 1);
+      ignoredSameTurnParallelCalls += turn.tool_uses.length - 1;
     }
 
-    const nextTurn = tIdx + 1 < parsed.turns.length ? parsed.turns[tIdx + 1]! : null;
+    const candidateNext = tIdx + 1 < parsed.turns.length ? parsed.turns[tIdx + 1]! : null;
+    // Never cross a compaction boundary when classifying the reaction to a lookup.
+    const nextTurn = candidateNext && candidateNext.compaction_epoch === turn.compaction_epoch
+      ? candidateNext
+      : null;
 
     for (const lookup of gbrainLookupsInTurn) {
       const sameTurnParallelTools = turn.tool_uses
@@ -1352,7 +1616,7 @@ function tryExtractJsonFromText(text: string): unknown | undefined {
     try {
       return JSON.parse(trimmed);
     } catch {
-      // fall through to fenced/prefixed attempts
+      // fall through
     }
   }
   const fence = /```json\s*([\s\S]*?)```/i.exec(trimmed);
@@ -1652,29 +1916,43 @@ function buildAnswerSpanSet(finalAnswer: string, minSpanTokens: number): string[
 function extractFinalAnswer(
   parsed: ParsedTranscript,
   explicitFinalAnswer?: string,
-): { text: string; source: FinalAnswerSource } {
+): { text: string; source: FinalAnswerSource; submittedSources: string[] } {
   if (typeof explicitFinalAnswer === 'string') {
-    return { text: explicitFinalAnswer, source: 'explicit' };
+    return { text: explicitFinalAnswer, source: 'explicit', submittedSources: [] };
   }
   for (let i = parsed.tool_uses.length - 1; i >= 0; i--) {
     const tu = parsed.tool_uses[i]!;
-    if (tu.name.toLowerCase() === 'submit_answer') {
+    if (parseToolNamespace(tu.name).verb === 'submit_answer') {
+      const parts: string[] = [];
       const ans = tu.input.answer ?? tu.input.text ?? tu.input.response;
-      if (typeof ans === 'string' && ans.trim().length > 0) {
-        return { text: ans, source: 'submit_answer' };
+      if (typeof ans === 'string' && ans.trim().length > 0) parts.push(ans.trim());
+      const fields = asRecord(tu.input.fields);
+      if (fields) {
+        for (const [k, v] of Object.entries(fields)) {
+          if (typeof v === 'string' && v.trim().length > 0) parts.push(`${k}: ${v.trim()}`);
+        }
+      }
+      if (typeof tu.input.notes === 'string' && tu.input.notes.trim().length > 0) {
+        parts.push(tu.input.notes.trim());
+      }
+      const submittedSources = Array.isArray(tu.input.sources)
+        ? tu.input.sources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      if (parts.length > 0 || submittedSources.length > 0) {
+        return { text: parts.join('\n'), source: 'submit_answer', submittedSources };
       }
     }
   }
   if (parsed.result_event_text && parsed.result_event_text.trim().length > 0) {
-    return { text: parsed.result_event_text, source: 'result_event' };
+    return { text: parsed.result_event_text, source: 'result_event', submittedSources: [] };
   }
   for (let i = parsed.turns.length - 1; i >= 0; i--) {
     const t = parsed.turns[i]!;
     if (t.text.trim().length > 0) {
-      return { text: t.text, source: 'last_assistant_text' };
+      return { text: t.text, source: 'last_assistant_text', submittedSources: [] };
     }
   }
-  return { text: '', source: 'none' };
+  return { text: '', source: 'none', submittedSources: [] };
 }
 
 function computeAllocationEfficiency(
@@ -1686,10 +1964,10 @@ function computeAllocationEfficiency(
   } = {},
 ): AllocationEfficiencyMetrics {
   const minSpanTokens = Math.max(2, opts.minSpanTokens ?? 4);
-  const { text: finalAnswer, source: finalAnswerSource } = extractFinalAnswer(parsed, opts.finalAnswer);
+  const { text: finalAnswer, source: finalAnswerSource, submittedSources } = extractFinalAnswer(parsed, opts.finalAnswer);
   const finalAnswerLower = finalAnswer.toLowerCase();
   const explicitSet = new Set(
-    (opts.explicitCitations ?? [])
+    [...(opts.explicitCitations ?? []), ...submittedSources]
       .flatMap(c => {
         const norm = normalizeUnitRef(c);
         return norm ? [norm, stripMdExt(norm)] : [];
@@ -1702,13 +1980,24 @@ function computeAllocationEfficiency(
   const answerContentTokens = new Set(tokenizeWords(finalAnswer).filter(w => !STOPWORDS.has(w) && w.length >= 4));
 
   const rawToolResponseBytes = parsed.tool_results.reduce((acc, tr) => acc + tr.bytes, 0);
+
+  // Pre-extract units so we can check how many tool results carry each card_index K.
+  const extractedByResult = parsed.tool_results.map(tr => ({ tr, extracted: extractDeliveredUnits(tr) }));
+  const cardIndexCounts = new Map<number, number>();
+  for (const { extracted } of extractedByResult) {
+    for (const u of extracted) {
+      if (u.card_index !== null) {
+        cardIndexCounts.set(u.card_index, (cardIndexCounts.get(u.card_index) ?? 0) + 1);
+      }
+    }
+  }
+
   const units: DeliveredUnitAudit[] = [];
   const firstUnitKeyByFingerprint = new Map<string, string>();
 
   let unitSeq = 0;
-  for (const tr of parsed.tool_results) {
+  for (const { tr, extracted } of extractedByResult) {
     const isGbrain = isGbrainToolCategory(tr.category);
-    const extracted = extractDeliveredUnits(tr);
 
     for (const u of extracted) {
       unitSeq++;
@@ -1743,12 +2032,14 @@ function computeAllocationEfficiency(
           matchedEvidence = u.title;
         }
 
+        // Scoped [K] citation match: require unique card index K with >=1 shared content token,
+        // or (when multiple tool results have a card #K) >=2 distinct shared content tokens.
         if (matchKind === 'none' && u.card_index !== null && answerBracketIndices.has(u.card_index)) {
-          const unitTokens = tokenizeWords(u.body);
-          const sharedTerm = unitTokens.find(w => answerContentTokens.has(w));
-          if (sharedTerm) {
+          const uniqueShared = [...new Set(tokenizeWords(u.body).filter(w => answerContentTokens.has(w)))];
+          const minRequired = (cardIndexCounts.get(u.card_index) ?? 0) <= 1 ? 1 : 2;
+          if (uniqueShared.length >= minRequired) {
             matchKind = 'citation';
-            matchedEvidence = `[${u.card_index}]:${sharedTerm}`;
+            matchedEvidence = `[${u.card_index}]:${uniqueShared.slice(0, 2).join(',')}`;
           }
         }
 
@@ -1839,6 +2130,8 @@ export interface TranscriptContextMetrics {
   transcript_id: string | null;
   session_id: string | null;
   model: string | null;
+  token_counter: TokenCounterKind;
+  recognized_events: number;
   turns_count: number;
   tool_calls_count: number;
   tool_results_count: number;
@@ -1870,6 +2163,8 @@ export function computeTranscriptContextMetrics(
     transcript_id: opts.transcriptId ?? parsed.session_id,
     session_id: parsed.session_id,
     model: parsed.model,
+    token_counter: parsed.token_counter,
+    recognized_events: parsed.recognized_events,
     turns_count: parsed.turns.length,
     tool_calls_count: parsed.tool_uses.length,
     tool_results_count: parsed.tool_results.length,
@@ -1895,6 +2190,9 @@ export interface NumericSummary {
 export interface AggregateTranscriptContextMetrics {
   schema: typeof TRANSCRIPT_CONTEXT_AGGREGATE_SCHEMA;
   transcripts_count: number;
+  token_counters: TokenCounterKind[];
+  total_malformed_lines: number;
+  empty_transcripts_count: number;
   rco: {
     resident_tool_tokens: NumericSummary;
     resident_gbrain_tool_tokens: NumericSummary;
@@ -1955,6 +2253,9 @@ export function aggregateTranscriptContextMetrics(
   const residentTokens = sorted.map(r => r.rco.resident_tool_tokens);
   const residentGbrainTokens = sorted.map(r => r.rco.resident_gbrain_tool_tokens);
   const rcoRatios = sorted.map(r => r.rco.rco_ratio).filter((v): v is number => v !== null);
+  const tokenCounters = [...new Set(sorted.map(r => r.token_counter))].sort() as TokenCounterKind[];
+  const totalMalformedLines = sorted.reduce((acc, r) => acc + r.malformed_lines, 0);
+  const emptyTranscriptsCount = sorted.filter(r => r.recognized_events === 0).length;
 
   const counts: Record<ExploreReaction, number> = {
     answered_or_moved_on: 0,
@@ -1999,6 +2300,9 @@ export function aggregateTranscriptContextMetrics(
   return {
     schema: TRANSCRIPT_CONTEXT_AGGREGATE_SCHEMA,
     transcripts_count: sorted.length,
+    token_counters: tokenCounters,
+    total_malformed_lines: totalMalformedLines,
+    empty_transcripts_count: emptyTranscriptsCount,
     rco: {
       resident_tool_tokens: summarizeNumbers(residentTokens, 2),
       resident_gbrain_tool_tokens: summarizeNumbers(residentGbrainTokens, 2),
@@ -2075,7 +2379,7 @@ export function formatTranscriptContextMetricsMarkdown(
       '',
       '| Metric | Value | Detail |',
       '|---|---:|---|',
-      `| Residual Context Occupancy (RCO) | ${fmtInt(r.rco.resident_tool_tokens)} tok (${fmtPct(r.rco.rco_ratio)}) | gbrain: ${fmtInt(r.rco.resident_gbrain_tool_tokens)} tok, other: ${fmtInt(r.rco.resident_other_tool_tokens)} tok, evicted: ${fmtInt(r.rco.evicted_tool_tokens)} tok, ctx: ${fmtInt(r.rco.turn_end_context_tokens)} tok (${r.rco.context_tokens_source}), thinking gaps isolated: ${r.rco.isolated_thinking_gap_events} |`,
+      `| Residual Context Occupancy (RCO) | ${fmtInt(r.rco.resident_tool_tokens)} tok (${fmtPct(r.rco.rco_ratio)}) | gbrain: ${fmtInt(r.rco.resident_gbrain_tool_tokens)} tok, other: ${fmtInt(r.rco.resident_other_tool_tokens)} tok, evicted: ${fmtInt(r.rco.evicted_tool_tokens)} tok, ctx: ${fmtInt(r.rco.turn_end_context_tokens)} tok (${r.rco.context_tokens_source}, counter=${r.rco.token_counter}), thinking gaps isolated: ${r.rco.isolated_thinking_gap_events} |`,
       `| Explore Sufficiency | ${fmtPct(r.explore_sufficiency.sufficiency_rate)} | ${r.explore_sufficiency.counts.answered_or_moved_on} answered/moved on, ${r.explore_sufficiency.counts.queried_again} queried again, ${r.explore_sufficiency.counts.read_file_or_grep} read/grep (${r.explore_sufficiency.resolved_lookups}/${r.explore_sufficiency.total_gbrain_lookups} resolved; ${r.explore_sufficiency.ignored_same_turn_parallel_calls} same-turn parallel ignored) |`,
       `| Allocation Efficiency | ${fmtPct(r.allocation_efficiency.allocation_efficiency)} | ${fmtInt(r.allocation_efficiency.used_bytes)} / ${fmtInt(r.allocation_efficiency.total_delivered_bytes)} B used (${r.allocation_efficiency.units_used}/${r.allocation_efficiency.units_total} units; unique: ${fmtPct(r.allocation_efficiency.unique_allocation_efficiency)}; duplicate: ${fmtInt(r.allocation_efficiency.duplicate_delivered_bytes)} B) |`,
     ];
@@ -2088,7 +2392,7 @@ export function formatTranscriptContextMetricsMarkdown(
     '',
     '| Metric | Aggregate | Detail |',
     '|---|---:|---|',
-    `| Residual Context Occupancy (RCO) | mean ${fmtInt(agg.rco.resident_tool_tokens.mean)} tok / median ${fmtInt(agg.rco.resident_tool_tokens.median)} tok | p95 ${fmtInt(agg.rco.resident_tool_tokens.p95)} tok, mean ratio ${fmtPct(agg.rco.rco_ratio.mean)}, thinking gaps isolated: ${agg.rco.total_isolated_thinking_gap_events} |`,
+    `| Residual Context Occupancy (RCO) | mean ${fmtInt(agg.rco.resident_tool_tokens.mean)} tok / median ${fmtInt(agg.rco.resident_tool_tokens.median)} tok | p95 ${fmtInt(agg.rco.resident_tool_tokens.p95)} tok, mean ratio ${fmtPct(agg.rco.rco_ratio.mean)}, counter=${agg.token_counters.join(',') || 'none'}, thinking gaps isolated: ${agg.rco.total_isolated_thinking_gap_events} |`,
     `| Explore Sufficiency | ${fmtPct(agg.explore_sufficiency.pooled_sufficiency_rate)} pooled | ${agg.explore_sufficiency.counts.answered_or_moved_on} answered/moved on, ${agg.explore_sufficiency.counts.queried_again} queried again, ${agg.explore_sufficiency.counts.read_file_or_grep} read/grep (macro ${fmtPct(agg.explore_sufficiency.macro_sufficiency_rate)}, ${agg.explore_sufficiency.total_ignored_same_turn_parallel_calls} same-turn parallel ignored) |`,
     `| Allocation Efficiency | ${fmtPct(agg.allocation_efficiency.pooled_allocation_efficiency)} pooled | ${fmtInt(agg.allocation_efficiency.total_used_bytes)} / ${fmtInt(agg.allocation_efficiency.total_delivered_bytes)} B used (unique ${fmtPct(agg.allocation_efficiency.pooled_unique_allocation_efficiency)}, macro ${fmtPct(agg.allocation_efficiency.macro_allocation_efficiency)}) |`,
   ];
@@ -2132,19 +2436,33 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   const inputPath = argValue(argv, '--input');
   if (!inputPath || !existsSync(inputPath)) {
-    console.error('usage: bun eval/runner/transcript-context-metrics.ts --input <file.jsonl|dir> [--format markdown|json|both]');
+    console.error('usage: bun eval/runner/transcript-context-metrics.ts --input <file.jsonl|dir> [--format markdown|json|both] [--strict]');
     process.exit(2);
   }
   const format = argValue(argv, '--format') ?? 'markdown';
+  const strict = argv.includes('--strict');
   const files = collectInputFiles(inputPath);
   if (files.length === 0) {
     console.error(`[transcript-context-metrics] no transcript files found at ${inputPath}`);
     process.exit(2);
   }
 
-  const reports = files.map(f =>
-    computeTranscriptContextMetrics(readFileSync(f, 'utf8'), { transcriptId: basename(f) }),
-  );
+  let reports: TranscriptContextMetrics[];
+  try {
+    reports = files.map(f =>
+      computeTranscriptContextMetrics(readFileSync(f, 'utf8'), { transcriptId: basename(f), strict }),
+    );
+  } catch (err) {
+    console.error(`[transcript-context-metrics] parse error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const emptyFiles = reports.filter(r => r.recognized_events === 0).map(r => r.transcript_id ?? 'unknown');
+  if (emptyFiles.length > 0) {
+    console.error(`[transcript-context-metrics] zero recognized events in: ${emptyFiles.join(', ')}`);
+    process.exit(1);
+  }
+
   const output = reports.length === 1 && statSync(inputPath).isFile()
     ? reports[0]!
     : aggregateTranscriptContextMetrics(reports);

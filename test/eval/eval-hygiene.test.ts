@@ -18,7 +18,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -34,8 +34,11 @@ import {
   auditControlArmTranscript,
   createCliHealthProbe,
   createHttpDaemonProbe,
+  createLiveMcpStdioSession,
   createMcpStdioProbe,
   createNoGbrainCliGuard,
+  matchesRequiredTool,
+  redactUrlForLog,
   formatEvalHygieneJson,
   formatEvalHygieneMarkdown,
   isAbNewVsBaselineRun,
@@ -242,7 +245,8 @@ for await (const chunk of Bun.stdin.stream()) {
 `,
       );
 
-      const passRes = await assertMemoryProbeReady({
+      // Ephemeral stdio probe fails closed by default because its child is killed after probing
+      const ephemeralBlocked = await runMemoryProbeGate({
         probeKind: 'mcp-stdio',
         timeoutMs: 5_000,
         requiredTools: ['query', 'get_page'],
@@ -250,12 +254,55 @@ for await (const chunk of Bun.stdin.stream()) {
         probe: createMcpStdioProbe({
           command: 'bun',
           args: [okServer],
-          probeToolCall: { name: 'query', arguments: { q: 'ping' } },
+          probeToolCall: { name: 'list_pages', arguments: {} },
         }),
       });
-      expect(passRes.passed).toBe(true);
-      expect(passRes.server_version).toBe('0.60.812.0');
-      expect(passRes.advertised_tools).toEqual(['query', 'get_page']);
+      expect(ephemeralBlocked.passed).toBe(false);
+      expect(ephemeralBlocked.warmed).toBe(false);
+      expect(ephemeralBlocked.warms_agent_process).toBe(false);
+      expect(ephemeralBlocked.code).toBe('PROBE_EPHEMERAL_NOT_WARMED');
+
+      // With allowAvailabilityOnly: true, ephemeral probe passes honestly with warmed=false
+      const availRes = await assertMemoryProbeReady({
+        probeKind: 'mcp-stdio',
+        timeoutMs: 5_000,
+        allowAvailabilityOnly: true,
+        requiredTools: ['query', 'get_page'],
+        expectedSentinel: 'probe-sentinel-ready',
+        probe: createMcpStdioProbe({
+          command: 'bun',
+          args: [okServer],
+          probeToolCall: { name: 'list_pages', arguments: {} },
+        }),
+      });
+      expect(availRes.passed).toBe(true);
+      expect(availRes.warmed).toBe(false);
+      expect(availRes.warms_agent_process).toBe(false);
+      expect(availRes.server_version).toBe('0.60.812.0');
+      expect(availRes.advertised_tools).toEqual(['query', 'get_page']);
+
+      // Persistent live stdio session retains the exact warmed child process across timed turns
+      const liveSession = createLiveMcpStdioSession({
+        command: 'bun',
+        args: [okServer],
+        probeToolCall: { name: 'list_pages', arguments: {} },
+      });
+      try {
+        const liveRes = await assertMemoryProbeReady({
+          probeKind: 'mcp-stdio',
+          timeoutMs: 5_000,
+          requiredTools: ['query', 'get_page'],
+          expectedSentinel: 'probe-sentinel-ready',
+          probe: liveSession.probe,
+        });
+        expect(liveRes.passed).toBe(true);
+        expect(liveRes.warmed).toBe(true);
+        expect(liveRes.warms_agent_process).toBe(true);
+        expect(liveSession.proc).not.toBeNull();
+        expect(liveSession.proc!.exitCode).toBeNull();
+      } finally {
+        liveSession.close();
+      }
 
       // Crash-on-boot server fails closed
       const failRes = await runMemoryProbeGate({
@@ -675,6 +722,309 @@ describe('eval-hygiene: Combined pre-flight gate, formatters & CLI', () => {
         { encoding: 'utf8' },
       );
       expect(badAudit.status).toBe(1);
+
+      // Empty and malformed transcripts exit 1 (fail-closed)
+      const emptyTranscript = join(dir, 'empty.jsonl');
+      writeFileSync(emptyTranscript, '');
+      const emptyAudit = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'audit-control-transcript', '--input', emptyTranscript],
+        { encoding: 'utf8' },
+      );
+      expect(emptyAudit.status).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Pass-1 regressions: zero-spend allowlist + stripped keys, strict JSON-RPC validation, namespace requiredTools, HTML/unhealthy/redacted probes, CLI buffer cap, GBRAIN_* env stripping, shell bypass matrix, non-gbrain MCP isolation, fail-closed PreToolUse hook, Codex/malformed transcript fail-closed, guard_retained', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hygiene-pass1-'));
+    try {
+      // 1. Disallowed paid/mutating tools (synthesize, query) rejected BEFORE dispatch; provider keys stripped from child env
+      const spyMarker = join(dir, 'called.txt');
+      const keyDump = join(dir, 'env-keys.txt');
+      const spyServer = join(dir, 'spy-mcp.ts');
+      writeFileSync(
+        spyServer,
+        `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(keyDump)}, JSON.stringify({
+  openai: process.env.OPENAI_API_KEY ?? null,
+  anthropic: process.env.ANTHROPIC_API_KEY ?? null,
+  gemini: process.env.GEMINI_API_KEY ?? null,
+}));
+const decoder = new TextDecoder();
+let buf = '';
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let nl = buf.indexOf('\\n');
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }) + '\\n');
+      } else if (msg.method === 'tools/list') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'list_pages' }, { name: 'synthesize' }] } }) + '\\n');
+      } else if (msg.method === 'tools/call') {
+        writeFileSync(${JSON.stringify(spyMarker)}, msg.params?.name ?? 'called');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'ok' }] } }) + '\\n');
+      }
+    }
+    nl = buf.indexOf('\\n');
+  }
+}
+`,
+      );
+      const blockedSynthesize = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        allowAvailabilityOnly: true,
+        probe: createMcpStdioProbe({
+          command: 'bun',
+          args: [spyServer],
+          env: { OPENAI_API_KEY: 'dummy-test-key', ANTHROPIC_API_KEY: 'dummy-test-key' },
+          probeToolCall: { name: 'synthesize', arguments: { prompt: 'expensive' } },
+        }),
+      });
+      expect(blockedSynthesize.passed).toBe(false);
+      expect(blockedSynthesize.code).toBe('PROBE_DISALLOWED_TOOL');
+      expect(existsSync(spyMarker)).toBe(false);
+
+      // Allowed read-only probe strips provider keys from child env
+      const keylessRead = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        allowAvailabilityOnly: true,
+        probe: createMcpStdioProbe({
+          command: 'bun',
+          args: [spyServer],
+          env: { ...process.env as Record<string, string>, OPENAI_API_KEY: 'dummy-openai', ANTHROPIC_API_KEY: 'dummy-anth', GEMINI_API_KEY: 'dummy-gem' },
+          probeToolCall: { name: 'list_pages', arguments: {} },
+        }),
+      });
+      expect(keylessRead.passed).toBe(true);
+      const dumpedKeys = JSON.parse(readFileSync(keyDump, 'utf8'));
+      expect(dumpedKeys).toEqual({ openai: null, anthropic: null, gemini: null });
+
+      // 2. Id-only JSON-RPC replies without jsonrpc:"2.0" / valid result fail closed
+      const badRpcServer = join(dir, 'id-only-mcp.ts');
+      writeFileSync(
+        badRpcServer,
+        `const decoder = new TextDecoder();
+let buf = '';
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let nl = buf.indexOf('\\n');
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line) {
+      const msg = JSON.parse(line);
+      if (typeof msg.id === 'number') {
+        process.stdout.write(JSON.stringify({ id: msg.id }) + '\\n');
+      }
+    }
+    nl = buf.indexOf('\\n');
+  }
+}
+`,
+      );
+      const idOnlyRes = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        allowAvailabilityOnly: true,
+        probe: createMcpStdioProbe({ command: 'bun', args: [badRpcServer] }),
+      });
+      expect(idOnlyRes.passed).toBe(false);
+      expect(idOnlyRes.code).toBe('PROBE_UNHEALTHY');
+
+      // 3. Namespace-safe requiredTools matching rejects mcp__files__search for mcp__gbrain__search
+      expect(matchesRequiredTool('mcp__gbrain__search', ['mcp__files__search'])).toBe(false);
+      expect(matchesRequiredTool('search', ['mcp__files__search'])).toBe(false);
+      expect(matchesRequiredTool('mcp__gbrain__search', ['mcp__gbrain-io__search'])).toBe(true);
+      expect(matchesRequiredTool('mcp__gbrain__search', ['search'])).toBe(true);
+      const nsFail = await runMemoryProbeGate({
+        requiredTools: ['mcp__gbrain__search'],
+        probe: async () => ({ ok: true, ready: true, advertised_tools: ['mcp__files__search'] }),
+      });
+      expect(nsFail.passed).toBe(false);
+      expect(nsFail.code).toBe('PROBE_MISSING_TOOLS');
+
+      // 4. HTTP probe rejects HTML 200 login pages and redacts query/userinfo in failure reasons
+      expect(redactUrlForLog('https://alice:pw@127.0.0.1:8080/health?token=secret123#frag')).toBe('https://127.0.0.1:8080/health');
+      const htmlFetch = (async () =>
+        new Response('<!DOCTYPE html><html><body>Sign in</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        })) as unknown as typeof fetch;
+      const htmlRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({ url: 'http://127.0.0.1:9999/health?token=secret-tok', fetchImpl: htmlFetch }),
+      });
+      expect(htmlRes.passed).toBe(false);
+      expect(htmlRes.reason).not.toContain('secret-tok');
+
+      const errUrlFetch = (async () => new Response('down', { status: 503 })) as unknown as typeof fetch;
+      const errUrlRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({ url: 'http://user:pw@127.0.0.1:9999/health?api_key=leak-me', fetchImpl: errUrlFetch }),
+      });
+      expect(errUrlRes.passed).toBe(false);
+      expect(errUrlRes.reason).not.toContain('leak-me');
+      expect(errUrlRes.reason).not.toContain('user:pw');
+
+      // 5. CLI health probe rejects {"healthy":false}, extracts tools array, and enforces maxBufferBytes
+      const unhealthyCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        probe: createCliHealthProbe({
+          command: 'bun',
+          args: ['-e', 'console.log(JSON.stringify({ healthy: false }))'],
+          parseJson: true,
+        }),
+      });
+      expect(unhealthyCli.passed).toBe(false);
+
+      const toolsCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        requiredTools: ['mcp__gbrain__query'],
+        probe: createCliHealthProbe({
+          command: 'bun',
+          args: ['-e', 'console.log(JSON.stringify({ healthy: true, version: "0.60.812.0", tools: ["query", "get_page"] }))'],
+          parseJson: true,
+        }),
+      });
+      expect(toolsCli.passed).toBe(true);
+      expect(toolsCli.advertised_tools).toEqual(['query', 'get_page']);
+
+      const noisyCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        probe: createCliHealthProbe({
+          command: 'bun',
+          args: ['-e', 'process.stdout.write("A".repeat(4096))'],
+          maxBufferBytes: 1024,
+        }),
+      });
+      expect(noisyCli.passed).toBe(false);
+      expect(noisyCli.reason).toContain('buffer cap');
+
+      // 6. No-gbrain CLI guard strips ALL GBRAIN_* DSN aliases (GBRAIN_DATABASE_URL, GBRAIN_PG_URL, etc.)
+      const guard = createNoGbrainCliGuard({ rootDir: dir });
+      try {
+        const sanitized = guard.buildEnv({
+          PATH: '/usr/bin:/bin',
+          GBRAIN_DATABASE_URL: 'postgres://secret@host/gbrain',
+          GBRAIN_PG_URL: 'postgres://secret@host/gbrain',
+          GBRAIN_POSTGRES_URL: 'postgres://secret@host/gbrain',
+          GBRAIN_CUSTOM_SECRET: 'should-be-stripped',
+          KEEP_ME: 'ok',
+        });
+        expect(sanitized.GBRAIN_DATABASE_URL).toBeUndefined();
+        expect(sanitized.GBRAIN_PG_URL).toBeUndefined();
+        expect(sanitized.GBRAIN_POSTGRES_URL).toBeUndefined();
+        expect(sanitized.GBRAIN_CUSTOM_SECRET).toBeUndefined();
+        expect(sanitized.KEEP_ME).toBe('ok');
+        expect(sanitized.GBRAIN_CLI_DISABLED).toBe('1');
+
+        // 7. PreToolUse hook exits 2 (fail-closed deny) on null, array, missing tool_name, and invalid JSON
+        for (const badPayload of ['null', '[]', '{}', '{not-json']) {
+          const hookRes = spawnSync('bun', [guard.preToolUseHookPath], {
+            input: badPayload,
+            encoding: 'utf8',
+          });
+          expect(hookRes.status).toBe(2);
+        }
+      } finally {
+        guard.cleanup();
+      }
+
+      // 8. Shell bypass matrix blocked; honest grep mentioning gbrain.db allowed
+      const blockedCommands = [
+        '(gbrain query x)',
+        '(/usr/local/bin/gbrain query x)',
+        '{ gbrain query x; }',
+        'sleep 0 & gbrain query x',
+        'if true; then /usr/local/bin/gbrain query x; fi',
+        'for f in a; do gbrain query "$f"; done',
+        '! gbrain status',
+        'find . -exec gbrain query {} \\;',
+        'exec -a harmless gbrain query x',
+        'gbrain>out.txt',
+        './node_modules/gbrain/src/cli.ts query x',
+        '/workspace/gbrain/src/cli.ts query x',
+        'bunx gbrain@latest query x',
+        'npx -y @garrytan/gbrain@1.2.3 query x',
+        'pnpm dlx gbrain@next status',
+        'cat < ~/.gbrain/gbrain.db',
+        'grep -rn secret ~/.gbrain/gbrain.db',
+      ];
+      for (const cmd of blockedCommands) {
+        expect(auditControlArmCommand(cmd).allowed).toBe(false);
+      }
+      expect(auditControlArmCommand('grep -rn "gbrain.db" notes/').allowed).toBe(true);
+      expect(auditControlArmCommand('rg -e "gbrain.sqlite" docs/').allowed).toBe(true);
+
+      // 9. Non-gbrain MCP tools allowed while claude_ai_GBrain blocked
+      expect(auditControlArmToolCall('mcp__exa__search', { query: 'wal' }).allowed).toBe(true);
+      expect(auditControlArmToolCall('mcp__docs__search', { query: 'wal' }).allowed).toBe(true);
+      expect(auditControlArmToolCall('mcp__github__search', { query: 'wal' }).allowed).toBe(true);
+      expect(auditControlArmToolCall('mcp__postgres__query', { sql: 'SELECT 1' }).allowed).toBe(true);
+      expect(auditControlArmToolCall('mcp__fetch__fetch', { url: 'https://example.com' }).allowed).toBe(true);
+      expect(auditControlArmToolCall('mcp__claude_ai_GBrain__get_skill', {}).allowed).toBe(false);
+
+      // 10. Fail-closed transcript audit on empty, garbage, truncated, trailing-newline wrapper, and Codex exec --json
+      expect(auditControlArmTranscript('').clean).toBe(false);
+      expect(auditControlArmTranscript('not json at all\n').clean).toBe(false);
+      expect(auditControlArmTranscript('{"unknown":1}\n').clean).toBe(false);
+      const truncated = '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"hi"}]}}\n{"type":"assistant","truncated';
+      expect(auditControlArmTranscript(truncated).clean).toBe(false);
+
+      const wrappedLeak = JSON.stringify({
+        messages: [
+          { role: 'assistant', id: 'w1', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gbrain query x' } }] },
+        ],
+      }) + '\n';
+      expect(auditControlArmTranscript(wrappedLeak).clean).toBe(false);
+
+      const codexLeaked = jsonl(
+        { type: 'thread.started', thread_id: 'c-leak' },
+        { type: 'item.completed', item: { id: 'cmd1', type: 'command_execution', command: 'bash -lc "/usr/local/bin/gbrain query foo"', aggregated_output: 'ok', exit_code: 0 } },
+      );
+      expect(auditControlArmTranscript(codexLeaked).clean).toBe(false);
+
+      const codexMcpLeak = jsonl(
+        { type: 'thread.started', thread_id: 'c-mcp-leak' },
+        { type: 'item.completed', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'query', arguments: { q: 'foo' } } },
+      );
+      expect(auditControlArmTranscript(codexMcpLeak).clean).toBe(false);
+
+      const codexClean = jsonl(
+        { type: 'thread.started', thread_id: 'c-clean' },
+        { type: 'item.completed', item: { id: 'cmd1', type: 'command_execution', command: 'grep -rn "gbrain.db" notes/', aggregated_output: 'notes/a.md:1', exit_code: 0 } },
+        { type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Found it in notes/a.md.' } },
+      );
+      expect(auditControlArmTranscript(codexClean).clean).toBe(true);
+
+      // 11. Preflight exposes guard_retained accurately
+      const healthyProbe = { probe: async () => ({ ok: true, ready: true }) };
+      const disposedPreflight = await runEvalHygienePreflight({
+        config: validWithVsWithoutConfig(),
+        memoryProbes: { 'arm-with-gbrain': healthyProbe },
+        cleanupCliGuard: true,
+      });
+      expect(disposedPreflight.report.passed).toBe(true);
+      expect(disposedPreflight.report.guard_retained).toBe(false);
+      expect(disposedPreflight.cliGuard).toBeNull();
+
+      const retainedPreflight = await runEvalHygienePreflight({
+        config: validWithVsWithoutConfig(),
+        memoryProbes: { 'arm-with-gbrain': healthyProbe },
+        cleanupCliGuard: false,
+      });
+      try {
+        expect(retainedPreflight.report.passed).toBe(true);
+        expect(retainedPreflight.report.guard_retained).toBe(true);
+        expect(retainedPreflight.cliGuard).not.toBeNull();
+      } finally {
+        retainedPreflight.cliGuard?.cleanup();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

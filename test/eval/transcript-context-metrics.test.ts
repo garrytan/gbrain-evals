@@ -109,11 +109,13 @@ describe('transcript-context-metrics: Residual Context Occupancy (RCO)', () => {
     expect(report.rco.resident_gbrain_tool_tokens).toBe(expectedGbrainTok);
     expect(report.rco.resident_other_tool_tokens).toBe(expectedReadTok);
     expect(report.rco.resident_tool_tokens).toBe(expectedTotalTok);
+    const finalTextTok = fixedCounter('Ada Lin (people/ada-lin) owns the WAL migration, and MAX_RETRIES is 4 in src/retry.ts.');
+    const expectedTurnEndCtx = 1000 + finalTextTok;
     expect(report.rco.evicted_tool_tokens).toBe(0);
-    expect(report.rco.turn_end_context_tokens).toBe(1000);
+    expect(report.rco.turn_end_context_tokens).toBe(expectedTurnEndCtx);
     expect(report.rco.context_tokens_source).toBe('provider_usage');
-    expect(report.rco.rco_ratio).toBeCloseTo(expectedTotalTok / 1000, 5);
-    expect(report.rco.gbrain_rco_ratio).toBeCloseTo(expectedGbrainTok / 1000, 5);
+    expect(report.rco.rco_ratio).toBeCloseTo(expectedTotalTok / expectedTurnEndCtx, 5);
+    expect(report.rco.gbrain_rco_ratio).toBeCloseTo(expectedGbrainTok / expectedTurnEndCtx, 5);
     expect(report.rco.per_turn).toHaveLength(3);
     expect(report.rco.per_turn[0]!.resident_tool_tokens_entering).toBe(0);
     expect(report.rco.per_turn[0]!.resident_tool_tokens_at_turn_end).toBe(expectedGbrainTok);
@@ -213,8 +215,9 @@ describe('transcript-context-metrics: Residual Context Occupancy (RCO)', () => {
     expect(report.rco.resident_gbrain_tool_tokens).toBe(expectedToolTokens);
     expect(report.rco.isolated_thinking_gap_events).toBe(5);
     expect(report.rco.isolated_thinking_tokens).toBeGreaterThanOrEqual(6000);
-    // Turn-end context uses msg_2's real 600 context tokens, never clobbered by trailing 0-usage gap
-    expect(report.rco.turn_end_context_tokens).toBe(600);
+    // Turn-end context uses msg_2's real 600 prompt tokens + visible completion tokens, never clobbered by trailing 0-usage gap or redacted thinking
+    const visibleFinalTok = fixedCounter('Aurora (projects/aurora) launches on 2026-09-15.');
+    expect(report.rco.turn_end_context_tokens).toBe(600 + visibleFinalTok);
     expect(report.rco.context_tokens_source).toBe('provider_usage');
     // Thinking gap did NOT swallow the answer
     expect(report.allocation_efficiency.final_answer_source).toBe('last_assistant_text');
@@ -713,8 +716,160 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
       const parsed = JSON.parse(res.stdout);
       expect(parsed.schema).toBe(TRANSCRIPT_CONTEXT_METRICS_SCHEMA);
       expect(parsed.explore_sufficiency.sufficiency_rate).toBe(1);
+
+      // CLI exits non-zero on unrecognized/empty transcript input
+      const emptyFile = join(dir, 'empty.jsonl');
+      writeFileSync(emptyFile, '{"foo":"bar"}\n');
+      const emptyRes = spawnSync('bun', ['eval/runner/transcript-context-metrics.ts', '--input', emptyFile], {
+        encoding: 'utf8',
+      });
+      expect(emptyRes.status).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('Pass-1 regressions: non-gbrain MCP isolation, message-id grouping, JSON wrappers, Codex, submit_answer.sources, usage_statistics, clear preservation, historical RCO, compaction boundary, [K] precision', () => {
+    // 1. Non-gbrain MCP tools must NOT be classified as gbrain; claude_ai_GBrain MUST be
+    expect(classifyToolCall('mcp__exa__search', {})).toBe('other');
+    expect(classifyToolCall('mcp__docs__search', {})).toBe('other');
+    expect(classifyToolCall('mcp__fetch__fetch', {})).toBe('other');
+    expect(classifyToolCall('mcp__postgres__query', {})).toBe('other');
+    expect(classifyToolCall('mcp__notes__remember', {})).toBe('other');
+    expect(classifyToolCall('mcp__claude_ai_GBrain__get_skill', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__files__read_file', {})).toBe('read_file_or_grep');
+
+    // 2. Interleaved tool_result between split frames of the same assistant message.id stays one turn
+    const interleavedLog = jsonl(
+      { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_a', name: 'mcp__gbrain__query', input: { q: 'a' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_a', content: '{"results":[{"slug":"doc/a","content":"Alpha"}]}' }] } },
+      { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_b', name: 'Read', input: { file_path: 'a.ts' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_b', content: 'export const a = 1;' }] } },
+      { type: 'assistant', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Done with doc/a.' }], usage: { input_tokens: 200, output_tokens: 10 } } },
+    );
+    const interleaved = computeTranscriptContextMetrics(interleavedLog, { tokenCounter: fixedCounter });
+    expect(interleaved.turns_count).toBe(2);
+    expect(interleaved.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(interleaved.explore_sufficiency.counts.read_file_or_grep).toBe(0);
+    expect(interleaved.explore_sufficiency.ignored_same_turn_parallel_calls).toBe(1);
+
+    // 3. Compact trailing-newline and pretty-printed { messages: [...] } JSON wrappers decode cleanly
+    const wrapperObj = {
+      messages: [
+        { role: 'user', content: 'Who owns WAL?' },
+        { role: 'assistant', id: 'w1', content: [{ type: 'tool_use', id: 'wt1', name: 'mcp__gbrain__get_page', input: { slug: 'people/ada' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'wt1', content: '{"slug":"people/ada","content":"Ada owns WAL."}' }] },
+        { role: 'assistant', id: 'w2', content: [{ type: 'text', text: 'Ada owns WAL (people/ada).' }] },
+      ],
+    };
+    const compactWithNewline = computeTranscriptContextMetrics(`${JSON.stringify(wrapperObj)}\n`, { tokenCounter: fixedCounter });
+    const prettyPrinted = computeTranscriptContextMetrics(JSON.stringify(wrapperObj, null, 2), { tokenCounter: fixedCounter });
+    expect(compactWithNewline.turns_count).toBe(2);
+    expect(prettyPrinted.turns_count).toBe(2);
+    expect(compactWithNewline.explore_sufficiency.sufficiency_rate).toBe(1);
+    expect(prettyPrinted.allocation_efficiency.allocation_efficiency).toBe(1);
+
+    // 4. Token counter provenance and RCO ratio basis
+    expect(compactWithNewline.token_counter).toBe('custom');
+    expect(compactWithNewline.rco.rco_ratio_basis).toBe('same_tokenizer_estimated');
+    expect(interleaved.rco.rco_ratio_basis).toBe('cross_tokenizer_approx');
+
+    // 5. Later [tool result cleared] preserves original bytes for Allocation Efficiency and pre-clear RCO
+    const bigPayload = JSON.stringify({ slug: 'docs/wal', content: 'WAL checkpoint interval is 30 seconds. ' + 'x'.repeat(900) });
+    const clearedLog = jsonl(
+      { type: 'assistant', message: { id: 'c1', role: 'assistant', content: [{ type: 'tool_use', id: 'ct1', name: 'mcp__gbrain__get_page', input: { slug: 'docs/wal' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ct1', content: bigPayload }] } },
+      { type: 'assistant', message: { id: 'c2', role: 'assistant', content: [{ type: 'text', text: 'Checked docs/wal.' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ct1', content: '[tool result cleared]' }] } },
+      { type: 'assistant', message: { id: 'c3', role: 'assistant', content: [{ type: 'text', text: 'WAL interval from docs/wal is 30 seconds.' }] } },
+    );
+    const clearedReport = computeTranscriptContextMetrics(clearedLog, { tokenCounter: fixedCounter });
+    expect(clearedReport.allocation_efficiency.total_delivered_bytes).toBeGreaterThan(900);
+    expect(clearedReport.allocation_efficiency.used_bytes).toBeGreaterThan(900);
+    expect(clearedReport.rco.resident_tool_tokens).toBe(0);
+    expect(clearedReport.rco.evicted_tool_tokens).toBe(fixedCounter(bigPayload));
+    expect(clearedReport.rco.per_turn[0]!.resident_tool_tokens_at_turn_end).toBe(fixedCounter(bigPayload));
+    expect(clearedReport.rco.per_turn[2]!.resident_tool_tokens_at_turn_end).toBe(0);
+
+    // 6. submit_answer.sources and structured fields ground Allocation Efficiency
+    const submitSourcesLog = jsonl(
+      { type: 'assistant', message: { id: 's1', role: 'assistant', content: [{ type: 'tool_use', id: 'st1', name: 'mcp__gbrain__get_page', input: { slug: 'staff/lead' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'st1', content: '{"slug":"staff/lead","content":"Lead engineer profile."}' }] } },
+      { type: 'assistant', message: { id: 's2', role: 'assistant', content: [{ type: 'tool_use', id: 'st2', name: 'submit_answer', input: { answer: 'Ada', fields: { team: 'Core' }, sources: ['staff/lead'] } }] } },
+    );
+    const submitRes = computeTranscriptContextMetrics(submitSourcesLog, { tokenCounter: fixedCounter });
+    expect(submitRes.allocation_efficiency.final_answer_source).toBe('submit_answer');
+    expect(submitRes.allocation_efficiency.allocation_efficiency).toBe(1);
+
+    // 7. Agent-runtime per-step usage_statistics attaches provider usage while skipping cumulative multi-step totals
+    const runtimeUsageLog = jsonl(
+      { type: 'message', message_type: 'tool_call_message', id: 'r1', tool_call: { tool_call_id: 'rt1', name: 'mcp__gbrain__get_page', arguments: '{"slug":"kb/x"}' } },
+      { type: 'message', message_type: 'tool_return_message', tool_call_id: 'rt1', tool_return: '{"slug":"kb/x","content":"Fact X."}' },
+      { type: 'message', message_type: 'assistant_message', id: 'r2', content: 'Answer from kb/x.' },
+      { type: 'message', message_type: 'usage_statistics', prompt_tokens: 450, completion_tokens: 12, step_count: 1 },
+      { type: 'message', message_type: 'usage_statistics', prompt_tokens: 99999, completion_tokens: 500, step_count: 4 },
+    );
+    const runtimeUsage = computeTranscriptContextMetrics(runtimeUsageLog, { tokenCounter: fixedCounter });
+    expect(runtimeUsage.rco.context_tokens_source).toBe('provider_usage');
+    expect(runtimeUsage.rco.turn_end_context_tokens).toBe(450 + fixedCounter('Answer from kb/x.'));
+
+    // 8. Historical per-turn RCO is invariant to future user prompts
+    const baseTurns = [
+      { type: 'user', message: { role: 'user', content: 'Short question.' } },
+      { type: 'assistant', message: { id: 'h1', role: 'assistant', content: [{ type: 'tool_use', id: 'ht1', name: 'mcp__gbrain__get_page', input: { slug: 'p/1' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ht1', content: '{"slug":"p/1","content":"Payload one."}' }] } },
+    ];
+    const withoutFuture = computeTranscriptContextMetrics(jsonl(...baseTurns), { tokenCounter: fixedCounter });
+    const withFuture = computeTranscriptContextMetrics(
+      jsonl(
+        ...baseTurns,
+        { type: 'user', message: { role: 'user', content: 'Huge later follow-up prompt '.repeat(200) } },
+        { type: 'assistant', message: { id: 'h2', role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } },
+      ),
+      { tokenCounter: fixedCounter },
+    );
+    expect(withFuture.rco.per_turn[0]!.rco_ratio).toBe(withoutFuture.rco.per_turn[0]!.rco_ratio);
+
+    // 9. Turn-end context accounts for visible completion length (long answer > short answer at same prompt_tokens)
+    const shortAns = computeTranscriptContextMetrics(
+      jsonl({ type: 'assistant', message: { id: 'v1', role: 'assistant', content: [{ type: 'text', text: 'Yes.' }], usage: { input_tokens: 500, output_tokens: 2 } } }),
+      { tokenCounter: fixedCounter },
+    );
+    const longAns = computeTranscriptContextMetrics(
+      jsonl({ type: 'assistant', message: { id: 'v2', role: 'assistant', content: [{ type: 'text', text: 'Detailed explanation '.repeat(80) }], usage: { input_tokens: 500, output_tokens: 400 } } }),
+      { tokenCounter: fixedCounter },
+    );
+    expect(longAns.rco.turn_end_context_tokens).toBeGreaterThan(shortAns.rco.turn_end_context_tokens);
+
+    // 10. Explore Sufficiency never crosses compaction boundary; [1] does not overcount unrelated multi-result card #1
+    const compactedLog = jsonl(
+      { type: 'assistant', message: { id: 'k1', role: 'assistant', content: [{ type: 'tool_use', id: 'kt1', name: 'mcp__gbrain__query', input: { q: 'x' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'kt1', content: '{"results":[{"slug":"a/1","content":"system config data"}]}' }] } },
+      { type: 'system', subtype: 'compact_boundary' },
+      { type: 'assistant', message: { id: 'k2', role: 'assistant', content: [{ type: 'tool_use', id: 'kt2', name: 'mcp__gbrain__query', input: { q: 'y' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'kt2', content: '{"results":[{"slug":"b/1","content":"system nebula orbital telemetry"}]}' }] } },
+      { type: 'assistant', message: { id: 'k3', role: 'assistant', content: [{ type: 'text', text: 'Per [1], the nebula orbital telemetry is nominal.' }] } },
+    );
+    const compacted = computeTranscriptContextMetrics(compactedLog, { tokenCounter: fixedCounter });
+    expect(compacted.explore_sufficiency.counts.unresolved).toBe(1);
+    expect(compacted.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(compacted.explore_sufficiency.counts.queried_again).toBe(0);
+    const usedIds = compacted.allocation_efficiency.units.filter(u => u.used).map(u => u.unit_id);
+    expect(usedIds).toEqual(['b/1']);
+
+    // 11. Codex exec --json dialect parses command_execution, mcp_tool_call, reasoning, agent_message, turn.completed
+    const codexLog = jsonl(
+      { type: 'thread.started', thread_id: 'codex-thr-1' },
+      { type: 'item.completed', item: { type: 'reasoning', text: 'Need to look up architecture.' } },
+      { type: 'item.completed', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'arch/core' }, result: { content: [{ type: 'text', text: '{"slug":"arch/core","content":"Core uses WAL."}' }] } } },
+      { type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Architecture in arch/core uses WAL.' } },
+      { type: 'turn.completed', usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 20 } },
+    );
+    const codexRes = computeTranscriptContextMetrics(codexLog, { tokenCounter: fixedCounter });
+    expect(codexRes.session_id).toBe('codex-thr-1');
+    expect(codexRes.rco.isolated_thinking_gap_events).toBe(1);
+    expect(codexRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(codexRes.allocation_efficiency.allocation_efficiency).toBe(1);
+    expect(codexRes.rco.context_tokens_source).toBe('provider_usage');
   });
 });
