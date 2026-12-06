@@ -6,15 +6,17 @@
  * a local loopback stub upstream with dummy tokens.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BLOCKED_FIXTURE_NAME_DIGESTS,
+  COMMITTED_DATASET_SHA256,
   DatasetValidationError,
   EXPECTED_COUNTS,
   EXPLICIT_NEGATION_CUE_RE,
   IMPLICIT_FORBIDDEN_NEGATION_RE,
+  NEUTRAL_YES_NO_QUERY_RE,
   computeDatasetSha256,
   extractCorpusDocuments,
   extractPairwiseQueries,
@@ -26,8 +28,10 @@ import {
   type NegationPairsDataset,
   type PairwiseQuery,
 } from '../../eval/benchmarks/negation-pairs/loader.ts';
-import { BudgetRun, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, initLedger } from '../../eval/runner/budget-ledger.ts';
 import {
+  DEFAULT_KEYLESS_OUTPUT_DIR,
+  DEFAULT_OUTPUT_DIR,
   DEFAULT_RERANKER_MODEL,
   DOOBIDOO_PROPOSED_BAND,
   EMBEDDING_MODEL_SPECS,
@@ -35,6 +39,7 @@ import {
   RERANKER_FAIL_OPEN_EXIT_CODE,
   RerankerFailOpenAbortError,
   SHIPPED_S9_BAND,
+  assertSecureProviderBaseUrl,
   computePairedContrast,
   computePreRerankCoverage,
   cosineSimilarity,
@@ -512,18 +517,18 @@ describe('pairwise accuracy & paired statistical contrasts', () => {
         query_id: `${pid}-q-pos`, pair_id: pid, pair_kind: kind, polarity: 'affirmative',
         target_doc_id: `${pid}-pos`, foil_doc_id: `${pid}-neg`,
         pre_rerank_rrf_target_in_pool: true, pre_rerank_rrf_foil_in_pool: true, pre_rerank_rrf_both_in_pool: true,
-        raw_cosine_target: 0.9, raw_cosine_foil: 0.8, raw_cosine_correct: 1,
-        rrf_target_rank: 1, rrf_foil_rank: 2, rrf_correct: 1,
-        rerank_target_rank: 1, rerank_foil_rank: 2, rerank_target_score: 0.95, rerank_foil_score: 0.4, rerank_correct: 1,
+        raw_cosine_target: 0.9, raw_cosine_foil: 0.8, raw_cosine_target_rank: 1, raw_cosine_foil_rank: 2, raw_cosine_tied: false, raw_cosine_correct: 1,
+        rrf_target_rank: 1, rrf_foil_rank: 2, rrf_tied: false, rrf_correct: 1,
+        rerank_target_rank: 1, rerank_foil_rank: 2, rerank_target_score: 0.95, rerank_foil_score: 0.4, rerank_tied: false, rerank_correct: 1,
       });
       decisions.push({
         query_id: `${pid}-q-neg`, pair_id: pid, pair_kind: kind, polarity: 'negated',
         target_doc_id: `${pid}-neg`, foil_doc_id: `${pid}-pos`,
         pre_rerank_rrf_target_in_pool: true, pre_rerank_rrf_foil_in_pool: true, pre_rerank_rrf_both_in_pool: true,
-        raw_cosine_target: baseNeg ? 0.9 : 0.7, raw_cosine_foil: 0.8, raw_cosine_correct: baseNeg,
-        rrf_target_rank: baseNeg ? 1 : 2, rrf_foil_rank: baseNeg ? 2 : 1, rrf_correct: baseNeg,
+        raw_cosine_target: baseNeg ? 0.9 : 0.7, raw_cosine_foil: 0.8, raw_cosine_target_rank: baseNeg ? 1 : 2, raw_cosine_foil_rank: baseNeg ? 2 : 1, raw_cosine_tied: false, raw_cosine_correct: baseNeg,
+        rrf_target_rank: baseNeg ? 1 : 2, rrf_foil_rank: baseNeg ? 2 : 1, rrf_tied: false, rrf_correct: baseNeg,
         rerank_target_rank: rerankNeg ? 1 : 2, rerank_foil_rank: rerankNeg ? 2 : 1,
-        rerank_target_score: rerankNeg ? 0.95 : 0.3, rerank_foil_score: 0.5, rerank_correct: rerankNeg,
+        rerank_target_score: rerankNeg ? 0.95 : 0.3, rerank_foil_score: 0.5, rerank_tied: false, rerank_correct: rerankNeg,
       });
     }
 
@@ -627,10 +632,14 @@ describe('CLI guards, paid-window enforcement & keyless E2E', () => {
     expect(summaryMd).toContain('voyage:rerank-3-lite');
     // Public repo hygiene (R79): zero dollar figures in summary markdown
     expect(summaryMd).not.toMatch(/\$\s?\d/);
-  });
+  }, 30_000);
 
-  test('keyless E2E run aborts fail-closed with exit code 3 and error receipt on simulated reranker fallback', async () => {
+  test('keyless E2E run aborts fail-closed with exit code 3, cleans stale artifacts, and emits error receipt on simulated reranker fallback', async () => {
     const outDir = join(tmpRoot, 'keyless-abort');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'report.json'), '{"stale":true}', 'utf8');
+    writeFileSync(join(outDir, 'summary.md'), '# stale', 'utf8');
+
     const code = await runCli([
       '--keyless',
       '--output', outDir,
@@ -644,7 +653,384 @@ describe('CLI guards, paid-window enforcement & keyless E2E', () => {
     expect(receipt.verdict).toBeUndefined();
     expect(receipt.n_scored).toBe(0);
     expect(receipt.errors[0]?.message).toContain(RERANKER_FAIL_OPEN_ABORT_CODE);
-    expect((receipt.data as Record<string, unknown>)?.abort_code).toBe(RERANKER_FAIL_OPEN_ABORT_CODE);
+    const data = receipt.data as Record<string, unknown>;
+    expect(data?.abort_code).toBe(RERANKER_FAIL_OPEN_ABORT_CODE);
+    const inv = data?.invariants as Record<string, unknown>;
+    expect(inv?.pre_rerank_coverage_measured).toBe(true);
+    expect(inv?.reranker_fallbacks_observed).toBe(1);
     expect(existsSync(join(outDir, 'report.json'))).toBe(false);
+    expect(existsSync(join(outDir, 'summary.md'))).toBe(false);
+  }, 30_000);
+});
+
+// ─── 7. Round 2 hardening regressions (review findings) ──────────────
+
+describe('Round 2 hardening regressions', () => {
+  test('committed dataset pins SHA-256, has zero neutral yes/no queries, enforces ordering & exact same-entity distractors', () => {
+    const ds = loadNegationPairsDataset();
+    expect(ds.dataset_sha256).toBe(COMMITTED_DATASET_SHA256);
+
+    for (const p of ds.pairs) {
+      expect(NEUTRAL_YES_NO_QUERY_RE.test(p.affirmative_query)).toBe(false);
+      expect(NEUTRAL_YES_NO_QUERY_RE.test(p.negated_query)).toBe(false);
+    }
+
+    const pairEntity = new Map(ds.pairs.map(p => [p.id, p.entity]));
+    for (const d of ds.distractors) {
+      for (const pid of d.related_pair_ids) {
+        expect(d.entity).toBe(pairEntity.get(pid)!);
+      }
+    }
+
+    // Reject neutral yes/no query phrasing
+    const withYesNo = structuredClone(ds);
+    withYesNo.pairs[0]!.affirmative_query = 'Confirm whether Meridian Cloud uses PostgreSQL 16?';
+    withYesNo.dataset_sha256 = computeDatasetSha256(withYesNo);
+    expect(() => validateNegationPairsDataset(withYesNo)).toThrow(DatasetValidationError);
+
+    // Reject out-of-order kind placement (implicit at np-01 / explicit at np-26)
+    const swappedOrder = structuredClone(ds);
+    const tmp = swappedOrder.pairs[0]!;
+    swappedOrder.pairs[0] = {
+      ...swappedOrder.pairs[25]!,
+      id: 'np-01',
+      affirmative_doc_id: 'np-01-pos',
+      negated_doc_id: 'np-01-neg',
+      affirmative_query_id: 'np-01-q-pos',
+      negated_query_id: 'np-01-q-neg',
+    };
+    swappedOrder.pairs[25] = {
+      ...tmp,
+      id: 'np-26',
+      affirmative_doc_id: 'np-26-pos',
+      negated_doc_id: 'np-26-neg',
+      affirmative_query_id: 'np-26-q-pos',
+      negated_query_id: 'np-26-q-neg',
+    };
+    swappedOrder.dataset_sha256 = computeDatasetSha256(swappedOrder);
+    expect(() => validateNegationPairsDataset(swappedOrder)).toThrow(DatasetValidationError);
+
+    // Reject cross-entity distractor linkage
+    const crossEntity = structuredClone(ds);
+    crossEntity.distractors[0]!.entity = 'Different Synthetic Corp';
+    crossEntity.dataset_sha256 = computeDatasetSha256(crossEntity);
+    expect(() => validateNegationPairsDataset(crossEntity)).toThrow(DatasetValidationError);
   });
+
+  test('live HTTP reranker preserves fallback/degraded/passThrough/skipped flags and verifies response model', async () => {
+    const stubFetch = (payload: unknown): typeof fetch =>
+      (async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+
+    for (const badPayload of [
+      { model: 'rerank-3-lite', fallback: true, data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] },
+      { model: 'rerank-3-lite', degraded: true, data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] },
+      { model: 'rerank-3-lite', pass_through: true, data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] },
+      { model: 'rerank-3-lite', skipped: true, data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] },
+      { model: 'wrong-reranker-v0', data: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] },
+    ]) {
+      const reranker = createLiveVoyageReranker({
+        model: DEFAULT_RERANKER_MODEL,
+        env: { VOYAGE_API_KEY: 'dummy-key' },
+        baseUrl: 'http://127.0.0.1:19999/v1',
+        fetchImpl: stubFetch(badPayload),
+      });
+      await expect(runStrictRerank('q-test', 'query', ['doc a', 'doc b'], reranker)).rejects.toBeInstanceOf(
+        RerankerFailOpenAbortError,
+      );
+    }
+  });
+
+  test('provider clients require HTTPS for non-loopback hosts before sending Bearer credentials', () => {
+    expect(() => assertSecureProviderBaseUrl('http://api.voyageai.com/v1', 'VOYAGE_BASE_URL')).toThrow('https://');
+    expect(() => assertSecureProviderBaseUrl('http://api.openai.com/v1', 'OPENAI_BASE_URL')).toThrow('https://');
+    expect(assertSecureProviderBaseUrl('https://api.voyageai.com/v1', 'VOYAGE_BASE_URL').isLoopback).toBe(false);
+    expect(assertSecureProviderBaseUrl('http://127.0.0.1:8080/v1', 'VOYAGE_BASE_URL').isLoopback).toBe(true);
+    expect(assertSecureProviderBaseUrl('http://localhost:8080/v1', 'VOYAGE_BASE_URL').isLoopback).toBe(true);
+
+    expect(() =>
+      createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+        env: { VOYAGE_API_KEY: 'dummy-key' },
+        baseUrl: 'http://api.voyageai.com/v1',
+      }),
+    ).toThrow('https://');
+    expect(() =>
+      createLiveVoyageReranker({
+        env: { VOYAGE_API_KEY: 'dummy-key' },
+        baseUrl: 'http://api.voyageai.com/v1',
+      }),
+    ).toThrow('https://');
+  });
+
+  test('createLiveEmbedder rejects string or missing indices instead of falling back to array position', async () => {
+    const dim = EMBEDDING_MODEL_SPECS['voyage-4@1024'].dimensions;
+    const vec = new Array<number>(dim).fill(0.01);
+    const badFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { index: '1', embedding: vec },
+            { index: '0', embedding: vec },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    const emb = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+      env: { VOYAGE_API_KEY: 'dummy-key' },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: badFetch,
+    });
+    await expect(emb.embed(['doc0', 'doc1'], 'document')).rejects.toThrow(/non-integer or missing index/);
+  });
+
+  test('BudgetExceededError propagates untouched through live reranker and runStrictRerank (never misclassified as fail-open)', async () => {
+    const budgetFetch = (async () => {
+      throw new BudgetExceededError('cap exhausted');
+    }) as unknown as typeof fetch;
+
+    const liveReranker = createLiveVoyageReranker({
+      env: { VOYAGE_API_KEY: 'dummy-key' },
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: budgetFetch,
+    });
+    await expect(runStrictRerank('q-cap', 'query', ['doc a'], liveReranker)).rejects.toBeInstanceOf(
+      BudgetExceededError,
+    );
+
+    const directReranker: Reranker = {
+      model: DEFAULT_RERANKER_MODEL,
+      mode: 'live',
+      rerank: async () => {
+        throw new BudgetExceededError('cap exhausted');
+      },
+    };
+    await expect(runStrictRerank('q-cap', 'query', ['doc a'], directReranker)).rejects.toBeInstanceOf(
+      BudgetExceededError,
+    );
+  });
+
+  test('S9 LIMIT 5 applies proposals-store same-entity filter so cross-entity docs cannot evict partner', () => {
+    const pair: NegationMinimalPair = {
+      id: 'np-01',
+      kind: 'explicit_negation',
+      domain: 'infra',
+      entity: 'EntityAlpha',
+      affirmative_doc_id: 'np-01-pos',
+      affirmative_doc: 'EntityAlpha uses Postgres.',
+      negated_doc_id: 'np-01-neg',
+      negated_doc: 'EntityAlpha does not use Postgres.',
+      affirmative_query_id: 'np-01-q-pos',
+      affirmative_query: 'Note stating EntityAlpha uses Postgres.',
+      negated_query_id: 'np-01-q-neg',
+      negated_query: 'Note stating EntityAlpha does not use Postgres.',
+      contrast_cue: 'uses vs does not use',
+    };
+    const docs: CorpusDocument[] = [
+      { id: 'np-01-pos', text: pair.affirmative_doc, role: 'affirmative', pair_id: 'np-01', pair_kind: 'explicit_negation', domain: 'infra', entity: 'EntityAlpha' },
+      { id: 'np-01-neg', text: pair.negated_doc, role: 'negated', pair_id: 'np-01', pair_kind: 'explicit_negation', domain: 'infra', entity: 'EntityAlpha' },
+      // 6 foreign-entity docs with even higher cosine (~0.99) than the partner (~0.85)
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: `foreign-${i}`,
+        text: `Foreign doc ${i}`,
+        role: 'distractor' as const,
+        pair_id: null,
+        pair_kind: null,
+        domain: 'infra',
+        entity: 'EntityBeta',
+      })),
+    ];
+    const vectors = new Map<string, readonly number[]>([
+      ['np-01-pos', [1, 0]],
+      ['np-01-neg', [0.85, Math.sqrt(1 - 0.85 ** 2)]],
+      ...Array.from({ length: 6 }, (_, i): [string, readonly number[]] => [
+        `foreign-${i}`,
+        [0.99, Math.sqrt(1 - 0.99 ** 2)],
+      ]),
+    ]);
+
+    const res = evaluateS9Band({
+      band: SHIPPED_S9_BAND,
+      explicitSims: [0.85],
+      implicitSims: [],
+      hardDistractorSims: [],
+      allDistractorSims: [],
+      corpusDocs: docs,
+      docVectors: vectors,
+      pairs: [pair],
+    });
+    // Same-entity LIMIT 5 finds partner in both directions (2/2 = 1.0), whereas corpus-wide LIMIT 5 is evicted by 6 foreign docs (0/2 = 0.0)!
+    expect(res.s9_limit5_partner_recall).toBe(1);
+    expect(res.s9_limit5_corpus_partner_recall).toBe(0);
+  });
+
+  test('rerank score ties are scored consistently with served order and tie counts are disclosed', async () => {
+    const ds = loadNegationPairsDataset();
+    const tiedReranker: Reranker = {
+      model: 'voyage:rerank-2.5',
+      mode: 'keyless',
+      rerank: async (_q, docs) => ({
+        model: 'voyage:rerank-2.5',
+        results: docs.map((_, index) => ({ index, relevance_score: 0.5 })),
+      }),
+    };
+    const modelRep = await evaluateNegationPairsModel({
+      dataset: ds,
+      embedder: createKeylessEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024']),
+      reranker: tiedReranker,
+      bootstrapDraws: 1000,
+    });
+    for (const d of modelRep.decisions) {
+      expect(d.raw_cosine_correct).toBe(d.raw_cosine_target_rank < d.raw_cosine_foil_rank ? 1 : 0);
+      expect(d.rrf_correct).toBe(d.rrf_target_rank < d.rrf_foil_rank ? 1 : 0);
+      expect(d.rerank_correct).toBe(d.rerank_target_rank < d.rerank_foil_rank ? 1 : 0);
+    }
+    expect(modelRep.pairwise_ranking.rerank.ties).toBeGreaterThan(0);
+
+    // Dynamic reranker header & clustered sign-flip primary p-value in summary markdown
+    const md = renderSummaryMarkdown({
+      schema_version: 'negation-pairs-report/v1',
+      mode: 'keyless',
+      reranker_model: 'voyage:rerank-2.5',
+      dataset_sha256: ds.dataset_sha256,
+      dataset_counts: ds.counts,
+      pool_k: 20,
+      bootstrap_seed: 20261206,
+      bootstrap_draws: 1000,
+      invariants: {
+        pre_rerank_coverage_measured: true,
+        reranker_fail_open_aborted: false,
+        reranker_calls_succeeded: 100,
+        reranker_fallbacks_observed: 0,
+      },
+      models: { 'voyage-4@1024': modelRep },
+      decision_summary: [
+        {
+          embedding_model: 'voyage-4@1024',
+          recommended_s9_band_f2: modelRep.s9_band_calibration.recommended_f2.band,
+          recommended_s9_band_f1: modelRep.s9_band_calibration.recommended_f1.band,
+          shipped_default_recall: modelRep.s9_band_calibration.shipped_default.contradiction_recall,
+          doobidoo_proposed_recall: modelRep.s9_band_calibration.doobidoo_proposed.contradiction_recall,
+          recommended_f2_recall: modelRep.s9_band_calibration.recommended_f2.contradiction_recall,
+          recommended_f2_hard_distractor_fpr: modelRep.s9_band_calibration.recommended_f2.hard_distractor_fpr,
+          raw_cosine_accuracy: modelRep.pairwise_ranking.raw_cosine.overall.accuracy,
+          rrf_accuracy: modelRep.pairwise_ranking.rrf.overall.accuracy,
+          rerank_accuracy: modelRep.pairwise_ranking.rerank.overall.accuracy,
+          raw_cosine_ties: modelRep.pairwise_ranking.raw_cosine.ties,
+          rrf_ties: modelRep.pairwise_ranking.rrf.ties,
+          rerank_ties: modelRep.pairwise_ranking.rerank.ties,
+          rerank_vs_raw_cosine_delta: modelRep.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.delta,
+          rerank_vs_raw_cosine_p_sign_flip: modelRep.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.p_sign_flip,
+          rerank_vs_raw_cosine_mcnemar_p_unadjusted: modelRep.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.mcnemar.p_two_sided,
+          rerank_vs_rrf_delta: modelRep.pairwise_ranking.contrasts.rerank_vs_rrf.overall.delta,
+          rerank_vs_rrf_p_sign_flip: modelRep.pairwise_ranking.contrasts.rerank_vs_rrf.overall.p_sign_flip,
+          rerank_vs_rrf_mcnemar_p_unadjusted: modelRep.pairwise_ranking.contrasts.rerank_vs_rrf.overall.mcnemar.p_two_sided,
+          pre_rerank_both_in_pool_rate: modelRep.pre_rerank_coverage.rrf_pool.both_rate,
+        },
+      ],
+    });
+    expect(md).toContain('`voyage:rerank-2.5`');
+    expect(md).not.toContain('`voyage:rerank-3-lite`');
+    expect(md).toContain('Pair-Clustered Sign-Flip');
+    expect(md).toContain('unadj');
+  }, 30_000);
+
+  test('CLI rejects duplicate --models, missing value before another --flag, separates keyless/paid default dirs, and handles bad dataset path cleanly', async () => {
+    expect(() => parseNegationPairsCli(['--keyless', '--models', 'voyage-4@1024,voyage-4@1024'])).toThrow(/duplicate/);
+    expect(() => parseNegationPairsCli(['--output', '--keyless'])).toThrow(/requires a value/);
+    expect(parseNegationPairsCli(['--keyless']).outputDir).toBe(DEFAULT_KEYLESS_OUTPUT_DIR);
+    expect(parseNegationPairsCli([]).outputDir).toBe(DEFAULT_OUTPUT_DIR);
+
+    // Bad dataset path returns non-zero cleanly without uncaught rejection
+    const badCode = await runCli(['--keyless', '--dataset', join(tmpRoot, 'does-not-exist.json')]);
+    expect(badCode).not.toBe(0);
+  });
+
+  test('preflight missing-key abort records pre_rerank_coverage_measured: false and fallbacks: 0, and paid mode refuses overwriting existing artifacts', async () => {
+    const ledgerPath = join(tmpRoot, 'preflight-ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'preflight test cap' });
+    const run = BudgetRun.open({ runner: 'negation-pairs-preflight', budgetUsd: 5, estimateUsd: 1, ledgerPath });
+    const savedVoyage = process.env.VOYAGE_API_KEY;
+    const savedOpenAi = process.env.OPENAI_API_KEY;
+    try {
+      delete process.env.VOYAGE_API_KEY;
+      delete process.env.OPENAI_API_KEY;
+      const outDir = join(tmpRoot, 'preflight-abort');
+      const code = await runCli([
+        '--output', outDir,
+        '--paid-window', 'np-preflight-unit',
+        '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath,
+        '--budget-run-id', run.runId,
+      ]);
+      expect(code).toBe(RERANKER_FAIL_OPEN_EXIT_CODE);
+      const receipt = loadReceipt(join(outDir, 'receipt.json'));
+      const inv = (receipt.data as Record<string, unknown>).invariants as Record<string, unknown>;
+      expect(inv.pre_rerank_coverage_measured).toBe(false);
+      expect(inv.reranker_fallbacks_observed).toBe(0);
+
+      // Existing receipt in outDir causes subsequent paid invocation to refuse (exit 2) before spending
+      const overwriteCode = await runCli([
+        '--output', outDir,
+        '--paid-window', 'np-preflight-unit',
+        '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath,
+        '--budget-run-id', run.runId,
+      ]);
+      expect(overwriteCode).toBe(2);
+    } finally {
+      if (savedVoyage !== undefined) process.env.VOYAGE_API_KEY = savedVoyage;
+      else delete process.env.VOYAGE_API_KEY;
+      if (savedOpenAi !== undefined) process.env.OPENAI_API_KEY = savedOpenAi;
+      else delete process.env.OPENAI_API_KEY;
+      run.close();
+    }
+  });
+
+  test('paid run against loopback stub and/or modified dataset marks publishable: false with explicit provenance blockers', async () => {
+    const stub = await startStubUpstream();
+    const ledgerPath = join(tmpRoot, 'loopback-ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'loopback provenance test' });
+    const run = BudgetRun.open({ runner: 'negation-pairs-loopback', budgetUsd: 5, estimateUsd: 1, ledgerPath });
+    const savedVoyageKey = process.env.VOYAGE_API_KEY;
+    const savedVoyageUrl = process.env.VOYAGE_BASE_URL;
+    try {
+      process.env.VOYAGE_API_KEY = 'dummy-loopback-key';
+      process.env.VOYAGE_BASE_URL = `${stub.upstreams.voyage}/v1`;
+
+      // Write a self-consistent edited dataset whose SHA differs from COMMITTED_DATASET_SHA256
+      const editedDs = structuredClone(loadNegationPairsDataset());
+      editedDs.pairs[0]!.contrast_cue = 'uses vs does not use (edited)';
+      editedDs.dataset_sha256 = computeDatasetSha256(editedDs);
+      const editedPath = join(tmpRoot, 'edited-dataset.json');
+      writeFileSync(editedPath, JSON.stringify(editedDs, null, 2), 'utf8');
+
+      const outDir = join(tmpRoot, 'paid-loopback');
+      const code = await runCli([
+        '--models', 'voyage-4@1024',
+        '--dataset', editedPath,
+        '--output', outDir,
+        '--bootstrap-draws', '1000',
+        '--paid-window', 'np-loopback-unit',
+        '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath,
+        '--budget-run-id', run.runId,
+      ]);
+      expect(code).toBe(0);
+      const receipt = loadReceipt(join(outDir, 'receipt.json'));
+      expect(receipt.run_status).toBe('completed');
+      expect(receipt.publishable).toBe(false);
+      const cfg = receipt.resolved_config as Record<string, unknown>;
+      expect(cfg.dataset_matches_committed).toBe(false);
+      expect(cfg.publishable_blockers).toContain('non_canonical_dataset_sha256');
+      expect(cfg.publishable_blockers).toContain('loopback_voyage_base_url');
+      expect(cfg.publishable_blockers).toContain('zero_paid_ledger_requests');
+    } finally {
+      if (savedVoyageKey !== undefined) process.env.VOYAGE_API_KEY = savedVoyageKey;
+      else delete process.env.VOYAGE_API_KEY;
+      if (savedVoyageUrl !== undefined) process.env.VOYAGE_BASE_URL = savedVoyageUrl;
+      else delete process.env.VOYAGE_BASE_URL;
+      run.close();
+      await stub.close();
+    }
+  }, 30_000);
 });

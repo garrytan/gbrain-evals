@@ -33,10 +33,12 @@
  *       --budget-ledger <path> --budget-run-id <id>
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  COMMITTED_DATASET_SHA256,
   DEFAULT_DATASET_PATH,
+  DatasetValidationError,
   extractCorpusDocuments,
   extractPairwiseQueries,
   loadNegationPairsDataset,
@@ -126,6 +128,43 @@ export const S9_CONFLICT_NEIGHBOURS_LIMIT = 5;
 export const DEFAULT_BOOTSTRAP_SEED = 20261206;
 export const DEFAULT_BOOTSTRAP_DRAWS = 5000;
 export const DEFAULT_OUTPUT_DIR = join(process.cwd(), 'eval/reports/negation-pairs');
+export const DEFAULT_KEYLESS_OUTPUT_DIR = join(process.cwd(), 'eval/reports/negation-pairs-ci');
+
+export function isGovernanceRefusalError(err: unknown): err is BudgetExceededError | WindowRefusal | PaidArmRefusal {
+  return err instanceof BudgetExceededError || err instanceof WindowRefusal || err instanceof PaidArmRefusal;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+/**
+ * Validates that a provider base URL uses HTTPS for remote hosts before any
+ * Bearer credentials are attached. Plain HTTP is allowed only on loopback
+ * (127.0.0.1 / localhost / ::1) for local stub testing.
+ */
+export function assertSecureProviderBaseUrl(
+  baseUrl: string,
+  label: string,
+): { url: URL; isLoopback: boolean; origin: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`${label} is not a valid URL: ${JSON.stringify(baseUrl)}`);
+  }
+  const loopback = isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol === 'https:') {
+    return { url: parsed, isLoopback: loopback, origin: parsed.origin };
+  }
+  if (parsed.protocol === 'http:' && loopback) {
+    return { url: parsed, isLoopback: true, origin: parsed.origin };
+  }
+  throw new Error(
+    `${label} must use https:// for remote hosts before attaching Bearer credentials (got ${parsed.protocol}//${parsed.host})`,
+  );
+}
 
 export interface CosineBand {
   min: number;
@@ -251,9 +290,14 @@ export interface S9BandEvaluation {
   precision: number;
   f1: number;
   f2: number;
+  /** Exact proposals-store.ts:97 same-entity eligibility (`entity === doc.entity && id !== doc.id`) before LIMIT 5. */
   s9_limit5_partner_hits: number;
   s9_limit5_partner_total: number;
   s9_limit5_partner_recall: number;
+  /** Corpus-wide stress diagnostic across all 114 other corpus documents before LIMIT 5. */
+  s9_limit5_corpus_partner_hits: number;
+  s9_limit5_corpus_partner_total: number;
+  s9_limit5_corpus_partner_recall: number;
 }
 
 export interface S9BandCalibrationReport {
@@ -297,6 +341,7 @@ export interface AccuracySlice {
 
 export interface ArmRankingSummary {
   overall: AccuracySlice;
+  ties: number;
   by_kind: Record<PairKind, AccuracySlice>;
   by_polarity: Record<'affirmative' | 'negated', AccuracySlice>;
   conditional_both_in_pool: AccuracySlice;
@@ -330,14 +375,19 @@ export interface PairwiseDecisionRecord {
   pre_rerank_rrf_both_in_pool: boolean;
   raw_cosine_target: number;
   raw_cosine_foil: number;
+  raw_cosine_target_rank: number;
+  raw_cosine_foil_rank: number;
+  raw_cosine_tied: boolean;
   raw_cosine_correct: 0 | 1;
   rrf_target_rank: number;
   rrf_foil_rank: number;
+  rrf_tied: boolean;
   rrf_correct: 0 | 1;
   rerank_target_rank: number;
   rerank_foil_rank: number;
   rerank_target_score: number | null;
   rerank_foil_score: number | null;
+  rerank_tied: boolean;
   rerank_correct: 0 | 1;
 }
 
@@ -373,16 +423,17 @@ export interface ModelEvaluationReport {
 export interface BenchmarkRunReport {
   schema_version: 'negation-pairs-report/v1';
   mode: 'keyless' | 'paid';
+  reranker_model: string;
   dataset_sha256: string;
   dataset_counts: NegationPairsDataset['counts'];
   pool_k: number;
   bootstrap_seed: number;
   bootstrap_draws: number;
   invariants: {
-    pre_rerank_coverage_measured: true;
-    reranker_fail_open_aborted: false;
+    pre_rerank_coverage_measured: boolean;
+    reranker_fail_open_aborted: boolean;
     reranker_calls_succeeded: number;
-    reranker_fallbacks_observed: 0;
+    reranker_fallbacks_observed: number;
   };
   models: Record<string, ModelEvaluationReport>;
   decision_summary: Array<{
@@ -396,10 +447,15 @@ export interface BenchmarkRunReport {
     raw_cosine_accuracy: number;
     rrf_accuracy: number;
     rerank_accuracy: number;
+    raw_cosine_ties: number;
+    rrf_ties: number;
+    rerank_ties: number;
     rerank_vs_raw_cosine_delta: number;
-    rerank_vs_raw_cosine_mcnemar_p: number;
+    rerank_vs_raw_cosine_p_sign_flip: number;
+    rerank_vs_raw_cosine_mcnemar_p_unadjusted: number;
     rerank_vs_rrf_delta: number;
-    rerank_vs_rrf_mcnemar_p: number;
+    rerank_vs_rrf_p_sign_flip: number;
+    rerank_vs_rrf_mcnemar_p_unadjusted: number;
     pre_rerank_both_in_pool_rate: number;
   }>;
 }
@@ -573,6 +629,60 @@ export function computeRrfRanking(
 
 // ─── S9 Band Sweep (Decision Output #1) ──────────────────────────────
 
+export interface PrecomputedS9Neighbors {
+  docId: string;
+  partnerId: string;
+  sameEntitySorted: ReadonlyArray<{ id: string; sim: number }>;
+  corpusSorted: ReadonlyArray<{ id: string; sim: number }>;
+}
+
+/**
+ * Precomputes sorted same-entity and corpus-wide cosine neighbor lists ONCE per model
+ * so sweeping all candidate S9 bands filters precomputed lists rather than recomputing
+ * 100x114 vector cosines across every band (~78x less cosine work).
+ */
+export function precomputeS9Neighbors(
+  corpusDocs: readonly CorpusDocument[],
+  docVectors: ReadonlyMap<string, readonly number[]>,
+  pairs: readonly NegationMinimalPair[],
+): PrecomputedS9Neighbors[] {
+  const docById = new Map(corpusDocs.map(d => [d.id, d]));
+  const result: PrecomputedS9Neighbors[] = [];
+  const sortDesc = (a: { id: string; sim: number }, b: { id: string; sim: number }) =>
+    b.sim - a.sim || a.id.localeCompare(b.id);
+
+  for (const p of pairs) {
+    const directions: Array<[string, string]> = [
+      [p.affirmative_doc_id, p.negated_doc_id],
+      [p.negated_doc_id, p.affirmative_doc_id],
+    ];
+    for (const [docId, partnerId] of directions) {
+      const doc = docById.get(docId)!;
+      const vec = docVectors.get(docId)!;
+      const sameEntity: Array<{ id: string; sim: number }> = [];
+      const corpus: Array<{ id: string; sim: number }> = [];
+      for (const cand of corpusDocs) {
+        if (cand.id === docId) continue;
+        const sim = cosineSimilarity(vec, docVectors.get(cand.id)!);
+        const entry = { id: cand.id, sim };
+        corpus.push(entry);
+        if (cand.entity === doc.entity) {
+          sameEntity.push(entry);
+        }
+      }
+      sameEntity.sort(sortDesc);
+      corpus.sort(sortDesc);
+      result.push({
+        docId,
+        partnerId,
+        sameEntitySorted: sameEntity,
+        corpusSorted: corpus,
+      });
+    }
+  }
+  return result;
+}
+
 export function evaluateS9Band(params: {
   band: CosineBand;
   explicitSims: readonly number[];
@@ -583,6 +693,7 @@ export function evaluateS9Band(params: {
   docVectors: ReadonlyMap<string, readonly number[]>;
   pairs: readonly NegationMinimalPair[];
   limitK?: number;
+  precomputedNeighbors?: readonly PrecomputedS9Neighbors[];
 }): S9BandEvaluation {
   const { band, explicitSims, implicitSims, hardDistractorSims, allDistractorSims, corpusDocs, docVectors, pairs } = params;
   const limitK = params.limitK ?? S9_CONFLICT_NEIGHBOURS_LIMIT;
@@ -600,26 +711,34 @@ export function evaluateS9Band(params: {
   const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
   const f2 = 4 * precision + recall > 0 ? (5 * precision * recall) / (4 * precision + recall) : 0;
 
-  // Simulate S9's `WHERE min <= sim < max ORDER BY sim DESC LIMIT 5` across all 100 pair facts
-  let partnerHits = 0;
-  const partnerTotal = pairs.length * 2;
-  const partnerOf = new Map<string, string>();
-  for (const p of pairs) {
-    partnerOf.set(p.affirmative_doc_id, p.negated_doc_id);
-    partnerOf.set(p.negated_doc_id, p.affirmative_doc_id);
-  }
+  // Simulate S9's `WHERE entity = doc.entity AND id <> doc.id AND min <= sim < max ORDER BY sim DESC LIMIT 5`
+  // matching pinned `proposals-store.ts:97`, alongside the corpus-wide stress diagnostic.
+  const neighbors = params.precomputedNeighbors ?? precomputeS9Neighbors(corpusDocs, docVectors, pairs);
+  const partnerTotal = neighbors.length;
+  let sameEntityPartnerHits = 0;
+  let corpusPartnerHits = 0;
 
-  for (const [docId, partnerId] of partnerOf.entries()) {
-    const vec = docVectors.get(docId)!;
-    const candidates: Array<{ id: string; sim: number }> = [];
-    for (const cand of corpusDocs) {
-      if (cand.id === docId) continue;
-      const sim = cosineSimilarity(vec, docVectors.get(cand.id)!);
-      if (inCosineBand(sim, band)) candidates.push({ id: cand.id, sim });
+  for (const item of neighbors) {
+    let seenSameEntity = 0;
+    for (const c of item.sameEntitySorted) {
+      if (!inCosineBand(c.sim, band)) continue;
+      seenSameEntity++;
+      if (c.id === item.partnerId) {
+        sameEntityPartnerHits++;
+        break;
+      }
+      if (seenSameEntity >= limitK) break;
     }
-    candidates.sort((a, b) => b.sim - a.sim || a.id.localeCompare(b.id));
-    if (candidates.slice(0, limitK).some(c => c.id === partnerId)) {
-      partnerHits++;
+
+    let seenCorpus = 0;
+    for (const c of item.corpusSorted) {
+      if (!inCosineBand(c.sim, band)) continue;
+      seenCorpus++;
+      if (c.id === item.partnerId) {
+        corpusPartnerHits++;
+        break;
+      }
+      if (seenCorpus >= limitK) break;
     }
   }
 
@@ -643,9 +762,12 @@ export function evaluateS9Band(params: {
     precision: round6(precision),
     f1: round6(f1),
     f2: round6(f2),
-    s9_limit5_partner_hits: partnerHits,
+    s9_limit5_partner_hits: sameEntityPartnerHits,
     s9_limit5_partner_total: partnerTotal,
-    s9_limit5_partner_recall: round6(partnerTotal > 0 ? partnerHits / partnerTotal : 0),
+    s9_limit5_partner_recall: round6(partnerTotal > 0 ? sameEntityPartnerHits / partnerTotal : 0),
+    s9_limit5_corpus_partner_hits: corpusPartnerHits,
+    s9_limit5_corpus_partner_total: partnerTotal,
+    s9_limit5_corpus_partner_recall: round6(partnerTotal > 0 ? corpusPartnerHits / partnerTotal : 0),
   };
 }
 
@@ -677,7 +799,8 @@ export function sweepS9Bands(params: {
   const maxGrid = params.maxGrid ?? DEFAULT_BAND_MAX_GRID;
   const limitK = params.limitK ?? S9_CONFLICT_NEIGHBOURS_LIMIT;
 
-  const evalOne = (band: CosineBand) => evaluateS9Band({ ...params, band, limitK });
+  const precomputedNeighbors = precomputeS9Neighbors(params.corpusDocs, params.docVectors, params.pairs);
+  const evalOne = (band: CosineBand) => evaluateS9Band({ ...params, band, limitK, precomputedNeighbors });
   const shipped_default = evalOne(SHIPPED_S9_BAND);
   const doobidoo_proposed = evalOne(DOOBIDOO_PROPOSED_BAND);
 
@@ -799,6 +922,7 @@ export async function runStrictRerank(
   try {
     raw = await reranker.rerank(query, documents);
   } catch (err) {
+    if (isGovernanceRefusalError(err)) throw err;
     if (err instanceof RerankerFailOpenAbortError) {
       if (err.queryId === queryId) throw err;
       throw new RerankerFailOpenAbortError(err.reason, queryId, err.detail);
@@ -1019,7 +1143,9 @@ export function createLiveEmbedder(
     throw new Error(`${spec.id} live embedding requires ${spec.envKey} to be set`);
   }
   const baseUrlEnv = spec.provider === 'voyage' ? env.VOYAGE_BASE_URL : env.OPENAI_BASE_URL;
-  const baseUrl = (options.baseUrl ?? baseUrlEnv ?? spec.defaultBaseUrl).replace(/\/+$/, '');
+  const rawBaseUrl = options.baseUrl ?? baseUrlEnv ?? spec.defaultBaseUrl;
+  assertSecureProviderBaseUrl(rawBaseUrl, `${spec.id} embedding base URL`);
+  const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   const batchSize = options.batchSize ?? 64;
   const timeoutMs = options.timeoutMs ?? 60_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
@@ -1058,10 +1184,18 @@ export function createLiveEmbedder(
             `${spec.id} embeddings returned ${Array.isArray(dataItems) ? dataItems.length : 'non-array'} vectors for batch of ${batch.length}`,
           );
         }
-        const ordered = new Array<number[]>(batch.length);
+        const ordered = new Array<number[] | undefined>(batch.length);
         for (let i = 0; i < dataItems.length; i++) {
           const item: { index?: unknown; embedding?: unknown } = dataItems[i]!;
-          const idx = typeof item.index === 'number' && Number.isInteger(item.index) ? item.index : i;
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            typeof item.index !== 'number' ||
+            !Number.isInteger(item.index)
+          ) {
+            throw new Error(`${spec.id} embeddings returned non-integer or missing index ${JSON.stringify(item?.index)}`);
+          }
+          const idx = item.index;
           if (idx < 0 || idx >= batch.length || ordered[idx] !== undefined) {
             throw new Error(`${spec.id} embeddings returned invalid or duplicate index ${String(item.index)}`);
           }
@@ -1078,7 +1212,12 @@ export function createLiveEmbedder(
           }
           ordered[idx] = vec;
         }
-        out.push(...ordered);
+        for (let i = 0; i < batch.length; i++) {
+          if (ordered[i] === undefined) {
+            throw new Error(`${spec.id} embeddings missing vector for index ${i}`);
+          }
+          out.push(ordered[i]!);
+        }
       }
       return out;
     },
@@ -1099,7 +1238,9 @@ export function createLiveVoyageReranker(options: {
   const bareModel = fullModel.replace(/^voyage:/, '');
   const env = options.env ?? process.env;
   const apiKey = env.VOYAGE_API_KEY?.trim();
-  const baseUrl = (options.baseUrl ?? env.VOYAGE_BASE_URL ?? 'https://api.voyageai.com/v1').replace(/\/+$/, '');
+  const rawBaseUrl = options.baseUrl ?? env.VOYAGE_BASE_URL ?? 'https://api.voyageai.com/v1';
+  assertSecureProviderBaseUrl(rawBaseUrl, `${fullModel} reranker base URL`);
+  const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   const timeoutMs = options.timeoutMs ?? 30_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
@@ -1122,6 +1263,7 @@ export function createLiveVoyageReranker(options: {
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
+        if (isGovernanceRefusalError(err)) throw err;
         const isTimeout =
           err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed? ?out/i.test(err.message));
         throw new RerankerFailOpenAbortError(
@@ -1151,17 +1293,84 @@ export function createLiveVoyageReranker(options: {
         );
       }
 
-      const parsed = json as { data?: unknown; results?: unknown } | null;
-      const items = Array.isArray(parsed?.data)
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        throw new RerankerFailOpenAbortError('malformed_shape', 'http', 'reranker response must be a JSON object');
+      }
+
+      const parsed = json as {
+        model?: unknown;
+        data?: unknown;
+        results?: unknown;
+        fallback?: unknown;
+        degraded?: unknown;
+        passThrough?: unknown;
+        pass_through?: unknown;
+        skipped?: unknown;
+        fallbackReason?: unknown;
+        fallback_reason?: unknown;
+      };
+
+      const fallbackFlag = parsed.fallback === true;
+      const degradedFlag = parsed.degraded === true;
+      const passThroughFlag = parsed.passThrough === true || parsed.pass_through === true;
+      const skippedFlag = parsed.skipped === true;
+      const fallbackReason =
+        typeof parsed.fallbackReason === 'string'
+          ? parsed.fallbackReason
+          : typeof parsed.fallback_reason === 'string'
+            ? parsed.fallback_reason
+            : undefined;
+
+      // Preserve upstream fail-open metadata directly so runStrictRerank always rejects it.
+      if (fallbackFlag || degradedFlag || passThroughFlag || skippedFlag) {
+        return {
+          model: typeof parsed.model === 'string' ? parsed.model : fullModel,
+          results: Array.isArray(parsed.data)
+            ? (parsed.data as RerankScoredItem[])
+            : Array.isArray(parsed.results)
+              ? (parsed.results as RerankScoredItem[])
+              : [],
+          fallback: fallbackFlag,
+          degraded: degradedFlag,
+          passThrough: passThroughFlag,
+          skipped: skippedFlag,
+          ...(fallbackReason ? { fallbackReason } : {}),
+        };
+      }
+
+      // Verify upstream model identity whenever the provider reports one.
+      if (parsed.model !== undefined) {
+        if (typeof parsed.model !== 'string' || parsed.model.trim().length === 0) {
+          throw new RerankerFailOpenAbortError(
+            'malformed_shape',
+            'http',
+            `reranker returned invalid model field: ${JSON.stringify(parsed.model)}`,
+          );
+        }
+        const returnedModel = parsed.model.trim();
+        if (
+          returnedModel !== bareModel &&
+          returnedModel !== fullModel &&
+          `voyage:${returnedModel}` !== fullModel
+        ) {
+          throw new RerankerFailOpenAbortError(
+            'malformed_shape',
+            'http',
+            `reranker model mismatch: requested "${bareModel}", got "${returnedModel}"`,
+          );
+        }
+      }
+
+      const items = Array.isArray(parsed.data)
         ? parsed.data
-        : Array.isArray(parsed?.results)
+        : Array.isArray(parsed.results)
           ? parsed.results
           : null;
       if (!items) {
         throw new RerankerFailOpenAbortError('malformed_shape', 'http', 'reranker response missing data/results array');
       }
       return {
-        model: fullModel,
+        model: typeof parsed.model === 'string' ? parsed.model.trim() : fullModel,
         results: items as RerankScoredItem[],
       };
     },
@@ -1184,6 +1393,7 @@ function summarizeAccuracySlice(rows: readonly (0 | 1)[]): AccuracySlice {
 function summarizeArm(
   decisions: readonly PairwiseDecisionRecord[],
   pick: (d: PairwiseDecisionRecord) => 0 | 1,
+  pickTie: (d: PairwiseDecisionRecord) => boolean,
 ): ArmRankingSummary {
   const explicit = decisions.filter(d => d.pair_kind === 'explicit_negation');
   const implicit = decisions.filter(d => d.pair_kind === 'implicit_contradiction');
@@ -1193,6 +1403,7 @@ function summarizeArm(
 
   return {
     overall: summarizeAccuracySlice(decisions.map(pick)),
+    ties: decisions.filter(pickTie).length,
     by_kind: {
       explicit_negation: summarizeAccuracySlice(explicit.map(pick)),
       implicit_contradiction: summarizeAccuracySlice(implicit.map(pick)),
@@ -1397,22 +1608,23 @@ export async function evaluateNegationPairsModel(params: {
     ];
     const rerankScoreByDoc = new Map<string, number>(rerankedHead.map(h => [h.doc_id, h.rerank_score]));
 
+    const rawCosRanked = cosineRankings.get(q.id)!;
+    const rawCosRankByDoc = new Map(rawCosRanked.map(r => [r.doc_id, r.rank]));
     const rrfRankByDoc = new Map(rrfRanked.map(r => [r.doc_id, r.rank]));
     const rrfScoreByDoc = new Map(rrfRanked.map(r => [r.doc_id, r.score]));
     const finalRankByDoc = new Map(finalOrder.map((id, idx) => [id, idx + 1]));
 
     const rawCosTarget = cosScores.get(q.target_doc_id)!;
     const rawCosFoil = cosScores.get(q.foil_doc_id)!;
-    const rawCosCorrect: 0 | 1 = rawCosTarget > rawCosFoil + 1e-12 ? 1 : 0;
+    const rawCosTargetRank = rawCosRankByDoc.get(q.target_doc_id)!;
+    const rawCosFoilRank = rawCosRankByDoc.get(q.foil_doc_id)!;
+    const rawCosTied = Math.abs(rawCosTarget - rawCosFoil) <= 1e-12;
 
     const rrfTargetRank = rrfRankByDoc.get(q.target_doc_id)!;
     const rrfFoilRank = rrfRankByDoc.get(q.foil_doc_id)!;
     const rrfTargetScore = rrfScoreByDoc.get(q.target_doc_id)!;
     const rrfFoilScore = rrfScoreByDoc.get(q.foil_doc_id)!;
-    const rrfCorrect: 0 | 1 =
-      Math.abs(rrfTargetScore - rrfFoilScore) > 1e-12
-        ? rrfTargetScore > rrfFoilScore ? 1 : 0
-        : rawCosCorrect;
+    const rrfTied = Math.abs(rrfTargetScore - rrfFoilScore) <= 1e-12;
 
     const headIdSet = new Set(head.map(h => h.doc_id));
     const targetInPool = headIdSet.has(q.target_doc_id);
@@ -1421,17 +1633,16 @@ export async function evaluateNegationPairsModel(params: {
     const rerankFoilScore = rerankScoreByDoc.get(q.foil_doc_id) ?? null;
     const rerankTargetRank = finalRankByDoc.get(q.target_doc_id)!;
     const rerankFoilRank = finalRankByDoc.get(q.foil_doc_id)!;
+    const rerankTied =
+      rerankTargetScore !== null &&
+      rerankFoilScore !== null &&
+      Math.abs(rerankTargetScore - rerankFoilScore) <= 1e-12;
 
-    let rerankCorrect: 0 | 1;
-    if (rerankTargetScore !== null && rerankFoilScore !== null) {
-      rerankCorrect = rerankTargetScore > rerankFoilScore + 1e-12 ? 1 : 0;
-    } else if (rerankTargetScore !== null && rerankFoilScore === null) {
-      rerankCorrect = 1;
-    } else if (rerankTargetScore === null && rerankFoilScore !== null) {
-      rerankCorrect = 0;
-    } else {
-      rerankCorrect = rrfCorrect;
-    }
+    // Consistent tie/correctness policy across all three arms: score the exact served rank order
+    // (`target_rank < foil_rank`) and record explicit tie indicators so ties remain transparent.
+    const rawCosCorrect: 0 | 1 = rawCosTargetRank < rawCosFoilRank ? 1 : 0;
+    const rrfCorrect: 0 | 1 = rrfTargetRank < rrfFoilRank ? 1 : 0;
+    const rerankCorrect: 0 | 1 = rerankTargetRank < rerankFoilRank ? 1 : 0;
 
     decisions.push({
       query_id: q.id,
@@ -1445,22 +1656,27 @@ export async function evaluateNegationPairsModel(params: {
       pre_rerank_rrf_both_in_pool: targetInPool && foilInPool,
       raw_cosine_target: round6(rawCosTarget),
       raw_cosine_foil: round6(rawCosFoil),
+      raw_cosine_target_rank: rawCosTargetRank,
+      raw_cosine_foil_rank: rawCosFoilRank,
+      raw_cosine_tied: rawCosTied,
       raw_cosine_correct: rawCosCorrect,
       rrf_target_rank: rrfTargetRank,
       rrf_foil_rank: rrfFoilRank,
+      rrf_tied: rrfTied,
       rrf_correct: rrfCorrect,
       rerank_target_rank: rerankTargetRank,
       rerank_foil_rank: rerankFoilRank,
       rerank_target_score: rerankTargetScore !== null ? round6(rerankTargetScore) : null,
       rerank_foil_score: rerankFoilScore !== null ? round6(rerankFoilScore) : null,
+      rerank_tied: rerankTied,
       rerank_correct: rerankCorrect,
     });
   }
 
-  // 6. Aggregate pairwise accuracy + paired cluster-bootstrap 95% CIs + exact McNemar p-values
-  const rawCosSummary = summarizeArm(decisions, d => d.raw_cosine_correct);
-  const rrfSummary = summarizeArm(decisions, d => d.rrf_correct);
-  const rerankSummary = summarizeArm(decisions, d => d.rerank_correct);
+  // 6. Aggregate pairwise accuracy + paired cluster-bootstrap 95% CIs + clustered sign-flip p-values
+  const rawCosSummary = summarizeArm(decisions, d => d.raw_cosine_correct, d => d.raw_cosine_tied);
+  const rrfSummary = summarizeArm(decisions, d => d.rrf_correct, d => d.rrf_tied);
+  const rerankSummary = summarizeArm(decisions, d => d.rerank_correct, d => d.rerank_tied);
 
   const rerankVsCos = computeStratifiedContrast(
     decisions,
@@ -1530,6 +1746,8 @@ export async function runNegationPairsBenchmark(params: {
   const models: Record<string, ModelEvaluationReport> = {};
   const decisionSummary: BenchmarkRunReport['decision_summary'] = [];
   let totalRerankerCalls = 0;
+  let preRerankCoverageCount = 0;
+  const rerankerFallbacksObserved = 0;
 
   for (const embedder of params.embedders) {
     const modelReport = await evaluateNegationPairsModel({
@@ -1539,7 +1757,10 @@ export async function runNegationPairsBenchmark(params: {
       poolK,
       bootstrapSeed,
       bootstrapDraws,
-      onPreRerankCoverage: cov => params.onPreRerankCoverage?.(embedder.spec.id, cov),
+      onPreRerankCoverage: cov => {
+        preRerankCoverageCount++;
+        params.onPreRerankCoverage?.(embedder.spec.id, cov);
+      },
     });
     models[embedder.spec.id] = modelReport;
     totalRerankerCalls += modelReport.reranker_calls_succeeded;
@@ -1555,10 +1776,15 @@ export async function runNegationPairsBenchmark(params: {
       raw_cosine_accuracy: modelReport.pairwise_ranking.raw_cosine.overall.accuracy,
       rrf_accuracy: modelReport.pairwise_ranking.rrf.overall.accuracy,
       rerank_accuracy: modelReport.pairwise_ranking.rerank.overall.accuracy,
+      raw_cosine_ties: modelReport.pairwise_ranking.raw_cosine.ties,
+      rrf_ties: modelReport.pairwise_ranking.rrf.ties,
+      rerank_ties: modelReport.pairwise_ranking.rerank.ties,
       rerank_vs_raw_cosine_delta: modelReport.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.delta,
-      rerank_vs_raw_cosine_mcnemar_p: modelReport.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.mcnemar.p_two_sided,
+      rerank_vs_raw_cosine_p_sign_flip: modelReport.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.p_sign_flip,
+      rerank_vs_raw_cosine_mcnemar_p_unadjusted: modelReport.pairwise_ranking.contrasts.rerank_vs_raw_cosine.overall.mcnemar.p_two_sided,
       rerank_vs_rrf_delta: modelReport.pairwise_ranking.contrasts.rerank_vs_rrf.overall.delta,
-      rerank_vs_rrf_mcnemar_p: modelReport.pairwise_ranking.contrasts.rerank_vs_rrf.overall.mcnemar.p_two_sided,
+      rerank_vs_rrf_p_sign_flip: modelReport.pairwise_ranking.contrasts.rerank_vs_rrf.overall.p_sign_flip,
+      rerank_vs_rrf_mcnemar_p_unadjusted: modelReport.pairwise_ranking.contrasts.rerank_vs_rrf.overall.mcnemar.p_two_sided,
       pre_rerank_both_in_pool_rate: modelReport.pre_rerank_coverage.rrf_pool.both_rate,
     });
   }
@@ -1566,16 +1792,17 @@ export async function runNegationPairsBenchmark(params: {
   return {
     schema_version: 'negation-pairs-report/v1',
     mode: params.mode,
+    reranker_model: params.reranker.model,
     dataset_sha256: params.dataset.dataset_sha256,
     dataset_counts: params.dataset.counts,
     pool_k: poolK,
     bootstrap_seed: bootstrapSeed,
     bootstrap_draws: bootstrapDraws,
     invariants: {
-      pre_rerank_coverage_measured: true,
+      pre_rerank_coverage_measured: params.embedders.length > 0 && preRerankCoverageCount === params.embedders.length,
       reranker_fail_open_aborted: false,
       reranker_calls_succeeded: totalRerankerCalls,
-      reranker_fallbacks_observed: 0,
+      reranker_fallbacks_observed: rerankerFallbacksObserved,
     },
     models,
     decision_summary: decisionSummary,
@@ -1601,28 +1828,29 @@ export function renderSummaryMarkdown(report: BenchmarkRunReport): string {
     '',
     '## S9 Conflict Band Calibration Summary',
     '',
-    '| Embedding Model | Shipped `[0.80, ∞)` Recall | External `[0.40, 0.75)` Recall | Recommended F2 Band | F2 Contradiction Recall | F2 Hard-Distractor FPR | S9 Limit-5 Partner Recall |',
+    '| Embedding Model | Shipped `[0.80, ∞)` Recall | External `[0.40, 0.75)` Recall | Recommended F2 Band | F2 Contradiction Recall | F2 Hard-Distractor FPR | S9 Limit-5 Recall (Same-Entity / Corpus) |',
     '|---|---:|---:|---|---:|---:|---:|',
   ];
 
   for (const row of report.decision_summary) {
     const m = report.models[row.embedding_model]!;
+    const f2 = m.s9_band_calibration.recommended_f2;
     lines.push(
-      `| \`${row.embedding_model}\` | ${fmtPct(row.shipped_default_recall)} | ${fmtPct(row.doobidoo_proposed_recall)} | \`${fmtBand(row.recommended_s9_band_f2)}\` | ${fmtPct(row.recommended_f2_recall)} | ${fmtPct(row.recommended_f2_hard_distractor_fpr)} | ${fmtPct(m.s9_band_calibration.recommended_f2.s9_limit5_partner_recall)} |`,
+      `| \`${row.embedding_model}\` | ${fmtPct(row.shipped_default_recall)} | ${fmtPct(row.doobidoo_proposed_recall)} | \`${fmtBand(row.recommended_s9_band_f2)}\` | ${fmtPct(row.recommended_f2_recall)} | ${fmtPct(row.recommended_f2_hard_distractor_fpr)} | ${fmtPct(f2.s9_limit5_partner_recall)} / ${fmtPct(f2.s9_limit5_corpus_partner_recall)} |`,
     );
   }
 
   lines.push(
     '',
-    '## Pairwise Negation Ranking Accuracy (100 Pairwise Decisions)',
+    '## Pairwise Negation Ranking Accuracy (100 Pairwise Decisions; Primary p = Pair-Clustered Sign-Flip)',
     '',
-    '| Embedding Model | Pre-Rerank Both-in-Pool@K | Raw Cosine | BM25+Vector RRF | `voyage:rerank-3-lite` | Rerank vs Cosine (McNemar p) | Rerank vs RRF (McNemar p) |',
+    `| Embedding Model | Pre-Rerank Both-in-Pool@K | Raw Cosine (ties) | BM25+Vector RRF (ties) | \`${report.reranker_model}\` (ties) | Rerank vs Cosine (p_cluster / unadj McNemar) | Rerank vs RRF (p_cluster / unadj McNemar) |`,
     '|---|---:|---:|---:|---:|---:|---:|',
   );
 
   for (const row of report.decision_summary) {
     lines.push(
-      `| \`${row.embedding_model}\` | ${fmtPct(row.pre_rerank_both_in_pool_rate)} | ${fmtPct(row.raw_cosine_accuracy)} | ${fmtPct(row.rrf_accuracy)} | ${fmtPct(row.rerank_accuracy)} | ${(row.rerank_vs_raw_cosine_delta >= 0 ? '+' : '') + (row.rerank_vs_raw_cosine_delta * 100).toFixed(1)}pp (p=${row.rerank_vs_raw_cosine_mcnemar_p.toFixed(4)}) | ${(row.rerank_vs_rrf_delta >= 0 ? '+' : '') + (row.rerank_vs_rrf_delta * 100).toFixed(1)}pp (p=${row.rerank_vs_rrf_mcnemar_p.toFixed(4)}) |`,
+      `| \`${row.embedding_model}\` | ${fmtPct(row.pre_rerank_both_in_pool_rate)} | ${fmtPct(row.raw_cosine_accuracy)} (${row.raw_cosine_ties}) | ${fmtPct(row.rrf_accuracy)} (${row.rrf_ties}) | ${fmtPct(row.rerank_accuracy)} (${row.rerank_ties}) | ${(row.rerank_vs_raw_cosine_delta >= 0 ? '+' : '') + (row.rerank_vs_raw_cosine_delta * 100).toFixed(1)}pp (p=${row.rerank_vs_raw_cosine_p_sign_flip.toFixed(4)} / unadj ${row.rerank_vs_raw_cosine_mcnemar_p_unadjusted.toFixed(4)}) | ${(row.rerank_vs_rrf_delta >= 0 ? '+' : '') + (row.rerank_vs_rrf_delta * 100).toFixed(1)}pp (p=${row.rerank_vs_rrf_p_sign_flip.toFixed(4)} / unadj ${row.rerank_vs_rrf_mcnemar_p_unadjusted.toFixed(4)}) |`,
     );
   }
 
@@ -1699,7 +1927,10 @@ export function parseNegationPairsCli(argv: readonly string[]): NegationPairsCli
     }
     if (KNOWN_VALUE_FLAGS.has(flag)) {
       if (eqIdx < 0) {
-        if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`);
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith('--')) {
+          throw new Error(`${flag} requires a value`);
+        }
         i++;
       }
       continue;
@@ -1710,7 +1941,8 @@ export function parseNegationPairsCli(argv: readonly string[]): NegationPairsCli
   const help = argv.includes('--help') || argv.includes('-h');
   const keyless = argv.includes('--keyless');
   const datasetPath = readFlag(argv, '--dataset') ?? DEFAULT_DATASET_PATH;
-  const outputDir = resolve(readFlag(argv, '--output') ?? DEFAULT_OUTPUT_DIR);
+  const defaultOutDir = keyless ? DEFAULT_KEYLESS_OUTPUT_DIR : DEFAULT_OUTPUT_DIR;
+  const outputDir = resolve(readFlag(argv, '--output') ?? defaultOutDir);
 
   const rawModels = readFlag(argv, '--models');
   const models: EmbeddingModelId[] = rawModels
@@ -1722,6 +1954,13 @@ export function parseNegationPairsCli(argv: readonly string[]): NegationPairsCli
       })
     : [...DEFAULT_EMBEDDING_MODELS];
   if (models.length === 0) throw new Error('--models must select at least one embedding model');
+  const seenModels = new Set<EmbeddingModelId>();
+  for (const id of models) {
+    if (seenModels.has(id)) {
+      throw new Error(`duplicate embedding model "${id}" in --models`);
+    }
+    seenModels.add(id);
+  }
 
   const rerankerModel = readFlag(argv, '--reranker') ?? DEFAULT_RERANKER_MODEL;
   if (!ALLOWED_RERANKER_MODELS.has(rerankerModel)) {
@@ -1818,11 +2057,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   const startedAt = new Date().toISOString();
   const product = productIdentity('gbrain');
-  const dataset = loadNegationPairsDataset(opts.datasetPath);
 
+  let dataset: NegationPairsDataset | null = null;
   let paidSession: ReturnType<typeof startPaidRun> | null = null;
   let paidClosed = false;
   let paidWindowUnit: string | null = null;
+  let preRerankCoverageMeasured = false;
+  const providerOrigins: Record<string, string> = {};
+  const publishableBlockers: string[] = [];
 
   const closePaidOnce = () => {
     if (!paidSession || paidClosed) return null;
@@ -1831,7 +2073,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   };
 
   try {
-    if (!opts.keyless) {
+    dataset = loadNegationPairsDataset(opts.datasetPath);
+    const datasetMatchesCommitted = dataset.dataset_sha256 === COMMITTED_DATASET_SHA256;
+    if (opts.keyless) {
+      publishableBlockers.push('keyless_mode');
+    } else {
       const explicitRunId = readFlag(argv, '--budget-run-id');
       if (!explicitRunId) {
         throw new PaidArmRefusal(
@@ -1845,6 +2091,32 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         caps: () => ledgerCaps(budgetOpts.ledgerPath, explicitRunId),
       })!;
       paidWindowUnit = window.unit;
+
+      // Refuse overwriting prior paid evidence in an already-populated output directory.
+      if (existsSync(join(opts.outputDir, 'receipt.json')) || existsSync(join(opts.outputDir, 'report.json'))) {
+        throw new PaidArmRefusal(
+          `refusing to overwrite existing paid artifacts in ${opts.outputDir}; pass a fresh --output directory`,
+        );
+      }
+
+      if (!datasetMatchesCommitted) {
+        publishableBlockers.push('non_canonical_dataset_sha256');
+      }
+
+      // Validate provider base URLs before any credentials are attached or ledger run is opened.
+      const voyageBase = process.env.VOYAGE_BASE_URL ?? 'https://api.voyageai.com/v1';
+      const checkedVoyage = assertSecureProviderBaseUrl(voyageBase, 'VOYAGE_BASE_URL');
+      providerOrigins.voyage = checkedVoyage.origin;
+      if (checkedVoyage.isLoopback) publishableBlockers.push('loopback_voyage_base_url');
+
+      const usesOpenAi = opts.models.some(id => EMBEDDING_MODEL_SPECS[id].provider === 'openai');
+      if (usesOpenAi) {
+        const openaiBase = process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1';
+        const checkedOpenAi = assertSecureProviderBaseUrl(openaiBase, 'OPENAI_BASE_URL');
+        providerOrigins.openai = checkedOpenAi.origin;
+        if (checkedOpenAi.isLoopback) publishableBlockers.push('loopback_openai_base_url');
+      }
+
       // Fail-closed preflight: validate all required provider keys before opening/spending
       if (!process.env.VOYAGE_API_KEY?.trim()) {
         throw new RerankerFailOpenAbortError('missing_api_key', 'preflight', `${opts.rerankerModel} requires VOYAGE_API_KEY`);
@@ -1883,6 +2155,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       poolK: opts.poolK,
       bootstrapSeed: opts.bootstrapSeed,
       bootstrapDraws: opts.bootstrapDraws,
+      onPreRerankCoverage: () => {
+        preRerankCoverageMeasured = true;
+      },
     });
 
     const finishedAt = new Date().toISOString();
@@ -1891,6 +2166,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     writeFileSync(join(opts.outputDir, 'summary.md'), renderSummaryMarkdown(report), 'utf8');
 
     const paidSummary = closePaidOnce();
+    if (!opts.keyless && (!paidSummary || paidSummary.requests <= 0)) {
+      publishableBlockers.push('zero_paid_ledger_requests');
+    }
+    const publishable = !opts.keyless && publishableBlockers.length === 0;
     const costBlock = paidSummary
       ? { cost: receiptCost(paidSummary), delivered_tokens: null }
       : noModelSpend('keyless deterministic dry-run (synthetic embeddings and mock reranker; zero provider requests)');
@@ -1905,7 +2184,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       n_scored: dataset.counts.pairwise_decisions * opts.models.length,
       completion_rate: 1,
       errors: [],
-      publishable: !opts.keyless,
+      publishable,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? 'unknown',
       resolved_config: {
@@ -1915,6 +2194,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         pool_k: opts.poolK,
         bootstrap_seed: opts.bootstrapSeed,
         bootstrap_draws: opts.bootstrapDraws,
+        dataset_matches_committed: datasetMatchesCommitted,
+        ...(Object.keys(providerOrigins).length > 0 ? { provider_origins: providerOrigins } : {}),
+        ...(publishableBlockers.length > 0 ? { publishable_blockers: publishableBlockers } : {}),
         ...(paidWindowUnit ? { paid_window: paidWindowUnit } : {}),
       },
       hashes: {
@@ -1925,7 +2207,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ...costBlock,
       data: {
         mode: report.mode,
+        reranker_model: report.reranker_model,
         dataset_sha256: report.dataset_sha256,
+        dataset_matches_committed: datasetMatchesCommitted,
         dataset_counts: report.dataset_counts,
         invariants: report.invariants,
         decision_summary: report.decision_summary,
@@ -1937,23 +2221,35 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     );
     return 0;
   } catch (err) {
-    if (err instanceof WindowRefusal || err instanceof PaidArmRefusal || err instanceof BudgetExceededError) {
+    if (isGovernanceRefusalError(err)) {
       process.stderr.write(`REFUSED: ${err.message}\n`);
+      return 2;
+    }
+    if (err instanceof DatasetValidationError) {
+      process.stderr.write(`ERROR: ${err.message}\n`);
       return 2;
     }
     if (err instanceof RerankerFailOpenAbortError) {
       const finishedAt = new Date().toISOString();
       mkdirSync(opts.outputDir, { recursive: true });
+      // Remove any stale report artifacts from outDir so old passing outputs never sit beside an abort receipt.
+      for (const stale of ['report.json', 'summary.md']) {
+        const stalePath = join(opts.outputDir, stale);
+        if (existsSync(stalePath)) {
+          try { unlinkSync(stalePath); } catch { /* ignore cleanup failure */ }
+        }
+      }
       const paidSummary = closePaidOnce();
       const costBlock = paidSummary
         ? { cost: receiptCost(paidSummary), delivered_tokens: null }
         : noModelSpend('aborted fail-closed on detected reranker fallback');
+      const isPreflight = err.queryId === 'preflight';
       const abortReceipt: Receipt = {
         schema_version: RECEIPT_SCHEMA_VERSION,
         benchmark_version: BENCHMARK_VERSION,
         category: opts.keyless ? 'negation-pairs-ci' : 'negation-pairs',
         run_status: 'error',
-        n_total: dataset.counts.pairwise_decisions * opts.models.length,
+        n_total: (dataset?.counts.pairwise_decisions ?? 100) * opts.models.length,
         n_scored: 0,
         completion_rate: 0,
         errors: [
@@ -1967,7 +2263,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         gbrain_version: product.version ?? 'unknown',
         gbrain_pin: product.declared_pin ?? 'unknown',
         hashes: {
-          dataset_sha256: dataset.dataset_sha256,
+          dataset_sha256: dataset?.dataset_sha256 ?? 'unavailable',
         },
         started_at: startedAt,
         finished_at: finishedAt,
@@ -1977,9 +2273,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           abort_code: err.code,
           abort_reason: err.reason,
           invariants: {
-            pre_rerank_coverage_measured: true,
+            pre_rerank_coverage_measured: preRerankCoverageMeasured,
             reranker_fail_open_aborted: true,
-            reranker_fallbacks_observed: 1,
+            reranker_fallbacks_observed: isPreflight ? 0 : 1,
           },
         },
       };

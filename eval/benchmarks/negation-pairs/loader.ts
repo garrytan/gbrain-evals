@@ -18,6 +18,9 @@ import { join } from 'node:path';
 
 export const NEGATION_PAIRS_SCHEMA_VERSION = 'negation-pairs/v1' as const;
 
+/** Canonical SHA-256 digest of the committed dataset.json (pinned so paid runs detect custom/edited corpora). */
+export const COMMITTED_DATASET_SHA256 = '64f04f91082ac31ddc8e77009f7a2ce3e2a20b7853cb61618de9fb6fcac16c28' as const;
+
 export const EXPECTED_COUNTS = Object.freeze({
   pairs_total: 50,
   explicit_negation_pairs: 25,
@@ -111,6 +114,10 @@ export const EXPLICIT_NEGATION_CUE_RE =
 /** Tokens forbidden in implicit_contradiction negated documents so they remain pure lexical/semantic shifts. */
 export const IMPLICIT_FORBIDDEN_NEGATION_RE =
   /\b(not|no|never|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|neither|nor|none|prohibits|forbids|disallows|disables|disabled|blocks|excludes|omits|refuses)\b/i;
+
+/** Neutral yes/no question openings disallowed in queries because both polarities answer them equally. */
+export const NEUTRAL_YES_NO_QUERY_RE =
+  /^\s*(?:(?:confirm|verify|check)\s+(?:whether|if)\b|(?:does|do|did|is|are|was|were|can|could|will|would|has|have|should)\b)/i;
 
 /** SHA-256 digests of lowercased fixture names disallowed in public synthetic corpora. */
 export const BLOCKED_FIXTURE_NAME_DIGESTS: ReadonlySet<string> = new Set([
@@ -212,6 +219,7 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
   if (!pairsRaw || !distractorsRaw) throw new DatasetValidationError(problems);
 
   const pairIds = new Set<string>();
+  const pairEntityById = new Map<string, string>();
   const docIds = new Set<string>();
   const docTexts = new Set<string>();
   const queryIds = new Set<string>();
@@ -234,6 +242,9 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
     if (id && pairIds.has(id)) problems.push(`${prefix}: duplicate pair id "${id}"`);
     if (id) pairIds.add(id);
 
+    const expectedKind: PairKind = i < EXPECTED_COUNTS.explicit_negation_pairs
+      ? 'explicit_negation'
+      : 'implicit_contradiction';
     const kind = p.kind;
     if (kind === 'explicit_negation') {
       explicitCount++;
@@ -241,6 +252,9 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
       implicitCount++;
     } else {
       problems.push(`${prefix}: kind must be "explicit_negation" or "implicit_contradiction"`);
+    }
+    if ((kind === 'explicit_negation' || kind === 'implicit_contradiction') && kind !== expectedKind) {
+      problems.push(`${prefix}: expected kind "${expectedKind}" at position ${i + 1} (got "${kind}")`);
     }
 
     for (const field of [
@@ -259,6 +273,10 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
       if (!isNonEmptyString(p[field])) {
         problems.push(`${prefix}.${field}: must be a non-empty string`);
       }
+    }
+
+    if (id && isNonEmptyString(p.entity)) {
+      pairEntityById.set(id, p.entity);
     }
 
     if (id) {
@@ -323,6 +341,13 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
       queryTexts.add(qPosNorm);
       queryTexts.add(qNegNorm);
 
+      if (NEUTRAL_YES_NO_QUERY_RE.test(p.affirmative_query)) {
+        problems.push(`${prefix}.affirmative_query: neutral yes/no phrasing is ambiguous across polarities`);
+      }
+      if (NEUTRAL_YES_NO_QUERY_RE.test(p.negated_query)) {
+        problems.push(`${prefix}.negated_query: neutral yes/no phrasing is ambiguous across polarities`);
+      }
+
       if (isNonEmptyString(p.affirmative_doc) && qPosNorm === p.affirmative_doc.trim().toLowerCase()) {
         problems.push(`${prefix}: affirmative_query must not be verbatim identical to affirmative_doc`);
       }
@@ -338,6 +363,7 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
     if (isNonEmptyString(p.contrast_cue)) checkTextSafety(`${prefix}.contrast_cue`, p.contrast_cue, problems);
   }
 
+  const coveredPairs = new Set<string>();
   for (let i = 0; i < distractorsRaw.length; i++) {
     const d = distractorsRaw[i] as Record<string, unknown> | null;
     const prefix = `distractors[${i}]`;
@@ -376,9 +402,18 @@ export function validateNegationPairsDataset(raw: unknown): NegationPairsDataset
           problems.push(`${prefix}.related_pair_ids: duplicate pair id "${pid}"`);
         } else {
           seenRel.add(pid);
+          coveredPairs.add(pid);
+          const pairEntity = pairEntityById.get(pid);
+          if (isNonEmptyString(d.entity) && pairEntity && d.entity !== pairEntity) {
+            problems.push(`${prefix}.related_pair_ids: distractor entity "${d.entity}" does not match ${pid} entity "${pairEntity}"`);
+          }
         }
       }
     }
+  }
+
+  if (pairIds.size === EXPECTED_COUNTS.pairs_total && coveredPairs.size !== EXPECTED_COUNTS.pairs_total) {
+    problems.push(`all ${EXPECTED_COUNTS.pairs_total} pairs must have a same-entity distractor (covered ${coveredPairs.size})`);
   }
 
   if (pairsRaw.length !== EXPECTED_COUNTS.pairs_total) {
