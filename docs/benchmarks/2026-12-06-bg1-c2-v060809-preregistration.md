@@ -46,6 +46,18 @@ BG1-C2 uses a fresh, strictly disjoint sealed slot namespace: **slots `bg1-101` 
 - **Pilots (`BG1C2-smoke` on `bg1-dev-01`, <=10% per arm):** Every arm runs its live Opus cell plus all three frozen-context re-reads (`particle-1`, `gpt-6.2-sol`, `gemini-4-neon`) on public dev world `bg1-dev-01` before Half 1, checking: (1) all 64 questions answered and graded by every reader's mapped judge plus nonzero gbrain brain counts (`tagged_facts`, `slotted_facts`, `changing_slots`) and nonzero comparator stored memories; (2) both R138 blind panel checks passing; and (3) per-world run cost within `1.5x` planned rate and mint supply rate `<= 504` Gemini requests per kept world across slots `bg1-101`..`bg1-105`. A comparator whose pilot fails may be omitted with its reason; `gbrain` cannot be omitted.
 - **Confirmatory estimator and half-N interim look:** Within each world, per-question scores are averaged across the four readers on the common answered set, then paired world-cluster t-statistics (`df = 19` at Half 1, `df = 39` at Final) map to exact one-sided normal `z` scores tested by step-down Holm-Bonferroni (`alpha = 0.05/4 .. 0.05/1`) with **O'Brien-Fleming two-look bounds** (look bounds `3.183, 3.026, 2.797, 2.373`; final bounds `2.250, 2.140, 1.977, 1.678`). One planned interim look runs after **Half 1 (20 of 40 worlds, units 0–3)**, with **futility stop** when conditional power for "ahead" falls below `0.10` under the `v0.60.809.0` `dev20` planned effects (`+4.4`, `+2.9`, `+2.9`, `+2.9` points). The run stops at Half 1 only if every running comparison has crossed its bound or is futile and none is descriptive; otherwise Half 2 runs to 40 worlds. Simultaneous one-sided bounds (`alpha = 0.05/4`) govern the 3-point equivalence and non-inferiority readings, with worst-case missingness sensitivity and restricted wild cluster bootstrap-t reported alongside.
 
+## Amendments
+
+### Amendment 1 (Launch amendment A, 2026-12-06, before any minting or paid run)
+
+- **Step 0 defensive hardening commit:** `a48923a3182591c068a719773fbcc1b8fb680111` on `bg1-c2-v060809-results` (whitelisted public panel summary fields in `confirm.json`, paid `upstream.keyless === false` live-cell verification, re-read per-question `context_sha256` and `contexts.ndjson` verification, kept-world `only` subset in `panel-check.ts`, real/drill mode and fail-closed Gemini request logs in `supply.ts` and `confirmPilot`, `source_fingerprint` matching in `verdict.ts`, and pre-write `lookConfirm` refusal when `--judge-check` is missing or failing).
+- **Custody seed commitment and private phrasing verification (keyless, on the custody host):**
+  - `bg1c2-seed slots=30 questions_listed=30 questions_match=30 questions_mismatch=0 files=60 files_match=60 files_missing=0 files_mismatch=0 status=pass`
+  - `bg1c2-phrasing slots=66 planned=66 failed=0 questions=4224 status=pass`
+  - Seed commitment SHA-256: `deee93f3af6a43280a34ab6e66d1230e470f8d54148658b269dd4cbb17ab6cea`
+  - Private phrasing SHA-256: `6f287faec771e51f29d4599304998fa8bda77d0c4844e8b72dd8c301ca415656`
+- **Campaign clock and cell manifest:** `GBRAIN_EVALS_BG1_WORLD_END=2026-11-29` (Sunday prior to launch; valid through `2026-12-13` under the 14-day clock rule). Deterministic cell manifest SHA-256: `d642a339cbab0e4538e2ef8f0104ad9e39cd6db9d8bb6f53b035f4cd86dc6ee9`.
+
 ## Disclosures
 
 gbrain is Garry Tan's own project.
