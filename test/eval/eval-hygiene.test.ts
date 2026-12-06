@@ -39,6 +39,7 @@ import {
   createNoGbrainCliGuard,
   matchesRequiredTool,
   redactUrlForLog,
+  validateAffirmativeHealthPayload,
   formatEvalHygieneJson,
   formatEvalHygieneMarkdown,
   isAbNewVsBaselineRun,
@@ -118,6 +119,7 @@ describe('eval-hygiene: Gate 1 — Memory-probe pre-warm gate', () => {
       probe: async () => ({
         ok: true,
         ready: true,
+        warms_agent_process: true,
         server_version: '0.60.812.0',
         advertised_tools: ['mcp__gbrain__query', 'mcp__gbrain__get_page', 'mcp__gbrain__search'],
         response_text: '{"status":"sentinel-ok","pages":12}',
@@ -141,7 +143,7 @@ describe('eval-hygiene: Gate 1 — Memory-probe pre-warm gate', () => {
       probe: async () => {
         calls++;
         if (calls < 2) return { ok: false, ready: false, error: 'daemon warming up' };
-        return { ok: true, ready: true, server_version: '0.60.812.0', advertised_tools: ['query'] };
+        return { ok: true, ready: true, warms_agent_process: true, server_version: '0.60.812.0', advertised_tools: ['query'] };
       },
     });
     expect(result.passed).toBe(true);
@@ -232,7 +234,7 @@ for await (const chunk of Bun.stdin.stream()) {
     if (line) {
       const msg = JSON.parse(line);
       if (msg.method === 'initialize') {
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'stub-gbrain', version: '0.60.812.0' } } }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'stub-gbrain', version: '0.60.812.0' } } }) + '\\n');
       } else if (msg.method === 'tools/list') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'query' }, { name: 'get_page' }] } }) + '\\n');
       } else if (msg.method === 'tools/call') {
@@ -345,6 +347,7 @@ for await (const chunk of Bun.stdin.stream()) {
         command: 'bun',
         args: ['-e', 'console.log(JSON.stringify({ ok: true, version: "0.60.812.0" }))'],
         parseJson: true,
+        queriesSharedDaemon: true,
       }),
     });
     expect(cliOk.passed).toBe(true);
@@ -411,7 +414,8 @@ describe('eval-hygiene: Gate 2 — CLI-blocking in no-gbrain control arms (prese
       }
 
       const attempts = guard.readBlockedAttempts();
-      expect(attempts.length).toBeGreaterThanOrEqual(2); // verifyGuardActive + explicit query
+      // verifyGuardActive self-check must NOT pollute blocked-invocations.jsonl; only the explicit query is logged
+      expect(attempts.length).toBe(1);
       const explicitAttempt = attempts[attempts.length - 1]!;
       expect(explicitAttempt.binary).toBe('gbrain');
       expect(explicitAttempt.argv).toEqual(['query', 'find "quoted"', 'a\\b', 'line1\nline2']);
@@ -646,7 +650,7 @@ describe('eval-hygiene: Combined pre-flight gate, formatters & CLI', () => {
     const fixedNow = () => 1_700_000_000_000;
     const healthyProbe = {
       now: fixedNow,
-      probe: async () => ({ ok: true, ready: true, server_version: '0.60.812.0', advertised_tools: ['query'] }),
+      probe: async () => ({ ok: true, ready: true, warms_agent_process: true, server_version: '0.60.812.0', advertised_tools: ['query'] }),
     };
 
     const abRes = await runEvalHygienePreflight({
@@ -763,7 +767,7 @@ for await (const chunk of Bun.stdin.stream()) {
     if (line) {
       const msg = JSON.parse(line);
       if (msg.method === 'initialize') {
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'spy-gbrain', version: '0.1.0' } } }) + '\\n');
       } else if (msg.method === 'tools/list') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'list_pages' }, { name: 'synthesize' }] } }) + '\\n');
       } else if (msg.method === 'tools/call') {
@@ -889,6 +893,7 @@ for await (const chunk of Bun.stdin.stream()) {
           command: 'bun',
           args: ['-e', 'console.log(JSON.stringify({ healthy: true, version: "0.60.812.0", tools: ["query", "get_page"] }))'],
           parseJson: true,
+          queriesSharedDaemon: true,
         }),
       });
       expect(toolsCli.passed).toBe(true);
@@ -1003,7 +1008,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(auditControlArmTranscript(codexClean).clean).toBe(true);
 
       // 11. Preflight exposes guard_retained accurately
-      const healthyProbe = { probe: async () => ({ ok: true, ready: true }) };
+      const healthyProbe = { probe: async () => ({ ok: true, ready: true, warms_agent_process: true }) };
       const disposedPreflight = await runEvalHygienePreflight({
         config: validWithVsWithoutConfig(),
         memoryProbes: { 'arm-with-gbrain': healthyProbe },
@@ -1022,9 +1027,183 @@ for await (const chunk of Bun.stdin.stream()) {
         expect(retainedPreflight.report.passed).toBe(true);
         expect(retainedPreflight.report.guard_retained).toBe(true);
         expect(retainedPreflight.cliGuard).not.toBeNull();
+        // Self-check must leave retained guard's audit log completely clean before timed turns
+        expect(retainedPreflight.cliGuard!.readBlockedAttempts()).toEqual([]);
       } finally {
         retainedPreflight.cliGuard?.cleanup();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Pass-2 regressions: strict plaintext negation, server-echoed secret redaction, bounded HTTP stream, CLI non-JSON validation & ephemeral default, undeclared warms_agent_process fail-closed, A/B preflight warmed requirement, strict MCP initialize + nextCursor pagination, shared gbrain verb SSOT, empty Bash fail-closed, pipes/here-strings/interpreters, Codex item.started & mcp_tool_use server_name, truthy harness-split strings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hygiene-pass2-'));
+    try {
+      // 1. Plaintext health rejects negations and multi-word errors; accepts exact affirmative statuses
+      expect(validateAffirmativeHealthPayload('not healthy').ok).toBe(false);
+      expect(validateAffirmativeHealthPayload('not ok').ok).toBe(false);
+      expect(validateAffirmativeHealthPayload('gbrain: error: ok').ok).toBe(false);
+      expect(validateAffirmativeHealthPayload('').ok).toBe(false);
+      expect(validateAffirmativeHealthPayload('ok').ok).toBe(true);
+      expect(validateAffirmativeHealthPayload('status: healthy').ok).toBe(true);
+
+      // 2. HTTP probe redacts server-echoed URL query tokens from error body and enforces maxResponseBytes
+      const echoFetch = (async () =>
+        new Response(
+          JSON.stringify({ ok: false, error: 'auth failed on http://127.0.0.1:9999/health?token=ultra-secret-999 (token ultra-secret-999)' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as unknown as typeof fetch;
+      const echoRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({ url: 'http://127.0.0.1:9999/health?token=ultra-secret-999', fetchImpl: echoFetch }),
+      });
+      expect(echoRes.passed).toBe(false);
+      expect(echoRes.reason).not.toContain('ultra-secret-999');
+
+      const hugeStreamFetch = (async () =>
+        new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(2048).fill(65));
+            controller.enqueue(new Uint8Array(2048).fill(66));
+            controller.close();
+          },
+        }), { status: 200 })) as unknown as typeof fetch;
+      const hugeRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({ url: 'http://127.0.0.1:9999/health', maxResponseBytes: 1024, fetchImpl: hugeStreamFetch }),
+      });
+      expect(hugeRes.passed).toBe(false);
+      expect(hugeRes.reason).toContain('byte cap');
+
+      // 3. CLI probe rejects empty stdout, error text, HTML, and fails closed without queriesSharedDaemon: true
+      const emptyCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        allowAvailabilityOnly: true,
+        probe: createCliHealthProbe({ command: 'bun', args: ['-e', ''] }),
+      });
+      expect(emptyCli.passed).toBe(false);
+
+      const errTextCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        allowAvailabilityOnly: true,
+        probe: createCliHealthProbe({ command: 'bun', args: ['-e', 'console.log("gbrain: error: database locked")'] }),
+      });
+      expect(errTextCli.passed).toBe(false);
+
+      const ephemeralCli = await runMemoryProbeGate({
+        probeKind: 'cli',
+        probe: createCliHealthProbe({ command: 'bun', args: ['-e', 'console.log("ok")'] }),
+      });
+      expect(ephemeralCli.passed).toBe(false);
+      expect(ephemeralCli.code).toBe('PROBE_EPHEMERAL_NOT_WARMED');
+
+      // 4. Custom probe omitting warms_agent_process fails closed; A/B preflight rejects availability-only probes
+      const unspecifiedProbe = await runMemoryProbeGate({ probe: async () => ({ ok: true }) });
+      expect(unspecifiedProbe.passed).toBe(false);
+      expect(unspecifiedProbe.warmed).toBe(false);
+      expect(unspecifiedProbe.code).toBe('PROBE_EPHEMERAL_NOT_WARMED');
+
+      const availOnlyAb = await runEvalHygienePreflight({
+        config: validAbConfig(),
+        memoryProbes: {
+          'gbrain-baseline': { allowAvailabilityOnly: true, probe: async () => ({ ok: true, ready: true, warms_agent_process: false }) },
+          'gbrain-treatment': { allowAvailabilityOnly: true, probe: async () => ({ ok: true, ready: true, warms_agent_process: false }) },
+        },
+      });
+      expect(availOnlyAb.report.passed).toBe(false);
+      expect(availOnlyAb.report.memory_probes['gbrain-baseline']?.code).toBe('PROBE_EPHEMERAL_NOT_WARMED');
+
+      // 5. MCP initialize rejects incomplete/unsupported protocolVersion; tools/list follows nextCursor pagination
+      const badInitServer = join(dir, 'bad-init.ts');
+      writeFileSync(
+        badInitServer,
+        `const d = new TextDecoder(); let b = '';
+for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf('\\n');
+  while (n !== -1) { const l = b.slice(0, n).trim(); b = b.slice(n + 1);
+    if (l) { const m = JSON.parse(l);
+      if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '1999-01-01', capabilities: {} } }) + '\\n');
+    } n = b.indexOf('\\n'); } }`,
+      );
+      const badInitRes = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        allowAvailabilityOnly: true,
+        probe: createMcpStdioProbe({ command: 'bun', args: [badInitServer] }),
+      });
+      expect(badInitRes.passed).toBe(false);
+
+      const pagedServer = join(dir, 'paged-mcp.ts');
+      writeFileSync(
+        pagedServer,
+        `const d = new TextDecoder(); let b = '';
+for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf('\\n');
+  while (n !== -1) { const l = b.slice(0, n).trim(); b = b.slice(n + 1);
+    if (l) { const m = JSON.parse(l);
+      if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'paged', version: '1.0' } } }) + '\\n');
+      else if (m.method === 'tools/list') {
+        if (!m.params?.cursor) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'query' }], nextCursor: 'p2' } }) + '\\n');
+        else process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'get_page' }] } }) + '\\n');
+      }
+    } n = b.indexOf('\\n'); } }`,
+      );
+      const pagedRes = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        allowAvailabilityOnly: true,
+        requiredTools: ['query', 'get_page'],
+        probe: createMcpStdioProbe({ command: 'bun', args: [pagedServer] }),
+      });
+      expect(pagedRes.passed).toBe(true);
+      expect(pagedRes.advertised_tools).toEqual(['query', 'get_page']);
+
+      // 6. Single-source gbrain bare verbs (get_skill blocked), empty Bash fail-closed, pipe/here-string/interpreter blocks
+      expect(auditControlArmToolCall('get_skill', {}).allowed).toBe(false);
+      expect(auditControlArmToolCall('Bash', {}).allowed).toBe(false);
+      expect(auditControlArmToolCall('Bash', { command: '   ' }).allowed).toBe(false);
+      for (const sneaky of [
+        'echo gbrain query foo | sh',
+        'echo /usr/local/bin/gbrain query foo | bash',
+        'sh <<< "gbrain query foo"',
+        'python3 -c "import os; os.system(\'/usr/local/bin/gbrain q\')"',
+        'node -e "require(\'child_process\').execSync(\'gbrain q\')"',
+        '$(echo gbrain) query foo',
+      ]) {
+        expect(auditControlArmCommand(sneaky).allowed).toBe(false);
+      }
+
+      // 7. Codex item.started (without completion), Responses local_shell_call, Anthropic mcp_tool_use server_name, and unknown tool-like event all fail closed
+      const codexStartOnly = jsonl(
+        { type: 'thread.started', thread_id: 'c-start-only' },
+        { type: 'item.started', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'query', arguments: { q: 'x' } } },
+      );
+      expect(auditControlArmTranscript(codexStartOnly).clean).toBe(false);
+
+      const responsesShellLeak = jsonl(
+        { type: 'system', subtype: 'init' },
+        { type: 'local_shell_call', call_id: 'c1', action: { command: ['/usr/local/bin/gbrain', 'query', 'x'] } },
+      );
+      expect(auditControlArmTranscript(responsesShellLeak).clean).toBe(false);
+
+      const anthropicMcpConnectorLeak = jsonl(
+        { type: 'assistant', message: { id: 'a1', role: 'assistant', content: [{ type: 'mcp_tool_use', id: 'tu1', server_name: 'gbrain', name: 'get_skill', input: {} }] } },
+      );
+      expect(auditControlArmTranscript(anthropicMcpConnectorLeak).clean).toBe(false);
+
+      const unknownToolEvent = jsonl(
+        { type: 'system', subtype: 'init' },
+        { type: 'mystery_tool_call', name: 'gbrain' },
+      );
+      expect(auditControlArmTranscript(unknownToolEvent).clean).toBe(false);
+
+      // 8. Harness split rejects truthy string flags like cli_block_enabled: "true" and memory_probe_required: "true"
+      const truthyBad = {
+        ...validWithVsWithoutConfig(),
+        with_gbrain: { ...validWithVsWithoutConfig().with_gbrain, cli_block_enabled: 'true' },
+        without_gbrain: { ...validWithVsWithoutConfig().without_gbrain, memory_probe_required: 'true' },
+      };
+      const truthyRes = validateHarnessSplit(truthyBad);
+      expect(truthyRes.valid).toBe(false);
+      expect(truthyRes.violations.map(v => v.code)).toContain('CLI_BLOCK_ON_GBRAIN_ARM');
+      expect(truthyRes.violations.map(v => v.code)).toContain('CONTROL_ARM_MEMORY_PROBE_ENABLED');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

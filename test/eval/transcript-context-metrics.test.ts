@@ -871,5 +871,81 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(codexRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
     expect(codexRes.allocation_efficiency.allocation_efficiency).toBe(1);
     expect(codexRes.rco.context_tokens_source).toBe('provider_usage');
+    // Codex cached_input_tokens is a subset of input_tokens (never double-counted: 300 + visible answer, NOT 400 + visible answer)
+    expect(codexRes.rco.turn_end_context_tokens).toBe(300 + fixedCounter('Architecture in arch/core uses WAL.'));
+  });
+
+  test('Pass-2 regressions: Codex parallel item.started, OpenAI Responses assistant message, provider RCO later user prompt, idempotent double clear, plain-text duplicate fingerprinting, Anthropic mcp_tool_use server_name', () => {
+    // 1. Two Codex lookups starting before either completes stay in ONE parallel turn (not lookup -> queried_again)
+    const codexParallel = jsonl(
+      { type: 'thread.started', thread_id: 'codex-par' },
+      { type: 'item.started', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'a/1' } } },
+      { type: 'item.started', item: { id: 'm2', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'a/2' } } },
+      { type: 'item.completed', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'a/1' }, result: { content: [{ type: 'text', text: '{"slug":"a/1","content":"A1"}' }] } } },
+      { type: 'item.completed', item: { id: 'm2', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'a/2' }, result: { content: [{ type: 'text', text: '{"slug":"a/2","content":"A2"}' }] } } },
+      { type: 'item.completed', item: { id: 'ans1', type: 'agent_message', text: 'Combined a/1 and a/2.' } },
+    );
+    const parRes = computeTranscriptContextMetrics(codexParallel, { tokenCounter: fixedCounter });
+    expect(parRes.turns_count).toBe(2);
+    expect(parRes.explore_sufficiency.counts.answered_or_moved_on).toBe(2);
+    expect(parRes.explore_sufficiency.counts.queried_again).toBe(0);
+
+    // 2. OpenAI Responses { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }
+    const responsesLog = jsonl(
+      { type: 'function_call', call_id: 'fc1', name: 'mcp__gbrain__get_page', arguments: '{"slug":"kb/resp"}' },
+      { type: 'function_call_output', call_id: 'fc1', output: '{"slug":"kb/resp","content":"Responses native answer."}' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'From kb/resp: Responses native answer.' }] },
+    );
+    const respRes = computeTranscriptContextMetrics(responsesLog, { tokenCounter: fixedCounter });
+    expect(respRes.allocation_efficiency.final_answer_source).toBe('last_assistant_text');
+    expect(respRes.allocation_efficiency.allocation_efficiency).toBe(1);
+    expect(respRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+
+    // 3. Provider-usage RCO includes user prompts arriving after the last usage snapshot
+    const charCounter = (s: string) => s.length;
+    const laterUserLog = jsonl(
+      { type: 'assistant', message: { id: 'u1', role: 'assistant', content: [{ type: 'text', text: 'A' }], usage: { input_tokens: 100, output_tokens: 1 } } },
+      { type: 'user', message: { role: 'user', content: 'X'.repeat(1000) } },
+      { type: 'assistant', message: { id: 'u2', role: 'assistant', content: [{ type: 'text', text: 'B' }] } },
+    );
+    const laterUserRes = computeTranscriptContextMetrics(laterUserLog, { tokenCounter: charCounter });
+    expect(laterUserRes.rco.turn_end_context_tokens).toBe(1102);
+
+    // 4. Repeated [tool result cleared] markers are idempotent and preserve delivered bytes + pre-clear RCO
+    const payload = JSON.stringify({ slug: 'docs/idem', content: 'Idempotent payload ' + 'z'.repeat(400) });
+    const doubleClearLog = jsonl(
+      { type: 'assistant', message: { id: 'd1', role: 'assistant', content: [{ type: 'tool_use', id: 'dt1', name: 'mcp__gbrain__get_page', input: { slug: 'docs/idem' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dt1', content: payload }] } },
+      { type: 'assistant', message: { id: 'd2', role: 'assistant', content: [{ type: 'text', text: 'Read docs/idem.' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dt1', content: '[tool result cleared]' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dt1', content: '[tool result cleared]' }] } },
+      { type: 'assistant', message: { id: 'd3', role: 'assistant', content: [{ type: 'text', text: 'Final answer citing docs/idem.' }] } },
+    );
+    const dcRes = computeTranscriptContextMetrics(doubleClearLog, { tokenCounter: fixedCounter });
+    expect(dcRes.allocation_efficiency.total_delivered_bytes).toBeGreaterThan(400);
+    expect(dcRes.rco.evicted_tool_tokens).toBe(fixedCounter(payload));
+    expect(dcRes.rco.per_turn[0]!.resident_tool_tokens_at_turn_end).toBe(fixedCounter(payload));
+
+    // 5. Plain-text duplicate responses without slug/path are deduplicated cleanly
+    const plainBody = 'Repeated search hit without a slug field.';
+    const dupPlainLog = jsonl(
+      { type: 'assistant', message: { id: 'p1', role: 'assistant', content: [{ type: 'tool_use', id: 'pt1', name: 'mcp__gbrain__search', input: { q: 'hit' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pt1', content: plainBody }] } },
+      { type: 'assistant', message: { id: 'p2', role: 'assistant', content: [{ type: 'tool_use', id: 'pt2', name: 'mcp__gbrain__search', input: { q: 'hit' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pt2', content: plainBody }] } },
+      { type: 'assistant', message: { id: 'p3', role: 'assistant', content: [{ type: 'text', text: plainBody }] } },
+    );
+    const dupPlain = computeTranscriptContextMetrics(dupPlainLog, { tokenCounter: fixedCounter });
+    expect(dupPlain.allocation_efficiency.duplicate_delivered_bytes).toBe(Buffer.byteLength(plainBody, 'utf8'));
+
+    // 6. Anthropic mcp_tool_use preserves server_name namespace
+    const mcpBlockLog = jsonl(
+      { type: 'assistant', message: { id: 'mb1', role: 'assistant', content: [{ type: 'mcp_tool_use', id: 'mbt1', server_name: 'gbrain', name: 'get_skill', input: { name: 'deploy' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'mbt1', content: '{"slug":"skills/deploy","content":"Deploy instructions."}' }] } },
+      { type: 'assistant', message: { id: 'mb2', role: 'assistant', content: [{ type: 'text', text: 'See skills/deploy.' }] } },
+    );
+    const mcpBlock = computeTranscriptContextMetrics(mcpBlockLog, { tokenCounter: fixedCounter });
+    expect(mcpBlock.explore_sufficiency.total_gbrain_lookups).toBe(1);
+    expect(mcpBlock.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
   });
 });
