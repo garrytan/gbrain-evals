@@ -299,30 +299,43 @@
       "name": "Live Recall Phase 2 paraphrased personal-brain questions",
       "lane": "capability",
       "status": "active",
-      "evidence_doc": "docs/benchmarks/2026-11-09-live-recall-phase2.md",
-      "gbrain_build": "v0.60.613.0",
+      "evidence_doc": "docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md",
+      "gbrain_build": "v0.60.806.0",
       "keyless_ci": false,
-      "metric": "correct-and-grounded share on paraphrased personal-brain questions (Arm B gbrain read tools)",
+      "metric": "panel-checked plain answer correctness on 98 frozen paraphrased personal-brain questions (Arm B gbrain read tools, pooled 4 readers)",
       "graduation_threshold": 0.95,
-      "headroom_note": "Grounded correctness sits right in the 40-70% band: Opus 68.37% grounded (86.73% overall correct), Particle 54.64% grounded (68.04% overall correct).",
+      "headroom_note": "Active capability benchmark at 74.7% pooled plain correctness (Opus 86.7%, Neon 80.6%, Sol 67.3%, Particle 64.3%) and 63.8% pooled grounded correctness on stable v0.60.806.0 (#750).",
       "baseline": {
-        "rate": 0.6837,
-        "numerator": 67,
-        "denominator": 98,
-        "model": "anthropic:claude-opus-5-5",
-        "usd_per_correct": 0.1284,
+        "rate": 0.7474,
+        "numerator": 293,
+        "denominator": 392,
+        "model": "pooled-4-models",
+        "usd_per_correct": 0.1296,
         "mean_latency_ms": null,
         "slices": {
-          "opus_correct_grounded": {
-            "rate": 0.6837,
-            "n": 98
+          "opus_arm_b_correct": {
+            "rate": 0.8673,
+            "n": 98,
+            "usd_per_correct": 0.1296
           },
-          "particle_correct_grounded": {
-            "rate": 0.5464,
-            "n": 97
+          "particle_arm_b_correct": {
+            "rate": 0.6429,
+            "n": 98,
+            "usd_per_correct": 0.0226
+          },
+          "sol_arm_b_correct": {
+            "rate": 0.6735,
+            "n": 98,
+            "usd_per_correct": 0.0681
+          },
+          "neon_arm_b_correct": {
+            "rate": 0.8061,
+            "n": 98,
+            "usd_per_correct": 0.1783
           }
         }
-      }
+      },
+      "source_pr": "garrytan/gbrain-evals#750"
     },
     {
       "id": "bg1-changing-facts-sealed",
