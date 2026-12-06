@@ -86,25 +86,6 @@
           "sql_band_precision": 0.008734,
           "sql_band_f2": 0.02331
         },
-        "capped_baseline_055_092": {
-          "band": {
-            "min": 0.55,
-            "max": 0.92
-          },
-          "explicit_recall": 0.08,
-          "implicit_recall": 1,
-          "contradiction_recall": 0.54,
-          "hard_distractor_fpr": 0.47,
-          "limit5_partner_recall": 0.54,
-          "limit5_sql_band_partner_recall": 0.54,
-          "limit5_non_partner_fp": 240,
-          "limit5_precision": 0.183673,
-          "limit5_f1": 0.274112,
-          "limit5_f2": 0.389049,
-          "sql_band_non_partner_fp": 252,
-          "sql_band_precision": 0.176471,
-          "sql_band_f2": 0.382436
-        },
         "shared_065_null": {
           "band": {
             "min": 0.65,
@@ -142,6 +123,25 @@
           "sql_band_non_partner_fp": 15,
           "sql_band_precision": 0.869565,
           "sql_band_f2": 0.970874
+        },
+        "capped_070_095": {
+          "band": {
+            "min": 0.7,
+            "max": 0.95
+          },
+          "explicit_recall": 0.6,
+          "implicit_recall": 1,
+          "contradiction_recall": 0.8,
+          "hard_distractor_fpr": 0.07,
+          "limit5_partner_recall": 0.8,
+          "limit5_sql_band_partner_recall": 0.8,
+          "limit5_non_partner_fp": 15,
+          "limit5_precision": 0.842105,
+          "limit5_f1": 0.820513,
+          "limit5_f2": 0.808081,
+          "sql_band_non_partner_fp": 15,
+          "sql_band_precision": 0.842105,
+          "sql_band_f2": 0.808081
         }
       },
       "cosine_quantiles": {
@@ -151,7 +151,7 @@
           "p5": 0.91639,
           "p10": 0.923215,
           "p25": 0.9329,
-          "median": 0.942516,
+          "p50": 0.942516,
           "p75": 0.955143,
           "p90": 0.965146,
           "p95": 0.967858,
@@ -165,7 +165,7 @@
           "p5": 0.73966,
           "p10": 0.754158,
           "p25": 0.798603,
-          "median": 0.825423,
+          "p50": 0.825423,
           "p75": 0.873939,
           "p90": 0.897592,
           "p95": 0.906959,
@@ -179,7 +179,7 @@
           "p5": 0.754428,
           "p10": 0.784678,
           "p25": 0.827416,
-          "median": 0.912826,
+          "p50": 0.912826,
           "p75": 0.942137,
           "p90": 0.962591,
           "p95": 0.965144,
@@ -187,27 +187,13 @@
           "mean": 0.886389,
           "std": 0.070071
         },
-        "same_entity_non_partner": {
-          "n": 628,
-          "min": 0.300927,
-          "p5": 0.403181,
-          "p10": 0.427206,
-          "p25": 0.475485,
-          "median": 0.548554,
-          "p75": 0.600432,
-          "p90": 0.640623,
-          "p95": 0.667989,
-          "max": 0.837814,
-          "mean": 0.540538,
-          "std": 0.087189
-        },
         "hard_distractors": {
           "n": 100,
           "min": 0.392719,
           "p5": 0.44379,
           "p10": 0.457763,
           "p25": 0.480223,
-          "median": 0.542953,
+          "p50": 0.542953,
           "p75": 0.625847,
           "p90": 0.680664,
           "p95": 0.716393,
@@ -221,7 +207,7 @@
           "p5": 0.238588,
           "p10": 0.268906,
           "p25": 0.313027,
-          "median": 0.37028,
+          "p50": 0.37028,
           "p75": 0.431839,
           "p90": 0.495345,
           "p95": 0.540449,
@@ -279,9 +265,7 @@
               0.03
             ],
             "p_sign_flip": 1,
-            "mcnemar_p_unadjusted": 1,
-            "wins": 1,
-            "losses": 1
+            "mcnemar_p_unadjusted": 1
           },
           "rerank_vs_rrf": {
             "delta": 0,
@@ -290,9 +274,7 @@
               0.03
             ],
             "p_sign_flip": 1,
-            "mcnemar_p_unadjusted": 1,
-            "wins": 1,
-            "losses": 1
+            "mcnemar_p_unadjusted": 1
           }
         }
       }
@@ -357,25 +339,6 @@
           "sql_band_precision": 0.043373,
           "sql_band_f2": 0.110429
         },
-        "capped_baseline_055_092": {
-          "band": {
-            "min": 0.55,
-            "max": 0.92
-          },
-          "explicit_recall": 0.84,
-          "implicit_recall": 1,
-          "contradiction_recall": 0.92,
-          "hard_distractor_fpr": 0.26,
-          "limit5_partner_recall": 0.92,
-          "limit5_sql_band_partner_recall": 0.92,
-          "limit5_non_partner_fp": 87,
-          "limit5_precision": 0.513966,
-          "limit5_f1": 0.659498,
-          "limit5_f2": 0.794473,
-          "sql_band_non_partner_fp": 87,
-          "sql_band_precision": 0.513966,
-          "sql_band_f2": 0.794473
-        },
         "shared_065_null": {
           "band": {
             "min": 0.65,
@@ -413,6 +376,44 @@
           "sql_band_non_partner_fp": 3,
           "sql_band_precision": 0.968421,
           "sql_band_f2": 0.929293
+        },
+        "capped_065_090": {
+          "band": {
+            "min": 0.65,
+            "max": 0.9
+          },
+          "explicit_recall": 0.76,
+          "implicit_recall": 0.96,
+          "contradiction_recall": 0.86,
+          "hard_distractor_fpr": 0.03,
+          "limit5_partner_recall": 0.86,
+          "limit5_sql_band_partner_recall": 0.86,
+          "limit5_non_partner_fp": 5,
+          "limit5_precision": 0.945055,
+          "limit5_f1": 0.900524,
+          "limit5_f2": 0.875764,
+          "sql_band_non_partner_fp": 5,
+          "sql_band_precision": 0.945055,
+          "sql_band_f2": 0.875764
+        },
+        "capped_065_095": {
+          "band": {
+            "min": 0.65,
+            "max": 0.95
+          },
+          "explicit_recall": 1,
+          "implicit_recall": 1,
+          "contradiction_recall": 1,
+          "hard_distractor_fpr": 0.03,
+          "limit5_partner_recall": 1,
+          "limit5_sql_band_partner_recall": 1,
+          "limit5_non_partner_fp": 5,
+          "limit5_precision": 0.952381,
+          "limit5_f1": 0.97561,
+          "limit5_f2": 0.990099,
+          "sql_band_non_partner_fp": 5,
+          "sql_band_precision": 0.952381,
+          "sql_band_f2": 0.990099
         }
       },
       "cosine_quantiles": {
@@ -422,7 +423,7 @@
           "p5": 0.824519,
           "p10": 0.844208,
           "p25": 0.858569,
-          "median": 0.880071,
+          "p50": 0.880071,
           "p75": 0.894183,
           "p90": 0.92597,
           "p95": 0.927548,
@@ -436,7 +437,7 @@
           "p5": 0.692171,
           "p10": 0.694121,
           "p25": 0.731337,
-          "median": 0.776256,
+          "p50": 0.776256,
           "p75": 0.796053,
           "p90": 0.847496,
           "p95": 0.883789,
@@ -450,7 +451,7 @@
           "p5": 0.694285,
           "p10": 0.730714,
           "p25": 0.776578,
-          "median": 0.84542,
+          "p50": 0.84542,
           "p75": 0.887033,
           "p90": 0.911526,
           "p95": 0.925847,
@@ -458,27 +459,13 @@
           "mean": 0.82741,
           "std": 0.07125
         },
-        "same_entity_non_partner": {
-          "n": 628,
-          "min": 0.291068,
-          "p5": 0.348166,
-          "p10": 0.364243,
-          "p25": 0.412874,
-          "median": 0.458184,
-          "p75": 0.510803,
-          "p90": 0.568129,
-          "p95": 0.587957,
-          "max": 0.729167,
-          "mean": 0.463509,
-          "std": 0.074757
-        },
         "hard_distractors": {
           "n": 100,
           "min": 0.304221,
           "p5": 0.364972,
           "p10": 0.383588,
           "p25": 0.427365,
-          "median": 0.478559,
+          "p50": 0.478559,
           "p75": 0.551115,
           "p90": 0.598559,
           "p95": 0.614062,
@@ -492,7 +479,7 @@
           "p5": 0.098555,
           "p10": 0.12415,
           "p25": 0.162917,
-          "median": 0.208578,
+          "p50": 0.208578,
           "p75": 0.261306,
           "p90": 0.336779,
           "p95": 0.427665,
@@ -550,9 +537,7 @@
               0
             ],
             "p_sign_flip": 1,
-            "mcnemar_p_unadjusted": 1,
-            "wins": 0,
-            "losses": 1
+            "mcnemar_p_unadjusted": 1
           },
           "rerank_vs_rrf": {
             "delta": -0.01,
@@ -561,14 +546,12 @@
               0
             ],
             "p_sign_flip": 1,
-            "mcnemar_p_unadjusted": 1,
-            "wins": 0,
-            "losses": 1
+            "mcnemar_p_unadjusted": 1
           }
         }
       }
     }
   },
-  "band_policy_recommendation": "Use per-model unbounded S9 cosine bands (max: null) rather than a single shared or upper-capped band: voyage-4@1024 -> { min: 0.70, max: null } (100.0% LIMIT-5 recall, 87.0% precision, 0.971 F2, 15 non-partner FPs) and text-embedding-3-large@1536 -> { min: 0.65, max: null } (100.0% LIMIT-5 recall, 95.2% precision, 0.990 F2, 5 non-partner FPs). voyage-4@1024 cosines sit ~0.06-0.08 higher than text-embedding-3-large@1536 on every slice (explicit negation median 0.943 vs 0.880; same-entity non-partner p95 0.668 vs 0.588). Any upper cap breaks explicit negation recall: [0.55, 0.92) drops 92% of explicit negations on voyage-4@1024 (54.0% overall LIMIT-5 recall, 18.4% precision, 0.389 F2) and 16% on text-embedding-3-large@1536 (92.0% recall, 51.4% precision, 0.794 F2), while external [0.40, 0.75) drops 100% of explicit negations on both models (4.0% and 18.0% recall). A single shared [0.65, null) fallback preserves 100% recall on both models if an unknown embedder is configured, at the cost of 3.3x more non-partner FPs on voyage-4@1024 (50 vs 15; precision 66.7% vs 87.0%). Because max is null, pinned proposals-store.ts LIMIT-5-then-band selection is mathematically identical to SQL-pushed band filtering and requires no SQL-band backfill change.",
+  "band_policy_recommendation": "Use per-model unbounded S9 cosine bands (max: null) rather than a single shared or upper-capped band: voyage-4@1024 -> { min: 0.70, max: null } (100.0% LIMIT-5 recall, 87.0% precision, 0.971 F2, 15 non-partner FPs) and text-embedding-3-large@1536 -> { min: 0.65, max: null } (100.0% LIMIT-5 recall, 95.2% precision, 0.990 F2, 5 non-partner FPs). voyage-4@1024 median cosines sit +0.05 to +0.07 higher than text-embedding-3-large@1536 on the contradiction and hard-distractor slices (explicit negation median 0.943 vs 0.880; implicit contradiction median 0.825 vs 0.776; hard-distractor median 0.543 vs 0.479, p95 0.716 vs 0.614) and +0.16 higher on all distractors (median 0.370 vs 0.209). Upper cosine caps degrade explicit negation recall: external [0.40, 0.75) drops 100% of explicit negations on both models (4.0% and 18.0% total recall); capping at 0.95 ([0.70, 0.95)) drops 40% of explicit negations on voyage-4@1024 (80.0% LIMIT-5 recall, 0.808 F2 vs 0.971 F2); capping at 0.90 ([0.65, 0.90)) drops 24% of explicit negations and 4% of implicit contradictions on text-embedding-3-large@1536 (86.0% LIMIT-5 recall, 0.876 F2 vs 0.990 F2). A single shared [0.65, null) fallback preserves 100% recall on both models if an unknown embedder is configured, at the cost of 3.3x more non-partner FPs on voyage-4@1024 (50 vs 15; precision 66.7% vs 87.0%). Because max is null, pinned proposals-store.ts LIMIT-5-then-band selection is mathematically identical to SQL-pushed band filtering and requires no SQL-band backfill change.",
   "pairwise_ceiling_note": "On this synthetic 50x2 corpus with polarity-explicit queries, both dense embedders already sit at ceiling before reranking (pre-rerank pool_k=20 coverage 100.0%; raw cosine 99.0% on voyage-4@1024 and 100.0% on text-embedding-3-large@1536; BM25+vector RRF 99.0% and 100.0%; voyage:rerank-3-lite 99.0% on both, pair-clustered sign-flip p = 1.0000). The pairwise ranking arm therefore detects no statistically significant difference at ceiling; the actionable signal from this calibration is the S9 cosine-band floor per embedding model."
 }

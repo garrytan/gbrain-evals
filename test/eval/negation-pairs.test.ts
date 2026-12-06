@@ -1935,6 +1935,7 @@ describe('Pass 3 hardening regressions (Ex 14)', () => {
       dataset_sha256: string;
       invariants: { pre_rerank_coverage_measured: boolean; reranker_fallbacks_observed: number; reranker_calls_succeeded: number; reranker_fail_open_aborted: boolean };
       models: Record<string, {
+        cosine_distributions: Record<string, Record<string, number>>;
         decisions: Array<{
           pair_kind: string;
           raw_cosine_correct: 0 | 1;
@@ -1981,7 +1982,8 @@ describe('Pass 3 hardening regressions (Ex 14)', () => {
         limit5_precision: number;
         limit5_f2: number;
         hard_distractor_fpr: number;
-        baseline_comparisons: Record<string, { band: { min: number; max: number | null }; limit5_partner_recall: number; limit5_non_partner_fp: number; limit5_precision: number; limit5_f2: number; hard_distractor_fpr: number }>;
+        baseline_comparisons: Record<string, { band: { min: number; max: number | null }; explicit_recall: number; implicit_recall: number; contradiction_recall: number; limit5_partner_recall: number; limit5_non_partner_fp: number; limit5_precision: number; limit5_f2: number; hard_distractor_fpr: number }>;
+        cosine_quantiles: Record<string, Record<string, number>>;
         pairwise_ranking: {
           raw_cosine: { correct: number; total: number; accuracy: number; ties: number };
           rrf: { correct: number; total: number; accuracy: number; ties: number };
@@ -2040,14 +2042,13 @@ describe('Pass 3 hardening regressions (Ex 14)', () => {
       expect(calM.limit5_f2).toBe(rec.s9_limit5_f2);
       expect(calM.hard_distractor_fpr).toBe(rec.hard_distractor_fpr);
 
-      // Every reported baseline band present in report.json (shipped, external, shared 0.65, shared 0.70) must recount identically
+      // EVERY baseline band and EVERY cosine distribution slice in calibration-results.json must recount verbatim from report.json
       const reportBands = [
         repM.s9_band_calibration.shipped_default,
         repM.s9_band_calibration.doobidoo_proposed,
         ...repM.s9_band_calibration.top_bands,
       ];
-      for (const key of ['shipped_080_null', 'external_040_075', 'shared_065_null', 'shared_070_null'] as const) {
-        const entry = calM.baseline_comparisons[key]!;
+      for (const entry of Object.values(calM.baseline_comparisons)) {
         const match = reportBands.find(s => s.band.min === entry.band.min && s.band.max === entry.band.max);
         expect(match).toBeDefined();
         expect(entry.limit5_partner_recall).toBe(match!.s9_limit5_partner_recall);
@@ -2056,6 +2057,7 @@ describe('Pass 3 hardening regressions (Ex 14)', () => {
         expect(entry.limit5_f2).toBe(match!.s9_limit5_f2);
         expect(entry.hard_distractor_fpr).toBe(match!.hard_distractor_fpr);
       }
+      expect(calM.cosine_quantiles).toEqual(repM.cosine_distributions);
     }
 
     expect(cal.embedders['voyage-4@1024']!.recommended_band).toEqual({ min: 0.70, max: null });
