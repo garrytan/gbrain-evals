@@ -114,6 +114,8 @@ export interface ModeOutcome {
   cluster: string;
   mode: RetrievalDiagnosticMode;
   slice?: string;
+  /** ISO-8601 UTC temporal cutoff for this item (audited against retrieved_evidence in cutoff mode). */
+  cutoff_ts?: string;
   /** Metric value in [0, 1] when eligible, null when ineligible. */
   score: number | null;
   eligible: boolean;
@@ -197,14 +199,16 @@ export interface Retrieval3ModeDecomposition {
 export interface Retrieval3ModeComparison {
   schema: typeof RETRIEVAL_3MODE_SCHEMA;
   benchmark: TemporalBenchmarkId;
+  corpus: CorpusProvenance;
   seed: number;
   bootstrap_draws: number;
+  /** Count of cutoff-mode evidence spans lacking timestamps (only non-zero when strictCutoffTimestamps is explicitly false). */
+  undated_cutoff_spans: number;
   overall: Retrieval3ModeDecomposition;
   by_slice: Record<string, Retrieval3ModeDecomposition>;
 }
 
 export interface Retrieval3ModeReport extends Retrieval3ModeComparison {
-  corpus: CorpusProvenance;
   outcomes: Record<RetrievalDiagnosticMode, ModeOutcome[]>;
 }
 
@@ -661,26 +665,105 @@ function decomposeMatchedRows(
 
 export interface CompareRetrieval3ModeInput {
   benchmark: TemporalBenchmarkId;
-  corpus?: CorpusProvenance | Record<string, unknown>;
+  /** Required corpus provenance (frozen-corpus with SHA-256 or epochal-time-portal snapshot). */
+  corpus: CorpusProvenance | Record<string, unknown>;
   noRetrieval: readonly ModeOutcome[];
   cutoff: readonly ModeOutcome[];
   oracle: readonly ModeOutcome[];
+  /** Optional item_id -> ISO cutoff_ts map used to audit cutoff evidence when rows omit cutoff_ts. */
+  cutoffByItemId?: Readonly<Record<string, string>>;
+  /** When true (default, fail-closed), cutoff-mode retrieved spans without timestamps are refused. */
+  strictCutoffTimestamps?: boolean;
   seed?: number;
   bootstrapDraws?: number;
 }
 
+function auditModeOutcomes(input: {
+  corpus: CorpusProvenance;
+  noRetrieval: readonly ModeOutcome[];
+  cutoff: readonly ModeOutcome[];
+  oracle: readonly ModeOutcome[];
+  cutoffByItemId?: Readonly<Record<string, string>>;
+  strictCutoffTimestamps: boolean;
+}): { undatedCutoffSpans: number } {
+  const snapshotCutoffMs = input.corpus.kind === 'epochal-time-portal'
+    ? parseIsoTimestamp(input.corpus.snapshot_cutoff_iso, 'corpus.snapshot_cutoff_iso')
+    : null;
+
+  for (const row of input.noRetrieval) {
+    if (row.search_params) assertNoHistoricalDateFilterLeak(row.search_params, `noRetrieval(${row.item_id}).search_params`);
+    if ((row.retrieved_evidence && row.retrieved_evidence.length > 0) || (row.retrieved_tokens ?? 0) > 0) {
+      throw new TemporalLeakGuardError(
+        'NO_RETRIEVAL_CONTEXT_LEAK',
+        `no-retrieval mode for ${row.item_id} returned non-empty retrieved context (${row.retrieved_evidence?.length ?? 0} spans, ${row.retrieved_tokens ?? 0} tokens)`,
+        'ensure the no-retrieval runner passes zero memory/corpus context to the reader',
+      );
+    }
+  }
+
+  let undatedCutoffSpans = 0;
+  for (const row of input.cutoff) {
+    if (row.search_params) assertNoHistoricalDateFilterLeak(row.search_params, `cutoff(${row.item_id}).search_params`);
+    const cutoffStr = row.cutoff_ts ?? input.cutoffByItemId?.[row.item_id];
+    const cutoffMs = cutoffStr !== undefined ? parseIsoTimestamp(cutoffStr, `cutoff(${row.item_id}).cutoff_ts`) : null;
+    if (snapshotCutoffMs !== null && cutoffMs !== null && snapshotCutoffMs > cutoffMs) {
+      throw new TemporalLeakGuardError(
+        'SNAPSHOT_AFTER_QUESTION_CUTOFF',
+        `epochal-time-portal snapshot (${input.corpus.kind === 'epochal-time-portal' ? input.corpus.snapshot_cutoff_iso : ''}) is after question ${row.item_id} cutoff (${cutoffStr})`,
+        'use a Time Portal snapshot frozen at or before the earliest question cutoff_ts',
+      );
+    }
+    for (const span of row.retrieved_evidence ?? []) {
+      if (!span.timestamp) {
+        if (input.strictCutoffTimestamps) {
+          throw new TemporalLeakGuardError(
+            'UNDATED_CUTOFF_EVIDENCE',
+            `cutoff mode retrieved undated span ${span.id} on item ${row.item_id} under strictCutoffTimestamps`,
+            'attach ISO-8601 event timestamps to every retrieved span in cutoff mode',
+          );
+        }
+        undatedCutoffSpans += 1;
+        continue;
+      }
+      const spanMs = parseIsoTimestamp(span.timestamp, `cutoff(${row.item_id}).evidence(${span.id}).timestamp`);
+      if (cutoffMs !== null && spanMs > cutoffMs) {
+        throw new TemporalLeakGuardError(
+          'POST_CUTOFF_EVIDENCE_LEAK',
+          `cutoff mode leaked post-cutoff evidence ${span.id} (${span.timestamp} > cutoff ${cutoffStr}) on item ${row.item_id}`,
+          'filter memory retrieval strictly to documents with timestamp <= question.cutoff_ts',
+        );
+      }
+    }
+  }
+
+  for (const row of input.oracle) {
+    if (row.search_params) assertNoHistoricalDateFilterLeak(row.search_params, `oracle(${row.item_id}).search_params`);
+  }
+
+  return { undatedCutoffSpans };
+}
+
 /**
  * Pure comparator for 3-mode retrieval diagnostics (`no-retrieval` / `cutoff` / `oracle`).
- * Enforces three-way matched items, clusters, eligibility, and optional corpus provenance checks.
+ * Enforces fail-closed corpus provenance, per-row temporal/context isolation, and three-way
+ * matched items, clusters, and eligibility.
  */
 export function compareRetrieval3Mode(input: CompareRetrieval3ModeInput): Retrieval3ModeComparison {
   const benchmark = assertSupportedBenchmark(input.benchmark);
-  if (input.corpus !== undefined) {
-    assertTemporalCorpusIsolation(input.corpus);
-  }
+  const corpus = assertTemporalCorpusIsolation(input.corpus);
   validateScoresInUnitInterval(input.noRetrieval, 'no-retrieval');
   validateScoresInUnitInterval(input.cutoff, 'cutoff');
   validateScoresInUnitInterval(input.oracle, 'oracle');
+
+  const strictCutoff = input.strictCutoffTimestamps ?? true;
+  const { undatedCutoffSpans } = auditModeOutcomes({
+    corpus,
+    noRetrieval: input.noRetrieval,
+    cutoff: input.cutoff,
+    oracle: input.oracle,
+    cutoffByItemId: input.cutoffByItemId,
+    strictCutoffTimestamps: strictCutoff,
+  });
 
   const seed = input.seed ?? DEFAULT_DIAGNOSTIC_SEED;
   const draws = input.bootstrapDraws ?? DEFAULT_BOOTSTRAP_DRAWS;
@@ -729,8 +812,10 @@ export function compareRetrieval3Mode(input: CompareRetrieval3ModeInput): Retrie
   return {
     schema: RETRIEVAL_3MODE_SCHEMA,
     benchmark,
+    corpus,
     seed,
     bootstrap_draws: draws,
+    undated_cutoff_spans: undatedCutoffSpans,
     overall,
     by_slice: bySlice,
   };
@@ -748,7 +833,7 @@ export interface RunRetrieval3ModeOptions {
       ctx: { gold_evidence: readonly DiagnosticEvidenceSpan[]; cutoff_ts: string },
     ) => Promise<ModeRunnerOutput> | ModeRunnerOutput;
   };
-  /** When true, cutoff-mode retrieved evidence without a timestamp is refused. Default false. */
+  /** When true (default, fail-closed), cutoff-mode retrieved evidence without a timestamp is refused. */
   strictCutoffTimestamps?: boolean;
   seed?: number;
   bootstrapDraws?: number;
@@ -837,11 +922,12 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
       ...(nrRaw.answer !== undefined ? { answer: nrRaw.answer } : {}),
     });
 
+    const strictCutoff = opts.strictCutoffTimestamps ?? true;
     const cutRaw = await opts.runners.cutoff(item, { cutoff_ts: item.cutoff_ts });
     if (cutRaw.search_params) assertNoHistoricalDateFilterLeak(cutRaw.search_params, `cutoff(${item.id}).search_params`);
     for (const span of cutRaw.retrieved_evidence ?? []) {
       if (!span.timestamp) {
-        if (opts.strictCutoffTimestamps) {
+        if (strictCutoff) {
           throw new TemporalLeakGuardError(
             'UNDATED_CUTOFF_EVIDENCE',
             `cutoff mode retrieved undated span ${span.id} on item ${item.id} under strictCutoffTimestamps`,
@@ -863,6 +949,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
       item_id: item.id,
       cluster: item.cluster,
       mode: 'cutoff',
+      cutoff_ts: item.cutoff_ts,
       ...(item.slice ? { slice: item.slice } : {}),
       score: cutRaw.score,
       eligible: cutRaw.eligible ?? true,
@@ -871,6 +958,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
       ...(cutRaw.latency_ms !== undefined ? { latency_ms: cutRaw.latency_ms } : {}),
       ...(cutRaw.retrieved_tokens !== undefined ? { retrieved_tokens: cutRaw.retrieved_tokens } : {}),
       ...(cutRaw.retrieved_evidence !== undefined ? { retrieved_evidence: cutRaw.retrieved_evidence } : {}),
+      ...(cutRaw.search_params !== undefined ? { search_params: cutRaw.search_params } : {}),
       ...(cutRaw.answer !== undefined ? { answer: cutRaw.answer } : {}),
     });
 
@@ -883,6 +971,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
       item_id: item.id,
       cluster: item.cluster,
       mode: 'oracle',
+      cutoff_ts: item.cutoff_ts,
       ...(item.slice ? { slice: item.slice } : {}),
       score: oraRaw.score,
       eligible: oraRaw.eligible ?? true,
@@ -891,6 +980,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
       ...(oraRaw.latency_ms !== undefined ? { latency_ms: oraRaw.latency_ms } : {}),
       ...(oraRaw.retrieved_tokens !== undefined ? { retrieved_tokens: oraRaw.retrieved_tokens } : {}),
       ...(oraRaw.retrieved_evidence !== undefined ? { retrieved_evidence: oraRaw.retrieved_evidence } : {}),
+      ...(oraRaw.search_params !== undefined ? { search_params: oraRaw.search_params } : {}),
       ...(oraRaw.answer !== undefined ? { answer: oraRaw.answer } : {}),
     });
   }
@@ -901,13 +991,13 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
     noRetrieval: noRetrievalOutcomes,
     cutoff: cutoffOutcomes,
     oracle: oracleOutcomes,
+    strictCutoffTimestamps: opts.strictCutoffTimestamps ?? true,
     seed: opts.seed,
     bootstrapDraws: opts.bootstrapDraws,
   });
 
   return {
     ...comparison,
-    corpus,
     outcomes: {
       'no-retrieval': noRetrievalOutcomes,
       cutoff: cutoffOutcomes,

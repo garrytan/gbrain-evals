@@ -20,12 +20,13 @@ import {
   runKeylessHillClimbDryRun,
   toPublicHillClimbSummary,
   verifyHillClimberPaidLedger,
+  assertValidHillClimbEvaluation,
   verifyHoldoutManifest,
   type BlmRetrievalKnobProfile,
   type HillClimbEvaluation,
 } from '../../eval/runner/blm/hill-climber.ts';
 import { BudgetRun, closeLedgers, closeRun, initLedger } from '../../eval/runner/budget-ledger.ts';
-import { verifyVcrCassetteFile } from '../../eval/runner/vcr-replay.ts';
+import { VcrRecorder, VcrReplayer, verifyVcrCassetteFile } from '../../eval/runner/vcr-replay.ts';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -237,29 +238,41 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
     expect(() => verifyHillClimberPaidLedger({ ledgerPath, budgetRunId: closedRun.runId, capUsd: 80 }))
       .toThrow(/already closed/);
 
-    // 4. Valid open SQLite run <= 150 runs and stops cleanly at budget_cap_reached
+    // 4. Valid open SQLite run <= 150 (below default capUsd=150) reserves budget for holdout
+    //    and stops cleanly with stopped_reason=budget_cap_reached without throwing.
     const validRun = BudgetRun.open({ runner: 'test-hc-ok', budgetUsd: 100, ledgerPath });
     const manifest = createLockedHoldoutSplit({ worldIds: WORLD_IDS_10, splitSeed: 'paid-ledger-stop' });
     let evalsRun = 0;
     const report = await runBlmHillClimber({
       mode: 'paid',
       manifest,
-      budgetCapUsd: 100,
+      // Intentionally omit budgetCapUsd (defaults to 150 > ledger run budget 100) to verify effectiveCap=min(150,100)=100.
       budgetLedgerPath: ledgerPath,
       budgetRunId: validRun.runId,
-      estimatedEvalCostUsd: 40,
+      estimatedEvalCostUsd: 25,
       maxIterations: 5,
-      evaluate: ({ worldIds }) => {
+      candidateQueue: [
+        { knob: 'search.alias_token_hop', value: true },
+        { knob: 'search.diverse_pool_depth', value: 40 },
+      ],
+      evaluate: ({ worldIds, profile }) => {
         evalsRun += 1;
-        return evalMetrics(worldIds, { eval_spend_usd: 40 });
+        return evalMetrics(worldIds, {
+          overall_accuracy: profile['search.alias_token_hop'] ? 0.88 : 0.78,
+          eval_spend_usd: 25,
+        });
       },
     });
     closeRun(ledgerPath, validRun.runId);
 
-    // Baseline (40) + Iter 1 (40) = 80; Iter 2 would need 40 (120 > 100) -> halts cleanly
-    expect(evalsRun).toBe(2);
+    // Baseline (25) + Iter 1 (25) = 50 -> stops train before Iter 2 to reserve 2x25=50 for holdout!
+    // Holdout baseline (25) + Holdout candidate (25) = 100 <= 100 -> completes and promotes cleanly!
+    expect(evalsRun).toBe(4);
     expect(report.stopped_reason).toBe('budget_cap_reached');
-    expect(report.internal_budget.tracked_spend_usd).toBe(80);
+    expect(report.holdout_verification.ran).toBe(true);
+    expect(report.holdout_verification.decision).toBe('promoted');
+    expect(report.internal_budget.cap_usd).toBe(100);
+    expect(report.internal_budget.tracked_spend_usd).toBe(100);
 
     // R79 check: public summary contains zero spend totals or dollar cap figures
     const publicJson = JSON.stringify(toPublicHillClimbSummary(report));
@@ -440,5 +453,50 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
     expect(run2.cassette_sha256).toBe(run1.cassette_sha256);
     expect(run2.public_summary).toEqual(run1.public_summary);
     expect(run2.network_fetches_blocked).toBe(0);
+  });
+
+  test('fails closed on NaN/non-finite metrics, non-strict VCR in vcr/keyless modes, and outbound fetch in keyless mode', async () => {
+    const manifest = createLockedHoldoutSplit({ worldIds: WORLD_IDS_10, splitSeed: 'nan-and-vcr-guards' });
+
+    // 1. evaluateAutoRevertGate refuses NaN / out-of-range / negative metrics
+    const clean = evalMetrics(['w1'], { overall_accuracy: 0.8, mean_cost_usd: 0.05, mean_latency_ms: 400 });
+    expect(() => evaluateAutoRevertGate({ baseline: clean, incumbent: clean, candidate: evalMetrics(['w1'], { overall_accuracy: Number.NaN }), requireImprovement: true })).toThrow(HillClimberGuardError);
+    expect(() => assertValidHillClimbEvaluation(evalMetrics(['w1'], { mean_cost_usd: Number.POSITIVE_INFINITY }))).toThrow(HillClimberGuardError);
+    expect(() => assertValidHillClimbEvaluation(evalMetrics(['w1'], { eval_spend_usd: -1 }))).toThrow(HillClimberGuardError);
+
+    // 2. runBlmHillClimber refuses NaN candidate accuracy instead of promoting it
+    await expect(runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 1,
+      candidateQueue: [{ knob: 'search.alias_token_hop', value: true }],
+      evaluate: ({ worldIds, profile }) => evalMetrics(worldIds, { overall_accuracy: profile['search.alias_token_hop'] ? Number.NaN : 0.78 }),
+    })).rejects.toThrow(/overall_accuracy must be a finite number/);
+
+    // 3. mode='vcr' refuses missing replayer or strict=false replayer
+    const rec = new VcrRecorder({ cassetteId: 'non-strict-check', nowIso: () => '2026-12-06T00:00:00Z', clockMs: () => 0 });
+    const nonStrictReplayer = VcrReplayer.fromCassette(rec.finalize(), { strict: false, fallbackCall: () => '{}' });
+    await expect(runBlmHillClimber({
+      mode: 'vcr',
+      manifest,
+      vcrReplayer: nonStrictReplayer,
+      evaluate: ({ worldIds }) => evalMetrics(worldIds),
+    })).rejects.toThrow(/strict must be true/);
+    await expect(runBlmHillClimber({
+      mode: 'vcr',
+      manifest,
+      evaluate: ({ worldIds }) => evalMetrics(worldIds),
+    })).rejects.toThrow(/requires vcrReplayer or vcrCassettePath/);
+
+    // 4. mode='keyless' installs a fail-closed fetch guard directly inside runBlmHillClimber
+    await expect(runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 1,
+      evaluate: async ({ worldIds }) => {
+        await fetch('https://api.example.invalid/should-not-run');
+        return evalMetrics(worldIds);
+      },
+    })).rejects.toThrow(/refused outbound network fetch/);
   });
 });

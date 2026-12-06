@@ -120,8 +120,8 @@ describe('3-mode retrieval diagnostic (retrieval-3mode.ts)', () => {
     cutoff[2]!.ineligible_reason = 'transient_504';
     oracle[2]!.ineligible_reason = 'transient_504';
 
-    const bg1 = compareRetrieval3Mode({ benchmark: 'bg1', noRetrieval, cutoff, oracle });
-    const memQa = compareRetrieval3Mode({ benchmark: 'memory-qa', noRetrieval, cutoff, oracle });
+    const bg1 = compareRetrieval3Mode({ benchmark: 'bg1', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff, oracle });
+    const memQa = compareRetrieval3Mode({ benchmark: 'memory-qa', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff, oracle });
     expect(bg1.overall.n_items).toBe(3);
     expect(bg1.overall.n_eligible).toBe(2);
     expect(bg1.overall.excluded).toEqual([{ id: 'c2-2', reason: 'transient_504' }]);
@@ -137,14 +137,28 @@ describe('3-mode retrieval diagnostic (retrieval-3mode.ts)', () => {
 
     // Eligibility mismatch between cutoff and oracle
     const badOracle = oracle.map(r => (r.item_id === 'q2' ? { ...r, eligible: false, score: null } : r));
-    expect(() => compareRetrieval3Mode({ benchmark: 'blm', noRetrieval, cutoff, oracle: badOracle })).toThrow(PairingError);
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff, oracle: badOracle })).toThrow(PairingError);
 
     // Slice mismatch across modes
     const badSlice = cutoff.map(r => (r.item_id === 'q1' ? { ...r, slice: 'S4' } : r));
-    expect(() => compareRetrieval3Mode({ benchmark: 'blm', noRetrieval, cutoff: badSlice, oracle })).toThrow(TemporalLeakGuardError);
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: badSlice, oracle })).toThrow(TemporalLeakGuardError);
 
     // Unsupported benchmark
-    expect(() => compareRetrieval3Mode({ benchmark: 'unknown-bench' as any, noRetrieval, cutoff, oracle })).toThrow(TemporalLeakGuardError);
+    expect(() => compareRetrieval3Mode({ benchmark: 'unknown-bench' as any, corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff, oracle })).toThrow(TemporalLeakGuardError);
+
+    // Pure comparator enforces corpus provenance and per-row leak guards fail-closed
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: undefined as any, noRetrieval, cutoff, oracle })).toThrow(TemporalLeakGuardError);
+    const leakedNr = noRetrieval.map(r => (r.item_id === 'q1' ? { ...r, retrieved_tokens: 42 } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval: leakedNr, cutoff, oracle })).toThrow(/non-empty retrieved context/i);
+    const leakedCut = cutoff.map(r => (r.item_id === 'q1' ? { ...r, cutoff_ts: '2026-06-01T00:00:00Z', retrieved_evidence: [{ id: 'f1', text: 'future', timestamp: '2026-06-02T00:00:00Z' }] } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: leakedCut, oracle })).toThrow(/leaked post-cutoff/i);
+    const exaCut = cutoff.map(r => (r.item_id === 'q1' ? { ...r, search_params: { published_date: '2026-05-01' } } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: exaCut, oracle })).toThrow(/date filter/i);
+    // Default strictCutoffTimestamps=true refuses undated spans; explicit false counts them
+    const undatedCut = cutoff.map(r => (r.item_id === 'q1' ? { ...r, retrieved_evidence: [{ id: 'u1', text: 'no date' }] } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: undatedCut, oracle })).toThrow(/undated span/i);
+    const optedOut = compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: undatedCut, oracle, strictCutoffTimestamps: false });
+    expect(optedOut.undated_cutoff_spans).toBe(1);
   });
 
   test('rejects Exa published_date and other historical web search date filters fail-closed', () => {

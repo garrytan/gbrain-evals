@@ -77,6 +77,8 @@ export type HillClimberGuardCode =
   | 'EMPTY_KNOB_MUTATION'
   | 'MULTI_KNOB_MUTATION_FORBIDDEN'
   | 'INVALID_KNOB_VALUE'
+  | 'INVALID_METRICS'
+  | 'VCR_STRICT_REQUIRED'
   | 'KEYLESS_NETWORK_FORBIDDEN';
 
 export class HillClimberGuardError extends Error {
@@ -679,7 +681,52 @@ export type HillClimbRevertReason =
   | 'cost_spike'
   | 'latency_spike'
   | 'false_blocker_regression'
-  | 'no_improvement';
+  | 'no_improvement'
+  | 'budget_cap_reached';
+
+/** Validates all numeric evaluation fields fail-closed so NaN/Infinity/negative values never slip past revert gates. */
+export function assertValidHillClimbEvaluation(evalResult: HillClimbEvaluation, label = 'evaluation'): void {
+  if (!evalResult || typeof evalResult !== 'object') {
+    throw new HillClimberGuardError('INVALID_METRICS', label + ' must be an object', 'return a valid HillClimbEvaluation object');
+  }
+  const checkUnit = (v: unknown, name: string): void => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
+      throw new HillClimberGuardError(
+        'INVALID_METRICS',
+        label + '.' + name + ' must be a finite number in [0, 1], got ' + String(v),
+        'guard against division by zero or unparsed scores before returning evaluation metrics',
+      );
+    }
+  };
+  const checkNonNeg = (v: unknown, name: string): void => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      throw new HillClimberGuardError(
+        'INVALID_METRICS',
+        label + '.' + name + ' must be a finite non-negative number, got ' + String(v),
+        'emit finite non-negative cost, latency, and spend telemetry',
+      );
+    }
+  };
+  checkUnit(evalResult.overall_accuracy, 'overall_accuracy');
+  checkNonNeg(evalResult.mean_cost_usd, 'mean_cost_usd');
+  checkNonNeg(evalResult.mean_latency_ms, 'mean_latency_ms');
+  if (evalResult.eval_spend_usd !== undefined) {
+    checkNonNeg(evalResult.eval_spend_usd, 'eval_spend_usd');
+  }
+  if (evalResult.false_blocker_rate !== undefined) {
+    checkUnit(evalResult.false_blocker_rate, 'false_blocker_rate');
+  }
+  if (evalResult.by_stratum !== undefined) {
+    for (const [k, v] of Object.entries(evalResult.by_stratum)) {
+      if (v !== undefined) checkUnit(v, 'by_stratum.' + k);
+    }
+  }
+  if (evalResult.per_world !== undefined) {
+    for (const [k, v] of Object.entries(evalResult.per_world)) {
+      checkUnit(v, 'per_world.' + k);
+    }
+  }
+}
 
 export type HillClimbObjective = 'overall' | 's3_s4_weighted';
 
@@ -732,6 +779,9 @@ export function evaluateAutoRevertGate(input: {
   requireImprovement: boolean;
   policy?: AutoRevertPolicy;
 }): AutoRevertDecision {
+  assertValidHillClimbEvaluation(input.baseline, 'baseline');
+  assertValidHillClimbEvaluation(input.incumbent, 'incumbent');
+  assertValidHillClimbEvaluation(input.candidate, 'candidate');
   const maxCost = input.policy?.maxCostSpikePct ?? DEFAULT_MAX_COST_SPIKE_PCT;
   const maxLatency = input.policy?.maxLatencySpikePct ?? DEFAULT_MAX_LATENCY_SPIKE_PCT;
   const maxFalseBlocker = input.policy?.maxFalseBlockerIncrease ?? 0;
@@ -811,8 +861,10 @@ export interface RunHillClimberOptions {
   budgetLedgerPath?: string;
   /** Required when mode === 'paid'. */
   budgetRunId?: string;
-  /** Estimated cost per evaluation for pre-step budget gating. */
+  /** Estimated cost per train evaluation for pre-step budget gating. */
   estimatedEvalCostUsd?: number;
+  /** Optional estimated cost per holdout verification evaluation (defaults to estimatedEvalCostUsd). */
+  estimatedHoldoutEvalCostUsd?: number;
   /** Optional loaded VCR replayer (or cassette path) for $0-tool-cost replay. */
   vcrReplayer?: VcrReplayer;
   vcrCassettePath?: string;
@@ -996,40 +1048,94 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
   const vcr = opts.vcrReplayer
     ?? (opts.vcrCassettePath ? VcrReplayer.fromFile(opts.vcrCassettePath, { strict: true }) : undefined);
 
-  const minNextSpend = opts.estimatedEvalCostUsd ?? 0;
-  let trackedSpendUsd = 0;
-
-  const checkBudgetBeforeEval = (phase: 'train' | 'holdout'): boolean => {
-    if (opts.mode === 'paid') {
-      verifyHillClimberPaidLedger({
-        ledgerPath: opts.budgetLedgerPath,
-        budgetRunId: opts.budgetRunId,
-        capUsd,
-        minRemainingUsd: minNextSpend,
-      });
-    }
-    if (trackedSpendUsd + minNextSpend > capUsd + 1e-9) {
-      if (phase === 'train') return false;
+  if (opts.mode === 'vcr') {
+    if (!vcr) {
       throw new HillClimberGuardError(
-        'LEDGER_CAP_EXCEEDED',
-        `hill-climber budget cap (${capUsd}) exhausted before ${phase} evaluation (spent=${trackedSpendUsd.toFixed(4)})`,
-        'reserve budget for final holdout verification inside the overnight cap',
+        'VCR_STRICT_REQUIRED',
+        'mode="vcr" requires vcrReplayer or vcrCassettePath',
+        'supply a verified VCR cassette or strict VcrReplayer instance',
       );
     }
-    return true;
-  };
+    if (!vcr.strict) {
+      throw new HillClimberGuardError(
+        'VCR_STRICT_REQUIRED',
+        'mode="vcr" refuses a non-strict VcrReplayer (strict must be true to prevent silent live fallback)',
+        'construct VcrReplayer with { strict: true }',
+      );
+    }
+  } else if (opts.mode === 'keyless' && vcr && !vcr.strict) {
+    throw new HillClimberGuardError(
+      'VCR_STRICT_REQUIRED',
+      'mode="keyless" refuses a non-strict VcrReplayer',
+      'construct VcrReplayer with { strict: true }',
+    );
+  }
 
+  const minNextSpend = opts.estimatedEvalCostUsd ?? 0;
+  if (!Number.isFinite(minNextSpend) || minNextSpend < 0) {
+    throw new HillClimberGuardError(
+      'INVALID_BUDGET_CAP',
+      'estimatedEvalCostUsd must be finite and non-negative, got ' + String(minNextSpend),
+      'pass a finite non-negative estimatedEvalCostUsd',
+    );
+  }
+  const holdoutEvalCost = opts.estimatedHoldoutEvalCostUsd ?? minNextSpend;
+  if (!Number.isFinite(holdoutEvalCost) || holdoutEvalCost < 0) {
+    throw new HillClimberGuardError(
+      'INVALID_BUDGET_CAP',
+      'estimatedHoldoutEvalCostUsd must be finite and non-negative, got ' + String(holdoutEvalCost),
+      'pass a finite non-negative estimatedHoldoutEvalCostUsd',
+    );
+  }
+
+  let effectiveCapUsd = capUsd;
   if (opts.mode === 'paid') {
-    verifyHillClimberPaidLedger({
+    const initialLedger = verifyHillClimberPaidLedger({
       ledgerPath: opts.budgetLedgerPath,
       budgetRunId: opts.budgetRunId,
       capUsd,
     });
+    effectiveCapUsd = Math.min(capUsd, initialLedger.runBudgetUsd);
   }
+
+  let trackedSpendUsd = 0;
+
+  const checkBudgetBeforeEval = (phase: 'train' | 'holdout', reserveHoldoutEvals = 0): boolean => {
+    const neededUsd = phase === 'train'
+      ? minNextSpend + holdoutEvalCost * reserveHoldoutEvals
+      : holdoutEvalCost;
+    if (opts.mode === 'paid') {
+      const live = verifyHillClimberPaidLedger({
+        ledgerPath: opts.budgetLedgerPath,
+        budgetRunId: opts.budgetRunId,
+        capUsd,
+      });
+      if (live.remainingUsd < neededUsd - 1e-9) {
+        return false;
+      }
+    }
+    if (trackedSpendUsd + neededUsd > effectiveCapUsd + 1e-9) {
+      return false;
+    }
+    return true;
+  };
 
   const trainSet = new Set(opts.manifest.train_world_ids);
   const holdoutSet = new Set(opts.manifest.holdout_world_ids);
 
+  const originalFetch = globalThis.fetch;
+  const installOfflineFetchGuard = opts.mode !== 'paid';
+  if (installOfflineFetchGuard) {
+    globalThis.fetch = (async () => {
+      throw new HillClimberGuardError(
+        'KEYLESS_NETWORK_FORBIDDEN',
+        opts.mode + ' hill-climber mode refused outbound network fetch',
+        'keyless and vcr modes must never contact external APIs',
+      );
+    }) as unknown as typeof fetch;
+  }
+
+  try {
   const runGuardedEval = async (
     phase: 'train' | 'holdout',
     iteration: number,
@@ -1048,11 +1154,10 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
       worldIds,
       ...(vcr ? { vcr } : {}),
     });
+    assertValidHillClimbEvaluation(res, phase + '(iter=' + String(iteration) + ')');
     assertSplitEvaluationIsolation(phase, res, trainSet, holdoutSet);
     const stepSpend = res.eval_spend_usd ?? 0;
-    if (Number.isFinite(stepSpend) && stepSpend > 0) {
-      trackedSpendUsd += stepSpend;
-    }
+    trackedSpendUsd += stepSpend;
     return res;
   };
 
@@ -1073,7 +1178,8 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
   let queueCursor = 0;
 
   for (let iter = 1; iter <= maxIterations; iter++) {
-    if (!checkBudgetBeforeEval('train')) {
+    const reserveEvals = holdoutEvalCost > 0 ? 2 : 0;
+    if (!checkBudgetBeforeEval('train', reserveEvals)) {
       stoppedReason = 'budget_cap_reached';
       break;
     }
@@ -1147,7 +1253,7 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
       latency_delta_pct_vs_baseline: gate.latency_delta_pct_vs_baseline,
     });
 
-    if (trackedSpendUsd >= capUsd - 1e-9 && iter < maxIterations) {
+    if (trackedSpendUsd >= effectiveCapUsd - 1e-9 && iter < maxIterations) {
       stoppedReason = 'budget_cap_reached';
       break;
     }
@@ -1176,65 +1282,101 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
       cost_delta_pct: null,
       latency_delta_pct: null,
     };
+  } else if (!checkBudgetBeforeEval('holdout')) {
+    stoppedReason = 'budget_cap_reached';
+    promoted = false;
+    revertedToBaseline = trainChanged;
+    finalProfile = { ...baselineProfile };
+    finalSha = baselineSha;
+    holdoutVerification = {
+      ran: false,
+      decision: trainChanged ? 'reverted' : 'skipped_no_train_gain',
+      revert_reasons: trainChanged ? ['budget_cap_reached'] : [],
+      holdout_world_ids: [...opts.manifest.holdout_world_ids],
+      baseline_metrics: null,
+      candidate_metrics: null,
+      accuracy_delta: null,
+      cost_delta_pct: null,
+      latency_delta_pct: null,
+    };
   } else {
-    checkBudgetBeforeEval('holdout');
     const holdoutBase = await runGuardedEval('holdout', steps.length + 1, baselineProfile);
-    let holdoutCand = holdoutBase;
-    if (trainChanged) {
-      checkBudgetBeforeEval('holdout');
-      holdoutCand = await runGuardedEval('holdout', steps.length + 2, incumbentProfile);
-    }
-
-    const minHoldoutGain = opts.minHoldoutGain ?? 0;
-    const holdoutGate = evaluateAutoRevertGate({
-      baseline: holdoutBase,
-      incumbent: holdoutBase,
-      candidate: holdoutCand,
-      requireImprovement: false,
-      policy: opts.policy,
-    });
-
-    const holdoutReasons = [...holdoutGate.revert_reasons];
-    if (
-      trainChanged &&
-      holdoutGate.accuracy_delta_vs_incumbent < minHoldoutGain - 1e-12 &&
-      !holdoutReasons.includes('accuracy_regression')
-    ) {
-      holdoutReasons.push('accuracy_regression');
-    }
-
-    if (trainChanged && holdoutReasons.length === 0) {
-      promoted = true;
-      revertedToBaseline = false;
-      finalProfile = { ...incumbentProfile };
-      finalSha = incumbentSha;
-      holdoutVerification = {
-        ran: true,
-        decision: 'promoted',
-        revert_reasons: [],
-        holdout_world_ids: [...opts.manifest.holdout_world_ids],
-        baseline_metrics: holdoutBase,
-        candidate_metrics: holdoutCand,
-        accuracy_delta: holdoutGate.accuracy_delta_vs_incumbent,
-        cost_delta_pct: holdoutGate.cost_delta_pct_vs_baseline,
-        latency_delta_pct: holdoutGate.latency_delta_pct_vs_baseline,
-      };
-    } else {
+    if (trainChanged && !checkBudgetBeforeEval('holdout')) {
+      stoppedReason = 'budget_cap_reached';
       promoted = false;
-      revertedToBaseline = trainChanged;
+      revertedToBaseline = true;
       finalProfile = { ...baselineProfile };
       finalSha = baselineSha;
       holdoutVerification = {
-        ran: true,
-        decision: trainChanged ? 'reverted' : 'skipped_no_train_gain',
-        revert_reasons: holdoutReasons,
+        ran: false,
+        decision: 'reverted',
+        revert_reasons: ['budget_cap_reached'],
         holdout_world_ids: [...opts.manifest.holdout_world_ids],
         baseline_metrics: holdoutBase,
-        candidate_metrics: holdoutCand,
-        accuracy_delta: holdoutGate.accuracy_delta_vs_incumbent,
-        cost_delta_pct: holdoutGate.cost_delta_pct_vs_baseline,
-        latency_delta_pct: holdoutGate.latency_delta_pct_vs_baseline,
+        candidate_metrics: null,
+        accuracy_delta: null,
+        cost_delta_pct: null,
+        latency_delta_pct: null,
       };
+    } else {
+      const holdoutCand = trainChanged
+        ? await runGuardedEval('holdout', steps.length + 2, incumbentProfile)
+        : holdoutBase;
+
+      const minHoldoutGain = opts.minHoldoutGain ?? 0;
+      if (!Number.isFinite(minHoldoutGain)) {
+        throw new HillClimberGuardError('INVALID_METRICS', 'minHoldoutGain must be finite, got ' + String(minHoldoutGain), 'pass a finite minHoldoutGain');
+      }
+      const holdoutGate = evaluateAutoRevertGate({
+        baseline: holdoutBase,
+        incumbent: holdoutBase,
+        candidate: holdoutCand,
+        requireImprovement: false,
+        policy: opts.policy,
+      });
+
+      const holdoutReasons = [...holdoutGate.revert_reasons];
+      if (
+        trainChanged &&
+        holdoutGate.accuracy_delta_vs_incumbent < minHoldoutGain - 1e-12 &&
+        !holdoutReasons.includes('accuracy_regression')
+      ) {
+        holdoutReasons.push('accuracy_regression');
+      }
+
+      if (trainChanged && holdoutReasons.length === 0) {
+        promoted = true;
+        revertedToBaseline = false;
+        finalProfile = { ...incumbentProfile };
+        finalSha = incumbentSha;
+        holdoutVerification = {
+          ran: true,
+          decision: 'promoted',
+          revert_reasons: [],
+          holdout_world_ids: [...opts.manifest.holdout_world_ids],
+          baseline_metrics: holdoutBase,
+          candidate_metrics: holdoutCand,
+          accuracy_delta: holdoutGate.accuracy_delta_vs_incumbent,
+          cost_delta_pct: holdoutGate.cost_delta_pct_vs_baseline,
+          latency_delta_pct: holdoutGate.latency_delta_pct_vs_baseline,
+        };
+      } else {
+        promoted = false;
+        revertedToBaseline = trainChanged;
+        finalProfile = { ...baselineProfile };
+        finalSha = baselineSha;
+        holdoutVerification = {
+          ran: true,
+          decision: trainChanged ? 'reverted' : 'skipped_no_train_gain',
+          revert_reasons: holdoutReasons,
+          holdout_world_ids: [...opts.manifest.holdout_world_ids],
+          baseline_metrics: holdoutBase,
+          candidate_metrics: holdoutCand,
+          accuracy_delta: holdoutGate.accuracy_delta_vs_incumbent,
+          cost_delta_pct: holdoutGate.cost_delta_pct_vs_baseline,
+          latency_delta_pct: holdoutGate.latency_delta_pct_vs_baseline,
+        };
+      }
     }
   }
 
@@ -1257,13 +1399,18 @@ export async function runBlmHillClimber(opts: RunHillClimberOptions): Promise<Hi
     holdout_verification: holdoutVerification,
     stopped_reason: stoppedReason,
     internal_budget: {
-      cap_usd: capUsd,
+      cap_usd: effectiveCapUsd,
       tracked_spend_usd: trackedSpendUsd,
       ledger_path: opts.budgetLedgerPath ?? null,
       budget_run_id: opts.budgetRunId ?? null,
     },
     vcr_cassette_sha256: vcr ? vcr.cassette.footer.cassette_sha256 : null,
   };
+  } finally {
+    if (installOfflineFetchGuard) {
+      globalThis.fetch = originalFetch;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
