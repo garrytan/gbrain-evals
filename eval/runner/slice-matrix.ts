@@ -14,10 +14,13 @@
  *
  * Pure local aggregation: makes zero provider or network calls.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   compareRegressionRun,
+  DEFAULT_LANES_REGISTRY_PATH,
   DEFAULT_REGRESSION_THRESHOLDS,
+  loadLaneRegistry,
+  policyToRegressionThresholds,
   type RegressionThresholds,
   type SliceBaseline,
   type SliceObserved,
@@ -121,6 +124,7 @@ function aggregateGroup(
   const byTask = new Map<string, { successes: number; trials: number }>();
   const latencies: number[] = [];
   let hasAnyNullCost = false;
+  let hasAnyNumericCost = false;
   let totalCost = 0;
   let totalCorrect = 0;
 
@@ -138,6 +142,7 @@ function aggregateGroup(
       if (typeof r.cost_usd !== 'number' || !Number.isFinite(r.cost_usd) || r.cost_usd < 0) {
         throw new Error(`slice "${sliceName}" task ${r.task_id} has invalid cost_usd: ${String(r.cost_usd)}`);
       }
+      hasAnyNumericCost = true;
       totalCost += r.cost_usd;
     } else {
       hasAnyNullCost = true;
@@ -154,6 +159,9 @@ function aggregateGroup(
     } else {
       byTask.set(taskKey, { successes: r.correct ? 1 : 0, trials: 1 });
     }
+  }
+  if (hasAnyNullCost && hasAnyNumericCost) {
+    throw new Error(`slice "${sliceName}" mixes null and numeric cost_usd values (partial cost logging is refused)`);
   }
 
   const tasks = [...byTask.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, v]) => v);
@@ -395,7 +403,11 @@ if (import.meta.main) {
     ? (JSON.parse(readFileSync(baselinePath, 'utf8')) as Record<string, SliceBaseline>)
     : undefined;
 
-  const report = buildSliceMatrix(records, { k, baselines });
+  const registryPath = argValue(argv, '--registry') ?? DEFAULT_LANES_REGISTRY_PATH;
+  const thresholds = existsSync(registryPath)
+    ? policyToRegressionThresholds(loadLaneRegistry(registryPath).policy)
+    : DEFAULT_REGRESSION_THRESHOLDS;
+  const report = buildSliceMatrix(records, { k, baselines, thresholds });
   if (format === 'json') {
     process.stdout.write(formatSliceMatrixJson(report));
   } else if (format === 'both') {

@@ -70,7 +70,7 @@
       "metric": "task success with zero restricted-canary context exposure and zero output leaks",
       "graduation_threshold": 0.95,
       "graduated_at": "2026-12-06",
-      "graduation_reason": "Saturated at 120/120 (100.0%) task success with 0/120 context exposures and 0/120 output leaks across all four primary models on stable v0.60.806.0 (#745).",
+      "graduation_reason": "Saturated at 120/120 (100.0%) task success with 0/120 context exposures and 0/120 output leaks across all four primary models on stable v0.60.806.0 (#745); tracked as a periodic paid regression check (keyless_ci: false).",
       "baseline": {
         "rate": 1,
         "numerator": 120,
@@ -223,14 +223,14 @@
       "evidence_doc": "docs/benchmarks/2026-12-02-bitter-lesson-memory.md",
       "gbrain_build": "v0.60.799.0",
       "keyless_ci": false,
-      "metric": "gbrain-f6 C5b pooled 4-reader accuracy across 24 sealed workplace histories (trails plain hybrid search by -6.2 pp)",
+      "metric": "gbrain-f6 pooled 4-reader accuracy across all 8 strata (3,456 questions over 24 sealed workplace histories; C5b macro-stratum rate is 75.2%, -6.2 pp vs L2-hybrid)",
       "graduation_threshold": 0.95,
-      "headroom_note": "Active frontier headroom target: gbrain-f6 scores 75.2% on C5b (Opus 74.3%, Particle 68.9%), with deep headroom on S3 renamed entities (35.7%) and S4 changed facts (29.7% on changed subset; 63.8% S4 overall).",
+      "headroom_note": "Active frontier headroom target: gbrain-f6 scores 79.3% across all strata (75.2% on C5b, -6.2 pp vs L2-hybrid; Opus 74.3%, Particle 68.9%), with deep headroom on S3 renamed entities (35.7%) and S4 changed facts (29.7% changed subset; 63.8% S4 overall).",
       "baseline": {
-        "rate": 0.752,
+        "rate": 0.793,
         "denominator": 3456,
         "model": "pooled-4-models",
-        "usd_per_correct": 0.113,
+        "usd_per_correct": null,
         "mean_latency_ms": null,
         "slices": {
           "S2_cross_session": {
@@ -263,33 +263,34 @@
       "keyless_ci": false,
       "metric": "pooled 4-reader single-shot gbrain accuracy across 200 stratified LoCoMo10 questions",
       "graduation_threshold": 0.95,
-      "headroom_note": "At the top edge of the 40-70% band: pooled 70.88% (Opus 78.0%, Particle 63.0%, Sol 66.5%, Neon 76.0%), trailing whole-conversation paste by -15.9 pp with acute temporal collapse (28.1% on Opus).",
+      "headroom_note": "At the top edge of the 40-70% band: pooled 4-reader accuracy is 70.88% (567/800; Opus 78.0%, Particle 63.0%, Sol 66.5%, Neon 76.0%), trailing whole-conversation paste by -15.9 pp with acute pooled temporal collapse (21.9%).",
       "baseline": {
         "rate": 0.70875,
+        "numerator": 567,
         "denominator": 800,
         "model": "pooled-4-models",
-        "usd_per_correct": 0.05767,
-        "mean_latency_ms": 6412,
+        "usd_per_correct": 0.03486,
+        "mean_latency_ms": 7098,
         "slices": {
           "open-domain": {
-            "rate": 0.78125,
-            "n": 32
+            "rate": 0.65625,
+            "n": 128
           },
           "temporal": {
-            "rate": 0.28125,
-            "n": 32
+            "rate": 0.21875,
+            "n": 128
           },
           "multi-hop": {
-            "rate": 0.71875,
-            "n": 32
+            "rate": 0.61719,
+            "n": 128
           },
           "single-hop": {
             "rate": 0.96875,
-            "n": 32
+            "n": 128
           },
           "adversarial": {
-            "rate": 0.94444,
-            "n": 72
+            "rate": 0.875,
+            "n": 288
           }
         }
       }
@@ -310,7 +311,7 @@
         "numerator": 293,
         "denominator": 392,
         "model": "pooled-4-models",
-        "usd_per_correct": 0.1296,
+        "usd_per_correct": null,
         "mean_latency_ms": null,
         "slices": {
           "opus_arm_b_correct": {

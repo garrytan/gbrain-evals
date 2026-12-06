@@ -143,9 +143,25 @@ export interface GraduationAssessment {
 
 export type RegressionAlertKind =
   | 'missing_slice'
+  | 'invalid_slice'
+  | 'missing_metric'
   | 'accuracy_drop'
   | 'cost_spike'
   | 'latency_spike';
+
+export interface CompareRegressionOptions {
+  /** Allow observed null/undefined cost or latency when baseline specifies one (non-gating diagnostics only). */
+  allowMissingObservedMetrics?: boolean;
+}
+
+/** Convert registry policy thresholds into the comparator's RegressionThresholds shape. */
+export function policyToRegressionThresholds(policy: LaneRegistryPolicy): RegressionThresholds {
+  return {
+    maxSliceAccuracyDropPp: policy.regression_thresholds.max_slice_accuracy_drop_pp,
+    maxCostSpikePct: policy.regression_thresholds.max_cost_spike_pct,
+    maxLatencySpikePct: policy.regression_thresholds.max_latency_spike_pct,
+  };
+}
 
 export interface SliceRegressionAlert {
   slice: string;
@@ -336,6 +352,13 @@ export function validateLaneRegistry(
     if (s.baseline.numerator !== undefined) {
       if (!Number.isInteger(s.baseline.numerator) || s.baseline.numerator < 0 || s.baseline.numerator > s.baseline.denominator) {
         errors.push(`${id}: baseline.numerator must be an integer in 0..denominator`);
+      } else if (isValidRate(s.baseline.rate) && Number.isInteger(s.baseline.denominator) && s.baseline.denominator >= 1) {
+        const expectedRate = s.baseline.numerator / s.baseline.denominator;
+        if (Math.abs(s.baseline.rate - expectedRate) > 0.001) {
+          errors.push(
+            `${id}: baseline.rate (${s.baseline.rate}) disagrees with numerator/denominator (${s.baseline.numerator}/${s.baseline.denominator} = ${expectedRate.toFixed(5)})`,
+          );
+        }
       }
     }
     if (typeof s.baseline.model !== 'string' || s.baseline.model.trim().length === 0) {
@@ -346,6 +369,18 @@ export function validateLaneRegistry(
     }
     if (!isOptionalNonNegativeNumber(s.baseline.mean_latency_ms)) {
       errors.push(`${id}: baseline.mean_latency_ms must be finite >= 0 or null`);
+    }
+
+    // Bind per-suite graduation_threshold to registry policy.graduation_threshold
+    if (
+      reg.policy &&
+      isValidRate(reg.policy.graduation_threshold) &&
+      isValidRate(s.graduation_threshold) &&
+      Math.abs(s.graduation_threshold - reg.policy.graduation_threshold) > BOUNDARY_EPS
+    ) {
+      errors.push(
+        `${id}: graduation_threshold (${s.graduation_threshold}) must match policy.graduation_threshold (${reg.policy.graduation_threshold})`,
+      );
     }
 
     // Core R149 lane graduation invariants
@@ -456,43 +491,65 @@ export function evaluateGraduation(
   };
 }
 
-function resolveUnitCost(slice: SliceBaseline | SliceObserved): number | null {
-  if (typeof slice.usd_per_correct === 'number' && Number.isFinite(slice.usd_per_correct)) {
-    return slice.usd_per_correct;
+type CostMetricKind = 'usd_per_correct' | 'usd_per_task';
+
+function selectBaselineCostMetric(base: SliceBaseline): { kind: CostMetricKind; value: number } | null {
+  if (base.usd_per_correct !== undefined && base.usd_per_correct !== null) {
+    if (typeof base.usd_per_correct !== 'number' || !Number.isFinite(base.usd_per_correct) || base.usd_per_correct < 0) {
+      throw new Error(`baseline usd_per_correct must be finite >= 0, got ${String(base.usd_per_correct)}`);
+    }
+    return { kind: 'usd_per_correct', value: base.usd_per_correct };
   }
-  if (typeof slice.usd_per_task === 'number' && Number.isFinite(slice.usd_per_task)) {
-    return slice.usd_per_task;
+  if (base.usd_per_task !== undefined && base.usd_per_task !== null) {
+    if (typeof base.usd_per_task !== 'number' || !Number.isFinite(base.usd_per_task) || base.usd_per_task < 0) {
+      throw new Error(`baseline usd_per_task must be finite >= 0, got ${String(base.usd_per_task)}`);
+    }
+    return { kind: 'usd_per_task', value: base.usd_per_task };
   }
   return null;
 }
 
 /**
  * Per-slice regression comparator (R149):
- * Flags a regression whenever any baseline slice:
- *   1. Is missing from observed results (fail-closed)
- *   2. Drops in accuracy by strictly more than maxSliceAccuracyDropPp (default > 2.0 pp)
- *   3. Increases in unit cost by strictly more than maxCostSpikePct (default > 20.0%)
- *   4. Increases in latency by strictly more than maxLatencySpikePct (default > 20.0%)
+ * Flags a regression fail-closed whenever any baseline slice:
+ *   1. Is missing from observed results (`missing_slice`)
+ *   2. Has an invalid/NaN rate, cost, or latency (`invalid_slice`)
+ *   3. Drops in accuracy by strictly more than maxSliceAccuracyDropPp (default > 2.0 pp)
+ *   4. Omits a cost or latency metric that the baseline defines (`missing_metric`, unless opted out)
+ *   5. Increases in matched unit cost (`usd_per_correct` vs `usd_per_correct` or `usd_per_task` vs `usd_per_task`)
+ *      by strictly more than maxCostSpikePct (default > 20.0%)
+ *   6. Increases in latency by strictly more than maxLatencySpikePct (default > 20.0%)
  */
 export function compareRegressionRun(
   baselineSlices: Readonly<Record<string, SliceBaseline>>,
   observedSlices: Readonly<Record<string, SliceObserved>>,
   thresholds: RegressionThresholds = DEFAULT_REGRESSION_THRESHOLDS,
+  options: CompareRegressionOptions = {},
 ): RegressionComparisonResult {
   const sliceNames = Object.keys(baselineSlices).sort();
   if (sliceNames.length === 0) {
     throw new Error('compareRegressionRun requires at least one baseline slice');
   }
+  const allowMissing = options.allowMissingObservedMetrics ?? false;
 
   const allAlerts: SliceRegressionAlert[] = [];
   const summaries: SliceComparisonSummary[] = [];
 
   for (const slice of sliceNames) {
     const base = baselineSlices[slice]!;
+    if (!isValidRate(base.rate)) {
+      throw new Error(`baseline slice "${slice}" has invalid rate: ${String(base.rate)}`);
+    }
+    if (base.mean_latency_ms !== undefined && base.mean_latency_ms !== null) {
+      if (typeof base.mean_latency_ms !== 'number' || !Number.isFinite(base.mean_latency_ms) || base.mean_latency_ms < 0) {
+        throw new Error(`baseline slice "${slice}" has invalid mean_latency_ms: ${String(base.mean_latency_ms)}`);
+      }
+    }
+    const baseCostMetric = selectBaselineCostMetric(base);
     const obs = observedSlices[slice];
     const alerts: SliceRegressionAlert[] = [];
 
-    if (!obs) {
+    if (!obs || typeof obs !== 'object') {
       const alert: SliceRegressionAlert = {
         slice,
         kind: 'missing_slice',
@@ -517,85 +574,152 @@ export function compareRegressionRun(
       continue;
     }
 
-    const accDeltaPp = (obs.rate - base.rate) * 100;
-    const accDropPp = (base.rate - obs.rate) * 100;
-    if (accDropPp > thresholds.maxSliceAccuracyDropPp + BOUNDARY_EPS) {
+    let accDeltaPp: number | null = null;
+    let observedRate: number | null = null;
+    if (!isValidRate(obs.rate)) {
       alerts.push({
         slice,
-        kind: 'accuracy_drop',
-        observed: obs.rate,
+        kind: 'invalid_slice',
+        observed: null,
         baseline: base.rate,
-        delta: accDeltaPp,
+        delta: null,
         threshold: thresholds.maxSliceAccuracyDropPp,
-        message: `slice "${slice}" accuracy dropped ${accDropPp.toFixed(2)} pp (${(base.rate * 100).toFixed(1)}% -> ${(obs.rate * 100).toFixed(1)}%), exceeding >${thresholds.maxSliceAccuracyDropPp}% bar`,
+        message: `slice "${slice}" observed rate is missing or invalid (${String(obs.rate)})`,
       });
+    } else {
+      observedRate = obs.rate;
+      accDeltaPp = (obs.rate - base.rate) * 100;
+      const accDropPp = (base.rate - obs.rate) * 100;
+      if (accDropPp > thresholds.maxSliceAccuracyDropPp + BOUNDARY_EPS) {
+        alerts.push({
+          slice,
+          kind: 'accuracy_drop',
+          observed: obs.rate,
+          baseline: base.rate,
+          delta: accDeltaPp,
+          threshold: thresholds.maxSliceAccuracyDropPp,
+          message: `slice "${slice}" accuracy dropped ${accDropPp.toFixed(2)} pp (${(base.rate * 100).toFixed(1)}% -> ${(obs.rate * 100).toFixed(1)}%), exceeding >${thresholds.maxSliceAccuracyDropPp}% bar`,
+        });
+      }
     }
 
-    const baseCost = resolveUnitCost(base);
-    const obsCost = resolveUnitCost(obs);
+    // Validate any provided observed cost fields even when baseline has no cost
+    for (const field of ['usd_per_correct', 'usd_per_task'] as const) {
+      const raw = obs[field];
+      if (raw !== undefined && raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)) {
+        alerts.push({
+          slice,
+          kind: 'invalid_slice',
+          observed: null,
+          baseline: baseCostMetric?.value ?? null,
+          delta: null,
+          threshold: thresholds.maxCostSpikePct,
+          message: `slice "${slice}" observed ${field} is invalid (${String(raw)})`,
+        });
+      }
+    }
+
+    // Compare matched cost metric only (never compare usd_per_task against usd_per_correct)
     let costDeltaPct: number | null = null;
-    if (baseCost !== null && obsCost !== null) {
-      if (baseCost === 0) {
-        if (obsCost > 0) {
-          costDeltaPct = null;
+    if (baseCostMetric !== null) {
+      const obsRaw = obs[baseCostMetric.kind];
+      if (obsRaw === undefined || obsRaw === null) {
+        if (!allowMissing) {
           alerts.push({
             slice,
-            kind: 'cost_spike',
-            observed: obsCost,
-            baseline: baseCost,
+            kind: 'missing_metric',
+            observed: null,
+            baseline: baseCostMetric.value,
             delta: null,
             threshold: thresholds.maxCostSpikePct,
-            message: `slice "${slice}" introduced nonzero unit cost ($${obsCost.toFixed(4)}) against $0 baseline`,
+            message: `slice "${slice}" is missing observed ${baseCostMetric.kind} against baseline $${baseCostMetric.value.toFixed(4)}`,
           });
-        } else {
-          costDeltaPct = 0;
         }
-      } else {
-        costDeltaPct = ((obsCost - baseCost) / baseCost) * 100;
-        if (costDeltaPct > thresholds.maxCostSpikePct + BOUNDARY_EPS) {
-          alerts.push({
-            slice,
-            kind: 'cost_spike',
-            observed: obsCost,
-            baseline: baseCost,
-            delta: costDeltaPct,
-            threshold: thresholds.maxCostSpikePct,
-            message: `slice "${slice}" unit cost spiked +${costDeltaPct.toFixed(1)}% ($${baseCost.toFixed(4)} -> $${obsCost.toFixed(4)}), exceeding >${thresholds.maxCostSpikePct}% bar`,
-          });
+      } else if (typeof obsRaw === 'number' && Number.isFinite(obsRaw) && obsRaw >= 0) {
+        if (baseCostMetric.value === 0) {
+          if (obsRaw > 0) {
+            costDeltaPct = null;
+            alerts.push({
+              slice,
+              kind: 'cost_spike',
+              observed: obsRaw,
+              baseline: baseCostMetric.value,
+              delta: null,
+              threshold: thresholds.maxCostSpikePct,
+              message: `slice "${slice}" introduced nonzero ${baseCostMetric.kind} ($${obsRaw.toFixed(4)}) against $0 baseline`,
+            });
+          } else {
+            costDeltaPct = 0;
+          }
+        } else {
+          costDeltaPct = ((obsRaw - baseCostMetric.value) / baseCostMetric.value) * 100;
+          if (costDeltaPct > thresholds.maxCostSpikePct + BOUNDARY_EPS) {
+            alerts.push({
+              slice,
+              kind: 'cost_spike',
+              observed: obsRaw,
+              baseline: baseCostMetric.value,
+              delta: costDeltaPct,
+              threshold: thresholds.maxCostSpikePct,
+              message: `slice "${slice}" ${baseCostMetric.kind} spiked +${costDeltaPct.toFixed(1)}% ($${baseCostMetric.value.toFixed(4)} -> $${obsRaw.toFixed(4)}), exceeding >${thresholds.maxCostSpikePct}% bar`,
+            });
+          }
         }
       }
     }
 
     const baseLat = base.mean_latency_ms ?? null;
-    const obsLat = obs.mean_latency_ms ?? null;
+    const obsLatRaw = obs.mean_latency_ms;
     let latencyDeltaPct: number | null = null;
-    if (baseLat !== null && obsLat !== null) {
-      if (baseLat === 0) {
-        if (obsLat > 0) {
+    if (obsLatRaw !== undefined && obsLatRaw !== null && (typeof obsLatRaw !== 'number' || !Number.isFinite(obsLatRaw) || obsLatRaw < 0)) {
+      alerts.push({
+        slice,
+        kind: 'invalid_slice',
+        observed: null,
+        baseline: baseLat,
+        delta: null,
+        threshold: thresholds.maxLatencySpikePct,
+        message: `slice "${slice}" observed mean_latency_ms is invalid (${String(obsLatRaw)})`,
+      });
+    } else if (baseLat !== null) {
+      if (obsLatRaw === undefined || obsLatRaw === null) {
+        if (!allowMissing) {
+          alerts.push({
+            slice,
+            kind: 'missing_metric',
+            observed: null,
+            baseline: baseLat,
+            delta: null,
+            threshold: thresholds.maxLatencySpikePct,
+            message: `slice "${slice}" is missing observed mean_latency_ms against baseline ${baseLat.toFixed(0)} ms`,
+          });
+        }
+      } else if (baseLat === 0) {
+        if (obsLatRaw > 0) {
           latencyDeltaPct = null;
           alerts.push({
             slice,
             kind: 'latency_spike',
-            observed: obsLat,
+            observed: obsLatRaw,
             baseline: baseLat,
             delta: null,
             threshold: thresholds.maxLatencySpikePct,
-            message: `slice "${slice}" introduced nonzero latency (${obsLat.toFixed(1)} ms) against 0 ms baseline`,
+            message: `slice "${slice}" introduced nonzero latency (${obsLatRaw.toFixed(1)} ms) against 0 ms baseline`,
           });
         } else {
           latencyDeltaPct = 0;
         }
       } else {
-        latencyDeltaPct = ((obsLat - baseLat) / baseLat) * 100;
+        latencyDeltaPct = ((obsLatRaw - baseLat) / baseLat) * 100;
         if (latencyDeltaPct > thresholds.maxLatencySpikePct + BOUNDARY_EPS) {
           alerts.push({
             slice,
             kind: 'latency_spike',
-            observed: obsLat,
+            observed: obsLatRaw,
             baseline: baseLat,
             delta: latencyDeltaPct,
             threshold: thresholds.maxLatencySpikePct,
-            message: `slice "${slice}" latency spiked +${latencyDeltaPct.toFixed(1)}% (${baseLat.toFixed(0)} ms -> ${obsLat.toFixed(0)} ms), exceeding >${thresholds.maxLatencySpikePct}% bar`,
+            message: `slice "${slice}" latency spiked +${latencyDeltaPct.toFixed(1)}% (${baseLat.toFixed(0)} ms -> ${obsLatRaw.toFixed(0)} ms), exceeding >${thresholds.maxLatencySpikePct}% bar`,
           });
         }
       }
@@ -605,7 +729,7 @@ export function compareRegressionRun(
     summaries.push({
       slice,
       baseline_rate: base.rate,
-      observed_rate: obs.rate,
+      observed_rate: observedRate,
       accuracy_delta_pp: accDeltaPp,
       cost_delta_pct: costDeltaPct,
       latency_delta_pct: latencyDeltaPct,
@@ -696,13 +820,17 @@ if (import.meta.main) {
   if (cmd === 'compare') {
     const baselinePath = argValue(argv, '--baseline');
     const observedPath = argValue(argv, '--observed');
+    const registryPath = argValue(argv, '--registry') ?? DEFAULT_LANES_REGISTRY_PATH;
     if (!baselinePath || !observedPath) {
-      console.error('usage: bun eval/runner/lanes.ts compare --baseline <file.json> --observed <file.json> [--json]');
+      console.error('usage: bun eval/runner/lanes.ts compare --baseline <file.json> --observed <file.json> [--registry <path>] [--json]');
       process.exit(2);
     }
     const base = JSON.parse(readFileSync(baselinePath, 'utf8')) as Record<string, SliceBaseline>;
     const obs = JSON.parse(readFileSync(observedPath, 'utf8')) as Record<string, SliceObserved>;
-    const res = compareRegressionRun(base, obs);
+    const thresholds = existsSync(registryPath)
+      ? policyToRegressionThresholds(loadLaneRegistry(registryPath).policy)
+      : DEFAULT_REGRESSION_THRESHOLDS;
+    const res = compareRegressionRun(base, obs, thresholds);
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
     } else if (res.passed) {

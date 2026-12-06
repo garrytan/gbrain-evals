@@ -100,6 +100,14 @@ describe('slice-matrix capability x cost x latency emitter', () => {
 
     const md = formatSliceMatrixMarkdown(report);
     expect(md).toContain('| S1 | 1 | 100.0% | — | 12 | 12 | — | — | — |');
+
+    // Mixing null and numeric costs within a slice is refused fail-closed
+    expect(() =>
+      buildSliceMatrix([
+        { task_id: 'q1', slice: 'S1', correct: true, latency_ms: 10, cost_usd: 0.02 },
+        { task_id: 'q2', slice: 'S1', correct: true, latency_ms: 10, cost_usd: null },
+      ]),
+    ).toThrow(/partial cost logging/);
   });
 
   test('nearestRankPercentile computes exact p95 values', () => {

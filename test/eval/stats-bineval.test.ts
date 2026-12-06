@@ -96,7 +96,12 @@ describe('stats/bineval position-swap and binary YES/NO rubric', () => {
         answer_a: 'Option A answer.',
         answer_b: 'Option B answer.',
       },
-      { rubric: RUBRIC, judge: positionBiasedJudge },
+      {
+        rubric: RUBRIC,
+        judge: positionBiasedJudge,
+        judgeModel: 'openai:gpt-6.2-astra',
+        candidateModels: ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
+      },
     );
 
     expect(res.verdict).toBe(CANT_TELL);
@@ -115,22 +120,66 @@ describe('stats/bineval position-swap and binary YES/NO rubric', () => {
     expect(resolvePositionSwap('tie', 'B')).toEqual({ verdict: CANT_TELL, position_flipped: true });
   });
 
-  test('direct-binary mode handles A, B, tie, and (YES,YES) position flip to cant_tell', async () => {
-    expect(resolveDirectBinarySwap(true, false)).toEqual({ verdict: 'A', position_flipped: false });
-    expect(resolveDirectBinarySwap(false, true)).toEqual({ verdict: 'B', position_flipped: false });
-    expect(resolveDirectBinarySwap(false, false)).toEqual({ verdict: 'tie', position_flipped: false });
-    expect(resolveDirectBinarySwap(true, true)).toEqual({ verdict: CANT_TELL, position_flipped: true });
+  test('symmetric direct-binary mode catches BOTH position-1 bias AND position-2 bias as cant_tell', async () => {
+    // Consistent A win: AB says R1 better, BA says R2 better
+    expect(resolveDirectBinarySwap(
+      { response_1_better: true, response_2_better: false },
+      { response_1_better: false, response_2_better: true },
+    )).toEqual({ verdict: 'A', position_flipped: false, forward_winner: 'A', swapped_winner: 'A' });
+    // Consistent B win: AB says R2 better, BA says R1 better
+    expect(resolveDirectBinarySwap(
+      { response_1_better: false, response_2_better: true },
+      { response_1_better: true, response_2_better: false },
+    )).toEqual({ verdict: 'B', position_flipped: false, forward_winner: 'B', swapped_winner: 'B' });
+    // Consistent tie
+    expect(resolveDirectBinarySwap(
+      { response_1_better: false, response_2_better: false },
+      { response_1_better: false, response_2_better: false },
+    )).toEqual({ verdict: 'tie', position_flipped: false, forward_winner: 'tie', swapped_winner: 'tie' });
+    // Position-1 bias: always R1 better -> AB=A, BA=B -> flip -> cant_tell
+    expect(resolveDirectBinarySwap(
+      { response_1_better: true, response_2_better: false },
+      { response_1_better: true, response_2_better: false },
+    )).toEqual({ verdict: CANT_TELL, position_flipped: true, forward_winner: 'A', swapped_winner: 'B' });
+    // Position-2 bias: always R2 better -> AB=B, BA=A -> flip -> cant_tell
+    expect(resolveDirectBinarySwap(
+      { response_1_better: false, response_2_better: true },
+      { response_1_better: false, response_2_better: true },
+    )).toEqual({ verdict: CANT_TELL, position_flipped: true, forward_winner: 'B', swapped_winner: 'A' });
 
-    const biasedDirect: PairwiseJudgeFn = async () =>
-      JSON.stringify({ response_1_better: 'YES', reason: 'always prefer position 1' });
+    const secondSlotBiasedJudge: PairwiseJudgeFn = async () =>
+      JSON.stringify({ response_1_better: 'NO', response_2_better: 'YES', reason: 'always prefer slot 2' });
 
     const res = await evaluateBinevalPair(
       { id: 'd1', prompt: 'Compare', answer_a: 'alpha', answer_b: 'beta' },
-      { mode: 'direct-binary', judge: biasedDirect },
+      {
+        mode: 'direct-binary',
+        judge: secondSlotBiasedJudge,
+        judgeModel: 'openai:gpt-6.2-astra',
+        candidateModels: ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
+      },
     );
     expect(res.verdict).toBe(CANT_TELL);
     expect(res.position_flipped).toBe(true);
+    expect(res.forward_winner).toBe('B');
+    expect(res.swapped_winner).toBe('A');
     expect(res.judge_calls).toBe(2);
+
+    // Contradictory (YES, YES) reply fails closed to judge_error / cant_tell
+    const contradictoryJudge: PairwiseJudgeFn = async () =>
+      JSON.stringify({ response_1_better: 'YES', response_2_better: 'YES', reason: 'both better' });
+    const badRes = await evaluateBinevalPair(
+      { id: 'd2', prompt: 'Compare', answer_a: 'alpha', answer_b: 'beta' },
+      {
+        mode: 'direct-binary',
+        judge: contradictoryJudge,
+        judgeModel: 'openai:gpt-6.2-astra',
+        candidateModels: ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
+      },
+    );
+    expect(badRes.verdict).toBe(CANT_TELL);
+    expect(badRes.resolved_by).toBe('judge_error');
+    expect(badRes.error).toContain('contradictory');
   });
 
   test('malformed JSON, partial rubric coverage, or thrown judge errors fail closed to cant_tell', async () => {
@@ -159,7 +208,12 @@ describe('stats/bineval position-swap and binary YES/NO rubric', () => {
     };
     const res = await evaluateBinevalPair(
       { id: 'err-1', prompt: 'Q', answer_a: 'A', answer_b: 'B' },
-      { rubric: RUBRIC, judge: failingJudge },
+      {
+        rubric: RUBRIC,
+        judge: failingJudge,
+        judgeModel: 'openai:gpt-6.2-astra',
+        candidateModels: ['anthropic:claude-opus-5-5'],
+      },
     );
     expect(attempts).toBe(1);
     expect(res.verdict).toBe(CANT_TELL);
@@ -210,6 +264,8 @@ describe('stats/bineval deterministic code-grader pre-filters', () => {
     const summary = await evaluateBinevalBatch(items, {
       rubric: RUBRIC,
       judge: neverCalledJudge,
+      judgeModel: 'openai:gpt-6.2-astra',
+      candidateModels: ['anthropic:claude-opus-5-5', 'particle:particle-1'],
       prefilters,
     });
 
@@ -250,7 +306,13 @@ describe('stats/bineval deterministic code-grader pre-filters', () => {
         { id: 'one-valid', prompt: 'Return JSON', answer_a: '{"ok":true}', answer_b: 'not json' },
         { id: 'both-valid', prompt: 'Return JSON', answer_a: '{"ok":true}', answer_b: '{"ok":false}' },
       ],
-      { rubric: RUBRIC, judge, prefilters: [isJson] },
+      {
+        rubric: RUBRIC,
+        judge,
+        judgeModel: 'openai:gpt-6.2-astra',
+        candidateModels: ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
+        prefilters: [isJson],
+      },
     );
 
     expect(calls).toBe(2);
@@ -263,15 +325,27 @@ describe('stats/bineval deterministic code-grader pre-filters', () => {
     expect(batch.items[1]!.verdict).toBe('A');
   });
 
-  test('cross-family judge guard and --bineval CLI flag parser enforce R131/R149 rules', () => {
+  test('cross-family judge guard, suspended-model bans, and --bineval CLI flags enforce R131/R149 rules', async () => {
     // Google cannot judge gemini-4-neon
     expect(() => assertCrossFamilyJudge('gemini:gemini-4-carbon', ['gemini:gemini-4-neon'])).toThrow(/cross-family/);
     // Anthropic cannot judge claude-opus-5-5
     expect(() => assertCrossFamilyJudge('anthropic:claude-opus-5-5', ['anthropic:claude-opus-5-5'])).toThrow(/cross-family/);
-    // particle-1 never judges counted cells
+    // particle-1 and unknown judge families are refused
     expect(() => assertCrossFamilyJudge('particle:particle-1', ['anthropic:claude-opus-5-5'])).toThrow(/not permitted/);
+    expect(() => assertCrossFamilyJudge('mystery:custom-model', ['anthropic:claude-opus-5-5'])).toThrow(/not permitted/);
+    // Suspended gpt-4o, gpt-4o-mini, and gpt-5.4-mini judges are refused
+    expect(() => assertCrossFamilyJudge('openai:gpt-4o-2024-08-06', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
+    expect(() => assertCrossFamilyJudge('openai:gpt-4o-mini', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
+    expect(() => assertCrossFamilyJudge('openai:gpt-5.4-mini', ['anthropic:claude-opus-5-5'])).toThrow(/suspended/);
     // Cross-family judge passes
     expect(() => assertCrossFamilyJudge('openai:gpt-6.2-astra', ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'])).not.toThrow();
+    // Omitting judgeModel/candidateModels on counted runs is refused unless allowUncheckedDiagnostic is set
+    await expect(
+      evaluateBinevalPair(
+        { id: 'u1', prompt: 'Q', answer_a: 'A', answer_b: 'B' },
+        { rubric: RUBRIC, judge: async () => '' },
+      ),
+    ).rejects.toThrow(/require both judgeModel and candidateModels/);
 
     expect(parseBinevalFlags([])).toEqual({ bineval: true, swapPositions: true, prefilter: true });
     expect(parseBinevalFlags(['--bineval'])).toEqual({ bineval: true, swapPositions: true, prefilter: true });

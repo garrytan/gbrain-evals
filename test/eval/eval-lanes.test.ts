@@ -91,6 +91,20 @@ describe('eval/lanes/registry.json committed contract', () => {
     const capRes = validateLaneRegistry(withCap);
     expect(capRes.valid).toBe(false);
     expect(capRes.errors.some(e => e.includes('R79'))).toBe(true);
+
+    // Per-suite graduation_threshold cannot override policy.graduation_threshold to dodge graduation
+    const dodgeGrad: LaneRegistry = structuredClone(base);
+    dodgeGrad.suites.find(s => s.id === 'beam-10m-agent')!.graduation_threshold = 1.0;
+    const dodgeRes = validateLaneRegistry(dodgeGrad);
+    expect(dodgeRes.valid).toBe(false);
+    expect(dodgeRes.errors.some(e => e.includes('must match policy.graduation_threshold'))).toBe(true);
+
+    // Rate mismatch vs numerator/denominator fails closed
+    const badNum: LaneRegistry = structuredClone(base);
+    badNum.suites.find(s => s.id === 'locomo10-single-shot')!.baseline.numerator = 500;
+    const numRes = validateLaneRegistry(badNum);
+    expect(numRes.valid).toBe(false);
+    expect(numRes.errors.some(e => e.includes('disagrees with numerator/denominator'))).toBe(true);
   });
 });
 
@@ -178,6 +192,31 @@ describe('lane graduation and per-slice regression comparator', () => {
     expect(zeroBase.passed).toBe(false);
     expect(zeroBase.alerts.map(a => a.kind)).toEqual(['cost_spike', 'latency_spike']);
     expect(JSON.parse(JSON.stringify(zeroBase))).toEqual(zeroBase);
+
+    // Malformed/NaN observed rate, cost, or latency fails closed (never silently passes NaN > threshold)
+    const malformed = compareRegressionRun(
+      { S1: { rate: 0.98, n: 10, usd_per_correct: 0.1, mean_latency_ms: 100 } },
+      { S1: { rate: Number.NaN, n: 10, usd_per_correct: Number.NaN, mean_latency_ms: -5 } },
+    );
+    expect(malformed.passed).toBe(false);
+    expect(malformed.alerts.filter(a => a.kind === 'invalid_slice')).toHaveLength(3);
+
+    // Null/missing observed cost or latency when baseline has one fails closed with missing_metric
+    const missingMetric = compareRegressionRun(
+      { S1: { rate: 0.98, n: 10, usd_per_correct: 0.1, mean_latency_ms: 100 } },
+      { S1: { rate: 0.98, n: 10, usd_per_correct: null, mean_latency_ms: null } },
+    );
+    expect(missingMetric.passed).toBe(false);
+    expect(missingMetric.alerts.map(a => a.kind)).toEqual(['missing_metric', 'missing_metric']);
+
+    // Never silently compares observed usd_per_task against baseline usd_per_correct
+    const mismatchedCostKind = compareRegressionRun(
+      { S1: { rate: 0.98, n: 10, usd_per_correct: 0.1 } },
+      { S1: { rate: 0.98, n: 10, usd_per_correct: null, usd_per_task: 0.05 } },
+    );
+    expect(mismatchedCostKind.passed).toBe(false);
+    expect(mismatchedCostKind.slices[0]!.cost_delta_pct).toBeNull();
+    expect(mismatchedCostKind.alerts.map(a => a.kind)).toEqual(['missing_metric']);
   });
 
   test('lanes.ts CLI check and list execute cleanly', () => {
