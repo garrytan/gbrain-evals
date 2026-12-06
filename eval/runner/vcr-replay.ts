@@ -17,9 +17,9 @@
  *     occurrence instead of falling through to live network or database calls.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import type { Arm } from './cat40/loop.ts';
+import { HarnessError, type Arm } from './cat40/loop.ts';
 
 export const VCR_CASSETTE_SCHEMA = 'gbrain-evals/vcr-cassette/v1' as const;
 
@@ -32,7 +32,8 @@ export type VcrErrorCode =
   | 'UNRECORDED_TOOL_CALL'
   | 'REQUEST_HASH_MISMATCH'
   | 'OCCURRENCE_EXHAUSTED'
-  | 'RECORDER_ALREADY_FINALIZED';
+  | 'RECORDER_ALREADY_FINALIZED'
+  | 'RECORDER_IN_FLIGHT';
 
 export interface VcrErrorDetails {
   tool?: string;
@@ -77,6 +78,8 @@ export interface VcrCassetteEntry {
   response: string | null;
   is_error: boolean;
   error_message: string | null;
+  /** Preserved Error subclass name (e.g. 'HarnessError') so replay restores infrastructure error types. */
+  error_name?: string | null;
   response_sha256: string;
   latency_ms: number;
   recorded_at: string;
@@ -178,12 +181,14 @@ export function computeResponseDigest(input: {
   response: string | null;
   is_error: boolean;
   error_message: string | null;
+  error_name?: string | null;
 }): string {
   return sha256Hex(canonicalJson({
     v: 1,
     response: input.response,
     is_error: input.is_error,
     error_message: input.error_message,
+    ...(input.error_name !== undefined && input.error_name !== null ? { error_name: input.error_name } : {}),
   }));
 }
 
@@ -333,10 +338,14 @@ export function parseAndVerifyVcrCassette(jsonl: string): VcrCassette {
     }
     occCounter.set(recomputedReq, expectedOcc + 1);
 
+    if (raw.error_name !== undefined && raw.error_name !== null && typeof raw.error_name !== 'string') {
+      throw new VcrError('MALFORMED_CASSETTE', `entry seq=${expectedSeq} error_name must be string or null`, { seq: expectedSeq, tool: raw.tool });
+    }
     const recomputedResp = computeResponseDigest({
       response: raw.response,
       is_error: raw.is_error,
       error_message: raw.error_message,
+      error_name: raw.error_name ?? null,
     });
     if (raw.response_sha256 !== recomputedResp) {
       throw new VcrError(
@@ -414,12 +423,15 @@ export interface VcrRecorderOptions {
 
 export class VcrRecorder {
   private readonly header: VcrCassetteHeader;
-  private readonly entries: VcrCassetteEntry[] = [];
+  private readonly entriesBySeq = new Map<number, VcrCassetteEntry>();
   private readonly occByHash = new Map<string, number>();
   private readonly filePath?: string;
   private readonly nowIso: () => string;
   private readonly clockMs: () => number;
+  private nextSeq = 0;
+  private inFlight = 0;
   private finalized = false;
+  private finalizing = false;
 
   constructor(opts: VcrRecorderOptions) {
     if (typeof opts.cassetteId !== 'string' || !opts.cassetteId.trim()) {
@@ -440,7 +452,11 @@ export class VcrRecorder {
   }
 
   get entryCount(): number {
-    return this.entries.length;
+    return this.entriesBySeq.size;
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight;
   }
 
   async recordCall(
@@ -449,24 +465,28 @@ export class VcrRecorder {
     executor: () => Promise<string> | string,
     callOpts: { namespace?: string | null; scope?: string | null } = {},
   ): Promise<string> {
-    if (this.finalized) {
+    if (this.finalized || this.finalizing) {
       throw new VcrError('RECORDER_ALREADY_FINALIZED', 'cannot record tool calls after VcrRecorder.finalize()');
     }
     const namespace = callOpts.namespace !== undefined ? callOpts.namespace : this.header.namespace;
     const scope = callOpts.scope ?? null;
     const normalizedArgs = normalizeArgsObject(args);
     const requestSha = computeRequestFingerprint({ tool, args: normalizedArgs, namespace, scope });
+    // Claim seq and per-fingerprint occurrence synchronously before awaiting executor
+    // so concurrent identical calls never collide or invert strict-sequence ordering.
+    const seq = this.nextSeq++;
     const occurrence = this.occByHash.get(requestSha) ?? 0;
+    this.occByHash.set(requestSha, occurrence + 1);
+    this.inFlight += 1;
 
     const t0 = this.clockMs();
     try {
       const response = await executor();
       const latencyMs = Math.max(0, Math.round((this.clockMs() - t0) * 1000) / 1000);
-      const responseSha = computeResponseDigest({ response, is_error: false, error_message: null });
-      this.occByHash.set(requestSha, occurrence + 1);
-      this.entries.push({
+      const responseSha = computeResponseDigest({ response, is_error: false, error_message: null, error_name: null });
+      this.entriesBySeq.set(seq, {
         record_type: 'entry',
-        seq: this.entries.length,
+        seq,
         occurrence,
         namespace,
         scope,
@@ -484,11 +504,11 @@ export class VcrRecorder {
     } catch (err) {
       const latencyMs = Math.max(0, Math.round((this.clockMs() - t0) * 1000) / 1000);
       const errorMessage = err instanceof Error ? err.message : String(err);
-      const responseSha = computeResponseDigest({ response: null, is_error: true, error_message: errorMessage });
-      this.occByHash.set(requestSha, occurrence + 1);
-      this.entries.push({
+      const errorName = err instanceof Error && err.name && err.name !== 'Error' ? err.name : null;
+      const responseSha = computeResponseDigest({ response: null, is_error: true, error_message: errorMessage, error_name: errorName });
+      this.entriesBySeq.set(seq, {
         record_type: 'entry',
-        seq: this.entries.length,
+        seq,
         occurrence,
         namespace,
         scope,
@@ -498,11 +518,14 @@ export class VcrRecorder {
         response: null,
         is_error: true,
         error_message: errorMessage,
+        ...(errorName ? { error_name: errorName } : {}),
         response_sha256: responseSha,
         latency_ms: latencyMs,
         recorded_at: this.nowIso(),
       });
       throw err;
+    } finally {
+      this.inFlight -= 1;
     }
   }
 
@@ -526,34 +549,56 @@ export class VcrRecorder {
     };
   }
 
-  /** Seals the cassette with its SHA-256 digest and writes atomically when a path is provided. */
+  /** Seals the cassette with its SHA-256 digest and writes atomically (owner-only 0600) when a path is provided. */
   finalize(outPath?: string): VcrCassette {
-    if (this.finalized) {
+    if (this.finalized || this.finalizing) {
       throw new VcrError('RECORDER_ALREADY_FINALIZED', 'VcrRecorder.finalize() was already called');
     }
-    this.finalized = true;
-    const digests = computeCassetteDigests(this.header, this.entries);
-    const footer: VcrCassetteFooter = {
-      record_type: 'footer',
-      entry_count: this.entries.length,
-      entries_sha256: digests.entries_sha256,
-      cassette_sha256: digests.cassette_sha256,
-      finalized_at: this.nowIso(),
-    };
-    const cassette: VcrCassette = {
-      header: this.header,
-      entries: [...this.entries],
-      footer,
-    };
-
-    const dest = outPath ?? this.filePath;
-    if (dest) {
-      mkdirSync(dirname(dest), { recursive: true });
-      const tmp = join(dirname(dest), `.${basename(dest)}.tmp-${randomBytes(6).toString('hex')}`);
-      writeFileSync(tmp, serializeVcrCassette(cassette), 'utf8');
-      renameSync(tmp, dest);
+    if (this.inFlight > 0) {
+      throw new VcrError('RECORDER_IN_FLIGHT', `cannot finalize VCR cassette while ${this.inFlight} tool call(s) are still in flight`);
     }
-    return cassette;
+    this.finalizing = true;
+    try {
+      const orderedEntries: VcrCassetteEntry[] = [];
+      for (let seq = 0; seq < this.nextSeq; seq++) {
+        const e = this.entriesBySeq.get(seq);
+        if (!e) {
+          throw new VcrError('MALFORMED_CASSETTE', `missing recorded entry for seq=${seq} during finalize()`);
+        }
+        orderedEntries.push(e);
+      }
+      const digests = computeCassetteDigests(this.header, orderedEntries);
+      const footer: VcrCassetteFooter = {
+        record_type: 'footer',
+        entry_count: orderedEntries.length,
+        entries_sha256: digests.entries_sha256,
+        cassette_sha256: digests.cassette_sha256,
+        finalized_at: this.nowIso(),
+      };
+      const cassette: VcrCassette = {
+        header: this.header,
+        entries: orderedEntries,
+        footer,
+      };
+
+      const dest = outPath ?? this.filePath;
+      if (dest) {
+        mkdirSync(dirname(dest), { recursive: true });
+        const tmp = join(dirname(dest), `.${basename(dest)}.tmp-${randomBytes(6).toString('hex')}`);
+        try {
+          writeFileSync(tmp, serializeVcrCassette(cassette), { encoding: 'utf8', mode: 0o600 });
+          chmodSync(tmp, 0o600);
+          renameSync(tmp, dest);
+        } catch (ioErr) {
+          try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+          throw ioErr;
+        }
+      }
+      this.finalized = true;
+      return cassette;
+    } finally {
+      this.finalizing = false;
+    }
   }
 }
 
@@ -625,6 +670,41 @@ export class VcrReplayer {
 
   static fromCassette(cassette: VcrCassette, opts: VcrReplayerOptions = {}): VcrReplayer {
     return new VcrReplayer(cassette, opts);
+  }
+
+  /** Returns a new verified VcrReplayer omitting any entry whose namespace is in `excludedNamespaces`. */
+  filterExcludingNamespaces(excludedNamespaces: ReadonlySet<string>): VcrReplayer {
+    const kept: VcrCassetteEntry[] = [];
+    const occCounter = new Map<string, number>();
+    for (const entry of this.cassette.entries) {
+      if (entry.namespace !== null && excludedNamespaces.has(entry.namespace)) continue;
+      const occ = occCounter.get(entry.request_sha256) ?? 0;
+      occCounter.set(entry.request_sha256, occ + 1);
+      kept.push({
+        ...structuredClone(entry),
+        seq: kept.length,
+        occurrence: occ,
+      });
+    }
+    const digests = computeCassetteDigests(this.cassette.header, kept);
+    const filtered: VcrCassette = {
+      header: structuredClone(this.cassette.header),
+      entries: kept,
+      footer: {
+        record_type: 'footer',
+        entry_count: kept.length,
+        entries_sha256: digests.entries_sha256,
+        cassette_sha256: digests.cassette_sha256,
+        finalized_at: this.cassette.footer.finalized_at,
+      },
+    };
+    return new VcrReplayer(filtered, {
+      strict: this.strict,
+      matchOrder: this.matchOrder,
+      reuseRepeated: this.reuseRepeated,
+      defaultNamespace: this.defaultNamespace,
+      fallbackCall: this.fallbackCall,
+    });
   }
 
   reset(): void {
@@ -728,9 +808,15 @@ export class VcrReplayer {
     this.replayWallMsTotal += Math.max(0, performance.now() - t0);
 
     if (matched.is_error) {
-      throw new Error(matched.error_message ?? `VCR replayed error from ${matched.tool}`);
+      const msg = matched.error_message ?? `VCR replayed error from ${matched.tool}`;
+      if (matched.error_name === 'HarnessError') {
+        throw new HarnessError(msg);
+      }
+      const err = new Error(msg);
+      if (matched.error_name) err.name = matched.error_name;
+      throw err;
     }
-    return { entry: matched, response: matched.response ?? '' };
+    return { entry: structuredClone(matched), response: matched.response ?? '' };
   }
 
   async call(

@@ -43,8 +43,17 @@ function makeOutcomes(
     const eligible = r.eligible ?? true;
     const base = { item_id: r.id, cluster: r.cluster, ...(r.slice ? { slice: r.slice } : {}), eligible };
     noRetrieval.push({ ...base, mode: 'no-retrieval', score: eligible ? r.nr : null, retrieved_tokens: 0, cost_usd: 0.01, latency_ms: 120 });
-    cutoff.push({ ...base, mode: 'cutoff', score: eligible ? r.cut : null, retrieved_tokens: 1200, cost_usd: 0.04, latency_ms: 480 });
-    oracle.push({ ...base, mode: 'oracle', score: eligible ? r.ora : null, retrieved_tokens: 350, cost_usd: 0.02, latency_ms: 210 });
+    cutoff.push({
+      ...base,
+      mode: 'cutoff',
+      cutoff_ts: '2026-06-01T00:00:00Z',
+      score: eligible ? r.cut : null,
+      retrieved_tokens: 1200,
+      retrieved_evidence: [{ id: `${r.id}-ev`, text: 'prior context', timestamp: '2026-05-15T00:00:00Z' }],
+      cost_usd: 0.04,
+      latency_ms: 480,
+    });
+    oracle.push({ ...base, mode: 'oracle', cutoff_ts: '2026-06-01T00:00:00Z', score: eligible ? r.ora : null, retrieved_tokens: 350, cost_usd: 0.02, latency_ms: 210 });
   }
   return { noRetrieval, cutoff, oracle };
 }
@@ -326,7 +335,11 @@ describe('3-mode retrieval diagnostic (retrieval-3mode.ts)', () => {
       items,
       runners: {
         noRetrieval: () => ({ score: 0 }),
-        cutoff: (item) => ({ score: item.slice === 'S3' || item.slice === 'S4' ? 0 : 1, retrieved_tokens: 900 }),
+        cutoff: (item) => ({
+          score: item.slice === 'S3' || item.slice === 'S4' ? 0 : 1,
+          retrieved_tokens: 900,
+          retrieved_evidence: [{ id: `${item.id}-cut`, text: 'pre-cutoff hit', timestamp: item.cutoff_ts }],
+        }),
         oracle: () => ({ score: 1, retrieved_tokens: 200 }),
       },
     });
@@ -340,5 +353,65 @@ describe('3-mode retrieval diagnostic (retrieval-3mode.ts)', () => {
     expect(parseIsoTimestamp('2026-06-01T00:00:00Z')).toBe(Date.parse('2026-06-01T00:00:00Z'));
     expect(() => parseIsoTimestamp('2026-02-30')).toThrow(TemporalLeakGuardError);
     expect(() => parseIsoTimestamp('not-a-date')).toThrow(TemporalLeakGuardError);
+  });
+
+  test('strips gold_evidence at runtime, enforces authoritative cutoffs, rejects live web providers, and preserves BLM S6 channel', async () => {
+    // 1. Live web search providers rejected unconditionally even with no date parameter
+    expect(() => assertTemporalCorpusIsolation({ ...VALID_FROZEN_CORPUS, search_config: { provider: 'bing' } })).toThrow(TemporalLeakGuardError);
+    expect(() => assertTemporalCorpusIsolation({ ...VALID_FROZEN_CORPUS, search_config: { provider: 'tavily' } })).toThrow(TemporalLeakGuardError);
+
+    // 2. Comparator refuses missing cutoff_ts, unauditable retrieved_tokens without evidence, and row cutoff contradicting authoritative map
+    const { noRetrieval, cutoff, oracle } = makeOutcomes([
+      { id: 'q1', cluster: 'c1', slice: 'S3', nr: 0, cut: 1, ora: 1 },
+      { id: 'q2', cluster: 'c2', slice: 'S4', nr: 0, cut: 0, ora: 1 },
+    ]);
+    const missingCutoff = cutoff.map(r => (r.item_id === 'q1' ? { ...r, cutoff_ts: undefined, retrieved_evidence: [{ id: 'f', text: 'future', timestamp: '2099-01-01T00:00:00Z' }] } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: missingCutoff, oracle })).toThrow(TemporalLeakGuardError);
+
+    const tokensNoTrace = cutoff.map(r => (r.item_id === 'q1' ? { ...r, retrieved_tokens: 500, retrieved_evidence: [] } : r));
+    expect(() => compareRetrieval3Mode({ benchmark: 'blm', corpus: VALID_FROZEN_CORPUS, noRetrieval, cutoff: tokensNoTrace, oracle })).toThrow(TemporalLeakGuardError);
+
+    const spoofedCutoff = cutoff.map(r => (r.item_id === 'q1' ? { ...r, cutoff_ts: '2099-01-01T00:00:00Z', retrieved_evidence: [{ id: 'f', text: 'future', timestamp: '2027-01-01T00:00:00Z' }] } : r));
+    expect(() => compareRetrieval3Mode({
+      benchmark: 'blm',
+      corpus: VALID_FROZEN_CORPUS,
+      noRetrieval,
+      cutoff: spoofedCutoff,
+      oracle,
+      cutoffByItemId: { q1: '2026-06-01T00:00:00Z', q2: '2026-06-01T00:00:00Z' },
+    })).toThrow(/disagrees with authoritative cutoffByItemId/);
+
+    // 3. runRetrieval3Mode strips gold_evidence at runtime from noRetrieval & cutoff callbacks
+    const w = generateBlmWorld({ worldId: 'blm-strip-01', split: 'dev', seed: 303, sessionCount: 16, targetTokensPerSession: 180 });
+    const items = blmWorldToDiagnosticItems(w);
+    // S6 gold evidence preserves session channel metadata for channel-attribution oracle readers
+    const s6Items = items.filter(it => it.slice === 'S6');
+    expect(s6Items.length).toBeGreaterThan(0);
+    const s6Spans = s6Items.flatMap(s6 => s6.gold_evidence);
+    expect(s6Spans.length).toBeGreaterThan(0);
+    for (const span of s6Spans) {
+      expect(span.channel).toBeTruthy();
+      expect(span.text).toContain(`[channel=${span.channel}]`);
+    }
+
+    await runRetrieval3Mode({
+      benchmark: 'blm',
+      corpus: { kind: 'frozen-corpus', corpus_id: 'blm-strip', corpus_sha256: w.world_sha256 },
+      items: items.slice(0, 4),
+      runners: {
+        noRetrieval: (item) => {
+          expect('gold_evidence' in (item as unknown as Record<string, unknown>)).toBe(false);
+          return { score: 0 };
+        },
+        cutoff: (item) => {
+          expect('gold_evidence' in (item as unknown as Record<string, unknown>)).toBe(false);
+          return { score: 1, retrieved_tokens: 100, retrieved_evidence: [{ id: 'ev', text: 'ok', timestamp: item.cutoff_ts }] };
+        },
+        oracle: (_item, ctx) => {
+          expect(ctx.gold_evidence.length).toBeGreaterThan(0);
+          return { score: 1 };
+        },
+      },
+    });
   });
 });

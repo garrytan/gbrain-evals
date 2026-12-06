@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Arm } from '../../eval/runner/cat40/loop.ts';
+import { HarnessError, type Arm } from '../../eval/runner/cat40/loop.ts';
 import {
   canonicalJson,
   computeRequestFingerprint,
@@ -263,5 +263,49 @@ describe('VCR saved-tool-response replay (vcr-replay.ts)', () => {
     expect(liveArmCalls).toBe(1); // Live arm was NEVER invoked during replay!
     expect(liveOut).toContain('row-3');
     expect(JSON.parse(replayedOut)).toEqual({ rows: ['row-1'], query: 'alias chain', compacted: true });
+  });
+
+  test('handles concurrent calls in invocation order, refuses finalize while in flight, preserves HarnessError & immutability, and writes 0600 files', async () => {
+    const dir = makeTmpDir();
+    const cassettePath = join(dir, 'concurrent.vcr.jsonl');
+    const recorder = new VcrRecorder({ cassetteId: 'conc-01', namespace: 'w1', nowIso: () => '2026-12-06T00:00:00.000Z', clockMs: () => 0 });
+
+    // Two concurrent identical calls finishing out-of-order + one distinct call
+    let releaseFirst!: () => void;
+    const firstDone = new Promise<void>(r => { releaseFirst = r; });
+    const p0 = recorder.recordCall('query', { q: 'dup' }, async () => { await firstDone; return 'first-invoked'; });
+    const p1 = recorder.recordCall('query', { q: 'dup' }, async () => 'second-invoked');
+    const p2 = recorder.recordCall('query', { q: 'harness-fail' }, async () => { throw new HarnessError('transient 503'); }).catch(e => e);
+
+    // Finalize must refuse while calls are still in flight (RECORDER_IN_FLIGHT)
+    expect(() => recorder.finalize(cassettePath)).toThrow(/in flight/i);
+    releaseFirst();
+    const [r0, r1, r2] = await Promise.all([p0, p1, p2]);
+    expect(r0).toBe('first-invoked');
+    expect(r1).toBe('second-invoked');
+    expect(r2).toBeInstanceOf(HarnessError);
+
+    // Finalize after in-flight drains succeeds with 0600 mode and valid strict-sequence ordering
+    const cassette = recorder.finalize(cassettePath);
+    expect(cassette.entries.map(e => [e.seq, e.occurrence])).toEqual([[0, 0], [1, 1], [2, 0]]);
+    const mode = statSync(cassettePath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    // Replay in strict-sequence verifies invocation order, immutability, and HarnessError rehydration
+    const replayer = VcrReplayer.fromFile(cassettePath, { strict: true, matchOrder: 'strict-sequence' });
+    const e0 = await replayer.replayEntry('query', { q: 'dup' });
+    expect(e0.response).toBe('first-invoked');
+    // Mutating returned entry must NOT corrupt cached verified entry on reset()
+    if (e0.entry) e0.entry.response = 'CORRUPTED';
+    expect(await replayer.call('query', { q: 'dup' })).toBe('second-invoked');
+    await expect(replayer.call('query', { q: 'harness-fail' })).rejects.toBeInstanceOf(HarnessError);
+
+    replayer.reset();
+    expect(await replayer.call('query', { q: 'dup' })).toBe('first-invoked');
+
+    // filterExcludingNamespaces physically removes excluded namespaces
+    const filtered = replayer.filterExcludingNamespaces(new Set(['w1']));
+    expect(filtered.cassette.entries).toHaveLength(0);
+    await expect(filtered.call('query', { q: 'dup' })).rejects.toThrow(VcrError);
   });
 });

@@ -180,7 +180,7 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
     const twoKnobs: BlmRetrievalKnobProfile = {
       ...base,
       'search.alias_token_hop': true,
-      'search.collapse': true,
+      'search.collapse': false,
     };
     let caught: unknown;
     try {
@@ -295,7 +295,7 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
         { knob: 'search.qualified_aliases', value: true },     // Iter 2: -0.02 acc drop -> REVERT (accuracy_regression)
         { knob: 'search.reranker.top_n_in', value: 80 },       // Iter 3: +0.05 acc, +25% cost spike -> REVERT (cost_spike)
         { knob: 'search.searchLimit', value: 50 },             // Iter 4: +0.05 acc, +25% latency spike -> REVERT (latency_spike)
-        { knob: 'search.collapse', value: true },              // Iter 5: +0.04 acc, false_blocker_rate +0.05 -> REVERT (false_blocker_regression)
+        { knob: 'search.collapse', value: false },             // Iter 5: +0.04 acc, false_blocker_rate +0.05 -> REVERT (false_blocker_regression)
         { knob: 'search.diverse_pool_depth', value: 40 },      // Iter 6: +0.03 acc, +5% cost, +5% lat (cumul <= 20%) -> ACCEPT
       ],
       evaluate: ({ phase, profile, worldIds }) => {
@@ -327,7 +327,7 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
           acc += 0.05;
           lat *= 1.25; // >20% spike
         }
-        if (profile['search.collapse']) {
+        if (!profile['search.collapse']) {
           acc += 0.04;
           fb += 0.05;
         }
@@ -367,9 +367,9 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
     expect(report.final_profile['search.alias_token_hop']).toBe(true);
     expect(report.final_profile['search.diverse_pool_depth']).toBe(40);
     expect(report.final_profile['search.qualified_aliases']).toBe(false);
-    expect(report.final_profile['search.reranker.top_n_in']).toBe(30);
-    expect(report.final_profile['search.searchLimit']).toBe(20);
-    expect(report.final_profile['search.collapse']).toBe(false);
+    expect(report.final_profile['search.reranker.top_n_in']).toBe(25);
+    expect(report.final_profile['search.searchLimit']).toBe(25);
+    expect(report.final_profile['search.collapse']).toBe(true);
     expect(report.holdout_verification.decision).toBe('promoted');
 
     // Cumulative >20% creep over baseline is also caught directly by evaluateAutoRevertGate
@@ -498,5 +498,171 @@ describe('bounded single-knob BLM M23 hill-climber (hill-climber.ts)', () => {
         return evalMetrics(worldIds);
       },
     })).rejects.toThrow(/refused outbound network fetch/);
+  });
+
+  test('enforces paid baseline gate + atomic reservations, concurrent fetch-guard refcounting, split VCR isolation, comparable telemetry, and honest reverted summaries', async () => {
+    const manifest = createLockedHoldoutSplit({ worldIds: WORLD_IDS_10, splitSeed: 'hardening-r3' });
+    const dir = makeTmpDir();
+    const ledgerPath = join(dir, 'hardening.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 1000, reason: 'hardening-test' });
+
+    // 1. Pinned gbrain balanced baseline defaults & return_window >= 1
+    expect(BLM_M23_BASELINE_PROFILE['search.searchLimit']).toBe(25);
+    expect(BLM_M23_BASELINE_PROFILE['search.reranker.top_n_in']).toBe(25);
+    expect(BLM_M23_BASELINE_PROFILE['search.collapse']).toBe(true);
+    const rwSpec = BLM_M23_KNOB_SPACE.find(k => k.knob === 'search.return_window')!;
+    expect(rwSpec.values).not.toContain(0);
+
+    // 2. Paid mode refuses missing/zero estimatedEvalCostUsd, baseline exceeding balance, and missing eval_spend_usd
+    const smallRun = BudgetRun.open({ runner: 'paid-baseline-gate', budgetUsd: 20, ledgerPath });
+    await expect(runBlmHillClimber({
+      mode: 'paid',
+      manifest,
+      budgetLedgerPath: ledgerPath,
+      budgetRunId: smallRun.runId,
+      evaluate: ({ worldIds }) => evalMetrics(worldIds, { eval_spend_usd: 5 }),
+    })).rejects.toThrow(/positive finite estimatedEvalCostUsd/);
+
+    let calledOnOverBudgetBaseline = 0;
+    await expect(runBlmHillClimber({
+      mode: 'paid',
+      manifest,
+      budgetLedgerPath: ledgerPath,
+      budgetRunId: smallRun.runId,
+      estimatedEvalCostUsd: 25,
+      evaluate: ({ worldIds }) => {
+        calledOnOverBudgetBaseline += 1;
+        return evalMetrics(worldIds, { eval_spend_usd: 25 });
+      },
+    })).rejects.toThrow(HillClimberGuardError);
+    expect(calledOnOverBudgetBaseline).toBe(0);
+
+    await expect(runBlmHillClimber({
+      mode: 'paid',
+      manifest,
+      budgetLedgerPath: ledgerPath,
+      budgetRunId: smallRun.runId,
+      estimatedEvalCostUsd: 5,
+      evaluate: ({ worldIds }) => ({
+        world_ids: [...worldIds],
+        overall_accuracy: 0.8,
+        mean_cost_usd: 0.05,
+        mean_latency_ms: 400,
+      }),
+    })).rejects.toThrow(/eval_spend_usd is required in paid mode/);
+    closeRun(ledgerPath, smallRun.runId);
+
+    // 3. Overlapping offline runs refcount globalThis.fetch without leaving a stale throwing guard
+    const realFetchBefore = globalThis.fetch;
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const waitA = new Promise<void>(r => { releaseA = r; });
+    const waitB = new Promise<void>(r => { releaseB = r; });
+    const runA = runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 0,
+      evaluate: async ({ worldIds }) => { await waitA; return evalMetrics(worldIds); },
+    });
+    const runB = runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 0,
+      evaluate: async ({ worldIds }) => {
+        await waitB;
+        await expect(fetch('https://api.example.invalid/still-blocked')).rejects.toThrow(/refused outbound network fetch/);
+        return evalMetrics(worldIds);
+      },
+    });
+    releaseA();
+    await runA;
+    // runB is still active -> guard MUST remain installed until runB finishes!
+    releaseB();
+    await runB;
+    expect(globalThis.fetch).toBe(realFetchBefore);
+
+    // 4. Split-isolated VCR view strips holdout entries from train phase and train entries from holdout phase
+    const rec = new VcrRecorder({ cassetteId: 'split-vcr', nowIso: () => '2026-12-06T00:00:00Z', clockMs: () => 0 });
+    for (const wid of WORLD_IDS_10) {
+      await rec.recordCall('query', { wid }, () => JSON.stringify({ wid }), { namespace: wid });
+    }
+    const fullVcr = VcrReplayer.fromCassette(rec.finalize(), { strict: true });
+    const holdoutSet = new Set(manifest.holdout_world_ids);
+    await runBlmHillClimber({
+      mode: 'vcr',
+      manifest,
+      vcrReplayer: fullVcr,
+      maxIterations: 1,
+      candidateQueue: [{ knob: 'search.alias_token_hop', value: true }],
+      evaluate: async ({ phase, worldIds, profile, vcr }) => {
+        if (phase === 'train') {
+          for (const e of vcr!.cassette.entries) expect(holdoutSet.has(e.namespace ?? '')).toBe(false);
+          await expect(vcr!.call('query', { wid: manifest.holdout_world_ids[0] }, { namespace: manifest.holdout_world_ids[0] })).rejects.toThrow();
+        }
+        return evalMetrics(worldIds, { overall_accuracy: profile['search.alias_token_hop'] ? 0.85 : 0.78 });
+      },
+    });
+
+    // 5. Comparable telemetry, finite policy checks, duplicate world IDs, extra per_world keys, no-op queue skip, and honest reverted summary
+    const baseEval = evalMetrics(['w1'], { overall_accuracy: 0.8, false_blocker_rate: 0.01, by_stratum: { S3: 0.4, S4: 0.4 } });
+    expect(() => evaluateAutoRevertGate({
+      baseline: baseEval,
+      incumbent: baseEval,
+      candidate: { world_ids: ['w1'], overall_accuracy: 0.9, mean_cost_usd: 0.05, mean_latency_ms: 400 },
+      requireImprovement: true,
+    })).toThrow(/omitted false_blocker_rate/);
+    expect(() => evaluateAutoRevertGate({
+      baseline: baseEval,
+      incumbent: baseEval,
+      candidate: { world_ids: ['w1'], overall_accuracy: 0.8, mean_cost_usd: 0.05, mean_latency_ms: 400, false_blocker_rate: 0.01 },
+      requireImprovement: true,
+      policy: { objective: 's3_s4_weighted' },
+    })).toThrow(/comparable S3 and S4/);
+    expect(() => evaluateAutoRevertGate({
+      baseline: baseEval,
+      incumbent: baseEval,
+      candidate: baseEval,
+      requireImprovement: false,
+      policy: { maxCostSpikePct: Number.NaN },
+    })).toThrow(/maxCostSpikePct/);
+
+    await expect(runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 0,
+      evaluate: ({ worldIds }) => evalMetrics([...worldIds, worldIds[0]!]),
+    })).rejects.toThrow(/duplicate entries/);
+
+    await expect(runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 0,
+      evaluate: ({ worldIds }) => ({ ...evalMetrics(worldIds), per_world: { [worldIds[0]!]: 0.8, 'rogue-world': 1.0 } }),
+    })).rejects.toThrow(/unknown world/);
+
+    // No-op queue entry skipped cleanly; holdout revert reports baseline train metrics as final_train_metrics
+    const revReport = await runBlmHillClimber({
+      mode: 'keyless',
+      manifest,
+      maxIterations: 2,
+      candidateQueue: [
+        { knob: 'search.rank_priors', value: true }, // no-op: already true at baseline
+        { knob: 'search.alias_token_hop', value: true },
+      ],
+      evaluate: ({ phase, worldIds, profile }) => {
+        const acc = phase === 'train'
+          ? (profile['search.alias_token_hop'] ? 0.90 : 0.78)
+          : (profile['search.alias_token_hop'] ? 0.70 : 0.78);
+        return evalMetrics(worldIds, { overall_accuracy: acc });
+      },
+    });
+    expect(revReport.steps).toHaveLength(1);
+    expect(revReport.reverted_to_baseline).toBe(true);
+    expect(revReport.final_train_metrics.overall_accuracy).toBe(0.78);
+    expect(revReport.train_incumbent_metrics.overall_accuracy).toBe(0.90);
+    const pub = toPublicHillClimbSummary(revReport);
+    expect(pub.train_accuracy_delta).toBe(0);
+    expect(pub.holdout_ran).toBe(true);
+    expect(pub.holdout_revert_reasons).toContain('accuracy_regression');
   });
 });

@@ -93,6 +93,8 @@ export interface DiagnosticEvidenceSpan {
   /** ISO-8601 UTC timestamp when dated; checked <= cutoff_ts in cutoff mode. */
   timestamp?: string | null;
   source_id?: string;
+  /** Optional channel/source metadata preserved for multi-channel oracle attribution (e.g. BLM S6). */
+  channel?: string;
 }
 
 export interface DiagnosticItem {
@@ -243,7 +245,7 @@ const FORBIDDEN_DATE_FILTER_KEYS: ReadonlySet<string> = new Set([
   'webdatefilter',
 ]);
 
-const FORBIDDEN_PROVIDER_RE = /(?:^|[\s/:._-])(exa(?:\.ai)?|api\.exa\.ai|exa[_-]search|live[_-]web[_-]search|web[_-]search[_-]date[_-]filter)(?:$|[\s/:._-])/i;
+const FORBIDDEN_PROVIDER_RE = /(?:^|[\s/:._-])(exa(?:\.ai)?|api\.exa\.ai|exa[_-]search|live[_-]web[_-]search|web[_-]search(?:[_-]date[_-]filter)?|bing|tavily|brave(?:[_-]search)?|google(?:[_-]search)?|serp(?:api|er)?|perplexity)(?:$|[\s/:._-])/i;
 const FORBIDDEN_URL_PARAM_RE = /[?&](?:start_?published_?date|end_?published_?date|published_?date|published_?before|start_?crawl_?date|end_?crawl_?date|tbs=cdr)(?:=|&|$)/i;
 const GOOGLE_CDR_RE = /\bcdr:1\b|\bcd_(?:min|max):/i;
 
@@ -704,7 +706,35 @@ function auditModeOutcomes(input: {
   let undatedCutoffSpans = 0;
   for (const row of input.cutoff) {
     if (row.search_params) assertNoHistoricalDateFilterLeak(row.search_params, `cutoff(${row.item_id}).search_params`);
-    const cutoffStr = row.cutoff_ts ?? input.cutoffByItemId?.[row.item_id];
+    const authCutoff = input.cutoffByItemId?.[row.item_id];
+    if (authCutoff !== undefined && row.cutoff_ts !== undefined) {
+      const authMs = parseIsoTimestamp(authCutoff, `cutoffByItemId(${row.item_id})`);
+      const rowMs = parseIsoTimestamp(row.cutoff_ts, `cutoff(${row.item_id}).cutoff_ts`);
+      if (authMs !== rowMs) {
+        throw new TemporalLeakGuardError(
+          'INVALID_CUTOFF_TIMESTAMP',
+          `cutoff(${row.item_id}).cutoff_ts (${row.cutoff_ts}) disagrees with authoritative cutoffByItemId (${authCutoff})`,
+          'preserve the authoritative question cutoff_ts across saved mode outcomes',
+        );
+      }
+    }
+    const cutoffStr = authCutoff ?? row.cutoff_ts;
+    const spans = row.retrieved_evidence ?? [];
+    const usedContext = spans.length > 0 || (row.retrieved_tokens ?? 0) > 0;
+    if (input.strictCutoffTimestamps && (row.retrieved_tokens ?? 0) > 0 && spans.length === 0) {
+      throw new TemporalLeakGuardError(
+        'UNDATED_CUTOFF_EVIDENCE',
+        `cutoff mode for ${row.item_id} reported ${row.retrieved_tokens} retrieved tokens without an auditable retrieved_evidence trace`,
+        'attach retrieved_evidence spans with ISO-8601 timestamps whenever cutoff retrieval returns context',
+      );
+    }
+    if (cutoffStr === undefined && (usedContext || input.corpus.kind === 'epochal-time-portal')) {
+      throw new TemporalLeakGuardError(
+        'INVALID_CUTOFF_TIMESTAMP',
+        `cutoff mode for ${row.item_id} lacks cutoff_ts (and cutoffByItemId entry) required to audit retrieved context or Time Portal causality`,
+        'supply cutoff_ts on every cutoff row or pass an authoritative cutoffByItemId map to compareRetrieval3Mode',
+      );
+    }
     const cutoffMs = cutoffStr !== undefined ? parseIsoTimestamp(cutoffStr, `cutoff(${row.item_id}).cutoff_ts`) : null;
     if (snapshotCutoffMs !== null && cutoffMs !== null && snapshotCutoffMs > cutoffMs) {
       throw new TemporalLeakGuardError(
@@ -713,7 +743,7 @@ function auditModeOutcomes(input: {
         'use a Time Portal snapshot frozen at or before the earliest question cutoff_ts',
       );
     }
-    for (const span of row.retrieved_evidence ?? []) {
+    for (const span of spans) {
       if (!span.timestamp) {
         if (input.strictCutoffTimestamps) {
           throw new TemporalLeakGuardError(
@@ -738,6 +768,18 @@ function auditModeOutcomes(input: {
 
   for (const row of input.oracle) {
     if (row.search_params) assertNoHistoricalDateFilterLeak(row.search_params, `oracle(${row.item_id}).search_params`);
+    const authCutoff = input.cutoffByItemId?.[row.item_id];
+    if (authCutoff !== undefined && row.cutoff_ts !== undefined) {
+      const authMs = parseIsoTimestamp(authCutoff, `cutoffByItemId(${row.item_id})`);
+      const rowMs = parseIsoTimestamp(row.cutoff_ts, `oracle(${row.item_id}).cutoff_ts`);
+      if (authMs !== rowMs) {
+        throw new TemporalLeakGuardError(
+          'INVALID_CUTOFF_TIMESTAMP',
+          `oracle(${row.item_id}).cutoff_ts (${row.cutoff_ts}) disagrees with authoritative cutoffByItemId (${authCutoff})`,
+          'preserve the authoritative question cutoff_ts across saved mode outcomes',
+        );
+      }
+    }
   }
 
   return { undatedCutoffSpans };
@@ -826,8 +868,8 @@ export interface RunRetrieval3ModeOptions {
   corpus: CorpusProvenance | Record<string, unknown>;
   items: readonly DiagnosticItem[];
   runners: {
-    noRetrieval: (item: DiagnosticItem) => Promise<ModeRunnerOutput> | ModeRunnerOutput;
-    cutoff: (item: DiagnosticItem, ctx: { cutoff_ts: string }) => Promise<ModeRunnerOutput> | ModeRunnerOutput;
+    noRetrieval: (item: Omit<DiagnosticItem, 'gold_evidence'>) => Promise<ModeRunnerOutput> | ModeRunnerOutput;
+    cutoff: (item: Omit<DiagnosticItem, 'gold_evidence'>, ctx: { cutoff_ts: string }) => Promise<ModeRunnerOutput> | ModeRunnerOutput;
     oracle: (
       item: DiagnosticItem,
       ctx: { gold_evidence: readonly DiagnosticEvidenceSpan[]; cutoff_ts: string },
@@ -895,10 +937,15 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
   const cutoffOutcomes: ModeOutcome[] = [];
   const oracleOutcomes: ModeOutcome[] = [];
 
+  const cutoffByItemId: Record<string, string> = {};
   for (const item of opts.items) {
+    cutoffByItemId[item.id] = item.cutoff_ts;
     const cutoffMs = cutoffMsById.get(item.id)!;
+    // Runtime strip gold_evidence so non-oracle callbacks cannot serialize or read oracle spans.
+    const { gold_evidence: _stripGold, ...blindItem } = item;
+    const frozenBlindItem = Object.freeze({ ...blindItem });
 
-    const nrRaw = await opts.runners.noRetrieval(item);
+    const nrRaw = await opts.runners.noRetrieval(frozenBlindItem);
     if (nrRaw.search_params) assertNoHistoricalDateFilterLeak(nrRaw.search_params, `noRetrieval(${item.id}).search_params`);
     if ((nrRaw.retrieved_evidence && nrRaw.retrieved_evidence.length > 0) || (nrRaw.retrieved_tokens ?? 0) > 0) {
       throw new TemporalLeakGuardError(
@@ -923,7 +970,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
     });
 
     const strictCutoff = opts.strictCutoffTimestamps ?? true;
-    const cutRaw = await opts.runners.cutoff(item, { cutoff_ts: item.cutoff_ts });
+    const cutRaw = await opts.runners.cutoff(frozenBlindItem, { cutoff_ts: item.cutoff_ts });
     if (cutRaw.search_params) assertNoHistoricalDateFilterLeak(cutRaw.search_params, `cutoff(${item.id}).search_params`);
     for (const span of cutRaw.retrieved_evidence ?? []) {
       if (!span.timestamp) {
@@ -991,6 +1038,7 @@ export async function runRetrieval3Mode(opts: RunRetrieval3ModeOptions): Promise
     noRetrieval: noRetrievalOutcomes,
     cutoff: cutoffOutcomes,
     oracle: oracleOutcomes,
+    cutoffByItemId,
     strictCutoffTimestamps: opts.strictCutoffTimestamps ?? true,
     seed: opts.seed,
     bootstrapDraws: opts.bootstrapDraws,
@@ -1025,8 +1073,9 @@ export function blmWorldToDiagnosticItems(world: BlmWorld): DiagnosticItem[] {
         goldEvidence.push({
           id: blmEventId(sid, turn.seq),
           source_id: sid,
+          channel: session.channel,
           timestamp: turn.ts,
-          text: `${turn.speaker}: ${turn.text}`,
+          text: `[channel=${session.channel}] ${turn.speaker}: ${turn.text}`,
         });
       }
     }
