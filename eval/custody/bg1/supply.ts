@@ -23,7 +23,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { BG1C_FIRST_SLOT, bg1WorldId, bgwBatchSlots, bgwSeedSetOf, bgwWorldId } from '../../runner/memory-qa/bg1-names.ts';
+import { BG1C_FIRST_SLOT, BG1C2_FIRST_SLOT, bg1WorldId, bgwBatchSlots, bgwSeedSetOf, bgwWorldId } from '../../runner/memory-qa/bg1-names.ts';
 import { RenderRefusal } from './render.ts';
 
 /** The dev mint's Gemini requests per world (5,714 for 17 worlds), and the R111 limit, 1.5 times it. */
@@ -34,7 +34,7 @@ export const SUPPLY_LIMIT = SUPPLY_MULTIPLE * DEV_MINT_GEMINI_PER_WORLD;
  * Each set's R111 baseline, in Gemini requests per world: BG1-C's and W1's are the dev mint's 336 (limit 504). W1-long's
  * is null until the requests its first batch's first five slots used are recorded here, in a dated change.
  */
-export const SUPPLY_BASELINES: Readonly<Record<string, number | null>> = { 'BG1-C': DEV_MINT_GEMINI_PER_WORLD, W1: DEV_MINT_GEMINI_PER_WORLD, 'W1-long': null };
+export const SUPPLY_BASELINES: Readonly<Record<string, number | null>> = { 'BG1-C': DEV_MINT_GEMINI_PER_WORLD, 'BG1-C2': DEV_MINT_GEMINI_PER_WORLD, W1: DEV_MINT_GEMINI_PER_WORLD, 'W1-long': null };
 
 /** A set's supply limit: 1.5 times its recorded baseline, or null while none is recorded. Refuses a set with no entry. */
 export function supplyLimitOf(set: string): number | null {
@@ -45,11 +45,12 @@ export function supplyLimitOf(set: string): number | null {
 
 export function supplyCheck(argv: string[]): { pass: boolean; line: string } {
   const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
-  const out = flag('--out'), bgw = argv.includes('--bgw'), batch = flag('--batch');
-  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bgw --batch <first slot>] --out <mint.sh --bg1c or --bgw --out>');
-  let first = BG1C_FIRST_SLOT;
+  const out = flag('--out'), bgw = argv.includes('--bgw'), bg1c2 = argv.includes('--bg1c2'), batch = flag('--batch');
+  if (bgw && bg1c2) throw new RenderRefusal('--bgw and --bg1c2 name two different sealed sets; give one');
+  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bg1c | --bg1c2 | --bgw --batch <first slot>] --out <mint.sh --bg1c, --bg1c2 or --bgw --out>');
+  let first = bg1c2 ? BG1C2_FIRST_SLOT : BG1C_FIRST_SLOT;
   if (bgw) { try { first = bgwBatchSlots(Number(batch))[0]; } catch (e) { throw new RenderRefusal((e as Error).message); } }
-  const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : 'BG1-C');
+  const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : bg1c2 ? 'BG1-C2' : 'BG1-C');
   const checked = Array.from({ length: 5 }, (_, i) => first + i), worldId = bgw ? bgwWorldId : bg1WorldId, span = `${checked[0]} to ${checked[4]}`;
   const status = (path: string) => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { status?: string }).status : undefined);
   const slots = checked.map(slot => {
