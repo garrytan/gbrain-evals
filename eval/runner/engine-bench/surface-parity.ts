@@ -846,6 +846,17 @@ export async function rustRefusal(gut: GbrainUnderTest, storePath: string): Prom
   }
 }
 
+/**
+ * The overall verdict. byte_exact needs every requested engine to have run: an engine refused at setup compared zero
+ * operations, so the run is incomplete even when the engines that ran match byte for byte.
+ */
+export function surfaceVerdict(o: { total: Record<OpStatus, number>; ran: readonly string[]; refused: readonly string[]; erroredEngines: readonly string[] }): 'differs' | 'incomplete' | 'byte_exact' {
+  const { total } = o;
+  if (total.differs > 0) return 'differs';
+  if (total.errored > 0 || total.refused > 0 || o.refused.length > 0 || o.erroredEngines.length > 0 || o.ran.length < 2 || total.identical === 0) return 'incomplete';
+  return 'byte_exact';
+}
+
 export async function runSurfaceParity(o: SurfaceParityOptions): Promise<SurfaceParityReceipt> {
   const engines = [...new Set(o.engines)];
   for (const k of engines) if (!(EVAL_ENGINES as readonly string[]).includes(k)) throw new Error(`unknown engine ${k}`);
@@ -925,8 +936,7 @@ export function buildReceipt(gut: GbrainUnderTest, captures: EngineCapture[], co
   const ran = captures.filter(c => c.status === 'ran').map(c => c.kind);
   const refused = captures.filter(c => c.status === 'refused').map(c => c.kind);
   const erroredEngines = captures.filter(c => c.status === 'errored').map(c => c.kind);
-  const verdict = total.differs > 0 ? 'differs'
-    : total.errored > 0 || total.refused > 0 || erroredEngines.length > 0 || ran.length < 2 || total.identical === 0 ? 'incomplete' : 'byte_exact';
+  const verdict = surfaceVerdict({ total, ran, refused, erroredEngines });
   return {
     schema_version: SURFACE_PARITY_SCHEMA_VERSION,
     runner: SURFACE_PARITY_RUNNER,
