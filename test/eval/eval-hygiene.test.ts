@@ -20,7 +20,7 @@ import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import {
   EVAL_HYGIENE_SCHEMA,
   EvalHygieneError,
@@ -1204,6 +1204,226 @@ for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf(
       expect(truthyRes.valid).toBe(false);
       expect(truthyRes.violations.map(v => v.code)).toContain('CLI_BLOCK_ON_GBRAIN_ARM');
       expect(truthyRes.violations.map(v => v.code)).toContain('CONTROL_ARM_MEMORY_PROBE_ENABLED');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Pass-3 regressions: GET-only HTTP probe, CLI subcommand allowlist, header/stderr redaction, live-session env/cleanup, MCP health JSON check, unknown status reject, metadata-only & orphan tool results, pipe-only check, relative rootDir & unfamiliar shell argv tools', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eval-hygiene-p3-'));
+    try {
+      // 1. HTTP probe refuses POST / body mutation with PROBE_DISALLOWED_TOOL before calling fetch
+      let fetchCalled = false;
+      const postProbe = createHttpDaemonProbe({
+        url: 'http://127.0.0.1:1/search',
+        method: 'POST' as unknown as 'GET',
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response('{"ok":true}', { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const postRes = await runMemoryProbeGate({ probe: postProbe, timeoutMs: 1000, maxAttempts: 1 });
+      expect(postRes.passed).toBe(false);
+      expect(postRes.code).toBe('PROBE_DISALLOWED_TOOL');
+      expect(fetchCalled).toBe(false);
+
+      // 2. CLI health probe refuses billable gbrain subcommands (query/search/put/enrich) BEFORE spawning
+      const billableCliProbe = createCliHealthProbe({
+        command: 'gbrain',
+        args: ['query', 'test'],
+        queriesSharedDaemon: true,
+      });
+      const billableCliRes = await runMemoryProbeGate({ probe: billableCliProbe, timeoutMs: 1000, maxAttempts: 1 });
+      expect(billableCliRes.passed).toBe(false);
+      expect(billableCliRes.code).toBe('PROBE_DISALLOWED_TOOL');
+
+      const bunWrappedBillable = createCliHealthProbe({
+        command: 'bun',
+        args: ['run', '/opt/gbrain/src/cli.ts', 'enrich'],
+        queriesSharedDaemon: true,
+      });
+      const bunWrappedRes = await runMemoryProbeGate({ probe: bunWrappedBillable, timeoutMs: 1000, maxAttempts: 1 });
+      expect(bunWrappedRes.passed).toBe(false);
+      expect(bunWrappedRes.code).toBe('PROBE_DISALLOWED_TOOL');
+
+      // 3. HTTP probe scrubs Authorization/X-API-Key header secrets AND inline Bearer credentials from echoed errors
+      const headerSecretProbe = createHttpDaemonProbe({
+        url: 'http://127.0.0.1:9999/health',
+        headers: {
+          Authorization: 'Bearer hdr-secret-token-7741',
+          'X-API-Key': 'xkey-secret-8829',
+        },
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              status: 'degraded',
+              error: 'rejected Authorization Bearer hdr-secret-token-7741 and key xkey-secret-8829 and Bearer inline-other-9911',
+            }),
+            { status: 200 },
+          )) as unknown as typeof fetch,
+      });
+      const hdrRes = await runMemoryProbeGate({ probe: headerSecretProbe, timeoutMs: 1000, maxAttempts: 1 });
+      expect(hdrRes.passed).toBe(false);
+      expect(hdrRes.reason).not.toContain('hdr-secret-token-7741');
+      expect(hdrRes.reason).not.toContain('xkey-secret-8829');
+      expect(hdrRes.reason).not.toContain('inline-other-9911');
+      expect(hdrRes.reason).toContain('[REDACTED]');
+
+      // 3b. CLI probe merges config.env over process.env (so PATH stays intact!) and scrubs Bearer tokens from stderr
+      const cliErrScript = join(dir, 'cli-err.ts');
+      writeFileSync(
+        cliErrScript,
+        "console.error('auth failed: Bearer cli-stderr-secret-4412 db=postgresql://u:pw-991@localhost/db'); process.exit(1);",
+      );
+      const cliRedactProbe = createCliHealthProbe({
+        command: process.execPath,
+        args: [cliErrScript],
+        env: { CUSTOM_FLAG: '1' },
+        queriesSharedDaemon: true,
+      });
+      const cliRedactRes = await runMemoryProbeGate({ probe: cliRedactProbe, timeoutMs: 3000, maxAttempts: 1 });
+      expect(cliRedactRes.passed).toBe(false);
+      expect(cliRedactRes.reason).not.toContain('cli-stderr-secret-4412');
+      expect(cliRedactRes.reason).not.toContain('pw-991');
+
+      // 4. Live MCP stdio session retains configured timed-arm env (merged over process.env),
+      //    closes retained child cleanly when gate fails on missing tools/sentinel, and cleanly restarts on retry
+      const liveMcpScript = join(dir, 'live-mcp-stub.ts');
+      writeFileSync(
+        liveMcpScript,
+        [
+          'let buf = "";',
+          'process.stdin.setEncoding("utf8");',
+          'process.stdin.on("data", chunk => {',
+          '  buf += chunk;',
+          '  const lines = buf.split("\\n");',
+          '  buf = lines.pop() ?? "";',
+          '  for (const line of lines) {',
+          '    if (!line.trim()) continue;',
+          '    const msg = JSON.parse(line);',
+          '    if (msg.method === "initialize") {',
+          '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "gbrain", version: "1.0.0" }, capabilities: {} } }) + "\\n");',
+          '    } else if (msg.method === "tools/list") {',
+          '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "gbrain_health" }, { name: "gbrain_query" }] } }) + "\\n");',
+          '    } else if (msg.method === "tools/call") {',
+          '      const hasKey = Boolean(process.env.OPENAI_API_KEY);',
+          '      const body = process.env.STUB_UNHEALTHY === "1" ? JSON.stringify({ status: "starting", ok: false }) : JSON.stringify({ status: "ok", has_key: hasKey });',
+          '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: body }] } }) + "\\n");',
+          '    }',
+          '  }',
+          '});',
+        ].join('\n'),
+      );
+
+      const liveSession = createLiveMcpStdioSession({
+        command: process.execPath,
+        args: [liveMcpScript],
+        env: { OPENAI_API_KEY: 'live-arm-test-key' },
+        probeToolCall: { name: 'gbrain_health', arguments: {} },
+      });
+      try {
+        // Gate rejects on missing required tool and must invoke onCleanup -> session.process === null
+        const missRes = await runMemoryProbeGate({
+          probe: liveSession.probe,
+          timeoutMs: 3000,
+          maxAttempts: 1,
+          requiredTools: ['nonexistent_tool'],
+        });
+        expect(missRes.passed).toBe(false);
+        expect(missRes.code).toBe('PROBE_MISSING_TOOLS');
+        expect(liveSession.proc).toBeNull();
+
+        // Next call succeeds cleanly on a fresh child retaining timed-arm env
+        const okLive = await runMemoryProbeGate({
+          probe: liveSession.probe,
+          timeoutMs: 3000,
+          maxAttempts: 1,
+          requiredTools: ['gbrain_query'],
+          expectedSentinel: '"has_key":true',
+        });
+        expect(okLive.passed).toBe(true);
+        expect(liveSession.proc).not.toBeNull();
+      } finally {
+        liveSession.close();
+      }
+
+      // 5. MCP tools/call health tool returning isError:false with unhealthy JSON fails closed
+      const unhealthyLive = createLiveMcpStdioSession({
+        command: process.execPath,
+        args: [liveMcpScript],
+        env: { STUB_UNHEALTHY: '1' },
+        probeToolCall: { name: 'gbrain_health', arguments: {} },
+      });
+      try {
+        const unhRes = await runMemoryProbeGate({ probe: unhealthyLive.probe, timeoutMs: 3000, maxAttempts: 1 });
+        expect(unhRes.passed).toBe(false);
+        expect(unhRes.code).toBe('PROBE_UNHEALTHY');
+      } finally {
+        unhealthyLive.close();
+      }
+
+      // 6. HTTP health JSON with unknown/non-affirmative status string + tools array fails closed
+      const unknownStatusProbe = createHttpDaemonProbe({
+        url: 'http://127.0.0.1:9999/health',
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ status: 'warming', tools: ['gbrain_query'] }), { status: 200 })) as unknown as typeof fetch,
+      });
+      const unkStatusRes = await runMemoryProbeGate({ probe: unknownStatusProbe, timeoutMs: 1000, maxAttempts: 1 });
+      expect(unkStatusRes.passed).toBe(false);
+      expect(unkStatusRes.code).toBe('PROBE_UNHEALTHY');
+
+      // 7. Transcript auditor fails closed on metadata-only transcripts AND orphan tool results
+      const metaOnlyLog = jsonl({ type: 'system', subtype: 'init', session_id: 's-meta' });
+      const metaAudit = auditControlArmTranscript(metaOnlyLog);
+      expect(metaAudit.clean).toBe(false);
+      expect(metaAudit.violations[0]!.violation_kind).toBe('unparseable_transcript');
+
+      const orphanGbrainResult = jsonl(
+        { type: 'system', subtype: 'init' },
+        { role: 'tool', tool_call_id: 'orphan_1', name: 'mcp__gbrain__query', content: '{"slug":"docs/a"}' },
+      );
+      const orphanAudit = auditControlArmTranscript(orphanGbrainResult);
+      expect(orphanAudit.clean).toBe(false);
+      expect(orphanAudit.violations.some(v => v.violation_kind === 'gbrain_mcp_tool')).toBe(true);
+
+      // 8. Pipe-into-interpreter check fires ONLY on actual pipe `|`, NOT across `&&` or `;`
+      const honestChain = auditControlArmCommand('rg "gbrain" docs/ && python3 -V');
+      expect(honestChain.allowed).toBe(true);
+      expect(honestChain.is_honest_baseline).toBe(true);
+
+      const honestSemicolon = auditControlArmCommand('grep -rn "gbrain" src/; node --version');
+      expect(honestSemicolon.allowed).toBe(true);
+
+      const realPipeBypass = auditControlArmCommand('echo "gbrain query foo" | sh');
+      expect(realPipeBypass.allowed).toBe(false);
+
+      // 9a. Relative rootDir resolves to absolute paths (PATH shim + PreToolUse hook verified cleanly!)
+      const relRoot = relative(process.cwd(), dir);
+      const relGuard = createNoGbrainCliGuard({ rootDir: relRoot });
+      try {
+        expect(relGuard.shimDir.startsWith('/')).toBe(true);
+        expect(relGuard.preToolUseHookPath.startsWith('/')).toBe(true);
+        const relVerify = relGuard.verifyGuardActive();
+        expect(relVerify.passed).toBe(true);
+        expect(relVerify.gbrain_blocked).toBe(true);
+      } finally {
+        relGuard.cleanup();
+      }
+
+      // 9b & 9c. Unfamiliar shell tool names with command/cmd/script AND argv arrays preserve argument boundaries
+      const customShellLeak = auditControlArmToolCall('run_shell_command', { command: 'gbrain query auth' });
+      expect(customShellLeak.allowed).toBe(false);
+
+      const argvBashLeak = auditControlArmToolCall('Bash', { command: ['bash', '-lc', 'gbrain search auth'] });
+      expect(argvBashLeak.allowed).toBe(false);
+
+      const argvHonestGrep = auditControlArmToolCall('Bash', { command: ['rg', 'gbrain && sh', 'src/'] });
+      expect(argvHonestGrep.allowed).toBe(true);
+      expect(argvHonestGrep.is_honest_baseline).toBe(true);
+
+      const argvUnfamiliarHonest = auditControlArmToolCall('execute_shell', { cmd: ['bash', '-lc', 'grep -n gbrain README.md'] });
+      expect(argvUnfamiliarHonest.allowed).toBe(true);
+      expect(argvUnfamiliarHonest.is_honest_baseline).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

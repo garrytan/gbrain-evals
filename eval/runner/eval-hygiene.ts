@@ -132,9 +132,9 @@ export function isZeroSpendProbeTool(toolName: string): boolean {
 }
 
 function buildProbeEnv(
-  baseEnv: NodeJS.ProcessEnv | Record<string, string> | undefined,
+  overrideEnv: NodeJS.ProcessEnv | Record<string, string> | undefined,
 ): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...(baseEnv ?? process.env) };
+  const out: NodeJS.ProcessEnv = { ...process.env, ...(overrideEnv ?? {}) };
   for (const key of PROBE_STRIPPED_PROVIDER_KEYS) {
     delete out[key];
   }
@@ -155,23 +155,48 @@ export function redactUrlForLog(rawUrl: string): string {
   }
 }
 
-/** Redacts any embedded URLs (query/userinfo) AND raw query-param/userinfo secret values copied from the probe URL. */
-function redactSecretsFromProbeText(text: string, sourceUrl?: string): string {
-  let out = text.replace(/https?:\/\/[^\s'")<>]+/gi, m => redactUrlForLog(m));
+/**
+ * Redacts embedded URLs (query/userinfo), raw query-param/userinfo secrets from
+ * the probe URL, supplied HTTP header credential values, and inline Bearer/Basic
+ * credentials before text can enter failure reasons or published reports.
+ */
+function redactSecretsFromProbeText(
+  text: string,
+  sourceUrl?: string,
+  headers?: Record<string, string>,
+): string {
+  let out = text
+    .replace(/https?:\/\/[^\s'")<>]+/gi, m => redactUrlForLog(m))
+    .replace(/postgres(?:ql)?:\/\/[^\s'")<>]+/gi, m => redactUrlForLog(m))
+    .replace(/\b(Bearer|Basic|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi, '$1 [REDACTED]');
+  const secrets: string[] = [];
   if (sourceUrl) {
     try {
       const u = new URL(sourceUrl);
-      const secrets: string[] = [];
       if (u.password && u.password.length >= 3) secrets.push(u.password);
       for (const [, v] of u.searchParams.entries()) {
         if (v.length >= 3) secrets.push(v);
       }
-      for (const sec of secrets) {
-        out = out.split(sec).join('[REDACTED]');
-      }
     } catch {
       // ignore unparseable URL
     }
+  }
+  if (headers) {
+    for (const [k, rawVal] of Object.entries(headers)) {
+      if (typeof rawVal !== 'string') continue;
+      const val = rawVal.trim();
+      const sensitiveKey = /(?:auth|token|key|secret|cookie|session|pass)/i.test(k);
+      if (val.length >= 4 && (sensitiveKey || val.length >= 8)) {
+        secrets.push(val);
+        const parts = val.split(/\s+/);
+        for (const p of parts) {
+          if (p.length >= 4 && !/^(?:Bearer|Basic|ApiKey|Token)$/i.test(p)) secrets.push(p);
+        }
+      }
+    }
+  }
+  for (const sec of secrets.sort((a, b) => b.length - a.length)) {
+    out = out.split(sec).join('[REDACTED]');
   }
   return out;
 }
@@ -247,12 +272,15 @@ export function validateAffirmativeHealthPayload(
     }
     if (typeof obj.status === 'string') {
       const st = obj.status.trim().toLowerCase();
-      if (NEGATIVE_HEALTH_STATUSES.has(st)) {
-        return { ok: false, server_version: version, advertised_tools: tools, error: `health JSON reported status="${st}"` };
-      }
       if (AFFIRMATIVE_HEALTH_STATUSES.has(st)) {
         return { ok: true, server_version: version, advertised_tools: tools };
       }
+      return {
+        ok: false,
+        server_version: version,
+        advertised_tools: tools,
+        error: `health JSON reported non-affirmative status="${st || 'empty'}"`,
+      };
     }
     if (obj.ok === true || obj.ready === true || obj.healthy === true) {
       return { ok: true, server_version: version, advertised_tools: tools };
@@ -324,6 +352,8 @@ export interface MemoryProbeResponse {
   response_text?: string;
   error?: string;
   error_code?: Exclude<MemoryProbeStatusCode, 'OK'>;
+  /** Optional cleanup hook invoked when runMemoryProbeGate rejects a probe response (e.g. missing tools/sentinel). */
+  onCleanup?: () => void;
   meta?: Record<string, unknown>;
 }
 
@@ -518,11 +548,19 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
       } else {
         const missingTools = requiredTools.filter(req => !matchesRequiredTool(req, advertised));
 
+        const failAndCleanup = (
+          code: Exclude<MemoryProbeStatusCode, 'OK'>,
+          reason: string,
+          extra: Partial<Pick<MemoryProbeResult, 'server_version' | 'advertised_tools' | 'missing_tools' | 'warms_agent_process'>> = {},
+        ) => {
+          try { resp.onCleanup?.(); } catch { /* ignore */ }
+          return makeFail(code, reason, attempt, extra);
+        };
+
         if (missingTools.length > 0) {
-          lastFailure = makeFail(
+          lastFailure = failAndCleanup(
             'PROBE_MISSING_TOOLS',
             `memory probe missing required tool(s): ${missingTools.join(', ')}`,
-            attempt,
             {
               server_version: serverVersion,
               advertised_tools: advertised,
@@ -533,10 +571,9 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
         } else {
           const text = typeof resp.response_text === 'string' ? resp.response_text : '';
           if (options.expectedSentinel && !text.includes(options.expectedSentinel)) {
-            lastFailure = makeFail(
+            lastFailure = failAndCleanup(
               'PROBE_MISSING_SENTINEL',
               `memory probe response missing expected sentinel "${options.expectedSentinel}"`,
-              attempt,
               {
                 server_version: serverVersion,
                 advertised_tools: advertised,
@@ -548,10 +585,9 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
             && options.minResponseBytes > 0
             && Buffer.byteLength(text, 'utf8') < options.minResponseBytes
           ) {
-            lastFailure = makeFail(
+            lastFailure = failAndCleanup(
               'PROBE_UNHEALTHY',
               `memory probe response too short (${Buffer.byteLength(text, 'utf8')}B < ${options.minResponseBytes}B)`,
-              attempt,
               {
                 server_version: serverVersion,
                 advertised_tools: advertised,
@@ -559,10 +595,9 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
               },
             );
           } else if (!warmsAgentProcess && !options.allowAvailabilityOnly) {
-            return makeFail(
+            return failAndCleanup(
               'PROBE_EPHEMERAL_NOT_WARMED',
               'ephemeral stdio probe verified availability in a killed subprocess and does not warm the agent session (use createLiveMcpStdioSession, createHttpDaemonProbe, or pass allowAvailabilityOnly: true)',
-              attempt,
               {
                 server_version: serverVersion,
                 advertised_tools: advertised,
@@ -742,7 +777,7 @@ async function performMcpStdioHandshake(
   };
   const onError = (err: Error) => failAll(err);
   const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
-    failAll(new Error(`MCP server exited before probe completed (code=${code}, signal=${sig}): ${stderrTail}`));
+    failAll(new Error(`MCP server exited before probe completed (code=${code}, signal=${sig}): ${redactSecretsFromProbeText(stderrTail)}`));
   };
   const onStdout = (chunk: string) => {
     buf += chunk;
@@ -877,9 +912,45 @@ async function performMcpStdioHandshake(
           warms_agent_process: warmsAgentProcess,
           server_version: serverVersion,
           advertised_tools: advertisedTools,
-          response_text: callCheck.text,
-          error: callCheck.error ?? `MCP tool ${config.probeToolCall.name} returned isError: ${callCheck.text.slice(0, 300)}`,
+          response_text: redactSecretsFromProbeText(callCheck.text),
+          error: redactSecretsFromProbeText(callCheck.error ?? `MCP tool ${config.probeToolCall.name} returned isError: ${callCheck.text.slice(0, 300)}`),
         };
+      }
+      const probeVerb = parseToolNamespace(config.probeToolCall.name).verb;
+      const isHealthVerb = probeVerb === 'health' || probeVerb === 'status' || probeVerb === 'ping' || probeVerb === 'code_status' || probeVerb === 'codestatus';
+      const trimmedCallText = callCheck.text.trim();
+      if (isHealthVerb) {
+        const healthChecked = validateAffirmativeHealthPayload(trimmedCallText);
+        if (!healthChecked.ok) {
+          return {
+            ok: false,
+            ready: false,
+            warms_agent_process: warmsAgentProcess,
+            server_version: serverVersion,
+            advertised_tools: advertisedTools,
+            response_text: redactSecretsFromProbeText(callCheck.text),
+            error: `MCP health probe tool "${config.probeToolCall.name}" reported unhealthy: ${healthChecked.error ?? 'not ready'}`,
+          };
+        }
+      } else if (trimmedCallText.startsWith('{')) {
+        try {
+          const parsedBody = JSON.parse(trimmedCallText) as Record<string, unknown>;
+          if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+            if (parsedBody.ok === false || parsedBody.ready === false || parsedBody.healthy === false || parsedBody.error) {
+              return {
+                ok: false,
+                ready: false,
+                warms_agent_process: warmsAgentProcess,
+                server_version: serverVersion,
+                advertised_tools: advertisedTools,
+                response_text: redactSecretsFromProbeText(callCheck.text),
+                error: `MCP probe tool "${config.probeToolCall.name}" returned negative health JSON`,
+              };
+            }
+          }
+        } catch {
+          // Non-JSON text payload from non-health tool (e.g. list_pages text) is valid.
+        }
       }
       responseText = callCheck.text;
     }
@@ -955,22 +1026,24 @@ export function createLiveMcpStdioSession(config: McpStdioProbeConfig): LiveMcpS
       };
     }
 
-    if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+    // Always start each warm-up attempt on a clean child so retries never double-initialize an existing process.
+    if (proc) {
       close();
     }
-    if (!proc) {
-      proc = spawn(config.command, [...(config.args ?? [])], {
-        env: buildProbeEnv(config.env),
-        cwd: config.cwd,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-    }
+    // Retain the timed arm's configured environment (merged over process.env) so hybrid/embedding retrieval
+    // is never silently degraded after warm-up; zero-spend during warm-up is enforced strictly via ZERO_SPEND_PROBE_TOOLS.
+    proc = spawn(config.command, [...(config.args ?? [])], {
+      env: { ...process.env, ...(config.env ?? {}) },
+      cwd: config.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
 
     const res = await performMcpStdioHandshake(proc, config, signal, true, seqRef, close);
     if (!res.ok) {
       close();
+      return res;
     }
-    return res;
+    return { ...res, onCleanup: close };
   };
 
   return {
@@ -1027,9 +1100,9 @@ export function createMcpStdioProbe(config: McpStdioProbeConfig): MemoryProbeFn 
 
 export interface HttpDaemonProbeConfig {
   url: string;
-  method?: 'GET' | 'POST';
+  /** Only read-only GET health checks are permitted during zero-spend warm-up. */
+  method?: 'GET';
   headers?: Record<string, string>;
-  body?: string;
   expectedStatus?: number;
   /** Maximum response body bytes read before aborting/canceling stream (default 4 MiB). */
   maxResponseBytes?: number;
@@ -1084,11 +1157,21 @@ export function createHttpDaemonProbe(config: HttpDaemonProbeConfig): MemoryProb
     if (!/^https?:\/\//i.test(config.url)) {
       return { ok: false, ready: false, warms_agent_process: true, error: `invalid HTTP probe URL: ${safeUrl}` };
     }
+    const reqMethod = String((config as unknown as Record<string, unknown>).method ?? 'GET').toUpperCase();
+    const rawBody = (config as unknown as Record<string, unknown>).body;
+    if (reqMethod !== 'GET' || (rawBody !== undefined && rawBody !== null && String(rawBody).length > 0)) {
+      return {
+        ok: false,
+        ready: false,
+        warms_agent_process: true,
+        error_code: 'PROBE_DISALLOWED_TOOL',
+        error: `HTTP warm-up probe permits read-only GET without a request body (refused method=${reqMethod})`,
+      };
+    }
     try {
       const resp = await fetchFn(config.url, {
-        method: config.method ?? 'GET',
+        method: 'GET',
         headers: config.headers,
-        body: config.body,
         signal,
       });
       const expected = config.expectedStatus;
@@ -1114,14 +1197,14 @@ export function createHttpDaemonProbe(config: HttpDaemonProbeConfig): MemoryProb
       const ct = resp.headers?.get?.('content-type') ?? '';
       const checked = validateAffirmativeHealthPayload(text, { contentType: ct });
       if (!checked.ok) {
-        const safeErr = redactSecretsFromProbeText(checked.error ?? 'unhealthy health payload', config.url);
+        const safeErr = redactSecretsFromProbeText(checked.error ?? 'unhealthy health payload', config.url, config.headers);
         return {
           ok: false,
           ready: false,
           warms_agent_process: true,
           server_version: checked.server_version,
           advertised_tools: checked.advertised_tools,
-          response_text: redactSecretsFromProbeText(text, config.url),
+          response_text: redactSecretsFromProbeText(text, config.url, config.headers),
           error: `${safeUrl}: ${safeErr}`,
         };
       }
@@ -1135,7 +1218,7 @@ export function createHttpDaemonProbe(config: HttpDaemonProbeConfig): MemoryProb
       };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const redactedMsg = redactSecretsFromProbeText(rawMsg, config.url);
+      const redactedMsg = redactSecretsFromProbeText(rawMsg, config.url, config.headers);
       return {
         ok: false,
         ready: false,
@@ -1167,12 +1250,44 @@ export interface CliHealthProbeConfig {
  * provider keys stripped, bounded stdout/stderr buffers, and mandatory
  * affirmative health validation on every stdout payload).
  */
+export const ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS = new Set([
+  'status', 'doctor', 'health', 'ping', 'version', '--version', '-v', '-V', '--help', '-h',
+]);
+
+function validateCliProbeCommandSafety(command: string, args: readonly string[]): string | null {
+  const cmdBase = command.slice(command.lastIndexOf('/') + 1).toLowerCase();
+  const isGbrainCmd = cmdBase === 'gbrain' || cmdBase === 'gbrain-cli' || cmdBase === 'gbrain-daemon' || cmdBase === 'gbrain-mcp'
+    || /(?:^|\/)gbrain(?:\/|$).*(?:cli|serve|mcp|daemon)\.(?:ts|js|mjs|cjs)$/i.test(command);
+  const gbrainScriptIdx = !isGbrainCmd
+    ? args.findIndex(a => /(?:^|\/)gbrain(?:\/|$).*(?:cli|serve|mcp|daemon)\.(?:ts|js|mjs|cjs)$/i.test(a) || a.toLowerCase() === 'gbrain')
+    : -1;
+  if (!isGbrainCmd && gbrainScriptIdx === -1) return null;
+
+  const subArgs = isGbrainCmd ? args : args.slice(gbrainScriptIdx + 1);
+  const firstPositional = subArgs.find(a => !a.startsWith('-'));
+  const target = (firstPositional ?? subArgs[0] ?? '').toLowerCase();
+  if (!target || !ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS.has(target)) {
+    return `CLI warm-up probe refused gbrain subcommand "${target || '<none>'}" (only zero-spend health commands [${[...ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS].join(', ')}] are allowed before spawning)`;
+  }
+  return null;
+}
+
 export function createCliHealthProbe(config: CliHealthProbeConfig): MemoryProbeFn {
   const maxBuf = Math.max(1024, config.maxBufferBytes ?? 4 * 1024 * 1024);
   const warmsProcess = config.queriesSharedDaemon === true;
   return async (signal: AbortSignal): Promise<MemoryProbeResponse> => {
     if (signal.aborted) {
       return { ok: false, ready: false, warms_agent_process: warmsProcess, error: 'CLI health probe aborted before start' };
+    }
+    const cliSafetyErr = validateCliProbeCommandSafety(config.command, config.args ?? []);
+    if (cliSafetyErr) {
+      return {
+        ok: false,
+        ready: false,
+        warms_agent_process: warmsProcess,
+        error_code: 'PROBE_DISALLOWED_TOOL',
+        error: cliSafetyErr,
+      };
     }
     return new Promise(resolveProbe => {
       const proc = spawn(config.command, [...(config.args ?? [])], {
@@ -1243,8 +1358,8 @@ export function createCliHealthProbe(config: CliHealthProbeConfig): MemoryProbeF
             ok: false,
             ready: false,
             warms_agent_process: warmsProcess,
-            response_text: stdout,
-            error: `CLI probe exited with code ${code}: ${stderr.trim().slice(0, 300)}`,
+            response_text: redactSecretsFromProbeText(stdout),
+            error: `CLI probe exited with code ${code}: ${redactSecretsFromProbeText(stderr.trim().slice(0, 300))}`,
           });
           return;
         }
@@ -1364,12 +1479,26 @@ export interface ToolCallAuditResult {
   is_honest_baseline: boolean;
 }
 
-function splitTopLevelShellSegments(command: string): string[] {
-  const segments: string[] = [];
+interface ShellSegment {
+  text: string;
+  precededByPipe: boolean;
+}
+
+function splitTopLevelShellSegments(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
   let cur = '';
+  let nextPrecededByPipe = false;
   let quote: '\'' | '"' | null = null;
   let escape = false;
   let cmdSubDepth = 0;
+
+  const flush = (pipeFollows: boolean) => {
+    if (cur.trim()) {
+      segments.push({ text: cur.trim(), precededByPipe: nextPrecededByPipe });
+    }
+    cur = '';
+    nextPrecededByPipe = pipeFollows;
+  };
 
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
@@ -1407,34 +1536,38 @@ function splitTopLevelShellSegments(command: string): string[] {
     }
     // Split plain subshells `( ... )` and brace groups `{ ... ; }` into auditable segments
     if (ch === '(' || ch === ')' || ch === '{' || ch === '}') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
+      flush(false);
       continue;
     }
-    if (ch === ';' || ch === '|' || ch === '\n') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      if (ch === '|' && command[i + 1] === '|') i++;
+    if (ch === ';' || ch === '\n') {
+      flush(false);
+      continue;
+    }
+    if (ch === '|') {
+      if (command[i + 1] === '|') {
+        flush(false);
+        i++;
+      } else {
+        flush(true);
+      }
       continue;
     }
     if (ch === '&') {
       const prev = i > 0 ? command[i - 1] : '';
       if (command[i + 1] === '&') {
-        if (cur.trim()) segments.push(cur.trim());
-        cur = '';
+        flush(false);
         i++;
         continue;
       }
       // Single background `&` splits commands (unless part of `>&` or `<&` redirection)
       if (prev !== '>' && prev !== '<') {
-        if (cur.trim()) segments.push(cur.trim());
-        cur = '';
+        flush(false);
         continue;
       }
     }
     cur += ch;
   }
-  if (cur.trim()) segments.push(cur.trim());
+  flush(false);
   return segments;
 }
 
@@ -1801,6 +1934,7 @@ function auditTokenList(
     if (cIdx !== -1 && unwrapped[cIdx + 1]) {
       const inner = auditShellCommandRecursive(unwrapped[cIdx + 1]!, blockedSet, depth + 1);
       if (!inner.allowed) return { result: inner, honestBaseline: false };
+      if (inner.is_honest_baseline) return { result: null, honestBaseline: true };
     }
     if (/<<<|<</.test(seg)) {
       const hit = textMentionsBlockedBinary(seg);
@@ -1946,17 +2080,19 @@ function auditShellCommandRecursive(
   const segments = splitTopLevelShellSegments(command);
 
   for (let sIdx = 0; sIdx < segments.length; sIdx++) {
-    const seg = segments[sIdx]!;
+    const segObj = segments[sIdx]!;
+    const seg = segObj.text;
     const { tokens, redirectTargets } = tokenizeSegmentWithRedirects(seg);
     const unwrapped = stripLeadingEnvAndWrappers(tokens);
     const segHeadBase = unwrapped[0] ? unwrapped[0]!.slice(unwrapped[0]!.lastIndexOf('/') + 1).toLowerCase() : '';
 
-    // Pipe into an interpreter (e.g. `echo gbrain q | sh`, `printf ... | python3`)
+    // Pipe into an interpreter ONLY across an actual pipe `|` operator (never `&&` / `;` / `||`).
     if (
       sIdx > 0
+      && segObj.precededByPipe
       && (SHELL_INTERPRETERS.has(segHeadBase) || SCRIPT_RUNTIMES.has(segHeadBase) || segHeadBase === 'python' || segHeadBase === 'python3')
     ) {
-      const prevSeg = segments[sIdx - 1]!;
+      const prevSeg = segments[sIdx - 1]!.text;
       for (const b of blockedSet) {
         const escaped = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?:$|[^A-Za-z0-9_-])`, 'i').test(prevSeg)) {
@@ -2035,13 +2171,50 @@ export function auditControlArmToolCall(
     };
   }
 
-  if (server === null && SHELL_TOOLS.has(verb)) {
+  const hasCommandInput = input.command !== undefined || input.cmd !== undefined || input.script !== undefined;
+  const isKnownShellTool = server === null && SHELL_TOOLS.has(verb);
+  const isUnfamiliarShellTool = server === null && !isKnownShellTool && !HONEST_BASELINE_TOOL_SET.has(verb) && hasCommandInput;
+
+  if (isKnownShellTool || isUnfamiliarShellTool) {
     const rawCmd = input.command ?? input.cmd ?? input.script;
-    const cmd = typeof rawCmd === 'string'
-      ? rawCmd
-      : Array.isArray(rawCmd) && rawCmd.every(x => typeof x === 'string')
-        ? rawCmd.join(' ')
-        : '';
+    const blockedSet = new Set((opts.blockedBinaries ?? DEFAULT_BLOCKED_CLI_BINARIES).map(b => b.toLowerCase()));
+
+    if (Array.isArray(rawCmd)) {
+      if (rawCmd.length === 0 || !rawCmd.every(x => typeof x === 'string')) {
+        return {
+          allowed: false,
+          tool_name: toolName,
+          reason: `blocked shell tool "${toolName}" with empty or malformed argv command array (fail-closed)`,
+          violation_kind: 'gbrain_cli_invocation',
+          matched_segment: null,
+          is_honest_baseline: false,
+        };
+      }
+      const argv = rawCmd as string[];
+      const auditedArgv = auditTokenList(argv, [], argv.join(' '), blockedSet, 0);
+      if (auditedArgv.result && !auditedArgv.result.allowed) {
+        return {
+          allowed: false,
+          tool_name: toolName,
+          reason: auditedArgv.result.reason,
+          violation_kind: auditedArgv.result.violation_kind,
+          matched_segment: auditedArgv.result.matched_segment,
+          is_honest_baseline: false,
+        };
+      }
+      return {
+        allowed: true,
+        tool_name: toolName,
+        reason: auditedArgv.honestBaseline
+          ? 'honest baseline read/grep argv command allowed'
+          : 'argv command contains no blocked gbrain CLI invocation',
+        violation_kind: null,
+        matched_segment: null,
+        is_honest_baseline: auditedArgv.honestBaseline,
+      };
+    }
+
+    const cmd = typeof rawCmd === 'string' ? rawCmd : '';
     if (cmd.trim().length === 0) {
       return {
         allowed: false,
@@ -2246,7 +2419,7 @@ export function createNoGbrainCliGuard(opts: CreateNoGbrainCliGuardOptions = {})
   }
   const stripEnvVars = new Set(opts.stripEnvVars ?? DEFAULT_BLOCKED_ENV_VARS);
 
-  const parentDir = opts.rootDir ?? tmpdir();
+  const parentDir = resolve(opts.rootDir ?? tmpdir());
   mkdirSync(parentDir, { recursive: true });
   const guardDir = mkdtempSync(join(parentDir, 'gbrain-no-cli-guard-'));
   chmodSync(guardDir, 0o700);
@@ -2301,13 +2474,29 @@ export function createNoGbrainCliGuard(opts: CreateNoGbrainCliGuardOptions = {})
       checked[cmd] = { available, resolved_path: resolved };
     }
 
+    const hookAllowCheck = spawnSync(process.execPath, [preToolUseHookPath], {
+      env: targetEnv,
+      input: JSON.stringify({ tool_name: 'Grep', tool_input: { pattern: 'foo', path: 'src' } }),
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    const hookBlockCheck = spawnSync(process.execPath, [preToolUseHookPath], {
+      env: targetEnv,
+      input: JSON.stringify({ tool_name: 'mcp__gbrain__query', tool_input: { query: 'test' } }),
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    const hookHealthy = hookAllowCheck.status === 0 && hookBlockCheck.status === 2;
+
     const missingRequired = requiredBaseline.filter(cmd => !checked[cmd]?.available);
-    const passed = gbrainBlocked && missingRequired.length === 0;
+    const passed = gbrainBlocked && hookHealthy && missingRequired.length === 0;
     const reason = !gbrainBlocked
       ? `gbrain CLI was not blocked by shim (status=${gbrainCheck.status})`
-      : missingRequired.length > 0
-        ? `honest baseline command(s) unavailable under guarded PATH: ${missingRequired.join(', ')}`
-        : 'gbrain CLI blocked (exit 126) and honest grep+read baseline commands remain available';
+      : !hookHealthy
+        ? `PreToolUse hook self-check failed (allowStatus=${hookAllowCheck.status}, blockStatus=${hookBlockCheck.status})`
+        : missingRequired.length > 0
+          ? `honest baseline command(s) unavailable under guarded PATH: ${missingRequired.join(', ')}`
+          : 'gbrain CLI blocked (exit 126), PreToolUse hook verified (allow=0, block=2), and honest grep+read baseline commands remain available';
 
     return {
       passed,
@@ -2423,7 +2612,26 @@ export function auditControlArmTranscript(
     });
   }
 
+  const hasSubstantiveActivity =
+    parsed.turns.length > 0
+    || parsed.tool_uses.length > 0
+    || parsed.tool_results.length > 0
+    || Boolean(parsed.result_event_text && parsed.result_event_text.trim().length > 0);
+  if (parsed.recognized_events > 0 && !hasSubstantiveActivity) {
+    violations.push({
+      tool_use_id: 'transcript:metadata_only',
+      tool_name: 'transcript',
+      turn_index: -1,
+      parent_tool_use_id: null,
+      violation_kind: 'unparseable_transcript',
+      reason: 'transcript contains only startup/metadata events with no recorded turns, tool calls, or final result; cannot certify zero-leak',
+      matched_segment: null,
+    });
+  }
+
+  const auditedToolUseIds = new Set<string>();
   for (const tu of parsed.tool_uses) {
+    auditedToolUseIds.add(tu.id);
     const audit = auditControlArmToolCall(tu.name, tu.input, opts);
     if (audit.is_honest_baseline && audit.allowed) honestBaselineCalls++;
     if (!audit.allowed && audit.violation_kind) {
@@ -2435,6 +2643,35 @@ export function auditControlArmTranscript(
         violation_kind: audit.violation_kind,
         reason: audit.reason,
         matched_segment: audit.matched_segment,
+      });
+    }
+  }
+
+  // Audit orphan tool results (e.g., truncated transcript holding role:"tool" name:"mcp__gbrain__query" without a matching tool_use)
+  for (const tr of parsed.tool_results) {
+    if (auditedToolUseIds.has(tr.tool_use_id)) continue;
+    const orphanAudit = tr.tool_name && tr.tool_name !== 'unknown'
+      ? auditControlArmToolCall(tr.tool_name, tr.tool_input, opts)
+      : null;
+    if (orphanAudit && !orphanAudit.allowed && orphanAudit.violation_kind) {
+      violations.push({
+        tool_use_id: tr.tool_use_id,
+        tool_name: tr.tool_name,
+        turn_index: tr.delivered_after_turn_index,
+        parent_tool_use_id: tr.parent_tool_use_id,
+        violation_kind: orphanAudit.violation_kind,
+        reason: `orphan tool result from blocked tool: ${orphanAudit.reason}`,
+        matched_segment: orphanAudit.matched_segment,
+      });
+    } else {
+      violations.push({
+        tool_use_id: tr.tool_use_id,
+        tool_name: tr.tool_name,
+        turn_index: tr.delivered_after_turn_index,
+        parent_tool_use_id: tr.parent_tool_use_id,
+        violation_kind: 'unparseable_transcript',
+        reason: `orphan tool result "${tr.tool_name}" (id=${tr.tool_use_id}) has no matching audited tool_use invocation; cannot certify zero-leak`,
+        matched_segment: null,
       });
     }
   }

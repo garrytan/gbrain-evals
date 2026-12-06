@@ -948,4 +948,117 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(mcpBlock.explore_sufficiency.total_gbrain_lookups).toBe(1);
     expect(mcpBlock.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
   });
+
+  test('Pass-3 regressions: Anthropic mcp_tool_result blocks, nested bash -lc gbrain classification, terminal result_event_text explore sufficiency, post-snapshot eviction deduction, strict wrapper error propagation, and cached visible_tokens consistency', () => {
+    const fixedCounter = (s: string) => Math.ceil(s.length / 4);
+
+    // 10. Anthropic native mcp_tool_use + mcp_tool_result inside assistant message content
+    const mcpResultBody = JSON.stringify({
+      slug: 'docs/native-mcp',
+      content: 'Native connector architecture uses mcp_tool_use and mcp_tool_result blocks.',
+    });
+    const nativeMcpLog = jsonl(
+      {
+        type: 'assistant',
+        message: {
+          id: 'nm1',
+          role: 'assistant',
+          content: [
+            { type: 'mcp_tool_use', id: 'mcptu_1', server_name: 'gbrain', name: 'get_page', input: { slug: 'docs/native-mcp' } },
+            { type: 'mcp_tool_result', tool_use_id: 'mcptu_1', content: [{ type: 'text', text: mcpResultBody }] },
+          ],
+          usage: { input_tokens: 1000, output_tokens: 40 },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'nm2',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Per docs/native-mcp, native connectors use mcp_tool_use and mcp_tool_result.' }],
+          usage: { input_tokens: 1300, output_tokens: 30 },
+        },
+      },
+    );
+    const nativeMcpRes = computeTranscriptContextMetrics(nativeMcpLog, { tokenCounter: fixedCounter });
+    expect(nativeMcpRes.rco.resident_gbrain_tool_tokens).toBe(fixedCounter(mcpResultBody));
+    expect(nativeMcpRes.allocation_efficiency.total_delivered_bytes).toBe(Buffer.byteLength(mcpResultBody, 'utf8'));
+    expect(nativeMcpRes.allocation_efficiency.used_bytes).toBe(Buffer.byteLength(mcpResultBody, 'utf8'));
+    expect(nativeMcpRes.explore_sufficiency.total_gbrain_lookups).toBe(1);
+    expect(nativeMcpRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+
+    // 10b. Single-message Anthropic native connector response [mcp_tool_use, mcp_tool_result, text]
+    const singleMsgMcpLog = jsonl({
+      type: 'assistant',
+      message: {
+        id: 'sm1',
+        role: 'assistant',
+        content: [
+          { type: 'mcp_tool_use', id: 'mcptu_single', server_name: 'gbrain', name: 'get_page', input: { slug: 'docs/native-mcp' } },
+          { type: 'mcp_tool_result', tool_use_id: 'mcptu_single', content: [{ type: 'text', text: mcpResultBody }] },
+          { type: 'text', text: 'Answered inline citing docs/native-mcp.' },
+        ],
+      },
+    });
+    const singleMsgMcp = computeTranscriptContextMetrics(singleMsgMcpLog, { tokenCounter: fixedCounter });
+    expect(singleMsgMcp.explore_sufficiency.total_gbrain_lookups).toBe(1);
+    expect(singleMsgMcp.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(singleMsgMcp.allocation_efficiency.used_bytes).toBe(Buffer.byteLength(mcpResultBody, 'utf8'));
+
+    // 11. Nested login shell wrappers (`bash -lc "gbrain query ..."`, Codex argv arrays) classify as gbrain_lookup / gbrain_write
+    expect(classifyToolCall('Bash', { command: 'bash -lc "gbrain query billing"' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: ['zsh', '-lc', 'gbrain put docs/new'] })).toBe('gbrain_write');
+    expect(classifyToolCall('Bash', { command: ['sh', '-c', 'rg billing src/'] })).toBe('read_file_or_grep');
+
+    const codexWrappedLog = jsonl(
+      { type: 'thread.started', thread_id: 'cx_wrap' },
+      { type: 'item.started', item: { id: 'cw1', type: 'command_execution', command: ['bash', '-lc', 'gbrain query billing'] } },
+      { type: 'item.completed', item: { id: 'cw1', type: 'command_execution', command: ['bash', '-lc', 'gbrain query billing'], aggregated_output: '{"slug":"docs/billing","content":"Billing lives in ledger.ts."}' } },
+      { type: 'item.completed', item: { id: 'cw2', type: 'agent_message', text: 'Per docs/billing, billing lives in ledger.ts.' } },
+    );
+    const codexWrapped = computeTranscriptContextMetrics(codexWrappedLog, { tokenCounter: fixedCounter });
+    expect(codexWrapped.explore_sufficiency.total_gbrain_lookups).toBe(1);
+    expect(codexWrapped.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(codexWrapped.rco.resident_gbrain_tool_tokens).toBeGreaterThan(0);
+
+    // 12. Terminal result_event_text counts final lookup as answered_or_moved_on (not unresolved)
+    const terminalResultLog = jsonl(
+      { type: 'assistant', message: { id: 'tr1', role: 'assistant', content: [{ type: 'tool_use', id: 'trt1', name: 'mcp__gbrain__query', input: { q: 'deploy' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'trt1', content: '{"slug":"ops/deploy","content":"Run bun run deploy."}' }] } },
+      { type: 'result', subtype: 'success', result: 'Deploy using bun run deploy (ops/deploy).' },
+    );
+    const termRes = computeTranscriptContextMetrics(terminalResultLog, { tokenCounter: fixedCounter });
+    expect(termRes.explore_sufficiency.total_gbrain_lookups).toBe(1);
+    expect(termRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+    expect(termRes.explore_sufficiency.counts.unresolved).toBe(0);
+
+    // 13. Post-snapshot explicit eviction deducts cleared tool tokens from provider turn_end_context_tokens
+    const hugePayload = 'X'.repeat(4000); // 1000 tokens under fixedCounter
+    const postEvictLog = jsonl(
+      { type: 'assistant', message: { id: 'pe1', role: 'assistant', content: [{ type: 'tool_use', id: 'pet1', name: 'mcp__gbrain__get_page', input: { slug: 'docs/huge' } }], usage: { input_tokens: 500, output_tokens: 20 } } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pet1', content: hugePayload }] } },
+      { type: 'assistant', message: { id: 'pe2', role: 'assistant', content: [{ type: 'text', text: 'Read huge page.' }], usage: { input_tokens: 1600, output_tokens: 20 } } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pet1', content: '[tool result cleared]' }] } },
+    );
+    const postEvict = computeTranscriptContextMetrics(postEvictLog, { tokenCounter: fixedCounter });
+    expect(postEvict.rco.resident_tool_tokens).toBe(0);
+    expect(postEvict.rco.evicted_tool_tokens).toBe(1000);
+    expect(postEvict.rco.turn_end_context_tokens).toBeLessThan(800);
+    expect(postEvict.rco.per_turn[1]!.turn_context_tokens).toBeLessThan(800);
+
+    // 14a. Strict mode propagates TranscriptParseError on malformed wrapper object (does not silently swallow)
+    const badWrapper = JSON.stringify({ events: [{ type: 'assistant' }, 'not-an-object'] });
+    expect(() => parseStreamJsonTranscript(badWrapper, { strict: true })).toThrow(TranscriptParseError);
+
+    // 14b. Custom tokenCounter supplied at parse time is reused by computeTranscriptContextMetrics via cached visible_tokens
+    const customCounter = (s: string) => s.length * 2;
+    const customLog = jsonl(
+      { type: 'user', message: { role: 'user', content: 'hello' } },
+      { type: 'assistant', message: { id: 'c1', role: 'assistant', content: [{ type: 'text', text: 'world!' }] } },
+    );
+    const parsedCustom = parseStreamJsonTranscript(customLog, { tokenCounter: customCounter });
+    expect(parsedCustom.turns[0]!.visible_tokens).toBe(customCounter('world!'));
+    const metricsFromParsed = computeTranscriptContextMetrics(parsedCustom);
+    expect(metricsFromParsed.rco.turn_end_context_tokens).toBe(customCounter('hello') + customCounter('world!'));
+  });
 });

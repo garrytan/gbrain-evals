@@ -147,10 +147,23 @@ const SHELL_CONTROL_KEYWORDS = new Set([
 
 const FS_MCP_SERVER_RE = /(?:^|[_-])(?:fs|file|files|filesystem|workspace|repo|code)(?:$|[_-])/i;
 
+const SHELL_INTERPRETER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
+
 function extractShellCommandString(input: Record<string, unknown>): string {
   const raw = input.command ?? input.cmd ?? input.script;
   if (typeof raw === 'string') return raw;
-  if (Array.isArray(raw)) return raw.map(String).join(' ');
+  if (Array.isArray(raw)) {
+    const parts = raw.map(String);
+    const unwrapped = unwrapCommandTokens(parts);
+    const headBase = unwrapped[0] ? unwrapped[0]!.slice(unwrapped[0]!.lastIndexOf('/') + 1).toLowerCase() : '';
+    if (SHELL_INTERPRETER_BINS.has(headBase)) {
+      const cIdx = unwrapped.findIndex((t, i) => i > 0 && /^-[a-z]*c[a-z]*$/i.test(t));
+      if (cIdx !== -1 && unwrapped[cIdx + 1]) {
+        return unwrapped[cIdx + 1]!;
+      }
+    }
+    return parts.map(p => (/^[A-Za-z0-9_./:=+-]+$/.test(p) ? p : JSON.stringify(p))).join(' ');
+  }
   return '';
 }
 
@@ -303,8 +316,8 @@ function stripPackageVersion(spec: string): string {
   return at > 0 ? s.slice(0, at) : s;
 }
 
-function classifyShellCommand(command: string): ToolCategory {
-  if (!command.trim()) return 'other';
+function classifyShellCommand(command: string, depth = 0): ToolCategory {
+  if (!command.trim() || depth > 4) return 'other';
   const segments = splitShellSegments(command);
   let sawReadOrGrep = false;
   for (const seg of segments) {
@@ -312,6 +325,16 @@ function classifyShellCommand(command: string): ToolCategory {
     if (tokens.length === 0) continue;
     const rawBin = tokens[0]!;
     const bin = rawBin.slice(rawBin.lastIndexOf('/') + 1).toLowerCase();
+
+    if (SHELL_INTERPRETER_BINS.has(bin)) {
+      const cIdx = tokens.findIndex((t, i) => i > 0 && /^-[a-z]*c[a-z]*$/i.test(t));
+      if (cIdx !== -1 && tokens[cIdx + 1]) {
+        const innerCat = classifyShellCommand(tokens[cIdx + 1]!, depth + 1);
+        if (innerCat === 'gbrain_write' || innerCat === 'gbrain_lookup') return innerCat;
+        if (innerCat === 'read_file_or_grep') sawReadOrGrep = true;
+        continue;
+      }
+    }
 
     if (bin === 'gbrain' || bin === 'gbrain-cli' || /(?:^|\/)gbrain(?:\/|$).*cli\.(?:ts|js|mjs)$/i.test(rawBin)) {
       const sub = (tokens.find((t, i) => i > 0 && !t.startsWith('-')) ?? '').toLowerCase();
@@ -442,6 +465,8 @@ export interface LogicalAssistantTurn {
   usage: NormalizedUsage | null;
   event_indices: number[];
   compaction_epoch: number;
+  /** Visible non-thinking assistant tokens cached with the parse-time token counter. */
+  visible_tokens?: number;
 }
 
 export interface UserTextEvent {
@@ -647,7 +672,8 @@ function parseRawEvents(raw: string, strict: boolean): { events: Array<{ line: n
         }
         return { events: [{ line: 1, obj: single }], malformed: [] };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof TranscriptParseError) throw err;
       // Multi-line JSONL stream-json falls through cleanly below.
     }
   }
@@ -765,7 +791,8 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     const category = classifier(name, input);
     const existing = toolUseById.get(id);
     if (existing && existing.turn_index === turn.turn_index) {
-      if (Object.keys(input).length > Object.keys(existing.input).length) {
+      const nextKeys = Object.keys(input).length;
+      if (nextKeys > 0 && nextKeys >= Object.keys(existing.input).length) {
         existing.input = input;
         existing.category = classifier(name, input);
       }
@@ -875,7 +902,9 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     const usage = normalizeProviderUsage(payload.usage);
 
     const textParts: string[] = [];
+    const postInlineResultTextParts: string[] = [];
     const extractedToolUses: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
+    const extractedInlineToolResults: Array<{ toolUseId: string; body: string; isError: boolean; evicted: boolean }> = [];
     let eventThinkingTokens = 0;
 
     const content = payload.content;
@@ -884,7 +913,10 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     } else if (Array.isArray(content)) {
       for (const rawBlock of content) {
         if (typeof rawBlock === 'string') {
-          if (rawBlock.trim().length > 0) textParts.push(rawBlock);
+          if (rawBlock.trim().length > 0) {
+            if (extractedInlineToolResults.length > 0) postInlineResultTextParts.push(rawBlock);
+            else textParts.push(rawBlock);
+          }
           continue;
         }
         const block = asRecord(rawBlock);
@@ -895,7 +927,10 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         }
         if (block.type === 'text' || block.type === 'output_text') {
           const t = typeof block.text === 'string' ? block.text : '';
-          if (t.trim().length > 0) textParts.push(t);
+          if (t.trim().length > 0) {
+            if (extractedInlineToolResults.length > 0) postInlineResultTextParts.push(t);
+            else textParts.push(t);
+          }
           continue;
         }
         if (block.type === 'tool_use' || block.type === 'server_tool_use' || block.type === 'mcp_tool_use' || block.type === 'function_call') {
@@ -916,6 +951,15 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
               : `toolu_synth_${++syntheticToolSeq}`;
           const input = parseJsonObjectSafe(block.input ?? block.arguments);
           extractedToolUses.push({ id, name, input });
+          continue;
+        }
+        if (block.type === 'mcp_tool_result' || block.type === 'server_tool_result' || block.type === 'web_search_tool_result') {
+          const toolUseId = typeof block.tool_use_id === 'string' && block.tool_use_id
+            ? block.tool_use_id
+            : `toolu_orphan_${++syntheticToolSeq}`;
+          const body = flattenToolResultContent(block.content);
+          const explicitEvicted = block.evicted === true || block.cleared === true || block.pruned === true;
+          extractedInlineToolResults.push({ toolUseId, body, isError: block.is_error === true, evicted: explicitEvicted });
         }
       }
     }
@@ -935,7 +979,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
 
     isolatedThinkingTokens += eventThinkingTokens;
 
-    if (textParts.length === 0 && extractedToolUses.length === 0) {
+    if (textParts.length === 0 && extractedToolUses.length === 0 && extractedInlineToolResults.length === 0) {
       isolatedThinkingGapEvents++;
       if (messageId && usage && usage.context_tokens > 0 && !pendingUsageByMessageId.has(messageId)) {
         pendingUsageByMessageId.set(messageId, usage);
@@ -943,19 +987,33 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       return;
     }
 
-    const turn = ensureTurnForAssistant(eventIndex, messageId);
-    if (textParts.length > 0) {
-      const joined = textParts.join('\n');
-      turn.text = turn.text ? `${turn.text}\n${joined}` : joined;
+    if (textParts.length > 0 || extractedToolUses.length > 0) {
+      const turn = ensureTurnForAssistant(eventIndex, messageId);
+      if (textParts.length > 0) {
+        const joined = textParts.join('\n');
+        turn.text = turn.text ? `${turn.text}\n${joined}` : joined;
+      }
+      for (const tu of extractedToolUses) {
+        recordToolUse(turn, tu.id, tu.name, tu.input, eventIndex, parentToolUseId);
+      }
+      const effectiveUsage = usage ?? (messageId ? pendingUsageByMessageId.get(messageId) ?? null : null);
+      if (effectiveUsage && effectiveUsage.context_tokens > 0) {
+        if (!turn.usage || effectiveUsage.context_tokens >= turn.usage.context_tokens) {
+          turn.usage = effectiveUsage;
+        }
+      }
     }
-    for (const tu of extractedToolUses) {
-      recordToolUse(turn, tu.id, tu.name, tu.input, eventIndex, parentToolUseId);
-    }
-
-    const effectiveUsage = usage ?? (messageId ? pendingUsageByMessageId.get(messageId) ?? null : null);
-    if (effectiveUsage && effectiveUsage.context_tokens > 0) {
-      if (!turn.usage || effectiveUsage.context_tokens >= turn.usage.context_tokens) {
-        turn.usage = effectiveUsage;
+    if (extractedInlineToolResults.length > 0) {
+      for (const ir of extractedInlineToolResults) {
+        recordToolResult(ir.toolUseId, ir.body, ir.isError, ir.evicted, eventIndex, parentToolUseId);
+      }
+      // Inline server-executed tool results (e.g. Anthropic mcp_tool_result) close the calling turn
+      // so subsequent text or frames start a distinct reaction turn.
+      closeCurrentTurn();
+      if (postInlineResultTextParts.length > 0) {
+        const followTurn = ensureTurnForAssistant(eventIndex, null);
+        const joined = postInlineResultTextParts.join('\n');
+        followTurn.text = followTurn.text ? `${followTurn.text}\n${joined}` : joined;
       }
     }
   };
@@ -1030,7 +1088,8 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       } else if (itemType === 'command_execution' || itemType === 'local_shell_call' || itemType === 'shell_call') {
         const actionRec = asRecord(item.action);
         const rawCmd = item.command ?? actionRec?.command ?? '';
-        const cmd = Array.isArray(rawCmd) ? rawCmd.map(String).join(' ') : String(rawCmd);
+        const cmdVal: string | string[] = Array.isArray(rawCmd) ? rawCmd.map(String) : String(rawCmd);
+        const hasCmd = Array.isArray(cmdVal) ? cmdVal.length > 0 : cmdVal.length > 0;
         const id = typeof item.id === 'string' && item.id
           ? item.id
           : typeof item.call_id === 'string' && item.call_id
@@ -1039,9 +1098,9 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         const existingUse = toolUseById.get(id);
         if (!existingUse) {
           const turn = ensureTurnForAssistant(i, null);
-          recordToolUse(turn, id, 'Bash', { command: cmd }, i, parentToolUseId);
-        } else if (cmd && !existingUse.input.command) {
-          existingUse.input = { command: cmd };
+          recordToolUse(turn, id, 'Bash', { command: cmdVal }, i, parentToolUseId);
+        } else if (hasCmd && !existingUse.input.command) {
+          existingUse.input = { command: cmdVal };
           existingUse.category = classifier('Bash', existingUse.input);
         }
         if (isCompleted) {
@@ -1093,14 +1152,14 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       recognizedEvents++;
       const actionRec = asRecord(ev.action);
       const rawCmd = ev.command ?? actionRec?.command ?? '';
-      const cmd = Array.isArray(rawCmd) ? rawCmd.map(String).join(' ') : String(rawCmd);
+      const cmdVal: string | string[] = Array.isArray(rawCmd) ? rawCmd.map(String) : String(rawCmd);
       const id = typeof ev.call_id === 'string' && ev.call_id
         ? ev.call_id
         : typeof ev.id === 'string' && ev.id
           ? ev.id
           : `resp_shell_${++syntheticToolSeq}`;
       const turn = ensureTurnForAssistant(i, null);
-      recordToolUse(turn, id, 'Bash', { command: cmd }, i, parentToolUseId);
+      recordToolUse(turn, id, 'Bash', { command: cmdVal }, i, parentToolUseId);
       continue;
     }
 
@@ -1135,7 +1194,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
           }
           const block = asRecord(rawBlock);
           if (!block) continue;
-          if (block.type === 'tool_result') {
+          if (block.type === 'tool_result' || block.type === 'mcp_tool_result' || block.type === 'server_tool_result') {
             const toolUseId = typeof block.tool_use_id === 'string' && block.tool_use_id
               ? block.tool_use_id
               : `toolu_orphan_${++syntheticToolSeq}`;
@@ -1275,6 +1334,14 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     }
   }
 
+  for (const turn of turns) {
+    let vis = turn.text ? countTokens(turn.text) : 0;
+    for (const tu of turn.tool_uses) {
+      vis += countTokens(tu.name) + countTokens(JSON.stringify(tu.input));
+    }
+    turn.visible_tokens = vis;
+  }
+
   return {
     session_id: sessionId,
     model,
@@ -1333,6 +1400,7 @@ function roundRatio(n: number): number {
 }
 
 function visibleAssistantTokens(turn: LogicalAssistantTurn, countTokens: TokenCounter): number {
+  if (typeof turn.visible_tokens === 'number') return turn.visible_tokens;
   let total = turn.text ? countTokens(turn.text) : 0;
   for (const tu of turn.tool_uses) {
     total += countTokens(tu.name) + countTokens(JSON.stringify(tu.input));
@@ -1405,18 +1473,34 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
       }
     }
     const trailingResidentTokens = parsed.tool_results
-      .filter(tr => !tr.evicted && tr.delivered_after_turn_index >= lastTurnIdx)
+      .filter(tr => !tr.evicted && tr.compaction_epoch === latestEpoch && tr.delivered_after_turn_index >= lastTurnIdx)
+      .reduce((acc, tr) => acc + tr.tokens, 0);
+    // Deduct results that were inside the provider prompt snapshot (< lastTurnIdx) and explicitly cleared at/after lastTurnIdx.
+    const postSnapshotEvictedTokens = parsed.tool_results
+      .filter(tr =>
+        tr.evicted
+        && tr.compaction_epoch === latestEpoch
+        && tr.delivered_after_turn_index < lastTurnIdx
+        && tr.evicted_after_turn_index !== null
+        && tr.evicted_after_turn_index >= lastTurnIdx,
+      )
       .reduce((acc, tr) => acc + tr.tokens, 0);
     turnEndContextTokens = Math.max(
-      lastSubstantiveTurnWithUsage.usage.context_tokens + postPromptTokens + trailingResidentTokens,
+      lastSubstantiveTurnWithUsage.usage.context_tokens + postPromptTokens + trailingResidentTokens - postSnapshotEvictedTokens,
       residentToolTokens,
     );
     contextTokensSource = 'provider_usage';
   }
 
+  // O(N) prefix accumulation of visible assistant tokens per compaction epoch
+  const cumVisibleByEpoch = new Map<number, number>();
   const perTurn: PerTurnRcoSnapshot[] = [];
   for (const turn of parsed.turns) {
     const epoch = turn.compaction_epoch;
+    const thisTurnVisibleOut = visibleAssistantTokens(turn, countTokens);
+    const cumVisible = (cumVisibleByEpoch.get(epoch) ?? 0) + thisTurnVisibleOut;
+    cumVisibleByEpoch.set(epoch, cumVisible);
+
     const entering = parsed.tool_results
       .filter(tr =>
         tr.compaction_epoch === epoch
@@ -1434,22 +1518,28 @@ function computeRco(parsed: ParsedTranscript, countTokens: TokenCounter): Residu
     const afterThisTurnTokens = endResults
       .filter(tr => tr.delivered_after_turn_index === turn.turn_index)
       .reduce((acc, tr) => acc + tr.tokens, 0);
-    const thisTurnVisibleOut = visibleAssistantTokens(turn, countTokens);
+
+    const clearedAtThisTurnTokens = parsed.tool_results
+      .filter(tr =>
+        tr.evicted
+        && tr.compaction_epoch === epoch
+        && tr.delivered_after_turn_index < turn.turn_index
+        && tr.evicted_after_turn_index === turn.turn_index,
+      )
+      .reduce((acc, tr) => acc + tr.tokens, 0);
 
     let turnCtx: number;
     if (turn.usage && turn.usage.context_tokens > 0) {
-      turnCtx = Math.max(turn.usage.context_tokens + thisTurnVisibleOut + afterThisTurnTokens, atEndTotal);
+      turnCtx = Math.max(
+        turn.usage.context_tokens + thisTurnVisibleOut + afterThisTurnTokens - clearedAtThisTurnTokens,
+        atEndTotal,
+      );
     } else {
       // Sum only user prompts that had arrived at or before this turn (never future prompts).
-      let structCtx = parsed.user_text_events
+      const userTokUpToTurn = parsed.user_text_events
         .filter(e => e.epoch === epoch && e.before_turn_index <= turn.turn_index)
         .reduce((acc, e) => acc + e.tokens, 0);
-      structCtx += atEndTotal;
-      for (const prev of parsed.turns) {
-        if (prev.compaction_epoch !== epoch || prev.turn_index > turn.turn_index) continue;
-        structCtx += visibleAssistantTokens(prev, countTokens);
-      }
-      turnCtx = Math.max(structCtx, atEndTotal);
+      turnCtx = Math.max(userTokUpToTurn + atEndTotal + cumVisible, atEndTotal);
     }
 
     perTurn.push({
@@ -1552,12 +1642,19 @@ function computeExploreSufficiency(parsed: ParsedTranscript): ExploreSufficiency
         .map(other => other.name);
 
       if (!nextTurn) {
-        counts.unresolved++;
+        // When a terminal result event delivered the final answer in the same compaction epoch
+        // without a separate trailing assistant frame (e.g. agent-runtime), count it as answered_or_moved_on.
+        const hasTerminalResult =
+          tIdx === parsed.turns.length - 1
+          && turn.compaction_epoch === parsed.compaction_events
+          && Boolean(parsed.result_event_text && parsed.result_event_text.trim().length > 0);
+        const terminalReaction: ExploreReaction = hasTerminalResult ? 'answered_or_moved_on' : 'unresolved';
+        counts[terminalReaction]++;
         lookups.push({
           tool_use_id: lookup.id,
           tool_name: lookup.name,
           turn_index: turn.turn_index,
-          reaction: 'unresolved',
+          reaction: terminalReaction,
           next_turn_index: null,
           next_turn_tools: [],
           same_turn_parallel_tools: sameTurnParallelTools,
