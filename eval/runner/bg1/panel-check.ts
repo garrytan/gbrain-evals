@@ -180,6 +180,24 @@ function collectCellDirs(receiptDirs: readonly string[]): Array<{ dir: string; r
   return out;
 }
 
+/** Distinct world/conversation ids present in the given receipt directories (used as `only` for loadCorpus so sealed sets never iterate unkept slots). */
+export function receiptConversations(receiptDirs: readonly string[], readers?: readonly string[]): Set<string> {
+  const readerSet = readers?.length ? new Set(readers) : null;
+  const scoped = new Set<string>();
+  const all = new Set<string>();
+  for (const { dir } of collectCellDirs(receiptDirs)) {
+    const p = join(dir, 'answers.ndjson');
+    if (!existsSync(p)) continue;
+    for (const a of readRecords(p, 'answer') as AnswerRecord[]) {
+      if (a.conversation) all.add(a.conversation);
+      if (a.replicate === 0 && a.outcome === 'scored' && (!readerSet || readerSet.has(a.reader)) && a.conversation) {
+        scoped.add(a.conversation);
+      }
+    }
+  }
+  return scoped.size > 0 ? scoped : all;
+}
+
 export function fingerprintReceiptDirs(receiptDirs: readonly string[]): string {
   const cells = collectCellDirs(receiptDirs).sort((a, b) => (a.dir < b.dir ? -1 : 1));
   const h = createHash('sha256');
@@ -553,7 +571,12 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   const apiVoters = voters.filter(m => API_FAMILIES.has(m.family));
   const externalVoters = voters.filter(m => !API_FAMILIES.has(m.family));
   const preregistration = flag(argv, '--preregistration') ?? DEFAULT_PREREGISTRATION;
-  const questions = deps.questions ?? loadCorpus(benchmark).questions;
+  const onlyConvs = deps.questions ? null : receiptConversations(receiptDirs, readers);
+  if (onlyConvs && benchmark === 'bg1c2' && onlyConvs.size === 0) {
+    throw new Error('no eligible answers found in --receipts for bg1c2; cannot determine kept-world subset for loadCorpus');
+  }
+  const keylessLoad = cmd === 'label' && flag(argv, '--keyless-upstream') !== undefined;
+  const questions = deps.questions ?? loadCorpus(benchmark, undefined, onlyConvs && onlyConvs.size > 0 ? onlyConvs : undefined, { keyless: keylessLoad }).questions;
   const drawn = drawBg1Items({ receiptDirs, judge, readers, questions, total, seed });
   const sourceFingerprint = fingerprintReceiptDirs(receiptDirs);
 

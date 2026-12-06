@@ -498,7 +498,7 @@ validate_slot() {
 }
 SUPPLY_ACKS="$OUT/render/supply-acks.jsonl"
 # BG1-C: supply.ts's counts-only line over slots 31 to 35, run with no key; supply_run exits with its code.
-supply_run() { (cd "$OUT" && env -i PATH=/usr/bin:/bin HOME="$HOME" LANG=C.UTF-8 TZ=UTC "$BUN" "$HERE/supply.ts" ${SET_ARGS[@]+"${SET_ARGS[@]}"} --out "$OUT"); }
+supply_run() { (cd "$OUT" && env -i PATH=/usr/bin:/bin HOME="$HOME" LANG=C.UTF-8 TZ=UTC "$BUN" "$HERE/supply.ts" ${SET_ARGS[@]+"${SET_ARGS[@]}"} $([ "$MODE" != fake ] || printf -- --fake) --out "$OUT"); }
 # BG1-C: the approval id render/supply-acks.jsonl records for a failed supply check, or nothing with none recorded.
 supply_acked() {
   local last re='^\{"ack":"(a-[0-9a-f]{12})","at":"[0-9TZ:-]*"\}$'
