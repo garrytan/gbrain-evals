@@ -1,0 +1,197 @@
+import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import {
+  compareRegressionRun,
+  DEFAULT_LANES_REGISTRY_PATH,
+  evaluateGraduation,
+  formatLanesMarkdown,
+  loadLaneRegistry,
+  validateLaneRegistry,
+  type LaneRegistry,
+} from '../../eval/runner/lanes.ts';
+
+const REPO_ROOT = join(import.meta.dir, '../..');
+
+describe('eval/lanes/registry.json committed contract', () => {
+  test('committed lane registry validates cleanly with expected Regression and Capability suites', () => {
+    const reg = loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH);
+    const result = validateLaneRegistry(reg);
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+    expect(result.counts.regression).toBeGreaterThanOrEqual(5);
+    expect(result.counts.capability).toBeGreaterThanOrEqual(5);
+
+    const byId = new Map(reg.suites.map(s => [s.id, s]));
+
+    // #724 B1 standing-question refresh graduated at 240/240 into Regression Lane
+    const b1 = byId.get('b1-standing-question-refresh');
+    expect(b1).toBeDefined();
+    expect(b1!.lane).toBe('regression');
+    expect(b1!.status).toBe('graduated');
+    expect(b1!.baseline.numerator).toBe(240);
+    expect(b1!.baseline.denominator).toBe(240);
+    expect(b1!.baseline.rate).toBe(1.0);
+    expect(b1!.source_pr).toBe('garrytan/gbrain-evals#724');
+
+    // Active capability benchmarks with >=95% graduation threshold
+    for (const id of [
+      'beam-10m-agent',
+      'bitter-lesson-memory-m23',
+      'locomo10-single-shot',
+      'live-recall-paraphrase',
+      'bg1-changing-facts-sealed',
+    ]) {
+      const suite = byId.get(id);
+      expect(suite).toBeDefined();
+      expect(suite!.lane).toBe('capability');
+      expect(suite!.status).toBe('active');
+      expect(suite!.graduation_threshold).toBe(0.95);
+      expect(suite!.baseline.rate).toBeLessThan(0.95);
+    }
+
+    const md = formatLanesMarkdown(reg);
+    expect(md).toContain('b1-standing-question-refresh');
+    expect(md).toContain('beam-10m-agent');
+  });
+
+  test('validator fails closed on saturated capability suite, under-bar regression suite, bad refs, and R79 spend keys', () => {
+    const base = loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH);
+
+    // Saturated capability suite (>=95%) must graduate
+    const saturatedCap: LaneRegistry = structuredClone(base);
+    saturatedCap.suites.find(s => s.id === 'beam-10m-agent')!.baseline.rate = 0.95;
+    const satRes = validateLaneRegistry(saturatedCap);
+    expect(satRes.valid).toBe(false);
+    expect(satRes.errors.some(e => e.includes('must graduate'))).toBe(true);
+
+    // Regression suite below graduation threshold fails
+    const lowReg: LaneRegistry = structuredClone(base);
+    lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline.rate = 0.91;
+    const lowRes = validateLaneRegistry(lowReg);
+    expect(lowRes.valid).toBe(false);
+    expect(lowRes.errors.some(e => e.includes('below graduation_threshold'))).toBe(true);
+
+    // Missing evidence_doc fails
+    const missingDoc: LaneRegistry = structuredClone(base);
+    missingDoc.suites[0]!.evidence_doc = 'docs/benchmarks/does-not-exist-anywhere.md';
+    const docRes = validateLaneRegistry(missingDoc);
+    expect(docRes.valid).toBe(false);
+    expect(docRes.errors.some(e => e.includes('does not exist on disk'))).toBe(true);
+
+    // Unknown category_ref fails
+    const badRef: LaneRegistry = structuredClone(base);
+    badRef.suites[0]!.category_ref = 'nonexistent-category-slug';
+    const refRes = validateLaneRegistry(badRef);
+    expect(refRes.valid).toBe(false);
+    expect(refRes.errors.some(e => e.includes('unknown category_ref'))).toBe(true);
+
+    // R79 forbidden spend/cap keys fail
+    const withCap = { ...structuredClone(base), program_cap_usd: 5000 };
+    const capRes = validateLaneRegistry(withCap);
+    expect(capRes.valid).toBe(false);
+    expect(capRes.errors.some(e => e.includes('R79'))).toBe(true);
+  });
+});
+
+describe('lane graduation and per-slice regression comparator', () => {
+  test('evaluateGraduation triggers at >=95% and classifies headroom bands accurately', () => {
+    const suite = { id: 'demo-cap', lane: 'capability' as const, graduation_threshold: 0.95 };
+
+    expect(evaluateGraduation(suite, 0.35)).toMatchObject({
+      should_graduate: false,
+      recommended_lane: 'capability',
+      headroom_band_status: 'hard_below_band',
+    });
+    expect(evaluateGraduation(suite, 0.62)).toMatchObject({
+      should_graduate: false,
+      recommended_lane: 'capability',
+      headroom_band_status: 'in_band',
+    });
+    expect(evaluateGraduation(suite, 0.949)).toMatchObject({
+      should_graduate: false,
+      recommended_lane: 'capability',
+      headroom_band_status: 'approaching_saturation',
+    });
+    expect(evaluateGraduation(suite, 0.95)).toMatchObject({
+      should_graduate: true,
+      recommended_lane: 'regression',
+      headroom_band_status: 'saturated',
+    });
+    expect(evaluateGraduation(suite, 1.0)).toMatchObject({
+      should_graduate: true,
+      recommended_lane: 'regression',
+      headroom_band_status: 'saturated',
+    });
+  });
+
+  test('compareRegressionRun enforces exact >2% accuracy drop and >20% cost/latency spike boundaries', () => {
+    const baseline = {
+      S1: { rate: 0.98, n: 100, usd_per_correct: 0.10, mean_latency_ms: 1000 },
+      S2: { rate: 0.96, n: 100, usd_per_correct: 0.05, mean_latency_ms: 500 },
+    };
+
+    // Exact boundaries: -2.00 pp drop, +20.0% cost, +20.0% latency -> PASS (strictly greater required)
+    const atBoundary = compareRegressionRun(baseline, {
+      S1: { rate: 0.96, n: 100, usd_per_correct: 0.12, mean_latency_ms: 1200 },
+      S2: { rate: 0.94, n: 100, usd_per_correct: 0.06, mean_latency_ms: 600 },
+    });
+    expect(atBoundary.passed).toBe(true);
+    expect(atBoundary.alerts).toEqual([]);
+
+    // Accuracy drop > 2.0 pp (0.98 -> 0.959 = -2.1 pp) -> FAIL
+    const accDrop = compareRegressionRun(baseline, {
+      S1: { rate: 0.959, n: 100, usd_per_correct: 0.10, mean_latency_ms: 1000 },
+      S2: { rate: 0.96, n: 100, usd_per_correct: 0.05, mean_latency_ms: 500 },
+    });
+    expect(accDrop.passed).toBe(false);
+    expect(accDrop.alerts.map(a => [a.slice, a.kind])).toEqual([['S1', 'accuracy_drop']]);
+
+    // Cost spike > 20% ($0.10 -> $0.121 = +21%) -> FAIL
+    const costSpike = compareRegressionRun(baseline, {
+      S1: { rate: 0.98, n: 100, usd_per_correct: 0.121, mean_latency_ms: 1000 },
+      S2: { rate: 0.96, n: 100, usd_per_correct: 0.05, mean_latency_ms: 500 },
+    });
+    expect(costSpike.passed).toBe(false);
+    expect(costSpike.alerts.map(a => [a.slice, a.kind])).toEqual([['S1', 'cost_spike']]);
+
+    // Latency spike > 20% (500ms -> 601ms = +20.2%) -> FAIL
+    const latSpike = compareRegressionRun(baseline, {
+      S1: { rate: 0.98, n: 100, usd_per_correct: 0.10, mean_latency_ms: 1000 },
+      S2: { rate: 0.96, n: 100, usd_per_correct: 0.05, mean_latency_ms: 601 },
+    });
+    expect(latSpike.passed).toBe(false);
+    expect(latSpike.alerts.map(a => [a.slice, a.kind])).toEqual([['S2', 'latency_spike']]);
+
+    // Missing slice fails closed
+    const missing = compareRegressionRun(baseline, {
+      S1: { rate: 0.98, n: 100, usd_per_correct: 0.10, mean_latency_ms: 1000 },
+    });
+    expect(missing.passed).toBe(false);
+    expect(missing.alerts.map(a => [a.slice, a.kind])).toEqual([['S2', 'missing_slice']]);
+
+    // $0 baseline -> nonzero observed cost flags cleanly and round-trips through JSON
+    const zeroBase = compareRegressionRun(
+      { S0: { rate: 1.0, n: 10, usd_per_correct: 0, mean_latency_ms: 0 } },
+      { S0: { rate: 1.0, n: 10, usd_per_correct: 0.02, mean_latency_ms: 50 } },
+    );
+    expect(zeroBase.passed).toBe(false);
+    expect(zeroBase.alerts.map(a => a.kind)).toEqual(['cost_spike', 'latency_spike']);
+    expect(JSON.parse(JSON.stringify(zeroBase))).toEqual(zeroBase);
+  });
+
+  test('lanes.ts CLI check and list execute cleanly', () => {
+    const checkOut = execFileSync('bun', ['eval/runner/lanes.ts', 'check'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(checkOut).toContain('[lanes] ok:');
+
+    const listOut = execFileSync('bun', ['eval/runner/lanes.ts', 'list', '--lane', 'regression'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(listOut).toContain('b1-standing-question-refresh');
+    expect(listOut).not.toContain('beam-10m-agent');
+  });
+});
