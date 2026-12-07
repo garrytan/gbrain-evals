@@ -29,8 +29,8 @@ const tmp = (name: string) => { const d = mkdtempSync(join(tmpdir(), `bg1-loader
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
-/** The latest Sunday on or before today: a world end the clock rule accepts. */
-const lastSunday = () => { const n = new Date(); return isoDay(new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - n.getUTCDay()))); };
+/** The latest Sunday strictly before today: a world end the clock rule accepts on every day of the week including Sundays. */
+const lastSunday = (n = new Date()) => isoDay(new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - (n.getUTCDay() || 7))));
 const END = '2026-11-15', NOW = new Date('2026-11-16T12:00:00Z');
 const code = (f: () => unknown) => { try { f(); } catch (e) { return e instanceof DecideError ? e.op.code : (e as Error).message; } return 'no error'; };
 /** A copy of the committed dev root with its plans and questions but no world.json: the dev root before stage 1's render. */
@@ -135,6 +135,11 @@ describe('bg1-dev', () => {
     expect(code(() => bg1RunClock({ worldEnd: '2026-11-22', now: NOW }))).toBe('SPEC_INVALID');
     expect(code(() => bg1RunClock({ worldEnd: '2026-11-14', now: NOW }))).toBe('SPEC_INVALID');
     expect(code(() => bg1RunClock({ env: {}, now: NOW }))).toBe('SPEC_MISSING');
+    for (let day = 6; day <= 12; day++) {
+      const now = new Date(`2026-12-${String(day).padStart(2, '0')}T12:00:00Z`);
+      const sunday = lastSunday(now);
+      expect(bg1RunClock({ worldEnd: sunday, now })).toBe(sunday);
+    }
   });
 
   test('the committed dev root holds stage 1\'s model-rendered worlds, so a paid bg1-dev load reads it, and a root without them refuses', () => {

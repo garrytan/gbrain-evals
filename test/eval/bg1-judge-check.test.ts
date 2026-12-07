@@ -251,7 +251,7 @@ describe('the command line', () => {
 
   // Value: protects=pool.json stays the pool the grades in --out were made on; fails_when=a plan at another seed overwrites pool.json under old grades, or a report reads grades against a pool they were not made on; why_new=blocker 4 on #398 (judge-check.ts:272); seam=the template fixtures as the dev corpus, a paid stage 1 marker with no answers, a hand-written grade; no_claim=a judge call
   test('a plan at another seed, or a report on a changed pool.json, exits 2 when --out holds grades of another pool, and pool.json stays', () => {
-    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - n.getUTCDay())).toISOString().slice(0, 10);
+    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - (n.getUTCDay() || 7))).toISOString().slice(0, 10);
     const env = { ...noKeys, GBRAIN_EVALS_BG1_DEV_ROOT: join(import.meta.dir, '..', '..', 'eval/data/changing-facts-v1/fixtures'), GBRAIN_EVALS_BG1_WORLD_END: sunday };
     const cli = (args: string[]) => Bun.spawnSync(['bun', 'eval/runner/bg1/judge-check.ts', ...args], { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe', env });
     const stage1 = paid();
@@ -278,7 +278,7 @@ describe('the command line', () => {
 
   // Value: protects=a paid judge check never grades the template fixtures' questions in place of stage 1's rendered dev worlds; fails_when=plan, run or report on an --out that is not a keyless rehearsal loads GBRAIN_EVALS_BG1_DEV_ROOT at the fixtures or a template-rendered copy; why_new=the exception-14 reader's finding 4a (this file's pool test ran plan with a paid stage 1 marker on the fixtures and nothing refused); seam=judge-check.ts plan and report with the template fixtures as the dev root; no_claim=a judge call
   test('a plan or report on an --out that is not a keyless rehearsal refuses the template fixtures as the dev root, before --out', () => {
-    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - n.getUTCDay())).toISOString().slice(0, 10);
+    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - (n.getUTCDay() || 7))).toISOString().slice(0, 10);
     const env = { ...noKeys, GBRAIN_EVALS_BG1_DEV_ROOT: join(import.meta.dir, '..', '..', 'eval/data/changing-facts-v1/fixtures'), GBRAIN_EVALS_BG1_WORLD_END: sunday };
     const cli = (args: string[]) => Bun.spawnSync(['bun', 'eval/runner/bg1/judge-check.ts', ...args], { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe', env });
     const stage1 = paid();
