@@ -119,9 +119,10 @@ import {
 
 // ─── Exported Constants & Defaults ───────────────────────────────────
 
-export const MAX_RRF_AB_REPORT_SCHEMA = 'max-rrf-ab-report/v1' as const;
+export const MAX_RRF_AB_REPORT_SCHEMA = 'max-rrf-ab-report/v2' as const;
+export const MAX_RRF_AB_LEGACY_REPORT_SCHEMA = 'max-rrf-ab-report/v1' as const;
 export const MAX_RRF_AB_STAGE0_HANDOFF_SCHEMA = 'gbrain-ossgb-1206-max-rrf-stage0/v1' as const;
-export const MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA = 'gbrain-ossgb-1206-max-rrf-counted/v1' as const;
+export const MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA = 'gbrain-ossgb-1206-max-rrf-counted/v2' as const;
 export const FROZEN_EXPANSIONS_SCHEMA = 'max-rrf-frozen-expansions/v1' as const;
 
 export const RERANKER_FAIL_OPEN_ABORT_CODE = 'RERANKER_FAIL_OPEN_ABORT' as const;
@@ -3150,7 +3151,7 @@ export function computeAaNoiseFloor(
 // ─── Report & Public Summary Rendering (R79 + R112 Compliant) ────────
 
 export interface MaxRrfAbReport {
-  schema_version: typeof MAX_RRF_AB_REPORT_SCHEMA;
+  schema_version: typeof MAX_RRF_AB_REPORT_SCHEMA | typeof MAX_RRF_AB_LEGACY_REPORT_SCHEMA;
   mode: 'keyless' | 'stage0-smoke' | 'full';
   uncounted_stage0_smoke: boolean;
   publishable: boolean;
@@ -3503,7 +3504,10 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
           : '## Overall 4-Arm Retrieval Summary (Non-Publishable Diagnostic)';
   const decisions = isPublishableFull ? report.counted_decisions : undefined;
   const f1Decision: F1RerankerAblationDecision | undefined = decisions
-    ? (decisions.f1_reranker_ablation ?? (Object.entries(decisions).find(([k]) => k.startsWith('f1_'))?.[1] as F1RerankerAblationDecision | undefined))
+    ? (decisions.f1_reranker_ablation ?? computeCountedDecisions({
+        contrasts_by_corpus: report.contrasts_by_corpus,
+        contrasts_overall: report.contrasts_overall,
+      }).f1_reranker_ablation)
     : undefined;
 
   const takeawayLines: string[] = isPublishableFull && decisions
@@ -3778,7 +3782,7 @@ export function isProtectedExistingOutputDir(dir: string, runMode: MaxRrfAbCliOp
       }
       if (name === 'report.json') {
         const isOwnKeylessReport =
-          parsed.schema_version === MAX_RRF_AB_REPORT_SCHEMA
+          (parsed.schema_version === MAX_RRF_AB_REPORT_SCHEMA || parsed.schema_version === MAX_RRF_AB_LEGACY_REPORT_SCHEMA)
           && parsed.mode === 'keyless'
           && parsed.publishable === false
           && parsed.uncounted_stage0_smoke === false;

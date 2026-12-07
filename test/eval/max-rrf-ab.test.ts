@@ -48,6 +48,8 @@ import {
   loadLongMemEvalSBundle,
   parseCliArgs,
   pinAndVerifyArmConfig,
+  MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA,
+  MAX_RRF_AB_REPORT_SCHEMA,
   renderSummaryMarkdown,
   resolveLiveVoyageBaseUrl,
   runBundleSnapshotIsolated,
@@ -1364,22 +1366,27 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(md).not.toMatch(/everos/i);
   });
 
-  test('R80 truthfulness: Arm 3 label, fresh counted decisions, and rendered summaries frame F1 as cross-encoder reranker ablation with zero EverOS wording', () => {
+  test('R80 truthfulness: Arm 3 label, v2 schemas, fresh decisions, and legacy v1 re-render frame F1 as cross-encoder reranker ablation with zero EverOS wording', () => {
+    expect(MAX_RRF_AB_REPORT_SCHEMA).toBe('max-rrf-ab-report/v2');
+    expect(MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA).toBe('gbrain-ossgb-1206-max-rrf-counted/v2');
     expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).toContain('cross-encoder reranker ablation');
     expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).not.toMatch(/everos/i);
 
     const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
     const frozenReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
-    // Legacy frozen report still renders cleanly without crashing via f1_* fallback
+    expect(frozenReport.schema_version).toBe('max-rrf-ab-report/v1');
+    // Re-rendering the frozen v1 report recomputes clean F1 wording from contrasts without echoing legacy EverOS text
     const legacyMd = renderSummaryMarkdown(frozenReport, 'legacy123');
     expect(legacyMd).toContain('F1 (Cross-encoder reranker ablation');
+    expect(legacyMd).not.toMatch(/everos/i);
+    expect(legacyMd).not.toMatch(/anti-reranker/i);
 
     // Freshly recomputed counted decisions and summary contain zero EverOS wording
     const freshDecisions = computeCountedDecisions({
       contrasts_by_corpus: frozenReport.contrasts_by_corpus,
       contrasts_overall: frozenReport.contrasts_overall,
     });
-    const freshReport = { ...frozenReport, counted_decisions: freshDecisions };
+    const freshReport = { ...frozenReport, schema_version: MAX_RRF_AB_REPORT_SCHEMA, counted_decisions: freshDecisions };
     const freshMd = renderSummaryMarkdown(freshReport, 'fresh123');
     expect(freshMd).toContain('F1 (Cross-encoder reranker ablation');
     expect(freshMd).toContain('LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)');
