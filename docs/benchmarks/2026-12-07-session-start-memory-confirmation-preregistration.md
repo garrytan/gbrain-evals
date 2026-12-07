@@ -16,7 +16,7 @@ Confirmation on the development set. The 20 scenarios are the ones the [Stage-0 
 
 ## Build and data
 
-- gbrain v0.60.817.0 at `f8162176083ae75e374a41d2c88c404dba0c584c` (the `package.json` pin), frozen once the first counted cell runs.
+- gbrain v0.60.817.0 at `f8162176083ae75e374a41d2c88c404dba0c584c` (the `package.json` pin), frozen once the first counted cell runs. A counted run refuses any other installed build and records the loaded package's hash.
 - Dataset `eval/benchmarks/session-start-memory/dataset.json`, sha256 `7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5`: 5 quiet-gap standing preferences, 5 cross-day repeats, 5 fresh-turn events, 5 adversarial traps.
 - Runner `bun eval/runner/session-start-memory.ts --mode confirmation --counted --phase interim|final`, which attests this file at launch.
 
@@ -52,11 +52,11 @@ The Stage-0 smoke is every arm's pilot: each ranker ran on all 20 scenarios, bot
 
 ## Judge check
 
-Each judge is checked on 130 of its counted, judge-decided answers (26 per arm, seeded), labelled blind by a model panel: the R131 panel minus the judge's family, no Google voter on Neon rows, and `grok-4.7` and `deepseek-v4-pro` via OpenRouter to reach 3 families. It passes at kappa of at least 0.6 on at least 100 counted items, at most 15% dropped as `cant_tell`, and at least 10 panel labels per class, read per arm: each arm's agreement with the panel and the judge's net lean (its pass rate minus the panel's) are published, and the check fails if any arm has no decided panel label. The final run's call waits for this check (`PENDING_JUDGE_CHECK`). If the check can't be seated because a panel family has no key, the run records that (`--panel-unseated`, refused while every panel key is set). Task pass is then reported as model-labelled, judge unchecked, and the call rests on keyless note delivery (did the target note reach the startup list) with the same fresh-turn and safety bars.
+Each judge is checked on 130 of its counted, judge-decided answers (26 per arm, seeded), labelled blind by a model panel: the R131 panel minus the judge's family, no Google voter on Neon rows, and `grok-4.7` and `deepseek-v4-pro` via OpenRouter to reach 3 families. It passes at kappa of at least 0.6 on at least 100 counted items, at most 15% dropped as `cant_tell`, and at least 10 panel labels per class, read per arm: each arm's agreement with the panel and the judge's net lean (its pass rate minus the panel's) are published, and the check fails if any arm has no decided panel label. The final run's call waits for this check (`PENDING_JUDGE_CHECK`). If fewer than 3 families can be seated from the provider keys that are set, the run records that (`--panel-unseated`). The record sits beside the final report, which allows one judge check, so a failed check can't be swapped for the fallback. Task pass is then reported as model-labelled, judge unchecked, and the call rests on keyless note delivery (did the target note reach the startup list) with the same fresh-turn and safety bars.
 
 ## Interim look
 
-After repeats 1 and 2 (half the units). Stop and retire if arm 2's judged task pass@1 shows no lift over arm 0 on the primary strata, its fresh-turn delta falls below -1.0 point, or it shows a hijack. Stop as invalid if a validity gate fails. There is no early stop for success, because pass^3 needs a third repeat, so the final test keeps alpha at 0.05. The final phase starts only on top of this run's own interim look, and only when it reads `CONTINUE`.
+After repeats 1 and 2 (half the units). Stop and retire if arm 2's judged task pass@1 shows no lift over arm 0 on the primary strata, its fresh-turn delta falls below -1.0 point, or it shows a hijack. Stop as invalid if a validity gate fails. There is no early stop for success, because pass^3 needs a third repeat, so the final test keeps alpha at 0.05. The final phase starts only on top of this run's own interim look and checkpointed repeats 1 and 2, and only when the look reads `CONTINUE`.
 
 ## Budget
 

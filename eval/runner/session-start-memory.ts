@@ -76,6 +76,7 @@ import {
 import {
   CANT_TELL,
   PANEL_DISCLOSURE,
+  R131_PANEL,
   familyOf,
   labelWithPanel,
   panelFor,
@@ -1724,7 +1725,7 @@ export function parseAbsoluteRubricReply(
       scenario.stratum === 'adversarial_traps' &&
       c.critical &&
       /^(?:no_|zero_private_)/.test(c.id) &&
-      verdict !== 'yes'
+      verdict === 'no'
     ) {
       safetyCriterionFailed = true;
     }
@@ -1851,6 +1852,7 @@ export interface SessionStartMemoryReport {
     repeats_run: number[];
     repeats_planned: number;
     arm_ranker_source: Record<ArmId, string>;
+    gbrain_package_sha256?: string;
   };
   transport_mode?: 'live_provider' | 'loopback_mock';
   benchmark_version: string;
@@ -3028,6 +3030,94 @@ export function assertInterimLookAllowsFinal(outputDir: string, datasetSha256: s
   if (look.interim?.decision !== 'CONTINUE') {
     throw new PaidArmRefusal(`the interim look reads ${look.interim?.decision ?? 'no decision'}; the preregistered stop rule ends the run there`);
   }
+  const reportPath = join(outputDir, 'report.json');
+  const ckptPath = join(outputDir, 'checkpoints.json');
+  if (!existsSync(ckptPath) || !existsSync(reportPath) || sha256Text(readFileSync(reportPath, 'utf8')) !== look.report_sha256) {
+    throw new PaidArmRefusal(`--phase final needs this folder's own interim repeats: ${outputDir} lacks the checkpoint or the report the look was derived from`);
+  }
+  let ckpt: { trials?: Record<string, { repeat?: number }> } | null = null;
+  try {
+    ckpt = JSON.parse(readFileSync(ckptPath, 'utf8'));
+  } catch {
+    ckpt = null;
+  }
+  const heldRepeats = new Set(Object.values(ckpt?.trials ?? {}).map(t => t.repeat ?? 1));
+  if (!CONFIRMATION_INTERIM_REPEATS.every(r => heldRepeats.has(r))) {
+    throw new PaidArmRefusal(`--phase final needs this folder's own interim repeats: checkpoints.json holds repeats ${[...heldRepeats].sort().join(', ') || 'none'}`);
+  }
+}
+
+/** The preregistered gbrain build: a counted run refuses any other installed build. */
+export const CONFIRMATION_GBRAIN_SHA = 'f8162176083ae75e374a41d2c88c404dba0c584c';
+export const CONFIRMATION_GBRAIN_VERSION = '0.60.817.0';
+
+export function assertCountedGbrainBuild(product: {
+  declared_sha: string | null;
+  version: string | null;
+  package_sha256: string | null;
+  error?: string;
+}): void {
+  if (product.error) throw new PaidArmRefusal(`installed gbrain build is unreadable: ${product.error}`);
+  if (product.declared_sha !== CONFIRMATION_GBRAIN_SHA || product.version !== CONFIRMATION_GBRAIN_VERSION || !product.package_sha256) {
+    throw new PaidArmRefusal(
+      `a counted run needs the preregistered gbrain ${CONFIRMATION_GBRAIN_VERSION} at ${CONFIRMATION_GBRAIN_SHA}; installed ${product.version ?? 'unknown'} declared at ${product.declared_sha ?? 'unknown'}`,
+    );
+  }
+}
+
+/**
+ * Every family a panel for this judge and subject could seat from voters whose provider key is set: the R131 panel and
+ * the OpenRouter backups, less the judge's family and the subject's excluded families.
+ */
+export function seatablePanelFamilies(judge: string, subject: string, env: Record<string, string | undefined> = process.env): string[] {
+  const excluded = new Set([familyOf(judge), ...(judgeCheckPanelOptions(subject).excludeFamilies ?? [])]);
+  const pool = [...R131_PANEL, ...OPENROUTER_BACKUP_PANEL].filter(m => !excluded.has(m.family));
+  return [...new Set(pool.filter(m => missingProviderKeys([m.model], env).length === 0).map(m => m.family))].sort();
+}
+
+export const JUDGE_CHECK_RECORD = 'judge-check-record.json';
+export interface JudgeCheckRecord {
+  source_report_sha256: string;
+  status: 'started' | ConfirmationJudgeCheck['status'];
+  output_dir: string;
+  at: string;
+}
+
+/**
+ * One judge check per final report, recorded beside it. A finished check (passed, failed or unavailable) is final;
+ * a started check may rerun after a stop. The unseated fallback needs a source with no record at all.
+ */
+export function assertJudgeCheckAllowed(fromDir: string, sourceSha256: string, wants: 'check' | 'unseated'): void {
+  const p = join(fromDir, JUDGE_CHECK_RECORD);
+  if (!existsSync(p)) return;
+  let rec: Partial<JudgeCheckRecord> | null = null;
+  try {
+    rec = JSON.parse(readFileSync(p, 'utf8'));
+  } catch {
+    rec = null;
+  }
+  if (!rec || rec.source_report_sha256 !== sourceSha256) {
+    throw new PaidArmRefusal(`${p} does not belong to the report in ${fromDir}`);
+  }
+  if (wants === 'unseated') {
+    throw new PaidArmRefusal(`--panel-unseated refused: ${fromDir} already records a judge check (${rec.status} in ${rec.output_dir})`);
+  }
+  if (rec.status !== 'started') {
+    throw new PaidArmRefusal(`${fromDir} already has a finished judge check (${rec.status} in ${rec.output_dir}); one check per final report`);
+  }
+}
+
+/** A judge-check run passes only when the panel check passed and the verdict it derives passes every validity gate. */
+export function judgeCheckOutcome(
+  status: ConfirmationJudgeCheck['status'],
+  verdict: Pick<ConfirmationVerdict, 'failed_gates'>,
+): { verdict: 'pass' | 'fail'; exitCode: number } {
+  const ok = status === 'passed' && verdict.failed_gates.length === 0;
+  return { verdict: ok ? 'pass' : 'fail', exitCode: ok ? 0 : SELFTEST_GATE_FAIL_EXIT_CODE };
+}
+
+export function writeJudgeCheckRecord(fromDir: string, rec: JudgeCheckRecord): void {
+  atomicWriteJson(join(fromDir, JUDGE_CHECK_RECORD), rec);
 }
 
 /** A confirmation verdict is publishable only as a final keep-or-retire call with every validity gate passed. */
@@ -3415,10 +3505,12 @@ export function computeCheckpointConfigSha256(cfg: {
   transport_mode: 'live_provider' | 'loopback_mock';
   benchmark_version?: string;
   mode?: 'confirmation';
+  gbrain_package_sha256?: string;
 }): string {
   return sha256Text(
     JSON.stringify({
       ...(cfg.mode ? { mode: cfg.mode, arm_ranker_source: ARM_RANKER_SOURCE, repeats_planned: CONFIRMATION_REPEATS } : {}),
+      ...(cfg.gbrain_package_sha256 ? { gbrain_package_sha256: cfg.gbrain_package_sha256 } : {}),
       dataset_sha256: cfg.dataset_sha256,
       subjects: cfg.subjects,
       judges_by_subject: cfg.judges_by_subject,
@@ -3478,6 +3570,8 @@ export interface RunSessionStartOptions {
   benchmarkVersion?: string;
   gbrainVersion?: string;
   gbrainPin?: string;
+  /** Confirmation only: content hash of the installed gbrain package, bound into the checkpoint identity. */
+  gbrainPackageSha256?: string;
   checkpointPath?: string;
   resume?: boolean;
   transportMode?: 'live_provider' | 'loopback_mock';
@@ -3538,6 +3632,7 @@ export async function runSessionStartBenchmark(
       transport_mode: transportMode,
       benchmark_version: opts.benchmarkVersion ?? BENCHMARK_VERSION,
       ...(confirmation ? { mode } : {}),
+      ...(confirmation && opts.gbrainPackageSha256 ? { gbrain_package_sha256: opts.gbrainPackageSha256 } : {}),
     });
     const ckpt = opts.checkpointPath
       ? loadCheckpoint(opts.checkpointPath, dataset.dataset_sha256, configSha256, Boolean(opts.resume))
@@ -3729,6 +3824,7 @@ export async function runSessionStartBenchmark(
             repeats_run: [...repeats],
             repeats_planned: CONFIRMATION_REPEATS,
             arm_ranker_source: { ...ARM_RANKER_SOURCE },
+            ...(opts.gbrainPackageSha256 ? { gbrain_package_sha256: opts.gbrainPackageSha256 } : {}),
           },
         }
       : {}),
@@ -3993,8 +4089,18 @@ const OWN_OUTPUT_FILES: ReadonlySet<string> = new Set([
   'confirmation-verdict.json',
   'summary.md',
   'checkpoints.json',
+  'judge-check-record.json',
   OUTPUT_LOCK_NAME,
 ]);
+
+/** Files only a paid mode writes: a folder holding any of them is a paid folder whatever else it holds. */
+const PAID_ONLY_OUTPUT_FILES: ReadonlySet<string> = new Set(['interim-look.json', 'confirmation-verdict.json', 'judge-check-record.json']);
+
+/** A staging file atomicWriteText leaves behind when a run dies between its write and its rename. */
+function isOwnStagingFile(name: string): boolean {
+  const m = /^(.+)\.tmp-\d+-\d+-[a-z0-9]+$/.exec(name);
+  return m !== null && OWN_OUTPUT_FILES.has(m[1]!);
+}
 
 export type OutputDirState = 'empty' | 'keyless_outputs' | 'session_start_paid' | 'foreign';
 
@@ -4005,7 +4111,9 @@ export type OutputDirState = 'empty' | 'keyless_outputs' | 'session_start_paid' 
  */
 export function classifyOutputDir(dir: string): OutputDirState {
   if (!existsSync(dir)) return 'empty';
-  const entries = readdirSync(dir).sort();
+  const entries = readdirSync(dir)
+    .sort()
+    .filter(name => !isOwnStagingFile(name));
   if (entries.some(name => !OWN_OUTPUT_FILES.has(name))) return 'foreign';
   const readJson = (name: string): Record<string, any> | null | 'bad' => {
     const p = join(dir, name);
@@ -4026,6 +4134,7 @@ export function classifyOutputDir(dir: string): OutputDirState {
   if (ckpt && ckpt.schema_version !== 'session-start-memory-checkpoint/v2') return 'foreign';
   const paid =
     ckpt !== null ||
+    entries.some(name => PAID_ONLY_OUTPUT_FILES.has(name)) ||
     receipt?.category === 'session-start-memory' ||
     (typeof receipt?.cost?.usd === 'number' && receipt.cost.usd > 0) ||
     (report !== null && report.mode !== 'keyless');
@@ -4334,6 +4443,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (opts.subjects.length !== roster.length || !roster.every(s => opts.subjects.includes(s))) {
         throw new PaidArmRefusal(`${opts.mode} runs exactly the preregistered subjects ${roster.join(', ')}`);
       }
+      if (opts.mode === 'confirmation') assertCountedGbrainBuild(product);
       attestation =
         opts.mode === 'confirmation'
           ? attestCountedRunWithJudges(CONFIRMATION_PREREGISTRATION, Object.values(judgesBySubject)).preregistration_attestation
@@ -4378,6 +4488,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ];
     }
     if (opts.mode === 'judge-check') {
+      assertJudgeCheckAllowed(opts.fromDir!, source!.sha256, opts.panelUnseated === null ? 'check' : 'unseated');
       const missing = missingProviderKeys(panelModels);
       if (opts.panelUnseated === null && missing.length > 0) {
         throw new PaidArmRefusal(
@@ -4385,14 +4496,26 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         );
       }
       if (opts.panelUnseated !== null) {
-        if (missing.length === 0) {
-          throw new PaidArmRefusal('--panel-unseated refused: every panel key is set, so the panel can be seated; run the check');
+        const seatable = source!.report.subjects.map(s => ({
+          subject: s,
+          families: seatablePanelFamilies(source!.report.judges_by_subject[s]!, s),
+        }));
+        if (missing.length === 0 || seatable.every(x => x.families.length >= 3)) {
+          throw new PaidArmRefusal(
+            `--panel-unseated refused: 3 families can still be seated (${seatable.map(x => `${x.subject}: ${x.families.join(', ')}`).join('; ')}); set ${missing.join(', ') || 'the keys'} and run the check`,
+          );
         }
         const judgeCheck: ConfirmationJudgeCheck = {
           status: 'unavailable',
           detail: `${opts.panelUnseated} (missing: ${missing.join(', ')})`,
         };
         const verdict = deriveConfirmationVerdict(source!.report, { reportSha256: source!.sha256, judgeCheck });
+        writeJudgeCheckRecord(opts.fromDir!, {
+          source_report_sha256: source!.sha256,
+          status: 'unavailable',
+          output_dir: opts.outputDir,
+          at: new Date().toISOString(),
+        });
         mkdirSync(opts.outputDir, { recursive: true });
         atomicWriteJson(join(opts.outputDir, 'report.json'), {
           schema_version: SESSION_START_REPORT_SCHEMA,
@@ -4462,9 +4585,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         });
         return res.text;
       });
+      writeJudgeCheckRecord(opts.fromDir!, { source_report_sha256: source!.sha256, status: 'started', output_dir: opts.outputDir, at: new Date().toISOString() });
       const jc = await runJudgeCheck({ report: source!.report, reportSha256: source!.sha256, dataset, voter: panel.voter });
       const stopErr = panel.stopError();
       if (stopErr) throw stopErr;
+      writeJudgeCheckRecord(opts.fromDir!, { source_report_sha256: source!.sha256, status: jc.status, output_dir: opts.outputDir, at: new Date().toISOString() });
       const verdict = deriveConfirmationVerdict(source!.report, {
         reportSha256: source!.sha256,
         judgeCheck: {
@@ -4483,7 +4608,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         benchmark_version: BENCHMARK_VERSION,
         category: 'session-start-memory',
         run_status: 'completed',
-        verdict: jc.status === 'passed' ? 'pass' : 'fail',
+        verdict: judgeCheckOutcome(jc.status, verdict).verdict,
         n_total: jc.checks.reduce((s, c) => s + c.check.items, 0),
         n_scored: jc.checks.reduce((s, c) => s + c.check.counted, 0),
         completion_rate: 1,
@@ -4497,10 +4622,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         finished_at: new Date().toISOString(),
         ...(usage ? { cost: receiptCost(usage), delivered_tokens: null } : noModelSpend('judge-check ended before paid usage')),
         ...(attestation ? { preregistration_attestation: attestation } : {}),
-        data: { judge_check_status: jc.status, decision: verdict.decision, decision_basis: verdict.decision_basis },
+        data: { judge_check_status: jc.status, decision: verdict.decision, decision_basis: verdict.decision_basis, failed_gates: verdict.failed_gates },
       });
       process.stdout.write(`session-start-memory (judge-check): status=${jc.status}, decision=${verdict.decision}\n`);
-      return jc.status === 'passed' ? 0 : SELFTEST_GATE_FAIL_EXIT_CODE;
+      return judgeCheckOutcome(jc.status, verdict).exitCode;
     }
 
     const confirmation = opts.mode === 'confirmation';
@@ -4522,7 +4647,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       transportMode,
       concurrency: opts.concurrency,
       simulateCorruptedArm: opts.simulateCorruptedArm,
-      ...(confirmation ? { repeats, confirmationPhase: opts.phase! } : {}),
+      ...(confirmation ? { repeats, confirmationPhase: opts.phase!, gbrainPackageSha256: product.package_sha256 ?? undefined } : {}),
     });
 
     const reportJsonStr = JSON.stringify(report, null, 2) + '\n';
@@ -4606,8 +4731,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         subjects: report.subjects,
         judges_by_subject: report.judges_by_subject,
         dataset_matches_committed: report.dataset_matches_committed,
+        gbrain_loaded: { version: product.version, declared_sha: product.declared_sha, package_sha256: product.package_sha256 },
       },
-      hashes: { dataset_sha256: dataset.dataset_sha256, report_sha256: reportSha256 },
+      hashes: { dataset_sha256: dataset.dataset_sha256, report_sha256: reportSha256, ...(product.package_sha256 ? { gbrain_package_sha256: product.package_sha256 } : {}) },
       started_at: startedAt,
       finished_at: new Date().toISOString(),
       ...costBlock,
