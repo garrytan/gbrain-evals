@@ -3857,7 +3857,7 @@ export type OutputDirState = 'empty' | 'keyless_outputs' | 'session_start_paid' 
  */
 export function classifyOutputDir(dir: string): OutputDirState {
   if (!existsSync(dir)) return 'empty';
-  const entries = readdirSync(dir);
+  const entries = readdirSync(dir).sort();
   if (entries.some(name => !OWN_OUTPUT_FILES.has(name))) return 'foreign';
   const readJson = (name: string): Record<string, any> | null | 'bad' => {
     const p = join(dir, name);
