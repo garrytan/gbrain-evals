@@ -61,7 +61,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
-import { ADAPTERS, callsModels, skippedRows, suiteJudges, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
+import { ADAPTERS, callsModels, skippedRows, suiteJudges, suiteReaderSettings, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
 import { DEVSET_PATH, loadDevSet, suiteDigest, type DevSet } from './devset.ts';
 import { NightlyCache } from './judge-cache.ts';
 import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun, reconcileNightRun } from './ledger.ts';
@@ -304,17 +304,24 @@ export async function main(argv: readonly string[]): Promise<number> {
   const dir = a.nightDir ?? join(a.out!, a.night, refLabel(a.ref, sha));
   if (!saved && existsSync(join(dir, 'night.json'))) throw new Error(`${dir} already holds a night; resume it with \`bun eval/runner/nightly/run.ts --resume ${dir}\`, or pass another --out or --night`);
   const plannedJudges = new Map<string, Record<string, string> | undefined>();
+  const plannedReaderSettings = new Map<string, Record<string, string> | undefined>();
   if (!a.fake) {
     for (const r of plan) {
       const expected = suiteJudges(r.suite, r.readers);
+      const expectedSettings = suiteReaderSettings(r.suite, r.readers);
       const before = saved?.suites.find(s => s.id === r.suite.id);
       if (saved) {
         if (before?.judges && expected && JSON.stringify(before.judges) !== JSON.stringify(expected)) {
           throw new Error(`--resume ${dir}: ${r.suite.id} recorded judges ${JSON.stringify(before.judges)}, but current rules select ${JSON.stringify(expected)}; start a fresh night instead of mixing judges`);
         }
+        if (JSON.stringify(before?.reader_settings ?? null) !== JSON.stringify(expectedSettings ?? null)) {
+          throw new Error(`--resume ${dir}: ${r.suite.id} recorded reader settings ${JSON.stringify(before?.reader_settings ?? null)}, but current rules select ${JSON.stringify(expectedSettings ?? null)}; start a fresh night instead of mixing reader settings`);
+        }
         plannedJudges.set(r.suite.id, before?.judges);
+        plannedReaderSettings.set(r.suite.id, before?.reader_settings);
       } else {
         plannedJudges.set(r.suite.id, expected);
+        plannedReaderSettings.set(r.suite.id, expectedSettings);
       }
     }
   }
@@ -357,8 +364,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       const gap = requirementGap(a.clone, sha, r.suite.requires?.gbrain_commit);
       const before = saved?.suites.find(s => s.id === r.suite.id);
       const judges = plannedJudges.get(r.suite.id);
-      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: 'skipped', reason: gap }
-        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, ...(judges ? { judges } : {}), items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
+      const reader_settings = plannedReaderSettings.get(r.suite.id);
+      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, ...(judges ? { judges } : {}), ...(reader_settings ? { reader_settings } : {}), items: r.items.length, status: 'skipped', reason: gap }
+        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, ...(judges ? { judges } : {}), ...(reader_settings ? { reader_settings } : {}), items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
     });
     const manifest: NightManifest = {
       schema: 'nightly-night/1', night: a.night, ref: a.ref, sha, version: gut.version, stable, tier: a.tier, fake: a.fake,

@@ -611,5 +611,23 @@ describe('a matrix night whose stable leg was skipped compares master with last 
     };
     expect(compareNights(sameJudge, next, 'previous').suites[0]?.compared).toBe(true);
   });
+
+  test('compareNights starts a new baseline only for readers whose recorded reader_settings changed, keeping other readers comparable', () => {
+    const prev = {
+      manifest: manifest([{ id: 'cat40-hard-m', readers: ['claude-opus-5-5', 'gemini-4-neon'], judges: { 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' } }], { night: '2026-12-07', sha: 'a'.repeat(40) }),
+      rows: [...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'claude-opus-5-5', cost_usd: 0.25 }), ...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'gemini-4-neon', cost_usd: 0.25 })],
+    };
+    const next = {
+      manifest: manifest([{ id: 'cat40-hard-m', readers: ['claude-opus-5-5', 'gemini-4-neon'], judges: { 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' }, reader_settings: { 'gemini-4-neon': 'output_floor=32768;compact_context=1' } }], { night: '2026-12-08', sha: 'b'.repeat(40) }),
+      rows: [...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'claude-opus-5-5', cost_usd: 0.25 }), ...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'gemini-4-neon', cost_usd: 1.0 })],
+    };
+    const cmp = compareNights(next, prev, 'previous');
+    expect(cmp.suites.find(s => s.reader === 'claude-opus-5-5')?.compared).toBe(true);
+    expect(cmp.suites.find(s => s.reader === 'gemini-4-neon')).toEqual({ suite: 'cat40-hard-m', reader: 'gemini-4-neon', compared: false, reason: 'reader settings changed (unrecorded to output_floor=32768;compact_context=1), so tonight starts a new baseline' });
+    expect(cmp.flags).toEqual([]);
+    expect(cmp.watches).toEqual([]);
+    const sameSettings = { ...next, manifest: manifest([{ id: 'cat40-hard-m', readers: ['claude-opus-5-5', 'gemini-4-neon'], judges: { 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' }, reader_settings: { 'gemini-4-neon': 'output_floor=32768;compact_context=1' } }], { night: '2026-12-09', sha: 'c'.repeat(40) }) };
+    expect(compareNights(sameSettings, next, 'previous').suites.find(s => s.reader === 'gemini-4-neon')?.compared).toBe(true);
+  });
 });
 

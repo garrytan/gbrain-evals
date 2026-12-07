@@ -17,6 +17,7 @@ import { cat40Calls, cat40Fields, namesSlug } from '../failure-causes/adapters/c
 import type { Coverage, ToolCall } from '../failure-causes/types.ts';
 import type { HardTask } from '../../generators/hard/schema.ts';
 import { loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
+import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
 import { recallAllAtK, recallAnyAtK } from '../metrics.ts';
 import { readResult } from '../refresh-barrier/agent.ts';
 import { failureClasses } from '../refresh-barrier/analyze.ts';
@@ -75,6 +76,19 @@ export function suiteJudges(suite: Pick<Suite, 'id' | 'kind'>, readers: Readonly
   if (suite.id === 'cat40-hard-m') return Object.fromEntries(real.map(r => [r, cat40JudgeFor(r)]));
   if (suite.kind === 'qa') return Object.fromEntries(real.map(r => [r, judgeFor(r)]));
   return undefined;
+}
+
+/** Per-reader harness settings recorded in night.json so compareNights starts a new baseline for readers whose output floor or compaction changed without resetting other readers. */
+export function suiteReaderSettings(suite: Pick<Suite, 'id' | 'kind'>, readers: ReadonlyArray<string | null>): Record<string, string> | undefined {
+  const entries = readers
+    .filter((r): r is string => r !== null && r !== 'fake' && r.startsWith('gemini-'))
+    .map(r => {
+      const floor = COMPAT_PROVIDERS.gemini.models[r]?.output_floor;
+      if (!floor) return null;
+      return [r, suite.id === 'cat40-hard-m' ? `output_floor=${floor};compact_context=1` : `output_floor=${floor}`] as const;
+    })
+    .filter((x): x is readonly [string, string] => x !== null);
+  return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
 const providerOf = (model: string) => model.slice(0, model.indexOf(':')) as Provider;

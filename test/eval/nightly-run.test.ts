@@ -14,7 +14,8 @@ import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import type { HardTask } from '../../eval/generators/hard/schema.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { classify, nightlyFailure } from '../../eval/runner/failure-causes/index.ts';
-import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, suiteJudges, toolErrorFromText,
+import { checkRunnerFlags } from '../../eval/runner/cat40-model-ladder.ts';
+import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, suiteJudges, suiteReaderSettings, toolErrorFromText,
   trialRows, type NightContext, type SuiteRun } from '../../eval/runner/nightly/adapters.ts';
 import { canonicalDigest, loadDevSet } from '../../eval/runner/nightly/devset.ts';
 import { NightlyCache } from '../../eval/runner/nightly/judge-cache.ts';
@@ -162,6 +163,11 @@ describe('adapter commands', () => {
     expect(groups[0]!.cmd).not.toContain('--compact-context');
     expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.2-astra');
     expect(groups[1]!.cmd).toContain('--compact-context');
+    expect(() => checkRunnerFlags(groups[1]!.cmd.slice(groups[1]!.cmd.indexOf('--dev-set')))).not.toThrow();
+    expect(() => checkRunnerFlags(groups[0]!.cmd.slice(groups[0]!.cmd.indexOf('--dev-set')))).not.toThrow();
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5'])).toBeUndefined();
     expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
     const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
     expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');
