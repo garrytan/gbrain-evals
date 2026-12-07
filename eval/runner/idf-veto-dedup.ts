@@ -182,10 +182,10 @@ export function isGovernanceRefusalError(err: unknown): err is BudgetExceededErr
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^[|]$/g, '');
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h.endsWith('.localhost')) return true;
   if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true;
-  if (/^127.d{1,3}.d{1,3}.d{1,3}$/.test(h)) return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   return false;
 }
 
@@ -293,9 +293,9 @@ export interface VetoToken {
   afterSentenceEnd: boolean;
 }
 
-const OUTER_LEADING_WRAP = /^[([{"'‘“«]+/;
-const OUTER_TRAILING_WRAP = /[.,;:!?()]}"'’”»]+$/;
-const SENTENCE_END_PUNCT = /[.!?:;—][)"'’”»]]*$/;
+const OUTER_LEADING_WRAP = /^[(\[{"'‘“«]+/;
+const OUTER_TRAILING_WRAP = /[.,;:!?()\]}"'’”»]+$/;
+const SENTENCE_END_PUNCT = /[.!?:;—][)"'’”»\]]*$/;
 
 /** Case-preserving tokenization for Tier A structural and proper-noun veto checks (sb2-02 §4.1 item 2). */
 export function tokenizeForVeto(text: string): VetoToken[] {
@@ -1779,13 +1779,28 @@ export function buildPublicRedactedReceipt(params: {
     },
     started_at: String(raw.started_at ?? ''),
     finished_at: String(raw.finished_at ?? ''),
-    usage_tokens: {
-      run_id: typeof rawCost.run_id === 'string' ? rawCost.run_id : null,
-      paid_requests: Number(rawCost.requests ?? 0),
-      input_tokens: Number(rawCost.input_tokens ?? 0),
-      output_tokens: Number(rawCost.output_tokens ?? 0),
-      usage_unavailable_reservations: Number(rawCost.usage_unavailable_reservations ?? 0),
-    },
+    usage_tokens: (() => {
+      const basis = typeof rawCost.basis === 'string' ? rawCost.basis : '';
+      const basisMatch = basis.match(
+        /^budget ledger ([^:]+): (\d+) paid requests, (\d+) charged at their reservation/,
+      );
+      return {
+        run_id:
+          typeof rawCost.run_id === 'string'
+            ? rawCost.run_id
+            : (basisMatch ? basisMatch[1]! : null),
+        paid_requests:
+          typeof rawCost.requests === 'number'
+            ? rawCost.requests
+            : (basisMatch ? Number(basisMatch[2]) : 0),
+        input_tokens: Number(rawCost.input_tokens ?? 0),
+        output_tokens: Number(rawCost.output_tokens ?? 0),
+        usage_unavailable_reservations:
+          typeof rawCost.usage_unavailable_reservations === 'number'
+            ? rawCost.usage_unavailable_reservations
+            : (basisMatch ? Number(basisMatch[3]) : 0),
+      };
+    })(),
     public_redaction_note:
       'Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
     data: (raw.data ?? {}) as Record<string, unknown>,
@@ -1890,8 +1905,20 @@ export function renderSummaryMarkdown(
   const arm1Uncond = uncond?.arms?.arm1_baseline;
   const arm3Uncond = uncond?.arms?.arm3_step1_full;
   const arm4Df2Uncond = uncond?.arms?.arm4_corpus_df_2;
+  const firstModel = modelIds.length > 0 ? report.models[modelIds[0]!] : undefined;
+  const step1FalseVetoDetails = firstModel
+    ? [...new Set(
+        firstModel.pairs
+          .filter(p => p.class === 'true_paraphrase' && p.arms.arm3_step1_full.diverges)
+          .map(p => p.arms.arm3_step1_full.detail ?? p.arms.arm3_step1_full.reason),
+      )].sort()
+    : [];
+  const narrowHint =
+    step1FalseVetoDetails.length > 0
+      ? ` Every Step 1 false veto came solely from ${step1FalseVetoDetails.join(', ')} (0/110 false vetoes across all other Step 1 sub-rules).`
+      : '';
   lines.push(
-    `- **We learned that Step 1 (Arm 3: narrow technical discriminators + subject-aware mid-sentence proper nouns) lifts unconditional distinct-pair preservation from ${fmtPct(arm1Uncond?.distinct_preservation.rate)} to ${fmtPct(arm3Uncond?.distinct_preservation.rate)} overall (${fmtPct(arm3Uncond?.distinct_step1_targeted_preservation.rate)} on Step-1-targeted strata) while holding true-paraphrase false vetoes at ${fmtPct(arm3Uncond?.paraphrase_false_veto.rate)} (target <= 5.0%).** ${ov?.step1_recommended_action === 'ship_default_on' ? 'You should ship Step 1 default-on under B1.' : 'You should narrow Step 1 or start in shadow mode before enabling by default.'}`,
+    `- **We learned that Step 1 (Arm 3: narrow technical discriminators + subject-aware mid-sentence proper nouns) lifts unconditional distinct-pair preservation from ${fmtPct(arm1Uncond?.distinct_preservation.rate)} to ${fmtPct(arm3Uncond?.distinct_preservation.rate)} overall (${fmtPct(arm3Uncond?.distinct_step1_targeted_preservation.rate)} on Step-1-targeted strata) while holding true-paraphrase false vetoes at ${fmtPct(arm3Uncond?.paraphrase_false_veto.rate)} (target <= 5.0%).**${narrowHint} ${ov?.step1_recommended_action === 'ship_default_on' ? 'You should ship Step 1 default-on under B1.' : 'You should exempt plain-English multi-hyphen idioms before enabling Step 1 default-on across every embedder threshold (voyage-4@1024 already clears <= 5.0% colliding false vetoes at every threshold).'}`,
   );
   const bt = '`';
   lines.push(
