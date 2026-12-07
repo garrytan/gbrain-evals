@@ -61,6 +61,8 @@ import {
   verifyFrozenExpansionReplay,
   verifyKnobsHashIsolation,
   type ExecutionArmId,
+  type MaxRrfAbReport,
+  type MaxRrfAbReportV1,
   type PerQuestionArmRow,
 } from '../../eval/runner/max-rrf-ab.ts';
 import { BudgetRun, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -1373,20 +1375,47 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).not.toMatch(/everos/i);
 
     const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
-    const frozenReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    const frozenReport: MaxRrfAbReportV1 = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
     expect(frozenReport.schema_version).toBe('max-rrf-ab-report/v1');
+    // Typed v1 report with legacy f1_everos_anti_reranker passes to renderSummaryMarkdown with zero casts
+    const typedLegacy: MaxRrfAbReport = {
+      ...frozenReport,
+      schema_version: 'max-rrf-ab-report/v1',
+      counted_decisions: {
+        e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
+        f1_everos_anti_reranker: frozenReport.counted_decisions!.f1_everos_anti_reranker,
+      },
+    };
     // Re-rendering the frozen v1 report recomputes clean F1 wording from contrasts without echoing legacy EverOS text
-    const legacyMd = renderSummaryMarkdown(frozenReport, 'legacy123');
+    const legacyMd = renderSummaryMarkdown(typedLegacy, 'legacy123');
     expect(legacyMd).toContain('F1 (Cross-encoder reranker ablation');
     expect(legacyMd).not.toMatch(/everos/i);
     expect(legacyMd).not.toMatch(/anti-reranker/i);
+
+    // Legacy v1 drift guard fails closed if a stored legacy F1 recommendation disagrees with the recomputed recommendation
+    const driftedLegacy: MaxRrfAbReportV1 = {
+      ...frozenReport,
+      schema_version: 'max-rrf-ab-report/v1',
+      counted_decisions: {
+        e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
+        f1_everos_anti_reranker: {
+          ...frozenReport.counted_decisions!.f1_everos_anti_reranker!,
+          recommendation: 'DROP_DEFAULT_OFF',
+        },
+      },
+    };
+    expect(() => renderSummaryMarkdown(driftedLegacy, 'drifted123')).toThrow(/Legacy F1 recommendation drift/);
 
     // Freshly recomputed counted decisions and summary contain zero EverOS wording
     const freshDecisions = computeCountedDecisions({
       contrasts_by_corpus: frozenReport.contrasts_by_corpus,
       contrasts_overall: frozenReport.contrasts_overall,
     });
-    const freshReport = { ...frozenReport, schema_version: MAX_RRF_AB_REPORT_SCHEMA, counted_decisions: freshDecisions };
+    const freshReport: MaxRrfAbReport = {
+      ...frozenReport,
+      schema_version: MAX_RRF_AB_REPORT_SCHEMA,
+      counted_decisions: freshDecisions,
+    };
     const freshMd = renderSummaryMarkdown(freshReport, 'fresh123');
     expect(freshMd).toContain('F1 (Cross-encoder reranker ablation');
     expect(freshMd).toContain('LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)');

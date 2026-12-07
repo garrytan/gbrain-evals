@@ -3150,8 +3150,7 @@ export function computeAaNoiseFloor(
 
 // ─── Report & Public Summary Rendering (R79 + R112 Compliant) ────────
 
-export interface MaxRrfAbReport {
-  schema_version: typeof MAX_RRF_AB_REPORT_SCHEMA | typeof MAX_RRF_AB_LEGACY_REPORT_SCHEMA;
+interface MaxRrfAbReportBase {
   mode: 'keyless' | 'stage0-smoke' | 'full';
   uncounted_stage0_smoke: boolean;
   publishable: boolean;
@@ -3208,7 +3207,6 @@ export interface MaxRrfAbReport {
   contrasts_overall: Record<ContrastId, FullContrastSummary>;
   contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
   contrasts_by_stratum?: Record<string, Record<ContrastId, FullContrastSummary>>;
-  counted_decisions?: CountedDecisionSummary;
   rows_archive?: {
     path: string;
     count: number;
@@ -3217,6 +3215,24 @@ export interface MaxRrfAbReport {
   };
   rows: PerQuestionArmRow[];
 }
+
+export interface LegacyCountedDecisionSummary {
+  e1_subquery_fusion_max_rrf: CountedDecisionSummary['e1_subquery_fusion_max_rrf'];
+  f1_reranker_ablation?: F1RerankerAblationDecision;
+  [legacyF1Key: `f1_${string}`]: F1RerankerAblationDecision | undefined;
+}
+
+export interface MaxRrfAbReportV2 extends MaxRrfAbReportBase {
+  schema_version: typeof MAX_RRF_AB_REPORT_SCHEMA;
+  counted_decisions?: CountedDecisionSummary;
+}
+
+export interface MaxRrfAbReportV1 extends MaxRrfAbReportBase {
+  schema_version: typeof MAX_RRF_AB_LEGACY_REPORT_SCHEMA;
+  counted_decisions?: LegacyCountedDecisionSummary;
+}
+
+export type MaxRrfAbReport = MaxRrfAbReportV2 | MaxRrfAbReportV1;
 
 export interface CountedDecisionEntry {
   question: string;
@@ -3503,12 +3519,25 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
           ? '## Overall 4-Arm Retrieval Summary'
           : '## Overall 4-Arm Retrieval Summary (Non-Publishable Diagnostic)';
   const decisions = isPublishableFull ? report.counted_decisions : undefined;
-  const f1Decision: F1RerankerAblationDecision | undefined = decisions
-    ? (decisions.f1_reranker_ablation ?? computeCountedDecisions({
-        contrasts_by_corpus: report.contrasts_by_corpus,
-        contrasts_overall: report.contrasts_overall,
-      }).f1_reranker_ablation)
-    : undefined;
+  const f1Decision: F1RerankerAblationDecision | undefined = (() => {
+    if (!decisions) return undefined;
+    if (decisions.f1_reranker_ablation) return decisions.f1_reranker_ablation;
+    const recomputed = computeCountedDecisions({
+      contrasts_by_corpus: report.contrasts_by_corpus,
+      contrasts_overall: report.contrasts_overall,
+    }).f1_reranker_ablation;
+    for (const [key, entry] of Object.entries(decisions)) {
+      if (key.startsWith('f1_') && entry !== null && typeof entry === 'object' && 'recommendation' in entry) {
+        const storedRec = (entry as { recommendation?: unknown }).recommendation;
+        if (storedRec !== recomputed.recommendation) {
+          throw new Error(
+            `Legacy F1 recommendation drift for ${key}: stored ${String(storedRec)} !== recomputed ${recomputed.recommendation}`,
+          );
+        }
+      }
+    }
+    return recomputed;
+  })();
 
   const takeawayLines: string[] = isPublishableFull && decisions
     ? [

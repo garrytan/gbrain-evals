@@ -1725,7 +1725,9 @@ export function renderSummaryMarkdown(
     .sort((a, b) => b.disclaimerFailures - a.disclaimerFailures)[0];
   if (topDiscl) {
     const orderedModels = [topDiscl, ...modelFailStats.filter(m => m.row.model !== topDiscl.row.model)];
-    const allZeroUnqualified = modelFailStats.every(m => m.unqualifiedMatchTrials === 0 && m.errorTrials === 0);
+    const allZeroUnqualified = modelFailStats.every(
+      m => m.row.trials_scored > 0 && m.unqualifiedMatchTrials === 0 && m.errorTrials === 0,
+    );
     const heading = allZeroUnqualified
       ? '**Factual grounding vs. strict substring gate (not a hallucination gap):**'
       : '**Factual grounding vs. strict substring gate:**';
@@ -1734,6 +1736,24 @@ export function renderSummaryMarkdown(
     const disclVerb = disclFullyExplained
       ? 'were explicit denials naming a superseded or unrelated distractor ("not X")'
       : 'triggered strict Gate 2 via explicit denials naming a superseded or unrelated distractor ("not X")';
+    const otherNonUncitedFailCount =
+      topDiscl.strictFailures - topDiscl.disclaimerFailures - topDiscl.uncitedOnlyFailures;
+    const fallbackCiteParts: string[] = [];
+    if (topDiscl.disclaimerAndUncitedOverlap > 0) {
+      fallbackCiteParts.push(
+        `${topDiscl.disclaimerAndUncitedOverlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation`,
+      );
+    }
+    if (topDiscl.uncitedOnlyFailures > 0) {
+      fallbackCiteParts.push(
+        `${topDiscl.uncitedOnlyFailures} ${topDiscl.uncitedOnlyFailures === 1 ? 'other failed' : 'others failed'} only on missing inline \`[K]\` citations`,
+      );
+    }
+    if (otherNonUncitedFailCount > 0) {
+      fallbackCiteParts.push(
+        `${otherNonUncitedFailCount} other scored ${otherNonUncitedFailCount === 1 ? 'failure was' : 'failures were'} on other gates`,
+      );
+    }
     const citeNote =
       topDiscl.disclaimerAndUncitedOverlap > 0
       && topDiscl.uncitedOnlyFailures > 0
@@ -1750,7 +1770,9 @@ export function renderSummaryMarkdown(
             && topDiscl.disclaimerFailures === topDiscl.strictFailures
             && disclFullyExplained
             ? ` (${topDiscl.disclaimerAndUncitedOverlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation)`
-            : '';
+            : fallbackCiteParts.length > 0
+              ? ` (${fallbackCiteParts.join('; ')})`
+              : '';
     const errNote = (n: number) => (n > 0 ? ` (${n} unscored provider ${n === 1 ? 'error' : 'errors'} excluded)` : '');
     const fmtUnqualTrials = (n: number) =>
       n === 0
@@ -1759,6 +1781,11 @@ export function renderSummaryMarkdown(
     const otherParts = orderedModels
       .slice(1)
       .map(m => {
+        if (m.row.trials_scored === 0) {
+          return m.errorTrials > 0
+            ? `\`${m.row.model}\` not scored (${m.errorTrials} unscored provider ${m.errorTrials === 1 ? 'error' : 'errors'})`
+            : `\`${m.row.model}\` not scored`;
+        }
         const extra =
           m.unqualifiedMatchTrials === 0 && m.disclaimerOnlyFailures > 0 && m.strictFailures > 0
             ? `, also **0** trials containing an unqualified forbidden-claim match with ${m.disclaimerOnlyFailures} of ${m.strictFailures} scored strict-gate failures disclaimer-only${errNote(m.errorTrials)}`

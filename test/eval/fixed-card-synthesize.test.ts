@@ -770,6 +770,7 @@ describe('committed live baseline report recount & R79 verification', () => {
     mutatedG3.trials[neonDisclIdx].score.gate3_strict_citations = false;
     const mutatedG3First = firstTakeawayOf(renderSummaryMarkdown(mutatedG3, reportSha));
     expect(mutatedG3First).not.toContain('failed only on missing inline');
+    expect(mutatedG3First).toContain('1 of those 91 also missed an inline `[K]` citation; 1 other scored failure was on other gates');
     expect(mutatedG3First).toContain('2 of 3 scored strict-gate failures disclaimer-only');
 
     // Astra #6: unscored provider errors are excluded from scored strict-gate failure counts and reported separately
@@ -781,6 +782,24 @@ describe('committed live baseline report recount & R79 verification', () => {
     const mutatedErrFirst = firstTakeawayOf(renderSummaryMarkdown(mutatedErr, reportSha));
     expect(mutatedErrFirst).toContain('**91 of `anthropic:claude-opus-5-5`\'s 91 scored strict-gate failures** (1 unscored provider error excluded)');
     expect(mutatedErrFirst).not.toContain('not a hallucination gap');
+
+    // Astra Pass-2 #2.1: if every trial for a comparison model errors out (trials_scored === 0), render "not scored" instead of 0.0%
+    const mutatedAllErr = JSON.parse(reportText);
+    for (const t of mutatedAllErr.trials) {
+      if (t.model === 'gemini:gemini-4-neon') t.error = 'simulated provider outage';
+    }
+    mutatedAllErr.model_summaries['gemini:gemini-4-neon'] = {
+      ...mutatedAllErr.model_summaries['gemini:gemini-4-neon'],
+      trials_scored: 0,
+      error_trials: 135,
+      factual_grounding_pass_rate: 0,
+      strict_pass_rate: 0,
+      gate2_zero_hallucination_rate: 0,
+    };
+    const mutatedAllErrFirst = firstTakeawayOf(renderSummaryMarkdown(mutatedAllErr, reportSha));
+    expect(mutatedAllErrFirst).toContain('`gemini:gemini-4-neon` not scored (135 unscored provider errors)');
+    expect(mutatedAllErrFirst).not.toContain('0.0%');
+    expect(mutatedAllErrFirst).not.toContain('not a hallucination gap');
 
     // R79 public hygiene on receipt-public.json
     expect(pubReceipt.cost).toBeUndefined();
