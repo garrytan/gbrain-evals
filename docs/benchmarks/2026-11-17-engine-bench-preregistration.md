@@ -277,3 +277,39 @@ Committed before any counted run. This is the build amendment that Build and dat
 6. **The gate-suite stage.** On one Ubicloud `standard-16` VM, the budget run is opened first with `bun eval/runner/budget-ledger.ts open --runner engine-bench-gate-suites-v0.60.777.0 --budget-usd 1`. The ledger names the run with an id of its own, which the next command takes: `bun eval/runner/engine-bench/gate-suites.ts run --gbrain <checkout>@d8eb35769120cf0b60704478aaef96a412ee0009 --engines pglite,postgres,rust --paid --budget-run-id <that id> --budget-usd 1 --embed-cache-dir <VM work dir>/embed-cache`, then `bun eval/runner/engine-bench/gate-suites.ts emit --out <dir> --counted`. Every paid suite joins that one run, so the `--budget-usd` cap above covers them together. The run is closed with `bun eval/runner/budget-ledger.ts close --budget-run-id <that id>`, and the results record its id. The cache directory is `<VM work dir>/embed-cache`.
 7. **Stage 3 inputs.** LongMemEval-S `longmemeval_s_cleaned.json`, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442` (the published digest). The embedding cache for `voyage-4` at 1,024 dimensions is the file filled on 2026-11-17, SHA-256 `eab25806e25e3fba97996309a8b2d3fd6353a9c1bd4db136957a7be639582be2`, as recorded in [lme-recall/cache.sha256](2026-11-17-engine-bench/lme-recall/cache.sha256). It runs on 4 workers (`--total-workers 4`), each on its own `standard-16` VM. The runner checks only that the cache exists, so each worker's VM checks the cache file's SHA-256 against this value before the worker starts and before any resume, and writes the result to the worker's log. A worker whose cache differs does not run. The aggregate takes only shards whose logs record this digest.
 8. **N14 on Rust stays reported-only.** GBEV-3 decided on 2026-11-23 that N14's keyword-recall floor and gap would gate the Rust verdict only if a keyless dry run showed Rust's `getChunkPage` and `getChunks` returning the same chunks as PGLite's on the N14 page, before and after an append. On this build that check cannot run: Rust stores no N14 page (the native arm's first `put_page` is refused with `persistence_journal`, as in item 2). So N14 recall on Rust is reported and does not gate, as item 6 of the 2026-11-20 amendment has it. An arm that stored nothing still fails (`roundtrip.not_stored`).
+
+### 2026-12-07: absolute score floors for E1 to E3, on Rust, PGLite and Postgres alike
+
+Committed before the next counted E1 to E3 wave. The relative parity rules in this file, the D24 rule for the LongMemEval-S arms included, are unchanged, and so is every other threshold. The v0.60.777.0 wave's files under `eval/results/engine-bench/eval-gates/v0.60.777.0/` and `docs/benchmarks/2026-11-27-engine-bench/` are not rebuilt; the next counted wave is the first one the floors apply to.
+
+1. **Why.** A gate that only compares Rust with the TypeScript engines reads as green when all three fail the same way, for example all three at 0.00 on a retrieval arm, or a suite that ran 0 of 0 cases. Garry Tan approved the table below on 2026-12-07 ("Do it", taking A1, the table as proposed, and B1, the floors apply to every engine). Each floor sits a few points under the PGLite and Postgres values of the v0.60.777.0 wave, where the two TypeScript engines tied on every suite.
+2. **Who the floors apply to.** Every floor applies to Rust, to PGLite and to Postgres, on every row it covers. A row passes only when its relative rule passes and every engine meets every floor on it. So a regression in gbrain's shared TypeScript code fails the counted wave even when Rust matches it. A floor on a gating row that an engine misses, or a measurement it lacks, fails the row and its gate; a row with no measurement stays not run, which no gate counts as a pass.
+3. **The table.**
+
+| Gate | Row | Floor on every engine |
+|---|---|---|
+| E1 | LongMemEval-S keyword arm (N = 470) | `recall_all@5` at least 0.78 |
+| E1 | LongMemEval-S vector arm | `recall_all@5` at least 0.88 |
+| E1 | LongMemEval-S hybrid arm | `recall_all@5` at least 0.87 |
+| E1 | Cat 13b (N = 30) | `top1` at least 0.85 |
+| E1 | Cat 10 | `ops_attempted` at least 133, and `ops_succeeded` equal to `ops_attempted` |
+| E1 | Cat 12 | `passed` equal to `total`, `total` at least 24, and `operations_missing` 0 |
+| E1 | Cat 13 nDCG@5 | at least 0.50, reported only: Cat 13 stays non-gating (plan D24) |
+| E1 | Cat 7 | none: reported, non-gating |
+| E2 | BrainBench Cats 1-2 | `r5` at least 0.90, `p5` at least 0.30, and `questions` at least 145 |
+| E2 | BrainBench Cat 3 | `r5_documented` at least 0.95 and `p5_documented` at least 0.18; undocumented aliases stay relative-only |
+| E2 | BrainBench type-accuracy | `type_accuracy` at least 0.70 and `strict_f1` at least 0.22; no floor above 0 on `attended` or `mentions`, both 0.00 at baseline |
+| E2 | BrainBench Cat 4 | `passed` equal to `total`, and `total` at least 114 |
+| E2 | BrainBench Cat 24 | `passed` equal to `total`, and `total` at least 7 |
+| E2 | memory-verb conformance | `passed` equal to `total`, and `total` at least 24 |
+| E2 | BrainBench Cats 1-2, the row beside it | none: reported, non-gating |
+| E3 | Cat 19 | `brain_score` at least 80 and `gates_passed` at least 5 |
+| E3 | Cat 27 | `ndcg10_points` at least 48.0, `top1_hits` at least 1, `probes_scored` at least 4, and `errors` 0 |
+| E3 | Cat 23 | `redirects_correct` at least 6, `refusals_correct` at least 3, and `resolver_errors` 0 |
+| E3 | Cat 22 | `leaks` 0 and `controls_detect_leak` equal to 1 |
+
+4. **The file.** The table is [eval/runner/engine-bench/absolute-floors.2026-12-07.json](../../eval/runner/engine-bench/absolute-floors.2026-12-07.json), schema `engine-bench.absolute-floors/1`. Its canonical digest, the SHA-256 that `canonicalFloorTableSha256` in `eval/runner/engine-bench/absolute-floors.ts` computes and that an eval-gates file records as `absolute_floors.table_sha256`, is:
+
+absolute-floors table_sha256: `9f15966e534b48f56c04d0da91e4004b4aec49f36c28f7fb40868e712175a6a0`
+
+5. **How the FINAL file applies it.** The eval-gates file for the next counted wave is built with `--floors eval/runner/engine-bench/absolute-floors.2026-12-07.json`. The emitter writes a FINAL file with floors only when every preregistration the wave's counted receipts attest, read at the commit they attest and found on origin, names the table's digest in the line above. A table this file does not name, or a wave whose receipts attest a version of this file from before this amendment, gets no FINAL file with floors. A FINAL file for a wave that attests this amendment must apply the table: the emitter refuses to write one without `--floors`. The file records the floors, every breach, and the preregistration commit that names the digest. A change to any floor is a new table with a new digest, named in a new dated amendment.

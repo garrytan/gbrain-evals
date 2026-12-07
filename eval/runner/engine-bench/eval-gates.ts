@@ -23,6 +23,11 @@
  * anywhere under eval/results, because provisional files never go on main. `rust_addon_sha256` is the digest the
  * receipts recorded for the addon bytes they loaded, the CI artifact as downloaded.
  *
+ * --floors applies an absolute floor table (absolute-floors.ts) to Rust and both TypeScript engines. A FINAL file
+ * applies it only when every preregistration the counted receipts attest, read at the commit they attest and found on
+ * origin, names the table's canonical digest as absolute-floors table_sha256: `<hex>`; any other table fails closed.
+ * A FINAL file whose attested preregistration names a table must pass that table with --floors.
+ *
  *   bun eval/runner/engine-bench/eval-gates.ts [--out <eval-gates.json>] [--provisional]
  *     [--answers <lme-recall receipt or aggregate>] [--speed <speed receipt>] [--correctness <receipt>]
  *     [--surface-parity <receipt>] [--suite <gate-suite file>]... [--receipt <other receipt>]...
@@ -46,9 +51,11 @@ import {
 import { writeScrubbedJson } from '../receipt.ts';
 import {
   activeAbsoluteFloorsReport,
+  canonicalFloorTableSha256,
   evaluateAbsoluteFloors,
   inactiveAbsoluteFloorsReport,
   parseAbsoluteFloorTable,
+  preregisteredFloorDigests,
   validateAbsoluteFloorTable,
   type AbsoluteFloorTable,
   type AbsoluteFloorsReport,
@@ -61,9 +68,11 @@ export {
   ABSOLUTE_FLOORS_SCHEMA_VERSION,
   FLOOR_ENGINES,
   activeAbsoluteFloorsReport,
+  canonicalFloorTableSha256,
   evaluateAbsoluteFloors,
   inactiveAbsoluteFloorsReport,
   parseAbsoluteFloorTable,
+  preregisteredFloorDigests,
   validateAbsoluteFloorTable,
   type AbsoluteFloorBreach,
   type AbsoluteFloorRule,
@@ -794,6 +803,67 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
   };
 }
 
+interface AttestedPreregistration { preregistration: string; preregistration_commit: string | null }
+
+function attestedPreregistrations(inputs: EvalGatesInput[]): AttestedPreregistration[] {
+  const seen = new Map<string, AttestedPreregistration>();
+  for (const i of inputs) {
+    if (i.role === 'receipt' || !isPlainRecord(i.json)) continue;
+    const att = (i.json as Record<string, unknown>).preregistration_attestation;
+    for (const a of Array.isArray(att) ? att : att ? [att] : []) {
+      if (!isPlainRecord(a) || typeof a.preregistration !== 'string' || a.preregistration.trim() === '') continue;
+      const commit = typeof a.preregistration_commit === 'string' ? a.preregistration_commit.trim() : null;
+      const entry = { preregistration: a.preregistration.trim(), preregistration_commit: commit };
+      seen.set(`${entry.preregistration}\0${commit ?? ''}`, entry);
+    }
+  }
+  return [...seen.values()];
+}
+
+/** The preregistration's text at the commit a receipt attested, required to be a full commit on origin. */
+function readAttestedPreregistration(cwd: string, a: AttestedPreregistration): string {
+  const label = `${a.preregistration} at ${a.preregistration_commit ?? 'no commit'}`;
+  if (!a.preregistration_commit || !/^[0-9a-f]{40}$/.test(a.preregistration_commit)) {
+    throw new Error(`${label}: the attestation names no full preregistration commit`);
+  }
+  const shown = spawnSync('git', ['show', `${a.preregistration_commit}:${a.preregistration}`], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (shown.status !== 0) throw new Error(`${label}: git cannot read the attested preregistration`);
+  const remotes = spawnSync('git', ['branch', '-r', '--contains', a.preregistration_commit], { cwd, encoding: 'utf8' });
+  if (remotes.status !== 0 || !remotes.stdout.split('\n').some(line => line.trim().startsWith('origin/'))) {
+    throw new Error(`${label}: the attested preregistration commit is not on origin`);
+  }
+  return shown.stdout;
+}
+
+/** A FINAL file applies a floor table only when every attested preregistration names its digest. */
+function bindFloorsToPreregistration(inputs: EvalGatesInput[], tableSha256: string, cwd: string): Array<{ preregistration: string; preregistration_commit: string }> {
+  const attested = attestedPreregistrations(inputs);
+  if (attested.length === 0) {
+    throw new Error('no counted receipt attests a preregistration that names this absolute floor table, so a FINAL file cannot apply them; failing closed');
+  }
+  return attested.map(a => {
+    let text: string;
+    try {
+      text = readAttestedPreregistration(cwd, a);
+    } catch (e) {
+      throw new Error(`${(e as Error).message}, so a FINAL file cannot apply absolute floors; failing closed`);
+    }
+    if (!preregisteredFloorDigests(text).includes(tableSha256)) {
+      throw new Error(`${a.preregistration} at ${a.preregistration_commit} does not name absolute floor table ${tableSha256}, so a FINAL file cannot apply them; failing closed`);
+    }
+    return { preregistration: a.preregistration, preregistration_commit: a.preregistration_commit! };
+  });
+}
+
+/** Floor-table digests that the attested preregistrations name at their attested commits; one git cannot read names none. */
+function floorDigestsNamedByAttested(inputs: EvalGatesInput[], cwd: string): string[] {
+  return [...new Set(attestedPreregistrations(inputs).flatMap(a => {
+    if (!a.preregistration_commit) return [];
+    const shown = spawnSync('git', ['show', `${a.preregistration_commit}:${a.preregistration}`], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return shown.status === 0 ? preregisteredFloorDigests(shown.stdout) : [];
+  }))];
+}
+
 export function buildEvalGates(inputs: EvalGatesInput[], o: BuildEvalGatesOptions) {
   const suites = readSuites(inputs.filter(i => i.role === 'suite'));
   const unbuilt = inputs.filter(i => i.role === 'suite' && !i.json.gbrain);
@@ -843,17 +913,24 @@ export function buildEvalGates(inputs: EvalGatesInput[], o: BuildEvalGatesOption
   const baseGates = evalGates(answers, suites);
   let gates = baseGates;
   let absolute_floors: AbsoluteFloorsReport = inactiveAbsoluteFloorsReport();
+  const cwd = o.repoRoot ?? REPO_ROOT;
   if (o.floors) {
-    if (!o.provisional) throw new Error('absolute floors are not yet bound to a preregistration, so a FINAL file cannot apply them; pass --provisional');
     const validated = validateAbsoluteFloorTable(o.floors);
+    const preregisteredIn = o.provisional ? null : bindFloorsToPreregistration(inputs, canonicalFloorTableSha256(validated), cwd);
     const evaluated = evaluateAbsoluteFloors(baseGates, answers, validated);
     gates = evaluated.gates;
-    absolute_floors = activeAbsoluteFloorsReport(
+    const report = activeAbsoluteFloorsReport(
       validated,
       o.floorsSource ?? 'inline',
       evaluated.breaches,
       o.floorsSourceSha256 ?? null,
     );
+    absolute_floors = preregisteredIn && report.active ? { ...report, preregistered_in: preregisteredIn } : report;
+  } else if (!o.provisional) {
+    const named = floorDigestsNamedByAttested(inputs, cwd);
+    if (named.length > 0) {
+      throw new Error(`the attested preregistration names absolute floor table(s) [${named.join(', ')}]; a FINAL file for this wave must apply them with --floors; failing closed`);
+    }
   }
   return {
     schema_version: EVAL_GATES_SCHEMA_VERSION,

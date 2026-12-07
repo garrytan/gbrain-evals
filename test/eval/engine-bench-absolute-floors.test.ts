@@ -6,10 +6,12 @@ import { join } from 'node:path';
 import {
   ABSOLUTE_FLOORS_SCHEMA_VERSION,
   buildEvalGates,
+  canonicalFloorTableSha256,
   evalGates,
   evaluateAbsoluteFloors,
   main,
   parseAbsoluteFloorTable,
+  preregisteredFloorDigests,
   readSuites,
   type AbsoluteFloorTable,
   type EvalGatesInput,
@@ -1038,5 +1040,120 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
       ].join('\n') + '\n',
     );
     expect(() => aggregateLmeRows([badShard])).toThrow(/unexpected LLM judge_model_check/);
+  });
+});
+
+describe('the approved 2026-12-07 floor table and its binding to the preregistration on FINAL files', () => {
+  const TABLE_PATH = 'eval/runner/engine-bench/absolute-floors.2026-12-07.json';
+  const PREREG_PATH = 'docs/benchmarks/2026-11-17-engine-bench-preregistration.md';
+  const approved = parseAbsoluteFloorTable(JSON.parse(readFileSync(TABLE_PATH, 'utf8')));
+  const approvedSha = canonicalFloorTableSha256(approved);
+  const passingAnswers = makeAnswersWithRecall({
+    pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+  });
+
+  test('the preregistration names exactly the committed table, which holds the approved floors on every engine', () => {
+    expect(preregisteredFloorDigests(readFileSync(PREREG_PATH, 'utf8'))).toEqual([approvedSha]);
+    const byRow = Object.fromEntries(approved.rules.map(r => [r.row, r]));
+    expect(Object.keys(byRow).sort()).toEqual([
+      'brainbench/cat24', 'brainbench/cat3', 'brainbench/cat4', 'brainbench/cats-1-2', 'brainbench/type-accuracy',
+      'cat10', 'cat12', 'cat13/ndcg5', 'cat13b/top1', 'cat19', 'cat22', 'cat23', 'cat27',
+      'lme-s/hybrid', 'lme-s/keyword', 'lme-s/vector', 'memory-verb-conformance',
+    ]);
+    expect(approved.rules.every(r => r.engines === undefined)).toBe(true);
+    expect(approved.rules.filter(r => r.advisory).map(r => r.row)).toEqual(['cat13/ndcg5']);
+    expect(byRow['lme-s/keyword']!.metrics).toEqual({ recall_all_at_5: { min: 0.78 } });
+    expect(byRow['lme-s/vector']!.metrics).toEqual({ recall_all_at_5: { min: 0.88 } });
+    expect(byRow['lme-s/hybrid']!.metrics).toEqual({ recall_all_at_5: { min: 0.87 } });
+    expect(byRow['cat13b/top1']!.metrics).toEqual({ top1: { min: 0.85 } });
+    expect(byRow['cat10']!.metrics).toEqual({ ops_attempted: { minDenominator: 133 }, ops_succeeded: { equalsMetric: 'ops_attempted' } });
+    expect(byRow['cat12']!.metrics).toEqual({ passed: { equalsMetric: 'total' }, total: { minDenominator: 24 }, operations_missing: { max: 0 } });
+    expect(byRow['cat13/ndcg5']!.metrics).toEqual({ ndcg5: { min: 0.5 } });
+    expect(byRow['brainbench/cats-1-2']!.metrics).toEqual({ r5: { min: 0.9 }, p5: { min: 0.3 }, questions: { minDenominator: 145 } });
+    expect(byRow['brainbench/cat3']!.metrics).toEqual({ r5_documented: { min: 0.95 }, p5_documented: { min: 0.18 } });
+    expect(byRow['brainbench/type-accuracy']!.metrics).toEqual({ type_accuracy: { min: 0.7 }, strict_f1: { min: 0.22 } });
+    for (const [row, total] of [['brainbench/cat4', 114], ['brainbench/cat24', 7], ['memory-verb-conformance', 24]] as const) {
+      expect(byRow[row]!.metrics).toEqual({ passed: { equalsMetric: 'total' }, total: { minDenominator: total } });
+    }
+    expect(byRow['cat19']!.metrics).toEqual({ brain_score: { min: 80 }, gates_passed: { minCount: 5 } });
+    expect(byRow['cat27']!.metrics).toEqual({ ndcg10_points: { min: 48 }, top1_hits: { minCount: 1 }, probes_scored: { minCount: 4 }, errors: { max: 0 } });
+    expect(byRow['cat23']!.metrics).toEqual({ redirects_correct: { minCount: 6 }, refusals_correct: { minCount: 3 }, resolver_errors: { max: 0 } });
+    expect(byRow['cat22']!.metrics).toEqual({ leaks: { max: 0 }, controls_detect_leak: { min: 1, max: 1 } });
+  });
+
+  test('on the v0.60.777.0 wave, PGLite and Postgres clear every floor and only Rust breaches', () => {
+    const published = JSON.parse(
+      readFileSync('eval/results/engine-bench/eval-gates/v0.60.777.0/8e36959c52cf4f327d1a20f634cde2e20b9069ae.json', 'utf8'),
+    );
+    const wave1Answers = JSON.parse(readFileSync('docs/benchmarks/2026-11-27-engine-bench/lme-recall/aggregate.json', 'utf8'));
+    const { breaches } = evaluateAbsoluteFloors(published.gates, wave1Answers, approved);
+    expect(breaches.length).toBeGreaterThan(0);
+    expect(breaches.filter(b => b.engines.some(e => e !== 'rust'))).toEqual([]);
+    expect(published.absolute_floors).toBeUndefined();
+  });
+
+  test('a FINAL file applies a table only when every attested preregistration, at its commit on origin, names its digest', () => {
+    const remote = mkdtempSync(join(tmpdir(), 'eval-gates-floors-remote-'));
+    execFileSync('git', ['init', '-q', '--bare', remote]);
+    const dir = mkdtempSync(join(tmpdir(), 'eval-gates-floors-git-'));
+    const g = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    g('init', '-q', '-b', 'main');
+    g('config', 'user.email', 't@example.com');
+    g('config', 'user.name', 't');
+    g('config', 'commit.gpgsign', 'false');
+    g('remote', 'add', 'origin', remote);
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    const prereg = join(dir, 'docs/p.md');
+    writeFileSync(prereg, '# p\n\nNo floors yet.\n');
+    g('add', '-A');
+    g('commit', '-q', '-m', 'before');
+    const before = g('rev-parse', 'HEAD');
+    writeFileSync(prereg, `# p\n\n### amendment\n\nabsolute-floors table_sha256: \`${approvedSha}\`\n`);
+    g('commit', '-q', '-am', 'floors');
+    const named = g('rev-parse', 'HEAD');
+    g('push', '-q', 'origin', 'main');
+    g('fetch', '-q', 'origin');
+    writeFileSync(prereg, `# p\n\nabsolute-floors table_sha256: \`${approvedSha}\`\n\nlocal only\n`);
+    g('commit', '-q', '-am', 'unpushed');
+    const unpushed = g('rev-parse', 'HEAD');
+
+    const att = (commit: string) => ({
+      preregistration: 'docs/p.md',
+      preregistration_commit: commit,
+      runner_commit: commit,
+      worktree_clean_for_preregistration: true,
+      on_origin: true,
+      attested_at: '2026-12-08T00:00:00.000Z',
+    });
+    const answersAttesting = (a: unknown) => input('answers', { ...passingAnswers, ...identity({ preregistration_attestation: a }) });
+    const opts = { ...BASE_OPTS, repoRoot: dir };
+
+    const final = buildEvalGates([answersAttesting([att(named)])], { ...opts, floors: approved, floorsSource: TABLE_PATH });
+    expect(final.status).toBe('FINAL');
+    expect(final.absolute_floors).toMatchObject({
+      active: true,
+      table_sha256: approvedSha,
+      preregistered_in: [{ preregistration: 'docs/p.md', preregistration_commit: named }],
+    });
+    expect(final.gates.E1.rows.filter(r => r.id.startsWith('lme-s/')).every(r => r.verdict === 'PASS')).toBe(true);
+
+    const lowered = { ...approved, rules: approved.rules.map(r => (r.row === 'lme-s/keyword' ? { ...r, metrics: { recall_all_at_5: { min: 0.5 } } } : r)) };
+    expect(() => buildEvalGates([answersAttesting(att(named))], { ...opts, floors: lowered })).toThrow(/does not name absolute floor table [0-9a-f]{64}, so a FINAL file cannot apply them/);
+    expect(() => buildEvalGates([answersAttesting(att(before))], { ...opts, floors: approved })).toThrow(/does not name absolute floor table/);
+    expect(() => buildEvalGates([answersAttesting([att(named), att(before)])], { ...opts, floors: approved })).toThrow(/does not name absolute floor table/);
+    expect(() => buildEvalGates([answersAttesting(att(unpushed))], { ...opts, floors: approved })).toThrow(/not on origin, so a FINAL file cannot apply absolute floors/);
+    expect(() => buildEvalGates([answersAttesting(att('b'.repeat(40)))], { ...opts, floors: approved })).toThrow(/git cannot read the attested preregistration/);
+    expect(() => buildEvalGates([answersAttesting({ ...att(named), preregistration_commit: undefined })], { ...opts, floors: approved })).toThrow(/names no full preregistration commit/);
+    expect(() => buildEvalGates([input('answers', { ...passingAnswers, ...identity() })], { ...opts, floors: approved })).toThrow(/no counted receipt attests a preregistration .* a FINAL file cannot apply them/);
+
+    expect(() => buildEvalGates([answersAttesting(att(named))], opts)).toThrow(/names absolute floor table\(s\) \[[0-9a-f]{64}\]; a FINAL file for this wave must apply them with --floors/);
+    expect(buildEvalGates([answersAttesting(att(before))], opts).absolute_floors).toEqual({ active: false, source: null });
+
+    const provisional = buildEvalGates([answersAttesting(att(before))], { ...opts, provisional: true, floors: lowered });
+    expect(provisional.status).toBe('PROVISIONAL');
+    expect(provisional.absolute_floors.active).toBe(true);
+    expect(provisional.absolute_floors).not.toHaveProperty('preregistered_in');
   });
 });
