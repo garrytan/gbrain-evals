@@ -39,6 +39,9 @@ import {
   buildBackgroundDfIndex,
   buildPublicRedactedReceipt,
   buildVerdictHandoff,
+  computeWilsonRate,
+  deriveOverallVerdict,
+  publishBenchmarkArtifacts,
   cosineSimilarity,
   createKeylessEmbedder,
   createLiveEmbedder,
@@ -120,7 +123,7 @@ describe('sb2-02 4-arm veto rules matching pinned gbrain and autoplan §4.1', ()
   test('Arm 1 delegates directly to pinned node_modules/gbrain claimsDiverge and thresholds', () => {
     expect(LIVE_GBRAIN_THRESHOLDS.same_page_shadow).toBe(SAME_PAGE_REWORDING_THRESHOLD);
     expect(LIVE_GBRAIN_THRESHOLDS.capture_near_duplicate).toBe(NEAR_DUPLICATE_THRESHOLD);
-    expect(LIVE_GBRAIN_THRESHOLDS.explicit_consolidate).toBe(EXPLICIT_DUPLICATE_THRESHOLD);
+    expect(LIVE_GBRAIN_THRESHOLDS.consolidate_untyped).toBe(EXPLICIT_DUPLICATE_THRESHOLD);
 
     const samples: Array<[string, string]> = [
       ['Alice enables caching', 'Alice does not enable caching'],
@@ -294,8 +297,10 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
     expect(dist.mean).toBeCloseTo(0.5, 6);
 
     const [lo, hi] = wilsonInterval(94, 94);
-    expect(lo).toBeGreaterThan(0.95);
+    expect(lo!).toBeGreaterThan(0.95);
     expect(hi).toBe(1);
+    expect(wilsonInterval(0, 0)).toEqual([null, null]);
+    expect(computeWilsonRate(0, 0)).toEqual({ count: 0, total: 0, rate: null, ci_low: null, ci_high: null });
     expect(cosineSimilarity([1, 0], [1, 0])).toBeCloseTo(1, 6);
     expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0, 6);
   });
@@ -319,12 +324,22 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
     expect(summary).not.toContain(fakeSecret);
   });
 
-  test('remote live embedder refuses to fire when budget-ledger paid guard is inactive (GST-5433 #1)', async () => {
+  test('remote live embedder refuses custom fetchImpl and refuses firing without active budget-ledger paid guard', async () => {
     const emb = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
       env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
       baseUrl: 'https://api.voyageai.com/v1',
     });
     await expect(emb.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
+
+    // Custom transport on remote URL must be refused upfront so callers cannot bypass globalThis.fetch guard
+    const dummyFetch = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    expect(() =>
+      createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+        env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
+        baseUrl: 'https://api.voyageai.com/v1',
+        fetchImpl: dummyFetch,
+      }),
+    ).toThrow(/custom fetchImpl is restricted to loopback/);
   });
 
   test('keyless CLI runs end to end with blanked keys and refuses to overwrite an existing paid directory or locked directory', async () => {
@@ -346,15 +361,26 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       expect(existsSync(join(outDir, 'summary.md'))).toBe(true);
       expect(existsSync(join(outDir, '.idf-veto-dedup.lock'))).toBe(false);
 
-      // Keyless refuses to overwrite a paid directory
+      // Keyless allows replacing its own prior keyless output directory
+      expect(await runCli(['--keyless', '--output', outDir])).toBe(0);
+
+      // Keyless refuses to overwrite a paid directory or ANY foreign benchmark receipt (positive-ownership allowlist)
       const paidDir = makeTmp('idf-veto-paid-protect-');
       writeFileSync(join(paidDir, 'receipt.json'), JSON.stringify({ category: 'idf-veto-dedup', publishable: true }), 'utf8');
       expect(await runCli(['--keyless', '--output', paidDir])).toBe(2);
 
-      // Keyless refuses a locked directory
+      const foreignDir = makeTmp('idf-veto-foreign-protect-');
+      writeFileSync(join(foreignDir, 'receipt.json'), JSON.stringify({ category: 'auto-chronicle', input_tokens: 88776 }), 'utf8');
+      expect(await runCli(['--keyless', '--output', foreignDir])).toBe(2);
+
+      // Keyless refuses a directory locked by a live PID, and reclaims a stale lock whose PID is dead
       const lockedDir = makeTmp('idf-veto-locked-');
-      writeFileSync(join(lockedDir, '.idf-veto-dedup.lock'), '{"pid":999999}\n', 'utf8');
+      writeFileSync(join(lockedDir, '.idf-veto-dedup.lock'), JSON.stringify({ pid: process.pid }) + '\n', 'utf8');
       expect(await runCli(['--keyless', '--output', lockedDir])).toBe(2);
+
+      const staleLockDir = makeTmp('idf-veto-stale-lock-');
+      writeFileSync(join(staleLockDir, '.idf-veto-dedup.lock'), JSON.stringify({ pid: 99999999 }) + '\n', 'utf8');
+      expect(await runCli(['--keyless', '--output', staleLockDir])).toBe(0);
 
       // Paid mode without --budget-run-id is refused
       const refusedDir = makeTmp('idf-veto-refused-');
@@ -413,7 +439,29 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       expect(code1).toBe(0);
       const rec1 = loadReceipt(join(out1, 'receipt.json'));
       expect(rec1.publishable).toBe(false);
+      expect(rec1.verdict).toBe('fail');
       expect((rec1.resolved_config as Record<string, unknown>).publishable_blockers).toContain('loopback_voyage_base_url');
+      expect((rec1.resolved_config as Record<string, unknown>).publishable_blockers).toContain('incomplete_model_roster');
+
+      // Single-model report must report incomplete_evidence (never ship_default_on)
+      const rep1 = JSON.parse(readFileSync(join(out1, 'report.json'), 'utf8')) as BenchmarkRunReport;
+      expect(rep1.overall_verdict.has_full_model_roster).toBe(false);
+      expect(rep1.overall_verdict.step1_recommended_action).toBe('incomplete_evidence');
+      expect(rep1.overall_verdict.step2_recommended_action).toBe('incomplete_evidence');
+
+      // Corrupt checkpoint file in --resume-checkpoints must fail loudly instead of silently re-embedding
+      const badCkptDir = makeTmp('idf-veto-corrupt-ckpt-');
+      writeFileSync(join(badCkptDir, 'voyage-4_1024.embeddings.json'), '{not valid json', 'utf8');
+      const badResumeCode = await runCli([
+        '--models', 'voyage-4@1024',
+        '--output', join(workDir, 'run-corrupt'),
+        '--resume-checkpoints', badCkptDir,
+        '--paid-window', 'test-unit-loopback',
+        '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath,
+        '--budget-run-id', run1.runId,
+      ]);
+      expect(badResumeCode).toBe(1);
 
       // Resume from run1 checkpoints into run2 -> must record cost_from_resumed_runs_not_included and source_run_ids
       const code2 = await runCli([
@@ -644,7 +692,7 @@ describe('published 2026-12-06 sb2-02 IDF-veto calibration recount and R79 hygie
       publishable: true,
       gbrain_version: '0.60.809.0',
       gbrain_pin: 'github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708',
-      resolved_config: { mode: 'paid', paid_window: 'secret-unit' },
+      resolved_config: { mode: 'paid', paid_window: 'secret-unit', unexpected_spend_field: 999 },
       hashes: { dataset_sha256: COMMITTED_DATASET_SHA256 },
       started_at: '2026-12-07T00:00:00.000Z',
       finished_at: '2026-12-07T00:00:10.000Z',
@@ -666,6 +714,39 @@ describe('published 2026-12-06 sb2-02 IDF-veto calibration recount and R79 hygie
     const redactedJson = JSON.stringify(redacted);
     expect(/\$\s?\d/.test(redactedJson)).toBe(false);
     expect(/\b(?:usd|budget)\b/i.test(redactedJson)).toBe(false);
+    expect(redactedJson).not.toContain('unexpected_spend_field');
+    expect(redactedJson).not.toContain('secret-unit');
+
+    // Empty-collision threshold slice must yield null collision false-veto rate & null bar pass (never [0,0] or silent true)
+    const zeroCollisionSlice = evaluateThresholdSlice(report.models['text-embedding-3-large@1536']!.pairs, 'consolidate_untyped', 1.01);
+    expect(zeroCollisionSlice.paraphrase_colliding_count).toBe(0);
+    expect(zeroCollisionSlice.arms.arm3_step1_full.paraphrase_collision_false_veto).toEqual({
+      count: 0,
+      total: 0,
+      rate: null,
+      ci_low: null,
+      ci_high: null,
+    });
+    expect(zeroCollisionSlice.step1_gate.meets_paraphrase_collision_bar).toBeNull();
+    expect(zeroCollisionSlice.step1_gate.passes_default_on_step1_targeted).toBe(false);
+
+    // Single-model subset of committed report must return incomplete_evidence (never ship_default_on)
+    const partialVerdict = deriveOverallVerdict(report.unconditional_rule_summary, {
+      'voyage-4@1024': report.models['voyage-4@1024']!,
+    });
+    expect(partialVerdict.has_full_model_roster).toBe(false);
+    expect(partialVerdict.step1_recommended_action).toBe('incomplete_evidence');
+
+    // publishBenchmarkArtifacts works end-to-end via in-repo helper
+    const tmpPub = makeTmp('idf-veto-pub-check-');
+    const tmpRun = makeTmp('idf-veto-run-check-');
+    writeFileSync(join(tmpRun, 'report.json'), reportRaw, 'utf8');
+    writeFileSync(join(tmpRun, 'receipt.json'), JSON.stringify(synthRaw), 'utf8');
+    const pubHashes = publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub });
+    expect(pubHashes.reportSha256).toBe(reportSha);
+    expect(existsSync(join(tmpPub, 'receipt-public.json'))).toBe(true);
+    expect(existsSync(join(tmpPub, 'verdict.json'))).toBe(true);
+    expect(existsSync(join(tmpPub, 'summary.md'))).toBe(true);
     expect(redacted.usage_tokens).toEqual({
       run_id: 'run-abc',
       paid_requests: 16,

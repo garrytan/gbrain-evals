@@ -145,15 +145,15 @@ export const STEP2_MAX_PARAPHRASE_FALSE_VETO = 0.05;
 export const LIVE_GBRAIN_THRESHOLDS = Object.freeze({
   same_page_shadow: SAME_PAGE_REWORDING_THRESHOLD,
   capture_near_duplicate: NEAR_DUPLICATE_THRESHOLD,
-  explicit_consolidate: EXPLICIT_DUPLICATE_THRESHOLD,
+  consolidate_untyped: EXPLICIT_DUPLICATE_THRESHOLD,
 });
 
-export type ThresholdKey = 'same_page_shadow' | 'capture_near_duplicate' | 'explicit_consolidate';
+export type ThresholdKey = 'same_page_shadow' | 'capture_near_duplicate' | 'consolidate_untyped';
 
 export const THRESHOLD_KEYS: readonly ThresholdKey[] = [
   'same_page_shadow',
   'capture_near_duplicate',
-  'explicit_consolidate',
+  'consolidate_untyped',
 ];
 
 export const ARM_IDS = [
@@ -769,14 +769,18 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
 export interface WilsonRate {
   count: number;
   total: number;
-  rate: number;
-  ci_low: number;
-  ci_high: number;
+  rate: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
 }
 
-/** Wilson 95% score confidence interval for a binomial proportion. */
-export function wilsonInterval(successes: number, total: number, z = 1.959963984540054): [number, number] {
-  if (total <= 0) return [0, 0];
+/** Wilson 95% score confidence interval for a binomial proportion (null bounds when total <= 0). */
+export function wilsonInterval(
+  successes: number,
+  total: number,
+  z = 1.959963984540054,
+): [number | null, number | null] {
+  if (total <= 0) return [null, null];
   const p = successes / total;
   const z2 = z * z;
   const denom = 1 + z2 / total;
@@ -786,11 +790,14 @@ export function wilsonInterval(successes: number, total: number, z = 1.959963984
 }
 
 export function computeWilsonRate(count: number, total: number): WilsonRate {
+  if (total <= 0) {
+    return { count, total, rate: null, ci_low: null, ci_high: null };
+  }
   const [ci_low, ci_high] = wilsonInterval(count, total);
   return {
     count,
     total,
-    rate: total > 0 ? round6(count / total) : 0,
+    rate: round6(count / total),
     ci_low,
     ci_high,
   };
@@ -901,7 +908,6 @@ export function createLiveEmbedder(
     batchSize?: number;
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
-    requirePaidGuardOnRemote?: boolean;
   } = {},
 ): Embedder {
   const env = options.env ?? process.env;
@@ -916,7 +922,12 @@ export function createLiveEmbedder(
   const batchSize = options.batchSize ?? 64;
   const timeoutMs = options.timeoutMs ?? 60_000;
   const customFetch = options.fetchImpl;
-  const requirePaidGuard = options.requirePaidGuardOnRemote ?? !customFetch;
+
+  if (customFetch && !checked.isLoopback) {
+    throw new PaidArmRefusal(
+      `${spec.id} remote embedding refused: custom fetchImpl is restricted to loopback test endpoints so remote calls always route through the budget-ledger paid request guard`,
+    );
+  }
 
   return {
     spec,
@@ -930,14 +941,14 @@ export function createLiveEmbedder(
             ? { model: spec.model, input: batch, output_dimension: spec.dimensions, input_type: 'document' }
             : { model: spec.model, input: batch, dimensions: spec.dimensions };
 
-        // Defense-in-depth (GST-5433 #1): confirm non-loopback live calls still route through budget-ledger's guard.
-        if (requirePaidGuard && !checked.isLoopback && !paidRequestGuardActive()) {
+        // Defense-in-depth (GST-5433 #1): non-loopback live calls must always route through budget-ledger's guard on globalThis.fetch.
+        if (!checked.isLoopback && !paidRequestGuardActive()) {
           throw new PaidArmRefusal(
             `${spec.id} remote embedding refused: budget-ledger paid request guard is not active on globalThis.fetch`,
           );
         }
 
-        const fetchFn = customFetch ?? globalThis.fetch;
+        const fetchFn = checked.isLoopback && customFetch ? customFetch : globalThis.fetch;
         const resp = await fetchFn(`${baseUrl}/embeddings`, {
           method: 'POST',
           headers: {
@@ -1066,40 +1077,51 @@ function loadEmbeddingsCheckpoint(params: {
 }): EmbeddingsCheckpoint | null {
   const path = join(params.dir, `${checkpointModelSlug(params.spec.id)}.embeddings.json`);
   if (!existsSync(path)) return null;
+  let parsed: Partial<EmbeddingsCheckpoint>;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<EmbeddingsCheckpoint>;
-    if (
-      parsed.schema_version !== EMBED_CHECKPOINT_SCHEMA_VERSION ||
-      parsed.mode !== params.mode ||
-      parsed.dataset_sha256 !== params.datasetSha256 ||
-      parsed.model_id !== params.spec.id ||
-      parsed.dimensions !== params.spec.dimensions ||
-      parsed.embedder_mode !== params.embedderMode ||
-      parsed.benchmark_version !== params.benchmarkVersion ||
-      parsed.gbrain_pin !== params.gbrainPin ||
-      !Array.isArray(parsed.texts) ||
-      !Array.isArray(parsed.vectors) ||
-      parsed.texts.length !== params.expectedTexts.length ||
-      parsed.vectors.length !== params.expectedTexts.length
-    ) {
-      return null;
-    }
-    for (let i = 0; i < params.expectedTexts.length; i++) {
-      if (parsed.texts[i] !== params.expectedTexts[i]) return null;
-      const vec = parsed.vectors[i];
-      if (!Array.isArray(vec) || vec.length !== params.spec.dimensions) return null;
-      let normSq = 0;
-      for (let j = 0; j < vec.length; j++) {
-        const val = vec[j];
-        if (typeof val !== 'number' || !Number.isFinite(val)) return null;
-        normSq += val * val;
-      }
-      if (normSq === 0) return null;
-    }
-    return parsed as EmbeddingsCheckpoint;
-  } catch {
-    return null;
+    parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<EmbeddingsCheckpoint>;
+  } catch (err) {
+    throw new Error(
+      `Corrupt embedding checkpoint at ${path} (refusing silent paid re-embed): ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
+  const mismatches: string[] = [];
+  if (parsed.schema_version !== EMBED_CHECKPOINT_SCHEMA_VERSION) mismatches.push('schema_version');
+  if (parsed.mode !== params.mode) mismatches.push('mode');
+  if (parsed.dataset_sha256 !== params.datasetSha256) mismatches.push('dataset_sha256');
+  if (parsed.model_id !== params.spec.id) mismatches.push('model_id');
+  if (parsed.dimensions !== params.spec.dimensions) mismatches.push('dimensions');
+  if (parsed.embedder_mode !== params.embedderMode) mismatches.push('embedder_mode');
+  if (parsed.benchmark_version !== params.benchmarkVersion) mismatches.push('benchmark_version');
+  if (parsed.gbrain_pin !== params.gbrainPin) mismatches.push('gbrain_pin');
+  if (!Array.isArray(parsed.texts) || parsed.texts.length !== params.expectedTexts.length) mismatches.push('texts_length');
+  if (!Array.isArray(parsed.vectors) || parsed.vectors.length !== params.expectedTexts.length) mismatches.push('vectors_length');
+  if (mismatches.length > 0) {
+    throw new Error(
+      `Incompatible embedding checkpoint at ${path} (mismatches: ${mismatches.join(', ')}; refusing silent paid re-embed)`,
+    );
+  }
+  for (let i = 0; i < params.expectedTexts.length; i++) {
+    if (parsed.texts![i] !== params.expectedTexts[i]) {
+      throw new Error(`Incompatible embedding checkpoint at ${path}: text mismatch at index ${i}`);
+    }
+    const vec = parsed.vectors![i];
+    if (!Array.isArray(vec) || vec.length !== params.spec.dimensions) {
+      throw new Error(`Corrupt embedding checkpoint at ${path}: invalid vector dimensions at index ${i}`);
+    }
+    let normSq = 0;
+    for (let j = 0; j < vec.length; j++) {
+      const val = vec[j];
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw new Error(`Corrupt embedding checkpoint at ${path}: non-finite value at [${i}][${j}]`);
+      }
+      normSq += val * val;
+    }
+    if (normSq === 0) {
+      throw new Error(`Corrupt embedding checkpoint at ${path}: zero-norm vector at index ${i}`);
+    }
+  }
+  return parsed as EmbeddingsCheckpoint;
 }
 
 // ─── Report Types & Evaluation Engine ────────────────────────────────
@@ -1144,10 +1166,13 @@ export interface Step2SweepGate {
   max_df: MaxDfValue;
   arm_id: ArmId;
   step1_residual_miss_rate: number;
+  /** Absolute percentage-point preservation lift over all distinct pairs: arm4 - arm3 (sb2-02 §6 >= 0.05 bar). */
   arm4_incremental_recovery: number;
+  /** Fraction of Step 1 residual distinct misses eliminated by Arm 4 (null when Step 1 has zero misses). */
+  arm4_residual_miss_fraction_recovered: number | null;
   arm4_step2_gap_recovery: number;
   arm4_paraphrase_false_veto: number;
-  arm4_paraphrase_collision_false_veto: number;
+  arm4_paraphrase_collision_false_veto: number | null;
   meets_recovery_bar: boolean;
   meets_false_veto_bar: boolean;
   triggered: boolean;
@@ -1165,13 +1190,14 @@ export interface ThresholdGateSummary {
   step1_gate: {
     distinct_preservation: number;
     distinct_step1_targeted_preservation: number;
-    distinct_collision_rescue: number;
+    distinct_collision_rescue: number | null;
     paraphrase_false_veto: number;
-    paraphrase_collision_false_veto: number;
+    paraphrase_collision_false_veto: number | null;
     meets_distinct_bar_overall: boolean;
     meets_distinct_bar_step1_targeted: boolean;
     meets_paraphrase_bar: boolean;
-    meets_paraphrase_collision_bar: boolean;
+    /** null when paraphrase_colliding_count === 0 (unestimable; never silently treated as passing). */
+    meets_paraphrase_collision_bar: boolean | null;
     passes_default_on_overall: boolean;
     passes_default_on_step1_targeted: boolean;
   };
@@ -1221,9 +1247,12 @@ export interface BenchmarkRunReport {
   unconditional_rule_summary: ThresholdGateSummary;
   models: Record<string, ModelEvaluationReport>;
   overall_verdict: {
+    models_evaluated: string[];
+    has_full_model_roster: boolean;
     step1_paraphrase_false_veto_unconditional: number;
     step1_passes_paraphrase_bar_all_models: boolean;
     step1_failing_collision_cells: string[];
+    step1_unestimable_collision_cells: string[];
     step1_passes_distinct_bar_overall_at_095: Record<string, boolean>;
     step1_passes_distinct_bar_overall_at_092: Record<string, boolean>;
     step1_passes_distinct_bar_overall_at_085: Record<string, boolean>;
@@ -1232,8 +1261,8 @@ export interface BenchmarkRunReport {
     step2_triggered_any_model_at_092: boolean;
     step2_triggered_any_model_at_095: boolean;
     step2_triggered_unconditional: boolean;
-    step2_recommended_action: 'skip_step2' | 'build_step2' | 'narrow_step2_before_build';
-    step1_recommended_action: 'ship_default_on' | 'narrow_or_shadow';
+    step2_recommended_action: 'skip_step2' | 'build_step2' | 'narrow_step2_before_build' | 'incomplete_evidence';
+    step1_recommended_action: 'ship_default_on' | 'narrow_or_shadow' | 'incomplete_evidence';
     rationale: string;
   };
 }
@@ -1316,34 +1345,47 @@ export function evaluateThresholdSlice(
   }
 
   const arm3 = arms.arm3_step1_full;
-  const meetsDistinctOverall = arm3.distinct_preservation.rate >= STEP1_MIN_DISTINCT_PRESERVATION;
-  const meetsDistinctTargeted = arm3.distinct_step1_targeted_preservation.rate >= STEP1_MIN_DISTINCT_PRESERVATION;
-  const meetsParaBar = arm3.paraphrase_false_veto.rate <= STEP1_MAX_PARAPHRASE_FALSE_VETO;
-  const meetsParaCollBar =
-    paraphraseColliding.length === 0 ||
-    arm3.paraphrase_collision_false_veto.rate <= STEP1_MAX_PARAPHRASE_FALSE_VETO;
+  const arm3DistinctRate = arm3.distinct_preservation.rate ?? 0;
+  const arm3TargetedRate = arm3.distinct_step1_targeted_preservation.rate ?? 0;
+  const arm3GapRate = arm3.distinct_step2_gap_preservation.rate ?? 0;
+  const arm3ParaRate = arm3.paraphrase_false_veto.rate ?? 0;
+  const arm3ParaCollRate = arm3.paraphrase_collision_false_veto.rate;
+
+  const meetsDistinctOverall = arm3DistinctRate >= STEP1_MIN_DISTINCT_PRESERVATION;
+  const meetsDistinctTargeted = arm3TargetedRate >= STEP1_MIN_DISTINCT_PRESERVATION;
+  const meetsParaBar = arm3ParaRate <= STEP1_MAX_PARAPHRASE_FALSE_VETO;
+  const meetsParaCollBar: boolean | null =
+    arm3ParaCollRate === null ? null : arm3ParaCollRate <= STEP1_MAX_PARAPHRASE_FALSE_VETO;
+
+  const step1MissCount = arm3.distinct_preservation.total - arm3.distinct_preservation.count;
 
   const sweep: Step2SweepGate[] = MAX_DF_SWEEP.map(maxDf => {
     const armId = `arm4_corpus_df_${maxDf}` as ArmId;
     const arm4 = arms[armId];
-    const residualMiss = round6(1 - arm3.distinct_preservation.rate);
-    const incRecovery = round6(arm4.distinct_preservation.rate - arm3.distinct_preservation.rate);
-    const gapRecovery = round6(
-      arm4.distinct_step2_gap_preservation.rate - arm3.distinct_step2_gap_preservation.rate,
-    );
+    const arm4DistinctRate = arm4.distinct_preservation.rate ?? 0;
+    const arm4GapRate = arm4.distinct_step2_gap_preservation.rate ?? 0;
+    const arm4ParaRate = arm4.paraphrase_false_veto.rate ?? 0;
+    const arm4ParaCollRate = arm4.paraphrase_collision_false_veto.rate;
+
+    const residualMiss = round6(1 - arm3DistinctRate);
+    const incRecovery = round6(arm4DistinctRate - arm3DistinctRate);
+    const recoveredCount = arm4.distinct_preservation.count - arm3.distinct_preservation.count;
+    const residualMissFraction = step1MissCount > 0 ? round6(recoveredCount / step1MissCount) : null;
+    const gapRecovery = round6(arm4GapRate - arm3GapRate);
     const meetsRecovery = incRecovery >= STEP2_MIN_RESIDUAL_RECOVERY;
     const meetsFalseVeto =
-      arm4.paraphrase_false_veto.rate <= STEP2_MAX_PARAPHRASE_FALSE_VETO &&
-      (paraphraseColliding.length === 0 ||
-        arm4.paraphrase_collision_false_veto.rate <= STEP2_MAX_PARAPHRASE_FALSE_VETO);
+      arm4ParaRate <= STEP2_MAX_PARAPHRASE_FALSE_VETO &&
+      arm4ParaCollRate !== null &&
+      arm4ParaCollRate <= STEP2_MAX_PARAPHRASE_FALSE_VETO;
     return {
       max_df: maxDf,
       arm_id: armId,
       step1_residual_miss_rate: residualMiss,
       arm4_incremental_recovery: incRecovery,
+      arm4_residual_miss_fraction_recovered: residualMissFraction,
       arm4_step2_gap_recovery: gapRecovery,
-      arm4_paraphrase_false_veto: arm4.paraphrase_false_veto.rate,
-      arm4_paraphrase_collision_false_veto: arm4.paraphrase_collision_false_veto.rate,
+      arm4_paraphrase_false_veto: arm4ParaRate,
+      arm4_paraphrase_collision_false_veto: arm4ParaCollRate,
       meets_recovery_bar: meetsRecovery,
       meets_false_veto_bar: meetsFalseVeto,
       triggered: meetsRecovery && meetsFalseVeto,
@@ -1371,17 +1413,17 @@ export function evaluateThresholdSlice(
     negative_control_colliding_count: controlColliding.length,
     arms,
     step1_gate: {
-      distinct_preservation: arm3.distinct_preservation.rate,
-      distinct_step1_targeted_preservation: arm3.distinct_step1_targeted_preservation.rate,
+      distinct_preservation: arm3DistinctRate,
+      distinct_step1_targeted_preservation: arm3TargetedRate,
       distinct_collision_rescue: arm3.distinct_collision_rescue.rate,
-      paraphrase_false_veto: arm3.paraphrase_false_veto.rate,
-      paraphrase_collision_false_veto: arm3.paraphrase_collision_false_veto.rate,
+      paraphrase_false_veto: arm3ParaRate,
+      paraphrase_collision_false_veto: arm3ParaCollRate,
       meets_distinct_bar_overall: meetsDistinctOverall,
       meets_distinct_bar_step1_targeted: meetsDistinctTargeted,
       meets_paraphrase_bar: meetsParaBar,
       meets_paraphrase_collision_bar: meetsParaCollBar,
-      passes_default_on_overall: meetsDistinctOverall && meetsParaBar && meetsParaCollBar,
-      passes_default_on_step1_targeted: meetsDistinctTargeted && meetsParaBar && meetsParaCollBar,
+      passes_default_on_overall: meetsDistinctOverall && meetsParaBar && meetsParaCollBar === true,
+      passes_default_on_step1_targeted: meetsDistinctTargeted && meetsParaBar && meetsParaCollBar === true,
     },
     step2_gate: {
       sweep,
@@ -1396,27 +1438,35 @@ export function deriveOverallVerdict(
   models: Readonly<Record<string, ModelEvaluationReport>>,
 ): BenchmarkRunReport['overall_verdict'] {
   const modelIds = Object.keys(models).sort();
+  const hasFullModelRoster = DEFAULT_EMBEDDING_MODELS.every(id => Object.hasOwn(models, id));
   const step1ParaUncond = unconditional.step1_gate.paraphrase_false_veto;
 
   const failingCollisionCells: string[] = [];
+  const unestimableCollisionCells: string[] = [];
   for (const id of modelIds) {
     for (const tk of THRESHOLD_KEYS) {
       const slice = models[id]!.thresholds[tk];
       const g = slice.step1_gate;
-      if (!g.meets_paraphrase_bar || !g.meets_paraphrase_collision_bar) {
-        failingCollisionCells.push(
-          `${id}@${slice.threshold?.toFixed(2)}(${slice.arms.arm3_step1_full.paraphrase_collision_false_veto.count}/${slice.arms.arm3_step1_full.paraphrase_collision_false_veto.total}=${(g.paraphrase_collision_false_veto * 100).toFixed(1)}%)`,
-        );
+      if (g.meets_paraphrase_collision_bar === null) {
+        unestimableCollisionCells.push(`${id}@${slice.threshold?.toFixed(2)}(0/0)`);
+      } else if (!g.meets_paraphrase_bar || g.meets_paraphrase_collision_bar === false) {
+        const coll = slice.arms.arm3_step1_full.paraphrase_collision_false_veto;
+        const pct = g.paraphrase_collision_false_veto !== null ? (g.paraphrase_collision_false_veto * 100).toFixed(1) : 'n/a';
+        failingCollisionCells.push(`${id}@${slice.threshold?.toFixed(2)}(${coll.count}/${coll.total}=${pct}%)`);
       }
     }
   }
-  const passesParaAll = step1ParaUncond <= STEP1_MAX_PARAPHRASE_FALSE_VETO && failingCollisionCells.length === 0;
+  const passesParaAll =
+    hasFullModelRoster &&
+    step1ParaUncond <= STEP1_MAX_PARAPHRASE_FALSE_VETO &&
+    failingCollisionCells.length === 0 &&
+    unestimableCollisionCells.length === 0;
 
   const passesAt095: Record<string, boolean> = {};
   const passesAt092: Record<string, boolean> = {};
   const passesAt085: Record<string, boolean> = {};
   for (const id of modelIds) {
-    passesAt095[id] = models[id]!.thresholds.explicit_consolidate.step1_gate.meets_distinct_bar_overall;
+    passesAt095[id] = models[id]!.thresholds.consolidate_untyped.step1_gate.meets_distinct_bar_overall;
     passesAt092[id] = models[id]!.thresholds.capture_near_duplicate.step1_gate.meets_distinct_bar_overall;
     passesAt085[id] = models[id]!.thresholds.same_page_shadow.step1_gate.meets_distinct_bar_overall;
   }
@@ -1424,7 +1474,7 @@ export function deriveOverallVerdict(
   const passesTargetedUncond = unconditional.step1_gate.meets_distinct_bar_step1_targeted;
   const step2At085 = modelIds.some(id => models[id]!.thresholds.same_page_shadow.step2_gate.any_max_df_triggered);
   const step2At092 = modelIds.some(id => models[id]!.thresholds.capture_near_duplicate.step2_gate.any_max_df_triggered);
-  const step2At095 = modelIds.some(id => models[id]!.thresholds.explicit_consolidate.step2_gate.any_max_df_triggered);
+  const step2At095 = modelIds.some(id => models[id]!.thresholds.consolidate_untyped.step2_gate.any_max_df_triggered);
   const step2Uncond = unconditional.step2_gate.any_max_df_triggered;
 
   const anyArm4RecoveryUncond = unconditional.step2_gate.sweep.some(s => s.meets_recovery_bar);
@@ -1433,11 +1483,27 @@ export function deriveOverallVerdict(
   );
   const step2TriggeredLive = step2At085 || step2At092 || step2At095;
 
-  const step1Action: 'ship_default_on' | 'narrow_or_shadow' =
-    passesParaAll && passesTargetedUncond ? 'ship_default_on' : 'narrow_or_shadow';
+  const failingMaxDfs = MAX_DF_SWEEP.filter(maxDf => {
+    const uncondEntry = unconditional.step2_gate.sweep.find(s => s.max_df === maxDf);
+    const liveAnyFails = modelIds.some(id =>
+      THRESHOLD_KEYS.some(tk => {
+        const entry = models[id]!.thresholds[tk].step2_gate.sweep.find(s => s.max_df === maxDf);
+        return entry ? !entry.meets_false_veto_bar : false;
+      }),
+    );
+    return (uncondEntry ? !uncondEntry.meets_false_veto_bar : false) || liveAnyFails;
+  });
 
-  let step2Action: 'skip_step2' | 'build_step2' | 'narrow_step2_before_build';
-  if (step2TriggeredLive || step2Uncond) {
+  const step1Action: 'ship_default_on' | 'narrow_or_shadow' | 'incomplete_evidence' = !hasFullModelRoster
+    ? 'incomplete_evidence'
+    : passesParaAll && passesTargetedUncond
+      ? 'ship_default_on'
+      : 'narrow_or_shadow';
+
+  let step2Action: 'skip_step2' | 'build_step2' | 'narrow_step2_before_build' | 'incomplete_evidence';
+  if (!hasFullModelRoster) {
+    step2Action = 'incomplete_evidence';
+  } else if (step2TriggeredLive || step2Uncond) {
     step2Action = 'build_step2';
   } else if (anyArm4RecoveryLive || anyArm4RecoveryUncond) {
     step2Action = 'narrow_step2_before_build';
@@ -1445,35 +1511,61 @@ export function deriveOverallVerdict(
     step2Action = 'skip_step2';
   }
 
+  const missingModels = DEFAULT_EMBEDDING_MODELS.filter(id => !Object.hasOwn(models, id));
   const rationaleParts: string[] = [];
-  if (step1Action === 'ship_default_on') {
+  if (!hasFullModelRoster) {
     rationaleParts.push(
-      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% (<= 5.0%), clears <= 5.0% colliding paraphrase false-veto across every embedder and live threshold, and preserves ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% of Step-1-targeted distinct pairs.`,
+      `Partial run (${modelIds.join(', ')}; missing ${missingModels.join(', ')}): cannot issue a cross-model shipping decision without the full calibration pair.`,
+    );
+  } else if (step1Action === 'ship_default_on') {
+    rationaleParts.push(
+      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% (<= 5.0%), clears <= 5.0% colliding paraphrase false-veto across every evaluated embedder (${modelIds.join(', ')}) and live threshold, and preserves ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% of Step-1-targeted distinct pairs (${(unconditional.step1_gate.distinct_preservation * 100).toFixed(1)}% overall including Step-2-gap strata).`,
     );
   } else {
-    const cellNote = failingCollisionCells.length > 0 ? `; colliding paraphrase false-veto > 5.0% at ${failingCollisionCells.join(', ')}` : '';
+    const reasons: string[] = [];
+    if (step1ParaUncond > STEP1_MAX_PARAPHRASE_FALSE_VETO) {
+      reasons.push(`unconditional paraphrase false-veto ${(step1ParaUncond * 100).toFixed(1)}% > 5.0%`);
+    }
+    if (!passesTargetedUncond) {
+      reasons.push(
+        `Step-1-targeted preservation ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% < 90.0%`,
+      );
+    }
+    if (failingCollisionCells.length > 0) {
+      reasons.push(`colliding paraphrase false-veto > 5.0% at ${failingCollisionCells.join(', ')}`);
+    }
+    if (unestimableCollisionCells.length > 0) {
+      reasons.push(`unestimable colliding paraphrase slices at ${unestimableCollisionCells.join(', ')}`);
+    }
     rationaleParts.push(
-      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% and Step-1-targeted preservation at ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}%${cellNote}.`,
-    );
-  }
-  if (step2Action === 'build_step2') {
-    rationaleParts.push(
-      'Arm 4 (saturating corpus-DF) recovers >= 5.0 pp residual distinct misses while staying <= 5.0% paraphrase false-veto; Step 2 trigger met.',
-    );
-  } else if (step2Action === 'narrow_step2_before_build') {
-    rationaleParts.push(
-      'Arm 4 recovers >= 5.0 pp residual distinct misses (lowercase rare words and sentence-initial proper nouns) at loose thresholds, but breaches the <= 5.0% paraphrase false-veto ceiling on natural paraphrases across every maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing.',
-    );
-  } else {
-    rationaleParts.push(
-      'Arm 4 does not recover >= 5.0 pp residual distinct misses at live cosine thresholds; Step 2 corpus-DF is not triggered.',
+      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% and Step-1-targeted preservation at ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% (${(unconditional.step1_gate.distinct_preservation * 100).toFixed(1)}% overall including Step-2-gap strata)${reasons.length > 0 ? `; ${reasons.join('; ')}` : ''}.`,
     );
   }
 
+  if (hasFullModelRoster) {
+    if (step2Action === 'build_step2') {
+      rationaleParts.push(
+        'Arm 4 (saturating corpus-DF) recovers >= 5.0 pp of all distinct pairs while staying <= 5.0% paraphrase false-veto; Step 2 trigger met.',
+      );
+    } else if (step2Action === 'narrow_step2_before_build') {
+      const dfList = failingMaxDfs.length > 0 ? `maxDf in {${failingMaxDfs.join(',')}}` : 'tested maxDf values';
+      rationaleParts.push(
+        `Arm 4 recovers >= 5.0 pp of all distinct pairs on Step-2-gap misses, but breaches the <= 5.0% paraphrase false-veto ceiling for ${dfList}; do not ship unconstrained corpus-DF without narrowing.`,
+      );
+    } else {
+      rationaleParts.push(
+        'Arm 4 does not recover >= 5.0 pp of all distinct pairs at live cosine thresholds; Step 2 corpus-DF is not triggered.',
+      );
+    }
+  }
+
   return {
+    models_evaluated: modelIds,
+    has_full_model_roster: hasFullModelRoster,
     step1_paraphrase_false_veto_unconditional: step1ParaUncond,
     step1_passes_paraphrase_bar_all_models: passesParaAll,
     step1_failing_collision_cells: failingCollisionCells,
+    step1_unestimable_collision_cells: unestimableCollisionCells,
     step1_passes_distinct_bar_overall_at_095: passesAt095,
     step1_passes_distinct_bar_overall_at_092: passesAt092,
     step1_passes_distinct_bar_overall_at_085: passesAt085,
@@ -1638,10 +1730,10 @@ export async function runIdfVetoBenchmark(params: {
         'capture_near_duplicate',
         LIVE_GBRAIN_THRESHOLDS.capture_near_duplicate,
       ),
-      explicit_consolidate: evaluateThresholdSlice(
+      consolidate_untyped: evaluateThresholdSlice(
         rows,
-        'explicit_consolidate',
-        LIVE_GBRAIN_THRESHOLDS.explicit_consolidate,
+        'consolidate_untyped',
+        LIVE_GBRAIN_THRESHOLDS.consolidate_untyped,
       ),
     };
     const unconditionalModel = evaluateThresholdSlice(rows, 'unconditional', null);
@@ -1745,7 +1837,61 @@ export interface PublicRedactedReceipt {
   execution?: unknown;
 }
 
-/** Redact all R79 spend, cap, and local ledger path fields from a raw receipt for public commits. */
+const PUBLIC_RESOLVED_CONFIG_ALLOWLIST = [
+  'mode',
+  'models',
+  'max_df_sweep',
+  'min_corpus_n',
+  'dataset_matches_committed',
+  'provider_origins',
+  'resumed_models',
+  'resumed_source_run_ids',
+  'publishable_blockers',
+] as const;
+
+const PUBLIC_DATA_ALLOWLIST = [
+  'mode',
+  'dataset_sha256',
+  'dataset_matches_committed',
+  'dataset_counts',
+  'live_gbrain_thresholds',
+  'unconditional_arms',
+  'overall_verdict',
+] as const;
+
+const PUBLIC_EXECUTION_ALLOWLIST = [
+  'source_tree',
+  'product',
+] as const;
+
+const PUBLIC_ACCOUNTING_ALLOWLIST = [
+  'planned',
+  'attempted',
+  'scored',
+  'errors',
+  'misses',
+  'source',
+] as const;
+
+function pickAllowlisted(
+  source: unknown,
+  allowlist: readonly string[],
+): Record<string, unknown> {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return {};
+  const src = source as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of allowlist) {
+    if (Object.hasOwn(src, key) && src[key] !== undefined) {
+      out[key] = src[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Redact all R79 spend, cap, and local ledger path fields from a raw receipt for public commits
+ * using a strict field allowlist so future cost/budget fields cannot leak through.
+ */
 export function buildPublicRedactedReceipt(params: {
   rawReceipt: Record<string, unknown>;
   reportSha256: string;
@@ -1753,10 +1899,10 @@ export function buildPublicRedactedReceipt(params: {
 }): PublicRedactedReceipt {
   const raw = params.rawReceipt;
   const rawCost = (raw.cost ?? {}) as Record<string, unknown>;
-  const rawConfig = { ...((raw.resolved_config ?? {}) as Record<string, unknown>) };
-  delete rawConfig.paid_window;
-  delete rawConfig.window_cap_usd;
-  delete rawConfig.budget_ledger;
+  const safeConfig = pickAllowlisted(raw.resolved_config, PUBLIC_RESOLVED_CONFIG_ALLOWLIST);
+  const safeData = pickAllowlisted(raw.data, PUBLIC_DATA_ALLOWLIST);
+  const safeExecution = pickAllowlisted(raw.execution, PUBLIC_EXECUTION_ALLOWLIST);
+  const safeAccounting = pickAllowlisted(raw.accounting, PUBLIC_ACCOUNTING_ALLOWLIST);
 
   return {
     schema_version: Number(raw.schema_version ?? RECEIPT_SCHEMA_VERSION),
@@ -1771,7 +1917,7 @@ export function buildPublicRedactedReceipt(params: {
     publishable: Boolean(raw.publishable),
     gbrain_version: String(raw.gbrain_version ?? 'unknown'),
     gbrain_pin: String(raw.gbrain_pin ?? 'unknown'),
-    resolved_config: rawConfig,
+    resolved_config: safeConfig,
     hashes: {
       dataset_sha256: String(((raw.hashes ?? {}) as Record<string, unknown>).dataset_sha256 ?? ''),
       report_sha256: params.reportSha256,
@@ -1802,12 +1948,69 @@ export function buildPublicRedactedReceipt(params: {
       };
     })(),
     public_redaction_note:
-      'Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
-    data: (raw.data ?? {}) as Record<string, unknown>,
-    ...(raw.accounting !== undefined ? { accounting: raw.accounting } : {}),
-    ...(raw.latency_ms !== undefined ? { latency_ms: raw.latency_ms } : {}),
-    ...(raw.execution !== undefined ? { execution: raw.execution } : {}),
+      'Spend totals, cap fields, and local ledger paths from the raw receipt are omitted via an explicit allowlist for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
+    data: safeData,
+    ...(Object.keys(safeAccounting).length > 0 ? { accounting: safeAccounting } : {}),
+    ...(raw.latency_ms === null || typeof raw.latency_ms === 'number' || (raw.latency_ms && typeof raw.latency_ms === 'object')
+      ? { latency_ms: raw.latency_ms }
+      : {}),
+    ...(Object.keys(safeExecution).length > 0 ? { execution: safeExecution } : {}),
   };
+}
+
+/** Write public-safe report.json, receipt-public.json, verdict.json, and summary.md from a completed run directory. */
+export function publishBenchmarkArtifacts(params: {
+  runDir: string;
+  publishDir: string;
+}): {
+  reportSha256: string;
+  publicReceiptSha256: string;
+  rawReceiptSha256: string;
+  verdictSha256: string;
+} {
+  const rawReceiptPath = join(params.runDir, 'receipt.json');
+  const rawReportPath = join(params.runDir, 'report.json');
+  const rawReceiptStr = readFileSync(rawReceiptPath, 'utf8');
+  const rawReceipt = JSON.parse(rawReceiptStr) as Record<string, unknown>;
+  const reportStr = readFileSync(rawReportPath, 'utf8');
+  const report = JSON.parse(reportStr) as BenchmarkRunReport;
+
+  const rawReceiptSha256 = createHash('sha256').update(rawReceiptStr, 'utf8').digest('hex');
+  const reportSha256 = createHash('sha256').update(reportStr, 'utf8').digest('hex');
+  const publicReceipt = buildPublicRedactedReceipt({
+    rawReceipt,
+    rawReceiptSha256,
+    reportSha256,
+  });
+  const publicReceiptStr = JSON.stringify(publicReceipt, null, 2) + '\n';
+  const publicReceiptSha256 = createHash('sha256').update(publicReceiptStr, 'utf8').digest('hex');
+
+  const gbrainCommit = String(report.gbrain_pin).split('#')[1] ?? 'unknown';
+  const verdict = buildVerdictHandoff({
+    report,
+    publicReceipt,
+    reportSha256,
+    publicReceiptSha256,
+    rawReceiptSha256,
+    gbrainCommit,
+  });
+  const verdictStr = JSON.stringify(verdict, null, 2) + '\n';
+  const verdictSha256 = createHash('sha256').update(verdictStr, 'utf8').digest('hex');
+
+  const summaryMd = renderSummaryMarkdown(report, {
+    reportSha256,
+    publicReceiptSha256,
+    rawReceiptSha256,
+    runId: publicReceipt.usage_tokens.run_id,
+  });
+
+  mkdirSync(params.publishDir, { recursive: true });
+  writeFileSync(join(params.publishDir, 'report.json'), reportStr, 'utf8');
+  writeFileSync(join(params.publishDir, 'receipt-public.json'), publicReceiptStr, 'utf8');
+  writeFileSync(join(params.publishDir, 'verdict.json'), verdictStr, 'utf8');
+  writeFileSync(join(params.publishDir, 'summary.md'), summaryMd, 'utf8');
+
+  return { reportSha256, publicReceiptSha256, rawReceiptSha256, verdictSha256 };
 }
 
 /** Build the machine-readable verdict JSON (committed + mirrored to org Drive for GBRA-108) strictly from report.json. */
@@ -1868,13 +2071,14 @@ export function buildVerdictHandoff(params: {
   };
 }
 
-function fmtPct(rate: number | undefined): string {
+function fmtPct(rate: number | null | undefined): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return 'n/a';
   return `${(rate * 100).toFixed(1)}%`;
 }
 
 function fmtWilson(w: WilsonRate | undefined): string {
   if (!w) return 'n/a';
+  if (w.total <= 0 || w.rate === null) return `n/a (${w.count}/${w.total})`;
   return `${fmtPct(w.rate)} (${w.count}/${w.total}, 95% CI [${fmtPct(w.ci_low)}, ${fmtPct(w.ci_high)}])`;
 }
 
@@ -1905,24 +2109,54 @@ export function renderSummaryMarkdown(
   const arm1Uncond = uncond?.arms?.arm1_baseline;
   const arm3Uncond = uncond?.arms?.arm3_step1_full;
   const arm4Df2Uncond = uncond?.arms?.arm4_corpus_df_2;
+  const bt = '`';
   const firstModel = modelIds.length > 0 ? report.models[modelIds[0]!] : undefined;
-  const step1FalseVetoDetails = firstModel
-    ? [...new Set(
-        firstModel.pairs
-          .filter(p => p.class === 'true_paraphrase' && p.arms.arm3_step1_full.diverges)
-          .map(p => p.arms.arm3_step1_full.detail ?? p.arms.arm3_step1_full.reason),
-      )].sort()
+  const paraTotal = report.dataset_counts?.true_paraphrase_pairs ?? 0;
+  const step1FalseVetoPairs = firstModel
+    ? firstModel.pairs.filter(p => p.class === 'true_paraphrase' && p.arms.arm3_step1_full.diverges)
     : [];
+  const step1FalseVetoDetails = [
+    ...new Set(step1FalseVetoPairs.map(p => p.arms.arm3_step1_full.detail ?? p.arms.arm3_step1_full.reason)),
+  ].sort();
+  const allStep1FalseVetoesAreHyphenIdioms =
+    step1FalseVetoPairs.length > 0 &&
+    step1FalseVetoPairs.every(p => p.stratum === 'hyphenated_english_compound');
+  const passingEmbedders = modelIds.filter(id => {
+    const m = report.models[id];
+    if (!m) return false;
+    return THRESHOLD_KEYS.every(tk => {
+      const g = m.thresholds?.[tk]?.step1_gate;
+      return Boolean(g?.meets_paraphrase_bar && g?.meets_paraphrase_collision_bar === true);
+    });
+  });
+
   const narrowHint =
     step1FalseVetoDetails.length > 0
-      ? ` Every Step 1 false veto came solely from ${step1FalseVetoDetails.join(', ')} (0/110 false vetoes across all other Step 1 sub-rules).`
+      ? ` Every Step 1 false veto (${step1FalseVetoPairs.length}/${paraTotal}) triggered on ${step1FalseVetoDetails.map(d => bt + d + bt).join(', ')}, with 0/${paraTotal} false vetoes across all other Step 1 sub-rules.`
       : '';
+  let step1ActionAdvice: string;
+  if (ov?.step1_recommended_action === 'ship_default_on') {
+    step1ActionAdvice = 'You should ship Step 1 default-on under B1.';
+  } else if (ov?.step1_recommended_action === 'incomplete_evidence') {
+    step1ActionAdvice =
+      'Run the complete two-embedder calibration roster before deciding whether to enable Step 1 by default.';
+  } else if (allStep1FalseVetoesAreHyphenIdioms) {
+    const passNote =
+      passingEmbedders.length > 0
+        ? ` (${passingEmbedders.join(', ')} already clears <= 5.0% colliding false vetoes at every live threshold)`
+        : '';
+    step1ActionAdvice = `You should exempt plain-English multi-hyphen idioms before enabling Step 1 default-on across every embedder threshold${passNote}.`;
+  } else {
+    step1ActionAdvice = 'You should narrow Step 1 or start in shadow mode before enabling by default.';
+  }
+
   lines.push(
-    `- **We learned that Step 1 (Arm 3: narrow technical discriminators + subject-aware mid-sentence proper nouns) lifts unconditional distinct-pair preservation from ${fmtPct(arm1Uncond?.distinct_preservation.rate)} to ${fmtPct(arm3Uncond?.distinct_preservation.rate)} overall (${fmtPct(arm3Uncond?.distinct_step1_targeted_preservation.rate)} on Step-1-targeted strata) while holding true-paraphrase false vetoes at ${fmtPct(arm3Uncond?.paraphrase_false_veto.rate)} (target <= 5.0%).**${narrowHint} ${ov?.step1_recommended_action === 'ship_default_on' ? 'You should ship Step 1 default-on under B1.' : 'You should exempt plain-English multi-hyphen idioms before enabling Step 1 default-on across every embedder threshold (voyage-4@1024 already clears <= 5.0% colliding false vetoes at every threshold).'}`,
+    `- **We learned that Step 1 (Arm 3: narrow technical discriminators + subject-aware mid-sentence proper nouns) lifts unconditional distinct-pair preservation from ${fmtPct(arm1Uncond?.distinct_preservation.rate)} to ${fmtPct(arm3Uncond?.distinct_preservation.rate)} overall (${fmtPct(arm3Uncond?.distinct_step1_targeted_preservation.rate)} on Step-1-targeted strata) while holding true-paraphrase false vetoes at ${fmtPct(arm3Uncond?.paraphrase_false_veto.rate)} (target <= 5.0%, checked on point estimates; Wilson 95% CIs are listed in every table below).**${narrowHint} ${step1ActionAdvice}`,
   );
-  const bt = '`';
   lines.push(
-    '- **We learned that Arm 4 (saturating corpus-DF over 600 background facts) recovers lowercase rare words and sentence-initial proper nouns (' +
+    '- **We learned that Arm 4 (saturating corpus-DF over ' +
+      String(report.dataset_counts?.background_facts ?? 0) +
+      ' background facts) recovers Step-2-gap strata (' +
       fmtPct(arm4Df2Uncond?.distinct_preservation.rate) +
       ' overall at ' + bt + 'maxDf=2' + bt + '), with an unconditional paraphrase false-veto rate of ' +
       fmtPct(arm4Df2Uncond?.paraphrase_false_veto.rate) +
@@ -1930,11 +2164,19 @@ export function renderSummaryMarkdown(
       (ov?.rationale ?? ''),
   );
   lines.push(
+    '- **Synthetic in-sample scope & corpus-DF caveat:** these ' +
+      String(report.dataset_counts?.pairs_total ?? 0) +
+      ' pairs are synthetic and were authored alongside the Step 1 predicate spec (' + bt + 'sb2-02' + bt +
+      ' §4.1), so Step-1-targeted preservation is an in-sample upper bound rather than held-out production recall. The ' +
+      String(report.dataset_counts?.background_facts ?? 0) +
+      '-fact synthetic background corpus includes repeated phrasing templates to stress-test document-frequency decay; Arm 4 false-veto rates depend on corpus term frequencies (removing repeated background templates increases Arm 4 false vetoes further).',
+  );
+  lines.push(
     '- **Honest deterministic ceiling:** common-word opposites (' +
       bt + 'approved' + bt + '/' + bt + 'rejected' + bt + ', ' +
       bt + 'email' + bt + '/' + bt + 'phone' + bt + ', ' +
       bt + 'buyer' + bt + '/' + bt + 'seller' + bt + ', etc., n=' +
-      String(report.dataset_counts.negative_control_pairs) +
+      String(report.dataset_counts?.negative_control_pairs ?? 0) +
       ') remain untouched at ' +
       fmtPct(arm3Uncond?.negative_control_preservation.rate) +
       ' unconditionally under Step 1 (and ' +
@@ -1950,19 +2192,22 @@ export function renderSummaryMarkdown(
   lines.push('- **Pinned gbrain:** ' + bt + report.gbrain_version + bt + ' (' + bt + report.gbrain_pin + bt + ')');
   lines.push(
     '- **Dataset:** ' +
-      String(report.dataset_counts.distinct_pairs) + ' distinct pairs (8 strata) + ' +
-      String(report.dataset_counts.true_paraphrase_pairs) + ' true paraphrases (5 strata) + ' +
-      String(report.dataset_counts.negative_control_pairs) + ' common-word negative controls + ' +
-      String(report.dataset_counts.background_facts) + ' background facts (' +
+      String(report.dataset_counts?.distinct_pairs ?? 0) + ' distinct pairs (8 strata) + ' +
+      String(report.dataset_counts?.true_paraphrase_pairs ?? 0) + ' true paraphrases (5 strata) + ' +
+      String(report.dataset_counts?.negative_control_pairs ?? 0) + ' common-word negative controls + ' +
+      String(report.dataset_counts?.background_facts ?? 0) + ' background facts (' +
       bt + 'dataset_sha256=' + report.dataset_sha256 + bt + ')',
   );
   lines.push(
-    '- **Live gbrain thresholds measured:** same-page shadow ' +
-      bt + report.live_gbrain_thresholds.same_page_shadow.toFixed(2) + bt +
+    '- **Live gbrain thresholds measured (' + bt + 'claimsDiverge' + bt + ' call sites):** same-page shadow ' +
+      bt + (report.live_gbrain_thresholds?.same_page_shadow?.toFixed(2) ?? 'n/a') + bt +
       ', capture near-duplicate ' +
-      bt + report.live_gbrain_thresholds.capture_near_duplicate.toFixed(2) + bt +
-      ', explicit/consolidate ' +
-      bt + report.live_gbrain_thresholds.explicit_consolidate.toFixed(2) + bt,
+      bt + (report.live_gbrain_thresholds?.capture_near_duplicate?.toFixed(2) ?? 'n/a') + bt +
+      ', untyped consolidation ' +
+      bt + (report.live_gbrain_thresholds?.consolidate_untyped?.toFixed(2) ?? 'n/a') + bt +
+      ' (' + bt + 'EXPLICIT_DUPLICATE_THRESHOLD' + bt + ' in ' + bt + 'consolidate.ts' + bt +
+      '; explicit supersession in ' + bt + 'capture-dedup.ts' + bt + ' uses per-model ' + bt +
+      'SUPERSESSION_CALIBRATIONS' + bt + ' and does not invoke ' + bt + 'claimsDiverge' + bt + ').',
   );
   if (hashes?.runId) lines.push('- **Run ID:** ' + bt + hashes.runId + bt);
   if (hashes?.reportSha256) lines.push('- **Committed report SHA-256:** ' + bt + hashes.reportSha256 + bt);
@@ -2095,6 +2340,7 @@ export interface IdfVetoCliOptions {
   keyless: boolean;
   datasetPath: string;
   outputDir: string;
+  publishDir: string | null;
   resumeCheckpointsDir: string | null;
   models: EmbeddingModelId[];
   help: boolean;
@@ -2103,6 +2349,7 @@ export interface IdfVetoCliOptions {
 const VALUE_FLAGS = new Set([
   '--dataset',
   '--output',
+  '--publish-dir',
   '--resume-checkpoints',
   '--models',
   '--paid-window',
@@ -2153,6 +2400,8 @@ export function parseIdfVetoCli(argv: readonly string[]): IdfVetoCliOptions {
   const keyless = argv.includes('--keyless');
   const datasetPath = readFlag(argv, '--dataset') ?? DEFAULT_DATASET_PATH;
   const outputDir = resolve(readFlag(argv, '--output') ?? (keyless ? DEFAULT_KEYLESS_OUTPUT_DIR : DEFAULT_OUTPUT_DIR));
+  const rawPublish = readFlag(argv, '--publish-dir');
+  const publishDir = rawPublish ? resolve(rawPublish) : null;
   const rawResume = readFlag(argv, '--resume-checkpoints');
   const resumeCheckpointsDir = rawResume ? resolve(rawResume) : null;
 
@@ -2179,7 +2428,7 @@ export function parseIdfVetoCli(argv: readonly string[]): IdfVetoCliOptions {
     seen.add(id);
   }
 
-  return { keyless, datasetPath, outputDir, resumeCheckpointsDir, models, help };
+  return { keyless, datasetPath, outputDir, publishDir, resumeCheckpointsDir, models, help };
 }
 
 export const USAGE = `usage: bun eval/runner/idf-veto-dedup.ts [options]
@@ -2187,6 +2436,7 @@ export const USAGE = `usage: bun eval/runner/idf-veto-dedup.ts [options]
   --keyless                             deterministic offline dry-run (zero network calls, zero API keys)
   --dataset <path>                      dataset JSON path (default: eval/benchmarks/idf-veto-dedup/dataset.json)
   --output <dir>                        output directory for receipt.json, report.json, summary.md
+  --publish-dir <dir>                   optional public artifact directory for redacted receipt-public.json, report.json, verdict.json, summary.md
   --resume-checkpoints <dir>            optional checkpoint directory containing *.embeddings.json from a prior run
   --models <id1,id2>                    embedding models (default: voyage-4@1024,text-embedding-3-large@1536)
 
@@ -2253,7 +2503,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
   };
 
-  const isExistingPaidDir = (dir: string): boolean => {
+  /**
+   * Positive-ownership allowlist for --keyless overwrite protection:
+   * Refuse overwriting any directory containing checkpoints, an unrecognized/foreign receipt.json
+   * or report.json, or any paid/publishable artifact. Only previously written keyless artifacts
+   * positively owned by idf-veto-dedup-ci may be replaced in place.
+   */
+  const isProtectedNonKeylessDir = (dir: string): boolean => {
+    if (hasExistingCheckpoints(dir)) return true;
     const existingReceipt = join(dir, 'receipt.json');
     if (existsSync(existingReceipt)) {
       try {
@@ -2261,10 +2518,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           category?: unknown;
           data?: { mode?: unknown };
           publishable?: unknown;
+          cost?: { usd?: unknown };
         };
-        if (parsed?.category === 'idf-veto-dedup' || parsed?.data?.mode === 'paid' || parsed?.publishable === true) {
-          return true;
-        }
+        const isOwnKeylessReceipt =
+          parsed?.category === 'idf-veto-dedup-ci' &&
+          parsed?.data?.mode === 'keyless' &&
+          parsed?.publishable === false &&
+          (parsed?.cost === undefined || parsed?.cost?.usd === 0);
+        if (!isOwnKeylessReceipt) return true;
       } catch {
         return true;
       }
@@ -2272,30 +2533,59 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const existingReport = join(dir, 'report.json');
     if (existsSync(existingReport)) {
       try {
-        const parsed = JSON.parse(readFileSync(existingReport, 'utf8')) as { mode?: unknown; publishable?: unknown };
-        if (parsed?.mode === 'paid' || parsed?.publishable === true) return true;
+        const parsed = JSON.parse(readFileSync(existingReport, 'utf8')) as {
+          schema_version?: unknown;
+          mode?: unknown;
+          publishable?: unknown;
+        };
+        const isOwnKeylessReport =
+          parsed?.schema_version === REPORT_SCHEMA_VERSION &&
+          parsed?.mode === 'keyless' &&
+          parsed?.publishable === false;
+        if (!isOwnKeylessReport) return true;
       } catch {
         return true;
       }
     }
-    if (hasExistingCheckpoints(dir)) return true;
     return false;
+  };
+
+  const isPidAlive = (pid: number): boolean => {
+    if (!Number.isInteger(pid) || pid <= 0) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+    }
   };
 
   const acquireOutputLock = (dir: string, payload: Record<string, unknown>): void => {
     mkdirSync(dir, { recursive: true });
     const candidate = join(dir, '.idf-veto-dedup.lock');
-    try {
-      writeFileSync(candidate, JSON.stringify(payload) + '\n', { encoding: 'utf8', flag: 'wx' });
-      lockFilePath = candidate;
-    } catch (lockErr) {
-      const code = (lockErr as NodeJS.ErrnoException)?.code;
-      if (code === 'EEXIST') {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(candidate, JSON.stringify(payload) + '\n', { encoding: 'utf8', flag: 'wx' });
+        lockFilePath = candidate;
+        return;
+      } catch (lockErr) {
+        const code = (lockErr as NodeJS.ErrnoException)?.code;
+        if (code !== 'EEXIST') throw lockErr;
+        if (attempt === 0) {
+          try {
+            const existing = JSON.parse(readFileSync(candidate, 'utf8')) as { pid?: unknown };
+            if (typeof existing?.pid === 'number' && !isPidAlive(existing.pid)) {
+              unlinkSync(candidate);
+              continue;
+            }
+          } catch {
+            // Corrupt/unreadable lockfile: fail closed rather than racing another writer.
+          }
+        }
         throw new PaidArmRefusal(
           `output directory ${dir} is already claimed by another active run (${candidate}); pass a fresh --output directory`,
         );
       }
-      throw lockErr;
     }
   };
 
@@ -2310,15 +2600,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const datasetMatchesCommitted = dataset.dataset_sha256 === COMMITTED_DATASET_SHA256;
 
     if (opts.keyless) {
-      if (isExistingPaidDir(opts.outputDir)) {
+      if (isProtectedNonKeylessDir(opts.outputDir)) {
         throw new PaidArmRefusal(
-          `refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode; pass a fresh --output directory`,
+          `refusing to overwrite existing paid or foreign artifacts in ${opts.outputDir} from --keyless mode; pass a fresh --output directory`,
         );
       }
       acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
-      if (isExistingPaidDir(opts.outputDir)) {
+      if (isProtectedNonKeylessDir(opts.outputDir)) {
         throw new PaidArmRefusal(
-          `refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode; pass a fresh --output directory`,
+          `refusing to overwrite existing paid or foreign artifacts in ${opts.outputDir} from --keyless mode; pass a fresh --output directory`,
         );
       }
       publishableBlockers.push('keyless_mode');
@@ -2356,6 +2646,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (!datasetMatchesCommitted) {
         publishableBlockers.push('non_canonical_dataset_sha256');
+      }
+      if (!DEFAULT_EMBEDDING_MODELS.every(id => opts.models.includes(id))) {
+        publishableBlockers.push('incomplete_model_roster');
       }
 
       for (const id of opts.models) {
@@ -2433,12 +2726,19 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ? { cost: receiptCost(paidSummary), delivered_tokens: null }
       : noModelSpend('keyless deterministic dry-run (synthetic embeddings; zero provider requests)');
 
+    const receiptVerdict = opts.keyless
+      ? (report.unconditional_rule_summary.step1_gate.meets_distinct_bar_step1_targeted &&
+          report.unconditional_rule_summary.step1_gate.meets_paraphrase_bar
+          ? 'pass'
+          : 'fail')
+      : (publishable ? 'pass' : 'fail');
+
     const receipt: Receipt = {
       schema_version: RECEIPT_SCHEMA_VERSION,
       benchmark_version: BENCHMARK_VERSION,
       category: opts.keyless ? 'idf-veto-dedup-ci' : 'idf-veto-dedup',
       run_status: 'completed',
-      verdict: 'pass',
+      verdict: receiptVerdict,
       n_total: dataset.counts.pairs_total * opts.models.length,
       n_scored: dataset.counts.pairs_total * opts.models.length,
       completion_rate: 1,
@@ -2490,6 +2790,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const receiptPath = join(opts.outputDir, 'receipt.json');
     writeReceipt(receiptPath, receipt);
     writeFileSync(join(opts.outputDir, 'summary.md'), renderSummaryMarkdown(report, { reportSha256 }), 'utf8');
+    if (opts.publishDir) {
+      publishBenchmarkArtifacts({ runDir: opts.outputDir, publishDir: opts.publishDir });
+    }
 
     process.stdout.write(
       `idf-veto-dedup (${report.mode}): completed ${opts.models.length} model(s), ${dataset.counts.pairs_total} pairs/model, step1=${report.overall_verdict.step1_recommended_action}, step2=${report.overall_verdict.step2_recommended_action} -> ${receiptPath}\n`,

@@ -2,7 +2,7 @@
   "schema_version": "idf-veto-dedup/v1",
   "name": "sb2-02-idf-veto-dedup",
   "description": "Public-safe synthetic benchmark for gbrain near-duplicate IDF-veto accuracy: 120 stratified distinct pairs across technical identifiers, versions, signed numbers, comparison operators, aligned slots, mid-sentence proper nouns, lowercase rare words, and sentence-initial proper nouns; 110 true-paraphrase pairs across everyday prose, plain English hyphenated compounds, common acronyms and slash-prose, shared proper nouns, and Title-Case headlines; 20 common-word negative controls; and a 600-fact synthetic background corpus.",
-  "dataset_sha256": "7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94",
+  "dataset_sha256": "754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2",
   "counts": {
     "pairs_total": 250,
     "distinct_pairs": 120,
@@ -1644,7 +1644,7 @@
       "entity": "hiring-plan",
       "domain": "people",
       "claim_a": "The lab hired a full-time systems engineer recently",
-      "claim_b": "The lab hired a permanent systems engineer recently",
+      "claim_b": "The lab recently hired a systems engineer working full hours",
       "notes": "Plain English hyphen full-time (must not veto)"
     },
     {
@@ -1834,7 +1834,7 @@
       "entity": "guest-schema",
       "domain": "product",
       "claim_a": "The tax identifier field stays n/a for guest accounts",
-      "claim_b": "The tax identifier field stays blank for guest accounts",
+      "claim_b": "The tax identifier field stays not applicable for guest accounts",
       "notes": "Excluded slash-prose n/a (must not veto)"
     },
     {

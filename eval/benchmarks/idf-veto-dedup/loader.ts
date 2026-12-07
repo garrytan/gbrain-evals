@@ -23,7 +23,7 @@ import { join } from 'node:path';
 export const IDF_VETO_DEDUP_SCHEMA_VERSION = 'idf-veto-dedup/v1' as const;
 
 /** Canonical SHA-256 digest of the committed dataset.json (pinned so paid runs detect custom/edited corpora). */
-export const COMMITTED_DATASET_SHA256 = '7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94' as const;
+export const COMMITTED_DATASET_SHA256 = '754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2' as const;
 
 export const DISTINCT_STRATA = [
   'technical_identifier',
