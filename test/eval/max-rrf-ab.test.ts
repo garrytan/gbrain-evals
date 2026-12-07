@@ -1258,10 +1258,6 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       // Verify --assemble-from-checkpoint CLI guardrails, paid-ledger requirement, and requireAllCached fail-closed behavior
       expect(() => parseCliArgs(['--mode', 'full', '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --checkpoint-dir/);
       expect(() => parseCliArgs(['--keyless', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --mode full/);
-      const assembleOut = makeTempDir('max-rrf-assemble-no-ledger-');
-      await expect(
-        runMaxRrfAb(['--mode', 'full', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint', '--output', assembleOut]),
-      ).rejects.toThrow(PaidArmRefusal);
       const emptyCkpt = makeTempDir('max-rrf-empty-ckpt-');
       await expect(
         runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
@@ -1272,6 +1268,10 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
           requireAllCached: true,
         }),
       ).rejects.toThrow(/--assemble-from-checkpoint refused/);
+      const assembleOut = makeTempDir('max-rrf-assemble-no-ledger-');
+      await expect(
+        runMaxRrfAb(['--mode', 'full', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint', '--output', assembleOut]),
+      ).rejects.toThrow(PaidArmRefusal);
     } finally {
       __setEmbedTransportForTests(null);
       resetGateway();
