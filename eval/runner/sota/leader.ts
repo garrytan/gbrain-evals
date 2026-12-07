@@ -111,12 +111,15 @@ export function leaderRows(out: string, cell: string, at = new Date().toISOStrin
       if (a.replicate !== 0 || !(FRONTIER_READERS as readonly string[]).includes(a.reader)) { skipped++; continue; }
       if (!pool.has(a.question_id)) throw new Error(`${arm}: ${a.question_id} is not in the ${benchmark} dev pool`);
       const spec = leaderSpec(benchmark, a.reader)!;
-      const recordedLimit = cfg.reader.max_tokens_by_reader?.[a.reader]
-        ?? a.attempts?.find(x => typeof x.output_limit === 'number')?.output_limit
+      const configLimit = cfg.reader.max_tokens_by_reader?.[a.reader]
         ?? (l.mode === 'full-context' ? cfg.reader.max_tokens : undefined);
-      if (recordedLimit !== undefined && recordedLimit !== spec.max_tokens) {
-        throw new Error(`${arm}: ${a.reader} read with output limit ${recordedLimit}, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
+      const attemptLimits = (a.attempts ?? []).map(x => x.output_limit).filter((n): n is number => typeof n === 'number');
+      const staleLimit = (configLimit !== undefined && configLimit !== spec.max_tokens ? configLimit : undefined)
+        ?? attemptLimits.find(n => n !== spec.max_tokens);
+      if (staleLimit !== undefined) {
+        throw new Error(`${arm}: ${a.reader} read with output limit ${staleLimit}, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
       }
+      const recordedLimit = configLimit ?? attemptLimits[0];
       if (l.mode === 'agent' && a.reader === 'gemini:gemini-4-neon' && recordedLimit === undefined) {
         throw new Error(`${arm}: ${a.reader} has no recorded agent output limit, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
       }

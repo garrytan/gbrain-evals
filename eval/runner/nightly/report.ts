@@ -232,6 +232,9 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
     for (const reader of readers) {
       const t = mine.find(c => c.suite === id && c.reader === reader), p = theirs.find(c => c.suite === id && c.reader === reader);
       if (!t || !p) { suites.push({ suite: id, reader, compared: false, reason: `no ${reader ?? 'keyless'} rows ${!t ? 'tonight' : `on ${otherNight(against)}`}` }); continue; }
+      const cfgT = reader !== null ? a.reader_settings?.[reader] : undefined;
+      const cfgP = reader !== null ? b.reader_settings?.[reader] : undefined;
+      if (cfgT !== cfgP) { suites.push({ suite: id, reader, compared: false, reason: `reader settings changed (${cfgP ?? 'unrecorded'} to ${cfgT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
       const ranT = t.trials + t.harness, ranP = p.trials + p.harness;
       const perTrial = (n: number, ran: number) => `${n} in ${ran} trial${ran === 1 ? '' : 's'}${ran ? ` (${Number((n / ran).toPrecision(3))} per trial)` : ''}`;
       for (const name of SIGNAL_NAMES) {
@@ -241,9 +244,6 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
       const judgeT = reader !== null ? a.judges?.[reader] : undefined;
       const judgeP = reader !== null ? b.judges?.[reader] : undefined;
       if (judgeT !== judgeP) { suites.push({ suite: id, reader, compared: false, reason: `judge changed (${judgeP ?? 'unrecorded'} to ${judgeT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
-      const cfgT = reader !== null ? a.reader_settings?.[reader] : undefined;
-      const cfgP = reader !== null ? b.reader_settings?.[reader] : undefined;
-      if (cfgT !== cfgP) { suites.push({ suite: id, reader, compared: false, reason: `reader settings changed (${cfgP ?? 'unrecorded'} to ${cfgT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
       const passDrop = (base: Record<string, { c: number; n: number }>) => {
         const common = Object.keys(t.per_item).filter(i => base[i]).sort();
         const boot = pairedBootstrap(common.map(i => t.per_item[i]!.c / t.per_item[i]!.n - base[i]!.c / base[i]!.n));

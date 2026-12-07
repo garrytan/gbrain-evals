@@ -81,9 +81,11 @@ export function suiteJudges(suite: Pick<Suite, 'id' | 'kind'>, readers: Readonly
 /** Per-reader harness settings recorded in night.json so compareNights starts a new baseline for readers whose output floor or compaction changed without resetting other readers. */
 export function suiteReaderSettings(suite: Pick<Suite, 'id' | 'kind'>, readers: ReadonlyArray<string | null>): Record<string, string> | undefined {
   const entries = readers
-    .filter((r): r is string => r !== null && r !== 'fake' && r.startsWith('gemini-'))
+    .filter((r): r is string => r !== null && r !== 'fake')
     .map(r => {
-      const floor = COMPAT_PROVIDERS.gemini.models[r]?.output_floor;
+      const q = qualifiedModel(r);
+      if (!q.startsWith('gemini:')) return null;
+      const floor = COMPAT_PROVIDERS.gemini.models[q.slice('gemini:'.length)]?.output_floor;
       if (!floor) return null;
       return [r, suite.id === 'cat40-hard-m' ? `output_floor=${floor};compact_context=1` : `output_floor=${floor}`] as const;
     })
@@ -196,7 +198,7 @@ export function cat40Commands(run: SuiteRun, ctx: NightContext, world: string, d
       ...(ctx.fake ? [] : ['--slot-build-allowance-usd', String(ctx.cat40SlotAllowanceUsd)]), ...paid, '--out', join(dirs.slots, `slot${i}`))),
     cells: bun(CAT40.runner, ...build, '--arms', 'gbrain', '--gbrain-label', CAT40.label, '--tasks', run.items.map(i => i.id).join(','), '--repeat', String(run.k),
       '--concurrency', String(CAT40.concurrency), '--transcripts', ...keyless,
-      ...(ctx.fake ? [] : ['--models', run.readers.filter((r): r is string => r !== null).join(','), '--judge', judge]), ...(!ctx.fake && run.readers.some(r => r?.startsWith('gemini-')) ? ['--compact-context'] : []), ...paid, '--out', dirs.cells),
+      ...(ctx.fake ? [] : ['--models', run.readers.filter((r): r is string => r !== null).join(','), '--judge', judge]), ...(!ctx.fake && run.readers.some(r => r !== null && qualifiedModel(r).startsWith('gemini:')) ? ['--compact-context'] : []), ...paid, '--out', dirs.cells),
   };
 }
 

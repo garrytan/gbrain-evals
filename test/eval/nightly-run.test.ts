@@ -166,8 +166,12 @@ describe('adapter commands', () => {
     expect(() => checkRunnerFlags(groups[1]!.cmd.slice(groups[1]!.cmd.indexOf('--dev-set')))).not.toThrow();
     expect(() => checkRunnerFlags(groups[0]!.cmd.slice(groups[0]!.cmd.indexOf('--dev-set')))).not.toThrow();
     expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768;compact_context=1' });
     expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768' });
     expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5'])).toBeUndefined();
+    const qualGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gemini:gemini-4-neon'] }), ctx(), '/w', dirs);
+    expect(qualGroups[0]!.cmd).toContain('--compact-context');
     expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
     const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
     expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');

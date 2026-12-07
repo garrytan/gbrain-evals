@@ -619,7 +619,10 @@ describe('a matrix night whose stable leg was skipped compares master with last 
     };
     const next = {
       manifest: manifest([{ id: 'cat40-hard-m', readers: ['claude-opus-5-5', 'gemini-4-neon'], judges: { 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' }, reader_settings: { 'gemini-4-neon': 'output_floor=32768;compact_context=1' } }], { night: '2026-12-08', sha: 'b'.repeat(40) }),
-      rows: [...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'claude-opus-5-5', cost_usd: 0.25 }), ...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'gemini-4-neon', cost_usd: 1.0 })],
+      rows: [
+        ...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'claude-opus-5-5', cost_usd: 0.25 }),
+        ...trials(Array(10).fill(3), 3, { suite: 'cat40-hard-m', reader: 'gemini-4-neon', cost_usd: 1.0 }).map((r, i) => (i === 0 ? { ...r, tool_errors: [{ tool: 'query', code: 'internal', refused: false }] } : r)),
+      ],
     };
     const cmp = compareNights(next, prev, 'previous');
     expect(cmp.suites.find(s => s.reader === 'claude-opus-5-5')?.compared).toBe(true);
