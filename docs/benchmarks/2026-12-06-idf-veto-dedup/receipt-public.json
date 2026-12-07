@@ -1,0 +1,150 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "idf-veto-dedup",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 500,
+  "n_scored": 500,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": true,
+  "gbrain_version": "0.60.809.0",
+  "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+  "resolved_config": {
+    "mode": "paid",
+    "models": [
+      "voyage-4@1024",
+      "text-embedding-3-large@1536"
+    ],
+    "max_df_sweep": [
+      1,
+      2,
+      3,
+      5
+    ],
+    "min_corpus_n": 50,
+    "dataset_matches_committed": true,
+    "provider_origins": {
+      "voyage": "https://api.voyageai.com",
+      "openai": "https://api.openai.com"
+    }
+  },
+  "hashes": {
+    "dataset_sha256": "32f8f2ee9b30ebfa5ff5c39442903ff319ea541757d9817c3eb0199552736ea5",
+    "report_sha256": "bf90b4a5d51d9e0f95b722cc62854d5d6a46b16e1817c4b6113f2661d883e241",
+    "raw_receipt_sha256": "24b73983724ee8054dafe7093aa9be0dc2fcad0df94431755cdf2bd437d002d9"
+  },
+  "started_at": "2026-12-07T01:22:28.433Z",
+  "finished_at": "2026-12-07T01:22:49.570Z",
+  "usage_tokens": {
+    "run_id": "idf-veto-dedup-2026-12-07T01-22-28-428Z-0306180c",
+    "paid_requests": 16,
+    "input_tokens": 8272,
+    "output_tokens": 0,
+    "usage_unavailable_reservations": 0
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted via an explicit allowlist for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.",
+  "data": {
+    "mode": "paid",
+    "dataset_sha256": "32f8f2ee9b30ebfa5ff5c39442903ff319ea541757d9817c3eb0199552736ea5",
+    "dataset_matches_committed": true,
+    "dataset_counts": {
+      "pairs_total": 250,
+      "distinct_pairs": 120,
+      "true_paraphrase_pairs": 110,
+      "negative_control_pairs": 20,
+      "background_facts": 600,
+      "strata": {
+        "technical_identifier": 20,
+        "version_identifier": 12,
+        "signed_number": 12,
+        "comparison_operator": 14,
+        "aligned_slot_label": 12,
+        "mid_sentence_proper_noun": 24,
+        "lowercase_rare_word": 14,
+        "sentence_initial_proper_noun": 12,
+        "ordinary_prose_paraphrase": 35,
+        "hyphenated_english_compound": 20,
+        "common_acronym_and_slash_prose": 15,
+        "shared_proper_noun_paraphrase": 25,
+        "title_case_paraphrase": 15,
+        "common_word_negative_control": 20
+      }
+    },
+    "live_gbrain_thresholds": {
+      "same_page_shadow": 0.85,
+      "capture_near_duplicate": 0.92,
+      "consolidate_untyped": 0.95
+    },
+    "unconditional_arms": {
+      "arm1_distinct_preservation": 0.05,
+      "arm2_distinct_preservation": 0.583333,
+      "arm3_distinct_preservation": 0.783333,
+      "arm3_step1_targeted_preservation": 1,
+      "arm3_paraphrase_false_veto": 0.027273,
+      "arm4_df2_distinct_preservation": 0.975,
+      "arm4_df2_paraphrase_false_veto": 0.436364
+    },
+    "overall_verdict": {
+      "models_evaluated": [
+        "text-embedding-3-large@1536",
+        "voyage-4@1024"
+      ],
+      "has_full_model_roster": true,
+      "step1_paraphrase_false_veto_unconditional": 0.027273,
+      "step1_passes_paraphrase_bar_all_models": false,
+      "step1_failing_collision_cells": [
+        "text-embedding-3-large@1536@0.92(3/56=5.4%)",
+        "text-embedding-3-large@1536@0.95(2/32=6.3%)"
+      ],
+      "step1_unestimable_collision_cells": [],
+      "step1_passes_distinct_bar_overall_at_095": {
+        "text-embedding-3-large@1536": true,
+        "voyage-4@1024": true
+      },
+      "step1_passes_distinct_bar_overall_at_092": {
+        "text-embedding-3-large@1536": true,
+        "voyage-4@1024": false
+      },
+      "step1_passes_distinct_bar_overall_at_085": {
+        "text-embedding-3-large@1536": true,
+        "voyage-4@1024": false
+      },
+      "step1_passes_distinct_bar_step1_targeted_unconditional": true,
+      "step2_triggered_any_model_at_085": false,
+      "step2_triggered_any_model_at_092": false,
+      "step2_triggered_any_model_at_095": false,
+      "step2_triggered_unconditional": false,
+      "step2_recommended_action": "narrow_step2_before_build",
+      "step1_recommended_action": "narrow_or_shadow",
+      "rationale": "Step 1 (Arm 3) holds unconditional paraphrase false-veto at 2.7% and Step-1-targeted preservation at 100.0% (78.3% overall including Step-2-gap strata); colliding paraphrase false-veto > 5.0% at text-embedding-3-large@1536@0.92(3/56=5.4%), text-embedding-3-large@1536@0.95(2/32=6.3%). Arm 4 recovers >= 5.0 pp of all distinct pairs on Step-2-gap misses, but breaches the <= 5.0% paraphrase false-veto ceiling for maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing."
+    }
+  },
+  "accounting": {
+    "planned": 500,
+    "attempted": 500,
+    "scored": 500,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "execution": {
+    "source_tree": {
+      "sha256": "8631a6148ce02ac2191073bef8229ef3b48f1ced46d29cfe674ec7ae9c9e660c",
+      "scheme": "git-index-blob-v1",
+      "files": 18393,
+      "git_head": "5f97610e8847fcc9865a39aa7ca87f6d020f7b38",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "declared_sha": "2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "version": "0.60.809.0",
+      "package_sha256": "4bc25f085b78d9c6d914126a0733e780b6f0848dce0d08e00d3c38b999c6d584",
+      "loaded_git_head": null
+    }
+  }
+}
