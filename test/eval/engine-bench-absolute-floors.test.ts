@@ -523,7 +523,8 @@ describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-r
     expect(written.gates.E1.verdict).toBe('FAIL');
 
     expect(() => main(['--provisional', '--answers', ansPath, '--out', outPath, '--floors'])).toThrow(/--floors requires a value/);
-    expect(() => main(['--answers', ansPath, '--floors', floorsPath, '--out', outPath])).toThrow(/FINAL file needs its --floors file committed/);
+    const table = JSON.parse(readFileSync(floorsPath, 'utf8'));
+    expect(() => buildEvalGates([input('answers', { ...allZero, ...identity() })], { ...BASE_OPTS, floors: table })).toThrow(/a FINAL file cannot apply them/);
   });
 });
 
@@ -580,6 +581,18 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
         judgedOpts,
       ),
     ).toThrow(/rows\[0\]\): judged receipt row carries no judge evidence/);
+
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({ rows: [{ id: 'r1', judge_model: 'openai:gpt-6.2-astra', judge_model_observed: 'gpt-6.2-astra' }, { id: 'r2' }] }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/rows\[1\]\): judged receipt row carries no judge evidence/);
 
     expect(() =>
       buildEvalGates(
@@ -935,6 +948,13 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
         { ...BASE_OPTS, repoRoot: dir, preregisteredJudges: ['gpt-6.2-astra'] },
       ),
     ).toThrow(/do not match preregistered judge/);
+
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ judge_model: 'gpt-6.2-astra', judge_model_observed: 'gpt-6.2-astra' }) })],
+        { ...BASE_OPTS, repoRoot: dir, preregPath: 'docs/benchmarks/judged-wave-prereg.md' },
+      ),
+    ).toThrow(/carries no preregistration_attestation/);
   });
 
   test('aggregateLmeRows records deterministic judge_model_check on counted shards and refuses unexpected LLM judge shard', () => {

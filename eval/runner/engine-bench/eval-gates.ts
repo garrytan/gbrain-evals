@@ -728,7 +728,11 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       );
     }
 
-    if ((json.uses_llm_judge === true || cfg?.uses_llm_judge === true) && Array.isArray(json.rows)) {
+    if (!o.provisional && !(Array.isArray(json.preregistration_attestation) ? json.preregistration_attestation : [json.preregistration_attestation]).some(a => isPlainRecord(a) && typeof a.preregistration === 'string' && a.preregistration.trim() !== '')) {
+      throw new Error(`${input.path}: judged receipt carries no preregistration_attestation, so a FINAL file cannot bind its judges to the registry; failing closed`);
+    }
+
+    if ((json.uses_llm_judge === true || cfg?.uses_llm_judge === true || rowDetails.length > 0) && Array.isArray(json.rows)) {
       const bare = json.rows.findIndex((r, idx) => isPlainRecord(r) && r.uses_llm_judge !== false && !rowDetails.some(d => d.idx === idx));
       if (bare >= 0) {
         throw new Error(`${input.path} (rows[${bare}]): judged receipt row carries no judge evidence and does not declare uses_llm_judge=false; failing closed`);
@@ -837,6 +841,7 @@ export function buildEvalGates(inputs: EvalGatesInput[], o: BuildEvalGatesOption
   let gates = baseGates;
   let absolute_floors: AbsoluteFloorsReport = inactiveAbsoluteFloorsReport();
   if (o.floors) {
+    if (!o.provisional) throw new Error('absolute floors are not yet bound to a preregistration, so a FINAL file cannot apply them; pass --provisional');
     const validated = validateAbsoluteFloorTable(o.floors);
     const evaluated = evaluateAbsoluteFloors(baseGates, answers, validated);
     gates = evaluated.gates;
@@ -934,10 +939,6 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     const absFloors = resolve(floorsArgs[0]!);
     const relFloors = relative(REPO_ROOT, absFloors);
     floorsSource = relFloors.startsWith('..') ? absFloors : relFloors;
-    if (!argv.includes('--provisional')) {
-      if (relFloors.startsWith('..')) throw new Error(`a FINAL file needs its --floors file committed in this repository and on origin; ${absFloors} is outside it (pass --provisional for an unpinned table)`);
-      verifyRegistryFileOnOrigin(REPO_ROOT, relFloors);
-    }
     const floorsBytes = readFileSync(absFloors);
     floorsSourceSha256 = createHash('sha256').update(floorsBytes).digest('hex');
     floors = parseAbsoluteFloorTable(JSON.parse(floorsBytes.toString('utf8')));
