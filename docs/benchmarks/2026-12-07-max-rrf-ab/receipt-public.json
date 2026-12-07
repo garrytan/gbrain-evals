@@ -86,12 +86,12 @@
     }
   },
   "hashes": {
-    "report_sha256": "6e75c30ad67bc9ade1e52260bc199073c9a332391684a9a18b0f215cef1abe6d",
+    "report_sha256": "4b7e5ff2e9af6775f8e71dc8bd1cafbcd7ca1f49da349a880af84111e90d5b0d",
     "rows_archive_gzip_sha256": "2c483c982e13bafd63eb486f4fab7f358d6115d5c76ae0a5dcd4f69b4c4ad172",
     "rows_archive_uncompressed_sha256": "5d09148b47130ec65f755b478bf945700561cc735616cd85b7c8c706c8a64461",
     "expansions_sha256": "acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0",
     "dataset_digests_sha256": "538734d7e1ff68464137186b7aa5c11ae10e1c815509ba5b7d23dead8d3ebaef",
-    "raw_receipt_sha256": "de734b2bbb8f83d2f38246491a20896d47071bb788585000ae9f74959c85dc19"
+    "raw_receipt_sha256": "b7a446524575cff5cbc7304af37645bca8e20aa40fd99acc657341a9dc593b64"
   },
   "delivered_tokens": {
     "tokens": 97475202,
@@ -104,7 +104,24 @@
     "basis": "arm2_max_rrf_rerank per-query hybridSearch wall latency"
   },
   "started_at": "2026-12-07T07:57:49.141Z",
-  "finished_at": "2026-12-07T13:23:56.289Z",
+  "finished_at": "2026-12-07T12:20:18.866Z",
+  "execution": {
+    "source_tree": {
+      "sha256": "6ee9e1be98e9d5552626a70847b203ffdee6c95cf966359ae65ef0d151641116",
+      "scheme": "git-index-blob-v1",
+      "files": 18428,
+      "git_head": "30c741b22e724e8826a51a275d8a1582b37de1d0",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "declared_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "version": "0.60.814.0",
+      "package_sha256": "29d1d4fd40c0913c3a6e3ff96f870cd11ea5840821c8422a4de04ede952c42e2",
+      "loaded_git_head": null
+    }
+  },
   "data": {
     "mode": "full",
     "uncounted_stage0_smoke": false,
@@ -122,7 +139,22 @@
     "arm2_recall_all_at_5": 0.628759,
     "arm3_recall_all_at_5": 0.558271,
     "arm4_recall_all_at_5": 0.620301,
-    "report_sha256": "6e75c30ad67bc9ade1e52260bc199073c9a332391684a9a18b0f215cef1abe6d"
+    "report_sha256": "4b7e5ff2e9af6775f8e71dc8bd1cafbcd7ca1f49da349a880af84111e90d5b0d",
+    "reanalysis": {
+      "assembled_from_checkpoint": true,
+      "assembled_at": "2026-12-07T14:30:00.053Z",
+      "collection_git_head": "30c741b22e724e8826a51a275d8a1582b37de1d0",
+      "collection_source_tree_sha256": "6ee9e1be98e9d5552626a70847b203ffdee6c95cf966359ae65ef0d151641116",
+      "collection_finished_at": "2026-12-07T12:20:18.866Z",
+      "analysis_source_tree": {
+        "sha256": "90a217d141e702671f83d882abcaa4ee40f54d32dcb73ebcc0fe83e5c9721338",
+        "scheme": "git-index-blob-v1",
+        "files": 18434,
+        "git_head": "de573ba1d254f662c43909c53dd75465abd74b49",
+        "dirty": false
+      },
+      "note": "Rows and rerank calls were collected at execution.source_tree (collection_git_head); report, decisions, and archive were re-assembled offline from verified v2 checkpoints and the closed budget ledger at analysis_source_tree."
+    }
   },
   "accounting": {
     "planned": 1064,
@@ -131,23 +163,6 @@
     "errors": 0,
     "misses": null,
     "source": "derived"
-  },
-  "execution": {
-    "source_tree": {
-      "sha256": "b4d5081e296578b7eecbf4df63fd51ecc7a71d44f12f049768c470bfe1d63202",
-      "scheme": "git-index-blob-v1",
-      "files": 18434,
-      "git_head": "396a9a37f6b0fb0ad96e6f1df42df36a3ad095a8",
-      "dirty": false
-    },
-    "product": {
-      "package": "gbrain",
-      "declared_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
-      "declared_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
-      "version": "0.60.814.0",
-      "package_sha256": "29d1d4fd40c0913c3a6e3ff96f870cd11ea5840821c8422a4de04ede952c42e2",
-      "loaded_git_head": null
-    }
   },
   "usage_tokens": {
     "input_tokens": 97043137,
