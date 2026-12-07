@@ -1603,6 +1603,36 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Deterministically drives pinned gbrain createGBrainContextEngine().assemble() against an isolated keyless in-process PGLite brain, a real local resolve IPC socket, real workspace files (heartbeat-state, calendar-cache, ops/tasks.md), isolated GBRAIN_HOME (config.json, backup-status.json), and a controlled virtual clock with zero network requests and zero LLM or embedding calls. Measures byte-for-byte systemPromptAddition churn across multi-step tool-call loops, hourly rollovers, calendar transitions, task edits, reflex entity resolution, one-shot notices (learned, atRisk, pressureNotice, backupNote), mid-session core-memory edits, and post-compaction checkpoint settling, plus a quiet low-churn control.',
   },
   {
+    id: 'fixed-card-synthesize-ci', legacy_alias: 'fixed-card-synthesize-ci', name: 'Fixed-card synthesize keyless CI slice (3 deterministic gates + R152 selftest)',
+    family: 'reasoning', tier: 'H', script: 'eval/runner/fixed-card-synthesize.ts',
+    run: { kind: 'dispatched', args: ['--keyless'], outputFlag: '--output', timeoutMs: 120_000 },
+    cost_estimate: FREE, receipt_path: '<output>/receipt.json',
+    headline: { metric: 'R152 selftest fault-catch rate, 3 deterministic gates (grounded recall, zero forbidden/distractor substrings + unqualified hallucination decomposition, strict [K] citation contract), prompt-hash determinism, and pass^3 stability over gold fixtures', denominator: '45 frozen-evidence-card tasks across 5 strata (9 per stratum; 149 cards; 5 prompt-injection traps) x 3 deterministic repeats' },
+    gate: 'gate', evidence_maturity: 'regression-only',
+    promotion: {
+      preregistered: '2026-12-07',
+      basis: 'ossgb-1206 Deliverable #3 (GST-5397 / GST-5404): enforces deterministic R152 selftest (7/7 planted faulty synthesis outputs fail closed through pinned gbrain composeFromEvidenceCards), exact 45-task 5-stratum dataset integrity, 100% prompt_hash consistency, and 100% 3-gate gold-control pass@1 and pass^3 in keyless CI',
+      safety_contracts: [
+        { id: 'r152-selftest-passed', path: 'data.r152_selftest_passed', op: '==', value: true, description: 'all 7 planted faulty synthesis outputs (omission, unqualified leak, disclaimed injection canary, out-of-pack [K], uncited line, phantom slug, malformed JSON) fail closed' },
+        { id: 'prompt-hash-consistent', path: 'data.prompt_hash_consistent', op: '==', value: true, description: 'composeFromEvidenceCards produces identical prompt_hash values across repeats for every task' },
+      ],
+      quality_thresholds: [
+        { id: 'keyless-gold-strict-pass', path: 'data.keyless_strict_pass_rate', op: '==', value: 1, description: 'gold reference fixture passes all 3 deterministic gates across all 45 tasks x 3 repeats' },
+      ],
+      exploratory: ['data.keyless_pass_hat_3 (keyless fixture proves harness plumbing and R152 selftest; live frontier model baseline runs under fixed-card-synthesize)'],
+    },
+    contract: 'Runs the 45-task fixed-card synthesize benchmark in deterministic keyless mode with zero network requests and zero API keys. Invokes pinned gbrain composeFromEvidenceCards directly with temperature=0 and seed=42, verifies dataset SHA-256 and 5-stratum structure, runs the R152 selftest proving all 7 planted faults fail closed, and verifies prompt-hash consistency and pass^3 stability across 3 repeats.',
+  },
+  {
+    id: 'fixed-card-synthesize', legacy_alias: 'fixed-card-synthesize', name: 'Fixed-card synthesize live frontier baseline on composeFromEvidenceCards (ossgb-1206 #3)',
+    family: 'reasoning', tier: 'P', script: 'eval/runner/fixed-card-synthesize.ts',
+    run: { kind: 'listed', reason: 'paid live baseline calling anthropic:claude-opus-5-5 and gemini:gemini-4-neon through pinned gbrain composeFromEvidenceCards under an open SQLite budget ledger run (zero LLM judges, zero Particle)', command: 'bun eval/runner/fixed-card-synthesize.ts --mode live --output <dir> --paid-window <unit> --window-cap-usd <n> --budget-ledger <path> --budget-run-id <id>' },
+    cost_estimate: UNMEASURED, receipt_path: 'the --output path (receipt.json, receipt-public.json, report.json, verdict.json, summary.md)',
+    headline: { metric: '3 deterministic synthesis gates (grounded recall, strict zero forbidden/distractor substrings plus unqualified hallucination decomposition, strict [K] citation contract), JSON parse rate, strict and factual-grounding pass@1 and unbiased pass^3, byte-identical and gate-vector repeat stability, injection trap resistance, and per-stratum breakdown', denominator: '45 frozen-evidence-card tasks across 5 strata (9 per stratum; 149 cards; 5 prompt-injection traps) x 3 repeats x 2 frontier models (anthropic:claude-opus-5-5, gemini:gemini-4-neon)' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    contract: 'Evaluates pinned gbrain composeFromEvidenceCards identically across runs at temperature=0 and seed=42 on 45 frozen-evidence-card tasks across 5 strata (multi-source synthesis, conflicting/superseded timestamps, partial-evidence abstention, numeric/date fidelity, and multi-entity separation including untrusted prompt-injection traps) for anthropic:claude-opus-5-5 and gemini:gemini-4-neon with zero LLM judges. Records provider temperature/seed support honestly (native temperature=0 and seed=42 on Gemini; temperature deprecated and seed unsupported on Anthropic Messages API), hard-blocks Particle and banned models, enforces the hard budget cap via budget-ledger.ts, and emits a spend-redacted public receipt beside the private raw receipt.',
+  },
+  {
     id: 'max-rrf-ab-ci', legacy_alias: 'max-rrf-ab-ci', name: 'Per-sub-query MAX-RRF + reranker 4-arm paired A/B keyless CI gate (ossgb-1206 #4)',
     family: 'retrieval', tier: 'H', script: 'eval/runner/max-rrf-ab.ts',
     run: { kind: 'dispatched', args: ['--keyless'], outputFlag: '--output', timeoutMs: 120_000 },

@@ -26,6 +26,7 @@ import { READER_MODEL as A4_READER } from '../../eval/runner/a4-abstention.ts';
 import { DEFAULT_AGENT_MODEL as CHRONICLE_AGENT } from '../../eval/runner/chronicle-lift.ts';
 import { DEFAULT_DEV_MODEL as TEMPORAL_CONTRADICTIONS_DEV } from '../../eval/runner/temporal-contradictions.ts';
 import { SESSION_START_DEFAULT_JUDGES, SESSION_START_DEFAULT_SUBJECTS } from '../../eval/runner/session-start-memory.ts';
+import { FIXED_CARD_DEFAULT_MODELS } from '../../eval/runner/fixed-card-synthesize.ts';
 import { MAX_RRF_AB_DEFAULT_EXPANSION_MODEL } from '../../eval/runner/max-rrf-ab.ts';
 import { B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
 import { DEFAULT_THINK_MODEL as PRECISIONMEMBENCH_THINK } from '../../eval/precisionmembench/gbrainThinkAdapter.ts';
@@ -134,6 +135,7 @@ const DEFAULTS: Record<string, Registered> = {
   'chronicle-lift and plain-baseline plain model': { test: [DEFAULT_PLAIN_MODEL] },
   'nightly readers, QA judges and Cat 40 judges': { test: NIGHTLY_READERS, judge: NIGHTLY_READERS.flatMap(r => [nightlyQaJudgeFor(r), cat40JudgeFor(r)]) },
   'session-start-memory Stage-0 subjects and cross-family judges': { test: [...SESSION_START_DEFAULT_SUBJECTS], judge: [...SESSION_START_DEFAULT_JUDGES] },
+  'fixed-card-synthesize frontier models under test': { test: [...FIXED_CARD_DEFAULT_MODELS] },
   'max-rrf-ab frozen query expansion generator': { test: [MAX_RRF_AB_DEFAULT_EXPANSION_MODEL] },
 };
 const models = (r: Registered): string[] => [...(r.test ?? []), ...(r.judge ?? [])];
