@@ -32,13 +32,13 @@
   },
   "hashes": {
     "dataset_sha256": "7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94",
-    "report_sha256": "b419a1fa6b4d72cdaba149ac6b3eabad29a9752bcc702cee887842525ce4266d",
-    "raw_receipt_sha256": "cfbe01386fcf9e3cd4486285aa9a25803c46fd809a7ae75ac9a584d357f7a132"
+    "report_sha256": "16465f66c59432619ecf5285b2ff85d2056e0ff2a1a29a3153d70804e92d24ad",
+    "raw_receipt_sha256": "b5f3b5885004e562ae13f6b4ed5127ace000f0a87bbdd1cb8c78e54c2ee210fe"
   },
-  "started_at": "2026-12-07T00:31:55.954Z",
-  "finished_at": "2026-12-07T00:32:08.006Z",
+  "started_at": "2026-12-07T00:51:22.182Z",
+  "finished_at": "2026-12-07T00:51:34.050Z",
   "usage_tokens": {
-    "run_id": "idf-veto-dedup-2026-12-07T00-31-55-821Z-8f824585",
+    "run_id": "idf-veto-dedup-2026-12-07T00-51-22-178Z-5205f0d6",
     "paid_requests": 16,
     "input_tokens": 8260,
     "output_tokens": 0,
@@ -125,10 +125,10 @@
   "latency_ms": null,
   "execution": {
     "source_tree": {
-      "sha256": "d863c90f8deda5017a3d80905a48cfd245547d95371d5bb51f6f899179c11014",
+      "sha256": "d0567dde92c0be3c66269732530fb843795f1fe1d5bb31609b82b2aa1339aa53",
       "scheme": "git-index-blob-v1",
-      "files": 18387,
-      "git_head": "91d1c38d8b4a10ef63a605501a78778c53b9b300",
+      "files": 18393,
+      "git_head": "be24644410c54be60c6549b9b8b94c1b38de8f78",
       "dirty": false
     },
     "product": {

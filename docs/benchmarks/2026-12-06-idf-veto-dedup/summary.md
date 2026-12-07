@@ -12,10 +12,10 @@
 - **Pinned gbrain:** `0.60.809.0` (`github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708`)
 - **Dataset:** 120 distinct pairs (8 strata) + 110 true paraphrases (5 strata) + 20 common-word negative controls + 600 background facts (`dataset_sha256=7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94`)
 - **Live gbrain thresholds measured:** same-page shadow `0.85`, capture near-duplicate `0.92`, explicit/consolidate `0.95`
-- **Run ID:** `idf-veto-dedup-2026-12-07T00-31-55-821Z-8f824585`
-- **Committed report SHA-256:** `b419a1fa6b4d72cdaba149ac6b3eabad29a9752bcc702cee887842525ce4266d`
-- **Public receipt SHA-256:** `b0b983da07cd37c5a6bca42c1a38d2a4d43d448113f4d04780654f989994675b`
-- **Private raw receipt SHA-256:** `cfbe01386fcf9e3cd4486285aa9a25803c46fd809a7ae75ac9a584d357f7a132`
+- **Run ID:** `idf-veto-dedup-2026-12-07T00-51-22-178Z-5205f0d6`
+- **Committed report SHA-256:** `16465f66c59432619ecf5285b2ff85d2056e0ff2a1a29a3153d70804e92d24ad`
+- **Public receipt SHA-256:** `1a2b63990fe0e854685faace2e9e7bf706958320f2e8c69dbb06c79a4a6b2d68`
+- **Private raw receipt SHA-256:** `b5f3b5885004e562ae13f6b4ed5127ace000f0a87bbdd1cb8c78e54c2ee210fe`
 
 ## Unconditional Predicate Comparison (Threshold-Free Upper Bound)
 
@@ -37,10 +37,10 @@ Pinned `gbrain` explicit-lane calibrated supersession threshold: `null (uncalibr
 
 | Slice | n | min | p10 | p25 | p50 | p75 | p90 | max | mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `distinct_all` | 120 | 0.700 | 0.806 | 0.866 | 0.906 | 0.951 | 0.976 | 0.998 | 0.900 |
+| `distinct_all` | 120 | 0.700 | 0.806 | 0.866 | 0.907 | 0.951 | 0.976 | 0.998 | 0.900 |
 | `distinct_step1_targeted` | 94 | 0.786 | 0.861 | 0.886 | 0.928 | 0.957 | 0.981 | 0.998 | 0.920 |
 | `distinct_step2_gap` | 26 | 0.700 | 0.757 | 0.781 | 0.831 | 0.873 | 0.903 | 0.926 | 0.826 |
-| `true_paraphrase_all` | 110 | 0.488 | 0.702 | 0.809 | 0.922 | 0.957 | 0.972 | 0.990 | 0.870 |
+| `true_paraphrase_all` | 110 | 0.488 | 0.701 | 0.809 | 0.922 | 0.957 | 0.972 | 0.990 | 0.870 |
 | `negative_control_all` | 20 | 0.836 | 0.861 | 0.890 | 0.908 | 0.925 | 0.934 | 0.944 | 0.904 |
 
 ### Live Threshold `same_page_shadow` (cosine >= 0.85)
@@ -96,7 +96,7 @@ Pinned `gbrain` explicit-lane calibrated supersession threshold: `0.95`.
 | `distinct_all` | 120 | 0.843 | 0.894 | 0.926 | 0.952 | 0.970 | 0.986 | 0.998 | 0.946 |
 | `distinct_step1_targeted` | 94 | 0.843 | 0.914 | 0.939 | 0.956 | 0.972 | 0.991 | 0.998 | 0.953 |
 | `distinct_step2_gap` | 26 | 0.870 | 0.880 | 0.886 | 0.922 | 0.946 | 0.961 | 0.975 | 0.919 |
-| `true_paraphrase_all` | 110 | 0.748 | 0.869 | 0.924 | 0.965 | 0.986 | 0.991 | 0.998 | 0.944 |
+| `true_paraphrase_all` | 110 | 0.748 | 0.868 | 0.924 | 0.965 | 0.986 | 0.991 | 0.998 | 0.944 |
 | `negative_control_all` | 20 | 0.875 | 0.917 | 0.935 | 0.951 | 0.961 | 0.970 | 0.971 | 0.944 |
 
 ### Live Threshold `same_page_shadow` (cosine >= 0.85)

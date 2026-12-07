@@ -67,7 +67,7 @@
     }
   },
   "unconditional_rule_summary": {
-    "threshold_key": "unconditional",
+    "threshold_name": "unconditional",
     "threshold": null,
     "distinct_colliding_count": 120,
     "distinct_step1_targeted_colliding_count": 94,
@@ -1639,16 +1639,16 @@
         "distinct_all": {
           "n": 120,
           "min": 0.842768,
-          "p5": 0.8835,
-          "p10": 0.893964,
+          "p5": 0.883457,
+          "p10": 0.893941,
           "p25": 0.926274,
           "p50": 0.95222,
           "p75": 0.969551,
           "p90": 0.985957,
           "p95": 0.993272,
           "max": 0.997599,
-          "mean": 0.945534,
-          "std": 0.033198
+          "mean": 0.945553,
+          "std": 0.033175
         },
         "distinct_step1_targeted": {
           "n": 94,
@@ -1666,31 +1666,31 @@
         },
         "distinct_step2_gap": {
           "n": 26,
-          "min": 0.870028,
-          "p5": 0.873256,
-          "p10": 0.880136,
-          "p25": 0.885944,
-          "p50": 0.922224,
-          "p75": 0.945768,
-          "p90": 0.960521,
-          "p95": 0.97089,
-          "max": 0.975106,
-          "mean": 0.918974,
-          "std": 0.033638
+          "min": 0.869827,
+          "p5": 0.874325,
+          "p10": 0.879959,
+          "p25": 0.886259,
+          "p50": 0.922191,
+          "p75": 0.945644,
+          "p90": 0.9606,
+          "p95": 0.970893,
+          "max": 0.975084,
+          "mean": 0.919063,
+          "std": 0.0336
         },
         "true_paraphrase_all": {
           "n": 110,
           "min": 0.747525,
           "p5": 0.795622,
-          "p10": 0.868759,
-          "p25": 0.923806,
+          "p10": 0.868181,
+          "p25": 0.924058,
           "p50": 0.965197,
           "p75": 0.986161,
           "p90": 0.990721,
           "p95": 0.994555,
           "max": 0.997704,
-          "mean": 0.944281,
-          "std": 0.05844
+          "mean": 0.944254,
+          "std": 0.058477
         },
         "negative_control_all": {
           "n": 20,
@@ -1793,45 +1793,45 @@
           },
           "lowercase_rare_word": {
             "n": 14,
-            "min": 0.883648,
-            "p5": 0.902257,
-            "p10": 0.914652,
+            "min": 0.884308,
+            "p5": 0.902814,
+            "p10": 0.914983,
             "p25": 0.926166,
-            "p50": 0.944781,
-            "p75": 0.957345,
-            "p90": 0.970337,
-            "p95": 0.974163,
-            "max": 0.975106,
-            "mean": 0.941103,
-            "std": 0.024189
+            "p50": 0.944856,
+            "p75": 0.957364,
+            "p90": 0.970357,
+            "p95": 0.974104,
+            "max": 0.975084,
+            "mean": 0.941241,
+            "std": 0.024056
           },
           "sentence_initial_proper_noun": {
             "n": 12,
-            "min": 0.870028,
-            "p5": 0.870643,
-            "p10": 0.87199,
-            "p25": 0.880411,
-            "p50": 0.88643,
-            "p75": 0.891654,
-            "p90": 0.937267,
-            "p95": 0.942193,
-            "max": 0.942504,
-            "mean": 0.893158,
-            "std": 0.023049
+            "min": 0.869827,
+            "p5": 0.871271,
+            "p10": 0.873202,
+            "p25": 0.879968,
+            "p50": 0.886654,
+            "p75": 0.891594,
+            "p90": 0.937425,
+            "p95": 0.94214,
+            "max": 0.942234,
+            "mean": 0.893188,
+            "std": 0.02297
           },
           "ordinary_prose_paraphrase": {
             "n": 35,
             "min": 0.747525,
-            "p5": 0.775135,
+            "p5": 0.774721,
             "p10": 0.795102,
-            "p25": 0.874011,
-            "p50": 0.923362,
-            "p75": 0.972849,
+            "p25": 0.873769,
+            "p50": 0.923698,
+            "p75": 0.972693,
             "p90": 0.987801,
             "p95": 0.989909,
             "max": 0.993979,
-            "mean": 0.909715,
-            "std": 0.0698
+            "mean": 0.90963,
+            "std": 0.069855
           },
           "hyphenated_english_compound": {
             "n": 20,
@@ -1907,7 +1907,7 @@
       },
       "thresholds": {
         "same_page_shadow": {
-          "threshold_key": "same_page_shadow",
+          "threshold_name": "same_page_shadow",
           "threshold": 0.85,
           "distinct_colliding_count": 119,
           "distinct_step1_targeted_colliding_count": 93,
@@ -3469,7 +3469,7 @@
           }
         },
         "capture_near_duplicate": {
-          "threshold_key": "capture_near_duplicate",
+          "threshold_name": "capture_near_duplicate",
           "threshold": 0.92,
           "distinct_colliding_count": 94,
           "distinct_step1_targeted_colliding_count": 80,
@@ -5031,7 +5031,7 @@
           }
         },
         "explicit_consolidate": {
-          "threshold_key": "explicit_consolidate",
+          "threshold_name": "explicit_consolidate",
           "threshold": 0.95,
           "distinct_colliding_count": 61,
           "distinct_step1_targeted_colliding_count": 56,
@@ -6594,7 +6594,7 @@
         }
       },
       "unconditional": {
-        "threshold_key": "unconditional",
+        "threshold_name": "unconditional",
         "threshold": null,
         "distinct_colliding_count": 120,
         "distinct_step1_targeted_colliding_count": 94,
@@ -12482,7 +12482,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "landscape-plan",
           "domain": "facilities",
-          "cosine": 0.958445,
+          "cosine": 0.958357,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12527,7 +12527,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "pantry-stock",
           "domain": "culinary",
-          "cosine": 0.883648,
+          "cosine": 0.884308,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12572,7 +12572,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "ceramics-studio",
           "domain": "craft",
-          "cosine": 0.962596,
+          "cosine": 0.962842,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12617,7 +12617,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "coastal-survey",
           "domain": "ecology",
-          "cosine": 0.949603,
+          "cosine": 0.949815,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12662,7 +12662,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "arboretum-note",
           "domain": "facilities",
-          "cosine": 0.920192,
+          "cosine": 0.920126,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12707,7 +12707,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "core-sample",
           "domain": "geology",
-          "cosine": 0.912277,
+          "cosine": 0.912779,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12752,7 +12752,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "bakery-menu",
           "domain": "culinary",
-          "cosine": 0.973655,
+          "cosine": 0.973577,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12797,7 +12797,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "garden-herbs",
           "domain": "culinary",
-          "cosine": 0.946756,
+          "cosine": 0.946433,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12842,7 +12842,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "tableware-spec",
           "domain": "facilities",
-          "cosine": 0.975106,
+          "cosine": 0.975084,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12887,7 +12887,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "jewelry-bench",
           "domain": "craft",
-          "cosine": 0.942805,
+          "cosine": 0.943278,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12932,7 +12932,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "lobby-finish",
           "domain": "facilities",
-          "cosine": 0.940161,
+          "cosine": 0.940241,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -12977,7 +12977,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "millwork-spec",
           "domain": "facilities",
-          "cosine": 0.954043,
+          "cosine": 0.954383,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13022,7 +13022,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "parcel-hub",
           "domain": "operations",
-          "cosine": 0.942504,
+          "cosine": 0.942234,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13067,7 +13067,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "marine-ops",
           "domain": "operations",
-          "cosine": 0.941938,
+          "cosine": 0.942063,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13112,7 +13112,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "arch-guild",
           "domain": "people",
-          "cosine": 0.889417,
+          "cosine": 0.888892,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13157,7 +13157,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "cold-storage",
           "domain": "operations",
-          "cosine": 0.885459,
+          "cosine": 0.885864,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13202,7 +13202,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "cafe-vendor",
           "domain": "operations",
-          "cosine": 0.895225,
+          "cosine": 0.895686,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13247,7 +13247,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "legal-review",
           "domain": "people",
-          "cosine": 0.88404,
+          "cosine": 0.88364,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13292,7 +13292,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "club-events",
           "domain": "community",
-          "cosine": 0.871146,
+          "cosine": 0.872453,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13337,7 +13337,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "site-power",
           "domain": "facilities",
-          "cosine": 0.8874,
+          "cosine": 0.887444,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13382,7 +13382,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "audit-ops",
           "domain": "operations",
-          "cosine": 0.890463,
+          "cosine": 0.89023,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13427,7 +13427,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "transit-ops",
           "domain": "facilities",
-          "cosine": 0.880686,
+          "cosine": 0.879977,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13472,7 +13472,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "stem-club",
           "domain": "community",
-          "cosine": 0.870028,
+          "cosine": 0.869827,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13517,7 +13517,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "stock-room",
           "domain": "operations",
-          "cosine": 0.879586,
+          "cosine": 0.879941,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13562,7 +13562,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "release-cadence",
           "domain": "engineering",
-          "cosine": 0.971127,
+          "cosine": 0.970815,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13607,7 +13607,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "build-speed",
           "domain": "engineering",
-          "cosine": 0.941209,
+          "cosine": 0.941069,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13652,7 +13652,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "support-sla",
           "domain": "operations",
-          "cosine": 0.923362,
+          "cosine": 0.923698,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13697,7 +13697,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "backup-job",
           "domain": "infrastructure",
-          "cosine": 0.926076,
+          "cosine": 0.925579,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13742,7 +13742,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "team-standup",
           "domain": "operations",
-          "cosine": 0.860992,
+          "cosine": 0.859581,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13787,7 +13787,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "doc-review",
           "domain": "engineering",
-          "cosine": 0.887436,
+          "cosine": 0.88757,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13832,7 +13832,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "cache-ttl",
           "domain": "infrastructure",
-          "cosine": 0.869622,
+          "cosine": 0.869137,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -13877,7 +13877,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "alert-routing",
           "domain": "operations",
-          "cosine": 0.782335,
+          "cosine": 0.781744,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -19417,73 +19417,73 @@
       "cosine_distributions": {
         "distinct_all": {
           "n": 120,
-          "min": 0.700424,
-          "p5": 0.777234,
-          "p10": 0.805657,
-          "p25": 0.866323,
-          "p50": 0.906498,
-          "p75": 0.950918,
-          "p90": 0.976172,
-          "p95": 0.987741,
+          "min": 0.700486,
+          "p5": 0.77736,
+          "p10": 0.805543,
+          "p25": 0.866303,
+          "p50": 0.906864,
+          "p75": 0.950969,
+          "p90": 0.976148,
+          "p95": 0.98775,
           "max": 0.998114,
-          "mean": 0.899781,
-          "std": 0.064977
+          "mean": 0.899743,
+          "std": 0.06499
         },
         "distinct_step1_targeted": {
           "n": 94,
           "min": 0.785616,
-          "p5": 0.829114,
-          "p10": 0.861023,
-          "p25": 0.886365,
-          "p50": 0.927819,
-          "p75": 0.957089,
-          "p90": 0.98086,
-          "p95": 0.989647,
+          "p5": 0.829186,
+          "p10": 0.860977,
+          "p25": 0.886363,
+          "p50": 0.927832,
+          "p75": 0.957076,
+          "p90": 0.980857,
+          "p95": 0.989764,
           "max": 0.998114,
-          "mean": 0.920149,
-          "std": 0.050172
+          "mean": 0.92012,
+          "std": 0.05017
         },
         "distinct_step2_gap": {
           "n": 26,
-          "min": 0.700424,
-          "p5": 0.726177,
-          "p10": 0.756609,
-          "p25": 0.781353,
-          "p50": 0.830831,
-          "p75": 0.873384,
-          "p90": 0.903263,
-          "p95": 0.916046,
+          "min": 0.700486,
+          "p5": 0.726161,
+          "p10": 0.756652,
+          "p25": 0.781329,
+          "p50": 0.830837,
+          "p75": 0.873304,
+          "p90": 0.903232,
+          "p95": 0.916034,
           "max": 0.926318,
-          "mean": 0.826143,
-          "std": 0.058847
+          "mean": 0.826073,
+          "std": 0.058868
         },
         "true_paraphrase_all": {
           "n": 110,
           "min": 0.487548,
-          "p5": 0.598013,
-          "p10": 0.701542,
-          "p25": 0.809366,
-          "p50": 0.922353,
-          "p75": 0.956942,
-          "p90": 0.971985,
-          "p95": 0.980648,
+          "p5": 0.597923,
+          "p10": 0.701436,
+          "p25": 0.80938,
+          "p50": 0.922388,
+          "p75": 0.956908,
+          "p90": 0.97198,
+          "p95": 0.980458,
           "max": 0.989853,
-          "mean": 0.870222,
-          "std": 0.119936
+          "mean": 0.870182,
+          "std": 0.119935
         },
         "negative_control_all": {
           "n": 20,
           "min": 0.83606,
-          "p5": 0.851897,
-          "p10": 0.861048,
-          "p25": 0.889977,
-          "p50": 0.908182,
-          "p75": 0.924652,
+          "p5": 0.851925,
+          "p10": 0.861051,
+          "p25": 0.889945,
+          "p50": 0.908199,
+          "p75": 0.92466,
           "p90": 0.934292,
           "p95": 0.943138,
           "max": 0.944167,
-          "mean": 0.903542,
-          "std": 0.028498
+          "mean": 0.903584,
+          "std": 0.028469
         },
         "by_stratum": {
           "technical_identifier": {
@@ -19491,202 +19491,202 @@
             "min": 0.794357,
             "p5": 0.852257,
             "p10": 0.863481,
-            "p25": 0.870137,
+            "p25": 0.870098,
             "p50": 0.911585,
             "p75": 0.93,
-            "p90": 0.943606,
-            "p95": 0.949873,
+            "p90": 0.943607,
+            "p95": 0.949879,
             "max": 0.96832,
-            "mean": 0.903022,
-            "std": 0.039814
+            "mean": 0.903083,
+            "std": 0.039821
           },
           "version_identifier": {
             "n": 12,
             "min": 0.897019,
             "p5": 0.907716,
             "p10": 0.918055,
-            "p25": 0.935324,
+            "p25": 0.935325,
             "p50": 0.942741,
             "p75": 0.955885,
             "p90": 0.96868,
-            "p95": 0.979523,
-            "max": 0.99184,
+            "p95": 0.979518,
+            "max": 0.991829,
             "mean": 0.944587,
-            "std": 0.023486
+            "std": 0.023484
           },
           "signed_number": {
             "n": 12,
-            "min": 0.85958,
-            "p5": 0.868977,
-            "p10": 0.877394,
-            "p25": 0.889866,
-            "p50": 0.908653,
-            "p75": 0.942284,
-            "p90": 0.951276,
-            "p95": 0.953534,
-            "max": 0.955328,
-            "mean": 0.911903,
-            "std": 0.030615
+            "min": 0.859514,
+            "p5": 0.867303,
+            "p10": 0.874704,
+            "p25": 0.889897,
+            "p50": 0.90971,
+            "p75": 0.942242,
+            "p90": 0.950796,
+            "p95": 0.951789,
+            "max": 0.952096,
+            "mean": 0.911502,
+            "std": 0.030495
           },
           "comparison_operator": {
             "n": 14,
             "min": 0.907377,
-            "p5": 0.940019,
-            "p10": 0.962577,
-            "p25": 0.975068,
+            "p5": 0.940001,
+            "p10": 0.962563,
+            "p25": 0.97508,
             "p50": 0.9835,
             "p75": 0.990045,
             "p90": 0.994716,
             "p95": 0.996851,
             "max": 0.998114,
-            "mean": 0.977564,
-            "std": 0.021927
+            "mean": 0.977563,
+            "std": 0.021928
           },
           "aligned_slot_label": {
             "n": 12,
-            "min": 0.928157,
-            "p5": 0.934983,
-            "p10": 0.940799,
-            "p25": 0.94879,
-            "p50": 0.966944,
-            "p75": 0.971868,
-            "p90": 0.97882,
-            "p95": 0.983673,
-            "max": 0.989007,
-            "mean": 0.961364,
-            "std": 0.017178
+            "min": 0.928179,
+            "p5": 0.93499,
+            "p10": 0.940848,
+            "p25": 0.948976,
+            "p50": 0.966948,
+            "p75": 0.971866,
+            "p90": 0.978809,
+            "p95": 0.983748,
+            "max": 0.989187,
+            "mean": 0.96143,
+            "std": 0.017144
           },
           "mid_sentence_proper_noun": {
             "n": 24,
             "min": 0.785616,
-            "p5": 0.789386,
-            "p10": 0.812535,
-            "p25": 0.84684,
-            "p50": 0.881954,
-            "p75": 0.893142,
+            "p5": 0.789382,
+            "p10": 0.812551,
+            "p25": 0.846861,
+            "p50": 0.88193,
+            "p75": 0.893208,
             "p90": 0.913932,
-            "p95": 0.932876,
+            "p95": 0.932855,
             "max": 0.951384,
-            "mean": 0.872225,
-            "std": 0.041467
+            "mean": 0.87223,
+            "std": 0.041461
           },
           "lowercase_rare_word": {
             "n": 14,
             "min": 0.793886,
-            "p5": 0.813521,
-            "p10": 0.825377,
-            "p25": 0.836265,
-            "p50": 0.858491,
-            "p75": 0.885529,
-            "p90": 0.911544,
-            "p95": 0.920928,
+            "p5": 0.813518,
+            "p10": 0.825382,
+            "p25": 0.835611,
+            "p50": 0.858496,
+            "p75": 0.885568,
+            "p90": 0.911535,
+            "p95": 0.920926,
             "max": 0.926318,
-            "mean": 0.861874,
-            "std": 0.036245
+            "mean": 0.861824,
+            "std": 0.036283
           },
           "sentence_initial_proper_noun": {
             "n": 12,
-            "min": 0.700424,
-            "p5": 0.711846,
-            "p10": 0.723186,
-            "p25": 0.764349,
-            "p50": 0.775191,
-            "p75": 0.808197,
-            "p90": 0.831167,
-            "p95": 0.867858,
-            "max": 0.910106,
-            "mean": 0.784458,
-            "std": 0.052378
+            "min": 0.700486,
+            "p5": 0.711847,
+            "p10": 0.72315,
+            "p25": 0.764368,
+            "p50": 0.775278,
+            "p75": 0.808103,
+            "p90": 0.831151,
+            "p95": 0.86783,
+            "max": 0.910067,
+            "mean": 0.784363,
+            "std": 0.052361
           },
           "ordinary_prose_paraphrase": {
             "n": 35,
             "min": 0.505025,
-            "p5": 0.549407,
-            "p10": 0.596065,
-            "p25": 0.702859,
-            "p50": 0.771448,
-            "p75": 0.926057,
-            "p90": 0.954691,
-            "p95": 0.971765,
-            "max": 0.98086,
-            "mean": 0.789383,
-            "std": 0.13593
+            "p5": 0.549212,
+            "p10": 0.595982,
+            "p25": 0.7028,
+            "p50": 0.771466,
+            "p75": 0.926029,
+            "p90": 0.954679,
+            "p95": 0.971766,
+            "max": 0.98085,
+            "mean": 0.789359,
+            "std": 0.135946
           },
           "hyphenated_english_compound": {
             "n": 20,
-            "min": 0.885225,
-            "p5": 0.888587,
+            "min": 0.885281,
+            "p5": 0.888603,
             "p10": 0.889729,
             "p25": 0.931523,
-            "p50": 0.949525,
-            "p75": 0.958237,
-            "p90": 0.966388,
-            "p95": 0.982973,
-            "max": 0.987332,
-            "mean": 0.941261,
-            "std": 0.029111
+            "p50": 0.94955,
+            "p75": 0.958199,
+            "p90": 0.966394,
+            "p95": 0.983029,
+            "max": 0.987327,
+            "mean": 0.941265,
+            "std": 0.029108
           },
           "common_acronym_and_slash_prose": {
             "n": 15,
-            "min": 0.803425,
-            "p5": 0.871114,
-            "p10": 0.900298,
-            "p25": 0.910876,
-            "p50": 0.941604,
-            "p75": 0.957603,
-            "p90": 0.974082,
-            "p95": 0.980172,
-            "max": 0.980388,
-            "mean": 0.930212,
-            "std": 0.042395
+            "min": 0.80363,
+            "p5": 0.87116,
+            "p10": 0.900284,
+            "p25": 0.910913,
+            "p50": 0.941603,
+            "p75": 0.957601,
+            "p90": 0.972748,
+            "p95": 0.978505,
+            "max": 0.979978,
+            "mean": 0.930052,
+            "std": 0.042147
           },
           "shared_proper_noun_paraphrase": {
             "n": 25,
-            "min": 0.825303,
+            "min": 0.825358,
             "p5": 0.83686,
             "p10": 0.877656,
             "p25": 0.921076,
             "p50": 0.952407,
             "p75": 0.967503,
-            "p90": 0.980879,
-            "p95": 0.988398,
+            "p90": 0.980869,
+            "p95": 0.988412,
             "max": 0.989853,
-            "mean": 0.938491,
-            "std": 0.044634
+            "mean": 0.938492,
+            "std": 0.044627
           },
           "title_case_paraphrase": {
             "n": 15,
             "min": 0.487548,
-            "p5": 0.551103,
-            "p10": 0.597254,
-            "p25": 0.755503,
-            "p50": 0.835212,
-            "p75": 0.873804,
-            "p90": 0.906835,
-            "p95": 0.933889,
-            "max": 0.960189,
-            "mean": 0.790354,
-            "std": 0.128079
+            "p5": 0.551133,
+            "p10": 0.597277,
+            "p25": 0.754795,
+            "p50": 0.835262,
+            "p75": 0.873725,
+            "p90": 0.906929,
+            "p95": 0.934009,
+            "max": 0.960223,
+            "mean": 0.79027,
+            "std": 0.128104
           },
           "common_word_negative_control": {
             "n": 20,
             "min": 0.83606,
-            "p5": 0.851897,
-            "p10": 0.861048,
-            "p25": 0.889977,
-            "p50": 0.908182,
-            "p75": 0.924652,
+            "p5": 0.851925,
+            "p10": 0.861051,
+            "p25": 0.889945,
+            "p50": 0.908199,
+            "p75": 0.92466,
             "p90": 0.934292,
             "p95": 0.943138,
             "max": 0.944167,
-            "mean": 0.903542,
-            "std": 0.028498
+            "mean": 0.903584,
+            "std": 0.028469
           }
         }
       },
       "thresholds": {
         "same_page_shadow": {
-          "threshold_key": "same_page_shadow",
+          "threshold_name": "same_page_shadow",
           "threshold": 0.85,
           "distinct_colliding_count": 95,
           "distinct_step1_targeted_colliding_count": 86,
@@ -21248,7 +21248,7 @@
           }
         },
         "capture_near_duplicate": {
-          "threshold_key": "capture_near_duplicate",
+          "threshold_name": "capture_near_duplicate",
           "threshold": 0.92,
           "distinct_colliding_count": 51,
           "distinct_step1_targeted_colliding_count": 50,
@@ -22810,7 +22810,7 @@
           }
         },
         "explicit_consolidate": {
-          "threshold_key": "explicit_consolidate",
+          "threshold_name": "explicit_consolidate",
           "threshold": 0.95,
           "distinct_colliding_count": 31,
           "distinct_step1_targeted_colliding_count": 31,
@@ -24373,7 +24373,7 @@
         }
       },
       "unconditional": {
-        "threshold_key": "unconditional",
+        "threshold_name": "unconditional",
         "threshold": null,
         "distinct_colliding_count": 120,
         "distinct_step1_targeted_colliding_count": 94,
@@ -25941,7 +25941,7 @@
           "stratum": "technical_identifier",
           "entity": "acme-billing",
           "domain": "engineering",
-          "cosine": 0.948902,
+          "cosine": 0.948908,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -25986,7 +25986,7 @@
           "stratum": "technical_identifier",
           "entity": "auth-platform",
           "domain": "engineering",
-          "cosine": 0.92748,
+          "cosine": 0.927485,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -26661,7 +26661,7 @@
           "stratum": "technical_identifier",
           "entity": "ui-shell",
           "domain": "codebase",
-          "cosine": 0.905117,
+          "cosine": 0.906386,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -26706,7 +26706,7 @@
           "stratum": "technical_identifier",
           "entity": "cloud-infra",
           "domain": "infrastructure",
-          "cosine": 0.870912,
+          "cosine": 0.87086,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27021,7 +27021,7 @@
           "stratum": "version_identifier",
           "entity": "cli-tooling",
           "domain": "devops",
-          "cosine": 0.99184,
+          "cosine": 0.991829,
           "arms": {
             "arm1_baseline": {
               "diverges": true,
@@ -27066,7 +27066,7 @@
           "stratum": "version_identifier",
           "entity": "edge-security",
           "domain": "security",
-          "cosine": 0.938939,
+          "cosine": 0.938949,
           "arms": {
             "arm1_baseline": {
               "diverges": true,
@@ -27111,7 +27111,7 @@
           "stratum": "version_identifier",
           "entity": "mobile-release",
           "domain": "release",
-          "cosine": 0.936319,
+          "cosine": 0.936321,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27381,7 +27381,7 @@
           "stratum": "signed_number",
           "entity": "cold-chain",
           "domain": "operations",
-          "cosine": 0.944161,
+          "cosine": 0.944127,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27426,7 +27426,7 @@
           "stratum": "signed_number",
           "entity": "finance-ops",
           "domain": "metrics",
-          "cosine": 0.89184,
+          "cosine": 0.891879,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27471,7 +27471,7 @@
           "stratum": "signed_number",
           "entity": "ledger-acct",
           "domain": "finance",
-          "cosine": 0.883944,
+          "cosine": 0.883951,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27516,7 +27516,7 @@
           "stratum": "signed_number",
           "entity": "clock-sync",
           "domain": "infrastructure",
-          "cosine": 0.952067,
+          "cosine": 0.952096,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27561,7 +27561,7 @@
           "stratum": "signed_number",
           "entity": "survey-site",
           "domain": "operations",
-          "cosine": 0.876666,
+          "cosine": 0.873676,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27606,7 +27606,7 @@
           "stratum": "signed_number",
           "entity": "forecast-model",
           "domain": "metrics",
-          "cosine": 0.912619,
+          "cosine": 0.914746,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27651,7 +27651,7 @@
           "stratum": "signed_number",
           "entity": "ranking-eval",
           "domain": "metrics",
-          "cosine": 0.904687,
+          "cosine": 0.904674,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27696,7 +27696,7 @@
           "stratum": "signed_number",
           "entity": "warehouse-audit",
           "domain": "operations",
-          "cosine": 0.941658,
+          "cosine": 0.941613,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27741,7 +27741,7 @@
           "stratum": "signed_number",
           "entity": "telemetry-node",
           "domain": "infrastructure",
-          "cosine": 0.927464,
+          "cosine": 0.927405,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27786,7 +27786,7 @@
           "stratum": "signed_number",
           "entity": "growth-metrics",
           "domain": "metrics",
-          "cosine": 0.85958,
+          "cosine": 0.859514,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27831,7 +27831,7 @@
           "stratum": "signed_number",
           "entity": "power-rail",
           "domain": "hardware",
-          "cosine": 0.892816,
+          "cosine": 0.892801,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27876,7 +27876,7 @@
           "stratum": "signed_number",
           "entity": "ab-experiment",
           "domain": "metrics",
-          "cosine": 0.955328,
+          "cosine": 0.951537,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27921,7 +27921,7 @@
           "stratum": "comparison_operator",
           "entity": "retry-policy",
           "domain": "engineering",
-          "cosine": 0.9742,
+          "cosine": 0.974217,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -27966,7 +27966,7 @@
           "stratum": "comparison_operator",
           "entity": "bounds-check",
           "domain": "engineering",
-          "cosine": 0.957595,
+          "cosine": 0.957568,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28011,7 +28011,7 @@
           "stratum": "comparison_operator",
           "entity": "slo-policy",
           "domain": "infrastructure",
-          "cosine": 0.975834,
+          "cosine": 0.975808,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28506,7 +28506,7 @@
           "stratum": "comparison_operator",
           "entity": "position-shift",
           "domain": "operations",
-          "cosine": 0.974812,
+          "cosine": 0.974837,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28551,7 +28551,7 @@
           "stratum": "aligned_slot_label",
           "entity": "accounts-payable",
           "domain": "finance",
-          "cosine": 0.950762,
+          "cosine": 0.95083,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28596,7 +28596,7 @@
           "stratum": "aligned_slot_label",
           "entity": "venture-ops",
           "domain": "finance",
-          "cosine": 0.942875,
+          "cosine": 0.943412,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28641,7 +28641,7 @@
           "stratum": "aligned_slot_label",
           "entity": "pricing-plans",
           "domain": "product",
-          "cosine": 0.969849,
+          "cosine": 0.969858,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28686,7 +28686,7 @@
           "stratum": "aligned_slot_label",
           "entity": "rollout-plan",
           "domain": "operations",
-          "cosine": 0.971016,
+          "cosine": 0.971014,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28731,7 +28731,7 @@
           "stratum": "aligned_slot_label",
           "entity": "cloud-topology",
           "domain": "infrastructure",
-          "cosine": 0.940568,
+          "cosine": 0.940563,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28776,7 +28776,7 @@
           "stratum": "aligned_slot_label",
           "entity": "eval-program",
           "domain": "operations",
-          "cosine": 0.970797,
+          "cosine": 0.970755,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28866,7 +28866,7 @@
           "stratum": "aligned_slot_label",
           "entity": "mfg-ops",
           "domain": "operations",
-          "cosine": 0.928157,
+          "cosine": 0.928179,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28911,7 +28911,7 @@
           "stratum": "aligned_slot_label",
           "entity": "clinical-ops",
           "domain": "operations",
-          "cosine": 0.974422,
+          "cosine": 0.974421,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -28956,7 +28956,7 @@
           "stratum": "aligned_slot_label",
           "entity": "continuity",
           "domain": "operations",
-          "cosine": 0.955571,
+          "cosine": 0.955601,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29001,7 +29001,7 @@
           "stratum": "aligned_slot_label",
           "entity": "routing-table",
           "domain": "finance",
-          "cosine": 0.979309,
+          "cosine": 0.979297,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29046,7 +29046,7 @@
           "stratum": "aligned_slot_label",
           "entity": "dc-layout",
           "domain": "infrastructure",
-          "cosine": 0.989007,
+          "cosine": 0.989187,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29091,7 +29091,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "alice-example",
           "domain": "people",
-          "cosine": 0.882819,
+          "cosine": 0.882818,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29136,7 +29136,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "alice-example",
           "domain": "people",
-          "cosine": 0.807689,
+          "cosine": 0.807699,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29271,7 +29271,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "alice-example",
           "domain": "people",
-          "cosine": 0.889335,
+          "cosine": 0.889326,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29316,7 +29316,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "cache-layer",
           "domain": "engineering",
-          "cosine": 0.91748,
+          "cosine": 0.917479,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29361,7 +29361,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "eu-hosting",
           "domain": "infrastructure",
-          "cosine": 0.84692,
+          "cosine": 0.84695,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29406,7 +29406,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "dana-chen",
           "domain": "people",
-          "cosine": 0.935593,
+          "cosine": 0.935568,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29451,7 +29451,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "marco-silva",
           "domain": "people",
-          "cosine": 0.823841,
+          "cosine": 0.823871,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29496,7 +29496,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "priya-nair",
           "domain": "people",
-          "cosine": 0.904025,
+          "cosine": 0.903935,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29541,7 +29541,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "observability",
           "domain": "engineering",
-          "cosine": 0.879177,
+          "cosine": 0.879261,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29586,7 +29586,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "warehouse-db",
           "domain": "engineering",
-          "cosine": 0.882707,
+          "cosine": 0.882647,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29631,7 +29631,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "elena-novak",
           "domain": "people",
-          "cosine": 0.831954,
+          "cosine": 0.832048,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29676,7 +29676,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "cdn-edge",
           "domain": "infrastructure",
-          "cosine": 0.896146,
+          "cosine": 0.896225,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29721,7 +29721,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "owen-brooks",
           "domain": "people",
-          "cosine": 0.86568,
+          "cosine": 0.865572,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29766,7 +29766,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "nadia-karim",
           "domain": "people",
-          "cosine": 0.881201,
+          "cosine": 0.881213,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29811,7 +29811,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "travel-desk",
           "domain": "operations",
-          "cosine": 0.786156,
+          "cosine": 0.78615,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29856,7 +29856,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "sales-ops",
           "domain": "operations",
-          "cosine": 0.892048,
+          "cosine": 0.892063,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29901,7 +29901,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "hannah-park",
           "domain": "people",
-          "cosine": 0.892066,
+          "cosine": 0.892078,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29946,7 +29946,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "support-stack",
           "domain": "operations",
-          "cosine": 0.8466,
+          "cosine": 0.846596,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -29991,7 +29991,7 @@
           "stratum": "mid_sentence_proper_noun",
           "entity": "design-team",
           "domain": "product",
-          "cosine": 0.89214,
+          "cosine": 0.892202,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30261,7 +30261,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "landscape-plan",
           "domain": "facilities",
-          "cosine": 0.875666,
+          "cosine": 0.875556,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30306,7 +30306,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "pantry-stock",
           "domain": "culinary",
-          "cosine": 0.82837,
+          "cosine": 0.8284,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30351,7 +30351,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "ceramics-studio",
           "domain": "craft",
-          "cosine": 0.88837,
+          "cosine": 0.88841,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30396,7 +30396,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "coastal-survey",
           "domain": "ecology",
-          "cosine": 0.824094,
+          "cosine": 0.824089,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30441,7 +30441,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "arboretum-note",
           "domain": "facilities",
-          "cosine": 0.834213,
+          "cosine": 0.833342,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30486,7 +30486,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "core-sample",
           "domain": "geology",
-          "cosine": 0.844461,
+          "cosine": 0.844671,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30531,7 +30531,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "bakery-menu",
           "domain": "culinary",
-          "cosine": 0.918026,
+          "cosine": 0.918023,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30576,7 +30576,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "garden-herbs",
           "domain": "culinary",
-          "cosine": 0.850444,
+          "cosine": 0.850445,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30666,7 +30666,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "jewelry-bench",
           "domain": "craft",
-          "cosine": 0.896419,
+          "cosine": 0.896396,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30711,7 +30711,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "lobby-finish",
           "domain": "facilities",
-          "cosine": 0.877006,
+          "cosine": 0.877041,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30756,7 +30756,7 @@
           "stratum": "lowercase_rare_word",
           "entity": "millwork-spec",
           "domain": "facilities",
-          "cosine": 0.866537,
+          "cosine": 0.866547,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30801,7 +30801,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "parcel-hub",
           "domain": "operations",
-          "cosine": 0.833291,
+          "cosine": 0.833273,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30846,7 +30846,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "marine-ops",
           "domain": "operations",
-          "cosine": 0.910106,
+          "cosine": 0.910067,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30891,7 +30891,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "arch-guild",
           "domain": "people",
-          "cosine": 0.806913,
+          "cosine": 0.806786,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30936,7 +30936,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "cold-storage",
           "domain": "operations",
-          "cosine": 0.721192,
+          "cosine": 0.721142,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -30981,7 +30981,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "cafe-vendor",
           "domain": "operations",
-          "cosine": 0.79303,
+          "cosine": 0.792541,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31026,7 +31026,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "legal-review",
           "domain": "people",
-          "cosine": 0.772088,
+          "cosine": 0.772084,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31071,7 +31071,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "club-events",
           "domain": "community",
-          "cosine": 0.77292,
+          "cosine": 0.772964,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31116,7 +31116,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "site-power",
           "domain": "facilities",
-          "cosine": 0.812049,
+          "cosine": 0.812055,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31161,7 +31161,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "audit-ops",
           "domain": "operations",
-          "cosine": 0.777461,
+          "cosine": 0.777591,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31206,7 +31206,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "transit-ops",
           "domain": "facilities",
-          "cosine": 0.772891,
+          "cosine": 0.772143,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31251,7 +31251,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "stem-club",
           "domain": "community",
-          "cosine": 0.700424,
+          "cosine": 0.700486,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31296,7 +31296,7 @@
           "stratum": "sentence_initial_proper_noun",
           "entity": "stock-room",
           "domain": "operations",
-          "cosine": 0.741131,
+          "cosine": 0.74122,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31341,7 +31341,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "release-cadence",
           "domain": "engineering",
-          "cosine": 0.925615,
+          "cosine": 0.925624,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31386,7 +31386,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "build-speed",
           "domain": "engineering",
-          "cosine": 0.859984,
+          "cosine": 0.860031,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31431,7 +31431,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "support-sla",
           "domain": "operations",
-          "cosine": 0.723855,
+          "cosine": 0.723873,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31476,7 +31476,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "backup-job",
           "domain": "infrastructure",
-          "cosine": 0.737032,
+          "cosine": 0.736943,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31521,7 +31521,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "team-standup",
           "domain": "operations",
-          "cosine": 0.781545,
+          "cosine": 0.781492,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31566,7 +31566,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "doc-review",
           "domain": "engineering",
-          "cosine": 0.771448,
+          "cosine": 0.771466,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31611,7 +31611,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "cache-ttl",
           "domain": "infrastructure",
-          "cosine": 0.719862,
+          "cosine": 0.719866,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -31656,7 +31656,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "alert-routing",
           "domain": "operations",
-          "cosine": 0.548442,
+          "cosine": 0.548452,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32061,7 +32061,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "schema-guard",
           "domain": "engineering",
-          "cosine": 0.82588,
+          "cosine": 0.82599,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32106,7 +32106,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "queue-drain",
           "domain": "infrastructure",
-          "cosine": 0.677075,
+          "cosine": 0.677096,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32151,7 +32151,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "team-retros",
           "domain": "operations",
-          "cosine": 0.54982,
+          "cosine": 0.549537,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32196,7 +32196,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "api-limits",
           "domain": "engineering",
-          "cosine": 0.58048,
+          "cosine": 0.580455,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32241,7 +32241,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "cost-report",
           "domain": "operations",
-          "cosine": 0.701963,
+          "cosine": 0.701845,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32286,7 +32286,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "test-fixtures",
           "domain": "engineering",
-          "cosine": 0.619443,
+          "cosine": 0.619273,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32331,7 +32331,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "health-probe",
           "domain": "infrastructure",
-          "cosine": 0.764036,
+          "cosine": 0.764041,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32376,7 +32376,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "hq-move",
           "domain": "operations",
-          "cosine": 0.973127,
+          "cosine": 0.973048,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32421,7 +32421,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "launch-timing",
           "domain": "product",
-          "cosine": 0.919711,
+          "cosine": 0.919707,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32466,7 +32466,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "legacy-export",
           "domain": "engineering",
-          "cosine": 0.971181,
+          "cosine": 0.971217,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32511,7 +32511,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "intake-flow",
           "domain": "operations",
-          "cosine": 0.86204,
+          "cosine": 0.861978,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32556,7 +32556,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "queue-merge",
           "domain": "infrastructure",
-          "cosine": 0.922087,
+          "cosine": 0.922001,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32601,7 +32601,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "fast-track",
           "domain": "operations",
-          "cosine": 0.926499,
+          "cosine": 0.926434,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32646,7 +32646,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "policy-rule",
           "domain": "security",
-          "cosine": 0.958969,
+          "cosine": 0.958985,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32691,7 +32691,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "spend-trim",
           "domain": "operations",
-          "cosine": 0.930564,
+          "cosine": 0.930565,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32736,7 +32736,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "engine-swap",
           "domain": "engineering",
-          "cosine": 0.98086,
+          "cosine": 0.98085,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32781,7 +32781,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "deploy-freeze",
           "domain": "engineering",
-          "cosine": 0.948273,
+          "cosine": 0.948221,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32826,7 +32826,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "ui-refresh",
           "domain": "product",
-          "cosine": 0.945562,
+          "cosine": 0.945564,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32871,7 +32871,7 @@
           "stratum": "ordinary_prose_paraphrase",
           "entity": "travel-policy",
           "domain": "finance",
-          "cosine": 0.930278,
+          "cosine": 0.930261,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32916,7 +32916,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "client-calls",
           "domain": "operations",
-          "cosine": 0.885225,
+          "cosine": 0.885281,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -32961,7 +32961,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "metrics-ui",
           "domain": "product",
-          "cosine": 0.941957,
+          "cosine": 0.94151,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33006,7 +33006,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "leadership",
           "domain": "people",
-          "cosine": 0.888764,
+          "cosine": 0.888778,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33051,7 +33051,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "tooling-choice",
           "domain": "engineering",
-          "cosine": 0.961637,
+          "cosine": 0.961635,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33096,7 +33096,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "roadmap",
           "domain": "product",
-          "cosine": 0.949655,
+          "cosine": 0.949696,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33141,7 +33141,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "capacity-plan",
           "domain": "operations",
-          "cosine": 0.982744,
+          "cosine": 0.982803,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33186,7 +33186,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "hiring-plan",
           "domain": "people",
-          "cosine": 0.949394,
+          "cosine": 0.949404,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33411,7 +33411,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "compute-tier",
           "domain": "infrastructure",
-          "cosine": 0.950992,
+          "cosine": 0.951015,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33456,7 +33456,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "launch-squad",
           "domain": "operations",
-          "cosine": 0.889836,
+          "cosine": 0.889835,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33501,7 +33501,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "oss-deps",
           "domain": "engineering",
-          "cosine": 0.945619,
+          "cosine": 0.945573,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33546,7 +33546,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "manager-sync",
           "domain": "operations",
-          "cosine": 0.895115,
+          "cosine": 0.895137,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33591,7 +33591,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "arch-notes",
           "domain": "engineering",
-          "cosine": 0.951423,
+          "cosine": 0.951419,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33636,7 +33636,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "cli-defaults",
           "domain": "product",
-          "cosine": 0.956455,
+          "cosine": 0.956474,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33681,7 +33681,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "release-gate",
           "domain": "operations",
-          "cosine": 0.943093,
+          "cosine": 0.943478,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33726,7 +33726,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "ops-routine",
           "domain": "operations",
-          "cosine": 0.957104,
+          "cosine": 0.957053,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33771,7 +33771,7 @@
           "stratum": "hyphenated_english_compound",
           "entity": "docs-hygiene",
           "domain": "engineering",
-          "cosine": 0.987332,
+          "cosine": 0.987327,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33816,7 +33816,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "deploy-health",
           "domain": "operations",
-          "cosine": 0.957736,
+          "cosine": 0.957723,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33861,7 +33861,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "standup-time",
           "domain": "operations",
-          "cosine": 0.95747,
+          "cosine": 0.957478,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33906,7 +33906,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "office-hours",
           "domain": "operations",
-          "cosine": 0.90056,
+          "cosine": 0.900558,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33951,7 +33951,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "contact-pref",
           "domain": "product",
-          "cosine": 0.980388,
+          "cosine": 0.977873,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -33996,7 +33996,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "auth-choice",
           "domain": "product",
-          "cosine": 0.900123,
+          "cosine": 0.900101,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34041,7 +34041,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "guest-schema",
           "domain": "product",
-          "cosine": 0.920627,
+          "cosine": 0.920675,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34086,7 +34086,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "default-boot",
           "domain": "engineering",
-          "cosine": 0.98008,
+          "cosine": 0.979978,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34131,7 +34131,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-api",
           "domain": "engineering",
-          "cosine": 0.965086,
+          "cosine": 0.96506,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34176,7 +34176,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-path",
           "domain": "codebase",
-          "cosine": 0.803425,
+          "cosine": 0.80363,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34221,7 +34221,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-acronym",
           "domain": "engineering",
-          "cosine": 0.939615,
+          "cosine": 0.939633,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34266,7 +34266,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-camel",
           "domain": "codebase",
-          "cosine": 0.941844,
+          "cosine": 0.941815,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34311,7 +34311,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-op",
           "domain": "engineering",
-          "cosine": 0.942876,
+          "cosine": 0.942835,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34356,7 +34356,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-slot",
           "domain": "finance",
-          "cosine": 0.914429,
+          "cosine": 0.91447,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34401,7 +34401,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "shared-version",
           "domain": "engineering",
-          "cosine": 0.941604,
+          "cosine": 0.941603,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34446,7 +34446,7 @@
           "stratum": "common_acronym_and_slash_prose",
           "entity": "arrow-prose",
           "domain": "operations",
-          "cosine": 0.907323,
+          "cosine": 0.907355,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34491,7 +34491,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "alice-example",
           "domain": "people",
-          "cosine": 0.965478,
+          "cosine": 0.965477,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34536,7 +34536,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "alice-example",
           "domain": "people",
-          "cosine": 0.926993,
+          "cosine": 0.927035,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -34581,7 +34581,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "storage-stack",
           "domain": "engineering",
-          "cosine": 0.964286,
+          "cosine": 0.964276,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35301,7 +35301,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "sales-ops",
           "domain": "operations",
-          "cosine": 0.825303,
+          "cosine": 0.825358,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35346,7 +35346,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "priya-nair",
           "domain": "people",
-          "cosine": 0.971858,
+          "cosine": 0.971861,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35391,7 +35391,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "marco-silva",
           "domain": "people",
-          "cosine": 0.940974,
+          "cosine": 0.940929,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35436,7 +35436,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "samir-patel",
           "domain": "people",
-          "cosine": 0.989543,
+          "cosine": 0.989563,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35481,7 +35481,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "hannah-park",
           "domain": "people",
-          "cosine": 0.963094,
+          "cosine": 0.963062,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35526,7 +35526,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "eu-backup",
           "domain": "infrastructure",
-          "cosine": 0.976473,
+          "cosine": 0.976458,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35571,7 +35571,7 @@
           "stratum": "shared_proper_noun_paraphrase",
           "entity": "local-store",
           "domain": "engineering",
-          "cosine": 0.983816,
+          "cosine": 0.983809,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35616,7 +35616,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-release",
           "domain": "engineering",
-          "cosine": 0.865941,
+          "cosine": 0.865879,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35661,7 +35661,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-migration",
           "domain": "infrastructure",
-          "cosine": 0.848537,
+          "cosine": 0.848533,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35706,7 +35706,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-portal",
           "domain": "product",
-          "cosine": 0.960189,
+          "cosine": 0.960223,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35751,7 +35751,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-search",
           "domain": "engineering",
-          "cosine": 0.922618,
+          "cosine": 0.922775,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35796,7 +35796,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-backup",
           "domain": "infrastructure",
-          "cosine": 0.881666,
+          "cosine": 0.88157,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35841,7 +35841,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-support",
           "domain": "operations",
-          "cosine": 0.760993,
+          "cosine": 0.759532,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35886,7 +35886,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-review",
           "domain": "engineering",
-          "cosine": 0.795885,
+          "cosine": 0.795878,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35931,7 +35931,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-cache",
           "domain": "infrastructure",
-          "cosine": 0.835212,
+          "cosine": 0.835262,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -35976,7 +35976,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-alerts",
           "domain": "operations",
-          "cosine": 0.578341,
+          "cosine": 0.578384,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36021,7 +36021,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-flags",
           "domain": "product",
-          "cosine": 0.625623,
+          "cosine": 0.625617,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36156,7 +36156,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-workers",
           "domain": "infrastructure",
-          "cosine": 0.750013,
+          "cosine": 0.750057,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36201,7 +36201,7 @@
           "stratum": "title_case_paraphrase",
           "entity": "tc-billing",
           "domain": "finance",
-          "cosine": 0.796225,
+          "cosine": 0.796266,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36516,7 +36516,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-06",
           "domain": "operations",
-          "cosine": 0.85273,
+          "cosine": 0.85276,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36741,7 +36741,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-11",
           "domain": "operations",
-          "cosine": 0.900028,
+          "cosine": 0.89999,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36786,7 +36786,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-12",
           "domain": "operations",
-          "cosine": 0.929472,
+          "cosine": 0.929504,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36831,7 +36831,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-13",
           "domain": "security",
-          "cosine": 0.891354,
+          "cosine": 0.891315,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36876,7 +36876,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-14",
           "domain": "finance",
-          "cosine": 0.896612,
+          "cosine": 0.896574,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36921,7 +36921,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-15",
           "domain": "metrics",
-          "cosine": 0.885845,
+          "cosine": 0.885834,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -36966,7 +36966,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-16",
           "domain": "finance",
-          "cosine": 0.911395,
+          "cosine": 0.911405,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -37011,7 +37011,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-17",
           "domain": "finance",
-          "cosine": 0.883707,
+          "cosine": 0.88459,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -37056,7 +37056,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-18",
           "domain": "operations",
-          "cosine": 0.896697,
+          "cosine": 0.896678,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
@@ -37101,7 +37101,7 @@
           "stratum": "common_word_negative_control",
           "entity": "ctrl-19",
           "domain": "security",
-          "cosine": 0.908564,
+          "cosine": 0.908598,
           "arms": {
             "arm1_baseline": {
               "diverges": false,
