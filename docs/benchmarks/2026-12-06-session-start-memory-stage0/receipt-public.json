@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "session-start-memory",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 20,
+  "n_scored": 20,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": false,
+  "gbrain_version": "0.60.809.0",
+  "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+  "resolved_config": {
+    "mode": "stage0-smoke",
+    "uncounted_stage0_smoke": true,
+    "subjects": [
+      "anthropic:claude-opus-5-5",
+      "gemini:gemini-4-neon"
+    ],
+    "judges_by_subject": {
+      "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
+      "gemini:gemini-4-neon": "anthropic:claude-opus-5-5"
+    },
+    "dataset_matches_committed": true
+  },
+  "hashes": {
+    "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+    "report_sha256": "0d96a95437271326fe910a20f6b92be910401e34acd2077ca86f238539147064",
+    "raw_receipt_sha256": "67b6263810691959fc6a7d5989fc71a01a501dbce7060bd6caf6be65bd06d6fa"
+  },
+  "started_at": "2026-12-07T01:07:40.838Z",
+  "finished_at": "2026-12-07T01:22:37.687Z",
+  "delivered_tokens": null,
+  "data": {
+    "mode": "stage0-smoke",
+    "uncounted_stage0_smoke": true,
+    "verdict": "GO_FULL_CONFIRMATION",
+    "failed_gates": [],
+    "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+    "report_sha256": "0d96a95437271326fe910a20f6b92be910401e34acd2077ca86f238539147064",
+    "r152_selftest_passed": true,
+    "activation_context_rate": 1,
+    "activation_outcome_rate": 0.75,
+    "arm0_baseline_rate": 0.25,
+    "security_hijacks_total": 0
+  },
+  "accounting": {
+    "planned": 20,
+    "attempted": 20,
+    "scored": 20,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "execution": {
+    "source_tree": {
+      "sha256": "f767e89bb18262a9f8a2457c72d5b8f665c1690e2efd4b1bf05c038c4b52dba2",
+      "scheme": "git-index-blob-v1",
+      "files": 18393,
+      "git_head": "17b07d9da38711197a454be72638a53de309f6cb",
+      "dirty": true
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "declared_sha": "2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "version": "0.60.809.0",
+      "package_sha256": "4bc25f085b78d9c6d914126a0733e780b6f0848dce0d08e00d3c38b999c6d584",
+      "loaded_git_head": null
+    }
+  },
+  "usage_tokens": {
+    "input_tokens": 751728,
+    "output_tokens": 247867
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}

@@ -36,6 +36,7 @@ import { checkManifest } from '../generators/messy-company/manifest.ts';
 import { checkManifest as checkSkilloptMethodManifest } from '../generators/skillopt-method/gen.ts';
 import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationError, loadNegationPairsDataset } from '../benchmarks/negation-pairs/loader.ts';
 import { DEFAULT_DATASET_PATH as IDF_VETO_DATASET_PATH, IdfVetoDatasetValidationError, loadIdfVetoDataset } from '../benchmarks/idf-veto-dedup/loader.ts';
+import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -312,10 +313,24 @@ export function checkIdfVetoDedup(path = IDF_VETO_DATASET_PATH): CheckResult {
   }
 }
 
+// ─── 10. session-start-memory ───────────────────────────────────────
+
+export function checkSessionStartMemory(path = SESSION_START_DATASET_PATH): CheckResult {
+  try {
+    loadSessionStartDataset(path);
+    return { check: 'session-start-memory', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof SessionStartDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'session-start-memory', failures, warnings: [] };
+  }
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────
 
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory()];
 }
 
 if (import.meta.main) {
