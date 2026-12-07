@@ -1,6 +1,6 @@
 {
   "schema": "gbrain-evals/openclaw-prefix-churn/v1",
-  "generated_at": "2026-12-07T01:47:40.603Z",
+  "generated_at": "2026-12-07T02:23:18.774Z",
   "mode": "deterministic_keyless_replay",
   "gbrain_version": "0.60.809.0",
   "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
@@ -144,12 +144,17 @@
       "legacy_uncached_input_tokens": 343794,
       "legacy_cached_prefix_tokens": 1381876,
       "legacy_cache_hit_rate": 0.8008,
-      "frozen_uncached_input_tokens": 80056,
-      "frozen_cached_prefix_tokens": 1650419,
-      "frozen_cache_hit_rate": 0.9537,
-      "uncached_input_token_multiplier": 4.2944,
-      "effective_billed_input_multiplier_at_90pct_discount": 1.9665,
-      "uncached_tokens_saved_by_frozen": 263738
+      "frozen_uncached_input_tokens": 91270,
+      "frozen_cached_prefix_tokens": 1634400,
+      "frozen_cache_hit_rate": 0.9471,
+      "uncached_input_token_multiplier": 3.7668,
+      "effective_billed_input_multiplier_at_90pct_discount": 1.8923,
+      "uncached_tokens_saved_by_frozen": 252524,
+      "turn_memo_uncached_input_tokens": 127720,
+      "turn_memo_cached_prefix_tokens": 1602755,
+      "turn_memo_cache_hit_rate": 0.9262,
+      "turn_memo_uncached_input_token_multiplier": 2.6918,
+      "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.6736
     },
     "cache_analysis_zero_static_base": {
       "static_host_system_tokens": 0,
@@ -158,12 +163,17 @@
       "legacy_uncached_input_tokens": 331294,
       "legacy_cached_prefix_tokens": 926876,
       "legacy_cache_hit_rate": 0.7367,
-      "frozen_uncached_input_tokens": 67556,
-      "frozen_cached_prefix_tokens": 1195419,
-      "frozen_cache_hit_rate": 0.9465,
-      "uncached_input_token_multiplier": 4.904,
-      "effective_billed_input_multiplier_at_90pct_discount": 2.2661,
-      "uncached_tokens_saved_by_frozen": 263738
+      "frozen_uncached_input_tokens": 78770,
+      "frozen_cached_prefix_tokens": 1179400,
+      "frozen_cache_hit_rate": 0.9374,
+      "uncached_input_token_multiplier": 4.2058,
+      "effective_billed_input_multiplier_at_90pct_discount": 2.1554,
+      "uncached_tokens_saved_by_frozen": 252524,
+      "turn_memo_uncached_input_tokens": 115220,
+      "turn_memo_cached_prefix_tokens": 1147755,
+      "turn_memo_cache_hit_rate": 0.9088,
+      "turn_memo_uncached_input_token_multiplier": 2.8753,
+      "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.8434
     }
   },
   "all_scenarios_aggregate": {
@@ -296,12 +306,17 @@
       "legacy_uncached_input_tokens": 347407,
       "legacy_cached_prefix_tokens": 1460947,
       "legacy_cache_hit_rate": 0.8079,
-      "frozen_uncached_input_tokens": 85706,
-      "frozen_cached_prefix_tokens": 1727453,
-      "frozen_cache_hit_rate": 0.9527,
-      "uncached_input_token_multiplier": 4.0535,
-      "effective_billed_input_multiplier_at_90pct_discount": 1.9095,
-      "uncached_tokens_saved_by_frozen": 261701
+      "frozen_uncached_input_tokens": 97308,
+      "frozen_cached_prefix_tokens": 1711046,
+      "frozen_cache_hit_rate": 0.9462,
+      "uncached_input_token_multiplier": 3.5702,
+      "effective_billed_input_multiplier_at_90pct_discount": 1.8386,
+      "uncached_tokens_saved_by_frozen": 250099,
+      "turn_memo_uncached_input_tokens": 134193,
+      "turn_memo_cached_prefix_tokens": 1678966,
+      "turn_memo_cache_hit_rate": 0.926,
+      "turn_memo_uncached_input_token_multiplier": 2.5889,
+      "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.6336
     },
     "cache_analysis_zero_static_base": {
       "static_host_system_tokens": 0,
@@ -310,12 +325,17 @@
       "legacy_uncached_input_tokens": 332407,
       "legacy_cached_prefix_tokens": 943447,
       "legacy_cache_hit_rate": 0.7395,
-      "frozen_uncached_input_tokens": 70706,
-      "frozen_cached_prefix_tokens": 1209953,
-      "frozen_cache_hit_rate": 0.9448,
-      "uncached_input_token_multiplier": 4.7013,
-      "effective_billed_input_multiplier_at_90pct_discount": 2.2261,
-      "uncached_tokens_saved_by_frozen": 261701
+      "frozen_uncached_input_tokens": 82308,
+      "frozen_cached_prefix_tokens": 1193546,
+      "frozen_cache_hit_rate": 0.9355,
+      "uncached_input_token_multiplier": 4.0386,
+      "effective_billed_input_multiplier_at_90pct_discount": 2.1162,
+      "uncached_tokens_saved_by_frozen": 250099,
+      "turn_memo_uncached_input_tokens": 119193,
+      "turn_memo_cached_prefix_tokens": 1161466,
+      "turn_memo_cache_hit_rate": 0.9069,
+      "turn_memo_uncached_input_token_multiplier": 2.7888,
+      "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.8133
     }
   },
   "decision": {
@@ -328,8 +348,8 @@
     },
     "observed_active_prefix_mutation_rate": 0.3607,
     "observed_active_same_turn_tool_mutation_rate": 0.3636,
-    "observed_active_uncached_token_multiplier": 4.2944,
-    "observed_active_effective_billed_multiplier": 1.9665,
+    "observed_active_uncached_token_multiplier": 3.7668,
+    "observed_active_effective_billed_multiplier": 1.8923,
     "dominant_churn_source": "reflex_addition",
     "dominant_sub_component": "reflex_addition",
     "component_ranking": [
@@ -370,10 +390,10 @@
         "sole_cause_mutations": 0
       }
     ],
-    "rationale": "Across 4 realistic active OpenClaw conversations (183 consecutive LLM step transitions), systemPromptAddition mutated byte-for-byte on 36.1% of steps (66/183), including 36.4% of same-turn tool-loop steps (32/88). Under the analytical prefix-cache model, legacy placement causes 4.29x as many uncached input tokens (1.97x effective input tokens at a 90% cached-read discount) versus frozen-prefix + same-turn memoization, clearing the pre-defined GO gate (>=20% mutation rate or >=1.50x uncached multiplier). Dominant churn driver: reflex_addition.",
+    "rationale": "Across 4 realistic active OpenClaw conversations (183 consecutive LLM step transitions), systemPromptAddition mutated byte-for-byte on 36.1% of steps (66/183), including 36.4% of same-turn tool-loop steps (32/88). Under the exact serialized longest-common-prefix cache model, legacy placement causes 3.77x as many uncached input tokens (1.89x effective input tokens at a 90% cached-read discount) versus tail-ephemeral frozen-prefix placement (2.69x uncached / 1.67x effective versus turn-start memoized placement stripped on the next turn), clearing the pre-defined GO gate (>=20% mutation rate or >=1.50x uncached multiplier). Dominant churn driver: reflex_addition.",
     "recommended_phase2_priorities": [
-      "Move reflexAddition off systemPromptAddition into an ephemeral per-turn slot and memoize across same-turn tool steps (drove 57/66 mutated steps; within-turn tool-loop churn is 36.4%).",
-      "Relocate dynamic Live Context (hourly rollovers, calendar transitions, task edits) out of the frozen system prefix (drove 8 mutations, all at byte offset 0).",
+      "Move reflexAddition off systemPromptAddition into a tail-ephemeral per-step attachment after conversation messages (drove 57/66 mutated steps; within-turn tool-loop churn is 36.4%). Tail placement outperforms stripping a turn-start attachment on the next turn because stripping mid-prompt invalidates the previous turn's tool history.",
+      "Relocate dynamic Live Context (hourly rollovers, calendar transitions, task edits) out of the frozen system prefix (drove 8 mutations in the leading Live Context block; 8 earliest-diverging).",
       "Route one-shot notices (learned, atRisk, pressureNotice, backupNote) to the ephemeral turn slot so their appearance and immediate Step+1 removal stop busting prefix caches.",
       "Freeze checkpointBlock only after post-compaction manifest polling settles so pending polls never rewrite an active prefix."
     ]
@@ -507,12 +527,17 @@
         "legacy_uncached_input_tokens": 11722,
         "legacy_cached_prefix_tokens": 132998,
         "legacy_cache_hit_rate": 0.919,
-        "frozen_uncached_input_tokens": 7866,
-        "frozen_cached_prefix_tokens": 138101,
-        "frozen_cache_hit_rate": 0.9461,
-        "uncached_input_token_multiplier": 1.4902,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.1543,
-        "uncached_tokens_saved_by_frozen": 3856
+        "frozen_uncached_input_tokens": 9967,
+        "frozen_cached_prefix_tokens": 134753,
+        "frozen_cache_hit_rate": 0.9311,
+        "uncached_input_token_multiplier": 1.1761,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.0674,
+        "uncached_tokens_saved_by_frozen": 1755,
+        "turn_memo_uncached_input_tokens": 9293,
+        "turn_memo_cached_prefix_tokens": 136674,
+        "turn_memo_cache_hit_rate": 0.9363,
+        "turn_memo_uncached_input_token_multiplier": 1.2614,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.0898
       },
       "cache_analysis_zero_static_base": {
         "static_host_system_tokens": 0,
@@ -521,12 +546,17 @@
         "legacy_uncached_input_tokens": 9222,
         "legacy_cached_prefix_tokens": 32998,
         "legacy_cache_hit_rate": 0.7816,
-        "frozen_uncached_input_tokens": 5366,
-        "frozen_cached_prefix_tokens": 38101,
-        "frozen_cache_hit_rate": 0.8766,
-        "uncached_input_token_multiplier": 1.7186,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.3646,
-        "uncached_tokens_saved_by_frozen": 3856
+        "frozen_uncached_input_tokens": 7467,
+        "frozen_cached_prefix_tokens": 34753,
+        "frozen_cache_hit_rate": 0.8231,
+        "uncached_input_token_multiplier": 1.235,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.1443,
+        "uncached_tokens_saved_by_frozen": 1755,
+        "turn_memo_uncached_input_tokens": 6793,
+        "turn_memo_cached_prefix_tokens": 36674,
+        "turn_memo_cache_hit_rate": 0.8437,
+        "turn_memo_uncached_input_token_multiplier": 1.3576,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.1971
       },
       "steps": [
         {
@@ -2035,12 +2065,17 @@
         "legacy_uncached_input_tokens": 20476,
         "legacy_cached_prefix_tokens": 108618,
         "legacy_cache_hit_rate": 0.8414,
-        "frozen_uncached_input_tokens": 9403,
-        "frozen_cached_prefix_tokens": 120738,
-        "frozen_cache_hit_rate": 0.9277,
-        "uncached_input_token_multiplier": 2.1776,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.4591,
-        "uncached_tokens_saved_by_frozen": 11073
+        "frozen_uncached_input_tokens": 10928,
+        "frozen_cached_prefix_tokens": 118166,
+        "frozen_cache_hit_rate": 0.9153,
+        "uncached_input_token_multiplier": 1.8737,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.3778,
+        "uncached_tokens_saved_by_frozen": 9548,
+        "turn_memo_uncached_input_tokens": 10673,
+        "turn_memo_cached_prefix_tokens": 119468,
+        "turn_memo_cache_hit_rate": 0.918,
+        "turn_memo_uncached_input_token_multiplier": 1.9185,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.3854
       },
       "cache_analysis_zero_static_base": {
         "static_host_system_tokens": 0,
@@ -2049,12 +2084,17 @@
         "legacy_uncached_input_tokens": 17976,
         "legacy_cached_prefix_tokens": 18618,
         "legacy_cache_hit_rate": 0.5088,
-        "frozen_uncached_input_tokens": 6903,
-        "frozen_cached_prefix_tokens": 30738,
-        "frozen_cache_hit_rate": 0.8166,
-        "uncached_input_token_multiplier": 2.6041,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.9884,
-        "uncached_tokens_saved_by_frozen": 11073
+        "frozen_uncached_input_tokens": 8428,
+        "frozen_cached_prefix_tokens": 28166,
+        "frozen_cache_hit_rate": 0.7697,
+        "uncached_input_token_multiplier": 2.1329,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.7642,
+        "uncached_tokens_saved_by_frozen": 9548,
+        "turn_memo_uncached_input_tokens": 8173,
+        "turn_memo_cached_prefix_tokens": 29468,
+        "turn_memo_cache_hit_rate": 0.7829,
+        "turn_memo_uncached_input_token_multiplier": 2.1994,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.784
       },
       "steps": [
         {
@@ -3490,12 +3530,17 @@
         "legacy_uncached_input_tokens": 53883,
         "legacy_cached_prefix_tokens": 202829,
         "legacy_cache_hit_rate": 0.7901,
-        "frozen_uncached_input_tokens": 28416,
-        "frozen_cached_prefix_tokens": 228395,
-        "frozen_cache_hit_rate": 0.8894,
-        "uncached_input_token_multiplier": 1.8962,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.447,
-        "uncached_tokens_saved_by_frozen": 25467
+        "frozen_uncached_input_tokens": 30110,
+        "frozen_cached_prefix_tokens": 226602,
+        "frozen_cache_hit_rate": 0.8827,
+        "uncached_input_token_multiplier": 1.7895,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.4055,
+        "uncached_tokens_saved_by_frozen": 23773,
+        "turn_memo_uncached_input_tokens": 46012,
+        "turn_memo_cached_prefix_tokens": 210799,
+        "turn_memo_cache_hit_rate": 0.8208,
+        "turn_memo_uncached_input_token_multiplier": 1.1711,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.1054
       },
       "cache_analysis_zero_static_base": {
         "static_host_system_tokens": 0,
@@ -3504,12 +3549,17 @@
         "legacy_uncached_input_tokens": 48883,
         "legacy_cached_prefix_tokens": 110329,
         "legacy_cache_hit_rate": 0.693,
-        "frozen_uncached_input_tokens": 23416,
-        "frozen_cached_prefix_tokens": 135895,
-        "frozen_cache_hit_rate": 0.853,
-        "uncached_input_token_multiplier": 2.0876,
-        "effective_billed_input_multiplier_at_90pct_discount": 1.6191,
-        "uncached_tokens_saved_by_frozen": 25467
+        "frozen_uncached_input_tokens": 25110,
+        "frozen_cached_prefix_tokens": 134102,
+        "frozen_cache_hit_rate": 0.8423,
+        "uncached_input_token_multiplier": 1.9468,
+        "effective_billed_input_multiplier_at_90pct_discount": 1.5554,
+        "uncached_tokens_saved_by_frozen": 23773,
+        "turn_memo_uncached_input_tokens": 41012,
+        "turn_memo_cached_prefix_tokens": 118299,
+        "turn_memo_cache_hit_rate": 0.7426,
+        "turn_memo_uncached_input_token_multiplier": 1.1919,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 1.1339
       },
       "steps": [
         {
@@ -4932,12 +4982,17 @@
         "legacy_uncached_input_tokens": 257713,
         "legacy_cached_prefix_tokens": 937431,
         "legacy_cache_hit_rate": 0.7844,
-        "frozen_uncached_input_tokens": 34371,
-        "frozen_cached_prefix_tokens": 1163185,
-        "frozen_cache_hit_rate": 0.9713,
-        "uncached_input_token_multiplier": 7.498,
-        "effective_billed_input_multiplier_at_90pct_discount": 2.3323,
-        "uncached_tokens_saved_by_frozen": 223342
+        "frozen_uncached_input_tokens": 40265,
+        "frozen_cached_prefix_tokens": 1154879,
+        "frozen_cache_hit_rate": 0.9663,
+        "uncached_input_token_multiplier": 6.4004,
+        "effective_billed_input_multiplier_at_90pct_discount": 2.2565,
+        "uncached_tokens_saved_by_frozen": 217448,
+        "turn_memo_uncached_input_tokens": 61742,
+        "turn_memo_cached_prefix_tokens": 1135814,
+        "turn_memo_cache_hit_rate": 0.9484,
+        "turn_memo_uncached_input_token_multiplier": 4.174,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 2.0046
       },
       "cache_analysis_zero_static_base": {
         "static_host_system_tokens": 0,
@@ -4946,12 +5001,17 @@
         "legacy_uncached_input_tokens": 255213,
         "legacy_cached_prefix_tokens": 764931,
         "legacy_cache_hit_rate": 0.7498,
-        "frozen_uncached_input_tokens": 31871,
-        "frozen_cached_prefix_tokens": 990685,
-        "frozen_cache_hit_rate": 0.9688,
-        "uncached_input_token_multiplier": 8.0077,
-        "effective_billed_input_multiplier_at_90pct_discount": 2.5333,
-        "uncached_tokens_saved_by_frozen": 223342
+        "frozen_uncached_input_tokens": 37765,
+        "frozen_cached_prefix_tokens": 982379,
+        "frozen_cache_hit_rate": 0.963,
+        "uncached_input_token_multiplier": 6.7579,
+        "effective_billed_input_multiplier_at_90pct_discount": 2.439,
+        "uncached_tokens_saved_by_frozen": 217448,
+        "turn_memo_uncached_input_tokens": 59242,
+        "turn_memo_cached_prefix_tokens": 963314,
+        "turn_memo_cache_hit_rate": 0.9421,
+        "turn_memo_uncached_input_token_multiplier": 4.308,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 2.1322
       },
       "steps": [
         {
@@ -7392,12 +7452,17 @@
         "legacy_uncached_input_tokens": 3613,
         "legacy_cached_prefix_tokens": 79071,
         "legacy_cache_hit_rate": 0.9563,
-        "frozen_uncached_input_tokens": 5650,
-        "frozen_cached_prefix_tokens": 77034,
-        "frozen_cache_hit_rate": 0.9317,
-        "uncached_input_token_multiplier": 0.6395,
-        "effective_billed_input_multiplier_at_90pct_discount": 0.8627,
-        "uncached_tokens_saved_by_frozen": 0
+        "frozen_uncached_input_tokens": 6038,
+        "frozen_cached_prefix_tokens": 76646,
+        "frozen_cache_hit_rate": 0.927,
+        "uncached_input_token_multiplier": 0.5984,
+        "effective_billed_input_multiplier_at_90pct_discount": 0.8407,
+        "uncached_tokens_saved_by_frozen": 0,
+        "turn_memo_uncached_input_tokens": 6473,
+        "turn_memo_cached_prefix_tokens": 76211,
+        "turn_memo_cache_hit_rate": 0.9217,
+        "turn_memo_uncached_input_token_multiplier": 0.5582,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 0.8174
       },
       "cache_analysis_zero_static_base": {
         "static_host_system_tokens": 0,
@@ -7406,12 +7471,17 @@
         "legacy_uncached_input_tokens": 1113,
         "legacy_cached_prefix_tokens": 16571,
         "legacy_cache_hit_rate": 0.9371,
-        "frozen_uncached_input_tokens": 3150,
-        "frozen_cached_prefix_tokens": 14534,
-        "frozen_cache_hit_rate": 0.8219,
-        "uncached_input_token_multiplier": 0.3533,
-        "effective_billed_input_multiplier_at_90pct_discount": 0.6018,
-        "uncached_tokens_saved_by_frozen": 0
+        "frozen_uncached_input_tokens": 3538,
+        "frozen_cached_prefix_tokens": 14146,
+        "frozen_cache_hit_rate": 0.7999,
+        "uncached_input_token_multiplier": 0.3146,
+        "effective_billed_input_multiplier_at_90pct_discount": 0.5593,
+        "uncached_tokens_saved_by_frozen": 0,
+        "turn_memo_uncached_input_tokens": 3973,
+        "turn_memo_cached_prefix_tokens": 13711,
+        "turn_memo_cache_hit_rate": 0.7753,
+        "turn_memo_uncached_input_token_multiplier": 0.2801,
+        "turn_memo_effective_billed_input_multiplier_at_90pct_discount": 0.5183
       },
       "steps": [
         {

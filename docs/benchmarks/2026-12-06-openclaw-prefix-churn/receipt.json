@@ -34,9 +34,21 @@
       }
     },
     {
+      "gate": "zero-network-calls",
+      "outcome": "pass",
+      "threshold": "0 network or LLM calls recorded by the fail-closed keyless fetch guard",
+      "observed": 0,
+      "denominators": {
+        "planned": 213,
+        "attempted": 213,
+        "scored": 213,
+        "errors": 0
+      }
+    },
+    {
       "gate": "all-scenarios-completed",
       "outcome": "pass",
-      "threshold": "5 deterministic scenarios (4 active + 1 control) completed with zero LLM or network calls",
+      "threshold": "5 deterministic scenarios (4 active + 1 control) completed",
       "observed": 5,
       "denominators": {
         "planned": 5,
@@ -49,8 +61,8 @@
   "publishable": true,
   "gbrain_version": "0.60.809.0",
   "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
-  "started_at": "2026-12-07T01:47:35.616Z",
-  "finished_at": "2026-12-07T01:47:40.706Z",
+  "started_at": "2026-12-07T02:23:11.915Z",
+  "finished_at": "2026-12-07T02:23:18.858Z",
   "cost": {
     "usd": 0,
     "input_tokens": 0,
@@ -77,7 +89,7 @@
     "verdict": "GO",
     "active_prefix_mutation_rate": 0.3607,
     "active_same_turn_tool_mutation_rate": 0.3636,
-    "active_uncached_token_multiplier": 4.2944,
+    "active_uncached_token_multiplier": 3.7668,
     "dominant_churn_source": "reflex_addition"
   },
   "accounting": {
@@ -91,11 +103,11 @@
   "latency_ms": null,
   "execution": {
     "source_tree": {
-      "sha256": "dc122b11158d588b98b18e32c89d047d8e7c45a4711138df1b1d56b6b5fae6fd",
+      "sha256": "0ebd397aa468625a60c595ac4801a1503e5921954692a116e08cc98832593dd3",
       "scheme": "git-index-blob-v1",
-      "files": 18392,
-      "git_head": "2952997f0e4565b261a7932901e5735eec90ca16",
-      "dirty": true
+      "files": 18393,
+      "git_head": "e24fae9cb5397a1844a9559ecf66b1cf275f2d2b",
+      "dirty": false
     },
     "product": {
       "package": "gbrain",
