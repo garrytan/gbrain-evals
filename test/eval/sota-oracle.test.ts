@@ -119,11 +119,11 @@ describe('oracle specs', () => {
     expect(staleMessage(f, 'items.txt', 'cache')).toContain('changed judge: openai:gpt-6-astra -> openai:gpt-6.2-astra (1 rows)');
   });
 
-  test('the three nightly readers take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, and the pool is the nightly suites\' items', () => {
+  test('Opus and OpenAI take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, gemini-4-neon its 32,768-token floor, and the pool is the nightly suites\' items', () => {
     expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.2-astra', system: 'oracle' });
     expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
     expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5' });
-    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.2-astra' });
+    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.2-astra' });
     expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.2-astra' });
     expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
     expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1']);

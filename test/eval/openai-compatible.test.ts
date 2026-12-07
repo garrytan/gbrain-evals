@@ -59,19 +59,30 @@ describe('the Gemini judge request (JUDGE_PROVIDERS)', () => {
 });
 
 describe('the Gemini 4 Neon reader request (COMPAT_PROVIDERS)', () => {
-  test('URL, bearer key, effort high by default, 16,000 floor, omits prompt_cache_key, and has a chat route while judge-only Gemini stays out', () => {
+  test('URL, bearer key, effort high by default, 32,768 floor, omits prompt_cache_key, and has a chat route while judge-only Gemini stays out', () => {
     const req = compatRequest('gemini:gemini-4-neon', ASK, { maxOutputTokens: 2048, promptCacheKey: 'conv-key' }, { GEMINI_API_KEY: 'test-key' });
     expect(req.url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
     expect(req.headers).toEqual({ 'content-type': 'application/json', authorization: 'Bearer test-key' });
-    expect(req.body).toEqual({ model: 'gemini-4-neon', messages: ASK, reasoning_effort: 'high', max_completion_tokens: 16_000 });
+    expect(req.body).toEqual({ model: 'gemini-4-neon', messages: ASK, reasoning_effort: 'high', max_completion_tokens: 32_768 });
     expect(req.body.prompt_cache_key).toBeUndefined();
-    expect(req.sent).toEqual({ effort_sent: 'high', effort_effective: 'high', output_limit_field: 'max_completion_tokens', output_limit: 16_000, temperature_sent: null, seed_sent: null });
+    expect(req.sent).toEqual({ effort_sent: 'high', effort_effective: 'high', output_limit_field: 'max_completion_tokens', output_limit: 32_768, temperature_sent: null, seed_sent: null });
     expect(compatRequest('gemini:gemini-4-neon', ASK, { effort: 'minimal' }, { GEMINI_API_KEY: 'k' }).sent).toMatchObject({ effort_sent: 'minimal', effort_effective: 'low' });
     expect(compatRequest('gemini:gemini-4-neon', ASK, { effort: 'xhigh', maxOutputTokens: 65_536 }, { GEMINI_API_KEY: 'k' }).body).toMatchObject({ reasoning_effort: 'xhigh', max_completion_tokens: 65_536 });
     expect(() => compatRequest('gemini:gemini-4-neon', ASK, { effort: 'none' }, { GEMINI_API_KEY: 'k' })).toThrow();
     expect(() => compatRequest('gemini:gemini-4-neon', ASK, { maxOutputTokens: 65_537 }, { GEMINI_API_KEY: 'k' })).toThrow();
     expect([hasChatRoute('gemini:gemini-4-neon'), sendsTemperature('gemini:gemini-4-neon')]).toEqual([true, false]);
-    expect(priceRequest(req.url, req.body)).toMatchObject({ provider: 'gemini', model: 'gemini-4-neon', input: 3, output: 15, cache_read: 0.15, maxOutputTokens: 16_000, usage: 'openai' });
+    expect(priceRequest(req.url, req.body)).toMatchObject({ provider: 'gemini', model: 'gemini-4-neon', input: 3, output: 15, cache_read: 0.15, maxOutputTokens: 32_768, usage: 'openai' });
+  });
+
+  test('classifies Gemini 1M input-token 400 wordings as non-retryable context_overflow without misclassifying output-limit or other 400s', () => {
+    const compatOverflow = classifyCompatError('gemini', 400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
+    expect(compatOverflow).toMatchObject({ kind: 'context_overflow', retryable: false, status: 400 });
+    const nativeOverflow = classifyCompatError('gemini', 400, JSON.stringify({ error: { code: 400, message: 'The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).', status: 'INVALID_ARGUMENT' } }));
+    expect(nativeOverflow).toMatchObject({ kind: 'context_overflow', retryable: false, status: 400 });
+    const outputLimit = classifyCompatError('gemini', 400, JSON.stringify({ error: { message: 'max_completion_tokens exceeds the maximum number of tokens allowed (65536).' } }));
+    expect(outputLimit).toMatchObject({ kind: 'client', retryable: false, status: 400 });
+    const other = classifyCompatError('gemini', 400, JSON.stringify({ error: { message: 'Invalid argument: unknown tool schema' } }));
+    expect(other).toMatchObject({ kind: 'client', retryable: false, status: 400 });
   });
 });
 

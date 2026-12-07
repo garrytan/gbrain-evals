@@ -124,7 +124,7 @@ export function parseAnswer(text: string): string {
   return (m ? m[1]! : text).trim();
 }
 
-/** Reader output limit: 4,000 for OpenAI, the model's output floor (16,000 for particle-1 and gemini-4-neon, room for reasoning/thinking) for COMPAT_PROVIDERS readers, else the shared reader config's 400. */
+/** Reader output limit: 4,000 for OpenAI, the model's output floor (16,000 for particle-1, 32,768 for gemini-4-neon, room for reasoning/thinking) for COMPAT_PROVIDERS readers, else the shared reader config's 400. */
 export const maxTokensFor = (model: string) => {
   if (model.startsWith('openai:')) return 4000;
   const at = model.indexOf(':');

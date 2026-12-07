@@ -225,13 +225,15 @@ export const upstreamTrouble = (m: Meter | null | undefined) => !!m?.upstream &&
 export interface RouteCaps { caps: Record<string, number>; slots: Record<string, string>; defaultClass: string }
 /**
  * Output caps by route class. `agent` is the harness's own answering baselines (the file agent's loop states 8,192
- * tokens on Anthropic and 16,000 on OpenAI per turn). particle-1 reads at its output floor (16,000), below which its
- * reasoning truncates answers, so its reader cap is its own; every other reader stays at 2,048.
+ * tokens on Anthropic and 16,000 on OpenAI per turn). particle-1 (16,000) and gemini-4-neon (32,768) need their
+ * output floors so reasoning/thinking does not truncate answers, so their model-specific caps override the class caps;
+ * every other reader stays at 2,048.
  */
 export const DEFAULT_ROUTE_CAPS: Record<string, number> = {
   extraction: 4096, reader: 2048, judge: 2048, agent: 16000,
   'reader@particle:particle-1': PARTICLE.models['particle-1'].output_floor,
   'reader@gemini:gemini-4-neon': COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor,
+  'agent@gemini:gemini-4-neon': COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor,
 };
 
 export type Phase = 'commit' | 'background' | 'query' | 'probe';

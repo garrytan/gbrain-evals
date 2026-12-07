@@ -114,7 +114,7 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
         context_tokens: 1_048_576,
         output_ceiling: 65_536,
         default_effort: 'high',
-        output_floor: 16_000,
+        output_floor: 32_768,
         efforts: { minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       },
     },
@@ -364,7 +364,7 @@ export function classifyCompatError(provider: string, status: number, body: stri
     : status === 402 ? 'credit_exhausted'
     : status === 429 ? 'rate_limited'
     : status >= 500 ? 'server'
-    : status === 400 && /context[_ ]length|context window|prompt is too long|too many tokens|maximum context|input is too long|exceeds the context/i.test(body) ? 'context_overflow'
+    : status === 400 && /context[_ ]length|context window|prompt is too long|too many tokens|maximum context|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i.test(body) ? 'context_overflow'
     : 'client';
   return { provider, status, kind, retryable: kind === 'rate_limited' || kind === 'server', retryAfterMs: retryAfter(header), body };
 }

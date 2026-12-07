@@ -5,7 +5,7 @@
 ## Takeaways
 
 - **E1 (`search.subquery_fusion=max_rrf`): `KEEP_OPT_IN_OFF`.** Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear 4-endpoint Holm significance on the designated primary Bitter Lesson recall-lift gate (Bitter Lesson (df=23) Arm 2 vs Arm 4: recall_all@5 +0.6 pp (4-endpoint Holm p=0.6625), nDCG@10 +0.003 (4-endpoint Holm p=0.6952), MRR +0.005 (4-endpoint Holm p=0.6625); no statistically significant LongMemEval-S regression detected (LongMemEval-S Arm 2 vs Arm 4: recall_all@5 +1.6 pp (raw p=0.2188, 4-endpoint Holm p=0.6563), nDCG@10 +0.006 (raw p=0.0371, 4-endpoint Holm p=0.1484); isolated secondary-corpus nominal p<0.05 does not clear an 8-endpoint correction across both corpora)). Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (Bitter Lesson Arm 2 vs Arm 1: recall_all@5 -0.1 pp (4-endpoint Holm p=1.0000), nDCG@10 -0.002 (4-endpoint Holm p=1.0000)).
-- **F1 (EverOS anti-reranker check — `voyage:rerank-3-lite`): `CONFIRM_KEEP_DEFAULT_ON`.** Confirm keep voyage:rerank-3-lite default ON (refutes EverOS anti-reranker claim): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (Bitter Lesson (df=23) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 -6.1 pp (4-endpoint Holm p=0.0000), nDCG@10 -0.115 (4-endpoint Holm p=0.0000), MRR -0.143 (4-endpoint Holm p=0.0000); LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 -10.1 pp (4-endpoint Holm p=0.0000), nDCG@10 -0.068 (4-endpoint Holm p=0.0003), MRR -0.065 (4-endpoint Holm p=0.0003)).
+- **F1 (Cross-encoder reranker ablation — `voyage:rerank-3-lite`): `CONFIRM_KEEP_DEFAULT_ON`.** Confirm keep voyage:rerank-3-lite default ON (cross-encoder reranker ablation: reranker OFF vs ON): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (Bitter Lesson (df=23) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 -6.1 pp (4-endpoint Holm p=0.0000), nDCG@10 -0.115 (4-endpoint Holm p=0.0000), MRR -0.143 (4-endpoint Holm p=0.0000); LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 -10.1 pp (4-endpoint Holm p=0.0000), nDCG@10 -0.068 (4-endpoint Holm p=0.0003), MRR -0.065 (4-endpoint Holm p=0.0003)).
 - **We verified all fail-closed integrity gates cleanly on pinned gbrain `0.60.814.0`.** Keyless R152 `selftest` caught **4/4** planted faults, live reranker-ON arms completed **4256** scored reranks with **0** silent fallbacks, all **4/4** arm `knobsHash` digests isolated cleanly, **1064/1064** frozen expansions replayed identically, and R152 A/A measured **+0.1 pp** `recall_all@5` delta (70.9% exact top-10 match).
 
 ## Configuration & Provenance
@@ -17,6 +17,7 @@
 - **Frozen Expansions SHA-256:** `acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0` (mean 2.00 variants/question replayed identically across Arms 2-4)
 - **Report SHA-256:** `4b7e5ff2e9af6775f8e71dc8bd1cafbcd7ca1f49da349a880af84111e90d5b0d`
 - **Scored questions:** 1064 (longmemeval-s=248, bitter-lesson=816; 66 abstentions excluded from recall denominators; 1013/1064 feasible for `recall_all@5` with `|gold|<=5`)
+- **Attribution correction (2026-12-07):** Arm 3 is a cross-encoder reranker ablation (`reranker OFF vs ON`) testing whether dropping `voyage:rerank-3-lite` holds up on `gbrain`'s corpora. An earlier version of this summary and the frozen run JSON files (`report.json`, `receipt-public.json`, `counted-handoff.json`) misattributed an anti-reranker default to EverOS; EverOS's own retrieval docs (`https://docs.evermind.ai/open-source/retrieval`) recommend `hybrid` (BM25 + vectors + hierarchical fusion + LLM rerank) as their default. Those immutable JSON artifacts stay byte-identical so their SHA-256 provenance and raw-row archive hashes remain intact, and no counted score, contrast, or recommendation changed.
 
 ## Stage-0 Gate Scorecard (R139 / R152)
 
@@ -83,7 +84,7 @@
 | `blm:S7` | 48 (24) | +0.0 pp (p=1.0000) | +2.1 pp (p=1.0000) | +0.0 pp (p=1.0000) | +0.021 (p=1.0000) | +0.000 (p=1.0000) |
 | `blm:S8` | 144 (24) | +0.7 pp (p=1.0000) | -0.7 pp (p=1.0000) | -2.1 pp (p=0.4531) | +0.014 (p=0.2543) | -0.222 (p=0.0000) |
 
-## LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Anti-Reranker Check)
+## LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)
 
 > Inference unit: independent LongMemEval-S questions (`n_clusters == n_pairs`). Exact paired McNemar with Holm correction across the 3 primary contrasts governs binary `recall_all@5` and `recall_all@10`; paired bootstrap 95% CIs and Holm-adjusted sign-flip p-values govern `nDCG@10` and `MRR`.
 

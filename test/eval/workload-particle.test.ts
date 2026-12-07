@@ -524,9 +524,9 @@ describe('the existing reader routes', () => {
     expect(fakeLines().length - before).toBe(1);
   });
 
-  test('the reader output limit: particle-1 and gemini-4-neon get their 16,000-token floor, OpenAI 4,000, Anthropic the shared 400', () => {
+  test('the reader output limit: particle-1 gets 16,000, gemini-4-neon gets 32,768, OpenAI 4,000, Anthropic the shared 400', () => {
     expect(maxTokensFor('particle:particle-1')).toBe(16_000);
-    expect(maxTokensFor('gemini:gemini-4-neon')).toBe(16_000);
+    expect(maxTokensFor('gemini:gemini-4-neon')).toBe(32_768);
     expect(maxTokensFor('openai:gpt-6.1-sol')).toBe(4000);
     expect(maxTokensFor('anthropic:claude-sonnet-5-5')).toBe(MODEL_CONFIG.reader.max_output_tokens);
   });

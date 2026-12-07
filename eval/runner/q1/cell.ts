@@ -797,7 +797,7 @@ export function runConfigText(def: CellDefinition, arm: ArmDefinition, ctx: { in
   const cell = Object.fromEntries(Object.entries(rest).filter(([k]) => !(LAUNCH_CONTROL_FIELDS as readonly string[]).includes(k)));
   const counter = arm.mode === 'packed' || arm.mode === 'native-default' ? readerCounter(arm.readers).identity : arm.mode === 'full-context' ? arm.readers.map(r => ({ reader: r, ...readerTokenizer(r) })) : null;
   const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? (def.launch?.env.GBRAIN_F6 === '1' ? PROMPTS['gbrain-agent-f6'] : PROMPTS['gbrain-agent']) : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
-  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : [];
+  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : arm.mode === 'agent' ? arm.readers.filter(r => r === 'gemini:gemini-4-neon') : [];
   return JSON.stringify({
     schema: RUN_CONFIG_SCHEMA, cell_id: arm.cell_id, run_cell: def.id, cell, arm,
     instrument: { id: ctx.instrument.id, sha256: ctx.instrument.sha256, judge: def.descriptive_view === false ? null : ctx.instrument.canonical_judge },
