@@ -513,7 +513,10 @@ describe('a paid run records its window', () => {
   test('a proxy reporting paid lease mode makes the run record paid_window, and a keyless one records none', async () => {
     const def = generateWeeklyLinePilotCells(GBRAIN, 'BGW', 'alias').find(c => c.system === 'baseline-file-agent')!;
     const statusOf = (keyless: boolean) => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => (new URL(req.url).pathname === '/__proxy/status' ? Response.json({ keyless, paid: !keyless, mode: 'lease', lease_usd: 4 }) : Response.json({ error: 'status only' }, { status: 404 })) });
-    const env = { GBRAIN_EVALS_BG1_WORLD_END: '2026-11-22' };
+    const prevSun = new Date();
+    prevSun.setUTCHours(0, 0, 0, 0);
+    prevSun.setUTCDate(prevSun.getUTCDate() - (prevSun.getUTCDay() || 7));
+    const env = { GBRAIN_EVALS_BG1_WORLD_END: prevSun.toISOString().slice(0, 10) };
     const argv = (url: string) => ['run', '--cell', def.id, '--manifest', 'weekly-pilot', '--provider-proxy', url, '--paid-window', 'test-window-7', '--window-cap-usd', '45'];
     const up = scriptedUpstream(), offline = globalThis.fetch;
     globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {

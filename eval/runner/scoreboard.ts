@@ -1197,6 +1197,18 @@ export function renderReport(sb: Scoreboard, base = '.', tables: string | null =
   if (memEntries.length) {
     out.push('', '## MemScore (3-Tuple)', '', 'Authoritative 3-tuple: QA accuracy / pure search latency (p50 & p95, never imputing missing legacy latency as 0) / deterministic retrieved context tokens (strictly separate from diagnostic reader input tokens). Cross-machine latency comparisons require matching host fingerprints.', '');
     out.push(formatMemScoreMarkdownTable(memEntries));
+    if (memEntries.length > 1) {
+      const nonComparable: string[] = [];
+      for (let i = 1; i < memEntries.length; i++) {
+        const cmp = compareMemScoreLatency(memEntries[0]!.memscore, memEntries[i]!.memscore);
+        if (!cmp.comparable) {
+          nonComparable.push(`${memEntries[0]!.name} vs ${memEntries[i]!.name}: ${cmp.refusal_reasons.join('; ')}`);
+        }
+      }
+      if (nonComparable.length) {
+        out.push('', `**Latency comparability guard:** direct latency comparison refused for ${nonComparable.join('; ')}.`);
+      }
+    }
   }
   out.push('', '## Per-reader accuracy', '', `| Cell | ${sb.campaign.readers.join(' | ')} |`, `|---|${sb.campaign.readers.map(() => '---|').join('')}`);
   for (const c of sb.cells.filter(x => x.status !== 'not-run')) out.push(`| \`${c.cell_id}\` | ${sb.campaign.readers.map(r => (r in c.per_reader ? num(c.per_reader[r], pct) : 'not promised')).join(' | ')} |`);

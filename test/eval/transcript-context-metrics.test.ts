@@ -1158,6 +1158,22 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(classifyToolCall('mcp__gbrain__host_ping', {})).toBe('other');
     expect(classifyToolCall('mcp__gbrain__schedule_create', {})).toBe('other');
     expect(classifyToolCall('mcp__gbrain__query', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__think', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__get_timeline', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__get_links', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__get_chunks', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__search_exact', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__find_pages', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain__delete_page', {})).toBe('gbrain_write');
+    expect(classifyToolCall('mcp__gbrain__put_pages', {})).toBe('gbrain_write');
+    expect(classifyToolCall('mcp__gbrain__add_link', {})).toBe('gbrain_write');
+    expect(classifyToolCall('mcp__gbrain__add_tag', {})).toBe('gbrain_write');
+    expect(classifyToolCall('mcp__gbrain__memory_write', {})).toBe('gbrain_write');
+    expect(classifyToolCall('Bash', { command: 'gbrain think "q"' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: 'gbrain ask "q"' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: 'gbrain timeline people/alice' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: 'gbrain links people/alice' })).toBe('gbrain_lookup');
+    expect(classifyToolCall('Bash', { command: 'gbrain tags people/alice' })).toBe('gbrain_lookup');
     expect(classifyToolCall('mcp__terminal__exec_command', { command: 'gbrain query billing' })).toBe('gbrain_lookup');
 
     const codexMultiStep = jsonl(

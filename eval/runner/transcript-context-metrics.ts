@@ -95,30 +95,53 @@ export type ToolCategory = 'gbrain_lookup' | 'gbrain_write' | 'read_file_or_grep
 export type ToolClassifier = (toolName: string, input: Record<string, unknown>) => ToolCategory;
 
 export const GBRAIN_LOOKUP_VERBS = new Set([
-  'query', 'search', 'get_page', 'getpage', 'entity', 'recall', 'traverse_graph', 'traversegraph',
-  'list_pages', 'listpages', 'get_backlinks', 'getbacklinks', 'context_pack', 'contextpack',
-  'synthesize', 'resolve_slugs', 'resolveslugs', 'find_conflicts', 'findconflicts',
-  'entity_timeline', 'entitytimeline', 'delta', 'get_recent_salience', 'getrecentsalience',
+  'query', 'search', 'search_exact', 'searchexact', 'search_by_image', 'assemble_evidence',
+  'get_page', 'getpage', 'find_pages', 'findpages', 'get_chunks', 'getchunks', 'get_raw_data',
+  'entity', 'recall', 'memory_recall', 'memoryrecall', 'think', 'whois', 'known_names',
+  'traverse_graph', 'traversegraph', 'list_pages', 'listpages', 'wanted_pages', 'find_orphans',
+  'get_links', 'getlinks', 'get_backlinks', 'getbacklinks', 'list_link_sources', 'get_tags', 'gettags',
+  'context_pack', 'contextpack', 'volunteer_context', 'synthesize', 'resolve_slugs', 'resolveslugs',
+  'find_conflicts', 'findconflicts', 'find_contradictions', 'find_experts', 'find_trajectory',
+  'check_claims', 'rank_entities', 'get_versions', 'entity_identity_list', 'extraction_pending',
+  'get_timeline', 'gettimeline', 'entity_timeline', 'entitytimeline', 'delta',
+  'get_recent_salience', 'getrecentsalience', 'get_recent_transcripts', 'get_calibration_profile',
   'find_anomalies', 'findanomalies', 'get_ingest_log', 'getingestlog', 'get_skill', 'getskill',
-  'list_skills', 'listskills', 'fetch', 'whoami',
+  'list_skills', 'listskills', 'list_brain_skillpack', 'get_skill_asset', 'fetch', 'whoami',
+  'takes_list', 'takes_search', 'takes_scorecard', 'takes_calibration',
+  'chronicle_day', 'chronicle_on_this_day', 'chronicle_since', 'chronicle_last_seen', 'volunteer_chronicle',
+  'ontology_get', 'ontology_dimensions', 'ontology_conflicts',
+  'open_loops', 'household_due', 'at_risk', 'questions_list', 'questions_status', 'learned',
+  'list_page_purges',
   'code_explore', 'code_search', 'code_node', 'code_callers', 'code_callees', 'code_impact',
-  'code_files', 'code_status',
+  'code_files', 'code_status', 'code_def', 'code_refs', 'code_blast', 'code_flow',
 ]);
 
 export const GBRAIN_WRITE_VERBS = new Set([
-  'put_page', 'putpage', 'edit_page', 'editpage', 'append_page', 'appendpage',
-  'remember', 'capture', 'forget', 'add_timeline_entry', 'addtimelineentry',
+  'put_page', 'putpage', 'put_pages', 'putpages', 'edit_page', 'editpage', 'append_page', 'appendpage',
+  'delete_page', 'deletepage', 'restore_page', 'purge_deleted_pages', 'unpurge_page',
+  'begin_page_upload', 'upload_page_part', 'commit_page_upload', 'abort_page_upload',
+  'remember', 'capture', 'forget', 'forget_fact', 'purge_fact', 'correct',
+  'memory_write', 'memorywrite', 'memory_propose', 'confirm_memory', 'promote_guest_note',
+  'add_timeline_entry', 'addtimelineentry', 'add_link', 'addlink', 'remove_link', 'add_tag', 'addtag', 'remove_tag',
+  'takes_add', 'takes_update', 'takes_resolve', 'takes_supersede', 'takes_remove', 'takes_rebuild',
+  'log_ingest', 'put_raw_data', 'revert_version', 'entity_identity_link', 'entity_identity_unlink',
+  'extract_entities', 'extract_facts', 'extraction_review', 'ontology_propose', 'chronicle_backfill',
+  'loops_close', 'loops_mute', 'loops_unmute', 'household_add', 'household_mark', 'household_replace',
+  'questions_pin', 'questions_refresh', 'questions_unpin', 'learned_keep', 'learned_undo',
+  'put_skill', 'delete_skill',
   'settle_pick', 'settlepick', 'settle_undo', 'settleundo', 'cancel_write_request',
 ]);
 
 const GBRAIN_CLI_LOOKUP_SUBCOMMANDS = new Set([
-  'q', 'query', 'search', 'get', 'get-page', 'entity', 'recall', 'list', 'list-pages',
-  'graph', 'traverse', 'backlinks', 'context', 'context-pack', 'synthesize', 'status',
+  'q', 'query', 'search', 'think', 'ask', 'get', 'get-page', 'entity', 'recall', 'list', 'list-pages',
+  'graph', 'traverse', 'links', 'backlinks', 'tags', 'timeline', 'chunks', 'whois', 'takes',
+  'chronicle', 'loops', 'at-risk', 'learned', 'context', 'context-pack', 'synthesize', 'status',
   'doctor', 'inspect', 'show', 'find', 'code',
 ]);
 
 const GBRAIN_CLI_WRITE_SUBCOMMANDS = new Set([
-  'put', 'put-page', 'edit', 'edit-page', 'append', 'remember', 'capture', 'forget',
+  'put', 'put-page', 'edit', 'edit-page', 'append', 'delete', 'rm', 'restore',
+  'remember', 'capture', 'forget', 'correct', 'tag', 'link',
   'import', 'sync', 'ingest', 'reindex', 'index', 'init',
 ]);
 

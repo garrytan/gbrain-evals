@@ -508,5 +508,21 @@ describe('MemScore integration: longmemeval.ts + longmemeval-aggregate.ts', () =
 
     const exp = sbExports.explain(dir, 's1-gbrain-8k', 'memscore');
     expect((exp.value as { schema: string }).schema).toBe(MEMSCORE_SCHEMA);
+
+    // Cross-host cells in renderReport() emit the latency comparability guard warning
+    const mixedSb = {
+      ...sb,
+      cells: [
+        cell,
+        {
+          ...cell,
+          cell_id: 's1-gbrain-8k-host-b',
+          memscore: { ...cell.memscore, host_fingerprint: HOST_B },
+        },
+      ],
+    };
+    const mixedMd = sbExports.renderReport(mixedSb);
+    expect(mixedMd).toContain('Latency comparability guard:');
+    expect(mixedMd).toContain('host_fingerprint mismatch');
   });
 });
