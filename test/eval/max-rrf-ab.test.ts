@@ -1027,7 +1027,7 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       p_sign_flip_holm: 0.36,
       primary_p: 0.18,
       primary_p_holm: 0.36,
-      mcnemar: { wins: 9, losses: 4, ties_both_1: 400, ties_both_0: 403, n_discordant: 13, p_two_sided: 0.27 },
+      mcnemar: { wins: 9, losses: 4, both_pass: 400, both_fail: 403, discordant: 13, p_two_sided: 0.27 },
     };
     const nullCont = { n_pairs: 816, n_clusters: 24, df: 23, clustered: true, mean_a: 0.65, mean_b: 0.653, delta: 0.003, ci95: [-0.003, 0.009] as [number, number], p_sign_flip: 0.35, p_sign_flip_holm: 0.70 };
     const sigLmeCont = { n_pairs: 248, n_clusters: 248, df: 247, clustered: false, mean_a: 0.959, mean_b: 0.965, delta: 0.006, ci95: [0.0003, 0.0112] as [number, number], p_sign_flip: 0.0371, p_sign_flip_holm: 0.0371 };
