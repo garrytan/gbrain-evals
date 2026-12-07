@@ -124,6 +124,17 @@ import {
   lmeForbiddenValues, lmeSessionMaterial, loadLongMemEvalGold, longMemEvalSutView, scoreLmeRetrieval, LME_SUT_PAGE, LME_SUT_QUERY,
 } from './evaluator/longmemeval.ts';
 import { REFERENCE_SCORER_VERSION } from './evaluator/reference-scorer.ts';
+import {
+  collectHostFingerprint,
+  computeMemScore,
+  estimateRetrievedContextTokens,
+  formatMemScoreMarkdownTable,
+  type EngineKind,
+  type HostFingerprint,
+  type MemScoreBlock,
+  type MemScoreSampleRow,
+} from './memscore.ts';
+import type { TokenCounterKind } from './transcript-context-metrics.ts';
 
 // ─── CLI ──────────────────────────────────────────────────────────
 
@@ -738,7 +749,26 @@ export interface NdjsonRow {
   is_abs?: boolean;
   abs_noise?: number;
   num_haystack: number;
+  /** Legacy total per-question wall time (reset + import + search). Preserved for compatibility. */
   latency_ms: number;
+  /** Isolated table/engine reset time in ms (excluded from search_latency_ms). */
+  reset_ms?: number;
+  /** Isolated haystack import + embedding time in ms (excluded from search_latency_ms). */
+  import_ms?: number;
+  /** Pure search call latency alone in ms (excluding reset, import, and downstream reader). */
+  search_latency_ms?: number;
+  /** True once the query reached the search/embed/expand stage (false only for pre-search reset/import failures). */
+  search_started?: boolean;
+  /** Consistent deterministic token count over rendered top-K retrieved context (never mixed with reader_input_tokens). */
+  retrieved_context_tokens?: number;
+  /** Token counter basis from eval/runner/transcript-context-metrics.ts used for retrieved_context_tokens. */
+  retrieved_context_token_basis?: TokenCounterKind;
+  /** Optional diagnostic provider reader prompt tokens (strictly separate from retrieved_context_tokens). */
+  reader_input_tokens?: number | null;
+  /** Storage/search engine kind that produced this row (pglite | postgres | rust). */
+  engine_kind?: EngineKind;
+  /** Deterministic zero-PII host hardware/runtime fingerprint that produced this row. */
+  host_fingerprint?: string;
   top_k?: number;
   dataset?: string;
   /** Sessdiv adapters only: chunks fetched before session dedupe. */
@@ -809,6 +839,8 @@ export interface RunSummary {
   p50_latency_ms: number | null;
   p99_latency_ms: number | null;
   total_seconds: number;
+  /** Authoritative MemScore 3-tuple (quality / pure search latency p50+p95 / retrieved context tokens). */
+  memscore?: MemScoreBlock;
 }
 
 function finiteOrNull(x: number): number | null {
@@ -827,12 +859,20 @@ function finiteOrNull(x: number): number | null {
  * Metrics are recomputed from retrieved+ground_truth so legacy rows (which
  * lack the per-row metric fields) aggregate identically to new ones.
  */
+export interface SummarizeMemScoreOptions {
+  expectedRows?: number | null;
+  mixedConfig?: boolean;
+  defaultEngineKind?: EngineKind;
+  defaultHostFingerprint?: HostFingerprint | null;
+}
+
 export function summarizeAdapterRows(
   adapter: string,
   rows: NdjsonRow[],
   topK: number,
   dataset: string,
   totalSeconds?: number,
+  memscoreOpts?: SummarizeMemScoreOptions,
 ): RunSummary {
   const originOf = (r: NdjsonRow): FailureOrigin | null =>
     r.error === undefined ? null : (r.error_origin ?? classifyErrorOrigin(r.error));
@@ -901,6 +941,44 @@ export function summarizeAdapterRows(
   const latencies = rows.filter(r => r.error === undefined).map(r => r.latency_ms);
   const mean = (v: number[]) => (v.length === 0 ? NaN : v.reduce((s, x) => s + x, 0) / v.length);
 
+  const memscoreRows: MemScoreSampleRow[] = rows.map(r => {
+    const abs = isAbsQuestion(r.question_id);
+    const isErr = r.error !== undefined;
+    const origin = isErr ? (r.error_origin ?? classifyErrorOrigin(r.error!)) : null;
+    const qualityExcluded = abs || (isErr && origin !== 'sut');
+    let qualityValue: number | null = null;
+    if (!qualityExcluded) {
+      if (isErr) {
+        qualityValue = 0;
+      } else {
+        const m = scoreQuestion(r.retrieved ?? [], r.ground_truth ?? [], topK);
+        qualityValue = Number.isFinite(m.recall_all) ? m.recall_all : 0;
+      }
+    }
+    return {
+      quality_value: qualityValue,
+      quality_excluded: qualityExcluded,
+      search_latency_ms: typeof r.search_latency_ms === 'number' ? r.search_latency_ms : null,
+      legacy_wall_latency_ms: !isErr && typeof r.latency_ms === 'number' ? r.latency_ms : null,
+      pre_search_failure: isErr && r.search_started === false,
+      retrieved_context_tokens: typeof r.retrieved_context_tokens === 'number' ? r.retrieved_context_tokens : null,
+      retrieved_context_token_basis: r.retrieved_context_token_basis ?? null,
+      reader_input_tokens: typeof r.reader_input_tokens === 'number' ? r.reader_input_tokens : null,
+      reader_expected: false,
+      engine_kind: r.engine_kind ?? null,
+      host_fingerprint: r.host_fingerprint ?? null,
+    };
+  });
+
+  const memscore = computeMemScore(memscoreRows, {
+    quality_metric: `recall_all@${topK}`,
+    quality_label: `recall_all@${topK}`,
+    expected_rows: memscoreOpts?.expectedRows ?? rows.length,
+    mixed_config: memscoreOpts?.mixedConfig ?? false,
+    default_engine_kind: memscoreOpts?.defaultEngineKind,
+    default_host_fingerprint: memscoreOpts?.defaultHostFingerprint,
+  });
+
   return {
     adapter,
     dataset,
@@ -921,6 +999,7 @@ export function summarizeAdapterRows(
     p50_latency_ms: finiteOrNull(percentile(latencies, 50)),
     p99_latency_ms: finiteOrNull(percentile(latencies, 99)),
     total_seconds: totalSeconds ?? latencies.reduce((s, x) => s + x, 0) / 1000,
+    memscore,
   };
 }
 
@@ -1312,18 +1391,28 @@ export async function run(opts: Opts): Promise<RunResult> {
           break;
         }
         const probeId = `${adapter.name}::${q.question_id}`;
+        const hostFp = collectHostFingerprint();
         const qStart = Date.now();
+        let resetMs: number | undefined;
+        let importMs: number | undefined;
+        let searchStarted = false;
+        let searchLatencyMs: number | undefined;
+        let retrievedContextTokens: number | undefined;
+        let retrievedContextTokenBasis: TokenCounterKind | undefined;
         try {
+          const resetStart = performance.now();
           if (i > 0 && i % RECYCLE_EVERY === 0) {
             await resetEngineHard();
           } else {
             await resetTables(engine);
           }
+          resetMs = Math.round((performance.now() - resetStart) * 1000) / 1000;
           const { pages, originalByOpaque } = sutPages(q);
           const forbidden = lmeForbiddenValues(gold, q.question_id);
           const sessions = normalizeSessions(q);
           pages.forEach((page, p) => assertPayload(LME_SUT_PAGE, page, withPermitted(forbidden, lmeSessionMaterial(sessions[p]))));
           assertPayload(LME_SUT_QUERY, { text: q.question }, withPermitted(forbidden, [q.question]));
+          const importStart = performance.now();
           for (const page of pages) {
             await withTimeout(
               importFromContentEmbedded(engine, page.slug, page.content, {
@@ -1332,8 +1421,11 @@ export async function run(opts: Opts): Promise<RunResult> {
               PER_QUESTION_TIMEOUT_MS,
             );
           }
+          importMs = Math.round((performance.now() - importStart) * 1000) / 1000;
           const toOriginal = (ids: string[]) => ids.map(id => originalByOpaque.get(id) ?? id);
           let searchResults: SearchResult[];
+          searchStarted = true;
+          const searchStart = performance.now();
           if (adapter.base === 'keyword') {
             searchResults = await engine.searchKeyword(q.question, { limit: fetchLimit });
           } else if (adapter.base === 'vector') {
@@ -1353,6 +1445,23 @@ export async function run(opts: Opts): Promise<RunResult> {
               expandFn: expandQuery,
             });
           }
+          searchLatencyMs = Math.round((performance.now() - searchStart) * 1000) / 1000;
+          const selectedForTokens: SearchResult[] = [];
+          if (adapter.sessdiv) {
+            const seenSess = new Set<string>();
+            for (const r of searchResults) {
+              const sid = r.slug.replace(/^chat\//, '').toLowerCase();
+              if (seenSess.has(sid)) continue;
+              seenSess.add(sid);
+              selectedForTokens.push(r);
+              if (selectedForTokens.length >= opts.topK) break;
+            }
+          } else {
+            selectedForTokens.push(...searchResults.slice(0, opts.topK));
+          }
+          const tokEst = estimateRetrievedContextTokens(selectedForTokens);
+          retrievedContextTokens = tokEst.tokens;
+          retrievedContextTokenBasis = tokEst.basis;
 
           // Fail-closed rerank assertion: gbrain's reranker fail-opens
           // (provider error → results pass through unreranked, no
@@ -1398,6 +1507,14 @@ export async function run(opts: Opts): Promise<RunResult> {
                 }),
             num_haystack: pages.length,
             latency_ms: Date.now() - qStart,
+            reset_ms: resetMs,
+            import_ms: importMs,
+            search_started: true,
+            search_latency_ms: searchLatencyMs,
+            retrieved_context_tokens: retrievedContextTokens,
+            retrieved_context_token_basis: retrievedContextTokenBasis,
+            engine_kind: 'pglite',
+            host_fingerprint: hostFp.fingerprint,
             top_k: opts.topK,
             dataset: opts.datasetName,
             ...(sessdiv !== null
@@ -1453,6 +1570,14 @@ export async function run(opts: Opts): Promise<RunResult> {
             hit_at_k: false,
             num_haystack: 0,
             latency_ms: Date.now() - qStart,
+            ...(resetMs !== undefined ? { reset_ms: resetMs } : {}),
+            ...(importMs !== undefined ? { import_ms: importMs } : {}),
+            search_started: searchStarted,
+            ...(searchLatencyMs !== undefined ? { search_latency_ms: searchLatencyMs } : {}),
+            ...(retrievedContextTokens !== undefined ? { retrieved_context_tokens: retrievedContextTokens } : {}),
+            ...(retrievedContextTokenBasis !== undefined ? { retrieved_context_token_basis: retrievedContextTokenBasis } : {}),
+            engine_kind: 'pglite',
+            host_fingerprint: hostFp.fingerprint,
             top_k: opts.topK,
             dataset: opts.datasetName,
             run_config_hash: rowConfigHash,
@@ -1497,6 +1622,11 @@ export async function run(opts: Opts): Promise<RunResult> {
       opts.topK,
       opts.datasetName,
       (Date.now() - runStart) / 1000,
+      {
+        expectedRows: all.length,
+        defaultEngineKind: 'pglite',
+        defaultHostFingerprint: collectHostFingerprint(),
+      },
     );
     summaries.push(summary);
 
@@ -1576,6 +1706,8 @@ export async function run(opts: Opts): Promise<RunResult> {
       expansion_model: resolvedExpansionModel,
       dataset: opts.datasetName,
       top_k: opts.topK,
+      engine_kind: 'pglite',
+      host_fingerprint: collectHostFingerprint(),
       overfetch_factor: opts.overfetchFactor,
       seed: opts.seed,
       adapters: opts.adapters,
@@ -1607,6 +1739,7 @@ export async function run(opts: Opts): Promise<RunResult> {
       verdict_reason: gate.reason,
       infra_error_rate: accSummary.infra_error_rate,
       summaries,
+      memscore: Object.fromEntries(summaries.filter(s => s.memscore).map(s => [s.adapter, s.memscore!])),
     },
   };
   if (paid) {
@@ -1656,6 +1789,14 @@ export function fmt(summaries: RunSummary[]): string {
     );
   }
   out.push('');
+  const memscoreEntries = summaries.filter((s): s is RunSummary & { memscore: MemScoreBlock } => Boolean(s.memscore));
+  if (memscoreEntries.length > 0) {
+    out.push('## MemScore (3-Tuple)', '');
+    for (const s of memscoreEntries) {
+      out.push(`- \`${s.adapter}\`: ${s.memscore.formatted}`);
+    }
+    out.push('', formatMemScoreMarkdownTable(memscoreEntries.map(s => ({ name: s.adapter, memscore: s.memscore }))), '');
+  }
   const types = Array.from(new Set(summaries.flatMap(s => Object.keys(s.recall_by_type)))).sort();
   if (types.length > 0) {
     out.push('## recall_all by question_type\n');

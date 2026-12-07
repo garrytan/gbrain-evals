@@ -140,7 +140,7 @@
  * `derived.withheld` and, with `hedge_classifier: "none"`, sets `derived.classifier` to null and drops the
  * classifier-based fields from every DerivedColumns; v6 adds each cell's `pin` and `sensitivity`, `appendix` and `sensitivity_notes`;
  * v7 adds each cell's `subset` and a sensitivity note's `conversations`; v8 adds each cell's `product_outcomes` and
- * `frontier` and the top-level `frontier`):
+ * `frontier` and the top-level `frontier`; v9 adds each cell's authoritative MemScore 3-tuple block `memscore` (sb2-11 / D1)):
  *   schema, generator, campaign {id, hash, campaign_sha256, gbrain, measured, readers},
  *   appendix [CellAggregate & {appendix, reason}] (cells published only in an appendix, never compared),
  *   sensitivity_notes [{set, id, label, reason, question_ids}],
@@ -169,9 +169,42 @@ import { scanTree, secretMessage } from './q1/secret-scan.ts';
 import type { PowerReport } from './q1/power.ts';
 import { HEDGE_CLASSIFIERS, hedgeClassifier, type HedgeVerdict } from './q1/hedge.ts';
 import { PASS_THRESHOLD } from './memory-qa/instruments.ts';
+import {
+  MEMSCORE_SCHEMA,
+  CrossMachineLatencyError,
+  assertComparableMemScoreLatency,
+  collectHostFingerprint,
+  compareMemScoreLatency,
+  computeMemScore,
+  estimateRetrievedContextTokens,
+  formatMemScoreLine,
+  formatMemScoreMarkdownTable,
+  type EngineKind,
+  type HostFingerprint,
+  type MemScoreBlock,
+  type MemScoreLatencyComparison,
+  type MemScoreSampleRow,
+} from './memscore.ts';
+import type { TokenCounterKind } from './transcript-context-metrics.ts';
+export {
+  MEMSCORE_SCHEMA,
+  CrossMachineLatencyError,
+  assertComparableMemScoreLatency,
+  collectHostFingerprint,
+  compareMemScoreLatency,
+  computeMemScore,
+  estimateRetrievedContextTokens,
+  formatMemScoreLine,
+  formatMemScoreMarkdownTable,
+  type EngineKind,
+  type HostFingerprint,
+  type MemScoreBlock,
+  type MemScoreLatencyComparison,
+  type MemScoreSampleRow,
+};
 
 const ROOT = resolve(import.meta.dir, '../..');
-export const SCOREBOARD_SCHEMA = 'gbrain-evals/scoreboard/v8';
+export const SCOREBOARD_SCHEMA = 'gbrain-evals/scoreboard/v9';
 export const CAMPAIGN_SCHEMA = 'gbrain-evals/q1-campaign/v1';
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_TREE_BYTES = 60 * 1024 * 1024;
@@ -215,7 +248,10 @@ export interface JudgmentRecord {
 export interface RowRecord {
   id: string; conversation: string; realization_id?: string; outcome?: Outcome; abstention?: boolean; gold_count?: number;
   recall_all_at_5?: number | null; recall_all_at_10?: number | null; recall_any_at_10?: number | null; ndcg_at_10?: number | null;
-  recall_measurable?: boolean; latency_ms?: number | null; delivered_tokens?: Record<string, number>; fill_rate?: number | null;
+  recall_measurable?: boolean; latency_ms?: number | null; search_latency_ms?: number | null;
+  retrieved_context_tokens?: number | null; retrieved_context_token_basis?: TokenCounterKind;
+  engine_kind?: EngineKind; host_fingerprint?: HostFingerprint | string | null;
+  delivered_tokens?: Record<string, number>; fill_rate?: number | null;
   packing_loss?: number | null; provenance_status?: string; fanout?: number | null;
 }
 
@@ -260,6 +296,10 @@ export interface CampaignCell {
   subset?: CellSubset;
   /** Recorded outcomes of one reader counted as the product's own failure (scored 0), with the expected count and why. */
   product_outcomes?: Array<{ reader: string; outcome: 'harness_invalid'; count: number; reason: string }>;
+  /** Storage/search engine kind stamped for MemScore latency provenance (pglite | postgres | rust). */
+  engine_kind?: EngineKind;
+  /** Deterministic zero-PII host hardware/runtime fingerprint stamped for MemScore latency comparisons. */
+  host_fingerprint?: HostFingerprint | null;
 }
 /** A cell published only in an appendix (the found-and-fixed rows): derived and tabled, never compared, never in a headline. */
 export interface AppendixCell extends CampaignCell { appendix: string; reason: string; dir: string; pin: string }
@@ -441,6 +481,9 @@ interface CellData {
   harnessFailures: number;
   judgeSd: number | null;
   latencies: number[];
+  /** Mean replicate-0 provider_input_tokens per scheduled question (strictly separate from retrieved_context_tokens). */
+  readerInputTokens: Map<string, number | null>;
+  readerExpectedIds: Set<string>;
   rows: Map<string, RowRecord>;
   problems: string[];
   /** does_not_fit answers per reader (not applicable: never a judge or harness failure). */
@@ -468,7 +511,7 @@ function cellFiles(receipt: string, id: string, under?: string) {
 
 function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): CellData {
   const set = campaign.sets.find(s => s.id === cell.set)!;
-  const empty: CellData = { cell, values: new Map(), judgeRuns: [], readerMeans: {}, missingReaders: [], productFailures: 0, harnessFailures: 0, judgeSd: null, latencies: [], rows: new Map(), problems: [], notApplicable: {}, derived: { ...NO_DERIVED }, hedgeLines: '', frontier: [] };
+  const empty: CellData = { cell, values: new Map(), judgeRuns: [], readerMeans: {}, missingReaders: [], productFailures: 0, harnessFailures: 0, judgeSd: null, latencies: [], readerInputTokens: new Map(), readerExpectedIds: new Set(), rows: new Map(), problems: [], notApplicable: {}, derived: { ...NO_DERIVED }, hedgeLines: '', frontier: [] };
   if (cell.status === 'not-run') return empty;
   const files = cellFiles(r.root, cell.cell_id, cell.dir);
   if (!existsSync(files.runConfig)) throw invalid(r.root, `cell ${cell.cell_id} has no run-config.json`, 'the configuration identity is the run-config.json hash');
@@ -508,6 +551,8 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
   const readerScores: Record<string, number[]> = Object.fromEntries(cell.readers.map(x => [x, []]));
   const sds: number[] = [];
   const latencies: number[] = [];
+  const readerInputTokens = new Map<string, number | null>();
+  const readerExpectedIds = new Set<string>();
   let productFailures = 0, harnessFailures = 0;
   const notApplicable: Record<string, number> = {};
   const values = new Map<string, QuestionValue>();
@@ -555,8 +600,17 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
       }
       if (scores.length === reps(reader)) { const m = mean(scores)!; perReader.push(m); readerScores[reader].push(m); runScores.forEach((x, j) => perReaderRuns[j].push(mean(x)!)); }
     }
+    const rep0ReaderTokens: number[] = [];
+    let notApplicableRep0Readers = 0;
     for (const reader of cell.readers) {
       const a = qa.find(x => x.reader === reader && x.replicate === 0);
+      if (a && NOT_APPLICABLE.has(a.outcome)) {
+        notApplicableRep0Readers++;
+      } else if (a) {
+        if (typeof a.provider_input_tokens === 'number' && Number.isFinite(a.provider_input_tokens) && a.provider_input_tokens >= 0) {
+          rep0ReaderTokens.push(a.provider_input_tokens);
+        }
+      }
       const canonical = a && !NOT_APPLICABLE.has(a.outcome) && !PRODUCT_FAILURES.has(a.outcome) && !HARNESS_FAILURES.has(a.outcome) ? byAnswer.get(a.answer_id)?.find(j => j.judge_replicate === 0) : undefined;
       if (!a || !canonical?.parse_ok || canonical.outcome !== 'scored' || typeof canonical.score !== 'number') continue;
       const verdict = verdicts.get(a.answer_id), pass = canonical.score >= PASS_THRESHOLD;
@@ -564,6 +618,14 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
       if (!pass) { derived.wrong++; if (verdict === 'confident') derived.confident_wrong++; }
       if (row?.abstention) { derived.abstention_answers++; if (pass) derived.correct_abstentions++; }
       else if ((row?.gold_count ?? 0) > 0) { derived.answerable_answers++; if (verdict === 'abstain') derived.false_abstentions++; }
+    }
+    const applicableRep0Readers = cell.readers.length - notApplicableRep0Readers;
+    if (applicableRep0Readers > 0) {
+      readerExpectedIds.add(q.question_id);
+      readerInputTokens.set(
+        q.question_id,
+        rep0ReaderTokens.length === applicableRep0Readers ? mean(rep0ReaderTokens) : null,
+      );
     }
     if (reason || perReader.length !== cell.readers.length) { done(null, reason ?? (unfit.length ? notApplicableReason(unfit) : 'incomplete readers')); continue; }
     if (cell.arm === 'component' && new Set(qa.map(a => a.context_sha256)).size > 1) throw invalid(r.root, `cell ${cell.cell_id} question ${q.question_id}: readers read different context bytes`, 'every reader of a component arm reads the same frozen pack (plan §4.3)');
@@ -595,7 +657,7 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
   });
   return {
     cell, values, judgeRuns, readerMeans: Object.fromEntries(cell.readers.map(x => [x, mean(readerScores[x])])), missingReaders,
-    productFailures, harnessFailures, judgeSd: mean(sds), latencies, rows, problems, notApplicable, derived, hedgeLines, frontier,
+    productFailures, harnessFailures, judgeSd: mean(sds), latencies, readerInputTokens, readerExpectedIds, rows, problems, notApplicable, derived, hedgeLines, frontier,
   };
 }
 
@@ -640,6 +702,8 @@ export interface CellAggregate {
   product_outcomes: Array<{ reader: string; outcome: string; count: number; reason: string }>;
   /** Frontier-judge agreement per judge: scope, judged, compared and the agreement share (see the header). */
   frontier: Array<FrontierCounts & { agreement: number | null }>;
+  /** Authoritative MemScore 3-tuple block (QA accuracy / pure search latency p50+p95 / retrieved context tokens + separate diagnostic reader_input_tokens). */
+  memscore: MemScoreBlock;
 }
 
 export interface FamilyResult { id: string; label: string; metric: string; plan: string; comparisons: string[]; verdict_stability: number | null }
@@ -922,6 +986,48 @@ export function deriveAll(receipt: string): Derivation {
       ? wildTest(clusterRows(valued.map(v => ({ conversation: v.conversation, d: v.value! }))), { draws: campaign.statistics.draws, seed: campaign.statistics.seed, alpha: campaign.statistics.alpha }).ci95
       : null;
     const lat = median(d.latencies);
+    const scoped = scope();
+    const memRows: MemScoreSampleRow[] = cell.status === 'not-run' ? [] : set.scheduled
+      .filter(q => inSubset(cell.subset, q.conversation) && !set.exclusions.some(e => e.question_id === q.question_id))
+      .map(q => {
+        const qv = d.values.get(q.question_id);
+        const row = d.rows.get(q.question_id);
+        const isNotApplicable = Boolean(qv?.reason?.startsWith('not applicable'));
+        let retTok: number | null = null;
+        let retBasis: TokenCounterKind | null = null;
+        if (typeof row?.retrieved_context_tokens === 'number' && Number.isFinite(row.retrieved_context_tokens)) {
+          retTok = row.retrieved_context_tokens;
+          retBasis = row.retrieved_context_token_basis ?? null;
+        } else if (typeof row?.delivered_tokens?.cl100k_base === 'number' && Number.isFinite(row.delivered_tokens.cl100k_base)) {
+          retTok = row.delivered_tokens.cl100k_base;
+          retBasis = 'cl100k_base';
+        } else if (typeof row?.delivered_tokens?.char_div4 === 'number' && Number.isFinite(row.delivered_tokens.char_div4)) {
+          retTok = row.delivered_tokens.char_div4;
+          retBasis = 'char_div4';
+        }
+        return {
+          quality_value: qv?.value ?? null,
+          quality_excluded: isNotApplicable,
+          search_latency_ms: typeof row?.search_latency_ms === 'number' ? row.search_latency_ms : null,
+          legacy_wall_latency_ms: typeof row?.latency_ms === 'number' ? row.latency_ms : null,
+          retrieved_context_tokens: retTok,
+          retrieved_context_token_basis: retBasis,
+          reader_input_tokens: d.readerInputTokens.get(q.question_id) ?? null,
+          reader_expected: d.readerExpectedIds.has(q.question_id),
+          engine_kind: row?.engine_kind ?? null,
+          host_fingerprint: row?.host_fingerprint ?? null,
+        };
+      });
+    const memscore = computeMemScore(memRows, {
+      quality_metric: 'qa_accuracy',
+      quality_label: 'QA',
+      expected_rows: scoped.scheduled,
+      mixed_config: cell.status === 'invalid',
+      extra_incomplete_reasons: d.missingReaders.length > 0 ? [`missing reader(s): ${d.missingReaders.join(', ')}`] : [],
+      default_engine_kind: cell.engine_kind ?? 'unknown',
+      default_host_fingerprint: cell.host_fingerprint ?? null,
+      require_reader_tokens: cell.status !== 'not-run' && cell.readers.length > 0,
+    });
     return {
       cell_id: cell.cell_id, set: cell.set, system: cell.system, arm: cell.arm, budget: cell.budget, configuration: cell.configuration, label: cell.label ?? cell.configuration,
       status: cell.status, not_run_reason: cell.not_run_reason ?? null, config_sha256: cell.config_sha256, readers: cell.readers, missing_readers: d.missingReaders,
@@ -943,6 +1049,7 @@ export function deriveAll(receipt: string): Derivation {
       subset: cell.subset ?? null,
       product_outcomes: cell.product_outcomes ?? [],
       frontier: d.frontier.map(f => ({ ...f, agreement: f.compared ? r6(f.agree / f.compared) : null })),
+      memscore,
     };
   };
   const cells = campaign.cells.map(c => aggregate(c, data.get(c.cell_id)!));
@@ -1091,6 +1198,30 @@ export function renderReport(sb: Scoreboard, base = '.', tables: string | null =
     }
     out.push('', '| Cell | Set | System | Build | Accuracy, all questions | View | Accuracy without the view\'s questions |', '|---|---|---|---|---|---|---|');
     for (const c of views) for (const v of c.sensitivity) out.push(`| \`${c.cell_id}\` | ${c.set} | \`${c.system}\` | ${c.pin ? cellText(c.pin) : 'n/a'} | ${num(c.mean, pct)} (${c.valued}/${c.scheduled}) | ${cellText(v.label)} | ${num(v.mean, pct)} (${v.valued}/${v.scheduled}) |`);
+  }
+  const memEntries = sb.cells.filter(x => x.status !== 'not-run').map(c => ({ name: `\`${c.cell_id}\``, memscore: c.memscore }));
+  const hasMemScoreTelemetry = memEntries.some(
+    e =>
+      e.memscore.search_latency_ms.n_observed > 0 ||
+      e.memscore.retrieved_context_tokens.n_observed > 0 ||
+      e.memscore.host_fingerprint !== null ||
+      e.memscore.engine_kind !== 'unknown',
+  );
+  if (memEntries.length && hasMemScoreTelemetry) {
+    out.push('', '## MemScore (3-Tuple)', '', 'Authoritative 3-tuple: QA accuracy / pure search latency (p50 & p95, never imputing missing legacy latency as 0) / deterministic retrieved context tokens (strictly separate from diagnostic reader input tokens). Cross-machine latency comparisons require matching host fingerprints.', '');
+    out.push(formatMemScoreMarkdownTable(memEntries));
+    if (memEntries.length > 1) {
+      const nonComparable: string[] = [];
+      for (let i = 1; i < memEntries.length; i++) {
+        const cmp = compareMemScoreLatency(memEntries[0]!.memscore, memEntries[i]!.memscore);
+        if (!cmp.comparable) {
+          nonComparable.push(`${memEntries[0]!.name} vs ${memEntries[i]!.name}: ${cmp.refusal_reasons.join('; ')}`);
+        }
+      }
+      if (nonComparable.length) {
+        out.push('', `**Latency comparability guard:** direct latency comparison refused for ${nonComparable.join('; ')}.`);
+      }
+    }
   }
   out.push('', '## Per-reader accuracy', '', `| Cell | ${sb.campaign.readers.join(' | ')} |`, `|---|${sb.campaign.readers.map(() => '---|').join('')}`);
   for (const c of sb.cells.filter(x => x.status !== 'not-run')) out.push(`| \`${c.cell_id}\` | ${sb.campaign.readers.map(r => (r in c.per_reader ? num(c.per_reader[r], pct) : 'not promised')).join(' | ')} |`);
@@ -1404,7 +1535,7 @@ const firstLine = (a: string, b: string) => { const x = a.split('\n'), y = b.spl
 
 // ─── explain ────────────────────────────────────────────────────────
 
-export const EXPLAIN_COLUMNS = ['accuracy', 'cost', 'latency', 'queryable', 'receipt', 'size-100k', 'size-1m', 'size-10m', 'comparison', 'recall', 'confident-error', 'abstention'] as const;
+export const EXPLAIN_COLUMNS = ['accuracy', 'cost', 'latency', 'queryable', 'receipt', 'size-100k', 'size-1m', 'size-10m', 'comparison', 'recall', 'confident-error', 'abstention', 'memscore'] as const;
 
 export function explain(receipt: string, row: string, column: string): Record<string, unknown> {
   const sb = derive(receipt);
@@ -1426,6 +1557,7 @@ export function explain(receipt: string, row: string, column: string): Record<st
           : column === 'comparison' ? cmp
             : column === 'confident-error' && !sb.derived.classifier ? { withheld: sb.derived.withheld }
               : column === 'confident-error' || column === 'abstention' ? { ...cell.derived, classifier: sb.derived.classifier, ...(sb.derived.classifier ? { per_answer: HEDGE_FILE.replace('<cell_id>', cellId) } : { withheld: sb.derived.withheld }), pass_threshold: sb.derived.pass_threshold, rule: sb.derived.rule }
+              : column === 'memscore' ? cell.memscore
               : { receipt: `cells/${cellId}/receipt.json` };
   const inputs = sb.inputs.filter(i => i.path.startsWith(`cells/${cellId}/`) || i.path === 'campaign.json' || i.path === 'power.json');
   return {
