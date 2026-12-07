@@ -175,6 +175,7 @@ export interface CorrectnessReceipt {
   environment: Record<string, unknown>;
   counted?: boolean;
   preregistration_attestation?: CountedRun['preregistration_attestation'];
+  judge_model_check?: CountedRun['judge_model_check'];
 }
 
 export const PARITY_RULE = 'A check passes on Rust when its verdict is pass and every contract count equals the count on both TypeScript engines. When a TypeScript engine fails a contract (or the TypeScript engines disagree), that is a gbrain finding and Rust must be no worse than the better TypeScript engine. A contract whose measurement is not_applicable on an engine counts as neither; a check with every contract not_applicable is unmeasured there. Exit 69 is refused, never fail.';

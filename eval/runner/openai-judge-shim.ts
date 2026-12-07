@@ -66,7 +66,7 @@ export function openAIMessagesShim(options: ShimOptions = {}): Pick<Anthropic, '
       try { content = [{ type: 'tool_use', id: `shim_${json.id ?? 'x'}`, name: forced.name, input: JSON.parse(out) } as Anthropic.ToolUseBlock]; } catch { /* malformed: left as text, the caller's retry handles it */ }
     }
     return {
-      id: json.id ?? 'shim', type: 'message', role: 'assistant', model: json.model ?? model, content,
+      id: json.id ?? 'shim', type: 'message', role: 'assistant', model: typeof json.model === 'string' ? json.model : '', content,
       stop_reason: truncated ? 'max_tokens' : content[0]!.type === 'tool_use' ? 'tool_use' : 'end_turn', stop_sequence: null,
       usage: {
         input_tokens: json.usage?.input_tokens ?? 0,
