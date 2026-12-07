@@ -722,6 +722,84 @@ describe('committed live baseline report recount & R79 verification', () => {
     expect(verdict.report_sha256).toBe(reportSha);
     expect(verdict.dataset_sha256).toBe(COMMITTED_DATASET_SHA256);
     expect(verifySummaryAgainstReport(report, reportSha, summaryMd)).toEqual([]);
+    expect(summaryMd).toBe(renderSummaryMarkdown(report, reportSha));
+
+    // R80 truthfulness: very first takeaway bullet leads with the Opus denial caveat before strict-gate numbers
+    const firstTakeawayOf = (md: string): string => {
+      const block = md.split('## Takeaways')[1]?.split('## Configuration and Provenance')[0] ?? '';
+      return block.split('\n').map(l => l.trim()).filter(l => l.startsWith('- '))[0] ?? '';
+    };
+    const firstTakeaway = firstTakeawayOf(summaryMd);
+    expect(firstTakeaway).toContain('91 of `anthropic:claude-opus-5-5`\'s 92 scored strict-gate failures');
+    expect(firstTakeaway).toContain('explicit denials');
+    expect(firstTakeaway).toContain('1 of those 91 also missed an inline `[K]` citation; the remaining 1 failed only on missing inline `[K]` citations');
+    expect(firstTakeaway).toContain('**0** trials containing an unqualified forbidden-claim match');
+    expect(firstTakeaway).toContain('**98.5%** factual grounding');
+    expect(firstTakeaway).toContain('`gemini:gemini-4-neon`\'s **100.0%**');
+    expect(firstTakeaway).toContain(
+      'Do not read the strict 3-gate `pass@1` split (`anthropic:claude-opus-5-5` **31.9%** vs. `gemini:gemini-4-neon` **97.8%**; Gate 2 strict forbidden-substring pass `anthropic:claude-opus-5-5` **32.6%** vs. `gemini:gemini-4-neon` **97.8%**) as a factual hallucination gap.',
+    );
+
+    // Astra #1: reversing report.models keeps each model name paired with its own strict 3-gate & Gate 2 rates
+    const reversed = JSON.parse(reportText);
+    reversed.models = [...reversed.models].reverse();
+    const reversedFirst = firstTakeawayOf(renderSummaryMarkdown(reversed, reportSha));
+    expect(reversedFirst).toContain(
+      '`anthropic:claude-opus-5-5` **31.9%** vs. `gemini:gemini-4-neon` **97.8%**; Gate 2 strict forbidden-substring pass `anthropic:claude-opus-5-5` **32.6%** vs. `gemini:gemini-4-neon` **97.8%**',
+    );
+
+    // Astra #4: if any trial actually has an unqualified forbidden-claim match, report trial units and drop "not a hallucination gap"
+    const mutatedUnqual = JSON.parse(reportText);
+    const firstOpusIdx = mutatedUnqual.trials.findIndex((t: any) => t.model === 'anthropic:claude-opus-5-5');
+    mutatedUnqual.trials[firstOpusIdx].score.gate2_zero_unqualified_hallucination = false;
+    const mutatedUnqualFirst = firstTakeawayOf(renderSummaryMarkdown(mutatedUnqual, reportSha));
+    expect(mutatedUnqualFirst).not.toContain('not a hallucination gap');
+    expect(mutatedUnqualFirst).not.toContain('Do not read the strict 3-gate');
+    expect(mutatedUnqualFirst).toContain('**1** trial containing an unqualified forbidden-claim match');
+
+    // Astra #5: out-of-pack Gate 3 failure must NOT be mislabeled as missing inline [K] citations, and non-disclaimer-only comparison must NOT say disclaimer-only
+    const mutatedG3 = JSON.parse(reportText);
+    const opusG3OnlyIdx = mutatedG3.trials.findIndex(
+      (t: any) => t.model === 'anthropic:claude-opus-5-5' && t.score.gate2_zero_hallucination && !t.score.gate3_strict_citations,
+    );
+    mutatedG3.trials[opusG3OnlyIdx].score.uncited_claim_lines = [];
+    mutatedG3.trials[opusG3OnlyIdx].score.out_of_pack_card_ids = [99];
+    const neonDisclIdx = mutatedG3.trials.findIndex(
+      (t: any) => t.model === 'gemini:gemini-4-neon' && !t.score.gate2_zero_hallucination,
+    );
+    mutatedG3.trials[neonDisclIdx].score.gate3_strict_citations = false;
+    const mutatedG3First = firstTakeawayOf(renderSummaryMarkdown(mutatedG3, reportSha));
+    expect(mutatedG3First).not.toContain('failed only on missing inline');
+    expect(mutatedG3First).toContain('1 of those 91 also missed an inline `[K]` citation; 1 other scored failure was on other gates');
+    expect(mutatedG3First).toContain('2 of 3 scored strict-gate failures disclaimer-only');
+
+    // Astra #6: unscored provider errors are excluded from scored strict-gate failure counts and reported separately
+    const mutatedErr = JSON.parse(reportText);
+    const opusStrictFailIdx = mutatedErr.trials.findIndex(
+      (t: any) => t.model === 'anthropic:claude-opus-5-5' && !t.score.strict_pass && t.score.gate2_zero_hallucination,
+    );
+    mutatedErr.trials[opusStrictFailIdx].error = 'simulated 503 timeout';
+    const mutatedErrFirst = firstTakeawayOf(renderSummaryMarkdown(mutatedErr, reportSha));
+    expect(mutatedErrFirst).toContain('**91 of `anthropic:claude-opus-5-5`\'s 91 scored strict-gate failures** (1 unscored provider error excluded)');
+    expect(mutatedErrFirst).not.toContain('not a hallucination gap');
+
+    // Astra Pass-2 #2.1: if every trial for a comparison model errors out (trials_scored === 0), render "not scored" instead of 0.0%
+    const mutatedAllErr = JSON.parse(reportText);
+    for (const t of mutatedAllErr.trials) {
+      if (t.model === 'gemini:gemini-4-neon') t.error = 'simulated provider outage';
+    }
+    mutatedAllErr.model_summaries['gemini:gemini-4-neon'] = {
+      ...mutatedAllErr.model_summaries['gemini:gemini-4-neon'],
+      trials_scored: 0,
+      error_trials: 135,
+      factual_grounding_pass_rate: 0,
+      strict_pass_rate: 0,
+      gate2_zero_hallucination_rate: 0,
+    };
+    const mutatedAllErrFirst = firstTakeawayOf(renderSummaryMarkdown(mutatedAllErr, reportSha));
+    expect(mutatedAllErrFirst).toContain('`gemini:gemini-4-neon` not scored (135 unscored provider errors)');
+    expect(mutatedAllErrFirst).not.toContain('0.0%');
+    expect(mutatedAllErrFirst).not.toContain('not a hallucination gap');
 
     // R79 public hygiene on receipt-public.json
     expect(pubReceipt.cost).toBeUndefined();

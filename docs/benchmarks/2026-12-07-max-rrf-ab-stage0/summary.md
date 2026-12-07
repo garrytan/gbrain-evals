@@ -4,9 +4,9 @@
 
 ## Takeaways
 
-- **We verified all fail-closed integrity gates cleanly on pinned gbrain `0.60.814.0`.** Keyless R152 `selftest` caught **4/4** planted faults (silent reranker error, empty 200 passthrough, `legacy_sum`/`max_rrf` cache-key collision, and expansion drift), live reranker-ON arms completed **264** scored reranks with **0** silent fallbacks, and the R152 A/A replicate measured **+0.0 pp** `recall_all@5` delta (75.8% exact top-10 order match). Gate verdict: **`GO_WITH_HEADROOM_NOTE`** — bitter-lesson (52.9% recall_all@5) has strong headroom (<75%), whereas longmemeval-s (96.9% recall_all@5) sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / anti-reranker checks.
+- **We verified all fail-closed integrity gates cleanly on pinned gbrain `0.60.814.0`.** Keyless R152 `selftest` caught **4/4** planted faults (silent reranker error, empty 200 passthrough, `legacy_sum`/`max_rrf` cache-key collision, and expansion drift), live reranker-ON arms completed **264** scored reranks with **0** silent fallbacks, and the R152 A/A replicate measured **+0.0 pp** `recall_all@5` delta (75.8% exact top-10 order match). Gate verdict: **`GO_WITH_HEADROOM_NOTE`** — bitter-lesson (52.9% recall_all@5) has strong headroom (<75%), whereas longmemeval-s (96.9% recall_all@5) sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / reranker-ablation checks.
 - **Early uncounted diagnostic signal (66 scored questions across longmemeval-s + bitter-lesson):** Arm 2 (`max_rrf + rerank-3-lite`) vs Arm 1 (controlled no-expansion baseline) moved `recall_all@5` by **+1.5 pp** (McNemar 1W/0L, p=1.0000) and `nDCG@10` by **+0.008**; Arm 2 vs Arm 4 (`legacy_sum + rerank-3-lite`) moved `recall_all@5` by **+1.5 pp** (1W/0L, p=1.0000).
-- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning `voyage:rerank-3-lite` off on `max_rrf` moved `recall_all@5` by **-9.1 pp** (McNemar 0W/6L, raw p=0.0313, Holm p=0.0938), `nDCG@10` by **-0.096**, and `MRR` by **-0.106** — full Phase 2 confirmation will decide default settings on the complete corpus.
+- **Cross-encoder reranker ablation (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning `voyage:rerank-3-lite` off on `max_rrf` moved `recall_all@5` by **-9.1 pp** (McNemar 0W/6L, raw p=0.0313, Holm p=0.0938), `nDCG@10` by **-0.096**, and `MRR` by **-0.106** — full Phase 2 confirmation will decide default settings on the complete corpus.
 
 ## Configuration & Provenance
 
@@ -17,6 +17,7 @@
 - **Frozen Expansions SHA-256:** `b8e9217fc845198809ee217f0a63ab44dcbd96e544865795b1e81fe7ebbfe033` (mean 2.00 variants/question replayed identically across Arms 2-4)
 - **Report SHA-256:** `e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2`
 - **Scored questions:** 66 (longmemeval-s=32, bitter-lesson=34; 20 abstentions excluded from recall denominators; 64/66 feasible for `recall_all@5` with `|gold|<=5`)
+- **Attribution correction (2026-12-07):** Arm 3 is a cross-encoder reranker ablation (`reranker OFF vs ON`) testing whether dropping `voyage:rerank-3-lite` holds up on `gbrain`'s corpora. An earlier version of this summary and the frozen run JSON files (`receipt-public.json`, `report.json`, `stage0-handoff.json`) misattributed an anti-reranker default to EverOS; EverOS's own retrieval docs (`https://docs.evermind.ai/open-source/retrieval`) recommend `hybrid` (BM25 + vectors + hierarchical fusion + LLM rerank) as their default. Those immutable JSON artifacts stay byte-identical so their SHA-256 provenance stays intact, and no measured score changed.
 
 ## Stage-0 Gate Scorecard (R139 / R152)
 

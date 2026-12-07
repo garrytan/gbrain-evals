@@ -1674,6 +1674,135 @@ export function renderSummaryMarkdown(
   lines.push('');
   lines.push('## Takeaways');
   lines.push('');
+  const isUncitedOnlyGate3Fail = (s: GateScoreResult): boolean =>
+    !s.gate3_strict_citations
+    && s.uncited_claim_lines.length > 0
+    && s.out_of_pack_card_ids.length === 0
+    && s.out_of_pack_warnings.length === 0
+    && !s.comma_list_brackets_seen;
+  const modelFailStats = verdict.models_table.map(row => {
+    const modelTrials = report.trials.filter(t => t.model === row.model);
+    const scoredTrials = modelTrials.filter(t => t.error === null);
+    const errorTrials = modelTrials.length - scoredTrials.length;
+    const strictFailures = scoredTrials.filter(t => !t.score.strict_pass).length;
+    const disclaimerFailures = scoredTrials.filter(
+      t => !t.score.strict_pass && !t.score.gate2_zero_hallucination && t.score.gate2_zero_unqualified_hallucination,
+    ).length;
+    const disclaimerOnlyFailures = scoredTrials.filter(
+      t => t.score.synthesis_ok
+        && t.score.gate1_grounded_recall
+        && !t.score.gate2_zero_hallucination
+        && t.score.gate2_zero_unqualified_hallucination
+        && t.score.gate3_strict_citations,
+    ).length;
+    const disclaimerAndUncitedOverlap = scoredTrials.filter(
+      t => t.score.synthesis_ok
+        && t.score.gate1_grounded_recall
+        && !t.score.gate2_zero_hallucination
+        && t.score.gate2_zero_unqualified_hallucination
+        && isUncitedOnlyGate3Fail(t.score),
+    ).length;
+    const uncitedOnlyFailures = scoredTrials.filter(
+      t => t.score.synthesis_ok
+        && t.score.gate1_grounded_recall
+        && t.score.gate2_zero_hallucination
+        && isUncitedOnlyGate3Fail(t.score),
+    ).length;
+    const unqualifiedMatchTrials = scoredTrials.filter(t => !t.score.gate2_zero_unqualified_hallucination).length;
+    return {
+      row,
+      errorTrials,
+      strictFailures,
+      disclaimerFailures,
+      disclaimerOnlyFailures,
+      disclaimerAndUncitedOverlap,
+      uncitedOnlyFailures,
+      unqualifiedMatchTrials,
+    };
+  });
+  const topDiscl = [...modelFailStats]
+    .filter(m => m.disclaimerFailures > 0 && m.strictFailures > 0)
+    .sort((a, b) => b.disclaimerFailures - a.disclaimerFailures)[0];
+  if (topDiscl) {
+    const orderedModels = [topDiscl, ...modelFailStats.filter(m => m.row.model !== topDiscl.row.model)];
+    const allZeroUnqualified = modelFailStats.every(
+      m => m.row.trials_scored > 0 && m.unqualifiedMatchTrials === 0 && m.errorTrials === 0,
+    );
+    const heading = allZeroUnqualified
+      ? '**Factual grounding vs. strict substring gate (not a hallucination gap):**'
+      : '**Factual grounding vs. strict substring gate:**';
+    const disclFullyExplained =
+      topDiscl.disclaimerOnlyFailures + topDiscl.disclaimerAndUncitedOverlap === topDiscl.disclaimerFailures;
+    const disclVerb = disclFullyExplained
+      ? 'were explicit denials naming a superseded or unrelated distractor ("not X")'
+      : 'triggered strict Gate 2 via explicit denials naming a superseded or unrelated distractor ("not X")';
+    const otherNonUncitedFailCount =
+      topDiscl.strictFailures - topDiscl.disclaimerFailures - topDiscl.uncitedOnlyFailures;
+    const fallbackCiteParts: string[] = [];
+    if (topDiscl.disclaimerAndUncitedOverlap > 0) {
+      fallbackCiteParts.push(
+        `${topDiscl.disclaimerAndUncitedOverlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation`,
+      );
+    }
+    if (topDiscl.uncitedOnlyFailures > 0) {
+      fallbackCiteParts.push(
+        `${topDiscl.uncitedOnlyFailures} ${topDiscl.uncitedOnlyFailures === 1 ? 'other failed' : 'others failed'} only on missing inline \`[K]\` citations`,
+      );
+    }
+    if (otherNonUncitedFailCount > 0) {
+      fallbackCiteParts.push(
+        `${otherNonUncitedFailCount} other scored ${otherNonUncitedFailCount === 1 ? 'failure was' : 'failures were'} on other gates`,
+      );
+    }
+    const citeNote =
+      topDiscl.disclaimerAndUncitedOverlap > 0
+      && topDiscl.uncitedOnlyFailures > 0
+      && topDiscl.disclaimerFailures + topDiscl.uncitedOnlyFailures === topDiscl.strictFailures
+      && disclFullyExplained
+        ? ` (${topDiscl.disclaimerAndUncitedOverlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation; the remaining ${topDiscl.uncitedOnlyFailures} failed only on missing inline \`[K]\` citations)`
+        : topDiscl.uncitedOnlyFailures > 0
+          && topDiscl.disclaimerAndUncitedOverlap === 0
+          && topDiscl.disclaimerFailures + topDiscl.uncitedOnlyFailures === topDiscl.strictFailures
+          && topDiscl.disclaimerOnlyFailures === topDiscl.disclaimerFailures
+          ? ` (the remaining ${topDiscl.uncitedOnlyFailures} failed only on missing inline \`[K]\` citations)`
+          : topDiscl.disclaimerAndUncitedOverlap > 0
+            && topDiscl.uncitedOnlyFailures === 0
+            && topDiscl.disclaimerFailures === topDiscl.strictFailures
+            && disclFullyExplained
+            ? ` (${topDiscl.disclaimerAndUncitedOverlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation)`
+            : fallbackCiteParts.length > 0
+              ? ` (${fallbackCiteParts.join('; ')})`
+              : '';
+    const errNote = (n: number) => (n > 0 ? ` (${n} unscored provider ${n === 1 ? 'error' : 'errors'} excluded)` : '');
+    const fmtUnqualTrials = (n: number) =>
+      n === 0
+        ? '**0** trials containing an unqualified forbidden-claim match'
+        : `**${n}** ${n === 1 ? 'trial' : 'trials'} containing an unqualified forbidden-claim match`;
+    const otherParts = orderedModels
+      .slice(1)
+      .map(m => {
+        if (m.row.trials_scored === 0) {
+          return m.errorTrials > 0
+            ? `\`${m.row.model}\` not scored (${m.errorTrials} unscored provider ${m.errorTrials === 1 ? 'error' : 'errors'})`
+            : `\`${m.row.model}\` not scored`;
+        }
+        const extra =
+          m.unqualifiedMatchTrials === 0 && m.disclaimerOnlyFailures > 0 && m.strictFailures > 0
+            ? `, also **0** trials containing an unqualified forbidden-claim match with ${m.disclaimerOnlyFailures} of ${m.strictFailures} scored strict-gate failures disclaimer-only${errNote(m.errorTrials)}`
+            : `, ${fmtUnqualTrials(m.unqualifiedMatchTrials)}${errNote(m.errorTrials)}`;
+        return `\`${m.row.model}\`'s **${pct1(m.row.factual_grounding_pass_rate)}**${extra}`;
+      });
+    const comparisonClause = otherParts.length > 0 ? ` vs. ${otherParts.join('; ')}` : '';
+    const strict3GateSplit = orderedModels.map(m => `\`${m.row.model}\` **${pct1(m.row.strict_pass_rate)}**`).join(' vs. ');
+    const gate2StrictSplit = orderedModels.map(m => `\`${m.row.model}\` **${pct1(m.row.gate2_zero_hallucination_rate)}**`).join(' vs. ');
+    const splitSentence =
+      allZeroUnqualified && orderedModels.length >= 2
+        ? ` Do not read the strict 3-gate \`pass@1\` split (${strict3GateSplit}; Gate 2 strict forbidden-substring pass ${gate2StrictSplit}) as a factual hallucination gap.`
+        : '';
+    lines.push(
+      `- ${heading} **${topDiscl.disclaimerFailures} of \`${topDiscl.row.model}\`'s ${topDiscl.strictFailures} scored strict-gate failures**${errNote(topDiscl.errorTrials)} ${disclVerb}${citeNote}, with ${fmtUnqualTrials(topDiscl.unqualifiedMatchTrials)} (**${pct1(topDiscl.row.factual_grounding_pass_rate)}** factual grounding${comparisonClause}).${splitSentence}`,
+    );
+  }
   for (const row of verdict.models_table) {
     const p3 = row.pass_hat_3_unbiased !== null ? pct1(row.pass_hat_3_unbiased) : 'n/a';
     const fp3 = row.factual_grounding_pass_hat_3_unbiased !== null ? pct1(row.factual_grounding_pass_hat_3_unbiased) : 'n/a';
