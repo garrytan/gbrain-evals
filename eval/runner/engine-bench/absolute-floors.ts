@@ -85,6 +85,8 @@ export type AbsoluteFloorsReport =
       rules_count: number;
       rules: AbsoluteFloorRule[];
       breaches: AbsoluteFloorBreach[];
+      /** On a FINAL file: each attested preregistration, at its attested commit, that names `table_sha256`. */
+      preregistered_in?: Array<{ preregistration: string; preregistration_commit: string }>;
     };
 
 export interface FloorGateLoss {
@@ -538,6 +540,13 @@ function canonicalJson(value: unknown): string {
 
 export function canonicalFloorTableSha256(table: AbsoluteFloorTable): string {
   return createHash('sha256').update(canonicalJson(validateAbsoluteFloorTable(table))).digest('hex');
+}
+
+const PREREG_FLOOR_DIGEST = /^absolute-floors table_sha256: `([0-9a-f]{64})`$/gm;
+
+/** The floor-table digests a preregistration names, in order, each on its own line as absolute-floors table_sha256: `<hex>`. */
+export function preregisteredFloorDigests(text: string): string[] {
+  return [...text.matchAll(PREREG_FLOOR_DIGEST)].map(m => m[1]!);
 }
 
 /**

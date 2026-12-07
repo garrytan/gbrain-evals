@@ -1,0 +1,107 @@
+{
+  "schema_version": "engine-bench.absolute-floors/1",
+  "approved_by": "Garry Tan, 2026-12-07 (A1: the proposed table; B1: Rust, PGLite and Postgres alike)",
+  "rules": [
+    { "row": "lme-s/keyword", "metrics": { "recall_all_at_5": { "min": 0.78 } } },
+    { "row": "lme-s/vector", "metrics": { "recall_all_at_5": { "min": 0.88 } } },
+    { "row": "lme-s/hybrid", "metrics": { "recall_all_at_5": { "min": 0.87 } } },
+    { "row": "cat13b/top1", "metrics": { "top1": { "min": 0.85 } } },
+    {
+      "row": "cat10",
+      "metrics": {
+        "ops_attempted": { "minDenominator": 133 },
+        "ops_succeeded": { "equalsMetric": "ops_attempted" }
+      }
+    },
+    {
+      "row": "cat12",
+      "metrics": {
+        "passed": { "equalsMetric": "total" },
+        "total": { "minDenominator": 24 },
+        "operations_missing": { "max": 0 }
+      }
+    },
+    {
+      "row": "cat13/ndcg5",
+      "advisory": true,
+      "metrics": { "ndcg5": { "min": 0.5 } },
+      "note": "Reported only; Cat 13 stays non-gating (plan D24)."
+    },
+    {
+      "row": "brainbench/cats-1-2",
+      "metrics": {
+        "r5": { "min": 0.9 },
+        "p5": { "min": 0.3 },
+        "questions": { "minDenominator": 145 }
+      }
+    },
+    {
+      "row": "brainbench/cat3",
+      "metrics": {
+        "r5_documented": { "min": 0.95 },
+        "p5_documented": { "min": 0.18 }
+      },
+      "note": "Undocumented aliases stay relative-only."
+    },
+    {
+      "row": "brainbench/type-accuracy",
+      "metrics": {
+        "type_accuracy": { "min": 0.7 },
+        "strict_f1": { "min": 0.22 }
+      },
+      "note": "No floor above 0 on attended or mentions; both are 0.00 at baseline."
+    },
+    {
+      "row": "brainbench/cat4",
+      "metrics": {
+        "passed": { "equalsMetric": "total" },
+        "total": { "minDenominator": 114 }
+      }
+    },
+    {
+      "row": "brainbench/cat24",
+      "metrics": {
+        "passed": { "equalsMetric": "total" },
+        "total": { "minDenominator": 7 }
+      }
+    },
+    {
+      "row": "memory-verb-conformance",
+      "metrics": {
+        "passed": { "equalsMetric": "total" },
+        "total": { "minDenominator": 24 }
+      }
+    },
+    {
+      "row": "cat19",
+      "metrics": {
+        "brain_score": { "min": 80 },
+        "gates_passed": { "minCount": 5 }
+      }
+    },
+    {
+      "row": "cat27",
+      "metrics": {
+        "ndcg10_points": { "min": 48 },
+        "top1_hits": { "minCount": 1 },
+        "probes_scored": { "minCount": 4 },
+        "errors": { "max": 0 }
+      }
+    },
+    {
+      "row": "cat23",
+      "metrics": {
+        "redirects_correct": { "minCount": 6 },
+        "refusals_correct": { "minCount": 3 },
+        "resolver_errors": { "max": 0 }
+      }
+    },
+    {
+      "row": "cat22",
+      "metrics": {
+        "leaks": { "max": 0 },
+        "controls_detect_leak": { "min": 1, "max": 1 }
+      }
+    }
+  ]
+}
