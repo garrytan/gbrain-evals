@@ -324,12 +324,19 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
     expect(summary).not.toContain(fakeSecret);
   });
 
-  test('remote live embedder refuses custom fetchImpl and refuses firing without active budget-ledger paid guard', async () => {
+  test('live embedder refuses custom remote fetchImpl and refuses globalThis.fetch without active paid guard (including loopback proxies)', async () => {
     const emb = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
       env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
       baseUrl: 'https://api.voyageai.com/v1',
     });
     await expect(emb.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
+
+    // Loopback URL using globalThis.fetch (e.g. local forwarding proxy) MUST also require active paid guard
+    const loopbackNoCustom = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+      env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
+      baseUrl: 'http://127.0.0.1:9999',
+    });
+    await expect(loopbackNoCustom.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
 
     // Custom transport on remote URL must be refused upfront so callers cannot bypass globalThis.fetch guard
     const dummyFetch = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
@@ -373,14 +380,23 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       writeFileSync(join(foreignDir, 'receipt.json'), JSON.stringify({ category: 'auto-chronicle', input_tokens: 88776 }), 'utf8');
       expect(await runCli(['--keyless', '--output', foreignDir])).toBe(2);
 
-      // Keyless refuses a directory locked by a live PID, and reclaims a stale lock whose PID is dead
+      // Keyless refuses any already-locked directory fail-closed (no TOCTOU stale-lock unlink)
       const lockedDir = makeTmp('idf-veto-locked-');
       writeFileSync(join(lockedDir, '.idf-veto-dedup.lock'), JSON.stringify({ pid: process.pid }) + '\n', 'utf8');
       expect(await runCli(['--keyless', '--output', lockedDir])).toBe(2);
 
       const staleLockDir = makeTmp('idf-veto-stale-lock-');
       writeFileSync(join(staleLockDir, '.idf-veto-dedup.lock'), JSON.stringify({ pid: 99999999 }) + '\n', 'utf8');
-      expect(await runCli(['--keyless', '--output', staleLockDir])).toBe(0);
+      expect(await runCli(['--keyless', '--output', staleLockDir])).toBe(2);
+
+      // Keyless refuses --publish-dir outright
+      const pubTarget = join(makeTmp('idf-veto-keyless-pub-'), 'dest');
+      expect(await runCli(['--keyless', '--output', makeTmp('idf-veto-keyless-out-'), '--publish-dir', pubTarget])).toBe(2);
+
+      // Paid CLI refuses overlapping --output and --publish-dir upfront before opening locks
+      const overlapBase = makeTmp('idf-veto-overlap-');
+      expect(await runCli(['--output', overlapBase, '--publish-dir', overlapBase])).toBe(2);
+      expect(await runCli(['--output', join(overlapBase, 'priv'), '--publish-dir', overlapBase])).toBe(2);
 
       // Paid mode without --budget-run-id is refused
       const refusedDir = makeTmp('idf-veto-refused-');
@@ -737,16 +753,35 @@ describe('published 2026-12-06 sb2-02 IDF-veto calibration recount and R79 hygie
     expect(partialVerdict.has_full_model_roster).toBe(false);
     expect(partialVerdict.step1_recommended_action).toBe('incomplete_evidence');
 
-    // publishBenchmarkArtifacts works end-to-end via in-repo helper
-    const tmpPub = makeTmp('idf-veto-pub-check-');
+    // publishBenchmarkArtifacts verifies report_sha256, publishable flag, disjoint dirs, and non-empty target
     const tmpRun = makeTmp('idf-veto-run-check-');
+    const validRaw = { ...synthRaw, hashes: { dataset_sha256: COMMITTED_DATASET_SHA256, report_sha256: reportSha } };
     writeFileSync(join(tmpRun, 'report.json'), reportRaw, 'utf8');
-    writeFileSync(join(tmpRun, 'receipt.json'), JSON.stringify(synthRaw), 'utf8');
+    writeFileSync(join(tmpRun, 'receipt.json'), JSON.stringify(validRaw), 'utf8');
+
+    // Mismatched report_sha256 in raw receipt must be refused
+    const badShaRun = makeTmp('idf-veto-bad-sha-');
+    writeFileSync(join(badShaRun, 'report.json'), reportRaw, 'utf8');
+    writeFileSync(join(badShaRun, 'receipt.json'), JSON.stringify({ ...validRaw, hashes: { report_sha256: '0'.repeat(64) } }), 'utf8');
+    expect(() => publishBenchmarkArtifacts({ runDir: badShaRun, publishDir: join(makeTmp('idf-veto-bad-pub-'), 'out') })).toThrow(/mismatched bundle/);
+
+    // Non-publishable receipt must be refused
+    const unpubRun = makeTmp('idf-veto-unpub-');
+    writeFileSync(join(unpubRun, 'report.json'), reportRaw, 'utf8');
+    writeFileSync(join(unpubRun, 'receipt.json'), JSON.stringify({ ...validRaw, publishable: false }), 'utf8');
+    expect(() => publishBenchmarkArtifacts({ runDir: unpubRun, publishDir: join(makeTmp('idf-veto-unpub-pub-'), 'out') })).toThrow(/non-publishable run/);
+
+    // Overlapping publishDir must be refused
+    expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpRun })).toThrow(/overlapping directory/);
+
+    // Fresh disjoint publishDir succeeds atomically and refuses second publish into non-empty dir
+    const tmpPub = join(makeTmp('idf-veto-pub-parent-'), 'bundle');
     const pubHashes = publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub });
     expect(pubHashes.reportSha256).toBe(reportSha);
     expect(existsSync(join(tmpPub, 'receipt-public.json'))).toBe(true);
     expect(existsSync(join(tmpPub, 'verdict.json'))).toBe(true);
     expect(existsSync(join(tmpPub, 'summary.md'))).toBe(true);
+    expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub })).toThrow(/non-empty directory/);
     expect(redacted.usage_tokens).toEqual({
       run_id: 'run-abc',
       paid_requests: 16,

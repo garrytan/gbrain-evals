@@ -2,7 +2,7 @@
   "schema_version": "idf-veto-dedup/v1",
   "name": "sb2-02-idf-veto-dedup",
   "description": "Public-safe synthetic benchmark for gbrain near-duplicate IDF-veto accuracy: 120 stratified distinct pairs across technical identifiers, versions, signed numbers, comparison operators, aligned slots, mid-sentence proper nouns, lowercase rare words, and sentence-initial proper nouns; 110 true-paraphrase pairs across everyday prose, plain English hyphenated compounds, common acronyms and slash-prose, shared proper nouns, and Title-Case headlines; 20 common-word negative controls; and a 600-fact synthetic background corpus.",
-  "dataset_sha256": "754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2",
+  "dataset_sha256": "32f8f2ee9b30ebfa5ff5c39442903ff319ea541757d9817c3eb0199552736ea5",
   "counts": {
     "pairs_total": 250,
     "distinct_pairs": 120,
@@ -1664,7 +1664,7 @@
       "entity": "billing-portal",
       "domain": "product",
       "claim_a": "Customers manage seats inside the self-service portal",
-      "claim_b": "Customers manage seats inside the automated portal",
+      "claim_b": "Customers manage seats directly inside the account portal",
       "notes": "Plain English hyphen self-service (must not veto)"
     },
     {
@@ -1714,7 +1714,7 @@
       "entity": "oss-deps",
       "domain": "engineering",
       "claim_a": "The runtime builds on mature open-source libraries",
-      "claim_b": "The runtime builds on mature public libraries",
+      "claim_b": "The runtime builds on mature freely licensed software libraries",
       "notes": "Plain English hyphen open-source (must not veto)"
     },
     {

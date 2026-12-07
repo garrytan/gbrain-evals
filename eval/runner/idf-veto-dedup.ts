@@ -40,11 +40,12 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   EXPLICIT_DUPLICATE_THRESHOLD,
   NEAR_DUPLICATE_THRESHOLD,
@@ -941,14 +942,17 @@ export function createLiveEmbedder(
             ? { model: spec.model, input: batch, output_dimension: spec.dimensions, input_type: 'document' }
             : { model: spec.model, input: batch, dimensions: spec.dimensions };
 
-        // Defense-in-depth (GST-5433 #1): non-loopback live calls must always route through budget-ledger's guard on globalThis.fetch.
-        if (!checked.isLoopback && !paidRequestGuardActive()) {
+        // Defense-in-depth (GST-5433 #1): every live call routed through globalThis.fetch — including
+        // loopback forwarding proxies — must have budget-ledger's paid request guard active; only an
+        // explicitly injected loopback test transport (fetchImpl) is exempt.
+        const useCustomLoopbackTransport = checked.isLoopback && Boolean(customFetch);
+        if (!useCustomLoopbackTransport && !paidRequestGuardActive()) {
           throw new PaidArmRefusal(
-            `${spec.id} remote embedding refused: budget-ledger paid request guard is not active on globalThis.fetch`,
+            `${spec.id} live embedding refused: budget-ledger paid request guard is not active on globalThis.fetch`,
           );
         }
 
-        const fetchFn = checked.isLoopback && customFetch ? customFetch : globalThis.fetch;
+        const fetchFn = useCustomLoopbackTransport ? customFetch! : globalThis.fetch;
         const resp = await fetchFn(`${baseUrl}/embeddings`, {
           method: 'POST',
           headers: {
@@ -1958,7 +1962,25 @@ export function buildPublicRedactedReceipt(params: {
   };
 }
 
-/** Write public-safe report.json, receipt-public.json, verdict.json, and summary.md from a completed run directory. */
+const PUBLISHED_BUNDLE_FILES = ['report.json', 'receipt-public.json', 'verdict.json', 'summary.md'] as const;
+
+export function pathsOverlap(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  const relAB = relative(ra, rb);
+  const relBA = relative(rb, ra);
+  const aContainsB = relAB === '' || (!relAB.startsWith('..') && !isAbsolute(relAB));
+  const bContainsA = relBA === '' || (!relBA.startsWith('..') && !isAbsolute(relBA));
+  return aContainsB || bContainsA;
+}
+
+/**
+ * Write public-safe report.json, receipt-public.json, verdict.json, and summary.md from a completed
+ * publishable paid run directory into a fresh, disjoint publication directory atomically.
+ * Refuses keyless/unpublishable runs, raw-receipt/report hash mismatches, overlapping directories,
+ * and non-empty publication targets so concurrent runs or reruns can never interleave or clobber.
+ */
 export function publishBenchmarkArtifacts(params: {
   runDir: string;
   publishDir: string;
@@ -1968,15 +1990,44 @@ export function publishBenchmarkArtifacts(params: {
   rawReceiptSha256: string;
   verdictSha256: string;
 } {
-  const rawReceiptPath = join(params.runDir, 'receipt.json');
-  const rawReportPath = join(params.runDir, 'report.json');
+  const runDir = resolve(params.runDir);
+  const publishDir = resolve(params.publishDir);
+  if (pathsOverlap(runDir, publishDir)) {
+    throw new PaidArmRefusal(
+      `refusing to publish into overlapping directory: --output (${runDir}) and --publish-dir (${publishDir}) must be disjoint so raw receipt.json and checkpoints never sit inside the public folder`,
+    );
+  }
+  if (existsSync(publishDir)) {
+    const existing = readdirSync(publishDir);
+    if (existing.length > 0) {
+      throw new PaidArmRefusal(
+        `refusing to publish into non-empty directory ${publishDir} (found ${existing.length} existing entry/entries); pass a fresh --publish-dir`,
+      );
+    }
+  }
+
+  const rawReceiptPath = join(runDir, 'receipt.json');
+  const rawReportPath = join(runDir, 'report.json');
   const rawReceiptStr = readFileSync(rawReceiptPath, 'utf8');
   const rawReceipt = JSON.parse(rawReceiptStr) as Record<string, unknown>;
   const reportStr = readFileSync(rawReportPath, 'utf8');
   const report = JSON.parse(reportStr) as BenchmarkRunReport;
 
+  if (report.mode !== 'paid' || report.publishable !== true || rawReceipt.publishable !== true) {
+    throw new PaidArmRefusal(
+      `refusing to publish non-publishable run (mode=${String(report.mode)}, report.publishable=${String(report.publishable)}, receipt.publishable=${String(rawReceipt.publishable)})`,
+    );
+  }
+
   const rawReceiptSha256 = createHash('sha256').update(rawReceiptStr, 'utf8').digest('hex');
   const reportSha256 = createHash('sha256').update(reportStr, 'utf8').digest('hex');
+  const expectedReportSha = ((rawReceipt.hashes ?? {}) as Record<string, unknown>).report_sha256;
+  if (typeof expectedReportSha !== 'string' || expectedReportSha !== reportSha256) {
+    throw new PaidArmRefusal(
+      `refusing to publish mismatched bundle: raw receipt hashes.report_sha256 (${String(expectedReportSha)}) !== computed report.json SHA-256 (${reportSha256})`,
+    );
+  }
+
   const publicReceipt = buildPublicRedactedReceipt({
     rawReceipt,
     rawReceiptSha256,
@@ -2004,11 +2055,45 @@ export function publishBenchmarkArtifacts(params: {
     runId: publicReceipt.usage_tokens.run_id,
   });
 
-  mkdirSync(params.publishDir, { recursive: true });
-  writeFileSync(join(params.publishDir, 'report.json'), reportStr, 'utf8');
-  writeFileSync(join(params.publishDir, 'receipt-public.json'), publicReceiptStr, 'utf8');
-  writeFileSync(join(params.publishDir, 'verdict.json'), verdictStr, 'utf8');
-  writeFileSync(join(params.publishDir, 'summary.md'), summaryMd, 'utf8');
+  // Stage full bundle into a sibling temporary directory, then move atomically into publishDir.
+  const parentDir = dirname(publishDir);
+  mkdirSync(parentDir, { recursive: true });
+  const stageDir = join(parentDir, `.idf-veto-publish-stage-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`);
+  mkdirSync(stageDir, { recursive: false });
+  try {
+    writeFileSync(join(stageDir, 'report.json'), reportStr, 'utf8');
+    writeFileSync(join(stageDir, 'receipt-public.json'), publicReceiptStr, 'utf8');
+    writeFileSync(join(stageDir, 'verdict.json'), verdictStr, 'utf8');
+    writeFileSync(join(stageDir, 'summary.md'), summaryMd, 'utf8');
+
+    if (!existsSync(publishDir)) {
+      renameSync(stageDir, publishDir);
+    } else {
+      // Directory existed and was empty; claim an exclusive lock inside it before moving files.
+      const pubLock = join(publishDir, '.idf-veto-publish.lock');
+      try {
+        writeFileSync(pubLock, JSON.stringify({ pid: process.pid }) + '\n', { encoding: 'utf8', flag: 'wx' });
+      } catch {
+        throw new PaidArmRefusal(`publish directory ${publishDir} is claimed by another publisher`);
+      }
+      try {
+        for (const name of PUBLISHED_BUNDLE_FILES) {
+          if (existsSync(join(publishDir, name))) {
+            throw new PaidArmRefusal(`refusing to overwrite existing ${name} in ${publishDir}`);
+          }
+        }
+        for (const name of PUBLISHED_BUNDLE_FILES) {
+          renameSync(join(stageDir, name), join(publishDir, name));
+        }
+      } finally {
+        if (existsSync(pubLock)) unlinkSync(pubLock);
+      }
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
 
   return { reportSha256, publicReceiptSha256, rawReceiptSha256, verdictSha256 };
 }
@@ -2112,15 +2197,17 @@ export function renderSummaryMarkdown(
   const bt = '`';
   const firstModel = modelIds.length > 0 ? report.models[modelIds[0]!] : undefined;
   const paraTotal = report.dataset_counts?.true_paraphrase_pairs ?? 0;
-  const step1FalseVetoPairs = firstModel
+  const arm3FalseVetoPairs = firstModel
     ? firstModel.pairs.filter(p => p.class === 'true_paraphrase' && p.arms.arm3_step1_full.diverges)
     : [];
-  const step1FalseVetoDetails = [
-    ...new Set(step1FalseVetoPairs.map(p => p.arms.arm3_step1_full.detail ?? p.arms.arm3_step1_full.reason)),
+  const baselineFalseVetoPairs = arm3FalseVetoPairs.filter(p => p.arms.arm1_baseline.diverges);
+  const step1AddedFalseVetoPairs = arm3FalseVetoPairs.filter(p => !p.arms.arm1_baseline.diverges);
+  const step1AddedDetails = [
+    ...new Set(step1AddedFalseVetoPairs.map(p => p.arms.arm3_step1_full.detail ?? p.arms.arm3_step1_full.reason)),
   ].sort();
-  const allStep1FalseVetoesAreHyphenIdioms =
-    step1FalseVetoPairs.length > 0 &&
-    step1FalseVetoPairs.every(p => p.stratum === 'hyphenated_english_compound');
+  const allStep1AddedAreHyphenIdioms =
+    step1AddedFalseVetoPairs.length > 0 &&
+    step1AddedFalseVetoPairs.every(p => p.stratum === 'hyphenated_english_compound');
   const passingEmbedders = modelIds.filter(id => {
     const m = report.models[id];
     if (!m) return false;
@@ -2130,17 +2217,26 @@ export function renderSummaryMarkdown(
     });
   });
 
+  const hintClauses: string[] = [];
+  if (baselineFalseVetoPairs.length > 0) {
+    hintClauses.push(
+      `${baselineFalseVetoPairs.length}/${paraTotal} inherited from pinned gbrain baseline ${bt}claimsDiverge${bt}`,
+    );
+  }
+  if (step1AddedFalseVetoPairs.length > 0) {
+    hintClauses.push(
+      `${step1AddedFalseVetoPairs.length}/${paraTotal} added by Step 1 sub-rules (${step1AddedDetails.map(d => bt + d + bt).join(', ')}, with 0/${paraTotal} across all other Step 1 sub-rules)`,
+    );
+  }
   const narrowHint =
-    step1FalseVetoDetails.length > 0
-      ? ` Every Step 1 false veto (${step1FalseVetoPairs.length}/${paraTotal}) triggered on ${step1FalseVetoDetails.map(d => bt + d + bt).join(', ')}, with 0/${paraTotal} false vetoes across all other Step 1 sub-rules.`
-      : '';
+    hintClauses.length > 0 ? ` Arm 3 paraphrase false-veto breakdown: ${hintClauses.join('; ')}.` : '';
   let step1ActionAdvice: string;
   if (ov?.step1_recommended_action === 'ship_default_on') {
     step1ActionAdvice = 'You should ship Step 1 default-on under B1.';
   } else if (ov?.step1_recommended_action === 'incomplete_evidence') {
     step1ActionAdvice =
       'Run the complete two-embedder calibration roster before deciding whether to enable Step 1 by default.';
-  } else if (allStep1FalseVetoesAreHyphenIdioms) {
+  } else if (allStep1AddedAreHyphenIdioms) {
     const passNote =
       passingEmbedders.length > 0
         ? ` (${passingEmbedders.join(', ')} already clears <= 5.0% colliding false vetoes at every live threshold)`
@@ -2550,42 +2646,20 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return false;
   };
 
-  const isPidAlive = (pid: number): boolean => {
-    if (!Number.isInteger(pid) || pid <= 0) return true;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
-    }
-  };
-
   const acquireOutputLock = (dir: string, payload: Record<string, unknown>): void => {
     mkdirSync(dir, { recursive: true });
     const candidate = join(dir, '.idf-veto-dedup.lock');
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        writeFileSync(candidate, JSON.stringify(payload) + '\n', { encoding: 'utf8', flag: 'wx' });
-        lockFilePath = candidate;
-        return;
-      } catch (lockErr) {
-        const code = (lockErr as NodeJS.ErrnoException)?.code;
-        if (code !== 'EEXIST') throw lockErr;
-        if (attempt === 0) {
-          try {
-            const existing = JSON.parse(readFileSync(candidate, 'utf8')) as { pid?: unknown };
-            if (typeof existing?.pid === 'number' && !isPidAlive(existing.pid)) {
-              unlinkSync(candidate);
-              continue;
-            }
-          } catch {
-            // Corrupt/unreadable lockfile: fail closed rather than racing another writer.
-          }
-        }
+    try {
+      writeFileSync(candidate, JSON.stringify(payload) + '\n', { encoding: 'utf8', flag: 'wx' });
+      lockFilePath = candidate;
+    } catch (lockErr) {
+      const code = (lockErr as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
         throw new PaidArmRefusal(
-          `output directory ${dir} is already claimed by another active run (${candidate}); pass a fresh --output directory`,
+          `output directory ${dir} is already claimed by another run (${candidate}); pass a fresh --output directory (or remove the stale lock manually after confirming no run is active)`,
         );
       }
+      throw lockErr;
     }
   };
 
@@ -2596,6 +2670,22 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   };
 
   try {
+    if (opts.publishDir) {
+      if (opts.keyless) {
+        throw new PaidArmRefusal('--publish-dir is only permitted for publishable paid runs, never --keyless mode');
+      }
+      if (pathsOverlap(opts.outputDir, opts.publishDir)) {
+        throw new PaidArmRefusal(
+          `--output (${opts.outputDir}) and --publish-dir (${opts.publishDir}) must be disjoint directories so unredacted receipt.json and checkpoints never land in the public directory`,
+        );
+      }
+      if (existsSync(opts.publishDir) && readdirSync(opts.publishDir).length > 0) {
+        throw new PaidArmRefusal(
+          `--publish-dir (${opts.publishDir}) already exists and is non-empty; pass a fresh destination directory`,
+        );
+      }
+    }
+
     dataset = loadIdfVetoDataset(opts.datasetPath);
     const datasetMatchesCommitted = dataset.dataset_sha256 === COMMITTED_DATASET_SHA256;
 
