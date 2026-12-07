@@ -57,6 +57,7 @@ const DEAD_UPSTREAMS = Object.fromEntries(['anthropic', 'openai', 'voyage', 'par
 const refused = async (p: Promise<unknown>) => { try { await p; } catch (e) { if (e instanceof ScoreboardError) return e.op; throw e; } return null; };
 const refusal = (f: () => unknown) => { try { f(); } catch (e) { if (e instanceof ScoreboardError) return e.op; throw e; } return null; };
 const message = (f: () => unknown) => { try { f(); } catch (e) { return (e as Error).message; } return null; };
+const lastSunday = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() || 7))).toISOString().slice(0, 10); };
 const REPO = resolve(import.meta.dir, '../..');
 
 /** A fixture week: two Set W worlds of the first batch, launched on Tuesday 2026-12-08, at a made-up gbrain build. */
@@ -69,7 +70,7 @@ describe('OV2: Set W spends only inside a granted window', () => {
   // Value: protects=a weekly cell's `run` refuses before any provider client, corpus or output exists when no paid window is granted; fails_when=the guard in front of `cell.ts run` still covers only isBg1Benchmark, which leaves bgw out, so a weekly cell runs on the shell's keys with no window; why_new=#619 OV2 (GBEV-3 ruling B: no weekly cell executes until this guard is on main); seam=cell.ts windowedRunGuard, the code `run` calls before anything else; no_claim=the window's cap arithmetic (bg1-window.test.ts)
   test('every weekly cell refuses to run without a granted paid window, and its refusal names the weekly manifest', async () => {
     for (const def of cells) {
-      const op = await refused(windowedRunGuard([], def, { GBRAIN_EVALS_BG1_WORLD_END: WEEK.world_end }));
+      const op = await refused(windowedRunGuard([], def, { GBRAIN_EVALS_BG1_WORLD_END: lastSunday() }));
       expect(op).toMatchObject({ code: 'PAID_FLAGS_MISSING', message: expect.stringContaining(`Set W cell ${def.id}`) });
       expect(op!.fix.argv).toEqual(expect.arrayContaining(['--manifest', 'weekly', '--paid-window']));
     }
@@ -513,10 +514,7 @@ describe('a paid run records its window', () => {
   test('a proxy reporting paid lease mode makes the run record paid_window, and a keyless one records none', async () => {
     const def = generateWeeklyLinePilotCells(GBRAIN, 'BGW', 'alias').find(c => c.system === 'baseline-file-agent')!;
     const statusOf = (keyless: boolean) => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => (new URL(req.url).pathname === '/__proxy/status' ? Response.json({ keyless, paid: !keyless, mode: 'lease', lease_usd: 4 }) : Response.json({ error: 'status only' }, { status: 404 })) });
-    const prevSun = new Date();
-    prevSun.setUTCHours(0, 0, 0, 0);
-    prevSun.setUTCDate(prevSun.getUTCDate() - (prevSun.getUTCDay() || 7));
-    const env = { GBRAIN_EVALS_BG1_WORLD_END: prevSun.toISOString().slice(0, 10) };
+    const env = { GBRAIN_EVALS_BG1_WORLD_END: lastSunday() };
     const argv = (url: string) => ['run', '--cell', def.id, '--manifest', 'weekly-pilot', '--provider-proxy', url, '--paid-window', 'test-window-7', '--window-cap-usd', '45'];
     const up = scriptedUpstream(), offline = globalThis.fetch;
     globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
