@@ -33,7 +33,12 @@ import {
   computeAaNoiseFloor,
   computeActivationReport,
   computeContrastSuite,
+  assertLedgerCoversAssembledRun,
   computeCountedDecisions,
+  isRegisteredFullConfirmationManifest,
+  REGISTERED_BLM_DATASET_SHA256,
+  REGISTERED_LME_DATASET_SHA256,
+  verifyCollectionReceiptForAssembly,
   evaluateStage0Verdict,
   exactClusterSignFlipP,
   generateLiveFrozenExpansions,
@@ -1118,6 +1123,10 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(pub.usage_tokens.output_tokens).toBe(432065);
     expect(pub.delivered_tokens.tokens).toBe(97475202);
     expect(pub.execution.source_tree.dirty).toBe(false);
+    expect(pub.execution.source_tree.git_head).toBe('30c741b22e724e8826a51a275d8a1582b37de1d0');
+    expect(pub.data.reanalysis.assembled_from_checkpoint).toBe(true);
+    expect(pub.data.reanalysis.collection_git_head).toBe('30c741b22e724e8826a51a275d8a1582b37de1d0');
+    expect(pub.data.reanalysis.analysis_source_tree.dirty).toBe(false);
 
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
@@ -1279,4 +1288,190 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       else process.env.VOYAGE_API_KEY = prevKey;
     }
   }, 60_000);
+
+  test('Pass-2 Astra #2: isRegisteredFullConfirmationManifest rejects truncated LME files and non-24 Bitter Lesson worlds', () => {
+    const valid = isRegisteredFullConfirmationManifest({
+      mode: 'full',
+      lmePerStratum: null,
+      corporaIncluded: ['longmemeval-s', 'bitter-lesson'],
+      byCorpusCounts: { 'longmemeval-s': 248, 'bitter-lesson': 816 },
+      byStratumCounts: { 'multi-session': 121, 'temporal-reasoning': 127 },
+      blmClusters: 24,
+      datasetDigests: {
+        'longmemeval-s': REGISTERED_LME_DATASET_SHA256,
+        'bitter-lesson': REGISTERED_BLM_DATASET_SHA256,
+      },
+    });
+    expect(valid).toEqual({ hasFullLme: true, hasFullBlm: true, isComplete: true });
+
+    const truncatedLme = isRegisteredFullConfirmationManifest({
+      mode: 'full',
+      lmePerStratum: null,
+      corporaIncluded: ['longmemeval-s', 'bitter-lesson'],
+      byCorpusCounts: { 'longmemeval-s': 2, 'bitter-lesson': 816 },
+      byStratumCounts: { 'multi-session': 1, 'temporal-reasoning': 1 },
+      blmClusters: 24,
+      datasetDigests: {
+        'longmemeval-s': 'deadbeef',
+        'bitter-lesson': REGISTERED_BLM_DATASET_SHA256,
+      },
+    });
+    expect(truncatedLme.hasFullLme).toBe(false);
+    expect(truncatedLme.isComplete).toBe(false);
+
+    const extraBlm = isRegisteredFullConfirmationManifest({
+      mode: 'full',
+      lmePerStratum: null,
+      corporaIncluded: ['longmemeval-s', 'bitter-lesson'],
+      byCorpusCounts: { 'longmemeval-s': 248, 'bitter-lesson': 850 },
+      byStratumCounts: { 'multi-session': 121, 'temporal-reasoning': 127 },
+      blmClusters: 25,
+      datasetDigests: {
+        'longmemeval-s': REGISTERED_LME_DATASET_SHA256,
+        'bitter-lesson': 'deadbeef',
+      },
+    });
+    expect(extraBlm.hasFullBlm).toBe(false);
+    expect(extraBlm.isComplete).toBe(false);
+  });
+
+  test('Pass-2 Astra #3: renderSummaryMarkdown renders non-publishable diagnostic banner and omits recommendations when publishable=false', () => {
+    const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
+    const fullReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    const { counted_decisions: _dropped, ...withoutDecisions } = fullReport;
+    const partialReport = {
+      ...withoutDecisions,
+      mode: 'full' as const,
+      publishable: false,
+      r112_notice: 'Partial Bitter-Lesson-only diagnostic run; not publishable.',
+    };
+    const md = renderSummaryMarkdown(partialReport, 'abc123');
+    expect(md).toContain('Non-publishable diagnostic run');
+    expect(md).not.toContain('Full paired confirmation run.');
+    expect(md).not.toContain('E1 (`search.subquery_fusion=max_rrf`)');
+    expect(md).not.toContain('F1 (EverOS anti-reranker check');
+  });
+
+  test('Pass-2 Astra #4 & #1: assembly fails closed on unclosed/stale ledger snapshot and mismatched collection receipt', () => {
+    const ledgerDir = makeTempDir('max-rrf-stale-ledger-');
+    const ledgerPath = join(ledgerDir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 30, reason: 'stale snapshot test' });
+    const run = BudgetRun.open({ runner: 'max-rrf-ab', budgetUsd: 30, ledgerPath, programCapUsd: 30 });
+    const r1 = run.reserve(0.01, 'voyage:rerank-3-lite rerank');
+    run.settle(r1, { usd: 0.001, input_tokens: 100, output_tokens: 0 });
+    run.close({ finish: false });
+    const unclosed = summarizeFullBudgetRun(ledgerPath, run.runId, null);
+    expect(() =>
+      assertLedgerCoversAssembledRun(unclosed, { rerankerCallsSucceeded: 1, runId: run.runId, ledgerPath }),
+    ).toThrow(/not closed/);
+
+    const joiner = BudgetRun.join({ runId: run.runId, ledgerPath, programCapUsd: 30 });
+    joiner.close({ finish: true });
+    const partialClosed = summarizeFullBudgetRun(ledgerPath, run.runId, null);
+    expect(() =>
+      assertLedgerCoversAssembledRun(partialClosed, { rerankerCallsSucceeded: 4256, runId: run.runId, ledgerPath }),
+    ).toThrow(/records only 1 reconciled rerank/);
+    expect(() =>
+      assertLedgerCoversAssembledRun(partialClosed, { rerankerCallsSucceeded: 1, runId: run.runId, ledgerPath }),
+    ).not.toThrow();
+
+    const recDir = makeTempDir('max-rrf-col-rec-');
+    const recPath = join(recDir, 'collection-receipt.json');
+    writeFileSync(
+      recPath,
+      JSON.stringify({
+        n_scored: 1064,
+        finished_at: '2026-12-07T12:20:18.866Z',
+        hashes: {
+          expansions_sha256: 'exp-sha',
+          dataset_digests_sha256: 'ds-sha',
+        },
+        data: { reranker_calls_succeeded: 4256 },
+        execution: {
+          source_tree: { sha256: 'tree-sha', scheme: 'git-index-blob-v1', files: 18428, git_head: '30c741b22e724e8826a51a275d8a1582b37de1d0', dirty: false },
+          product: { package: 'gbrain', declared_pin: 'github:garrytan/gbrain#abc', declared_sha: 'abc', version: '0.60.814.0', package_sha256: 'pkg', loaded_git_head: null },
+        },
+      }),
+    );
+    const verified = verifyCollectionReceiptForAssembly(recPath, {
+      productDeclaredSha: 'abc',
+      expansionsSha256: 'exp-sha',
+      datasetDigestsSha256: 'ds-sha',
+      nScored: 1064,
+      rerankerCallsSucceeded: 4256,
+    });
+    expect(verified.sourceTree.git_head).toBe('30c741b22e724e8826a51a275d8a1582b37de1d0');
+    expect(() =>
+      verifyCollectionReceiptForAssembly(recPath, {
+        productDeclaredSha: 'abc',
+        expansionsSha256: 'wrong-exp',
+        datasetDigestsSha256: 'ds-sha',
+        nScored: 1064,
+        rerankerCallsSucceeded: 4256,
+      }),
+    ).toThrow(/expansions_sha256 mismatch/);
+  });
+
+  test('Pass-2 Astra #5 & #6: single-step 4-endpoint Holm uses raw p-values (no double-Holm) and rationale names actual veto cause', () => {
+    const nullBin = {
+      n_pairs: 816,
+      n_clusters: 24,
+      df: 23,
+      clustered: true,
+      primary_p_method: 'cluster_sign_flip' as const,
+      mcnemar_valid_for_inference: false,
+      mean_a: 0.52,
+      mean_b: 0.52,
+      delta: 0,
+      ci95: [-0.01, 0.01] as [number, number],
+      p_sign_flip: 1,
+      p_sign_flip_holm: 1,
+      primary_p: 1,
+      primary_p_holm: 1,
+      mcnemar: { wins: 0, losses: 0, both_pass: 400, both_fail: 416, discordant: 0, p_two_sided: 1 },
+    };
+    const nullCont = { n_pairs: 816, n_clusters: 24, df: 23, clustered: true, mean_a: 0.65, mean_b: 0.65, delta: 0, ci95: [-0.01, 0.01] as [number, number], p_sign_flip: 1, p_sign_flip_holm: 1 };
+    const liftCont = { n_pairs: 816, n_clusters: 24, df: 23, clustered: true, mean_a: 0.65, mean_b: 0.68, delta: 0.03, ci95: [0.01, 0.05] as [number, number], p_sign_flip: 0.008, p_sign_flip_holm: 0.024 };
+    const lmeRegCont = { n_pairs: 248, n_clusters: 248, df: 247, clustered: false, mean_a: 0.96, mean_b: 0.90, delta: -0.06, ci95: [-0.09, -0.03] as [number, number], p_sign_flip: 0.0001, p_sign_flip_holm: 0.0003 };
+    const mk = (id: 'arm2_vs_arm1' | 'arm2_vs_arm4' | 'arm3_vs_arm2' | 'arm3_vs_arm1' | 'arm4_vs_arm1' | 'aa_arm1_vs_arm1_replicate', ndcg = nullCont) => ({
+      id,
+      label: id,
+      arm_a: 'arm4_legacy_sum_rerank' as const,
+      arm_b: 'arm2_max_rrf_rerank' as const,
+      primary: true,
+      recall_all_at_5: nullBin,
+      recall_all_at_10: nullBin,
+      ndcg_at_10: ndcg,
+      mrr: nullCont,
+    });
+    const baseSuite = {
+      arm2_vs_arm1: mk('arm2_vs_arm1'),
+      arm2_vs_arm4: mk('arm2_vs_arm4'),
+      arm3_vs_arm2: mk('arm3_vs_arm2'),
+      arm3_vs_arm1: mk('arm3_vs_arm1'),
+      arm4_vs_arm1: mk('arm4_vs_arm1'),
+      aa_arm1_vs_arm1_replicate: mk('aa_arm1_vs_arm1_replicate'),
+    };
+    const flip = computeCountedDecisions({
+      contrasts_by_corpus: {
+        'bitter-lesson': { ...baseSuite, arm2_vs_arm4: mk('arm2_vs_arm4', liftCont) },
+        'longmemeval-s': baseSuite,
+      },
+      contrasts_overall: baseSuite,
+    });
+    expect(flip.e1_subquery_fusion_max_rrf.recommendation).toBe('FLIP_DEFAULT_ON');
+
+    const vetoed = computeCountedDecisions({
+      contrasts_by_corpus: {
+        'bitter-lesson': { ...baseSuite, arm2_vs_arm4: mk('arm2_vs_arm4', liftCont) },
+        'longmemeval-s': { ...baseSuite, arm2_vs_arm4: mk('arm2_vs_arm4', lmeRegCont) },
+      },
+      contrasts_overall: baseSuite,
+    });
+    expect(vetoed.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(vetoed.e1_subquery_fusion_max_rrf.rationale).toContain('regression veto triggered on LongMemEval-S');
+    expect(vetoed.e1_subquery_fusion_max_rrf.rationale).not.toContain('did not clear');
+    expect(vetoed.e1_subquery_fusion_max_rrf.rationale).not.toContain('non-inferior');
+    expect(vetoed.e1_subquery_fusion_max_rrf.rationale).not.toContain('8-endpoint');
+  });
 });

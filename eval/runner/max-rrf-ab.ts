@@ -101,8 +101,11 @@ import {
   noModelSpend,
   productIdentity,
   RECEIPT_SCHEMA_VERSION,
+  sourceTreeIdentity,
   writeReceipt,
+  type ProductIdentity,
   type Receipt,
+  type SourceTreeIdentity,
 } from './receipt.ts';
 import {
   clusteredPairedDelta,
@@ -147,6 +150,39 @@ export const DEFAULT_FULL_OUTPUT_DIR = join(process.cwd(), 'eval/reports/max-rrf
 export const DEFAULT_EMBED_CACHE_DIR = join(process.cwd(), 'eval/reports/max-rrf-ab-embed-cache');
 
 export const LME_TARGET_STRATA = ['multi-session', 'temporal-reasoning'] as const;
+
+export const REGISTERED_LME_STRATUM_COUNTS: Readonly<Record<(typeof LME_TARGET_STRATA)[number], number>> = Object.freeze({
+  'multi-session': 121,
+  'temporal-reasoning': 127,
+});
+export const REGISTERED_LME_SCORED_TOTAL = 248;
+export const REGISTERED_LME_DATASET_SHA256 = 'd6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442';
+export const REGISTERED_BLM_WORLD_COUNT = 24;
+export const REGISTERED_BLM_SCORED_TOTAL = 816;
+export const REGISTERED_BLM_DATASET_SHA256 = 'bd6124473979de907ac72257c399d144b28bc22f3780d8503d8bd72bcb0c77dc';
+
+export function isRegisteredFullConfirmationManifest(input: {
+  mode: 'keyless' | 'stage0-smoke' | 'full';
+  lmePerStratum: number | null;
+  corporaIncluded: readonly string[];
+  byCorpusCounts: Readonly<Record<string, number>>;
+  byStratumCounts: Readonly<Record<string, number>>;
+  blmClusters: number;
+  datasetDigests: Readonly<Record<string, string>>;
+}): { hasFullLme: boolean; hasFullBlm: boolean; isComplete: boolean } {
+  const hasFullLme =
+    input.corporaIncluded.includes('longmemeval-s')
+    && input.lmePerStratum === null
+    && (input.byCorpusCounts['longmemeval-s'] ?? 0) === REGISTERED_LME_SCORED_TOTAL
+    && LME_TARGET_STRATA.every(s => (input.byStratumCounts[s] ?? 0) === REGISTERED_LME_STRATUM_COUNTS[s])
+    && input.datasetDigests['longmemeval-s'] === REGISTERED_LME_DATASET_SHA256;
+  const hasFullBlm =
+    input.corporaIncluded.includes('bitter-lesson')
+    && input.blmClusters === REGISTERED_BLM_WORLD_COUNT
+    && (input.byCorpusCounts['bitter-lesson'] ?? 0) === REGISTERED_BLM_SCORED_TOTAL
+    && input.datasetDigests['bitter-lesson'] === REGISTERED_BLM_DATASET_SHA256;
+  return { hasFullLme, hasFullBlm, isComplete: input.mode === 'full' && hasFullLme && hasFullBlm };
+}
 
 export const ARM_IDS = [
   'arm1_shipped_baseline',
@@ -3205,56 +3241,67 @@ export function computeCountedDecisions(input: {
   const blm = input.contrasts_by_corpus['bitter-lesson'];
   const lme = input.contrasts_by_corpus['longmemeval-s'];
 
-  const pOf = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean): number => {
+  const rawPOf = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean): number => {
     if (isBin) {
       const b = c as BinaryPairedContrast;
-      return b.primary_p_holm ?? b.primary_p ?? (b.clustered ? b.p_sign_flip : b.mcnemar.p_two_sided);
+      return b.primary_p ?? (b.clustered ? b.p_sign_flip : b.mcnemar.p_two_sided);
     }
-    const cont = c as ContinuousPairedContrast;
-    return cont.p_sign_flip_holm ?? cont.p_sign_flip;
+    return (c as ContinuousPairedContrast).p_sign_flip;
   };
-  const sigPos = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean) => c.delta > 0 && pOf(c, isBin) < 0.05;
-  const sigNeg = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean) => c.delta < 0 && pOf(c, isBin) < 0.05;
-  const anySigPos = (s: FullContrastSummary | undefined) => Boolean(
-    s && (sigPos(s.recall_all_at_5, true) || sigPos(s.recall_all_at_10, true) || sigPos(s.ndcg_at_10, false) || sigPos(s.mrr, false)),
-  );
-  const anySigNeg = (s: FullContrastSummary | undefined) => Boolean(
-    s && (sigNeg(s.recall_all_at_5, true) || sigNeg(s.recall_all_at_10, true) || sigNeg(s.ndcg_at_10, false) || sigNeg(s.mrr, false)),
-  );
+
+
+  // Explicit single-step 4-endpoint Holm family on raw paired p-values [recall_all@5, recall_all@10,
+  // nDCG@10, MRR] for a single contrast (never double-applying Holm on top of per-contrast Holm).
+  const eval4EndpointFamily = (s: FullContrastSummary | undefined) => {
+    if (!s) return null;
+    const rawEntries = [
+      { key: 'recall_all_at_5' as const, delta: s.recall_all_at_5.delta, p_raw: rawPOf(s.recall_all_at_5, true) },
+      { key: 'recall_all_at_10' as const, delta: s.recall_all_at_10.delta, p_raw: rawPOf(s.recall_all_at_10, true) },
+      { key: 'ndcg_at_10' as const, delta: s.ndcg_at_10.delta, p_raw: rawPOf(s.ndcg_at_10, false) },
+      { key: 'mrr' as const, delta: s.mrr.delta, p_raw: rawPOf(s.mrr, false) },
+    ];
+    const adj = holmAdjusted(rawEntries.map(e => e.p_raw));
+    const items = rawEntries.map((e, i) => ({ ...e, p_holm_4: adj[i]! }));
+    return {
+      items,
+      byKey: {
+        recall_all_at_5: items[0]!.p_holm_4,
+        recall_all_at_10: items[1]!.p_holm_4,
+        ndcg_at_10: items[2]!.p_holm_4,
+        mrr: items[3]!.p_holm_4,
+      },
+      anySigPos: items.some(e => e.delta > 0 && e.p_holm_4 < 0.05),
+      anySigNeg: items.some(e => e.delta < 0 && e.p_holm_4 < 0.05),
+      anyNominalPos: items.some(e => e.delta > 0 && e.p_raw < 0.05),
+    };
+  };
 
   const blm2v4 = blm?.arm2_vs_arm4;
   const blm2v1 = blm?.arm2_vs_arm1;
   const lme2v4 = lme?.arm2_vs_arm4;
   const lme2v1 = lme?.arm2_vs_arm1;
 
-  // Family-wide Holm correction across the 4 retrieval metrics on the designated primary lift corpus
-  // (Bitter Lesson) so E1 never flips on an uncorrected secondary-corpus endpoint (LongMemEval-S sits
-  // near baseline ceiling and serves strictly as non-inferiority + descriptive check).
-  const familySigPos = (s: FullContrastSummary | undefined): boolean => {
-    if (!s) return false;
-    const entries: Array<{ delta: number; p: number }> = [
-      { delta: s.recall_all_at_5.delta, p: pOf(s.recall_all_at_5, true) },
-      { delta: s.recall_all_at_10.delta, p: pOf(s.recall_all_at_10, true) },
-      { delta: s.ndcg_at_10.delta, p: pOf(s.ndcg_at_10, false) },
-      { delta: s.mrr.delta, p: pOf(s.mrr, false) },
-    ];
-    const adj = holmAdjusted(entries.map(e => e.p));
-    return entries.some((e, i) => e.delta > 0 && adj[i]! < 0.05);
-  };
+  const blm2v4Fam = eval4EndpointFamily(blm2v4);
+  const blm2v1Fam = eval4EndpointFamily(blm2v1);
+  const lme2v4Fam = eval4EndpointFamily(lme2v4);
+  const lme2v1Fam = eval4EndpointFamily(lme2v1);
 
-  const e1PrimaryLiftBlm = familySigPos(blm2v4);
-  const e1AnyRegressionBlm = anySigNeg(blm2v4) || anySigNeg(blm2v1);
-  const e1AnyRegressionLme = anySigNeg(lme2v4) || anySigNeg(lme2v1);
+  const e1PrimaryLiftBlm = Boolean(blm2v4Fam?.anySigPos);
+  const e1AnyRegressionBlm = Boolean(blm2v4Fam?.anySigNeg || blm2v1Fam?.anySigNeg);
+  const e1AnyRegressionLme = Boolean(lme2v4Fam?.anySigNeg || lme2v1Fam?.anySigNeg);
   const e1FlipOn = e1PrimaryLiftBlm && !e1AnyRegressionBlm && !e1AnyRegressionLme;
-  const expansionHeadroomLift = familySigPos(blm2v1) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+  const expansionBlmLift = Boolean(blm2v1Fam?.anySigPos);
+  const expansionHeadroomLift = expansionBlmLift && !e1AnyRegressionBlm && !e1AnyRegressionLme;
   const expansionRec: 'KEEP_OPT_IN_OFF' | 'FLIP_DEFAULT_ON' = expansionHeadroomLift ? 'FLIP_DEFAULT_ON' : 'KEEP_OPT_IN_OFF';
 
   const blm3v2 = blm?.arm3_vs_arm2;
   const lme3v2 = lme?.arm3_vs_arm2;
-  const f1OffHurtsBlm = anySigNeg(blm3v2);
-  const f1OffHurtsLme = anySigNeg(lme3v2);
-  const f1OffHelpsBlm = anySigPos(blm3v2);
-  const f1OffHelpsLme = anySigPos(lme3v2);
+  const blm3v2Fam = eval4EndpointFamily(blm3v2);
+  const lme3v2Fam = eval4EndpointFamily(lme3v2);
+  const f1OffHurtsBlm = Boolean(blm3v2Fam?.anySigNeg);
+  const f1OffHurtsLme = Boolean(lme3v2Fam?.anySigNeg);
+  const f1OffHelpsBlm = Boolean(blm3v2Fam?.anySigPos);
+  const f1OffHelpsLme = Boolean(lme3v2Fam?.anySigPos);
 
   let f1Rec: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
   if ((f1OffHurtsBlm || f1OffHurtsLme) && !f1OffHelpsBlm && !f1OffHelpsLme) {
@@ -3309,27 +3356,44 @@ export function computeCountedDecisions(input: {
   } : null;
 
   const dfOf = (s: FullContrastSummary) => s.recall_all_at_5.df ?? Math.max(0, s.recall_all_at_5.n_clusters - 1);
-  const fmtBlmE1 = blm2v4
-    ? `Bitter Lesson (df=${dfOf(blm2v4)}) Arm 2 vs Arm 4: recall_all@5 ${fmtPp(blm2v4.recall_all_at_5.delta)} (Holm p=${pOf(blm2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v4.ndcg_at_10.delta)} (Holm p=${pOf(blm2v4.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm2v4.mrr.delta)} (Holm p=${pOf(blm2v4.mrr, false).toFixed(4)})`
+  const fmtBlmE1 = blm2v4 && blm2v4Fam
+    ? `Bitter Lesson (df=${dfOf(blm2v4)}) Arm 2 vs Arm 4: recall_all@5 ${fmtPp(blm2v4.recall_all_at_5.delta)} (4-endpoint Holm p=${blm2v4Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v4.ndcg_at_10.delta)} (4-endpoint Holm p=${blm2v4Fam.byKey.ndcg_at_10.toFixed(4)}), MRR ${fmtSignedDec3(blm2v4.mrr.delta)} (4-endpoint Holm p=${blm2v4Fam.byKey.mrr.toFixed(4)})`
     : 'Bitter Lesson not included';
-  const fmtLmeE1 = lme2v4
-    ? `LongMemEval-S non-inferiority check Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (per-metric Holm p=${pOf(lme2v4.ndcg_at_10, false).toFixed(4)})`
+  const fmtLmeE1 = lme2v4 && lme2v4Fam
+    ? `LongMemEval-S Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (raw p=${rawPOf(lme2v4.recall_all_at_5, true).toFixed(4)}, 4-endpoint Holm p=${lme2v4Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (raw p=${rawPOf(lme2v4.ndcg_at_10, false).toFixed(4)}, 4-endpoint Holm p=${lme2v4Fam.byKey.ndcg_at_10.toFixed(4)})`
     : 'LongMemEval-S not included';
-  const fmtBlm2v1 = blm2v1
-    ? `Bitter Lesson Arm 2 vs Arm 1: recall_all@5 ${fmtPp(blm2v1.recall_all_at_5.delta)} (Holm p=${pOf(blm2v1.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v1.ndcg_at_10.delta)} (Holm p=${pOf(blm2v1.ndcg_at_10, false).toFixed(4)})`
+  const fmtBlm2v1 = blm2v1 && blm2v1Fam
+    ? `Bitter Lesson Arm 2 vs Arm 1: recall_all@5 ${fmtPp(blm2v1.recall_all_at_5.delta)} (4-endpoint Holm p=${blm2v1Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v1.ndcg_at_10.delta)} (4-endpoint Holm p=${blm2v1Fam.byKey.ndcg_at_10.toFixed(4)})`
     : 'Bitter Lesson Arm 2 vs Arm 1 not included';
+  const regressedCorpora: string[] = [];
+  if (e1AnyRegressionBlm) regressedCorpora.push('Bitter Lesson');
+  if (e1AnyRegressionLme) regressedCorpora.push('LongMemEval-S');
+  const fmtLme2v1 = lme2v1 && lme2v1Fam
+    ? `LongMemEval-S Arm 2 vs Arm 1: recall_all@5 ${fmtPp(lme2v1.recall_all_at_5.delta)} (4-endpoint Holm p=${lme2v1Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v1.ndcg_at_10.delta)} (4-endpoint Holm p=${lme2v1Fam.byKey.ndcg_at_10.toFixed(4)})`
+    : 'LongMemEval-S Arm 2 vs Arm 1 not included';
+  const lmeNote = lme2v4
+    ? e1AnyRegressionLme
+      ? `LongMemEval-S regression veto triggered (${lme2v4Fam?.anySigNeg ? fmtLmeE1 : fmtLme2v1})`
+      : `no statistically significant LongMemEval-S regression detected (${fmtLmeE1}${lme2v4Fam?.anyNominalPos ? '; isolated secondary-corpus nominal p<0.05 does not clear an 8-endpoint correction across both corpora' : ''})`
+    : 'LongMemEval-S not included';
   const e1ExpansionNote = expansionRec === 'KEEP_OPT_IN_OFF'
-    ? ` Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (${fmtBlm2v1}).`
-    : ` Expansion + max_rrf also cleared family-wide Holm significance over the no-expansion baseline (${fmtBlm2v1}).`;
+    ? expansionBlmLift && regressedCorpora.length > 0
+      ? ` Keep search.expansion opt-in OFF as well: although Bitter Lesson Arm 2 vs Arm 1 cleared lift (${fmtBlm2v1}), the regression veto triggered on ${regressedCorpora.join(' and ')}.`
+      : ` Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (${fmtBlm2v1}).`
+    : ` Expansion + max_rrf also cleared 4-endpoint Holm significance over the no-expansion baseline (${fmtBlm2v1}).`;
   const e1Rationale = e1FlipOn
-    ? `Flip search.subquery_fusion=max_rrf default ON: the shipped max_rrf configuration (per-sub-query lexical arms + max-RRF + subquery-coverage rerank pooling) clears family-wide Holm significance on the primary Bitter Lesson lift gate without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`
-    : `Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear family-wide Holm significance on the designated primary Bitter Lesson recall-lift gate (${fmtBlmE1}; descriptive non-inferiority on ${fmtLmeE1}, which would not survive 8-endpoint correction across both corpora).${e1ExpansionNote}`;
+    ? `Flip search.subquery_fusion=max_rrf default ON: the shipped max_rrf configuration (per-sub-query lexical arms + max-RRF + subquery-coverage rerank pooling) clears 4-endpoint Holm significance on the primary Bitter Lesson lift gate with no statistically significant regression detected on either corpus (${fmtBlmE1}; ${lmeNote}).${e1ExpansionNote}`
+    : e1PrimaryLiftBlm && regressedCorpora.length > 0
+      ? `Keep search.subquery_fusion=max_rrf opt-in OFF: although the primary Bitter Lesson lift gate cleared 4-endpoint Holm significance (${fmtBlmE1}), the regression veto triggered on ${regressedCorpora.join(' and ')} (${lmeNote}).${e1ExpansionNote}`
+      : !e1PrimaryLiftBlm && regressedCorpora.length > 0
+        ? `Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration missed 4-endpoint Holm significance on the designated primary Bitter Lesson lift gate (${fmtBlmE1}) and triggered a regression veto on ${regressedCorpora.join(' and ')} (${lmeNote}).${e1ExpansionNote}`
+        : `Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear 4-endpoint Holm significance on the designated primary Bitter Lesson recall-lift gate (${fmtBlmE1}; ${lmeNote}).${e1ExpansionNote}`;
 
-  const fmtBlmF1 = blm3v2
-    ? `Bitter Lesson (df=${dfOf(blm3v2)}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (Holm p=${pOf(blm3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (Holm p=${pOf(blm3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (Holm p=${pOf(blm3v2.mrr, false).toFixed(4)})`
+  const fmtBlmF1 = blm3v2 && blm3v2Fam
+    ? `Bitter Lesson (df=${dfOf(blm3v2)}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (4-endpoint Holm p=${blm3v2Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (4-endpoint Holm p=${blm3v2Fam.byKey.ndcg_at_10.toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (4-endpoint Holm p=${blm3v2Fam.byKey.mrr.toFixed(4)})`
     : 'Bitter Lesson not included';
-  const fmtLmeF1 = lme3v2
-    ? `LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(lme3v2.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme3v2.ndcg_at_10.delta)} (Holm p=${pOf(lme3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(lme3v2.mrr.delta)} (Holm p=${pOf(lme3v2.mrr, false).toFixed(4)})`
+  const fmtLmeF1 = lme3v2 && lme3v2Fam
+    ? `LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(lme3v2.recall_all_at_5.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme3v2.ndcg_at_10.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.ndcg_at_10.toFixed(4)}), MRR ${fmtSignedDec3(lme3v2.mrr.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.mrr.toFixed(4)})`
     : 'LongMemEval-S not included';
   const f1Rationale = f1Rec === 'CONFIRM_KEEP_DEFAULT_ON'
     ? `Confirm keep voyage:rerank-3-lite default ON (refutes EverOS anti-reranker claim): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (${fmtBlmF1}; ${fmtLmeF1}).`
@@ -3391,18 +3455,23 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
   const act = report.invariants.activation;
   const code = (s: string) => '`' + s + '`';
 
+  const isPublishableFull = report.mode === 'full' && report.publishable === true && Boolean(report.counted_decisions);
   const titleSuffix =
     report.mode === 'stage0-smoke'
       ? 'Uncounted Stage-0 Smoke Calibration (ossgb-1206 #4)'
       : report.mode === 'keyless'
         ? 'Keyless Synthetic CI Gate Run (ossgb-1206 #4)'
-        : 'Full Paired Confirmation Run (ossgb-1206 #4)';
+        : isPublishableFull
+          ? 'Full Paired Confirmation Run (ossgb-1206 #4)'
+          : 'Non-Publishable Full-Mode Diagnostic Run (ossgb-1206 #4)';
   const bannerLine =
     report.mode === 'stage0-smoke'
       ? '> **Uncounted Stage-0 smoke / pilot calibration (R112 / R139).** This run verifies fail-closed reranker integrity, `knobsHash` cache isolation, frozen query-expansion replay parity, A/A noise floor, treatment activation, and per-corpus baseline headroom ahead of full confirmation (121 `multi-session` + 127 `temporal-reasoning` + 24 Bitter Lesson worlds). It is not a published headline product claim (`publishable: false`).'
       : report.mode === 'keyless'
         ? '> **Keyless synthetic CI plumbing run (R152).** Synthetic hash embeddings and a lexical reranker prove harness invariants, fail-closed aborts, and exact A/A determinism only; this is not live retrieval evidence (`publishable: false`).'
-        : '> **Full paired confirmation run.** Deterministic retrieval evaluation across all four paired arms using frozen query expansions.';
+        : isPublishableFull
+          ? '> **Full paired confirmation run.** Deterministic retrieval evaluation across all four paired arms using frozen query expansions.'
+          : `> **Non-publishable diagnostic run (${code('publishable: false')}).** ${report.r112_notice} Counted product recommendations are omitted.`;
   const integrityAllPass = report.gates.failed_integrity_gates.length === 0;
   const rerankScopeLabel = report.mode === 'keyless' ? 'synthetic reranker-ON arms' : 'live reranker-ON arms';
   const integrityHeadline = integrityAllPass
@@ -3427,12 +3496,12 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
       ? '## Overall 4-Arm Retrieval Summary (Uncounted Stage-0 Smoke)'
       : report.mode === 'keyless'
         ? '## Overall 4-Arm Retrieval Summary (Keyless Synthetic CI)'
-        : '## Overall 4-Arm Retrieval Summary';
-  const decisions = report.mode === 'full'
-    ? (report.counted_decisions ?? computeCountedDecisions(report))
-    : undefined;
+        : isPublishableFull
+          ? '## Overall 4-Arm Retrieval Summary'
+          : '## Overall 4-Arm Retrieval Summary (Non-Publishable Diagnostic)';
+  const decisions = isPublishableFull ? report.counted_decisions : undefined;
 
-  const takeawayLines: string[] = report.mode === 'full' && decisions
+  const takeawayLines: string[] = isPublishableFull && decisions
     ? [
         `- **E1 (${code('search.subquery_fusion=max_rrf')}): ${code(decisions.e1_subquery_fusion_max_rrf.recommendation)}.** ${decisions.e1_subquery_fusion_max_rrf.rationale}`,
         `- **F1 (EverOS anti-reranker check — ${code(report.models.reranker)}): ${code(decisions.f1_everos_anti_reranker.recommendation)}.** ${decisions.f1_everos_anti_reranker.rationale}`,
@@ -3797,20 +3866,39 @@ export interface MaxRrfAbCliOptions {
   checkpointDir: string | null;
   maxNewUnits: number | null;
   assembleFromCheckpoint: boolean;
+  collectionReceiptPath: string | null;
+}
+
+export interface FullBudgetRunSummary {
+  summary: RunSummary;
+  startedAt: string | null;
+  finishedAt: string | null;
+  openReservations: number;
+  reconciledRerankRequests: number;
+  reconciledExpansionRequests: number;
 }
 
 export function summarizeFullBudgetRun(
   ledgerPath: string,
   runId: string,
   fallback?: RunSummary | null,
-): { summary: RunSummary; startedAt: string | null } {
+): FullBudgetRunSummary {
   const db = new Database(ledgerPath, { readonly: true });
   try {
     const runRow = db
-      .query('SELECT run_id, budget_usd, started_at FROM runs WHERE run_id = ?')
-      .get(runId) as { run_id: string; budget_usd: number; started_at: string | null } | null;
+      .query('SELECT run_id, budget_usd, started_at, finished_at FROM runs WHERE run_id = ?')
+      .get(runId) as { run_id: string; budget_usd: number; started_at: string | null; finished_at: string | null } | null;
     if (!runRow) {
-      if (fallback) return { summary: fallback, startedAt: null };
+      if (fallback) {
+        return {
+          summary: fallback,
+          startedAt: null,
+          finishedAt: null,
+          openReservations: 0,
+          reconciledRerankRequests: 0,
+          reconciledExpansionRequests: 0,
+        };
+      }
       throw new Error(`budget run ${runId} not found in ${ledgerPath}`);
     }
     const agg = db
@@ -3818,12 +3906,19 @@ export function summarizeFullBudgetRun(
         COALESCE(SUM(reserved_usd), 0) AS reserved_usd,
         COALESCE(SUM(COALESCE(actual_usd, reserved_usd)), 0) AS actual_usd,
         COALESCE(SUM(CASE WHEN status = 'reconciled' THEN 0 ELSE 1 END), 0) AS charged_reservations,
+        COALESCE(SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END), 0) AS open_reservations,
+        COALESCE(SUM(CASE WHEN status = 'reconciled' AND description LIKE '%rerank%' THEN 1 ELSE 0 END), 0) AS reconciled_rerank_requests,
+        COALESCE(SUM(CASE WHEN status = 'reconciled' AND description LIKE '%chat%' THEN 1 ELSE 0 END), 0) AS reconciled_expansion_requests,
         COUNT(*) AS requests,
         COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
         COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
         COALESCE(SUM(MAX(0, COALESCE(actual_usd, reserved_usd) - reserved_usd)), 0) AS overshoot_usd
       FROM entries WHERE run_id = ?`)
-      .get(runId) as Omit<RunSummary, 'run_id' | 'budget_usd' | 'ledger_path' | 'program_cap_usd' | 'event_loop_lag_ms'>;
+      .get(runId) as Omit<RunSummary, 'run_id' | 'budget_usd' | 'ledger_path' | 'program_cap_usd' | 'event_loop_lag_ms'> & {
+        open_reservations: number;
+        reconciled_rerank_requests: number;
+        reconciled_expansion_requests: number;
+      };
     let programCapUsd = fallback?.program_cap_usd ?? 500;
     try {
       const capRow = db
@@ -3853,10 +3948,110 @@ export function summarizeFullBudgetRun(
         ...(lag ? {} : { event_loop_lag_unavailable: fallback?.event_loop_lag_unavailable ?? 'assembled across full multi-batch ledger run' }),
       },
       startedAt: runRow.started_at ?? null,
+      finishedAt: runRow.finished_at ?? null,
+      openReservations: agg.open_reservations,
+      reconciledRerankRequests: agg.reconciled_rerank_requests,
+      reconciledExpansionRequests: agg.reconciled_expansion_requests,
     };
   } finally {
     db.close();
   }
+}
+
+export function assertLedgerCoversAssembledRun(
+  full: FullBudgetRunSummary,
+  expected: { rerankerCallsSucceeded: number; runId: string; ledgerPath: string },
+): void {
+  if (full.summary.requests <= 0) {
+    throw new PaidArmRefusal(`--assemble-from-checkpoint budget run ${expected.runId} has 0 recorded requests in ${expected.ledgerPath}`);
+  }
+  if (!full.finishedAt) {
+    throw new PaidArmRefusal(
+      `--assemble-from-checkpoint refused: budget run ${expected.runId} in ${expected.ledgerPath} is not closed (finished_at is null); close the run before assembling a receipt`,
+    );
+  }
+  if (full.openReservations > 0) {
+    throw new PaidArmRefusal(
+      `--assemble-from-checkpoint refused: budget run ${expected.runId} has ${full.openReservations} unsettled reservation(s) in ${expected.ledgerPath}`,
+    );
+  }
+  if (expected.rerankerCallsSucceeded > 0 && full.reconciledRerankRequests < expected.rerankerCallsSucceeded) {
+    throw new PaidArmRefusal(
+      `--assemble-from-checkpoint refused: budget run ${expected.runId} records only ${full.reconciledRerankRequests} reconciled rerank request(s) for ${expected.rerankerCallsSucceeded} checkpointed reranks (stale or partial ledger snapshot)`,
+    );
+  }
+}
+
+export interface VerifiedCollectionProvenance {
+  sourceTree: SourceTreeIdentity;
+  product: ProductIdentity;
+  finishedAt: string | null;
+}
+
+export function verifyCollectionReceiptForAssembly(
+  collectionReceiptPath: string,
+  expected: {
+    productDeclaredSha: string | null;
+    expansionsSha256: string;
+    datasetDigestsSha256: string;
+    nScored: number;
+    rerankerCallsSucceeded: number;
+    rowsUncompressedSha256?: string;
+  },
+): VerifiedCollectionProvenance {
+  const resolved = resolve(collectionReceiptPath);
+  if (!existsSync(resolved)) {
+    throw new PaidArmRefusal(`--collection-receipt not found at ${resolved}`);
+  }
+  const parsed = JSON.parse(readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+  const exec = parsed.execution as { source_tree?: SourceTreeIdentity; product?: ProductIdentity } | undefined;
+  const st = exec?.source_tree;
+  const prod = exec?.product;
+  if (!st || typeof st.sha256 !== 'string' || !st.sha256 || typeof st.git_head !== 'string' || !st.git_head || typeof st.dirty !== 'boolean') {
+    throw new PaidArmRefusal(`--collection-receipt ${resolved} is missing valid execution.source_tree provenance`);
+  }
+  if (!prod || typeof prod.declared_sha !== 'string') {
+    throw new PaidArmRefusal(`--collection-receipt ${resolved} is missing valid execution.product provenance`);
+  }
+  if (expected.productDeclaredSha && prod.declared_sha !== expected.productDeclaredSha) {
+    throw new PaidArmRefusal(
+      `--collection-receipt product declared_sha mismatch: receipt has ${prod.declared_sha}, current pin has ${expected.productDeclaredSha}`,
+    );
+  }
+  const hashes = (parsed.hashes ?? {}) as Record<string, unknown>;
+  if (hashes.expansions_sha256 !== expected.expansionsSha256) {
+    throw new PaidArmRefusal(
+      `--collection-receipt expansions_sha256 mismatch: receipt has ${String(hashes.expansions_sha256)}, checkpoints use ${expected.expansionsSha256}`,
+    );
+  }
+  if (hashes.dataset_digests_sha256 !== expected.datasetDigestsSha256) {
+    throw new PaidArmRefusal(
+      `--collection-receipt dataset_digests_sha256 mismatch: receipt has ${String(hashes.dataset_digests_sha256)}, bundle has ${expected.datasetDigestsSha256}`,
+    );
+  }
+  if (parsed.n_scored !== expected.nScored) {
+    throw new PaidArmRefusal(`--collection-receipt n_scored mismatch: receipt has ${String(parsed.n_scored)}, bundle has ${expected.nScored}`);
+  }
+  const data = (parsed.data ?? {}) as Record<string, unknown>;
+  if (data.reranker_calls_succeeded !== expected.rerankerCallsSucceeded) {
+    throw new PaidArmRefusal(
+      `--collection-receipt reranker_calls_succeeded mismatch: receipt has ${String(data.reranker_calls_succeeded)}, checkpoints have ${expected.rerankerCallsSucceeded}`,
+    );
+  }
+  if (
+    typeof hashes.rows_archive_uncompressed_sha256 === 'string'
+    && expected.rowsUncompressedSha256
+    && hashes.rows_archive_uncompressed_sha256 !== expected.rowsUncompressedSha256
+  ) {
+    throw new PaidArmRefusal(
+      `--collection-receipt rows_archive_uncompressed_sha256 mismatch: receipt has ${hashes.rows_archive_uncompressed_sha256}, assembled rows have ${expected.rowsUncompressedSha256}`,
+    );
+  }
+  return {
+    sourceTree: st,
+    product: prod,
+    finishedAt: typeof parsed.finished_at === 'string' ? parsed.finished_at : null,
+  };
 }
 
 function readFlag(argv: readonly string[], name: string): string | null {
@@ -3958,11 +4153,15 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     throw new Error('--max-new-units requires --checkpoint-dir <path>');
   }
   const assembleFromCheckpoint = argv.includes('--assemble-from-checkpoint');
+  const collectionReceiptPath = readFlag(argv, '--collection-receipt');
   if (assembleFromCheckpoint && checkpointDir === null) {
     throw new Error('--assemble-from-checkpoint requires --checkpoint-dir <path>');
   }
   if (assembleFromCheckpoint && mode === 'keyless') {
     throw new Error('--assemble-from-checkpoint requires --mode full or --mode stage0-smoke');
+  }
+  if (collectionReceiptPath !== null && !assembleFromCheckpoint) {
+    throw new Error('--collection-receipt is only valid with --assemble-from-checkpoint');
   }
 
   return {
@@ -3985,6 +4184,7 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     checkpointDir,
     maxNewUnits,
     assembleFromCheckpoint,
+    collectionReceiptPath,
   };
 }
 
@@ -4055,10 +4255,17 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       if (!existsSync(resolvedLedger)) {
         throw new PaidArmRefusal(`--assemble-from-checkpoint ledger not found at ${resolvedLedger}`);
       }
-      const precheck = summarizeFullBudgetRun(resolvedLedger, explicitRunId, null);
-      if (precheck.summary.requests <= 0) {
-        throw new PaidArmRefusal(`--assemble-from-checkpoint budget run ${explicitRunId} has 0 recorded requests in ${resolvedLedger}`);
+      if (!opts.collectionReceiptPath) {
+        throw new PaidArmRefusal(
+          '--assemble-from-checkpoint requires --collection-receipt <path> to preserve collection execution provenance separately from reanalysis provenance',
+        );
       }
+      const resolvedCollectionReceipt = resolve(opts.collectionReceiptPath);
+      if (!existsSync(resolvedCollectionReceipt)) {
+        throw new PaidArmRefusal(`--collection-receipt not found at ${resolvedCollectionReceipt}`);
+      }
+      const precheck = summarizeFullBudgetRun(resolvedLedger, explicitRunId, null);
+      assertLedgerCoversAssembledRun(precheck, { rerankerCallsSucceeded: 0, runId: explicitRunId, ledgerPath: resolvedLedger });
       assembleLedgerPath = resolvedLedger;
       assembleRunId = explicitRunId;
       lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, run_id: explicitRunId });
@@ -4406,12 +4613,16 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const isStage0 = opts.mode === 'stage0-smoke';
     const isFull = opts.mode === 'full';
     const blmClusters = byCorpusContrasts['bitter-lesson']?.arm2_vs_arm1.recall_all_at_5.n_clusters ?? 0;
-    const hasFullLme =
-      bundle.corpora_included.includes('longmemeval-s')
-      && opts.lmePerStratum === null
-      && LME_TARGET_STRATA.every(s => (byStratumCounts[s] ?? 0) > 0);
-    const hasFullBlm = bundle.corpora_included.includes('bitter-lesson') && blmClusters >= 24;
-    const isCompleteFullConfirmation = isFull && hasFullLme && hasFullBlm;
+    const manifestCheck = isRegisteredFullConfirmationManifest({
+      mode: opts.mode,
+      lmePerStratum: opts.lmePerStratum,
+      corporaIncluded: bundle.corpora_included,
+      byCorpusCounts,
+      byStratumCounts,
+      blmClusters,
+      datasetDigests: bundle.dataset_digests,
+    });
+    const isCompleteFullConfirmation = manifestCheck.isComplete;
     const runPassed = isStage0 ? stage0Go : integrityPassed;
     const countedDecisions = isCompleteFullConfirmation
       ? computeCountedDecisions({ contrasts_by_corpus: byCorpusContrasts, contrasts_overall: contrastsOverall })
@@ -4523,14 +4734,32 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const participantSummary = closePaidOnce(true);
     let paidSummary: RunSummary | null = participantSummary;
     let receiptStartedAt = startedAt;
+    let receiptFinishedAt = finishedAt;
+    let collectionProvenance: VerifiedCollectionProvenance | null = null;
     if (participantSummary) {
       const full = summarizeFullBudgetRun(participantSummary.ledger_path, participantSummary.run_id, participantSummary);
       paidSummary = full.summary;
       if (full.startedAt) receiptStartedAt = full.startedAt;
-    } else if (opts.assembleFromCheckpoint && assembleLedgerPath && assembleRunId) {
+      if (full.finishedAt) receiptFinishedAt = full.finishedAt;
+    } else if (opts.assembleFromCheckpoint && assembleLedgerPath && assembleRunId && opts.collectionReceiptPath) {
       const full = summarizeFullBudgetRun(assembleLedgerPath, assembleRunId, null);
+      assertLedgerCoversAssembledRun(full, {
+        rerankerCallsSucceeded: totalRerankSucceeded,
+        runId: assembleRunId,
+        ledgerPath: assembleLedgerPath,
+      });
+      collectionProvenance = verifyCollectionReceiptForAssembly(opts.collectionReceiptPath, {
+        productDeclaredSha: product.declared_sha ?? null,
+        expansionsSha256: frozenExpansions.expansions_sha256,
+        datasetDigestsSha256: sha256Json(bundle.dataset_digests),
+        nScored: bundle.questions.length,
+        rerankerCallsSucceeded: totalRerankSucceeded,
+        rowsUncompressedSha256: rowsArchive?.uncompressed_sha256,
+      });
       paidSummary = full.summary;
       if (full.startedAt) receiptStartedAt = full.startedAt;
+      if (full.finishedAt) receiptFinishedAt = full.finishedAt;
+      else if (collectionProvenance.finishedAt) receiptFinishedAt = collectionProvenance.finishedAt;
     }
     if (opts.mode !== 'keyless' && !paidSummary) {
       throw new PaidArmRefusal(`${opts.mode} mode cannot emit a receipt without a verified budget-ledger run summary`);
@@ -4544,6 +4773,18 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           },
         }
       : noModelSpend('keyless deterministic hash-embed + lexical reranker; zero provider requests');
+
+    const reanalysisMeta = collectionProvenance
+      ? {
+          assembled_from_checkpoint: true,
+          assembled_at: finishedAt,
+          collection_git_head: collectionProvenance.sourceTree.git_head,
+          collection_source_tree_sha256: collectionProvenance.sourceTree.sha256,
+          collection_finished_at: receiptFinishedAt,
+          analysis_source_tree: sourceTreeIdentity(),
+          note: 'Rows and rerank calls were collected at execution.source_tree (collection_git_head); report, decisions, and archive were re-assembled offline from verified v2 checkpoints and the closed budget ledger at analysis_source_tree.',
+        }
+      : undefined;
 
     const receipt: Receipt = {
       schema_version: RECEIPT_SCHEMA_VERSION,
@@ -4581,7 +4822,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         basis: 'arm2_max_rrf_rerank per-query hybridSearch wall latency',
       },
       started_at: receiptStartedAt,
-      finished_at: finishedAt,
+      finished_at: receiptFinishedAt,
+      ...(collectionProvenance
+        ? { execution: { source_tree: collectionProvenance.sourceTree, product: collectionProvenance.product } }
+        : {}),
       data: {
         mode: opts.mode,
         uncounted_stage0_smoke: isStage0,
@@ -4600,6 +4844,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         arm3_recall_all_at_5: overallSummaries.arm3_max_rrf_no_rerank.recall_all_at_5,
         arm4_recall_all_at_5: overallSummaries.arm4_legacy_sum_rerank.recall_all_at_5,
         report_sha256: reportSha256,
+        ...(reanalysisMeta ? { reanalysis: reanalysisMeta } : {}),
       },
     };
 
