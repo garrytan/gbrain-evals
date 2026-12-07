@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "max-rrf-ab",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 1064,
+  "n_scored": 1064,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": true,
+  "gbrain_version": "0.60.814.0",
+  "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+  "resolved_config": {
+    "mode": "full",
+    "uncounted_stage0_smoke": false,
+    "fetch_limit": 30,
+    "arms": {
+      "arm1_shipped_baseline": {
+        "id": "arm1_shipped_baseline",
+        "label": "Arm 1: Controlled no-expansion baseline (legacy_sum, rerank-3-lite ON; limit=30, top_n_in=30, tokenBudget=0)",
+        "expansion": false,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm2_max_rrf_rerank": {
+        "id": "arm2_max_rrf_rerank",
+        "label": "Arm 2: Expansion + MAX-RRF + rerank-3-lite ON",
+        "expansion": true,
+        "subquery_fusion": "max_rrf",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm3_max_rrf_no_rerank": {
+        "id": "arm3_max_rrf_no_rerank",
+        "label": "Arm 3: Expansion + MAX-RRF + reranker OFF (EverOS anti-reranker test)",
+        "expansion": true,
+        "subquery_fusion": "max_rrf",
+        "rerank": false,
+        "reranker_model": null,
+        "is_aa_replicate": false
+      },
+      "arm4_legacy_sum_rerank": {
+        "id": "arm4_legacy_sum_rerank",
+        "label": "Arm 4: Expansion + legacy_sum + rerank-3-lite ON (expansion control)",
+        "expansion": true,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm1_aa_replicate": {
+        "id": "arm1_aa_replicate",
+        "label": "Arm 1 A/A replicate (R152 determinism / noise floor)",
+        "expansion": false,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": true
+      }
+    },
+    "knobs_hash_cache_on": {
+      "arm1_shipped_baseline": "2668c54d4ffd03ce",
+      "arm2_max_rrf_rerank": "60f4c0b9550f134f",
+      "arm3_max_rrf_no_rerank": "ec47a78072cc99ba",
+      "arm4_legacy_sum_rerank": "85b6582ac05484d4",
+      "arm1_aa_replicate": "2668c54d4ffd03ce"
+    },
+    "knobs_hash_cache_off": {
+      "arm1_shipped_baseline": "dd655b2d038697ab",
+      "arm2_max_rrf_rerank": "ce9795ef84885d10",
+      "arm3_max_rrf_no_rerank": "050c8dc8fd769677",
+      "arm4_legacy_sum_rerank": "3c1485c4d5164552",
+      "arm1_aa_replicate": "dd655b2d038697ab"
+    },
+    "models": {
+      "embedding": "voyage:voyage-4",
+      "embedding_dimensions": 1024,
+      "reranker": "voyage:rerank-3-lite",
+      "expansion_frozen": "gemini:gemini-4-neon",
+      "llm_readers": [],
+      "llm_judges": []
+    }
+  },
+  "hashes": {
+    "report_sha256": "ef5698fd64bd0d4271ceaf18c31d4742772f5ff1ad17c3172755bd230ecf29e6",
+    "expansions_sha256": "acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0",
+    "dataset_digests_sha256": "538734d7e1ff68464137186b7aa5c11ae10e1c815509ba5b7d23dead8d3ebaef",
+    "raw_receipt_sha256": "ce94afab7dbcc34b099530d60787619b7e8747370cc99b79aa98481f9e6ee0d6"
+  },
+  "delivered_tokens": {
+    "tokens": 97475202,
+    "basis": "budget ledger total tokens (input + output) across embeddings, rerank-3-lite, and frozen expansions"
+  },
+  "latency_ms": {
+    "p50": 718,
+    "p95": 892.85,
+    "n": 1064,
+    "basis": "arm2_max_rrf_rerank per-query hybridSearch wall latency"
+  },
+  "started_at": "2026-12-07T07:57:49.141Z",
+  "finished_at": "2026-12-07T12:32:51.512Z",
+  "data": {
+    "mode": "full",
+    "uncounted_stage0_smoke": false,
+    "stage0_verdict": "GO_WITH_HEADROOM_NOTE",
+    "r152_selftest_passed": true,
+    "r152_selftest_faults_caught": 4,
+    "reranker_calls_succeeded": 4256,
+    "reranker_fallbacks_observed": 0,
+    "knobs_hash_isolation_verified": true,
+    "frozen_expansion_parity_verified": true,
+    "aa_noise_floor_zero": false,
+    "aa_abs_delta_recall_all_at_5": 0.00094,
+    "activation_top10_rate": 1,
+    "arm1_recall_all_at_5": 0.62782,
+    "arm2_recall_all_at_5": 0.628759,
+    "arm3_recall_all_at_5": 0.558271,
+    "arm4_recall_all_at_5": 0.620301,
+    "report_sha256": "ef5698fd64bd0d4271ceaf18c31d4742772f5ff1ad17c3172755bd230ecf29e6"
+  },
+  "accounting": {
+    "planned": 1064,
+    "attempted": 1064,
+    "scored": 1064,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "execution": {
+    "source_tree": {
+      "sha256": "6ee9e1be98e9d5552626a70847b203ffdee6c95cf966359ae65ef0d151641116",
+      "scheme": "git-index-blob-v1",
+      "files": 18428,
+      "git_head": "30c741b22e724e8826a51a275d8a1582b37de1d0",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "declared_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "version": "0.60.814.0",
+      "package_sha256": "29d1d4fd40c0913c3a6e3ff96f870cd11ea5840821c8422a4de04ede952c42e2",
+      "loaded_git_head": null
+    }
+  },
+  "usage_tokens": {
+    "input_tokens": 97043137,
+    "output_tokens": 432065
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}

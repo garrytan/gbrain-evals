@@ -1010,6 +1010,65 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(full.startedAt).toBeTruthy();
   });
 
+  test('committed Phase 2 counted artifacts pass SHA-256 provenance, raw-row recount parity, and R79 public hygiene', () => {
+    const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
+    const reportRaw = readFileSync(join(dir, 'report.json'), 'utf8');
+    const pubRaw = readFileSync(join(dir, 'receipt-public.json'), 'utf8');
+    const handoffRaw = readFileSync(join(dir, 'counted-handoff.json'), 'utf8');
+    const summaryRaw = readFileSync(join(dir, 'summary.md'), 'utf8');
+
+    const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+    const reportSha = sha(reportRaw);
+    const pubSha = sha(pubRaw);
+
+    const report = JSON.parse(reportRaw);
+    const pub = JSON.parse(pubRaw);
+    const handoff = JSON.parse(handoffRaw);
+
+    expect(report.mode).toBe('full');
+    expect(report.uncounted_stage0_smoke).toBe(false);
+    expect(report.publishable).toBe(true);
+    expect(report.gbrain_version).toBe('0.60.814.0');
+    expect(report.counts.total_scored_questions).toBe(1064);
+    expect(report.counts.by_corpus['longmemeval-s']).toBe(248);
+    expect(report.counts.by_corpus['bitter-lesson']).toBe(816);
+    expect(report.rows).toHaveLength(5320);
+
+    expect(report.invariants.r152_selftest.passed).toBe(true);
+    expect(report.invariants.reranker_calls_succeeded).toBe(4256);
+    expect(report.invariants.reranker_fallbacks_observed).toBe(0);
+    expect(report.invariants.knobs_hash_isolation.unique_primary_arm_hashes).toBe(4);
+    expect(report.invariants.frozen_expansion_parity.verified).toBe(true);
+
+    expect(pub.hashes.report_sha256).toBe(reportSha);
+    expect(handoff.report_sha256).toBe(reportSha);
+    expect(handoff.public_receipt_sha256).toBe(pubSha);
+    expect(handoff.raw_receipt_sha256).toBe(pub.hashes.raw_receipt_sha256);
+    expect(summaryRaw).toContain(reportSha);
+    expect(summaryRaw).toContain("gbrain is Garry Tan's own project.");
+
+    expect(pub.cost).toBeUndefined();
+    expect(pub.usage_tokens.input_tokens).toBe(97043137);
+    expect(pub.usage_tokens.output_tokens).toBe(432065);
+    expect(pub.delivered_tokens.tokens).toBe(97475202);
+    expect(pub.execution.source_tree.dirty).toBe(false);
+
+    expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('FLIP_DEFAULT_ON');
+    expect(handoff.decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(handoff.decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+
+    // Verify zero R79 dollar/cap/local-ledger leaks across all 4 public files
+    const r79 = /\$\d|\busd\b|program_cap|window_cap|ledger\.sqlite|\/home\/user\//i;
+    for (const [name, content] of [
+      ['report.json', reportRaw],
+      ['receipt-public.json', pubRaw],
+      ['counted-handoff.json', handoffRaw],
+      ['summary.md', summaryRaw],
+    ] as const) {
+      expect(content.match(r79), `R79 violation in ${name}`).toBeNull();
+    }
+  });
+
   test('Astra #3 (missing-flag-value-expansions): --expansions (and other value flags) without a value fail closed instead of falling back to live Gemini', async () => {
     expect(() => parseCliArgs(['--mode', 'full', '--expansions'])).toThrow(/--expansions requires a value/);
     expect(() => parseCliArgs(['--mode', 'full', '--expansions', '--output', '/tmp/max-rrf-x'])).toThrow(/--expansions requires a value/);

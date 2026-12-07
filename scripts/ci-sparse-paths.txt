@@ -612,3 +612,6 @@ docs/benchmarks/2026-12-07-fixed-card-synthesize/verdict.json
 docs/benchmarks/2026-12-07-max-rrf-ab-stage0/receipt-public.json
 docs/benchmarks/2026-12-07-max-rrf-ab-stage0/report.json
 docs/benchmarks/2026-12-07-max-rrf-ab-stage0/stage0-handoff.json
+docs/benchmarks/2026-12-07-max-rrf-ab/counted-handoff.json
+docs/benchmarks/2026-12-07-max-rrf-ab/receipt-public.json
+docs/benchmarks/2026-12-07-max-rrf-ab/report.json
