@@ -1011,6 +1011,58 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(full.startedAt).toBeTruthy();
   });
 
+  test('E1 does not flip on a lone secondary-corpus endpoint (LME nDCG@10 p=0.037) when Bitter Lesson lift gate is null', () => {
+    const nullBin = {
+      n_pairs: 816,
+      n_clusters: 24,
+      df: 23,
+      clustered: true,
+      primary_p_method: 'cluster_sign_flip' as const,
+      mcnemar_valid_for_inference: false,
+      mean_a: 0.52,
+      mean_b: 0.53,
+      delta: 0.006,
+      ci95: [0, 0.013] as [number, number],
+      p_sign_flip: 0.18,
+      p_sign_flip_holm: 0.36,
+      primary_p: 0.18,
+      primary_p_holm: 0.36,
+      mcnemar: { wins: 9, losses: 4, ties_both_1: 400, ties_both_0: 403, n_discordant: 13, p_two_sided: 0.27 },
+    };
+    const nullCont = { n_pairs: 816, n_clusters: 24, df: 23, clustered: true, mean_a: 0.65, mean_b: 0.653, delta: 0.003, ci95: [-0.003, 0.009] as [number, number], p_sign_flip: 0.35, p_sign_flip_holm: 0.70 };
+    const sigLmeCont = { n_pairs: 248, n_clusters: 248, df: 247, clustered: false, mean_a: 0.959, mean_b: 0.965, delta: 0.006, ci95: [0.0003, 0.0112] as [number, number], p_sign_flip: 0.0371, p_sign_flip_holm: 0.0371 };
+    const mk = (id: 'arm2_vs_arm1' | 'arm2_vs_arm4' | 'arm3_vs_arm2' | 'arm3_vs_arm1' | 'arm4_vs_arm1' | 'aa_arm1_vs_arm1_replicate', ndcg = nullCont) => ({
+      id,
+      label: id,
+      arm_a: 'arm4_legacy_sum_rerank' as const,
+      arm_b: 'arm2_max_rrf_rerank' as const,
+      primary: true,
+      recall_all_at_5: nullBin,
+      recall_all_at_10: nullBin,
+      ndcg_at_10: ndcg,
+      mrr: nullCont,
+    });
+    const blmSuite = {
+      arm2_vs_arm1: mk('arm2_vs_arm1'),
+      arm2_vs_arm4: mk('arm2_vs_arm4'),
+      arm3_vs_arm2: mk('arm3_vs_arm2'),
+      arm3_vs_arm1: mk('arm3_vs_arm1'),
+      arm4_vs_arm1: mk('arm4_vs_arm1'),
+      aa_arm1_vs_arm1_replicate: mk('aa_arm1_vs_arm1_replicate'),
+    };
+    const lmeSuite = {
+      ...blmSuite,
+      arm2_vs_arm4: mk('arm2_vs_arm4', sigLmeCont),
+    };
+    const d = computeCountedDecisions({
+      contrasts_by_corpus: { 'bitter-lesson': blmSuite, 'longmemeval-s': lmeSuite },
+      contrasts_overall: blmSuite,
+    });
+    expect(d.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(d.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(d.e1_subquery_fusion_max_rrf.rationale).not.toContain('zero extra API cost/latency');
+  });
+
   test('committed Phase 2 counted artifacts pass SHA-256 provenance, raw-row recount parity, and R79 public hygiene', () => {
     const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
     const reportRaw = readFileSync(join(dir, 'report.json'), 'utf8');
@@ -1067,7 +1119,7 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(pub.delivered_tokens.tokens).toBe(97475202);
     expect(pub.execution.source_tree.dirty).toBe(false);
 
-    expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('FLIP_DEFAULT_ON');
+    expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(handoff.decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
 
@@ -1184,9 +1236,32 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       const stripLatency = (rows: Record<ExecutionArmId, PerQuestionArmRow[]>) => Object.fromEntries(Object.entries(rows).map(([k, rs]) => [k, rs.map(({ latency_ms: _l, ...rest }) => rest)]));
       expect(stripLatency(part2.rowsByArm)).toEqual(stripLatency(first.rowsByArm));
 
-      // Verify --assemble-from-checkpoint CLI guardrails and requireAllCached fail-closed behavior
+      // Verify checkpoint provenance rejects mismatched gbrain_pin or budget_run_id
+      await expect(
+        runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+          keyless: true,
+          keylessRerankerFn: fakeReranker,
+          fetchLimit: DEFAULT_FETCH_LIMIT,
+          checkpointDir: ckpt2,
+          requireAllCached: true,
+          provenance: {
+            gbrain_version: '0.0.0-mismatched',
+            gbrain_pin: 'github:garrytan/gbrain#0000000000000000000000000000000000000000',
+            benchmark_version: '0.5.0',
+            embedding_model: 'synthetic:keyless-hash',
+            embedding_dimensions: 1024,
+            reranker_model: 'synthetic:keyless-reranker',
+          },
+        }),
+      ).rejects.toThrow(/--assemble-from-checkpoint refused/);
+
+      // Verify --assemble-from-checkpoint CLI guardrails, paid-ledger requirement, and requireAllCached fail-closed behavior
       expect(() => parseCliArgs(['--mode', 'full', '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --checkpoint-dir/);
       expect(() => parseCliArgs(['--keyless', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --mode full/);
+      const assembleOut = makeTempDir('max-rrf-assemble-no-ledger-');
+      await expect(
+        runMaxRrfAb(['--mode', 'full', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint', '--output', assembleOut]),
+      ).rejects.toThrow(PaidArmRefusal);
       const emptyCkpt = makeTempDir('max-rrf-empty-ckpt-');
       await expect(
         runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
