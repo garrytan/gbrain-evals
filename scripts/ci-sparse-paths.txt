@@ -606,3 +606,6 @@ docs/benchmarks/2026-12-06-idf-veto-dedup/verdict.json
 docs/benchmarks/2026-12-06-session-start-memory-stage0/receipt-public.json
 docs/benchmarks/2026-12-06-session-start-memory-stage0/report.json
 docs/benchmarks/2026-12-06-session-start-memory-stage0/stage0-verdict.json
+docs/benchmarks/2026-12-07-max-rrf-ab-stage0/receipt-public.json
+docs/benchmarks/2026-12-07-max-rrf-ab-stage0/report.json
+docs/benchmarks/2026-12-07-max-rrf-ab-stage0/stage0-handoff.json
