@@ -821,13 +821,13 @@ export function summarizeCosineDistribution(values: readonly number[]): CosineDi
   return {
     n: sorted.length,
     min: round6(sorted[0]!),
-    p5: round6(percentile(sorted, 0.05)),
-    p10: round6(percentile(sorted, 0.10)),
-    p25: round6(percentile(sorted, 0.25)),
-    p50: round6(percentile(sorted, 0.50)),
-    p75: round6(percentile(sorted, 0.75)),
-    p90: round6(percentile(sorted, 0.90)),
-    p95: round6(percentile(sorted, 0.95)),
+    p5: round6(percentile(sorted, 5)),
+    p10: round6(percentile(sorted, 10)),
+    p25: round6(percentile(sorted, 25)),
+    p50: round6(percentile(sorted, 50)),
+    p75: round6(percentile(sorted, 75)),
+    p90: round6(percentile(sorted, 90)),
+    p95: round6(percentile(sorted, 95)),
     max: round6(sorted[sorted.length - 1]!),
     mean: round6(mean),
     std: round6(Math.sqrt(variance)),
@@ -1223,6 +1223,7 @@ export interface BenchmarkRunReport {
   overall_verdict: {
     step1_paraphrase_false_veto_unconditional: number;
     step1_passes_paraphrase_bar_all_models: boolean;
+    step1_failing_collision_cells: string[];
     step1_passes_distinct_bar_overall_at_095: Record<string, boolean>;
     step1_passes_distinct_bar_overall_at_092: Record<string, boolean>;
     step1_passes_distinct_bar_overall_at_085: Record<string, boolean>;
@@ -1397,14 +1398,19 @@ export function deriveOverallVerdict(
   const modelIds = Object.keys(models).sort();
   const step1ParaUncond = unconditional.step1_gate.paraphrase_false_veto;
 
-  const passesParaAll =
-    step1ParaUncond <= STEP1_MAX_PARAPHRASE_FALSE_VETO &&
-    modelIds.every(id =>
-      THRESHOLD_KEYS.every(tk => {
-        const g = models[id]!.thresholds[tk].step1_gate;
-        return g.meets_paraphrase_bar && g.meets_paraphrase_collision_bar;
-      }),
-    );
+  const failingCollisionCells: string[] = [];
+  for (const id of modelIds) {
+    for (const tk of THRESHOLD_KEYS) {
+      const slice = models[id]!.thresholds[tk];
+      const g = slice.step1_gate;
+      if (!g.meets_paraphrase_bar || !g.meets_paraphrase_collision_bar) {
+        failingCollisionCells.push(
+          `${id}@${slice.threshold?.toFixed(2)}(${slice.arms.arm3_step1_full.paraphrase_collision_false_veto.count}/${slice.arms.arm3_step1_full.paraphrase_collision_false_veto.total}=${(g.paraphrase_collision_false_veto * 100).toFixed(1)}%)`,
+        );
+      }
+    }
+  }
+  const passesParaAll = step1ParaUncond <= STEP1_MAX_PARAPHRASE_FALSE_VETO && failingCollisionCells.length === 0;
 
   const passesAt095: Record<string, boolean> = {};
   const passesAt092: Record<string, boolean> = {};
@@ -1442,11 +1448,12 @@ export function deriveOverallVerdict(
   const rationaleParts: string[] = [];
   if (step1Action === 'ship_default_on') {
     rationaleParts.push(
-      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% (<= 5.0%) and preserves ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% of Step-1-targeted distinct pairs.`,
+      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% (<= 5.0%), clears <= 5.0% colliding paraphrase false-veto across every embedder and live threshold, and preserves ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}% of Step-1-targeted distinct pairs.`,
     );
   } else {
+    const cellNote = failingCollisionCells.length > 0 ? `; colliding paraphrase false-veto > 5.0% at ${failingCollisionCells.join(', ')}` : '';
     rationaleParts.push(
-      `Step 1 (Arm 3) did not clear both Step 1 default-on bars (unconditional paraphrase false-veto ${(step1ParaUncond * 100).toFixed(1)}%, Step-1-targeted preservation ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}%).`,
+      `Step 1 (Arm 3) holds unconditional paraphrase false-veto at ${(step1ParaUncond * 100).toFixed(1)}% and Step-1-targeted preservation at ${(unconditional.step1_gate.distinct_step1_targeted_preservation * 100).toFixed(1)}%${cellNote}.`,
     );
   }
   if (step2Action === 'build_step2') {
@@ -1455,7 +1462,7 @@ export function deriveOverallVerdict(
     );
   } else if (step2Action === 'narrow_step2_before_build') {
     rationaleParts.push(
-      'Arm 4 recovers >= 5.0 pp residual distinct misses (lowercase rare words and sentence-initial proper nouns), but breaches the <= 5.0% paraphrase false-veto ceiling on natural rare-synonym paraphrases; do not ship unconstrained corpus-DF without narrowing.',
+      'Arm 4 recovers >= 5.0 pp residual distinct misses (lowercase rare words and sentence-initial proper nouns) at loose thresholds, but breaches the <= 5.0% paraphrase false-veto ceiling on natural paraphrases across every maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing.',
     );
   } else {
     rationaleParts.push(
@@ -1466,6 +1473,7 @@ export function deriveOverallVerdict(
   return {
     step1_paraphrase_false_veto_unconditional: step1ParaUncond,
     step1_passes_paraphrase_bar_all_models: passesParaAll,
+    step1_failing_collision_cells: failingCollisionCells,
     step1_passes_distinct_bar_overall_at_095: passesAt095,
     step1_passes_distinct_bar_overall_at_092: passesAt092,
     step1_passes_distinct_bar_overall_at_085: passesAt085,
