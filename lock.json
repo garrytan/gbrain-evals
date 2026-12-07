@@ -4,7 +4,7 @@
   "started_at": "2026-12-07T07:15:55.407Z",
   "phase": "merging",
   "journal": "land-pin:771b305b27b0303f8ae5fe53b497a7534f74ff45",
-  "phase_at": "2026-12-07T07:15:55.407Z",
+  "phase_at": "2026-12-07T07:15:59.891Z",
   "proc": {
     "boot": "7208772a-fff6-42bd-a26c-4c4987a9bf20",
     "pidns": "pid:[4026531836]",
@@ -13,5 +13,5 @@
     "start": 8549,
     "mark": "9351d7f6-9b01-4465-a40c-b3cbf00caf54"
   },
-  "expires_at": "2026-12-07T08:45:55.407Z"
+  "expires_at": "2026-12-07T08:45:59.891Z"
 }
