@@ -21,6 +21,7 @@ export interface CountedRunOptions {
   requireDeclaredJudges?: boolean;
   allowSnapshotSuffix?: boolean;
   entryId?: string;
+  stageUsesNoJudge?: boolean;
   judgeReason?: string;
   now?: Date;
 }
@@ -58,6 +59,7 @@ export function countedRun(
       requireDeclared: options.requireDeclaredJudges,
       allowSnapshotSuffix: options.allowSnapshotSuffix,
       entryId: options.entryId,
+      stageUsesNoJudge: options.stageUsesNoJudge ?? (options.observedJudges === undefined),
       reason: options.judgeReason ?? ENGINE_BENCH_NO_JUDGE_REASON,
     },
   );

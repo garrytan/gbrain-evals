@@ -57,6 +57,8 @@ export interface AssertPreregisteredJudgeModelsOptions {
   entryId?: string;
   /** Verify the registry file supplying the judge allowlist is clean, committed, and on origin. */
   verifyRegistryOnOrigin?: boolean;
+  /** Declare that this specific stage is deterministic (uses no LLM judge), even inside a mixed wave whose preregistration declares LLM judges for other stages. */
+  stageUsesNoJudge?: boolean;
   /** Optional default reason recorded when no model judge is used and the registry entry provides no reason. */
   reason?: string;
 }
@@ -66,6 +68,7 @@ export interface AttestPreregistrationOptions {
   requireDeclaredJudges?: boolean;
   allowSnapshotSuffix?: boolean;
   entryId?: string;
+  stageUsesNoJudge?: boolean;
   judgeCheckReason?: string;
 }
 
@@ -349,23 +352,27 @@ function resolveEntryJudges(entry: PracticeEntry, source: string, cwd: string): 
     modelsJudges = dedupeStrings(modelsJudges);
   }
 
+  const hasExplicitModels = Array.isArray(entry.models) && entry.models.length > 0;
   const hasModelsJudges = modelsJudges.length > 0;
 
-  if (hasJudgeCheck && hasModelsJudges) {
-    if (jcModelJudge === false) {
+  if (hasJudgeCheck && hasExplicitModels) {
+    if (jcModelJudge === false && hasModelsJudges) {
       throw new Error(
         `registry entry ${entry.id}: judge_check declares model_judge=false, but models declares role="judge" [${modelsJudges.join(', ')}]; failing closed`,
       );
     }
-    // Every scoring judge named in judge_check.judges must be declared in models(role=judge).
-    // models(role=judge) may additionally register calibration-panel voters that do not score counted arms.
-    const onlyInJudgeCheck = jcJudges.filter(j => !modelsJudges.some(m => matchJudgeModelId(j, m) === 'exact'));
-    if (onlyInJudgeCheck.length > 0) {
-      throw new Error(
-        `registry entry ${entry.id}: judge_check.judges and models(role=judge) disagree (only in judge_check: [${onlyInJudgeCheck.join(', ')}]); failing closed`,
-      );
+    if (jcModelJudge === true) {
+      // Every scoring judge named in judge_check.judges must be declared in models(role=judge),
+      // even when models[] currently contains only non-judge roles (so judge_check can never bypass checkModels).
+      // models(role=judge) may additionally register calibration-panel voters that do not score counted arms.
+      const onlyInJudgeCheck = jcJudges.filter(j => !modelsJudges.some(m => matchJudgeModelId(j, m) === 'exact'));
+      if (onlyInJudgeCheck.length > 0) {
+        throw new Error(
+          `registry entry ${entry.id}: judge_check.judges and models(role=judge) disagree (only in judge_check: [${onlyInJudgeCheck.join(', ')}]); failing closed`,
+        );
+      }
+      return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: jcJudges, registry_path, registry_sha256 };
     }
-    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: jcJudges, registry_path, registry_sha256 };
   }
 
   if (hasJudgeCheck) {
@@ -467,6 +474,22 @@ export function assertPreregisteredJudgeModels(
       }
     : {};
 
+  if (options.stageUsesNoJudge) {
+    if (observed.length > 0) {
+      const label = resolved.entryId ? `registry entry ${resolved.entryId}` : `preregistration ${preregPath}`;
+      throw new Error(`${label}: stageUsesNoJudge=true, but observed judge model(s) [${observed.join(', ')}] were supplied; failing closed`);
+    }
+    return {
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      checked_at: now.toISOString(),
+      reason: options.reason ?? 'deterministic stage; no LLM judge',
+      ...registryMeta,
+    };
+  }
+
   if (!resolved.declared) {
     if (options.requireDeclared) {
       if (!hasManifest) {
@@ -552,16 +575,18 @@ export function attestPreregistration(
   if (existsSync(join(cwd, 'docs/benchmarks/preregistrations.json'))) {
     const repoPath = (p: string) => relative(cwd, resolve(cwd, p));
     const target = repoPath(path).replace(/-addenda\.md$/i, '.md');
-    const entry = loadManifest(cwd).find(e => repoPath(e.preregistration) === target) as PracticeEntry | undefined;
-    if (!entry) {
+    const matched = resolveRegistryEntries(path, cwd, options?.entryId);
+    if (matched.length === 0) {
       const added = firstAddCommit(cwd, existsSync(join(cwd, target)) ? target : path);
       const date = added ? git(cwd, ['log', '-n', '1', '--format=%cs', added]) : null;
       if (date && date >= SUSPENDED_SINCE) {
         throw new Error(`preregistration ${path}, first committed ${date}, has no registry entry; a campaign dated on or after ${SUSPENDED_SINCE} lists its models in docs/benchmarks/preregistrations.d/ before it runs (CLAUDE.md "Choose models")`);
       }
     }
-    const problems = entry ? checkModels(entry) : [];
-    if (problems.length > 0) throw new Error(`registry entry ${entry!.id} refuses this run: ${problems.join('; ')}`);
+    for (const { entry } of matched) {
+      const problems = checkModels(entry);
+      if (problems.length > 0) throw new Error(`registry entry ${entry.id} refuses this run: ${problems.join('; ')}`);
+    }
   }
   const judge_model_check = options?.observedJudges !== undefined
     ? assertPreregisteredJudgeModels(path, options.observedJudges, {
@@ -571,6 +596,7 @@ export function attestPreregistration(
         allowSnapshotSuffix: options.allowSnapshotSuffix,
         entryId: options.entryId,
         verifyRegistryOnOrigin: true,
+        stageUsesNoJudge: options.stageUsesNoJudge,
         reason: options.judgeCheckReason,
       })
     : undefined;
@@ -598,6 +624,7 @@ export function attestCountedRunWithJudges(
     requireDeclaredJudges: options.requireDeclared,
     allowSnapshotSuffix: options.allowSnapshotSuffix,
     entryId: options.entryId,
+    stageUsesNoJudge: options.stageUsesNoJudge,
     judgeCheckReason: options.reason,
   });
   return {

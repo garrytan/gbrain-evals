@@ -511,13 +511,13 @@ function recomputeGate<TGate extends FloorGate>(
   rows: FloorGateRow[],
   nonAdvisoryFloorLossIds: ReadonlySet<string>,
   nonAdvisoryBreachedRows: ReadonlySet<string>,
+  nonAdvisoryNotRunRows: ReadonlySet<string>,
 ): TGate {
-  const gating = rows.filter(r => r.gating);
-  const nonAdvisoryFailed = rows.some(r => nonAdvisoryBreachedRows.has(r.id));
+  const required = rows.filter(r => r.gating || nonAdvisoryBreachedRows.has(r.id) || nonAdvisoryNotRunRows.has(r.id));
   const verdict: FloorGate['verdict'] =
-    gating.some(r => r.verdict === 'FAIL') || nonAdvisoryFailed
+    required.some(r => r.verdict === 'FAIL')
       ? 'FAIL'
-      : gating.length > 0 && gating.every(r => r.verdict === 'PASS')
+      : required.length > 0 && required.every(r => r.verdict === 'PASS')
         ? 'PASS'
         : 'NOT_RUN';
   const losses = rows.flatMap(r =>
@@ -559,10 +559,22 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
     const originalGate = gates[gateId];
     const nonAdvisoryFloorLossIds = new Set<string>();
     const nonAdvisoryBreachedRows = new Set<string>();
+    const nonAdvisoryNotRunRows = new Set<string>();
 
     const nextRows = originalGate.rows.map((row): FloorGateRow => {
       const rule = ruleForRow(table, row.id);
-      if (!rule || row.verdict === 'NOT_RUN') return row;
+      if (!rule) return row;
+      if (row.verdict === 'NOT_RUN') {
+        if (rule.advisory !== true) {
+          nonAdvisoryNotRunRows.add(row.id);
+          const note = 'missing required measurement for active non-advisory absolute floor';
+          return {
+            ...row,
+            reason: row.reason ? `${row.reason} | ${note}` : note,
+          };
+        }
+        return row;
+      }
 
       const engines = targetEnginesForRow(row.id, rule);
       if (engines.length === 0) {
@@ -639,7 +651,13 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
       };
     });
 
-    nextGates[gateId] = recomputeGate(originalGate, nextRows, nonAdvisoryFloorLossIds, nonAdvisoryBreachedRows);
+    nextGates[gateId] = recomputeGate(
+      originalGate,
+      nextRows,
+      nonAdvisoryFloorLossIds,
+      nonAdvisoryBreachedRows,
+      nonAdvisoryNotRunRows,
+    );
   }
 
   return { gates: nextGates, breaches };

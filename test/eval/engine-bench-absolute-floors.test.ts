@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -452,6 +453,15 @@ describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-r
     expect(res.gates.E1.verdict).toBe('FAIL');
     expect(res.breaches[0]).toMatchObject({ row_id: 'cat13/ndcg5', gating: true, advisory: false });
     expect(res.gates.E1.losses.some(l => l.id === 'cat13/ndcg5:absolute-floor:ndcg5' && l.gating === true)).toBe(true);
+
+    // Omitting a suite file that has an active non-advisory floor must NEVER leave E1 PASS.
+    const suitesWithoutCat13 = passingSuitesMap();
+    suitesWithoutCat13.delete('cat13/ndcg5');
+    const missingBase = evalGates(goodAnswers, suitesWithoutCat13);
+    expect(missingBase.E1.verdict).toBe('PASS');
+    const missingRes = evaluateAbsoluteFloors(missingBase, goodAnswers, hardTable);
+    expect(missingRes.gates.E1.verdict).toBe('NOT_RUN');
+    expect(missingRes.gates.E1.rows.find(r => r.id === 'cat13/ndcg5')!.reason).toContain('missing required measurement');
   });
 
   test('inactive-by-default preserves published Wave-1 v0.60.777.0 gates byte-for-byte', () => {
@@ -626,26 +636,125 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
     expect(() => buildEvalGates([input('suite', cat10Det, 'cat10.json')], judgedOpts)).toThrow(
       /no receipt recorded observed judge model IDs/,
     );
+
+    // Per-row validation: row B omitting observation fails closed even when row A observed model A.
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              rows: [
+                { id: 'r1', judge_model: 'openai:gpt-6.2-astra', judge_model_observed: 'gpt-6.2-astra' },
+                { id: 'r2', judge_model: 'anthropic:claude-opus-5-5', judge_model_observed: null },
+              ],
+            }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/rows\[1\].*without row-level observed judge model/);
+
+    // Nested preregistration_attestation.judge_model_check is inspected and contradictions fail closed.
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              preregistration_attestation: {
+                preregistration: 'docs/no-manifest.md',
+                preregistration_commit: 'a'.repeat(40),
+                runner_commit: 'b'.repeat(40),
+                worktree_clean_for_preregistration: true,
+                on_origin: true,
+                attested_at: '2026-12-07T00:00:00.000Z',
+                judge_model_check: {
+                  model_judge: true,
+                  preregistered_judges: ['openai:gpt-6.2-astra'],
+                  observed_judges: ['gpt-6.2-astra'],
+                  matched: true,
+                  checked_at: '2026-12-07T00:00:00.000Z',
+                },
+              },
+            }),
+          }),
+        ],
+        BASE_OPTS,
+      ),
+    ).toThrow(/receipt records model_judge=true/);
+
+    // Top-level deterministic judge_model_check alongside observed model is contradictory and fails closed.
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              judge_model: 'openai:gpt-6.2-astra',
+              judge_model_observed: 'gpt-6.2-astra',
+              judge_model_check: {
+                model_judge: false,
+                preregistered_judges: [],
+                observed_judges: [],
+                matched: true,
+                checked_at: '2026-12-07T00:00:00.000Z',
+              },
+            }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/contradictory judge_model_check/);
+
+    // judge_models_resolved with 0-count map entry is NOT treated as an observed model.
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({ judge_models_resolved: { 'gpt-6.2-astra': 0 } }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/omits judge_model_observed \/ judge_model_check/);
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({ judge_models_resolved: { 'gpt-6.2-astra': -2 } }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/non-negative finite call count/);
   });
 
-  test('automatically discovers preregistered judges from receipt preregistration_attestation against manifest', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'eval-gates-manifest-'));
-    mkdirSync(join(dir, 'docs/benchmarks'), { recursive: true });
-    writeFileSync(
-      join(dir, 'docs/benchmarks/preregistrations.json'),
-      JSON.stringify({
-        schema_version: 1,
-        experiments: [
-          {
-            id: 'judged-wave',
-            preregistration: 'docs/benchmarks/judged-wave-prereg.md',
-            results: ['docs/benchmarks/judged-wave/**'],
-            judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
-            models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
-          },
-        ],
-      }),
-    );
+  test('automatically discovers preregistered judges, verifies git provenance for FINAL, and refuses undeclared/nonexistent overrides', () => {
+    const manifestJson = JSON.stringify({
+      schema_version: 1,
+      experiments: [
+        {
+          id: 'judged-wave',
+          preregistration: 'docs/benchmarks/judged-wave-prereg.md',
+          results: ['docs/benchmarks/judged-wave/**'],
+          judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+          models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+        },
+        {
+          id: 'undeclared-wave',
+          preregistration: 'docs/benchmarks/undeclared-wave-prereg.md',
+          results: ['docs/benchmarks/undeclared-wave/**'],
+        },
+      ],
+    });
+
+    // 1. Non-git directory fails closed on FINAL, succeeds on provisional.
+    const nonGitDir = mkdtempSync(join(tmpdir(), 'eval-gates-nongit-'));
+    mkdirSync(join(nonGitDir, 'docs/benchmarks'), { recursive: true });
+    writeFileSync(join(nonGitDir, 'docs/benchmarks/preregistrations.json'), manifestJson);
 
     const attested = {
       preregistration: 'docs/benchmarks/judged-wave-prereg.md',
@@ -655,6 +764,57 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
       on_origin: true,
       attested_at: '2026-12-07T00:00:00.000Z',
     };
+
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              preregistration_attestation: attested,
+              judge_model: 'gpt-6.2-astra',
+              judge_model_observed: 'gpt-6.2-astra-2026-08-15',
+            }),
+          }),
+        ],
+        { ...BASE_OPTS, repoRoot: nonGitDir },
+      ),
+    ).toThrow(/outside a git checkout/);
+
+    const prov = buildEvalGates(
+      [
+        input('answers', {
+          ...goodAnswers,
+          ...identity({
+            preregistration_attestation: attested,
+            judge_model: 'gpt-6.2-astra',
+            judge_model_observed: 'gpt-6.2-astra-2026-08-15',
+          }),
+        }),
+      ],
+      { ...BASE_OPTS, provisional: true, repoRoot: nonGitDir },
+    );
+    expect(prov.status).toBe('PROVISIONAL');
+    expect(prov.judge_model_check.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
+
+    // 2. Pushed git checkout verifies registry provenance and enforces attested preregistrations strictly.
+    const remote = mkdtempSync(join(tmpdir(), 'eval-gates-remote-'));
+    execFileSync('git', ['init', '-q', '--bare', remote]);
+    const dir = mkdtempSync(join(tmpdir(), 'eval-gates-git-'));
+    const g = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+    g('init', '-q', '-b', 'main');
+    g('config', 'user.email', 't@example.com');
+    g('config', 'user.name', 't');
+    g('config', 'commit.gpgsign', 'false');
+    mkdirSync(join(dir, 'docs/benchmarks'), { recursive: true });
+    writeFileSync(join(dir, 'docs/benchmarks/preregistrations.json'), manifestJson);
+    writeFileSync(join(dir, 'docs/benchmarks/judged-wave-prereg.md'), 'rule');
+    writeFileSync(join(dir, 'docs/benchmarks/undeclared-wave-prereg.md'), 'rule');
+    g('add', '-A');
+    g('commit', '-q', '-m', 'init');
+    g('remote', 'add', 'origin', remote);
+    g('push', '-q', 'origin', 'main');
+    g('fetch', '-q', 'origin');
 
     expect(() =>
       buildEvalGates(
@@ -680,6 +840,32 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
       ),
     ).toThrow(/disagrees with attested preregistration/);
 
+    // An attested preregistration declaring NO judges cannot be overridden into model_judge=true via preregisteredJudges.
+    const attestedUndeclared = { ...attested, preregistration: 'docs/benchmarks/undeclared-wave-prereg.md' };
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              preregistration_attestation: attestedUndeclared,
+              judge_model: 'gpt-6.2-astra',
+              judge_model_observed: 'gpt-6.2-astra',
+            }),
+          }),
+        ],
+        { ...BASE_OPTS, repoRoot: dir, preregisteredJudges: ['gpt-6.2-astra'] },
+      ),
+    ).toThrow(/disagrees with attested preregistration/);
+
+    // Nonexistent explicit preregPath fails closed.
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity() })],
+        { ...BASE_OPTS, repoRoot: dir, preregPath: 'docs/benchmarks/does-not-exist.md' },
+      ),
+    ).toThrow(/does not exist and has no manifest entry/);
+
     const passing = buildEvalGates(
       [
         input('answers', {
@@ -697,6 +883,7 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
     expect(passing.judge_model_check.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
     expect(passing.judge_model_check.registry_path).toBe('docs/benchmarks/preregistrations.json');
     expect(passing.judge_model_check.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(passing.judge_model_check.registry_commit).toMatch(/^[0-9a-f]{40}$/);
   });
 
   test('aggregateLmeRows records deterministic judge_model_check on counted shards and refuses unexpected LLM judge shard', () => {

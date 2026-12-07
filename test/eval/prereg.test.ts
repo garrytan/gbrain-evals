@@ -405,4 +405,74 @@ describe('judge model ID matching and assertPreregisteredJudgeModels', () => {
     execFileSync('git', ['commit', '-q', '-m', 'local-only registry edit'], { cwd: dir });
     expect(() => attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-6.2-sol'], { cwd: dir })).toThrow(/is not on origin/);
   });
+
+  test('enforces judge_check.judges against models[] even when models[] has zero role=judge entries', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'missing-judge-role',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/**'],
+        registered: '2026-12-06',
+        judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+        models: [{ model: 'openai:text-embedding-3-large', role: 'embedder' }],
+      },
+    ]);
+    expect(() => assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir })).toThrow(
+      /judge_check\.judges and models\(role=judge\) disagree/,
+    );
+  });
+
+  test('attestPreregistration applies checkModels to the selected entryId on shared preregistration files', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'shared-clean',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/a/**'],
+        registered: '2026-12-06',
+        judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+        models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+      },
+      {
+        id: 'shared-suspended',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/b/**'],
+        registered: '2026-12-06',
+        judge_check: { judges: [{ model: 'openai:gpt-4o' }], read_per_arm: true },
+        models: [{ model: 'openai:gpt-4o', role: 'judge' }],
+      },
+    ]);
+    expect(() =>
+      attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-4o'], { cwd: dir, entryId: 'shared-suspended' }),
+    ).toThrow(/registry entry shared-suspended refuses this run/);
+    const clean = attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir, entryId: 'shared-clean' });
+    expect(clean.judge_model_check.matched).toBe(true);
+  });
+
+  test('stageUsesNoJudge allows deterministic stages to attest under a mixed-wave judged preregistration while rejecting observations', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'mixed-wave',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/**'],
+        registered: '2026-12-06',
+        judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+        models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+      },
+    ]);
+    // Judged stage omitting observations still fails closed.
+    expect(() => attestCountedRunWithJudges('docs/x-prereg.md', [], { cwd: dir })).toThrow(/observed_judges is empty/);
+    // Deterministic stage in the same mixed wave attests cleanly with stageUsesNoJudge=true.
+    const det = attestCountedRunWithJudges('docs/x-prereg.md', [], { cwd: dir, stageUsesNoJudge: true, reason: 'deterministic speed stage' });
+    expect(det.judge_model_check).toMatchObject({
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      reason: 'deterministic speed stage',
+    });
+    // Passing an observed judge alongside stageUsesNoJudge=true fails closed.
+    expect(() =>
+      attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir, stageUsesNoJudge: true }),
+    ).toThrow(/stageUsesNoJudge=true/);
+  });
 });

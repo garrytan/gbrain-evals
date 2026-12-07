@@ -354,13 +354,20 @@ function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind,
       if (typeof mid === 'string' && mid.trim() !== '') found.push(mid.trim());
     }
   };
-  const pushResolvedModels = (found: string[], v: unknown) => {
+  const pushResolvedModels = (label: string, found: string[], v: unknown) => {
+    if (v === undefined || v === null) return;
     if (Array.isArray(v)) {
       for (const item of v) pushModelVal(found, item);
-    } else if (v && typeof v === 'object') {
-      for (const key of Object.keys(v as Record<string, unknown>)) {
-        if (key.trim() !== '') found.push(key.trim());
+    } else if (typeof v === 'object') {
+      for (const [key, count] of Object.entries(v as Record<string, unknown>)) {
+        if (key.trim() === '') throw new Error(`${s.id} (${label}): judge_models_resolved contains empty model key; failing closed`);
+        if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+          throw new Error(`${s.id} (${label}): judge_models_resolved[${key}] must be a non-negative finite number; failing closed`);
+        }
+        if (count > 0) found.push(key.trim());
       }
+    } else {
+      throw new Error(`${s.id} (${label}): judge_models_resolved has unsupported shape; failing closed`);
     }
   };
   const inspectRecord = (label: string, obj: Record<string, unknown>, found: string[]) => {
@@ -369,7 +376,7 @@ function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind,
     }
     pushModelVal(found, obj.judge_model);
     pushModelVal(found, obj.judge_model_observed);
-    pushResolvedModels(found, obj.judge_models_resolved);
+    pushResolvedModels(label, found, obj.judge_models_resolved);
     const check = obj.judge_model_check as Record<string, unknown> | null | undefined;
     if (check && typeof check === 'object' && !Array.isArray(check)) {
       if (check.matched !== true) {

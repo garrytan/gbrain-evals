@@ -422,21 +422,68 @@ function readResolvedModelsField(path: string, field: string, value: unknown): s
   }
   if (isPlainRecord(value)) {
     const out: string[] = [];
-    for (const key of Object.keys(value)) {
+    for (const [key, count] of Object.entries(value)) {
       if (key.trim() === '') throw new Error(`${path}: ${field} contains empty model key; failing closed`);
-      out.push(key.trim());
+      if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+        throw new Error(`${path}: ${field}[${key}] must be a non-negative finite call count; failing closed`);
+      }
+      if (count > 0) out.push(key.trim());
     }
     return out;
   }
   throw new Error(`${path}: ${field} has unsupported shape; failing closed`);
 }
 
+function extractReceiptJudgeChecks(
+  path: string,
+  json: Record<string, unknown>,
+  allowSnapshotSuffix: boolean,
+): JudgeModelCheck | null {
+  const checks: Array<{ label: string; check: JudgeModelCheck }> = [];
+  if (json.judge_model_check !== undefined && json.judge_model_check !== null) {
+    checks.push({
+      label: 'judge_model_check',
+      check: validateReceiptJudgeCheck(path, json.judge_model_check, allowSnapshotSuffix),
+    });
+  }
+  const att = json.preregistration_attestation;
+  const attItems = Array.isArray(att) ? att : att ? [att] : [];
+  for (let i = 0; i < attItems.length; i++) {
+    const item = attItems[i];
+    if (!isPlainRecord(item)) continue;
+    if (item.judge_model_check !== undefined && item.judge_model_check !== null) {
+      const label = Array.isArray(att)
+        ? `preregistration_attestation[${i}].judge_model_check`
+        : 'preregistration_attestation.judge_model_check';
+      checks.push({
+        label,
+        check: validateReceiptJudgeCheck(`${path} (${label})`, item.judge_model_check, allowSnapshotSuffix),
+      });
+    }
+  }
+  if (checks.length === 0) return null;
+  const first = checks[0]!;
+  for (const other of checks.slice(1)) {
+    const agrees =
+      other.check.model_judge === first.check.model_judge &&
+      judgeSetsEqual(other.check.preregistered_judges, first.check.preregistered_judges) &&
+      judgeSetsEqual(other.check.observed_judges, first.check.observed_judges);
+    if (!agrees) {
+      throw new Error(
+        `${path}: ${first.label} disagrees with ${other.label}; failing closed`,
+      );
+    }
+  }
+  return first.check;
+}
+
 function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOptions): JudgeModelCheck {
   const allowSnapshotSuffix = o.allowJudgeSnapshotSuffix ?? true;
   const cwd = o.repoRoot ?? REPO_ROOT;
 
-  // Always resolve attested preregistrations from receipts first so explicit CLI/API overrides
-  // can never bypass or contradict a receipt's committed preregistration.
+  // Always resolve ALL attested preregistrations from receipts first — including entries that declare
+  // no judges (model_judge=false) — so explicit CLI/API overrides can never authorize judges that a
+  // receipt's committed preregistration did not declare.
   const attestedPaths = dedupe(
     inputs
       .filter(i => i.role !== 'receipt' && isPlainRecord(i.json))
@@ -450,13 +497,14 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
           .map(p => p.trim());
       }),
   );
-  const declaredAttested: Array<{ path: string; resolved: ResolvedPreregisteredJudges }> = attestedPaths
-    .map(p => ({ path: p, resolved: resolvePreregisteredJudges(p, { cwd, entryId: o.preregEntryId }) }))
-    .filter(x => x.resolved.declared);
+  const attestedResolutions: Array<{ path: string; resolved: ResolvedPreregisteredJudges }> = attestedPaths.map(p => ({
+    path: p,
+    resolved: resolvePreregisteredJudges(p, { cwd, entryId: o.preregEntryId }),
+  }));
 
-  if (declaredAttested.length > 1) {
-    const first = declaredAttested[0]!;
-    for (const other of declaredAttested.slice(1)) {
+  if (attestedResolutions.length > 1) {
+    const first = attestedResolutions[0]!;
+    for (const other of attestedResolutions.slice(1)) {
       assertExpectedJudgesAgree(
         `attested preregistration ${first.path}`,
         first.resolved,
@@ -465,18 +513,24 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       );
     }
   }
-  const attestedCanonical = declaredAttested[0] ?? null;
+  const attestedCanonical = attestedResolutions[0] ?? null;
 
-  const explicitPrereg = o.preregPath
-    ? resolvePreregisteredJudges(o.preregPath, { cwd, entryId: o.preregEntryId })
-    : null;
-  if (explicitPrereg?.declared && attestedCanonical) {
-    assertExpectedJudgesAgree(
-      `preregPath ${o.preregPath}`,
-      explicitPrereg,
-      `attested preregistration ${attestedCanonical.path}`,
-      attestedCanonical.resolved,
-    );
+  let explicitPrereg: ResolvedPreregisteredJudges | null = null;
+  if (o.preregPath) {
+    explicitPrereg = resolvePreregisteredJudges(o.preregPath, { cwd, entryId: o.preregEntryId });
+    if (!existsSync(resolve(cwd, o.preregPath)) && explicitPrereg.entryId === null) {
+      throw new Error(
+        `explicit preregPath "${o.preregPath}" does not exist and has no manifest entry; failing closed`,
+      );
+    }
+    if (attestedCanonical) {
+      assertExpectedJudgesAgree(
+        `preregPath ${o.preregPath}`,
+        explicitPrereg,
+        `attested preregistration ${attestedCanonical.path}`,
+        attestedCanonical.resolved,
+      );
+    }
   }
 
   let waveModelJudge = false;
@@ -493,7 +547,7 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
     wavePrereg = dedupe(cleaned);
     waveModelJudge = wavePrereg.length > 0;
     waveReason = waveModelJudge ? undefined : ENGINE_BENCH_NO_JUDGE_REASON;
-    if (explicitPrereg?.declared) {
+    if (explicitPrereg) {
       assertExpectedJudgesAgree(
         'preregisteredJudges',
         { model_judge: waveModelJudge, preregistered_judges: wavePrereg },
@@ -513,7 +567,7 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       waveRegistryPath ??= attestedCanonical.resolved.registry_path;
       waveRegistrySha256 ??= attestedCanonical.resolved.registry_sha256;
     }
-  } else if (explicitPrereg?.declared) {
+  } else if (explicitPrereg) {
     waveModelJudge = explicitPrereg.model_judge;
     wavePrereg = explicitPrereg.preregistered_judges;
     waveReason = explicitPrereg.model_judge ? undefined : (explicitPrereg.reason ?? ENGINE_BENCH_NO_JUDGE_REASON);
@@ -530,7 +584,12 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
   }
 
   let waveRegistryCommit: string | undefined;
-  if (!o.provisional && waveRegistryPath && isGitWorktree(cwd)) {
+  if (!o.provisional && waveRegistryPath) {
+    if (!isGitWorktree(cwd)) {
+      throw new Error(
+        `FINAL eval-gates cannot verify registry provenance for ${waveRegistryPath} outside a git checkout; pass --provisional for unverified trees`,
+      );
+    }
     waveRegistryCommit = verifyRegistryFileOnOrigin(cwd, waveRegistryPath);
   }
 
@@ -553,17 +612,22 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       ...(cfg ? readResolvedModelsField(input.path, 'resolved_config.judge_models_resolved', cfg.judge_models_resolved) : []),
     ];
 
-    const rowPairs: Array<{ requested: string | null; observed: string | null }> = [];
+    const rowDetails: Array<{ idx: number; usesLlm: boolean; requested: string | null; observed: string | null; observedList: string[] }> = [];
     let rowUsesLlmJudge = false;
     if (Array.isArray(json.rows)) {
-      for (const r of json.rows) {
+      for (let idx = 0; idx < json.rows.length; idx++) {
+        const r = json.rows[idx];
         if (!isPlainRecord(r)) continue;
-        if (r.uses_llm_judge === true) rowUsesLlmJudge = true;
-        const rReq = readJudgeField(input.path, 'rows[].judge_model', r.judge_model);
-        const rObs = readJudgeField(input.path, 'rows[].judge_model_observed', r.judge_model_observed);
-        const rResolved = readResolvedModelsField(input.path, 'rows[].judge_models_resolved', r.judge_models_resolved);
+        const rUsesLlm = r.uses_llm_judge === true;
+        if (rUsesLlm) rowUsesLlmJudge = true;
+        const rReq = readJudgeField(input.path, `rows[${idx}].judge_model`, r.judge_model);
+        const rObs = readJudgeField(input.path, `rows[${idx}].judge_model_observed`, r.judge_model_observed);
+        const rResolved = readResolvedModelsField(input.path, `rows[${idx}].judge_models_resolved`, r.judge_models_resolved);
         resolvedMapModels.push(...rResolved);
-        if (rReq || rObs) rowPairs.push({ requested: rReq, observed: rObs });
+        const rObservedList = dedupe([...(rObs ? [rObs] : []), ...rResolved]);
+        if (rUsesLlm || rReq || rObservedList.length > 0) {
+          rowDetails.push({ idx, usesLlm: rUsesLlm, requested: rReq, observed: rObs, observedList: rObservedList });
+        }
       }
     }
 
@@ -573,7 +637,7 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
     const pairsToCrossCheck: Array<{ requested: string | null; observed: string | null; label: string }> = [
       { requested: topRequested, observed: topObserved, label: 'top-level' },
       { requested: cfgRequested, observed: cfgObserved, label: 'resolved_config' },
-      ...rowPairs.map((p, idx) => ({ ...p, label: `rows[${idx}]` })),
+      ...rowDetails.map(d => ({ requested: d.requested, observed: d.observed, label: `rows[${d.idx}]` })),
     ];
     for (const pair of pairsToCrossCheck) {
       if (pair.requested && pair.observed && !matchesPreregisteredJudges([pair.requested], pair.observed, { allowSnapshotSuffix }).matched) {
@@ -582,14 +646,29 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
         );
       }
     }
+    for (const d of rowDetails) {
+      if (d.requested && d.observedList.length > 0) {
+        const badRowObs = d.observedList.filter(obs => !matchesPreregisteredJudges([d.requested!], obs, { allowSnapshotSuffix }).matched);
+        if (badRowObs.length > 0) {
+          throw new Error(
+            `${input.path} (rows[${d.idx}]): observed judge model(s) [${badRowObs.join(', ')}] disagree with requested judge_model "${d.requested}"; failing closed`,
+          );
+        }
+      }
+    }
 
-    const receiptCheck = json.judge_model_check !== undefined && json.judge_model_check !== null
-      ? validateReceiptJudgeCheck(input.path, json.judge_model_check, allowSnapshotSuffix)
-      : null;
+    const receiptCheck = extractReceiptJudgeChecks(input.path, json, allowSnapshotSuffix);
 
-    const directRequested = [topRequested, cfgRequested, ...rowPairs.map(p => p.requested)].filter((v): v is string => v !== null);
-    const directObserved = [topObserved, cfgObserved, ...resolvedMapModels, ...rowPairs.map(p => p.observed)].filter((v): v is string => v !== null);
+    const directRequested = [topRequested, cfgRequested, ...rowDetails.map(d => d.requested)].filter((v): v is string => v !== null);
+    const directObserved = [topObserved, cfgObserved, ...resolvedMapModels, ...rowDetails.flatMap(d => d.observedList)].filter((v): v is string => v !== null);
     const checkObserved = receiptCheck?.observed_judges ?? [];
+
+    // Reject a receipt that claims model_judge=false while simultaneously carrying LLM judge evidence.
+    if (receiptCheck?.model_judge === false && (usesLlmJudge || directRequested.length > 0 || directObserved.length > 0)) {
+      throw new Error(
+        `${input.path}: receipt carries contradictory judge_model_check(model_judge=false) alongside LLM judge evidence; failing closed`,
+      );
+    }
 
     // Requested model IDs are never substituted as observed provider evidence.
     const receiptObserved = dedupe([...directObserved, ...checkObserved]);
@@ -638,10 +717,28 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       );
     }
 
+    // Validate per-row observed evidence: every judged row must carry its own observed judge model ID.
+    for (const d of rowDetails) {
+      if ((d.usesLlm || d.requested !== null) && d.observedList.length === 0) {
+        throw new Error(
+          `${input.path} (rows[${d.idx}]): row declares judge_model / uses_llm_judge without row-level observed judge model (requested: ${d.requested ?? 'none'}); failing closed`,
+        );
+      }
+    }
+
     if (receiptObserved.length === 0 && (usesLlmJudge || directRequested.length > 0)) {
       throw new Error(
         `${input.path}: receipt declares judge_model / uses_llm_judge without judge_model_observed or verified judge_model_check (requested: [${dedupe(directRequested).join(', ')}]); requested model ID is not observed evidence; failing closed`,
       );
+    }
+
+    // Every receipt-level requested model must be backed by a matching observed model ID.
+    for (const req of [topRequested, cfgRequested].filter((v): v is string => v !== null)) {
+      if (!receiptObserved.some(obs => matchesPreregisteredJudges([req], obs, { allowSnapshotSuffix }).matched)) {
+        throw new Error(
+          `${input.path}: requested judge_model "${req}" has no matching observed judge model ID in [${receiptObserved.join(', ')}]; failing closed`,
+        );
+      }
     }
 
     if (isCounted && receiptObserved.length === 0) {
