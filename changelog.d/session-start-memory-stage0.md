@@ -1,0 +1,1 @@
+- Add dedicated 20-scenario 4-arm no-query SessionStart startup-memory benchmark harness (`session-start-memory-ci` / `session-start-memory`), deterministic R152 `selftest` and A/A noise-floor preflight, and uncounted Stage-0 smoke calibration report (`GO_FULL_CONFIRMATION`, GST-5489).

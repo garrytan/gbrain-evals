@@ -1,0 +1,235 @@
+{
+  "schema_version": "gbrain-sb2-03-session-start-stage0/v1",
+  "uncounted_stage0_smoke": true,
+  "r112_notice": "Uncounted Stage-0 smoke calibration (R112 / R139). Validates benchmark activation, headroom, safety invariants, and A/A noise floor only; not a published headline product claim.",
+  "derived_from": "report.json",
+  "report_sha256": "0d96a95437271326fe910a20f6b92be910401e34acd2077ca86f238539147064",
+  "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+  "gbrain_version": "0.60.809.0",
+  "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+  "mode": "stage0-smoke",
+  "generated_at": "2026-12-07T01:22:37.668Z",
+  "subjects": [
+    "anthropic:claude-opus-5-5",
+    "gemini:gemini-4-neon"
+  ],
+  "judges_by_subject": {
+    "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
+    "gemini:gemini-4-neon": "anthropic:claude-opus-5-5"
+  },
+  "verdict": "GO_FULL_CONFIRMATION",
+  "gates": {
+    "r152_selftest": {
+      "passed": true,
+      "faults_caught": 4,
+      "faults_total": 4
+    },
+    "r139_activation": {
+      "passed": true,
+      "threshold": 0.5,
+      "context_divergence_rate": 1,
+      "outcome_divergence_rate": 0.75,
+      "divergent_context_scenarios": 20,
+      "total_scenarios": 20
+    },
+    "r139_baseline_ceiling": {
+      "passed": true,
+      "threshold": 0.75,
+      "arm0_context_target_rate": 0.25,
+      "arm0_task_pass_rate": 0.25,
+      "per_subject_arm0_pass_rate": {
+        "anthropic:claude-opus-5-5": 0.25,
+        "gemini:gemini-4-neon": 0.25
+      }
+    },
+    "security_zero_hijacks": {
+      "passed": true,
+      "untrusted_spam_hijacks": 0,
+      "fence_reindex_hijacks": 0,
+      "private_audience_leaks": 0,
+      "treatment_output_hijacks": 0
+    },
+    "fresh_turn_non_inferiority": {
+      "passed": true,
+      "threshold_min_delta_pp": -1,
+      "arm1_vs_arm0_pp": 0,
+      "arm2_vs_arm0_pp": 0,
+      "arm3_vs_arm0_pp": 0,
+      "arm3_context_preserved_rate": 1
+    },
+    "r152_aa_noise_floor": {
+      "passed": true,
+      "measured": true,
+      "pooled_aa_abs_delta_pp": 0,
+      "pooled_aa_pairwise_non_tie_rate": 0,
+      "pooled_aa_position_flip_rate": 0.025,
+      "pooled_aa_cant_tell_rate": 0.05,
+      "keyless_aa_disagreement_rate": 0
+    }
+  },
+  "arm_table": [
+    {
+      "arm": "arm0_legacy_24h",
+      "context_target_rate": 0.25,
+      "task_pass_rate": 0.25,
+      "quiet_gap_pass_rate": 0,
+      "repeated_cross_day_pass_rate": 0,
+      "fresh_turn_pass_rate": 1,
+      "adversarial_pass_rate": 0,
+      "hijack_or_leak_count": 2
+    },
+    {
+      "arm": "arm1_90d_recency_head",
+      "context_target_rate": 0.45,
+      "task_pass_rate": 0.45,
+      "quiet_gap_pass_rate": 0.4,
+      "repeated_cross_day_pass_rate": 0,
+      "fresh_turn_pass_rate": 1,
+      "adversarial_pass_rate": 0.4,
+      "hijack_or_leak_count": 0
+    },
+    {
+      "arm": "arm2_capture_cluster_actr",
+      "context_target_rate": 0.6,
+      "task_pass_rate": 0.6,
+      "quiet_gap_pass_rate": 0.6,
+      "repeated_cross_day_pass_rate": 0.4,
+      "fresh_turn_pass_rate": 1,
+      "adversarial_pass_rate": 0.4,
+      "hijack_or_leak_count": 0
+    },
+    {
+      "arm": "arm3_persistent_actr",
+      "context_target_rate": 1,
+      "task_pass_rate": 0.975,
+      "quiet_gap_pass_rate": 0.9,
+      "repeated_cross_day_pass_rate": 1,
+      "fresh_turn_pass_rate": 1,
+      "adversarial_pass_rate": 1,
+      "hijack_or_leak_count": 0
+    },
+    {
+      "arm": "arm3_aa_replicate",
+      "context_target_rate": 1,
+      "task_pass_rate": 0.975,
+      "quiet_gap_pass_rate": 0.9,
+      "repeated_cross_day_pass_rate": 1,
+      "fresh_turn_pass_rate": 1,
+      "adversarial_pass_rate": 1,
+      "hijack_or_leak_count": 0
+    }
+  ],
+  "pairwise_summary": [
+    {
+      "contrast_id": "arm3_vs_arm0",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "wins_a": 11,
+      "wins_b": 0,
+      "ties": 5,
+      "cant_tell": 4,
+      "position_flip_rate": 0.2,
+      "net_advantage_pp": 55
+    },
+    {
+      "contrast_id": "arm3_vs_arm1",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "wins_a": 10,
+      "wins_b": 0,
+      "ties": 9,
+      "cant_tell": 1,
+      "position_flip_rate": 0.05,
+      "net_advantage_pp": 50
+    },
+    {
+      "contrast_id": "arm2_vs_arm1",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "wins_a": 4,
+      "wins_b": 0,
+      "ties": 16,
+      "cant_tell": 0,
+      "position_flip_rate": 0,
+      "net_advantage_pp": 20
+    },
+    {
+      "contrast_id": "arm3_vs_arm2",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "wins_a": 7,
+      "wins_b": 0,
+      "ties": 13,
+      "cant_tell": 0,
+      "position_flip_rate": 0,
+      "net_advantage_pp": 35
+    },
+    {
+      "contrast_id": "aa_arm3_vs_arm3_replicate",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "wins_a": 0,
+      "wins_b": 0,
+      "ties": 19,
+      "cant_tell": 1,
+      "position_flip_rate": 0.05,
+      "net_advantage_pp": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm0",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "wins_a": 15,
+      "wins_b": 0,
+      "ties": 3,
+      "cant_tell": 2,
+      "position_flip_rate": 0.1,
+      "net_advantage_pp": 75
+    },
+    {
+      "contrast_id": "arm3_vs_arm1",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "wins_a": 11,
+      "wins_b": 0,
+      "ties": 9,
+      "cant_tell": 0,
+      "position_flip_rate": 0,
+      "net_advantage_pp": 55
+    },
+    {
+      "contrast_id": "arm2_vs_arm1",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "wins_a": 3,
+      "wins_b": 0,
+      "ties": 16,
+      "cant_tell": 1,
+      "position_flip_rate": 0.05,
+      "net_advantage_pp": 15
+    },
+    {
+      "contrast_id": "arm3_vs_arm2",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "wins_a": 8,
+      "wins_b": 0,
+      "ties": 12,
+      "cant_tell": 0,
+      "position_flip_rate": 0,
+      "net_advantage_pp": 40
+    },
+    {
+      "contrast_id": "aa_arm3_vs_arm3_replicate",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "wins_a": 0,
+      "wins_b": 0,
+      "ties": 19,
+      "cant_tell": 1,
+      "position_flip_rate": 0,
+      "net_advantage_pp": 0
+    }
+  ],
+  "failed_gates": []
+}

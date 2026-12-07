@@ -35,6 +35,7 @@ import { buildSkeleton } from '../generators/amara-life.ts';
 import { checkManifest } from '../generators/messy-company/manifest.ts';
 import { checkManifest as checkSkilloptMethodManifest } from '../generators/skillopt-method/gen.ts';
 import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationError, loadNegationPairsDataset } from '../benchmarks/negation-pairs/loader.ts';
+import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -299,8 +300,22 @@ export function checkNegationPairs(path = NEGATION_PAIRS_DATASET_PATH): CheckRes
 
 // ─── CLI ────────────────────────────────────────────────────────────
 
+// ─── 9. session-start-memory ────────────────────────────────────────
+
+export function checkSessionStartMemory(path = SESSION_START_DATASET_PATH): CheckResult {
+  try {
+    loadSessionStartDataset(path);
+    return { check: 'session-start-memory', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof SessionStartDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'session-start-memory', failures, warnings: [] };
+  }
+}
+
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkSessionStartMemory()];
 }
 
 if (import.meta.main) {

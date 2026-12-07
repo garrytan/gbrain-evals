@@ -600,3 +600,6 @@ docs/benchmarks/predictive-measures/verdicts/G2-batch4.json
 docs/benchmarks/2026-12-06-negation-pairs-s9/calibration-results.json
 docs/benchmarks/2026-12-06-negation-pairs-s9/receipt-public.json
 docs/benchmarks/2026-12-06-negation-pairs-s9/report.json
+docs/benchmarks/2026-12-06-session-start-memory-stage0/receipt-public.json
+docs/benchmarks/2026-12-06-session-start-memory-stage0/report.json
+docs/benchmarks/2026-12-06-session-start-memory-stage0/stage0-verdict.json
