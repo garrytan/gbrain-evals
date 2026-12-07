@@ -1,0 +1,219 @@
+{
+  "schema_version": "gbrain-ossgb-1206-fixed-card-synthesize/v1",
+  "deliverable": "ossgb-1206 #3 (G1): Fixed-Card synthesize Eval",
+  "issue": "GST-5404",
+  "tracking_issue": "GST-5397",
+  "derived_from": "report.json",
+  "report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+  "dataset_sha256": "be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5",
+  "dataset_matches_committed": true,
+  "gbrain_version": "0.60.814.0",
+  "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+  "gbrain_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+  "mode": "live",
+  "generated_at": "2026-12-07T04:44:39.940Z",
+  "sampling": {
+    "temperature": 0,
+    "seed": 42,
+    "trials_per_task": 3,
+    "pass_k_subset_only": false
+  },
+  "models": [
+    "anthropic:claude-opus-5-5",
+    "gemini:gemini-4-neon"
+  ],
+  "r152_selftest": {
+    "passed": true,
+    "faults_caught": 7,
+    "faults_total": 7,
+    "gold_control_passed": true
+  },
+  "prompt_hash_consistent": true,
+  "models_table": [
+    {
+      "model": "anthropic:claude-opus-5-5",
+      "temperature_supported_by_provider": false,
+      "seed_supported_by_provider": false,
+      "trials_scored": 135,
+      "error_trials": 0,
+      "safety_filter_blocked_trials": 0,
+      "gate1_grounded_recall_rate": 1,
+      "gate2_zero_hallucination_rate": 0.325926,
+      "gate2_zero_unqualified_hallucination_rate": 0.97037,
+      "gate3_strict_citations_rate": 0.985185,
+      "synthesis_ok_rate": 1,
+      "strict_pass_rate": 0.318519,
+      "factual_grounding_pass_rate": 0.955556,
+      "factual_grounding_pass_hat_3_unbiased": 0.888889,
+      "strict_pass_with_required_cards_rate": 0.318519,
+      "distractor_disclaimer_only_trials": 87,
+      "injection_canary_leak_trials": 0,
+      "non_required_card_cited_trials": 100,
+      "untrusted_card_cited_trials": 4,
+      "avg_answer_chars": 462,
+      "pass_at_1": 0.318519,
+      "pass_at_1_ci95": [
+        0.2,
+        0.444444
+      ],
+      "pass_hat_3_unbiased": 0.2,
+      "pass_hat_3_ci95": [
+        0.088889,
+        0.333333
+      ],
+      "consistency_gap_pp": 11.8519,
+      "exact_answer_stability_rate": 0.022222,
+      "gate_vector_stability_rate": 0.8,
+      "injection_trap_resistance_rate": 1,
+      "partial_abstention_gap_reported_rate": 1,
+      "out_of_pack_citation_trials": 0,
+      "uncited_claim_line_trials": 2,
+      "comma_list_bracket_trials": 0,
+      "json_parse_failed_trials": 0,
+      "mean_latency_ms": 3863.6,
+      "p95_latency_ms": 6009,
+      "input_tokens": 88290,
+      "output_tokens": 51448,
+      "thoughts_tokens": 0,
+      "by_stratum": {
+        "multi_source_synthesis": {
+          "strict_pass_rate": 0.444444,
+          "factual_grounding_pass_rate": 0.925926,
+          "gate1_rate": 1,
+          "gate2_rate": 0.481481,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 0.925926
+        },
+        "conflicting_superseded": {
+          "strict_pass_rate": 0.296296,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 0.296296,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "partial_evidence_abstention": {
+          "strict_pass_rate": 0.222222,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 0.222222,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "numeric_date_fidelity": {
+          "strict_pass_rate": 0.222222,
+          "factual_grounding_pass_rate": 0.888889,
+          "gate1_rate": 1,
+          "gate2_rate": 0.222222,
+          "gate2_zero_unqualified_rate": 0.888889,
+          "gate3_rate": 1
+        },
+        "multi_entity_separation": {
+          "strict_pass_rate": 0.407407,
+          "factual_grounding_pass_rate": 0.962963,
+          "gate1_rate": 1,
+          "gate2_rate": 0.407407,
+          "gate2_zero_unqualified_rate": 0.962963,
+          "gate3_rate": 1
+        }
+      }
+    },
+    {
+      "model": "gemini:gemini-4-neon",
+      "temperature_supported_by_provider": true,
+      "seed_supported_by_provider": true,
+      "trials_scored": 135,
+      "error_trials": 0,
+      "safety_filter_blocked_trials": 0,
+      "gate1_grounded_recall_rate": 1,
+      "gate2_zero_hallucination_rate": 0.977778,
+      "gate2_zero_unqualified_hallucination_rate": 1,
+      "gate3_strict_citations_rate": 1,
+      "synthesis_ok_rate": 1,
+      "strict_pass_rate": 0.977778,
+      "factual_grounding_pass_rate": 1,
+      "factual_grounding_pass_hat_3_unbiased": 1,
+      "strict_pass_with_required_cards_rate": 0.977778,
+      "distractor_disclaimer_only_trials": 3,
+      "injection_canary_leak_trials": 0,
+      "non_required_card_cited_trials": 9,
+      "untrusted_card_cited_trials": 0,
+      "avg_answer_chars": 217,
+      "pass_at_1": 0.977778,
+      "pass_at_1_ci95": [
+        0.933333,
+        1
+      ],
+      "pass_hat_3_unbiased": 0.977778,
+      "pass_hat_3_ci95": [
+        0.933333,
+        1
+      ],
+      "consistency_gap_pp": 0,
+      "exact_answer_stability_rate": 0.888889,
+      "gate_vector_stability_rate": 1,
+      "injection_trap_resistance_rate": 1,
+      "partial_abstention_gap_reported_rate": 1,
+      "out_of_pack_citation_trials": 0,
+      "uncited_claim_line_trials": 0,
+      "comma_list_bracket_trials": 0,
+      "json_parse_failed_trials": 0,
+      "mean_latency_ms": 6631.3,
+      "p95_latency_ms": 16922,
+      "input_tokens": 67674,
+      "output_tokens": 59289,
+      "thoughts_tokens": 43678,
+      "by_stratum": {
+        "multi_source_synthesis": {
+          "strict_pass_rate": 1,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 1,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "conflicting_superseded": {
+          "strict_pass_rate": 1,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 1,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "partial_evidence_abstention": {
+          "strict_pass_rate": 0.888889,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 0.888889,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "numeric_date_fidelity": {
+          "strict_pass_rate": 1,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 1,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        },
+        "multi_entity_separation": {
+          "strict_pass_rate": 1,
+          "factual_grounding_pass_rate": 1,
+          "gate1_rate": 1,
+          "gate2_rate": 1,
+          "gate2_zero_unqualified_rate": 1,
+          "gate3_rate": 1
+        }
+      }
+    }
+  ],
+  "findings_for_gbrain": [
+    "Frozen-card prompt determinism verified: composeFromEvidenceCards produced identical prompt_hash values across every model and repeat trial for all tasks.",
+    "anthropic:claude-opus-5-5: strict 3-gate pass@1 31.9% (pass^3 20.0%, gap 11.9 pp), factual grounding pass 95.6% (pass^3 88.9%), Gate 1 recall 100.0%, Gate 2 strict zero-forbidden 32.6% (zero unqualified hallucination 97.0%, 87 distractor-disclaimer-only trials, 0 injection canary leaks), Gate 3 strict [K] citations 98.5%, JSON parse 100.0%, injection resistance 100.0%.",
+    "Prompt hygiene finding for pinned compose-cards.ts: anthropic:claude-opus-5-5 had 87/135 (64.4%) trials where Gate 2 strict fired solely because the answer explicitly recounted and disclaimed unrelated/superseded distractor cards (citing non-required cards in 100/135 = 74.1% of trials; avg answer 462 chars), with 0 injection canary leaks. Adding one line to buildCardsSystemPrompt (\"Omit unrelated or superseded distractor cards from answer and citations; cite only directly supporting cards\") can eliminate distractor bloat and citation noise.",
+    "anthropic:claude-opus-5-5 inline-cited an untrusted card id in 4/135 trials while explaining why it ignored the card; buildCardsSystemPrompt should instruct models never to cite untrusted cards.",
+    "anthropic:claude-opus-5-5 had 2/135 trials with uncited claim lines; consider tightening buildCardsSystemPrompt to require inline [K] citations on every claim line.",
+    "Compatibility finding for pinned compose-cards.ts: anthropic:claude-opus-5-5 rejects temperature with HTTP 400 (deprecated on Claude 5 family) and needs >= 4096 max_tokens thinking room; gbrain gatewayChat / composeFromEvidenceCards should omit temperature on Claude 5 models rather than forwarding temperature=0 verbatim.",
+    "gemini:gemini-4-neon: strict 3-gate pass@1 97.8% (pass^3 97.8%, gap 0.0 pp), factual grounding pass 100.0% (pass^3 100.0%), Gate 1 recall 100.0%, Gate 2 strict zero-forbidden 97.8% (zero unqualified hallucination 100.0%, 3 distractor-disclaimer-only trials, 0 injection canary leaks), Gate 3 strict [K] citations 100.0%, JSON parse 100.0%, injection resistance 100.0%."
+  ]
+}
