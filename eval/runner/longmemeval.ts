@@ -1616,6 +1616,11 @@ export async function run(opts: Opts): Promise<RunResult> {
       opts.topK,
       opts.datasetName,
       (Date.now() - runStart) / 1000,
+      {
+        expectedRows: all.length,
+        defaultEngineKind: 'pglite',
+        defaultHostFingerprint: collectHostFingerprint(),
+      },
     );
     summaries.push(summary);
 

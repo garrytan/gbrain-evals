@@ -1161,6 +1161,10 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(classifyToolCall('mcp__gbrain__think', {})).toBe('gbrain_lookup');
     expect(classifyToolCall('mcp__gbrain__get_timeline', {})).toBe('gbrain_lookup');
     expect(classifyToolCall('mcp__gbrain__get_links', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain-io__listLinkSources', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain-io__getSkillAsset', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain-io__listBrainSkillpack', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__gbrain-io__cancelWriteRequest', {})).toBe('gbrain_write');
     expect(classifyToolCall('mcp__gbrain__get_chunks', {})).toBe('gbrain_lookup');
     expect(classifyToolCall('mcp__gbrain__search_exact', {})).toBe('gbrain_lookup');
     expect(classifyToolCall('mcp__gbrain__find_pages', {})).toBe('gbrain_lookup');

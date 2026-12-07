@@ -485,6 +485,12 @@ export function computeMemScore(
   if (mixedHost) {
     incompleteReasons.push('mixed host_fingerprint across rows');
   }
+  if (rows.length > 0 && engineKind === 'unknown') {
+    incompleteReasons.push('unknown engine_kind');
+  }
+  if (rows.length > 0 && hostFingerprint === null) {
+    incompleteReasons.push('missing host_fingerprint');
+  }
 
   const blockBase: Omit<MemScoreBlock, 'formatted'> = {
     schema: MEMSCORE_SCHEMA,

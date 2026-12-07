@@ -212,6 +212,24 @@ describe('MemScore 3-tuple core invariants (sb2-11 / D1)', () => {
     expect(shortRun.quality).toEqual({ n_expected: 5, n_observed: 1, n_missing: 4, value: 1 });
     expect(shortRun.search_latency_ms.n_missing).toBe(4);
     expect(shortRun.retrieved_context_tokens.n_missing).toBe(4);
+
+    // Unstamped engine_kind or host_fingerprint never yields complete:true (invariant 4)
+    const unstampedProvenance = computeMemScore(
+      [
+        {
+          quality_value: 1,
+          search_latency_ms: 5,
+          retrieved_context_tokens: 10,
+          retrieved_context_token_basis: 'cl100k_base',
+        },
+      ],
+      { quality_metric: 'qa_accuracy' },
+    );
+    expect(unstampedProvenance.engine_kind).toBe('unknown');
+    expect(unstampedProvenance.host_fingerprint).toBeNull();
+    expect(unstampedProvenance.complete).toBe(false);
+    expect(unstampedProvenance.incomplete_reasons).toContain('unknown engine_kind');
+    expect(unstampedProvenance.incomplete_reasons).toContain('missing host_fingerprint');
   });
 
   test('stamps zero-PII host fingerprint and refuses cross-machine latency comparisons fail-closed', () => {

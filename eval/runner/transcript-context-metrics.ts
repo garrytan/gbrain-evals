@@ -132,6 +132,17 @@ export const GBRAIN_WRITE_VERBS = new Set([
   'settle_pick', 'settlepick', 'settle_undo', 'settleundo', 'cancel_write_request',
 ]);
 
+const GBRAIN_LOOKUP_VERBS_FLAT = new Set([...GBRAIN_LOOKUP_VERBS].map(v => v.replace(/_/g, '')));
+const GBRAIN_WRITE_VERBS_FLAT = new Set([...GBRAIN_WRITE_VERBS].map(v => v.replace(/_/g, '')));
+
+function isGbrainLookupVerb(verb: string): boolean {
+  return GBRAIN_LOOKUP_VERBS.has(verb) || GBRAIN_LOOKUP_VERBS_FLAT.has(verb.replace(/_/g, ''));
+}
+
+function isGbrainWriteVerb(verb: string): boolean {
+  return GBRAIN_WRITE_VERBS.has(verb) || GBRAIN_WRITE_VERBS_FLAT.has(verb.replace(/_/g, ''));
+}
+
 const GBRAIN_CLI_LOOKUP_SUBCOMMANDS = new Set([
   'q', 'query', 'search', 'think', 'ask', 'get', 'get-page', 'entity', 'recall', 'list', 'list-pages',
   'graph', 'traverse', 'links', 'backlinks', 'tags', 'timeline', 'chunks', 'whois', 'takes',
@@ -419,8 +430,8 @@ export function classifyToolCall(toolName: string, input: Record<string, unknown
   const { server, verb } = parseToolNamespace(toolName);
 
   if (isGbrainMcpServer(server)) {
-    if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
-    if (GBRAIN_LOOKUP_VERBS.has(verb)) return 'gbrain_lookup';
+    if (isGbrainWriteVerb(verb)) return 'gbrain_write';
+    if (isGbrainLookupVerb(verb)) return 'gbrain_lookup';
     return 'other';
   }
   // Explicitly namespaced non-gbrain MCP server (e.g. mcp__exa__search, mcp__docs__search):
@@ -435,8 +446,8 @@ export function classifyToolCall(toolName: string, input: Record<string, unknown
     return 'other';
   }
 
-  if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
-  if (GBRAIN_LOOKUP_VERBS.has(verb)) return 'gbrain_lookup';
+  if (isGbrainWriteVerb(verb)) return 'gbrain_write';
+  if (isGbrainLookupVerb(verb)) return 'gbrain_lookup';
   if (READ_FILE_OR_GREP_TOOLS.has(verb)) return 'read_file_or_grep';
   if (SHELL_TOOL_NAMES.has(verb)) {
     return classifyShellCommand(extractShellCommandString(input));

@@ -1438,8 +1438,9 @@ export interface OpenClawPrefixChurnReport {
   token_counter: TokenCounterKind;
   invariants: {
     parser_roundtrip_failures: number;
-    zero_network_calls: true;
-    zero_llm_calls: true;
+    network_call_count: number;
+    zero_network_calls: boolean;
+    zero_llm_calls: boolean;
     control_scenario_mutation_rate: number;
     scenario_count: number;
     active_scenario_count: number;
@@ -2065,6 +2066,30 @@ export async function runOpenClawPrefixChurnAudit(
   const prevGbrainReflex = process.env.GBRAIN_RETRIEVAL_REFLEX;
   const prevGbrainWindow = process.env.GBRAIN_RETRIEVAL_REFLEX_WINDOW_TURNS;
 
+  const providerKeyNames = [
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'VOYAGE_API_KEY',
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'PARTICLE_API_KEY',
+    'EXA_API_KEY',
+    'GROQ_API_KEY',
+  ] as const;
+  const prevProviderKeys = new Map<string, string | undefined>();
+  for (const key of providerKeyNames) {
+    prevProviderKeys.set(key, process.env[key]);
+    delete process.env[key];
+  }
+
+  let networkCallCount = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    networkCallCount++;
+    const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    throw new Error(`openclaw-prefix-churn keyless guard: unexpected network fetch attempted (${target})`);
+  }) as unknown as typeof fetch;
+
   process.env.GBRAIN_HOME = gbrainHome;
   delete process.env.GBRAIN_CORE;
   delete process.env.GBRAIN_PRESSURE;
@@ -2282,8 +2307,9 @@ export async function runOpenClawPrefixChurnAudit(
       token_counter: tokenCounterKind,
       invariants: {
         parser_roundtrip_failures: allAggregate.parser_roundtrip_failures,
-        zero_network_calls: true,
-        zero_llm_calls: true,
+        network_call_count: networkCallCount,
+        zero_network_calls: networkCallCount === 0,
+        zero_llm_calls: networkCallCount === 0,
         control_scenario_mutation_rate: controlScenario?.prefix_mutation_rate ?? 0,
         scenario_count: scenarioSummaries.length,
         active_scenario_count: activeScenarios.length,
@@ -2322,6 +2348,10 @@ export async function runOpenClawPrefixChurnAudit(
     restoreEnv('GBRAIN_BACKUP_CHECK', prevGbrainBackup);
     restoreEnv('GBRAIN_RETRIEVAL_REFLEX', prevGbrainReflex);
     restoreEnv('GBRAIN_RETRIEVAL_REFLEX_WINDOW_TURNS', prevGbrainWindow);
+    for (const [key, prev] of prevProviderKeys) {
+      restoreEnv(key, prev);
+    }
+    globalThis.fetch = originalFetch;
     try {
       rmSync(tmpRoot, { recursive: true, force: true });
     } catch {
@@ -2406,11 +2436,31 @@ export function renderOpenClawPrefixChurnMarkdown(report: OpenClawPrefixChurnRep
   lines.push('');
   lines.push('## Takeaways');
   lines.push('');
+  const activeScenarios = report.scenarios.filter((s) => !s.is_control);
+  const mults = activeScenarios.map((s) => s.cache_analysis.uncached_input_token_multiplier);
+  const minMult = mults.length > 0 ? Math.min(...mults) : 0;
+  const maxMult = mults.length > 0 ? Math.max(...mults) : 0;
+  const topScenario = activeScenarios.reduce<ScenarioAuditSummary | null>(
+    (best, s) =>
+      best === null || s.cache_analysis.legacy_uncached_input_tokens > best.cache_analysis.legacy_uncached_input_tokens
+        ? s
+        : best,
+    null,
+  );
+  const otherScenarios = topScenario ? activeScenarios.filter((s) => s.id !== topScenario.id) : [];
+  const otherLegacyUncached = otherScenarios.reduce((sum, s) => sum + s.cache_analysis.legacy_uncached_input_tokens, 0);
+  const otherFrozenUncached = otherScenarios.reduce((sum, s) => sum + s.cache_analysis.frozen_uncached_input_tokens, 0);
+  const leaveOneOutMult = otherFrozenUncached > 0 ? otherLegacyUncached / otherFrozenUncached : 0;
+  const topScenarioNote =
+    topScenario && otherScenarios.length > 0
+      ? ` (per-scenario range ${minMult.toFixed(2)}x–${maxMult.toFixed(2)}x; ${leaveOneOutMult.toFixed(2)}x pooled across the other ${otherScenarios.length} active scenarios excluding \`${topScenario.id}\` at ${topScenario.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x)`
+      : '';
+
   lines.push(
-    `- **We learned that pinned \`gbrain\` \`createGBrainContextEngine().assemble()\` mutates \`systemPromptAddition\` byte-for-byte on ${fmtPct(a.prefix_mutation_rate)} of consecutive LLM steps (${a.mutated_transitions}/${a.total_transitions}) across realistic active OpenClaw conversations, including ${fmtPct(a.same_turn_tool_mutation_rate)} of same-turn tool-call steps (${a.same_turn_tool_mutated}/${a.same_turn_tool_transitions}).** Under our analytical prefix-cache model, keeping dynamic blocks inside \`systemPromptAddition\` ahead of chat history produces **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x** as many uncached input tokens (**${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** effective input tokens assuming a 90% cached-read discount; **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** vs **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** cache hit rate) compared to an idealized frozen-prefix plus same-turn memoized layout. **Phase 2 verdict: ${d.verdict}.**`,
+    `- **We learned that pinned \`gbrain\` \`createGBrainContextEngine().assemble()\` mutates \`systemPromptAddition\` byte-for-byte on ${fmtPct(a.prefix_mutation_rate)} of consecutive LLM steps (${a.mutated_transitions}/${a.total_transitions}) across realistic active OpenClaw conversations, including ${fmtPct(a.same_turn_tool_mutation_rate)} of same-turn tool-call steps (${a.same_turn_tool_mutated}/${a.same_turn_tool_transitions}).** Under our analytical prefix-cache model, keeping dynamic blocks inside \`systemPromptAddition\` ahead of chat history produces **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x** as many pooled uncached input tokens${topScenarioNote} (**${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** effective input tokens assuming a 90% cached-read discount; **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** vs **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** cache hit rate) compared to an idealized frozen-prefix plus same-turn memoized layout. **Phase 2 verdict: ${d.verdict}.**`,
   );
   lines.push(
-    `- **We learned that \`${d.dominant_churn_source}\` is the single largest source of prefix churn (${a.top_components[d.dominant_churn_source].mutations} of ${a.mutated_transitions} mutated steps; ${a.top_components[d.dominant_churn_source].sole_cause_mutations} sole-cause mutations), compounded by mid-turn tool-loop pointer suppression and one-shot notice removal.** When an agent fetches a brain page mid-turn and the tool result includes the page slug, \`priorContextText\` immediately suppresses that pointer on the very next tool-loop step inside the same user turn. Similarly, one-shot notices (\`learned\`, \`atRisk\`, \`pressureNotice\`, \`backupNote\`) mutate the system prefix when they appear and mutate it a second time when they vanish on the very next step. **You should move \`reflexAddition\`, dynamic \`Live Context\`, and one-shot notices out of the leading system prefix into an ephemeral current-turn slot with same-turn memoization.**`,
+    `- **We learned that \`${d.dominant_churn_source}\` is the single largest source of prefix churn (${a.top_components[d.dominant_churn_source].mutations} of ${a.mutated_transitions} mutated steps; ${a.top_components[d.dominant_churn_source].sole_cause_mutations} sole-cause mutations), compounded by mid-turn tool-loop pointer suppression and one-shot notice removal.** When an agent fetches a brain page mid-turn and the tool result includes the page slug, \`priorContextText\` immediately suppresses that pointer on the very next tool-loop step inside the same user turn. Similarly, mid-session one-shot notices (\`pressureNotice\`) mutate the system prefix when they appear and mutate it a second time when they vanish on the next step, while step-0 one-shot notices (\`learned\`, \`atRisk\`, \`backupNote\`) mutate the prefix once on step 1 when they vanish. **You should move \`reflexAddition\`, dynamic \`Live Context\`, and one-shot notices out of the leading system prefix into an ephemeral current-turn slot with same-turn memoization.**`,
   );
   lines.push(
     `- **What stayed quiet, trade-off on zero-churn chat, and scope boundary:** On the single-hour, zero-entity, zero-one-shot control conversation (\`${control?.id ?? 'quiet-general-chat-control'}\`), \`systemPromptAddition\` mutated on **${fmtPct(control?.prefix_mutation_rate ?? 0)}** of transitions (${control?.mutated_transitions ?? 0}/${control?.total_transitions ?? 0}), confirming that the hour-precision clock fix already keeps quiet single-hour sessions byte-identical. In that zero-churn regime, keeping \`Live Context\` cached in the prefix beats re-sending it uncached on every turn (${control ? control.cache_analysis.uncached_input_token_multiplier.toFixed(2) : '0.00'}x uncached multiplier, ${control ? control.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2) : '0.00'}x effective input multiplier), which argues for keeping Phase 2's ephemeral per-turn attachment concise and omitting unchanged fields. This Stage-0 audit executes zero live LLM requests and uses an analytical prefix-cache model; flipping any default to \`frozen_prefix\` still requires a paired native-trace evaluation measuring live provider \`cache_read_input_tokens\`, time-to-first-token, and answer quality.`,

@@ -1535,6 +1535,7 @@ export const REGISTRY: readonly CategoryEntry[] = [
       safety_contracts: [
         zero('parser-roundtrip-exact', 'data.invariants.parser_roundtrip_failures', 'every assembled systemPromptAddition parses and round-trips byte-for-byte with zero unclassified bytes'),
         zero('control-zero-churn', 'data.invariants.control_scenario_mutation_rate', 'the quiet single-hour zero-entity control conversation produces 0.0% spurious prefix churn'),
+        zero('zero-network-calls', 'data.invariants.network_call_count', 'the fail-closed fetch guard and blanked provider env record 0 network or LLM calls'),
         { id: 'all-five-scenarios', path: 'data.invariants.scenario_count', op: '==', value: 5, description: 'all 5 deterministic scenarios (4 active + 1 control) complete with zero network or LLM calls' },
       ],
       quality_thresholds: [],

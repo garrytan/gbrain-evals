@@ -286,6 +286,7 @@ describe('openclaw-prefix-churn real keyless createGBrainContextEngine().assembl
       const report = JSON.parse(reportRaw);
       expect(report.schema).toBe(OPENCLAW_PREFIX_CHURN_SCHEMA);
       expect(report.invariants.parser_roundtrip_failures).toBe(0);
+      expect(report.invariants.network_call_count).toBe(0);
       expect(report.invariants.zero_network_calls).toBe(true);
       expect(report.invariants.zero_llm_calls).toBe(true);
       expect(report.invariants.control_scenario_mutation_rate).toBe(0);
@@ -313,7 +314,9 @@ describe('openclaw-prefix-churn real keyless createGBrainContextEngine().assembl
       expect(handoff.control_summary.prefix_mutation_rate).toBe(0);
       expect(handoff.per_scenario.length).toBe(5);
 
-      // Public Markdown carries exact required disclosures (R55) and zero dollar signs (R79).
+      // Public Markdown discloses per-scenario range + leave-one-out multiplier and carries exact disclosures (R55) with zero dollar signs (R79).
+      expect(summaryMd).toContain('per-scenario range');
+      expect(summaryMd).toContain('deep-tool-chain-burst');
       expect(summaryMd).toContain("gbrain is Garry Tan's own project.");
       expect(summaryMd).toContain("Disclosure: OpenAI is now the key benefactor of OpenClaw, and OpenClaw's creator, Peter Steinberger, works for OpenAI.");
       expect(summaryMd).not.toMatch(/\$\d/);
