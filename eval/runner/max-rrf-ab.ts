@@ -31,17 +31,22 @@
  *     carry zero dollar totals, spend caps, or local ledger paths (R79).
  */
 import { embedMany as aiSdkEmbedMany } from 'ai';
+import * as crypto from 'node:crypto';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   __setEmbedTransportForTests,
@@ -52,7 +57,7 @@ import {
   type RerankInput,
   type RerankResult,
 } from 'gbrain/ai/gateway';
-import { PGLiteEngine } from 'gbrain/pglite-engine';
+import { computeSnapshotSchemaHash, PGLiteEngine } from 'gbrain/pglite-engine';
 import { sanitizeExpansionOutput } from 'gbrain/search/expansion';
 import { hybridSearch } from 'gbrain/search/hybrid';
 import type { HybridSearchMeta, SearchResult } from 'gbrain/types';
@@ -110,6 +115,7 @@ import {
 
 export const MAX_RRF_AB_REPORT_SCHEMA = 'max-rrf-ab-report/v1' as const;
 export const MAX_RRF_AB_STAGE0_HANDOFF_SCHEMA = 'gbrain-ossgb-1206-max-rrf-stage0/v1' as const;
+export const MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA = 'gbrain-ossgb-1206-max-rrf-counted/v1' as const;
 export const FROZEN_EXPANSIONS_SCHEMA = 'max-rrf-frozen-expansions/v1' as const;
 
 export const RERANKER_FAIL_OPEN_ABORT_CODE = 'RERANKER_FAIL_OPEN_ABORT' as const;
@@ -133,6 +139,7 @@ export const MAX_RRF_AB_DEFAULT_RERANKER_MODEL = 'voyage:rerank-3-lite' as const
 
 export const DEFAULT_KEYLESS_OUTPUT_DIR = join(process.cwd(), 'eval/reports/max-rrf-ab-ci');
 export const DEFAULT_STAGE0_OUTPUT_DIR = join(process.cwd(), 'eval/reports/max-rrf-ab-stage0');
+export const DEFAULT_FULL_OUTPUT_DIR = join(process.cwd(), 'eval/reports/max-rrf-ab-full');
 export const DEFAULT_EMBED_CACHE_DIR = join(process.cwd(), 'eval/reports/max-rrf-ab-embed-cache');
 
 export const LME_TARGET_STRATA = ['multi-session', 'temporal-reasoning'] as const;
@@ -1288,6 +1295,7 @@ export async function generateLiveFrozenExpansions(
     concurrency?: number;
     retries?: number;
     timeoutMs?: number;
+    checkpointFile?: string;
     log?: (line: string) => void;
   } = {},
 ): Promise<{ file: FrozenExpansionsFile; inputTokens: number; outputTokens: number }> {
@@ -1322,6 +1330,35 @@ export async function generateLiveFrozenExpansions(
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
 
+  if (opts.checkpointFile && existsSync(opts.checkpointFile)) {
+    const qById = new Map(questions.map(q => [q.question_id, q]));
+    const lines = readFileSync(opts.checkpointFile, 'utf8').split('\n').filter(Boolean);
+    for (const line of lines) {
+      try {
+        const rec = JSON.parse(line) as FrozenExpansionEntry;
+        const target = qById.get(rec.question_id);
+        if (
+          target
+          && rec.model === model
+          && rec.question === target.question
+          && Array.isArray(rec.variants)
+          && rec.variants.length > 0
+          && rec.variants.every(v => typeof v === 'string' && v.trim().length > 0)
+        ) {
+          entries[rec.question_id] = rec;
+        }
+      } catch {
+        // Ignore truncated trailing checkpoint line from prior crash.
+      }
+    }
+    if (Object.keys(entries).length > 0 && opts.log) {
+      opts.log(`[max-rrf-ab] resumed ${Object.keys(entries).length}/${questions.length} frozen expansions from checkpoint`);
+    }
+  }
+  if (opts.checkpointFile) {
+    mkdirSync(dirname(opts.checkpointFile), { recursive: true });
+  }
+
   class NonRetryableExpansionHttpError extends Error {}
 
   const abortController = new AbortController();
@@ -1353,6 +1390,7 @@ export async function generateLiveFrozenExpansions(
     while (!abortController.signal.aborted && cursor < questions.length) {
       const idx = cursor++;
       const q = questions[idx]!;
+      if (entries[q.question_id]) continue;
       const prompt = buildExpansionPrompt(q.question);
       let lastErr: Error | null = null;
       let variants: string[] | null = null;
@@ -1431,7 +1469,7 @@ export async function generateLiveFrozenExpansions(
         return;
       }
 
-      entries[q.question_id] = {
+      const entry: FrozenExpansionEntry = {
         question_id: q.question_id,
         corpus: q.corpus,
         stratum: q.stratum,
@@ -1440,6 +1478,10 @@ export async function generateLiveFrozenExpansions(
         model,
         generated_at: generatedAt,
       };
+      entries[q.question_id] = entry;
+      if (opts.checkpointFile) {
+        appendFileSync(opts.checkpointFile, JSON.stringify(entry) + '\n', 'utf8');
+      }
       if ((Object.keys(entries).length % 10 === 0 || Object.keys(entries).length === questions.length) && opts.log) {
         opts.log(`[max-rrf-ab] frozen expansions generated: ${Object.keys(entries).length}/${questions.length}`);
       }
@@ -1929,6 +1971,441 @@ async function runSingleArmIsolated(
   };
 }
 
+interface UnitArmCheckpoint {
+  schema_version: 'max-rrf-unit-ckpt/v1';
+  unit_key: string;
+  arm: ExecutionArmId;
+  knobs_hash: string;
+  expansions_sha256: string;
+  dataset_digests_sha256: string;
+  fetch_limit: number;
+  question_ids: string[];
+  rows: PerQuestionArmRow[];
+  replayed_expansions: Record<string, string[]>;
+  expansion_applied: Record<string, boolean>;
+  rerank_calls_succeeded: number;
+  rerank_fallbacks_observed: number;
+}
+
+function unitCheckpointPath(checkpointDir: string, unitKey: string, armId: ExecutionArmId): string {
+  const safeKey = unitKey.replace(/[^a-zA-Z0-9._-]+/g, '_');
+  return join(checkpointDir, 'units', safeKey, `${armId}.json`);
+}
+
+function tryLoadUnitCheckpoint(
+  checkpointDir: string | null,
+  unitKey: string,
+  armId: ExecutionArmId,
+  expected: {
+    knobsHash: string;
+    expansionsSha256: string;
+    datasetDigestsSha256: string;
+    fetchLimit: number;
+    questionIds: readonly string[];
+  },
+): UnitArmCheckpoint | null {
+  if (!checkpointDir) return null;
+  const p = unitCheckpointPath(checkpointDir, unitKey, armId);
+  if (!existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as UnitArmCheckpoint;
+    if (
+      parsed.schema_version !== 'max-rrf-unit-ckpt/v1'
+      || parsed.unit_key !== unitKey
+      || parsed.arm !== armId
+      || parsed.knobs_hash !== expected.knobsHash
+      || parsed.expansions_sha256 !== expected.expansionsSha256
+      || parsed.dataset_digests_sha256 !== expected.datasetDigestsSha256
+      || parsed.fetch_limit !== expected.fetchLimit
+      || JSON.stringify(parsed.question_ids) !== JSON.stringify(expected.questionIds)
+      || !Array.isArray(parsed.rows)
+      || parsed.rows.length !== expected.questionIds.length
+      || parsed.rerank_fallbacks_observed !== 0
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function connectPgliteFromSnapshot(snapshotTarPath: string | null): Promise<PGLiteEngine> {
+  const prevSnap = process.env.GBRAIN_PGLITE_SNAPSHOT;
+  if (snapshotTarPath) process.env.GBRAIN_PGLITE_SNAPSHOT = snapshotTarPath;
+  else delete process.env.GBRAIN_PGLITE_SNAPSHOT;
+  const engine = new PGLiteEngine();
+  try {
+    await engine.connect({});
+    await engine.initSchema();
+    return engine;
+  } catch (err) {
+    try { await engine.disconnect(); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    if (prevSnap === undefined) delete process.env.GBRAIN_PGLITE_SNAPSHOT;
+    else process.env.GBRAIN_PGLITE_SNAPSHOT = prevSnap;
+  }
+}
+
+export async function runBundleSnapshotIsolated(
+  bundle: CorpusBundle,
+  frozen: FrozenExpansionsFile,
+  isolation: KnobsHashIsolationReport,
+  hooks: ArmExecutionHooks & {
+    checkpointDir?: string | null;
+    arms?: readonly ExecutionArmId[];
+  },
+): Promise<{
+  rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>;
+  replayedByArm: Record<ExecutionArmId, Record<string, string[]>>;
+  appliedByArm: Record<ExecutionArmId, Record<string, boolean>>;
+  totalRerankSucceeded: number;
+  totalRerankFallbacks: number;
+  checkpointHits: number;
+}> {
+  const armsToRun = hooks.arms ?? ALL_EXECUTION_ARMS;
+  const checkpointDir = hooks.checkpointDir ?? null;
+  const datasetDigestsSha256 = sha256Json(bundle.dataset_digests);
+  const rowsByArm = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
+  const replayedByArm = {} as Record<ExecutionArmId, Record<string, string[]>>;
+  const appliedByArm = {} as Record<ExecutionArmId, Record<string, boolean>>;
+  for (const armId of armsToRun) {
+    rowsByArm[armId] = [];
+    replayedByArm[armId] = {};
+    appliedByArm[armId] = {};
+  }
+  let totalRerankSucceeded = 0;
+  let totalRerankFallbacks = 0;
+  let checkpointHits = 0;
+
+  interface EvalUnit {
+    unitKey: string;
+    label: string;
+    pages: CorpusPage[];
+    questions: CorpusQuestion[];
+    opaqueMap?: Record<string, string>;
+  }
+
+  const worldQuestionsByWorld = new Map<string, CorpusQuestion[]>();
+  const haystackQuestions: CorpusQuestion[] = [];
+  for (const q of bundle.questions) {
+    if (q.world_id) {
+      const list = worldQuestionsByWorld.get(q.world_id) ?? [];
+      list.push(q);
+      worldQuestionsByWorld.set(q.world_id, list);
+    } else {
+      haystackQuestions.push(q);
+    }
+  }
+
+  const units: EvalUnit[] = [];
+  for (const world of bundle.worlds) {
+    const qs = worldQuestionsByWorld.get(world.world_id) ?? [];
+    if (qs.length === 0) continue;
+    units.push({
+      unitKey: `world:${world.world_id}`,
+      label: `world ${world.world_id} (${qs.length}q, ${world.pages.length}p)`,
+      pages: world.pages,
+      questions: qs,
+      opaqueMap: world.opaque_to_original,
+    });
+  }
+  for (const q of haystackQuestions) {
+    const pages = q.haystack_pages ?? [];
+    units.push({
+      unitKey: `q:${q.question_id}`,
+      label: `${q.corpus}/${q.question_id} (${pages.length}p)`,
+      pages,
+      questions: [q],
+      opaqueMap: q.opaque_to_original,
+    });
+  }
+
+  const snapScratch = mkdtempSync(join(tmpdir(), 'max-rrf-pglite-snap-'));
+  const schemaHash = computeSnapshotSchemaHash(crypto, fs);
+  const embedModel = getEmbeddingModel();
+  const embedDims = getEmbeddingDimensions();
+  const versionSidecar = schemaHash ? `${schemaHash}\ndims=${embedDims}\nmodel=${embedModel}\n` : null;
+  let schemaTarPath: string | null = null;
+
+  const ensureSchemaSnapshot = async (): Promise<string | null> => {
+    if (schemaTarPath) return schemaTarPath;
+    if (!versionSidecar) return null;
+    const base = await connectPgliteFromSnapshot(null);
+    try {
+      const tar = join(snapScratch, 'schema.tar');
+      const data = new Uint8Array(await (await base.db.dumpDataDir('none')).arrayBuffer());
+      writeFileSync(tar, data);
+      writeFileSync(join(snapScratch, 'schema.version'), versionSidecar);
+      schemaTarPath = tar;
+      return tar;
+    } finally {
+      try { await base.disconnect(); } catch { /* ignore */ }
+    }
+  };
+
+  const runQueryOnArmEngine = async (
+    engine: PGLiteEngine,
+    armId: ExecutionArmId,
+    q: CorpusQuestion,
+    opaqueMap?: Record<string, string>,
+  ): Promise<{
+    row: PerQuestionArmRow;
+    replayed: string[];
+    applied: boolean;
+    rerankSucceeded: number;
+    rerankFallbacks: number;
+  }> => {
+    const spec = ARM_SPECS[armId];
+    const qStart = Date.now();
+    const frozenEntry = frozen.entries[q.question_id];
+    const replayed: string[] = [];
+
+    let expandFn: ((query: string) => Promise<string[]>) | undefined;
+    if (spec.expansion) {
+      expandFn = async (incomingQuery: string) => {
+        if (!frozenEntry) {
+          throw new ExpansionParityAbortError('missing_frozen_entry', `missing expansion for ${q.question_id}`);
+        }
+        if (incomingQuery !== q.question) {
+          throw new ExpansionParityAbortError('query_mismatch_at_replay', `replay mismatch for ${q.question_id}`);
+        }
+        const variants = [...frozenEntry.variants];
+        if (
+          hooks.mutateExpansionVariant
+          && hooks.mutateExpansionVariant.arm === armId
+          && hooks.mutateExpansionVariant.questionId === q.question_id
+          && variants.length > 0
+        ) {
+          variants[0] = hooks.mutateExpansionVariant.mutatedVariant;
+        }
+        replayed.length = 0;
+        replayed.push(...variants);
+        return [incomingQuery, ...variants];
+      };
+    }
+
+    let capturedMeta: HybridSearchMeta | null = null;
+    const customRerankFn = hooks.rerankerOverrideByArm?.[armId] ?? (hooks.keyless ? hooks.keylessRerankerFn : undefined);
+    const searchOpts: Parameters<typeof hybridSearch>[2] = {
+      limit: hooks.fetchLimit,
+      tokenBudget: 0,
+      expansion: spec.expansion,
+      ...(expandFn ? { expandFn } : {}),
+      ...(hooks.keyless ? { queryEmbedFn: (text: string) => deterministicKeylessEmbed(text) } : {}),
+      ...(spec.rerank && customRerankFn
+        ? {
+            reranker: {
+              enabled: true,
+              topNIn: hooks.fetchLimit,
+              topNOut: null,
+              model: spec.reranker_model ?? MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
+              timeoutMs: DEFAULT_RERANKER_TIMEOUT_MS,
+              rerankerFn: customRerankFn,
+            },
+          }
+        : {}),
+      onMeta: (m: HybridSearchMeta) => {
+        capturedMeta = m;
+      },
+    };
+
+    const results = await hybridSearch(engine, q.question, searchOpts);
+    const latencyMs = Date.now() - qStart;
+    let rerankFallbacks = 0;
+    let rerankCheck: RerankVerificationResult;
+    try {
+      rerankCheck = assertRerankContract(armId, q.question_id, results, capturedMeta, hooks.fetchLimit);
+    } catch (err) {
+      if (err instanceof RerankerFailOpenAbortError) rerankFallbacks++;
+      throw err;
+    }
+    const rerankSucceeded = spec.rerank && results.length > 0 ? 1 : 0;
+    const applied = Boolean((capturedMeta as HybridSearchMeta | null)?.expansion_applied);
+    const distinctSessions = uniqueInOrder(
+      results.map(r => extractSessionIdFromSlug(r.slug, opaqueMap ?? q.opaque_to_original)),
+    );
+    const scores = scoreRetrievedSessions(distinctSessions, q.gold_session_ids);
+
+    return {
+      row: {
+        arm: armId,
+        question_id: q.question_id,
+        corpus: q.corpus,
+        stratum: q.stratum,
+        cluster_id: q.cluster_id,
+        gold_session_ids: q.gold_session_ids,
+        retrieved_top_10: distinctSessions.slice(0, DEFAULT_TOP_K),
+        distinct_sessions_returned: distinctSessions.length,
+        ...scores,
+        latency_ms: latencyMs,
+        expansion_applied: applied,
+        rerank_scored_count: rerankCheck.scoredCount,
+        rerank_total_count: rerankCheck.totalCount,
+        knobs_hash: isolation.cache_off_hashes[armId],
+        ...(rerankCheck.degradedStages.length > 0 ? { degraded_stages: rerankCheck.degradedStages } : {}),
+      },
+      replayed,
+      applied,
+      rerankSucceeded,
+      rerankFallbacks,
+    };
+  };
+
+  const rowMapByArm = {} as Record<ExecutionArmId, Map<string, PerQuestionArmRow>>;
+  for (const armId of armsToRun) rowMapByArm[armId] = new Map();
+
+  try {
+    for (let uIdx = 0; uIdx < units.length; uIdx++) {
+      const unit = units[uIdx]!;
+      const unitQids = unit.questions.map(q => q.question_id);
+      const missingArms: ExecutionArmId[] = [];
+
+      for (const armId of armsToRun) {
+        const ckpt = tryLoadUnitCheckpoint(checkpointDir, unit.unitKey, armId, {
+          knobsHash: isolation.cache_off_hashes[armId],
+          expansionsSha256: frozen.expansions_sha256,
+          datasetDigestsSha256,
+          fetchLimit: hooks.fetchLimit,
+          questionIds: unitQids,
+        });
+        if (ckpt) {
+          checkpointHits++;
+          for (const r of ckpt.rows) rowMapByArm[armId].set(r.question_id, r);
+          Object.assign(replayedByArm[armId], ckpt.replayed_expansions);
+          Object.assign(appliedByArm[armId], ckpt.expansion_applied);
+          totalRerankSucceeded += ckpt.rerank_calls_succeeded;
+          totalRerankFallbacks += ckpt.rerank_fallbacks_observed;
+        } else {
+          missingArms.push(armId);
+        }
+      }
+
+      if (missingArms.length === 0) {
+        if (((uIdx + 1) % 25 === 0 || uIdx === units.length - 1) && hooks.log) {
+          hooks.log(`[max-rrf-ab] checkpoint resumed unit ${uIdx + 1}/${units.length} (${unit.label})`);
+        }
+        continue;
+      }
+
+      const baseSnap = await ensureSchemaSnapshot();
+      const unitTar = join(snapScratch, `unit-${uIdx}.tar`);
+      const unitVer = join(snapScratch, `unit-${uIdx}.version`);
+      let hasUnitSnap = false;
+      if (versionSidecar) {
+        const ingestEngine = await connectPgliteFromSnapshot(baseSnap);
+        try {
+          for (const page of unit.pages) {
+            const imp = await importFromContentEmbedded(ingestEngine, page.slug, page.content);
+            assertPageImported(imp, page.slug);
+          }
+          const data = new Uint8Array(await (await ingestEngine.db.dumpDataDir('none')).arrayBuffer());
+          writeFileSync(unitTar, data);
+          writeFileSync(unitVer, versionSidecar);
+          hasUnitSnap = true;
+        } finally {
+          try { await ingestEngine.disconnect(); } catch { /* ignore */ }
+        }
+      }
+
+      try {
+        for (const armId of missingArms) {
+          clearQueryEmbedCache();
+          const armEngine = hasUnitSnap
+            ? await connectPgliteFromSnapshot(unitTar)
+            : await connectPgliteFromSnapshot(baseSnap);
+          try {
+            if (!hasUnitSnap) {
+              for (const page of unit.pages) {
+                const imp = await importFromContentEmbedded(armEngine, page.slug, page.content);
+                assertPageImported(imp, page.slug);
+              }
+            }
+            await pinAndVerifyArmConfig(armEngine, armId, hooks.fetchLimit, isolation.cache_off_hashes[armId]);
+
+            const unitRows: PerQuestionArmRow[] = [];
+            const unitReplayed: Record<string, string[]> = {};
+            const unitApplied: Record<string, boolean> = {};
+            let unitRerankOk = 0;
+            let unitRerankFail = 0;
+
+            for (const q of unit.questions) {
+              const res = await runQueryOnArmEngine(armEngine, armId, q, unit.opaqueMap);
+              unitRows.push(res.row);
+              rowMapByArm[armId].set(q.question_id, res.row);
+              unitReplayed[q.question_id] = res.replayed;
+              unitApplied[q.question_id] = res.applied;
+              replayedByArm[armId][q.question_id] = res.replayed;
+              appliedByArm[armId][q.question_id] = res.applied;
+              unitRerankOk += res.rerankSucceeded;
+              unitRerankFail += res.rerankFallbacks;
+            }
+            totalRerankSucceeded += unitRerankOk;
+            totalRerankFallbacks += unitRerankFail;
+
+            if (checkpointDir) {
+              const ckptPayload: UnitArmCheckpoint = {
+                schema_version: 'max-rrf-unit-ckpt/v1',
+                unit_key: unit.unitKey,
+                arm: armId,
+                knobs_hash: isolation.cache_off_hashes[armId],
+                expansions_sha256: frozen.expansions_sha256,
+                dataset_digests_sha256: datasetDigestsSha256,
+                fetch_limit: hooks.fetchLimit,
+                question_ids: unitQids,
+                rows: unitRows,
+                replayed_expansions: unitReplayed,
+                expansion_applied: unitApplied,
+                rerank_calls_succeeded: unitRerankOk,
+                rerank_fallbacks_observed: unitRerankFail,
+              };
+              atomicWriteJson(unitCheckpointPath(checkpointDir, unit.unitKey, armId), ckptPayload);
+            }
+          } finally {
+            try { await armEngine.disconnect(); } catch { /* ignore */ }
+          }
+        }
+      } finally {
+        try { rmSync(unitTar, { force: true }); } catch { /* ignore */ }
+        try { rmSync(unitVer, { force: true }); } catch { /* ignore */ }
+      }
+
+      if (hooks.log && (unit.unitKey.startsWith('world:') || (uIdx + 1) % 10 === 0 || uIdx === units.length - 1)) {
+        const doneQ = rowMapByArm.arm1_shipped_baseline?.size ?? 0;
+        const a1Hits = [...(rowMapByArm.arm1_shipped_baseline?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
+        const a2Hits = [...(rowMapByArm.arm2_max_rrf_rerank?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
+        const a3Hits = [...(rowMapByArm.arm3_max_rrf_no_rerank?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
+        const a4Hits = [...(rowMapByArm.arm4_legacy_sum_rerank?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
+        const pct = (h: number) => (doneQ > 0 ? `${((h / doneQ) * 100).toFixed(1)}%` : 'n/a');
+        hooks.log(
+          `[max-rrf-ab] unit ${uIdx + 1}/${units.length} (${unit.label}) done (${doneQ}/${bundle.questions.length}q) ` +
+          `r@5: arm1=${pct(a1Hits)} arm2=${pct(a2Hits)} arm3=${pct(a3Hits)} arm4=${pct(a4Hits)} reranks=${totalRerankSucceeded}`,
+        );
+      }
+    }
+  } finally {
+    try { rmSync(snapScratch, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+
+  for (const armId of armsToRun) {
+    rowsByArm[armId] = bundle.questions.map(q => {
+      const r = rowMapByArm[armId].get(q.question_id);
+      if (!r) throw new Error(`missing scored row for ${armId}/${q.question_id}`);
+      return r;
+    });
+  }
+
+  return {
+    rowsByArm,
+    replayedByArm,
+    appliedByArm,
+    totalRerankSucceeded,
+    totalRerankFallbacks,
+    checkpointHits,
+  };
+}
+
 // ─── Summaries, Paired McNemar & Bootstrap Contrasts ─────────────────
 
 export interface ArmMetricSummary {
@@ -1980,11 +2457,19 @@ export function summarizeArmRows(arm: ExecutionArmId, rows: readonly PerQuestion
 export interface BinaryPairedContrast {
   n_pairs: number;
   n_clusters: number;
+  df?: number;
+  clustered?: boolean;
   mean_a: number;
   mean_b: number;
   delta: number;
   ci95: [number, number] | null;
   p_sign_flip: number;
+  p_sign_flip_method?: 'exact-sign-flip' | 'monte-carlo-sign-flip' | 'degenerate';
+  p_sign_flip_holm?: number;
+  primary_p_method?: 'cluster_sign_flip' | 'mcnemar';
+  primary_p?: number;
+  primary_p_holm?: number;
+  mcnemar_valid_for_inference?: boolean;
   mcnemar: McNemarResult;
   mcnemar_p_holm?: number;
 }
@@ -1992,11 +2477,15 @@ export interface BinaryPairedContrast {
 export interface ContinuousPairedContrast {
   n_pairs: number;
   n_clusters: number;
+  df?: number;
+  clustered?: boolean;
   mean_a: number;
   mean_b: number;
   delta: number;
   ci95: [number, number] | null;
   p_sign_flip: number;
+  p_sign_flip_method?: 'exact-sign-flip' | 'monte-carlo-sign-flip' | 'degenerate';
+  p_sign_flip_holm?: number;
 }
 
 export interface FullContrastSummary {
@@ -2009,6 +2498,68 @@ export interface FullContrastSummary {
   recall_all_at_10: BinaryPairedContrast;
   ndcg_at_10: ContinuousPairedContrast;
   mrr: ContinuousPairedContrast;
+}
+
+const EXACT_SIGN_FLIP_MAX_CLUSTERS = 24;
+
+export function exactClusterSignFlipP(clusterSums: readonly number[]): number {
+  const nonZero = clusterSums.filter(x => Math.abs(x) > 1e-12);
+  const g = nonZero.length;
+  if (g < 2) return 1;
+  if (g > EXACT_SIGN_FLIP_MAX_CLUSTERS) {
+    throw new Error(`exactClusterSignFlipP supports at most ${EXACT_SIGN_FLIP_MAX_CLUSTERS} non-zero clusters (got ${g})`);
+  }
+  const obs = nonZero.reduce((a, b) => a + b, 0);
+  const absObs = Math.abs(obs);
+  const eps = 1e-12 * Math.max(1, absObs);
+  const halfBits = g - 1;
+  const totalHalf = 1 << halfBits;
+  const signs = new Int8Array(g);
+  signs.fill(1);
+  let sum = obs;
+  let ge = Math.abs(sum) >= absObs - eps ? 1 : 0;
+  let prevGray = 0;
+
+  for (let i = 1; i < totalHalf; i++) {
+    const gray = i ^ (i >>> 1);
+    const diff = gray ^ prevGray;
+    const bit = 31 - Math.clz32(diff);
+    prevGray = gray;
+    const nextSign = -signs[bit]!;
+    signs[bit] = nextSign;
+    if ((i & 4095) === 0) {
+      let s = 0;
+      for (let j = 0; j < g; j++) s += signs[j]! * nonZero[j]!;
+      sum = s;
+    } else {
+      sum += 2 * nextSign * nonZero[bit]!;
+    }
+    if (Math.abs(sum) >= absObs - eps) ge++;
+  }
+  return ge / totalHalf;
+}
+
+function resolveSignFlipP(stats: PairedDelta): {
+  p: number;
+  method: 'exact-sign-flip' | 'monte-carlo-sign-flip' | 'degenerate';
+} {
+  if (stats.p_method === 'degenerate' || stats.n_clusters < 2) {
+    return { p: 1, method: 'degenerate' };
+  }
+  const nonZeroCount = stats.sign_flip.sums.filter(x => Math.abs(x) > 1e-12).length;
+  if (nonZeroCount < 2) {
+    return { p: 1, method: 'exact-sign-flip' };
+  }
+  if (nonZeroCount <= EXACT_SIGN_FLIP_MAX_CLUSTERS) {
+    return {
+      p: round6(exactClusterSignFlipP(stats.sign_flip.sums)),
+      method: 'exact-sign-flip',
+    };
+  }
+  return {
+    p: round6(stats.p_two_sided),
+    method: stats.p_method,
+  };
 }
 
 function buildPairedObs(rows: readonly PerQuestionArmRow[], valueFn: (r: PerQuestionArmRow) => number): Observation[] {
@@ -2027,19 +2578,28 @@ function computeBinaryContrast(
   seed: number,
 ): BinaryPairedContrast {
   const pairing = pairObservations(buildPairedObs(rowsA, valueFn), buildPairedObs(rowsB, valueFn));
-  const stats: PairedDelta = clusteredPairedDelta(pairing.pairs, { draws: 4000, seed });
+  const stats: PairedDelta = clusteredPairedDelta(pairing.pairs, { draws: 10000, seed });
   const mcnemar = exactMcNemar(pairing.pairs);
+  const clustered = stats.n_clusters < stats.n_pairs;
+  const sf = resolveSignFlipP(stats);
+  const mcnemarP = round6(mcnemar.p_two_sided);
   return {
     n_pairs: stats.n_pairs,
     n_clusters: stats.n_clusters,
+    df: Math.max(0, stats.n_clusters - 1),
+    clustered,
     mean_a: round6(stats.mean_a),
     mean_b: round6(stats.mean_b),
     delta: round6(stats.delta),
     ci95: stats.ci95 ? [round6(stats.ci95[0]), round6(stats.ci95[1])] : null,
-    p_sign_flip: round6(stats.p_two_sided),
+    p_sign_flip: sf.p,
+    p_sign_flip_method: sf.method,
+    primary_p_method: clustered ? 'cluster_sign_flip' : 'mcnemar',
+    primary_p: clustered ? sf.p : mcnemarP,
+    mcnemar_valid_for_inference: !clustered,
     mcnemar: {
       ...mcnemar,
-      p_two_sided: round6(mcnemar.p_two_sided),
+      p_two_sided: mcnemarP,
     },
   };
 }
@@ -2051,15 +2611,20 @@ function computeContinuousContrast(
   seed: number,
 ): ContinuousPairedContrast {
   const pairing = pairObservations(buildPairedObs(rowsA, valueFn), buildPairedObs(rowsB, valueFn));
-  const stats: PairedDelta = clusteredPairedDelta(pairing.pairs, { draws: 4000, seed });
+  const stats: PairedDelta = clusteredPairedDelta(pairing.pairs, { draws: 10000, seed });
+  const clustered = stats.n_clusters < stats.n_pairs;
+  const sf = resolveSignFlipP(stats);
   return {
     n_pairs: stats.n_pairs,
     n_clusters: stats.n_clusters,
+    df: Math.max(0, stats.n_clusters - 1),
+    clustered,
     mean_a: round6(stats.mean_a),
     mean_b: round6(stats.mean_b),
     delta: round6(stats.delta),
     ci95: stats.ci95 ? [round6(stats.ci95[0]), round6(stats.ci95[1])] : null,
-    p_sign_flip: round6(stats.p_two_sided),
+    p_sign_flip: sf.p,
+    p_sign_flip_method: sf.method,
   };
 }
 
@@ -2086,11 +2651,34 @@ export function computeContrastSuite(
   });
 
   const primaryIds = CONTRAST_DEFINITIONS.filter(c => c.primary).map(c => c.id);
-  const holm5 = holmAdjusted(primaryIds.map(id => out[id].recall_all_at_5.mcnemar.p_two_sided));
-  const holm10 = holmAdjusted(primaryIds.map(id => out[id].recall_all_at_10.mcnemar.p_two_sided));
+  const clusteredSuite = primaryIds.some(id => out[id].recall_all_at_5.clustered === true);
+
+  const sfHolm5 = holmAdjusted(primaryIds.map(id => out[id].recall_all_at_5.p_sign_flip));
+  const sfHolm10 = holmAdjusted(primaryIds.map(id => out[id].recall_all_at_10.p_sign_flip));
+  const sfHolmNdcg = holmAdjusted(primaryIds.map(id => out[id].ndcg_at_10.p_sign_flip));
+  const sfHolmMrr = holmAdjusted(primaryIds.map(id => out[id].mrr.p_sign_flip));
+
+  const mcHolm5 = clusteredSuite
+    ? null
+    : holmAdjusted(primaryIds.map(id => out[id].recall_all_at_5.mcnemar.p_two_sided));
+  const mcHolm10 = clusteredSuite
+    ? null
+    : holmAdjusted(primaryIds.map(id => out[id].recall_all_at_10.mcnemar.p_two_sided));
+
   primaryIds.forEach((id, i) => {
-    out[id].recall_all_at_5.mcnemar_p_holm = round6(holm5[i]!);
-    out[id].recall_all_at_10.mcnemar_p_holm = round6(holm10[i]!);
+    out[id].recall_all_at_5.p_sign_flip_holm = round6(sfHolm5[i]!);
+    out[id].recall_all_at_10.p_sign_flip_holm = round6(sfHolm10[i]!);
+    out[id].ndcg_at_10.p_sign_flip_holm = round6(sfHolmNdcg[i]!);
+    out[id].mrr.p_sign_flip_holm = round6(sfHolmMrr[i]!);
+    if (!clusteredSuite && mcHolm5 && mcHolm10) {
+      out[id].recall_all_at_5.mcnemar_p_holm = round6(mcHolm5[i]!);
+      out[id].recall_all_at_10.mcnemar_p_holm = round6(mcHolm10[i]!);
+      out[id].recall_all_at_5.primary_p_holm = round6(mcHolm5[i]!);
+      out[id].recall_all_at_10.primary_p_holm = round6(mcHolm10[i]!);
+    } else {
+      out[id].recall_all_at_5.primary_p_holm = round6(sfHolm5[i]!);
+      out[id].recall_all_at_10.primary_p_holm = round6(sfHolm10[i]!);
+    }
   });
 
   return out;
@@ -2123,16 +2711,19 @@ export async function runR152Selftest(opts: {
   const isolation = verifyKnobsHashIsolation({ fetchLimit: DEFAULT_FETCH_LIMIT });
   const keylessReranker = createKeylessRerankerFn();
 
+  const selftestAuditDir = mkdtempSync(join(tmpdir(), 'max-rrf-selftest-audit-'));
   const prevEnv = {
     VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GBRAIN_AUDIT_DIR: process.env.GBRAIN_AUDIT_DIR,
   };
   delete process.env.VOYAGE_API_KEY;
   delete process.env.OPENAI_API_KEY;
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.GEMINI_API_KEY;
+  process.env.GBRAIN_AUDIT_DIR = selftestAuditDir;
   configureGateway({
     embedding_model: MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
     embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
@@ -2286,6 +2877,7 @@ export async function runR152Selftest(opts: {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    try { rmSync(selftestAuditDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 
   const caughtCount = outcomes.filter(o => o.caught).length;
@@ -2489,7 +3081,165 @@ export interface MaxRrfAbReport {
   arm_summaries_by_stratum: Record<string, Record<ExecutionArmId, ArmMetricSummary>>;
   contrasts_overall: Record<ContrastId, FullContrastSummary>;
   contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
+  contrasts_by_stratum?: Record<string, Record<ContrastId, FullContrastSummary>>;
+  counted_decisions?: CountedDecisionSummary;
   rows: PerQuestionArmRow[];
+}
+
+export interface CountedDecisionEntry {
+  question: string;
+  recommendation: string;
+  rationale: string;
+  key_metrics: Record<string, unknown>;
+}
+
+export interface CountedDecisionSummary {
+  e1_subquery_fusion_max_rrf: CountedDecisionEntry & {
+    recommendation: 'FLIP_DEFAULT_ON' | 'KEEP_OPT_IN_OFF';
+  };
+  f1_everos_anti_reranker: CountedDecisionEntry & {
+    recommendation: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
+  };
+}
+
+export function computeCountedDecisions(input: {
+  contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
+  contrasts_overall: Record<ContrastId, FullContrastSummary>;
+}): CountedDecisionSummary {
+  const blm = input.contrasts_by_corpus['bitter-lesson'];
+  const lme = input.contrasts_by_corpus['longmemeval-s'];
+
+  const pOf = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean): number => {
+    if (isBin) {
+      const b = c as BinaryPairedContrast;
+      return b.primary_p_holm ?? b.primary_p ?? (b.clustered ? b.p_sign_flip : b.mcnemar.p_two_sided);
+    }
+    const cont = c as ContinuousPairedContrast;
+    return cont.p_sign_flip_holm ?? cont.p_sign_flip;
+  };
+  const sigPos = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean) => c.delta > 0 && pOf(c, isBin) < 0.05;
+  const sigNeg = (c: BinaryPairedContrast | ContinuousPairedContrast, isBin: boolean) => c.delta < 0 && pOf(c, isBin) < 0.05;
+  const anySigPos = (s: FullContrastSummary | undefined) => Boolean(
+    s && (sigPos(s.recall_all_at_5, true) || sigPos(s.recall_all_at_10, true) || sigPos(s.ndcg_at_10, false) || sigPos(s.mrr, false)),
+  );
+  const anySigNeg = (s: FullContrastSummary | undefined) => Boolean(
+    s && (sigNeg(s.recall_all_at_5, true) || sigNeg(s.recall_all_at_10, true) || sigNeg(s.ndcg_at_10, false) || sigNeg(s.mrr, false)),
+  );
+
+  const blm2v4 = blm?.arm2_vs_arm4;
+  const blm2v1 = blm?.arm2_vs_arm1;
+  const lme2v4 = lme?.arm2_vs_arm4;
+  const lme2v1 = lme?.arm2_vs_arm1;
+
+  const e1PureLiftBlm = anySigPos(blm2v4);
+  const e1PureLiftLme = anySigPos(lme2v4);
+  const e1AnyRegressionBlm = anySigNeg(blm2v4) || anySigNeg(blm2v1);
+  const e1AnyRegressionLme = anySigNeg(lme2v4) || anySigNeg(lme2v1);
+  const e1FlipOn = (e1PureLiftBlm || e1PureLiftLme) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+
+  const blm3v2 = blm?.arm3_vs_arm2;
+  const lme3v2 = lme?.arm3_vs_arm2;
+  const f1OffHurtsBlm = anySigNeg(blm3v2);
+  const f1OffHurtsLme = anySigNeg(lme3v2);
+  const f1OffHelpsBlm = anySigPos(blm3v2);
+  const f1OffHelpsLme = anySigPos(lme3v2);
+
+  let f1Rec: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
+  if ((f1OffHurtsBlm || f1OffHurtsLme) && !f1OffHelpsBlm && !f1OffHelpsLme) {
+    f1Rec = 'CONFIRM_KEEP_DEFAULT_ON';
+  } else if ((f1OffHelpsBlm || f1OffHelpsLme) && !f1OffHurtsBlm && !f1OffHurtsLme) {
+    f1Rec = 'DROP_DEFAULT_OFF';
+  } else {
+    f1Rec = 'KEEP_DEFAULT_ON_INCONCLUSIVE';
+  }
+
+  const packContrast = (s: FullContrastSummary | undefined) => s ? {
+    n_pairs: s.recall_all_at_5.n_pairs,
+    n_clusters: s.recall_all_at_5.n_clusters,
+    df: s.recall_all_at_5.df ?? Math.max(0, s.recall_all_at_5.n_clusters - 1),
+    primary_p_method: s.recall_all_at_5.primary_p_method ?? (s.recall_all_at_5.n_clusters < s.recall_all_at_5.n_pairs ? 'cluster_sign_flip' : 'mcnemar'),
+    recall_all_at_5: {
+      mean_a: s.recall_all_at_5.mean_a,
+      mean_b: s.recall_all_at_5.mean_b,
+      delta: s.recall_all_at_5.delta,
+      ci95: s.recall_all_at_5.ci95,
+      p_raw: s.recall_all_at_5.primary_p ?? s.recall_all_at_5.p_sign_flip,
+      p_holm: s.recall_all_at_5.primary_p_holm ?? s.recall_all_at_5.p_sign_flip_holm ?? null,
+      wins: s.recall_all_at_5.mcnemar.wins,
+      losses: s.recall_all_at_5.mcnemar.losses,
+    },
+    recall_all_at_10: {
+      mean_a: s.recall_all_at_10.mean_a,
+      mean_b: s.recall_all_at_10.mean_b,
+      delta: s.recall_all_at_10.delta,
+      ci95: s.recall_all_at_10.ci95,
+      p_raw: s.recall_all_at_10.primary_p ?? s.recall_all_at_10.p_sign_flip,
+      p_holm: s.recall_all_at_10.primary_p_holm ?? s.recall_all_at_10.p_sign_flip_holm ?? null,
+      wins: s.recall_all_at_10.mcnemar.wins,
+      losses: s.recall_all_at_10.mcnemar.losses,
+    },
+    ndcg_at_10: {
+      mean_a: s.ndcg_at_10.mean_a,
+      mean_b: s.ndcg_at_10.mean_b,
+      delta: s.ndcg_at_10.delta,
+      ci95: s.ndcg_at_10.ci95,
+      p_raw: s.ndcg_at_10.p_sign_flip,
+      p_holm: s.ndcg_at_10.p_sign_flip_holm ?? null,
+    },
+    mrr: {
+      mean_a: s.mrr.mean_a,
+      mean_b: s.mrr.mean_b,
+      delta: s.mrr.delta,
+      ci95: s.mrr.ci95,
+      p_raw: s.mrr.p_sign_flip,
+      p_holm: s.mrr.p_sign_flip_holm ?? null,
+    },
+  } : null;
+
+  const fmtBlmE1 = blm2v4
+    ? `Bitter Lesson (df=${blm2v4.recall_all_at_5.df ?? 23}) Arm 2 vs Arm 4: recall_all@5 ${fmtPp(blm2v4.recall_all_at_5.delta)} (Holm p=${pOf(blm2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v4.ndcg_at_10.delta)} (Holm p=${pOf(blm2v4.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm2v4.mrr.delta)} (Holm p=${pOf(blm2v4.mrr, false).toFixed(4)})`
+    : 'Bitter Lesson not included';
+  const fmtLmeE1 = lme2v4
+    ? `LongMemEval-S Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (Holm p=${pOf(lme2v4.ndcg_at_10, false).toFixed(4)})`
+    : 'LongMemEval-S not included';
+  const e1Rationale = e1FlipOn
+    ? `Flip search.subquery_fusion=max_rrf default ON: pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).`
+    : `Keep search.subquery_fusion=max_rrf opt-in OFF: pure MAX-RRF vs legacy_sum (Arm 2 vs Arm 4) does not clear Holm-adjusted significance without regression (${fmtBlmE1}; ${fmtLmeE1}).`;
+
+  const fmtBlmF1 = blm3v2
+    ? `Bitter Lesson (df=${blm3v2.recall_all_at_5.df ?? 23}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (Holm p=${pOf(blm3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (Holm p=${pOf(blm3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (Holm p=${pOf(blm3v2.mrr, false).toFixed(4)})`
+    : 'Bitter Lesson not included';
+  const fmtLmeF1 = lme3v2
+    ? `LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(lme3v2.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme3v2.ndcg_at_10.delta)} (Holm p=${pOf(lme3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(lme3v2.mrr.delta)} (Holm p=${pOf(lme3v2.mrr, false).toFixed(4)})`
+    : 'LongMemEval-S not included';
+  const f1Rationale = f1Rec === 'CONFIRM_KEEP_DEFAULT_ON'
+    ? `Confirm keep voyage:rerank-3-lite default ON (refutes EverOS anti-reranker claim): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (${fmtBlmF1}; ${fmtLmeF1}).`
+    : f1Rec === 'DROP_DEFAULT_OFF'
+      ? `Drop voyage:rerank-3-lite default OFF: turning the reranker off yields a statistically significant Holm-adjusted gain without regression (${fmtBlmF1}; ${fmtLmeF1}).`
+      : `Keep voyage:rerank-3-lite default ON (inconclusive difference): turning the reranker off does not clear Holm-adjusted significance in either direction (${fmtBlmF1}; ${fmtLmeF1}).`;
+
+  return {
+    e1_subquery_fusion_max_rrf: {
+      question: 'Should gbrain flip search.subquery_fusion=max_rrf default ON or keep it opt-in OFF?',
+      recommendation: e1FlipOn ? 'FLIP_DEFAULT_ON' : 'KEEP_OPT_IN_OFF',
+      rationale: e1Rationale,
+      key_metrics: {
+        bitter_lesson_arm2_vs_arm1: packContrast(blm2v1),
+        bitter_lesson_arm2_vs_arm4: packContrast(blm2v4),
+        longmemeval_s_arm2_vs_arm1: packContrast(lme2v1),
+        longmemeval_s_arm2_vs_arm4: packContrast(lme2v4),
+      },
+    },
+    f1_everos_anti_reranker: {
+      question: 'Does the EverOS anti-reranker claim hold on gbrain, or should voyage:rerank-3-lite stay default ON?',
+      recommendation: f1Rec,
+      rationale: f1Rationale,
+      key_metrics: {
+        bitter_lesson_arm3_vs_arm2: packContrast(blm3v2),
+        longmemeval_s_arm3_vs_arm2: packContrast(lme3v2),
+      },
+    },
+  };
 }
 
 function fmtPct(v: number): string {
@@ -2538,9 +3288,16 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
   const integrityHeadline = integrityAllPass
     ? `We verified all fail-closed integrity gates cleanly on pinned gbrain ${code(report.gbrain_version)}.`
     : `Integrity gate failure on pinned gbrain ${code(report.gbrain_version)}: failed ${report.gates.failed_integrity_gates.join(', ')}.`;
-  const c3v2Holm = c3v2.recall_all_at_5.mcnemar_p_holm !== undefined
-    ? `, Holm p=${c3v2.recall_all_at_5.mcnemar_p_holm.toFixed(4)}`
-    : '';
+  const isClusteredContrast = (r: BinaryPairedContrast): boolean => r.clustered ?? (r.n_clusters < r.n_pairs);
+  const fmtPrimaryP = (r: BinaryPairedContrast): string => {
+    if (isClusteredContrast(r)) {
+      const df = r.df ?? Math.max(0, r.n_clusters - 1);
+      const holm = r.p_sign_flip_holm !== undefined ? `, Holm p=${r.p_sign_flip_holm.toFixed(4)}` : '';
+      return `cluster sign-flip (df=${df}) p=${r.p_sign_flip.toFixed(4)}${holm}; ${r.mcnemar.wins}W/${r.mcnemar.losses}L desc`;
+    }
+    const holm = r.mcnemar_p_holm !== undefined ? `, Holm p=${r.mcnemar_p_holm.toFixed(4)}` : '';
+    return `McNemar ${r.mcnemar.wins}W/${r.mcnemar.losses}L, p=${r.mcnemar.p_two_sided.toFixed(4)}${holm}`;
+  };
   const aaTop10Jitter = round6(1 - aa.exact_top10_match_rate);
   const perCorpusCeilingSummary = Object.entries(report.gates.r139_baseline_ceiling_by_corpus)
     .map(([k, v]) => `${k}=${fmtPct(v.recall_all_at_5)} (${v.under_75_recall_all_at_5 ? '<75%' : 'near ceiling'})`)
@@ -2551,6 +3308,59 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
       : report.mode === 'keyless'
         ? '## Overall 4-Arm Retrieval Summary (Keyless Synthetic CI)'
         : '## Overall 4-Arm Retrieval Summary';
+  const decisions = report.mode === 'full'
+    ? (report.counted_decisions ?? computeCountedDecisions(report))
+    : undefined;
+
+  const takeawayLines: string[] = report.mode === 'full' && decisions
+    ? [
+        `- **E1 (${code('search.subquery_fusion=max_rrf')}): ${code(decisions.e1_subquery_fusion_max_rrf.recommendation)}.** ${decisions.e1_subquery_fusion_max_rrf.rationale}`,
+        `- **F1 (EverOS anti-reranker check — ${code(report.models.reranker)}): ${code(decisions.f1_everos_anti_reranker.recommendation)}.** ${decisions.f1_everos_anti_reranker.rationale}`,
+        `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults, ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, all **${report.invariants.knobs_hash_isolation.unique_primary_arm_hashes}/4** arm ${code('knobsHash')} digests isolated cleanly, **${report.invariants.frozen_expansion_parity.questions_verified}/${report.counts.total_scored_questions}** frozen expansions replayed identically, and R152 A/A measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 match).`,
+      ]
+    : [
+        `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults (silent reranker error, empty 200 passthrough, ${code('legacy_sum')}/${code('max_rrf')} cache-key collision, and expansion drift), ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, and the R152 A/A replicate measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 order match). Gate verdict: **${code(report.gates.stage0_verdict)}**${report.gates.headroom_note ? ` — ${report.gates.headroom_note}` : ''}.`,
+        `- **${report.mode === 'keyless' ? 'Synthetic plumbing check' : 'Early uncounted diagnostic signal'} (${report.counts.total_scored_questions} scored questions across ${report.corpora_included.join(' + ')}):** Arm 2 (${code('max_rrf + rerank-3-lite')}) vs Arm 1 (controlled no-expansion baseline) moved ${code('recall_all@5')} by **${fmtPp(c2v1.recall_all_at_5.delta)}** (${fmtPrimaryP(c2v1.recall_all_at_5)}) and ${code('nDCG@10')} by **${fmtSignedDec3(c2v1.ndcg_at_10.delta)}**; Arm 2 vs Arm 4 (${code('legacy_sum + rerank-3-lite')}) moved ${code('recall_all@5')} by **${fmtPp(c2v4.recall_all_at_5.delta)}** (${fmtPrimaryP(c2v4.recall_all_at_5)}).`,
+        `- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code(report.models.reranker)} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (${fmtPrimaryP(c3v2.recall_all_at_5)}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}**.`,
+      ];
+
+  const renderContrastTable = (suite: Record<ContrastId, FullContrastSummary>, heading: string, note: string): string[] => {
+    const sample = suite.arm2_vs_arm1.recall_all_at_5;
+    const clustered = isClusteredContrast(sample);
+    const df = sample.df ?? Math.max(0, sample.n_clusters - 1);
+    const bin5Col = clustered ? `World sign-flip @5 (df=${df}, p / Holm; W/L desc)` : 'McNemar @5 (B>A / A>B, p / Holm)';
+    const bin10Col = clustered ? `World sign-flip @10 (df=${df}, p / Holm; W/L desc)` : 'McNemar @10 (B>A / A>B, p / Holm)';
+    return [
+      heading,
+      '',
+      note,
+      '',
+      `| Contrast | recall_all@5 Δ (95% CI) | ${bin5Col} | recall_all@10 Δ (95% CI) | ${bin10Col} | nDCG@10 Δ (95% CI, p / Holm) | MRR Δ (95% CI, p / Holm) |`,
+      '|---|---:|---|---:|---|---:|---:|',
+      ...CONTRAST_DEFINITIONS.map(def => {
+        const c = suite[def.id];
+        const r5 = c.recall_all_at_5;
+        const r10 = c.recall_all_at_10;
+        const nd = c.ndcg_at_10;
+        const mr = c.mrr;
+        const r5Ci = r5.ci95 ? `[${fmtPp(r5.ci95[0])}, ${fmtPp(r5.ci95[1])}]` : '[n/a]';
+        const r10Ci = r10.ci95 ? `[${fmtPp(r10.ci95[0])}, ${fmtPp(r10.ci95[1])}]` : '[n/a]';
+        const ndCi = nd.ci95 ? `[${fmtSignedDec3(nd.ci95[0])}, ${fmtSignedDec3(nd.ci95[1])}]` : '[n/a]';
+        const mrCi = mr.ci95 ? `[${fmtSignedDec3(mr.ci95[0])}, ${fmtSignedDec3(mr.ci95[1])}]` : '[n/a]';
+        const fmtBinCell = (r: BinaryPairedContrast): string => {
+          if (clustered) {
+            const holm = r.p_sign_flip_holm !== undefined ? ` / ${r.p_sign_flip_holm.toFixed(4)}` : '';
+            return `p=${r.p_sign_flip.toFixed(4)}${holm} (${r.mcnemar.wins}W/${r.mcnemar.losses}L)`;
+          }
+          const holm = r.mcnemar_p_holm !== undefined ? ` / ${r.mcnemar_p_holm.toFixed(4)}` : '';
+          return `${r.mcnemar.wins}W/${r.mcnemar.losses}L, p=${r.mcnemar.p_two_sided.toFixed(4)}${holm}`;
+        };
+        const ndHolm = nd.p_sign_flip_holm !== undefined ? ` / ${nd.p_sign_flip_holm.toFixed(4)}` : '';
+        const mrHolm = mr.p_sign_flip_holm !== undefined ? ` / ${mr.p_sign_flip_holm.toFixed(4)}` : '';
+        return `| ${code(def.id)} | ${fmtPp(r5.delta)} ${r5Ci} | ${fmtBinCell(r5)} | ${fmtPp(r10.delta)} ${r10Ci} | ${fmtBinCell(r10)} | ${fmtSignedDec3(nd.delta)} ${ndCi} (p=${nd.p_sign_flip.toFixed(4)}${ndHolm}) | ${fmtSignedDec3(mr.delta)} ${mrCi} (p=${mr.p_sign_flip.toFixed(4)}${mrHolm}) |`;
+      }),
+    ];
+  };
 
   const lines: string[] = [
     `# Per-Sub-Query MAX-RRF + Reranker 4-Arm Paired A/B Gate — ${titleSuffix}`,
@@ -2559,9 +3369,7 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
     '',
     '## Takeaways',
     '',
-    `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults (silent reranker error, empty 200 passthrough, ${code('legacy_sum')}/${code('max_rrf')} cache-key collision, and expansion drift), ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, and the R152 A/A replicate measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 order match). Gate verdict: **${code(report.gates.stage0_verdict)}**${report.gates.headroom_note ? ` — ${report.gates.headroom_note}` : ''}.`,
-    `- **${report.mode === 'keyless' ? 'Synthetic plumbing check' : 'Early uncounted diagnostic signal'} (${report.counts.total_scored_questions} scored questions across ${report.corpora_included.join(' + ')}):** Arm 2 (${code('max_rrf + rerank-3-lite')}) vs Arm 1 (controlled no-expansion baseline) moved ${code('recall_all@5')} by **${fmtPp(c2v1.recall_all_at_5.delta)}** (McNemar ${c2v1.recall_all_at_5.mcnemar.wins}W/${c2v1.recall_all_at_5.mcnemar.losses}L, p=${c2v1.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}) and ${code('nDCG@10')} by **${fmtSignedDec3(c2v1.ndcg_at_10.delta)}**; Arm 2 vs Arm 4 (${code('legacy_sum + rerank-3-lite')}) moved ${code('recall_all@5')} by **${fmtPp(c2v4.recall_all_at_5.delta)}** (${c2v4.recall_all_at_5.mcnemar.wins}W/${c2v4.recall_all_at_5.mcnemar.losses}L, p=${c2v4.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}).`,
-    `- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code(report.models.reranker)} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (McNemar ${c3v2.recall_all_at_5.mcnemar.wins}W/${c3v2.recall_all_at_5.mcnemar.losses}L, raw p=${c3v2.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}${c3v2Holm}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}** — full Phase 2 confirmation will decide default settings on the complete corpus.`,
+    ...takeawayLines,
     '',
     '## Configuration & Provenance',
     '',
@@ -2608,21 +3416,47 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
       `| stratum:${stratum} | ${byArm.arm1_shipped_baseline.n_scored} | ${fmtPct(byArm.arm1_shipped_baseline.recall_all_at_5)} (${fmtDec3(byArm.arm1_shipped_baseline.ndcg_at_10)}) | ${fmtPct(byArm.arm2_max_rrf_rerank.recall_all_at_5)} (${fmtDec3(byArm.arm2_max_rrf_rerank.ndcg_at_10)}) | ${fmtPct(byArm.arm3_max_rrf_no_rerank.recall_all_at_5)} (${fmtDec3(byArm.arm3_max_rrf_no_rerank.ndcg_at_10)}) | ${fmtPct(byArm.arm4_legacy_sum_rerank.recall_all_at_5)} (${fmtDec3(byArm.arm4_legacy_sum_rerank.ndcg_at_10)}) |`,
     ),
     '',
-    '## Paired Contrasts (Exact McNemar Strictly on Binary recall_all@K; Paired Bootstrap CI on nDCG@10 & MRR)',
-    '',
-    '| Contrast | recall_all@5 Δ (95% CI) | McNemar @5 (B>A / A>B, p / Holm) | recall_all@10 Δ | McNemar @10 (B>A / A>B, p) | nDCG@10 Δ (95% CI, p_flip) | MRR Δ (p_flip) |',
-    '|---|---:|---|---:|---|---:|---:|',
-    ...CONTRAST_DEFINITIONS.map(def => {
-      const c = report.contrasts_overall[def.id];
-      const r5 = c.recall_all_at_5;
-      const r10 = c.recall_all_at_10;
-      const nd = c.ndcg_at_10;
-      const mr = c.mrr;
-      const holmStr = r5.mcnemar_p_holm !== undefined ? ` / ${r5.mcnemar_p_holm.toFixed(4)}` : '';
-      const r5Ci = r5.ci95 ? `[${fmtPp(r5.ci95[0])}, ${fmtPp(r5.ci95[1])}]` : '[n/a]';
-      const ndCi = nd.ci95 ? `[${fmtSignedDec3(nd.ci95[0])}, ${fmtSignedDec3(nd.ci95[1])}]` : '[n/a]';
-      return `| ${code(def.id)} | ${fmtPp(r5.delta)} ${r5Ci} | ${r5.mcnemar.wins}W/${r5.mcnemar.losses}L, p=${r5.mcnemar.p_two_sided.toFixed(4)}${holmStr} | ${fmtPp(r10.delta)} | ${r10.mcnemar.wins}W/${r10.mcnemar.losses}L, p=${r10.mcnemar.p_two_sided.toFixed(4)} | ${fmtSignedDec3(nd.delta)} ${ndCi} (p=${nd.p_sign_flip.toFixed(4)}) | ${fmtSignedDec3(mr.delta)} (p=${mr.p_sign_flip.toFixed(4)}) |`;
-    }),
+    ...(report.contrasts_by_corpus['bitter-lesson'] ? [
+      ...renderContrastTable(
+        report.contrasts_by_corpus['bitter-lesson'],
+        `## Bitter Lesson Paired Contrasts (Primary Recall-Lift Gate — World-Clustered Sign-Flip, df=${report.contrasts_by_corpus['bitter-lesson'].arm2_vs_arm1.recall_all_at_5.df ?? Math.max(0, report.contrasts_by_corpus['bitter-lesson'].arm2_vs_arm1.recall_all_at_5.n_clusters - 1)})`,
+        '> Inference unit: whole Bitter Lesson worlds (`n_clusters` worlds). Binary and continuous p-values use world-clustered sign-flip permutation with Holm correction across the 3 primary contrasts (`arm2_vs_arm1`, `arm2_vs_arm4`, `arm3_vs_arm2`); question-level McNemar is NOT used on clustered worlds (`W/L` counts are descriptive only).',
+      ),
+      '',
+    ] : []),
+    ...(report.contrasts_by_stratum && Object.keys(report.contrasts_by_stratum).some(k => k.startsWith('blm:')) ? [
+      '## Bitter Lesson Stratified Paired Contrasts (S1-S8, World-Clustered Sign-Flip)',
+      '',
+      '| Stratum | n (worlds) | Arm 2 vs Arm 1 r@5 Δ (p_flip) | Arm 2 vs Arm 4 r@5 Δ (p_flip) | Arm 3 vs Arm 2 r@5 Δ (p_flip) | Arm 2 vs Arm 4 nDCG@10 Δ (p_flip) | Arm 3 vs Arm 2 nDCG@10 Δ (p_flip) |',
+      '|---|---:|---:|---:|---:|---:|---:|',
+      ...Object.entries(report.contrasts_by_stratum)
+        .filter(([k]) => k.startsWith('blm:'))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([stratum, suite]) => {
+          const s21 = suite.arm2_vs_arm1;
+          const s24 = suite.arm2_vs_arm4;
+          const s32 = suite.arm3_vs_arm2;
+          return `| ${code(stratum)} | ${s21.recall_all_at_5.n_pairs} (${s21.recall_all_at_5.n_clusters}) | ${fmtPp(s21.recall_all_at_5.delta)} (p=${s21.recall_all_at_5.p_sign_flip.toFixed(4)}) | ${fmtPp(s24.recall_all_at_5.delta)} (p=${s24.recall_all_at_5.p_sign_flip.toFixed(4)}) | ${fmtPp(s32.recall_all_at_5.delta)} (p=${s32.recall_all_at_5.p_sign_flip.toFixed(4)}) | ${fmtSignedDec3(s24.ndcg_at_10.delta)} (p=${s24.ndcg_at_10.p_sign_flip.toFixed(4)}) | ${fmtSignedDec3(s32.ndcg_at_10.delta)} (p=${s32.ndcg_at_10.p_sign_flip.toFixed(4)}) |`;
+        }),
+      '',
+    ] : []),
+    ...(report.contrasts_by_corpus['longmemeval-s'] ? [
+      ...renderContrastTable(
+        report.contrasts_by_corpus['longmemeval-s'],
+        '## LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Anti-Reranker Check)',
+        '> Inference unit: independent LongMemEval-S questions (`n_clusters == n_pairs`). Exact paired McNemar with Holm correction across the 3 primary contrasts governs binary `recall_all@5` and `recall_all@10`; paired bootstrap 95% CIs and Holm-adjusted sign-flip p-values govern `nDCG@10` and `MRR`.',
+      ),
+      '',
+    ] : []),
+    ...renderContrastTable(
+      report.contrasts_overall,
+      isClusteredContrast(report.contrasts_overall.arm2_vs_arm1.recall_all_at_5)
+        ? '## Pooled Overall Paired Contrasts (Cluster-Aware Sign-Flip Inference)'
+        : '## Paired Contrasts (Exact McNemar Strictly on Binary recall_all@K; Paired Bootstrap CI on nDCG@10 & MRR)',
+      isClusteredContrast(report.contrasts_overall.arm2_vs_arm1.recall_all_at_5)
+        ? '> Pooled contrasts span clustered units (`n_clusters < n_pairs`) and lead with cluster sign-flip p-values and cluster-bootstrap 95% CIs; question-level McNemar is reserved strictly for unclustered LongMemEval-S above.'
+        : '> Unclustered paired contrasts (`n_clusters == n_pairs`): exact paired McNemar on binary `recall_all@K` with Holm correction across primary contrasts, plus paired bootstrap 95% CIs and sign-flip p-values on `nDCG@10` and `MRR`.',
+    ),
     '',
     '## Disclosures',
     '',
@@ -2668,29 +3502,94 @@ export interface Stage0HandoffPayload {
   contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
 }
 
+export interface CountedHandoffPayload {
+  schema_version: typeof MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA;
+  issue: 'GST-5554';
+  parent_issue: 'GST-5397';
+  downstream_target: 'GBRA-108';
+  counted: true;
+  publishable: boolean;
+  generated_at: string;
+  gbrain_version: string;
+  gbrain_pin: string;
+  report_sha256: string;
+  public_receipt_sha256: string;
+  raw_receipt_sha256: string;
+  expansions_sha256: string;
+  dataset_digests: Record<string, string>;
+  models: MaxRrfAbReport['models'];
+  counts: MaxRrfAbReport['counts'];
+  decisions: CountedDecisionSummary;
+  gates: MaxRrfAbReport['gates'];
+  invariants: {
+    r152_selftest_faults_caught: number;
+    r152_selftest_faults_total: number;
+    reranker_calls_succeeded: number;
+    reranker_fallbacks_observed: number;
+    knobs_hash_cache_on: Record<ExecutionArmId, string>;
+    knobs_hash_cache_off: Record<ExecutionArmId, string>;
+    aa_noise_floor: AaNoiseFloorReport;
+    activation: ActivationReport;
+  };
+  arm_summaries_overall: Record<ExecutionArmId, ArmMetricSummary>;
+  arm_summaries_by_corpus: Record<string, Record<ExecutionArmId, ArmMetricSummary>>;
+  arm_summaries_by_stratum: Record<string, Record<ExecutionArmId, ArmMetricSummary>>;
+  contrasts_overall: Record<ContrastId, FullContrastSummary>;
+  contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
+  contrasts_by_stratum: Record<string, Record<ContrastId, FullContrastSummary>>;
+}
+
 // ─── Output Dir Lock & Guard Against Keyless Overwriting Paid Dir ────
 
-function isExistingPaidOutputDir(dir: string): boolean {
-  const paidEvidenceFiles = ['receipt.json', 'receipt-public.json', 'report.json', 'stage0-handoff.json', 'frozen-expansions.json'];
-  for (const name of paidEvidenceFiles) {
+export function isProtectedExistingOutputDir(dir: string, runMode: MaxRrfAbCliOptions['mode'] = 'keyless'): boolean {
+  const guardedFiles = [
+    'receipt.json',
+    'receipt-public.json',
+    'report.json',
+    'stage0-handoff.json',
+    'counted-handoff.json',
+    'verdict.json',
+    'frozen-expansions.json',
+  ];
+  for (const name of guardedFiles) {
     const p = join(dir, name);
     if (!existsSync(p)) continue;
-    if (name === 'stage0-handoff.json') return true;
+    if (runMode !== 'keyless') return true;
+    if (name === 'stage0-handoff.json' || name === 'counted-handoff.json' || name === 'verdict.json') {
+      return true;
+    }
     try {
       const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
-        mode?: string;
-        model?: string;
-        uncounted_stage0_smoke?: boolean;
-        resolved_config?: { mode?: string };
+        schema_version?: unknown;
+        category?: unknown;
+        mode?: unknown;
+        model?: unknown;
+        publishable?: unknown;
+        uncounted_stage0_smoke?: unknown;
+        resolved_config?: { mode?: unknown };
       };
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
       if (name === 'frozen-expansions.json') {
         const m = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-        if (!/^synthetic:/i.test(m)) return true;
+        if (parsed.schema_version !== FROZEN_EXPANSIONS_SCHEMA || !/^synthetic:/i.test(m)) return true;
         continue;
       }
-      const mode = parsed.resolved_config?.mode ?? parsed.mode;
-      if (mode === 'stage0-smoke' || mode === 'full' || parsed.uncounted_stage0_smoke === true) {
-        return true;
+      if (name === 'receipt.json' || name === 'receipt-public.json') {
+        const isOwnKeylessReceipt =
+          parsed.category === 'max-rrf-ab-ci'
+          && parsed.resolved_config?.mode === 'keyless'
+          && parsed.publishable === false;
+        if (!isOwnKeylessReceipt) return true;
+        continue;
+      }
+      if (name === 'report.json') {
+        const isOwnKeylessReport =
+          parsed.schema_version === MAX_RRF_AB_REPORT_SCHEMA
+          && parsed.mode === 'keyless'
+          && parsed.publishable === false
+          && parsed.uncounted_stage0_smoke === false;
+        if (!isOwnKeylessReport) return true;
+        continue;
       }
     } catch {
       return true;
@@ -2722,6 +3621,7 @@ const RESERVED_OUTPUT_FILES = [
   'receipt-public.json',
   'report.json',
   'stage0-handoff.json',
+  'counted-handoff.json',
   'summary.md',
   'frozen-expansions.json',
   '.max-rrf-ab.lock',
@@ -2774,14 +3674,25 @@ export interface MaxRrfAbCliOptions {
   expansionModelExplicit: boolean;
   handoffOutPath: string | null;
   privateReceiptOutPath: string | null;
+  checkpointDir: string | null;
 }
 
 function readFlag(argv: readonly string[], name: string): string | null {
   const eq = argv.find(a => a.startsWith(`${name}=`));
-  if (eq) return eq.slice(name.length + 1);
+  if (eq !== undefined) {
+    const val = eq.slice(name.length + 1);
+    if (val.trim().length === 0) {
+      throw new Error(`${name} requires a non-empty value`);
+    }
+    return val;
+  }
   const idx = argv.indexOf(name);
-  if (idx >= 0 && idx + 1 < argv.length && !argv[idx + 1]!.startsWith('--')) {
-    return argv[idx + 1]!;
+  if (idx >= 0) {
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith('--') || next.trim().length === 0) {
+      throw new Error(`${name} requires a value`);
+    }
+    return next;
   }
   return null;
 }
@@ -2819,7 +3730,11 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
 
   const outputDir = resolve(
     readFlag(argv, '--output')
-      ?? (mode === 'keyless' ? DEFAULT_KEYLESS_OUTPUT_DIR : DEFAULT_STAGE0_OUTPUT_DIR),
+      ?? (mode === 'keyless'
+        ? DEFAULT_KEYLESS_OUTPUT_DIR
+        : mode === 'stage0-smoke'
+          ? DEFAULT_STAGE0_OUTPUT_DIR
+          : DEFAULT_FULL_OUTPUT_DIR),
   );
   const lmeDatasetPath = readFlag(argv, '--lme-dataset');
   const lmePerStratumRaw = readFlag(argv, '--lme-per-stratum');
@@ -2853,6 +3768,8 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   const expansionModel = expansionModelExplicit ?? MAX_RRF_AB_DEFAULT_EXPANSION_MODEL;
   const handoffOutPath = readFlag(argv, '--handoff-out');
   const privateReceiptOutPath = readFlag(argv, '--private-receipt-out');
+  const checkpointDirRaw = readFlag(argv, '--checkpoint-dir');
+  const checkpointDir = checkpointDirRaw !== null ? resolve(checkpointDirRaw) : null;
 
   return {
     mode,
@@ -2871,6 +3788,7 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     expansionModelExplicit: expansionModelExplicit !== null,
     handoffOutPath,
     privateReceiptOutPath,
+    checkpointDir,
   };
 }
 
@@ -2920,8 +3838,8 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     let liveVoyageBaseUrl: string | undefined;
     if (opts.mode === 'keyless') {
       lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
-      if (isExistingPaidOutputDir(opts.outputDir)) {
-        throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode`);
+      if (isProtectedExistingOutputDir(opts.outputDir, 'keyless')) {
+        throw new PaidArmRefusal(`refusing to overwrite existing paid or non-max-rrf-ab-ci artifacts in ${opts.outputDir} from --keyless mode`);
       }
       assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
     } else {
@@ -2951,8 +3869,8 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         throw new PaidArmRefusal('GEMINI_API_KEY is required when generating frozen expansions (or pass --expansions <path>)');
       }
       lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, run_id: explicitRunId });
-      if (isExistingPaidOutputDir(opts.outputDir)) {
-        throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir}; choose a fresh --output directory`);
+      if (isProtectedExistingOutputDir(opts.outputDir, opts.mode)) {
+        throw new PaidArmRefusal(`refusing to overwrite existing artifacts in ${opts.outputDir}; choose a fresh --output directory`);
       }
       assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
     }
@@ -3023,21 +3941,32 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         }
       }
 
+      const ckptExpPath = opts.checkpointDir ? join(opts.checkpointDir, 'frozen-expansions.json') : null;
       if (opts.expansionsPath) {
         frozenExpansions = loadFrozenExpansionsFile(opts.expansionsPath, bundle.questions, {
           ...(opts.expansionModelExplicit ? { expectedModel: opts.expansionModel } : {}),
         });
+      } else if (ckptExpPath && existsSync(ckptExpPath)) {
+        frozenExpansions = loadFrozenExpansionsFile(ckptExpPath, bundle.questions, {
+          expectedModel: opts.expansionModel,
+        });
+        process.stderr.write(`[max-rrf-ab] loaded frozen expansions from checkpoint ${ckptExpPath} (${frozenExpansions.count} questions)\n`);
       } else {
         const gen = await generateLiveFrozenExpansions(bundle.questions, {
           model: opts.expansionModel,
+          ...(opts.checkpointDir ? { checkpointFile: join(opts.checkpointDir, 'expansions-partial.jsonl') } : {}),
           log: line => process.stderr.write(line + '\n'),
         });
         frozenExpansions = gen.file;
         expansionUsage = { inputTokens: gen.inputTokens, outputTokens: gen.outputTokens };
-        writeExclusiveText(
-          join(opts.outputDir, 'frozen-expansions.json'),
-          JSON.stringify(frozenExpansions, null, 2) + '\n',
-        );
+        if (ckptExpPath) {
+          atomicWriteJson(ckptExpPath, frozenExpansions);
+        } else {
+          writeExclusiveText(
+            join(opts.outputDir, 'frozen-expansions.json'),
+            JSON.stringify(frozenExpansions, null, 2) + '\n',
+          );
+        }
       }
 
       configureGateway({
@@ -3067,31 +3996,58 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     }
 
     const keylessRerankerFn = opts.mode === 'keyless' ? createKeylessRerankerFn() : undefined;
-    const rowsByArm = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
-    const replayedByArm = {} as Record<ExecutionArmId, Record<string, string[]>>;
-    const appliedByArm = {} as Record<ExecutionArmId, Record<string, boolean>>;
+    let rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>;
+    let replayedByArm: Record<ExecutionArmId, Record<string, string[]>>;
+    let appliedByArm: Record<ExecutionArmId, Record<string, boolean>>;
     let totalRerankSucceeded = 0;
     let totalRerankFallbacks = 0;
 
-    for (const armId of ALL_EXECUTION_ARMS) {
-      process.stderr.write(`[max-rrf-ab] running ${armId} (${bundle.questions.length} questions)...\n`);
-      const res = await runSingleArmIsolated(
-        armId,
+    if (opts.mode === 'keyless' && !opts.checkpointDir) {
+      rowsByArm = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
+      replayedByArm = {} as Record<ExecutionArmId, Record<string, string[]>>;
+      appliedByArm = {} as Record<ExecutionArmId, Record<string, boolean>>;
+      for (const armId of ALL_EXECUTION_ARMS) {
+        process.stderr.write(`[max-rrf-ab] running ${armId} (${bundle.questions.length} questions)...\n`);
+        const res = await runSingleArmIsolated(
+          armId,
+          bundle,
+          frozenExpansions,
+          isolation.cache_off_hashes[armId],
+          {
+            keyless: true,
+            keylessRerankerFn,
+            fetchLimit: opts.fetchLimit,
+            log: line => process.stderr.write(line + '\n'),
+          },
+        );
+        rowsByArm[armId] = res.rows;
+        replayedByArm[armId] = res.replayedExpansions;
+        appliedByArm[armId] = res.expansionApplied;
+        totalRerankSucceeded += res.rerankCallsSucceeded;
+        totalRerankFallbacks += res.rerankFallbacksObserved;
+      }
+    } else {
+      process.stderr.write(
+        `[max-rrf-ab] running ${ALL_EXECUTION_ARMS.length} snapshot-isolated arms across ${bundle.questions.length} questions ` +
+        `(${bundle.worlds.length} worlds + ${bundle.questions.filter(q => !q.world_id).length} haystack queries)...\n`,
+      );
+      const execRes = await runBundleSnapshotIsolated(
         bundle,
         frozenExpansions,
-        isolation.cache_off_hashes[armId],
+        isolation,
         {
           keyless: opts.mode === 'keyless',
           keylessRerankerFn,
           fetchLimit: opts.fetchLimit,
+          checkpointDir: opts.mode === 'keyless' ? null : opts.checkpointDir,
           log: line => process.stderr.write(line + '\n'),
         },
       );
-      rowsByArm[armId] = res.rows;
-      replayedByArm[armId] = res.replayedExpansions;
-      appliedByArm[armId] = res.expansionApplied;
-      totalRerankSucceeded += res.rerankCallsSucceeded;
-      totalRerankFallbacks += res.rerankFallbacksObserved;
+      rowsByArm = execRes.rowsByArm;
+      replayedByArm = execRes.replayedByArm;
+      appliedByArm = execRes.appliedByArm;
+      totalRerankSucceeded = execRes.totalRerankSucceeded;
+      totalRerankFallbacks = execRes.totalRerankFallbacks;
     }
 
     const qids = bundle.questions.map(q => q.question_id);
@@ -3119,14 +4075,18 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
 
     const strataNames = [...new Set(bundle.questions.map(q => q.stratum))].sort();
     const byStratumSummaries: Record<string, Record<ExecutionArmId, ArmMetricSummary>> = {};
+    const byStratumContrasts: Record<string, Record<ContrastId, FullContrastSummary>> = {};
     const byStratumCounts: Record<string, number> = {};
     for (const stratum of strataNames) {
+      const subRowsByArm = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
       const subSummaries = {} as Record<ExecutionArmId, ArmMetricSummary>;
       for (const armId of ALL_EXECUTION_ARMS) {
-        subSummaries[armId] = summarizeArmRows(armId, rowsByArm[armId].filter(r => r.stratum === stratum));
+        subRowsByArm[armId] = rowsByArm[armId].filter(r => r.stratum === stratum);
+        subSummaries[armId] = summarizeArmRows(armId, subRowsByArm[armId]);
       }
       byStratumCounts[stratum] = subSummaries.arm1_shipped_baseline.n_scored;
       byStratumSummaries[stratum] = subSummaries;
+      byStratumContrasts[stratum] = computeContrastSuite(subRowsByArm, opts.seed);
     }
 
     const contrastsOverall = computeContrastSuite(rowsByArm, opts.seed);
@@ -3184,21 +4144,27 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       r139AllCorporaUnder75,
     });
     const stage0Go = stage0Verdict === 'GO_FULL_CONFIRMATION' || stage0Verdict === 'GO_WITH_HEADROOM_NOTE';
+    const integrityPassed = failedIntegrityGates.length === 0;
+    const isStage0 = opts.mode === 'stage0-smoke';
+    const isFull = opts.mode === 'full';
+    const runPassed = isStage0 ? stage0Go : integrityPassed;
+    const countedDecisions = isFull
+      ? computeCountedDecisions({ contrasts_by_corpus: byCorpusContrasts, contrasts_overall: contrastsOverall })
+      : undefined;
 
     const allRows = ALL_EXECUTION_ARMS.flatMap(armId => rowsByArm[armId]);
-    const isStage0 = opts.mode === 'stage0-smoke';
     const finishedAt = new Date().toISOString();
 
     const report: MaxRrfAbReport = {
       schema_version: MAX_RRF_AB_REPORT_SCHEMA,
       mode: opts.mode,
       uncounted_stage0_smoke: isStage0,
-      publishable: false,
+      publishable: isFull && integrityPassed,
       r112_notice: isStage0
         ? 'Uncounted Stage-0 smoke calibration (R112 / R139). Gates fail-closed reranker integrity, knobsHash cache isolation, frozen expansion replay, A/A noise floor, activation, and baseline headroom; not a published headline product claim.'
         : opts.mode === 'keyless'
           ? 'Keyless CI synthetic plumbing run (R152). Proves harness invariants, selftest fault catching, and A/A determinism only; synthetic embeddings never represent live model quality.'
-          : 'Full confirmation run.',
+          : 'Counted Phase 2 4-arm paired confirmation across Bitter Lesson (24 worlds, df=23) and LongMemEval-S (multi-session + temporal-reasoning) on pinned gbrain v0.60.814.0.',
       generated_at: finishedAt,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
@@ -3250,8 +4216,17 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       arm_summaries_by_stratum: byStratumSummaries,
       contrasts_overall: contrastsOverall,
       contrasts_by_corpus: byCorpusContrasts,
+      contrasts_by_stratum: byStratumContrasts,
+      ...(countedDecisions ? { counted_decisions: countedDecisions } : {}),
       rows: allRows,
     };
+
+    if (opts.mode !== 'keyless' && opts.checkpointDir && !existsSync(join(opts.outputDir, 'frozen-expansions.json'))) {
+      writeExclusiveText(
+        join(opts.outputDir, 'frozen-expansions.json'),
+        JSON.stringify(frozenExpansions, null, 2) + '\n',
+      );
+    }
 
     const reportPath = join(opts.outputDir, 'report.json');
     const reportSha256 = atomicWriteJson(reportPath, report);
@@ -3274,12 +4249,12 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       benchmark_version: BENCHMARK_VERSION,
       category: opts.mode === 'keyless' ? 'max-rrf-ab-ci' : 'max-rrf-ab',
       run_status: 'completed',
-      verdict: stage0Go ? 'pass' : 'fail',
+      verdict: runPassed ? 'pass' : 'fail',
       n_total: bundle.questions.length,
       n_scored: bundle.questions.length,
       completion_rate: 1,
       errors: [],
-      publishable: false,
+      publishable: isFull && integrityPassed,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
       resolved_config: {
@@ -3391,10 +4366,51 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       if (opts.handoffOutPath) {
         writeExclusiveText(resolve(opts.handoffOutPath), JSON.stringify(handoff, null, 2) + '\n');
       }
+    } else if (isFull && countedDecisions) {
+      const handoff: CountedHandoffPayload = {
+        schema_version: MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA,
+        issue: 'GST-5554',
+        parent_issue: 'GST-5397',
+        downstream_target: 'GBRA-108',
+        counted: true,
+        publishable: integrityPassed,
+        generated_at: finishedAt,
+        gbrain_version: report.gbrain_version,
+        gbrain_pin: report.gbrain_pin,
+        report_sha256: reportSha256,
+        public_receipt_sha256: publicReceiptSha256,
+        raw_receipt_sha256: rawReceiptSha256,
+        expansions_sha256: frozenExpansions.expansions_sha256,
+        dataset_digests: report.dataset_digests,
+        models: report.models,
+        counts: report.counts,
+        decisions: countedDecisions,
+        gates: report.gates,
+        invariants: {
+          r152_selftest_faults_caught: selftest.faults_caught,
+          r152_selftest_faults_total: selftest.faults_total,
+          reranker_calls_succeeded: totalRerankSucceeded,
+          reranker_fallbacks_observed: totalRerankFallbacks,
+          knobs_hash_cache_on: isolation.cache_on_hashes,
+          knobs_hash_cache_off: isolation.cache_off_hashes,
+          aa_noise_floor: aaNoiseFloor,
+          activation,
+        },
+        arm_summaries_overall: overallSummaries,
+        arm_summaries_by_corpus: byCorpusSummaries,
+        arm_summaries_by_stratum: byStratumSummaries,
+        contrasts_overall: contrastsOverall,
+        contrasts_by_corpus: byCorpusContrasts,
+        contrasts_by_stratum: byStratumContrasts,
+      };
+      atomicWriteJson(join(opts.outputDir, 'counted-handoff.json'), handoff);
+      if (opts.handoffOutPath) {
+        writeExclusiveText(resolve(opts.handoffOutPath), JSON.stringify(handoff, null, 2) + '\n');
+      }
     }
 
     process.stderr.write(
-      `[max-rrf-ab] DONE mode=${opts.mode} verdict=${stage0Verdict} ` +
+      `[max-rrf-ab] DONE mode=${opts.mode} passed=${runPassed} ` +
       `arm1=${fmtPct(overallSummaries.arm1_shipped_baseline.recall_all_at_5)} ` +
       `arm2=${fmtPct(overallSummaries.arm2_max_rrf_rerank.recall_all_at_5)} ` +
       `arm3=${fmtPct(overallSummaries.arm3_max_rrf_no_rerank.recall_all_at_5)} ` +
@@ -3403,7 +4419,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     );
 
     return {
-      exitCode: stage0Go ? 0 : FAIL_CLOSED_EXIT_CODE,
+      exitCode: runPassed ? 0 : FAIL_CLOSED_EXIT_CODE,
       report,
       selftest,
       receiptPath,

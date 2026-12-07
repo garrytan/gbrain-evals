@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
@@ -31,8 +31,11 @@ import {
   computeAaNoiseFloor,
   computeActivationReport,
   computeContrastSuite,
+  computeCountedDecisions,
   evaluateStage0Verdict,
+  exactClusterSignFlipP,
   generateLiveFrozenExpansions,
+  isProtectedExistingOutputDir,
   loadBitterLessonBundle,
   loadFrozenExpansionsFile,
   loadLongMemEvalSBundle,
@@ -40,6 +43,7 @@ import {
   pinAndVerifyArmConfig,
   renderSummaryMarkdown,
   resolveLiveVoyageBaseUrl,
+  runBundleSnapshotIsolated,
   runMaxRrfAb,
   runR152Selftest,
   scoreRetrievedSessions,
@@ -848,4 +852,213 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     const bundle = loadBitterLessonBundle({ worldCount: 1, split: 'dev', baseSeed: 1001, sessionsPerWorld: 40 });
     expect(bundle.worlds[0]!.pages.length).toBe(40);
   });
+});
+
+describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpointing', () => {
+  test('Astra #1 (other-benchmark-receipt-overwrite): --keyless refuses overwriting any non-max-rrf-ab-ci receipt or report', async () => {
+    for (const [name, body] of [
+      ['receipt.json', JSON.stringify({ schema_version: 2, category: 'fixed-card-synthesize', publishable: false })],
+      ['receipt.json', JSON.stringify({ schema_version: 2, category: 'cat36', resolved_config: { mode: 'keyless' } })],
+      ['receipt.json', JSON.stringify({ schema_version: 2, category: 'max-rrf-ab', resolved_config: { mode: 'full' }, publishable: true })],
+      ['receipt-public.json', JSON.stringify({ schema_version: 2, category: 'idf-veto-dedup', publishable: true })],
+      ['report.json', JSON.stringify({ schema_version: 'other-report/v1', mode: 'keyless' })],
+      ['counted-handoff.json', JSON.stringify({ schema_version: 'gbrain-ossgb-1206-max-rrf-counted/v1', counted: true })],
+      ['verdict.json', JSON.stringify({ verdict: 'pass' })],
+    ] as const) {
+      const dir = makeTempDir('max-rrf-other-bench-');
+      const target = join(dir, name);
+      writeFileSync(target, body);
+      expect(isProtectedExistingOutputDir(dir, 'keyless')).toBe(true);
+      await expect(runMaxRrfAb(['--keyless', '--output', dir])).rejects.toThrow(PaidArmRefusal);
+      expect(readFileSync(target, 'utf8')).toBe(body);
+    }
+
+    // Own keyless max-rrf-ab-ci artifacts remain overwritable in --keyless mode (CI idempotency), but never in paid mode.
+    const ownDir = makeTempDir('max-rrf-own-keyless-');
+    writeFileSync(join(ownDir, 'receipt.json'), JSON.stringify({ schema_version: 2, category: 'max-rrf-ab-ci', resolved_config: { mode: 'keyless' }, publishable: false }));
+    writeFileSync(join(ownDir, 'report.json'), JSON.stringify({ schema_version: 'max-rrf-ab-report/v1', mode: 'keyless', publishable: false, uncounted_stage0_smoke: false }));
+    expect(isProtectedExistingOutputDir(ownDir, 'keyless')).toBe(false);
+    expect(isProtectedExistingOutputDir(ownDir, 'full')).toBe(true);
+  });
+
+  test('Astra #2 (mcnemar-clustered-unit): exactClusterSignFlipP matches brute-force 2^G and clustered suites lead with cluster sign-flip (df=23)', () => {
+    // Brute-force check on 10 clusters (including zeros)
+    const vec = [2, -1, 3, 0, 1, 2, -1, 0, 4, 1];
+    const obs = vec.reduce((a, b) => a + b, 0);
+    let ge = 0;
+    const total = 1 << vec.length;
+    for (let mask = 0; mask < total; mask++) {
+      let s = 0;
+      for (let j = 0; j < vec.length; j++) s += ((mask >>> j) & 1) ? -vec[j]! : vec[j]!;
+      if (Math.abs(s) >= Math.abs(obs) - 1e-12) ge++;
+    }
+    expect(exactClusterSignFlipP(vec)).toBeCloseTo(ge / total, 12);
+
+    // Build 24 clustered worlds (10 questions/world = 240 pairs, df = 23) vs 24 unclustered questions
+    const mkRow = (arm: ExecutionArmId, qid: string, cluster: string, r5: number, ndcg: number): PerQuestionArmRow => ({
+      arm,
+      question_id: qid,
+      corpus: cluster.startsWith('blm:') ? 'bitter-lesson' : 'longmemeval-s',
+      stratum: cluster.startsWith('blm:') ? 'blm:S1' : 'multi-session',
+      cluster_id: cluster,
+      gold_session_ids: ['s1'],
+      retrieved_top_10: r5 ? ['s1'] : ['s2'],
+      distinct_sessions_returned: 1,
+      recall_all_at_5: r5,
+      recall_all_at_10: r5,
+      recall_any_at_5: r5,
+      recall_any_at_10: r5,
+      ndcg_at_10: ndcg,
+      mrr: ndcg,
+      mrr_full: ndcg,
+      feasible_at_5: true,
+      feasible_at_10: true,
+      latency_ms: 10,
+      expansion_applied: arm !== 'arm1_shipped_baseline' && arm !== 'arm1_aa_replicate',
+      rerank_scored_count: arm === 'arm3_max_rrf_no_rerank' ? 0 : 1,
+      rerank_total_count: 1,
+      knobs_hash: 'h',
+    });
+
+    const clusteredRows = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
+    const unclusteredRows = {} as Record<ExecutionArmId, PerQuestionArmRow[]>;
+    for (const arm of ALL_EXECUTION_ARMS) {
+      clusteredRows[arm] = [];
+      unclusteredRows[arm] = [];
+    }
+    for (let w = 0; w < 24; w++) {
+      const cid = `blm:blm-dev${String(w + 1).padStart(2, '0')}`;
+      for (let q = 0; q < 10; q++) {
+        const qid = `blm-dev${w + 1}-q${q}`;
+        // Only 2 worlds improve (all 10 questions inside those 2 worlds win -> 20W/0L at question level, but world-level df=23 p=0.5!)
+        const arm2Win = w < 2 ? 1 : 0;
+        // Arm 3 loses in 18 of 24 worlds -> strong real cluster-level drop!
+        const arm3Val = w < 18 ? 0 : 1;
+        clusteredRows.arm1_shipped_baseline.push(mkRow('arm1_shipped_baseline', qid, cid, 0, 0.5));
+        clusteredRows.arm1_aa_replicate.push(mkRow('arm1_aa_replicate', qid, cid, 0, 0.5));
+        clusteredRows.arm4_legacy_sum_rerank.push(mkRow('arm4_legacy_sum_rerank', qid, cid, 0, 0.5));
+        clusteredRows.arm2_max_rrf_rerank.push(mkRow('arm2_max_rrf_rerank', qid, cid, arm2Win, arm2Win ? 0.9 : 0.5));
+        clusteredRows.arm3_max_rrf_no_rerank.push(mkRow('arm3_max_rrf_no_rerank', qid, cid, arm3Val === 1 ? arm2Win : 0, arm3Val === 1 ? 0.5 : 0.2));
+      }
+      const lqid = `lme-q${w}`;
+      const lcid = `lme:${lqid}`;
+      const drop = w < 12 ? 0 : 1;
+      unclusteredRows.arm1_shipped_baseline.push(mkRow('arm1_shipped_baseline', lqid, lcid, 1, 0.9));
+      unclusteredRows.arm1_aa_replicate.push(mkRow('arm1_aa_replicate', lqid, lcid, 1, 0.9));
+      unclusteredRows.arm4_legacy_sum_rerank.push(mkRow('arm4_legacy_sum_rerank', lqid, lcid, 1, 0.9));
+      unclusteredRows.arm2_max_rrf_rerank.push(mkRow('arm2_max_rrf_rerank', lqid, lcid, 1, 0.9));
+      unclusteredRows.arm3_max_rrf_no_rerank.push(mkRow('arm3_max_rrf_no_rerank', lqid, lcid, drop, drop ? 0.9 : 0.4));
+    }
+
+    const blmSuite = computeContrastSuite(clusteredRows, 42);
+    const b2v1 = blmSuite.arm2_vs_arm1.recall_all_at_5;
+    expect(b2v1.clustered).toBe(true);
+    expect(b2v1.n_clusters).toBe(24);
+    expect(b2v1.df).toBe(23);
+    expect(b2v1.p_sign_flip_method).toBe('exact-sign-flip');
+    expect(b2v1.primary_p_method).toBe('cluster_sign_flip');
+    expect(b2v1.mcnemar_valid_for_inference).toBe(false);
+    expect(b2v1.mcnemar_p_holm).toBeUndefined();
+    // Naive question-level McNemar on 20W/0L would give p ~ 2e-6, but true world-level sign-flip across 2 worlds is 0.5!
+    expect(b2v1.mcnemar.p_two_sided).toBeLessThan(0.001);
+    expect(b2v1.p_sign_flip).toBeCloseTo(0.5, 6);
+    expect(b2v1.primary_p).toBeCloseTo(0.5, 6);
+    expect(b2v1.primary_p_holm).toBeGreaterThanOrEqual(0.5);
+
+    const lmeSuite = computeContrastSuite(unclusteredRows, 42);
+    const l3v2 = lmeSuite.arm3_vs_arm2.recall_all_at_5;
+    expect(l3v2.clustered).toBe(false);
+    expect(l3v2.primary_p_method).toBe('mcnemar');
+    expect(l3v2.mcnemar_valid_for_inference).toBe(true);
+    expect(l3v2.primary_p).toBe(l3v2.mcnemar.p_two_sided);
+    expect(l3v2.mcnemar_p_holm).toBeDefined();
+    expect(l3v2.primary_p_holm).toBe(l3v2.mcnemar_p_holm);
+
+    const decisions = computeCountedDecisions({
+      contrasts_by_corpus: { 'bitter-lesson': blmSuite, 'longmemeval-s': lmeSuite },
+      contrasts_overall: blmSuite,
+    });
+    expect(decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+  });
+
+  test('Astra #3 (missing-flag-value-expansions): --expansions (and other value flags) without a value fail closed instead of falling back to live Gemini', async () => {
+    expect(() => parseCliArgs(['--mode', 'full', '--expansions'])).toThrow(/--expansions requires a value/);
+    expect(() => parseCliArgs(['--mode', 'full', '--expansions', '--output', '/tmp/max-rrf-x'])).toThrow(/--expansions requires a value/);
+    expect(() => parseCliArgs(['--mode', 'full', '--expansions='])).toThrow(/--expansions requires a non-empty value/);
+    expect(() => parseCliArgs(['--mode', 'full', '--expansions=   '])).toThrow(/--expansions requires a non-empty value/);
+    expect(() => parseCliArgs(['--keyless', '--output'])).toThrow(/--output requires a value/);
+    expect(() => parseCliArgs(['--mode', 'full', '--checkpoint-dir'])).toThrow(/--checkpoint-dir requires a value/);
+    await expect(runMaxRrfAb(['--mode', 'full', '--expansions', '--output', makeTempDir('max-rrf-miss-exp-')])).rejects.toThrow(/--expansions requires a value/);
+  });
+
+  test('Astra #4 (selftest-gbrain-audit-dir): runR152Selftest redirects GBRAIN_AUDIT_DIR to a temp dir and leaves caller/default audit dir untouched', async () => {
+    const callerAuditDir = makeTempDir('max-rrf-caller-audit-');
+    const prevAuditDir = process.env.GBRAIN_AUDIT_DIR;
+    process.env.GBRAIN_AUDIT_DIR = callerAuditDir;
+    try {
+      const res = await runR152Selftest();
+      expect(res.passed).toBe(true);
+      expect(res.faults_caught).toBe(SELFTEST_FAULT_IDS.length);
+      // Simulated reranker faults must NEVER write into callerAuditDir.
+      expect(readdirSync(callerAuditDir)).toEqual([]);
+      expect(process.env.GBRAIN_AUDIT_DIR).toBe(callerAuditDir);
+    } finally {
+      if (prevAuditDir === undefined) delete process.env.GBRAIN_AUDIT_DIR;
+      else process.env.GBRAIN_AUDIT_DIR = prevAuditDir;
+    }
+  }, 60_000);
+
+  test('runBundleSnapshotIsolated resumes cleanly from unit checkpoints with zero re-execution', async () => {
+    const { bundle, frozenExpansions } = buildKeylessSyntheticCorpus();
+    const miniBundle = { ...bundle, questions: bundle.questions.slice(0, 2) };
+    const iso = verifyKnobsHashIsolation({ fetchLimit: DEFAULT_FETCH_LIMIT });
+    const ckptDir = makeTempDir('max-rrf-snap-ckpt-');
+    const { __setEmbedTransportForTests, configureGateway, resetGateway } = await import('gbrain/ai/gateway');
+    const prevKey = process.env.VOYAGE_API_KEY;
+    delete process.env.VOYAGE_API_KEY;
+    configureGateway({
+      embedding_model: 'voyage:voyage-4',
+      embedding_dimensions: 1024,
+      env: { VOYAGE_API_KEY: 'keyless-snap-test' },
+      base_urls: { voyage: 'http://127.0.0.1:1/keyless-blocked' },
+    });
+    const vec = new Array(1024).fill(0.01);
+    __setEmbedTransportForTests((async (p: { values: string[] }) => ({
+      embeddings: p.values.map(() => vec),
+      values: p.values,
+      warnings: [],
+    })) as unknown as Parameters<typeof __setEmbedTransportForTests>[0]);
+    let rerankCalls = 0;
+    const fakeReranker = async (input: { documents: string[] }) => {
+      rerankCalls++;
+      return input.documents.map((_, index) => ({ index, relevanceScore: 1 - index * 0.01 }));
+    };
+    try {
+      const first = await runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+        keyless: true,
+        keylessRerankerFn: fakeReranker,
+        fetchLimit: DEFAULT_FETCH_LIMIT,
+        checkpointDir: ckptDir,
+      });
+      expect(first.checkpointHits).toBe(0);
+      expect(first.rowsByArm.arm2_max_rrf_rerank).toHaveLength(2);
+      expect(rerankCalls).toBe(8); // 2 questions x 4 reranker-ON arms
+
+      const second = await runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+        keyless: true,
+        keylessRerankerFn: fakeReranker,
+        fetchLimit: DEFAULT_FETCH_LIMIT,
+        checkpointDir: ckptDir,
+      });
+      expect(second.checkpointHits).toBe(10); // 2 units x 5 arms resumed
+      expect(rerankCalls).toBe(8); // zero re-calls on resume
+      expect(second.rowsByArm).toEqual(first.rowsByArm);
+    } finally {
+      __setEmbedTransportForTests(null);
+      resetGateway();
+      if (prevKey === undefined) delete process.env.VOYAGE_API_KEY;
+      else process.env.VOYAGE_API_KEY = prevKey;
+    }
+  }, 60_000);
 });
