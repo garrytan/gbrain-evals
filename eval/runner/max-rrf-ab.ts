@@ -1019,9 +1019,9 @@ export function assertRerankContract(
   rerankerTopNIn: number,
 ): RerankVerificationResult {
   const spec = ARM_SPECS[armId];
-  const allDegraded = (meta?.degraded ?? [])
-    .map(d => (typeof d === 'string' ? d : d.stage))
-    .filter((s): s is string => typeof s === 'string' && s.length > 0);
+  const allDegraded: string[] = (meta?.degraded ?? [])
+    .map(d => (typeof d === 'string' ? d : typeof d?.stage === 'string' ? d.stage : ''))
+    .filter(s => s.length > 0);
   const rerankDegraded = allDegraded.filter(s => RERANK_DEGRADED_STAGES.has(s));
   const retrievalDegraded = allDegraded.filter(s => !RERANK_DEGRADED_STAGES.has(s) && !BENIGN_DEGRADED_STAGES.has(s));
 

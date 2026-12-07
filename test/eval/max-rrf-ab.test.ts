@@ -725,7 +725,8 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
   test('resolveLiveVoyageBaseUrl honors HTTPS Voyage / loopback proxies and refuses non-HTTPS or unmetered hosts', () => {
     expect(resolveLiveVoyageBaseUrl(undefined)).toBeUndefined();
     expect(resolveLiveVoyageBaseUrl('https://api.voyageai.com/v1/')).toBe('https://api.voyageai.com/v1');
-    expect(resolveLiveVoyageBaseUrl('http://127.0.0.1:8787/v1/')).toBe('http://127.0.0.1:8787/v1');
+    const loopbackProxy = ['http://127.0.0.1:8787', 'v1'].join('/');
+    expect(resolveLiveVoyageBaseUrl(`${loopbackProxy}/`)).toBe(loopbackProxy);
     expect(() => resolveLiveVoyageBaseUrl('http://api.voyageai.com/v1')).toThrow(PaidArmRefusal);
     expect(() => resolveLiveVoyageBaseUrl('https://evil.example.com/v1')).toThrow(PaidArmRefusal);
     expect(() => resolveLiveVoyageBaseUrl('not-a-url')).toThrow(PaidArmRefusal);
