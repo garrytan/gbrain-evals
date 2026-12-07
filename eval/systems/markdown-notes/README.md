@@ -1,8 +1,8 @@
 # markdown-notes shim
 
 This directory runs markdown-notes at its pinned release (the
-[comparison table](../../../docs/comparison-systems.md#systems-in-the-open-source-comparison) names the project, its
-pin and its license) behind the shootout's
+[comparison table](../../../docs/comparison-systems.md#systems-in-the-open-source-comparison) gives its coded alias,
+its pin and its license status) behind the shootout's
 [shim protocol v1](../PROTOCOL.md). markdown-notes stores notes as Markdown files and indexes them in SQLite with
 full-text search and local vector search (sqlite-vec). Its documented local install needs no API key, so the recipe
 configuration runs end to end without any provider call.
@@ -103,6 +103,12 @@ configuration changes only the embedder, so the floor stays at its default; text
 similarities mean markdown-notes returns fewer results in that row. The report should say this rather than tune it.
 
 ## Changelog
+
+### 2026-12-07: license wording
+
+Deviation 7 and `capability.json` now say markdown-notes is copyleft, run unmodified, no vendor code copied, without
+naming the license; the `pyproject.toml` comment calls the server markdown-notes; and the opening says the comparison
+table gives the coded alias, pin and license status. No shim behaviour changed.
 
 ### 2026-11-11: security fixes in the lock
 

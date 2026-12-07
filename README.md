@@ -818,6 +818,13 @@ Garry Tan runs Y Combinator.
 
 ## Changelog
 
+### 2026-12-07: The graph-walk row and footnote 9 name the graph database by its coded alias
+
+The checks table's graph-walk row and footnote 9 now call the graph database Postgres was compared with
+`ext-graph-db`, and footnote 9 adds its status (copyleft, run unmodified over HTTP, no vendor code copied). No number,
+commit or verdict changed, and the [graph backend report](docs/benchmarks/2026-10-17-graph-backend.md) uses the same
+alias.
+
 ### 2026-12-06: Promote verified wins table and losses summary to top of Current results
 
 Replaced the six long opening bullets under Current results with three concise takeaways followed immediately by a

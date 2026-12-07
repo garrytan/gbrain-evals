@@ -69,7 +69,7 @@ a prior Compose project name, run `docker compose down` on that stack before sta
 two dated sessions, finish, dated probes, a namespace-isolation canary with a witness, delete and error shapes. Pass
 `--json` to keep the full request and response transcript.
 
-`SHIM_CONFIG=common` was checked keyless against `eval/systems/mem0/fake_provider.py` standing in for the proxy:
+`SHIM_CONFIG=common` was checked keyless against `eval/systems/extract-first/fake_provider.py` standing in for the proxy:
 every embedding request reached `OPENAI_BASE_URL` as `text-embedding-3-large` with `dimensions: 1536` and the dummy
 key. Two retrieval checks fail there because hashed fake vectors fall under `ext-markdown-kb`'s 0.55 similarity floor;
 that is the fake embedder, not the shim.
@@ -133,6 +133,18 @@ reindex. The stop for the snapshot then killed the shim (exit 137). The scoreboa
 the projected 61 hours against the 48-hour limit per conversation.
 
 ## Changelog
+
+### 2026-12-07: coded alias in the bundle
+
+This page and the prose, comments and descriptive fields in the Dockerfile, `docker-compose.yml`, `pyproject.toml`,
+`shim.py` and `capability.json` call the Markdown notes server `ext-markdown-kb`, with its pinned release (`0.23.2`, tag
+`v0.23.2`, commit `c0bd87c6`) and status (copyleft, run unmodified, no vendor code copied). The image tag is now
+`shootout/ext-markdown-kb:0.23.2`, the Compose project `shootout-ext-markdown-kb` and the image's working directory
+`/app/ext-markdown-kb`; the package, module and environment-variable names the vendor release itself needs are
+unchanged. The keyless check's fake provider path now reads
+`eval/systems/extract-first/fake_provider.py`, where that file lives. `uv.lock` stays at `90b883f1`; `capability.json`
+moves from `4e95f8ef` to `ee6f886b`, so rows measured before this change no longer pass `q1/reuse-check` and a new Q1
+wave would re-measure them. Earlier published rows keep the hashes they recorded.
 
 ### 2026-11-23: security fixes in the lock
 

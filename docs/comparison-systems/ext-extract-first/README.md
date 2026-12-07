@@ -124,6 +124,10 @@ trip at Yosemite with her brother around June 20, 2023", although the prompt's O
 
 ## Changelog
 
+### 2026-12-07: protocol check path
+The build-and-run and keyless plumbing commands call `eval/systems/markdown-notes/protocol_check.py`, where the
+protocol check lives. This bundle's own files are unchanged.
+
 ### 2026-11-25: read-route stack
 Adds [read-route/](read-route/), the recipe with searches embedding through the metering slot's read route, for the
 cost-and-speed experiment. This bundle's own files are unchanged.

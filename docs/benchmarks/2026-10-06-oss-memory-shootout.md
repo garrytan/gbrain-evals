@@ -299,5 +299,6 @@ more with every counted reader, and `extract-first` by 16 to 26 points.
 
 ## Changelog
 
+- 2026-12-07: A second note under the title says the frozen run JSON receipts stay byte-identical and gives the Markdown notes server's coded alias (`markdown-notes` / `ext-markdown-kb`) and status (copyleft, run unmodified, no vendor code copied). No number changed.
 - 2026-11-21: A note under the title says the comparison is read and judged by gpt-4o and gpt-4o-mini, which new runs no longer use.
 - 2026-10-08: First publication, with the D2 frontier-reader rows.

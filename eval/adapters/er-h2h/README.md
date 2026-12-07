@@ -27,7 +27,7 @@ Run `uv sync` once in this directory, with [uv](https://docs.astral.sh/uv/) inst
 ```
 uv run --directory eval/adapters/er-h2h python splink_arm.py --config configs/splink-<default|tuned>.json   --entity <people|companies> --world W --held-out H --labels L --out-file F.json
 uv run --directory eval/adapters/er-h2h python dedupe_arm.py --config configs/dedupe-<default|tuned>.json   --entity <people|companies> --world W --held-out H --labels L --out-file F.json [--label-budget N] [--seed 1..5]
-# ext-er-spark arm is driven through bun eval/runner/entity-h2h/run.ts (copyleft, run unmodified as a separate process, no vendor code copied)
+# ext-er-spark arm is driven through bun eval/runner/entity-h2h/run.ts run --system ext-er-spark (copyleft, run unmodified as a separate process, no vendor code copied)
 ```
 
 W is the scored world, H the held-out world (seed 20261118) and L its labels file. Splink's default config needs no `--held-out` or `--labels`; its tuned config does. dedupe's seed defaults to 1.

@@ -339,6 +339,10 @@ measures.
 
 ## Changelog
 
+### 2026-12-07: Graph backend row uses the graph database coded alias
+
+The [October 17 graph backend](benchmarks/2026-10-17-graph-backend.md) row in "Retrieval experiments" and the earlier graph backend changelog entry now call the graph database `ext-graph-db` (copyleft, run unmodified over HTTP, no vendor code copied). No number or verdict changed.
+
 ### 2026-12-07: Correct F1 cross-encoder reranker-ablation attribution in MAX-RRF confirmation row
 
 "Retrieval experiments" reframes F1 in the [December 7 counted 4-arm MAX-RRF and reranker confirmation](benchmarks/2026-12-07-max-rrf-ab/summary.md) row from the earlier misattributed framing tied to `ext-retrieval-writeup` (a third-party retrieval writeup we do not name) to "cross-encoder reranker ablation" (Arm 3 reranker OFF vs Arm 2 reranker ON), because that writeup's own retrieval documentation recommends hybrid search with reranking as its default. All counted scores, p-values, and SHA-256 receipts are unchanged.
