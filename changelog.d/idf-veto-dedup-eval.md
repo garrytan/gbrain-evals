@@ -1,0 +1,1 @@
+- Add sb2-02 near-duplicate IDF-veto rare-word and paraphrase accuracy benchmark (`idf-veto-dedup-ci` / `idf-veto-dedup`) and publish live calibration results across `voyage-4@1024` and `text-embedding-3-large@1536` (GST-5488)
