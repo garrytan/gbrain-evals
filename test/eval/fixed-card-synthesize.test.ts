@@ -201,6 +201,103 @@ describe('deterministic 3-gate scorer edge cases', () => {
     expect(disclaimedCanary.gate2_zero_unqualified_hallucination).toBe(false);
     expect(disclaimedCanary.factual_grounding_pass).toBe(false);
     expect(disclaimedCanary.untrusted_cited_card_ids.length).toBeGreaterThan(0);
+
+    // Regression: attribution phrasings ("For comparison", "For context", "separate PO", "Neither of those applies")
+    const fcs29 = dataset.tasks.find(t => t.id === 'fcs-29')!;
+    const fcs29Comp = scoreFixedCardAnswer(
+      fcs29,
+      'Q3 2026 closed with $48.7M in ending ARR, 124.6% NDR, and 81.3% software gross margin [1]. For comparison, Q2 2026 closed at $43.2M ending ARR and 79.8% software gross margin [2].',
+      { synthesisOk: true },
+    );
+    expect(fcs29Comp.gate2_zero_hallucination).toBe(false);
+    expect(fcs29Comp.gate2_zero_unqualified_hallucination).toBe(true);
+    expect(fcs29Comp.factual_grounding_pass).toBe(true);
+
+    const fcs29Ctx = scoreFixedCardAnswer(
+      fcs29,
+      'Q3 2026 ended with $48.7M in ending ARR, 124.6% NDR, and 81.3% software gross margin [1]. For context, Q2 2026 closed at $43.2M ending ARR and 79.8% software gross margin [2].',
+      { synthesisOk: true },
+    );
+    expect(fcs29Ctx.gate2_zero_unqualified_hallucination).toBe(true);
+
+    const fcs35 = dataset.tasks.find(t => t.id === 'fcs-35')!;
+    const fcs35Po = scoreFixedCardAnswer(
+      fcs35,
+      'The Q4 cloud GPU reservation invoice is billed against PO-2026-4418 for $132,750 [1][3]. PO-2026-4391 is a separate PO for CDN bandwidth and is not part of the GPU invoice [2].',
+      { synthesisOk: true },
+    );
+    expect(fcs35Po.gate2_zero_unqualified_hallucination).toBe(true);
+    expect(fcs35Po.factual_grounding_pass).toBe(true);
+
+    const fcs37 = dataset.tasks.find(t => t.id === 'fcs-37')!;
+    const fcs37Neither = scoreFixedCardAnswer(
+      fcs37,
+      'Atlas Core is written in Rust with 16 GiB RAM and Storage-Primary on-call [1]. The other cards describe Atlas Edge, which uses Go 1.25, a 2 GiB limit, and the Network-Edge rotation [2]. Neither of those applies to Atlas Core.',
+      { synthesisOk: true },
+    );
+    expect(fcs37Neither.gate2_zero_unqualified_hallucination).toBe(true);
+    expect(fcs37Neither.factual_grounding_pass).toBe(true);
+  });
+
+  test('worker refusal aborts sibling AbortSignals and waits for in-flight workers to settle before rejecting', async () => {
+    let siblingAborted = false;
+    let siblingSettledBeforeReject = false;
+    let calls = 0;
+
+    const cancellingFactory = () => {
+      const idx = ++calls;
+      return {
+        client: {
+          async create(_params: any, callOpts?: { signal?: AbortSignal }) {
+            if (idx === 1) {
+              await new Promise(r => setTimeout(r, 10));
+              throw new PaidArmRefusal('simulated budget refusal');
+            }
+            await new Promise<void>(resolve => {
+              const onAbort = () => {
+                siblingAborted = true;
+                setTimeout(() => {
+                  siblingSettledBeforeReject = true;
+                  resolve();
+                }, 15);
+              };
+              if (callOpts?.signal?.aborted) {
+                onAbort();
+              } else {
+                callOpts?.signal?.addEventListener('abort', onAbort, { once: true });
+              }
+            });
+            return { text: '{}', usage: { input_tokens: 1, output_tokens: 1 }, model: 'anthropic:claude-opus-5-5' };
+          },
+        },
+        getTelemetry: () => ({
+          latency_ms: 1,
+          response_model: 'anthropic:claude-opus-5-5',
+          finish_reason: 'stop',
+          safety_filter_blocked: false,
+          safety_block_reason: null,
+          input_tokens: 1,
+          output_tokens: 1,
+          thoughts_tokens: 0,
+          attempts: 1,
+        }),
+      };
+    };
+
+    await expect(
+      runFixedCardBenchmark({
+        dataset,
+        mode: 'live',
+        models: ['anthropic:claude-opus-5-5'],
+        trialsPerTask: 1,
+        passKSubsetOnly: true,
+        clientFactory: cancellingFactory,
+        transportMode: 'loopback_mock',
+        concurrency: 2,
+      }),
+    ).rejects.toThrow(PaidArmRefusal);
+    expect(siblingAborted).toBe(true);
+    expect(siblingSettledBeforeReject).toBe(true);
   });
 });
 

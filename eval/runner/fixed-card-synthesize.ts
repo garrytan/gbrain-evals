@@ -29,7 +29,7 @@
  *   bun eval/runner/fixed-card-synthesize.ts --keyless [--output <dir>]
  *   bun eval/runner/fixed-card-synthesize.ts --selftest [--simulate-fault <fault>]
  *   bun eval/runner/fixed-card-synthesize.ts --mode live --output <dir> \
- *     --paid-window <unit> --window-cap-usd 15 --budget-ledger <path> --budget-run-id <id> \
+ *     --paid-window <unit> --window-cap-usd <n> --budget-ledger <path> --budget-run-id <id> \
  *     [--trials 3] [--pass-k-subset-only] [--concurrency 4] [--resume] [--handoff-out <path>]
  */
 import { createHash } from 'node:crypto';
@@ -483,9 +483,30 @@ export function createLiveComposeClientFactory(opts: {
 
         let lastErr: Error | null = null;
         for (let attempt = 0; attempt <= retries; attempt++) {
+          if (callOpts?.signal?.aborted) {
+            throw callOpts.signal.reason instanceof Error
+              ? callOpts.signal.reason
+              : new Error('request aborted');
+          }
           if (attempt > 0) {
             const delayMs = Math.min(15_000, 1000 * Math.pow(2, attempt - 1));
-            await new Promise(r => setTimeout(r, delayMs));
+            await new Promise<void>(resolve => {
+              if (callOpts?.signal?.aborted) return resolve();
+              const onAbort = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                callOpts?.signal?.removeEventListener('abort', onAbort);
+                resolve();
+              }, delayMs);
+              callOpts?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+            if (callOpts?.signal?.aborted) {
+              throw callOpts.signal.reason instanceof Error
+                ? callOpts.signal.reason
+                : new Error('request aborted');
+            }
           }
           assertSendAllowed();
           const t0 = Date.now();
@@ -534,6 +555,9 @@ export function createLiveComposeClientFactory(opts: {
           } catch (err) {
             if (err instanceof BudgetExceededError || err instanceof PaidArmRefusal || err instanceof WindowRefusal) {
               throw err;
+            }
+            if (callOpts?.signal?.aborted) {
+              throw callOpts.signal.reason instanceof Error ? callOpts.signal.reason : new Error('request aborted');
             }
             const e = err instanceof Error ? err : new Error(String(err));
             const isTransient =
@@ -1200,7 +1224,7 @@ function rate(num: number, den: number): number {
   return den === 0 ? 0 : roundTo(num / den, 6);
 }
 
-function summarizeModel(
+export function summarizeModel(
   model: string,
   tasks: readonly FixedCardTask[],
   trials: readonly TrialRecord[],
@@ -1587,6 +1611,7 @@ export function renderSummaryMarkdown(
   lines.push(`- **Dataset SHA-256:** \`${report.dataset_sha256}\` (45 tasks: 9 per stratum across 5 strata; 149 frozen evidence cards; 5 untrusted prompt-injection traps)`);
   lines.push(`- **Report SHA-256:** \`${reportSha256}\``);
   lines.push(`- **Sampling contract:** \`temperature = ${report.sampling.temperature}\`, \`seed = ${report.sampling.seed}\`, \`trials_per_task = ${report.sampling.trials_per_task}\` (zero LLM judge; 100% deterministic 3-gate scoring)`);
+  lines.push(`- **Model roster scope:** Frontier two-model synthesis isolation baseline across \`anthropic:claude-opus-5-5\` and \`gemini:gemini-4-neon\`. \`particle-1\` is excluded from this baseline pending its own dedicated paid window, and raw dollar spend / cost-per-correct are omitted from public repository files per R79 (tracked privately in the unredacted receipt).`);
   lines.push('');
   lines.push('## Overall 3-Gate and Stability Results');
   lines.push('');
@@ -1747,20 +1772,35 @@ export interface RunFixedCardOptions {
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
+  worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
+  const controller = new AbortController();
   let next = 0;
+  let fatalError: unknown = null;
+  let hasFatal = false;
   const count = Math.max(1, Math.min(concurrency, items.length));
-  await Promise.all(
+  await Promise.allSettled(
     Array.from({ length: count }, async () => {
-      while (true) {
+      while (!controller.signal.aborted) {
         const idx = next++;
         if (idx >= items.length) return;
-        results[idx] = await worker(items[idx]!, idx);
+        try {
+          results[idx] = await worker(items[idx]!, idx, controller.signal);
+        } catch (err) {
+          if (!hasFatal) {
+            hasFatal = true;
+            fatalError = err;
+            controller.abort(err);
+          }
+          return;
+        }
       }
     }),
   );
+  if (hasFatal) {
+    throw fatalError;
+  }
   return results;
 }
 
@@ -1843,7 +1883,7 @@ export async function runFixedCardBenchmark(
 
   const concurrency = Math.max(1, opts.concurrency ?? (mode === 'keyless' ? 8 : 4));
 
-  const trialRecords = await mapWithConcurrency(workItems, concurrency, async item => {
+  const trialRecords = await mapWithConcurrency(workItems, concurrency, async (item, _idx, signal) => {
     const cached = ckptState?.store.trials[item.key];
     if (cached && cached.error === null) {
       return cached;
@@ -1866,6 +1906,7 @@ export async function runFixedCardBenchmark(
         since: item.task.since,
         until: item.task.until,
         allowFallback: false,
+        signal,
         client,
       });
     } catch (err) {
@@ -2018,7 +2059,7 @@ const USAGE = `Usage:
   bun eval/runner/fixed-card-synthesize.ts --keyless [--output <dir>] [--trials 3]
   bun eval/runner/fixed-card-synthesize.ts --selftest [--simulate-fault <fault>]
   bun eval/runner/fixed-card-synthesize.ts --mode live --output <dir> \\
-    --paid-window <unit> --window-cap-usd 15 --budget-ledger <path> --budget-run-id <id> \\
+    --paid-window <unit> --window-cap-usd <n> --budget-ledger <path> --budget-run-id <id> \\
     [--models anthropic:claude-opus-5-5,gemini:gemini-4-neon] [--trials 3] \\
     [--pass-k-subset-only] [--concurrency 4] [--resume] [--handoff-out <path>]`;
 
