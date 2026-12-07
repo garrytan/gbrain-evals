@@ -433,5 +433,7 @@ describe('judge_model_check on gate-suite files', () => {
     expect(() => judgeSuite(cat10, mk({ judge_models_resolved: { 'gpt-6.2-astra': -1 } }), { counted: true })).toThrow(/non-negative finite/);
     expect(judgeSuite(cat10, mk({ judge_models_resolved: { 'gpt-6.2-astra': 0 } }), { counted: true }).verdict).toBe('PASS');
     expect(() => judgeSuite(cat10, mk({ uses_llm_judge: true }), { counted: true })).toThrow(/uses_llm_judge=true/);
+    const judgedAttestation = { preregistration_attestation: { judge_model_check: { model_judge: true, preregistered_judges: ['gpt-6.2-astra'], observed_judges: ['gpt-6.2-astra'], matched: true } } };
+    expect(() => judgeSuite(cat10, mk(judgedAttestation), { counted: true })).toThrow(/preregistration_attestation\): deterministic suite receipt unexpectedly declares LLM judge/);
   });
 });

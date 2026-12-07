@@ -395,6 +395,10 @@ function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind,
     if (r.resolved_config && typeof r.resolved_config === 'object' && !Array.isArray(r.resolved_config)) {
       inspectRecord(`${label}.resolved_config`, r.resolved_config as Record<string, unknown>, found);
     }
+    const attestation = (r as Record<string, unknown>).preregistration_attestation;
+    if (attestation && typeof attestation === 'object' && !Array.isArray(attestation)) {
+      inspectRecord(`${label}.preregistration_attestation`, attestation as Record<string, unknown>, found);
+    }
     const rowArrays: Array<[string, unknown]> = [
       ['rows', (r as Record<string, unknown>).rows],
       ['data.rows', (r.data as Record<string, unknown> | undefined)?.rows],

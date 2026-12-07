@@ -567,6 +567,11 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       waveRegistryPath ??= attestedCanonical.resolved.registry_path;
       waveRegistrySha256 ??= attestedCanonical.resolved.registry_sha256;
     }
+    const registryDeclared = explicitPrereg ?? attestedCanonical?.resolved;
+    if (registryDeclared) wavePrereg = registryDeclared.preregistered_judges;
+    else if (waveModelJudge && !o.provisional) {
+      throw new Error('preregisteredJudges without a committed preregistration registry entry cannot build a FINAL file; pass --prereg or --provisional');
+    }
   } else if (explicitPrereg) {
     waveModelJudge = explicitPrereg.model_judge;
     wavePrereg = explicitPrereg.preregistered_judges;
@@ -708,6 +713,12 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
           `${input.path}: receipt judge_model_check preregistered_judges [${badPrereg.join(', ')}] disagrees with wave preregistered judges [${wavePrereg.join(', ')}]; failing closed`,
         );
       }
+      const addedSinceRun = wavePrereg.filter(w => !receiptCheck.preregistered_judges.some(j => matchJudgeModelId(w, j) === 'exact'));
+      if (addedSinceRun.length > 0) {
+        throw new Error(
+          `${input.path}: wave preregistered judges [${addedSinceRun.join(', ')}] are missing from the receipt's judge_model_check [${receiptCheck.preregistered_judges.join(', ')}]; failing closed`,
+        );
+      }
     }
 
     const mismatched = allMentioned.filter(m => !matchesPreregisteredJudges(wavePrereg, m, { allowSnapshotSuffix }).matched);
@@ -715,6 +726,13 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       throw new Error(
         `${input.path}: judge model(s) [${mismatched.join(', ')}] do not match preregistered judge(s) [${wavePrereg.join(', ')}]; failing closed`,
       );
+    }
+
+    if ((json.uses_llm_judge === true || cfg?.uses_llm_judge === true) && Array.isArray(json.rows)) {
+      const bare = json.rows.findIndex((r, idx) => isPlainRecord(r) && r.uses_llm_judge !== false && !rowDetails.some(d => d.idx === idx));
+      if (bare >= 0) {
+        throw new Error(`${input.path} (rows[${bare}]): judged receipt row carries no judge evidence and does not declare uses_llm_judge=false; failing closed`);
+      }
     }
 
     // Validate per-row observed evidence: every judged row must carry its own observed judge model ID.

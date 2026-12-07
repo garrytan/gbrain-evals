@@ -565,7 +565,41 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
   });
 
   test('enforces preregistered judge list when supplied or resolved from manifest, and rejects omission or mismatch', () => {
-    const judgedOpts = { ...BASE_OPTS, preregisteredJudges: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5'] };
+    const judgedOpts = { ...BASE_OPTS, provisional: true, preregisteredJudges: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5'] };
+
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ judge_model: 'openai:gpt-6.2-astra', judge_model_observed: 'gpt-6.2-astra' }) })],
+        { ...judgedOpts, provisional: false },
+      ),
+    ).toThrow(/without a committed preregistration registry entry cannot build a FINAL file/);
+
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ uses_llm_judge: true, judge_model_observed: 'gpt-6.2-astra', rows: [{ id: 'r1' }] }) })],
+        judgedOpts,
+      ),
+    ).toThrow(/rows\[0\]\): judged receipt row carries no judge evidence/);
+
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              judge_model_check: {
+                model_judge: true,
+                preregistered_judges: ['openai:gpt-6.2-astra'],
+                observed_judges: ['gpt-6.2-astra'],
+                matched: true,
+                checked_at: '2026-12-07T00:00:00.000Z',
+              },
+            }),
+          }),
+        ],
+        judgedOpts,
+      ),
+    ).toThrow(/\[anthropic:claude-opus-5-5\] are missing from the receipt's judge_model_check/);
 
     expect(() =>
       buildEvalGates([input('answers', { ...goodAnswers, ...identity() })], judgedOpts),
@@ -885,6 +919,22 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
     expect(passing.judge_model_check.registry_path).toBe('docs/benchmarks/preregistrations.json');
     expect(passing.judge_model_check.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(passing.judge_model_check.registry_commit).toMatch(/^[0-9a-f]{40}$/);
+
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              preregistration_attestation: attested,
+              judge_model: 'anthropic:gpt-6.2-astra',
+              judge_model_observed: 'anthropic:gpt-6.2-astra',
+            }),
+          }),
+        ],
+        { ...BASE_OPTS, repoRoot: dir, preregisteredJudges: ['gpt-6.2-astra'] },
+      ),
+    ).toThrow(/do not match preregistered judge/);
   });
 
   test('aggregateLmeRows records deterministic judge_model_check on counted shards and refuses unexpected LLM judge shard', () => {
