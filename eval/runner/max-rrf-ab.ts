@@ -322,6 +322,55 @@ function atomicWriteText(path: string, text: string): string {
   return sha256Text(text);
 }
 
+function writeExclusiveText(path: string, text: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    const fd = openSync(path, 'wx');
+    try {
+      writeFileSync(fd, text, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'EEXIST') {
+      throw new PaidArmRefusal(`refusing to overwrite existing external artifact at ${path}`);
+    }
+    throw err;
+  }
+  return sha256Text(text);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '[::1]' || h === '::1' || h === '0.0.0.0'
+    || /^127(\.\d{1,3}){3}$/.test(h)
+    || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h);
+}
+
+export function resolveLiveVoyageBaseUrl(raw: string | undefined): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new PaidArmRefusal(`invalid VOYAGE_BASE_URL: ${raw}`);
+  }
+  if (isLoopbackHost(parsed.hostname)) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL over unsupported protocol ${parsed.protocol}`);
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL over non-HTTPS protocol ${parsed.protocol}`);
+  }
+  if (paidProvider(parsed.hostname) !== 'voyage') {
+    throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL pointing to unmetered host ${parsed.hostname}`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 // ─── Data Model: Unified Corpus Adapters ─────────────────────────────
 
 export type CorpusKind = 'longmemeval-s' | 'bitter-lesson' | 'synthetic-keyless';
@@ -458,7 +507,7 @@ export function loadBitterLessonBundle(opts: LoadBlmOptions): CorpusBundle {
       worldId,
       split,
       seed: baseSeed + i,
-      ...(opts.sessionsPerWorld ? { sessionsPerWorld: opts.sessionsPerWorld } : {}),
+      ...(opts.sessionsPerWorld ? { sessionCount: opts.sessionsPerWorld } : {}),
     });
     worldDigests[worldId] = world.world_sha256;
     const pages: CorpusPage[] = world.sessions.map(session => ({
@@ -944,6 +993,17 @@ export function createKeylessRerankerFn(): (input: RerankInput) => Promise<Reran
 // ─── Invariant 1: Fail-Closed Reranker Fallback Guard ────────────────
 
 const RERANK_DEGRADED_STAGES = new Set(['rerank_failed', 'reranker_skipped', 'rerank_passthrough']);
+const BENIGN_DEGRADED_STAGES = new Set([
+  'keyword_zero',
+  'keyword_relaxed_carried',
+  'keyword_count_unavailable',
+  'cache_prestamp',
+  'projection_by_design',
+  'saved_facts_withheld',
+  'fact_observed_date_unavailable',
+  'contested_unavailable',
+  'facts_history_unavailable',
+]);
 
 export interface RerankVerificationResult {
   scoredCount: number;
@@ -959,19 +1019,38 @@ export function assertRerankContract(
   rerankerTopNIn: number,
 ): RerankVerificationResult {
   const spec = ARM_SPECS[armId];
-  const degradedList = (meta?.degraded ?? [])
+  const allDegraded = (meta?.degraded ?? [])
     .map(d => (typeof d === 'string' ? d : d.stage))
-    .filter(s => RERANK_DEGRADED_STAGES.has(s));
+    .filter((s): s is string => typeof s === 'string' && s.length > 0);
+  const rerankDegraded = allDegraded.filter(s => RERANK_DEGRADED_STAGES.has(s));
+  const retrievalDegraded = allDegraded.filter(s => !RERANK_DEGRADED_STAGES.has(s) && !BENIGN_DEGRADED_STAGES.has(s));
+
+  if (meta && meta.vector_enabled === false) {
+    throw new RerankerFailOpenAbortError(
+      armId,
+      questionId,
+      'vector_disabled',
+      `gbrain hybridSearch ran with vector_enabled=false on arm ${armId}`,
+    );
+  }
+  if (retrievalDegraded.length > 0) {
+    throw new RerankerFailOpenAbortError(
+      armId,
+      questionId,
+      retrievalDegraded[0]!,
+      `gbrain hybridSearch reported degraded retrieval stage(s): ${retrievalDegraded.join(', ')}`,
+    );
+  }
 
   const scoredCount = results.filter(r => typeof r.rerank_score === 'number' && Number.isFinite(r.rerank_score)).length;
 
   if (spec.rerank) {
-    if (degradedList.length > 0) {
+    if (rerankDegraded.length > 0) {
       throw new RerankerFailOpenAbortError(
         armId,
         questionId,
-        degradedList[0]!,
-        `gbrain hybridSearch reported degraded reranker stage(s): ${degradedList.join(', ')}`,
+        rerankDegraded[0]!,
+        `gbrain hybridSearch reported degraded reranker stage(s): ${rerankDegraded.join(', ')}`,
       );
     }
     if ((meta as { rerank_gate?: { skipped?: boolean } } | null)?.rerank_gate?.skipped) {
@@ -1005,7 +1084,7 @@ export function assertRerankContract(
   return {
     scoredCount,
     totalCount: results.length,
-    degradedStages: degradedList,
+    degradedStages: allDegraded,
   };
 }
 
@@ -1410,6 +1489,12 @@ export function loadFrozenExpansionsFile(
   }
   if (!opts.allowSynthetic) {
     assertExpansionModelAllowed(String(parsed.model ?? ''));
+    if (/^synthetic:/i.test(String(parsed.model ?? '').trim())) {
+      throw new ExpansionParityAbortError(
+        'synthetic_expansions_in_paid_mode',
+        `refusing synthetic frozen expansions model ${parsed.model} in paid mode`,
+      );
+    }
   }
   const recomputed = sha256Json(parsed.entries);
   if (recomputed !== parsed.expansions_sha256) {
@@ -1425,6 +1510,12 @@ export function loadFrozenExpansionsFile(
     }
     if (!opts.allowSynthetic && entry.model) {
       assertExpansionModelAllowed(String(entry.model));
+      if (/^synthetic:/i.test(String(entry.model).trim())) {
+        throw new ExpansionParityAbortError(
+          'synthetic_expansions_in_paid_mode',
+          `refusing synthetic frozen expansion entry model ${entry.model} for ${q.question_id} in paid mode`,
+        );
+      }
     }
     if (entry.question !== q.question) {
       throw new ExpansionParityAbortError(
@@ -1556,6 +1647,20 @@ export interface PerQuestionArmRow {
   rerank_scored_count: number;
   rerank_total_count: number;
   knobs_hash: string;
+  degraded_stages?: string[];
+}
+
+export function assertPageImported(
+  res: { status: string; chunks?: number; skip_reason?: string; error?: string },
+  slug: string,
+): void {
+  if (res.status !== 'imported' || (res.chunks ?? 0) <= 0) {
+    throw new Error(
+      `corpus page import refused/skipped for ${slug}: status=${res.status}, chunks=${res.chunks ?? 0}`
+      + (res.skip_reason ? `, skip_reason=${res.skip_reason}` : '')
+      + (res.error ? `, error=${res.error}` : ''),
+    );
+  }
 }
 
 export function scoreRetrievedSessions(
@@ -1733,6 +1838,7 @@ async function runSingleArmIsolated(
       rerank_scored_count: rerankCheck.scoredCount,
       rerank_total_count: rerankCheck.totalCount,
       knobs_hash: expectedCacheOffHash,
+      ...(rerankCheck.degradedStages.length > 0 ? { degraded_stages: rerankCheck.degradedStages } : {}),
     };
   };
 
@@ -1755,7 +1861,8 @@ async function runSingleArmIsolated(
     try {
       for (let i = 0; i < world.pages.length; i++) {
         const page = world.pages[i]!;
-        await importFromContentEmbedded(engine, page.slug, page.content);
+        const imp = await importFromContentEmbedded(engine, page.slug, page.content);
+        assertPageImported(imp, page.slug);
         if ((i + 1) % 100 === 0 && hooks.log) {
           hooks.log(`[${armId}] world ${world.world_id} ingested ${i + 1}/${world.pages.length} sessions`);
         }
@@ -1787,7 +1894,8 @@ async function runSingleArmIsolated(
         }
         const pages = q.haystack_pages ?? [];
         for (const page of pages) {
-          await importFromContentEmbedded(engine, page.slug, page.content);
+          const imp = await importFromContentEmbedded(engine, page.slug, page.content);
+          assertPageImported(imp, page.slug);
         }
         const row = await executeQuery(engine, q, q.opaque_to_original);
         rows.push(row);
@@ -2129,14 +2237,31 @@ export async function runR152Selftest(opts: {
           detail = 'FAILED: expansion variant drift between Arm 2 and Arm 4 was not caught';
         }
       } catch (err) {
-        if (
+        const matchesExpected =
+          (fault === 'silent_reranker_error_fallback'
+            && err instanceof RerankerFailOpenAbortError
+            && err.reason === 'rerank_failed')
+          || (fault === 'silent_reranker_empty_passthrough'
+            && err instanceof RerankerFailOpenAbortError
+            && (err.reason === 'rerank_passthrough' || err.reason === 'missing_rerank_score' || err.reason === 'partial_rerank_coverage'))
+          || (fault === 'cache_bleed_legacy_to_max_rrf'
+            && err instanceof CacheIsolationAbortError
+            && err.reason === 'max_rrf_legacy_sum_hash_collision')
+          || (fault === 'expansion_drift_across_arms'
+            && err instanceof ExpansionParityAbortError
+            && err.reason === 'replayed_expansion_drift');
+        if (matchesExpected) {
+          caught = true;
+          errorCode = (err as RerankerFailOpenAbortError | CacheIsolationAbortError | ExpansionParityAbortError).code;
+          detail = (err as Error).message;
+        } else if (
           err instanceof RerankerFailOpenAbortError
           || err instanceof CacheIsolationAbortError
           || err instanceof ExpansionParityAbortError
         ) {
-          caught = true;
-          errorCode = err.code;
-          detail = err.message;
+          caught = false;
+          errorCode = `UNEXPECTED_${err.code}:${err.reason}`;
+          detail = `fault ${fault} aborted on unexpected invariant ${err.code} (${err.reason}): ${err.message}`;
         } else {
           throw err;
         }
@@ -2173,6 +2298,18 @@ export interface ActivationReport {
   binary_recall_all_5_divergence_rate: number;
   binary_recall_all_5_divergent_count: number;
   pairwise_top10_divergence: Record<'arm2_vs_arm1' | 'arm2_vs_arm4' | 'arm3_vs_arm2', number>;
+}
+
+export function evaluateStage0Verdict(input: {
+  failedIntegrityGates: readonly string[];
+  r139ActivationPassed: boolean;
+  r139AnyCorpusUnder75: boolean;
+  r139AllCorporaUnder75: boolean;
+}): MaxRrfAbReport['gates']['stage0_verdict'] {
+  if (input.failedIntegrityGates.length > 0) return 'HOLD_INTEGRITY_FAIL';
+  if (!input.r139ActivationPassed) return 'HOLD_ACTIVATION_FAIL';
+  if (!input.r139AnyCorpusUnder75) return 'HOLD_CEILING_FAIL';
+  return input.r139AllCorporaUnder75 ? 'GO_FULL_CONFIRMATION' : 'GO_WITH_HEADROOM_NOTE';
 }
 
 export function computeActivationReport(rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>): ActivationReport {
@@ -2294,6 +2431,7 @@ export interface MaxRrfAbReport {
   generated_at: string;
   gbrain_version: string;
   gbrain_pin: string;
+  fetch_limit?: number;
   models: {
     embedding: string;
     embedding_dimensions: number;
@@ -2332,7 +2470,7 @@ export interface MaxRrfAbReport {
     r139_all_corpora_under_75: boolean;
     r139_any_corpus_under_75: boolean;
     r139_baseline_ceiling_by_corpus: Record<string, { recall_all_at_5: number; recall_all_at_10: number; ndcg_at_10: number; mrr: number; under_75_recall_all_at_5: boolean }>;
-    stage0_verdict: 'GO_FULL_CONFIRMATION' | 'GO_WITH_HEADROOM_NOTE' | 'HOLD_ACTIVATION_FAIL' | 'HOLD_INTEGRITY_FAIL';
+    stage0_verdict: 'GO_FULL_CONFIRMATION' | 'GO_WITH_HEADROOM_NOTE' | 'HOLD_CEILING_FAIL' | 'HOLD_ACTIVATION_FAIL' | 'HOLD_INTEGRITY_FAIL';
     headroom_note: string | null;
     failed_integrity_gates: string[];
   };
@@ -2419,7 +2557,7 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
     '',
     `- **Mode:** ${code(report.mode)} (${code(`uncounted_stage0_smoke: ${report.uncounted_stage0_smoke}`)}, ${code(`publishable: ${report.publishable}`)})`,
     `- **gbrain build pinned:** ${code(report.gbrain_version)} (${code(report.gbrain_pin)})`,
-    `- **Controlled retrieval pool (all 4 arms):** ${code('limit=30')}, ${code('reranker.top_n_in=30')}, ${code('reranker.timeout_ms=15000')}, ${code('tokenBudget=0')} (Arm 1 isolates expansion/fusion/rerank against this shared controlled pool rather than default balanced ${code('limit=25, top_n_in=25, timeout_ms=5000, tokenBudget=12000')})`,
+    `- **Controlled retrieval pool (all 4 arms):** ${code(`limit=${report.fetch_limit ?? DEFAULT_FETCH_LIMIT}`)}, ${code(`reranker.top_n_in=${report.fetch_limit ?? DEFAULT_FETCH_LIMIT}`)}, ${code(`reranker.timeout_ms=${DEFAULT_RERANKER_TIMEOUT_MS}`)}, ${code('tokenBudget=0')} (Arm 1 isolates expansion/fusion/rerank against this shared controlled pool rather than default balanced ${code('limit=25, top_n_in=25, timeout_ms=5000, tokenBudget=12000')})`,
     `- **Embedder / Reranker / Frozen Expansion Generator:** ${code(`${report.models.embedding}@${report.models.embedding_dimensions}`)} / ${code(report.models.reranker)} / ${code(report.models.expansion_frozen)} (zero LLM readers, zero LLM judges, zero Particle calls)`,
     `- **Frozen Expansions SHA-256:** ${code(report.invariants.frozen_expansion_parity.expansions_sha256)} (mean ${report.invariants.frozen_expansion_parity.mean_variants_per_question.toFixed(2)} variants/question replayed identically across Arms 2-4)`,
     `- **Report SHA-256:** ${code(reportSha256)}`,
@@ -2561,6 +2699,44 @@ function acquireOutputLock(dir: string, meta: Record<string, unknown>): string {
 function releaseOutputLock(lockPath: string | null): void {
   if (!lockPath) return;
   try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+}
+
+const RESERVED_OUTPUT_FILES = [
+  'receipt.json',
+  'receipt-public.json',
+  'report.json',
+  'stage0-handoff.json',
+  'summary.md',
+  'frozen-expansions.json',
+  '.max-rrf-ab.lock',
+] as const;
+
+export function assertSafeExternalOutputPaths(
+  outputDir: string,
+  privateReceiptOutPath: string | null,
+  handoffOutPath: string | null,
+): void {
+  const reserved = new Set(RESERVED_OUTPUT_FILES.map(f => resolve(outputDir, f)));
+  const resolvedPrivate = privateReceiptOutPath ? resolve(privateReceiptOutPath) : null;
+  const resolvedHandoff = handoffOutPath ? resolve(handoffOutPath) : null;
+
+  if (resolvedPrivate && resolvedHandoff && resolvedPrivate === resolvedHandoff) {
+    throw new PaidArmRefusal(
+      `--private-receipt-out and --handoff-out must not alias the same file (${resolvedPrivate})`,
+    );
+  }
+  for (const [flagName, target] of [
+    ['--private-receipt-out', resolvedPrivate],
+    ['--handoff-out', resolvedHandoff],
+  ] as const) {
+    if (!target) continue;
+    if (reserved.has(target)) {
+      throw new PaidArmRefusal(`${flagName} (${target}) aliases a reserved artifact inside --output (${outputDir})`);
+    }
+    if (existsSync(target)) {
+      throw new PaidArmRefusal(`refusing to overwrite existing file at ${target} via ${flagName}`);
+    }
+  }
 }
 
 // ─── Main Orchestration ──────────────────────────────────────────────
@@ -2714,13 +2890,16 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
   };
 
   try {
+    let liveVoyageBaseUrl: string | undefined;
     if (opts.mode === 'keyless') {
       lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
       if (isExistingPaidOutputDir(opts.outputDir)) {
         throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode`);
       }
+      assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
     } else {
       assertExpansionModelAllowed(opts.expansionModel);
+      liveVoyageBaseUrl = resolveLiveVoyageBaseUrl(process.env.VOYAGE_BASE_URL);
       const explicitRunId = readFlag(argv, '--budget-run-id');
       if (!explicitRunId) {
         throw new PaidArmRefusal(
@@ -2748,6 +2927,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       if (isExistingPaidOutputDir(opts.outputDir)) {
         throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir}; choose a fresh --output directory`);
       }
+      assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
     }
 
     const selftest = await runR152Selftest();
@@ -2809,6 +2989,12 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         throw new Error('live mode requires --lme-dataset <path> and/or --blm-worlds <n>');
       }
       bundle = mergeCorpusBundles(bundles);
+      for (const corpus of bundle.corpora_included) {
+        const count = bundle.questions.filter(q => q.corpus === corpus).length;
+        if (count === 0) {
+          throw new Error(`corpus ${corpus} yielded 0 eligible scored questions; refusing run before spending`);
+        }
+      }
 
       if (opts.expansionsPath) {
         frozenExpansions = loadFrozenExpansionsFile(opts.expansionsPath, bundle.questions);
@@ -2828,8 +3014,8 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         reranker_model: MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
         env: {
           VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
-          ...(process.env.VOYAGE_BASE_URL ? { VOYAGE_BASE_URL: process.env.VOYAGE_BASE_URL } : {}),
         },
+        ...(liveVoyageBaseUrl ? { base_urls: { voyage: liveVoyageBaseUrl } } : {}),
       });
       const resolvedEmbedModel = getEmbeddingModel();
       const resolvedEmbedDims = getEmbeddingDimensions();
@@ -2956,14 +3142,13 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           ? `${headroomCorpora.join(', ')} has strong headroom (<75%), whereas ${nearCeilingCorpora.join(', ')} sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / anti-reranker checks`
           : `all sampled corpora sit above 75% baseline ceiling (${nearCeilingCorpora.join(', ')})`
         : null;
-    const stage0Verdict: MaxRrfAbReport['gates']['stage0_verdict'] =
-      failedIntegrityGates.length > 0
-        ? 'HOLD_INTEGRITY_FAIL'
-        : !r139ActivationPassed
-          ? 'HOLD_ACTIVATION_FAIL'
-          : r139AllCorporaUnder75
-            ? 'GO_FULL_CONFIRMATION'
-            : 'GO_WITH_HEADROOM_NOTE';
+    const stage0Verdict = evaluateStage0Verdict({
+      failedIntegrityGates,
+      r139ActivationPassed,
+      r139AnyCorpusUnder75,
+      r139AllCorporaUnder75,
+    });
+    const stage0Go = stage0Verdict === 'GO_FULL_CONFIRMATION' || stage0Verdict === 'GO_WITH_HEADROOM_NOTE';
 
     const allRows = ALL_EXECUTION_ARMS.flatMap(armId => rowsByArm[armId]);
     const isStage0 = opts.mode === 'stage0-smoke';
@@ -2982,6 +3167,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       generated_at: finishedAt,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
+      fetch_limit: opts.fetchLimit,
       models: {
         embedding: opts.mode === 'keyless' ? 'synthetic:keyless-hash' : MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
         embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
@@ -3053,7 +3239,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       benchmark_version: BENCHMARK_VERSION,
       category: opts.mode === 'keyless' ? 'max-rrf-ab-ci' : 'max-rrf-ab',
       run_status: 'completed',
-      verdict: failedIntegrityGates.length === 0 && r139ActivationPassed ? 'pass' : 'fail',
+      verdict: stage0Go ? 'pass' : 'fail',
       n_total: bundle.questions.length,
       n_scored: bundle.questions.length,
       completion_rate: 1,
@@ -3111,7 +3297,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const rawReceiptSha256 = sha256Text(rawReceiptBytes);
 
     if (opts.privateReceiptOutPath) {
-      atomicWriteText(resolve(opts.privateReceiptOutPath), rawReceiptBytes);
+      writeExclusiveText(resolve(opts.privateReceiptOutPath), rawReceiptBytes);
     }
 
     const upgradedReceipt = JSON.parse(rawReceiptBytes) as Record<string, unknown>;
@@ -3168,7 +3354,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       };
       atomicWriteJson(join(opts.outputDir, 'stage0-handoff.json'), handoff);
       if (opts.handoffOutPath) {
-        atomicWriteJson(resolve(opts.handoffOutPath), handoff);
+        writeExclusiveText(resolve(opts.handoffOutPath), JSON.stringify(handoff, null, 2) + '\n');
       }
     }
 
@@ -3182,7 +3368,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     );
 
     return {
-      exitCode: failedIntegrityGates.length === 0 && r139ActivationPassed ? 0 : FAIL_CLOSED_EXIT_CODE,
+      exitCode: stage0Go ? 0 : FAIL_CLOSED_EXIT_CODE,
       report,
       selftest,
       receiptPath,

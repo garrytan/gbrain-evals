@@ -24,11 +24,14 @@ import {
   ExpansionParityAbortError,
   RerankerFailOpenAbortError,
   assertExpansionModelAllowed,
+  assertPageImported,
   assertRerankContract,
+  assertSafeExternalOutputPaths,
   buildKeylessSyntheticCorpus,
   computeAaNoiseFloor,
   computeActivationReport,
   computeContrastSuite,
+  evaluateStage0Verdict,
   generateLiveFrozenExpansions,
   loadBitterLessonBundle,
   loadFrozenExpansionsFile,
@@ -36,6 +39,7 @@ import {
   parseCliArgs,
   pinAndVerifyArmConfig,
   renderSummaryMarkdown,
+  resolveLiveVoyageBaseUrl,
   runMaxRrfAb,
   runR152Selftest,
   scoreRetrievedSessions,
@@ -712,5 +716,108 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     );
     expect(failMd).toContain('Integrity gate failure');
     expect(failMd).toContain('HOLD_INTEGRITY_FAIL');
+
+    const customLimitMd = renderSummaryMarkdown({ ...report, fetch_limit: 12 }, 'abc');
+    expect(customLimitMd).toContain('`limit=12`');
+    expect(customLimitMd).toContain('`reranker.top_n_in=12`');
+  });
+
+  test('resolveLiveVoyageBaseUrl honors HTTPS Voyage / loopback proxies and refuses non-HTTPS or unmetered hosts', () => {
+    expect(resolveLiveVoyageBaseUrl(undefined)).toBeUndefined();
+    expect(resolveLiveVoyageBaseUrl('https://api.voyageai.com/v1/')).toBe('https://api.voyageai.com/v1');
+    expect(resolveLiveVoyageBaseUrl('http://127.0.0.1:8787/v1/')).toBe('http://127.0.0.1:8787/v1');
+    expect(() => resolveLiveVoyageBaseUrl('http://api.voyageai.com/v1')).toThrow(PaidArmRefusal);
+    expect(() => resolveLiveVoyageBaseUrl('https://evil.example.com/v1')).toThrow(PaidArmRefusal);
+    expect(() => resolveLiveVoyageBaseUrl('not-a-url')).toThrow(PaidArmRefusal);
+  });
+
+  test('assertRerankContract fails closed on non-reranker degraded retrieval stages and vector_enabled=false while allowing benign keyword stages', () => {
+    const scored: SearchResult[] = [
+      { slug: 'chat/s1', title: 's1', content: 'body', score: 0.9, rerank_score: 0.85 } as unknown as SearchResult,
+    ];
+    expect(() =>
+      assertRerankContract(
+        'arm2_max_rrf_rerank',
+        'q1',
+        scored,
+        { degraded: [{ stage: 'expansion_partial', reason: 'variant_embed_failed' }], vector_enabled: true } as unknown as HybridSearchMeta,
+        30,
+      ),
+    ).toThrow(RerankerFailOpenAbortError);
+    expect(() =>
+      assertRerankContract(
+        'arm3_max_rrf_no_rerank',
+        'q1',
+        [{ slug: 'chat/s1', title: 's1', content: 'body', score: 0.9 } as unknown as SearchResult],
+        { degraded: [{ stage: 'embed_timeout', reason: 'timeout' }], vector_enabled: true } as unknown as HybridSearchMeta,
+        30,
+      ),
+    ).toThrow(RerankerFailOpenAbortError);
+    expect(() =>
+      assertRerankContract(
+        'arm2_max_rrf_rerank',
+        'q1',
+        scored,
+        { degraded: [], vector_enabled: false } as unknown as HybridSearchMeta,
+        30,
+      ),
+    ).toThrow(RerankerFailOpenAbortError);
+
+    const benign = assertRerankContract(
+      'arm2_max_rrf_rerank',
+      'q1',
+      scored,
+      { degraded: [{ stage: 'keyword_zero' }], vector_enabled: true } as unknown as HybridSearchMeta,
+      30,
+    );
+    expect(benign.scoredCount).toBe(1);
+    expect(benign.degradedStages).toEqual(['keyword_zero']);
+  });
+
+  test('evaluateStage0Verdict distinguishes HOLD_INTEGRITY_FAIL, HOLD_ACTIVATION_FAIL, HOLD_CEILING_FAIL, GO_WITH_HEADROOM_NOTE, and GO_FULL_CONFIRMATION', () => {
+    expect(evaluateStage0Verdict({ failedIntegrityGates: ['r152_selftest'], r139ActivationPassed: true, r139AnyCorpusUnder75: true, r139AllCorporaUnder75: true })).toBe('HOLD_INTEGRITY_FAIL');
+    expect(evaluateStage0Verdict({ failedIntegrityGates: [], r139ActivationPassed: false, r139AnyCorpusUnder75: true, r139AllCorporaUnder75: true })).toBe('HOLD_ACTIVATION_FAIL');
+    expect(evaluateStage0Verdict({ failedIntegrityGates: [], r139ActivationPassed: true, r139AnyCorpusUnder75: false, r139AllCorporaUnder75: false })).toBe('HOLD_CEILING_FAIL');
+    expect(evaluateStage0Verdict({ failedIntegrityGates: [], r139ActivationPassed: true, r139AnyCorpusUnder75: true, r139AllCorporaUnder75: false })).toBe('GO_WITH_HEADROOM_NOTE');
+    expect(evaluateStage0Verdict({ failedIntegrityGates: [], r139ActivationPassed: true, r139AnyCorpusUnder75: true, r139AllCorporaUnder75: true })).toBe('GO_FULL_CONFIRMATION');
+  });
+
+  test('assertPageImported fails closed on skipped/error or zero-chunk imports', () => {
+    expect(() => assertPageImported({ status: 'imported', chunks: 3 }, 'chat/s1')).not.toThrow();
+    expect(() => assertPageImported({ status: 'skipped', chunks: 0, skip_reason: 'file_too_large' }, 'chat/s1')).toThrow(/refused\/skipped/);
+    expect(() => assertPageImported({ status: 'error', chunks: 0, error: 'too big' }, 'chat/s2')).toThrow(/refused\/skipped/);
+    expect(() => assertPageImported({ status: 'imported', chunks: 0 }, 'chat/s3')).toThrow(/refused\/skipped/);
+  });
+
+  test('assertSafeExternalOutputPaths and runMaxRrfAb refuse aliasing --output files or overwriting existing external artifacts', async () => {
+    const outDir = makeTempDir('max-rrf-ext-out-');
+    const existingDir = makeTempDir('max-rrf-ext-existing-');
+    const existingReceipt = join(existingDir, 'paid-receipt.json');
+    writeFileSync(existingReceipt, '{"paid":true}\n');
+
+    expect(() => assertSafeExternalOutputPaths(outDir, join(outDir, 'report.json'), null)).toThrow(PaidArmRefusal);
+    expect(() => assertSafeExternalOutputPaths(outDir, existingReceipt, null)).toThrow(PaidArmRefusal);
+    expect(() => assertSafeExternalOutputPaths(outDir, null, existingReceipt)).toThrow(PaidArmRefusal);
+    const sameFile = join(existingDir, 'fresh.json');
+    expect(() => assertSafeExternalOutputPaths(outDir, sameFile, sameFile)).toThrow(PaidArmRefusal);
+
+    await expect(
+      runMaxRrfAb(['--keyless', '--output', outDir, '--private-receipt-out', existingReceipt]),
+    ).rejects.toThrow(PaidArmRefusal);
+    expect(readFileSync(existingReceipt, 'utf8')).toBe('{"paid":true}\n');
+  });
+
+  test('loadFrozenExpansionsFile rejects synthetic:* expansion files in paid mode', () => {
+    const dir = makeTempDir('max-rrf-syn-exp-');
+    const syn = buildKeylessSyntheticCorpus();
+    const fp = join(dir, 'syn-exp.json');
+    writeFileSync(fp, JSON.stringify(syn.frozenExpansions));
+    expect(() => loadFrozenExpansionsFile(fp, syn.bundle.questions)).toThrow(ExpansionParityAbortError);
+    expect(() => loadFrozenExpansionsFile(fp, syn.bundle.questions, { allowSynthetic: true })).not.toThrow();
+  });
+
+  test('loadBitterLessonBundle honors sessionsPerWorld option via generator sessionCount', () => {
+    const bundle = loadBitterLessonBundle({ worldCount: 1, split: 'dev', baseSeed: 1001, sessionsPerWorld: 40 });
+    expect(bundle.worlds[0]!.pages.length).toBe(40);
   });
 });
