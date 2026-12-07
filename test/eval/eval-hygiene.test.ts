@@ -1658,6 +1658,32 @@ for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf(
       const dashDashRemRes = await dashDashRemediate(new AbortController().signal);
       expect(dashDashRemRes.ok).toBe(false);
       expect(dashDashRemRes.error).toContain('refused');
+
+      // Astra #1: quoted JSON credential fields in probe errors must be redacted
+      const fakePw = ['op', 'aq', 'ueP', 'ass99'].join('');
+      const fakeKey = ['ab', 'cd', '1234', '5678'].join('');
+      const jsonProbeGate = await runMemoryProbeGate({
+        probe: async () => ({
+          ok: false,
+          ready: false,
+          warms_agent_process: true,
+          error: `bad config {"password":"${fakePw}", "api_key": "${fakeKey}"}`,
+        }),
+        timeoutMs: 1000,
+      });
+      expect(jsonProbeGate.passed).toBe(false);
+      expect(jsonProbeGate.reason).not.toContain(fakePw);
+      expect(jsonProbeGate.reason).not.toContain(fakeKey);
+      expect(jsonProbeGate.reason).toContain('[REDACTED]');
+
+      // Astra #2: GNU grep -T takes NO argument (unlike rg -T <type>), so restricted path must be caught
+      const grepTLeak = auditControlArmCommand('grep -T secret ~/.gbrain/gbrain.db');
+      expect(grepTLeak.allowed).toBe(false);
+      expect(grepTLeak.violation_kind).toBe('gbrain_state_access');
+
+      // Meanwhile rg -T py takes 'py' as type-not value and allows searching normal notes for literal "gbrain.db"
+      const rgTBenign = auditControlArmCommand('rg -T py "gbrain.db" notes/');
+      expect(rgTBenign.allowed).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

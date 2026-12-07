@@ -88,6 +88,31 @@ export function resolveTokenCounterKind(counter?: TokenCounter): TokenCounterKin
   return 'custom';
 }
 
+/**
+ * Exact longest-common-prefix length in tokens. When using the default cl100k_base
+ * tokenizer, compares encoded token ID arrays directly so BPE merge boundaries
+ * (e.g. "10" vs "11") never fabricate phantom shared tokens.
+ */
+export function countCommonPrefixTokens(a: string, b: string, counter?: TokenCounter): number {
+  if (!a || !b) return 0;
+  if (!counter || counter === defaultTokenCounter) {
+    const enc = getTiktokenEncoder();
+    if (enc) {
+      const toksA = enc.encode(a, [], []);
+      const toksB = enc.encode(b, [], []);
+      const limit = Math.min(toksA.length, toksB.length);
+      let k = 0;
+      while (k < limit && toksA[k] === toksB[k]) k++;
+      return k;
+    }
+  }
+  const c = counter ?? defaultTokenCounter;
+  const maxChar = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < maxChar && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return Math.min(c(a), c(b), c(a.slice(0, i)));
+}
+
 // ─── Tool Classification ─────────────────────────────────────────────
 
 export type ToolCategory = 'gbrain_lookup' | 'gbrain_write' | 'read_file_or_grep' | 'other';

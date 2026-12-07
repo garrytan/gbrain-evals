@@ -610,5 +610,170 @@ describe('MemScore integration: longmemeval.ts + longmemeval-aggregate.ts', () =
     const mixedMd = sbExports.renderReport(mixedSb);
     expect(mixedMd).toContain('Latency comparability guard:');
     expect(mixedMd).toContain('host_fingerprint mismatch');
+
+    // Astra #6: mixing one stamped row (cl100k_base) and one unstamped row must NOT inherit cl100k_base or complete:true
+    const mixedBasisBlock = computeMemScore(
+      [
+        {
+          quality_value: 1,
+          search_latency_ms: 10,
+          retrieved_context_tokens: 100,
+          retrieved_context_token_basis: 'cl100k_base',
+          engine_kind: 'pglite',
+          host_fingerprint: HOST_A,
+        },
+        {
+          quality_value: 1,
+          search_latency_ms: 12,
+          retrieved_context_tokens: 120,
+          retrieved_context_token_basis: null,
+          engine_kind: 'pglite',
+          host_fingerprint: HOST_A,
+        },
+      ],
+      { quality_metric: 'recall_all@5' },
+    );
+    expect(mixedBasisBlock.retrieved_context_tokens.basis).toBe('mixed');
+    expect(mixedBasisBlock.complete).toBe(false);
+    expect(mixedBasisBlock.incomplete_reasons.some(r => r.includes('unstamped(1)'))).toBe(true);
+
+    // Astra #7: 100% pre_search_failure rows must NOT produce complete:true with "— / — / —"
+    const allPreSearchFail = computeMemScore(
+      [
+        {
+          quality_value: null,
+          quality_excluded: true,
+          pre_search_failure: true,
+          engine_kind: 'pglite',
+          host_fingerprint: HOST_A,
+        },
+      ],
+      { quality_metric: 'recall_all@5' },
+    );
+    expect(allPreSearchFail.complete).toBe(false);
+    expect(allPreSearchFail.incomplete_reasons.some(r => r.includes('no measured observations'))).toBe(true);
+
+    // Astra #8: compareMemScoreLatency distinguishes hardware_runtime_class vs instance host_match_scope
+    const classCmp = compareMemScoreLatency(
+      computeMemScore(
+        [{ quality_value: 1, search_latency_ms: 10, retrieved_context_tokens: 100, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: HOST_A }],
+        { quality_metric: 'recall_all@5' },
+      ),
+      computeMemScore(
+        [{ quality_value: 1, search_latency_ms: 5, retrieved_context_tokens: 100, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'rust', host_fingerprint: HOST_A }],
+        { quality_metric: 'recall_all@5' },
+      ),
+    );
+    expect(classCmp.comparable).toBe(true);
+    expect(classCmp.host_match_scope).toBe('hardware_runtime_class');
+    const instCmp = compareMemScoreLatency(
+      computeMemScore(
+        [{ quality_value: 1, search_latency_ms: 10, retrieved_context_tokens: 100, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: instA }],
+        { quality_metric: 'recall_all@5' },
+      ),
+      computeMemScore(
+        [{ quality_value: 1, search_latency_ms: 5, retrieved_context_tokens: 100, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'rust', host_fingerprint: instA }],
+        { quality_metric: 'recall_all@5' },
+      ),
+    );
+    expect(instCmp.comparable).toBe(true);
+    expect(instCmp.host_match_scope).toBe('instance');
+
+    // Opus #1: renderReport omits the MemScore section when cells have zero MemScore telemetry (preserving frozen legacy scoreboards)
+    const legacyCell = {
+      ...cell,
+      memscore: computeMemScore([{ quality_value: 1 }], { quality_metric: 'qa_accuracy', quality_label: 'QA' }),
+    };
+    const legacyMd = sbExports.renderReport({ ...sb, cells: [legacyCell] });
+    expect(legacyMd).not.toContain('## MemScore (3-Tuple)');
+
+    // Astra #9: one does_not_fit reader must NOT mask missing provider_input_tokens from another applicable reader
+    const dir3 = mkdtempSync(join(tmpdir(), 'memscore-sb-unfit-'));
+    try {
+      const cellDir3 = join(dir3, 'cells/s1-three-readers');
+      mkdirSync(cellDir3, { recursive: true });
+      writeFileSync(join(cellDir3, 'run-config.json'), runCfgStr);
+      writeFileSync(join(cellDir3, 'receipt.json'), JSON.stringify({ ok: true }));
+      writeFileSync(join(cellDir3, 'rows.ndjson'), JSON.stringify(row1) + '\n');
+      const aUnfit = sbExports.answerId('s1-three-readers', 'q1', 'reader-unfit', 0);
+      const aOk = sbExports.answerId('s1-three-readers', 'q1', 'reader-ok', 0);
+      const aMiss = sbExports.answerId('s1-three-readers', 'q1', 'reader-missing-tok', 0);
+      writeFileSync(
+        join(cellDir3, 'answers.ndjson'),
+        [
+          {
+            answer_id: aUnfit, cell_id: 's1-three-readers', realization_id: 'r1', question_id: 'q1', conversation: 'c1',
+            system: 'gbrain-defaults', arm: 'component', reader: 'reader-unfit', replicate: 0,
+            context_sha256: sha('q1'), text: '', usage: null, latency_ms: 0, outcome: 'does_not_fit',
+            delivered_tokens: { cl100k_base: 1450 },
+          },
+          {
+            answer_id: aOk, cell_id: 's1-three-readers', realization_id: 'r1', question_id: 'q1', conversation: 'c1',
+            system: 'gbrain-defaults', arm: 'component', reader: 'reader-ok', replicate: 0,
+            context_sha256: sha('q1'), text: 'Cobalt blue bicycle.',
+            usage: { input: 4200, output: 12, cache_read: 0, cache_write: 0 },
+            provider_input_tokens: 4200, latency_ms: 500, outcome: 'scored',
+            delivered_tokens: { cl100k_base: 1450 },
+          },
+          {
+            answer_id: aMiss, cell_id: 's1-three-readers', realization_id: 'r1', question_id: 'q1', conversation: 'c1',
+            system: 'gbrain-defaults', arm: 'component', reader: 'reader-missing-tok', replicate: 0,
+            context_sha256: sha('q1'), text: 'Cobalt blue bicycle.',
+            usage: null, latency_ms: 500, outcome: 'scored',
+            delivered_tokens: { cl100k_base: 1450 },
+          },
+        ].map(x => JSON.stringify(x)).join('\n') + '\n',
+      );
+      writeFileSync(
+        join(cellDir3, 'judgments.ndjson'),
+        [mkJudg(aOk, 1), mkJudg(aMiss, 1)].map(x => JSON.stringify(x)).join('\n') + '\n',
+      );
+      writeFileSync(join(dir3, 'power.json'), JSON.stringify({
+        decision: { family1: 'descriptive', detectable_difference_points: 12, shrunk_comparators: null, threshold_points: 6 },
+      }));
+      writeFileSync(join(dir3, 'campaign.json'), JSON.stringify({
+        schema: sbExports.CAMPAIGN_SCHEMA,
+        campaign_id: 'memscore-unfit-mask',
+        campaign_hash: sha('memscore-unfit-mask'),
+        gbrain: { commit: '2006bf8fa90e10c44f173e8a0519f7d5f7966708', version: '0.60.813.0', date: '2026-12-06', resolved_search_mode: 'hybrid' },
+        measured: { from: '2026-12-06', to: '2026-12-06' },
+        readers: ['reader-unfit', 'reader-ok', 'reader-missing-tok'],
+        statistics: { alpha: 0.05, draws: 50, descriptive_draws: 50, seed: 1 },
+        hedge_classifier: sbExports.HEDGE_NONE,
+        sets: [{
+          id: 'S1', label: 'Synthetic S1', benchmark: 'synthetic', exposure: 'E0', role: 'headline',
+          cluster_unit: 'conversation', claim_min_clusters: 1,
+          scheduled: [{ question_id: 'q1', conversation: 'c1' }],
+          exclusions: [],
+        }],
+        cells: [{
+          cell_id: 's1-three-readers', set: 'S1', system: 'gbrain-defaults', arm: 'component', budget: 8000,
+          configuration: 'gbrain-defaults@8k', status: 'complete', config_sha256: sha(runCfgStr),
+          pin: 'GBrain 0.60.813.0 (2006bf8f, 2026-12-06)',
+          readers: ['reader-unfit', 'reader-ok', 'reader-missing-tok'],
+          replicates: { 'reader-unfit': 1, 'reader-ok': 1, 'reader-missing-tok': 1 },
+          canonical_instrument: 'inst-1', judge_runs: 1,
+          rows: 'cells/s1-three-readers/rows.ndjson',
+          answers: 'cells/s1-three-readers/answers.ndjson',
+          judgments: 'cells/s1-three-readers/judgments.ndjson',
+          run_config: 'cells/s1-three-readers/run-config.json',
+          receipt: 'cells/s1-three-readers/receipt.json',
+          engine_kind: 'pglite',
+          host_fingerprint: HOST_A,
+        }],
+        pins: [{ system: 'gbrain-defaults', version: 'v0.60.813.0' }],
+        families: [],
+        comparisons: [],
+        render_targets: [],
+      }));
+      const derived3 = sbExports.deriveAll(dir3);
+      const cell3 = derived3.scoreboard.cells[0]!;
+      expect(cell3.memscore.reader_input_tokens.n_expected).toBe(1);
+      expect(cell3.memscore.reader_input_tokens.n_observed).toBe(0);
+      expect(cell3.memscore.reader_input_tokens.n_missing).toBe(1);
+      expect(cell3.memscore.complete).toBe(false);
+    } finally {
+      rmSync(dir3, { recursive: true, force: true });
+    }
   });
 });

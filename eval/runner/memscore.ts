@@ -155,6 +155,8 @@ export interface ComputeMemScoreOptions {
   default_host_fingerprint?: HostFingerprint | null;
   /** Require reader_input_tokens telemetry to be complete when reader_expected rows exist (true in QA mode). */
   require_reader_tokens?: boolean;
+  /** Additional caller-supplied completeness blockers (e.g. missing readers on a scoreboard cell). */
+  extra_incomplete_reasons?: readonly string[];
 }
 
 export interface RetrievedChunkLike {
@@ -168,6 +170,8 @@ export interface MemScoreLatencyComparison {
   comparable: boolean;
   refusal_reasons: string[];
   same_host: boolean;
+  /** Distinguishes same-VM instance identity from matching hardware/runtime class only. */
+  host_match_scope: 'instance' | 'hardware_runtime_class' | 'none';
   same_engine: boolean;
   engines: [EngineKind, EngineKind];
   hosts: [string | null, string | null];
@@ -359,25 +363,26 @@ export function computeMemScore(
   // 3. Primary unmixed token axis: retrieved_context_tokens (NEVER mixed with reader_input_tokens)
   const retrievedTokens: number[] = [];
   const observedBases = new Set<TokenCounterKind>();
+  let unstampedTokenBasisRows = 0;
   for (const r of searchEligibleRows) {
     if (isFiniteNonNeg(r.retrieved_context_tokens)) {
       retrievedTokens.push(r.retrieved_context_tokens);
       if (r.retrieved_context_token_basis) {
         observedBases.add(r.retrieved_context_token_basis);
+      } else {
+        unstampedTokenBasisRows++;
       }
     }
   }
   const retrievedExpected = searchEligibleRows.length + missingWholeRows;
   const retrievedObserved = retrievedTokens.length;
   const retrievedMissing = Math.max(0, retrievedExpected - retrievedObserved);
-  const mixedTokenBasis = observedBases.size > 1;
+  const mixedTokenBasis = observedBases.size > 1 || (observedBases.size >= 1 && unstampedTokenBasisRows > 0);
   const tokenBasis: TokenCounterKind | 'mixed' | 'unknown' = mixedTokenBasis
     ? 'mixed'
-    : observedBases.size === 1
+    : observedBases.size === 1 && unstampedTokenBasisRows === 0
       ? [...observedBases][0]!
-      : retrievedObserved > 0
-        ? 'unknown'
-        : 'unknown';
+      : 'unknown';
 
   // 4. Secondary diagnostic token axis: reader_input_tokens (strictly separate!)
   const readerTokens: number[] = [];
@@ -487,10 +492,19 @@ export function computeMemScore(
     incompleteReasons.push('mixed run_config_hash across rows');
   }
   if (mixedTokenBasis) {
-    incompleteReasons.push(`mixed retrieved_context_tokens bases (${[...observedBases].sort().join(', ')})`);
+    const labels: string[] = [...observedBases].sort();
+    if (unstampedTokenBasisRows > 0) labels.push(`unstamped(${unstampedTokenBasisRows})`);
+    incompleteReasons.push(`mixed retrieved_context_tokens bases (${labels.join(', ')})`);
   }
   if (retrievedObserved > 0 && tokenBasis === 'unknown') {
     incompleteReasons.push('unknown retrieved_context_token_basis');
+  }
+  if (expectedTotal > 0 && (qualityObserved === 0 || searchObserved === 0 || retrievedObserved === 0)) {
+    const emptyAxes: string[] = [];
+    if (qualityObserved === 0) emptyAxes.push(qualityMetric);
+    if (searchObserved === 0) emptyAxes.push('search_latency_ms');
+    if (retrievedObserved === 0) emptyAxes.push('retrieved_context_tokens');
+    incompleteReasons.push(`no measured observations on ${emptyAxes.join(', ')}`);
   }
   if (mixedEngine) {
     incompleteReasons.push('mixed engine_kind across rows');
@@ -503,6 +517,11 @@ export function computeMemScore(
   }
   if (rows.length > 0 && hostFingerprint === null) {
     incompleteReasons.push('missing host_fingerprint');
+  }
+  for (const extraReason of options.extra_incomplete_reasons ?? []) {
+    if (extraReason && !incompleteReasons.includes(extraReason)) {
+      incompleteReasons.push(extraReason);
+    }
   }
 
   const blockBase: Omit<MemScoreBlock, 'formatted'> = {
@@ -598,7 +617,18 @@ export function compareMemScoreLatency(
     );
   }
 
-  const sameHost = Boolean(hostA && hostB && hostA === hostB);
+  const scopeA = baseline.host_fingerprint?.fingerprint_scope ?? null;
+  const scopeB = candidate.host_fingerprint?.fingerprint_scope ?? null;
+  if (hostA && hostB && hostA === hostB && scopeA && scopeB && scopeA !== scopeB) {
+    reasons.push(`host_fingerprint scope mismatch (${scopeA} vs ${scopeB}); latency comparison refused`);
+  }
+
+  const sameHost = Boolean(hostA && hostB && hostA === hostB && (!scopeA || !scopeB || scopeA === scopeB));
+  const hostMatchScope: MemScoreLatencyComparison['host_match_scope'] = !sameHost
+    ? 'none'
+    : scopeA === 'instance' && scopeB === 'instance'
+      ? 'instance'
+      : 'hardware_runtime_class';
   const sameEngine = baseline.engine_kind !== 'unknown' && baseline.engine_kind === candidate.engine_kind;
   const comparable = reasons.length === 0;
 
@@ -607,6 +637,7 @@ export function compareMemScoreLatency(
       comparable: false,
       refusal_reasons: reasons,
       same_host: sameHost,
+      host_match_scope: hostMatchScope,
       same_engine: sameEngine,
       engines: [baseline.engine_kind, candidate.engine_kind],
       hosts: [hostA, hostB],
@@ -626,6 +657,7 @@ export function compareMemScoreLatency(
     comparable: true,
     refusal_reasons: [],
     same_host: true,
+    host_match_scope: hostMatchScope,
     same_engine: sameEngine,
     engines: [baseline.engine_kind, candidate.engine_kind],
     hosts: [hostA, hostB],

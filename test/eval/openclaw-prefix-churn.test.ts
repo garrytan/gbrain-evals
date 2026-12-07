@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   DEFAULT_STATIC_HOST_SYSTEM_TOKENS,
   OPENCLAW_PREFIX_CHURN_HANDOFF_SCHEMA,
+  buildOpenClawAuditScenarios,
   OPENCLAW_PREFIX_CHURN_SCHEMA,
   classifyLiveContextDiff,
   commonPrefixString,
@@ -21,7 +22,7 @@ import {
   type Stage0HandoffPayload,
 } from '../../eval/runner/openclaw-prefix-churn.ts';
 import { MACHINE_LOCAL_PATH, validateReceipt } from '../../eval/runner/receipt.ts';
-import { estimateTokensCharDiv4 } from '../../eval/runner/transcript-context-metrics.ts';
+import { countCommonPrefixTokens, defaultTokenCounter, estimateTokensCharDiv4 } from '../../eval/runner/transcript-context-metrics.ts';
 
 describe('openclaw-prefix-churn parser & helpers', () => {
   test('parses every canonical gbrain assemble() component with byte-exact round-trip', () => {
@@ -381,5 +382,101 @@ describe('openclaw-prefix-churn real keyless createGBrainContextEngine().assembl
       r2.active_aggregate.cache_analysis.uncached_input_token_multiplier,
     );
     expect(r1.decision.verdict).toBe(r2.decision.verdict);
+  }, 30_000);
+
+  test('Layout B keeps previous-turn assistant replies before Dynamic_t so Turn t+1 does not re-charge them (Astra #3)', () => {
+    const emptyParsed = parseSystemPromptAddition('');
+    const core = '## Core memory (always loaded)\nStable core.\nOnly the owner adds or removes core pages (gbrain core add|remove).';
+    const live1 = '## Live Context (deterministic, injected by gbrain-context engine)\n- **Time:** 2026-12-07 09:00\n\n> This block is computed on every turn. Trust it over compaction summaries for time/location/activity.';
+    const live2 = '## Live Context (deterministic, injected by gbrain-context engine)\n- **Time:** 2026-12-07 10:00\n\n> This block is computed on every turn. Trust it over compaction summaries for time/location/activity.';
+    const live3 = '## Live Context (deterministic, injected by gbrain-context engine)\n- **Time:** 2026-12-07 11:00\n\n> This block is computed on every turn. Trust it over compaction summaries for time/location/activity.';
+    const makeCap = (
+      turnIndex: number,
+      raw: string,
+      priorMessagesTokens: number,
+      newMessagesTokens: number,
+      priorHistoryAppendedTokens: number,
+    ): RawStepCapture => ({
+      spec: {
+        turnIndex,
+        stepInTurn: 0,
+        atEpochMs: 1_700_000_000_000 + turnIndex * 3_600_000,
+        label: `t${turnIndex}`,
+        appendMessages: [],
+      },
+      rawAddition: raw,
+      parsed: parseSystemPromptAddition(raw),
+      priorMessagesTokens,
+      newMessagesTokens,
+      priorHistoryAppendedTokens,
+      compactedBeforeStep: false,
+    });
+    expect(emptyParsed.roundtrip_exact).toBe(true);
+    // Turn 1: user1=15
+    // Turn 2: assistant1=23 (priorHistoryAppendedTokens=23) + user2=15 => new=38, prior=15
+    // Turn 3: assistant2=20 (priorHistoryAppendedTokens=20) + user3=15 => new=35, prior=53
+    const withPriorAttr = computeCacheAnalysis(
+      [
+        makeCap(1, `${live1}\n\n${core}`, 0, 15, 0),
+        makeCap(2, `${live2}\n\n${core}`, 15, 38, 23),
+        makeCap(3, `${live3}\n\n${core}`, 53, 35, 20),
+      ],
+      estimateTokensCharDiv4,
+      100,
+    );
+    const withoutPriorAttr = computeCacheAnalysis(
+      [
+        makeCap(1, `${live1}\n\n${core}`, 0, 15, 0),
+        makeCap(2, `${live2}\n\n${core}`, 15, 38, 0),
+        makeCap(3, `${live3}\n\n${core}`, 53, 35, 0),
+      ],
+      estimateTokensCharDiv4,
+      100,
+    );
+    // On Turn 3, assistant1 (23 tokens) preceded Dynamic_2 so it stays cached -> exactly 23 fewer uncached tokens
+    expect(withoutPriorAttr.turn_memo_uncached_input_tokens - withPriorAttr.turn_memo_uncached_input_tokens).toBe(23);
+  });
+
+  test('countCommonPrefixTokens compares cl100k_base token IDs so 10->11 hour rollover does not invent a phantom shared token (Astra #4)', () => {
+    const a = '- **Time:** 2026-12-07, between 10:00 and 10:59';
+    const b = '- **Time:** 2026-12-07, between 11:00 and 11:59';
+    const prefix = commonPrefixString(a, b);
+    expect(prefix.endsWith('1')).toBe(true);
+    const stringPrefixToks = defaultTokenCounter(prefix);
+    const exactTokenIdLcp = countCommonPrefixTokens(a, b, defaultTokenCounter);
+    expect(exactTokenIdLcp).toBeLessThan(stringPrefixToks);
+    expect(exactTokenIdLcp).toBe(defaultTokenCounter('- **Time:** 2026-12-07, between '));
+  });
+
+  test('parseSystemPromptAddition rejects trailing unknown heading after reflex_addition as unclassified (Astra #5)', () => {
+    const raw = [
+      '## Brain pages mentioned this turn\nYou referenced entities with existing brain pages.\n\n- **Maya Chen** → `people/maya-chen`',
+      '## Unrecognized Host Addition\nUnexpected dynamic line.',
+    ].join('\n\n');
+    const parsed = parseSystemPromptAddition(raw);
+    expect(reconstructSystemPromptAddition(parsed)).toBe(raw);
+    expect(parsed.roundtrip_exact).toBe(false);
+    expect(parsed.reflex_addition).not.toContain('Unrecognized Host Addition');
+    expect(parsed.unclassified).toContain('Unrecognized Host Addition');
+  });
+
+  test('keyless fetch guard increments network_call_count and fails zero-network-calls when fetch is attempted', async () => {
+    const controlSpec = buildOpenClawAuditScenarios().find((s) => s.isControl)!;
+    let caughtErr = '';
+    const report = await runOpenClawPrefixChurnAudit({
+      scenarios: [{ ...controlSpec, steps: controlSpec.steps.slice(0, 1) }],
+      onBeforeAssembleForTest: async (stepIdx) => {
+        if (stepIdx === 0) {
+          try {
+            await globalThis.fetch('https://example.invalid/should-block');
+          } catch (err) {
+            caughtErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+      },
+    });
+    expect(caughtErr).toContain('keyless guard');
+    expect(report.invariants.network_call_count).toBe(1);
+    expect(report.invariants.zero_network_calls).toBe(false);
   }, 30_000);
 });

@@ -601,11 +601,12 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
       if (scores.length === reps(reader)) { const m = mean(scores)!; perReader.push(m); readerScores[reader].push(m); runScores.forEach((x, j) => perReaderRuns[j].push(mean(x)!)); }
     }
     const rep0ReaderTokens: number[] = [];
-    let anyReaderExpectedForQ = false;
+    let notApplicableRep0Readers = 0;
     for (const reader of cell.readers) {
       const a = qa.find(x => x.reader === reader && x.replicate === 0);
-      if (a && !NOT_APPLICABLE.has(a.outcome)) {
-        anyReaderExpectedForQ = true;
+      if (a && NOT_APPLICABLE.has(a.outcome)) {
+        notApplicableRep0Readers++;
+      } else if (a) {
         if (typeof a.provider_input_tokens === 'number' && Number.isFinite(a.provider_input_tokens) && a.provider_input_tokens >= 0) {
           rep0ReaderTokens.push(a.provider_input_tokens);
         }
@@ -618,9 +619,13 @@ function deriveCell(r: Reader, campaign: CampaignManifest, cell: CampaignCell): 
       if (row?.abstention) { derived.abstention_answers++; if (pass) derived.correct_abstentions++; }
       else if ((row?.gold_count ?? 0) > 0) { derived.answerable_answers++; if (verdict === 'abstain') derived.false_abstentions++; }
     }
-    if (anyReaderExpectedForQ) {
+    const applicableRep0Readers = cell.readers.length - notApplicableRep0Readers;
+    if (applicableRep0Readers > 0) {
       readerExpectedIds.add(q.question_id);
-      readerInputTokens.set(q.question_id, rep0ReaderTokens.length === cell.readers.length ? mean(rep0ReaderTokens) : (rep0ReaderTokens.length > 0 && unfit.length > 0 ? mean(rep0ReaderTokens) : null));
+      readerInputTokens.set(
+        q.question_id,
+        rep0ReaderTokens.length === applicableRep0Readers ? mean(rep0ReaderTokens) : null,
+      );
     }
     if (reason || perReader.length !== cell.readers.length) { done(null, reason ?? (unfit.length ? notApplicableReason(unfit) : 'incomplete readers')); continue; }
     if (cell.arm === 'component' && new Set(qa.map(a => a.context_sha256)).size > 1) throw invalid(r.root, `cell ${cell.cell_id} question ${q.question_id}: readers read different context bytes`, 'every reader of a component arm reads the same frozen pack (plan §4.3)');
@@ -1017,7 +1022,8 @@ export function deriveAll(receipt: string): Derivation {
       quality_metric: 'qa_accuracy',
       quality_label: 'QA',
       expected_rows: scoped.scheduled,
-      mixed_config: cell.status === 'invalid' || d.missingReaders.length > 0,
+      mixed_config: cell.status === 'invalid',
+      extra_incomplete_reasons: d.missingReaders.length > 0 ? [`missing reader(s): ${d.missingReaders.join(', ')}`] : [],
       default_engine_kind: cell.engine_kind ?? 'unknown',
       default_host_fingerprint: cell.host_fingerprint ?? null,
       require_reader_tokens: cell.status !== 'not-run' && cell.readers.length > 0,
@@ -1194,7 +1200,14 @@ export function renderReport(sb: Scoreboard, base = '.', tables: string | null =
     for (const c of views) for (const v of c.sensitivity) out.push(`| \`${c.cell_id}\` | ${c.set} | \`${c.system}\` | ${c.pin ? cellText(c.pin) : 'n/a'} | ${num(c.mean, pct)} (${c.valued}/${c.scheduled}) | ${cellText(v.label)} | ${num(v.mean, pct)} (${v.valued}/${v.scheduled}) |`);
   }
   const memEntries = sb.cells.filter(x => x.status !== 'not-run').map(c => ({ name: `\`${c.cell_id}\``, memscore: c.memscore }));
-  if (memEntries.length) {
+  const hasMemScoreTelemetry = memEntries.some(
+    e =>
+      e.memscore.search_latency_ms.n_observed > 0 ||
+      e.memscore.retrieved_context_tokens.n_observed > 0 ||
+      e.memscore.host_fingerprint !== null ||
+      e.memscore.engine_kind !== 'unknown',
+  );
+  if (memEntries.length && hasMemScoreTelemetry) {
     out.push('', '## MemScore (3-Tuple)', '', 'Authoritative 3-tuple: QA accuracy / pure search latency (p50 & p95, never imputing missing legacy latency as 0) / deterministic retrieved context tokens (strictly separate from diagnostic reader input tokens). Cross-machine latency comparisons require matching host fingerprints.', '');
     out.push(formatMemScoreMarkdownTable(memEntries));
     if (memEntries.length > 1) {

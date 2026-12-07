@@ -171,7 +171,7 @@ function redactSecretsFromProbeText(
     .replace(/\b(Bearer|Basic|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi, '$1 [REDACTED]')
     .replace(/\b(?:sk-(?:ant-|proj-)?|pai-|gh[pousr]_|xox[baprs]-)[A-Za-z0-9._-]{6,}/g, '[REDACTED]')
     .replace(/\bAIza[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
-    .replace(/\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\s*([:=])\s*([^\s,'";]+)/gi, '$1$2[REDACTED]');
+    .replace(/\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)(["']?\s*[:=]\s*["']?)([^\s,'";}]+)/gi, '$1$2[REDACTED]');
   const secrets: string[] = [];
   if (sourceUrl) {
     try {
@@ -1909,6 +1909,18 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
   if (!SEARCH_PATTERN_COMMANDS.has(headBase)) {
     return [...args];
   }
+  const isGrep = headBase === 'grep' || headBase === 'egrep' || headBase === 'fgrep';
+  const isRg = headBase === 'rg' || headBase === 'ripgrep';
+  // Per-executable short/long flags that consume the next argument as a non-path value.
+  // GNU grep -T (--initial-tab) takes NO argument, unlike rg -T <type> (--type-not).
+  const shortValueFlags = isGrep ? 'mABCdD' : isRg ? 'mABCgtTjME' : 'mABCgG';
+  const longValueFlagRe = isGrep
+    ? /^--(?:max-count|after-context|before-context|context|devices|directories|label|binary-files|exclude|exclude-dir|include)$/
+    : isRg
+      ? /^--(?:max-count|after-context|before-context|context|glob|iglob|type|type-not|threads|max-columns|encoding)$/
+      : /^--(?:max-count|after|before|context|ignore|type)$/;
+  const longFileValueFlagRe = isGrep ? /^--exclude-from$/ : /^--ignore-file$/;
+
   const paths: string[] = [];
   let sawExplicitPattern = false;
   let sawPositionalPattern = false;
@@ -1942,7 +1954,17 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
         if (fp) paths.push(fp);
         continue;
       }
-      if (/^--(?:max-count|after-context|before-context|context|glob|type|type-not)$/.test(arg)) {
+      if (longFileValueFlagRe.test(arg)) {
+        if (args[i + 1]) paths.push(args[i + 1]!);
+        i++;
+        continue;
+      }
+      if (/^--(?:exclude-from|ignore-file)=/.test(arg)) {
+        const fp = arg.slice(arg.indexOf('=') + 1);
+        if (fp) paths.push(fp);
+        continue;
+      }
+      if (longValueFlagRe.test(arg)) {
         i++; // skip option value
         continue;
       }
@@ -1968,7 +1990,7 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
             }
             break;
           }
-          if ('mABCgtTjdD'.includes(ch)) {
+          if (shortValueFlags.includes(ch)) {
             if (rest.length === 0) i++; // next arg is the option value
             break;
           }

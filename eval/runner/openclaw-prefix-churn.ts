@@ -47,6 +47,7 @@ import {
   type Receipt,
 } from './receipt.ts';
 import {
+  countCommonPrefixTokens,
   defaultTokenCounter,
   resolveTokenCounterKind,
   type TokenCounter,
@@ -173,6 +174,53 @@ function splitKnownSectionBoundary(
         body: slice.slice(0, paraBreak),
         trailingUnclassified: slice.slice(paraBreak + 2),
       };
+    }
+    return { body: slice, trailingUnclassified: '' };
+  }
+  if (section === 'reflex_addition') {
+    const paras = slice.split('\n\n');
+    let kept = 0;
+    let expectingPointerList = false;
+    for (let idx = 0; idx < paras.length; idx++) {
+      const p = paras[idx]!;
+      const lines = p.split('\n').filter((l) => l.length > 0);
+      if (p.startsWith(REFLEX_ANCHORS[0])) {
+        kept = idx + 1;
+        expectingPointerList = true;
+        continue;
+      }
+      if (expectingPointerList && lines.length > 0 && lines.every((l) => l.startsWith('- **'))) {
+        kept = idx + 1;
+        expectingPointerList = false;
+        continue;
+      }
+      expectingPointerList = false;
+      if (
+        p.startsWith(REFLEX_ANCHORS[1]) &&
+        lines.slice(1).every((l) => l.startsWith('- **'))
+      ) {
+        kept = idx + 1;
+        continue;
+      }
+      break;
+    }
+    if (kept > 0 && kept < paras.length) {
+      return {
+        body: paras.slice(0, kept).join('\n\n'),
+        trailingUnclassified: paras.slice(kept).join('\n\n'),
+      };
+    }
+    return { body: slice, trailingUnclassified: '' };
+  }
+  if (section === 'memory_addition') {
+    const paras = slice.split('\n\n');
+    for (let idx = 1; idx < paras.length; idx++) {
+      if (paras[idx]!.startsWith('## ')) {
+        return {
+          body: paras.slice(0, idx).join('\n\n'),
+          trailingUnclassified: paras.slice(idx).join('\n\n'),
+        };
+      }
     }
     return { body: slice, trailingUnclassified: '' };
   }
@@ -1581,6 +1629,12 @@ export interface RawStepCapture {
   parsed: ParsedSystemPromptAddition;
   priorMessagesTokens: number;
   newMessagesTokens: number;
+  /**
+   * Subset of newMessagesTokens that belongs to prior-turn history BEFORE Dynamic_t
+   * in Layout B (e.g. previous turn's final assistant reply appended at the start of a
+   * new turn, or post-compaction summary messages).
+   */
+  priorHistoryAppendedTokens?: number;
   compactedBeforeStep: boolean;
 }
 
@@ -1640,8 +1694,7 @@ export function computeCacheAnalysis(
       legacyCached += cached;
       legacyUncached += cur.newMessagesTokens;
     } else {
-      const sharedPrefix = commonPrefixString(prevRaw, cur.rawAddition);
-      const sharedTokens = Math.min(sysTokens, tokenCounter(sharedPrefix));
+      const sharedTokens = Math.min(sysTokens, countCommonPrefixTokens(prevRaw, cur.rawAddition, tokenCounter));
       const cached = staticHostSystemTokens + sharedTokens;
       legacyCached += cached;
       legacyUncached += stepTotal - cached;
@@ -1678,7 +1731,7 @@ export function computeCacheAnalysis(
     } else {
       const prevFrozen = [prevCoreMemory, prevCheckpoint].filter(Boolean).join('\n\n');
       const curFrozen = [cur.parsed.openclaw_core_memory, cur.parsed.checkpoint_block].filter(Boolean).join('\n\n');
-      const sharedFrozenTokens = tokenCounter(commonPrefixString(prevFrozen, curFrozen));
+      const sharedFrozenTokens = countCommonPrefixTokens(prevFrozen, curFrozen, tokenCounter);
       const cachedA = Math.min(layoutAStepTotal, staticHostSystemTokens + sharedFrozenTokens);
       frozenCached += cachedA;
       frozenUncached += layoutAStepTotal - cachedA;
@@ -1694,10 +1747,15 @@ export function computeCacheAnalysis(
       cur.priorMessagesTokens +
       layoutBDynamicTokens +
       cur.newMessagesTokens;
+    const priorHistoryAppended = Math.min(
+      cur.newMessagesTokens,
+      Math.max(0, cur.priorHistoryAppendedTokens ?? 0),
+    );
+    const currentTurnStartTokens = cur.newMessagesTokens - priorHistoryAppended;
 
     if (isCold) {
       turnMemoUncached += layoutBStepTotal;
-      currentTurnMsgTokens = cur.priorMessagesTokens + cur.newMessagesTokens;
+      currentTurnMsgTokens = cur.priorMessagesTokens + currentTurnStartTokens;
     } else if (frozenCoreStable) {
       if (sameTurnToolStep) {
         // Same-turn step keeps Dynamic_t in place before CurrentTurnMessages -> exact LCP includes Dynamic_t.
@@ -1713,6 +1771,8 @@ export function computeCacheAnalysis(
         currentTurnMsgTokens += cur.newMessagesTokens;
       } else {
         // Cross-turn step removes previous turn's Dynamic_{t-1}, truncating LCP before Turn_{t-1}'s messages.
+        // Any leading previous-turn assistant reply in appendMessages sits BEFORE Dynamic_t, so only
+        // currentTurnStartTokens follow Dynamic_t into the next turn's eviction window.
         const stablePriorTurns = Math.max(0, cur.priorMessagesTokens - currentTurnMsgTokens);
         const sharedPrefixB =
           staticHostSystemTokens +
@@ -1722,17 +1782,17 @@ export function computeCacheAnalysis(
         const cachedB = Math.min(layoutBStepTotal, sharedPrefixB);
         turnMemoCached += cachedB;
         turnMemoUncached += layoutBStepTotal - cachedB;
-        currentTurnMsgTokens = cur.newMessagesTokens;
+        currentTurnMsgTokens = currentTurnStartTokens;
       }
     } else {
       const prevFrozen = [prevCoreMemory, prevCheckpoint].filter(Boolean).join('\n\n');
       const curFrozen = [cur.parsed.openclaw_core_memory, cur.parsed.checkpoint_block].filter(Boolean).join('\n\n');
-      const sharedFrozenTokens = tokenCounter(commonPrefixString(prevFrozen, curFrozen));
+      const sharedFrozenTokens = countCommonPrefixTokens(prevFrozen, curFrozen, tokenCounter);
       const cachedB = Math.min(layoutBStepTotal, staticHostSystemTokens + sharedFrozenTokens);
       turnMemoCached += cachedB;
       turnMemoUncached += layoutBStepTotal - cachedB;
       if (sameTurnToolStep) currentTurnMsgTokens += cur.newMessagesTokens;
-      else currentTurnMsgTokens = cur.newMessagesTokens;
+      else currentTurnMsgTokens = currentTurnStartTokens;
     }
 
     prevRaw = cur.rawAddition;
@@ -2176,6 +2236,8 @@ export function evaluatePhase2Verdict(active: AggregateScopeSummary): Phase2Deci
 export interface RunAuditOptions {
   scenarios?: AuditScenarioSpec[];
   tokenCounter?: TokenCounter;
+  /** Optional test-only hook executed inside the keyless fetch-guarded replay window. */
+  onBeforeAssembleForTest?: (stepIndex: number) => void | Promise<void>;
 }
 
 export async function runOpenClawPrefixChurnAudit(
@@ -2399,17 +2461,37 @@ export async function runOpenClawPrefixChurnAudit(
           }
         }
 
+        const compactedSummaryTokens = compactedBeforeStep
+          ? transcript.reduce((sum, m) => sum + tokenCounter(serializeMessageText(m)), 0)
+          : 0;
         const priorMessagesTokens = compactedBeforeStep
           ? 0
           : transcript.reduce((sum, m) => sum + tokenCounter(serializeMessageText(m)), 0);
 
+        const prevCapture = captures.length > 0 ? captures[captures.length - 1] : null;
+        const isCrossTurnTransition =
+          prevCapture !== null && !compactedBeforeStep && stepSpec.turnIndex !== prevCapture.spec.turnIndex;
+
+        // Leading assistant messages appended at a turn boundary finish the previous turn
+        // and sit BEFORE Layout B's new Dynamic_t attachment, not after it.
+        let leadingPriorTurnAssistantTokens = 0;
+        if (isCrossTurnTransition || compactedBeforeStep) {
+          for (const m of stepSpec.appendMessages) {
+            if (m.role !== 'assistant') break;
+            leadingPriorTurnAssistantTokens += tokenCounter(serializeMessageText(m));
+          }
+        }
+        const priorHistoryAppendedTokens = compactedSummaryTokens + leadingPriorTurnAssistantTokens;
+
         const newMessagesTokens =
-          (compactedBeforeStep
-            ? transcript.reduce((sum, m) => sum + tokenCounter(serializeMessageText(m)), 0)
-            : 0) +
+          compactedSummaryTokens +
           stepSpec.appendMessages.reduce((sum, m) => sum + tokenCounter(serializeMessageText(m)), 0);
 
         transcript = [...transcript, ...stepSpec.appendMessages];
+
+        if (options.onBeforeAssembleForTest) {
+          await options.onBeforeAssembleForTest(captures.length);
+        }
 
         const assembled = await withSimulatedClock(stepSpec.atEpochMs, async () =>
           engine.assemble({
@@ -2430,6 +2512,7 @@ export async function runOpenClawPrefixChurnAudit(
           parsed,
           priorMessagesTokens,
           newMessagesTokens,
+          priorHistoryAppendedTokens,
           compactedBeforeStep,
         });
       }
