@@ -1,0 +1,1 @@
+- Replace hardcoded BG1 world-end dates with a rolling prior-Sunday helper in wall-clock tests and fix the Sunday edge case in existing test helpers so CI stays green across UTC midnight rollovers.
