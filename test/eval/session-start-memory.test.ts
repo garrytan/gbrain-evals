@@ -571,6 +571,7 @@ describe('Stage-0 model policy, anti-Particle guard, redaction, and loopback HTT
       dataset,
       mode: 'stage0-smoke',
       subjects: [...SESSION_START_DEFAULT_SUBJECTS],
+      transportMode: 'loopback_mock',
       caller: async (req) => {
         if (req.system.includes('binary rubric evaluator')) {
           // Grade passes iff prompt includes the expected standing/fresh note text (not "(empty")
@@ -847,6 +848,7 @@ describe('Round-2 fail-closed hardening regressions (send guard, worker drain, r
         dataset,
         mode: 'stage0-smoke',
         subjects: ['anthropic:claude-opus-5-5'],
+        transportMode: 'loopback_mock',
         caller: noopCaller,
         checkpointPath: ckptPath,
         resume: false,
@@ -858,6 +860,7 @@ describe('Round-2 fail-closed hardening regressions (send guard, worker drain, r
         dataset,
         mode: 'stage0-smoke',
         subjects: ['anthropic:claude-opus-5-5'],
+        transportMode: 'loopback_mock',
         caller: noopCaller,
         checkpointPath: ckptPath,
         resume: true,
@@ -873,6 +876,7 @@ describe('Round-2 fail-closed hardening regressions (send guard, worker drain, r
         dataset,
         mode: 'stage0-smoke',
         subjects: ['anthropic:claude-opus-5-5'],
+        transportMode: 'loopback_mock',
         concurrency: 2,
         caller: async () => {
           const id = callIdx++;

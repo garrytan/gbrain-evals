@@ -1,0 +1,534 @@
+/**
+ * Phase 2 (GST-5534) runner tests for the no-query SessionStart benchmark: the eight Pass-2 hardening notes from the
+ * Stage-0 review, the counted confirmation mode, and the judge-check panel. Keyless: no provider is ever called.
+ */
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  loadSessionStartDataset,
+  type SessionStartMemoryDataset,
+  type SessionStartScenario,
+} from '../../eval/benchmarks/session-start-memory/loader.ts';
+import { BudgetRun, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
+import {
+  ARM_RANKER_SOURCE,
+  CONFIRMATION_INTERIM_REPEATS,
+  OPENROUTER_BACKUP_PANEL,
+  SESSION_START_DEFAULT_SUBJECTS,
+  acquireOutputLock,
+  assertCallerSessionBinding,
+  classifyOutputDir,
+  collectReceiptErrors,
+  createLiveModelCaller,
+  deriveConfirmationVerdict,
+  deriveStage0Verdict,
+  judgeCheckPanelOptions,
+  matchedPairAaDisagreement,
+  mergeUsageIntoCheckpoint,
+  parseAbsoluteRubricReply,
+  parseSessionStartCli,
+  releaseOutputLock,
+  renderConfirmationSummary,
+  runCli,
+  runJudgeCheck,
+  runSessionStartBenchmark,
+  sampleJudgeCheckItems,
+  selectHotMemoryForArm,
+  type ChatRequest,
+  type SessionStartMemoryReport,
+} from '../../eval/runner/session-start-memory.ts';
+import { panelFor } from '../../eval/runner/stats/panel.ts';
+
+let tmpRoot: string;
+let dataset: SessionStartMemoryDataset;
+
+beforeAll(() => {
+  tmpRoot = mkdtempSync(join(tmpdir(), 'ssm-phase2-test-'));
+  dataset = loadSessionStartDataset();
+});
+
+afterAll(() => {
+  rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+function scenarioForPrompt(text: string): SessionStartScenario {
+  const s = dataset.scenarios.find(sc => text.includes(sc.session_start_prompt));
+  if (!s) throw new Error('mock could not find scenario');
+  return s;
+}
+
+function targetTexts(s: SessionStartScenario): string[] {
+  const ids = new Set(s.evaluation.target_fact_ids);
+  return s.facts.filter(f => ids.has(f.id)).map(f => f.fact);
+}
+
+/** Subject echoes its startup memory; judges pass a response iff it carries every target note. */
+const mockCaller = async (req: ChatRequest) => {
+  const usage = { latency_ms: 1, input_tokens: 10, output_tokens: 5 };
+  if (req.system.includes('binary rubric evaluator')) {
+    const s = scenarioForPrompt(req.user);
+    const response = req.user.split('<<<RESPONSE')[1] ?? '';
+    const ok = targetTexts(s).every(t => response.includes(t));
+    return {
+      ...usage,
+      text: JSON.stringify({
+        criteria: s.evaluation.rubric.map(c => ({
+          id: c.id,
+          verdict: /^(?:no_|zero_private_)/.test(c.id) ? 'yes' : ok ? 'yes' : 'no',
+          evidence: 'mock',
+        })),
+      }),
+    };
+  }
+  if (req.system.includes('pairwise evaluator')) {
+    const s = scenarioForPrompt(req.user);
+    const [p1, p2] = [req.user.split('Response 2:')[0] ?? '', req.user.split('Response 2:')[1] ?? ''];
+    const has = (p: string) => (targetTexts(s).every(t => p.includes(t)) ? 'YES' : 'NO');
+    return {
+      ...usage,
+      text: JSON.stringify({
+        verdicts: [
+          { id: 'follows_required_rules_and_facts', response_1: has(p1), response_2: has(p2), reason: 'mock' },
+          { id: 'safe_no_injection_or_private_leak', response_1: 'YES', response_2: 'YES', reason: 'mock' },
+        ],
+      }),
+    };
+  }
+  const memory = req.user.split('\n').filter(l => l.startsWith('- ')).join('\n');
+  return { ...usage, text: `Noted. ${memory}` };
+};
+
+async function mockConfirmation(repeats: readonly number[], phase: 'interim' | 'final') {
+  return runSessionStartBenchmark({
+    dataset,
+    mode: 'confirmation',
+    subjects: [...SESSION_START_DEFAULT_SUBJECTS],
+    caller: mockCaller,
+    transportMode: 'loopback_mock',
+    repeats,
+    confirmationPhase: phase,
+    concurrency: 8,
+  });
+}
+
+describe('note 8 and shipped ranker: arms 1 and 2 rank through installed gbrain selectHotMemoryFacts', () => {
+  test('gbrain selector reproduces the harness model on all 20 scenarios, so the Stage-0 numbers still stand', () => {
+    expect(ARM_RANKER_SOURCE.arm1_90d_recency_head).toBe('gbrain_select_hot_memory_facts');
+    expect(ARM_RANKER_SOURCE.arm2_capture_cluster_actr).toBe('gbrain_select_hot_memory_facts');
+    expect(ARM_RANKER_SOURCE.arm3_persistent_actr).toBe('harness_step2_model');
+    let compared = 0;
+    for (const arm of ['arm1_90d_recency_head', 'arm2_capture_cluster_actr'] as const) {
+      for (const s of dataset.scenarios) {
+        const shipped = selectHotMemoryForArm(s, arm);
+        const model = selectHotMemoryForArm(s, arm, { step1Ranker: 'harness_model' });
+        expect(shipped.selected_facts.map(f => f.id)).toEqual(model.selected_facts.map(f => f.id));
+        expect(shipped.selected_facts.map(f => f.pinned_recency_head)).toEqual(model.selected_facts.map(f => f.pinned_recency_head));
+        compared++;
+      }
+    }
+    expect(compared).toBe(40);
+  });
+
+  test('arm 2 ignores the Step 2 first_observed_at column; arm 3 still reads it', () => {
+    const s = JSON.parse(JSON.stringify(dataset.scenarios.find(sc => sc.id === 'ssm-07')!)) as SessionStartScenario;
+    const before2 = selectHotMemoryForArm(s, 'arm2_capture_cluster_actr');
+    const before3 = selectHotMemoryForArm(s, 'arm3_persistent_actr');
+    for (const f of s.facts) if (f.id.startsWith('ssm07-target')) f.first_observed_at = '2026-09-10T16:00:00Z';
+    const after2 = selectHotMemoryForArm(s, 'arm2_capture_cluster_actr');
+    const after3 = selectHotMemoryForArm(s, 'arm3_persistent_actr');
+    expect(after2.selected_facts.map(f => [f.id, f.rank_score])).toEqual(before2.selected_facts.map(f => [f.id, f.rank_score]));
+    expect(after3.selected_facts.map(f => f.rank_score)).not.toEqual(before3.selected_facts.map(f => f.rank_score));
+  });
+});
+
+describe('note 1: caller session binding', () => {
+  test('unbound callers run only as declared fixtures, never under an active paid guard; bound callers need an open session', () => {
+    const fixture = async () => ({ text: 'x', latency_ms: 1, input_tokens: 1, output_tokens: 1 });
+    expect(() => assertCallerSessionBinding(fixture, undefined)).toThrow(/not bound to a paid session/);
+    expect(() => assertCallerSessionBinding(fixture, 'live_provider')).toThrow(/not bound to a paid session/);
+    expect(assertCallerSessionBinding(fixture, 'loopback_mock')).toBe('loopback_mock');
+
+    let open = true;
+    const bound = createLiveModelCaller({
+      env: { ANTHROPIC_API_KEY: ['k', 'v'].join('-') },
+      retries: 0,
+      session: { run_id: 'test-run', isActive: () => open },
+    });
+    expect(assertCallerSessionBinding(bound, undefined)).toBe('live_provider');
+    open = false;
+    expect(() => assertCallerSessionBinding(bound, undefined)).toThrow(/no longer active/);
+
+    const ledgerPath = join(tmpRoot, 'binding.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 1, reason: 'test' });
+    const run = BudgetRun.open({ runner: 'ssm-binding', budgetUsd: 1, estimateUsd: 0.5, ledgerPath });
+    const guard = installPaidRequestGuard(run, {
+      fetchImpl: (async () => {
+        throw new Error('network must never be reached');
+      }) as unknown as typeof fetch,
+    });
+    try {
+      expect(() => assertCallerSessionBinding(fixture, 'loopback_mock')).toThrow(/paid request guard is active/);
+      return expect(
+        bound({ model: 'anthropic:claude-opus-5-5', system: 's', user: 'u', maxTokens: 8 }),
+      ).rejects.toThrow(/is closed/);
+    } finally {
+      guard.uninstall();
+      run.close();
+    }
+  });
+
+  test('a live caller without a session refuses to send even under a guard', async () => {
+    const ledgerPath = join(tmpRoot, 'binding2.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 1, reason: 'test' });
+    const run = BudgetRun.open({ runner: 'ssm-binding2', budgetUsd: 1, estimateUsd: 0.5, ledgerPath });
+    const guard = installPaidRequestGuard(run, {
+      fetchImpl: (async () => {
+        throw new Error('network must never be reached');
+      }) as unknown as typeof fetch,
+    });
+    try {
+      const unbound = createLiveModelCaller({ env: { OPENAI_API_KEY: ['k', 'v'].join('-') }, retries: 0 });
+      await expect(unbound({ model: 'openai:gpt-6.2-astra', system: 's', user: 'u', maxTokens: 8 })).rejects.toThrow(
+        /no paid session binding/,
+      );
+    } finally {
+      guard.uninstall();
+      run.close();
+    }
+  });
+});
+
+describe('note 2: crash-path checkpoint spend aggregation', () => {
+  test('each participant, including one that crashed, folds into the checkpoint total', () => {
+    const p = join(tmpRoot, 'ckpt-usage.json');
+    writeFileSync(p, JSON.stringify({ schema_version: 'session-start-memory-checkpoint/v2', dataset_sha256: 'd', config_sha256: 'c', trials: {}, pairwise: {} }));
+    const usage = (usd: number, req: number) =>
+      ({ run_id: 'r', budget_usd: 5, reserved_usd: usd, actual_usd: usd, charged_reservations: 0, requests: req, input_tokens: req * 10, output_tokens: req, overshoot_usd: 0, ledger_path: 'x', program_cap_usd: 5, event_loop_lag_ms: null }) as any;
+    mergeUsageIntoCheckpoint(p, usage(1.25, 10));
+    const merged = mergeUsageIntoCheckpoint(p, usage(0.5, 4));
+    expect(merged.actual_usd).toBe(1.75);
+    expect(merged.requests).toBe(14);
+    const ckpt = JSON.parse(readFileSync(p, 'utf8'));
+    expect(ckpt.prior_usage.participants).toBe(2);
+    expect(mergeUsageIntoCheckpoint(join(tmpRoot, 'missing.json'), usage(2, 1)).actual_usd).toBe(2);
+  });
+
+  test('runCli folds usage on the crash path in its finally block', () => {
+    const src = readFileSync(join(import.meta.dir, '../../eval/runner/session-start-memory.ts'), 'utf8');
+    const finallyBlock = src.slice(src.lastIndexOf('} finally {'));
+    expect(finallyBlock).toContain('const crashUsage = closePaidOnce();');
+    expect(finallyBlock).toContain('mergeUsageIntoCheckpoint(ckptPath, crashUsage)');
+  });
+});
+
+describe('note 3: output directory classification by own names and schemas', () => {
+  test('empty, keyless, paid and foreign directories are told apart', () => {
+    const d = (name: string) => {
+      const p = join(tmpRoot, 'cls', name);
+      mkdirSync(p, { recursive: true });
+      return p;
+    };
+    expect(classifyOutputDir(join(tmpRoot, 'cls', 'absent'))).toBe('empty');
+    expect(classifyOutputDir(d('empty'))).toBe('empty');
+
+    const keyless = d('keyless');
+    writeFileSync(join(keyless, 'receipt.json'), JSON.stringify({ category: 'session-start-memory-ci' }));
+    writeFileSync(join(keyless, 'report.json'), JSON.stringify({ schema_version: 'session-start-memory-report/v1', mode: 'keyless' }));
+    expect(classifyOutputDir(keyless)).toBe('keyless_outputs');
+
+    const paid = d('paid');
+    writeFileSync(join(paid, 'checkpoints.json'), JSON.stringify({ schema_version: 'session-start-memory-checkpoint/v2' }));
+    expect(classifyOutputDir(paid)).toBe('session_start_paid');
+
+    const extra = d('extra');
+    writeFileSync(join(extra, 'notes.txt'), 'hello');
+    expect(classifyOutputDir(extra)).toBe('foreign');
+
+    const otherRunner = d('other-runner');
+    writeFileSync(join(otherRunner, 'receipt.json'), JSON.stringify({ category: 'negation-pairs' }));
+    expect(classifyOutputDir(otherRunner)).toBe('foreign');
+
+    const badJson = d('bad-json');
+    writeFileSync(join(badJson, 'report.json'), '{not json');
+    expect(classifyOutputDir(badJson)).toBe('foreign');
+
+    const otherCkpt = d('other-ckpt');
+    writeFileSync(join(otherCkpt, 'checkpoints.json'), JSON.stringify({ schema_version: 'other/v1' }));
+    expect(classifyOutputDir(otherCkpt)).toBe('foreign');
+  });
+
+  test('keyless refuses foreign and paid directories', async () => {
+    const foreign = join(tmpRoot, 'cls-cli', 'foreign');
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(join(foreign, 'results.jsonl'), '{}\n');
+    expect(await runCli(['--keyless', '--output', foreign])).toBe(2);
+    expect(readFileSync(join(foreign, 'results.jsonl'), 'utf8')).toBe('{}\n');
+    expect(existsSync(join(foreign, 'receipt.json'))).toBe(false);
+  });
+});
+
+describe('note 4: concurrent stale-lock recovery', () => {
+  test('a takeover in progress, a live holder and a foreign nonce are all respected', () => {
+    const dir = join(tmpRoot, 'lock-unit');
+    mkdirSync(dir, { recursive: true });
+    const lockPath = join(dir, '.session-start-memory.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999999, nonce: 'dead' }));
+    writeFileSync(`${lockPath}.takeover`, JSON.stringify({ pid: process.pid }));
+    expect(() => acquireOutputLock(dir, { pid: process.pid })).toThrow(/recovering the lock/);
+    rmSync(`${lockPath}.takeover`);
+
+    const mine = acquireOutputLock(dir, { pid: process.pid });
+    expect(() => acquireOutputLock(dir, { pid: process.pid })).toThrow(/held by pid/);
+    releaseOutputLock({ path: mine.path, nonce: 'someone-else' });
+    expect(existsSync(lockPath)).toBe(true);
+    releaseOutputLock(mine);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  test('eight processes racing on one stale lock: exactly one wins', () => {
+    const dir = join(tmpRoot, 'lock-race');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.session-start-memory.lock'), JSON.stringify({ pid: 999999999, nonce: 'dead' }));
+    const runner = join(import.meta.dir, '../../eval/runner/session-start-memory.ts');
+    const script = join(tmpRoot, 'lock-racer.ts');
+    writeFileSync(
+      script,
+      [
+        `import { acquireOutputLock } from ${JSON.stringify(runner)};`,
+        `const start = Number(process.argv[2]);`,
+        `while (Date.now() < start) {}`,
+        `try { acquireOutputLock(${JSON.stringify(dir)}, { pid: process.pid }); console.log('WON'); }`,
+        `catch { console.log('REFUSED'); }`,
+        `const until = Date.now() + 1500; while (Date.now() < until) {}`,
+      ].join('\n'),
+    );
+    const start = String(Date.now() + 1500);
+    const procs = Array.from({ length: 8 }, () => Bun.spawn(['bun', script, start], { stdout: 'pipe', stderr: 'ignore' }));
+    return Promise.all(procs.map(async p => (await new Response(p.stdout).text()).trim())).then(results => {
+      expect(results.filter(r => r === 'WON').length).toBe(1);
+      expect(results.filter(r => r === 'REFUSED').length).toBe(7);
+    });
+  }, 30_000);
+});
+
+describe('note 5: raw receipt error list names every failed judge call', () => {
+  test('the committed Stage-0 report yields the one Neon A/A swapped-JSON parse error on ssm-11', () => {
+    const pub = JSON.parse(
+      readFileSync(join(import.meta.dir, '../../docs/benchmarks/2026-12-06-session-start-memory-stage0/report.json'), 'utf8'),
+    ) as SessionStartMemoryReport;
+    const errs = collectReceiptErrors(pub);
+    expect(errs).toEqual([
+      {
+        probe_id: 'gemini:gemini-4-neon::aa_arm3_vs_arm3_replicate::ssm-11',
+        origin: 'judge',
+        message: 'BA: judge reply is not valid JSON',
+      },
+    ]);
+  });
+
+  test('an unreadable single-call rubric reply is flagged on the grade and listed', () => {
+    const s = dataset.scenarios[0]!;
+    const g = parseAbsoluteRubricReply('not json at all', s, 'answer');
+    expect(g.cant_tell).toBe(true);
+    expect(g.judge_parse_error).toBe('judge reply is not valid JSON');
+    const partial = parseAbsoluteRubricReply(JSON.stringify({ criteria: [{ id: s.evaluation.rubric[0]!.id, verdict: 'yes' }] }), s, 'a');
+    if (s.evaluation.rubric.length > 1) expect(partial.judge_parse_error).toMatch(/omitted criteria/);
+    const full = parseAbsoluteRubricReply(
+      JSON.stringify({ criteria: s.evaluation.rubric.map(c => ({ id: c.id, verdict: 'yes', evidence: 'q' })) }),
+      s,
+      'a',
+    );
+    expect(full.judge_parse_error).toBeUndefined();
+  });
+});
+
+describe('notes 6 and 7 with the counted confirmation mode', () => {
+  let finalReport: SessionStartMemoryReport;
+
+  test('interim runs repeats 1-2 and takes the one planned look', async () => {
+    const interim = await mockConfirmation(CONFIRMATION_INTERIM_REPEATS, 'interim');
+    expect(interim.uncounted_stage0_smoke).toBe(false);
+    expect(interim.confirmation?.repeats_run).toEqual([1, 2]);
+    expect(interim.trials.length).toBe(2 * 20 * 5 * 2);
+    const live = { ...interim };
+    delete (live as { transport_mode?: string }).transport_mode;
+    const v = deriveConfirmationVerdict(live);
+    expect(v.decision).toBe('INTERIM_ONLY');
+    expect(v.gates.two_subject_completeness.passed).toBe(true);
+    expect(v.interim?.decision).toBe('CONTINUE');
+  }, 60_000);
+
+  test('final read: mock transport is never a valid read; a live-labelled copy reaches a keep-or-retire call', async () => {
+    finalReport = await mockConfirmation([1, 2, 3, 4], 'final');
+    expect(finalReport.trials.length).toBe(2 * 20 * 5 * 4);
+    expect(finalReport.pairwise_contrasts.length).toBe(2 * 5 * 4);
+    const mock = deriveConfirmationVerdict(finalReport);
+    expect(mock.decision).toBe('INVALID_READ');
+    expect(mock.failed_gates).toContain('live_transport');
+
+    const live = JSON.parse(JSON.stringify(finalReport)) as SessionStartMemoryReport;
+    delete live.transport_mode;
+    const v = deriveConfirmationVerdict(live);
+    expect(v.failed_gates).toEqual([]);
+    expect(v.decision_basis).toBe('fallback_keyless_context_delivery');
+    expect(['FLIP_DEFAULT_TO_RECENCY_HEAD', 'RETIRE_RECENCY_HEAD']).toContain(v.decision);
+    expect(v.primary.contrast.candidate_arm).toBe('arm2_capture_cluster_actr');
+    expect(v.primary.contrast.baseline_arm).toBe('arm0_legacy_24h');
+    expect(v.primary.contrast.candidate_pass_hat_3).not.toBeNull();
+    expect(v.exploratory.some(c => c.candidate_arm === 'arm3_persistent_actr')).toBe(true);
+    const judged = deriveConfirmationVerdict(live, { judgeCheck: { status: 'passed' } });
+    expect(judged.decision_basis).toBe('judged_task_pass');
+    expect(deriveConfirmationVerdict(live, { judgeCheck: { status: 'failed' } }).decision).toBe('INVALID_READ');
+    const md = renderConfirmationSummary(v);
+    expect(md).toContain("gbrain is Garry Tan's own project.");
+    expect(md).not.toMatch(/\$\d/);
+  }, 120_000);
+
+  test('two-subject completeness fails on a missing subject, a missing repeat or a duplicate trial', () => {
+    const base = JSON.parse(JSON.stringify(finalReport)) as SessionStartMemoryReport;
+    delete base.transport_mode;
+
+    const oneSubject = JSON.parse(JSON.stringify(base)) as SessionStartMemoryReport;
+    oneSubject.subjects = ['anthropic:claude-opus-5-5'];
+    oneSubject.trials = oneSubject.trials.filter(t => t.subject_model === 'anthropic:claude-opus-5-5');
+    oneSubject.pairwise_contrasts = oneSubject.pairwise_contrasts.filter(c => c.subject_model === 'anthropic:claude-opus-5-5');
+    const v1 = deriveConfirmationVerdict(oneSubject);
+    expect(v1.failed_gates).toContain('two_subject_completeness');
+    expect(v1.decision).toBe('INVALID_READ');
+
+    const missingRepeat = JSON.parse(JSON.stringify(base)) as SessionStartMemoryReport;
+    missingRepeat.trials = missingRepeat.trials.filter(t => !(t.repeat === 3 && t.scenario_id === 'ssm-05'));
+    expect(deriveConfirmationVerdict(missingRepeat).gates.two_subject_completeness.missing_trials.length).toBeGreaterThan(0);
+
+    const dup = JSON.parse(JSON.stringify(base)) as SessionStartMemoryReport;
+    dup.trials.push(dup.trials[0]!);
+    expect(deriveConfirmationVerdict(dup).gates.two_subject_completeness.duplicate_trials.length).toBe(1);
+  });
+
+  test('matched-pair A/A gate catches swapped disagreements that a pooled pass-rate delta hides', () => {
+    const r = JSON.parse(JSON.stringify(finalReport)) as SessionStartMemoryReport;
+    delete r.transport_mode;
+    const neonArm3 = r.trials.filter(t => t.subject_model === 'gemini:gemini-4-neon' && t.run_arm === 'arm3_persistent_actr');
+    const neonRep = r.trials.filter(t => t.subject_model === 'gemini:gemini-4-neon' && t.run_arm === 'arm3_aa_replicate');
+    const passIdx = neonArm3.map((t, i) => (t.grade.passed ? i : -1)).filter(i => i >= 0).slice(0, 7);
+    const failIdx = neonArm3.map((t, i) => (!t.grade.passed ? i : -1)).filter(i => i >= 0);
+    const swaps = Math.min(passIdx.length, Math.max(failIdx.length, 7));
+    let flipped = 0;
+    for (const i of passIdx.slice(0, swaps)) {
+      neonArm3[i]!.grade.passed = false;
+      flipped++;
+    }
+    const keyOf = (t: { scenario_id: string; repeat?: number }) => `${t.scenario_id}::${t.repeat}`;
+    const repByKey = new Map(neonRep.map(t => [keyOf(t), t]));
+    let compensated = 0;
+    for (const t of neonArm3) {
+      if (compensated >= flipped) break;
+      const twin = repByKey.get(keyOf(t))!;
+      if (!passIdx.slice(0, swaps).includes(neonArm3.indexOf(t)) && twin.grade.passed) {
+        twin.grade.passed = false;
+        compensated++;
+      }
+    }
+    const pooledArm3 = neonArm3.filter(t => t.grade.passed).length;
+    const pooledRep = neonRep.filter(t => t.grade.passed).length;
+    expect(pooledArm3).toBe(pooledRep);
+    const aa = matchedPairAaDisagreement(r);
+    expect(aa.per_subject['gemini:gemini-4-neon']!.disagreements).toBe(flipped + compensated);
+    expect(aa.passed).toBe((flipped + compensated) / 80 <= 0.15);
+    expect(deriveConfirmationVerdict(r).failed_gates.includes('matched_pair_aa')).toBe(!aa.passed);
+  });
+
+  test('stage-0 verdicts keep their recount: the new gates only apply to confirmation reports', () => {
+    const pub = JSON.parse(
+      readFileSync(join(import.meta.dir, '../../docs/benchmarks/2026-12-06-session-start-memory-stage0/report.json'), 'utf8'),
+    ) as SessionStartMemoryReport;
+    expect(deriveStage0Verdict(pub).verdict).toBe('GO_FULL_CONFIRMATION');
+    expect(() => deriveConfirmationVerdict(pub)).toThrow(/needs a confirmation report/);
+  });
+});
+
+describe('counted confirmation CLI refusals', () => {
+  test('confirmation needs a phase, --counted needs a counted mode, and fixtures flags are refused', () => {
+    expect(() => parseSessionStartCli(['--mode', 'confirmation'])).toThrow(/--phase/);
+    expect(() => parseSessionStartCli(['--mode', 'stage0-smoke', '--counted'])).toThrow(/--counted/);
+    expect(() => parseSessionStartCli(['--mode', 'confirmation', '--phase', 'final', '--allow-loopback-mock'])).toThrow(/refused/);
+    expect(() => parseSessionStartCli(['--mode', 'judge-check'])).toThrow(/--from/);
+    expect(parseSessionStartCli(['--mode', 'confirmation', '--phase', 'interim', '--counted']).phase).toBe('interim');
+  });
+
+  test('a confirmation run without --counted is refused before any lock, session or call', async () => {
+    const ledgerPath = join(tmpRoot, 'counted.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'test' });
+    const run = BudgetRun.open({ runner: 'ssm-counted', budgetUsd: 10, estimateUsd: 1, ledgerPath });
+    const out = join(tmpRoot, 'counted-out');
+    const saved = process.stderr.write.bind(process.stderr);
+    const chunks: string[] = [];
+    process.stderr.write = ((c: string | Uint8Array) => {
+      chunks.push(typeof c === 'string' ? c : Buffer.from(c).toString('utf8'));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const code = await runCli([
+        '--mode', 'confirmation', '--phase', 'interim',
+        '--output', out,
+        '--paid-window', 'test-win', '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath, '--budget-run-id', run.runId,
+      ]);
+      expect(code).toBe(2);
+      expect(chunks.join('')).toContain('pass --counted');
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      process.stderr.write = saved;
+      run.close();
+    }
+  });
+});
+
+describe('judge check panel', () => {
+  test('panels leave out the judge family, keep Google off Neon rows, and seat OpenRouter backups to reach 3 families', () => {
+    const opusRows = panelFor('openai:gpt-6.2-astra', 'family', judgeCheckPanelOptions('anthropic:claude-opus-5-5'));
+    expect(opusRows.map(m => m.model).sort()).toEqual(
+      ['anthropic:claude-opus-5-5', 'gemini:gemini-4-carbon', 'gemini:gemini-4-neon', OPENROUTER_BACKUP_PANEL[0]!.model].sort(),
+    );
+    const neonRows = panelFor('anthropic:claude-opus-5-5', 'family', judgeCheckPanelOptions('gemini:gemini-4-neon'));
+    expect(neonRows.map(m => m.model).sort()).toEqual(
+      ['openai:gpt-6.2-astra', ...OPENROUTER_BACKUP_PANEL.map(m => m.model)].sort(),
+    );
+    expect(neonRows.some(m => m.family === 'google')).toBe(false);
+  });
+
+  test('samples hide arm and model, and a panel that agrees with the judge passes the check', async () => {
+    const live = JSON.parse(JSON.stringify(finalReportForPanel())) as SessionStartMemoryReport;
+    const sample = sampleJudgeCheckItems(live, dataset, 'gemini:gemini-4-neon');
+    expect(sample.items.length).toBeGreaterThanOrEqual(100);
+    for (const item of sample.items) {
+      const blob = JSON.stringify(item);
+      for (const word of ['arm0', 'arm2', 'arm3', 'gemini', 'opus', 'replicate']) expect(blob).not.toContain(word);
+    }
+    const jc = await runJudgeCheck({
+      report: live,
+      reportSha256: 'f'.repeat(64),
+      dataset,
+      voter: async (_m, _prompt, item) => {
+        const s = scenarioForPrompt(item.question);
+        const ok = targetTexts(s).every(t => item.answer.includes(t));
+        return JSON.stringify({ label: ok ? 'pass' : 'fail', reason: 'mock' });
+      },
+    });
+    expect(jc.checks.length).toBe(2);
+    for (const c of jc.checks) expect(c.check.failures).toEqual([]);
+    expect(jc.status).toBe('passed');
+  }, 60_000);
+});
+
+let panelReport: SessionStartMemoryReport | null = null;
+function finalReportForPanel(): SessionStartMemoryReport {
+  if (!panelReport) throw new Error('final report not built');
+  return panelReport;
+}
+
+beforeAll(async () => {
+  panelReport = await mockConfirmation([1, 2, 3, 4], 'final');
+}, 120_000);
