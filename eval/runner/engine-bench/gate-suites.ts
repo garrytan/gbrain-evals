@@ -44,7 +44,9 @@ import { EVAL_ENGINE_REFUSED_EXIT, EVAL_ENGINES, RUST_ADDON_SHA256_ENV, RUST_REF
 import { gbrainSpecFrom, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { writeScrubbedJson } from '../receipt.ts';
 import { clusteredPairedDelta } from '../stats/paired.ts';
+import type { JudgeModelCheck } from '../prereg.ts';
 import { runnerEnv } from './correctness.ts';
+import { deterministicNoJudgeCheck, ENGINE_BENCH_NO_JUDGE_REASON } from './counted.ts';
 import { BOOTSTRAP, RUST_RECALL_DELTA } from './lme-recall.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
@@ -330,6 +332,8 @@ export interface GateSuiteFile {
   amendment_text: string;
   /** From each run's exit record; a Rust run without its mode leaves Rust unrecorded, and emit refuses to write the file. */
   engine_modes: Array<EngineMode | { engine: 'rust' }>;
+  /** Recorded on counted gate-suite files: deterministic E1-E3 suites use no LLM judge. */
+  judge_model_check?: JudgeModelCheck;
 }
 
 const STRICT = (s: GateSuite) => `${s.id}:strict`;
@@ -342,8 +346,89 @@ function belowEither(id: string, measured: Record<string, Measured | null>, keys
   return keys.flatMap(key => TS_ENGINES.filter(k => !(m[key] >= measured[k]![key])).map(k => ({ id: `${id}:${key}:vs-${k}`, reason: `${key}: Rust ${m[key]} < ${k} ${measured[k]![key]}` })));
 }
 
+function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, besideRuns?: Record<EvalEngineKind, EngineRun>): void {
+  const pushModelVal = (found: string[], v: unknown) => {
+    if (typeof v === 'string' && v.trim() !== '') found.push(v.trim());
+    else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const mid = (v as { model_id?: unknown }).model_id;
+      if (typeof mid === 'string' && mid.trim() !== '') found.push(mid.trim());
+    }
+  };
+  const pushResolvedModels = (label: string, found: string[], v: unknown) => {
+    if (v === undefined || v === null) return;
+    if (Array.isArray(v)) {
+      for (const item of v) pushModelVal(found, item);
+    } else if (typeof v === 'object') {
+      for (const [key, count] of Object.entries(v as Record<string, unknown>)) {
+        if (key.trim() === '') throw new Error(`${s.id} (${label}): judge_models_resolved contains empty model key; failing closed`);
+        if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+          throw new Error(`${s.id} (${label}): judge_models_resolved[${key}] must be a non-negative finite number; failing closed`);
+        }
+        if (count > 0) found.push(key.trim());
+      }
+    } else {
+      throw new Error(`${s.id} (${label}): judge_models_resolved has unsupported shape; failing closed`);
+    }
+  };
+  const inspectRecord = (label: string, obj: Record<string, unknown>, found: string[]) => {
+    if (obj.uses_llm_judge === true) {
+      throw new Error(`${s.id} (${label}): deterministic suite receipt sets uses_llm_judge=true; failing closed`);
+    }
+    pushModelVal(found, obj.judge_model);
+    pushModelVal(found, obj.judge_model_observed);
+    pushResolvedModels(label, found, obj.judge_models_resolved);
+    const check = obj.judge_model_check as Record<string, unknown> | null | undefined;
+    if (check && typeof check === 'object' && !Array.isArray(check)) {
+      if (check.matched !== true) {
+        throw new Error(`${s.id} (${label}): engine receipt carries judge_model_check with matched=${String(check.matched)}; failing closed`);
+      }
+      if (check.model_judge === true || (Array.isArray(check.observed_judges) && check.observed_judges.length > 0)) {
+        const obs = Array.isArray(check.observed_judges) ? check.observed_judges.join(', ') : '';
+        throw new Error(`${s.id} (${label}): deterministic suite receipt unexpectedly declares LLM judge(s) [${obs}]; failing closed`);
+      }
+    }
+  };
+  const inspect = (label: string, r: Receipt | null) => {
+    if (!r || typeof r !== 'object') return;
+    const found: string[] = [];
+    inspectRecord(label, r as Record<string, unknown>, found);
+    if (r.resolved_config && typeof r.resolved_config === 'object' && !Array.isArray(r.resolved_config)) {
+      inspectRecord(`${label}.resolved_config`, r.resolved_config as Record<string, unknown>, found);
+    }
+    const attestation = (r as Record<string, unknown>).preregistration_attestation;
+    if (attestation && typeof attestation === 'object' && !Array.isArray(attestation)) {
+      inspectRecord(`${label}.preregistration_attestation`, attestation as Record<string, unknown>, found);
+    }
+    const rowArrays: Array<[string, unknown]> = [
+      ['rows', (r as Record<string, unknown>).rows],
+      ['data.rows', (r.data as Record<string, unknown> | undefined)?.rows],
+    ];
+    for (const [name, list] of rowArrays) {
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          inspectRecord(`${label}.${name}[${i}]`, item as Record<string, unknown>, found);
+        }
+      }
+    }
+    if (found.length > 0) {
+      throw new Error(`${s.id} (${label}): deterministic suite receipt carries unexpected judge model(s) [${[...new Set(found)].join(', ')}]; failing closed`);
+    }
+  };
+  for (const k of EVAL_ENGINES) {
+    inspect(k, runs[k].receipt);
+    if (besideRuns) inspect(`${k} beside`, besideRuns[k].receipt);
+  }
+}
+
 export function judgeSuite(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): GateSuiteFile {
-  return { ...judgeRuns(s, runs, o, besideRuns), engine_modes: suiteEngineModes(runs, besideRuns) };
+  assertNoUnexpectedSuiteJudge(s, runs, besideRuns);
+  return {
+    ...judgeRuns(s, runs, o, besideRuns),
+    engine_modes: suiteEngineModes(runs, besideRuns),
+    ...(o.counted ? { judge_model_check: deterministicNoJudgeCheck(new Date(), ENGINE_BENCH_NO_JUDGE_REASON) } : {}),
+  };
 }
 
 function judgeRuns(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, o: { counted: boolean }, besideRuns?: Record<EvalEngineKind, EngineRun>): Omit<GateSuiteFile, 'engine_modes'> {
