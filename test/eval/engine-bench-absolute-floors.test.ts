@@ -1083,6 +1083,13 @@ describe('the approved 2026-12-07 floor table and its binding to the preregistra
     expect(byRow['cat22']!.metrics).toEqual({ leaks: { max: 0 }, controls_detect_leak: { min: 1, max: 1 } });
   });
 
+  test('the newest digest is the last line that names one, and a digest quoted inside a sentence names none', () => {
+    const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
+    const line = (d: string) => `absolute-floors table_sha256: \`${d}\``;
+    expect(preregisteredFloorDigests([line(a), line(b), line(a)].join('\n\n')).at(-1)).toBe(a);
+    expect(preregisteredFloorDigests(`${line(a)}\n\nA rejected draft read ${line(b)} here.\n`)).toEqual([a]);
+  });
+
   test('on the v0.60.777.0 wave, PGLite and Postgres clear every floor and only Rust breaches', () => {
     const published = JSON.parse(
       readFileSync('eval/results/engine-bench/eval-gates/v0.60.777.0/8e36959c52cf4f327d1a20f634cde2e20b9069ae.json', 'utf8'),

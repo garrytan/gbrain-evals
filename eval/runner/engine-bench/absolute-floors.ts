@@ -542,11 +542,11 @@ export function canonicalFloorTableSha256(table: AbsoluteFloorTable): string {
   return createHash('sha256').update(canonicalJson(validateAbsoluteFloorTable(table))).digest('hex');
 }
 
-const PREREG_FLOOR_DIGEST = /absolute-floors table_sha256: `([0-9a-f]{64})`/g;
+const PREREG_FLOOR_DIGEST = /^absolute-floors table_sha256: `([0-9a-f]{64})`$/gm;
 
-/** The floor-table digests a preregistration names, each written as absolute-floors table_sha256: `<hex>`. */
+/** The floor-table digests a preregistration names, in order, each on its own line as absolute-floors table_sha256: `<hex>`. */
 export function preregisteredFloorDigests(text: string): string[] {
-  return [...new Set([...text.matchAll(PREREG_FLOOR_DIGEST)].map(m => m[1]!))];
+  return [...text.matchAll(PREREG_FLOOR_DIGEST)].map(m => m[1]!);
 }
 
 /**
