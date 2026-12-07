@@ -602,11 +602,12 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(parseCliArgs(['--mode', 'full', '--lme-per-stratum', 'all', '--blm-worlds', '24']).lmePerStratum).toBeNull();
   });
 
-  test('keyless mode refuses to overwrite paid artifact dirs holding receipt-public.json, stage0-handoff.json, or paid report.json', async () => {
+  test('keyless mode refuses to overwrite paid artifact dirs holding receipt-public.json, stage0-handoff.json, paid report.json, or paid frozen-expansions.json', async () => {
     for (const [name, body] of [
       ['receipt-public.json', JSON.stringify({ resolved_config: { mode: 'stage0-smoke' } })],
       ['stage0-handoff.json', JSON.stringify({ uncounted_stage0_smoke: true })],
       ['report.json', JSON.stringify({ mode: 'stage0-smoke', uncounted_stage0_smoke: true })],
+      ['frozen-expansions.json', JSON.stringify({ model: 'gemini:gemini-4-neon', entries: {} })],
     ] as const) {
       const dir = makeTempDir('max-rrf-overwrite-');
       writeFileSync(join(dir, name), body);
@@ -722,11 +723,12 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(customLimitMd).toContain('`reranker.top_n_in=12`');
   });
 
-  test('resolveLiveVoyageBaseUrl honors HTTPS Voyage / loopback proxies and refuses non-HTTPS or unmetered hosts', () => {
+  test('resolveLiveVoyageBaseUrl honors HTTPS Voyage only and refuses loopback, non-HTTPS, or unmetered hosts', () => {
     expect(resolveLiveVoyageBaseUrl(undefined)).toBeUndefined();
     expect(resolveLiveVoyageBaseUrl('https://api.voyageai.com/v1/')).toBe('https://api.voyageai.com/v1');
-    const loopbackProxy = ['http://127.0.0.1:8787', 'v1'].join('/');
-    expect(resolveLiveVoyageBaseUrl(`${loopbackProxy}/`)).toBe(loopbackProxy);
+    const loopbackHost = ['http://', '127.0.0.1:8787'].join('');
+    expect(() => resolveLiveVoyageBaseUrl(loopbackHost)).toThrow(PaidArmRefusal);
+    expect(() => resolveLiveVoyageBaseUrl('https://localhost:8787')).toThrow(PaidArmRefusal);
     expect(() => resolveLiveVoyageBaseUrl('http://api.voyageai.com/v1')).toThrow(PaidArmRefusal);
     expect(() => resolveLiveVoyageBaseUrl('https://evil.example.com/v1')).toThrow(PaidArmRefusal);
     expect(() => resolveLiveVoyageBaseUrl('not-a-url')).toThrow(PaidArmRefusal);
@@ -808,13 +810,38 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(readFileSync(existingReceipt, 'utf8')).toBe('{"paid":true}\n');
   });
 
-  test('loadFrozenExpansionsFile rejects synthetic:* expansion files in paid mode', () => {
+  test('loadFrozenExpansionsFile rejects synthetic:* in paid mode and enforces entry-to-file and expectedModel parity', () => {
     const dir = makeTempDir('max-rrf-syn-exp-');
     const syn = buildKeylessSyntheticCorpus();
     const fp = join(dir, 'syn-exp.json');
     writeFileSync(fp, JSON.stringify(syn.frozenExpansions));
     expect(() => loadFrozenExpansionsFile(fp, syn.bundle.questions)).toThrow(ExpansionParityAbortError);
     expect(() => loadFrozenExpansionsFile(fp, syn.bundle.questions, { allowSynthetic: true })).not.toThrow();
+    expect(() =>
+      loadFrozenExpansionsFile(fp, syn.bundle.questions, { allowSynthetic: true, expectedModel: 'gemini:gemini-4-neon' }),
+    ).toThrow(ExpansionParityAbortError);
+
+    const q = syn.bundle.questions[0]!;
+    const mismatchedEntries = {
+      [q.question_id]: {
+        ...syn.frozenExpansions.entries[q.question_id]!,
+        model: 'anthropic:claude-opus-5-5',
+      },
+    };
+    const fpMismatch = join(dir, 'mismatch-exp.json');
+    const digest = createHash('sha256').update(JSON.stringify(mismatchedEntries)).digest('hex');
+    writeFileSync(
+      fpMismatch,
+      JSON.stringify({
+        schema_version: 'max-rrf-frozen-expansions/v1',
+        model: 'gemini:gemini-4-neon',
+        generated_at: '2026-12-07T00:00:00Z',
+        count: 1,
+        expansions_sha256: digest,
+        entries: mismatchedEntries,
+      }),
+    );
+    expect(() => loadFrozenExpansionsFile(fpMismatch, [q])).toThrow(ExpansionParityAbortError);
   });
 
   test('loadBitterLessonBundle honors sessionsPerWorld option via generator sessionCount', () => {

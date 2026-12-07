@@ -341,13 +341,6 @@ function writeExclusiveText(path: string, text: string): string {
   return sha256Text(text);
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === 'localhost' || h === '[::1]' || h === '::1' || h === '0.0.0.0'
-    || /^127(\.\d{1,3}){3}$/.test(h)
-    || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h);
-}
-
 export function resolveLiveVoyageBaseUrl(raw: string | undefined): string | undefined {
   if (!raw || !raw.trim()) return undefined;
   let parsed: URL;
@@ -356,17 +349,11 @@ export function resolveLiveVoyageBaseUrl(raw: string | undefined): string | unde
   } catch {
     throw new PaidArmRefusal(`invalid VOYAGE_BASE_URL: ${raw}`);
   }
-  if (isLoopbackHost(parsed.hostname)) {
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL over unsupported protocol ${parsed.protocol}`);
-    }
-    return parsed.toString().replace(/\/+$/, '');
-  }
   if (parsed.protocol !== 'https:') {
     throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL over non-HTTPS protocol ${parsed.protocol}`);
   }
   if (paidProvider(parsed.hostname) !== 'voyage') {
-    throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL pointing to unmetered host ${parsed.hostname}`);
+    throw new PaidArmRefusal(`refusing VOYAGE_BASE_URL pointing to unmetered host ${parsed.hostname} (loopback proxies bypass budget-ledger metering)`);
   }
   return parsed.toString().replace(/\/+$/, '');
 }
@@ -1481,20 +1468,30 @@ export async function generateLiveFrozenExpansions(
 export function loadFrozenExpansionsFile(
   path: string,
   questions: readonly CorpusQuestion[],
-  opts: { allowSynthetic?: boolean } = {},
+  opts: { allowSynthetic?: boolean; expectedModel?: string } = {},
 ): FrozenExpansionsFile {
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as FrozenExpansionsFile;
   if (parsed.schema_version !== FROZEN_EXPANSIONS_SCHEMA) {
     throw new ExpansionParityAbortError('invalid_expansions_schema', `unexpected schema ${String(parsed.schema_version)}`);
   }
+  const declaredModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+  if (!declaredModel) {
+    throw new ExpansionParityAbortError('missing_expansions_model', 'frozen expansions file is missing a non-empty model');
+  }
   if (!opts.allowSynthetic) {
-    assertExpansionModelAllowed(String(parsed.model ?? ''));
-    if (/^synthetic:/i.test(String(parsed.model ?? '').trim())) {
+    assertExpansionModelAllowed(declaredModel);
+    if (/^synthetic:/i.test(declaredModel)) {
       throw new ExpansionParityAbortError(
         'synthetic_expansions_in_paid_mode',
-        `refusing synthetic frozen expansions model ${parsed.model} in paid mode`,
+        `refusing synthetic frozen expansions model ${declaredModel} in paid mode`,
       );
     }
+  }
+  if (opts.expectedModel && declaredModel !== opts.expectedModel.trim()) {
+    throw new ExpansionParityAbortError(
+      'expansions_model_mismatch',
+      `frozen expansions model ${declaredModel} !== requested --expansion-model ${opts.expectedModel}`,
+    );
   }
   const recomputed = sha256Json(parsed.entries);
   if (recomputed !== parsed.expansions_sha256) {
@@ -1508,12 +1505,25 @@ export function loadFrozenExpansionsFile(
     if (!entry) {
       throw new ExpansionParityAbortError('missing_frozen_expansion', `missing frozen expansion for ${q.question_id}`);
     }
-    if (!opts.allowSynthetic && entry.model) {
-      assertExpansionModelAllowed(String(entry.model));
-      if (/^synthetic:/i.test(String(entry.model).trim())) {
+    const entryModel = typeof entry.model === 'string' ? entry.model.trim() : '';
+    if (!entryModel) {
+      throw new ExpansionParityAbortError(
+        'missing_entry_model',
+        `frozen expansion entry for ${q.question_id} is missing a non-empty model`,
+      );
+    }
+    if (entryModel !== declaredModel) {
+      throw new ExpansionParityAbortError(
+        'entry_model_mismatch',
+        `frozen expansion entry model ${entryModel} for ${q.question_id} !== file model ${declaredModel}`,
+      );
+    }
+    if (!opts.allowSynthetic) {
+      assertExpansionModelAllowed(entryModel);
+      if (/^synthetic:/i.test(entryModel)) {
         throw new ExpansionParityAbortError(
           'synthetic_expansions_in_paid_mode',
-          `refusing synthetic frozen expansion entry model ${entry.model} for ${q.question_id} in paid mode`,
+          `refusing synthetic frozen expansion entry model ${entryModel} for ${q.question_id} in paid mode`,
         );
       }
     }
@@ -2661,7 +2671,7 @@ export interface Stage0HandoffPayload {
 // ─── Output Dir Lock & Guard Against Keyless Overwriting Paid Dir ────
 
 function isExistingPaidOutputDir(dir: string): boolean {
-  const paidEvidenceFiles = ['receipt.json', 'receipt-public.json', 'report.json', 'stage0-handoff.json'];
+  const paidEvidenceFiles = ['receipt.json', 'receipt-public.json', 'report.json', 'stage0-handoff.json', 'frozen-expansions.json'];
   for (const name of paidEvidenceFiles) {
     const p = join(dir, name);
     if (!existsSync(p)) continue;
@@ -2669,9 +2679,15 @@ function isExistingPaidOutputDir(dir: string): boolean {
     try {
       const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
         mode?: string;
+        model?: string;
         uncounted_stage0_smoke?: boolean;
         resolved_config?: { mode?: string };
       };
+      if (name === 'frozen-expansions.json') {
+        const m = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+        if (!/^synthetic:/i.test(m)) return true;
+        continue;
+      }
       const mode = parsed.resolved_config?.mode ?? parsed.mode;
       if (mode === 'stage0-smoke' || mode === 'full' || parsed.uncounted_stage0_smoke === true) {
         return true;
@@ -2755,6 +2771,7 @@ export interface MaxRrfAbCliOptions {
   expansionsPath: string | null;
   embedCacheDir: string;
   expansionModel: string;
+  expansionModelExplicit: boolean;
   handoffOutPath: string | null;
   privateReceiptOutPath: string | null;
 }
@@ -2832,7 +2849,8 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   const fetchLimit = fetchLimitRaw !== null ? parseBoundedInt(fetchLimitRaw, '--fetch-limit', 1, 200) : DEFAULT_FETCH_LIMIT;
   const expansionsPath = readFlag(argv, '--expansions');
   const embedCacheDir = resolve(readFlag(argv, '--embed-cache-dir') ?? DEFAULT_EMBED_CACHE_DIR);
-  const expansionModel = readFlag(argv, '--expansion-model') ?? MAX_RRF_AB_DEFAULT_EXPANSION_MODEL;
+  const expansionModelExplicit = readFlag(argv, '--expansion-model');
+  const expansionModel = expansionModelExplicit ?? MAX_RRF_AB_DEFAULT_EXPANSION_MODEL;
   const handoffOutPath = readFlag(argv, '--handoff-out');
   const privateReceiptOutPath = readFlag(argv, '--private-receipt-out');
 
@@ -2850,6 +2868,7 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     expansionsPath,
     embedCacheDir,
     expansionModel,
+    expansionModelExplicit: expansionModelExplicit !== null,
     handoffOutPath,
     privateReceiptOutPath,
   };
@@ -2882,6 +2901,14 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
   const particleEnvKey = ['PARTICLE', 'API', 'KEY'].join('_');
   const savedParticleKey = process.env[particleEnvKey];
   delete process.env[particleEnvKey];
+  const keylessBlankedKeys: Record<string, string | undefined> = {};
+  if (opts.mode === 'keyless') {
+    for (const prefix of ['VOYAGE', 'OPENAI', 'ANTHROPIC', 'GEMINI']) {
+      const k = [prefix, 'API', 'KEY'].join('_');
+      keylessBlankedKeys[k] = process.env[k];
+      delete process.env[k];
+    }
+  }
 
   const closePaidOnce = () => {
     if (!paidSession || paidClosed) return null;
@@ -2997,7 +3024,9 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       }
 
       if (opts.expansionsPath) {
-        frozenExpansions = loadFrozenExpansionsFile(opts.expansionsPath, bundle.questions);
+        frozenExpansions = loadFrozenExpansionsFile(opts.expansionsPath, bundle.questions, {
+          ...(opts.expansionModelExplicit ? { expectedModel: opts.expansionModel } : {}),
+        });
       } else {
         const gen = await generateLiveFrozenExpansions(bundle.questions, {
           model: opts.expansionModel,
@@ -3005,7 +3034,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         });
         frozenExpansions = gen.file;
         expansionUsage = { inputTokens: gen.inputTokens, outputTokens: gen.outputTokens };
-        atomicWriteJson(join(opts.outputDir, 'frozen-expansions.json'), frozenExpansions);
+        writeExclusiveText(
+          join(opts.outputDir, 'frozen-expansions.json'),
+          JSON.stringify(frozenExpansions, null, 2) + '\n',
+        );
       }
 
       configureGateway({
@@ -3020,7 +3052,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       const resolvedEmbedModel = getEmbeddingModel();
       const resolvedEmbedDims = getEmbeddingDimensions();
       mkdirSync(opts.embedCacheDir, { recursive: true });
-      const cacheKey = `${resolvedEmbedModel}@${resolvedEmbedDims}`;
+      const endpointNs = liveVoyageBaseUrl
+        ? `@${sha256Text(liveVoyageBaseUrl).slice(0, 12)}`
+        : '';
+      const cacheKey = `${resolvedEmbedModel}@${resolvedEmbedDims}${endpointNs}`;
       const cachePath = join(opts.embedCacheDir, `embed-cache-${cacheKey.replace(/[^a-z0-9@-]/gi, '_')}.sqlite`);
       embedCache = new EmbeddingCache(cachePath, cacheKey);
       const realTransport = async (params: { values: string[] } & Record<string, unknown>) =>
@@ -3382,6 +3417,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     releaseOutputLock(lockPath);
     if (savedParticleKey === undefined) delete process.env[particleEnvKey];
     else process.env[particleEnvKey] = savedParticleKey;
+    for (const [k, v] of Object.entries(keylessBlankedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 }
 
