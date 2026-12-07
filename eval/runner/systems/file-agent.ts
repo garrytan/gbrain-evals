@@ -295,7 +295,7 @@ export function proxiedFetch(env: Record<string, string | undefined> = process.e
 
 // ─── Outcomes ───────────────────────────────────────────────────────
 
-const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count exceeds|exceeds the maximum number of tokens/i;
+const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i;
 
 /** The canonical outcome of one agent run: a turn cap or context overflow is the product's miss; a provider failure is the harness's. */
 export function classifyRun(run: AgentRun): Pick<AgentAnswer, 'text' | 'stop_reason' | 'outcome' | 'error'> {

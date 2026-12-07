@@ -74,9 +74,13 @@ describe('the Gemini 4 Neon reader request (COMPAT_PROVIDERS)', () => {
     expect(priceRequest(req.url, req.body)).toMatchObject({ provider: 'gemini', model: 'gemini-4-neon', input: 3, output: 15, cache_read: 0.15, maxOutputTokens: 32_768, usage: 'openai' });
   });
 
-  test('classifies Gemini 1M input-token 400 wording as non-retryable context_overflow without misclassifying other 400s', () => {
-    const overflow = classifyCompatError('gemini', 400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
-    expect(overflow).toMatchObject({ kind: 'context_overflow', retryable: false, status: 400 });
+  test('classifies Gemini 1M input-token 400 wordings as non-retryable context_overflow without misclassifying output-limit or other 400s', () => {
+    const compatOverflow = classifyCompatError('gemini', 400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
+    expect(compatOverflow).toMatchObject({ kind: 'context_overflow', retryable: false, status: 400 });
+    const nativeOverflow = classifyCompatError('gemini', 400, JSON.stringify({ error: { code: 400, message: 'The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).', status: 'INVALID_ARGUMENT' } }));
+    expect(nativeOverflow).toMatchObject({ kind: 'context_overflow', retryable: false, status: 400 });
+    const outputLimit = classifyCompatError('gemini', 400, JSON.stringify({ error: { message: 'max_completion_tokens exceeds the maximum number of tokens allowed (65536).' } }));
+    expect(outputLimit).toMatchObject({ kind: 'client', retryable: false, status: 400 });
     const other = classifyCompatError('gemini', 400, JSON.stringify({ error: { message: 'Invalid argument: unknown tool schema' } }));
     expect(other).toMatchObject({ kind: 'client', retryable: false, status: 400 });
   });

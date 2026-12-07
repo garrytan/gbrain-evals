@@ -805,7 +805,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (hw) {
       const hctx: HardCtx = {
         world: hw, worldDigest: hardWorldDigest(hw), files: ctx.files, pg: ctx.pg, pool: ctx.pool, proxy: ctx.proxy, scripted, judge, gbrainLabel: ctx.gbrainLabel,
-        maxToolChars: ctx.maxToolChars, maxTurns: maxTurns!, toolLimits, budgetRunId: ctx.budgetRunId, logJudge: e => appendFileSync(join(out, 'judge-requests.jsonl'), JSON.stringify(record(e)) + '\n'),
+        maxToolChars: ctx.maxToolChars, ...(argv.includes('--compact-context') ? { compactContext: true } : {}), maxTurns: maxTurns!, toolLimits, budgetRunId: ctx.budgetRunId, logJudge: e => appendFileSync(join(out, 'judge-requests.jsonl'), JSON.stringify(record(e)) + '\n'),
       };
       await pool(cells, concurrency, async c => {
         const key = cellKey(c.model, cellLabel(c.arm, ctx.gbrainLabel), c.task.id, c.repeat);

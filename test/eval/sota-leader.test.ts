@@ -294,6 +294,17 @@ describe('leaderRows and importLeader', () => {
     const renamed = fresh('renamed');
     publish(renamed, cellOf(LME_CELL), 'whole-full-context-opus', [{ item: L[0]!, reader: OPUS }], cfg => { cfg.run_cell = 'sota-leader-lme.other'; });
     expect(() => leaderRows(renamed, LME_CELL)).toThrow(/names cell sota-leader-lme.other/);
+    const staleLmeLimit = fresh('stale-lme-limit');
+    publish(staleLmeLimit, cellOf(LME_CELL), 'whole-full-context-neon', [{ item: L[0]!, reader: NEON }], cfg => { cfg.reader.max_tokens_by_reader = { [NEON]: 16_000 }; });
+    expect(() => leaderRows(staleLmeLimit, LME_CELL)).toThrow(/output limit 16000.*limit is 32768/);
+
+    const staleBeamLimit = fresh('stale-beam-limit');
+    publish(staleBeamLimit, cellOf(DEV_GREP), 'whole-agent', [{ item: SOTA_DEV_IDS[0]!, reader: NEON }], cfg => { cfg.reader.max_tokens_by_reader = { [NEON]: 16_000 }; });
+    expect(() => leaderRows(staleBeamLimit, DEV_GREP)).toThrow(/output limit 16000.*limit is 32768/);
+
+    const pre32kBeam = fresh('pre32k-beam');
+    publish(pre32kBeam, cellOf(DEV_GREP), 'whole-agent', [{ item: SOTA_DEV_IDS[0]!, reader: NEON }], cfg => { delete cfg.reader.max_tokens_by_reader; });
+    expect(() => leaderRows(pre32kBeam, DEV_GREP)).toThrow(/no recorded agent output limit.*limit is 32768/);
     const outside = fresh('outside');
     publish(outside, cellOf(LME_CELL), 'whole-full-context-opus', [{ item: 'not-in-the-pool', reader: OPUS }]);
     expect(() => leaderRows(outside, LME_CELL)).toThrow(/not-in-the-pool is not in the lme-s dev pool/);

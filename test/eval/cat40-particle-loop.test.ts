@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OMITTED_TOOL_RESULT, ProviderError, TRUNCATED_TOOL_SUFFIX, attemptReceipt, effectiveMaxOutputTokens, estimateCompatInputTokens, isContextOverflow, priceUsage, provider, runAgent, runAgentText, trimCompatMessagesToBudget, type Arm, type ProviderAttempt } from '../../eval/runner/cat40/loop.ts';
+import { OMITTED_TOOL_RESULT, ProviderError, TRUNCATED_TOOL_SUFFIX, attemptReceipt, effectiveMaxOutputTokens, estimateCompatInputTokens, isContextOverflow, parseReportedInputTokens, priceUsage, provider, runAgent, runAgentText, trimCompatMessagesToBudget, type Arm, type ProviderAttempt } from '../../eval/runner/cat40/loop.ts';
 import { PROSE_ANSWER_TOOL } from '../../eval/runner/systems/file-agent.ts';
 import { drive, DRIVER_ARM, type DriverFault, type DriverRequest } from './cat40-loop-driver.ts';
 
@@ -509,14 +509,20 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
     }
   });
 
-  test('effectiveMaxOutputTokens and isContextOverflow reflect gemini-4-neon 32,768 floor and 1M input-token 400 wording', () => {
+  test('effectiveMaxOutputTokens, isContextOverflow, and parseReportedInputTokens reflect gemini-4-neon 32,768 floor and anchored input-token 400 wordings', () => {
     expect(effectiveMaxOutputTokens('gemini-4-neon')).toBe(32_768);
     expect(effectiveMaxOutputTokens('gemini-4-neon', 8192)).toBe(32_768);
     expect(effectiveMaxOutputTokens('particle-1')).toBe(16_000);
     expect(effectiveMaxOutputTokens('claude-opus-5-5')).toBe(8192);
-    const gem400 = new ProviderError(400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
-    expect(isContextOverflow(gem400)).toBe(true);
+    const gemCompat400 = new ProviderError(400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
+    const gemNative400 = new ProviderError(400, JSON.stringify({ error: { code: 400, message: 'The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).', status: 'INVALID_ARGUMENT' } }));
+    const outputLimit400 = new ProviderError(400, JSON.stringify({ error: { message: 'max_completion_tokens exceeds the maximum number of tokens allowed (65536).' } }));
+    expect(isContextOverflow(gemCompat400)).toBe(true);
+    expect(isContextOverflow(gemNative400)).toBe(true);
+    expect(isContextOverflow(outputLimit400)).toBe(false);
     expect(isContextOverflow(new ProviderError(400, 'invalid schema'))).toBe(false);
+    expect(parseReportedInputTokens(gemCompat400.body)).toBe(1_109_137);
+    expect(parseReportedInputTokens(gemNative400.body)).toBe(1_196_265);
   });
 
   test('trimCompatMessagesToBudget leaves in-budget transcripts untouched, omits older tool outputs preserving extra_content and tool_call_id, and truncates oversized latest outputs safely', () => {
@@ -586,7 +592,7 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
         return Response.json({
           id: `gem-pre-${step}`, model: 'gemini-4-neon',
           choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: `tc_${step}`, type: 'function', function: { name: 'get_doc', arguments: JSON.stringify({ n: step }) }, extra_content: sig }] } }],
-          usage: { prompt_tokens: 1500, completion_tokens: 20, total_tokens: 1540 },
+          usage: { prompt_tokens: step === 1 ? 100 : 2100, completion_tokens: 20, total_tokens: step === 1 ? 140 : 2140 },
         });
       }
       return Response.json({
@@ -595,15 +601,38 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
         usage: { prompt_tokens: 1800, completion_tokens: 30, total_tokens: 1850 },
       });
     }) as unknown as typeof fetch;
-    const preTrimRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: preTrimFetch, classifyStops: true, compatContextTokens: 3500 });
+    // Default (compactContext omitted/false) preserves whole tool outputs for cross-family AGENT_ARM_PARITY.
+    let parityHits = 0;
+    const parityBodies: Array<Record<string, any>> = [];
+    const parityFetch = (async (_url: string, init: RequestInit) => {
+      parityBodies.push(JSON.parse(String(init.body)));
+      parityHits++;
+      if (parityHits === 1) {
+        return Response.json({
+          id: 'gem-p1', model: 'gemini-4-neon',
+          choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'pc_1', type: 'function', function: { name: 'get_doc', arguments: '{"n":1}' }, extra_content: sig }] } }],
+          usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 240 },
+        });
+      }
+      return new Response(JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]), { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const parityRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: parityFetch, classifyStops: true, compatContextTokens: 1500 });
+    expect([parityRun.stop, parityHits]).toEqual(['context_overflow', 2]);
+    expect(parityBodies[1]!.messages[3]!.content).toBe(`doc-1:${'X'.repeat(6000)}`);
+
+    // Opt-in compactContext: pre-send trimming omits older already-delivered tool output while keeping its run.tools record intact.
+    const preTrimRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: preTrimFetch, classifyStops: true, compactContext: true, compatContextTokens: 3500 });
     expect(preTrimRun.stop).toBe('submitted');
     expect(preTrimRun.final?.answer).toBe('ok');
     expect(sentBodies).toHaveLength(3);
     const finalMsgs = sentBodies[2]!.messages as Array<Record<string, any>>;
     expect(finalMsgs[3]).toEqual({ role: 'tool', tool_call_id: 'tc_1', content: OMITTED_TOOL_RESULT });
     expect(finalMsgs[2]!.tool_calls[0].extra_content).toEqual(sig);
+    expect(preTrimRun.tools[0]!.truncated).toBe(false);
+    expect(preTrimRun.tools[0]!.result).toBe(`doc-1:${'X'.repeat(6000)}`);
 
-    // Reactive 400 recovery: provider rejects turn 2 with Gemini's exact 1M wording even though estimate was under limit.
+    // Reactive 400 recovery: provider rejects turn 2 with Gemini's exact 1M wording even though estimate was under limit;
+    // because doc-1 had not yet been accepted by the model, run.tools[0] updates to match the shortened first-delivered payload.
     let reactiveHits = 0;
     const reactiveBodies: Array<Record<string, any>> = [];
     const reactiveFetch = (async (_url: string, init: RequestInit) => {
@@ -626,12 +655,14 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
         usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 540 },
       });
     }) as unknown as typeof fetch;
-    const reactiveRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: reactiveFetch, classifyStops: true });
+    const reactiveRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: reactiveFetch, classifyStops: true, compactContext: true });
     expect(reactiveRun.stop).toBe('submitted');
     expect(reactiveRun.final?.answer).toBe('recovered');
     expect(reactiveHits).toBe(3);
     expect(reactiveBodies[2]!.messages[3]!.content).not.toBe(reactiveBodies[1]!.messages[3]!.content);
     expect(reactiveBodies[2]!.messages[2]!.tool_calls[0].extra_content).toEqual(sig);
+    expect(reactiveRun.tools[0]!.truncated).toBe(true);
+    expect(reactiveRun.tools[0]!.result).toBe(reactiveBodies[2]!.messages[3]!.content);
 
     // Untrimmable turn-1 overflow stops once as context_overflow without retrying.
     let turn1Hits = 0;
@@ -639,16 +670,16 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
       turn1Hits++;
       return new Response(JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]), { status: 400, headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof fetch;
-    const turn1Run = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: DRIVER_ARM, fetchImpl: turn1OverflowFetch, classifyStops: true });
+    const turn1Run = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: DRIVER_ARM, fetchImpl: turn1OverflowFetch, classifyStops: true, compactContext: true });
     expect([turn1Run.stop, turn1Hits, turn1Run.timed_out]).toEqual(['context_overflow', 1, undefined]);
   });
 
-  test('client TimeoutError and AbortError classify as harness_error under classifyStops while preserving compatMayHaveBilled single-send invariant', async () => {
+  test('client TimeoutError and AbortError preserve stop error, timed_out true, and single-send invariant so Hard retries never replay a possibly-billed call', async () => {
     for (const err of [new DOMException('The operation timed out.', 'TimeoutError'), new DOMException('Aborted', 'AbortError')]) {
       let hits = 0;
       const timeoutFetch = (async () => { hits++; throw err; }) as unknown as typeof fetch;
       const hard = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: timeoutFetch, classifyStops: true });
-      expect([hard.stop, hard.timed_out, hits]).toEqual(['harness_error', true, 1]);
+      expect([hard.stop, hard.timed_out, hits]).toEqual(['error', true, 1]);
       hits = 0;
       const v1 = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: timeoutFetch, classifyStops: false });
       expect([v1.stop, v1.timed_out, hits]).toEqual(['error', true, 1]);

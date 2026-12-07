@@ -159,7 +159,9 @@ describe('adapter commands', () => {
     const groups = cat40CellGroups(run, ctx(), '/w', dirs);
     expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
     expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.2-astra');
+    expect(groups[0]!.cmd).not.toContain('--compact-context');
     expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.2-astra');
+    expect(groups[1]!.cmd).toContain('--compact-context');
     expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
     const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
     expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');

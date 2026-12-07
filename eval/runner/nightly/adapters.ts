@@ -182,7 +182,7 @@ export function cat40Commands(run: SuiteRun, ctx: NightContext, world: string, d
       ...(ctx.fake ? [] : ['--slot-build-allowance-usd', String(ctx.cat40SlotAllowanceUsd)]), ...paid, '--out', join(dirs.slots, `slot${i}`))),
     cells: bun(CAT40.runner, ...build, '--arms', 'gbrain', '--gbrain-label', CAT40.label, '--tasks', run.items.map(i => i.id).join(','), '--repeat', String(run.k),
       '--concurrency', String(CAT40.concurrency), '--transcripts', ...keyless,
-      ...(ctx.fake ? [] : ['--models', run.readers.filter((r): r is string => r !== null).join(','), '--judge', judge]), ...paid, '--out', dirs.cells),
+      ...(ctx.fake ? [] : ['--models', run.readers.filter((r): r is string => r !== null).join(','), '--judge', judge]), ...(!ctx.fake && run.readers.some(r => r?.startsWith('gemini-')) ? ['--compact-context'] : []), ...paid, '--out', dirs.cells),
   };
 }
 

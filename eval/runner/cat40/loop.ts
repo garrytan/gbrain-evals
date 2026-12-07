@@ -22,7 +22,7 @@
 import { createHash } from 'node:crypto';
 import { CHAT_PRICE_OVERRIDES, responseUsd } from '../budget-ledger.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
-import { COMPAT_PROVIDERS, assertMetered, classifyCompatError, compatError, compatMayHaveBilled, compatModelRow, compatRequest, compatTimedOut, parseCompatResponse, type CompatMessage, type CompatTool, type CompatToolCall } from '../providers/openai-compatible.ts';
+import { COMPAT_PROVIDERS, assertMetered, classifyCompatError, compatError, compatMayHaveBilled, compatModelRow, compatRequest, parseCompatResponse, type CompatMessage, type CompatTool, type CompatToolCall } from '../providers/openai-compatible.ts';
 import { normalizeUsage } from '../q1/usage.ts';
 import { normalizeFinish, normalizeUsage as receiptUsage, receipt, responseMeta, usageSourceOf, type ReceiptRequest, type UsageReceipt } from '../usage-receipt.ts';
 
@@ -79,7 +79,7 @@ export class ProviderError extends Error {
 
 /** A provider 400 that says the request exceeds the model's context window. */
 export function isContextOverflow(e: unknown): boolean {
-  return e instanceof ProviderError && e.status === 400 && /context[_ ]length|context window|prompt is too long|too many tokens|maximum context|input is too long|exceeds the context|input token count exceeds|exceeds the maximum number of tokens/i.test(e.body);
+  return e instanceof ProviderError && e.status === 400 && /context[_ ]length|context window|prompt is too long|too many tokens|maximum context|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i.test(e.body);
 }
 
 /**
@@ -184,6 +184,8 @@ export interface LoopConfig {
   onToolEvent?: (ev: ToolCallEvent) => void;
   /** True when a custom fetchImpl (such as keyedFetch after stripKeys) injects the provider's bearer key. */
   compatKeyInjected?: boolean;
+  /** Opt-in pre-send context headroom trimming and single reactive 400 recovery on compat loops; default false to preserve cross-family whole-result parity. */
+  compactContext?: boolean;
   /** Override the model's context window limit (tokens) for compat pre-send trimming; defaults to the model row's context_tokens. */
   compatContextTokens?: number;
 }
@@ -225,6 +227,7 @@ export const COMPAT_CONTEXT_TRIM_RUNWAY_TOKENS = 131_072;
 export const OMITTED_TOOL_RESULT = '[earlier tool output omitted to stay within model context window; re-query if needed]';
 export const TRUNCATED_TOOL_SUFFIX = '\n…[truncated to stay within model context window]';
 const OMITTED_ASSISTANT_TEXT = '[earlier assistant text omitted to stay within model context window]';
+const COMPAT_MIN_TOKEN_SCALE = 0.72;
 
 /** Conservative input-token estimate for a compat transcript (bytes/3, matching budget-ledger.ts) scaled by observed prompt_tokens. */
 export function estimateCompatInputTokens(messages: readonly CompatMessage[], tools: readonly CompatTool[], tokenScale = 1): number {
@@ -236,7 +239,7 @@ export function estimateCompatInputTokens(messages: readonly CompatMessage[], to
     if (m.tool_call_id) bytes += Buffer.byteLength(m.tool_call_id);
   }
   const base = Math.ceil(bytes / 3) + 16;
-  return Math.ceil(base * Math.max(1, tokenScale));
+  return Math.ceil(base * Math.max(COMPAT_MIN_TOKEN_SCALE, tokenScale));
 }
 
 function sliceUtf8Bytes(s: string, maxBytes: number): string {
@@ -265,9 +268,9 @@ export function trimCompatMessagesToBudget(
   messages: CompatMessage[],
   tools: readonly CompatTool[],
   contextTokens: number,
-  opts: { headroomTokens?: number; runwayTokens?: number; tokenScale?: number } = {},
+  opts: { headroomTokens?: number; runwayTokens?: number; tokenScale?: number; onToolMutate?: (index: number, newContent: string) => void } = {},
 ): { trimmed: boolean; omittedTools: number; truncatedTools: number; estimatedTokens: number; safeLimit: number } {
-  const tokenScale = Math.max(1, opts.tokenScale ?? 1);
+  const tokenScale = Math.max(COMPAT_MIN_TOKEN_SCALE, opts.tokenScale ?? 1);
   const headroom = Math.min(opts.headroomTokens ?? COMPAT_CONTEXT_HEADROOM_TOKENS, Math.floor(contextTokens * 0.1));
   const safeLimit = Math.max(1, contextTokens - headroom);
   const runway = Math.min(opts.runwayTokens ?? COMPAT_CONTEXT_TRIM_RUNWAY_TOKENS, Math.floor(safeLimit * 0.15));
@@ -290,6 +293,7 @@ export function trimCompatMessagesToBudget(
     if (m.role !== 'tool' || typeof m.content !== 'string') continue;
     if (m.content === OMITTED_TOOL_RESULT || Buffer.byteLength(m.content) <= omittedBytes) continue;
     messages[i] = { ...m, content: OMITTED_TOOL_RESULT };
+    opts.onToolMutate?.(i, OMITTED_TOOL_RESULT);
     omittedTools++;
     est = estimateCompatInputTokens(messages, tools, tokenScale);
     if (est <= trimTarget) break;
@@ -311,14 +315,17 @@ export function trimCompatMessagesToBudget(
     const keepBytes = bestBytes - excessBytes;
     if (keepBytes <= omittedBytes) {
       messages[bestIdx] = { ...target, content: OMITTED_TOOL_RESULT };
+      opts.onToolMutate?.(bestIdx, OMITTED_TOOL_RESULT);
       omittedTools++;
     } else {
       const nextContent = `${sliceUtf8Bytes(target.content!, keepBytes)}${TRUNCATED_TOOL_SUFFIX}`;
       if (Buffer.byteLength(nextContent) >= bestBytes) {
         messages[bestIdx] = { ...target, content: OMITTED_TOOL_RESULT };
+        opts.onToolMutate?.(bestIdx, OMITTED_TOOL_RESULT);
         omittedTools++;
       } else {
         messages[bestIdx] = { ...target, content: nextContent };
+        opts.onToolMutate?.(bestIdx, nextContent);
         truncatedTools++;
       }
     }
@@ -341,8 +348,9 @@ export function trimCompatMessagesToBudget(
   return { trimmed: omittedTools > 0 || truncatedTools > 0 || trimmedAssistant, omittedTools, truncatedTools, estimatedTokens: est, safeLimit };
 }
 
-function parseReportedInputTokens(body: string): number | null {
+export function parseReportedInputTokens(body: string): number | null {
   const m = body.match(/input token count:\s*(\d+)/i)
+    ?? body.match(/input token count\s*\((\d+)\)/i)
     ?? body.match(/(?:prompt|input)\s+tokens?[:\s]+(\d+)/i)
     ?? body.match(/\((\d+)\s*>\s*\d+\)/);
   if (!m) return null;
@@ -549,7 +557,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
     if ((e as Error).name === 'BudgetExceededError') throw e;
     run.stop = !cfg.classifyStops ? 'error'
       : isContextOverflow(e) ? 'context_overflow'
-      : e instanceof HarnessError || compatTimedOut(e) || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
+      : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
       : 'error';
     run.error = (e as Error).message;
     if (cfg.classifyStops && e instanceof ProviderError && (run.stop === 'error' || isBillingRefusal(e))) run.provider_error = { status: e.status, billing: isBillingRefusal(e) };
@@ -795,11 +803,20 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
   const reqEnv = cfg.compatKeyInjected && !process.env[table.key_env]
     ? { ...process.env, [table.key_env]: 'injected-by-fetch' }
     : process.env;
+  const compact = cfg.compactContext === true;
   const contextTokens = cfg.compatContextTokens ?? table.models[cfg.model]!.context_tokens;
   let tokenScale = 1;
+  let observedScale = false;
+  const toolEventByMsgIdx = new Map<number, ToolEvent>();
+  const deliveredToolMsgIdxs = new Set<number>();
+  const syncFirstDelivery = (idx: number, newContent: string) => {
+    if (deliveredToolMsgIdxs.has(idx)) return;
+    const ev = toolEventByMsgIdx.get(idx);
+    if (ev) { ev.result = newContent; ev.truncated = true; }
+  };
   const sendTurn = async (tools: CompatTool[]) => {
-    trimCompatMessagesToBudget(messages, tools, contextTokens, { tokenScale });
-    let baseEstimate = estimateCompatInputTokens(messages, tools, 1);
+    if (compact) trimCompatMessagesToBudget(messages, tools, contextTokens, { tokenScale, onToolMutate: syncFirstDelivery });
+    let baseEstimate = compact ? estimateCompatInputTokens(messages, tools, 1) : 0;
     const dispatch = async () => {
       const req = compatRequest(`${prov}:${cfg.model}`, messages, { effort: cfg.effort ?? 'high', maxOutputTokens: cfg.maxOutputTokens ?? 16_000, tools, toolChoice: 'auto', promptCacheKey }, reqEnv);
       assertMetered(req);
@@ -816,19 +833,25 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     try {
       res = await dispatch();
     } catch (e) {
-      if (!isContextOverflow(e) || compatMayHaveBilled(e)) throw e;
+      if (!compact || !isContextOverflow(e) || compatMayHaveBilled(e)) throw e;
       const reported = parseReportedInputTokens((e as ProviderError).body);
       const reactiveScale = Math.max(tokenScale * 1.25, (Math.max(reported ?? contextTokens, contextTokens) / Math.max(1, baseEstimate)) * 1.1);
       tokenScale = Math.min(16, reactiveScale);
-      const trimmed = trimCompatMessagesToBudget(messages, tools, contextTokens, { tokenScale: reactiveScale });
+      observedScale = true;
+      const trimmed = trimCompatMessagesToBudget(messages, tools, contextTokens, { tokenScale: reactiveScale, onToolMutate: syncFirstDelivery });
       if (!trimmed.trimmed) throw e;
       baseEstimate = estimateCompatInputTokens(messages, tools, 1);
       res = await dispatch();
     }
-    const promptTokens = typeof (res.usage as Record<string, unknown> | undefined)?.prompt_tokens === 'number'
-      ? (res.usage as Record<string, unknown>).prompt_tokens as number : null;
-    if (promptTokens !== null && promptTokens > 0 && baseEstimate > 0) {
-      tokenScale = Math.min(16, Math.max(tokenScale, (promptTokens / baseEstimate) * 1.02));
+    for (const idx of toolEventByMsgIdx.keys()) deliveredToolMsgIdxs.add(idx);
+    if (compact) {
+      const promptTokens = typeof (res.usage as Record<string, unknown> | undefined)?.prompt_tokens === 'number'
+        ? (res.usage as Record<string, unknown>).prompt_tokens as number : null;
+      if (promptTokens !== null && promptTokens > 0 && baseEstimate > 0) {
+        const measured = Math.min(16, Math.max(COMPAT_MIN_TOKEN_SCALE, (promptTokens / baseEstimate) * 1.02));
+        tokenScale = observedScale ? Math.max(tokenScale, measured) : measured;
+        observedScale = true;
+      }
     }
     addUsage(run, res.usage);
     return res;
@@ -861,8 +884,10 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
         else unparseable = true;
       } catch { unparseable = true; }
+      const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
+      if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
     if (unparseable) run.unparseable_tool_turns = (run.unparseable_tool_turns ?? 0) + 1;
@@ -895,8 +920,10 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
         else unparseable = true;
       } catch { unparseable = true; }
+      const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
+      if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
     if (unparseable) run.unparseable_tool_turns = (run.unparseable_tool_turns ?? 0) + 1;
