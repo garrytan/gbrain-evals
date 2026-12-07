@@ -205,7 +205,7 @@ longer separate systems.
 | **Finding the right evidence** | | | |
 | Questions chaining two or three relationships (multi-relation planner, held-out; no baseline is run on a held-out set) | **24 better, 0 worse**; +27 points in the share of questions with every answer in the top ten | `94bd52e01` (shipped in v0.60.60.0) | [Held-out program](docs/benchmarks/2026-10-05-heldout-program.md) |
 | Vector search inside a 10% source or visibility scope, 1M to 2M chunks on Postgres | recall in the top 50 **0.96 to 0.99** (was 0.52 to 0.77)⁸ | `2e84d234e` | [Scoped vector search](docs/benchmarks/2026-10-09-hnsw-scale.md) |
-| Graph walks on fictional graphs of 10,000 to 1,000,000 pages: Postgres against HydraDB as the walk engine | Postgres faster at every size, same answer on all 54,842 compared calls: 95th-percentile warm time **1.44 s vs 6.28 s** at 100,000 pages and 3.45 s vs 6.28 s at 1,000,000⁹ | `fc1121cae58` | [Graph backend](docs/benchmarks/2026-10-17-graph-backend.md) |
+| Graph walks on fictional graphs of 10,000 to 1,000,000 pages: Postgres against `ext-graph-db` as the walk engine | Postgres faster at every size, same answer on all 54,842 compared calls: 95th-percentile warm time **1.44 s vs 6.28 s** at 100,000 pages and 3.45 s vs 6.28 s at 1,000,000⁹ | `fc1121cae58` | [Graph backend](docs/benchmarks/2026-10-17-graph-backend.md) |
 | **Keeping memory correct, private and safe** | | | |
 | Serving the new value after an update | **388 of 388** probes, never stale, on PGLite and Postgres through the CLI and MCP¹⁰ | `6ce7195b4` (v0.60.733.0) | [Knowledge updates](docs/benchmarks/2026-10-01-n1-knowledge-update.md) |
 | gbrain's opt-in Rust storage engine against PGLite and Postgres (counted: correctness, output bytes, 470 LongMemEval-S questions and the 15 gate suites gbrain's design plan names) | **Not ready yet**: on this release a Rust brain refuses gbrain's own page write, and Rust passed 3 of 15 gate suites; PGLite and Postgres matched on all 470 questions and on the 14 scored suites | `d8eb35769` (v0.60.777.0) | [Engine-bench counted wave](docs/benchmarks/2026-11-27-engine-bench.md) |
@@ -323,8 +323,8 @@ canaries.
    adding $0.0154/Q per-question retrieval). Strict 470-Q `recall_all@5` (446/470) is 5 questions below the earlier
    `109b992` build (451/470; unpaired across builds: −4 temporal, −1 multi-session).
 8. A topic-coherent 10% source scope still reaches only 0.78.
-9. HydraDB is faster only on deep walks in both directions (2.7x at depth 3), and production routing to HydraDB is not
-   built.
+9. `ext-graph-db` (copyleft, run unmodified over HTTP, no vendor code copied) is faster only on deep walks in both
+   directions (2.7x at depth 3), and production routing to `ext-graph-db` is not built.
 10. Checks that need no API keys, on synthetic worlds with generated answer keys. Updates, `forget` and privacy on
     Postgres over HTTP were rerun in full at `6ce7195b4` in the [November 16 keyless re-pin](docs/benchmarks/2026-11-16-w0-keyless-repin.md); privacy in process
     and chat formats come from CI's gates at that build, and the other keyless rows last ran in full at `77cf8e111` in
@@ -817,6 +817,13 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-07: The graph-walk row and footnote 9 name the graph database by its coded alias
+
+The checks table's graph-walk row and footnote 9 now call the graph database Postgres was compared with
+`ext-graph-db`, and footnote 9 adds its status (copyleft, run unmodified over HTTP, no vendor code copied). No number,
+commit or verdict changed, and the [graph backend report](docs/benchmarks/2026-10-17-graph-backend.md) uses the same
+alias.
 
 ### 2026-12-06: Promote verified wins table and losses summary to top of Current results
 

@@ -62,6 +62,7 @@ import { checkStack, checkWorldFor, chooseSetting, configLabel, resolveConfig, s
 import { DEV_SEED, HELD_OUT_SEED, SMOKE_PER_FAMILY, buildWorld, heldOutLabels, ingestOrder, loadWorld, manifestOf, opaque, readUsage, writeH2hWorld, type H2hWorld } from './world.ts';
 
 export const CLASSIC = ['splink', 'dedupe', 'zingg'] as const;
+export const CLASSIC_ALIASES: Readonly<Record<string, typeof CLASSIC[number]>> = { 'ext-er-spark': CLASSIC[2] };
 export const SYSTEMS = ['gbrain', ...CLASSIC, ...MEMORY_KINDS, 'llm-matcher'] as const;
 export const EXIT = { ok: 0, refusal: 2, error: 3, paused: 4, failed: 5 } as const;
 const ADAPTERS = resolve(import.meta.dir, '../../adapters/er-h2h');
@@ -129,7 +130,7 @@ export function dryRun(seed: number, perFamily: number): DryRun {
     lines.push(`  ${model.padEnd(26)} $${MATCHER_USD_PER_PAIR[model]}/pair x ${count(blocking.pairs.length)} pairs = stop ${usd(s.stop_usd)}`);
   }
   const total = Object.values(memory).reduce((s, m) => s + m.cell_stops_usd, 0) + Object.values(matcher).reduce((s, m) => s + m.stop_usd, 0);
-  lines.push('', `Keyless, no paid call: gbrain (${count(w.pages.length)} pages), Splink, dedupe (labeller seeds 1 to 5; full labels and 100 labels), Zingg (one run per config; full labels and 100 labels).`,
+  lines.push('', `Keyless, no paid call: gbrain (${count(w.pages.length)} pages), Splink, dedupe (labeller seeds 1 to 5; full labels and 100 labels), ext-er-spark (one run per config; full labels and 100 labels).`,
     `Sum of every paid stop at this world size: ${usd(total)} (stops are ceilings; projected spend is lower by the 1.5 margin on memory systems).`);
   return { seed, per_family: perFamily, lines, memory, matcher };
 }
@@ -147,7 +148,7 @@ export function runClassic(system: typeof CLASSIC[number], a: Args, log: (s: str
   const config = a.need('--config'), worldDir = resolve(a.need('--world')), out = resolve(a.need('--output')), heldDir = resolve(a.need('--held-out'));
   const budget = a.one('--label-budget'), seed = a.one('--labeller-seed');
   if (system === 'dedupe' && !(seed && /^[1-5]$/.test(seed))) throw new Error('entity-h2h: dedupe runs at a fixed labeller seed: pass --labeller-seed 1, 2, 3, 4 or 5');
-  if (system !== 'dedupe' && seed) throw new Error(`entity-h2h: ${system} takes no labeller seed${system === 'zingg' ? ' (Zingg has no seed setting; it runs once per configuration, a stated limit)' : ''}`);
+  if (system !== 'dedupe' && seed) throw new Error(`entity-h2h: ${system} takes no labeller seed${system === 'zingg' ? ' (ext-er-spark has no seed setting; it runs once per configuration, a stated limit)' : ''}`);
   if (system === 'splink' && budget) throw new Error('entity-h2h: splink takes no labels (EM on the scored world), so no --label-budget');
   if (budget && !(Number.isInteger(Number(budget)) && Number(budget) > 0)) throw new Error('entity-h2h: --label-budget must be a whole number of labelled pairs');
   const w = loadWorld(worldDir), held = loadWorld(heldDir);
@@ -539,8 +540,9 @@ export async function cli(argv: string[], log: (s: string) => void = s => consol
         return EXIT.ok;
       }
       case 'run': {
-        const system = a.need('--system');
-        if (!(SYSTEMS as readonly string[]).includes(system)) throw new Error(`entity-h2h: --system must be one of ${SYSTEMS.join(', ')}`);
+        const rawSystem = a.need('--system');
+        const system: string = CLASSIC_ALIASES[rawSystem] ?? rawSystem;
+        if (!(SYSTEMS as readonly string[]).includes(system)) throw new Error(`entity-h2h: --system must be one of ${SYSTEMS.join(', ')} (or alias ext-er-spark)`);
         if (system === 'gbrain') return runGbrain(a, log);
         if ((CLASSIC as readonly string[]).includes(system)) return runClassic(system as typeof CLASSIC[number], a, log);
         if (system === 'llm-matcher') return await matcherCell('run', a, log, fetchImpl);

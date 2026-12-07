@@ -603,8 +603,13 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(summaryRaw).toContain('## Disclosures');
     expect(summaryRaw).toContain("gbrain is Garry Tan's own project.");
     expect(summaryRaw).toContain('Cross-encoder reranker ablation');
+    const legacyArm3Label = String(pub.resolved_config?.arms?.arm3_max_rrf_no_rerank?.label ?? '');
+    const legacyToken = legacyArm3Label.match(/\(([a-z0-9]+)\s+anti-reranker/i)?.[1]?.toLowerCase() ?? '';
+    expect(legacyToken.length).toBeGreaterThan(0);
     expect(summaryRaw).toContain('Attribution correction (2026-12-07)');
-    expect(summaryRaw).not.toContain('EverOS anti-reranker check');
+    expect(summaryRaw).toContain('ext-retrieval-writeup');
+    expect(summaryRaw.toLowerCase()).not.toContain(legacyToken);
+    expect(summaryRaw).not.toMatch(/anti-reranker check/i);
     expect(summaryRaw).not.toMatch(/\$\d/);
   });
 
@@ -996,9 +1001,9 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(decisions.f1_reranker_ablation.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
-    expect(decisions.f1_reranker_ablation.question).not.toMatch(/everos/i);
-    expect(decisions.f1_reranker_ablation.rationale).not.toMatch(/everos/i);
-    expect('f1_everos_anti_reranker' in decisions).toBe(false);
+    expect(decisions.f1_reranker_ablation.question).not.toMatch(/anti-reranker/i);
+    expect(decisions.f1_reranker_ablation.rationale).not.toMatch(/anti-reranker/i);
+    expect(Object.keys(decisions).filter(k => k.startsWith('f1_'))).toEqual(['f1_reranker_ablation']);
   });
 
   test('summarizeFullBudgetRun aggregates tokens, requests, spend, and cap across all joined participants of a shared run_id', () => {
@@ -1141,11 +1146,15 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
     // Immutable 2026-12-07 snapshot retains the legacy key for SHA-256 provenance; new runs emit f1_reranker_ablation.
-    expect((handoff.decisions.f1_reranker_ablation ?? handoff.decisions.f1_everos_anti_reranker).recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+    const legacyF1Key = Object.keys(handoff.decisions).find(k => k.startsWith('f1_') && k !== 'f1_reranker_ablation')!;
+    expect(legacyF1Key).toBeDefined();
+    const legacyToken = legacyF1Key.split('_')[1]!.toLowerCase();
+    expect((handoff.decisions.f1_reranker_ablation ?? handoff.decisions[legacyF1Key]).recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
     expect(summaryRaw).toContain('F1 (Cross-encoder reranker ablation');
     expect(summaryRaw).toContain('Attribution correction (2026-12-07)');
-    expect(summaryRaw).not.toContain('EverOS anti-reranker check');
-    expect(summaryRaw).not.toContain('refutes EverOS anti-reranker claim');
+    expect(summaryRaw).toContain('ext-retrieval-writeup');
+    expect(summaryRaw.toLowerCase()).not.toContain(legacyToken);
+    expect(summaryRaw).not.toMatch(/anti-reranker check|refutes .*anti-reranker claim/i);
 
     // Verify zero R79 dollar/cap/local-ledger leaks across all 4 public files
     const r79 = /\$\d|\busd\b|program_cap|window_cap|ledger\.sqlite|\/home\/user\//i;
@@ -1353,7 +1362,10 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
   test('Pass-2 Astra #3: renderSummaryMarkdown renders non-publishable diagnostic banner and omits recommendations when publishable=false', () => {
     const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
     const fullReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
-    const { counted_decisions: _dropped, ...withoutDecisions } = fullReport;
+    const { counted_decisions: legacyDecisions, ...withoutDecisions } = fullReport;
+    const legacyF1Key = Object.keys(legacyDecisions ?? {}).find(k => k.startsWith('f1_') && k !== 'f1_reranker_ablation')!;
+    expect(legacyF1Key).toBeDefined();
+    const legacyToken = legacyF1Key.split('_')[1]!.toLowerCase();
     const partialReport = {
       ...withoutDecisions,
       mode: 'full' as const,
@@ -1365,48 +1377,57 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(md).not.toContain('Full paired confirmation run.');
     expect(md).not.toContain('E1 (`search.subquery_fusion=max_rrf`)');
     expect(md).not.toContain('F1 (Cross-encoder reranker ablation');
-    expect(md).not.toMatch(/everos/i);
+    expect(md.toLowerCase()).not.toContain(legacyToken);
   });
 
-  test('R80 truthfulness: Arm 3 label, v2 schemas, fresh decisions, and legacy v1 re-render frame F1 as cross-encoder reranker ablation with zero EverOS wording', () => {
-    expect(MAX_RRF_AB_REPORT_SCHEMA).toBe('max-rrf-ab-report/v2');
-    expect(MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA).toBe('gbrain-ossgb-1206-max-rrf-counted/v2');
-    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).toContain('cross-encoder reranker ablation');
-    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).not.toMatch(/everos/i);
-
+  test('R80 truthfulness: Arm 3 label, v2 schemas, fresh decisions, and legacy v1 re-render frame F1 as cross-encoder reranker ablation with zero legacy third-party wording', () => {
     const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
     const frozenReport: MaxRrfAbReportV1 = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
     expect(frozenReport.schema_version).toBe('max-rrf-ab-report/v1');
-    // Typed v1 report with legacy f1_everos_anti_reranker passes to renderSummaryMarkdown with zero casts
+    const legacyF1Key = Object.keys(frozenReport.counted_decisions!).find(
+      (k): k is `f1_${string}` => k.startsWith('f1_') && k !== 'f1_reranker_ablation',
+    )!;
+    expect(legacyF1Key).toBeDefined();
+    const legacyToken = legacyF1Key.split('_')[1]!.toLowerCase();
+    expect(legacyToken.length).toBeGreaterThan(0);
+
+    expect(MAX_RRF_AB_REPORT_SCHEMA).toBe('max-rrf-ab-report/v2');
+    expect(MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA).toBe('gbrain-ossgb-1206-max-rrf-counted/v2');
+    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).toContain('cross-encoder reranker ablation');
+    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label.toLowerCase()).not.toContain(legacyToken);
+
+    // Typed v1 report with legacy f1_* key passes to renderSummaryMarkdown with zero casts
+    const legacyDecisions: NonNullable<MaxRrfAbReportV1['counted_decisions']> = {
+      e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
+    };
+    legacyDecisions[legacyF1Key] = frozenReport.counted_decisions![legacyF1Key];
     const typedLegacy: MaxRrfAbReport = {
       ...frozenReport,
       schema_version: 'max-rrf-ab-report/v1',
-      counted_decisions: {
-        e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
-        f1_everos_anti_reranker: frozenReport.counted_decisions!.f1_everos_anti_reranker,
-      },
+      counted_decisions: legacyDecisions,
     };
-    // Re-rendering the frozen v1 report recomputes clean F1 wording from contrasts without echoing legacy EverOS text
+    // Re-rendering the frozen v1 report recomputes clean F1 wording from contrasts without echoing legacy text
     const legacyMd = renderSummaryMarkdown(typedLegacy, 'legacy123');
     expect(legacyMd).toContain('F1 (Cross-encoder reranker ablation');
-    expect(legacyMd).not.toMatch(/everos/i);
+    expect(legacyMd.toLowerCase()).not.toContain(legacyToken);
     expect(legacyMd).not.toMatch(/anti-reranker/i);
 
     // Legacy v1 drift guard fails closed if a stored legacy F1 recommendation disagrees with the recomputed recommendation
+    const driftedDecisions: NonNullable<MaxRrfAbReportV1['counted_decisions']> = {
+      e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
+    };
+    driftedDecisions[legacyF1Key] = {
+      ...frozenReport.counted_decisions![legacyF1Key]!,
+      recommendation: 'DROP_DEFAULT_OFF',
+    };
     const driftedLegacy: MaxRrfAbReportV1 = {
       ...frozenReport,
       schema_version: 'max-rrf-ab-report/v1',
-      counted_decisions: {
-        e1_subquery_fusion_max_rrf: frozenReport.counted_decisions!.e1_subquery_fusion_max_rrf,
-        f1_everos_anti_reranker: {
-          ...frozenReport.counted_decisions!.f1_everos_anti_reranker!,
-          recommendation: 'DROP_DEFAULT_OFF',
-        },
-      },
+      counted_decisions: driftedDecisions,
     };
     expect(() => renderSummaryMarkdown(driftedLegacy, 'drifted123')).toThrow(/Legacy F1 recommendation drift/);
 
-    // Freshly recomputed counted decisions and summary contain zero EverOS wording
+    // Freshly recomputed counted decisions and summary contain zero legacy third-party wording
     const freshDecisions = computeCountedDecisions({
       contrasts_by_corpus: frozenReport.contrasts_by_corpus,
       contrasts_overall: frozenReport.contrasts_overall,
@@ -1419,7 +1440,7 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     const freshMd = renderSummaryMarkdown(freshReport, 'fresh123');
     expect(freshMd).toContain('F1 (Cross-encoder reranker ablation');
     expect(freshMd).toContain('LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)');
-    expect(freshMd).not.toMatch(/everos/i);
+    expect(freshMd.toLowerCase()).not.toContain(legacyToken);
     expect(freshMd).not.toMatch(/anti-reranker/i);
   });
 

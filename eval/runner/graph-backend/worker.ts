@@ -6,7 +6,7 @@
  *   A   gbrain old CTE walks (GB_ENGINE_DIR = worktree at b1fdcb843), Postgres
  *   B   gbrain breadth-first walks (GB_ENGINE_DIR = worktree at fc1121cae58), Postgres
  *   BL  B on PGLite (--db pglite:<dir>)
- *   C   HydraDB adapter, hydrating from Postgres through B's engine
+ *   C   ext-graph-db adapter, hydrating from Postgres through B's engine
  *
  * Usage: bun worker.ts --arm B --tier team --pass warm --plan plan.json --out rows.ndjson
  *          [--db <url>] [--starts N] [--concurrency 1] [--strategy layer|perdepth|traverseGraph=perdepth,traversePaths=layer] [--calls calibration]

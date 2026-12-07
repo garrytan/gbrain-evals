@@ -109,7 +109,7 @@ published result and are not the preregistered (Holm, clustered) analysis. Scrip
 | The comparator | no | yes (Postgres+pgvector) | `ext-memory-bank` | LME-S 91.4% / 89.0% / 94.6% vendor; AMB rows (MPW doc: comparator BEAM rag 86.2/80.1/79.1 at 100k/500k/1M, historical only) |
 | [ext-temporal-graph] 0.30.2 (not [ext-temporal-graph hosted service]) | no | yes (Neo4j 5.26) | `ext-temporal-graph` | [ext-temporal-graph hosted service] 90.2% (gpt-5.4 reader+judge), 71.2% older paper |
 | [ext-graph-pipeline] 1.6.2 | no | yes | `ext-graph-pipeline` | none on main |
-| [ext-markdown-kb] 0.23.2 (AGPL) | no | yes | `ext-markdown-kb` | none |
+| [ext-markdown-kb] 0.23.2 (copyleft, run unmodified, no vendor code copied) | no | yes | `ext-markdown-kb` | none |
 | [ext-agent-runtime] 0.34.4 | no | agent-only (no passive memory API) | `ext-agent-runtime` | none |
 | [ext-verbatim-session] 3.10.0 (raw vector; LoCoMo hybrid, LLM rerank off) | no | no (#89); install bundle on q1 | `ext-verbatim-session` | [ext-verbatim-session] any-hit 96.6-100%, our strict recount 85.7-90.0% |
 | Mastra OM, Supermemory, ByteRover, [ext-temporal-graph hosted service] platform, MemCog, Lethe, agentmemory, ContextFit | no | no | no | quoted only (LME-S QA or R@5) |
