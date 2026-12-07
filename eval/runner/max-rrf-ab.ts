@@ -174,7 +174,7 @@ export interface ArmSpec {
 export const ARM_SPECS: Readonly<Record<ExecutionArmId, ArmSpec>> = Object.freeze({
   arm1_shipped_baseline: Object.freeze({
     id: 'arm1_shipped_baseline',
-    label: 'Arm 1: Shipped baseline (no expansion, legacy_sum, rerank-3-lite ON)',
+    label: 'Arm 1: Controlled no-expansion baseline (legacy_sum, rerank-3-lite ON; limit=30, top_n_in=30, tokenBudget=0)',
     expansion: false,
     subquery_fusion: 'legacy_sum',
     rerank: true,
@@ -220,7 +220,7 @@ export const ARM_SPECS: Readonly<Record<ExecutionArmId, ArmSpec>> = Object.freez
 });
 
 export const CONTRAST_DEFINITIONS = [
-  { id: 'arm2_vs_arm1', a: 'arm1_shipped_baseline' as const, b: 'arm2_max_rrf_rerank' as const, label: 'Arm 2 (MAX-RRF+rerank) vs Arm 1 (shipped baseline)', primary: true },
+  { id: 'arm2_vs_arm1', a: 'arm1_shipped_baseline' as const, b: 'arm2_max_rrf_rerank' as const, label: 'Arm 2 (MAX-RRF+rerank) vs Arm 1 (controlled baseline)', primary: true },
   { id: 'arm2_vs_arm4', a: 'arm4_legacy_sum_rerank' as const, b: 'arm2_max_rrf_rerank' as const, label: 'Arm 2 (MAX-RRF+rerank) vs Arm 4 (legacy_sum+rerank)', primary: true },
   { id: 'arm3_vs_arm2', a: 'arm2_max_rrf_rerank' as const, b: 'arm3_max_rrf_no_rerank' as const, label: 'Arm 3 (MAX-RRF, rerank OFF) vs Arm 2 (MAX-RRF, rerank ON)', primary: true },
   { id: 'arm3_vs_arm1', a: 'arm1_shipped_baseline' as const, b: 'arm3_max_rrf_no_rerank' as const, label: 'Arm 3 (MAX-RRF, rerank OFF) vs Arm 1 (shipped baseline)', primary: false },
@@ -484,7 +484,7 @@ export function loadBitterLessonBundle(opts: LoadBlmOptions): CorpusBundle {
         question_id: q.question_id,
         corpus: 'bitter-lesson',
         stratum: `blm:${q.stratum}`,
-        cluster_id: opts.worldCount > 1 ? `blm:${worldId}` : `blm:${worldId}:${q.primary_entity || q.question_id}`,
+        cluster_id: `blm:${worldId}`,
         question: q.prompt,
         gold_session_ids: uniqueInOrder(q.gold_sessions.map(s => s.toLowerCase())),
         is_abstention: false,
@@ -984,13 +984,12 @@ export function assertRerankContract(
     }
     if (results.length > 0) {
       const expectedHead = Math.min(results.length, rerankerTopNIn);
-      const minRequiredScored = Math.max(1, Math.ceil(expectedHead * 0.8));
-      if (scoredCount < minRequiredScored) {
+      if (scoredCount < expectedHead) {
         throw new RerankerFailOpenAbortError(
           armId,
           questionId,
           scoredCount === 0 ? 'missing_rerank_score' : 'partial_rerank_coverage',
-          `expected at least ${minRequiredScored}/${expectedHead} results with finite rerank_score, got ${scoredCount}`,
+          `expected all ${expectedHead}/${expectedHead} head results to carry finite rerank_score, got ${scoredCount}`,
         );
       }
     }
@@ -1236,6 +1235,9 @@ export async function generateLiveFrozenExpansions(
   }
   const baseUrl = (process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
   const parsedUrl = new URL(baseUrl);
+  if (parsedUrl.protocol !== 'https:') {
+    throw new PaidArmRefusal(`refusing expansion call over non-HTTPS protocol ${parsedUrl.protocol}`);
+  }
   if (paidProvider(parsedUrl.hostname) !== 'gemini') {
     throw new PaidArmRefusal(`refusing expansion call to unmetered host ${parsedUrl.hostname}`);
   }
@@ -1254,9 +1256,35 @@ export async function generateLiveFrozenExpansions(
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
 
+  class NonRetryableExpansionHttpError extends Error {}
+
+  const abortController = new AbortController();
+  let firstError: unknown = null;
+  const failPool = (err: unknown) => {
+    if (firstError === null) firstError = err;
+    if (!abortController.signal.aborted) abortController.abort();
+  };
+
+  const abortableSleep = (ms: number): Promise<void> =>
+    new Promise(resolveSleep => {
+      if (abortController.signal.aborted) {
+        resolveSleep();
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolveSleep();
+      };
+      const timer = setTimeout(() => {
+        abortController.signal.removeEventListener('abort', onAbort);
+        resolveSleep();
+      }, ms);
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
   let cursor = 0;
   const worker = async () => {
-    while (cursor < questions.length) {
+    while (!abortController.signal.aborted && cursor < questions.length) {
       const idx = cursor++;
       const q = questions[idx]!;
       const prompt = buildExpansionPrompt(q.question);
@@ -1264,10 +1292,15 @@ export async function generateLiveFrozenExpansions(
       let variants: string[] | null = null;
 
       for (let attempt = 0; attempt <= retries; attempt++) {
+        if (abortController.signal.aborted) return;
         if (attempt > 0) {
-          await new Promise(r => setTimeout(r, Math.min(10_000, 1000 * Math.pow(2, attempt - 1))));
+          await abortableSleep(Math.min(10_000, 1000 * Math.pow(2, attempt - 1)));
+          if (abortController.signal.aborted) return;
         }
         try {
+          if (!paidRequestGuardActive()) {
+            throw new PaidArmRefusal('paid request guard uninstalled before outbound Gemini expansion call');
+          }
           const resp = await globalThis.fetch(url, {
             method: 'POST',
             headers: {
@@ -1281,7 +1314,7 @@ export async function generateLiveFrozenExpansions(
               reasoning_effort: 'low',
               temperature: 0,
             }),
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(timeoutMs)]),
           });
           const rawBody = await resp.text();
           if (!resp.ok) {
@@ -1290,7 +1323,7 @@ export async function generateLiveFrozenExpansions(
               lastErr = new Error(errMsg);
               continue;
             }
-            throw new Error(errMsg);
+            throw new NonRetryableExpansionHttpError(errMsg);
           }
           const json = JSON.parse(rawBody) as {
             choices?: Array<{ message?: { content?: string } }>;
@@ -1307,18 +1340,29 @@ export async function generateLiveFrozenExpansions(
           variants = parsed;
           break;
         } catch (err) {
-          if (err instanceof BudgetExceededError || err instanceof PaidArmRefusal || err instanceof WindowRefusal) {
-            throw err;
+          if (abortController.signal.aborted) return;
+          if (
+            err instanceof BudgetExceededError
+            || err instanceof PaidArmRefusal
+            || err instanceof WindowRefusal
+            || err instanceof NonRetryableExpansionHttpError
+          ) {
+            failPool(err);
+            return;
           }
           lastErr = err instanceof Error ? err : new Error(String(err));
         }
       }
 
+      if (abortController.signal.aborted) return;
       if (!variants || variants.length === 0) {
-        throw new ExpansionParityAbortError(
-          'expansion_generation_failed',
-          `failed to generate frozen expansion variants for ${q.question_id}: ${sanitizeErrorMessage(lastErr?.message ?? 'unknown')}`,
+        failPool(
+          new ExpansionParityAbortError(
+            'expansion_generation_failed',
+            `failed to generate frozen expansion variants for ${q.question_id}: ${sanitizeErrorMessage(lastErr?.message ?? 'unknown')}`,
+          ),
         );
+        return;
       }
 
       entries[q.question_id] = {
@@ -1336,7 +1380,10 @@ export async function generateLiveFrozenExpansions(
     }
   };
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  const settled = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
+  if (firstError !== null) throw firstError;
+  const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (rejected) throw rejected.reason;
 
   const sortedEntries: Record<string, FrozenExpansionEntry> = {};
   for (const id of Object.keys(entries).sort()) sortedEntries[id] = entries[id]!;
@@ -1352,10 +1399,17 @@ export async function generateLiveFrozenExpansions(
   return { file, inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
 }
 
-export function loadFrozenExpansionsFile(path: string, questions: readonly CorpusQuestion[]): FrozenExpansionsFile {
+export function loadFrozenExpansionsFile(
+  path: string,
+  questions: readonly CorpusQuestion[],
+  opts: { allowSynthetic?: boolean } = {},
+): FrozenExpansionsFile {
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as FrozenExpansionsFile;
   if (parsed.schema_version !== FROZEN_EXPANSIONS_SCHEMA) {
     throw new ExpansionParityAbortError('invalid_expansions_schema', `unexpected schema ${String(parsed.schema_version)}`);
+  }
+  if (!opts.allowSynthetic) {
+    assertExpansionModelAllowed(String(parsed.model ?? ''));
   }
   const recomputed = sha256Json(parsed.entries);
   if (recomputed !== parsed.expansions_sha256) {
@@ -1369,14 +1423,21 @@ export function loadFrozenExpansionsFile(path: string, questions: readonly Corpu
     if (!entry) {
       throw new ExpansionParityAbortError('missing_frozen_expansion', `missing frozen expansion for ${q.question_id}`);
     }
+    if (!opts.allowSynthetic && entry.model) {
+      assertExpansionModelAllowed(String(entry.model));
+    }
     if (entry.question !== q.question) {
       throw new ExpansionParityAbortError(
         'frozen_expansion_question_mismatch',
         `question text changed for ${q.question_id}`,
       );
     }
-    if (!Array.isArray(entry.variants) || entry.variants.length === 0) {
-      throw new ExpansionParityAbortError('empty_frozen_expansion', `zero variants for ${q.question_id}`);
+    if (
+      !Array.isArray(entry.variants)
+      || entry.variants.length === 0
+      || !entry.variants.every(v => typeof v === 'string' && v.trim().length > 0)
+    ) {
+      throw new ExpansionParityAbortError('empty_frozen_expansion', `invalid or empty variants for ${q.question_id}`);
     }
   }
   return parsed;
@@ -2266,9 +2327,13 @@ export interface MaxRrfAbReport {
     frozen_expansion_parity_verified: boolean;
     aa_noise_floor_zero: boolean;
     r139_activation_passed: boolean;
+    r139_treatment_activation_above_aa: boolean;
     r139_baseline_ceiling_overall_under_75: boolean;
+    r139_all_corpora_under_75: boolean;
+    r139_any_corpus_under_75: boolean;
     r139_baseline_ceiling_by_corpus: Record<string, { recall_all_at_5: number; recall_all_at_10: number; ndcg_at_10: number; mrr: number; under_75_recall_all_at_5: boolean }>;
-    stage0_verdict: 'GO_FULL_CONFIRMATION' | 'GO_WITH_HEADROOM_NOTE' | 'HOLD_INTEGRITY_FAIL';
+    stage0_verdict: 'GO_FULL_CONFIRMATION' | 'GO_WITH_HEADROOM_NOTE' | 'HOLD_ACTIVATION_FAIL' | 'HOLD_INTEGRITY_FAIL';
+    headroom_note: string | null;
     failed_integrity_gates: string[];
   };
   arm_summaries_overall: Record<ExecutionArmId, ArmMetricSummary>;
@@ -2308,45 +2373,80 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
   const act = report.invariants.activation;
   const code = (s: string) => '`' + s + '`';
 
+  const titleSuffix =
+    report.mode === 'stage0-smoke'
+      ? 'Uncounted Stage-0 Smoke Calibration (ossgb-1206 #4)'
+      : report.mode === 'keyless'
+        ? 'Keyless Synthetic CI Gate Run (ossgb-1206 #4)'
+        : 'Full Paired Confirmation Run (ossgb-1206 #4)';
+  const bannerLine =
+    report.mode === 'stage0-smoke'
+      ? '> **Uncounted Stage-0 smoke / pilot calibration (R112 / R139).** This run verifies fail-closed reranker integrity, `knobsHash` cache isolation, frozen query-expansion replay parity, A/A noise floor, treatment activation, and per-corpus baseline headroom ahead of full confirmation (121 `multi-session` + 127 `temporal-reasoning` + 24 Bitter Lesson worlds). It is not a published headline product claim (`publishable: false`).'
+      : report.mode === 'keyless'
+        ? '> **Keyless synthetic CI plumbing run (R152).** Synthetic hash embeddings and a lexical reranker prove harness invariants, fail-closed aborts, and exact A/A determinism only; this is not live retrieval evidence (`publishable: false`).'
+        : '> **Full paired confirmation run.** Deterministic retrieval evaluation across all four paired arms using frozen query expansions.';
+  const integrityAllPass = report.gates.failed_integrity_gates.length === 0;
+  const rerankScopeLabel = report.mode === 'keyless' ? 'synthetic reranker-ON arms' : 'live reranker-ON arms';
+  const integrityHeadline = integrityAllPass
+    ? `We verified all fail-closed integrity gates cleanly on pinned gbrain ${code(report.gbrain_version)}.`
+    : `Integrity gate failure on pinned gbrain ${code(report.gbrain_version)}: failed ${report.gates.failed_integrity_gates.join(', ')}.`;
+  const c3v2Holm = c3v2.recall_all_at_5.mcnemar_p_holm !== undefined
+    ? `, Holm p=${c3v2.recall_all_at_5.mcnemar_p_holm.toFixed(4)}`
+    : '';
+  const aaTop10Jitter = round6(1 - aa.exact_top10_match_rate);
+  const perCorpusCeilingSummary = Object.entries(report.gates.r139_baseline_ceiling_by_corpus)
+    .map(([k, v]) => `${k}=${fmtPct(v.recall_all_at_5)} (${v.under_75_recall_all_at_5 ? '<75%' : 'near ceiling'})`)
+    .join(', ');
+  const summarySectionHeading =
+    report.mode === 'stage0-smoke'
+      ? '## Overall 4-Arm Retrieval Summary (Uncounted Stage-0 Smoke)'
+      : report.mode === 'keyless'
+        ? '## Overall 4-Arm Retrieval Summary (Keyless Synthetic CI)'
+        : '## Overall 4-Arm Retrieval Summary';
+
   const lines: string[] = [
-    '# Per-Sub-Query MAX-RRF + Reranker 4-Arm Paired A/B Gate — Uncounted Stage-0 Smoke Calibration (ossgb-1206 #4)',
+    `# Per-Sub-Query MAX-RRF + Reranker 4-Arm Paired A/B Gate — ${titleSuffix}`,
     '',
-    '> **Uncounted Stage-0 smoke / pilot calibration (R112 / R139).** This run verifies fail-closed reranker integrity, `knobsHash` cache isolation, frozen query-expansion replay parity, A/A noise floor, activation, and baseline headroom ahead of full confirmation (121 `multi-session` + 127 `temporal-reasoning` + 24 Bitter Lesson worlds). It is not a published headline product claim (`publishable: false`).',
+    bannerLine,
     '',
     '## Takeaways',
     '',
-    `- **We verified all fail-closed integrity gates cleanly on pinned gbrain ${code(report.gbrain_version)}.** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults (silent reranker error, empty 200 passthrough, ${code('legacy_sum')}/${code('max_rrf')} cache-key collision, and expansion drift), live reranker-ON arms completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, and the R152 A/A replicate measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 order match). Stage-0 gate verdict: **${code(report.gates.stage0_verdict)}**.`,
-    `- **Early uncounted diagnostic signal (${report.counts.total_scored_questions} scored questions across ${report.corpora_included.join(' + ')}):** Arm 2 (${code('max_rrf + rerank-3-lite')}) vs Arm 1 (shipped baseline) moved ${code('recall_all@5')} by **${fmtPp(c2v1.recall_all_at_5.delta)}** (McNemar ${c2v1.recall_all_at_5.mcnemar.wins}W/${c2v1.recall_all_at_5.mcnemar.losses}L, p=${c2v1.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}) and ${code('nDCG@10')} by **${fmtSignedDec3(c2v1.ndcg_at_10.delta)}**; Arm 2 vs Arm 4 (${code('legacy_sum + rerank-3-lite')}) moved ${code('recall_all@5')} by **${fmtPp(c2v4.recall_all_at_5.delta)}** (${c2v4.recall_all_at_5.mcnemar.wins}W/${c2v4.recall_all_at_5.mcnemar.losses}L, p=${c2v4.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}).`,
-    `- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code('voyage:rerank-3-lite')} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (McNemar ${c3v2.recall_all_at_5.mcnemar.wins}W/${c3v2.recall_all_at_5.mcnemar.losses}L, p=${c3v2.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}** — full Phase 2 confirmation will decide default settings on the complete corpus.`,
+    `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults (silent reranker error, empty 200 passthrough, ${code('legacy_sum')}/${code('max_rrf')} cache-key collision, and expansion drift), ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, and the R152 A/A replicate measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 order match). Gate verdict: **${code(report.gates.stage0_verdict)}**${report.gates.headroom_note ? ` — ${report.gates.headroom_note}` : ''}.`,
+    `- **${report.mode === 'keyless' ? 'Synthetic plumbing check' : 'Early uncounted diagnostic signal'} (${report.counts.total_scored_questions} scored questions across ${report.corpora_included.join(' + ')}):** Arm 2 (${code('max_rrf + rerank-3-lite')}) vs Arm 1 (controlled no-expansion baseline) moved ${code('recall_all@5')} by **${fmtPp(c2v1.recall_all_at_5.delta)}** (McNemar ${c2v1.recall_all_at_5.mcnemar.wins}W/${c2v1.recall_all_at_5.mcnemar.losses}L, p=${c2v1.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}) and ${code('nDCG@10')} by **${fmtSignedDec3(c2v1.ndcg_at_10.delta)}**; Arm 2 vs Arm 4 (${code('legacy_sum + rerank-3-lite')}) moved ${code('recall_all@5')} by **${fmtPp(c2v4.recall_all_at_5.delta)}** (${c2v4.recall_all_at_5.mcnemar.wins}W/${c2v4.recall_all_at_5.mcnemar.losses}L, p=${c2v4.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}).`,
+    `- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code(report.models.reranker)} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (McNemar ${c3v2.recall_all_at_5.mcnemar.wins}W/${c3v2.recall_all_at_5.mcnemar.losses}L, raw p=${c3v2.recall_all_at_5.mcnemar.p_two_sided.toFixed(4)}${c3v2Holm}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}** — full Phase 2 confirmation will decide default settings on the complete corpus.`,
     '',
     '## Configuration & Provenance',
     '',
     `- **Mode:** ${code(report.mode)} (${code(`uncounted_stage0_smoke: ${report.uncounted_stage0_smoke}`)}, ${code(`publishable: ${report.publishable}`)})`,
     `- **gbrain build pinned:** ${code(report.gbrain_version)} (${code(report.gbrain_pin)})`,
+    `- **Controlled retrieval pool (all 4 arms):** ${code('limit=30')}, ${code('reranker.top_n_in=30')}, ${code('reranker.timeout_ms=15000')}, ${code('tokenBudget=0')} (Arm 1 isolates expansion/fusion/rerank against this shared controlled pool rather than default balanced ${code('limit=25, top_n_in=25, timeout_ms=5000, tokenBudget=12000')})`,
     `- **Embedder / Reranker / Frozen Expansion Generator:** ${code(`${report.models.embedding}@${report.models.embedding_dimensions}`)} / ${code(report.models.reranker)} / ${code(report.models.expansion_frozen)} (zero LLM readers, zero LLM judges, zero Particle calls)`,
     `- **Frozen Expansions SHA-256:** ${code(report.invariants.frozen_expansion_parity.expansions_sha256)} (mean ${report.invariants.frozen_expansion_parity.mean_variants_per_question.toFixed(2)} variants/question replayed identically across Arms 2-4)`,
     `- **Report SHA-256:** ${code(reportSha256)}`,
-    `- **Scored questions:** ${report.counts.total_scored_questions} (${Object.entries(report.counts.by_corpus).map(([k, v]) => `${k}=${v}`).join(', ')}; ${report.counts.excluded_abstentions} abstentions excluded from recall denominators)`,
+    `- **Scored questions:** ${report.counts.total_scored_questions} (${Object.entries(report.counts.by_corpus).map(([k, v]) => `${k}=${v}`).join(', ')}; ${report.counts.excluded_abstentions} abstentions excluded from recall denominators; ${a1.n_feasible_at_5}/${a1.n_scored} feasible for ${code('recall_all@5')} with ${code('|gold|<=5')})`,
     '',
     '## Stage-0 Gate Scorecard (R139 / R152)',
     '',
     '| Gate | Requirement | Measured | Status |',
     '|---|---|---|---|',
     `| R152 keyless ${code('selftest')} | 4/4 planted integrity faults caught fail-closed | ${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total} caught | ${report.gates.r152_selftest_passed ? 'PASS' : 'FAIL'} |`,
-    `| Fail-closed reranker integrity | 0 silent reranker fallbacks in Arms 1, 2, 4, A/A | ${report.invariants.reranker_fallbacks_observed} fallbacks (${report.invariants.reranker_calls_succeeded} calls verified) | ${report.gates.zero_silent_reranker_fallbacks ? 'PASS' : 'FAIL'} |`,
+    `| Fail-closed reranker integrity | 0 silent reranker fallbacks in Arms 1, 2, 4, A/A (100% head scored) | ${report.invariants.reranker_fallbacks_observed} fallbacks (${report.invariants.reranker_calls_succeeded} calls verified) | ${report.gates.zero_silent_reranker_fallbacks ? 'PASS' : 'FAIL'} |`,
     `| ${code('knobsHash')} / cache isolation | 4 pairwise-distinct hashes (${code('max_rrf')} != ${code('legacy_sum')}) | ${report.invariants.knobs_hash_isolation.unique_primary_arm_hashes}/4 unique; isolated engine/arm | ${report.gates.knobs_hash_isolation_verified ? 'PASS' : 'FAIL'} |`,
     `| Frozen expansion parity | Identical replayed variants across Arms 2-4; 0 in Arm 1 | ${report.invariants.frozen_expansion_parity.questions_verified}/${report.counts.total_scored_questions} verified | ${report.gates.frozen_expansion_parity_verified ? 'PASS' : 'FAIL'} |`,
     `| R152 A/A determinism / noise floor | Arm 1 vs Arm 1 replicate delta measured | recall@5 ${fmtPp(aa.abs_delta_recall_all_at_5)}, nDCG@10 ${fmtDec3(aa.abs_delta_ndcg_at_10)}, top-10 exact ${fmtPct(aa.exact_top10_match_rate)} | ${report.gates.aa_noise_floor_zero ? 'PASS (0.000)' : 'MEASURED'} |`,
-    `| R139 arm activation | >= 50.0% top-10 ranking divergence across arms | top-10 ${fmtPct(act.any_top10_rank_divergence_rate)}, top-5 ${fmtPct(act.any_top5_rank_divergence_rate)}, binary@5 ${fmtPct(act.binary_recall_all_5_divergence_rate)} | ${report.gates.r139_activation_passed ? 'PASS' : 'NOTE'} |`,
-    `| R139 baseline ceiling (Arm 1) | < 75.0% baseline headroom check | overall recall@5 ${fmtPct(a1.recall_all_at_5)}, recall@10 ${fmtPct(a1.recall_all_at_10)}, nDCG@10 ${fmtDec3(a1.ndcg_at_10)}, MRR ${fmtDec3(a1.mrr)} | ${report.gates.r139_baseline_ceiling_overall_under_75 ? 'PASS (<75%)' : 'HEADROOM NOTE'} |`,
+    `| R139 treatment activation | arm2 vs arm1 and arm2 vs arm4 top-10 divergence >= 50.0% and > A/A jitter (${fmtPct(aaTop10Jitter)}) | arm2 vs arm1 ${fmtPct(act.pairwise_top10_divergence.arm2_vs_arm1)}, arm2 vs arm4 ${fmtPct(act.pairwise_top10_divergence.arm2_vs_arm4)}, binary@5 ${fmtPct(act.binary_recall_all_5_divergence_rate)} | ${report.gates.r139_activation_passed ? 'PASS' : 'FAIL'} |`,
+    `| R139 baseline ceiling (Arm 1) | Per-corpus and pooled < 75.0% headroom check | pooled ${fmtPct(a1.recall_all_at_5)} (feasible ${a1.recall_all_at_5_feasible !== null ? fmtPct(a1.recall_all_at_5_feasible) : 'n/a'}); ${perCorpusCeilingSummary} | ${report.gates.r139_all_corpora_under_75 ? 'PASS (<75%)' : 'HEADROOM NOTE'} |`,
     '',
-    '## Overall 4-Arm Retrieval Summary (Uncounted Stage-0 Smoke)',
+    summarySectionHeading,
     '',
-    '| Arm | Expansion | Fusion | Reranker | recall_all@5 | recall_all@10 | nDCG@10 | MRR@10 | p50 ms |',
+    `> *Latency note:* ${code('p50 ms (diag)')} reflects fixed sequential arm execution over a shared SQLite query-embedding cache (Arms 1-2 pay cold query embeddings while Arms 3-4 and A/A mostly hit cache) and excludes frozen expansion LLM time; it is diagnostic only, not a controlled arm latency benchmark.`,
+    '',
+    '| Arm | Expansion | Fusion | Reranker | recall_all@5 (feasible) | recall_all@10 | nDCG@10 | MRR@10 | p50 ms (diag) |',
     '|---|---|---|---|---:|---:|---:|---:|---:|',
     ...[a1, a2, a3, a4, report.arm_summaries_overall.arm1_aa_replicate].map(s => {
       const sp = ARM_SPECS[s.arm];
-      return `| ${code(s.arm)} | ${sp.expansion ? 'frozen' : 'off'} | ${code(sp.subquery_fusion)} | ${sp.rerank ? 'ON' : 'OFF'} | ${fmtPct(s.recall_all_at_5)} | ${fmtPct(s.recall_all_at_10)} | ${fmtDec3(s.ndcg_at_10)} | ${fmtDec3(s.mrr)} | ${s.p50_latency_ms.toFixed(0)} |`;
+      const feas5 = s.recall_all_at_5_feasible !== null ? ` (${fmtPct(s.recall_all_at_5_feasible)})` : '';
+      return `| ${code(s.arm)} | ${sp.expansion ? 'frozen' : 'off'} | ${code(sp.subquery_fusion)} | ${sp.rerank ? 'ON' : 'OFF'} | ${fmtPct(s.recall_all_at_5)}${feas5} | ${fmtPct(s.recall_all_at_10)} | ${fmtDec3(s.ndcg_at_10)} | ${fmtDec3(s.mrr)} | ${s.p50_latency_ms.toFixed(0)} |`;
     }),
     '',
     '## Per-Corpus & Per-Stratum Breakdown (Arm 1 / Arm 2 / Arm 3 / Arm 4 recall_all@5 & nDCG@10)',
@@ -2423,14 +2523,26 @@ export interface Stage0HandoffPayload {
 // ─── Output Dir Lock & Guard Against Keyless Overwriting Paid Dir ────
 
 function isExistingPaidOutputDir(dir: string): boolean {
-  const receiptPath = join(dir, 'receipt.json');
-  if (!existsSync(receiptPath)) return false;
-  try {
-    const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as { resolved_config?: { mode?: string } };
-    return parsed.resolved_config?.mode === 'stage0-smoke' || parsed.resolved_config?.mode === 'full';
-  } catch {
-    return false;
+  const paidEvidenceFiles = ['receipt.json', 'receipt-public.json', 'report.json', 'stage0-handoff.json'];
+  for (const name of paidEvidenceFiles) {
+    const p = join(dir, name);
+    if (!existsSync(p)) continue;
+    if (name === 'stage0-handoff.json') return true;
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
+        mode?: string;
+        uncounted_stage0_smoke?: boolean;
+        resolved_config?: { mode?: string };
+      };
+      const mode = parsed.resolved_config?.mode ?? parsed.mode;
+      if (mode === 'stage0-smoke' || mode === 'full' || parsed.uncounted_stage0_smoke === true) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
   }
+  return false;
 }
 
 function acquireOutputLock(dir: string, meta: Record<string, unknown>): string {
@@ -2481,17 +2593,30 @@ function readFlag(argv: readonly string[], name: string): string | null {
   return null;
 }
 
+function parseBoundedInt(raw: string, flagName: string, min: number, max: number): number {
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new Error(`invalid ${flagName} "${raw}": expected an integer between ${min} and ${max}`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`invalid ${flagName} "${raw}": expected an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
 export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   const selftestOnly = argv.includes('--selftest');
   const keylessFlag = argv.includes('--keyless');
   const modeArg = readFlag(argv, '--mode');
+  if (modeArg !== null && modeArg !== 'keyless' && modeArg !== 'stage0-smoke' && modeArg !== 'full') {
+    throw new Error(`unknown --mode "${modeArg}". Allowed: keyless, stage0-smoke, full`);
+  }
+  if (keylessFlag && modeArg !== null && modeArg !== 'keyless') {
+    throw new Error(`conflicting flags: --keyless cannot be combined with --mode ${modeArg}`);
+  }
   const mode: MaxRrfAbCliOptions['mode'] = keylessFlag
     ? 'keyless'
-    : modeArg === 'stage0-smoke'
-      ? 'stage0-smoke'
-      : modeArg === 'full'
-        ? 'full'
-        : 'keyless';
+    : modeArg ?? 'keyless';
 
   const simRaw = readFlag(argv, '--simulate-fault');
   const simulateFault = simRaw ? (simRaw as SelftestFaultId) : undefined;
@@ -2508,21 +2633,27 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   const lmePerStratum = lmePerStratumRaw === 'all'
     ? null
     : lmePerStratumRaw !== null
-      ? Number(lmePerStratumRaw)
+      ? parseBoundedInt(lmePerStratumRaw, '--lme-per-stratum', 1, 10_000)
       : mode === 'stage0-smoke'
         ? DEFAULT_LME_PER_STRATUM_STAGE0
         : null;
   const blmWorldsRaw = readFlag(argv, '--blm-worlds');
   const blmWorlds = blmWorldsRaw !== null
-    ? Number(blmWorldsRaw)
+    ? parseBoundedInt(blmWorldsRaw, '--blm-worlds', 0, 100)
     : mode === 'stage0-smoke'
       ? DEFAULT_BLM_WORLDS_STAGE0
       : mode === 'full'
         ? 24
         : 0;
-  const blmSplit = (readFlag(argv, '--blm-split') ?? 'dev') === 'sealed' ? 'sealed' : 'dev';
-  const seed = Number(readFlag(argv, '--seed') ?? DEFAULT_SEED);
-  const fetchLimit = Number(readFlag(argv, '--fetch-limit') ?? DEFAULT_FETCH_LIMIT);
+  const blmSplitRaw = readFlag(argv, '--blm-split') ?? 'dev';
+  if (blmSplitRaw !== 'dev' && blmSplitRaw !== 'sealed') {
+    throw new Error(`unknown --blm-split "${blmSplitRaw}". Allowed: dev, sealed`);
+  }
+  const blmSplit: 'dev' | 'sealed' = blmSplitRaw;
+  const seedRaw = readFlag(argv, '--seed');
+  const seed = seedRaw !== null ? parseBoundedInt(seedRaw, '--seed', 0, 2_147_483_647) : DEFAULT_SEED;
+  const fetchLimitRaw = readFlag(argv, '--fetch-limit');
+  const fetchLimit = fetchLimitRaw !== null ? parseBoundedInt(fetchLimitRaw, '--fetch-limit', 1, 200) : DEFAULT_FETCH_LIMIT;
   const expansionsPath = readFlag(argv, '--expansions');
   const embedCacheDir = resolve(readFlag(argv, '--embed-cache-dir') ?? DEFAULT_EMBED_CACHE_DIR);
   const expansionModel = readFlag(argv, '--expansion-model') ?? MAX_RRF_AB_DEFAULT_EXPANSION_MODEL;
@@ -2584,10 +2715,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
 
   try {
     if (opts.mode === 'keyless') {
+      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
       if (isExistingPaidOutputDir(opts.outputDir)) {
         throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir} from --keyless mode`);
       }
-      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
     } else {
       assertExpansionModelAllowed(opts.expansionModel);
       const explicitRunId = readFlag(argv, '--budget-run-id');
@@ -2613,10 +2744,10 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       if (!opts.expansionsPath && !process.env.GEMINI_API_KEY?.trim()) {
         throw new PaidArmRefusal('GEMINI_API_KEY is required when generating frozen expansions (or pass --expansions <path>)');
       }
+      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, run_id: explicitRunId });
       if (isExistingPaidOutputDir(opts.outputDir)) {
         throw new PaidArmRefusal(`refusing to overwrite existing paid artifacts in ${opts.outputDir}; choose a fresh --output directory`);
       }
-      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, run_id: explicitRunId });
     }
 
     const selftest = await runR152Selftest();
@@ -2800,14 +2931,39 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     if (!expansionParity.verified) failedIntegrityGates.push('frozen_expansion_parity');
     if (opts.mode === 'keyless' && !aaNoiseFloor.exact_zero_delta) failedIntegrityGates.push('r152_aa_determinism');
 
-    const r139ActivationPassed = activation.any_top10_rank_divergence_rate >= 0.5;
+    const aaTop10Mismatch = round6(1 - aaNoiseFloor.exact_top10_match_rate);
+    const r139TreatmentActivationAboveAa =
+      activation.pairwise_top10_divergence.arm2_vs_arm1 > aaTop10Mismatch
+      && activation.pairwise_top10_divergence.arm2_vs_arm4 > aaTop10Mismatch;
+    const r139ActivationPassed =
+      activation.pairwise_top10_divergence.arm2_vs_arm1 >= 0.5
+      && activation.pairwise_top10_divergence.arm2_vs_arm4 >= 0.5
+      && r139TreatmentActivationAboveAa;
     const r139CeilingOverallUnder75 = overallSummaries.arm1_shipped_baseline.recall_all_at_5 < 0.75;
+    const corpusCeilingEntries = Object.entries(ceilingByCorpus);
+    const r139AllCorporaUnder75 =
+      corpusCeilingEntries.length > 0 && corpusCeilingEntries.every(([, c]) => c.under_75_recall_all_at_5);
+    const r139AnyCorpusUnder75 = corpusCeilingEntries.some(([, c]) => c.under_75_recall_all_at_5);
+    const nearCeilingCorpora = corpusCeilingEntries
+      .filter(([, c]) => !c.under_75_recall_all_at_5)
+      .map(([name, c]) => `${name} (${fmtPct(c.recall_all_at_5)} recall_all@5)`);
+    const headroomCorpora = corpusCeilingEntries
+      .filter(([, c]) => c.under_75_recall_all_at_5)
+      .map(([name, c]) => `${name} (${fmtPct(c.recall_all_at_5)} recall_all@5)`);
+    const headroomNote =
+      nearCeilingCorpora.length > 0
+        ? headroomCorpora.length > 0
+          ? `${headroomCorpora.join(', ')} has strong headroom (<75%), whereas ${nearCeilingCorpora.join(', ')} sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / anti-reranker checks`
+          : `all sampled corpora sit above 75% baseline ceiling (${nearCeilingCorpora.join(', ')})`
+        : null;
     const stage0Verdict: MaxRrfAbReport['gates']['stage0_verdict'] =
       failedIntegrityGates.length > 0
         ? 'HOLD_INTEGRITY_FAIL'
-        : r139ActivationPassed && r139CeilingOverallUnder75
-          ? 'GO_FULL_CONFIRMATION'
-          : 'GO_WITH_HEADROOM_NOTE';
+        : !r139ActivationPassed
+          ? 'HOLD_ACTIVATION_FAIL'
+          : r139AllCorporaUnder75
+            ? 'GO_FULL_CONFIRMATION'
+            : 'GO_WITH_HEADROOM_NOTE';
 
     const allRows = ALL_EXECUTION_ARMS.flatMap(armId => rowsByArm[armId]);
     const isStage0 = opts.mode === 'stage0-smoke';
@@ -2859,9 +3015,13 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         frozen_expansion_parity_verified: expansionParity.verified,
         aa_noise_floor_zero: aaNoiseFloor.exact_zero_delta,
         r139_activation_passed: r139ActivationPassed,
+        r139_treatment_activation_above_aa: r139TreatmentActivationAboveAa,
         r139_baseline_ceiling_overall_under_75: r139CeilingOverallUnder75,
+        r139_all_corpora_under_75: r139AllCorporaUnder75,
+        r139_any_corpus_under_75: r139AnyCorpusUnder75,
         r139_baseline_ceiling_by_corpus: ceilingByCorpus,
         stage0_verdict: stage0Verdict,
+        headroom_note: headroomNote,
         failed_integrity_gates: failedIntegrityGates,
       },
       arm_summaries_overall: overallSummaries,
@@ -2893,7 +3053,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       benchmark_version: BENCHMARK_VERSION,
       category: opts.mode === 'keyless' ? 'max-rrf-ab-ci' : 'max-rrf-ab',
       run_status: 'completed',
-      verdict: failedIntegrityGates.length === 0 ? 'pass' : 'fail',
+      verdict: failedIntegrityGates.length === 0 && r139ActivationPassed ? 'pass' : 'fail',
       n_total: bundle.questions.length,
       n_scored: bundle.questions.length,
       completion_rate: 1,
@@ -3022,7 +3182,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     );
 
     return {
-      exitCode: failedIntegrityGates.length === 0 ? 0 : FAIL_CLOSED_EXIT_CODE,
+      exitCode: failedIntegrityGates.length === 0 && r139ActivationPassed ? 0 : FAIL_CLOSED_EXIT_CODE,
       report,
       selftest,
       receiptPath,

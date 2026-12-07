@@ -138,7 +138,10 @@
     "frozen_expansion_parity_verified": true,
     "aa_noise_floor_zero": false,
     "r139_activation_passed": true,
+    "r139_treatment_activation_above_aa": true,
     "r139_baseline_ceiling_overall_under_75": true,
+    "r139_all_corpora_under_75": false,
+    "r139_any_corpus_under_75": true,
     "r139_baseline_ceiling_by_corpus": {
       "longmemeval-s": {
         "recall_all_at_5": 0.96875,
@@ -155,7 +158,8 @@
         "under_75_recall_all_at_5": true
       }
     },
-    "stage0_verdict": "GO_FULL_CONFIRMATION",
+    "stage0_verdict": "GO_WITH_HEADROOM_NOTE",
+    "headroom_note": "bitter-lesson (52.9% recall_all@5) has strong headroom (<75%), whereas longmemeval-s (96.9% recall_all@5) sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / anti-reranker checks",
     "failed_integrity_gates": []
   },
   "arm_summaries_overall": {
@@ -1269,19 +1273,19 @@
   "contrasts_overall": {
     "arm2_vs_arm1": {
       "id": "arm2_vs_arm1",
-      "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (shipped baseline)",
+      "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (controlled baseline)",
       "arm_a": "arm1_shipped_baseline",
       "arm_b": "arm2_max_rrf_rerank",
       "primary": true,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.742424,
         "mean_b": 0.757576,
         "delta": 0.015152,
         "ci95": [
           0,
-          0.045455
+          0.022727
         ],
         "p_sign_flip": 1,
         "mcnemar": {
@@ -1296,15 +1300,15 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.757576,
         "mean_b": 0.787879,
         "delta": 0.030303,
         "ci95": [
           0,
-          0.075758
+          0.045455
         ],
-        "p_sign_flip": 0.498875,
+        "p_sign_flip": 1,
         "mcnemar": {
           "losses": 0,
           "wins": 2,
@@ -1317,27 +1321,27 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.810042,
         "mean_b": 0.818117,
         "delta": 0.008075,
         "ci95": [
-          -0.000091,
-          0.018273
+          -0.001346,
+          0.012026
         ],
-        "p_sign_flip": 0.093977
+        "p_sign_flip": 0.247438
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.82479,
         "mean_b": 0.826557,
         "delta": 0.001768,
         "ci95": [
           0,
-          0.004798
+          0.002652
         ],
-        "p_sign_flip": 0.490127
+        "p_sign_flip": 1
       }
     },
     "arm2_vs_arm4": {
@@ -1348,13 +1352,13 @@
       "primary": true,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.742424,
         "mean_b": 0.757576,
         "delta": 0.015152,
         "ci95": [
           0,
-          0.045455
+          0.022727
         ],
         "p_sign_flip": 1,
         "mcnemar": {
@@ -1369,13 +1373,13 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.787879,
         "mean_b": 0.787879,
         "delta": 0,
         "ci95": [
-          -0.045455,
-          0.045455
+          0,
+          0
         ],
         "p_sign_flip": 1,
         "mcnemar": {
@@ -1390,27 +1394,27 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.816502,
         "mean_b": 0.818117,
         "delta": 0.001616,
         "ci95": [
-          -0.018454,
-          0.024634
+          -0.02975,
+          0.011426
         ],
-        "p_sign_flip": 0.893777
+        "p_sign_flip": 0.830792
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.834891,
         "mean_b": 0.826557,
         "delta": -0.008333,
         "ci95": [
-          -0.028114,
-          0.004293
+          -0.045455,
+          0.002357
         ],
-        "p_sign_flip": 0.455386
+        "p_sign_flip": 0.495376
       }
     },
     "arm3_vs_arm2": {
@@ -1421,15 +1425,15 @@
       "primary": true,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.757576,
         "mean_b": 0.666667,
         "delta": -0.090909,
         "ci95": [
-          -0.166667,
-          -0.030303
+          -0.141414,
+          0
         ],
-        "p_sign_flip": 0.031242,
+        "p_sign_flip": 0.254186,
         "mcnemar": {
           "losses": 6,
           "wins": 0,
@@ -1442,15 +1446,15 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.787879,
         "mean_b": 0.712121,
         "delta": -0.075758,
         "ci95": [
-          -0.151515,
-          -0.015152
+          -0.111111,
+          0
         ],
-        "p_sign_flip": 0.072232,
+        "p_sign_flip": 0.499625,
         "mcnemar": {
           "losses": 5,
           "wins": 0,
@@ -1463,27 +1467,27 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.818117,
         "mean_b": 0.721882,
         "delta": -0.096236,
         "ci95": [
-          -0.154575,
-          -0.044594
+          -0.129786,
+          -0.011514
         ],
-        "p_sign_flip": 0.00025
+        "p_sign_flip": 0.022744
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.826557,
         "mean_b": 0.720491,
         "delta": -0.106067,
         "ci95": [
-          -0.180014,
-          -0.040368
+          -0.151524,
+          0.005051
         ],
-        "p_sign_flip": 0.002999
+        "p_sign_flip": 0.253687
       }
     },
     "arm3_vs_arm1": {
@@ -1494,15 +1498,15 @@
       "primary": false,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.742424,
         "mean_b": 0.666667,
         "delta": -0.075758,
         "ci95": [
-          -0.136364,
-          -0.015152
+          -0.121212,
+          0
         ],
-        "p_sign_flip": 0.053237,
+        "p_sign_flip": 0.251937,
         "mcnemar": {
           "losses": 5,
           "wins": 0,
@@ -1514,15 +1518,15 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.757576,
         "mean_b": 0.712121,
         "delta": -0.045455,
         "ci95": [
-          -0.121212,
-          0.015152
+          -0.090909,
+          0
         ],
-        "p_sign_flip": 0.367408,
+        "p_sign_flip": 0.495626,
         "mcnemar": {
           "losses": 4,
           "wins": 1,
@@ -1534,27 +1538,27 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.810042,
         "mean_b": 0.721882,
         "delta": -0.088161,
         "ci95": [
-          -0.148515,
-          -0.035276
+          -0.119214,
+          -0.010101
         ],
-        "p_sign_flip": 0.002
+        "p_sign_flip": 0.031992
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.82479,
         "mean_b": 0.720491,
         "delta": -0.104299,
         "ci95": [
-          -0.178902,
-          -0.038751
+          -0.148873,
+          0.005051
         ],
-        "p_sign_flip": 0.002
+        "p_sign_flip": 0.242939
       }
     },
     "arm4_vs_arm1": {
@@ -1565,7 +1569,7 @@
       "primary": false,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.742424,
         "mean_b": 0.742424,
         "delta": 0,
@@ -1585,15 +1589,15 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.757576,
         "mean_b": 0.787879,
         "delta": 0.030303,
         "ci95": [
           0,
-          0.075758
+          0.045455
         ],
-        "p_sign_flip": 0.506123,
+        "p_sign_flip": 1,
         "mcnemar": {
           "losses": 0,
           "wins": 2,
@@ -1605,27 +1609,27 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.810042,
         "mean_b": 0.816502,
         "delta": 0.006459,
         "ci95": [
-          -0.011468,
-          0.02464
+          -0.001085,
+          0.035702
         ],
-        "p_sign_flip": 0.515621
+        "p_sign_flip": 0.494876
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.82479,
         "mean_b": 0.834891,
         "delta": 0.010101,
         "ci95": [
-          -0.002946,
-          0.030303
+          0,
+          0.045455
         ],
-        "p_sign_flip": 0.348913
+        "p_sign_flip": 0.487628
       }
     },
     "aa_arm1_vs_arm1_replicate": {
@@ -1636,7 +1640,7 @@
       "primary": false,
       "recall_all_at_5": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.742424,
         "mean_b": 0.742424,
         "delta": 0,
@@ -1656,7 +1660,7 @@
       },
       "recall_all_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.757576,
         "mean_b": 0.757576,
         "delta": 0,
@@ -1676,19 +1680,19 @@
       },
       "ndcg_at_10": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.810042,
         "mean_b": 0.809994,
         "delta": -0.000048,
         "ci95": [
-          -0.000144,
+          -0.000072,
           0
         ],
         "p_sign_flip": 1
       },
       "mrr": {
         "n_pairs": 66,
-        "n_clusters": 66,
+        "n_clusters": 33,
         "mean_a": 0.82479,
         "mean_b": 0.82479,
         "delta": 0,
@@ -1704,7 +1708,7 @@
     "longmemeval-s": {
       "arm2_vs_arm1": {
         "id": "arm2_vs_arm1",
-        "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (shipped baseline)",
+        "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (controlled baseline)",
         "arm_a": "arm1_shipped_baseline",
         "arm_b": "arm2_max_rrf_rerank",
         "primary": true,
@@ -2138,20 +2142,17 @@
     "bitter-lesson": {
       "arm2_vs_arm1": {
         "id": "arm2_vs_arm1",
-        "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (shipped baseline)",
+        "label": "Arm 2 (MAX-RRF+rerank) vs Arm 1 (controlled baseline)",
         "arm_a": "arm1_shipped_baseline",
         "arm_b": "arm2_max_rrf_rerank",
         "primary": true,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.558824,
           "delta": 0.029412,
-          "ci95": [
-            0,
-            0.088235
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
@@ -2165,15 +2166,12 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.588235,
           "delta": 0.058824,
-          "ci95": [
-            0,
-            0.147059
-          ],
-          "p_sign_flip": 0.497376,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
             "wins": 2,
@@ -2186,27 +2184,21 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.667111,
           "mean_b": 0.679369,
           "delta": 0.012259,
-          "ci95": [
-            -0.001894,
-            0.031368
-          ],
-          "p_sign_flip": 0.189453
+          "ci95": null,
+          "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.694199,
           "mean_b": 0.697631,
           "delta": 0.003431,
-          "ci95": [
-            0,
-            0.009314
-          ],
-          "p_sign_flip": 0.47938
+          "ci95": null,
+          "p_sign_flip": 1
         }
       },
       "arm2_vs_arm4": {
@@ -2217,14 +2209,11 @@
         "primary": true,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.558824,
           "delta": 0.029412,
-          "ci95": [
-            0,
-            0.088235
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
@@ -2238,14 +2227,11 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.588235,
           "mean_b": 0.588235,
           "delta": 0,
-          "ci95": [
-            -0.088235,
-            0.088235
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 1,
@@ -2259,27 +2245,21 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.665531,
           "mean_b": 0.679369,
           "delta": 0.013838,
-          "ci95": [
-            -0.013653,
-            0.053217
-          ],
-          "p_sign_flip": 0.580105
+          "ci95": null,
+          "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.694199,
           "mean_b": 0.697631,
           "delta": 0.003431,
-          "ci95": [
-            -0.006536,
-            0.013562
-          ],
-          "p_sign_flip": 0.622344
+          "ci95": null,
+          "p_sign_flip": 1
         }
       },
       "arm3_vs_arm2": {
@@ -2290,15 +2270,12 @@
         "primary": true,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.558824,
           "mean_b": 0.441176,
           "delta": -0.117647,
-          "ci95": [
-            -0.235294,
-            -0.029412
-          ],
-          "p_sign_flip": 0.125219,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 4,
             "wins": 0,
@@ -2311,15 +2288,12 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.588235,
           "mean_b": 0.470588,
           "delta": -0.117647,
-          "ci95": [
-            -0.235294,
-            -0.029412
-          ],
-          "p_sign_flip": 0.127468,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 4,
             "wins": 0,
@@ -2332,27 +2306,21 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.679369,
           "mean_b": 0.527689,
           "delta": -0.15168,
-          "ci95": [
-            -0.255628,
-            -0.056248
-          ],
-          "p_sign_flip": 0.003999
+          "ci95": null,
+          "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.697631,
           "mean_b": 0.516246,
           "delta": -0.181384,
-          "ci95": [
-            -0.311415,
-            -0.066842
-          ],
-          "p_sign_flip": 0.005499
+          "ci95": null,
+          "p_sign_flip": 1
         }
       },
       "arm3_vs_arm1": {
@@ -2363,15 +2331,12 @@
         "primary": false,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.441176,
           "delta": -0.088235,
-          "ci95": [
-            -0.176471,
-            0
-          ],
-          "p_sign_flip": 0.235691,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 3,
             "wins": 0,
@@ -2383,15 +2348,12 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.470588,
           "delta": -0.058824,
-          "ci95": [
-            -0.176471,
-            0.058824
-          ],
-          "p_sign_flip": 0.635091,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 3,
             "wins": 1,
@@ -2403,27 +2365,21 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.667111,
           "mean_b": 0.527689,
           "delta": -0.139422,
-          "ci95": [
-            -0.247298,
-            -0.04347
-          ],
-          "p_sign_flip": 0.008748
+          "ci95": null,
+          "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.694199,
           "mean_b": 0.516246,
           "delta": -0.177953,
-          "ci95": [
-            -0.303361,
-            -0.062092
-          ],
-          "p_sign_flip": 0.006998
+          "ci95": null,
+          "p_sign_flip": 1
         }
       },
       "arm4_vs_arm1": {
@@ -2434,14 +2390,11 @@
         "primary": false,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.529412,
           "delta": 0,
-          "ci95": [
-            0,
-            0
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
@@ -2454,15 +2407,12 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.588235,
           "delta": 0.058824,
-          "ci95": [
-            0,
-            0.147059
-          ],
-          "p_sign_flip": 0.490877,
+          "ci95": null,
+          "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
             "wins": 2,
@@ -2474,26 +2424,20 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.667111,
           "mean_b": 0.665531,
           "delta": -0.00158,
-          "ci95": [
-            -0.031156,
-            0.023887
-          ],
-          "p_sign_flip": 0.955261
+          "ci95": null,
+          "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.694199,
           "mean_b": 0.694199,
           "delta": 0,
-          "ci95": [
-            -0.011438,
-            0.011438
-          ],
+          "ci95": null,
           "p_sign_flip": 1
         }
       },
@@ -2505,14 +2449,11 @@
         "primary": false,
         "recall_all_at_5": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.529412,
           "delta": 0,
-          "ci95": [
-            0,
-            0
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
@@ -2525,14 +2466,11 @@
         },
         "recall_all_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.529412,
           "mean_b": 0.529412,
           "delta": 0,
-          "ci95": [
-            0,
-            0
-          ],
+          "ci95": null,
           "p_sign_flip": 1,
           "mcnemar": {
             "losses": 0,
@@ -2545,26 +2483,20 @@
         },
         "ndcg_at_10": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.667111,
           "mean_b": 0.667017,
           "delta": -0.000093,
-          "ci95": [
-            -0.00028,
-            0
-          ],
+          "ci95": null,
           "p_sign_flip": 1
         },
         "mrr": {
           "n_pairs": 34,
-          "n_clusters": 34,
+          "n_clusters": 1,
           "mean_a": 0.694199,
           "mean_b": 0.694199,
           "delta": 0,
-          "ci95": [
-            0,
-            0
-          ],
+          "ci95": null,
           "p_sign_flip": 1
         }
       }
@@ -2576,7 +2508,7 @@
       "question_id": "blm-dev01-S1-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s020"
       ],
@@ -2613,7 +2545,7 @@
       "question_id": "blm-dev01-S1-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cobalt Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s051"
       ],
@@ -2650,7 +2582,7 @@
       "question_id": "blm-dev01-S1-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082"
       ],
@@ -2687,7 +2619,7 @@
       "question_id": "blm-dev01-S1-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cascadia Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s113"
       ],
@@ -2724,7 +2656,7 @@
       "question_id": "blm-dev01-S1-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s145"
       ],
@@ -2761,7 +2693,7 @@
       "question_id": "blm-dev01-S1-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Robotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s176"
       ],
@@ -2798,7 +2730,7 @@
       "question_id": "blm-dev01-S2-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Copper Avionics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s083"
       ],
@@ -2835,7 +2767,7 @@
       "question_id": "blm-dev01-S2-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Crestview Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s099"
       ],
@@ -2872,7 +2804,7 @@
       "question_id": "blm-dev01-S2-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Juniper Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s115"
       ],
@@ -2909,7 +2841,7 @@
       "question_id": "blm-dev01-S2-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Sequoia Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s126"
       ],
@@ -2946,7 +2878,7 @@
       "question_id": "blm-dev01-S2-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Logistics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s137"
       ],
@@ -2983,7 +2915,7 @@
       "question_id": "blm-dev01-S2-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Summit Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s152"
       ],
@@ -3020,7 +2952,7 @@
       "question_id": "blm-dev01-S2-7",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s167"
       ],
@@ -3057,7 +2989,7 @@
       "question_id": "blm-dev01-S2-8",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Beacon Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s181"
       ],
@@ -3094,7 +3026,7 @@
       "question_id": "blm-dev01-S3-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Zirconia",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s068",
         "blm-dev01-s111",
@@ -3133,7 +3065,7 @@
       "question_id": "blm-dev01-S3-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Verbena",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s087",
         "blm-dev01-s130",
@@ -3172,7 +3104,7 @@
       "question_id": "blm-dev01-S3-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s106",
         "blm-dev01-s149",
@@ -3211,7 +3143,7 @@
       "question_id": "blm-dev01-S3-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s125",
         "blm-dev01-s169",
@@ -3250,7 +3182,7 @@
       "question_id": "blm-dev01-S4-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Ironwood Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s135"
       ],
@@ -3287,7 +3219,7 @@
       "question_id": "blm-dev01-S4-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Northstar Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s141"
       ],
@@ -3324,7 +3256,7 @@
       "question_id": "blm-dev01-S4-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Timber Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s022"
       ],
@@ -3361,7 +3293,7 @@
       "question_id": "blm-dev01-S4-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Kestrel Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -3398,7 +3330,7 @@
       "question_id": "blm-dev01-S6-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Transit",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s150",
         "blm-dev01-s151",
@@ -3450,7 +3382,7 @@
       "question_id": "blm-dev01-S6-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Vanguard Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -3487,7 +3419,7 @@
       "question_id": "blm-dev01-S6-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Photovoltaics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s046",
         "blm-dev01-s113",
@@ -3526,7 +3458,7 @@
       "question_id": "blm-dev01-S6-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Beacon Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s077",
         "blm-dev01-s078",
@@ -3576,7 +3508,7 @@
       "question_id": "blm-dev01-S7-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Brookfield Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s256"
       ],
@@ -3613,7 +3545,7 @@
       "question_id": "blm-dev01-S7-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Clearwater Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s283"
       ],
@@ -3650,7 +3582,7 @@
       "question_id": "blm-dev01-S8-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Cobalt Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s034",
         "blm-dev01-s109",
@@ -3689,7 +3621,7 @@
       "question_id": "blm-dev01-S8-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Linden Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s044",
         "blm-dev01-s118",
@@ -3728,7 +3660,7 @@
       "question_id": "blm-dev01-S8-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Harbor Marine",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s053",
         "blm-dev01-s128",
@@ -3767,7 +3699,7 @@
       "question_id": "blm-dev01-S8-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Redwood Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s063",
         "blm-dev01-s138",
@@ -3806,7 +3738,7 @@
       "question_id": "blm-dev01-S8-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Vanguard Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s073",
         "blm-dev01-s147",
@@ -3845,7 +3777,7 @@
       "question_id": "blm-dev01-S8-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Granite Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082",
         "blm-dev01-s157",
@@ -5112,7 +5044,7 @@
       "question_id": "blm-dev01-S1-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s020"
       ],
@@ -5149,7 +5081,7 @@
       "question_id": "blm-dev01-S1-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cobalt Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s051"
       ],
@@ -5186,7 +5118,7 @@
       "question_id": "blm-dev01-S1-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082"
       ],
@@ -5223,7 +5155,7 @@
       "question_id": "blm-dev01-S1-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cascadia Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s113"
       ],
@@ -5260,7 +5192,7 @@
       "question_id": "blm-dev01-S1-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s145"
       ],
@@ -5297,7 +5229,7 @@
       "question_id": "blm-dev01-S1-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Robotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s176"
       ],
@@ -5334,7 +5266,7 @@
       "question_id": "blm-dev01-S2-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Copper Avionics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s083"
       ],
@@ -5371,7 +5303,7 @@
       "question_id": "blm-dev01-S2-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Crestview Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s099"
       ],
@@ -5408,7 +5340,7 @@
       "question_id": "blm-dev01-S2-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Juniper Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s115"
       ],
@@ -5445,7 +5377,7 @@
       "question_id": "blm-dev01-S2-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Sequoia Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s126"
       ],
@@ -5482,7 +5414,7 @@
       "question_id": "blm-dev01-S2-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Logistics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s137"
       ],
@@ -5519,7 +5451,7 @@
       "question_id": "blm-dev01-S2-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Summit Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s152"
       ],
@@ -5556,7 +5488,7 @@
       "question_id": "blm-dev01-S2-7",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s167"
       ],
@@ -5593,7 +5525,7 @@
       "question_id": "blm-dev01-S2-8",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Beacon Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s181"
       ],
@@ -5630,7 +5562,7 @@
       "question_id": "blm-dev01-S3-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Zirconia",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s068",
         "blm-dev01-s111",
@@ -5669,7 +5601,7 @@
       "question_id": "blm-dev01-S3-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Verbena",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s087",
         "blm-dev01-s130",
@@ -5708,7 +5640,7 @@
       "question_id": "blm-dev01-S3-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s106",
         "blm-dev01-s149",
@@ -5747,7 +5679,7 @@
       "question_id": "blm-dev01-S3-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s125",
         "blm-dev01-s169",
@@ -5786,7 +5718,7 @@
       "question_id": "blm-dev01-S4-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Ironwood Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s135"
       ],
@@ -5823,7 +5755,7 @@
       "question_id": "blm-dev01-S4-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Northstar Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s141"
       ],
@@ -5860,7 +5792,7 @@
       "question_id": "blm-dev01-S4-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Timber Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s022"
       ],
@@ -5897,7 +5829,7 @@
       "question_id": "blm-dev01-S4-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Kestrel Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -5934,7 +5866,7 @@
       "question_id": "blm-dev01-S6-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Transit",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s150",
         "blm-dev01-s151",
@@ -5986,7 +5918,7 @@
       "question_id": "blm-dev01-S6-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Vanguard Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -6023,7 +5955,7 @@
       "question_id": "blm-dev01-S6-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Photovoltaics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s046",
         "blm-dev01-s113",
@@ -6062,7 +5994,7 @@
       "question_id": "blm-dev01-S6-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Beacon Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s077",
         "blm-dev01-s078",
@@ -6112,7 +6044,7 @@
       "question_id": "blm-dev01-S7-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Brookfield Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s256"
       ],
@@ -6149,7 +6081,7 @@
       "question_id": "blm-dev01-S7-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Clearwater Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s283"
       ],
@@ -6186,7 +6118,7 @@
       "question_id": "blm-dev01-S8-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Cobalt Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s034",
         "blm-dev01-s109",
@@ -6225,7 +6157,7 @@
       "question_id": "blm-dev01-S8-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Linden Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s044",
         "blm-dev01-s118",
@@ -6264,7 +6196,7 @@
       "question_id": "blm-dev01-S8-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Harbor Marine",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s053",
         "blm-dev01-s128",
@@ -6303,7 +6235,7 @@
       "question_id": "blm-dev01-S8-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Redwood Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s063",
         "blm-dev01-s138",
@@ -6342,7 +6274,7 @@
       "question_id": "blm-dev01-S8-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Vanguard Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s073",
         "blm-dev01-s147",
@@ -6381,7 +6313,7 @@
       "question_id": "blm-dev01-S8-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Granite Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082",
         "blm-dev01-s157",
@@ -7648,7 +7580,7 @@
       "question_id": "blm-dev01-S1-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s020"
       ],
@@ -7685,7 +7617,7 @@
       "question_id": "blm-dev01-S1-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cobalt Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s051"
       ],
@@ -7722,7 +7654,7 @@
       "question_id": "blm-dev01-S1-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082"
       ],
@@ -7759,7 +7691,7 @@
       "question_id": "blm-dev01-S1-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cascadia Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s113"
       ],
@@ -7796,7 +7728,7 @@
       "question_id": "blm-dev01-S1-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s145"
       ],
@@ -7833,7 +7765,7 @@
       "question_id": "blm-dev01-S1-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Robotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s176"
       ],
@@ -7870,7 +7802,7 @@
       "question_id": "blm-dev01-S2-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Copper Avionics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s083"
       ],
@@ -7907,7 +7839,7 @@
       "question_id": "blm-dev01-S2-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Crestview Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s099"
       ],
@@ -7944,7 +7876,7 @@
       "question_id": "blm-dev01-S2-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Juniper Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s115"
       ],
@@ -7981,7 +7913,7 @@
       "question_id": "blm-dev01-S2-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Sequoia Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s126"
       ],
@@ -8018,7 +7950,7 @@
       "question_id": "blm-dev01-S2-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Logistics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s137"
       ],
@@ -8055,7 +7987,7 @@
       "question_id": "blm-dev01-S2-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Summit Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s152"
       ],
@@ -8092,7 +8024,7 @@
       "question_id": "blm-dev01-S2-7",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s167"
       ],
@@ -8129,7 +8061,7 @@
       "question_id": "blm-dev01-S2-8",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Beacon Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s181"
       ],
@@ -8166,7 +8098,7 @@
       "question_id": "blm-dev01-S3-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Zirconia",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s068",
         "blm-dev01-s111",
@@ -8205,7 +8137,7 @@
       "question_id": "blm-dev01-S3-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Verbena",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s087",
         "blm-dev01-s130",
@@ -8244,7 +8176,7 @@
       "question_id": "blm-dev01-S3-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s106",
         "blm-dev01-s149",
@@ -8283,7 +8215,7 @@
       "question_id": "blm-dev01-S3-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s125",
         "blm-dev01-s169",
@@ -8322,7 +8254,7 @@
       "question_id": "blm-dev01-S4-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Ironwood Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s135"
       ],
@@ -8359,7 +8291,7 @@
       "question_id": "blm-dev01-S4-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Northstar Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s141"
       ],
@@ -8396,7 +8328,7 @@
       "question_id": "blm-dev01-S4-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Timber Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s022"
       ],
@@ -8433,7 +8365,7 @@
       "question_id": "blm-dev01-S4-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Kestrel Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -8470,7 +8402,7 @@
       "question_id": "blm-dev01-S6-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Transit",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s150",
         "blm-dev01-s151",
@@ -8522,7 +8454,7 @@
       "question_id": "blm-dev01-S6-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Vanguard Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -8559,7 +8491,7 @@
       "question_id": "blm-dev01-S6-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Photovoltaics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s046",
         "blm-dev01-s113",
@@ -8598,7 +8530,7 @@
       "question_id": "blm-dev01-S6-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Beacon Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s077",
         "blm-dev01-s078",
@@ -8648,7 +8580,7 @@
       "question_id": "blm-dev01-S7-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Brookfield Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s256"
       ],
@@ -8685,7 +8617,7 @@
       "question_id": "blm-dev01-S7-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Clearwater Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s283"
       ],
@@ -8722,7 +8654,7 @@
       "question_id": "blm-dev01-S8-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Cobalt Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s034",
         "blm-dev01-s109",
@@ -8761,7 +8693,7 @@
       "question_id": "blm-dev01-S8-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Linden Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s044",
         "blm-dev01-s118",
@@ -8800,7 +8732,7 @@
       "question_id": "blm-dev01-S8-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Harbor Marine",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s053",
         "blm-dev01-s128",
@@ -8839,7 +8771,7 @@
       "question_id": "blm-dev01-S8-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Redwood Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s063",
         "blm-dev01-s138",
@@ -8878,7 +8810,7 @@
       "question_id": "blm-dev01-S8-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Vanguard Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s073",
         "blm-dev01-s147",
@@ -8917,7 +8849,7 @@
       "question_id": "blm-dev01-S8-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Granite Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082",
         "blm-dev01-s157",
@@ -10184,7 +10116,7 @@
       "question_id": "blm-dev01-S1-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s020"
       ],
@@ -10221,7 +10153,7 @@
       "question_id": "blm-dev01-S1-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cobalt Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s051"
       ],
@@ -10258,7 +10190,7 @@
       "question_id": "blm-dev01-S1-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082"
       ],
@@ -10295,7 +10227,7 @@
       "question_id": "blm-dev01-S1-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cascadia Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s113"
       ],
@@ -10332,7 +10264,7 @@
       "question_id": "blm-dev01-S1-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s145"
       ],
@@ -10369,7 +10301,7 @@
       "question_id": "blm-dev01-S1-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Robotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s176"
       ],
@@ -10406,7 +10338,7 @@
       "question_id": "blm-dev01-S2-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Copper Avionics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s083"
       ],
@@ -10443,7 +10375,7 @@
       "question_id": "blm-dev01-S2-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Crestview Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s099"
       ],
@@ -10480,7 +10412,7 @@
       "question_id": "blm-dev01-S2-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Juniper Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s115"
       ],
@@ -10517,7 +10449,7 @@
       "question_id": "blm-dev01-S2-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Sequoia Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s126"
       ],
@@ -10554,7 +10486,7 @@
       "question_id": "blm-dev01-S2-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Logistics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s137"
       ],
@@ -10591,7 +10523,7 @@
       "question_id": "blm-dev01-S2-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Summit Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s152"
       ],
@@ -10628,7 +10560,7 @@
       "question_id": "blm-dev01-S2-7",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s167"
       ],
@@ -10665,7 +10597,7 @@
       "question_id": "blm-dev01-S2-8",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Beacon Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s181"
       ],
@@ -10702,7 +10634,7 @@
       "question_id": "blm-dev01-S3-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Zirconia",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s068",
         "blm-dev01-s111",
@@ -10741,7 +10673,7 @@
       "question_id": "blm-dev01-S3-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Verbena",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s087",
         "blm-dev01-s130",
@@ -10780,7 +10712,7 @@
       "question_id": "blm-dev01-S3-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s106",
         "blm-dev01-s149",
@@ -10819,7 +10751,7 @@
       "question_id": "blm-dev01-S3-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s125",
         "blm-dev01-s169",
@@ -10858,7 +10790,7 @@
       "question_id": "blm-dev01-S4-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Ironwood Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s135"
       ],
@@ -10895,7 +10827,7 @@
       "question_id": "blm-dev01-S4-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Northstar Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s141"
       ],
@@ -10932,7 +10864,7 @@
       "question_id": "blm-dev01-S4-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Timber Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s022"
       ],
@@ -10969,7 +10901,7 @@
       "question_id": "blm-dev01-S4-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Kestrel Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -11006,7 +10938,7 @@
       "question_id": "blm-dev01-S6-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Transit",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s150",
         "blm-dev01-s151",
@@ -11058,7 +10990,7 @@
       "question_id": "blm-dev01-S6-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Vanguard Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -11095,7 +11027,7 @@
       "question_id": "blm-dev01-S6-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Photovoltaics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s046",
         "blm-dev01-s113",
@@ -11134,7 +11066,7 @@
       "question_id": "blm-dev01-S6-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Beacon Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s077",
         "blm-dev01-s078",
@@ -11184,7 +11116,7 @@
       "question_id": "blm-dev01-S7-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Brookfield Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s256"
       ],
@@ -11221,7 +11153,7 @@
       "question_id": "blm-dev01-S7-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Clearwater Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s283"
       ],
@@ -11258,7 +11190,7 @@
       "question_id": "blm-dev01-S8-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Cobalt Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s034",
         "blm-dev01-s109",
@@ -11297,7 +11229,7 @@
       "question_id": "blm-dev01-S8-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Linden Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s044",
         "blm-dev01-s118",
@@ -11336,7 +11268,7 @@
       "question_id": "blm-dev01-S8-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Harbor Marine",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s053",
         "blm-dev01-s128",
@@ -11375,7 +11307,7 @@
       "question_id": "blm-dev01-S8-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Redwood Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s063",
         "blm-dev01-s138",
@@ -11414,7 +11346,7 @@
       "question_id": "blm-dev01-S8-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Vanguard Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s073",
         "blm-dev01-s147",
@@ -11453,7 +11385,7 @@
       "question_id": "blm-dev01-S8-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Granite Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082",
         "blm-dev01-s157",
@@ -12720,7 +12652,7 @@
       "question_id": "blm-dev01-S1-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s020"
       ],
@@ -12757,7 +12689,7 @@
       "question_id": "blm-dev01-S1-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cobalt Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s051"
       ],
@@ -12794,7 +12726,7 @@
       "question_id": "blm-dev01-S1-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082"
       ],
@@ -12831,7 +12763,7 @@
       "question_id": "blm-dev01-S1-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Cascadia Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s113"
       ],
@@ -12868,7 +12800,7 @@
       "question_id": "blm-dev01-S1-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Birchwood Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s145"
       ],
@@ -12905,7 +12837,7 @@
       "question_id": "blm-dev01-S1-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S1",
-      "cluster_id": "blm:blm-dev01:Redwood Robotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s176"
       ],
@@ -12942,7 +12874,7 @@
       "question_id": "blm-dev01-S2-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Copper Avionics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s083"
       ],
@@ -12979,7 +12911,7 @@
       "question_id": "blm-dev01-S2-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Crestview Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s099"
       ],
@@ -13016,7 +12948,7 @@
       "question_id": "blm-dev01-S2-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Juniper Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s115"
       ],
@@ -13053,7 +12985,7 @@
       "question_id": "blm-dev01-S2-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Sequoia Foods",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s126"
       ],
@@ -13090,7 +13022,7 @@
       "question_id": "blm-dev01-S2-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Logistics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s137"
       ],
@@ -13127,7 +13059,7 @@
       "question_id": "blm-dev01-S2-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Summit Hydraulics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s152"
       ],
@@ -13164,7 +13096,7 @@
       "question_id": "blm-dev01-S2-7",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Timber Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s167"
       ],
@@ -13201,7 +13133,7 @@
       "question_id": "blm-dev01-S2-8",
       "corpus": "bitter-lesson",
       "stratum": "blm:S2",
-      "cluster_id": "blm:blm-dev01:Beacon Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s181"
       ],
@@ -13238,7 +13170,7 @@
       "question_id": "blm-dev01-S3-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Zirconia",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s068",
         "blm-dev01-s111",
@@ -13277,7 +13209,7 @@
       "question_id": "blm-dev01-S3-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Verbena",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s087",
         "blm-dev01-s130",
@@ -13316,7 +13248,7 @@
       "question_id": "blm-dev01-S3-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s106",
         "blm-dev01-s149",
@@ -13355,7 +13287,7 @@
       "question_id": "blm-dev01-S3-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S3",
-      "cluster_id": "blm:blm-dev01:Timber Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s125",
         "blm-dev01-s169",
@@ -13394,7 +13326,7 @@
       "question_id": "blm-dev01-S4-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Ironwood Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s135"
       ],
@@ -13431,7 +13363,7 @@
       "question_id": "blm-dev01-S4-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Northstar Solar",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s141"
       ],
@@ -13468,7 +13400,7 @@
       "question_id": "blm-dev01-S4-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Timber Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s022"
       ],
@@ -13505,7 +13437,7 @@
       "question_id": "blm-dev01-S4-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S4",
-      "cluster_id": "blm:blm-dev01:Kestrel Medical",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -13542,7 +13474,7 @@
       "question_id": "blm-dev01-S6-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Transit",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s150",
         "blm-dev01-s151",
@@ -13594,7 +13526,7 @@
       "question_id": "blm-dev01-S6-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Vanguard Packaging",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s027"
       ],
@@ -13631,7 +13563,7 @@
       "question_id": "blm-dev01-S6-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Highland Photovoltaics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s046",
         "blm-dev01-s113",
@@ -13670,7 +13602,7 @@
       "question_id": "blm-dev01-S6-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S6",
-      "cluster_id": "blm:blm-dev01:Beacon Biotics",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s077",
         "blm-dev01-s078",
@@ -13720,7 +13652,7 @@
       "question_id": "blm-dev01-S7-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Brookfield Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s256"
       ],
@@ -13757,7 +13689,7 @@
       "question_id": "blm-dev01-S7-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S7",
-      "cluster_id": "blm:blm-dev01:Clearwater Foundry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s283"
       ],
@@ -13794,7 +13726,7 @@
       "question_id": "blm-dev01-S8-1",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Cobalt Coldchain",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s034",
         "blm-dev01-s109",
@@ -13833,7 +13765,7 @@
       "question_id": "blm-dev01-S8-2",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Linden Rail",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s044",
         "blm-dev01-s118",
@@ -13872,7 +13804,7 @@
       "question_id": "blm-dev01-S8-3",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Harbor Marine",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s053",
         "blm-dev01-s128",
@@ -13911,7 +13843,7 @@
       "question_id": "blm-dev01-S8-4",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Redwood Telemetry",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s063",
         "blm-dev01-s138",
@@ -13950,7 +13882,7 @@
       "question_id": "blm-dev01-S8-5",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Vanguard Shipping",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s073",
         "blm-dev01-s147",
@@ -13989,7 +13921,7 @@
       "question_id": "blm-dev01-S8-6",
       "corpus": "bitter-lesson",
       "stratum": "blm:S8",
-      "cluster_id": "blm:blm-dev01:Granite Systems",
+      "cluster_id": "blm:blm-dev01",
       "gold_session_ids": [
         "blm-dev01-s082",
         "blm-dev01-s157",

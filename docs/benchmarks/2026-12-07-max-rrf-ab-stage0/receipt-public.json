@@ -18,7 +18,7 @@
     "arms": {
       "arm1_shipped_baseline": {
         "id": "arm1_shipped_baseline",
-        "label": "Arm 1: Shipped baseline (no expansion, legacy_sum, rerank-3-lite ON)",
+        "label": "Arm 1: Controlled no-expansion baseline (legacy_sum, rerank-3-lite ON; limit=30, top_n_in=30, tokenBudget=0)",
         "expansion": false,
         "subquery_fusion": "legacy_sum",
         "rerank": true,
@@ -86,7 +86,7 @@
     }
   },
   "hashes": {
-    "report_sha256": "c51d99a486ca476d58a7d7cc3cbe712d75f9c215e54c76b6d8a7e76e75fe2664",
+    "report_sha256": "e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2",
     "expansions_sha256": "b8e9217fc845198809ee217f0a63ab44dcbd96e544865795b1e81fe7ebbfe033",
     "dataset_digests_sha256": "ab31cb3d48758c0f40a2c7489f665787841c8f48b12cfd332ff251a67d9d89aa",
     "raw_receipt_sha256": "dafaf94d302e9a42eee01b60dc63fff3f1657c9042e31395a82b0335d81d68db"
@@ -106,7 +106,7 @@
   "data": {
     "mode": "stage0-smoke",
     "uncounted_stage0_smoke": true,
-    "stage0_verdict": "GO_FULL_CONFIRMATION",
+    "stage0_verdict": "GO_WITH_HEADROOM_NOTE",
     "r152_selftest_passed": true,
     "r152_selftest_faults_caught": 4,
     "reranker_calls_succeeded": 264,
@@ -120,7 +120,7 @@
     "arm2_recall_all_at_5": 0.757576,
     "arm3_recall_all_at_5": 0.666667,
     "arm4_recall_all_at_5": 0.742424,
-    "report_sha256": "c51d99a486ca476d58a7d7cc3cbe712d75f9c215e54c76b6d8a7e76e75fe2664"
+    "report_sha256": "e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2"
   },
   "accounting": {
     "planned": 66,
@@ -151,5 +151,6 @@
     "input_tokens": 7952841,
     "output_tokens": 27533
   },
-  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256."
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256.",
+  "reaggregation_note": "Deterministically re-aggregated from the immutable 330 live Stage-0 rows (zero added API calls) to fix Bitter Lesson single-world clustering (n_clusters=1, ci95=null) and per-corpus ceiling gating."
 }

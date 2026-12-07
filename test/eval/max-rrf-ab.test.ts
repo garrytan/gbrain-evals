@@ -29,8 +29,11 @@ import {
   computeAaNoiseFloor,
   computeActivationReport,
   computeContrastSuite,
+  generateLiveFrozenExpansions,
   loadBitterLessonBundle,
+  loadFrozenExpansionsFile,
   loadLongMemEvalSBundle,
+  parseCliArgs,
   pinAndVerifyArmConfig,
   renderSummaryMarkdown,
   runMaxRrfAb,
@@ -42,7 +45,7 @@ import {
   type ExecutionArmId,
   type PerQuestionArmRow,
 } from '../../eval/runner/max-rrf-ab.ts';
-import { BudgetRun, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetRun, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
 import { PaidArmRefusal, WindowRefusal } from '../../eval/runner/paid-arm.ts';
 import { validateReceipt } from '../../eval/runner/receipt.ts';
 
@@ -181,12 +184,28 @@ describe('Invariant 1: fail-closed reranker fallback detection', () => {
     ).toThrow(RerankerFailOpenAbortError);
   });
 
-  test('aborts with exit 3 when any reranker-ON candidate lacks rerank_score', () => {
+  test('aborts with exit 3 when any reranker-ON candidate in the head lacks rerank_score (including 4/5 partial)', () => {
     expect(() =>
       assertRerankContract(
         'arm4_legacy_sum_rerank',
         'q-missing',
         [fakeResult('chat/s1', 0.8), fakeResult('chat/s2')],
+        fakeMeta({ degraded: [] }),
+        DEFAULT_FETCH_LIMIT,
+      ),
+    ).toThrow(RerankerFailOpenAbortError);
+
+    expect(() =>
+      assertRerankContract(
+        'arm2_max_rrf_rerank',
+        'q-partial-4-of-5',
+        [
+          fakeResult('chat/s1', 0.9),
+          fakeResult('chat/s2', 0.8),
+          fakeResult('chat/s3', 0.7),
+          fakeResult('chat/s4', 0.6),
+          fakeResult('chat/s5'),
+        ],
         fakeMeta({ degraded: [] }),
         DEFAULT_FETCH_LIMIT,
       ),
@@ -444,6 +463,8 @@ describe('Scoring, paired McNemar, and corpus adapters', () => {
     expect(bundle.excluded_abstentions.length).toBe(2);
     expect(bundle.questions.every(q => q.stratum !== 'S5')).toBe(true);
     expect(bundle.questions.every(q => q.gold_session_ids.length > 0)).toBe(true);
+    expect(new Set(bundle.questions.map(q => q.cluster_id)).size).toBe(1);
+    expect(bundle.questions[0]!.cluster_id).toBe('blm:blm-dev01');
   });
 });
 
@@ -548,7 +569,13 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(report.publishable).toBe(false);
     expect(handoff.uncounted_stage0_smoke).toBe(true);
     expect(handoff.publishable).toBe(false);
-    expect(handoff.verdict).toBe('GO_FULL_CONFIRMATION');
+    expect(handoff.verdict).toBe('GO_WITH_HEADROOM_NOTE');
+    expect(handoff.gates.r139_activation_passed).toBe(true);
+    expect(handoff.gates.r139_treatment_activation_above_aa).toBe(true);
+    expect(handoff.gates.r139_all_corpora_under_75).toBe(false);
+    expect(handoff.gates.r139_any_corpus_under_75).toBe(true);
+    expect(handoff.contrasts_by_corpus['bitter-lesson'].arm3_vs_arm2.recall_all_at_5.n_clusters).toBe(1);
+    expect(handoff.contrasts_by_corpus['bitter-lesson'].arm3_vs_arm2.recall_all_at_5.ci95).toBeNull();
     expect(handoff.report_sha256).toBe(reportSha);
     expect(handoff.public_receipt_sha256).toBe(pubSha);
     expect(pub.hashes.report_sha256).toBe(reportSha);
@@ -556,5 +583,134 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect(summaryRaw).toContain('## Disclosures');
     expect(summaryRaw).toContain("gbrain is Garry Tan's own project.");
     expect(summaryRaw).not.toMatch(/\$\d/);
+  });
+
+  test('parseCliArgs rejects unknown --mode, conflicting flags, and invalid/unbounded numeric flags', () => {
+    expect(() => parseCliArgs(['--mode', 'stage0'])).toThrow(/--mode/);
+    expect(() => parseCliArgs(['--keyless', '--mode', 'stage0-smoke'])).toThrow(/conflicting/i);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--lme-per-stratum', '0'])).toThrow(/--lme-per-stratum/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--lme-per-stratum', '16x'])).toThrow(/--lme-per-stratum/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--blm-worlds', 'Infinity'])).toThrow(/--blm-worlds/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--blm-worlds', '-1'])).toThrow(/--blm-worlds/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--fetch-limit', '0'])).toThrow(/--fetch-limit/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--seed', 'abc'])).toThrow(/--seed/);
+    expect(() => parseCliArgs(['--mode', 'stage0-smoke', '--blm-split', 'invalid'])).toThrow(/--blm-split/);
+    expect(parseCliArgs(['--mode', 'full', '--lme-per-stratum', 'all', '--blm-worlds', '24']).lmePerStratum).toBeNull();
+  });
+
+  test('keyless mode refuses to overwrite paid artifact dirs holding receipt-public.json, stage0-handoff.json, or paid report.json', async () => {
+    for (const [name, body] of [
+      ['receipt-public.json', JSON.stringify({ resolved_config: { mode: 'stage0-smoke' } })],
+      ['stage0-handoff.json', JSON.stringify({ uncounted_stage0_smoke: true })],
+      ['report.json', JSON.stringify({ mode: 'stage0-smoke', uncounted_stage0_smoke: true })],
+    ] as const) {
+      const dir = makeTempDir('max-rrf-overwrite-');
+      writeFileSync(join(dir, name), body);
+      await expect(runMaxRrfAb(['--keyless', '--output', dir])).rejects.toThrow(PaidArmRefusal);
+    }
+  });
+
+  test('loadFrozenExpansionsFile rejects banned expansion models (Particle, gpt-4o) and non-string variants', () => {
+    const dir = makeTempDir('max-rrf-exp-');
+    const q = buildKeylessSyntheticCorpus().bundle.questions[0]!;
+    const badModelEntries = {
+      [q.question_id]: {
+        question_id: q.question_id,
+        corpus: q.corpus,
+        stratum: q.stratum,
+        question: q.question,
+        variants: ['variant one'],
+        model: 'particle:particle-1',
+        generated_at: '2026-12-07T00:00:00Z',
+      },
+    };
+    const fp = join(dir, 'bad-exp.json');
+    writeFileSync(
+      fp,
+      JSON.stringify({
+        schema_version: 'max-rrf-frozen-expansions/v1',
+        model: 'particle:particle-1',
+        generated_at: '2026-12-07T00:00:00Z',
+        count: 1,
+        expansions_sha256: 'deadbeef',
+        entries: badModelEntries,
+      }),
+    );
+    expect(() => loadFrozenExpansionsFile(fp, [q])).toThrow(PaidArmRefusal);
+  });
+
+  test('generateLiveFrozenExpansions refuses non-HTTPS GEMINI_BASE_URL and aborts sibling workers before returning', async () => {
+    const q = buildKeylessSyntheticCorpus().bundle.questions.slice(0, 4);
+    const geminiKeyVar = ['GEMINI', 'API', 'KEY'].join('_');
+    const prevBase = process.env.GEMINI_BASE_URL;
+    const prevKey = process.env[geminiKeyVar];
+    const prevFetch = globalThis.fetch;
+    try {
+      process.env.GEMINI_BASE_URL = 'http://generativelanguage.googleapis.com';
+      process.env[geminiKeyVar] = 'stub';
+      await expect(generateLiveFrozenExpansions(q)).rejects.toThrow(/non-HTTPS/i);
+
+      process.env.GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
+      const dir = makeTempDir('max-rrf-workers-');
+      const ledgerPath = join(dir, 'ledger.sqlite');
+      initLedger({ ledgerPath, programCapUsd: 10, reason: 'worker abort drain test' });
+      const run = BudgetRun.open({ runner: 'max-rrf-ab', budgetUsd: 10, estimateUsd: 0.1, ledgerPath });
+      let callsAfterExit = 0;
+      let exited = false;
+      let callIndex = 0;
+      const seenSignals: AbortSignal[] = [];
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        if (exited) callsAfterExit++;
+        if (init?.signal) seenSignals.push(init.signal);
+        const n = callIndex++;
+        if (n === 0) {
+          return new Response(JSON.stringify({ error: { message: 'bad request' } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ error: { message: 'temporary 503' } }), { status: 503 });
+      }) as unknown as typeof fetch;
+      const guard = installPaidRequestGuard(run);
+      try {
+        await expect(
+          generateLiveFrozenExpansions(q, { concurrency: 3, retries: 2, timeoutMs: 5000 }),
+        ).rejects.toThrow(/HTTP 400/);
+        exited = true;
+      } finally {
+        guard.uninstall();
+        run.close();
+      }
+      await Promise.resolve();
+      expect(seenSignals.length).toBeGreaterThanOrEqual(1);
+      expect(seenSignals.every(s => s.aborted)).toBe(true);
+      expect(callsAfterExit).toBe(0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevBase === undefined) delete process.env.GEMINI_BASE_URL;
+      else process.env.GEMINI_BASE_URL = prevBase;
+      if (prevKey === undefined) delete process.env[geminiKeyVar];
+      else process.env[geminiKeyVar] = prevKey;
+    }
+  });
+
+  test('renderSummaryMarkdown adapts title and banner cleanly for keyless vs stage0-smoke vs HOLD verdicts', () => {
+    const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab-stage0');
+    const report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    const keylessMd = renderSummaryMarkdown({ ...report, mode: 'keyless', uncounted_stage0_smoke: false }, 'abc');
+    expect(keylessMd).toContain('Keyless Synthetic CI Gate Run');
+    expect(keylessMd).toContain('synthetic reranker-ON arms');
+    expect(keylessMd).not.toContain('live reranker-ON arms');
+
+    const failMd = renderSummaryMarkdown(
+      {
+        ...report,
+        gates: {
+          ...report.gates,
+          stage0_verdict: 'HOLD_INTEGRITY_FAIL',
+          failed_integrity_gates: ['r152_selftest'],
+        },
+      },
+      'abc',
+    );
+    expect(failMd).toContain('Integrity gate failure');
+    expect(failMd).toContain('HOLD_INTEGRITY_FAIL');
   });
 });
