@@ -31,6 +31,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -3056,9 +3057,13 @@ export function assertCountedGbrainBuild(product: {
   version: string | null;
   package_sha256: string | null;
   loaded_git_head?: string | null;
+  linked_install?: boolean;
   error?: string;
 }): void {
   if (product.error) throw new PaidArmRefusal(`installed gbrain build is unreadable: ${product.error}`);
+  if (product.linked_install) {
+    throw new PaidArmRefusal('a counted run needs the installed gbrain package; node_modules/gbrain is a link to another checkout');
+  }
   if (product.loaded_git_head && product.loaded_git_head !== CONFIRMATION_GBRAIN_SHA) {
     throw new PaidArmRefusal(
       `a counted run needs the preregistered gbrain at ${CONFIRMATION_GBRAIN_SHA}; node_modules/gbrain is a checkout at ${product.loaded_git_head}`,
@@ -4449,7 +4454,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (opts.subjects.length !== roster.length || !roster.every(s => opts.subjects.includes(s))) {
         throw new PaidArmRefusal(`${opts.mode} runs exactly the preregistered subjects ${roster.join(', ')}`);
       }
-      if (opts.mode === 'confirmation') assertCountedGbrainBuild(product);
+      if (opts.mode === 'confirmation') {
+        const installed = resolve(import.meta.dir, '../../node_modules/gbrain');
+        assertCountedGbrainBuild({ ...product, linked_install: existsSync(installed) && lstatSync(installed).isSymbolicLink() });
+      }
       attestation =
         opts.mode === 'confirmation'
           ? attestCountedRunWithJudges(CONFIRMATION_PREREGISTRATION, Object.values(judgesBySubject)).preregistration_attestation
