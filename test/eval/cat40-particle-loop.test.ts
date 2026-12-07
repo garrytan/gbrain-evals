@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { attemptReceipt, priceUsage, provider, runAgent, runAgentText, type ProviderAttempt } from '../../eval/runner/cat40/loop.ts';
+import { OMITTED_TOOL_RESULT, ProviderError, TRUNCATED_TOOL_SUFFIX, attemptReceipt, effectiveMaxOutputTokens, estimateCompatInputTokens, isContextOverflow, priceUsage, provider, runAgent, runAgentText, trimCompatMessagesToBudget, type Arm, type ProviderAttempt } from '../../eval/runner/cat40/loop.ts';
 import { PROSE_ANSWER_TOOL } from '../../eval/runner/systems/file-agent.ts';
 import { drive, DRIVER_ARM, type DriverFault, type DriverRequest } from './cat40-loop-driver.ts';
 
@@ -362,14 +362,14 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
       for (const s of seen) {
         expect(s.body.prompt_cache_key).toBeUndefined();
         expect(s.body.reasoning_effort).toBe('medium');
-        expect(s.body.max_completion_tokens).toBe(16_000);
+        expect(s.body.max_completion_tokens).toBe(32_768);
       }
       expect(seen[1]!.body.messages[2].tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'sig_turn_1' } });
       expect(run.usage).toEqual({ input: 800 + 800, output: 500 + 280, cache_read: 200 + 400, cache_write: 0, requests: 2 });
       expect(run.usd).toBeCloseTo(priceUsage('gemini-4-neon', run.usage), 12);
       const rec = attemptReceipt('gemini-4-neon', attempts[0]!, { lane: 'test', role: 'reader', question_id: 'q1', replicate: 0, attempt: 0 });
       expect(rec).toMatchObject({ model: 'gemini:gemini-4-neon', response_model: 'gemini-4-neon', status: 'ok', finish: 'tool_use', finish_raw: 'tool_calls', turn: 1 });
-      expect(rec.request).toMatchObject({ effort_sent: 'medium', effort_effective: 'medium', output_limit: 16_000 });
+      expect(rec.request).toMatchObject({ effort_sent: 'medium', effort_effective: 'medium', output_limit: 32_768 });
       expect(rec.response_meta).toMatchObject({ truncated: false });
     } finally {
       server.stop(true);
@@ -506,6 +506,152 @@ describe('geminiLoop (gemini-4-neon against a local keyless mock server)', () =>
       server.stop(true);
       if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
       if (savedBase === undefined) delete process.env.GEMINI_OPENAI_BASE_URL; else process.env.GEMINI_OPENAI_BASE_URL = savedBase;
+    }
+  });
+
+  test('effectiveMaxOutputTokens and isContextOverflow reflect gemini-4-neon 32,768 floor and 1M input-token 400 wording', () => {
+    expect(effectiveMaxOutputTokens('gemini-4-neon')).toBe(32_768);
+    expect(effectiveMaxOutputTokens('gemini-4-neon', 8192)).toBe(32_768);
+    expect(effectiveMaxOutputTokens('particle-1')).toBe(16_000);
+    expect(effectiveMaxOutputTokens('claude-opus-5-5')).toBe(8192);
+    const gem400 = new ProviderError(400, JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]));
+    expect(isContextOverflow(gem400)).toBe(true);
+    expect(isContextOverflow(new ProviderError(400, 'invalid schema'))).toBe(false);
+  });
+
+  test('trimCompatMessagesToBudget leaves in-budget transcripts untouched, omits older tool outputs preserving extra_content and tool_call_id, and truncates oversized latest outputs safely', () => {
+    const tools = [{ type: 'function' as const, function: { name: 'get', description: 'get doc', parameters: { type: 'object' } } }];
+    const sig = { google: { thought_signature: 'sig_keep_me' } };
+    const small = [
+      { role: 'system' as const, content: 'sys' },
+      { role: 'user' as const, content: 'q' },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'get', arguments: '{}' }, extra_content: sig }] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'short result' },
+    ];
+    const noOp = trimCompatMessagesToBudget(small, tools, 10_000);
+    expect(noOp.trimmed).toBe(false);
+    expect(small[3]!.content).toBe('short result');
+
+    const msgs = [
+      { role: 'system' as const, content: 'sys' },
+      { role: 'user' as const, content: 'q' },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'get', arguments: '{"id":1}' }, extra_content: sig }] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'A'.repeat(4500) },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c2', type: 'function' as const, function: { name: 'get', arguments: '{"id":2}' }, extra_content: sig }] },
+      { role: 'tool' as const, tool_call_id: 'c2', content: 'B'.repeat(4500) },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c3', type: 'function' as const, function: { name: 'get', arguments: '{"id":3}' }, extra_content: sig }] },
+      { role: 'tool' as const, tool_call_id: 'c3', content: 'C'.repeat(600) },
+    ];
+    const res = trimCompatMessagesToBudget(msgs, tools, 2500);
+    expect(res.trimmed).toBe(true);
+    expect(res.omittedTools).toBeGreaterThanOrEqual(1);
+    expect(res.estimatedTokens).toBeLessThanOrEqual(res.safeLimit);
+    expect(msgs[3]).toEqual({ role: 'tool', tool_call_id: 'c1', content: OMITTED_TOOL_RESULT });
+    expect(msgs[7]!.content).toBe('C'.repeat(600));
+    expect(msgs[2]!.tool_calls![0]!.extra_content).toEqual(sig);
+    expect(msgs[6]!.tool_calls![0]!.extra_content).toEqual(sig);
+
+    const hugeLatest = [
+      { role: 'system' as const, content: 'sys' },
+      { role: 'user' as const, content: 'q' },
+      { role: 'assistant' as const, content: null, tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'get', arguments: '{}' }, extra_content: sig }] },
+      { role: 'tool' as const, tool_call_id: 'c1', content: '😀'.repeat(3000) },
+    ];
+    const trunc = trimCompatMessagesToBudget(hugeLatest, tools, 2000);
+    expect(trunc.trimmed).toBe(true);
+    expect(trunc.truncatedTools).toBe(1);
+    expect(trunc.estimatedTokens).toBeLessThanOrEqual(trunc.safeLimit);
+    expect(hugeLatest[3]!.content!.endsWith(TRUNCATED_TOOL_SUFFIX)).toBe(true);
+    expect(estimateCompatInputTokens(hugeLatest, tools)).toBeLessThanOrEqual(trunc.safeLimit);
+    const prefix = hugeLatest[3]!.content!.slice(0, -TRUNCATED_TOOL_SUFFIX.length);
+    expect(Buffer.from(prefix, 'utf8').toString('utf8')).toBe(prefix);
+  });
+
+  test('compatLoop trims before crossing context_tokens, recovers once from a 400 Gemini overflow, and stops without retrying untrimmable turn-1 overflows', async () => {
+    const bigArm: Arm = {
+      name: 'big-docs',
+      systemHint: () => 'Use get_doc.',
+      tools: () => [{ name: 'get_doc', description: 'Return a large document', input_schema: { type: 'object', properties: { n: { type: 'number' } } } }],
+      call: async (_name, args) => `doc-${String(args.n)}:${'X'.repeat(6000)}`,
+      writeTools: () => [],
+    };
+    const sig = { google: { thought_signature: 'sig_ctx' } };
+    const sentBodies: Array<Record<string, any>> = [];
+    let step = 0;
+    const preTrimFetch = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      sentBodies.push(body);
+      step++;
+      if (step <= 2) {
+        return Response.json({
+          id: `gem-pre-${step}`, model: 'gemini-4-neon',
+          choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: `tc_${step}`, type: 'function', function: { name: 'get_doc', arguments: JSON.stringify({ n: step }) }, extra_content: sig }] } }],
+          usage: { prompt_tokens: 1500, completion_tokens: 20, total_tokens: 1540 },
+        });
+      }
+      return Response.json({
+        id: 'gem-pre-final', model: 'gemini-4-neon',
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_sub', type: 'function', function: { name: 'submit_answer', arguments: '{"answer":"ok","sources":["doc-2"],"notes":""}' } }] } }],
+        usage: { prompt_tokens: 1800, completion_tokens: 30, total_tokens: 1850 },
+      });
+    }) as unknown as typeof fetch;
+    const preTrimRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: preTrimFetch, classifyStops: true, compatContextTokens: 3500 });
+    expect(preTrimRun.stop).toBe('submitted');
+    expect(preTrimRun.final?.answer).toBe('ok');
+    expect(sentBodies).toHaveLength(3);
+    const finalMsgs = sentBodies[2]!.messages as Array<Record<string, any>>;
+    expect(finalMsgs[3]).toEqual({ role: 'tool', tool_call_id: 'tc_1', content: OMITTED_TOOL_RESULT });
+    expect(finalMsgs[2]!.tool_calls[0].extra_content).toEqual(sig);
+
+    // Reactive 400 recovery: provider rejects turn 2 with Gemini's exact 1M wording even though estimate was under limit.
+    let reactiveHits = 0;
+    const reactiveBodies: Array<Record<string, any>> = [];
+    const reactiveFetch = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      reactiveBodies.push(body);
+      reactiveHits++;
+      if (reactiveHits === 1) {
+        return Response.json({
+          id: 'gem-r1', model: 'gemini-4-neon',
+          choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc_1', type: 'function', function: { name: 'get_doc', arguments: '{"n":1}' }, extra_content: sig }] } }],
+          usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 240 },
+        });
+      }
+      if (reactiveHits === 2) {
+        return new Response(JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      return Response.json({
+        id: 'gem-r3', model: 'gemini-4-neon',
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc_2', type: 'function', function: { name: 'submit_answer', arguments: '{"answer":"recovered","sources":["doc-1"],"notes":""}' } }] } }],
+        usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 540 },
+      });
+    }) as unknown as typeof fetch;
+    const reactiveRun = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: bigArm, fetchImpl: reactiveFetch, classifyStops: true });
+    expect(reactiveRun.stop).toBe('submitted');
+    expect(reactiveRun.final?.answer).toBe('recovered');
+    expect(reactiveHits).toBe(3);
+    expect(reactiveBodies[2]!.messages[3]!.content).not.toBe(reactiveBodies[1]!.messages[3]!.content);
+    expect(reactiveBodies[2]!.messages[2]!.tool_calls[0].extra_content).toEqual(sig);
+
+    // Untrimmable turn-1 overflow stops once as context_overflow without retrying.
+    let turn1Hits = 0;
+    const turn1OverflowFetch = (async () => {
+      turn1Hits++;
+      return new Response(JSON.stringify([{ error: { code: 400, message: 'The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1109137.', status: 'INVALID_ARGUMENT' } }]), { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const turn1Run = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'q', arm: DRIVER_ARM, fetchImpl: turn1OverflowFetch, classifyStops: true });
+    expect([turn1Run.stop, turn1Hits, turn1Run.timed_out]).toEqual(['context_overflow', 1, undefined]);
+  });
+
+  test('client TimeoutError and AbortError classify as harness_error under classifyStops while preserving compatMayHaveBilled single-send invariant', async () => {
+    for (const err of [new DOMException('The operation timed out.', 'TimeoutError'), new DOMException('Aborted', 'AbortError')]) {
+      let hits = 0;
+      const timeoutFetch = (async () => { hits++; throw err; }) as unknown as typeof fetch;
+      const hard = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: timeoutFetch, classifyStops: true });
+      expect([hard.stop, hard.timed_out, hits]).toEqual(['harness_error', true, 1]);
+      hits = 0;
+      const v1 = await runAgent({ model: 'gemini-4-neon', system: 's', user: 'u', arm: DRIVER_ARM, fetchImpl: timeoutFetch, classifyStops: false });
+      expect([v1.stop, v1.timed_out, hits]).toEqual(['error', true, 1]);
     }
   });
 });

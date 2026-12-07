@@ -295,14 +295,14 @@ export function proxiedFetch(env: Record<string, string | undefined> = process.e
 
 // ─── Outcomes ───────────────────────────────────────────────────────
 
-const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context/i;
+const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count exceeds|exceeds the maximum number of tokens/i;
 
 /** The canonical outcome of one agent run: a turn cap or context overflow is the product's miss; a provider failure is the harness's. */
 export function classifyRun(run: AgentRun): Pick<AgentAnswer, 'text' | 'stop_reason' | 'outcome' | 'error'> {
   if (run.stop === 'submitted') return { text: String(run.final?.answer ?? ''), stop_reason: 'submitted', outcome: 'scored' };
   if (run.stop === 'no_tool_call') return run.text?.trim() ? { text: run.text, stop_reason: 'no_tool_call', outcome: 'scored' } : { text: '', stop_reason: 'no_tool_call', outcome: 'retrieval_error' };
   if (run.stop === 'turn_cap') return { text: '', stop_reason: 'turn_cap', outcome: 'turn_cap' };
-  if (CONTEXT_OVERFLOW.test(run.error ?? '')) return { text: '', stop_reason: 'context_overflow', outcome: 'context_overflow', error: run.error };
+  if (run.stop === 'context_overflow' || CONTEXT_OVERFLOW.test(run.error ?? '')) return { text: '', stop_reason: 'context_overflow', outcome: 'context_overflow', error: run.error };
   return { text: '', stop_reason: 'provider_error', outcome: 'reader_error', error: run.error };
 }
 

@@ -276,7 +276,7 @@ describe('leaderRows and importLeader', () => {
     const { rows, unknown, skipped } = leaderRows(out, DEV_GREP);
     expect(rows.map(r => [r.item, r.reader, r.system, r.score, r.pass, r.finish_reason])).toEqual([
       [a, OPUS, 'grep-agent', 1, true, 'submitted'], [a, NEON, 'grep-agent', 0, false, 'submitted'], [b, OPUS, 'grep-agent', 0, false, 'turn_cap'], [c, NEON, 'grep-agent', 0, false, 'context_overflow']]);
-    expect(rows.map(r => r.max_tokens)).toEqual([8192, 16_000, 8192, 16_000]);
+    expect(rows.map(r => r.max_tokens)).toEqual([8192, 32_768, 8192, 32_768]);
     expect(unknown).toEqual([{ item: d, reader: OPUS, outcome: 'ingest_degraded' }]);
     expect(skipped).toBe(1);
   });

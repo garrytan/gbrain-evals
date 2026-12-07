@@ -1,0 +1,7 @@
+---
+bump: patch
+---
+
+- **Raise `gemini-4-neon` output floor to `32,768` tokens and add `agent@gemini:gemini-4-neon` route cap.** High-effort Gemini thinking filled the previous `16,000`-token floor on long QA reads and Cat 40 turns, returning empty truncated answers; raising `COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor` to `32_768` (half of Gemini's `65,536` ceiling, matching `DEFAULT_MAX_OUTPUT_TOKENS`) gives readers and agents 2x output headroom without touching Opus/OpenAI limits, `particle-1`'s `16,000` floor, or calibrated Gemini judges (`outputFloor: 2048`).
+- **Prevent and classify Gemini 1M context-window 400 overflows in `cat40/loop.ts`.** `compatLoop` now enforces pre-send context headroom (`65,536` tokens below `context_tokens` with `131,072`-token trim runway) by omitting oldest earlier tool outputs while preserving `tool_call_id` pairings and Gemini `extra_content` thought signatures, calibrates token density from observed `prompt_tokens`, recovers once from a reactive 400 overflow, and recognizes Gemini's `input token count exceeds the maximum number of tokens allowed` error wording across `openai-compatible.ts`, `cat40/loop.ts`, `file-agent.ts`, and `baselines.ts`.
+- **Classify client-side compat timeouts (`TimeoutError`/`AbortError`) as `harness_error` under `classifyStops: true`.** Matches gateway `504` stop classification so Hard cell retries handle client-side deadline expirations consistently while preserving the `compatMayHaveBilled` single-send non-retry invariant.
