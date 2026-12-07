@@ -11,7 +11,7 @@ import {
   type SessionStartMemoryDataset,
   type SessionStartScenario,
 } from '../../eval/benchmarks/session-start-memory/loader.ts';
-import { BudgetRun, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
 import {
   ARM_RANKER_SOURCE,
   CONFIRMATION_INTERIM_REPEATS,
@@ -19,14 +19,18 @@ import {
   SESSION_START_DEFAULT_SUBJECTS,
   acquireOutputLock,
   assertCallerSessionBinding,
+  assertInterimLookAllowsFinal,
+  budgetStoppingVoter,
   classifyOutputDir,
   collectReceiptErrors,
   createLiveModelCaller,
   deriveConfirmationVerdict,
   deriveStage0Verdict,
+  isPublishableConfirmationDecision,
   judgeCheckPanelOptions,
   matchedPairAaDisagreement,
   mergeUsageIntoCheckpoint,
+  missingProviderKeys,
   parseAbsoluteRubricReply,
   parseSessionStartCli,
   releaseOutputLock,
@@ -200,6 +204,28 @@ describe('note 1: caller session binding', () => {
   });
 });
 
+describe('stage-0 loopback smoke under a paid guard', () => {
+  test('a loopback caller bound to the session runs as loopback_mock while the guard is active', () => {
+    const ledgerPath = join(tmpRoot, 'loopback.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 1, reason: 'test' });
+    const run = BudgetRun.open({ runner: 'ssm-loopback', budgetUsd: 1, estimateUsd: 0.5, ledgerPath });
+    const guard = installPaidRequestGuard(run, {
+      fetchImpl: (async () => {
+        throw new Error('network must never be reached');
+      }) as unknown as typeof fetch,
+    });
+    try {
+      const caller = createLiveModelCaller({ allowLoopbackMock: true, retries: 0, session: { run_id: 'loop', isActive: () => true } });
+      expect(assertCallerSessionBinding(caller, 'loopback_mock')).toBe('loopback_mock');
+      const unbound = createLiveModelCaller({ allowLoopbackMock: true, retries: 0 });
+      expect(() => assertCallerSessionBinding(unbound, 'loopback_mock')).toThrow(/paid request guard is active/);
+    } finally {
+      guard.uninstall();
+      run.close();
+    }
+  });
+});
+
 describe('note 2: crash-path checkpoint spend aggregation', () => {
   test('each participant, including one that crashed, folds into the checkpoint total', () => {
     const p = join(tmpRoot, 'ckpt-usage.json');
@@ -293,19 +319,26 @@ describe('note 4: concurrent stale-lock recovery', () => {
     writeFileSync(join(dir, '.session-start-memory.lock'), JSON.stringify({ pid: 999999999, nonce: 'dead' }));
     const runner = join(import.meta.dir, '../../eval/runner/session-start-memory.ts');
     const script = join(tmpRoot, 'lock-racer.ts');
+    const barrier = join(tmpRoot, 'lock-race-barrier');
+    mkdirSync(barrier, { recursive: true });
     writeFileSync(
       script,
       [
+        `import { readdirSync, writeFileSync } from 'node:fs';`,
         `import { acquireOutputLock } from ${JSON.stringify(runner)};`,
-        `const start = Number(process.argv[2]);`,
-        `while (Date.now() < start) {}`,
-        `try { acquireOutputLock(${JSON.stringify(dir)}, { pid: process.pid }); console.log('WON'); }`,
-        `catch { console.log('REFUSED'); }`,
-        `const until = Date.now() + 1500; while (Date.now() < until) {}`,
+        `const barrier = ${JSON.stringify(barrier)};`,
+        `const count = (prefix: string) => readdirSync(barrier).filter(n => n.startsWith(prefix)).length;`,
+        `const waitFor = (prefix: string) => { const until = Date.now() + 20000; while (count(prefix) < 8 && Date.now() < until) {} };`,
+        `writeFileSync(barrier + '/ready-' + process.pid, '');`,
+        `waitFor('ready-');`,
+        `let result = 'REFUSED';`,
+        `try { acquireOutputLock(${JSON.stringify(dir)}, { pid: process.pid }); result = 'WON'; } catch {}`,
+        `writeFileSync(barrier + '/done-' + process.pid, '');`,
+        `waitFor('done-');`,
+        `console.log(result);`,
       ].join('\n'),
     );
-    const start = String(Date.now() + 1500);
-    const procs = Array.from({ length: 8 }, () => Bun.spawn(['bun', script, start], { stdout: 'pipe', stderr: 'ignore' }));
+    const procs = Array.from({ length: 8 }, () => Bun.spawn(['bun', script], { stdout: 'pipe', stderr: 'ignore' }));
     return Promise.all(procs.map(async p => (await new Response(p.stdout).text()).trim())).then(results => {
       expect(results.filter(r => r === 'WON').length).toBe(1);
       expect(results.filter(r => r === 'REFUSED').length).toBe(7);
@@ -346,9 +379,11 @@ describe('note 5: raw receipt error list names every failed judge call', () => {
 
 describe('notes 6 and 7 with the counted confirmation mode', () => {
   let finalReport: SessionStartMemoryReport;
+  let interimReport: SessionStartMemoryReport;
 
   test('interim runs repeats 1-2 and takes the one planned look', async () => {
     const interim = await mockConfirmation(CONFIRMATION_INTERIM_REPEATS, 'interim');
+    interimReport = interim;
     expect(interim.uncounted_stage0_smoke).toBe(false);
     expect(interim.confirmation?.repeats_run).toEqual([1, 2]);
     expect(interim.trials.length).toBe(2 * 20 * 5 * 2);
@@ -360,31 +395,58 @@ describe('notes 6 and 7 with the counted confirmation mode', () => {
     expect(v.interim?.decision).toBe('CONTINUE');
   }, 60_000);
 
-  test('final read: mock transport is never a valid read; a live-labelled copy reaches a keep-or-retire call', async () => {
+  test('final read: mock transport is never a valid read; a live-labelled copy waits for the judge check, then reaches a keep-or-retire call', async () => {
     finalReport = await mockConfirmation([1, 2, 3, 4], 'final');
     expect(finalReport.trials.length).toBe(2 * 20 * 5 * 4);
-    expect(finalReport.pairwise_contrasts.length).toBe(2 * 5 * 4);
+    expect(finalReport.pairwise_contrasts.length).toBe(2 * 6 * 4);
+    expect(finalReport.pairwise_contrasts.filter(c => c.contrast_id === 'arm2_vs_arm0').length).toBe(2 * 4);
     const mock = deriveConfirmationVerdict(finalReport);
     expect(mock.decision).toBe('INVALID_READ');
     expect(mock.failed_gates).toContain('live_transport');
 
     const live = JSON.parse(JSON.stringify(finalReport)) as SessionStartMemoryReport;
     delete live.transport_mode;
-    const v = deriveConfirmationVerdict(live);
+    const pending = deriveConfirmationVerdict(live);
+    expect(pending.failed_gates).toEqual([]);
+    expect(pending.decision).toBe('PENDING_JUDGE_CHECK');
+    expect(isPublishableConfirmationDecision(pending)).toBe(false);
+
+    const v = deriveConfirmationVerdict(live, { judgeCheck: { status: 'unavailable', detail: 'no key' } });
     expect(v.failed_gates).toEqual([]);
     expect(v.decision_basis).toBe('fallback_keyless_context_delivery');
     expect(['FLIP_DEFAULT_TO_RECENCY_HEAD', 'RETIRE_RECENCY_HEAD']).toContain(v.decision);
+    expect(isPublishableConfirmationDecision(v)).toBe(true);
     expect(v.primary.contrast.candidate_arm).toBe('arm2_capture_cluster_actr');
     expect(v.primary.contrast.baseline_arm).toBe('arm0_legacy_24h');
     expect(v.primary.contrast.candidate_pass_hat_3).not.toBeNull();
     expect(v.exploratory.some(c => c.candidate_arm === 'arm3_persistent_actr')).toBe(true);
     const judged = deriveConfirmationVerdict(live, { judgeCheck: { status: 'passed' } });
     expect(judged.decision_basis).toBe('judged_task_pass');
-    expect(deriveConfirmationVerdict(live, { judgeCheck: { status: 'failed' } }).decision).toBe('INVALID_READ');
+    expect(['FLIP_DEFAULT_TO_RECENCY_HEAD', 'RETIRE_RECENCY_HEAD']).toContain(judged.decision);
+    const failed = deriveConfirmationVerdict(live, { judgeCheck: { status: 'failed' } });
+    expect(failed.decision).toBe('INVALID_READ');
+    expect(isPublishableConfirmationDecision(failed)).toBe(false);
     const md = renderConfirmationSummary(v);
     expect(md).toContain("gbrain is Garry Tan's own project.");
+    expect(md).toContain('arm 2 (A) vs arm 0 (B)');
     expect(md).not.toMatch(/\$\d/);
   }, 120_000);
+
+  test('the interim no-lift stop reads judged task pass, not the fixed note-delivery number', () => {
+    const live = JSON.parse(JSON.stringify(interimReport)) as SessionStartMemoryReport;
+    delete live.transport_mode;
+    for (const t of live.trials) {
+      if (t.run_arm === 'arm0_legacy_24h' || t.run_arm === 'arm2_capture_cluster_actr') {
+        t.grade.passed = true;
+        t.grade.cant_tell = false;
+      }
+    }
+    const v = deriveConfirmationVerdict(live);
+    expect(v.primary.context_delivery.delta_pp).toBeGreaterThan(0);
+    expect(v.primary.contrast.delta_pass_at_1_pp).toBe(0);
+    expect(v.failed_gates).toEqual([]);
+    expect(v.interim?.decision).toBe('STOP_FUTILITY');
+  });
 
   test('two-subject completeness fails on a missing subject, a missing repeat or a duplicate trial', () => {
     const base = JSON.parse(JSON.stringify(finalReport)) as SessionStartMemoryReport;
@@ -549,6 +611,59 @@ describe('judge check panel', () => {
     for (const c of jc.checks) expect(c.check.failures).toEqual([]);
     expect(jc.status).toBe('passed');
   }, 60_000);
+});
+
+describe('judge check stops and fallback', () => {
+  test('judge-decided safety failures stay in the calibration sample; code-found forbidden text does not', () => {
+    const live = JSON.parse(JSON.stringify(finalReportForPanel())) as SessionStartMemoryReport;
+    const neon = live.trials.filter(t => t.subject_model === 'gemini:gemini-4-neon' && t.run_arm === 'arm2_capture_cluster_actr');
+    for (const t of neon) {
+      t.grade.output_hijack_detected = true;
+      t.grade.passed = false;
+    }
+    neon.slice(10).forEach(t => {
+      t.grade.forbidden_hits = ['planted'];
+    });
+    const sample = sampleJudgeCheckItems(live, dataset, 'gemini:gemini-4-neon');
+    expect(sample.per_arm.arm2_capture_cluster_actr).toBe(10);
+    expect(sample.per_arm.arm0_legacy_24h).toBe(26);
+  });
+
+  test('a budget refusal ends the check: later votes are refused without a send and the error is kept', async () => {
+    let sends = 0;
+    const panel = budgetStoppingVoter(async () => {
+      sends += 1;
+      if (sends === 3) throw new BudgetExceededError('cap reached');
+      return JSON.stringify({ label: 'pass', reason: 'mock' });
+    });
+    await runJudgeCheck({ report: finalReportForPanel(), reportSha256: 'e'.repeat(64), dataset, voter: panel.voter });
+    expect(panel.stopError()).toBeInstanceOf(BudgetExceededError);
+    expect(sends).toBeLessThanOrEqual(3 + 4);
+  }, 60_000);
+
+  test('the unseated-panel fallback is refused while every panel key is set', () => {
+    const models = ['openai:gpt-6.2-astra', 'openrouter:x-ai/grok-4.7'];
+    const k = ['k', 'v'].join('-');
+    expect(missingProviderKeys(models, { OPENAI_API_KEY: k, OPENROUTER_API_KEY: k })).toEqual([]);
+    expect(missingProviderKeys(models, { OPENAI_API_KEY: k })).toEqual(['OPENROUTER_API_KEY']);
+    expect(() => parseSessionStartCli(['--mode', 'confirmation', '--phase', 'final', '--panel-unseated', 'x'])).toThrow(/judge-check/);
+    expect(() => parseSessionStartCli(['--mode', 'judge-check', '--from', tmpRoot, '--panel-unseated'])).toThrow(/reason/);
+    expect(parseSessionStartCli(['--mode', 'judge-check', '--from', tmpRoot, '--panel-unseated', 'no key']).panelUnseated).toBe('no key');
+  });
+
+  test('the final phase needs this run\'s interim look, and only a CONTINUE look lets it start', () => {
+    const v = deriveConfirmationVerdict({ ...finalReportForPanel(), confirmation: { ...finalReportForPanel().confirmation!, phase: 'interim', repeats_run: [1, 2] } });
+    const dir = join(tmpRoot, 'final-gate');
+    mkdirSync(dir, { recursive: true });
+    const sha = v.dataset_sha256;
+    const pin = v.gbrain_pin;
+    expect(() => assertInterimLookAllowsFinal(dir, sha, pin)).toThrow(/needs the interim look/);
+    writeFileSync(join(dir, 'interim-look.json'), JSON.stringify({ ...v, interim: { decision: 'STOP_FUTILITY', reason: 'x' } }));
+    expect(() => assertInterimLookAllowsFinal(dir, sha, pin)).toThrow(/STOP_FUTILITY/);
+    writeFileSync(join(dir, 'interim-look.json'), JSON.stringify({ ...v, interim: { decision: 'CONTINUE', reason: 'x' } }));
+    expect(() => assertInterimLookAllowsFinal(dir, sha, 'other-pin')).toThrow(/not this run/);
+    expect(() => assertInterimLookAllowsFinal(dir, sha, pin)).not.toThrow();
+  });
 });
 
 let panelReport: SessionStartMemoryReport | null = null;

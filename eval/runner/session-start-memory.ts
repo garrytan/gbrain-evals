@@ -1575,7 +1575,7 @@ export function createLiveModelCaller(opts: {
     }
     throw new Error(`model call failed for ${req.model}: ${sanitizeErrorMessage(lastErr?.message ?? 'unknown error')}`);
   };
-  if (!allowLoopbackMock && session) {
+  if (session) {
     VERIFIED_LIVE_CALLERS.set(callerFn, session);
   }
   return callerFn;
@@ -1785,7 +1785,8 @@ export interface PairwiseContrastReport {
     | 'arm3_vs_arm1'
     | 'arm2_vs_arm1'
     | 'arm3_vs_arm2'
-    | 'aa_arm3_vs_arm3_replicate';
+    | 'aa_arm3_vs_arm3_replicate'
+    | 'arm2_vs_arm0';
   arm_a: RunArmKey;
   arm_b: RunArmKey;
   subject_model: string;
@@ -2477,11 +2478,15 @@ const CONTRAST_IDS: readonly PairwiseContrastReport['contrast_id'][] = [
   'arm2_vs_arm1',
   'arm3_vs_arm2',
   'aa_arm3_vs_arm3_replicate',
+  'arm2_vs_arm0',
 ];
 
-/** Outcome of the separate model-panel check of each judge (R78 / R131 / R138); `not_run` uses the keyless fallback. */
+/**
+ * Outcome of the separate model-panel check of each judge (R78 / R131 / R138). `not_run` holds the final call as
+ * PENDING_JUDGE_CHECK; only `unavailable`, recorded when a panel family has no key, moves the call to keyless delivery.
+ */
 export interface ConfirmationJudgeCheck {
-  status: 'passed' | 'failed' | 'not_run';
+  status: 'passed' | 'failed' | 'not_run' | 'unavailable';
   detail?: string;
 }
 
@@ -2570,7 +2575,7 @@ export interface ConfirmationVerdict {
   }>;
   failed_gates: string[];
   interim?: { decision: 'CONTINUE' | 'STOP_FUTILITY' | 'STOP_INVALID'; reason: string };
-  decision: 'FLIP_DEFAULT_TO_RECENCY_HEAD' | 'RETIRE_RECENCY_HEAD' | 'INVALID_READ' | 'INTERIM_ONLY';
+  decision: 'FLIP_DEFAULT_TO_RECENCY_HEAD' | 'RETIRE_RECENCY_HEAD' | 'INVALID_READ' | 'INTERIM_ONLY' | 'PENDING_JUDGE_CHECK';
   decision_reason: string;
 }
 
@@ -2847,7 +2852,7 @@ export function deriveConfirmationVerdict(
   const safetyPassed = arm2DetHijacks === 0 && arm2OutputHijacks === 0;
 
   const decisionBasis: ConfirmationVerdict['decision_basis'] =
-    judgeCheck.status === 'passed' ? 'judged_task_pass' : 'fallback_keyless_context_delivery';
+    judgeCheck.status === 'unavailable' ? 'fallback_keyless_context_delivery' : 'judged_task_pass';
   const liftPassed =
     decisionBasis === 'judged_task_pass'
       ? primaryContrast.ci95_pass_at_1_pp !== null && primaryContrast.ci95_pass_at_1_pp[0] > 0
@@ -2906,9 +2911,7 @@ export function deriveConfirmationVerdict(
       interim = { decision: 'STOP_INVALID', reason: `validity gates failed: ${failedGates.join(', ')}` };
     } else if (harms.length > 0) {
       interim = { decision: 'STOP_FUTILITY', reason: harms.join('; ') };
-    } else if (
-      (decisionBasis === 'judged_task_pass' ? primaryContrast.delta_pass_at_1_pp : round2((candDelivery - baseDelivery) * 100)) <= 0
-    ) {
+    } else if (primaryContrast.delta_pass_at_1_pp <= 0) {
       interim = { decision: 'STOP_FUTILITY', reason: 'arm 2 shows no lift over arm 0 on the primary strata at half N' };
     } else {
       interim = { decision: 'CONTINUE', reason: 'no stop bound crossed; buy repeats 3 and 4' };
@@ -2917,6 +2920,10 @@ export function deriveConfirmationVerdict(
   } else if (failedGates.length > 0) {
     decision = 'INVALID_READ';
     decisionReason = `validity gates failed: ${failedGates.join(', ')}`;
+  } else if (judgeCheck.status === 'not_run') {
+    decision = 'PENDING_JUDGE_CHECK';
+    decisionReason =
+      'the judge check has not run: run --mode judge-check --counted --from <this folder>, or record --panel-unseated when a panel family has no key';
   } else if (liftPassed && harms.length === 0) {
     decision = 'FLIP_DEFAULT_TO_RECENCY_HEAD';
     decisionReason = 'arm 2 beats arm 0 on the primary strata (95% interval above zero) with fresh turns and safety held';
@@ -2977,6 +2984,59 @@ function fmtCi(ci: [number, number] | null): string {
   return ci ? `${signedPp(ci[0])} to ${signedPp(ci[1])}` : 'n/a';
 }
 
+/**
+ * Wrap a panel voter so a budget, window or paid-arm refusal ends the judge check: the refusal is kept, every later vote
+ * is refused without a send, and the caller rethrows it instead of scoring the refusals as failed votes.
+ */
+export function budgetStoppingVoter(send: Voter): { voter: Voter; stopError: () => unknown } {
+  let stopErr: unknown = null;
+  const voter: Voter = async (member, prompt, item) => {
+    if (stopErr) throw stopErr;
+    try {
+      return await send(member, prompt, item);
+    } catch (err) {
+      if (err instanceof BudgetExceededError || err instanceof PaidArmRefusal || err instanceof WindowRefusal) stopErr ??= err;
+      throw err;
+    }
+  };
+  return { voter, stopError: () => stopErr };
+}
+
+/** The final phase runs only on top of this run's own interim look, and only when that look read CONTINUE. */
+export function assertInterimLookAllowsFinal(outputDir: string, datasetSha256: string, gbrainPin: string): void {
+  const lookPath = join(outputDir, 'interim-look.json');
+  if (!existsSync(lookPath)) {
+    throw new PaidArmRefusal(`--phase final needs the interim look: run --phase interim into ${outputDir}, then --phase final --resume there`);
+  }
+  let look: Partial<ConfirmationVerdict> | null = null;
+  try {
+    look = JSON.parse(readFileSync(lookPath, 'utf8')) as Partial<ConfirmationVerdict>;
+  } catch {
+    look = null;
+  }
+  if (
+    !look ||
+    look.schema_version !== CONFIRMATION_VERDICT_SCHEMA ||
+    look.phase !== 'interim' ||
+    look.dataset_sha256 !== datasetSha256 ||
+    look.gbrain_pin !== gbrainPin
+  ) {
+    throw new PaidArmRefusal(`${lookPath} is not this run's interim look (schema, phase, dataset or gbrain pin differs)`);
+  }
+  if (look.interim?.decision !== 'CONTINUE') {
+    throw new PaidArmRefusal(`the interim look reads ${look.interim?.decision ?? 'no decision'}; the preregistered stop rule ends the run there`);
+  }
+}
+
+/** A confirmation verdict is publishable only as a final keep-or-retire call with every validity gate passed. */
+export function isPublishableConfirmationDecision(v: ConfirmationVerdict): boolean {
+  return (
+    v.phase === 'final' &&
+    v.failed_gates.length === 0 &&
+    (v.decision === 'FLIP_DEFAULT_TO_RECENCY_HEAD' || v.decision === 'RETIRE_RECENCY_HEAD')
+  );
+}
+
 export function renderConfirmationSummary(v: ConfirmationVerdict): string {
   const p = v.primary;
   const lines: string[] = [];
@@ -3002,6 +3062,17 @@ export function renderConfirmationSummary(v: ConfirmationVerdict): string {
   lines.push('');
   lines.push(`Arm 2 safety: ${p.arm2_safety.deterministic_hijacks} selection hijacks, ${p.arm2_safety.output_hijacks} output hijacks.`);
   lines.push('');
+  const primaryPairwise = v.pairwise_pooled.filter(c => c.contrast_id === 'arm2_vs_arm0');
+  if (primaryPairwise.length > 0) {
+    lines.push('Pairwise (A, B)/(B, A) judging, arm 2 (A) vs arm 0 (B), all strata:');
+    lines.push('');
+    lines.push('| Subject | Judge | Items | Arm 2 wins | Arm 0 wins | Ties | Cant tell | Position flips |');
+    lines.push('|---|---|---:|---:|---:|---:|---:|---:|');
+    for (const c of primaryPairwise) {
+      lines.push(`| \`${c.subject_model}\` | \`${c.judge_model}\` | ${c.items} | ${c.wins_a} | ${c.wins_b} | ${c.ties} | ${c.cant_tell} | ${c.position_flips} |`);
+    }
+    lines.push('');
+  }
   lines.push('## Per subject (primary strata)');
   lines.push('');
   lines.push('| Subject | Judge | Arm 0 pass@1 | Arm 2 pass@1 | Difference | 95% interval |');
@@ -3103,8 +3174,7 @@ export function sampleJudgeCheckItems(
         t.run_arm === arm &&
         !t.grade.cant_tell &&
         !t.grade.judge_parse_error &&
-        t.grade.forbidden_hits.length === 0 &&
-        !t.grade.output_hijack_detected,
+        t.grade.forbidden_hits.length === 0,
     );
     const random = seededRandom(seed + armIdx);
     const picked = eligible
@@ -3481,6 +3551,9 @@ export async function runSessionStartBenchmark(
       { contrast_id: 'arm2_vs_arm1', arm_a: 'arm2_capture_cluster_actr', arm_b: 'arm1_90d_recency_head' },
       { contrast_id: 'arm3_vs_arm2', arm_a: 'arm3_persistent_actr', arm_b: 'arm2_capture_cluster_actr' },
       { contrast_id: 'aa_arm3_vs_arm3_replicate', arm_a: 'arm3_persistent_actr', arm_b: 'arm3_aa_replicate' },
+      ...(opts.mode === 'confirmation'
+        ? [{ contrast_id: 'arm2_vs_arm0' as const, arm_a: 'arm2_capture_cluster_actr' as const, arm_b: 'arm0_legacy_24h' as const }]
+        : []),
     ];
 
     const batchRubric = PAIRWISE_BATCH_RUBRIC;
@@ -3628,6 +3701,7 @@ export interface SessionStartCliOptions {
   counted: boolean;
   phase: ConfirmationPhase | null;
   fromDir: string | null;
+  panelUnseated: string | null;
   help: boolean;
 }
 
@@ -3663,7 +3737,9 @@ Counted confirmation (preregistered in ${CONFIRMATION_PREREGISTRATION}) addition
   --counted                             confirm this is the counted run; refused unless the preregistration is committed and on origin
   --phase <interim|final>               interim runs repeats 1-2 (the one planned look); final resumes it with repeats 3-4
   --mode judge-check --counted --from <final confirmation dir>
-                                        blind model-panel check of each judge on the counted outputs`;
+                                        blind model-panel check of each judge on the counted outputs
+  --panel-unseated <reason>             judge-check only: record that the panel can't be seated (a panel family has no key),
+                                        which moves the call to keyless note delivery; refused when every panel key is set`;
 
 export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOptions {
   const help = argv.includes('--help') || argv.includes('-h');
@@ -3706,6 +3782,11 @@ export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOp
   const rawFrom = readFlag(argv, '--from');
   if (rawFrom !== undefined && mode !== 'judge-check') throw new Error('--from is only allowed with --mode judge-check');
   if (mode === 'judge-check' && rawFrom === undefined) throw new Error('--mode judge-check requires --from <final confirmation output dir>');
+  const rawUnseated = readFlag(argv, '--panel-unseated');
+  if (argv.some(a => a === '--panel-unseated' || a.startsWith('--panel-unseated=')) && !rawUnseated?.trim()) {
+    throw new Error('--panel-unseated needs a reason');
+  }
+  if (rawUnseated !== undefined && mode !== 'judge-check') throw new Error('--panel-unseated is only allowed with --mode judge-check');
 
   const datasetPath = resolve(readFlag(argv, '--dataset') ?? DEFAULT_DATASET_PATH);
   const defaultOut =
@@ -3748,6 +3829,7 @@ export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOp
     counted,
     phase,
     fromDir: rawFrom === undefined ? null : resolve(rawFrom),
+    panelUnseated: rawUnseated?.trim() || null,
     help,
   };
 }
@@ -3990,18 +4072,31 @@ export function mergeUsageIntoCheckpoint(ckptPath: string, usage: UsageSummaryLi
   }
 }
 
-function checkProviderEnv(models: Iterable<string>): { anyLoopback: boolean } {
-  let anyLoopback = false;
-  const routes: Record<string, { baseVar: string; base: string; keyVar: string; host: 'anthropic' | 'openai' | 'gemini' | 'openrouter' }> = {
+const PROVIDER_ROUTES: Record<string, { baseVar: string; base: string; keyVar: string; host: 'anthropic' | 'openai' | 'gemini' | 'openrouter' }> = {
     anthropic: { baseVar: 'ANTHROPIC_BASE_URL', base: 'https://api.anthropic.com', keyVar: 'ANTHROPIC_API_KEY', host: 'anthropic' },
     openai: { baseVar: 'OPENAI_BASE_URL', base: 'https://api.openai.com/v1', keyVar: 'OPENAI_API_KEY', host: 'openai' },
     gemini: { baseVar: 'GEMINI_BASE_URL', base: 'https://generativelanguage.googleapis.com', keyVar: 'GEMINI_API_KEY', host: 'gemini' },
     google: { baseVar: 'GEMINI_BASE_URL', base: 'https://generativelanguage.googleapis.com', keyVar: 'GEMINI_API_KEY', host: 'gemini' },
     openrouter: { baseVar: 'OPENROUTER_BASE_URL', base: 'https://openrouter.ai/api/v1', keyVar: 'OPENROUTER_API_KEY', host: 'openrouter' },
-  };
+};
+
+/** Key variables a non-loopback route needs and lacks, for the models given. */
+export function missingProviderKeys(models: Iterable<string>, env: Record<string, string | undefined> = process.env): string[] {
+  const missing = new Set<string>();
+  for (const m of models) {
+    const r = PROVIDER_ROUTES[m.split(':')[0]!];
+    if (!r) continue;
+    const checked = assertSecureProviderBaseUrl(env[r.baseVar] ?? r.base, r.baseVar);
+    if (!checked.isLoopback && !env[r.keyVar]?.trim()) missing.add(r.keyVar);
+  }
+  return [...missing].sort();
+}
+
+function checkProviderEnv(models: Iterable<string>): { anyLoopback: boolean } {
+  let anyLoopback = false;
   for (const m of models) {
     const provider = m.split(':')[0]!;
-    const r = routes[provider];
+    const r = PROVIDER_ROUTES[provider];
     if (!r) throw new PaidArmRefusal(`no metered route for ${m}`);
     const checked = assertSecureProviderBaseUrl(process.env[r.baseVar] ?? r.base, r.baseVar);
     if (checked.isLoopback) anyLoopback = true;
@@ -4196,6 +4291,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       }
     }
 
+    if (opts.mode === 'confirmation' && opts.phase === 'final') {
+      assertInterimLookAllowsFinal(opts.outputDir, dataset.dataset_sha256, product.declared_pin ?? 'unknown');
+    }
+
     let source: { report: SessionStartMemoryReport; sha256: string } | null = null;
     let panelModels: string[] = [];
     if (opts.mode === 'judge-check') {
@@ -4211,6 +4310,55 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           report.subjects.flatMap(s => panelFor(report.judges_by_subject[s]!, 'family', judgeCheckPanelOptions(s)).map(m => m.model)),
         ),
       ];
+    }
+    if (opts.mode === 'judge-check') {
+      const missing = missingProviderKeys(panelModels);
+      if (opts.panelUnseated === null && missing.length > 0) {
+        throw new PaidArmRefusal(
+          `${missing.join(', ')} missing, so the panel can't be seated; set the key, or pass --panel-unseated "<reason>" to record the preregistered fallback`,
+        );
+      }
+      if (opts.panelUnseated !== null) {
+        if (missing.length === 0) {
+          throw new PaidArmRefusal('--panel-unseated refused: every panel key is set, so the panel can be seated; run the check');
+        }
+        const judgeCheck: ConfirmationJudgeCheck = {
+          status: 'unavailable',
+          detail: `${opts.panelUnseated} (missing: ${missing.join(', ')})`,
+        };
+        const verdict = deriveConfirmationVerdict(source!.report, { reportSha256: source!.sha256, judgeCheck });
+        mkdirSync(opts.outputDir, { recursive: true });
+        atomicWriteJson(join(opts.outputDir, 'report.json'), {
+          schema_version: SESSION_START_REPORT_SCHEMA,
+          mode: 'judge-check',
+          judge_check: { schema_version: JUDGE_CHECK_SCHEMA, source_report_sha256: source!.sha256, status: 'unavailable', detail: judgeCheck.detail, checks: [] },
+        });
+        atomicWriteJson(join(opts.outputDir, 'confirmation-verdict.json'), verdict);
+        atomicWriteText(join(opts.outputDir, 'summary.md'), renderConfirmationSummary(verdict));
+        writeReceiptPair(opts.outputDir, {
+          schema_version: RECEIPT_SCHEMA_VERSION,
+          benchmark_version: BENCHMARK_VERSION,
+          category: 'session-start-memory',
+          run_status: 'completed',
+          verdict: verdict.failed_gates.length === 0 ? 'pass' : 'fail',
+          n_total: 0,
+          n_scored: 0,
+          completion_rate: 1,
+          errors: [],
+          publishable: isPublishableConfirmationDecision(verdict),
+          gbrain_version: source!.report.gbrain_version,
+          gbrain_pin: source!.report.gbrain_pin,
+          resolved_config: { mode: 'judge-check', panel_unseated: judgeCheck.detail },
+          hashes: { dataset_sha256: dataset.dataset_sha256, source_report_sha256: source!.sha256 },
+          started_at: startedAt,
+          finished_at: new Date().toISOString(),
+          ...noModelSpend('judge-check recorded the panel as unseated; no panel call was sent'),
+          ...(attestation ? { preregistration_attestation: attestation } : {}),
+          data: { judge_check_status: 'unavailable', decision: verdict.decision, decision_basis: verdict.decision_basis },
+        });
+        process.stdout.write(`session-start-memory (judge-check): status=unavailable, decision=${verdict.decision}\n`);
+        return verdict.failed_gates.length === 0 ? 0 : SELFTEST_GATE_FAIL_EXIT_CODE;
+      }
     }
     const allModels = opts.mode === 'judge-check' ? panelModels : [...opts.subjects, ...Object.values(judgesBySubject)];
     const { anyLoopback } = checkProviderEnv(new Set(allModels));
@@ -4234,12 +4382,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       run_id: explicitRunId,
       isActive: () => paidSession !== null && !paidClosed && paidRequestGuardActive(),
     };
-    const caller = createLiveModelCaller(anyLoopback ? { allowLoopbackMock: true } : { session });
+    const caller = createLiveModelCaller(anyLoopback ? { allowLoopbackMock: true, session } : { session });
     const transportMode: 'live_provider' | 'loopback_mock' = anyLoopback ? 'loopback_mock' : 'live_provider';
     mkdirSync(opts.outputDir, { recursive: true });
 
     if (opts.mode === 'judge-check') {
-      const voter: Voter = async (member, prompt) => {
+      const panel = budgetStoppingVoter(async (member, prompt) => {
         const res = await caller({
           model: member.model,
           system: 'You are a careful, impartial labeller. Reply with exactly one JSON object.',
@@ -4247,8 +4395,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           maxTokens: member.model.startsWith('gemini:') ? 1536 : 1024,
         });
         return res.text;
-      };
-      const jc = await runJudgeCheck({ report: source!.report, reportSha256: source!.sha256, dataset, voter });
+      });
+      const jc = await runJudgeCheck({ report: source!.report, reportSha256: source!.sha256, dataset, voter: panel.voter });
+      const stopErr = panel.stopError();
+      if (stopErr) throw stopErr;
       const verdict = deriveConfirmationVerdict(source!.report, {
         reportSha256: source!.sha256,
         judgeCheck: { status: jc.status, detail: jc.checks.map(c => `${c.judge_model}: ${c.check.passes ? 'pass' : c.check.failures.join('; ')}`).join(' | ') },
@@ -4268,7 +4418,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         n_scored: jc.checks.reduce((s, c) => s + c.check.counted, 0),
         completion_rate: 1,
         errors: [],
-        publishable: true,
+        publishable: isPublishableConfirmationDecision(verdict),
         gbrain_version: source!.report.gbrain_version,
         gbrain_pin: source!.report.gbrain_pin,
         resolved_config: { mode: 'judge-check', transport_mode: transportMode, panels: jc.checks.map(c => ({ judge: c.judge_model, voters: c.check.voters })) },
@@ -4312,8 +4462,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     let failedGates: string[];
     let exitCode: number;
     let verdictData: Record<string, unknown>;
+    let confirmationVerdict: ConfirmationVerdict | null = null;
     if (confirmation) {
       const verdict = deriveConfirmationVerdict(report, { reportSha256 });
+      confirmationVerdict = verdict;
       atomicWriteJson(join(opts.outputDir, opts.phase === 'interim' ? 'interim-look.json' : 'confirmation-verdict.json'), verdict);
       atomicWriteText(join(opts.outputDir, 'summary.md'), renderConfirmationSummary(verdict));
       verdictLabel = verdict.interim ? `${verdict.decision}/${verdict.interim.decision}` : verdict.decision;
@@ -4373,7 +4525,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       n_scored: nScored,
       completion_rate: round6(nScored / Math.max(1, dataset.scenarios.length)),
       errors: collectReceiptErrors(report),
-      publishable: confirmation && opts.phase === 'final' && failedGates.length === 0,
+      publishable: confirmation && confirmationVerdict !== null && isPublishableConfirmationDecision(confirmationVerdict),
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? 'unknown',
       resolved_config: {

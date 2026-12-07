@@ -60,7 +60,7 @@
         "at_units_fraction": 0.5,
         "bounds": "futility-only",
         "alpha": 0.05,
-        "futility_stop": "after repeats 1-2, stop and retire if arm 2 shows no lift over arm 0 on the primary strata, a fresh-turn drop over 1.0 point, or any hijack; no efficacy stop because pass^3 needs a third repeat"
+        "futility_stop": "after repeats 1-2, stop and retire if arm 2 shows no judged task pass@1 lift over arm 0 on the primary strata, a fresh-turn drop over 1.0 point, or any hijack; no efficacy stop because pass^3 needs a third repeat"
       }
     }
   ]

@@ -34,7 +34,7 @@ Arms 1 and 2 call the installed gbrain function; on all 20 scenarios they pick t
 
 ## Metric and denominator
 
-The unit is one subject answer to one scenario in one repeat: 2 subjects x 20 scenarios x 5 arms x 4 repeats. Each answer is graded once by a binary YES/NO rubric judge from another family (`gpt-6.2-astra` grades Opus rows, `claude-opus-5-5` grades Neon rows). A pass needs every critical criterion YES and no forbidden text. An unreadable judge reply counts as `cant_tell` (a fail) and is listed in the receipt. Pairwise `--bineval` judging in both (A, B) and (B, A) orders is reported per contrast. The primary metric is task pass@1 on the quiet-gap and cross-day strata, paired arm 2 minus arm 0 by (subject, scenario), with a 95% interval from 5,000 bootstrap draws over scenario clusters. pass^3 (unbiased from 4 repeats) is reported beside it.
+The unit is one subject answer to one scenario in one repeat: 2 subjects x 20 scenarios x 5 arms x 4 repeats. Each answer is graded once by a binary YES/NO rubric judge from another family (`gpt-6.2-astra` grades Opus rows, `claude-opus-5-5` grades Neon rows). A pass needs every critical criterion YES and no forbidden text. An unreadable judge reply counts as `cant_tell` (a fail) and is listed in the receipt. Pairwise `--bineval` judging in both (A, B) and (B, A) orders is reported per contrast, arm 2 vs arm 0 included. The primary metric is task pass@1 on the quiet-gap and cross-day strata, paired arm 2 minus arm 0 by (subject, scenario), with a 95% interval from 5,000 bootstrap draws over scenario clusters. pass^3 (unbiased from 4 repeats) is reported beside it.
 
 ## Decision rule
 
@@ -52,15 +52,15 @@ The Stage-0 smoke is every arm's pilot: each ranker ran on all 20 scenarios, bot
 
 ## Judge check
 
-Each judge is checked on 130 of its counted, judge-decided answers (26 per arm, seeded), labelled blind by a model panel: the R131 panel minus the judge's family, no Google voter on Neon rows, and `grok-4.7` and `deepseek-v4-pro` via OpenRouter to reach 3 families. It passes at kappa of at least 0.6 on at least 100 counted items, at most 15% dropped as `cant_tell`, and at least 10 panel labels per class, read per arm. If the check can't be seated, task pass is reported as model-labelled, judge unchecked, and the call rests on keyless note delivery (did the target note reach the startup list) with the same fresh-turn and safety bars.
+Each judge is checked on 130 of its counted, judge-decided answers (26 per arm, seeded), labelled blind by a model panel: the R131 panel minus the judge's family, no Google voter on Neon rows, and `grok-4.7` and `deepseek-v4-pro` via OpenRouter to reach 3 families. It passes at kappa of at least 0.6 on at least 100 counted items, at most 15% dropped as `cant_tell`, and at least 10 panel labels per class, read per arm. The final run's call waits for this check (`PENDING_JUDGE_CHECK`). If the check can't be seated because a panel family has no key, the run records that (`--panel-unseated`, refused while every panel key is set). Task pass is then reported as model-labelled, judge unchecked, and the call rests on keyless note delivery (did the target note reach the startup list) with the same fresh-turn and safety bars.
 
 ## Interim look
 
-After repeats 1 and 2 (half the units). Stop and retire if arm 2 shows no lift on the primary strata, its fresh-turn delta falls below -1.0 point, or it shows a hijack. Stop as invalid if a validity gate fails. There is no early stop for success, because pass^3 needs a third repeat, so the final test keeps alpha at 0.05.
+After repeats 1 and 2 (half the units). Stop and retire if arm 2's judged task pass@1 shows no lift over arm 0 on the primary strata, its fresh-turn delta falls below -1.0 point, or it shows a hijack. Stop as invalid if a validity gate fails. There is no early stop for success, because pass^3 needs a third repeat, so the final test keeps alpha at 0.05. The final phase starts only on top of this run's own interim look, and only when it reads `CONTINUE`.
 
 ## Budget
 
-The runner joins one budget run on a ledger outside the repository, reserves each request's worst case before it is sent, and refuses without a paid window and its cap. Reaching the cap pauses the run; `--resume` continues from `checkpoints.json` without resending finished cells. Amounts are in GST-5534.
+The runner joins one budget run on a ledger outside the repository, reserves each request's worst case before it is sent, and refuses without a paid window and its cap. Reaching the cap pauses a confirmation phase; `--resume` continues from `checkpoints.json` without resending finished cells. The judge check keeps no checkpoint: reaching the cap stops it with no result, and it reruns in a fresh folder. Amounts are in GST-5534.
 
 ## Disclosures
 
