@@ -49,6 +49,7 @@ import {
   runR152Selftest,
   scoreRetrievedSessions,
   summarizeArmRows,
+  summarizeFullBudgetRun,
   verifyFrozenExpansionReplay,
   verifyKnobsHashIsolation,
   type ExecutionArmId,
@@ -980,7 +981,33 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       contrasts_overall: blmSuite,
     });
     expect(decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
+    expect(decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+  });
+
+  test('summarizeFullBudgetRun aggregates tokens, requests, spend, and cap across all joined participants of a shared run_id', () => {
+    const ledgerDir = makeTempDir('max-rrf-multi-ledger-');
+    const ledgerPath = join(ledgerDir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 30, reason: 'multi-batch test' });
+    const opener = BudgetRun.open({ runner: 'max-rrf-ab', budgetUsd: 30, ledgerPath, programCapUsd: 30 });
+    const r1 = opener.reserve(1.5, 'batch1');
+    opener.settle(r1, { usd: 1.25, input_tokens: 1000, output_tokens: 200 });
+    opener.close({ finish: false });
+
+    const joiner = BudgetRun.join({ runId: opener.runId, ledgerPath, programCapUsd: 30 });
+    const r2 = joiner.reserve(2.0, 'batch2');
+    joiner.settle(r2, { usd: 1.75, input_tokens: 3000, output_tokens: 400 });
+    const joinerOnly = joiner.close({ finish: true });
+    expect(joinerOnly.requests).toBe(1);
+    expect(joinerOnly.actual_usd).toBeCloseTo(1.75, 6);
+
+    const full = summarizeFullBudgetRun(ledgerPath, opener.runId, joinerOnly);
+    expect(full.summary.requests).toBe(2);
+    expect(full.summary.actual_usd).toBeCloseTo(3.0, 6);
+    expect(full.summary.input_tokens).toBe(4000);
+    expect(full.summary.output_tokens).toBe(600);
+    expect(full.summary.program_cap_usd).toBe(30);
+    expect(full.startedAt).toBeTruthy();
   });
 
   test('Astra #3 (missing-flag-value-expansions): --expansions (and other value flags) without a value fail closed instead of falling back to live Gemini', async () => {
@@ -1083,6 +1110,20 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       expect(part2.checkpointHits).toBe(5);
       const stripLatency = (rows: Record<ExecutionArmId, PerQuestionArmRow[]>) => Object.fromEntries(Object.entries(rows).map(([k, rs]) => [k, rs.map(({ latency_ms: _l, ...rest }) => rest)]));
       expect(stripLatency(part2.rowsByArm)).toEqual(stripLatency(first.rowsByArm));
+
+      // Verify --assemble-from-checkpoint CLI guardrails and requireAllCached fail-closed behavior
+      expect(() => parseCliArgs(['--mode', 'full', '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --checkpoint-dir/);
+      expect(() => parseCliArgs(['--keyless', '--checkpoint-dir', ckpt2, '--assemble-from-checkpoint'])).toThrow(/--assemble-from-checkpoint requires --mode full/);
+      const emptyCkpt = makeTempDir('max-rrf-empty-ckpt-');
+      await expect(
+        runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+          keyless: true,
+          keylessRerankerFn: fakeReranker,
+          fetchLimit: DEFAULT_FETCH_LIMIT,
+          checkpointDir: emptyCkpt,
+          requireAllCached: true,
+        }),
+      ).rejects.toThrow(/--assemble-from-checkpoint refused/);
     } finally {
       __setEmbedTransportForTests(null);
       resetGateway();

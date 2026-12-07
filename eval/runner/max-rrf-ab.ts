@@ -31,6 +31,7 @@
  *     carry zero dollar totals, spend caps, or local ledger paths (R79).
  */
 import { embedMany as aiSdkEmbedMany } from 'ai';
+import { Database } from 'bun:sqlite';
 import * as crypto from 'node:crypto';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -80,6 +81,7 @@ import {
   paidRequestGuardActive,
   receiptCost,
   startPaidRun,
+  type RunSummary,
 } from './budget-ledger.ts';
 import { importFromContentEmbedded } from './import-embedded.ts';
 import { EmbeddingCache, makeCachingTransport } from './longmemeval-cache.ts';
@@ -2057,6 +2059,7 @@ export async function runBundleSnapshotIsolated(
     checkpointDir?: string | null;
     arms?: readonly ExecutionArmId[];
     maxNewUnits?: number | null;
+    requireAllCached?: boolean;
   },
 ): Promise<{
   rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>;
@@ -2297,6 +2300,11 @@ export async function runBundleSnapshotIsolated(
           hooks.log(`[max-rrf-ab] checkpoint resumed unit ${uIdx + 1}/${units.length} (${unit.label})`);
         }
         continue;
+      }
+      if (hooks.requireAllCached) {
+        throw new Error(
+          `--assemble-from-checkpoint refused: unit ${unit.unitKey} is missing cached arms [${missingArms.join(', ')}] in ${checkpointDir ?? '(none)'}`,
+        );
       }
       if (hooks.maxNewUnits && newUnitsProcessed >= hooks.maxNewUnits) {
         partial = true;
@@ -3122,6 +3130,7 @@ export interface CountedDecisionEntry {
 export interface CountedDecisionSummary {
   e1_subquery_fusion_max_rrf: CountedDecisionEntry & {
     recommendation: 'FLIP_DEFAULT_ON' | 'KEEP_OPT_IN_OFF';
+    search_expansion_recommendation: 'KEEP_OPT_IN_OFF' | 'FLIP_DEFAULT_ON';
   };
   f1_everos_anti_reranker: CountedDecisionEntry & {
     recommendation: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
@@ -3162,6 +3171,8 @@ export function computeCountedDecisions(input: {
   const e1AnyRegressionBlm = anySigNeg(blm2v4) || anySigNeg(blm2v1);
   const e1AnyRegressionLme = anySigNeg(lme2v4) || anySigNeg(lme2v1);
   const e1FlipOn = (e1PureLiftBlm || e1PureLiftLme) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+  const expansionHeadroomLift = anySigPos(blm2v1) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+  const expansionRec: 'KEEP_OPT_IN_OFF' | 'FLIP_DEFAULT_ON' = expansionHeadroomLift ? 'FLIP_DEFAULT_ON' : 'KEEP_OPT_IN_OFF';
 
   const blm3v2 = blm?.arm3_vs_arm2;
   const lme3v2 = lme?.arm3_vs_arm2;
@@ -3228,9 +3239,15 @@ export function computeCountedDecisions(input: {
   const fmtLmeE1 = lme2v4
     ? `LongMemEval-S Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (Holm p=${pOf(lme2v4.ndcg_at_10, false).toFixed(4)})`
     : 'LongMemEval-S not included';
+  const fmtBlm2v1 = blm2v1
+    ? `Bitter Lesson Arm 2 vs Arm 1: recall_all@5 ${fmtPp(blm2v1.recall_all_at_5.delta)} (Holm p=${pOf(blm2v1.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v1.ndcg_at_10.delta)} (Holm p=${pOf(blm2v1.ndcg_at_10, false).toFixed(4)})`
+    : 'Bitter Lesson Arm 2 vs Arm 1 not included';
+  const e1ExpansionNote = expansionRec === 'KEEP_OPT_IN_OFF'
+    ? ` Keep search.expansion itself opt-in OFF: adding LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (${fmtBlm2v1}).`
+    : ` Expansion + MAX-RRF also cleared Holm-adjusted lift over the no-expansion baseline (${fmtBlm2v1}).`;
   const e1Rationale = e1FlipOn
-    ? `Flip search.subquery_fusion=max_rrf default ON: pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).`
-    : `Keep search.subquery_fusion=max_rrf opt-in OFF: pure MAX-RRF vs legacy_sum (Arm 2 vs Arm 4) does not clear Holm-adjusted significance without regression (${fmtBlmE1}; ${fmtLmeE1}).`;
+    ? `Flip search.subquery_fusion=max_rrf default ON (zero extra API cost/latency; no-op when expansion is off): pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`
+    : `Keep search.subquery_fusion=max_rrf opt-in OFF: pure MAX-RRF vs legacy_sum (Arm 2 vs Arm 4) does not clear Holm-adjusted significance without regression (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`;
 
   const fmtBlmF1 = blm3v2
     ? `Bitter Lesson (df=${blm3v2.recall_all_at_5.df ?? 23}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (Holm p=${pOf(blm3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (Holm p=${pOf(blm3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (Holm p=${pOf(blm3v2.mrr, false).toFixed(4)})`
@@ -3248,6 +3265,7 @@ export function computeCountedDecisions(input: {
     e1_subquery_fusion_max_rrf: {
       question: 'Should gbrain flip search.subquery_fusion=max_rrf default ON or keep it opt-in OFF?',
       recommendation: e1FlipOn ? 'FLIP_DEFAULT_ON' : 'KEEP_OPT_IN_OFF',
+      search_expansion_recommendation: expansionRec,
       rationale: e1Rationale,
       key_metrics: {
         bitter_lesson_arm2_vs_arm1: packContrast(blm2v1),
@@ -3702,6 +3720,67 @@ export interface MaxRrfAbCliOptions {
   privateReceiptOutPath: string | null;
   checkpointDir: string | null;
   maxNewUnits: number | null;
+  assembleFromCheckpoint: boolean;
+}
+
+export function summarizeFullBudgetRun(
+  ledgerPath: string,
+  runId: string,
+  fallback?: RunSummary | null,
+): { summary: RunSummary; startedAt: string | null } {
+  const db = new Database(ledgerPath, { readonly: true });
+  try {
+    const runRow = db
+      .query('SELECT run_id, budget_usd, started_at FROM runs WHERE run_id = ?')
+      .get(runId) as { run_id: string; budget_usd: number; started_at: string | null } | null;
+    if (!runRow) {
+      if (fallback) return { summary: fallback, startedAt: null };
+      throw new Error(`budget run ${runId} not found in ${ledgerPath}`);
+    }
+    const agg = db
+      .query(`SELECT
+        COALESCE(SUM(reserved_usd), 0) AS reserved_usd,
+        COALESCE(SUM(COALESCE(actual_usd, reserved_usd)), 0) AS actual_usd,
+        COALESCE(SUM(CASE WHEN status = 'reconciled' THEN 0 ELSE 1 END), 0) AS charged_reservations,
+        COUNT(*) AS requests,
+        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+        COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
+        COALESCE(SUM(MAX(0, COALESCE(actual_usd, reserved_usd) - reserved_usd)), 0) AS overshoot_usd
+      FROM entries WHERE run_id = ?`)
+      .get(runId) as Omit<RunSummary, 'run_id' | 'budget_usd' | 'ledger_path' | 'program_cap_usd' | 'event_loop_lag_ms'>;
+    let programCapUsd = fallback?.program_cap_usd ?? 500;
+    try {
+      const capRow = db
+        .query('SELECT program_cap_usd FROM caps ORDER BY seq DESC LIMIT 1')
+        .get() as { program_cap_usd: number } | null;
+      if (capRow && Number.isFinite(capRow.program_cap_usd)) {
+        programCapUsd = capRow.program_cap_usd;
+      }
+    } catch {
+      /* caps table absent on minimal test fixtures; retain fallback */
+    }
+    const lag = fallback?.event_loop_lag_ms ?? null;
+    return {
+      summary: {
+        run_id: runRow.run_id,
+        budget_usd: runRow.budget_usd,
+        reserved_usd: agg.reserved_usd,
+        actual_usd: agg.actual_usd,
+        charged_reservations: agg.charged_reservations,
+        requests: agg.requests,
+        input_tokens: agg.input_tokens,
+        output_tokens: agg.output_tokens,
+        overshoot_usd: agg.overshoot_usd,
+        ledger_path: ledgerPath,
+        program_cap_usd: programCapUsd,
+        event_loop_lag_ms: lag,
+        ...(lag ? {} : { event_loop_lag_unavailable: fallback?.event_loop_lag_unavailable ?? 'assembled across full multi-batch ledger run' }),
+      },
+      startedAt: runRow.started_at ?? null,
+    };
+  } finally {
+    db.close();
+  }
 }
 
 function readFlag(argv: readonly string[], name: string): string | null {
@@ -3802,6 +3881,13 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   if (maxNewUnits !== null && checkpointDir === null) {
     throw new Error('--max-new-units requires --checkpoint-dir <path>');
   }
+  const assembleFromCheckpoint = argv.includes('--assemble-from-checkpoint');
+  if (assembleFromCheckpoint && checkpointDir === null) {
+    throw new Error('--assemble-from-checkpoint requires --checkpoint-dir <path>');
+  }
+  if (assembleFromCheckpoint && mode === 'keyless') {
+    throw new Error('--assemble-from-checkpoint requires --mode full or --mode stage0-smoke');
+  }
 
   return {
     mode,
@@ -3822,6 +3908,7 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     privateReceiptOutPath,
     checkpointDir,
     maxNewUnits,
+    assembleFromCheckpoint,
   };
 }
 
@@ -3852,8 +3939,9 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
   const particleEnvKey = ['PARTICLE', 'API', 'KEY'].join('_');
   const savedParticleKey = process.env[particleEnvKey];
   delete process.env[particleEnvKey];
+  const offlineNoNetwork = opts.mode === 'keyless' || opts.assembleFromCheckpoint;
   const keylessBlankedKeys: Record<string, string | undefined> = {};
-  if (opts.mode === 'keyless') {
+  if (offlineNoNetwork) {
     for (const prefix of ['VOYAGE', 'OPENAI', 'ANTHROPIC', 'GEMINI']) {
       const k = [prefix, 'API', 'KEY'].join('_');
       keylessBlankedKeys[k] = process.env[k];
@@ -3861,11 +3949,14 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     }
   }
 
-  const closePaidOnce = () => {
+  const closePaidOnce = (finish = false) => {
     if (!paidSession || paidClosed) return null;
     paidClosed = true;
-    return paidSession.run.close();
+    return paidSession.run.close(finish ? { finish: true } : {});
   };
+
+  let assembleLedgerPath: string | null = null;
+  let assembleRunId: string | null = null;
 
   try {
     let liveVoyageBaseUrl: string | undefined;
@@ -3873,6 +3964,19 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: 'keyless' });
       if (isProtectedExistingOutputDir(opts.outputDir, 'keyless')) {
         throw new PaidArmRefusal(`refusing to overwrite existing paid or non-max-rrf-ab-ci artifacts in ${opts.outputDir} from --keyless mode`);
+      }
+      assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
+    } else if (opts.assembleFromCheckpoint) {
+      assertExpansionModelAllowed(opts.expansionModel);
+      const explicitRunId = readFlag(argv, '--budget-run-id');
+      const budgetOpts = budgetOptionsFrom(argv);
+      if (explicitRunId && budgetOpts.ledgerPath) {
+        assembleLedgerPath = resolve(budgetOpts.ledgerPath);
+        assembleRunId = explicitRunId;
+      }
+      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, ...(explicitRunId ? { run_id: explicitRunId } : {}) });
+      if (isProtectedExistingOutputDir(opts.outputDir, opts.mode)) {
+        throw new PaidArmRefusal(`refusing to overwrite existing artifacts in ${opts.outputDir}; choose a fresh --output directory`);
       }
       assertSafeExternalOutputPaths(opts.outputDir, opts.privateReceiptOutPath, opts.handoffOutPath);
     } else {
@@ -3919,7 +4023,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     }
     const isolation = verifyKnobsHashIsolation({ fetchLimit: opts.fetchLimit });
 
-    if (opts.mode !== 'keyless') {
+    if (opts.mode !== 'keyless' && !opts.assembleFromCheckpoint) {
       const budgetOpts = budgetOptionsFrom(argv);
       paidSession = startPaidRun('max-rrf-ab', {
         ...budgetOpts,
@@ -3984,6 +4088,8 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           expectedModel: opts.expansionModel,
         });
         process.stderr.write(`[max-rrf-ab] loaded frozen expansions from checkpoint ${ckptExpPath} (${frozenExpansions.count} questions)\n`);
+      } else if (opts.assembleFromCheckpoint) {
+        throw new Error(`--assemble-from-checkpoint requires existing frozen expansions at ${ckptExpPath ?? '(none)'} or --expansions <path>`);
       } else {
         const gen = await generateLiveFrozenExpansions(bundle.questions, {
           model: opts.expansionModel,
@@ -4002,30 +4108,40 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         }
       }
 
-      configureGateway({
-        embedding_model: MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
-        embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
-        reranker_model: MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
-        env: {
-          VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
-        },
-        ...(liveVoyageBaseUrl ? { base_urls: { voyage: liveVoyageBaseUrl } } : {}),
-      });
-      const resolvedEmbedModel = getEmbeddingModel();
-      const resolvedEmbedDims = getEmbeddingDimensions();
-      mkdirSync(opts.embedCacheDir, { recursive: true });
-      const endpointNs = liveVoyageBaseUrl
-        ? `@${sha256Text(liveVoyageBaseUrl).slice(0, 12)}`
-        : '';
-      const cacheKey = `${resolvedEmbedModel}@${resolvedEmbedDims}${endpointNs}`;
-      const cachePath = join(opts.embedCacheDir, `embed-cache-${cacheKey.replace(/[^a-z0-9@-]/gi, '_')}.sqlite`);
-      embedCache = new EmbeddingCache(cachePath, cacheKey);
-      const realTransport = async (params: { values: string[] } & Record<string, unknown>) =>
-        aiSdkEmbedMany(params as Parameters<typeof aiSdkEmbedMany>[0]);
-      __setEmbedTransportForTests(
-        makeCachingTransport(realTransport, embedCache) as unknown as Parameters<typeof __setEmbedTransportForTests>[0],
-      );
-      process.stderr.write(`[max-rrf-ab] embedding cache ready at ${cachePath} (${embedCache.size()} entries warm)\n`);
+      if (opts.assembleFromCheckpoint) {
+        configureGateway({
+          embedding_model: MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
+          embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
+          reranker_model: MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
+          env: { VOYAGE_API_KEY: 'offline-assemble-no-provider-call' },
+          base_urls: { voyage: 'http://127.0.0.1:1/assemble-blocked' },
+        });
+      } else {
+        configureGateway({
+          embedding_model: MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
+          embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
+          reranker_model: MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
+          env: {
+            VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
+          },
+          ...(liveVoyageBaseUrl ? { base_urls: { voyage: liveVoyageBaseUrl } } : {}),
+        });
+        const resolvedEmbedModel = getEmbeddingModel();
+        const resolvedEmbedDims = getEmbeddingDimensions();
+        mkdirSync(opts.embedCacheDir, { recursive: true });
+        const endpointNs = liveVoyageBaseUrl
+          ? `@${sha256Text(liveVoyageBaseUrl).slice(0, 12)}`
+          : '';
+        const cacheKey = `${resolvedEmbedModel}@${resolvedEmbedDims}${endpointNs}`;
+        const cachePath = join(opts.embedCacheDir, `embed-cache-${cacheKey.replace(/[^a-z0-9@-]/gi, '_')}.sqlite`);
+        embedCache = new EmbeddingCache(cachePath, cacheKey);
+        const realTransport = async (params: { values: string[] } & Record<string, unknown>) =>
+          aiSdkEmbedMany(params as Parameters<typeof aiSdkEmbedMany>[0]);
+        __setEmbedTransportForTests(
+          makeCachingTransport(realTransport, embedCache) as unknown as Parameters<typeof __setEmbedTransportForTests>[0],
+        );
+        process.stderr.write(`[max-rrf-ab] embedding cache ready at ${cachePath} (${embedCache.size()} entries warm)\n`);
+      }
     }
 
     const keylessRerankerFn = opts.mode === 'keyless' ? createKeylessRerankerFn() : undefined;
@@ -4074,6 +4190,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           fetchLimit: opts.fetchLimit,
           checkpointDir: opts.checkpointDir,
           maxNewUnits: opts.maxNewUnits,
+          requireAllCached: opts.assembleFromCheckpoint,
           log: line => process.stderr.write(line + '\n'),
         },
       );
@@ -4274,7 +4391,18 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const summaryMd = renderSummaryMarkdown(report, reportSha256);
     atomicWriteText(join(opts.outputDir, 'summary.md'), summaryMd);
 
-    const paidSummary = closePaidOnce();
+    const participantSummary = closePaidOnce(true);
+    let paidSummary: RunSummary | null = participantSummary;
+    let receiptStartedAt = startedAt;
+    if (participantSummary) {
+      const full = summarizeFullBudgetRun(participantSummary.ledger_path, participantSummary.run_id, participantSummary);
+      paidSummary = full.summary;
+      if (full.startedAt) receiptStartedAt = full.startedAt;
+    } else if (opts.assembleFromCheckpoint && assembleLedgerPath && assembleRunId) {
+      const full = summarizeFullBudgetRun(assembleLedgerPath, assembleRunId, null);
+      paidSummary = full.summary;
+      if (full.startedAt) receiptStartedAt = full.startedAt;
+    }
     const spendFields = paidSummary
       ? {
           cost: receiptCost(paidSummary),
@@ -4319,7 +4447,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         n: bundle.questions.length,
         basis: 'arm2_max_rrf_rerank per-query hybridSearch wall latency',
       },
-      started_at: startedAt,
+      started_at: receiptStartedAt,
       finished_at: finishedAt,
       data: {
         mode: opts.mode,
