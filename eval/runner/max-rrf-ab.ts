@@ -59,7 +59,7 @@ import {
   type RerankInput,
   type RerankResult,
 } from 'gbrain/ai/gateway';
-import { computeSnapshotSchemaHash, PGLiteEngine } from 'gbrain/pglite-engine';
+import { __resetSnapshotMemoForTests, computeSnapshotSchemaHash, PGLiteEngine } from 'gbrain/pglite-engine';
 import { sanitizeExpansionOutput } from 'gbrain/search/expansion';
 import { hybridSearch } from 'gbrain/search/hybrid';
 import type { HybridSearchMeta, SearchResult } from 'gbrain/types';
@@ -1975,14 +1975,31 @@ async function runSingleArmIsolated(
   };
 }
 
+export interface UnitCheckpointProvenance {
+  gbrain_version: string;
+  gbrain_pin: string;
+  benchmark_version: string;
+  embedding_model: string;
+  embedding_dimensions: number;
+  reranker_model: string;
+  budget_run_id?: string | null;
+}
+
 interface UnitArmCheckpoint {
-  schema_version: 'max-rrf-unit-ckpt/v1';
+  schema_version: 'max-rrf-unit-ckpt/v2';
   unit_key: string;
   arm: ExecutionArmId;
   knobs_hash: string;
   expansions_sha256: string;
   dataset_digests_sha256: string;
   fetch_limit: number;
+  gbrain_version: string;
+  gbrain_pin: string;
+  benchmark_version: string;
+  embedding_model: string;
+  embedding_dimensions: number;
+  reranker_model: string;
+  budget_run_id?: string | null;
   question_ids: string[];
   rows: PerQuestionArmRow[];
   replayed_expansions: Record<string, string[]>;
@@ -2006,6 +2023,7 @@ function tryLoadUnitCheckpoint(
     datasetDigestsSha256: string;
     fetchLimit: number;
     questionIds: readonly string[];
+    provenance: UnitCheckpointProvenance;
   },
 ): UnitArmCheckpoint | null {
   if (!checkpointDir) return null;
@@ -2014,13 +2032,21 @@ function tryLoadUnitCheckpoint(
   try {
     const parsed = JSON.parse(readFileSync(p, 'utf8')) as UnitArmCheckpoint;
     if (
-      parsed.schema_version !== 'max-rrf-unit-ckpt/v1'
+      parsed.schema_version !== 'max-rrf-unit-ckpt/v2'
       || parsed.unit_key !== unitKey
       || parsed.arm !== armId
       || parsed.knobs_hash !== expected.knobsHash
       || parsed.expansions_sha256 !== expected.expansionsSha256
       || parsed.dataset_digests_sha256 !== expected.datasetDigestsSha256
       || parsed.fetch_limit !== expected.fetchLimit
+      || parsed.gbrain_version !== expected.provenance.gbrain_version
+      || parsed.gbrain_pin !== expected.provenance.gbrain_pin
+      || parsed.benchmark_version !== expected.provenance.benchmark_version
+      || parsed.embedding_model !== expected.provenance.embedding_model
+      || parsed.embedding_dimensions !== expected.provenance.embedding_dimensions
+      || parsed.reranker_model !== expected.provenance.reranker_model
+      || (expected.provenance.budget_run_id
+        && parsed.budget_run_id !== expected.provenance.budget_run_id)
       || JSON.stringify(parsed.question_ids) !== JSON.stringify(expected.questionIds)
       || !Array.isArray(parsed.rows)
       || parsed.rows.length !== expected.questionIds.length
@@ -2061,6 +2087,7 @@ export async function runBundleSnapshotIsolated(
     arms?: readonly ExecutionArmId[];
     maxNewUnits?: number | null;
     requireAllCached?: boolean;
+    provenance?: UnitCheckpointProvenance;
   },
 ): Promise<{
   rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>;
@@ -2137,6 +2164,16 @@ export async function runBundleSnapshotIsolated(
   const embedModel = getEmbeddingModel();
   const embedDims = getEmbeddingDimensions();
   const versionSidecar = schemaHash ? `${schemaHash}\ndims=${embedDims}\nmodel=${embedModel}\n` : null;
+  const resolvedProduct = productIdentity('gbrain');
+  const ckptProvenance: UnitCheckpointProvenance = hooks.provenance ?? {
+    gbrain_version: resolvedProduct.version ?? 'unknown',
+    gbrain_pin: resolvedProduct.declared_pin ?? `gbrain@${resolvedProduct.version ?? 'unknown'}`,
+    benchmark_version: BENCHMARK_VERSION,
+    embedding_model: hooks.keyless ? 'synthetic:keyless-hash' : embedModel,
+    embedding_dimensions: embedDims,
+    reranker_model: hooks.keyless ? 'synthetic:keyless-reranker' : MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
+    budget_run_id: null,
+  };
   let schemaTarPath: string | null = null;
 
   const ensureSchemaSnapshot = async (): Promise<string | null> => {
@@ -2282,6 +2319,7 @@ export async function runBundleSnapshotIsolated(
           datasetDigestsSha256,
           fetchLimit: hooks.fetchLimit,
           questionIds: unitQids,
+          provenance: ckptProvenance,
         });
         if (ckpt) {
           checkpointHits++;
@@ -2339,7 +2377,15 @@ export async function runBundleSnapshotIsolated(
             ? await connectPgliteFromSnapshot(unitTar)
             : await connectPgliteFromSnapshot(baseSnap);
           try {
-            if (!hasUnitSnap) {
+            if (hasUnitSnap) {
+              const cntRes = await armEngine.db.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM pages');
+              const restoredPages = Number(cntRes.rows[0]?.cnt ?? 0);
+              if (restoredPages !== unit.pages.length) {
+                throw new Error(
+                  `PGLite snapshot restore failed closed for ${unit.unitKey} (${armId}): expected ${unit.pages.length} pages, restored ${restoredPages}`,
+                );
+              }
+            } else {
               for (const page of unit.pages) {
                 const imp = await importFromContentEmbedded(armEngine, page.slug, page.content);
                 assertPageImported(imp, page.slug);
@@ -2369,13 +2415,20 @@ export async function runBundleSnapshotIsolated(
 
             if (checkpointDir) {
               const ckptPayload: UnitArmCheckpoint = {
-                schema_version: 'max-rrf-unit-ckpt/v1',
+                schema_version: 'max-rrf-unit-ckpt/v2',
                 unit_key: unit.unitKey,
                 arm: armId,
                 knobs_hash: isolation.cache_off_hashes[armId],
                 expansions_sha256: frozen.expansions_sha256,
                 dataset_digests_sha256: datasetDigestsSha256,
                 fetch_limit: hooks.fetchLimit,
+                gbrain_version: ckptProvenance.gbrain_version,
+                gbrain_pin: ckptProvenance.gbrain_pin,
+                benchmark_version: ckptProvenance.benchmark_version,
+                embedding_model: ckptProvenance.embedding_model,
+                embedding_dimensions: ckptProvenance.embedding_dimensions,
+                reranker_model: ckptProvenance.reranker_model,
+                ...(ckptProvenance.budget_run_id ? { budget_run_id: ckptProvenance.budget_run_id } : {}),
                 question_ids: unitQids,
                 rows: unitRows,
                 replayed_expansions: unitReplayed,
@@ -2392,6 +2445,7 @@ export async function runBundleSnapshotIsolated(
       } finally {
         try { rmSync(unitTar, { force: true }); } catch { /* ignore */ }
         try { rmSync(unitVer, { force: true }); } catch { /* ignore */ }
+        __resetSnapshotMemoForTests();
       }
 
       completedUnits++;
@@ -3173,12 +3227,26 @@ export function computeCountedDecisions(input: {
   const lme2v4 = lme?.arm2_vs_arm4;
   const lme2v1 = lme?.arm2_vs_arm1;
 
-  const e1PureLiftBlm = anySigPos(blm2v4);
-  const e1PureLiftLme = anySigPos(lme2v4);
+  // Family-wide Holm correction across the 4 retrieval metrics on the designated primary lift corpus
+  // (Bitter Lesson) so E1 never flips on an uncorrected secondary-corpus endpoint (LongMemEval-S sits
+  // near baseline ceiling and serves strictly as non-inferiority + descriptive check).
+  const familySigPos = (s: FullContrastSummary | undefined): boolean => {
+    if (!s) return false;
+    const entries: Array<{ delta: number; p: number }> = [
+      { delta: s.recall_all_at_5.delta, p: pOf(s.recall_all_at_5, true) },
+      { delta: s.recall_all_at_10.delta, p: pOf(s.recall_all_at_10, true) },
+      { delta: s.ndcg_at_10.delta, p: pOf(s.ndcg_at_10, false) },
+      { delta: s.mrr.delta, p: pOf(s.mrr, false) },
+    ];
+    const adj = holmAdjusted(entries.map(e => e.p));
+    return entries.some((e, i) => e.delta > 0 && adj[i]! < 0.05);
+  };
+
+  const e1PrimaryLiftBlm = familySigPos(blm2v4);
   const e1AnyRegressionBlm = anySigNeg(blm2v4) || anySigNeg(blm2v1);
   const e1AnyRegressionLme = anySigNeg(lme2v4) || anySigNeg(lme2v1);
-  const e1FlipOn = (e1PureLiftBlm || e1PureLiftLme) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
-  const expansionHeadroomLift = anySigPos(blm2v1) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+  const e1FlipOn = e1PrimaryLiftBlm && !e1AnyRegressionBlm && !e1AnyRegressionLme;
+  const expansionHeadroomLift = familySigPos(blm2v1) && !e1AnyRegressionBlm && !e1AnyRegressionLme;
   const expansionRec: 'KEEP_OPT_IN_OFF' | 'FLIP_DEFAULT_ON' = expansionHeadroomLift ? 'FLIP_DEFAULT_ON' : 'KEEP_OPT_IN_OFF';
 
   const blm3v2 = blm?.arm3_vs_arm2;
@@ -3240,24 +3308,25 @@ export function computeCountedDecisions(input: {
     },
   } : null;
 
+  const dfOf = (s: FullContrastSummary) => s.recall_all_at_5.df ?? Math.max(0, s.recall_all_at_5.n_clusters - 1);
   const fmtBlmE1 = blm2v4
-    ? `Bitter Lesson (df=${blm2v4.recall_all_at_5.df ?? 23}) Arm 2 vs Arm 4: recall_all@5 ${fmtPp(blm2v4.recall_all_at_5.delta)} (Holm p=${pOf(blm2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v4.ndcg_at_10.delta)} (Holm p=${pOf(blm2v4.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm2v4.mrr.delta)} (Holm p=${pOf(blm2v4.mrr, false).toFixed(4)})`
+    ? `Bitter Lesson (df=${dfOf(blm2v4)}) Arm 2 vs Arm 4: recall_all@5 ${fmtPp(blm2v4.recall_all_at_5.delta)} (Holm p=${pOf(blm2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v4.ndcg_at_10.delta)} (Holm p=${pOf(blm2v4.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm2v4.mrr.delta)} (Holm p=${pOf(blm2v4.mrr, false).toFixed(4)})`
     : 'Bitter Lesson not included';
   const fmtLmeE1 = lme2v4
-    ? `LongMemEval-S Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (Holm p=${pOf(lme2v4.ndcg_at_10, false).toFixed(4)})`
+    ? `LongMemEval-S non-inferiority check Arm 2 vs Arm 4: recall_all@5 ${fmtPp(lme2v4.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme2v4.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme2v4.ndcg_at_10.delta)} (per-metric Holm p=${pOf(lme2v4.ndcg_at_10, false).toFixed(4)})`
     : 'LongMemEval-S not included';
   const fmtBlm2v1 = blm2v1
     ? `Bitter Lesson Arm 2 vs Arm 1: recall_all@5 ${fmtPp(blm2v1.recall_all_at_5.delta)} (Holm p=${pOf(blm2v1.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm2v1.ndcg_at_10.delta)} (Holm p=${pOf(blm2v1.ndcg_at_10, false).toFixed(4)})`
     : 'Bitter Lesson Arm 2 vs Arm 1 not included';
   const e1ExpansionNote = expansionRec === 'KEEP_OPT_IN_OFF'
-    ? ` Keep search.expansion itself opt-in OFF: adding LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (${fmtBlm2v1}).`
-    : ` Expansion + MAX-RRF also cleared Holm-adjusted lift over the no-expansion baseline (${fmtBlm2v1}).`;
+    ? ` Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (${fmtBlm2v1}).`
+    : ` Expansion + max_rrf also cleared family-wide Holm significance over the no-expansion baseline (${fmtBlm2v1}).`;
   const e1Rationale = e1FlipOn
-    ? `Flip search.subquery_fusion=max_rrf default ON (zero extra API cost/latency; no-op when expansion is off): pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`
-    : `Keep search.subquery_fusion=max_rrf opt-in OFF: pure MAX-RRF vs legacy_sum (Arm 2 vs Arm 4) does not clear Holm-adjusted significance without regression (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`;
+    ? `Flip search.subquery_fusion=max_rrf default ON: the shipped max_rrf configuration (per-sub-query lexical arms + max-RRF + subquery-coverage rerank pooling) clears family-wide Holm significance on the primary Bitter Lesson lift gate without regressing either corpus (${fmtBlmE1}; ${fmtLmeE1}).${e1ExpansionNote}`
+    : `Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear family-wide Holm significance on the designated primary Bitter Lesson recall-lift gate (${fmtBlmE1}; descriptive non-inferiority on ${fmtLmeE1}, which would not survive 8-endpoint correction across both corpora).${e1ExpansionNote}`;
 
   const fmtBlmF1 = blm3v2
-    ? `Bitter Lesson (df=${blm3v2.recall_all_at_5.df ?? 23}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (Holm p=${pOf(blm3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (Holm p=${pOf(blm3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (Holm p=${pOf(blm3v2.mrr, false).toFixed(4)})`
+    ? `Bitter Lesson (df=${dfOf(blm3v2)}) Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(blm3v2.recall_all_at_5.delta)} (Holm p=${pOf(blm3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(blm3v2.ndcg_at_10.delta)} (Holm p=${pOf(blm3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(blm3v2.mrr.delta)} (Holm p=${pOf(blm3v2.mrr, false).toFixed(4)})`
     : 'Bitter Lesson not included';
   const fmtLmeF1 = lme3v2
     ? `LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(lme3v2.recall_all_at_5.delta)} (McNemar Holm p=${pOf(lme3v2.recall_all_at_5, true).toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme3v2.ndcg_at_10.delta)} (Holm p=${pOf(lme3v2.ndcg_at_10, false).toFixed(4)}), MRR ${fmtSignedDec3(lme3v2.mrr.delta)} (Holm p=${pOf(lme3v2.mrr, false).toFixed(4)})`
@@ -3977,11 +4046,22 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       assertExpansionModelAllowed(opts.expansionModel);
       const explicitRunId = readFlag(argv, '--budget-run-id');
       const budgetOpts = budgetOptionsFrom(argv);
-      if (explicitRunId && budgetOpts.ledgerPath) {
-        assembleLedgerPath = resolve(budgetOpts.ledgerPath);
-        assembleRunId = explicitRunId;
+      if (!explicitRunId || !budgetOpts.ledgerPath) {
+        throw new PaidArmRefusal(
+          '--assemble-from-checkpoint requires explicit --budget-run-id <id> and --budget-ledger <path> so paid rows never publish a zero-spend receipt',
+        );
       }
-      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, ...(explicitRunId ? { run_id: explicitRunId } : {}) });
+      const resolvedLedger = resolve(budgetOpts.ledgerPath);
+      if (!existsSync(resolvedLedger)) {
+        throw new PaidArmRefusal(`--assemble-from-checkpoint ledger not found at ${resolvedLedger}`);
+      }
+      const precheck = summarizeFullBudgetRun(resolvedLedger, explicitRunId, null);
+      if (precheck.summary.requests <= 0) {
+        throw new PaidArmRefusal(`--assemble-from-checkpoint budget run ${explicitRunId} has 0 recorded requests in ${resolvedLedger}`);
+      }
+      assembleLedgerPath = resolvedLedger;
+      assembleRunId = explicitRunId;
+      lockPath = acquireOutputLock(opts.outputDir, { pid: process.pid, started_at: startedAt, mode: opts.mode, run_id: explicitRunId });
       if (isProtectedExistingOutputDir(opts.outputDir, opts.mode)) {
         throw new PaidArmRefusal(`refusing to overwrite existing artifacts in ${opts.outputDir}; choose a fresh --output directory`);
       }
@@ -4187,6 +4267,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
         `[max-rrf-ab] running ${ALL_EXECUTION_ARMS.length} snapshot-isolated arms across ${bundle.questions.length} questions ` +
         `(${bundle.worlds.length} worlds + ${bundle.questions.filter(q => !q.world_id).length} haystack queries)...\n`,
       );
+      const activeRunId = paidSession?.run.runId ?? assembleRunId ?? null;
       const execRes = await runBundleSnapshotIsolated(
         bundle,
         frozenExpansions,
@@ -4198,6 +4279,15 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           checkpointDir: opts.checkpointDir,
           maxNewUnits: opts.maxNewUnits,
           requireAllCached: opts.assembleFromCheckpoint,
+          provenance: {
+            gbrain_version: product.version ?? 'unknown',
+            gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
+            benchmark_version: BENCHMARK_VERSION,
+            embedding_model: opts.mode === 'keyless' ? 'synthetic:keyless-hash' : MAX_RRF_AB_DEFAULT_EMBEDDING_MODEL,
+            embedding_dimensions: MAX_RRF_AB_DEFAULT_EMBEDDING_DIMS,
+            reranker_model: opts.mode === 'keyless' ? 'synthetic:keyless-reranker' : MAX_RRF_AB_DEFAULT_RERANKER_MODEL,
+            budget_run_id: activeRunId,
+          },
           log: line => process.stderr.write(line + '\n'),
         },
       );
@@ -4270,9 +4360,12 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       };
     }
 
+    const expectedRerankArms = ALL_EXECUTION_ARMS.filter(a => ARM_SPECS[a].rerank).length;
+    const expectedRerankCalls = bundle.questions.length * expectedRerankArms;
     const failedIntegrityGates: string[] = [];
     if (!selftest.passed) failedIntegrityGates.push('r152_selftest');
     if (totalRerankFallbacks > 0) failedIntegrityGates.push('zero_silent_reranker_fallbacks');
+    if (totalRerankSucceeded !== expectedRerankCalls) failedIntegrityGates.push('reranker_call_count_mismatch');
     if (!isolation.verified) failedIntegrityGates.push('knobs_hash_isolation');
     if (!expansionParity.verified) failedIntegrityGates.push('frozen_expansion_parity');
     if (opts.mode === 'keyless' && !aaNoiseFloor.exact_zero_delta) failedIntegrityGates.push('r152_aa_determinism');
@@ -4312,8 +4405,15 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const integrityPassed = failedIntegrityGates.length === 0;
     const isStage0 = opts.mode === 'stage0-smoke';
     const isFull = opts.mode === 'full';
+    const blmClusters = byCorpusContrasts['bitter-lesson']?.arm2_vs_arm1.recall_all_at_5.n_clusters ?? 0;
+    const hasFullLme =
+      bundle.corpora_included.includes('longmemeval-s')
+      && opts.lmePerStratum === null
+      && LME_TARGET_STRATA.every(s => (byStratumCounts[s] ?? 0) > 0);
+    const hasFullBlm = bundle.corpora_included.includes('bitter-lesson') && blmClusters >= 24;
+    const isCompleteFullConfirmation = isFull && hasFullLme && hasFullBlm;
     const runPassed = isStage0 ? stage0Go : integrityPassed;
-    const countedDecisions = isFull
+    const countedDecisions = isCompleteFullConfirmation
       ? computeCountedDecisions({ contrasts_by_corpus: byCorpusContrasts, contrasts_overall: contrastsOverall })
       : undefined;
 
@@ -4343,12 +4443,14 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       schema_version: MAX_RRF_AB_REPORT_SCHEMA,
       mode: opts.mode,
       uncounted_stage0_smoke: isStage0,
-      publishable: isFull && integrityPassed,
+      publishable: isCompleteFullConfirmation && integrityPassed,
       r112_notice: isStage0
         ? 'Uncounted Stage-0 smoke calibration (R112 / R139). Gates fail-closed reranker integrity, knobsHash cache isolation, frozen expansion replay, A/A noise floor, activation, and baseline headroom; not a published headline product claim.'
         : opts.mode === 'keyless'
           ? 'Keyless CI synthetic plumbing run (R152). Proves harness invariants, selftest fault catching, and A/A determinism only; synthetic embeddings never represent live model quality.'
-          : 'Counted Phase 2 4-arm paired confirmation across Bitter Lesson (24 worlds, df=23) and LongMemEval-S (multi-session + temporal-reasoning) on pinned gbrain v0.60.814.0.',
+          : isCompleteFullConfirmation
+            ? `Counted Phase 2 4-arm paired confirmation across Bitter Lesson (${blmClusters} worlds, df=${Math.max(0, blmClusters - 1)}) and LongMemEval-S (${byCorpusCounts['longmemeval-s'] ?? 0} questions: multi-session + temporal-reasoning) on pinned gbrain v${product.version ?? 'unknown'}.`
+            : `Partial full-mode diagnostic run (corpora=${bundle.corpora_included.join('+')}, blm_worlds=${blmClusters}, scored=${bundle.questions.length}) on pinned gbrain v${product.version ?? 'unknown'}; incomplete corpus manifest is not publishable as counted confirmation.`,
       generated_at: finishedAt,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
@@ -4430,6 +4532,9 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       paidSummary = full.summary;
       if (full.startedAt) receiptStartedAt = full.startedAt;
     }
+    if (opts.mode !== 'keyless' && !paidSummary) {
+      throw new PaidArmRefusal(`${opts.mode} mode cannot emit a receipt without a verified budget-ledger run summary`);
+    }
     const spendFields = paidSummary
       ? {
           cost: receiptCost(paidSummary),
@@ -4450,7 +4555,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       n_scored: bundle.questions.length,
       completion_rate: 1,
       errors: [],
-      publishable: isFull && integrityPassed,
+      publishable: isCompleteFullConfirmation && integrityPassed,
       gbrain_version: product.version ?? 'unknown',
       gbrain_pin: product.declared_pin ?? `gbrain@${product.version ?? 'unknown'}`,
       resolved_config: {
@@ -4563,7 +4668,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       if (opts.handoffOutPath) {
         writeExclusiveText(resolve(opts.handoffOutPath), JSON.stringify(handoff, null, 2) + '\n');
       }
-    } else if (isFull && countedDecisions) {
+    } else if (isCompleteFullConfirmation && countedDecisions) {
       const handoff: CountedHandoffPayload = {
         schema_version: MAX_RRF_AB_COUNTED_HANDOFF_SCHEMA,
         issue: 'GST-5554',
