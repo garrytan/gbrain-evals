@@ -5,12 +5,12 @@
   "downstream_target": "GBRA-108",
   "counted": true,
   "publishable": true,
-  "generated_at": "2026-12-07T12:54:29.642Z",
+  "generated_at": "2026-12-07T13:23:56.289Z",
   "gbrain_version": "0.60.814.0",
   "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
-  "report_sha256": "ea3256c9fcc8d6e28da7e54967752040f03668ec75e63b01d6be63d7025a68e6",
-  "public_receipt_sha256": "77aa63a408db5d5330eaeb15cf4daefeff4e5bf172f164f315ce303ad29a2954",
-  "raw_receipt_sha256": "468eec2fae50e4626f453c09e7b758f675f674412f9df72a6440b031dfa0a441",
+  "report_sha256": "6e75c30ad67bc9ade1e52260bc199073c9a332391684a9a18b0f215cef1abe6d",
+  "public_receipt_sha256": "6196fea9ec4e9fed8fbf5092c5652d2420ec7023b7c894a0ad346cf2832b9a30",
+  "raw_receipt_sha256": "de734b2bbb8f83d2f38246491a20896d47071bb788585000ae9f74959c85dc19",
   "expansions_sha256": "acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0",
   "dataset_digests": {
     "longmemeval-s": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
@@ -46,9 +46,9 @@
   "decisions": {
     "e1_subquery_fusion_max_rrf": {
       "question": "Should gbrain flip search.subquery_fusion=max_rrf default ON or keep it opt-in OFF?",
-      "recommendation": "FLIP_DEFAULT_ON",
+      "recommendation": "KEEP_OPT_IN_OFF",
       "search_expansion_recommendation": "KEEP_OPT_IN_OFF",
-      "rationale": "Flip search.subquery_fusion=max_rrf default ON (zero extra API cost/latency; no-op when expansion is off): pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (Bitter Lesson (df=23) Arm 2 vs Arm 4: recall_all@5 +0.6 pp (Holm p=0.3594), nDCG@10 +0.003 (Holm p=0.6952), MRR +0.005 (Holm p=0.3312); LongMemEval-S Arm 2 vs Arm 4: recall_all@5 +1.6 pp (McNemar Holm p=0.4375), nDCG@10 +0.006 (Holm p=0.0371)). Keep search.expansion itself opt-in OFF: adding LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (Bitter Lesson Arm 2 vs Arm 1: recall_all@5 -0.1 pp (Holm p=1.0000), nDCG@10 -0.002 (Holm p=0.6952)).",
+      "rationale": "Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear family-wide Holm significance on the designated primary Bitter Lesson recall-lift gate (Bitter Lesson (df=23) Arm 2 vs Arm 4: recall_all@5 +0.6 pp (Holm p=0.3594), nDCG@10 +0.003 (Holm p=0.6952), MRR +0.005 (Holm p=0.3312); descriptive non-inferiority on LongMemEval-S non-inferiority check Arm 2 vs Arm 4: recall_all@5 +1.6 pp (McNemar Holm p=0.4375), nDCG@10 +0.006 (per-metric Holm p=0.0371), which would not survive 8-endpoint correction across both corpora). Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (Bitter Lesson Arm 2 vs Arm 1: recall_all@5 -0.1 pp (Holm p=1.0000), nDCG@10 -0.002 (Holm p=0.6952)).",
       "key_metrics": {
         "bitter_lesson_arm2_vs_arm1": {
           "n_pairs": 816,

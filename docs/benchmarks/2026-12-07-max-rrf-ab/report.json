@@ -3,8 +3,8 @@
   "mode": "full",
   "uncounted_stage0_smoke": false,
   "publishable": true,
-  "r112_notice": "Counted Phase 2 4-arm paired confirmation across Bitter Lesson (24 worlds, df=23) and LongMemEval-S (multi-session + temporal-reasoning) on pinned gbrain v0.60.814.0.",
-  "generated_at": "2026-12-07T12:54:29.642Z",
+  "r112_notice": "Counted Phase 2 4-arm paired confirmation across Bitter Lesson (24 worlds, df=23) and LongMemEval-S (248 questions: multi-session + temporal-reasoning) on pinned gbrain v0.60.814.0.",
+  "generated_at": "2026-12-07T13:23:56.289Z",
   "gbrain_version": "0.60.814.0",
   "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
   "fetch_limit": 30,
@@ -7944,9 +7944,9 @@
   "counted_decisions": {
     "e1_subquery_fusion_max_rrf": {
       "question": "Should gbrain flip search.subquery_fusion=max_rrf default ON or keep it opt-in OFF?",
-      "recommendation": "FLIP_DEFAULT_ON",
+      "recommendation": "KEEP_OPT_IN_OFF",
       "search_expansion_recommendation": "KEEP_OPT_IN_OFF",
-      "rationale": "Flip search.subquery_fusion=max_rrf default ON (zero extra API cost/latency; no-op when expansion is off): pure MAX-RRF vs legacy_sum delivers a statistically significant Holm-adjusted lift without regressing either corpus (Bitter Lesson (df=23) Arm 2 vs Arm 4: recall_all@5 +0.6 pp (Holm p=0.3594), nDCG@10 +0.003 (Holm p=0.6952), MRR +0.005 (Holm p=0.3312); LongMemEval-S Arm 2 vs Arm 4: recall_all@5 +1.6 pp (McNemar Holm p=0.4375), nDCG@10 +0.006 (Holm p=0.0371)). Keep search.expansion itself opt-in OFF: adding LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (Bitter Lesson Arm 2 vs Arm 1: recall_all@5 -0.1 pp (Holm p=1.0000), nDCG@10 -0.002 (Holm p=0.6952)).",
+      "rationale": "Keep search.subquery_fusion=max_rrf opt-in OFF: the shipped max_rrf configuration (which runs extra per-sub-query lexical arms and subquery-coverage rerank pooling when expansion is active) did not clear family-wide Holm significance on the designated primary Bitter Lesson recall-lift gate (Bitter Lesson (df=23) Arm 2 vs Arm 4: recall_all@5 +0.6 pp (Holm p=0.3594), nDCG@10 +0.003 (Holm p=0.6952), MRR +0.005 (Holm p=0.3312); descriptive non-inferiority on LongMemEval-S non-inferiority check Arm 2 vs Arm 4: recall_all@5 +1.6 pp (McNemar Holm p=0.4375), nDCG@10 +0.006 (per-metric Holm p=0.0371), which would not survive 8-endpoint correction across both corpora). Keep search.expansion opt-in OFF as well: enabling LLM expansion over the no-expansion baseline did not lift Bitter Lesson recall (Bitter Lesson Arm 2 vs Arm 1: recall_all@5 -0.1 pp (Holm p=1.0000), nDCG@10 -0.002 (Holm p=0.6952)).",
       "key_metrics": {
         "bitter_lesson_arm2_vs_arm1": {
           "n_pairs": 816,
