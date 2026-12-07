@@ -1,13 +1,13 @@
 {
   "schema_version": "gbrain-sb2-02-idf-veto-eval/v1",
-  "run_id": "idf-veto-dedup-2026-12-07T00-51-22-178Z-5205f0d6",
+  "run_id": "idf-veto-dedup-2026-12-07T01-09-04-005Z-484d9aeb",
   "derived_from": "report.json",
-  "report_sha256": "16465f66c59432619ecf5285b2ff85d2056e0ff2a1a29a3153d70804e92d24ad",
-  "public_receipt_sha256": "1a2b63990fe0e854685faace2e9e7bf706958320f2e8c69dbb06c79a4a6b2d68",
-  "raw_receipt_sha256": "b5f3b5885004e562ae13f6b4ed5127ace000f0a87bbdd1cb8c78e54c2ee210fe",
+  "report_sha256": "a3dade7f3ac40f63deb3a5bfb48126ae5c1eadc03e08421f9a4a9af5aecac8f2",
+  "public_receipt_sha256": "0628387a426cbd10aba08238d298e9e904dbf8c51d3089e66ba3de1e0090e6e1",
+  "raw_receipt_sha256": "44ff589452634f54ea9fd607d237ae60dc5893658e7d7381451beb9cb490b889",
   "gbrain_version": "0.60.809.0",
   "gbrain_commit": "2006bf8fa90e10c44f173e8a0519f7d5f7966708",
-  "dataset_sha256": "7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94",
+  "dataset_sha256": "754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2",
   "dataset_counts": {
     "pairs_total": 250,
     "distinct_pairs": 120,
@@ -31,12 +31,12 @@
       "common_word_negative_control": 20
     }
   },
-  "calibrated_at": "2026-12-07T00:51:34.050Z",
+  "calibrated_at": "2026-12-07T01:09:16.479Z",
   "publishable": true,
   "live_gbrain_thresholds": {
     "same_page_shadow": 0.85,
     "capture_near_duplicate": 0.92,
-    "explicit_consolidate": 0.95
+    "consolidate_untyped": 0.95
   },
   "gbrain_supersession_calibrations": {
     "voyage-4@1024": 0.95,
@@ -225,18 +225,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 0,
+          "count": 1,
           "total": 110,
-          "rate": 0,
-          "ci_low": 0,
-          "ci_high": 0.033744
+          "rate": 0.009091,
+          "ci_low": 0.001607,
+          "ci_high": 0.049706
         },
         "paraphrase_collision_false_veto": {
-          "count": 0,
+          "count": 1,
           "total": 110,
-          "rate": 0,
-          "ci_low": 0,
-          "ci_high": 0.033744
+          "rate": 0.009091,
+          "ci_low": 0.001607,
+          "ci_high": 0.049706
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -254,11 +254,11 @@
             "ci_high": 0.161125
           },
           "common_acronym_and_slash_prose": {
-            "count": 0,
+            "count": 1,
             "total": 15,
-            "rate": 0,
-            "ci_low": 0,
-            "ci_high": 0.203883
+            "rate": 0.066667,
+            "ci_low": 0.011867,
+            "ci_high": 0.298165
           },
           "shared_proper_noun_paraphrase": {
             "count": 0,
@@ -437,18 +437,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 2,
+          "count": 3,
           "total": 110,
-          "rate": 0.018182,
-          "ci_low": 0.005,
-          "ci_high": 0.06388
+          "rate": 0.027273,
+          "ci_low": 0.009318,
+          "ci_high": 0.077131
         },
         "paraphrase_collision_false_veto": {
-          "count": 2,
+          "count": 3,
           "total": 110,
-          "rate": 0.018182,
-          "ci_low": 0.005,
-          "ci_high": 0.06388
+          "rate": 0.027273,
+          "ci_low": 0.009318,
+          "ci_high": 0.077131
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -466,11 +466,11 @@
             "ci_high": 0.301034
           },
           "common_acronym_and_slash_prose": {
-            "count": 0,
+            "count": 1,
             "total": 15,
-            "rate": 0,
-            "ci_low": 0,
-            "ci_high": 0.203883
+            "rate": 0.066667,
+            "ci_low": 0.011867,
+            "ci_high": 0.298165
           },
           "shared_proper_noun_paraphrase": {
             "count": 0,
@@ -649,18 +649,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 2,
+          "count": 3,
           "total": 110,
-          "rate": 0.018182,
-          "ci_low": 0.005,
-          "ci_high": 0.06388
+          "rate": 0.027273,
+          "ci_low": 0.009318,
+          "ci_high": 0.077131
         },
         "paraphrase_collision_false_veto": {
-          "count": 2,
+          "count": 3,
           "total": 110,
-          "rate": 0.018182,
-          "ci_low": 0.005,
-          "ci_high": 0.06388
+          "rate": 0.027273,
+          "ci_low": 0.009318,
+          "ci_high": 0.077131
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -678,11 +678,11 @@
             "ci_high": 0.301034
           },
           "common_acronym_and_slash_prose": {
-            "count": 0,
+            "count": 1,
             "total": 15,
-            "rate": 0,
-            "ci_low": 0,
-            "ci_high": 0.203883
+            "rate": 0.066667,
+            "ci_low": 0.011867,
+            "ci_high": 0.298165
           },
           "shared_proper_noun_paraphrase": {
             "count": 0,
@@ -861,18 +861,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 43,
+          "count": 45,
           "total": 110,
-          "rate": 0.390909,
-          "ci_low": 0.30488,
-          "ci_high": 0.484301
+          "rate": 0.409091,
+          "ci_low": 0.32179,
+          "ci_high": 0.502527
         },
         "paraphrase_collision_false_veto": {
-          "count": 43,
+          "count": 45,
           "total": 110,
-          "rate": 0.390909,
-          "ci_low": 0.30488,
-          "ci_high": 0.484301
+          "rate": 0.409091,
+          "ci_low": 0.32179,
+          "ci_high": 0.502527
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -883,18 +883,18 @@
             "ci_high": 0.744493
           },
           "hyphenated_english_compound": {
-            "count": 2,
+            "count": 3,
             "total": 20,
-            "rate": 0.1,
-            "ci_low": 0.027866,
-            "ci_high": 0.301034
+            "rate": 0.15,
+            "ci_low": 0.052369,
+            "ci_high": 0.360419
           },
           "common_acronym_and_slash_prose": {
-            "count": 3,
+            "count": 4,
             "total": 15,
-            "rate": 0.2,
-            "ci_low": 0.070475,
-            "ci_high": 0.451854
+            "rate": 0.266667,
+            "ci_low": 0.108975,
+            "ci_high": 0.519504
           },
           "shared_proper_noun_paraphrase": {
             "count": 13,
@@ -1073,18 +1073,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 44,
+          "count": 46,
           "total": 110,
-          "rate": 0.4,
-          "ci_low": 0.313319,
-          "ci_high": 0.49343
+          "rate": 0.418182,
+          "ci_low": 0.330291,
+          "ci_high": 0.511594
         },
         "paraphrase_collision_false_veto": {
-          "count": 44,
+          "count": 46,
           "total": 110,
-          "rate": 0.4,
-          "ci_low": 0.313319,
-          "ci_high": 0.49343
+          "rate": 0.418182,
+          "ci_low": 0.330291,
+          "ci_high": 0.511594
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -1095,18 +1095,18 @@
             "ci_high": 0.768342
           },
           "hyphenated_english_compound": {
-            "count": 2,
+            "count": 3,
             "total": 20,
-            "rate": 0.1,
-            "ci_low": 0.027866,
-            "ci_high": 0.301034
+            "rate": 0.15,
+            "ci_low": 0.052369,
+            "ci_high": 0.360419
           },
           "common_acronym_and_slash_prose": {
-            "count": 3,
+            "count": 4,
             "total": 15,
-            "rate": 0.2,
-            "ci_low": 0.070475,
-            "ci_high": 0.451854
+            "rate": 0.266667,
+            "ci_low": 0.108975,
+            "ci_high": 0.519504
           },
           "shared_proper_noun_paraphrase": {
             "count": 13,
@@ -1285,18 +1285,18 @@
           }
         },
         "paraphrase_false_veto": {
-          "count": 44,
+          "count": 46,
           "total": 110,
-          "rate": 0.4,
-          "ci_low": 0.313319,
-          "ci_high": 0.49343
+          "rate": 0.418182,
+          "ci_low": 0.330291,
+          "ci_high": 0.511594
         },
         "paraphrase_collision_false_veto": {
-          "count": 44,
+          "count": 46,
           "total": 110,
-          "rate": 0.4,
-          "ci_low": 0.313319,
-          "ci_high": 0.49343
+          "rate": 0.418182,
+          "ci_low": 0.330291,
+          "ci_high": 0.511594
         },
         "paraphrase_by_stratum": {
           "ordinary_prose_paraphrase": {
@@ -1307,18 +1307,18 @@
             "ci_high": 0.768342
           },
           "hyphenated_english_compound": {
-            "count": 2,
+            "count": 3,
             "total": 20,
-            "rate": 0.1,
-            "ci_low": 0.027866,
-            "ci_high": 0.301034
+            "rate": 0.15,
+            "ci_low": 0.052369,
+            "ci_high": 0.360419
           },
           "common_acronym_and_slash_prose": {
-            "count": 3,
+            "count": 4,
             "total": 15,
-            "rate": 0.2,
-            "ci_low": 0.070475,
-            "ci_high": 0.451854
+            "rate": 0.266667,
+            "ci_low": 0.108975,
+            "ci_high": 0.519504
           },
           "shared_proper_noun_paraphrase": {
             "count": 13,
@@ -1567,8 +1567,8 @@
       "distinct_preservation": 0.783333,
       "distinct_step1_targeted_preservation": 1,
       "distinct_collision_rescue": 0.783333,
-      "paraphrase_false_veto": 0.018182,
-      "paraphrase_collision_false_veto": 0.018182,
+      "paraphrase_false_veto": 0.027273,
+      "paraphrase_collision_false_veto": 0.027273,
       "meets_distinct_bar_overall": false,
       "meets_distinct_bar_step1_targeted": true,
       "meets_paraphrase_bar": true,
@@ -1583,9 +1583,10 @@
           "arm_id": "arm4_corpus_df_1",
           "step1_residual_miss_rate": 0.216667,
           "arm4_incremental_recovery": 0.175,
+          "arm4_residual_miss_fraction_recovered": 0.807692,
           "arm4_step2_gap_recovery": 0.807692,
-          "arm4_paraphrase_false_veto": 0.390909,
-          "arm4_paraphrase_collision_false_veto": 0.390909,
+          "arm4_paraphrase_false_veto": 0.409091,
+          "arm4_paraphrase_collision_false_veto": 0.409091,
           "meets_recovery_bar": true,
           "meets_false_veto_bar": false,
           "triggered": false
@@ -1595,9 +1596,10 @@
           "arm_id": "arm4_corpus_df_2",
           "step1_residual_miss_rate": 0.216667,
           "arm4_incremental_recovery": 0.191667,
+          "arm4_residual_miss_fraction_recovered": 0.884615,
           "arm4_step2_gap_recovery": 0.884615,
-          "arm4_paraphrase_false_veto": 0.4,
-          "arm4_paraphrase_collision_false_veto": 0.4,
+          "arm4_paraphrase_false_veto": 0.418182,
+          "arm4_paraphrase_collision_false_veto": 0.418182,
           "meets_recovery_bar": true,
           "meets_false_veto_bar": false,
           "triggered": false
@@ -1607,9 +1609,10 @@
           "arm_id": "arm4_corpus_df_3",
           "step1_residual_miss_rate": 0.216667,
           "arm4_incremental_recovery": 0.208334,
+          "arm4_residual_miss_fraction_recovered": 0.961538,
           "arm4_step2_gap_recovery": 0.961538,
-          "arm4_paraphrase_false_veto": 0.4,
-          "arm4_paraphrase_collision_false_veto": 0.4,
+          "arm4_paraphrase_false_veto": 0.418182,
+          "arm4_paraphrase_collision_false_veto": 0.418182,
           "meets_recovery_bar": true,
           "meets_false_veto_bar": false,
           "triggered": false
@@ -1619,6 +1622,7 @@
           "arm_id": "arm4_corpus_df_5",
           "step1_residual_miss_rate": 0.216667,
           "arm4_incremental_recovery": 0.216667,
+          "arm4_residual_miss_fraction_recovered": 1,
           "arm4_step2_gap_recovery": 1,
           "arm4_paraphrase_false_veto": 0.918182,
           "arm4_paraphrase_collision_false_veto": 0.918182,
@@ -1638,88 +1642,88 @@
       "cosine_distributions": {
         "distinct_all": {
           "n": 120,
-          "min": 0.700486,
-          "p5": 0.77736,
-          "p10": 0.805543,
-          "p25": 0.866303,
-          "p50": 0.906864,
-          "p75": 0.950969,
-          "p90": 0.976148,
-          "p95": 0.98775,
-          "max": 0.998114,
-          "mean": 0.899743,
-          "std": 0.06499
+          "min": 0.700424,
+          "p5": 0.777234,
+          "p10": 0.80561,
+          "p25": 0.866317,
+          "p50": 0.906492,
+          "p75": 0.950921,
+          "p90": 0.976179,
+          "p95": 0.987755,
+          "max": 0.997995,
+          "mean": 0.899768,
+          "std": 0.065011
         },
         "distinct_step1_targeted": {
           "n": 94,
-          "min": 0.785616,
-          "p5": 0.829186,
-          "p10": 0.860977,
-          "p25": 0.886363,
-          "p50": 0.927832,
-          "p75": 0.957076,
-          "p90": 0.980857,
-          "p95": 0.989764,
-          "max": 0.998114,
-          "mean": 0.92012,
-          "std": 0.05017
+          "min": 0.786077,
+          "p5": 0.829192,
+          "p10": 0.861022,
+          "p25": 0.88636,
+          "p50": 0.927811,
+          "p75": 0.957115,
+          "p90": 0.980948,
+          "p95": 0.989755,
+          "max": 0.997995,
+          "mean": 0.920136,
+          "std": 0.050221
         },
         "distinct_step2_gap": {
           "n": 26,
-          "min": 0.700486,
-          "p5": 0.726161,
-          "p10": 0.756652,
-          "p25": 0.781329,
-          "p50": 0.830837,
-          "p75": 0.873304,
-          "p90": 0.903232,
-          "p95": 0.916034,
-          "max": 0.926318,
-          "mean": 0.826073,
-          "std": 0.058868
+          "min": 0.700424,
+          "p5": 0.726126,
+          "p10": 0.756609,
+          "p25": 0.781353,
+          "p50": 0.830835,
+          "p75": 0.873295,
+          "p90": 0.903355,
+          "p95": 0.916035,
+          "max": 0.926488,
+          "mean": 0.826127,
+          "std": 0.058866
         },
         "true_paraphrase_all": {
           "n": 110,
-          "min": 0.487548,
-          "p5": 0.597923,
-          "p10": 0.701436,
-          "p25": 0.80938,
-          "p50": 0.922388,
-          "p75": 0.956908,
-          "p90": 0.97198,
-          "p95": 0.980458,
-          "max": 0.989853,
-          "mean": 0.870182,
-          "std": 0.119935
+          "min": 0.487458,
+          "p5": 0.597914,
+          "p10": 0.701459,
+          "p25": 0.809372,
+          "p50": 0.922297,
+          "p75": 0.956934,
+          "p90": 0.971988,
+          "p95": 0.98047,
+          "max": 0.990015,
+          "mean": 0.869645,
+          "std": 0.119704
         },
         "negative_control_all": {
           "n": 20,
-          "min": 0.83606,
-          "p5": 0.851925,
-          "p10": 0.861051,
-          "p25": 0.889945,
-          "p50": 0.908199,
-          "p75": 0.92466,
-          "p90": 0.934292,
-          "p95": 0.943138,
-          "max": 0.944167,
-          "mean": 0.903584,
-          "std": 0.028469
+          "min": 0.836116,
+          "p5": 0.85185,
+          "p10": 0.861563,
+          "p25": 0.890002,
+          "p50": 0.908182,
+          "p75": 0.924648,
+          "p90": 0.934274,
+          "p95": 0.943135,
+          "max": 0.944225,
+          "mean": 0.903614,
+          "std": 0.028427
         },
         "by_stratum": {
           "technical_identifier": {
             "n": 20,
             "min": 0.794357,
             "p5": 0.852257,
-            "p10": 0.863481,
-            "p25": 0.870098,
-            "p50": 0.911585,
-            "p75": 0.93,
-            "p90": 0.943607,
-            "p95": 0.949879,
+            "p10": 0.863477,
+            "p25": 0.870106,
+            "p50": 0.911589,
+            "p75": 0.930133,
+            "p90": 0.943629,
+            "p95": 0.949907,
             "max": 0.96832,
-            "mean": 0.903083,
-            "std": 0.039821
+            "mean": 0.903049,
+            "std": 0.039838
           },
           "version_identifier": {
             "n": 12,
@@ -1732,176 +1736,176 @@
             "p90": 0.96868,
             "p95": 0.979518,
             "max": 0.991829,
-            "mean": 0.944587,
-            "std": 0.023484
+            "mean": 0.944586,
+            "std": 0.023485
           },
           "signed_number": {
             "n": 12,
-            "min": 0.859514,
-            "p5": 0.867303,
-            "p10": 0.874704,
-            "p25": 0.889897,
-            "p50": 0.90971,
-            "p75": 0.942242,
-            "p90": 0.950796,
-            "p95": 0.951789,
-            "max": 0.952096,
-            "mean": 0.911502,
-            "std": 0.030495
+            "min": 0.85958,
+            "p5": 0.867343,
+            "p10": 0.874402,
+            "p25": 0.88908,
+            "p50": 0.908702,
+            "p75": 0.942985,
+            "p90": 0.951294,
+            "p95": 0.953547,
+            "max": 0.955328,
+            "mean": 0.911477,
+            "std": 0.031234
           },
           "comparison_operator": {
             "n": 14,
             "min": 0.907377,
-            "p5": 0.940001,
-            "p10": 0.962563,
-            "p25": 0.97508,
-            "p50": 0.9835,
-            "p75": 0.990045,
-            "p90": 0.994716,
-            "p95": 0.996851,
-            "max": 0.998114,
-            "mean": 0.977563,
-            "std": 0.021928
+            "p5": 0.940019,
+            "p10": 0.962577,
+            "p25": 0.975103,
+            "p50": 0.983486,
+            "p75": 0.990043,
+            "p90": 0.994673,
+            "p95": 0.99677,
+            "max": 0.997995,
+            "mean": 0.977582,
+            "std": 0.021917
           },
           "aligned_slot_label": {
             "n": 12,
-            "min": 0.928179,
-            "p5": 0.93499,
-            "p10": 0.940848,
-            "p25": 0.948976,
-            "p50": 0.966948,
-            "p75": 0.971866,
-            "p90": 0.978809,
-            "p95": 0.983748,
-            "max": 0.989187,
-            "mean": 0.96143,
-            "std": 0.017144
+            "min": 0.928158,
+            "p5": 0.934976,
+            "p10": 0.94084,
+            "p25": 0.948925,
+            "p50": 0.966888,
+            "p75": 0.972342,
+            "p90": 0.978854,
+            "p95": 0.983733,
+            "max": 0.989175,
+            "mean": 0.961527,
+            "std": 0.017218
           },
           "mid_sentence_proper_noun": {
             "n": 24,
-            "min": 0.785616,
-            "p5": 0.789382,
-            "p10": 0.812551,
-            "p25": 0.846861,
-            "p50": 0.88193,
-            "p75": 0.893208,
-            "p90": 0.913932,
-            "p95": 0.932855,
-            "max": 0.951384,
-            "mean": 0.87223,
-            "std": 0.041461
+            "min": 0.786077,
+            "p5": 0.789815,
+            "p10": 0.812591,
+            "p25": 0.846839,
+            "p50": 0.881918,
+            "p75": 0.893193,
+            "p90": 0.913929,
+            "p95": 0.932876,
+            "max": 0.951394,
+            "mean": 0.872276,
+            "std": 0.041376
           },
           "lowercase_rare_word": {
             "n": 14,
-            "min": 0.793886,
-            "p5": 0.813518,
+            "min": 0.793941,
+            "p5": 0.813537,
             "p10": 0.825382,
-            "p25": 0.835611,
-            "p50": 0.858496,
-            "p75": 0.885568,
-            "p90": 0.911535,
-            "p95": 0.920926,
-            "max": 0.926318,
-            "mean": 0.861824,
-            "std": 0.036283
+            "p25": 0.835622,
+            "p50": 0.858478,
+            "p75": 0.885557,
+            "p90": 0.911608,
+            "p95": 0.920986,
+            "max": 0.926488,
+            "mean": 0.861855,
+            "std": 0.036311
           },
           "sentence_initial_proper_noun": {
             "n": 12,
-            "min": 0.700486,
-            "p5": 0.711847,
-            "p10": 0.72315,
-            "p25": 0.764368,
-            "p50": 0.775278,
-            "p75": 0.808103,
-            "p90": 0.831151,
+            "min": 0.700424,
+            "p5": 0.711809,
+            "p10": 0.723125,
+            "p25": 0.764349,
+            "p50": 0.775191,
+            "p75": 0.808157,
+            "p90": 0.831148,
             "p95": 0.86783,
-            "max": 0.910067,
-            "mean": 0.784363,
-            "std": 0.052361
+            "max": 0.910069,
+            "mean": 0.784443,
+            "std": 0.052374
           },
           "ordinary_prose_paraphrase": {
             "n": 35,
             "min": 0.505025,
-            "p5": 0.549212,
-            "p10": 0.595982,
-            "p25": 0.7028,
+            "p5": 0.549415,
+            "p10": 0.595972,
+            "p25": 0.702844,
             "p50": 0.771466,
             "p75": 0.926029,
-            "p90": 0.954679,
-            "p95": 0.971766,
+            "p90": 0.954696,
+            "p95": 0.971782,
             "max": 0.98085,
-            "mean": 0.789359,
-            "std": 0.135946
+            "mean": 0.789344,
+            "std": 0.135953
           },
           "hyphenated_english_compound": {
             "n": 20,
-            "min": 0.885281,
-            "p5": 0.888603,
-            "p10": 0.889729,
-            "p25": 0.931523,
-            "p50": 0.94955,
-            "p75": 0.958199,
-            "p90": 0.966394,
-            "p95": 0.983029,
-            "max": 0.987327,
-            "mean": 0.941265,
-            "std": 0.029108
+            "min": 0.885225,
+            "p5": 0.888587,
+            "p10": 0.889728,
+            "p25": 0.921547,
+            "p50": 0.947609,
+            "p75": 0.958232,
+            "p90": 0.966389,
+            "p95": 0.982976,
+            "max": 0.987339,
+            "mean": 0.938383,
+            "std": 0.030945
           },
           "common_acronym_and_slash_prose": {
             "n": 15,
-            "min": 0.80363,
-            "p5": 0.87116,
-            "p10": 0.900284,
-            "p25": 0.910913,
-            "p50": 0.941603,
-            "p75": 0.957601,
-            "p90": 0.972748,
-            "p95": 0.978505,
-            "max": 0.979978,
-            "mean": 0.930052,
-            "std": 0.042147
+            "min": 0.803569,
+            "p5": 0.871128,
+            "p10": 0.900265,
+            "p25": 0.910899,
+            "p50": 0.941604,
+            "p75": 0.957605,
+            "p90": 0.97275,
+            "p95": 0.978512,
+            "max": 0.980005,
+            "mean": 0.930176,
+            "std": 0.042139
           },
           "shared_proper_noun_paraphrase": {
             "n": 25,
-            "min": 0.825358,
-            "p5": 0.83686,
-            "p10": 0.877656,
-            "p25": 0.921076,
-            "p50": 0.952407,
-            "p75": 0.967503,
+            "min": 0.825324,
+            "p5": 0.836909,
+            "p10": 0.877669,
+            "p25": 0.919007,
+            "p50": 0.952402,
+            "p75": 0.967498,
             "p90": 0.980869,
             "p95": 0.988412,
-            "max": 0.989853,
-            "mean": 0.938492,
-            "std": 0.044627
+            "max": 0.990015,
+            "mean": 0.938346,
+            "std": 0.044702
           },
           "title_case_paraphrase": {
             "n": 15,
-            "min": 0.487548,
-            "p5": 0.551133,
-            "p10": 0.597277,
-            "p25": 0.754795,
-            "p50": 0.835262,
-            "p75": 0.873725,
-            "p90": 0.906929,
-            "p95": 0.934009,
-            "max": 0.960223,
-            "mean": 0.79027,
-            "std": 0.128104
+            "min": 0.487458,
+            "p5": 0.551107,
+            "p10": 0.597262,
+            "p25": 0.755527,
+            "p50": 0.835202,
+            "p75": 0.873733,
+            "p90": 0.906956,
+            "p95": 0.93396,
+            "max": 0.959893,
+            "mean": 0.790333,
+            "std": 0.128072
           },
           "common_word_negative_control": {
             "n": 20,
-            "min": 0.83606,
-            "p5": 0.851925,
-            "p10": 0.861051,
-            "p25": 0.889945,
-            "p50": 0.908199,
-            "p75": 0.92466,
-            "p90": 0.934292,
-            "p95": 0.943138,
-            "max": 0.944167,
-            "mean": 0.903584,
-            "std": 0.028469
+            "min": 0.836116,
+            "p5": 0.85185,
+            "p10": 0.861563,
+            "p25": 0.890002,
+            "p50": 0.908182,
+            "p75": 0.924648,
+            "p90": 0.934274,
+            "p95": 0.943135,
+            "max": 0.944225,
+            "mean": 0.903614,
+            "std": 0.028427
           }
         }
       },
@@ -2061,18 +2065,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 110,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.033744
+                "rate": 0.009091,
+                "ci_low": 0.001607,
+                "ci_high": 0.049706
               },
               "paraphrase_collision_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 77,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.047518
+                "rate": 0.012987,
+                "ci_low": 0.002296,
+                "ci_high": 0.069962
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -2090,11 +2094,11 @@
                   "ci_high": 0.161125
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -2273,18 +2277,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 77,
-                "rate": 0.025974,
-                "ci_low": 0.007152,
-                "ci_high": 0.089846
+                "rate": 0.038961,
+                "ci_low": 0.013338,
+                "ci_high": 0.1084
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -2302,11 +2306,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -2485,18 +2489,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 77,
-                "rate": 0.025974,
-                "ci_low": 0.007152,
-                "ci_high": 0.089846
+                "rate": 0.038961,
+                "ci_low": 0.013338,
+                "ci_high": 0.1084
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -2514,11 +2518,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -2697,18 +2701,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 32,
+                "count": 34,
                 "total": 110,
-                "rate": 0.290909,
-                "ci_low": 0.214236,
-                "ci_high": 0.381693
+                "rate": 0.309091,
+                "ci_low": 0.2304,
+                "ci_high": 0.400666
               },
               "paraphrase_collision_false_veto": {
-                "count": 32,
+                "count": 34,
                 "total": 77,
-                "rate": 0.415584,
-                "ci_low": 0.312092,
-                "ci_high": 0.5271
+                "rate": 0.441558,
+                "ci_low": 0.336053,
+                "ci_high": 0.552618
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -2719,18 +2723,18 @@
                   "ci_high": 0.508481
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 12,
@@ -2909,18 +2913,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 33,
+                "count": 35,
                 "total": 110,
-                "rate": 0.3,
-                "ci_low": 0.222299,
-                "ci_high": 0.391199
+                "rate": 0.318182,
+                "ci_low": 0.238538,
+                "ci_high": 0.410097
               },
               "paraphrase_collision_false_veto": {
-                "count": 33,
+                "count": 35,
                 "total": 77,
-                "rate": 0.428571,
-                "ci_low": 0.324037,
-                "ci_high": 0.539895
+                "rate": 0.454545,
+                "ci_low": 0.348142,
+                "ci_high": 0.565269
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -2931,18 +2935,18 @@
                   "ci_high": 0.536631
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 12,
@@ -3121,18 +3125,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 33,
+                "count": 35,
                 "total": 110,
-                "rate": 0.3,
-                "ci_low": 0.222299,
-                "ci_high": 0.391199
+                "rate": 0.318182,
+                "ci_low": 0.238538,
+                "ci_high": 0.410097
               },
               "paraphrase_collision_false_veto": {
-                "count": 33,
+                "count": 35,
                 "total": 77,
-                "rate": 0.428571,
-                "ci_low": 0.324037,
-                "ci_high": 0.539895
+                "rate": 0.454545,
+                "ci_low": 0.348142,
+                "ci_high": 0.565269
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -3143,18 +3147,18 @@
                   "ci_high": 0.536631
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 12,
@@ -3403,8 +3407,8 @@
             "distinct_preservation": 0.925,
             "distinct_step1_targeted_preservation": 1,
             "distinct_collision_rescue": 0.905263,
-            "paraphrase_false_veto": 0.018182,
-            "paraphrase_collision_false_veto": 0.025974,
+            "paraphrase_false_veto": 0.027273,
+            "paraphrase_collision_false_veto": 0.038961,
             "meets_distinct_bar_overall": true,
             "meets_distinct_bar_step1_targeted": true,
             "meets_paraphrase_bar": true,
@@ -3419,9 +3423,10 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0.075,
                 "arm4_incremental_recovery": 0.066667,
+                "arm4_residual_miss_fraction_recovered": 0.888889,
                 "arm4_step2_gap_recovery": 0.307692,
-                "arm4_paraphrase_false_veto": 0.290909,
-                "arm4_paraphrase_collision_false_veto": 0.415584,
+                "arm4_paraphrase_false_veto": 0.309091,
+                "arm4_paraphrase_collision_false_veto": 0.441558,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -3431,9 +3436,10 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0.075,
                 "arm4_incremental_recovery": 0.066667,
+                "arm4_residual_miss_fraction_recovered": 0.888889,
                 "arm4_step2_gap_recovery": 0.307692,
-                "arm4_paraphrase_false_veto": 0.3,
-                "arm4_paraphrase_collision_false_veto": 0.428571,
+                "arm4_paraphrase_false_veto": 0.318182,
+                "arm4_paraphrase_collision_false_veto": 0.454545,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -3443,9 +3449,10 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0.075,
                 "arm4_incremental_recovery": 0.075,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.346154,
-                "arm4_paraphrase_false_veto": 0.3,
-                "arm4_paraphrase_collision_false_veto": 0.428571,
+                "arm4_paraphrase_false_veto": 0.318182,
+                "arm4_paraphrase_collision_false_veto": 0.454545,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -3455,6 +3462,7 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0.075,
                 "arm4_incremental_recovery": 0.075,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.346154,
                 "arm4_paraphrase_false_veto": 0.618182,
                 "arm4_paraphrase_collision_false_veto": 0.883117,
@@ -3472,7 +3480,7 @@
           "distinct_colliding_count": 51,
           "distinct_step1_targeted_colliding_count": 50,
           "distinct_step2_gap_colliding_count": 1,
-          "paraphrase_colliding_count": 58,
+          "paraphrase_colliding_count": 56,
           "negative_control_colliding_count": 6,
           "arms": {
             "arm1_baseline": {
@@ -3616,24 +3624,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 110,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.033744
+                "rate": 0.009091,
+                "ci_low": 0.001607,
+                "ci_high": 0.049706
               },
               "paraphrase_collision_false_veto": {
-                "count": 0,
-                "total": 58,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.062118
+                "count": 1,
+                "total": 56,
+                "rate": 0.017857,
+                "ci_low": 0.003159,
+                "ci_high": 0.094456
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -3651,11 +3659,11 @@
                   "ci_high": 0.161125
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -3828,24 +3836,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
-                "total": 58,
-                "rate": 0.034483,
-                "ci_low": 0.009508,
-                "ci_high": 0.117291
+                "count": 3,
+                "total": 56,
+                "rate": 0.053571,
+                "ci_low": 0.018386,
+                "ci_high": 0.146073
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -3863,11 +3871,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -4040,24 +4048,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
-                "total": 58,
-                "rate": 0.034483,
-                "ci_low": 0.009508,
-                "ci_high": 0.117291
+                "count": 3,
+                "total": 56,
+                "rate": 0.053571,
+                "ci_low": 0.018386,
+                "ci_high": 0.146073
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -4075,11 +4083,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -4252,24 +4260,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 26,
+                "count": 27,
                 "total": 110,
-                "rate": 0.236364,
-                "ci_low": 0.166712,
-                "ci_high": 0.323808
+                "rate": 0.245455,
+                "ci_low": 0.174524,
+                "ci_high": 0.333564
               },
               "paraphrase_collision_false_veto": {
-                "count": 26,
-                "total": 58,
-                "rate": 0.448276,
-                "ci_low": 0.327499,
-                "ci_high": 0.575479
+                "count": 27,
+                "total": 56,
+                "rate": 0.482143,
+                "ci_low": 0.356682,
+                "ci_high": 0.609896
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -4287,11 +4295,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -4464,24 +4472,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 26,
+                "count": 27,
                 "total": 110,
-                "rate": 0.236364,
-                "ci_low": 0.166712,
-                "ci_high": 0.323808
+                "rate": 0.245455,
+                "ci_low": 0.174524,
+                "ci_high": 0.333564
               },
               "paraphrase_collision_false_veto": {
-                "count": 26,
-                "total": 58,
-                "rate": 0.448276,
-                "ci_low": 0.327499,
-                "ci_high": 0.575479
+                "count": 27,
+                "total": 56,
+                "rate": 0.482143,
+                "ci_low": 0.356682,
+                "ci_high": 0.609896
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -4499,11 +4507,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -4676,24 +4684,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 26,
+                "count": 27,
                 "total": 110,
-                "rate": 0.236364,
-                "ci_low": 0.166712,
-                "ci_high": 0.323808
+                "rate": 0.245455,
+                "ci_low": 0.174524,
+                "ci_high": 0.333564
               },
               "paraphrase_collision_false_veto": {
-                "count": 26,
-                "total": 58,
-                "rate": 0.448276,
-                "ci_low": 0.327499,
-                "ci_high": 0.575479
+                "count": 27,
+                "total": 56,
+                "rate": 0.482143,
+                "ci_low": 0.356682,
+                "ci_high": 0.609896
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -4711,11 +4719,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -4888,24 +4896,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 50,
+                "count": 48,
                 "total": 110,
-                "rate": 0.454545,
-                "ci_low": 0.364599,
-                "ci_high": 0.547559
+                "rate": 0.436364,
+                "ci_low": 0.347385,
+                "ci_high": 0.529637
               },
               "paraphrase_collision_false_veto": {
-                "count": 50,
-                "total": 58,
-                "rate": 0.862069,
-                "ci_low": 0.750741,
-                "ci_high": 0.928415
+                "count": 48,
+                "total": 56,
+                "rate": 0.857143,
+                "ci_low": 0.742641,
+                "ci_high": 0.925792
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -4916,11 +4924,11 @@
                   "ci_high": 0.450549
                 },
                 "hyphenated_english_compound": {
-                  "count": 16,
+                  "count": 15,
                   "total": 20,
-                  "rate": 0.8,
-                  "ci_low": 0.583983,
-                  "ci_high": 0.919342
+                  "rate": 0.75,
+                  "ci_low": 0.531299,
+                  "ci_high": 0.888138
                 },
                 "common_acronym_and_slash_prose": {
                   "count": 8,
@@ -4930,11 +4938,11 @@
                   "ci_high": 0.751905
                 },
                 "shared_proper_noun_paraphrase": {
-                  "count": 15,
+                  "count": 14,
                   "total": 25,
-                  "rate": 0.6,
-                  "ci_low": 0.407395,
-                  "ci_high": 0.765967
+                  "rate": 0.56,
+                  "ci_low": 0.370673,
+                  "ci_high": 0.733344
                 },
                 "title_case_paraphrase": {
                   "count": 1,
@@ -4964,14 +4972,14 @@
             "distinct_preservation": 0.991667,
             "distinct_step1_targeted_preservation": 1,
             "distinct_collision_rescue": 0.980392,
-            "paraphrase_false_veto": 0.018182,
-            "paraphrase_collision_false_veto": 0.034483,
+            "paraphrase_false_veto": 0.027273,
+            "paraphrase_collision_false_veto": 0.053571,
             "meets_distinct_bar_overall": true,
             "meets_distinct_bar_step1_targeted": true,
             "meets_paraphrase_bar": true,
-            "meets_paraphrase_collision_bar": true,
-            "passes_default_on_overall": true,
-            "passes_default_on_step1_targeted": true
+            "meets_paraphrase_collision_bar": false,
+            "passes_default_on_overall": false,
+            "passes_default_on_step1_targeted": false
           },
           "step2_gate": {
             "sweep": [
@@ -4980,9 +4988,10 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0.008333,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": 0,
                 "arm4_step2_gap_recovery": 0,
-                "arm4_paraphrase_false_veto": 0.236364,
-                "arm4_paraphrase_collision_false_veto": 0.448276,
+                "arm4_paraphrase_false_veto": 0.245455,
+                "arm4_paraphrase_collision_false_veto": 0.482143,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -4992,9 +5001,10 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0.008333,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": 0,
                 "arm4_step2_gap_recovery": 0,
-                "arm4_paraphrase_false_veto": 0.236364,
-                "arm4_paraphrase_collision_false_veto": 0.448276,
+                "arm4_paraphrase_false_veto": 0.245455,
+                "arm4_paraphrase_collision_false_veto": 0.482143,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -5004,9 +5014,10 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0.008333,
                 "arm4_incremental_recovery": 0.008333,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.038462,
-                "arm4_paraphrase_false_veto": 0.236364,
-                "arm4_paraphrase_collision_false_veto": 0.448276,
+                "arm4_paraphrase_false_veto": 0.245455,
+                "arm4_paraphrase_collision_false_veto": 0.482143,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -5016,9 +5027,10 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0.008333,
                 "arm4_incremental_recovery": 0.008333,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.038462,
-                "arm4_paraphrase_false_veto": 0.454545,
-                "arm4_paraphrase_collision_false_veto": 0.862069,
+                "arm4_paraphrase_false_veto": 0.436364,
+                "arm4_paraphrase_collision_false_veto": 0.857143,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -5028,7 +5040,7 @@
             "best_triggered_max_df": null
           }
         },
-        "explicit_consolidate": {
+        "consolidate_untyped": {
           "threshold": 0.95,
           "distinct_colliding_count": 31,
           "distinct_step1_targeted_colliding_count": 31,
@@ -5170,16 +5182,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -5243,9 +5255,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm2_narrow_technical": {
@@ -5382,16 +5394,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -5455,9 +5467,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm3_step1_full": {
@@ -5594,16 +5606,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -5667,9 +5679,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm4_corpus_df_1": {
@@ -5806,16 +5818,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -5879,9 +5891,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm4_corpus_df_2": {
@@ -6018,16 +6030,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -6091,9 +6103,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm4_corpus_df_3": {
@@ -6230,16 +6242,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -6303,9 +6315,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             },
             "arm4_corpus_df_5": {
@@ -6442,16 +6454,16 @@
                 "lowercase_rare_word": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 },
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -6515,9 +6527,9 @@
               "negative_control_collision_rescue": {
                 "count": 0,
                 "total": 0,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0
+                "rate": null,
+                "ci_low": null,
+                "ci_high": null
               }
             }
           },
@@ -6541,6 +6553,7 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": null,
                 "arm4_step2_gap_recovery": 0,
                 "arm4_paraphrase_false_veto": 0.127273,
                 "arm4_paraphrase_collision_false_veto": 0.4375,
@@ -6553,6 +6566,7 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": null,
                 "arm4_step2_gap_recovery": 0,
                 "arm4_paraphrase_false_veto": 0.127273,
                 "arm4_paraphrase_collision_false_veto": 0.4375,
@@ -6565,6 +6579,7 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": null,
                 "arm4_step2_gap_recovery": 0,
                 "arm4_paraphrase_false_veto": 0.127273,
                 "arm4_paraphrase_collision_false_veto": 0.4375,
@@ -6577,6 +6592,7 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0,
                 "arm4_incremental_recovery": 0,
+                "arm4_residual_miss_fraction_recovered": null,
                 "arm4_step2_gap_recovery": 0,
                 "arm4_paraphrase_false_veto": 0.236364,
                 "arm4_paraphrase_collision_false_veto": 0.8125,
@@ -6648,8 +6664,8 @@
           "p90": 0.990721,
           "p95": 0.994555,
           "max": 0.997704,
-          "mean": 0.944254,
-          "std": 0.058477
+          "mean": 0.944127,
+          "std": 0.058431
         },
         "negative_control_all": {
           "n": 20,
@@ -6797,14 +6813,14 @@
             "min": 0.895421,
             "p5": 0.897904,
             "p10": 0.933905,
-            "p25": 0.9624,
+            "p25": 0.956027,
             "p50": 0.979025,
             "p75": 0.989385,
             "p90": 0.990159,
             "p95": 0.990902,
             "max": 0.996068,
-            "mean": 0.968542,
-            "std": 0.028361
+            "mean": 0.968045,
+            "std": 0.028517
           },
           "common_acronym_and_slash_prose": {
             "n": 15,
@@ -6817,8 +6833,8 @@
             "p90": 0.995651,
             "p95": 0.996558,
             "max": 0.997704,
-            "mean": 0.976971,
-            "std": 0.024059
+            "mean": 0.976706,
+            "std": 0.024015
           },
           "shared_proper_noun_paraphrase": {
             "n": 25,
@@ -7020,18 +7036,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 110,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.033744
+                "rate": 0.009091,
+                "ci_low": 0.001607,
+                "ci_high": 0.049706
               },
               "paraphrase_collision_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 101,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.036641
+                "rate": 0.009901,
+                "ci_low": 0.00175,
+                "ci_high": 0.053967
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -7049,11 +7065,11 @@
                   "ci_high": 0.161125
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -7232,18 +7248,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 101,
-                "rate": 0.019802,
-                "ci_low": 0.005447,
-                "ci_high": 0.069346
+                "rate": 0.029703,
+                "ci_low": 0.010152,
+                "ci_high": 0.083717
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -7261,11 +7277,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -7444,18 +7460,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 101,
-                "rate": 0.019802,
-                "ci_low": 0.005447,
-                "ci_high": 0.069346
+                "rate": 0.029703,
+                "ci_low": 0.010152,
+                "ci_high": 0.083717
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -7473,11 +7489,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -7656,18 +7672,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 38,
+                "count": 40,
                 "total": 110,
-                "rate": 0.345455,
-                "ci_low": 0.263164,
-                "ci_high": 0.438175
+                "rate": 0.363636,
+                "ci_low": 0.279752,
+                "ci_high": 0.456723
               },
               "paraphrase_collision_false_veto": {
-                "count": 38,
+                "count": 40,
                 "total": 101,
-                "rate": 0.376238,
-                "ci_low": 0.287931,
-                "ci_high": 0.473614
+                "rate": 0.39604,
+                "ci_low": 0.306154,
+                "ci_high": 0.493543
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -7678,18 +7694,18 @@
                   "ci_high": 0.618103
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -7868,18 +7884,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 39,
+                "count": 41,
                 "total": 110,
-                "rate": 0.354545,
-                "ci_low": 0.271441,
-                "ci_high": 0.447466
+                "rate": 0.372727,
+                "ci_low": 0.288096,
+                "ci_high": 0.465948
               },
               "paraphrase_collision_false_veto": {
-                "count": 39,
+                "count": 41,
                 "total": 101,
-                "rate": 0.386139,
-                "ci_low": 0.297023,
-                "ci_high": 0.483598
+                "rate": 0.405941,
+                "ci_low": 0.315324,
+                "ci_high": 0.50345
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -7890,18 +7906,18 @@
                   "ci_high": 0.644312
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -8080,18 +8096,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 39,
+                "count": 41,
                 "total": 110,
-                "rate": 0.354545,
-                "ci_low": 0.271441,
-                "ci_high": 0.447466
+                "rate": 0.372727,
+                "ci_low": 0.288096,
+                "ci_high": 0.465948
               },
               "paraphrase_collision_false_veto": {
-                "count": 39,
+                "count": 41,
                 "total": 101,
-                "rate": 0.386139,
-                "ci_low": 0.297023,
-                "ci_high": 0.483598
+                "rate": 0.405941,
+                "ci_low": 0.315324,
+                "ci_high": 0.50345
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -8102,18 +8118,18 @@
                   "ci_high": 0.644312
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -8362,8 +8378,8 @@
             "distinct_preservation": 0.783333,
             "distinct_step1_targeted_preservation": 1,
             "distinct_collision_rescue": 0.781513,
-            "paraphrase_false_veto": 0.018182,
-            "paraphrase_collision_false_veto": 0.019802,
+            "paraphrase_false_veto": 0.027273,
+            "paraphrase_collision_false_veto": 0.029703,
             "meets_distinct_bar_overall": false,
             "meets_distinct_bar_step1_targeted": true,
             "meets_paraphrase_bar": true,
@@ -8378,9 +8394,10 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0.216667,
                 "arm4_incremental_recovery": 0.175,
+                "arm4_residual_miss_fraction_recovered": 0.807692,
                 "arm4_step2_gap_recovery": 0.807692,
-                "arm4_paraphrase_false_veto": 0.345455,
-                "arm4_paraphrase_collision_false_veto": 0.376238,
+                "arm4_paraphrase_false_veto": 0.363636,
+                "arm4_paraphrase_collision_false_veto": 0.39604,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -8390,9 +8407,10 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0.216667,
                 "arm4_incremental_recovery": 0.191667,
+                "arm4_residual_miss_fraction_recovered": 0.884615,
                 "arm4_step2_gap_recovery": 0.884615,
-                "arm4_paraphrase_false_veto": 0.354545,
-                "arm4_paraphrase_collision_false_veto": 0.386139,
+                "arm4_paraphrase_false_veto": 0.372727,
+                "arm4_paraphrase_collision_false_veto": 0.405941,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -8402,9 +8420,10 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0.216667,
                 "arm4_incremental_recovery": 0.208334,
+                "arm4_residual_miss_fraction_recovered": 0.961538,
                 "arm4_step2_gap_recovery": 0.961538,
-                "arm4_paraphrase_false_veto": 0.354545,
-                "arm4_paraphrase_collision_false_veto": 0.386139,
+                "arm4_paraphrase_false_veto": 0.372727,
+                "arm4_paraphrase_collision_false_veto": 0.405941,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -8414,6 +8433,7 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0.216667,
                 "arm4_incremental_recovery": 0.216667,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 1,
                 "arm4_paraphrase_false_veto": 0.836364,
                 "arm4_paraphrase_collision_false_veto": 0.910891,
@@ -8581,18 +8601,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 110,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.033744
+                "rate": 0.009091,
+                "ci_low": 0.001607,
+                "ci_high": 0.049706
               },
               "paraphrase_collision_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 86,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.042758
+                "rate": 0.011628,
+                "ci_low": 0.002056,
+                "ci_high": 0.062964
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -8610,11 +8630,11 @@
                   "ci_high": 0.161125
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -8793,18 +8813,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 86,
-                "rate": 0.023256,
-                "ci_low": 0.006401,
-                "ci_high": 0.08088
+                "rate": 0.034884,
+                "ci_low": 0.011934,
+                "ci_high": 0.097609
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -8822,11 +8842,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -9005,18 +9025,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 86,
-                "rate": 0.023256,
-                "ci_low": 0.006401,
-                "ci_high": 0.08088
+                "rate": 0.034884,
+                "ci_low": 0.011934,
+                "ci_high": 0.097609
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -9034,11 +9054,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -9217,18 +9237,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 34,
+                "count": 36,
                 "total": 110,
-                "rate": 0.309091,
-                "ci_low": 0.2304,
-                "ci_high": 0.400666
+                "rate": 0.327273,
+                "ci_low": 0.246711,
+                "ci_high": 0.419491
               },
               "paraphrase_collision_false_veto": {
-                "count": 34,
+                "count": 36,
                 "total": 86,
-                "rate": 0.395349,
-                "ci_low": 0.298624,
-                "ci_high": 0.501023
+                "rate": 0.418605,
+                "ci_low": 0.320015,
+                "ci_high": 0.524155
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -9239,18 +9259,18 @@
                   "ci_high": 0.508481
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -9429,18 +9449,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 35,
+                "count": 37,
                 "total": 110,
-                "rate": 0.318182,
-                "ci_low": 0.238538,
-                "ci_high": 0.410097
+                "rate": 0.336364,
+                "ci_low": 0.25492,
+                "ci_high": 0.42885
               },
               "paraphrase_collision_false_veto": {
-                "count": 35,
+                "count": 37,
                 "total": 86,
-                "rate": 0.406977,
-                "ci_low": 0.309291,
-                "ci_high": 0.512617
+                "rate": 0.430233,
+                "ci_low": 0.330793,
+                "ci_high": 0.535638
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -9451,18 +9471,18 @@
                   "ci_high": 0.536631
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -9641,18 +9661,18 @@
                 }
               },
               "paraphrase_false_veto": {
-                "count": 35,
+                "count": 37,
                 "total": 110,
-                "rate": 0.318182,
-                "ci_low": 0.238538,
-                "ci_high": 0.410097
+                "rate": 0.336364,
+                "ci_low": 0.25492,
+                "ci_high": 0.42885
               },
               "paraphrase_collision_false_veto": {
-                "count": 35,
+                "count": 37,
                 "total": 86,
-                "rate": 0.406977,
-                "ci_low": 0.309291,
-                "ci_high": 0.512617
+                "rate": 0.430233,
+                "ci_low": 0.330793,
+                "ci_high": 0.535638
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -9663,18 +9683,18 @@
                   "ci_high": 0.536631
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 13,
@@ -9923,8 +9943,8 @@
             "distinct_preservation": 0.883333,
             "distinct_step1_targeted_preservation": 1,
             "distinct_collision_rescue": 0.851064,
-            "paraphrase_false_veto": 0.018182,
-            "paraphrase_collision_false_veto": 0.023256,
+            "paraphrase_false_veto": 0.027273,
+            "paraphrase_collision_false_veto": 0.034884,
             "meets_distinct_bar_overall": false,
             "meets_distinct_bar_step1_targeted": true,
             "meets_paraphrase_bar": true,
@@ -9939,9 +9959,10 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0.116667,
                 "arm4_incremental_recovery": 0.091667,
+                "arm4_residual_miss_fraction_recovered": 0.785714,
                 "arm4_step2_gap_recovery": 0.423077,
-                "arm4_paraphrase_false_veto": 0.309091,
-                "arm4_paraphrase_collision_false_veto": 0.395349,
+                "arm4_paraphrase_false_veto": 0.327273,
+                "arm4_paraphrase_collision_false_veto": 0.418605,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -9951,9 +9972,10 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0.116667,
                 "arm4_incremental_recovery": 0.1,
+                "arm4_residual_miss_fraction_recovered": 0.857143,
                 "arm4_step2_gap_recovery": 0.461539,
-                "arm4_paraphrase_false_veto": 0.318182,
-                "arm4_paraphrase_collision_false_veto": 0.406977,
+                "arm4_paraphrase_false_veto": 0.336364,
+                "arm4_paraphrase_collision_false_veto": 0.430233,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -9963,9 +9985,10 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0.116667,
                 "arm4_incremental_recovery": 0.108334,
+                "arm4_residual_miss_fraction_recovered": 0.928571,
                 "arm4_step2_gap_recovery": 0.5,
-                "arm4_paraphrase_false_veto": 0.318182,
-                "arm4_paraphrase_collision_false_veto": 0.406977,
+                "arm4_paraphrase_false_veto": 0.336364,
+                "arm4_paraphrase_collision_false_veto": 0.430233,
                 "meets_recovery_bar": true,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -9975,6 +9998,7 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0.116667,
                 "arm4_incremental_recovery": 0.116667,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.538462,
                 "arm4_paraphrase_false_veto": 0.7,
                 "arm4_paraphrase_collision_false_veto": 0.895349,
@@ -9987,7 +10011,7 @@
             "best_triggered_max_df": null
           }
         },
-        "explicit_consolidate": {
+        "consolidate_untyped": {
           "threshold": 0.95,
           "distinct_colliding_count": 61,
           "distinct_step1_targeted_colliding_count": 56,
@@ -10136,24 +10160,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 110,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.033744
+                "rate": 0.009091,
+                "ci_low": 0.001607,
+                "ci_high": 0.049706
               },
               "paraphrase_collision_false_veto": {
-                "count": 0,
+                "count": 1,
                 "total": 68,
-                "rate": 0,
-                "ci_low": 0,
-                "ci_high": 0.053471
+                "rate": 0.014706,
+                "ci_low": 0.002601,
+                "ci_high": 0.07871
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -10171,11 +10195,11 @@
                   "ci_high": 0.161125
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -10348,24 +10372,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 68,
-                "rate": 0.029412,
-                "ci_low": 0.008103,
-                "ci_high": 0.101046
+                "rate": 0.044118,
+                "ci_low": 0.015117,
+                "ci_high": 0.121872
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -10383,11 +10407,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -10560,24 +10584,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 110,
-                "rate": 0.018182,
-                "ci_low": 0.005,
-                "ci_high": 0.06388
+                "rate": 0.027273,
+                "ci_low": 0.009318,
+                "ci_high": 0.077131
               },
               "paraphrase_collision_false_veto": {
-                "count": 2,
+                "count": 3,
                 "total": 68,
-                "rate": 0.029412,
-                "ci_low": 0.008103,
-                "ci_high": 0.101046
+                "rate": 0.044118,
+                "ci_low": 0.015117,
+                "ci_high": 0.121872
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -10595,11 +10619,11 @@
                   "ci_high": 0.301034
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 0,
+                  "count": 1,
                   "total": 15,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0.203883
+                  "rate": 0.066667,
+                  "ci_low": 0.011867,
+                  "ci_high": 0.298165
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 0,
@@ -10772,24 +10796,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 110,
-                "rate": 0.263636,
-                "ci_low": 0.190283,
-                "ci_high": 0.352941
+                "rate": 0.281818,
+                "ci_low": 0.206211,
+                "ci_high": 0.37215
               },
               "paraphrase_collision_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 68,
-                "rate": 0.426471,
-                "ci_low": 0.315972,
-                "ci_high": 0.544832
+                "rate": 0.455882,
+                "ci_low": 0.343049,
+                "ci_high": 0.573434
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -10800,18 +10824,18 @@
                   "ci_high": 0.479798
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -10984,24 +11008,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 110,
-                "rate": 0.263636,
-                "ci_low": 0.190283,
-                "ci_high": 0.352941
+                "rate": 0.281818,
+                "ci_low": 0.206211,
+                "ci_high": 0.37215
               },
               "paraphrase_collision_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 68,
-                "rate": 0.426471,
-                "ci_low": 0.315972,
-                "ci_high": 0.544832
+                "rate": 0.455882,
+                "ci_low": 0.343049,
+                "ci_high": 0.573434
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -11012,18 +11036,18 @@
                   "ci_high": 0.479798
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -11196,24 +11220,24 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 110,
-                "rate": 0.263636,
-                "ci_low": 0.190283,
-                "ci_high": 0.352941
+                "rate": 0.281818,
+                "ci_low": 0.206211,
+                "ci_high": 0.37215
               },
               "paraphrase_collision_false_veto": {
-                "count": 29,
+                "count": 31,
                 "total": 68,
-                "rate": 0.426471,
-                "ci_low": 0.315972,
-                "ci_high": 0.544832
+                "rate": 0.455882,
+                "ci_low": 0.343049,
+                "ci_high": 0.573434
               },
               "paraphrase_by_stratum": {
                 "ordinary_prose_paraphrase": {
@@ -11224,18 +11248,18 @@
                   "ci_high": 0.479798
                 },
                 "hyphenated_english_compound": {
-                  "count": 2,
+                  "count": 3,
                   "total": 20,
-                  "rate": 0.1,
-                  "ci_low": 0.027866,
-                  "ci_high": 0.301034
+                  "rate": 0.15,
+                  "ci_low": 0.052369,
+                  "ci_high": 0.360419
                 },
                 "common_acronym_and_slash_prose": {
-                  "count": 3,
+                  "count": 4,
                   "total": 15,
-                  "rate": 0.2,
-                  "ci_low": 0.070475,
-                  "ci_high": 0.451854
+                  "rate": 0.266667,
+                  "ci_low": 0.108975,
+                  "ci_high": 0.519504
                 },
                 "shared_proper_noun_paraphrase": {
                   "count": 10,
@@ -11408,9 +11432,9 @@
                 "sentence_initial_proper_noun": {
                   "count": 0,
                   "total": 0,
-                  "rate": 0,
-                  "ci_low": 0,
-                  "ci_high": 0
+                  "rate": null,
+                  "ci_low": null,
+                  "ci_high": null
                 }
               },
               "paraphrase_false_veto": {
@@ -11484,8 +11508,8 @@
             "distinct_preservation": 0.958333,
             "distinct_step1_targeted_preservation": 1,
             "distinct_collision_rescue": 0.918033,
-            "paraphrase_false_veto": 0.018182,
-            "paraphrase_collision_false_veto": 0.029412,
+            "paraphrase_false_veto": 0.027273,
+            "paraphrase_collision_false_veto": 0.044118,
             "meets_distinct_bar_overall": true,
             "meets_distinct_bar_step1_targeted": true,
             "meets_paraphrase_bar": true,
@@ -11500,9 +11524,10 @@
                 "arm_id": "arm4_corpus_df_1",
                 "step1_residual_miss_rate": 0.041667,
                 "arm4_incremental_recovery": 0.033334,
+                "arm4_residual_miss_fraction_recovered": 0.8,
                 "arm4_step2_gap_recovery": 0.153846,
-                "arm4_paraphrase_false_veto": 0.263636,
-                "arm4_paraphrase_collision_false_veto": 0.426471,
+                "arm4_paraphrase_false_veto": 0.281818,
+                "arm4_paraphrase_collision_false_veto": 0.455882,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -11512,9 +11537,10 @@
                 "arm_id": "arm4_corpus_df_2",
                 "step1_residual_miss_rate": 0.041667,
                 "arm4_incremental_recovery": 0.033334,
+                "arm4_residual_miss_fraction_recovered": 0.8,
                 "arm4_step2_gap_recovery": 0.153846,
-                "arm4_paraphrase_false_veto": 0.263636,
-                "arm4_paraphrase_collision_false_veto": 0.426471,
+                "arm4_paraphrase_false_veto": 0.281818,
+                "arm4_paraphrase_collision_false_veto": 0.455882,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -11524,9 +11550,10 @@
                 "arm_id": "arm4_corpus_df_3",
                 "step1_residual_miss_rate": 0.041667,
                 "arm4_incremental_recovery": 0.041667,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.192308,
-                "arm4_paraphrase_false_veto": 0.263636,
-                "arm4_paraphrase_collision_false_veto": 0.426471,
+                "arm4_paraphrase_false_veto": 0.281818,
+                "arm4_paraphrase_collision_false_veto": 0.455882,
                 "meets_recovery_bar": false,
                 "meets_false_veto_bar": false,
                 "triggered": false
@@ -11536,6 +11563,7 @@
                 "arm_id": "arm4_corpus_df_5",
                 "step1_residual_miss_rate": 0.041667,
                 "arm4_incremental_recovery": 0.041667,
+                "arm4_residual_miss_fraction_recovered": 1,
                 "arm4_step2_gap_recovery": 0.192308,
                 "arm4_paraphrase_false_veto": 0.536364,
                 "arm4_paraphrase_collision_false_veto": 0.867647,
@@ -11552,11 +11580,18 @@
     }
   },
   "overall_verdict": {
-    "step1_paraphrase_false_veto_unconditional": 0.018182,
+    "models_evaluated": [
+      "text-embedding-3-large@1536",
+      "voyage-4@1024"
+    ],
+    "has_full_model_roster": true,
+    "step1_paraphrase_false_veto_unconditional": 0.027273,
     "step1_passes_paraphrase_bar_all_models": false,
     "step1_failing_collision_cells": [
+      "text-embedding-3-large@1536@0.92(3/56=5.4%)",
       "text-embedding-3-large@1536@0.95(2/32=6.3%)"
     ],
+    "step1_unestimable_collision_cells": [],
     "step1_passes_distinct_bar_overall_at_095": {
       "text-embedding-3-large@1536": true,
       "voyage-4@1024": true
@@ -11576,6 +11611,6 @@
     "step2_triggered_unconditional": false,
     "step2_recommended_action": "narrow_step2_before_build",
     "step1_recommended_action": "narrow_or_shadow",
-    "rationale": "Step 1 (Arm 3) holds unconditional paraphrase false-veto at 1.8% and Step-1-targeted preservation at 100.0%; colliding paraphrase false-veto > 5.0% at text-embedding-3-large@1536@0.95(2/32=6.3%). Arm 4 recovers >= 5.0 pp residual distinct misses (lowercase rare words and sentence-initial proper nouns) at loose thresholds, but breaches the <= 5.0% paraphrase false-veto ceiling on natural paraphrases across every maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing."
+    "rationale": "Step 1 (Arm 3) holds unconditional paraphrase false-veto at 2.7% and Step-1-targeted preservation at 100.0% (78.3% overall including Step-2-gap strata); colliding paraphrase false-veto > 5.0% at text-embedding-3-large@1536@0.92(3/56=5.4%), text-embedding-3-large@1536@0.95(2/32=6.3%). Arm 4 recovers >= 5.0 pp of all distinct pairs on Step-2-gap misses, but breaches the <= 5.0% paraphrase false-veto ceiling for maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing."
   }
 }

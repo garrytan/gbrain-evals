@@ -31,23 +31,23 @@
     }
   },
   "hashes": {
-    "dataset_sha256": "7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94",
-    "report_sha256": "16465f66c59432619ecf5285b2ff85d2056e0ff2a1a29a3153d70804e92d24ad",
-    "raw_receipt_sha256": "b5f3b5885004e562ae13f6b4ed5127ace000f0a87bbdd1cb8c78e54c2ee210fe"
+    "dataset_sha256": "754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2",
+    "report_sha256": "a3dade7f3ac40f63deb3a5bfb48126ae5c1eadc03e08421f9a4a9af5aecac8f2",
+    "raw_receipt_sha256": "44ff589452634f54ea9fd607d237ae60dc5893658e7d7381451beb9cb490b889"
   },
-  "started_at": "2026-12-07T00:51:22.182Z",
-  "finished_at": "2026-12-07T00:51:34.050Z",
+  "started_at": "2026-12-07T01:09:04.010Z",
+  "finished_at": "2026-12-07T01:09:16.479Z",
   "usage_tokens": {
-    "run_id": "idf-veto-dedup-2026-12-07T00-51-22-178Z-5205f0d6",
+    "run_id": "idf-veto-dedup-2026-12-07T01-09-04-005Z-484d9aeb",
     "paid_requests": 16,
-    "input_tokens": 8260,
+    "input_tokens": 8266,
     "output_tokens": 0,
     "usage_unavailable_reservations": 0
   },
-  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.",
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted via an explicit allowlist for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.",
   "data": {
     "mode": "paid",
-    "dataset_sha256": "7535f5fccf2d05f08abed869fac554b436a5f22e0a38f4e16b0045b37d9a1b94",
+    "dataset_sha256": "754dea54f7c6adead0198394ef14c3e37512e013acdf17831eb0908dafeaebb2",
     "dataset_matches_committed": true,
     "dataset_counts": {
       "pairs_total": 250,
@@ -75,23 +75,30 @@
     "live_gbrain_thresholds": {
       "same_page_shadow": 0.85,
       "capture_near_duplicate": 0.92,
-      "explicit_consolidate": 0.95
+      "consolidate_untyped": 0.95
     },
     "unconditional_arms": {
       "arm1_distinct_preservation": 0.05,
       "arm2_distinct_preservation": 0.583333,
       "arm3_distinct_preservation": 0.783333,
       "arm3_step1_targeted_preservation": 1,
-      "arm3_paraphrase_false_veto": 0.018182,
+      "arm3_paraphrase_false_veto": 0.027273,
       "arm4_df2_distinct_preservation": 0.975,
-      "arm4_df2_paraphrase_false_veto": 0.4
+      "arm4_df2_paraphrase_false_veto": 0.418182
     },
     "overall_verdict": {
-      "step1_paraphrase_false_veto_unconditional": 0.018182,
+      "models_evaluated": [
+        "text-embedding-3-large@1536",
+        "voyage-4@1024"
+      ],
+      "has_full_model_roster": true,
+      "step1_paraphrase_false_veto_unconditional": 0.027273,
       "step1_passes_paraphrase_bar_all_models": false,
       "step1_failing_collision_cells": [
+        "text-embedding-3-large@1536@0.92(3/56=5.4%)",
         "text-embedding-3-large@1536@0.95(2/32=6.3%)"
       ],
+      "step1_unestimable_collision_cells": [],
       "step1_passes_distinct_bar_overall_at_095": {
         "text-embedding-3-large@1536": true,
         "voyage-4@1024": true
@@ -111,7 +118,7 @@
       "step2_triggered_unconditional": false,
       "step2_recommended_action": "narrow_step2_before_build",
       "step1_recommended_action": "narrow_or_shadow",
-      "rationale": "Step 1 (Arm 3) holds unconditional paraphrase false-veto at 1.8% and Step-1-targeted preservation at 100.0%; colliding paraphrase false-veto > 5.0% at text-embedding-3-large@1536@0.95(2/32=6.3%). Arm 4 recovers >= 5.0 pp residual distinct misses (lowercase rare words and sentence-initial proper nouns) at loose thresholds, but breaches the <= 5.0% paraphrase false-veto ceiling on natural paraphrases across every maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing."
+      "rationale": "Step 1 (Arm 3) holds unconditional paraphrase false-veto at 2.7% and Step-1-targeted preservation at 100.0% (78.3% overall including Step-2-gap strata); colliding paraphrase false-veto > 5.0% at text-embedding-3-large@1536@0.92(3/56=5.4%), text-embedding-3-large@1536@0.95(2/32=6.3%). Arm 4 recovers >= 5.0 pp of all distinct pairs on Step-2-gap misses, but breaches the <= 5.0% paraphrase false-veto ceiling for maxDf in {1,2,3,5}; do not ship unconstrained corpus-DF without narrowing."
     }
   },
   "accounting": {
@@ -125,10 +132,10 @@
   "latency_ms": null,
   "execution": {
     "source_tree": {
-      "sha256": "d0567dde92c0be3c66269732530fb843795f1fe1d5bb31609b82b2aa1339aa53",
+      "sha256": "607246a2b3db57264d249261418210e9f54c498ff5772e62d6a79efe1dfd4483",
       "scheme": "git-index-blob-v1",
       "files": 18393,
-      "git_head": "be24644410c54be60c6549b9b8b94c1b38de8f78",
+      "git_head": "9d28b775e0cf60623b52f10a14fbd4388b7bb188",
       "dirty": false
     },
     "product": {
