@@ -25,8 +25,8 @@
  *
  * --floors applies an absolute floor table (absolute-floors.ts) to Rust and both TypeScript engines. A FINAL file
  * applies it only when every preregistration the counted receipts attest, read at the commit they attest and found on
- * origin, names the table's canonical digest as absolute-floors table_sha256: `<hex>`; any other table fails closed.
- * A FINAL file whose attested preregistration names a table must pass that table with --floors.
+ * origin, names the table's canonical digest as absolute-floors table_sha256: `<hex>` and names no later one; any other
+ * table fails closed. A FINAL file whose attested preregistration names a table must pass that table with --floors.
  *
  *   bun eval/runner/engine-bench/eval-gates.ts [--out <eval-gates.json>] [--provisional]
  *     [--answers <lme-recall receipt or aggregate>] [--speed <speed receipt>] [--correctness <receipt>]
@@ -835,7 +835,7 @@ function readAttestedPreregistration(cwd: string, a: AttestedPreregistration): s
   return shown.stdout;
 }
 
-/** A FINAL file applies a floor table only when every attested preregistration names its digest. */
+/** A FINAL file applies a floor table only when every attested preregistration names its digest last. */
 function bindFloorsToPreregistration(inputs: EvalGatesInput[], tableSha256: string, cwd: string): Array<{ preregistration: string; preregistration_commit: string }> {
   const attested = attestedPreregistrations(inputs);
   if (attested.length === 0) {
@@ -848,19 +848,27 @@ function bindFloorsToPreregistration(inputs: EvalGatesInput[], tableSha256: stri
     } catch (e) {
       throw new Error(`${(e as Error).message}, so a FINAL file cannot apply absolute floors; failing closed`);
     }
-    if (!preregisteredFloorDigests(text).includes(tableSha256)) {
+    const named = preregisteredFloorDigests(text);
+    if (!named.includes(tableSha256)) {
       throw new Error(`${a.preregistration} at ${a.preregistration_commit} does not name absolute floor table ${tableSha256}, so a FINAL file cannot apply them; failing closed`);
+    }
+    if (named.at(-1) !== tableSha256) {
+      throw new Error(`${a.preregistration} at ${a.preregistration_commit} supersedes absolute floor table ${tableSha256} with ${named.at(-1)}, so a FINAL file cannot apply them; failing closed`);
     }
     return { preregistration: a.preregistration, preregistration_commit: a.preregistration_commit! };
   });
 }
 
-/** Floor-table digests that the attested preregistrations name at their attested commits; one git cannot read names none. */
+/** The current floor-table digest each attested preregistration names at its attested commit; one git cannot read fails closed. */
 function floorDigestsNamedByAttested(inputs: EvalGatesInput[], cwd: string): string[] {
   return [...new Set(attestedPreregistrations(inputs).flatMap(a => {
-    if (!a.preregistration_commit) return [];
-    const shown = spawnSync('git', ['show', `${a.preregistration_commit}:${a.preregistration}`], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-    return shown.status === 0 ? preregisteredFloorDigests(shown.stdout) : [];
+    let text: string;
+    try {
+      text = readAttestedPreregistration(cwd, a);
+    } catch (e) {
+      throw new Error(`${(e as Error).message}, so a FINAL file cannot check whether it requires absolute floors; failing closed`);
+    }
+    return preregisteredFloorDigests(text).slice(-1);
   }))];
 }
 

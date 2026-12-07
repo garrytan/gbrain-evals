@@ -1150,6 +1150,21 @@ describe('the approved 2026-12-07 floor table and its binding to the preregistra
 
     expect(() => buildEvalGates([answersAttesting(att(named))], opts)).toThrow(/names absolute floor table\(s\) \[[0-9a-f]{64}\]; a FINAL file for this wave must apply them with --floors/);
     expect(buildEvalGates([answersAttesting(att(before))], opts).absolute_floors).toEqual({ active: false, source: null });
+    expect(() => buildEvalGates([answersAttesting(att('b'.repeat(40)))], opts)).toThrow(/git cannot read the attested preregistration, so a FINAL file cannot check whether it requires absolute floors/);
+    expect(() => buildEvalGates([answersAttesting(att(unpushed))], opts)).toThrow(/not on origin, so a FINAL file cannot check/);
+    expect(() => buildEvalGates([answersAttesting({ ...att(named), preregistration_commit: undefined })], opts)).toThrow(/names no full preregistration commit/);
+
+    g('checkout', '-q', named);
+    g('checkout', '-q', '-b', 'superseded');
+    const loweredSha = canonicalFloorTableSha256(lowered);
+    writeFileSync(prereg, `# p\n\nabsolute-floors table_sha256: \`${approvedSha}\`\n\n### later amendment\n\nabsolute-floors table_sha256: \`${loweredSha}\`\n`);
+    g('commit', '-q', '-am', 'supersede');
+    const superseding = g('rev-parse', 'HEAD');
+    g('push', '-q', 'origin', 'superseded');
+    g('fetch', '-q', 'origin');
+    expect(() => buildEvalGates([answersAttesting(att(superseding))], { ...opts, floors: approved })).toThrow(/supersedes absolute floor table [0-9a-f]{64} with [0-9a-f]{64}, so a FINAL file cannot apply them/);
+    expect(buildEvalGates([answersAttesting(att(superseding))], { ...opts, floors: lowered }).absolute_floors).toMatchObject({ table_sha256: loweredSha });
+    expect(() => buildEvalGates([answersAttesting(att(superseding))], opts)).toThrow(new RegExp(`names absolute floor table\\(s\\) \\[${loweredSha}\\]`));
 
     const provisional = buildEvalGates([answersAttesting(att(before))], { ...opts, provisional: true, floors: lowered });
     expect(provisional.status).toBe('PROVISIONAL');
