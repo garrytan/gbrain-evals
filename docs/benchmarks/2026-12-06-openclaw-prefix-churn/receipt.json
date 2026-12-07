@@ -49,8 +49,8 @@
   "publishable": true,
   "gbrain_version": "0.60.809.0",
   "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
-  "started_at": "2026-12-07T00:53:57.607Z",
-  "finished_at": "2026-12-07T00:54:02.699Z",
+  "started_at": "2026-12-07T01:47:35.616Z",
+  "finished_at": "2026-12-07T01:47:40.706Z",
   "cost": {
     "usd": 0,
     "input_tokens": 0,
@@ -66,6 +66,7 @@
     "token_counter": "cl100k_base",
     "invariants": {
       "parser_roundtrip_failures": 0,
+      "network_call_count": 0,
       "zero_network_calls": true,
       "zero_llm_calls": true,
       "control_scenario_mutation_rate": 0,
@@ -90,10 +91,10 @@
   "latency_ms": null,
   "execution": {
     "source_tree": {
-      "sha256": "8bf43ea30a9663493aab32d5e5927d286d90c75ef55b412e87ca45bb56b8700e",
+      "sha256": "dc122b11158d588b98b18e32c89d047d8e7c45a4711138df1b1d56b6b5fae6fd",
       "scheme": "git-index-blob-v1",
       "files": 18392,
-      "git_head": "25ab2deb35ee4e1824e6f67db15310fee74509a0",
+      "git_head": "2952997f0e4565b261a7932901e5735eec90ca16",
       "dirty": true
     },
     "product": {
