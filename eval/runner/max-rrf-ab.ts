@@ -49,6 +49,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import {
   __setEmbedTransportForTests,
   configureGateway,
@@ -3117,6 +3118,12 @@ export interface MaxRrfAbReport {
   contrasts_by_corpus: Record<string, Record<ContrastId, FullContrastSummary>>;
   contrasts_by_stratum?: Record<string, Record<ContrastId, FullContrastSummary>>;
   counted_decisions?: CountedDecisionSummary;
+  rows_archive?: {
+    path: string;
+    count: number;
+    uncompressed_sha256: string;
+    gzip_sha256: string;
+  };
   rows: PerQuestionArmRow[];
 }
 
@@ -4312,6 +4319,25 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
 
     const allRows = ALL_EXECUTION_ARMS.flatMap(armId => rowsByArm[armId]);
     const finishedAt = new Date().toISOString();
+    let rowsArchive: MaxRrfAbReport['rows_archive'];
+    let inlineRows: PerQuestionArmRow[] = allRows;
+    if (allRows.length > 500) {
+      const rowsRelPath = 'records/rows.json.gz';
+      const rowsJson = JSON.stringify(allRows) + '\n';
+      const rowsGz = gzipSync(Buffer.from(rowsJson, 'utf8'));
+      const rowsAbsPath = join(opts.outputDir, rowsRelPath);
+      mkdirSync(dirname(rowsAbsPath), { recursive: true });
+      const tmpGz = `${rowsAbsPath}.tmp.${process.pid}.${Date.now()}`;
+      writeFileSync(tmpGz, rowsGz);
+      renameSync(tmpGz, rowsAbsPath);
+      rowsArchive = {
+        path: rowsRelPath,
+        count: allRows.length,
+        uncompressed_sha256: sha256Text(rowsJson),
+        gzip_sha256: createHash('sha256').update(rowsGz).digest('hex'),
+      };
+      inlineRows = [];
+    }
 
     const report: MaxRrfAbReport = {
       schema_version: MAX_RRF_AB_REPORT_SCHEMA,
@@ -4376,7 +4402,8 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       contrasts_by_corpus: byCorpusContrasts,
       contrasts_by_stratum: byStratumContrasts,
       ...(countedDecisions ? { counted_decisions: countedDecisions } : {}),
-      rows: allRows,
+      ...(rowsArchive ? { rows_archive: rowsArchive } : {}),
+      rows: inlineRows,
     };
 
     if (opts.mode !== 'keyless' && opts.checkpointDir && !existsSync(join(opts.outputDir, 'frozen-expansions.json'))) {
@@ -4437,6 +4464,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
       },
       hashes: {
         report_sha256: reportSha256,
+        ...(rowsArchive ? { rows_archive_gzip_sha256: rowsArchive.gzip_sha256, rows_archive_uncompressed_sha256: rowsArchive.uncompressed_sha256 } : {}),
         expansions_sha256: frozenExpansions.expansions_sha256,
         dataset_digests_sha256: sha256Json(bundle.dataset_digests),
       },
