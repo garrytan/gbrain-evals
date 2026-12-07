@@ -134,7 +134,7 @@ describe('bg1CellWindow', () => {
       expect(await bg1CellWindow(['--provider-proxy', `http://127.0.0.1:${paid.port}`, ...window], def, {})).toBe(false);
     } finally { keyless.stop(); paid.stop(); }
     const dev = findCell('bg1-dev3.baseline-none.baseline', undefined, 'bg1');
-    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - n.getUTCDay())).toISOString().slice(0, 10);
+    const n = new Date(), sunday = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - (n.getUTCDay() || 7))).toISOString().slice(0, 10);
     const out = join(scratch(), 'out');
     const err = await withEnv({ GBRAIN_EVALS_BG1_DEV_ROOT: join(REPO, 'eval/data/changing-facts-v1/fixtures'), GBRAIN_EVALS_BG1_WORLD_END: sunday }, () => runCell(dev, { out, keyless: false }).then(() => null, e => e));
     expect(err).toBeInstanceOf(DecideError);
