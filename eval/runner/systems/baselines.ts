@@ -312,7 +312,7 @@ export interface FullContextAnswer {
   timed_out?: boolean;
 }
 
-const TOO_LONG = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context/i;
+const TOO_LONG = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i;
 const RETRYABLE = new Set([429, 500, 502, 503, 504, 529]);
 /** The preregistration's reader effort, sent on every whole-history reading unless the caller names another. */
 export const FULL_CONTEXT_EFFORT = 'medium';

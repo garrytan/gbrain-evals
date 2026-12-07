@@ -85,7 +85,7 @@ const LEADER_FAILED = new Set(['turn_cap', 'context_overflow', 'does_not_fit']);
 /** Finish reasons of an answer that stopped at its output limit (the nightly's rule since #420: a harness row, never a verdict). */
 const CUT_OFF = new Set(['length', 'max_tokens', 'max_output_tokens']);
 
-interface RunConfig { run_cell: string; cell: { benchmark: string; system: string }; arm: { mode: string }; instrument: { id: string; sha256: string }; reader: { prompt_sha256: string | null } }
+interface RunConfig { run_cell: string; cell: { benchmark: string; system: string }; arm: { mode: string }; instrument: { id: string; sha256: string }; reader: { prompt_sha256: string | null; max_tokens?: number; max_tokens_by_reader?: Record<string, number> } }
 
 /**
  * Leader rows from a q1 cell's published output (<out>/cells/<cell>.<arm>/): every replicate-0 answer by a nightly
@@ -111,6 +111,18 @@ export function leaderRows(out: string, cell: string, at = new Date().toISOStrin
       if (a.replicate !== 0 || !(FRONTIER_READERS as readonly string[]).includes(a.reader)) { skipped++; continue; }
       if (!pool.has(a.question_id)) throw new Error(`${arm}: ${a.question_id} is not in the ${benchmark} dev pool`);
       const spec = leaderSpec(benchmark, a.reader)!;
+      const configLimit = cfg.reader.max_tokens_by_reader?.[a.reader]
+        ?? (l.mode === 'full-context' ? cfg.reader.max_tokens : undefined);
+      const attemptLimits = (a.attempts ?? []).map(x => x.output_limit).filter((n): n is number => typeof n === 'number');
+      const staleLimit = (configLimit !== undefined && configLimit !== spec.max_tokens ? configLimit : undefined)
+        ?? attemptLimits.find(n => n !== spec.max_tokens);
+      if (staleLimit !== undefined) {
+        throw new Error(`${arm}: ${a.reader} read with output limit ${staleLimit}, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
+      }
+      const recordedLimit = configLimit ?? attemptLimits[0];
+      if (l.mode === 'agent' && a.reader === 'gemini:gemini-4-neon' && recordedLimit === undefined) {
+        throw new Error(`${arm}: ${a.reader} has no recorded agent output limit, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
+      }
       const j = judgments.find(x => x.answer_id === a.answer_id && x.instrument_id === frontierInstrumentId(instrument.id, spec.judge));
       const other = j ? undefined : judgments.find(x => x.answer_id === a.answer_id && x.outcome === 'scored' && x.instrument_id.startsWith(`${instrument.id}@`));
       const failed = LEADER_FAILED.has(a.outcome);

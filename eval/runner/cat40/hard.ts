@@ -309,6 +309,7 @@ export interface HardCtx {
   judge: string | null;
   gbrainLabel: string;
   maxToolChars: number | null;
+  compactContext?: boolean;
   maxTurns: number;
   toolLimits: ToolLimits;
   budgetRunId: string | null;
@@ -355,7 +356,7 @@ export async function runHardCell(ctx: HardCtx, model: string, armName: CellArm,
     for (let k = 0; k < messages.length; k++) {
       if (k > 0 && slot) { const t = Date.now(); await slot.newSession(); timings.session_start_ms += Date.now() - t; }
       const run = await runAgent({
-        model, arm, system: hardSystemPrompt(ctx.world, arm), user: messages[k], maxTurns: ctx.maxTurns, maxToolChars: ctx.maxToolChars, classifyStops: true,
+        model, arm, system: hardSystemPrompt(ctx.world, arm), user: messages[k], maxTurns: ctx.maxTurns, maxToolChars: ctx.maxToolChars, ...(ctx.compactContext ? { compactContext: true } : {}), classifyStops: true,
         scripted: ctx.scripted ? scriptedHardAgent(task, armName, armName === 'oracle' ? 0 : k, messages.length, (task.accounts ?? []).map(id => ctx.world.entities.find(e => e.id === id)?.name).filter((n): n is string => !!n)) : undefined,
       });
       timings.agent_ms += run.ms;

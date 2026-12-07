@@ -179,7 +179,7 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
   `eval/runner/systems/baselines.ts` names them, and the ledger prices both. `openai:gpt-6.2-sol` stays priced and
   routable in the ledger and runner tables only for frozen or in-flight campaigns, historical recounts, and explicit
   OpenAI/Codex harness tests. `gemini:gemini-4-neon` runs through Google's OpenAI-compatible Chat Completions endpoint
-  (`https://generativelanguage.googleapis.com/v1beta/openai` with `GEMINI_API_KEY`), with a 16,000-token output floor
+  (`https://generativelanguage.googleapis.com/v1beta/openai` with `GEMINI_API_KEY`), with a 32,768-token output floor
   for thinking and `high` default effort (`medium` on full-context and agent baselines). The workload sweep's model check
   requires every model in `FRONTIER_READERS`. Before a run, check which models are newest (`bun scripts/model-freshness.ts`
   reads the OpenAI, Anthropic, Gemini and Particle model lists) and add any that the run doesn't already include. Register
@@ -266,6 +266,13 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-07: Raise gemini-4-neon output floor to 32,768 tokens
+
+"Choose models" updates `gemini:gemini-4-neon`'s output floor from `16,000` to `32,768` tokens (matching
+`COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor` and `DEFAULT_ROUTE_CAPS` for both reader and agent
+routes) so high-effort thinking does not truncate answers while Opus, OpenAI, `particle-1`, and calibrated Gemini
+judges (`outputFloor: 2048`) keep their existing limits.
 
 ### 2026-12-06: Replace gpt-6.2-sol with gemini-4-neon in the active frontier roster
 

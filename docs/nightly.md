@@ -87,10 +87,12 @@ so it is part of the suite digest, and memory-qa's receipt records the limit it 
 the file agent (a model with list, grep and read tools over the sessions as files) give Claude on every turn, and at
 half that no frontier answer on BEAM-1M dev reached the limit ([S1 fixes](benchmarks/2026-10-12-beam-1m-s1-fixes.md)). memory-qa's own default is 1,024 tokens, and Claude's
 adaptive thinking counts against it. On the 2026-11-10 master night, at that default, 19 of Opus's 25 BEAM failures
-were answers cut off before they finished. `gemini-4-neon` keeps its 16,000-token thinking output floor on both QA and write-agent suites (write-agent episode
+were answers cut off before they finished. `gemini-4-neon` keeps its 32,768-token thinking output floor on both QA and write-agent suites (write-agent episode
 records log both the 4,096 suite request and the sent `max_output_tokens_sent`), and `particle-1` keeps its
 16,000-token floor on QA suites. Each night's manifest also records the per-reader judge for judged suites, so
-`compareNights` starts a new baseline automatically whenever a suite's judge changes.
+`compareNights` starts a new baseline automatically whenever a suite's judge changes. It also records per-reader harness settings (`reader_settings`: the Gemini output floor, plus
+`compact_context=1` on `cat40-hard-m`), so a change there starts a new baseline for that reader only, and `--resume`
+refuses a night whose recorded settings differ from the current rules.
 
 ## What the report shows
 
@@ -410,6 +412,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-07: Raise gemini-4-neon output floor to 32,768 and enable Cat 40 context compaction for Gemini
+
+Updates `gemini-4-neon`'s thinking output floor from `16,000` to `32,768` tokens (half its `65,536` ceiling) across
+QA and agent suites, and enables opt-in `--compact-context` on Gemini's `cat40-hard-m` dev-set cells so long tool
+transcripts stay within the 1M input-token window while preserving whole-result parity on Q1/BEAM and Opus arms. Each
+night records these per-reader `reader_settings`, so only the affected reader's baseline restarts.
 
 ### 2026-12-06: Nightly and SOTA tiers replace GPT-6.2 Sol with Gemini 4 Neon
 

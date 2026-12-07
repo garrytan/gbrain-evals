@@ -43,7 +43,7 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 let dirs = 0;
 const fresh = (name: string) => { const d = join(tmp, `${name}-${dirs++}`); mkdirSync(d, { recursive: true }); return d; };
 
-interface Answer { item: string; reader: string; outcome?: Outcome; text?: string; finish?: string | null; truncated?: boolean; replicate?: number; score?: number | null; judge?: string | null }
+interface Answer { item: string; reader: string; outcome?: Outcome; text?: string; finish?: string | null; truncated?: boolean; replicate?: number; score?: number | null; judge?: string | null; attempts?: AnswerRecord['attempts'] }
 
 /** Publishes one arm of a q1 cell as the runner does: its real run-config, answers, and canonical plus frontier judgments. */
 function publish(out: string, def: CellDefinition, armId: string, answers: Answer[], patch?: (cfg: Record<string, any>) => void): void {
@@ -61,7 +61,7 @@ function publish(out: string, def: CellDefinition, armId: string, answers: Answe
     const a = answerRecord({ cell_id: arm.cell_id, realization_id: 'r0', question_id: x.item, conversation: x.item.includes(':') ? x.item.slice(0, x.item.indexOf(':')) : x.item, system: def.system, arm: arm.id,
       reader: x.reader, replicate: x.replicate ?? 0, effort: 'medium', context_sha256: sha(`context ${x.item}`) },
       { text: x.text ?? 'From the sessions: the answer.', outcome: x.outcome ?? 'scored', usage: { input: 1000, output: 50, cache_read: 0, cache_write: 0 }, latency_ms: 1, provider_input_tokens: 1000,
-        ...(x.finish !== undefined || x.truncated !== undefined ? { finish: x.finish ?? null, truncated: x.truncated ?? false } : {}), ...(def.system === 'baseline-file-agent' ? { stop_reason: x.outcome ?? 'submitted' } : {}) });
+        ...(x.finish !== undefined || x.truncated !== undefined ? { finish: x.finish ?? null, truncated: x.truncated ?? false } : {}), ...(x.attempts ? { attempts: x.attempts } : {}), ...(def.system === 'baseline-file-agent' ? { stop_reason: x.outcome ?? 'submitted' } : {}) });
     as.push(a);
     js.push({ answer_id: a.answer_id, instrument_id: instrument.id, instrument_sha256: instrument.sha256, judge: instrument.canonical_judge, judge_replicate: 0, temperature: 0, score: 1, parse_ok: true, raw_sha256: rawSha256(raw), outcome: 'scored' });
     if (x.judge === null) continue;
@@ -276,7 +276,7 @@ describe('leaderRows and importLeader', () => {
     const { rows, unknown, skipped } = leaderRows(out, DEV_GREP);
     expect(rows.map(r => [r.item, r.reader, r.system, r.score, r.pass, r.finish_reason])).toEqual([
       [a, OPUS, 'grep-agent', 1, true, 'submitted'], [a, NEON, 'grep-agent', 0, false, 'submitted'], [b, OPUS, 'grep-agent', 0, false, 'turn_cap'], [c, NEON, 'grep-agent', 0, false, 'context_overflow']]);
-    expect(rows.map(r => r.max_tokens)).toEqual([8192, 16_000, 8192, 16_000]);
+    expect(rows.map(r => r.max_tokens)).toEqual([8192, 32_768, 8192, 32_768]);
     expect(unknown).toEqual([{ item: d, reader: OPUS, outcome: 'ingest_degraded' }]);
     expect(skipped).toBe(1);
   });
@@ -294,6 +294,22 @@ describe('leaderRows and importLeader', () => {
     const renamed = fresh('renamed');
     publish(renamed, cellOf(LME_CELL), 'whole-full-context-opus', [{ item: L[0]!, reader: OPUS }], cfg => { cfg.run_cell = 'sota-leader-lme.other'; });
     expect(() => leaderRows(renamed, LME_CELL)).toThrow(/names cell sota-leader-lme.other/);
+    const staleLmeLimit = fresh('stale-lme-limit');
+    publish(staleLmeLimit, cellOf(LME_CELL), 'whole-full-context-neon', [{ item: L[0]!, reader: NEON }], cfg => { cfg.reader.max_tokens_by_reader = { [NEON]: 16_000 }; });
+    expect(() => leaderRows(staleLmeLimit, LME_CELL)).toThrow(/output limit 16000.*limit is 32768/);
+
+    const staleBeamLimit = fresh('stale-beam-limit');
+    publish(staleBeamLimit, cellOf(DEV_GREP), 'whole-agent', [{ item: SOTA_DEV_IDS[0]!, reader: NEON }], cfg => { cfg.reader.max_tokens_by_reader = { [NEON]: 16_000 }; });
+    expect(() => leaderRows(staleBeamLimit, DEV_GREP)).toThrow(/output limit 16000.*limit is 32768/);
+
+    const pre32kBeam = fresh('pre32k-beam');
+    publish(pre32kBeam, cellOf(DEV_GREP), 'whole-agent', [{ item: SOTA_DEV_IDS[0]!, reader: NEON }], cfg => { delete cfg.reader.max_tokens_by_reader; });
+    expect(() => leaderRows(pre32kBeam, DEV_GREP)).toThrow(/no recorded agent output limit.*limit is 32768/);
+
+    const mixedShardLme = fresh('mixed-shard-lme');
+    publish(mixedShardLme, cellOf(LME_CELL), 'whole-full-context-neon', [{ item: L[0]!, reader: NEON,
+      attempts: [{ status: 'ok', error: null, from_cache: false, response_model: 'gemini-4-neon', finish: 'stop', reasoning_tokens: 0, weight_version: null, effort_sent: 'medium', effort_effective: 'medium', output_limit: 16_000, retry_after_ms: null }] }]);
+    expect(() => leaderRows(mixedShardLme, LME_CELL)).toThrow(/output limit 16000.*limit is 32768/);
     const outside = fresh('outside');
     publish(outside, cellOf(LME_CELL), 'whole-full-context-opus', [{ item: 'not-in-the-pool', reader: OPUS }]);
     expect(() => leaderRows(outside, LME_CELL)).toThrow(/not-in-the-pool is not in the lme-s dev pool/);
