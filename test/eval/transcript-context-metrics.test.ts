@@ -28,6 +28,7 @@ import {
   computeTranscriptContextMetrics,
   defaultTokenCounter,
   estimateTokensCharDiv4,
+  normalizeUnitRef,
   formatTranscriptContextMetricsJson,
   formatTranscriptContextMetricsMarkdown,
   parseStreamJsonTranscript,
@@ -870,9 +871,19 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(codexRes.rco.isolated_thinking_gap_events).toBe(1);
     expect(codexRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
     expect(codexRes.allocation_efficiency.allocation_efficiency).toBe(1);
-    expect(codexRes.rco.context_tokens_source).toBe('provider_usage');
-    // Codex cached_input_tokens is a subset of input_tokens (never double-counted: 300 + visible answer, NOT 400 + visible answer)
-    expect(codexRes.rco.turn_end_context_tokens).toBe(300 + fixedCounter('Architecture in arch/core uses WAL.'));
+    // Multi-step Codex turn.completed usage is cumulative across all steps in that turn (GST-5419 #14),
+    // so RCO must NOT treat the cumulative 300 as a single-step prompt context window.
+    expect(codexRes.rco.context_tokens_source).toBe('estimated_from_transcript');
+    // Single-step Codex turn.completed IS a single model invocation and keeps cached_input_tokens as a subset of input_tokens.
+    const codexSingleStepLog = jsonl(
+      { type: 'thread.started', thread_id: 'codex-thr-single' },
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Architecture in arch/core uses WAL.' } },
+      { type: 'turn.completed', usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 20 } },
+    );
+    const codexSingleRes = computeTranscriptContextMetrics(codexSingleStepLog, { tokenCounter: fixedCounter });
+    expect(codexSingleRes.rco.context_tokens_source).toBe('provider_usage');
+    expect(codexSingleRes.rco.turn_end_context_tokens).toBe(300 + fixedCounter('Architecture in arch/core uses WAL.'));
   });
 
   test('Pass-2 regressions: Codex parallel item.started, OpenAI Responses assistant message, provider RCO later user prompt, idempotent double clear, plain-text duplicate fingerprinting, Anthropic mcp_tool_use server_name', () => {
@@ -1060,5 +1071,105 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     expect(parsedCustom.turns[0]!.visible_tokens).toBe(customCounter('world!'));
     const metricsFromParsed = computeTranscriptContextMetrics(parsedCustom);
     expect(metricsFromParsed.rco.turn_end_context_tokens).toBe(customCounter('hello') + customCounter('world!'));
+  });
+
+  test('Pass-4 regressions (GST-5419 #10-#14): slug#chunk_id preservation, interleaved Anthropic mcp_tool_use/result, is_error terminal result, Responses local_shell_call_output + call_id, unknown gbrain classification & Codex cumulative turn.completed', () => {
+    // #10. Preserve slug#chunk_id in allocation efficiency so sibling chunks on the same page stay distinct
+    expect(normalizeUnitRef('projects/alpha.md#chunk-1')).toBe('projects/alpha.md#chunk-1');
+    const twoChunksResult = JSON.stringify({
+      results: [
+        { slug: 'projects/alpha', chunk_id: 'c1', content: 'Primary launch date is 2026-09-14.' },
+        { slug: 'projects/alpha', chunk_id: 'c2', content: 'Archived historical appendix unrelated to schedule.' },
+      ],
+    });
+    const chunkLog = jsonl(
+      { type: 'assistant', message: { id: 'ck1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_ck1', name: 'mcp__gbrain__query', input: { q: 'alpha' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_ck1', content: twoChunksResult }] } },
+      { type: 'assistant', message: { id: 'ck2', role: 'assistant', content: [{ type: 'text', text: 'Per projects/alpha#c1, the launch is set.' }] } },
+    );
+    const chunkMetrics = computeTranscriptContextMetrics(chunkLog, { tokenCounter: fixedCounter });
+    expect(chunkMetrics.allocation_efficiency.units.map(u => u.unit_id)).toEqual(['projects/alpha#c1', 'projects/alpha#c2']);
+    expect(chunkMetrics.allocation_efficiency.units[0]!.used).toBe(true);
+    expect(chunkMetrics.allocation_efficiency.units[0]!.match_kind).toBe('citation');
+    expect(chunkMetrics.allocation_efficiency.units[1]!.used).toBe(false);
+    expect(chunkMetrics.allocation_efficiency.units_used).toBe(1);
+
+    // #11. Preserve Anthropic interleaved [mcp_tool_use A, mcp_tool_result A, mcp_tool_use B, mcp_tool_result B, text] ordering
+    const interleavedLog = jsonl({
+      type: 'assistant',
+      message: {
+        id: 'il1',
+        role: 'assistant',
+        content: [
+          { type: 'mcp_tool_use', id: 'tu_a', server_name: 'gbrain', name: 'query', input: { q: 'auth' } },
+          { type: 'mcp_tool_result', tool_use_id: 'tu_a', content: [{ type: 'text', text: '{"slug":"docs/auth","content":"Auth summary."}' }] },
+          { type: 'mcp_tool_use', id: 'tu_b', server_name: 'gbrain', name: 'get_page', input: { slug: 'docs/auth-detail' } },
+          { type: 'mcp_tool_result', tool_use_id: 'tu_b', content: [{ type: 'text', text: '{"slug":"docs/auth-detail","content":"Token expiry is 15m."}' }] },
+          { type: 'text', text: 'From docs/auth-detail, token expiry is 15m.' },
+        ],
+      },
+    });
+    const interleavedRes = computeTranscriptContextMetrics(interleavedLog, { tokenCounter: fixedCounter });
+    expect(interleavedRes.turns_count).toBe(3);
+    expect(interleavedRes.explore_sufficiency.total_gbrain_lookups).toBe(2);
+    expect(interleavedRes.explore_sufficiency.ignored_same_turn_parallel_calls).toBe(0);
+    expect(interleavedRes.explore_sufficiency.counts.queried_again).toBe(1);
+    expect(interleavedRes.explore_sufficiency.counts.answered_or_moved_on).toBe(1);
+
+    // #12. Do not count failed terminal results (is_error: true) as resolved final answers
+    const failedTerminalLog = jsonl(
+      { type: 'assistant', message: { id: 'ft1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_ft1', name: 'mcp__gbrain__query', input: { q: 'ops' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_ft1', content: '{"slug":"ops/runbook","content":"Restart worker cleanly."}' }] } },
+      { type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 1, result: 'Error: reached max turns while reading ops/runbook' },
+    );
+    const failedTermRes = computeTranscriptContextMetrics(failedTerminalLog, { tokenCounter: fixedCounter });
+    expect(failedTermRes.explore_sufficiency.counts.answered_or_moved_on).toBe(0);
+    expect(failedTermRes.explore_sufficiency.counts.unresolved).toBe(1);
+    expect(failedTermRes.allocation_efficiency.final_answer_source).toBe('none');
+    expect(failedTermRes.allocation_efficiency.units_used).toBe(0);
+
+    // #13. OpenAI Responses local_shell_call_output + prefer block.call_id over block.id on embedded function_call
+    const responsesLog = jsonl(
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'function_call', id: 'fc_item_999', call_id: 'call_join_1', name: 'mcp__gbrain__get_page', arguments: '{"slug":"docs/join"}' },
+        ],
+      },
+      { type: 'function_call_output', call_id: 'call_join_1', output: '{"slug":"docs/join","content":"Joined via call_id cleanly."}' },
+      { type: 'local_shell_call', id: 'ls_item_2', call_id: 'call_shell_2', action: { command: ['grep', '-n', 'Joined', 'notes.md'] } },
+      { type: 'local_shell_call_output', call_id: 'call_shell_2', output: 'notes.md:1:Joined via call_id cleanly.' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Confirmed in docs/join: Joined via call_id cleanly.' }] },
+    );
+    const parsedResp = parseStreamJsonTranscript(responsesLog, { tokenCounter: fixedCounter });
+    expect(parsedResp.unrecognized_tool_like_events).toBe(0);
+    expect(parsedResp.tool_uses.map(u => u.id)).toEqual(['call_join_1', 'call_shell_2']);
+    expect(parsedResp.tool_results.map(r => r.tool_use_id)).toEqual(['call_join_1', 'call_shell_2']);
+    expect(parsedResp.tool_results.every(r => r.tool_name !== 'unknown')).toBe(true);
+    const respMetrics = computeTranscriptContextMetrics(parsedResp, { tokenCounter: fixedCounter });
+    expect(respMetrics.explore_sufficiency.counts.read_file_or_grep).toBe(1);
+
+    // #14. Unknown gbrain subcommands/MCP verbs are NOT gbrain_lookup; Codex multi-step turn.completed is cumulative
+    expect(classifyToolCall('Bash', { command: 'gbrain --version' })).toBe('other');
+    expect(classifyToolCall('Bash', { command: 'gbrain help' })).toBe('other');
+    expect(classifyToolCall('Bash', { command: 'gbrain serve --port 8080' })).toBe('other');
+    expect(classifyToolCall('Bash', { command: 'bunx gbrain auth' })).toBe('other');
+    expect(classifyToolCall('mcp__gbrain__host_ping', {})).toBe('other');
+    expect(classifyToolCall('mcp__gbrain__schedule_create', {})).toBe('other');
+    expect(classifyToolCall('mcp__gbrain__query', {})).toBe('gbrain_lookup');
+    expect(classifyToolCall('mcp__terminal__exec_command', { command: 'gbrain query billing' })).toBe('gbrain_lookup');
+
+    const codexMultiStep = jsonl(
+      { type: 'thread.started', thread_id: 'codex-multi' },
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'm1', type: 'mcp_tool_call', server: 'gbrain', tool: 'query', arguments: { q: 'x' }, result: { content: [{ type: 'text', text: '{"slug":"a/1","content":"First hit."}' }] } } },
+      { type: 'item.completed', item: { id: 'm2', type: 'mcp_tool_call', server: 'gbrain', tool: 'get_page', arguments: { slug: 'a/1' }, result: { content: [{ type: 'text', text: '{"slug":"a/1","content":"Full page content."}' }] } } },
+      { type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Per a/1, Full page content.' } },
+      { type: 'turn.completed', usage: { input_tokens: 90000, cached_input_tokens: 60000, output_tokens: 200 } },
+    );
+    const multiMetrics = computeTranscriptContextMetrics(codexMultiStep, { tokenCounter: fixedCounter });
+    expect(multiMetrics.rco.context_tokens_source).toBe('estimated_from_transcript');
+    expect(multiMetrics.rco.turn_end_context_tokens).toBeLessThan(1000);
   });
 });

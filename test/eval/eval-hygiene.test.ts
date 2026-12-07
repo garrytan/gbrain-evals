@@ -1435,4 +1435,221 @@ for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf(
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('Pass-4 regressions (GST-5419 #1-#9): doctor paid flags, resp.error scrubbing, HTTP redirect/route allowlist, empty MCP tools, live session A/B reuse invalidation, namespaced shell MCP tools, grep -ePATTERN, lone Claude result num_turns>0, empty --expected-mode', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eval-hygiene-p4-'));
+    try {
+      // #1. Refuse --probe, --fix, --yes (-y, --remediate) on gbrain doctor in ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS
+      for (const badArgs of [
+        ['doctor', '--probe'],
+        ['doctor', '--probe', '--yes'],
+        ['doctor', '--fix'],
+        ['doctor', '--yes'],
+        ['doctor', '-y'],
+        ['doctor', '--remediate'],
+        ['--probe', 'doctor'],
+      ]) {
+        const res = await runMemoryProbeGate({
+          probeKind: 'cli',
+          probe: createCliHealthProbe({ command: 'gbrain', args: badArgs, queriesSharedDaemon: true }),
+        });
+        expect(res.passed).toBe(false);
+        expect(res.code).toBe('PROBE_DISALLOWED_TOOL');
+      }
+
+      // #2. Scrub resp.error through redactSecretsFromProbeText at runMemoryProbeGate (custom probe returning raw secret)
+      const scheme = ['Bear', 'er'].join('');
+      const tok = ['secret', 'err', 'tok987'].join('-');
+      const dbUrl = ['post', 'gres://', 'admin:', 'pw7742', '@db.local/brain'].join('');
+      const apiTok = ['s', 'k-ant-test', 'canary9912'].join('');
+      const leakyRes = await runMemoryProbeGate({
+        probe: async () => ({
+          ok: false,
+          ready: false,
+          warms_agent_process: true,
+          error: `upstream rejected ${scheme} ${tok} against ${dbUrl} key=${apiTok}`,
+        }),
+      });
+      expect(leakyRes.passed).toBe(false);
+      expect(leakyRes.reason).not.toContain(tok);
+      expect(leakyRes.reason).not.toContain('pw7742');
+      expect(leakyRes.reason).not.toContain(apiTok);
+      expect(leakyRes.reason).toContain('[REDACTED]');
+
+      // #3. Enforce redirect: 'error' + read-only health-route allowlist on createHttpDaemonProbe
+      let sawRedirectMode: RequestRedirect | undefined;
+      let routeFetchCalled = false;
+      const disallowedRouteRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({
+          url: 'http://127.0.0.1:9999/query?q=test',
+          fetchImpl: (async () => {
+            routeFetchCalled = true;
+            return new Response('{"ok":true}', { status: 200 });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      expect(disallowedRouteRes.passed).toBe(false);
+      expect(disallowedRouteRes.code).toBe('PROBE_DISALLOWED_TOOL');
+      expect(routeFetchCalled).toBe(false);
+
+      const redirectRes = await runMemoryProbeGate({
+        probeKind: 'http-daemon',
+        probe: createHttpDaemonProbe({
+          url: 'http://127.0.0.1:9999/health',
+          fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+            sawRedirectMode = init?.redirect;
+            return new Response('', { status: 302, headers: { location: 'http://127.0.0.1:9999/query' } });
+          }) as unknown as typeof fetch,
+        }),
+      });
+      expect(sawRedirectMode).toBe('error');
+      expect(redirectRes.passed).toBe(false);
+      expect(redirectRes.code).toBe('PROBE_DISALLOWED_TOOL');
+
+      // #4. Reject empty MCP tools: [] from passing warmed: true
+      const emptyToolsServer = join(dir, 'empty-tools-mcp.ts');
+      writeFileSync(
+        emptyToolsServer,
+        `const d = new TextDecoder(); let b = '';
+for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf('\\n');
+  while (n !== -1) { const l = b.slice(0, n).trim(); b = b.slice(n + 1);
+    if (l) { const m = JSON.parse(l);
+      if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'empty', version: '1.0' } } }) + '\\n');
+      else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n');
+    } n = b.indexOf('\\n'); } }`,
+      );
+      const emptySession = createLiveMcpStdioSession({ command: process.execPath, args: [emptyToolsServer] });
+      try {
+        const emptyRes = await runMemoryProbeGate({ probeKind: 'mcp-stdio', probe: emptySession.probe, timeoutMs: 3000 });
+        expect(emptyRes.passed).toBe(false);
+        expect(emptyRes.warmed).toBe(false);
+        expect(emptyRes.code).toBe('PROBE_MISSING_TOOLS');
+        expect(emptySession.proc).toBeNull();
+      } finally {
+        emptySession.close();
+      }
+      const customEmptyMcp = await runMemoryProbeGate({
+        probeKind: 'mcp-stdio',
+        probe: async () => ({ ok: true, ready: true, warms_agent_process: true, advertised_tools: [] }),
+      });
+      expect(customEmptyMcp.passed).toBe(false);
+      expect(customEmptyMcp.warmed).toBe(false);
+      expect(customEmptyMcp.code).toBe('PROBE_MISSING_TOOLS');
+
+      // #5. Prevent reusing one createLiveMcpStdioSession across A/B arms without invalidating the superseded arm receipt
+      const goodToolsServer = join(dir, 'good-tools-mcp.ts');
+      writeFileSync(
+        goodToolsServer,
+        `const d = new TextDecoder(); let b = '';
+for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf('\\n');
+  while (n !== -1) { const l = b.slice(0, n).trim(); b = b.slice(n + 1);
+    if (l) { const m = JSON.parse(l);
+      if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'gbrain', version: '1.0' } } }) + '\\n');
+      else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'query' }] } }) + '\\n');
+    } n = b.indexOf('\\n'); } }`,
+      );
+      const sharedLive = createLiveMcpStdioSession({ command: process.execPath, args: [goodToolsServer] });
+      try {
+        const reusePreflight = await runEvalHygienePreflight({
+          config: validAbConfig(),
+          memoryProbes: {
+            'gbrain-baseline': { probeKind: 'mcp-stdio', probe: sharedLive.probe, timeoutMs: 3000 },
+            'gbrain-treatment': { probeKind: 'mcp-stdio', probe: sharedLive.probe, timeoutMs: 3000 },
+          },
+        });
+        expect(reusePreflight.report.passed).toBe(false);
+        expect(reusePreflight.report.memory_probes['gbrain-baseline']?.passed).toBe(false);
+        expect(reusePreflight.report.memory_probes['gbrain-baseline']?.warmed).toBe(false);
+        expect(reusePreflight.report.memory_probes['gbrain-treatment']?.passed).toBe(false);
+        expect(sharedLive.proc).toBeNull();
+      } finally {
+        sharedLive.close();
+      }
+
+      // Wrapped reuse across arms also invalidates the superseded baseline arm receipt
+      const wrappedLive = createLiveMcpStdioSession({ command: process.execPath, args: [goodToolsServer] });
+      try {
+        const wrappedReuse = await runEvalHygienePreflight({
+          config: validAbConfig(),
+          memoryProbes: {
+            'gbrain-baseline': { probeKind: 'mcp-stdio', probe: async sig => wrappedLive.probe(sig), timeoutMs: 3000 },
+            'gbrain-treatment': { probeKind: 'mcp-stdio', probe: async sig => wrappedLive.probe(sig), timeoutMs: 3000 },
+          },
+        });
+        expect(wrappedReuse.report.passed).toBe(false);
+        expect(wrappedReuse.report.memory_probes['gbrain-baseline']?.passed).toBe(false);
+        expect(wrappedReuse.report.memory_probes['gbrain-baseline']?.warmed).toBe(false);
+        expect(wrappedReuse.report.memory_probes['gbrain-treatment']?.passed).toBe(false);
+        expect(wrappedLive.proc).toBeNull();
+      } finally {
+        wrappedLive.close();
+      }
+
+      // Also refuse wrapped reuse of one live session directly
+      const directLive = createLiveMcpStdioSession({ command: process.execPath, args: [goodToolsServer] });
+      try {
+        const first = await runMemoryProbeGate({ probeKind: 'mcp-stdio', probe: directLive.probe, timeoutMs: 3000 });
+        expect(first.passed).toBe(true);
+        expect(first.warmed).toBe(true);
+        const second = await runMemoryProbeGate({ probeKind: 'mcp-stdio', probe: directLive.probe, timeoutMs: 3000 });
+        expect(second.passed).toBe(false);
+        expect(second.warmed).toBe(false);
+        expect(second.code).toBe('INVALID_PROBE_CONFIG');
+      } finally {
+        directLive.close();
+      }
+
+      // #6. Include namespaced shell MCP tools (mcp__terminal__exec_command) in shell command auditing
+      const nsShellLeak = auditControlArmToolCall('mcp__terminal__exec_command', { command: 'gbrain query secret' });
+      expect(nsShellLeak.allowed).toBe(false);
+      expect(nsShellLeak.violation_kind).toBe('gbrain_cli_invocation');
+      const nsShellHonest = auditControlArmToolCall('mcp__terminal__exec_command', { command: 'grep -rn auth src/' });
+      expect(nsShellHonest.allowed).toBe(true);
+      expect(nsShellHonest.is_honest_baseline).toBe(true);
+      const nsCustomShellLeak = auditControlArmToolCall('mcp__runner__run_anything', { cmd: ['gbrain', 'search', 'foo'] });
+      expect(nsCustomShellLeak.allowed).toBe(false);
+
+      // #7. Handle attached grep -ePATTERN ~/.gbrain/index so state path is not skipped as a pattern
+      expect(auditControlArmCommand('grep -ePATTERN ~/.gbrain/index').allowed).toBe(false);
+      expect(auditControlArmCommand('grep -rnePATTERN ~/.gbrain/index').allowed).toBe(false);
+      expect(auditControlArmCommand('grep -f~/.gbrain/patterns notes/').allowed).toBe(false);
+      expect(auditControlArmCommand('grep --file=~/.gbrain/patterns notes/').allowed).toBe(false);
+      expect(auditControlArmCommand('grep -e"gbrain.db" notes/').allowed).toBe(true);
+
+      // #8. Reject lone Claude result summaries (num_turns > 0 with zero recorded turns/tool calls)
+      const loneResultLog = jsonl(
+        { type: 'system', subtype: 'init', session_id: 's-summary' },
+        { type: 'result', subtype: 'success', num_turns: 4, result: 'The answer is 42.' },
+      );
+      const loneAudit = auditControlArmTranscript(loneResultLog);
+      expect(loneAudit.clean).toBe(false);
+      expect(loneAudit.violations.some(v => v.tool_use_id === 'transcript:summary_only')).toBe(true);
+
+      // #9. Fail closed on empty CLI --expected-mode "" and empty preflight expectedMode
+      const cfgFile = join(dir, 'wvw.json');
+      writeFileSync(cfgFile, JSON.stringify(validWithVsWithoutConfig()));
+      const emptyModeCli = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'check-split', '--config', cfgFile, '--expected-mode', ''],
+        { encoding: 'utf8' },
+      );
+      expect(emptyModeCli.status).toBe(1);
+      const eqEmptyModeCli = spawnSync(
+        'bun',
+        ['eval/runner/eval-hygiene.ts', 'check-split', '--config', cfgFile, '--expected-mode='],
+        { encoding: 'utf8' },
+      );
+      expect(eqEmptyModeCli.status).toBe(1);
+      const emptyModePreflight = await runEvalHygienePreflight({
+        config: validWithVsWithoutConfig(),
+        expectedMode: '' as unknown as 'with-vs-without',
+        memoryProbes: { 'arm-with-gbrain': { probe: async () => ({ ok: true, ready: true, warms_agent_process: true }) } },
+      });
+      expect(emptyModePreflight.report.passed).toBe(false);
+      expect(emptyModePreflight.report.errors.some(e => e.includes('RUN_MODE_MISMATCH'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
