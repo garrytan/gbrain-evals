@@ -45,7 +45,7 @@ import { OPUS, PARTICLE } from '../../eval/runner/q1/cells/bg1.ts';
 import { BG1C_SOL } from '../../eval/runner/q1/cells/bg1c.ts';
 import { BG1C_CAMPAIGN } from '../../eval/runner/memory-qa/bg1-names.ts';
 import {
-  BG1C2_ALL_READERS, BG1C2_GBRAIN_BUILD, BG1C2_PREREGISTRATION, BG1C2_READERS, BG1C2_REREAD_READERS,
+  BG1C2_ALL_READERS, BG1C2_GBRAIN_BUILD, BG1C2_GBRAIN_LAUNCH, BG1C2_PREREGISTRATION, BG1C2_READERS, BG1C2_REREAD_READERS,
   bg1c2ManifestText, bg1c2RereadPlans, buildBG1C2Manifest,
 } from '../../eval/runner/q1/cells/bg1c2.ts';
 import {
@@ -100,8 +100,13 @@ describe('BG1-C2 preregistration and registry', () => {
     expect(checkModels(entry!)).toEqual([]);
     expect(entry!.preregistration).toBe(BG1C2_PREREGISTRATION);
     expect(entry!.paid_tier).toBe('over-500');
+    expect(BG1C2_GBRAIN_BUILD).toEqual({ release: 'v0.60.809.0', commit: '2006bf8fa90e10c44f173e8a0519f7d5f7966708' });
+    expect(BG1C2_GBRAIN_LAUNCH.env.GBRAIN_SHA).toBe(BG1C2_GBRAIN_BUILD.commit);
+    const preregText = readFileSync(join(REPO, BG1C2_PREREGISTRATION), 'utf8');
+    expect(preregText).toContain(BG1C2_GBRAIN_BUILD.release);
+    expect(preregText).toContain(BG1C2_GBRAIN_BUILD.commit);
     const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as { dependencies?: { gbrain?: string } };
-    expect(pkg.dependencies?.gbrain).toContain(BG1C2_GBRAIN_BUILD.commit);
+    expect(pkg.dependencies?.gbrain).toMatch(/^github:garrytan\/gbrain#[0-9a-f]{40}$/);
     const chosenModels = ((entry!.models ?? []) as Array<{ model: string; role?: string }>).filter(m => m.role !== 'system-internal').map(m => m.model);
     for (const m of chosenModels) expect(m).not.toMatch(/gpt-4o|gpt-5\.4-mini/);
     for (const req of ['anthropic:claude-opus-5-5', 'particle:particle-1', 'openai:gpt-6.2-sol', 'gemini:gemini-4-neon', 'openai:gpt-6.2-astra', 'gemini:gemini-4-carbon', 'xai:grok-4.7']) {
