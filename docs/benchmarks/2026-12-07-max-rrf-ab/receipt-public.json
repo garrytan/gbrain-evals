@@ -86,10 +86,12 @@
     }
   },
   "hashes": {
-    "report_sha256": "ef5698fd64bd0d4271ceaf18c31d4742772f5ff1ad17c3172755bd230ecf29e6",
+    "report_sha256": "ea3256c9fcc8d6e28da7e54967752040f03668ec75e63b01d6be63d7025a68e6",
+    "rows_archive_gzip_sha256": "2c483c982e13bafd63eb486f4fab7f358d6115d5c76ae0a5dcd4f69b4c4ad172",
+    "rows_archive_uncompressed_sha256": "5d09148b47130ec65f755b478bf945700561cc735616cd85b7c8c706c8a64461",
     "expansions_sha256": "acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0",
     "dataset_digests_sha256": "538734d7e1ff68464137186b7aa5c11ae10e1c815509ba5b7d23dead8d3ebaef",
-    "raw_receipt_sha256": "ce94afab7dbcc34b099530d60787619b7e8747370cc99b79aa98481f9e6ee0d6"
+    "raw_receipt_sha256": "468eec2fae50e4626f453c09e7b758f675f674412f9df72a6440b031dfa0a441"
   },
   "delivered_tokens": {
     "tokens": 97475202,
@@ -102,7 +104,7 @@
     "basis": "arm2_max_rrf_rerank per-query hybridSearch wall latency"
   },
   "started_at": "2026-12-07T07:57:49.141Z",
-  "finished_at": "2026-12-07T12:32:51.512Z",
+  "finished_at": "2026-12-07T12:54:29.642Z",
   "data": {
     "mode": "full",
     "uncounted_stage0_smoke": false,
@@ -120,7 +122,7 @@
     "arm2_recall_all_at_5": 0.628759,
     "arm3_recall_all_at_5": 0.558271,
     "arm4_recall_all_at_5": 0.620301,
-    "report_sha256": "ef5698fd64bd0d4271ceaf18c31d4742772f5ff1ad17c3172755bd230ecf29e6"
+    "report_sha256": "ea3256c9fcc8d6e28da7e54967752040f03668ec75e63b01d6be63d7025a68e6"
   },
   "accounting": {
     "planned": 1064,
@@ -132,10 +134,10 @@
   },
   "execution": {
     "source_tree": {
-      "sha256": "6ee9e1be98e9d5552626a70847b203ffdee6c95cf966359ae65ef0d151641116",
+      "sha256": "0d8b966e0913f0eccad364a5423c7c37728aead2e83e6cfb573e83ed9f8609c3",
       "scheme": "git-index-blob-v1",
-      "files": 18428,
-      "git_head": "30c741b22e724e8826a51a275d8a1582b37de1d0",
+      "files": 18433,
+      "git_head": "e7818007285653cd81cf798e971966ee7006370a",
       "dirty": false
     },
     "product": {

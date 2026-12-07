@@ -614,4 +614,5 @@ docs/benchmarks/2026-12-07-max-rrf-ab-stage0/report.json
 docs/benchmarks/2026-12-07-max-rrf-ab-stage0/stage0-handoff.json
 docs/benchmarks/2026-12-07-max-rrf-ab/counted-handoff.json
 docs/benchmarks/2026-12-07-max-rrf-ab/receipt-public.json
+docs/benchmarks/2026-12-07-max-rrf-ab/records/rows.json.gz
 docs/benchmarks/2026-12-07-max-rrf-ab/report.json

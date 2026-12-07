@@ -15,7 +15,7 @@
 - **Controlled retrieval pool (all 4 arms):** `limit=30`, `reranker.top_n_in=30`, `reranker.timeout_ms=15000`, `tokenBudget=0` (Arm 1 isolates expansion/fusion/rerank against this shared controlled pool rather than default balanced `limit=25, top_n_in=25, timeout_ms=5000, tokenBudget=12000`)
 - **Embedder / Reranker / Frozen Expansion Generator:** `voyage:voyage-4@1024` / `voyage:rerank-3-lite` / `gemini:gemini-4-neon` (zero LLM readers, zero LLM judges, zero Particle calls)
 - **Frozen Expansions SHA-256:** `acfdfb08298df2e200581e3eb9c30438f24846d84a90d90882039e6d482d3ea0` (mean 2.00 variants/question replayed identically across Arms 2-4)
-- **Report SHA-256:** `ef5698fd64bd0d4271ceaf18c31d4742772f5ff1ad17c3172755bd230ecf29e6`
+- **Report SHA-256:** `ea3256c9fcc8d6e28da7e54967752040f03668ec75e63b01d6be63d7025a68e6`
 - **Scored questions:** 1064 (longmemeval-s=248, bitter-lesson=816; 66 abstentions excluded from recall denominators; 1013/1064 feasible for `recall_all@5` with `|gold|<=5`)
 
 ## Stage-0 Gate Scorecard (R139 / R152)
