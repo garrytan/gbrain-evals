@@ -88,6 +88,31 @@ export function resolveTokenCounterKind(counter?: TokenCounter): TokenCounterKin
   return 'custom';
 }
 
+/**
+ * Exact longest-common-prefix length in tokens. When using the default cl100k_base
+ * tokenizer, compares encoded token ID arrays directly so BPE merge boundaries
+ * (e.g. "10" vs "11") never fabricate phantom shared tokens.
+ */
+export function countCommonPrefixTokens(a: string, b: string, counter?: TokenCounter): number {
+  if (!a || !b) return 0;
+  if (!counter || counter === defaultTokenCounter) {
+    const enc = getTiktokenEncoder();
+    if (enc) {
+      const toksA = enc.encode(a, [], []);
+      const toksB = enc.encode(b, [], []);
+      const limit = Math.min(toksA.length, toksB.length);
+      let k = 0;
+      while (k < limit && toksA[k] === toksB[k]) k++;
+      return k;
+    }
+  }
+  const c = counter ?? defaultTokenCounter;
+  const maxChar = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < maxChar && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return Math.min(c(a), c(b), c(a.slice(0, i)));
+}
+
 // ─── Tool Classification ─────────────────────────────────────────────
 
 export type ToolCategory = 'gbrain_lookup' | 'gbrain_write' | 'read_file_or_grep' | 'other';
@@ -95,30 +120,64 @@ export type ToolCategory = 'gbrain_lookup' | 'gbrain_write' | 'read_file_or_grep
 export type ToolClassifier = (toolName: string, input: Record<string, unknown>) => ToolCategory;
 
 export const GBRAIN_LOOKUP_VERBS = new Set([
-  'query', 'search', 'get_page', 'getpage', 'entity', 'recall', 'traverse_graph', 'traversegraph',
-  'list_pages', 'listpages', 'get_backlinks', 'getbacklinks', 'context_pack', 'contextpack',
-  'synthesize', 'resolve_slugs', 'resolveslugs', 'find_conflicts', 'findconflicts',
-  'entity_timeline', 'entitytimeline', 'delta', 'get_recent_salience', 'getrecentsalience',
+  'query', 'search', 'search_exact', 'searchexact', 'search_by_image', 'assemble_evidence',
+  'get_page', 'getpage', 'find_pages', 'findpages', 'get_chunks', 'getchunks', 'get_raw_data',
+  'entity', 'recall', 'memory_recall', 'memoryrecall', 'think', 'whois', 'known_names',
+  'traverse_graph', 'traversegraph', 'list_pages', 'listpages', 'wanted_pages', 'find_orphans',
+  'get_links', 'getlinks', 'get_backlinks', 'getbacklinks', 'list_link_sources', 'get_tags', 'gettags',
+  'context_pack', 'contextpack', 'volunteer_context', 'synthesize', 'resolve_slugs', 'resolveslugs',
+  'find_conflicts', 'findconflicts', 'find_contradictions', 'find_experts', 'find_trajectory',
+  'check_claims', 'rank_entities', 'get_versions', 'entity_identity_list', 'extraction_pending',
+  'get_timeline', 'gettimeline', 'entity_timeline', 'entitytimeline', 'delta',
+  'get_recent_salience', 'getrecentsalience', 'get_recent_transcripts', 'get_calibration_profile',
   'find_anomalies', 'findanomalies', 'get_ingest_log', 'getingestlog', 'get_skill', 'getskill',
-  'list_skills', 'listskills', 'fetch', 'whoami',
+  'list_skills', 'listskills', 'list_brain_skillpack', 'get_skill_asset', 'fetch', 'whoami',
+  'takes_list', 'takes_search', 'takes_scorecard', 'takes_calibration',
+  'chronicle_day', 'chronicle_on_this_day', 'chronicle_since', 'chronicle_last_seen', 'volunteer_chronicle',
+  'ontology_get', 'ontology_dimensions', 'ontology_conflicts',
+  'open_loops', 'household_due', 'at_risk', 'questions_list', 'questions_status', 'learned',
+  'list_page_purges',
   'code_explore', 'code_search', 'code_node', 'code_callers', 'code_callees', 'code_impact',
-  'code_files', 'code_status',
+  'code_files', 'code_status', 'code_def', 'code_refs', 'code_blast', 'code_flow',
 ]);
 
 export const GBRAIN_WRITE_VERBS = new Set([
-  'put_page', 'putpage', 'edit_page', 'editpage', 'append_page', 'appendpage',
-  'remember', 'capture', 'forget', 'add_timeline_entry', 'addtimelineentry',
+  'put_page', 'putpage', 'put_pages', 'putpages', 'edit_page', 'editpage', 'append_page', 'appendpage',
+  'delete_page', 'deletepage', 'restore_page', 'purge_deleted_pages', 'unpurge_page',
+  'begin_page_upload', 'upload_page_part', 'commit_page_upload', 'abort_page_upload',
+  'remember', 'capture', 'forget', 'forget_fact', 'purge_fact', 'correct',
+  'memory_write', 'memorywrite', 'memory_propose', 'confirm_memory', 'promote_guest_note',
+  'add_timeline_entry', 'addtimelineentry', 'add_link', 'addlink', 'remove_link', 'add_tag', 'addtag', 'remove_tag',
+  'takes_add', 'takes_update', 'takes_resolve', 'takes_supersede', 'takes_remove', 'takes_rebuild',
+  'log_ingest', 'put_raw_data', 'revert_version', 'entity_identity_link', 'entity_identity_unlink',
+  'extract_entities', 'extract_facts', 'extraction_review', 'ontology_propose', 'chronicle_backfill',
+  'loops_close', 'loops_mute', 'loops_unmute', 'household_add', 'household_mark', 'household_replace',
+  'questions_pin', 'questions_refresh', 'questions_unpin', 'learned_keep', 'learned_undo',
+  'put_skill', 'delete_skill',
   'settle_pick', 'settlepick', 'settle_undo', 'settleundo', 'cancel_write_request',
 ]);
 
+const GBRAIN_LOOKUP_VERBS_FLAT = new Set([...GBRAIN_LOOKUP_VERBS].map(v => v.replace(/_/g, '')));
+const GBRAIN_WRITE_VERBS_FLAT = new Set([...GBRAIN_WRITE_VERBS].map(v => v.replace(/_/g, '')));
+
+function isGbrainLookupVerb(verb: string): boolean {
+  return GBRAIN_LOOKUP_VERBS.has(verb) || GBRAIN_LOOKUP_VERBS_FLAT.has(verb.replace(/_/g, ''));
+}
+
+function isGbrainWriteVerb(verb: string): boolean {
+  return GBRAIN_WRITE_VERBS.has(verb) || GBRAIN_WRITE_VERBS_FLAT.has(verb.replace(/_/g, ''));
+}
+
 const GBRAIN_CLI_LOOKUP_SUBCOMMANDS = new Set([
-  'query', 'search', 'get', 'get-page', 'entity', 'recall', 'list', 'list-pages',
-  'graph', 'traverse', 'backlinks', 'context', 'context-pack', 'synthesize', 'status',
+  'q', 'query', 'search', 'think', 'ask', 'get', 'get-page', 'entity', 'recall', 'list', 'list-pages',
+  'graph', 'traverse', 'links', 'backlinks', 'tags', 'timeline', 'chunks', 'whois', 'takes',
+  'chronicle', 'loops', 'at-risk', 'learned', 'context', 'context-pack', 'synthesize', 'status',
   'doctor', 'inspect', 'show', 'find', 'code',
 ]);
 
 const GBRAIN_CLI_WRITE_SUBCOMMANDS = new Set([
-  'put', 'put-page', 'edit', 'edit-page', 'append', 'remember', 'capture', 'forget',
+  'put', 'put-page', 'edit', 'edit-page', 'append', 'delete', 'rm', 'restore',
+  'remember', 'capture', 'forget', 'correct', 'tag', 'link',
   'import', 'sync', 'ingest', 'reindex', 'index', 'init',
 ]);
 
@@ -339,16 +398,20 @@ function classifyShellCommand(command: string, depth = 0): ToolCategory {
     if (bin === 'gbrain' || bin === 'gbrain-cli' || /(?:^|\/)gbrain(?:\/|$).*cli\.(?:ts|js|mjs)$/i.test(rawBin)) {
       const sub = (tokens.find((t, i) => i > 0 && !t.startsWith('-')) ?? '').toLowerCase();
       if (GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub)) return 'gbrain_write';
-      if (GBRAIN_CLI_LOOKUP_SUBCOMMANDS.has(sub) || sub === '') return 'gbrain_lookup';
-      return 'gbrain_lookup';
+      if (GBRAIN_CLI_LOOKUP_SUBCOMMANDS.has(sub)) return 'gbrain_lookup';
+      return 'other';
     }
     if ((bin === 'bunx' || bin === 'npx') && tokens[1] && stripPackageVersion(tokens[1]) === 'gbrain') {
       const sub = (tokens.find((t, i) => i > 1 && !t.startsWith('-')) ?? '').toLowerCase();
-      return GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub) ? 'gbrain_write' : 'gbrain_lookup';
+      if (GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub)) return 'gbrain_write';
+      if (GBRAIN_CLI_LOOKUP_SUBCOMMANDS.has(sub)) return 'gbrain_lookup';
+      return 'other';
     }
     if ((bin === 'bun' || bin === 'node') && tokens[1] && /(?:^|\/)gbrain(?:\/|$).*cli\.(?:ts|js|mjs)$/i.test(tokens[1])) {
       const sub = (tokens.find((t, i) => i > 1 && !t.startsWith('-')) ?? '').toLowerCase();
-      return GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub) ? 'gbrain_write' : 'gbrain_lookup';
+      if (GBRAIN_CLI_WRITE_SUBCOMMANDS.has(sub)) return 'gbrain_write';
+      if (GBRAIN_CLI_LOOKUP_SUBCOMMANDS.has(sub)) return 'gbrain_lookup';
+      return 'other';
     }
 
     if (SHELL_READ_OR_GREP_COMMANDS.has(bin)) {
@@ -392,20 +455,24 @@ export function classifyToolCall(toolName: string, input: Record<string, unknown
   const { server, verb } = parseToolNamespace(toolName);
 
   if (isGbrainMcpServer(server)) {
-    if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
-    return 'gbrain_lookup';
+    if (isGbrainWriteVerb(verb)) return 'gbrain_write';
+    if (isGbrainLookupVerb(verb)) return 'gbrain_lookup';
+    return 'other';
   }
   // Explicitly namespaced non-gbrain MCP server (e.g. mcp__exa__search, mcp__docs__search):
-  // never match bare gbrain verbs against another server's tools.
+  // never match bare gbrain verbs against another server's tools, but still inspect shell MCP tools.
   if (server !== null) {
     if (FS_MCP_SERVER_RE.test(server) && READ_FILE_OR_GREP_TOOLS.has(verb)) {
       return 'read_file_or_grep';
     }
+    if (SHELL_TOOL_NAMES.has(verb)) {
+      return classifyShellCommand(extractShellCommandString(input));
+    }
     return 'other';
   }
 
-  if (GBRAIN_WRITE_VERBS.has(verb)) return 'gbrain_write';
-  if (GBRAIN_LOOKUP_VERBS.has(verb)) return 'gbrain_lookup';
+  if (isGbrainWriteVerb(verb)) return 'gbrain_write';
+  if (isGbrainLookupVerb(verb)) return 'gbrain_lookup';
   if (READ_FILE_OR_GREP_TOOLS.has(verb)) return 'read_file_or_grep';
   if (SHELL_TOOL_NAMES.has(verb)) {
     return classifyShellCommand(extractShellCommandString(input));
@@ -496,6 +563,8 @@ export interface ParsedTranscript {
   user_text_events: UserTextEvent[];
   result_event_text: string | null;
   result_event_usage: NormalizedUsage | null;
+  result_event_num_turns: number | null;
+  result_event_is_error: boolean;
 }
 
 export interface ParseTranscriptOptions {
@@ -729,6 +798,9 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   let duplicateToolResultEvents = 0;
   let resultEventText: string | null = null;
   let resultEventUsage: NormalizedUsage | null = null;
+  let resultEventNumTurns: number | null = null;
+  let resultEventIsError = false;
+  let codexTurnStartTurnIndex = 0;
 
   const turns: LogicalAssistantTurn[] = [];
   const toolUses: ParsedToolUse[] = [];
@@ -882,6 +954,7 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
   const markCompaction = () => {
     closeCurrentTurn();
     turnByMessageId.clear();
+    codexTurnStartTurnIndex = turns.length;
     compactionEvents++;
     compactionEpoch++;
     for (const r of toolResults) {
@@ -900,23 +973,43 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     if (!model && typeof payload.model === 'string') model = payload.model;
     const messageId = typeof payload.id === 'string' ? payload.id : null;
     const usage = normalizeProviderUsage(payload.usage);
+    const effectiveUsage = usage ?? (messageId ? pendingUsageByMessageId.get(messageId) ?? null : null);
 
-    const textParts: string[] = [];
-    const postInlineResultTextParts: string[] = [];
-    const extractedToolUses: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
-    const extractedInlineToolResults: Array<{ toolUseId: string; body: string; isError: boolean; evicted: boolean }> = [];
     let eventThinkingTokens = 0;
+    let sawSubstantiveContent = false;
+    let splitByInlineResult = false;
+    let attachedUsageToTurn = false;
+
+    const openTurnForBlock = (): LogicalAssistantTurn => {
+      const idForTurn = splitByInlineResult ? null : messageId;
+      const turn = ensureTurnForAssistant(eventIndex, idForTurn);
+      if (!attachedUsageToTurn && effectiveUsage && effectiveUsage.context_tokens > 0) {
+        if (!turn.usage || effectiveUsage.context_tokens >= turn.usage.context_tokens) {
+          turn.usage = effectiveUsage;
+        }
+        attachedUsageToTurn = true;
+      }
+      return turn;
+    };
+
+    const appendAssistantText = (text: string) => {
+      if (text.trim().length === 0) return;
+      sawSubstantiveContent = true;
+      const turn = openTurnForBlock();
+      turn.text = turn.text ? `${turn.text}\n${text}` : text;
+    };
 
     const content = payload.content;
     if (typeof content === 'string') {
-      if (content.trim().length > 0) textParts.push(content);
+      appendAssistantText(content);
     } else if (Array.isArray(content)) {
+      // Process blocks strictly in stream order so interleaved Anthropic
+      // [mcp_tool_use A, mcp_tool_result A, mcp_tool_use B, mcp_tool_result B, text]
+      // produces distinct sequential reaction turns while adjacent parallel tool uses
+      // before any result remain in one turn.
       for (const rawBlock of content) {
         if (typeof rawBlock === 'string') {
-          if (rawBlock.trim().length > 0) {
-            if (extractedInlineToolResults.length > 0) postInlineResultTextParts.push(rawBlock);
-            else textParts.push(rawBlock);
-          }
+          appendAssistantText(rawBlock);
           continue;
         }
         const block = asRecord(rawBlock);
@@ -926,11 +1019,21 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
           continue;
         }
         if (block.type === 'text' || block.type === 'output_text') {
-          const t = typeof block.text === 'string' ? block.text : '';
-          if (t.trim().length > 0) {
-            if (extractedInlineToolResults.length > 0) postInlineResultTextParts.push(t);
-            else textParts.push(t);
-          }
+          if (typeof block.text === 'string') appendAssistantText(block.text);
+          continue;
+        }
+        if (block.type === 'local_shell_call' || block.type === 'shell_call') {
+          const actionRec = asRecord(block.action);
+          const rawCmd = block.command ?? actionRec?.command ?? '';
+          const cmdVal: string | string[] = Array.isArray(rawCmd) ? rawCmd.map(String) : String(rawCmd);
+          const id = typeof block.call_id === 'string' && block.call_id
+            ? block.call_id
+            : typeof block.id === 'string' && block.id
+              ? block.id
+              : `resp_shell_${++syntheticToolSeq}`;
+          sawSubstantiveContent = true;
+          const turn = openTurnForBlock();
+          recordToolUse(turn, id, 'Bash', { command: cmdVal }, eventIndex, parentToolUseId);
           continue;
         }
         if (block.type === 'tool_use' || block.type === 'server_tool_use' || block.type === 'mcp_tool_use' || block.type === 'function_call') {
@@ -944,22 +1047,49 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
           const name = serverName && !/^mcp__/i.test(rawName) && !rawName.includes(':')
             ? `mcp__${serverName}__${rawName}`
             : rawName;
-          const id = typeof block.id === 'string' && block.id
-            ? block.id
-            : typeof block.call_id === 'string' && block.call_id
+          // OpenAI Responses embedded function_call carries both item id and join key call_id;
+          // prefer call_id so function_call_output matches without producing an orphan result.
+          const id = block.type === 'function_call'
+            ? (typeof block.call_id === 'string' && block.call_id
               ? block.call_id
-              : `toolu_synth_${++syntheticToolSeq}`;
+              : typeof block.id === 'string' && block.id
+                ? block.id
+                : `toolu_synth_${++syntheticToolSeq}`)
+            : (typeof block.id === 'string' && block.id
+              ? block.id
+              : typeof block.call_id === 'string' && block.call_id
+                ? block.call_id
+                : `toolu_synth_${++syntheticToolSeq}`);
           const input = parseJsonObjectSafe(block.input ?? block.arguments);
-          extractedToolUses.push({ id, name, input });
+          sawSubstantiveContent = true;
+          const turn = openTurnForBlock();
+          recordToolUse(turn, id, name, input, eventIndex, parentToolUseId);
           continue;
         }
-        if (block.type === 'mcp_tool_result' || block.type === 'server_tool_result' || block.type === 'web_search_tool_result') {
+        if (
+          block.type === 'mcp_tool_result'
+          || block.type === 'server_tool_result'
+          || block.type === 'web_search_tool_result'
+          || block.type === 'function_call_output'
+          || block.type === 'local_shell_call_output'
+          || block.type === 'shell_call_output'
+        ) {
           const toolUseId = typeof block.tool_use_id === 'string' && block.tool_use_id
             ? block.tool_use_id
-            : `toolu_orphan_${++syntheticToolSeq}`;
-          const body = flattenToolResultContent(block.content);
+            : typeof block.call_id === 'string' && block.call_id
+              ? block.call_id
+              : `toolu_orphan_${++syntheticToolSeq}`;
+          const body = flattenToolResultContent(block.content ?? block.output ?? '');
           const explicitEvicted = block.evicted === true || block.cleared === true || block.pruned === true;
-          extractedInlineToolResults.push({ toolUseId, body, isError: block.is_error === true, evicted: explicitEvicted });
+          const isErr = block.is_error === true || block.status === 'failed'
+            || (typeof block.exit_code === 'number' && block.exit_code !== 0);
+          sawSubstantiveContent = true;
+          recordToolResult(toolUseId, body, isErr, explicitEvicted, eventIndex, parentToolUseId);
+          // Inline server-executed tool results close the calling turn so any subsequent
+          // mcp_tool_use or text starts a distinct reaction turn.
+          closeCurrentTurn();
+          if (messageId) turnByMessageId.delete(messageId);
+          splitByInlineResult = true;
         }
       }
     }
@@ -973,47 +1103,18 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         if (!name) continue;
         const id = typeof tc.id === 'string' && tc.id ? tc.id : `toolu_synth_${++syntheticToolSeq}`;
         const input = parseJsonObjectSafe(fn?.arguments ?? tc.arguments ?? tc.input);
-        extractedToolUses.push({ id, name, input });
+        sawSubstantiveContent = true;
+        const turn = openTurnForBlock();
+        recordToolUse(turn, id, name, input, eventIndex, parentToolUseId);
       }
     }
 
     isolatedThinkingTokens += eventThinkingTokens;
 
-    if (textParts.length === 0 && extractedToolUses.length === 0 && extractedInlineToolResults.length === 0) {
+    if (!sawSubstantiveContent) {
       isolatedThinkingGapEvents++;
       if (messageId && usage && usage.context_tokens > 0 && !pendingUsageByMessageId.has(messageId)) {
         pendingUsageByMessageId.set(messageId, usage);
-      }
-      return;
-    }
-
-    if (textParts.length > 0 || extractedToolUses.length > 0) {
-      const turn = ensureTurnForAssistant(eventIndex, messageId);
-      if (textParts.length > 0) {
-        const joined = textParts.join('\n');
-        turn.text = turn.text ? `${turn.text}\n${joined}` : joined;
-      }
-      for (const tu of extractedToolUses) {
-        recordToolUse(turn, tu.id, tu.name, tu.input, eventIndex, parentToolUseId);
-      }
-      const effectiveUsage = usage ?? (messageId ? pendingUsageByMessageId.get(messageId) ?? null : null);
-      if (effectiveUsage && effectiveUsage.context_tokens > 0) {
-        if (!turn.usage || effectiveUsage.context_tokens >= turn.usage.context_tokens) {
-          turn.usage = effectiveUsage;
-        }
-      }
-    }
-    if (extractedInlineToolResults.length > 0) {
-      for (const ir of extractedInlineToolResults) {
-        recordToolResult(ir.toolUseId, ir.body, ir.isError, ir.evicted, eventIndex, parentToolUseId);
-      }
-      // Inline server-executed tool results (e.g. Anthropic mcp_tool_result) close the calling turn
-      // so subsequent text or frames start a distinct reaction turn.
-      closeCurrentTurn();
-      if (postInlineResultTextParts.length > 0) {
-        const followTurn = ensureTurnForAssistant(eventIndex, null);
-        const joined = postInlineResultTextParts.join('\n');
-        followTurn.text = followTurn.text ? `${followTurn.text}\n${joined}` : joined;
       }
     }
   };
@@ -1048,19 +1149,34 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       continue;
     }
 
-    if (evType === 'system' || evType === 'thread.started' || evType === 'turn.started') {
+    if (evType === 'system' || evType === 'thread.started') {
       recognizedEvents++;
+      continue;
+    }
+
+    if (evType === 'turn.started') {
+      recognizedEvents++;
+      closeCurrentTurn();
+      codexTurnStartTurnIndex = turns.length;
       continue;
     }
 
     if (evType === 'turn.completed') {
       recognizedEvents++;
       const u = normalizeProviderUsage(ev.usage);
-      if (u && turns.length > 0) {
-        const last = turns[turns.length - 1]!;
-        if (!last.usage || u.context_tokens >= last.usage.context_tokens) last.usage = u;
+      const turnsInCodexTurn = turns.length - codexTurnStartTurnIndex;
+      if (u) {
+        resultEventUsage = u;
+        // Codex turn.completed usage is cumulative across all model steps inside that turn.
+        // Attach it as a single-step turn prompt context ONLY when the Codex turn had exactly
+        // one logical model step; multi-step Codex turns use same-tokenizer transcript estimates.
+        if (turnsInCodexTurn === 1 && turns.length > 0) {
+          const last = turns[turns.length - 1]!;
+          if (!last.usage || u.context_tokens >= last.usage.context_tokens) last.usage = u;
+        }
       }
       closeCurrentTurn();
+      codexTurnStartTurnIndex = turns.length;
       continue;
     }
 
@@ -1090,11 +1206,17 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
         const rawCmd = item.command ?? actionRec?.command ?? '';
         const cmdVal: string | string[] = Array.isArray(rawCmd) ? rawCmd.map(String) : String(rawCmd);
         const hasCmd = Array.isArray(cmdVal) ? cmdVal.length > 0 : cmdVal.length > 0;
-        const id = typeof item.id === 'string' && item.id
-          ? item.id
-          : typeof item.call_id === 'string' && item.call_id
+        const id = (itemType === 'local_shell_call' || itemType === 'shell_call')
+          ? (typeof item.call_id === 'string' && item.call_id
             ? item.call_id
-            : `codex_cmd_${++syntheticToolSeq}`;
+            : typeof item.id === 'string' && item.id
+              ? item.id
+              : `codex_cmd_${++syntheticToolSeq}`)
+          : (typeof item.id === 'string' && item.id
+            ? item.id
+            : typeof item.call_id === 'string' && item.call_id
+              ? item.call_id
+              : `codex_cmd_${++syntheticToolSeq}`);
         const existingUse = toolUseById.get(id);
         if (!existingUse) {
           const turn = ensureTurnForAssistant(i, null);
@@ -1134,6 +1256,21 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
           const body = resObj ? flattenToolResultContent(resObj.content ?? resObj) : errText;
           const isErr = item.status === 'failed' || Boolean(item.error) || resObj?.is_error === true || resObj?.isError === true;
           recordToolResult(id, body, isErr, false, i, parentToolUseId, fullName);
+        }
+      } else if (itemType === 'local_shell_call_output' || itemType === 'shell_call_output' || itemType === 'function_call_output') {
+        if (isCompleted) {
+          closeCurrentTurn();
+          const toolUseId = typeof item.call_id === 'string' && item.call_id
+            ? item.call_id
+            : typeof item.tool_call_id === 'string' && item.tool_call_id
+              ? item.tool_call_id
+              : typeof item.id === 'string' && item.id
+                ? item.id
+                : `toolu_orphan_${++syntheticToolSeq}`;
+          const body = flattenToolResultContent(item.output ?? item.content ?? '');
+          const isErr = item.status === 'failed' || item.is_error === true
+            || (typeof item.exit_code === 'number' && item.exit_code !== 0);
+          recordToolResult(toolUseId, body, isErr, false, i, parentToolUseId);
         }
       } else if (itemType === 'web_search') {
         const id = typeof item.id === 'string' && item.id ? item.id : `codex_web_${++syntheticToolSeq}`;
@@ -1210,20 +1347,27 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
       continue;
     }
 
-    if (evRole === 'tool' || evType === 'function_call_output') {
+    if (
+      evRole === 'tool'
+      || evType === 'function_call_output'
+      || evType === 'local_shell_call_output'
+      || evType === 'shell_call_output'
+    ) {
       recognizedEvents++;
       closeCurrentTurn();
-      const toolUseId = typeof ev.tool_call_id === 'string'
+      const toolUseId = typeof ev.tool_call_id === 'string' && ev.tool_call_id
         ? ev.tool_call_id
-        : typeof ev.call_id === 'string'
+        : typeof ev.call_id === 'string' && ev.call_id
           ? ev.call_id
           : `toolu_orphan_${++syntheticToolSeq}`;
       const body = flattenToolResultContent(ev.content ?? ev.output ?? '');
       const explicitEvicted = ev.evicted === true || ev.cleared === true || ev.pruned === true;
+      const isErr = ev.is_error === true || ev.status === 'failed'
+        || (typeof ev.exit_code === 'number' && ev.exit_code !== 0);
       recordToolResult(
         toolUseId,
         body,
-        ev.is_error === true,
+        isErr,
         explicitEvicted,
         i,
         parentToolUseId,
@@ -1317,8 +1461,17 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     if (evType === 'result') {
       recognizedEvents++;
       closeCurrentTurn();
-      if (typeof ev.result === 'string' && ev.result.trim().length > 0) {
+      const isErr = ev.is_error === true
+        || ev.isError === true
+        || (typeof evSubtype === 'string' && /^error(?:_|$)/i.test(evSubtype));
+      if (typeof ev.num_turns === 'number' && Number.isFinite(ev.num_turns)) {
+        resultEventNumTurns = ev.num_turns;
+      }
+      resultEventIsError = isErr;
+      if (!isErr && typeof ev.result === 'string' && ev.result.trim().length > 0) {
         resultEventText = ev.result;
+      } else if (isErr) {
+        resultEventText = null;
       }
       const resUsage = normalizeProviderUsage(ev.usage);
       if (resUsage) resultEventUsage = resUsage;
@@ -1362,6 +1515,8 @@ export function parseStreamJsonTranscript(raw: string, opts: ParseTranscriptOpti
     user_text_events: userTextEvents,
     result_event_text: resultEventText,
     result_event_usage: resultEventUsage,
+    result_event_num_turns: resultEventNumTurns,
+    result_event_is_error: resultEventIsError,
   };
 }
 
@@ -1647,6 +1802,7 @@ function computeExploreSufficiency(parsed: ParsedTranscript): ExploreSufficiency
         const hasTerminalResult =
           tIdx === parsed.turns.length - 1
           && turn.compaction_epoch === parsed.compaction_events
+          && !parsed.result_event_is_error
           && Boolean(parsed.result_event_text && parsed.result_event_text.trim().length > 0);
         const terminalReaction: ExploreReaction = hasTerminalResult ? 'answered_or_moved_on' : 'unresolved';
         counts[terminalReaction]++;
@@ -1781,17 +1937,27 @@ const UNIT_ID_KEYS = ['slug', 'path', 'file_path', 'file', 'chunk_id', 'page_id'
 const UNIT_BODY_KEYS = ['content', 'compiled_truth', 'body', 'text', 'snippet', 'excerpt', 'source', 'summary', 'fact', 'value'] as const;
 
 export function normalizeUnitRef(ref: string): string {
-  return ref
+  const cleaned = ref
     .trim()
     .replace(/^`+|`+$/g, '')
     .replace(/^["']+|["']+$/g, '')
     .replace(/^\.?\//, '')
     .replace(/^\/+/, '')
-    .replace(/#.*$/, '')
     .toLowerCase();
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx === -1) return cleaned;
+  const base = cleaned.slice(0, hashIdx).trim();
+  const frag = cleaned.slice(hashIdx + 1).trim();
+  return frag ? `${base}#${frag}` : base;
 }
 
 function stripMdExt(ref: string): string {
+  const hashIdx = ref.indexOf('#');
+  if (hashIdx !== -1) {
+    const base = ref.slice(0, hashIdx);
+    const frag = ref.slice(hashIdx + 1);
+    return base.endsWith('.md') ? `${base.slice(0, -3)}#${frag}` : ref;
+  }
   return ref.endsWith('.md') ? ref.slice(0, -3) : ref;
 }
 
@@ -1839,6 +2005,8 @@ function collectObjectBodyText(obj: Record<string, unknown>): string {
   return parts.join('\n');
 }
 
+const PAGE_ID_KEYS = ['slug', 'path', 'file_path', 'file', 'page_id', 'source_id', 'uri'] as const;
+
 function extractUnitFromJsonObject(
   obj: Record<string, unknown>,
   fallbackId: string,
@@ -1846,14 +2014,45 @@ function extractUnitFromJsonObject(
   explicitBytes?: number,
 ): ExtractedUnit {
   const aliases: string[] = [];
+  const pushAlias = (raw: string) => {
+    const norm = normalizeUnitRef(raw);
+    if (norm && !aliases.includes(norm)) aliases.push(norm);
+    const noMd = stripMdExt(norm);
+    if (noMd && !aliases.includes(noMd)) aliases.push(noMd);
+  };
+
+  // Preserve composite slug#chunk_id identity when both a page identifier and a
+  // chunk identifier are present so sibling chunks from the same page stay distinct.
+  let primaryPageRef: string | null = null;
+  for (const key of PAGE_ID_KEYS) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      primaryPageRef = normalizeUnitRef(val);
+      break;
+    }
+  }
+  const rawChunkId = obj.chunk_id ?? obj.chunk_index;
+  const chunkRef = (typeof rawChunkId === 'string' && rawChunkId.trim().length > 0)
+    ? rawChunkId.trim().toLowerCase().replace(/^#+/, '')
+    : (typeof rawChunkId === 'number' && Number.isFinite(rawChunkId))
+      ? String(rawChunkId)
+      : null;
+
+  if (primaryPageRef && chunkRef && !primaryPageRef.includes('#')) {
+    pushAlias(`${primaryPageRef}#${chunkRef}`);
+  }
+
   for (const key of UNIT_ID_KEYS) {
     const val = obj[key];
     if (typeof val === 'string' && val.trim().length > 0) {
-      const norm = normalizeUnitRef(val);
-      if (norm && !aliases.includes(norm)) aliases.push(norm);
-      const noMd = stripMdExt(norm);
-      if (noMd && !aliases.includes(noMd)) aliases.push(noMd);
+      pushAlias(val);
+    } else if (key === 'chunk_id' && typeof val === 'number' && Number.isFinite(val)) {
+      pushAlias(String(val));
     }
+  }
+  if (primaryPageRef && primaryPageRef.includes('#')) {
+    const basePage = primaryPageRef.slice(0, primaryPageRef.indexOf('#'));
+    if (basePage) pushAlias(basePage);
   }
   const unitId = aliases[0] ?? fallbackId;
   const title = typeof obj.title === 'string' && obj.title.trim().length > 0 ? obj.title.trim() : null;
@@ -2045,9 +2244,14 @@ function isDistinctiveAlias(alias: string): boolean {
   return alias.length >= 6 && !STOPWORDS.has(alias);
 }
 
-function containsBoundedMatch(haystackLower: string, needleLower: string): boolean {
+function containsBoundedMatch(
+  haystackLower: string,
+  needleLower: string,
+  allowHashRightBoundary = false,
+): boolean {
   if (!needleLower || !haystackLower.includes(needleLower)) return false;
-  const re = new RegExp(`(?:^|[^a-z0-9_/-])${escapeRegExp(needleLower)}(?:$|[^a-z0-9_/-])`, 'i');
+  const rightBoundary = allowHashRightBoundary && !needleLower.includes('#') ? '[^a-z0-9_/-]' : '[^a-z0-9_/#-]';
+  const re = new RegExp(`(?:^|[^a-z0-9_/#-])${escapeRegExp(needleLower)}(?:$|${rightBoundary})`, 'i');
   return re.test(haystackLower);
 }
 
@@ -2129,7 +2333,7 @@ function extractFinalAnswer(
       }
     }
   }
-  if (parsed.result_event_text && parsed.result_event_text.trim().length > 0) {
+  if (!parsed.result_event_is_error && parsed.result_event_text && parsed.result_event_text.trim().length > 0) {
     return { text: parsed.result_event_text, source: 'result_event', submittedSources: [] };
   }
   for (let i = parsed.turns.length - 1; i >= 0; i--) {
@@ -2152,13 +2356,20 @@ function computeAllocationEfficiency(
   const minSpanTokens = Math.max(2, opts.minSpanTokens ?? 4);
   const { text: finalAnswer, source: finalAnswerSource, submittedSources } = extractFinalAnswer(parsed, opts.finalAnswer);
   const finalAnswerLower = finalAnswer.toLowerCase();
-  const explicitSet = new Set(
-    [...(opts.explicitCitations ?? []), ...submittedSources]
-      .flatMap(c => {
-        const norm = normalizeUnitRef(c);
-        return norm ? [norm, stripMdExt(norm)] : [];
-      }),
-  );
+  const explicitSet = new Set<string>();
+  const explicitBaseSet = new Set<string>();
+  for (const c of [...(opts.explicitCitations ?? []), ...submittedSources]) {
+    const norm = normalizeUnitRef(c);
+    if (!norm) continue;
+    explicitSet.add(norm);
+    explicitSet.add(stripMdExt(norm));
+    const hashIdx = norm.indexOf('#');
+    if (hashIdx > 0) {
+      const base = norm.slice(0, hashIdx);
+      explicitBaseSet.add(base);
+      explicitBaseSet.add(stripMdExt(base));
+    }
+  }
 
   const answerSpans = finalAnswer ? buildAnswerSpanSet(finalAnswer, minSpanTokens) : [];
   const answerIdentifiers = finalAnswer ? extractAnswerIdentifiers(finalAnswer) : [];
@@ -2201,13 +2412,14 @@ function computeAllocationEfficiency(
       let matchedEvidence: string | null = null;
 
       if (!u.ungroundable && (finalAnswer.trim().length > 0 || explicitSet.size > 0)) {
+        const isWholePageUnit = !u.unit_id.includes('#');
         for (const alias of u.aliases) {
-          if (explicitSet.has(alias)) {
+          if (explicitSet.has(alias) || (isWholePageUnit && explicitBaseSet.has(alias))) {
             matchKind = 'citation';
             matchedEvidence = alias;
             break;
           }
-          if (finalAnswerLower && isDistinctiveAlias(alias) && containsBoundedMatch(finalAnswerLower, alias)) {
+          if (finalAnswerLower && isDistinctiveAlias(alias) && containsBoundedMatch(finalAnswerLower, alias, isWholePageUnit)) {
             matchKind = 'citation';
             matchedEvidence = alias;
             break;

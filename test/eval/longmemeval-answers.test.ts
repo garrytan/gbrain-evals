@@ -286,7 +286,13 @@ describe('LongMemEval retained evidence and secondary grounding', () => {
     expect(newRows.every(row => row.evidence !== undefined)).toBe(true);
     expect(newRows.some(row => row.evidence!.returned_chunks.length > 0)).toBe(true);
     expect(newRows.map(row => [row.retrieved, row.hit_at_k, row.recall_all, row.recall_any, row.ndcg_any, row.abs_noise])).toEqual(legacyRows.map(row => [row.retrieved, row.hit_at_k, row.recall_all, row.recall_any, row.ndcg_any, row.abs_noise]));
-    const stripTiming = (summary: ReturnType<typeof summarizeAdapterRows>) => { const { avg_latency_ms: _a, p50_latency_ms: _b, p99_latency_ms: _c, total_seconds: _d, ...metrics } = summary; return metrics; };
+    const stripTiming = (summary: ReturnType<typeof summarizeAdapterRows>) => {
+      const { avg_latency_ms: _a, p50_latency_ms: _b, p99_latency_ms: _c, total_seconds: _d, memscore, ...metrics } = summary;
+      if (!memscore) return metrics;
+      const { p50_ms: _p50, p95_ms: _p95, mean_ms: _mean, legacy_wall_p50_ms: _lp50, legacy_wall_p95_ms: _lp95, ...latencyCounts } = memscore.search_latency_ms;
+      const { formatted: _fmt, ...memscoreNonTiming } = memscore;
+      return { ...metrics, memscore: { ...memscoreNonTiming, search_latency_ms: latencyCounts } };
+    };
     expect(stripTiming(retained.summaries[0])).toEqual(stripTiming(plain.summaries[0]));
     const loaded = loadLmeAnswerReplay({ datasetPath, rowsPath: join(root, 'retained.ndjson'), receiptPath: retained.receiptFile, adapter: 'gbrain-keyword' });
     expect(loaded.rows).toHaveLength(3); expect(loaded.rows.every(row => row.safety.length === 0)).toBe(true);

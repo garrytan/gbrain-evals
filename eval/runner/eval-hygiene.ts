@@ -168,7 +168,10 @@ function redactSecretsFromProbeText(
   let out = text
     .replace(/https?:\/\/[^\s'")<>]+/gi, m => redactUrlForLog(m))
     .replace(/postgres(?:ql)?:\/\/[^\s'")<>]+/gi, m => redactUrlForLog(m))
-    .replace(/\b(Bearer|Basic|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi, '$1 [REDACTED]');
+    .replace(/\b(Bearer|Basic|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi, '$1 [REDACTED]')
+    .replace(/\b(?:sk-(?:ant-|proj-)?|pai-|gh[pousr]_|xox[baprs]-)[A-Za-z0-9._-]{6,}/g, '[REDACTED]')
+    .replace(/\bAIza[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+    .replace(/\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)(["']?\s*[:=]\s*["']?)([^\s,'";}]+)/gi, '$1$2[REDACTED]');
   const secrets: string[] = [];
   if (sourceUrl) {
     try {
@@ -520,12 +523,19 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
     const attemptBudget = Math.min(timeoutMs, remaining);
     const outcome = await runSingleProbeAttempt(options.probe, attemptBudget);
 
+    const attachTracker = (res: MemoryProbeResult, resp?: MemoryProbeResponse): MemoryProbeResult => {
+      const tracker = (resp ? LIVE_MCP_SESSION_BY_RESPONSE.get(resp) : undefined)
+        ?? LIVE_MCP_SESSION_BY_PROBE.get(options.probe);
+      if (tracker) LIVE_MCP_SESSION_BY_RESULT.set(res, tracker);
+      return res;
+    };
+
     if (outcome.timedOut) {
-      lastFailure = makeFail('PROBE_TIMEOUT', outcome.error ?? `memory probe timed out on attempt ${attempt}`, attempt);
+      lastFailure = attachTracker(makeFail('PROBE_TIMEOUT', redactSecretsFromProbeText(outcome.error ?? `memory probe timed out on attempt ${attempt}`), attempt));
     } else if (outcome.error !== undefined) {
-      lastFailure = makeFail('PROBE_ERROR', `memory probe threw on attempt ${attempt}: ${outcome.error}`, attempt);
+      lastFailure = attachTracker(makeFail('PROBE_ERROR', `memory probe threw on attempt ${attempt}: ${redactSecretsFromProbeText(outcome.error)}`, attempt));
     } else if (!outcome.response || typeof outcome.response !== 'object') {
-      lastFailure = makeFail('PROBE_UNHEALTHY', 'memory probe returned an empty or non-object response', attempt);
+      lastFailure = attachTracker(makeFail('PROBE_UNHEALTHY', 'memory probe returned an empty or non-object response', attempt));
     } else {
       const resp = outcome.response;
       const advertised = Array.isArray(resp.advertised_tools) ? resp.advertised_tools.map(String) : [];
@@ -535,14 +545,17 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
 
       const warmsAgentProcess = resp.warms_agent_process === true;
       if (resp.ok !== true || resp.ready === false || (typeof resp.error === 'string' && resp.error.trim().length > 0)) {
-        const detail = resp.error ? `: ${resp.error}` : '';
+        const safeErr = typeof resp.error === 'string' && resp.error.trim().length > 0
+          ? redactSecretsFromProbeText(resp.error)
+          : '';
+        const detail = safeErr ? `: ${safeErr}` : '';
         const errCode = resp.error_code ?? 'PROBE_UNHEALTHY';
-        lastFailure = makeFail(errCode, `memory probe reported unhealthy/not-ready state${detail}`, attempt, {
+        lastFailure = attachTracker(makeFail(errCode, `memory probe reported unhealthy/not-ready state${detail}`, attempt, {
           server_version: serverVersion,
           advertised_tools: advertised,
           warms_agent_process: warmsAgentProcess,
-        });
-        if (errCode === 'PROBE_DISALLOWED_TOOL') {
+        }), resp);
+        if (errCode === 'PROBE_DISALLOWED_TOOL' || errCode === 'INVALID_PROBE_CONFIG') {
           return lastFailure;
         }
       } else {
@@ -554,10 +567,20 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
           extra: Partial<Pick<MemoryProbeResult, 'server_version' | 'advertised_tools' | 'missing_tools' | 'warms_agent_process'>> = {},
         ) => {
           try { resp.onCleanup?.(); } catch { /* ignore */ }
-          return makeFail(code, reason, attempt, extra);
+          return attachTracker(makeFail(code, reason, attempt, extra), resp);
         };
 
-        if (missingTools.length > 0) {
+        if (probeKind === 'mcp-stdio' && advertised.length === 0) {
+          lastFailure = failAndCleanup(
+            'PROBE_MISSING_TOOLS',
+            'MCP probe returned empty tools array (0 advertised tools); refusing to certify warmed/ready',
+            {
+              server_version: serverVersion,
+              advertised_tools: [],
+              warms_agent_process: warmsAgentProcess,
+            },
+          );
+        } else if (missingTools.length > 0) {
           lastFailure = failAndCleanup(
             'PROBE_MISSING_TOOLS',
             `memory probe missing required tool(s): ${missingTools.join(', ')}`,
@@ -605,7 +628,7 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
               },
             );
           } else {
-            return {
+            return attachTracker({
               passed: true,
               warmed: warmsAgentProcess,
               warms_agent_process: warmsAgentProcess,
@@ -620,7 +643,7 @@ export async function runMemoryProbeGate(options: MemoryProbeOptions): Promise<M
               advertised_tools: advertised,
               missing_tools: [],
               checked_at: new Date(now()).toISOString(),
-            };
+            }, resp);
           }
         }
       }
@@ -877,6 +900,18 @@ async function performMcpStdioHandshake(
       cursor = listCheck.nextCursor;
     }
 
+    if (advertisedTools.length === 0) {
+      return {
+        ok: false,
+        ready: false,
+        warms_agent_process: warmsAgentProcess,
+        server_version: serverVersion,
+        advertised_tools: [],
+        error_code: 'PROBE_MISSING_TOOLS',
+        error: 'MCP tools/list returned empty tools array (0 advertised tools); refusing to certify warmed/ready',
+      };
+    }
+
     let responseText = JSON.stringify({ server_version: serverVersion, tools: advertisedTools });
     if (config.probeToolCall) {
       const call = await rpc('tools/call', {
@@ -983,6 +1018,14 @@ function killProcessGracefully(proc: ChildProcess): void {
   }, 250).unref?.();
 }
 
+interface LiveMcpSessionTracker {
+  readonly close: () => void;
+}
+
+const LIVE_MCP_SESSION_BY_PROBE = new WeakMap<MemoryProbeFn, LiveMcpSessionTracker>();
+const LIVE_MCP_SESSION_BY_RESPONSE = new WeakMap<MemoryProbeResponse, LiveMcpSessionTracker>();
+const LIVE_MCP_SESSION_BY_RESULT = new WeakMap<MemoryProbeResult, LiveMcpSessionTracker>();
+
 export interface LiveMcpStdioSession {
   /** Running warmed MCP child process retained for timed turns (null before first probe or after close). */
   readonly proc: ChildProcess | null;
@@ -998,7 +1041,9 @@ export interface LiveMcpStdioSession {
  * and RETAINS the live warmed process (`session.proc`). For `warmed: true` to
  * hold, the eval harness MUST attach the agent's MCP transport directly to
  * `session.proc` (if the agent spawns its own separate MCP server, use a shared
- * daemon via `createHttpDaemonProbe` instead).
+ * daemon via `createHttpDaemonProbe` instead). A live session is bound to one
+ * arm at a time: reusing it while active fails closed without silently killing
+ * the warmed child or leaving a superseded arm receipt valid.
  */
 export function createLiveMcpStdioSession(config: McpStdioProbeConfig): LiveMcpStdioSession {
   let proc: ChildProcess | null = null;
@@ -1011,22 +1056,38 @@ export function createLiveMcpStdioSession(config: McpStdioProbeConfig): LiveMcpS
     }
   };
 
+  const tracker: LiveMcpSessionTracker = { close };
+  const tagResponse = (res: MemoryProbeResponse): MemoryProbeResponse => {
+    LIVE_MCP_SESSION_BY_RESPONSE.set(res, tracker);
+    return res;
+  };
+
   const probe: MemoryProbeFn = async (signal: AbortSignal): Promise<MemoryProbeResponse> => {
     if (signal.aborted) {
-      return { ok: false, ready: false, warms_agent_process: true, error: 'probe aborted before start' };
+      return tagResponse({ ok: false, ready: false, warms_agent_process: true, error: 'probe aborted before start' });
     }
     const safetyErr = validateProbeToolBeforeDispatch(config);
     if (safetyErr) {
-      return {
+      return tagResponse({
         ok: false,
         ready: false,
         warms_agent_process: true,
         error_code: 'PROBE_DISALLOWED_TOOL',
         error: safetyErr,
-      };
+      });
     }
 
-    // Always start each warm-up attempt on a clean child so retries never double-initialize an existing process.
+    // Refuse reusing an already-warmed live session across arms without an explicit close();
+    // never silently replace an active child while an earlier receipt still claims warmed: true.
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      return tagResponse({
+        ok: false,
+        ready: false,
+        warms_agent_process: false,
+        error_code: 'INVALID_PROBE_CONFIG',
+        error: 'createLiveMcpStdioSession is already warmed for an active arm; create a distinct live session per arm or call close() before re-warming',
+      });
+    }
     if (proc) {
       close();
     }
@@ -1041,10 +1102,12 @@ export function createLiveMcpStdioSession(config: McpStdioProbeConfig): LiveMcpS
     const res = await performMcpStdioHandshake(proc, config, signal, true, seqRef, close);
     if (!res.ok) {
       close();
-      return res;
+      return tagResponse(res);
     }
-    return { ...res, onCleanup: close };
+    return tagResponse({ ...res, onCleanup: close });
   };
+
+  LIVE_MCP_SESSION_BY_PROBE.set(probe, tracker);
 
   return {
     get proc() { return proc; },
@@ -1149,6 +1212,32 @@ async function readResponseBounded(
  * response bodies, redacting URL credentials/query secrets (including echoed
  * server error fields), and requiring an affirmative health payload.
  */
+export const ZERO_SPEND_HTTP_HEALTH_PATHS = new Set([
+  '/health', '/healthz', '/ready', '/readyz', '/live', '/livez', '/status', '/ping', '/version',
+  '/api/health', '/api/healthz', '/api/ready', '/api/status', '/v1/health', '/v1/status',
+]);
+
+function validateHttpProbeRouteSafety(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `invalid HTTP probe URL: ${redactUrlForLog(rawUrl)}`;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `invalid HTTP probe protocol "${parsed.protocol}"`;
+  }
+  // Reject encoded dot-segments or path traversal before allowlist check.
+  if (/%2e|%2f/i.test(parsed.pathname) || /%2e/i.test(rawUrl) || parsed.pathname.includes('..')) {
+    return `HTTP warm-up probe refused non-canonical path in ${redactUrlForLog(rawUrl)}`;
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '').toLowerCase() || '/';
+  if (!ZERO_SPEND_HTTP_HEALTH_PATHS.has(normalizedPath)) {
+    return `HTTP warm-up probe refused non-health route "${normalizedPath}" (only read-only health routes [${[...ZERO_SPEND_HTTP_HEALTH_PATHS].join(', ')}] are allowed)`;
+  }
+  return null;
+}
+
 export function createHttpDaemonProbe(config: HttpDaemonProbeConfig): MemoryProbeFn {
   const fetchFn = config.fetchImpl ?? fetch;
   const safeUrl = redactUrlForLog(config.url);
@@ -1168,12 +1257,33 @@ export function createHttpDaemonProbe(config: HttpDaemonProbeConfig): MemoryProb
         error: `HTTP warm-up probe permits read-only GET without a request body (refused method=${reqMethod})`,
       };
     }
+    const routeErr = validateHttpProbeRouteSafety(config.url);
+    if (routeErr) {
+      return {
+        ok: false,
+        ready: false,
+        warms_agent_process: true,
+        error_code: 'PROBE_DISALLOWED_TOOL',
+        error: routeErr,
+      };
+    }
     try {
       const resp = await fetchFn(config.url, {
         method: 'GET',
         headers: config.headers,
+        redirect: 'error',
         signal,
       });
+      if (resp.redirected || (resp.status >= 300 && resp.status < 400)) {
+        try { await resp.body?.cancel(); } catch { /* ignore */ }
+        return {
+          ok: false,
+          ready: false,
+          warms_agent_process: true,
+          error_code: 'PROBE_DISALLOWED_TOOL',
+          error: `HTTP redirect refused for ${safeUrl} (status ${resp.status})`,
+        };
+      }
       const expected = config.expectedStatus;
       const statusOk = expected !== undefined ? resp.status === expected : resp.status >= 200 && resp.status < 300;
       if (!statusOk) {
@@ -1268,6 +1378,18 @@ function validateCliProbeCommandSafety(command: string, args: readonly string[])
   const target = (firstPositional ?? subArgs[0] ?? '').toLowerCase();
   if (!target || !ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS.has(target)) {
     return `CLI warm-up probe refused gbrain subcommand "${target || '<none>'}" (only zero-spend health commands [${[...ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS].join(', ')}] are allowed before spawning)`;
+  }
+  for (const rawArg of subArgs) {
+    if (rawArg === '--') {
+      return `CLI warm-up probe refused argument delimiter "--" on "gbrain ${target}" (gbrain doctor scans flags across the full args array)`;
+    }
+    const lower = rawArg.toLowerCase();
+    if (
+      /^--(?:probe|fix|yes|remediate|apply)(?:=|$)/.test(lower)
+      || (/^-[a-z]+$/.test(lower) && lower.includes('y'))
+    ) {
+      return `CLI warm-up probe refused paid/mutating flag "${rawArg}" on "gbrain ${target}" (only zero-spend read-only health checks are allowed)`;
+    }
   }
   return null;
 }
@@ -1787,6 +1909,18 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
   if (!SEARCH_PATTERN_COMMANDS.has(headBase)) {
     return [...args];
   }
+  const isGrep = headBase === 'grep' || headBase === 'egrep' || headBase === 'fgrep';
+  const isRg = headBase === 'rg' || headBase === 'ripgrep';
+  // Per-executable short/long flags that consume the next argument as a non-path value.
+  // GNU grep -T (--initial-tab) takes NO argument, unlike rg -T <type> (--type-not).
+  const shortValueFlags = isGrep ? 'mABCdD' : isRg ? 'mABCgtTjME' : 'mABCgG';
+  const longValueFlagRe = isGrep
+    ? /^--(?:max-count|after-context|before-context|context|devices|directories|label|binary-files|exclude|exclude-dir|include)$/
+    : isRg
+      ? /^--(?:max-count|after-context|before-context|context|glob|iglob|type|type-not|threads|max-columns|encoding)$/
+      : /^--(?:max-count|after|before|context|ignore|type)$/;
+  const longFileValueFlagRe = isGrep ? /^--exclude-from$/ : /^--ignore-file$/;
+
   const paths: string[] = [];
   let sawExplicitPattern = false;
   let sawPositionalPattern = false;
@@ -1798,8 +1932,8 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
       endOfFlags = true;
       continue;
     }
-    if (!endOfFlags && arg.startsWith('-')) {
-      if (arg === '-e' || arg === '--regexp') {
+    if (!endOfFlags && arg.startsWith('-') && arg.length > 1) {
+      if (arg === '--regexp') {
         sawExplicitPattern = true;
         i++; // skip pattern argument
         continue;
@@ -1808,14 +1942,59 @@ function extractFilePathOperands(headBase: string, args: readonly string[]): str
         sawExplicitPattern = true;
         continue;
       }
-      if (arg === '-f' || arg === '--file') {
+      if (arg === '--file') {
         sawExplicitPattern = true;
         if (args[i + 1]) paths.push(args[i + 1]!);
         i++;
         continue;
       }
-      if (/^-(?:m|A|B|C|g|t|T|j|d|D)$/.test(arg) || /^--(?:max-count|after-context|before-context|context|glob|type|type-not)$/.test(arg)) {
+      if (arg.startsWith('--file=')) {
+        sawExplicitPattern = true;
+        const fp = arg.slice('--file='.length);
+        if (fp) paths.push(fp);
+        continue;
+      }
+      if (longFileValueFlagRe.test(arg)) {
+        if (args[i + 1]) paths.push(args[i + 1]!);
+        i++;
+        continue;
+      }
+      if (/^--(?:exclude-from|ignore-file)=/.test(arg)) {
+        const fp = arg.slice(arg.indexOf('=') + 1);
+        if (fp) paths.push(fp);
+        continue;
+      }
+      if (longValueFlagRe.test(arg)) {
         i++; // skip option value
+        continue;
+      }
+      if (!arg.startsWith('--')) {
+        // Walk POSIX short-option cluster so attached forms like `-ePATTERN`,
+        // `-rnePATTERN`, `-f~/.gbrain/p`, or `-m5` set sawExplicitPattern accurately.
+        const flags = arg.slice(1);
+        for (let j = 0; j < flags.length; j++) {
+          const ch = flags[j]!;
+          const rest = flags.slice(j + 1);
+          if (ch === 'e') {
+            sawExplicitPattern = true;
+            if (rest.length === 0) i++; // next arg is the pattern
+            break;
+          }
+          if (ch === 'f') {
+            sawExplicitPattern = true;
+            if (rest.length > 0) {
+              paths.push(rest);
+            } else if (args[i + 1]) {
+              paths.push(args[i + 1]!);
+              i++;
+            }
+            break;
+          }
+          if (shortValueFlags.includes(ch)) {
+            if (rest.length === 0) i++; // next arg is the option value
+            break;
+          }
+        }
       }
       continue;
     }
@@ -2172,8 +2351,8 @@ export function auditControlArmToolCall(
   }
 
   const hasCommandInput = input.command !== undefined || input.cmd !== undefined || input.script !== undefined;
-  const isKnownShellTool = server === null && SHELL_TOOLS.has(verb);
-  const isUnfamiliarShellTool = server === null && !isKnownShellTool && !HONEST_BASELINE_TOOL_SET.has(verb) && hasCommandInput;
+  const isKnownShellTool = SHELL_TOOLS.has(verb);
+  const isUnfamiliarShellTool = !isKnownShellTool && !HONEST_BASELINE_TOOL_SET.has(verb) && hasCommandInput;
 
   if (isKnownShellTool || isUnfamiliarShellTool) {
     const rawCmd = input.command ?? input.cmd ?? input.script;
@@ -2612,12 +2791,27 @@ export function auditControlArmTranscript(
     });
   }
 
+  const hasRecordedTrace = parsed.turns.length > 0 || parsed.tool_uses.length > 0 || parsed.tool_results.length > 0;
+  const isSummaryOnlyMissingTurns =
+    !hasRecordedTrace
+    && parsed.result_event_num_turns !== null
+    && parsed.result_event_num_turns > 0;
+  if (isSummaryOnlyMissingTurns) {
+    violations.push({
+      tool_use_id: 'transcript:summary_only',
+      tool_name: 'transcript',
+      turn_index: -1,
+      parent_tool_use_id: null,
+      violation_kind: 'unparseable_transcript',
+      reason: `transcript contains only a result summary claiming num_turns=${parsed.result_event_num_turns} with 0 recorded turns/tool calls; cannot certify zero-leak`,
+      matched_segment: null,
+    });
+  }
+
   const hasSubstantiveActivity =
-    parsed.turns.length > 0
-    || parsed.tool_uses.length > 0
-    || parsed.tool_results.length > 0
-    || Boolean(parsed.result_event_text && parsed.result_event_text.trim().length > 0);
-  if (parsed.recognized_events > 0 && !hasSubstantiveActivity) {
+    hasRecordedTrace
+    || (!parsed.result_event_is_error && Boolean(parsed.result_event_text && parsed.result_event_text.trim().length > 0));
+  if (parsed.recognized_events > 0 && !hasSubstantiveActivity && !isSummaryOnlyMissingTurns) {
     violations.push({
       tool_use_id: 'transcript:metadata_only',
       tool_name: 'transcript',
@@ -3137,7 +3331,7 @@ export async function runEvalHygienePreflight(
   }
 
   const typed = options.config as HarnessRunConfig;
-  if (options.expectedMode && typed.mode !== options.expectedMode) {
+  if (options.expectedMode !== undefined && (!HARNESS_RUN_MODES.includes(options.expectedMode) || typed.mode !== options.expectedMode)) {
     errors.push(`[RUN_MODE_MISMATCH] expected "${options.expectedMode}" but got "${typed.mode}"`);
     return {
       report: {
@@ -3163,6 +3357,8 @@ export async function runEvalHygienePreflight(
     ? [typed.baseline.id, typed.treatment.id]
     : [typed.with_gbrain.id];
 
+  const armIdByLiveSession = new Map<LiveMcpSessionTracker, string>();
+
   for (const armId of gbrainArmIds) {
     const probeOpts = options.memoryProbes[armId];
     if (!probeOpts) {
@@ -3184,7 +3380,69 @@ export async function runEvalHygienePreflight(
       errors.push(`[INVALID_PROBE_CONFIG] ${missing.reason}`);
       continue;
     }
+    const directTracker = typeof probeOpts.probe === 'function'
+      ? LIVE_MCP_SESSION_BY_PROBE.get(probeOpts.probe)
+      : undefined;
+    if (directTracker && armIdByLiveSession.has(directTracker)) {
+      const priorArmId = armIdByLiveSession.get(directTracker)!;
+      directTracker.close();
+      const priorRes = memoryProbes[priorArmId];
+      if (priorRes) {
+        memoryProbes[priorArmId] = {
+          ...priorRes,
+          passed: false,
+          warmed: false,
+          code: 'INVALID_PROBE_CONFIG',
+          reason: `live MCP stdio session was reused by arm "${armId}"; superseded arm receipt invalidated`,
+        };
+      }
+      const dupRes: MemoryProbeResult = {
+        passed: false,
+        warmed: false,
+        warms_agent_process: false,
+        code: 'INVALID_PROBE_CONFIG',
+        reason: `cannot reuse one createLiveMcpStdioSession across arms "${priorArmId}" and "${armId}"; create a separate live session per arm`,
+        probe_kind: probeOpts.probeKind ?? 'mcp-stdio',
+        attempts: 0,
+        elapsed_ms: 0,
+        server_version: null,
+        advertised_tools: [],
+        missing_tools: [],
+        checked_at: new Date().toISOString(),
+      };
+      memoryProbes[armId] = dupRes;
+      errors.push(`[INVALID_PROBE_CONFIG] arm "${armId}": ${dupRes.reason}`);
+      continue;
+    }
     const probeRes = await runMemoryProbeGate(probeOpts);
+    const usedTracker = directTracker ?? LIVE_MCP_SESSION_BY_RESULT.get(probeRes);
+    if (usedTracker) {
+      const priorArmId = armIdByLiveSession.get(usedTracker);
+      if (priorArmId && priorArmId !== armId) {
+        usedTracker.close();
+        const priorRes = memoryProbes[priorArmId];
+        if (priorRes) {
+          memoryProbes[priorArmId] = {
+            ...priorRes,
+            passed: false,
+            warmed: false,
+            code: 'INVALID_PROBE_CONFIG',
+            reason: `live MCP stdio session was reused by arm "${armId}"; superseded arm receipt invalidated`,
+          };
+        }
+        const dupReason = `cannot reuse one createLiveMcpStdioSession across arms "${priorArmId}" and "${armId}"; create a separate live session per arm`;
+        memoryProbes[armId] = {
+          ...probeRes,
+          passed: false,
+          warmed: false,
+          code: 'INVALID_PROBE_CONFIG',
+          reason: dupReason,
+        };
+        errors.push(`[INVALID_PROBE_CONFIG] arm "${armId}": ${dupReason}`);
+        continue;
+      }
+      armIdByLiveSession.set(usedTracker, armId);
+    }
     memoryProbes[armId] = probeRes;
     if (!probeRes.passed) {
       errors.push(`[${probeRes.code}] arm "${armId}": ${probeRes.reason}`);
@@ -3290,10 +3548,23 @@ if (import.meta.main) {
       console.error('usage: bun eval/runner/eval-hygiene.ts check-split --config <run-config.json> [--expected-mode ab-new-vs-baseline|with-vs-without]');
       process.exit(2);
     }
-    const expected = argVal(argv, '--expected-mode') as HarnessRunMode | undefined;
+    const expectedFlagIdx = argv.findIndex(a => a === '--expected-mode' || a.startsWith('--expected-mode='));
+    let expected: string | undefined;
+    if (expectedFlagIdx !== -1) {
+      const tok = argv[expectedFlagIdx]!;
+      expected = tok.startsWith('--expected-mode=')
+        ? tok.slice('--expected-mode='.length)
+        : (expectedFlagIdx + 1 < argv.length ? argv[expectedFlagIdx + 1] : '');
+      if (!expected || !HARNESS_RUN_MODES.includes(expected as HarnessRunMode)) {
+        const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
+        const res = validateHarnessSplit(raw);
+        process.stdout.write(`${JSON.stringify({ ok: false, ...res, expected_mode: expected ?? '', error: `invalid or empty --expected-mode "${expected ?? ''}" (must be one of: ${HARNESS_RUN_MODES.join(', ')})` }, null, 2)}\n`);
+        process.exit(1);
+      }
+    }
     const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
     const res = validateHarnessSplit(raw);
-    const modeMismatch = Boolean(expected && res.valid && res.mode !== expected);
+    const modeMismatch = expected !== undefined && res.valid && res.mode !== expected;
     const ok = res.valid && !modeMismatch;
     process.stdout.write(`${JSON.stringify({ ok, ...res, expected_mode: expected ?? null }, null, 2)}\n`);
     process.exit(ok ? 0 : 1);

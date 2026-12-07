@@ -62,6 +62,38 @@ import {
   type RunSummary,
 } from './longmemeval.ts';
 import {
+  MEMSCORE_SCHEMA,
+  CrossMachineLatencyError,
+  assertComparableMemScoreLatency,
+  collectHostFingerprint,
+  compareMemScoreLatency,
+  computeMemScore,
+  estimateRetrievedContextTokens,
+  formatMemScoreLine,
+  formatMemScoreMarkdownTable,
+  type EngineKind,
+  type HostFingerprint,
+  type MemScoreBlock,
+  type MemScoreLatencyComparison,
+  type MemScoreSampleRow,
+} from './memscore.ts';
+export {
+  MEMSCORE_SCHEMA,
+  CrossMachineLatencyError,
+  assertComparableMemScoreLatency,
+  collectHostFingerprint,
+  compareMemScoreLatency,
+  computeMemScore,
+  estimateRetrievedContextTokens,
+  formatMemScoreLine,
+  formatMemScoreMarkdownTable,
+  type EngineKind,
+  type HostFingerprint,
+  type MemScoreBlock,
+  type MemScoreLatencyComparison,
+  type MemScoreSampleRow,
+};
+import {
   writeReceipt,
   receiptPath,
   RECEIPT_SCHEMA_VERSION,
@@ -232,7 +264,19 @@ export function rowGbrainIdentity(rows: NdjsonRow[]): { gbrain_version: string; 
   return { gbrain_version: pick('gbrain_version'), gbrain_pin: pick('gbrain_pin') };
 }
 
-export function aggregateRows(rows: NdjsonRow[], topK: number, dataset: string): RunSummary[] {
+export interface AggregateRowsOptions {
+  expectedRowsPerAdapter?: number | null;
+  mixedAdapters?: ReadonlySet<string>;
+  defaultEngineKind?: EngineKind;
+  defaultHostFingerprint?: HostFingerprint | null;
+}
+
+export function aggregateRows(
+  rows: NdjsonRow[],
+  topK: number,
+  dataset: string,
+  opts: AggregateRowsOptions = {},
+): RunSummary[] {
   const byAdapter = new Map<string, NdjsonRow[]>();
   for (const r of rows) {
     if (!byAdapter.has(r.adapter)) byAdapter.set(r.adapter, []);
@@ -240,7 +284,12 @@ export function aggregateRows(rows: NdjsonRow[], topK: number, dataset: string):
   }
   const summaries: RunSummary[] = [];
   for (const [adapterName, adapterRows] of byAdapter) {
-    summaries.push(summarizeAdapterRows(adapterName, adapterRows, topK, dataset));
+    summaries.push(summarizeAdapterRows(adapterName, adapterRows, topK, dataset, undefined, {
+      expectedRows: opts.expectedRowsPerAdapter ?? adapterRows.length,
+      mixedConfig: opts.mixedAdapters?.has(adapterName) ?? false,
+      defaultEngineKind: opts.defaultEngineKind,
+      defaultHostFingerprint: opts.defaultHostFingerprint,
+    }));
   }
   summaries.sort((a, b) => ADAPTER_ORDER.indexOf(a.adapter) - ADAPTER_ORDER.indexOf(b.adapter));
   return summaries;
@@ -328,13 +377,19 @@ if (import.meta.main) {
       topK: cliTopK !== null ? Number(cliTopK) : null,
       dataset: cliDataset,
     });
-    const summaries = aggregateRows(rows, topK, dataset);
     const producer = rowGbrainIdentity(rows);
     const expectedPerAdapter = cliExpectRows !== null
       ? Number(cliExpectRows)
       : cliPath !== null
         ? (JSON.parse(readFileSync(cliPath, 'utf8')) as unknown[]).length
         : KNOWN_DATASET_QUESTIONS[dataset] ?? null;
+    const summaries = aggregateRows(rows, topK, dataset, {
+      expectedRowsPerAdapter: expectedPerAdapter,
+      mixedAdapters: new Set(mixed.map(m => m.adapter)),
+    });
+    const memscoreByAdapter: Record<string, MemScoreBlock> = Object.fromEntries(
+      summaries.filter(s => s.memscore).map(s => [s.adapter, s.memscore!]),
+    );
     const completeness = checkCompleteness(rows, expectedPerAdapter);
     if (!completeness.complete) process.stderr.write(`[aggregate] NOT publishable: ${completeness.reason}\n`);
 
@@ -367,6 +422,7 @@ if (import.meta.main) {
     writeFileSync(outJson, JSON.stringify({
       opts: { datasetName: dataset, topK },
       resolved: { ...producer, aggregator_gbrain_version: gbrainVersion(), aggregator_gbrain_pin: gbrainPin(), source_ndjson: input },
+      memscore: memscoreByAdapter,
       summaries,
     }, null, 2) + '\n');
     process.stderr.write(`wrote ${outJson}\n`);
@@ -411,6 +467,7 @@ if (import.meta.main) {
         headline_metric: 'recall_all_at_k',
         verdict_reason: gate.reason,
         infra_error_rate: accSummary.infra_error_rate,
+        memscore: memscoreByAdapter,
         summaries,
       },
     };
