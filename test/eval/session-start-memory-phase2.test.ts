@@ -608,7 +608,17 @@ describe('judge check panel', () => {
       },
     });
     expect(jc.checks.length).toBe(2);
-    for (const c of jc.checks) expect(c.check.failures).toEqual([]);
+    for (const c of jc.checks) {
+      expect(c.check.failures).toEqual([]);
+      expect(Object.keys(c.per_arm).sort()).toEqual(
+        ['arm0_legacy_24h', 'arm1_90d_recency_head', 'arm2_capture_cluster_actr', 'arm3_aa_replicate', 'arm3_persistent_actr'],
+      );
+      for (const r of Object.values(c.per_arm)) {
+        expect(r.items).toBe(26);
+        expect(r.agreement).toBe(1);
+        expect(r.net_lean_pp).toBe(0);
+      }
+    }
     expect(jc.status).toBe('passed');
   }, 60_000);
 });
@@ -639,6 +649,20 @@ describe('judge check stops and fallback', () => {
     await runJudgeCheck({ report: finalReportForPanel(), reportSha256: 'e'.repeat(64), dataset, voter: panel.voter });
     expect(panel.stopError()).toBeInstanceOf(BudgetExceededError);
     expect(sends).toBeLessThanOrEqual(3 + 4);
+  }, 60_000);
+
+  test('an arm the panel never decides fails the check, read per arm', async () => {
+    const jc = await runJudgeCheck({
+      report: finalReportForPanel(),
+      reportSha256: 'd'.repeat(64),
+      dataset,
+      voter: async () => JSON.stringify({ label: 'cant_tell', reason: 'mock' }),
+    });
+    expect(jc.status).toBe('failed');
+    for (const c of jc.checks) {
+      expect(c.check.failures.some(f => f.includes('no decided panel label on arm'))).toBe(true);
+      for (const r of Object.values(c.per_arm)) expect(r.decided).toBe(0);
+    }
   }, 60_000);
 
   test('the unseated-panel fallback is refused while every panel key is set', () => {

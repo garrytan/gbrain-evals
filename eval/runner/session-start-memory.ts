@@ -74,6 +74,7 @@ import {
   type PairwiseJudgeFn,
 } from './stats/bineval.ts';
 import {
+  CANT_TELL,
   PANEL_DISCLOSURE,
   familyOf,
   labelWithPanel,
@@ -2488,6 +2489,7 @@ const CONTRAST_IDS: readonly PairwiseContrastReport['contrast_id'][] = [
 export interface ConfirmationJudgeCheck {
   status: 'passed' | 'failed' | 'not_run' | 'unavailable';
   detail?: string;
+  per_arm?: Record<string, Record<string, JudgeCheckArmRead>>;
 }
 
 export interface ConfirmationContrast {
@@ -3098,6 +3100,18 @@ export function renderConfirmationSummary(v: ConfirmationVerdict): string {
     lines.push(`| \`${a.arm}\` | \`${v.arm_ranker_source[det]}\` | ${pct(a.pass_at_1)} | ${pct(a.pass_hat_3)} | ${pct(a.context_target_rate)} |`);
   }
   lines.push('');
+  if (v.judge_check.per_arm) {
+    lines.push('## Judge check per arm (checked by a model panel, not people)');
+    lines.push('');
+    lines.push('| Judge | Arm | Items | Decided | Agreement | Judge pass, panel fail | Judge fail, panel pass | Net lean |');
+    lines.push('|---|---|---:|---:|---:|---:|---:|---:|');
+    for (const [judge, arms] of Object.entries(v.judge_check.per_arm)) {
+      for (const [arm, r] of Object.entries(arms)) {
+        lines.push(`| \`${judge}\` | \`${arm}\` | ${r.items} | ${r.decided} | ${pct(r.agreement)} | ${r.judge_pass_panel_fail} | ${r.judge_fail_panel_pass} | ${r.net_lean_pp === null ? 'n/a' : signedPp(r.net_lean_pp)} |`);
+      }
+    }
+    lines.push('');
+  }
   lines.push('## Validity gates');
   lines.push('');
   for (const [k, g] of Object.entries(v.gates)) lines.push(`- \`${k}\`: ${g.passed ? 'PASS' : 'FAIL'}`);
@@ -3147,6 +3161,47 @@ export interface JudgeCheckSample {
   items: PanelItem[];
   verdicts: Map<string, string>;
   per_arm: Record<string, number>;
+  arm_by_id: Map<string, RunArmKey>;
+}
+
+/** The judge against the panel majority on one arm's sampled items; `net_lean_pp` is the judge's pass rate minus the panel's. */
+export interface JudgeCheckArmRead {
+  items: number;
+  decided: number;
+  agreement: number | null;
+  judge_pass_panel_fail: number;
+  judge_fail_panel_pass: number;
+  net_lean_pp: number | null;
+}
+
+export function readJudgeCheckPerArm(sample: JudgeCheckSample, labels: readonly PanelLabel[]): Record<string, JudgeCheckArmRead> {
+  const byId = new Map(labels.map(l => [l.id, l]));
+  const out: Record<string, JudgeCheckArmRead> = {};
+  for (const arm of ALL_RUN_ARMS) {
+    const ids = sample.items.map(i => i.id).filter(id => sample.arm_by_id.get(id) === arm);
+    let decided = 0;
+    let agree = 0;
+    let jpPf = 0;
+    let jfPp = 0;
+    for (const id of ids) {
+      const panel = byId.get(id)?.label;
+      if (!panel || panel === CANT_TELL) continue;
+      decided += 1;
+      const judge = sample.verdicts.get(id);
+      if (judge === panel) agree += 1;
+      else if (judge === 'pass') jpPf += 1;
+      else jfPp += 1;
+    }
+    out[arm] = {
+      items: ids.length,
+      decided,
+      agreement: decided > 0 ? round6(agree / decided) : null,
+      judge_pass_panel_fail: jpPf,
+      judge_fail_panel_pass: jfPp,
+      net_lean_pp: decided > 0 ? round2(((jpPf - jfPp) / decided) * 100) : null,
+    };
+  }
+  return out;
 }
 
 /**
@@ -3166,6 +3221,7 @@ export function sampleJudgeCheckItems(
   if (!judge) throw new Error(`no judge recorded for ${subject}`);
   const items: PanelItem[] = [];
   const verdicts = new Map<string, string>();
+  const armById = new Map<string, RunArmKey>();
   const perArmCount: Record<string, number> = {};
   ALL_RUN_ARMS.forEach((arm, armIdx) => {
     const eligible = report.trials.filter(
@@ -3198,11 +3254,12 @@ export function sampleJudgeCheckItems(
         reference: s.evaluation.reference_answer,
       });
       verdicts.set(id, t.grade.passed ? 'pass' : 'fail');
+      armById.set(id, arm);
     }
   });
   const random = seededRandom(seed ^ 0x5eed);
   const order = items.map(i => ({ i, k: random() })).sort((a, b) => a.k - b.k).map(x => x.i);
-  return { subject_model: subject, judge_model: judge, items: order, verdicts, per_arm: perArmCount };
+  return { subject_model: subject, judge_model: judge, items: order, verdicts, per_arm: perArmCount, arm_by_id: armById };
 }
 
 export interface JudgeCheckReport {
@@ -3213,6 +3270,7 @@ export interface JudgeCheckReport {
     subject_model: string;
     judge_model: string;
     per_arm_items: Record<string, number>;
+    per_arm: Record<string, JudgeCheckArmRead>;
     check: PanelCheck;
     labels: PanelLabel[];
   }>;
@@ -3246,7 +3304,15 @@ export async function runJudgeCheck(input: {
       classes: JUDGE_CHECK_TASK.labels,
       minPerClass: JUDGE_CHECK_MIN_PER_CLASS,
     });
-    checks.push({ subject_model: subject, judge_model: sample.judge_model, per_arm_items: sample.per_arm, check, labels });
+    const perArmRead = readJudgeCheckPerArm(sample, labels);
+    const emptyArms = Object.entries(perArmRead)
+      .filter(([, r]) => r.decided === 0)
+      .map(([arm]) => arm);
+    if (emptyArms.length > 0) {
+      check.passes = false;
+      check.failures.push(`no decided panel label on arm ${emptyArms.join(', ')}`);
+    }
+    checks.push({ subject_model: subject, judge_model: sample.judge_model, per_arm_items: sample.per_arm, per_arm: perArmRead, check, labels });
   }
   return {
     schema_version: JUDGE_CHECK_SCHEMA,
@@ -4401,7 +4467,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (stopErr) throw stopErr;
       const verdict = deriveConfirmationVerdict(source!.report, {
         reportSha256: source!.sha256,
-        judgeCheck: { status: jc.status, detail: jc.checks.map(c => `${c.judge_model}: ${c.check.passes ? 'pass' : c.check.failures.join('; ')}`).join(' | ') },
+        judgeCheck: {
+          status: jc.status,
+          detail: jc.checks.map(c => `${c.judge_model}: ${c.check.passes ? 'pass' : c.check.failures.join('; ')}`).join(' | '),
+          per_arm: Object.fromEntries(jc.checks.map(c => [c.judge_model, c.per_arm])),
+        },
       });
       atomicWriteJson(join(opts.outputDir, 'report.json'), { schema_version: SESSION_START_REPORT_SCHEMA, mode: 'judge-check', judge_check: jc });
       atomicWriteJson(join(opts.outputDir, 'confirmation-verdict.json'), verdict);
