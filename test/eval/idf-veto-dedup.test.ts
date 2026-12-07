@@ -1,6 +1,6 @@
 import { describe, test, expect, afterEach } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -41,6 +41,7 @@ import {
   buildVerdictHandoff,
   computeWilsonRate,
   deriveOverallVerdict,
+  pathsOverlap,
   publishBenchmarkArtifacts,
   cosineSimilarity,
   createKeylessEmbedder,
@@ -331,12 +332,21 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
     });
     await expect(emb.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
 
-    // Loopback URL using globalThis.fetch (e.g. local forwarding proxy) MUST also require active paid guard
-    const loopbackNoCustom = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+    // Loopback URL without fetchImpl or allowUnmeteredLoopbackTest is refused upfront (unmetered proxy guard)
+    expect(() =>
+      createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
+        env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
+        baseUrl: 'http://127.0.0.1:9999',
+      }),
+    ).toThrow(/budget-ledger does not meter loopback/);
+
+    // Even with allowUnmeteredLoopbackTest: true, globalThis.fetch still requires active paid guard
+    const loopbackTestEmb = createLiveEmbedder(EMBEDDING_MODEL_SPECS['voyage-4@1024'], {
       env: { VOYAGE_API_KEY: ['unit', 'sentinel'].join('-') },
       baseUrl: 'http://127.0.0.1:9999',
+      allowUnmeteredLoopbackTest: true,
     });
-    await expect(loopbackNoCustom.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
+    await expect(loopbackTestEmb.embed(['hello world'])).rejects.toThrow(/paid request guard is not active/);
 
     // Custom transport on remote URL must be refused upfront so callers cannot bypass globalThis.fetch guard
     const dummyFetch = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
@@ -393,10 +403,20 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       const pubTarget = join(makeTmp('idf-veto-keyless-pub-'), 'dest');
       expect(await runCli(['--keyless', '--output', makeTmp('idf-veto-keyless-out-'), '--publish-dir', pubTarget])).toBe(2);
 
-      // Paid CLI refuses overlapping --output and --publish-dir upfront before opening locks
+      // pathsOverlap catches ..private names and symlinked ancestors (outside-voice #2)
       const overlapBase = makeTmp('idf-veto-overlap-');
+      expect(pathsOverlap(overlapBase, join(overlapBase, '..private'))).toBe(true);
+      const pubReal = join(overlapBase, 'public');
+      mkdirSync(pubReal, { recursive: true });
+      const symLink = join(overlapBase, 'alias-link');
+      symlinkSync(pubReal, symLink);
+      expect(pathsOverlap(join(symLink, 'priv'), pubReal)).toBe(true);
+
+      // Paid CLI refuses overlapping --output/--publish-dir and existing --publish-dir upfront
       expect(await runCli(['--output', overlapBase, '--publish-dir', overlapBase])).toBe(2);
       expect(await runCli(['--output', join(overlapBase, 'priv'), '--publish-dir', overlapBase])).toBe(2);
+      expect(await runCli(['--output', join(overlapBase, '..private'), '--publish-dir', overlapBase])).toBe(2);
+      expect(await runCli(['--output', join(overlapBase, 'fresh-out'), '--publish-dir', pubReal])).toBe(2);
 
       // Paid mode without --budget-run-id is refused
       const refusedDir = makeTmp('idf-veto-refused-');
@@ -444,7 +464,34 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       process.env.VOYAGE_API_KEY = ['loopback', 'key'].join('-');
       process.env.VOYAGE_BASE_URL = `http://127.0.0.1:${server.port}/v1`;
 
+      // Loopback without --allow-loopback-test is refused upfront before opening a paid run
+      expect(
+        await runCli([
+          '--models', 'voyage-4@1024',
+          '--output', join(workDir, 'run-no-optin'),
+          '--paid-window', 'test-unit-loopback',
+          '--window-cap-usd', '10',
+          '--budget-ledger', ledgerPath,
+          '--budget-run-id', run1.runId,
+        ]),
+      ).toBe(2);
+
+      // Single-model run with --publish-dir is refused upfront before embedding
+      expect(
+        await runCli([
+          '--allow-loopback-test',
+          '--models', 'voyage-4@1024',
+          '--output', join(workDir, 'run-partial-pub'),
+          '--publish-dir', join(workDir, 'pub-partial-dest'),
+          '--paid-window', 'test-unit-loopback',
+          '--window-cap-usd', '10',
+          '--budget-ledger', ledgerPath,
+          '--budget-run-id', run1.runId,
+        ]),
+      ).toBe(2);
+
       const code1 = await runCli([
+        '--allow-loopback-test',
         '--models', 'voyage-4@1024',
         '--output', out1,
         '--paid-window', 'test-unit-loopback',
@@ -469,6 +516,7 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
       const badCkptDir = makeTmp('idf-veto-corrupt-ckpt-');
       writeFileSync(join(badCkptDir, 'voyage-4_1024.embeddings.json'), '{not valid json', 'utf8');
       const badResumeCode = await runCli([
+        '--allow-loopback-test',
         '--models', 'voyage-4@1024',
         '--output', join(workDir, 'run-corrupt'),
         '--resume-checkpoints', badCkptDir,
@@ -481,6 +529,7 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
 
       // Resume from run1 checkpoints into run2 -> must record cost_from_resumed_runs_not_included and source_run_ids
       const code2 = await runCli([
+        '--allow-loopback-test',
         '--models', 'voyage-4@1024',
         '--output', out2,
         '--resume-checkpoints', join(out1, 'checkpoints'),
@@ -774,14 +823,18 @@ describe('published 2026-12-06 sb2-02 IDF-veto calibration recount and R79 hygie
     // Overlapping publishDir must be refused
     expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpRun })).toThrow(/overlapping directory/);
 
-    // Fresh disjoint publishDir succeeds atomically and refuses second publish into non-empty dir
+    // Existing empty publishDir must be refused so installation is always a single atomic rename
+    const existingEmptyPub = makeTmp('idf-veto-existing-empty-pub-');
+    expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: existingEmptyPub })).toThrow(/existing path/);
+
+    // Fresh non-existent disjoint publishDir succeeds via single atomic rename and refuses second publish
     const tmpPub = join(makeTmp('idf-veto-pub-parent-'), 'bundle');
     const pubHashes = publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub });
     expect(pubHashes.reportSha256).toBe(reportSha);
     expect(existsSync(join(tmpPub, 'receipt-public.json'))).toBe(true);
     expect(existsSync(join(tmpPub, 'verdict.json'))).toBe(true);
     expect(existsSync(join(tmpPub, 'summary.md'))).toBe(true);
-    expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub })).toThrow(/non-empty directory/);
+    expect(() => publishBenchmarkArtifacts({ runDir: tmpRun, publishDir: tmpPub })).toThrow(/existing path/);
     expect(redacted.usage_tokens).toEqual({
       run_id: 'run-abc',
       paid_requests: 16,

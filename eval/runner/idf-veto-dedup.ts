@@ -39,13 +39,14 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   EXPLICIT_DUPLICATE_THRESHOLD,
   NEAR_DUPLICATE_THRESHOLD,
@@ -909,6 +910,7 @@ export function createLiveEmbedder(
     batchSize?: number;
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
+    allowUnmeteredLoopbackTest?: boolean;
   } = {},
 ): Embedder {
   const env = options.env ?? process.env;
@@ -927,6 +929,11 @@ export function createLiveEmbedder(
   if (customFetch && !checked.isLoopback) {
     throw new PaidArmRefusal(
       `${spec.id} remote embedding refused: custom fetchImpl is restricted to loopback test endpoints so remote calls always route through the budget-ledger paid request guard`,
+    );
+  }
+  if (checked.isLoopback && !customFetch && !options.allowUnmeteredLoopbackTest) {
+    throw new PaidArmRefusal(
+      `${spec.id} loopback embedding refused: budget-ledger does not meter loopback forwarding proxies; pass fetchImpl or --allow-loopback-test only for offline local test servers`,
     );
   }
 
@@ -1962,24 +1969,33 @@ export function buildPublicRedactedReceipt(params: {
   };
 }
 
-const PUBLISHED_BUNDLE_FILES = ['report.json', 'receipt-public.json', 'verdict.json', 'summary.md'] as const;
+function canonicalizePath(target: string): string {
+  let cur = resolve(target);
+  const tail: string[] = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  const base = existsSync(cur) ? realpathSync(cur) : cur;
+  return tail.length > 0 ? join(base, ...tail) : base;
+}
 
 export function pathsOverlap(a: string, b: string): boolean {
-  const ra = resolve(a);
-  const rb = resolve(b);
+  const ra = canonicalizePath(a);
+  const rb = canonicalizePath(b);
   if (ra === rb) return true;
-  const relAB = relative(ra, rb);
-  const relBA = relative(rb, ra);
-  const aContainsB = relAB === '' || (!relAB.startsWith('..') && !isAbsolute(relAB));
-  const bContainsA = relBA === '' || (!relBA.startsWith('..') && !isAbsolute(relBA));
-  return aContainsB || bContainsA;
+  const isInside = (parent: string, child: string): boolean => {
+    const rel = relative(parent, child);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  };
+  return isInside(ra, rb) || isInside(rb, ra);
 }
 
 /**
  * Write public-safe report.json, receipt-public.json, verdict.json, and summary.md from a completed
- * publishable paid run directory into a fresh, disjoint publication directory atomically.
- * Refuses keyless/unpublishable runs, raw-receipt/report hash mismatches, overlapping directories,
- * and non-empty publication targets so concurrent runs or reruns can never interleave or clobber.
+ * publishable paid run directory into a non-existent, disjoint publication directory via one atomic rename.
  */
 export function publishBenchmarkArtifacts(params: {
   runDir: string;
@@ -1998,12 +2014,9 @@ export function publishBenchmarkArtifacts(params: {
     );
   }
   if (existsSync(publishDir)) {
-    const existing = readdirSync(publishDir);
-    if (existing.length > 0) {
-      throw new PaidArmRefusal(
-        `refusing to publish into non-empty directory ${publishDir} (found ${existing.length} existing entry/entries); pass a fresh --publish-dir`,
-      );
-    }
+    throw new PaidArmRefusal(
+      `refusing to publish into existing path ${publishDir}; pass a brand-new non-existent --publish-dir so installation is a single atomic rename`,
+    );
   }
 
   const rawReceiptPath = join(runDir, 'receipt.json');
@@ -2066,30 +2079,10 @@ export function publishBenchmarkArtifacts(params: {
     writeFileSync(join(stageDir, 'verdict.json'), verdictStr, 'utf8');
     writeFileSync(join(stageDir, 'summary.md'), summaryMd, 'utf8');
 
-    if (!existsSync(publishDir)) {
-      renameSync(stageDir, publishDir);
-    } else {
-      // Directory existed and was empty; claim an exclusive lock inside it before moving files.
-      const pubLock = join(publishDir, '.idf-veto-publish.lock');
-      try {
-        writeFileSync(pubLock, JSON.stringify({ pid: process.pid }) + '\n', { encoding: 'utf8', flag: 'wx' });
-      } catch {
-        throw new PaidArmRefusal(`publish directory ${publishDir} is claimed by another publisher`);
-      }
-      try {
-        for (const name of PUBLISHED_BUNDLE_FILES) {
-          if (existsSync(join(publishDir, name))) {
-            throw new PaidArmRefusal(`refusing to overwrite existing ${name} in ${publishDir}`);
-          }
-        }
-        for (const name of PUBLISHED_BUNDLE_FILES) {
-          renameSync(join(stageDir, name), join(publishDir, name));
-        }
-      } finally {
-        if (existsSync(pubLock)) unlinkSync(pubLock);
-      }
-      rmSync(stageDir, { recursive: true, force: true });
+    if (existsSync(publishDir)) {
+      throw new PaidArmRefusal(`refusing to publish into existing path ${publishDir}`);
     }
+    renameSync(stageDir, publishDir);
   } catch (err) {
     rmSync(stageDir, { recursive: true, force: true });
     throw err;
@@ -2434,6 +2427,7 @@ export function renderSummaryMarkdown(
 
 export interface IdfVetoCliOptions {
   keyless: boolean;
+  allowLoopbackTest: boolean;
   datasetPath: string;
   outputDir: string;
   publishDir: string | null;
@@ -2454,7 +2448,7 @@ const VALUE_FLAGS = new Set([
   '--budget-run-id',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['--keyless', '--help', '-h']);
+const BOOLEAN_FLAGS = new Set(['--keyless', '--allow-loopback-test', '--help', '-h']);
 
 function readFlag(argv: readonly string[], name: string): string | undefined {
   const prefix = `${name}=`;
@@ -2494,6 +2488,7 @@ export function parseIdfVetoCli(argv: readonly string[]): IdfVetoCliOptions {
 
   const help = argv.includes('--help') || argv.includes('-h');
   const keyless = argv.includes('--keyless');
+  const allowLoopbackTest = argv.includes('--allow-loopback-test');
   const datasetPath = readFlag(argv, '--dataset') ?? DEFAULT_DATASET_PATH;
   const outputDir = resolve(readFlag(argv, '--output') ?? (keyless ? DEFAULT_KEYLESS_OUTPUT_DIR : DEFAULT_OUTPUT_DIR));
   const rawPublish = readFlag(argv, '--publish-dir');
@@ -2524,7 +2519,7 @@ export function parseIdfVetoCli(argv: readonly string[]): IdfVetoCliOptions {
     seen.add(id);
   }
 
-  return { keyless, datasetPath, outputDir, publishDir, resumeCheckpointsDir, models, help };
+  return { keyless, allowLoopbackTest, datasetPath, outputDir, publishDir, resumeCheckpointsDir, models, help };
 }
 
 export const USAGE = `usage: bun eval/runner/idf-veto-dedup.ts [options]
@@ -2679,9 +2674,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           `--output (${opts.outputDir}) and --publish-dir (${opts.publishDir}) must be disjoint directories so unredacted receipt.json and checkpoints never land in the public directory`,
         );
       }
-      if (existsSync(opts.publishDir) && readdirSync(opts.publishDir).length > 0) {
+      if (existsSync(opts.publishDir)) {
         throw new PaidArmRefusal(
-          `--publish-dir (${opts.publishDir}) already exists and is non-empty; pass a fresh destination directory`,
+          `--publish-dir (${opts.publishDir}) already exists; pass a non-existent destination path for atomic publication`,
         );
       }
     }
@@ -2750,6 +2745,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const checked = assertSecureProviderBaseUrl(rawBase, `${spec.provider.toUpperCase()}_BASE_URL`);
         providerOrigins[spec.provider] = checked.origin;
         if (checked.isLoopback) {
+          if (!opts.allowLoopbackTest) {
+            throw new PaidArmRefusal(
+              `${spec.provider.toUpperCase()}_BASE_URL points to loopback (${checked.origin}), which budget-ledger cannot meter; pass --allow-loopback-test only for offline local test servers`,
+            );
+          }
           publishableBlockers.push(`loopback_${spec.provider}_base_url`);
         } else if (paidProvider(checked.url.hostname) !== spec.provider) {
           publishableBlockers.push(`unmetered_${spec.provider}_base_url`);
@@ -2757,6 +2757,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         if (!process.env[spec.envKey]?.trim()) {
           throw new Error(`${spec.id} live embedding requires ${spec.envKey} to be set`);
         }
+      }
+      if (opts.publishDir && publishableBlockers.length > 0) {
+        throw new PaidArmRefusal(
+          `refusing paid run with --publish-dir because publishable blockers are already known: ${publishableBlockers.join(', ')}`,
+        );
       }
 
       paidSession = startPaidRun('idf-veto-dedup', {
@@ -2770,7 +2775,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const embedders: Embedder[] = opts.models.map(id =>
       opts.keyless
         ? createKeylessEmbedder(EMBEDDING_MODEL_SPECS[id])
-        : createLiveEmbedder(EMBEDDING_MODEL_SPECS[id]),
+        : createLiveEmbedder(EMBEDDING_MODEL_SPECS[id], { allowUnmeteredLoopbackTest: opts.allowLoopbackTest }),
     );
 
     const report = await runIdfVetoBenchmark({
