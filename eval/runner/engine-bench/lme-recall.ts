@@ -722,7 +722,7 @@ export async function runLmeRecall(o: RunLmeRecallOptions): Promise<LmeRecallRec
   let judgeModelCheck: JudgeModelCheck | null = null;
   if (o.prereg !== undefined) {
     if (o.embedder === 'plumbing-stub') throw new Error('a counted run reads real vectors from the cache; --plumbing-stub is for --dev runs only');
-    const attested = attestCountedRunWithJudges(o.prereg, [], { cwd: REPO_ROOT, reason: ENGINE_BENCH_NO_JUDGE_REASON });
+    const attested = attestCountedRunWithJudges(o.prereg, [], { cwd: REPO_ROOT, stageUsesNoJudge: true, reason: ENGINE_BENCH_NO_JUDGE_REASON });
     attestation = attested.preregistration_attestation;
     judgeModelCheck = attested.judge_model_check;
     const load = loadavg()[0];

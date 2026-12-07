@@ -916,6 +916,10 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     const absFloors = resolve(floorsArgs[0]!);
     const relFloors = relative(REPO_ROOT, absFloors);
     floorsSource = relFloors.startsWith('..') ? absFloors : relFloors;
+    if (!argv.includes('--provisional')) {
+      if (relFloors.startsWith('..')) throw new Error(`a FINAL file needs its --floors file committed in this repository and on origin; ${absFloors} is outside it (pass --provisional for an unpinned table)`);
+      verifyRegistryFileOnOrigin(REPO_ROOT, relFloors);
+    }
     const floorsBytes = readFileSync(absFloors);
     floorsSourceSha256 = createHash('sha256').update(floorsBytes).digest('hex');
     floors = parseAbsoluteFloorTable(JSON.parse(floorsBytes.toString('utf8')));

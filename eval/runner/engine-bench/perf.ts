@@ -1201,7 +1201,7 @@ export async function orchestrate(opts: Options, argv: string[]) {
   let judgeModelCheck: JudgeModelCheck | null = null;
   let margins: Margins = { ...DEFAULT_MARGINS };
   if (!opts.dev) {
-    const attested = attestCountedRunWithJudges(opts.prereg!, [], { cwd: REPO_ROOT, reason: ENGINE_BENCH_NO_JUDGE_REASON });
+    const attested = attestCountedRunWithJudges(opts.prereg!, [], { cwd: REPO_ROOT, stageUsesNoJudge: true, reason: ENGINE_BENCH_NO_JUDGE_REASON });
     attestation = attested.preregistration_attestation;
     judgeModelCheck = attested.judge_model_check;
     margins = marginsFromPrereg(readFileSync(join(REPO_ROOT, opts.prereg!), 'utf-8'));

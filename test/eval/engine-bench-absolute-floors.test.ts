@@ -523,6 +523,7 @@ describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-r
     expect(written.gates.E1.verdict).toBe('FAIL');
 
     expect(() => main(['--provisional', '--answers', ansPath, '--out', outPath, '--floors'])).toThrow(/--floors requires a value/);
+    expect(() => main(['--answers', ansPath, '--floors', floorsPath, '--out', outPath])).toThrow(/FINAL file needs its --floors file committed/);
   });
 });
 
