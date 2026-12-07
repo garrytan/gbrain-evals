@@ -62,6 +62,7 @@ const VALIDATE = join(REPO, 'eval/custody/bg1/validate.ts');
 const FILL = join(REPO, 'eval/custody/bg1/fill-manifest.ts');
 const SUPPLY = join(REPO, 'eval/custody/bg1/supply.ts');
 const sha = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
+const lastSunday = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() || 7))).toISOString().slice(0, 10); };
 
 const roots: string[] = [];
 const scratch = (name: string) => { const d = mkdtempSync(join(tmpdir(), `bg1c2-test-${name}-`)); roots.push(d); return d; };
@@ -357,7 +358,7 @@ describe('BG1-C2 cell definitions, reread wiring, and launch gate', () => {
 
   test('bg1CampaignManifest and bg1LaunchProblems accept BG1-C2 and reject mixing with BG1-C', () => {
     const prevEnd = process.env.GBRAIN_EVALS_BG1_WORLD_END;
-    process.env.GBRAIN_EVALS_BG1_WORLD_END = '2026-12-06';
+    process.env.GBRAIN_EVALS_BG1_WORLD_END = lastSunday();
     try {
       const camp = bg1CampaignManifest(m, {
         smoke: false,
