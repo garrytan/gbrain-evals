@@ -302,13 +302,13 @@ describe('math helpers, safety guards, and keyless/governance CLI behavior', () 
 
   test('URL security check, diagnostic code allowlist, and secret-redacting HTTP error summary', async () => {
     expect(() => assertSecureProviderBaseUrl('http://api.openai.com/v1', 'OPENAI')).toThrow('https://');
-    expect(assertSecureProviderBaseUrl('http://127.0.0.1:9999/v1', 'LOCAL').isLoopback).toBe(true);
+    expect(assertSecureProviderBaseUrl('http://127.0.0.1:9999', 'LOCAL').isLoopback).toBe(true);
     expect(assertSecureProviderBaseUrl('https://api.voyageai.com/v1', 'VOYAGE').isLoopback).toBe(false);
 
     expect(sanitizeDiagnosticCode('rate_limit_exceeded')).toBe('rate_limit_exceeded');
     expect(sanitizeDiagnosticCode('arbitrary_secret_value')).toBeNull();
 
-    const fakeSecret = ['tok', 'test', '9999999999'].join('_');
+    const fakeSecret = ['sentinel', 'redaction', 'marker'].join('_');
     const resp = new Response(
       JSON.stringify({ error: { code: 'rate_limit_exceeded', message: `failed for ${fakeSecret}` } }),
       { status: 429, statusText: 'Too Many Requests', headers: { 'content-type': 'application/json' } },

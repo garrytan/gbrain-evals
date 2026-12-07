@@ -1154,7 +1154,7 @@ export interface Step2SweepGate {
 }
 
 export interface ThresholdGateSummary {
-  threshold_key: ThresholdKey | 'unconditional';
+  threshold_name: ThresholdKey | 'unconditional';
   threshold: number | null;
   distinct_colliding_count: number;
   distinct_step1_targeted_colliding_count: number;
@@ -1362,7 +1362,7 @@ export function evaluateThresholdSlice(
       : null;
 
   return {
-    threshold_key: thresholdKey,
+    threshold_name: thresholdKey,
     threshold,
     distinct_colliding_count: distinctColliding.length,
     distinct_step1_targeted_colliding_count: step1TargetedColliding.length,
