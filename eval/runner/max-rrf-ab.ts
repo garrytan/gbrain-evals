@@ -122,6 +122,7 @@ export const RERANKER_FAIL_OPEN_ABORT_CODE = 'RERANKER_FAIL_OPEN_ABORT' as const
 export const CACHE_ISOLATION_ABORT_CODE = 'CACHE_ISOLATION_ABORT' as const;
 export const EXPANSION_PARITY_ABORT_CODE = 'EXPANSION_PARITY_ABORT' as const;
 export const FAIL_CLOSED_EXIT_CODE = 3;
+export const CHECKPOINT_BATCH_EXIT_CODE = 75;
 
 export const STAGE0_MAX_CAP_USD = 25;
 export const DEFAULT_TOP_K = 10;
@@ -2055,6 +2056,7 @@ export async function runBundleSnapshotIsolated(
   hooks: ArmExecutionHooks & {
     checkpointDir?: string | null;
     arms?: readonly ExecutionArmId[];
+    maxNewUnits?: number | null;
   },
 ): Promise<{
   rowsByArm: Record<ExecutionArmId, PerQuestionArmRow[]>;
@@ -2063,6 +2065,10 @@ export async function runBundleSnapshotIsolated(
   totalRerankSucceeded: number;
   totalRerankFallbacks: number;
   checkpointHits: number;
+  partial: boolean;
+  completedUnits: number;
+  totalUnits: number;
+  newUnitsProcessed: number;
 }> {
   const armsToRun = hooks.arms ?? ALL_EXECUTION_ARMS;
   const checkpointDir = hooks.checkpointDir ?? null;
@@ -2255,6 +2261,9 @@ export async function runBundleSnapshotIsolated(
 
   const rowMapByArm = {} as Record<ExecutionArmId, Map<string, PerQuestionArmRow>>;
   for (const armId of armsToRun) rowMapByArm[armId] = new Map();
+  let newUnitsProcessed = 0;
+  let completedUnits = 0;
+  let partial = false;
 
   try {
     for (let uIdx = 0; uIdx < units.length; uIdx++) {
@@ -2283,10 +2292,15 @@ export async function runBundleSnapshotIsolated(
       }
 
       if (missingArms.length === 0) {
+        completedUnits++;
         if (((uIdx + 1) % 25 === 0 || uIdx === units.length - 1) && hooks.log) {
           hooks.log(`[max-rrf-ab] checkpoint resumed unit ${uIdx + 1}/${units.length} (${unit.label})`);
         }
         continue;
+      }
+      if (hooks.maxNewUnits && newUnitsProcessed >= hooks.maxNewUnits) {
+        partial = true;
+        break;
       }
 
       const baseSnap = await ensureSchemaSnapshot();
@@ -2371,7 +2385,9 @@ export async function runBundleSnapshotIsolated(
         try { rmSync(unitVer, { force: true }); } catch { /* ignore */ }
       }
 
-      if (hooks.log && (unit.unitKey.startsWith('world:') || (uIdx + 1) % 10 === 0 || uIdx === units.length - 1)) {
+      completedUnits++;
+      newUnitsProcessed++;
+      if (hooks.log && (unit.unitKey.startsWith('world:') || (uIdx + 1) % 10 === 0 || uIdx === units.length - 1 || (hooks.maxNewUnits && newUnitsProcessed >= hooks.maxNewUnits))) {
         const doneQ = rowMapByArm.arm1_shipped_baseline?.size ?? 0;
         const a1Hits = [...(rowMapByArm.arm1_shipped_baseline?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
         const a2Hits = [...(rowMapByArm.arm2_max_rrf_rerank?.values() ?? [])].filter(r => r.recall_all_at_5 === 1).length;
@@ -2383,17 +2399,23 @@ export async function runBundleSnapshotIsolated(
           `r@5: arm1=${pct(a1Hits)} arm2=${pct(a2Hits)} arm3=${pct(a3Hits)} arm4=${pct(a4Hits)} reranks=${totalRerankSucceeded}`,
         );
       }
+      if (hooks.maxNewUnits && newUnitsProcessed >= hooks.maxNewUnits && uIdx + 1 < units.length) {
+        partial = true;
+        break;
+      }
     }
   } finally {
     try { rmSync(snapScratch, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 
-  for (const armId of armsToRun) {
-    rowsByArm[armId] = bundle.questions.map(q => {
-      const r = rowMapByArm[armId].get(q.question_id);
-      if (!r) throw new Error(`missing scored row for ${armId}/${q.question_id}`);
-      return r;
-    });
+  if (!partial) {
+    for (const armId of armsToRun) {
+      rowsByArm[armId] = bundle.questions.map(q => {
+        const r = rowMapByArm[armId].get(q.question_id);
+        if (!r) throw new Error(`missing scored row for ${armId}/${q.question_id}`);
+        return r;
+      });
+    }
   }
 
   return {
@@ -2403,6 +2425,10 @@ export async function runBundleSnapshotIsolated(
     totalRerankSucceeded,
     totalRerankFallbacks,
     checkpointHits,
+    partial,
+    completedUnits,
+    totalUnits: units.length,
+    newUnitsProcessed,
   };
 }
 
@@ -3675,6 +3701,7 @@ export interface MaxRrfAbCliOptions {
   handoffOutPath: string | null;
   privateReceiptOutPath: string | null;
   checkpointDir: string | null;
+  maxNewUnits: number | null;
 }
 
 function readFlag(argv: readonly string[], name: string): string | null {
@@ -3770,6 +3797,11 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
   const privateReceiptOutPath = readFlag(argv, '--private-receipt-out');
   const checkpointDirRaw = readFlag(argv, '--checkpoint-dir');
   const checkpointDir = checkpointDirRaw !== null ? resolve(checkpointDirRaw) : null;
+  const maxNewUnitsRaw = readFlag(argv, '--max-new-units');
+  const maxNewUnits = maxNewUnitsRaw !== null ? parseBoundedInt(maxNewUnitsRaw, '--max-new-units', 1, 10_000) : null;
+  if (maxNewUnits !== null && checkpointDir === null) {
+    throw new Error('--max-new-units requires --checkpoint-dir <path>');
+  }
 
   return {
     mode,
@@ -3789,6 +3821,7 @@ export function parseCliArgs(argv: readonly string[]): MaxRrfAbCliOptions {
     handoffOutPath,
     privateReceiptOutPath,
     checkpointDir,
+    maxNewUnits,
   };
 }
 
@@ -4039,10 +4072,18 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
           keyless: opts.mode === 'keyless',
           keylessRerankerFn,
           fetchLimit: opts.fetchLimit,
-          checkpointDir: opts.mode === 'keyless' ? null : opts.checkpointDir,
+          checkpointDir: opts.checkpointDir,
+          maxNewUnits: opts.maxNewUnits,
           log: line => process.stderr.write(line + '\n'),
         },
       );
+      if (execRes.partial) {
+        process.stderr.write(
+          `[max-rrf-ab] CHECKPOINT_BATCH_PAUSE completed=${execRes.completedUnits}/${execRes.totalUnits} ` +
+          `new_in_batch=${execRes.newUnitsProcessed}; relaunch with same --checkpoint-dir to continue\n`,
+        );
+        return { exitCode: CHECKPOINT_BATCH_EXIT_CODE, selftest };
+      }
       rowsByArm = execRes.rowsByArm;
       replayedByArm = execRes.replayedByArm;
       appliedByArm = execRes.appliedByArm;

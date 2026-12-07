@@ -13,6 +13,7 @@ import {
   ARM_SPECS,
   ALL_EXECUTION_ARMS,
   CACHE_ISOLATION_ABORT_CODE,
+  CHECKPOINT_BATCH_EXIT_CODE,
   CONTRAST_DEFINITIONS,
   DEFAULT_FETCH_LIMIT,
   EXPANSION_PARITY_ABORT_CODE,
@@ -1054,6 +1055,34 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
       expect(second.checkpointHits).toBe(10); // 2 units x 5 arms resumed
       expect(rerankCalls).toBe(8); // zero re-calls on resume
       expect(second.rowsByArm).toEqual(first.rowsByArm);
+      expect(second.partial).toBe(false);
+
+      // Verify --max-new-units validation requires --checkpoint-dir and partial batching pauses cleanly
+      expect(() => parseCliArgs(['--keyless', '--max-new-units', '1'])).toThrow(/--max-new-units requires --checkpoint-dir/);
+      const ckpt2 = makeTempDir('max-rrf-batch-ckpt-');
+      const part1 = await runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+        keyless: true,
+        keylessRerankerFn: fakeReranker,
+        fetchLimit: DEFAULT_FETCH_LIMIT,
+        checkpointDir: ckpt2,
+        maxNewUnits: 1,
+      });
+      expect(part1.partial).toBe(true);
+      expect(part1.completedUnits).toBe(1);
+      expect(part1.newUnitsProcessed).toBe(1);
+      expect(CHECKPOINT_BATCH_EXIT_CODE).toBe(75);
+      const part2 = await runBundleSnapshotIsolated(miniBundle, frozenExpansions, iso, {
+        keyless: true,
+        keylessRerankerFn: fakeReranker,
+        fetchLimit: DEFAULT_FETCH_LIMIT,
+        checkpointDir: ckpt2,
+        maxNewUnits: 1,
+      });
+      expect(part2.partial).toBe(false);
+      expect(part2.completedUnits).toBe(2);
+      expect(part2.checkpointHits).toBe(5);
+      const stripLatency = (rows: Record<ExecutionArmId, PerQuestionArmRow[]>) => Object.fromEntries(Object.entries(rows).map(([k, rs]) => [k, rs.map(({ latency_ms: _l, ...rest }) => rest)]));
+      expect(stripLatency(part2.rowsByArm)).toEqual(stripLatency(first.rowsByArm));
     } finally {
       __setEmbedTransportForTests(null);
       resetGateway();
