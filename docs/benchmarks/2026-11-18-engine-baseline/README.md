@@ -7,6 +7,45 @@
 
 This is the first baseline that runs one gbrain build on three storage engines with the same corpus, probes, gold, vectors and machine. It is a descriptive baseline, not a claim that one engine is better.
 
+## Week of Nov 30 (2026-11-30 to 2026-12-06)
+
+**Observed.** On every nightly cat13 run this week, PGLite, Postgres and the Rust engine returned the same quality numbers as the first-build baseline (gbrain 6ad51d6b). No ordered top-5 list changed (0 of 548), and Rust and each SQL engine tied on all 548 probes. The Rust diagnostic gate passed each night. Night 18 (2026-12-06) is the newest night; there are no later nights yet.
+
+| Night (date) | Engine and build | nDCG@5 | P@5 (graded) | R@5 | MRR@5 | Top-5 lists changed against 6ad51d6b | Rust diagnostic gate |
+|---|---|---|---|---|---|---|---|
+| 12 (11-30) | PGLite, Postgres at tag v0.60.789.0; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 13 (12-01) | PGLite, Postgres at tag v0.60.792.0; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 14 (12-02) | PGLite, Postgres at tag v0.60.795.0; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 15 (12-03) | PGLite, Postgres at tag v0.60.799.0; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 16 (12-04) | PGLite, Postgres at tag v0.60.802.0; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 17 (12-05) | PGLite, Postgres at master; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+| 18 (12-06) | PGLite, Postgres at master; Rust at rust-engine/main | 55.67% / 55.67% / 55.67% | 27.41% / 27.41% / 27.41% | 79.49% / 79.49% / 79.49% | 67.54% / 67.54% / 67.54% | 0 / 548 | passed |
+
+Each metric cell reads PGLite / Postgres / Rust. Nights 12 to 16 ran three scored rounds per engine; nights 17 and 18 ran one. On nights 14 to 16, an extra PGLite and Postgres run at master also scored nDCG@5 55.67%. The gate compares Rust with Postgres and with PGLite per metric (`clusteredPairedDelta`, cluster = query, 10,000 resamples, seed 20261117) and passes when the lower 95% bound is at least -0.018; every night it was 0. As in the week of Nov 23, these numbers come from the nightly reports and their receipts are not committed in this folder.
+
+Builds per night (full SHAs). "Tag" is the newest gbrain release tag that night, "evals" is gbrain-evals main.
+
+| Night | gbrain tag | gbrain master | rust-engine/main | gbrain-evals main |
+|---|---|---|---|---|
+| 12 | v0.60.789.0 c7a94f6e2e2f6188f1ff5a06c1a18f6ccdbffb26 | 6dd8ae096c663a9495bd819e6c42266a00fe5420 | eb08e1449ef307e779cf1bcc83fe236f98e44ce7 | b5667fce101cef8244667388c331067ba27dd5ac |
+| 13 | v0.60.792.0 0bb8750487f81e286605e33eaf71293aea10910f | 605ed568c76f4ed7069fdcfd5178e87d58f5639c | 41f515bcc39aa3a1de04d3ea6923f3ae982f17e6 | 021c26e690ff112984a09d67e797cab628cf73bd |
+| 14 | v0.60.795.0 28d7087da1bf9f4095bb1bb7ccdb8adf894b3683 | 55c57308a195c27fa2c42341c1438b961c30c828 | 4e3c545cab45b4abfad933be564df3c1a24bf631 | fa6dcfac05b88e4be397a950499ead0447b80e14 |
+| 15 | v0.60.799.0 d54f605582e9719622ec4cc2e8f207f95cad65a5 | d3c847cb859bceb668ba5c7e382a4a0f7f374ec0 | e1fc4ed1303b05bb825d56fd11122eb19f4ca5f0 | eca3879a13874a32f77c0960962f58628272acce |
+| 16 | v0.60.802.0 91f9b57fe342edbf31da52159c376adc12bc030c | b2df9db38ce5a15baa392939d5a0677632c43dc1 | 7a0a6590c93bf85072f29e2e9b1c8d9d49f627ee | df1097903653a70548fc3b8dad67766e855fc4d4 |
+| 17 | v0.60.807.0 deb2571b0a55e39a657da73c90bb92e1af15aafd | c880fe22b1d0d6b47925e1b9695d1d14b746bd6f | 6c3983265bbbfdfb6d05a411e030c2c6667ebc01 | 2dfd01add371cb95543154d7e87ee4fed392b57e |
+| 18 | v0.60.811.0 adec006d54fedadf0fa35aa2b0af218b290fb3cb | af096d47f4e93cebd622a8d2aca139ccc058caca | d840700ca271bf4e9b56fedba98a78f9f70e1520 | bb66c4c24256c6854beba0aeb6dc149a083fdae1 |
+
+The Rust engine on the release addon (tag and master builds) still has no cat13 number: it refuses the run at setup every night, so it is not in the table.
+
+**Two sources and `sources add`.** A small brain gets a second source with `gbrain sources add`, imports into it, then reads, searches and queries across both sources and within each one (11 steps). On night 16 all 11 steps passed on PGLite, on Postgres and on the Rust trunk (rust-engine/main 7a0a6590c9). From night 17 the same check adds 5 steps that try a duplicate source id and a duplicate display name. Night 18's "12 of 16" on every engine is that larger set, not a drop: the original 11 steps still pass on all three engines, the duplicate-id and second duplicate-name steps are refusals the check expects, and the last step confirms the original source still reads. The one engine difference: a reused source id gives `internal_error` on Rust and `source_id_taken` on PGLite and Postgres. On the release Rust addon, `sources add` is still refused, so none of these steps run there.
+
+**Harness and method changes this week.** Each item is a draft pull request unless it says otherwise:
+
+- Rust swap checks: one check writes exact JSON numbers (`1.50`, a 20-digit integer) and fails when a Rust store seeded from Postgres counts different export bytes or misses purge hits, and another fails when a lost shadow-ledger write leaves swap readiness clean. These are pass/fail checks, so they move no cat13 number; they catch Rust results that would differ from Postgres in exports and purges ([PR 727](https://github.com/garrytan/gbrain-evals/pull/727)).
+- Large-brain restamp edge check: seeds 200,000 pages and fails when the embedding restamp cannot finish under a 60 ms statement timeout on Postgres. It fails before gbrain PR 10838 and passes after it. It matters for the numbers because unstamped pages keep reading as an old model's vectors, which would skew vector-search scores on large Postgres brains ([PR 728](https://github.com/garrytan/gbrain-evals/pull/728)).
+- Member-read privacy edge check: a member reading a rewritten page must not see private fact rows or takes. Token and stdio reads hide them; the owner's `gbrain get <slug> --as <member>` preview shows them on every engine, so the check fails there. No data reaches the member. It moves no retrieval number; it keeps privacy results separate from quality results ([PR 732](https://github.com/garrytan/gbrain-evals/pull/732)).
+- gbrain nightly pre-gate (gbrain [PR 10954](https://github.com/garrytan/gbrain/pull/10954), merged 2026-12-04): each night gbrain master builds a fresh `gbrain init` brain on PGLite, Postgres and Rust and runs, per engine, an import smoke test with get, search and list, the 32-check memory-verb suite over the CLI and over MCP, and 48 LongMemEval-S questions through keyword, vector and hybrid search. It fails when the Rust addon is missing or the Rust brain cannot import, read back and answer a question. Rust on master cannot import yet, so this check is expected to stay red until it can. Our nightly runs a copy of it beside cat13.
+
 ## Week of Nov 23 (2026-11-23 to 2026-11-29)
 
 **Observed.** On the nightly cat13 runs, all three engines returned the same quality numbers as the first-build baseline (gbrain 6ad51d6b) every night in the table below. No ordered top-5 list changed (0 of 548). The Rust diagnostic gate passed each night.
