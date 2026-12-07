@@ -484,6 +484,34 @@ describe('counted confirmation CLI refusals', () => {
       run.close();
     }
   });
+
+  test('a counted run on any roster but the two preregistered subjects is refused before any lock', async () => {
+    const ledgerPath = join(tmpRoot, 'roster.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'test' });
+    const run = BudgetRun.open({ runner: 'ssm-roster', budgetUsd: 10, estimateUsd: 1, ledgerPath });
+    const out = join(tmpRoot, 'roster-out');
+    const saved = process.stderr.write.bind(process.stderr);
+    const chunks: string[] = [];
+    process.stderr.write = ((c: string | Uint8Array) => {
+      chunks.push(typeof c === 'string' ? c : Buffer.from(c).toString('utf8'));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const code = await runCli([
+        '--mode', 'confirmation', '--phase', 'interim', '--counted',
+        '--subjects', 'anthropic:claude-opus-5-5',
+        '--output', out,
+        '--paid-window', 'test-win', '--window-cap-usd', '10',
+        '--budget-ledger', ledgerPath, '--budget-run-id', run.runId,
+      ]);
+      expect(code).toBe(2);
+      expect(chunks.join('')).toContain('preregistered subjects');
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      process.stderr.write = saved;
+      run.close();
+    }
+  });
 });
 
 describe('judge check panel', () => {
