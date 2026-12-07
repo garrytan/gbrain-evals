@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "openclaw-prefix-churn",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 213,
+  "n_scored": 213,
+  "completion_rate": 1,
+  "errors": [],
+  "gates": [
+    {
+      "gate": "parser-roundtrip-exact",
+      "outcome": "pass",
+      "threshold": "0 parser round-trip failures across all assembled steps",
+      "observed": 0,
+      "denominators": {
+        "planned": 213,
+        "attempted": 213,
+        "scored": 213,
+        "errors": 0
+      }
+    },
+    {
+      "gate": "control-zero-churn",
+      "outcome": "pass",
+      "threshold": "0.0% prefix mutation rate on the quiet single-hour zero-entity control scenario",
+      "observed": 0,
+      "denominators": {
+        "planned": 25,
+        "attempted": 25,
+        "scored": 25,
+        "errors": 0
+      }
+    },
+    {
+      "gate": "all-scenarios-completed",
+      "outcome": "pass",
+      "threshold": "5 deterministic scenarios (4 active + 1 control) completed with zero LLM or network calls",
+      "observed": 5,
+      "denominators": {
+        "planned": 5,
+        "attempted": 5,
+        "scored": 5,
+        "errors": 0
+      }
+    }
+  ],
+  "publishable": true,
+  "gbrain_version": "0.60.809.0",
+  "gbrain_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+  "started_at": "2026-12-07T00:52:52.239Z",
+  "finished_at": "2026-12-07T00:52:57.477Z",
+  "cost": {
+    "usd": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "basis": "Stage-0 deterministic keyless OpenClaw prefix-churn audit (zero LLM or embedding calls)"
+  },
+  "delivered_tokens": {
+    "tokens": 0,
+    "basis": "Stage-0 deterministic keyless OpenClaw prefix-churn audit (zero LLM or embedding calls)"
+  },
+  "data": {
+    "schema": "gbrain-evals/openclaw-prefix-churn/v1",
+    "token_counter": "cl100k_base",
+    "invariants": {
+      "parser_roundtrip_failures": 0,
+      "zero_network_calls": true,
+      "zero_llm_calls": true,
+      "control_scenario_mutation_rate": 0,
+      "scenario_count": 5,
+      "active_scenario_count": 4,
+      "total_steps": 213
+    },
+    "verdict": "GO",
+    "active_prefix_mutation_rate": 0.3607,
+    "active_same_turn_tool_mutation_rate": 0.3636,
+    "active_uncached_token_multiplier": 4.2944,
+    "dominant_churn_source": "reflex_addition"
+  },
+  "accounting": {
+    "planned": 213,
+    "attempted": 213,
+    "scored": 213,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "execution": {
+    "source_tree": {
+      "sha256": "45963909a71eb7664dfed7bf0774e4fd089d941ed48c0bd690f573823c731157",
+      "scheme": "git-index-blob-v1",
+      "files": 18389,
+      "git_head": "70c1643f23f93e36ad741f9b72ef981dbb3839b2",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "declared_sha": "2006bf8fa90e10c44f173e8a0519f7d5f7966708",
+      "version": "0.60.809.0",
+      "package_sha256": "4bc25f085b78d9c6d914126a0733e780b6f0848dce0d08e00d3c38b999c6d584",
+      "loaded_git_head": null
+    }
+  }
+}
