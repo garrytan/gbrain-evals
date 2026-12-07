@@ -1,0 +1,669 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  ABSOLUTE_FLOORS_SCHEMA_VERSION,
+  buildEvalGates,
+  evalGates,
+  evaluateAbsoluteFloors,
+  main,
+  parseAbsoluteFloorTable,
+  readSuites,
+  type AbsoluteFloorTable,
+  type EvalGatesInput,
+} from '../../eval/runner/engine-bench/eval-gates.ts';
+import { aggregateLmeRows, comparePair, LME_RECALL_SCHEMA, type QuestionRow } from '../../eval/runner/engine-bench/lme-recall.ts';
+import { PAIRED_OPS } from '../../eval/runner/engine-bench/perf.ts';
+
+const N = 470;
+const IDS = Array.from({ length: N }, (_, i) => 'q' + String(i).padStart(3, '0'));
+const MODES = [{ engine: 'pglite' }, { engine: 'postgres' }, { engine: 'rust', multi_user: false }];
+const BASE_OPTS = {
+  provisional: false,
+  evalsCommit: 'e1',
+  engineFormatVersion: '3',
+  generatedAt: '2026-12-07T16:00:00.000Z',
+  ops: PAIRED_OPS,
+  peelTag: (_: string) => 'c0ffee',
+};
+
+const identity = (extra: Record<string, unknown> = {}) => ({
+  counted: true,
+  engine_modes: MODES,
+  gbrain: {
+    overlay: { commit: 'c0ffee', ref: 'v0.61.0.0', checkout_dirty: false },
+    rust_addon: { sha256: 'addon-sha', target: 'linux-x64-glibc' },
+  },
+  ...extra,
+});
+
+const input = (role: EvalGatesInput['role'], json: unknown, path = role + '.json'): EvalGatesInput => ({
+  role,
+  path,
+  json,
+  sha256: 'x',
+});
+
+function qRow(engine: 'pglite' | 'postgres' | 'rust', id: string, recall: number, arm: 'keyword' | 'vector' | 'hybrid'): QuestionRow {
+  return {
+    engine,
+    question_id: id,
+    question_type: 't',
+    is_abs: false,
+    num_sessions: 10,
+    arms: { [arm]: { retrieved: ['s' + id], recall_all: recall, recall_any: recall, search_ms: 1 } },
+    timing_ms: { open: 1, import: 1, search: 1, total: 3 },
+  } as QuestionRow;
+}
+
+/** Build an LME-S answers receipt with explicit per-engine recall fractions for each arm. */
+function makeAnswersWithRecall(rates: Record<'pglite' | 'postgres' | 'rust', Record<'keyword' | 'vector' | 'hybrid', number>>) {
+  const arms = ['keyword', 'vector', 'hybrid'] as const;
+  const comparisons = arms.flatMap(arm => {
+    const rows: QuestionRow[] = [];
+    for (const engine of ['pglite', 'postgres', 'rust'] as const) {
+      const hits = Math.round(rates[engine][arm] * N);
+      for (let i = 0; i < N; i++) {
+        rows.push(qRow(engine, IDS[i]!, i < hits ? 1 : 0, arm));
+      }
+    }
+    return [comparePair(rows, arm, 'pglite', 'rust'), comparePair(rows, arm, 'rust', 'postgres')];
+  });
+  const engines = (['pglite', 'postgres', 'rust'] as const).map(kind => ({
+    kind,
+    status: 'ran',
+    n_questions: N,
+    n_errors: 0,
+    recall: Object.fromEntries(
+      arms.map(arm => [arm, { recall_all_at_5: rates[kind][arm], recall_any_at_5: rates[kind][arm], n_scored: N }]),
+    ),
+  }));
+  return {
+    schema: LME_RECALL_SCHEMA,
+    dataset: { sha256: 'lme-s', matches_published_sha256: true },
+    engines,
+    comparisons,
+  };
+}
+
+function makeSuite(
+  id: string,
+  gate: 'E1' | 'E2' | 'E3',
+  measured: Record<'pglite' | 'postgres' | 'rust', Record<string, number> | null>,
+  verdict: 'PASS' | 'FAIL' | 'NOT_RUN' = 'PASS',
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    schema: 'engine-bench.gate-suite/1',
+    suite: id,
+    gate,
+    counted: true,
+    gbrain: {
+      overlay: { commit: 'c0ffee', ref: 'v0.61.0.0', checkout_dirty: false },
+      rust_addon: { sha256: 'addon-sha', target: 'linux-x64-glibc' },
+    },
+    verdict,
+    rows: [{ id, benchmark: id, verdict, measured, reason: null }],
+    losses: [],
+    amendment_text: 'reading for ' + id,
+    engine_modes: MODES,
+    ...extra,
+  };
+}
+
+function passingSuitesMap(overrides: Record<string, ReturnType<typeof makeSuite>> = {}) {
+  const defaults: Record<string, ReturnType<typeof makeSuite>> = {
+    'cat13/ndcg5': makeSuite('cat13/ndcg5', 'E1', { pglite: { ndcg5: 0.6 }, postgres: { ndcg5: 0.6 }, rust: { ndcg5: 0.6 } }),
+    'cat13b/top1': makeSuite('cat13b/top1', 'E1', { pglite: { top1: 0.9 }, postgres: { top1: 0.9 }, rust: { top1: 0.9 } }),
+    cat10: makeSuite('cat10', 'E1', {
+      pglite: { ops_succeeded: 133, ops_attempted: 133 },
+      postgres: { ops_succeeded: 133, ops_attempted: 133 },
+      rust: { ops_succeeded: 133, ops_attempted: 133 },
+    }),
+    cat12: makeSuite('cat12', 'E1', {
+      pglite: { passed: 24, total: 24, operations: 224, operations_missing: 0 },
+      postgres: { passed: 24, total: 24, operations: 224, operations_missing: 0 },
+      rust: { passed: 24, total: 24, operations: 224, operations_missing: 0 },
+    }),
+    cat7: makeSuite('cat7', 'E1', { pglite: { 'get_page@1000.p50_ms': 1 }, postgres: { 'get_page@1000.p50_ms': 1 }, rust: { 'get_page@1000.p50_ms': 1 } }),
+    'brainbench/cats-1-2': makeSuite('brainbench/cats-1-2', 'E2', {
+      pglite: { r5: 0.92, p5: 0.34, questions: 145 },
+      postgres: { r5: 0.92, p5: 0.34, questions: 145 },
+      rust: { r5: 0.92, p5: 0.34, questions: 145 },
+    }),
+    'brainbench/cat3': makeSuite('brainbench/cat3', 'E2', {
+      pglite: { r5_documented: 1.0, p5_documented: 0.2 },
+      postgres: { r5_documented: 1.0, p5_documented: 0.2 },
+      rust: { r5_documented: 1.0, p5_documented: 0.2 },
+    }),
+    'brainbench/cat4': makeSuite('brainbench/cat4', 'E2', {
+      pglite: { passed: 114, total: 114 },
+      postgres: { passed: 114, total: 114 },
+      rust: { passed: 114, total: 114 },
+    }),
+    'brainbench/type-accuracy': makeSuite('brainbench/type-accuracy', 'E2', {
+      pglite: { type_accuracy: 0.77, strict_f1: 0.26 },
+      postgres: { type_accuracy: 0.77, strict_f1: 0.26 },
+      rust: { type_accuracy: 0.77, strict_f1: 0.26 },
+    }),
+    'brainbench/cat24': makeSuite('brainbench/cat24', 'E2', {
+      pglite: { passed: 7, total: 7 },
+      postgres: { passed: 7, total: 7 },
+      rust: { passed: 7, total: 7 },
+    }),
+    'memory-verb-conformance': makeSuite('memory-verb-conformance', 'E2', {
+      pglite: { passed: 24, total: 24 },
+      postgres: { passed: 24, total: 24 },
+      rust: { passed: 24, total: 24 },
+    }),
+    cat22: makeSuite('cat22', 'E3', {
+      pglite: { leaks: 0, controls_detect_leak: 1 },
+      postgres: { leaks: 0, controls_detect_leak: 1 },
+      rust: { leaks: 0, controls_detect_leak: 1 },
+    }),
+    cat19: makeSuite('cat19', 'E3', {
+      pglite: { brain_score: 85, gates_passed: 5 },
+      postgres: { brain_score: 85, gates_passed: 5 },
+      rust: { brain_score: 85, gates_passed: 5 },
+    }),
+    cat27: makeSuite('cat27', 'E3', {
+      pglite: { ndcg10_points: 52.6, top1_hits: 1, probes_scored: 4, errors: 0 },
+      postgres: { ndcg10_points: 52.6, top1_hits: 1, probes_scored: 4, errors: 0 },
+      rust: { ndcg10_points: 52.6, top1_hits: 1, probes_scored: 4, errors: 0 },
+    }),
+    cat23: makeSuite('cat23', 'E3', {
+      pglite: { redirects_correct: 6, refusals_correct: 3, resolver_errors: 0 },
+      postgres: { redirects_correct: 6, refusals_correct: 3, resolver_errors: 0 },
+      rust: { redirects_correct: 6, refusals_correct: 3, resolver_errors: 0 },
+    }),
+  };
+  const merged = { ...defaults, ...overrides };
+  return readSuites(Object.entries(merged).map(([id, json]) => ({ path: id + '.json', json })));
+}
+
+describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-run, and Wave-1 preservation', () => {
+  test('shared failure where PGLite = Postgres = Rust = 0.00 passes relative parity alone, then FAILS under active absolute floors', () => {
+    const allZero = makeAnswersWithRecall({
+      pglite: { keyword: 0, vector: 0, hybrid: 0 },
+      postgres: { keyword: 0, vector: 0, hybrid: 0 },
+      rust: { keyword: 0, vector: 0, hybrid: 0 },
+    });
+    const suites = passingSuitesMap({
+      'cat13b/top1': makeSuite('cat13b/top1', 'E1', { pglite: { top1: 0 }, postgres: { top1: 0 }, rust: { top1: 0 } }),
+      'brainbench/cats-1-2': makeSuite('brainbench/cats-1-2', 'E2', {
+        pglite: { r5: 0, p5: 0, questions: 145 },
+        postgres: { r5: 0, p5: 0, questions: 145 },
+        rust: { r5: 0, p5: 0, questions: 145 },
+      }),
+      cat27: makeSuite('cat27', 'E3', {
+        pglite: { ndcg10_points: 0, top1_hits: 0, probes_scored: 4, errors: 0 },
+        postgres: { ndcg10_points: 0, top1_hits: 0, probes_scored: 4, errors: 0 },
+        rust: { ndcg10_points: 0, top1_hits: 0, probes_scored: 4, errors: 0 },
+      }),
+    });
+
+    const withoutFloors = evalGates(allZero, suites);
+    expect(withoutFloors.E1.verdict).toBe('PASS');
+    expect(withoutFloors.E2.verdict).toBe('PASS');
+    expect(withoutFloors.E3.verdict).toBe('PASS');
+
+    const floors: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      approved_by: 'test-fixture',
+      rules: [
+        { row: 'lme-s/keyword', metrics: { 'recall_all@5': { min: 0.5 }, n_scored: { minDenominator: 470 } } },
+        { row: 'lme-s/vector', metrics: { recall_all_at_5: { min: 0.5 } } },
+        { row: 'lme-s/hybrid', metrics: { recall_all_at_5: { min: 0.5 } } },
+        { row: 'cat13b/top1', metrics: { top1: { min: 0.5 } } },
+        { row: 'brainbench/cats-1-2', metrics: { r5: { min: 0.5 }, p5: { min: 0.2 }, questions: { minDenominator: 145 } } },
+        { row: 'cat27', metrics: { ndcg10_points: { min: 20 }, top1_hits: { minCount: 1 }, errors: { max: 0 } } },
+      ],
+    };
+    const { gates, breaches } = evaluateAbsoluteFloors(withoutFloors, allZero, floors);
+    expect(gates.E1.verdict).toBe('FAIL');
+    expect(gates.E2.verdict).toBe('FAIL');
+    expect(gates.E3.verdict).toBe('FAIL');
+
+    const lmeKwPg = gates.E1.rows.find(r => r.id === 'lme-s/keyword/vs-pglite')!;
+    expect(lmeKwPg.verdict).toBe('FAIL');
+    expect(lmeKwPg.reason).toContain('shared_floor_failure');
+    expect(breaches.find(b => b.row_id === 'lme-s/keyword/vs-pglite')?.kind).toBe('shared_floor_failure');
+    expect(breaches.find(b => b.row_id === 'cat13b/top1')).toMatchObject({
+      kind: 'shared_floor_failure',
+      engines: ['pglite', 'postgres', 'rust'],
+    });
+    expect(breaches.find(b => b.row_id === 'brainbench/cats-1-2' && b.metric === 'r5')?.kind).toBe('shared_floor_failure');
+    expect(breaches.find(b => b.row_id === 'cat27' && b.metric === 'ndcg10_points')?.kind).toBe('shared_floor_failure');
+  });
+
+  test('single-engine floor breach on PGLite, Postgres, or Rust independently fails its row and enclosing gate', () => {
+    const goodAnswers = makeAnswersWithRecall({
+      pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    });
+    const floors: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      rules: [
+        { row: 'lme-s/keyword', metrics: { recall_all_at_5: { min: 0.7 } } },
+        { row: 'cat13b/top1', metrics: { top1: { min: 0.7 } } },
+      ],
+    };
+
+    const pgliteLow = evalGates(
+      goodAnswers,
+      passingSuitesMap({ 'cat13b/top1': makeSuite('cat13b/top1', 'E1', { pglite: { top1: 0.4 }, postgres: { top1: 0.9 }, rust: { top1: 0.9 } }) }),
+    );
+    expect(pgliteLow.E1.verdict).toBe('PASS');
+    const resPg = evaluateAbsoluteFloors(pgliteLow, goodAnswers, floors);
+    expect(resPg.gates.E1.verdict).toBe('FAIL');
+    expect(resPg.breaches).toHaveLength(1);
+    expect(resPg.breaches[0]).toMatchObject({ row_id: 'cat13b/top1', kind: 'floor_breach', engines: ['pglite'] });
+
+    const pgLowAnswers = makeAnswersWithRecall({
+      pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      postgres: { keyword: 0.4, vector: 0.9, hybrid: 0.9 },
+      rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    });
+    const basePgLow = evalGates(pgLowAnswers, passingSuitesMap());
+    expect(basePgLow.E1.verdict).toBe('PASS');
+    const resPostgres = evaluateAbsoluteFloors(basePgLow, pgLowAnswers, floors);
+    expect(resPostgres.gates.E1.verdict).toBe('FAIL');
+    expect(resPostgres.gates.E1.rows.find(r => r.id === 'lme-s/keyword/vs-pglite')!.verdict).toBe('PASS');
+    expect(resPostgres.gates.E1.rows.find(r => r.id === 'lme-s/keyword/vs-postgres')!.verdict).toBe('FAIL');
+    expect(resPostgres.breaches[0]).toMatchObject({ row_id: 'lme-s/keyword/vs-postgres', kind: 'floor_breach', engines: ['postgres'] });
+
+    const rustLow = evalGates(
+      goodAnswers,
+      passingSuitesMap({ 'cat13b/top1': makeSuite('cat13b/top1', 'E1', { pglite: { top1: 0.9 }, postgres: { top1: 0.9 }, rust: { top1: 0.5 } }) }),
+    );
+    const resRust = evaluateAbsoluteFloors(rustLow, goodAnswers, floors);
+    expect(resRust.gates.E1.verdict).toBe('FAIL');
+    expect(resRust.breaches[0]).toMatchObject({ row_id: 'cat13b/top1', kind: 'floor_breach', engines: ['rust'] });
+  });
+
+  test('blocks 0/0 empty runs via minDenominator, shared missing ops via max: 0, equalsMetric, and missing LME-S engines', () => {
+    const goodAnswers = makeAnswersWithRecall({
+      pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    });
+    const suites = passingSuitesMap({
+      cat10: makeSuite('cat10', 'E1', {
+        pglite: { ops_succeeded: 0, ops_attempted: 0 },
+        postgres: { ops_succeeded: 0, ops_attempted: 0 },
+        rust: { ops_succeeded: 0, ops_attempted: 0 },
+      }),
+      cat12: makeSuite('cat12', 'E1', {
+        pglite: { passed: 24, total: 24, operations: 224, operations_missing: 2 },
+        postgres: { passed: 24, total: 24, operations: 224, operations_missing: 2 },
+        rust: { passed: 24, total: 24, operations: 224, operations_missing: 2 },
+      }),
+      cat22: makeSuite('cat22', 'E3', {
+        pglite: { leaks: 0, controls_detect_leak: 0 },
+        postgres: { leaks: 0, controls_detect_leak: 0 },
+        rust: { leaks: 0, controls_detect_leak: 0 },
+      }),
+    });
+
+    const base = evalGates(goodAnswers, suites);
+    expect(base.E1.verdict).toBe('PASS');
+    expect(base.E3.verdict).toBe('PASS');
+
+    const floors: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      rules: [
+        { row: 'cat10', metrics: { ops_succeeded: { equalsMetric: 'ops_attempted' } }, minDenominator: { metric: 'ops_attempted', min: 133 } },
+        { row: 'cat12', metrics: { passed: { equalsMetric: 'total' }, total: { minDenominator: 24 }, operations_missing: { max: 0 } } },
+        { row: 'cat22', metrics: { leaks: { max: 0 } }, minCount: { metric: 'controls_detect_leak', min: 1 } },
+      ],
+    };
+    const res = evaluateAbsoluteFloors(base, goodAnswers, floors);
+    expect(res.gates.E1.verdict).toBe('FAIL');
+    expect(res.gates.E3.verdict).toBe('FAIL');
+    expect(res.breaches.map(b => [b.row_id, b.metric, b.kind])).toEqual([
+      ['cat10', 'ops_attempted', 'shared_floor_failure'],
+      ['cat12', 'operations_missing', 'shared_floor_failure'],
+      ['cat22', 'controls_detect_leak', 'shared_floor_failure'],
+    ]);
+
+    const strippedAnswers = { ...goodAnswers, engines: undefined };
+    const lmeOnlyFloor: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      rules: [{ row: 'lme-s/keyword', metrics: { recall_all_at_5: { min: 0.5 } } }],
+    };
+    const missingEng = evaluateAbsoluteFloors(evalGates(strippedAnswers, passingSuitesMap()), strippedAnswers, lmeOnlyFloor);
+    expect(missingEng.gates.E1.verdict).toBe('FAIL');
+    expect(missingEng.breaches[0]!.reason).toContain('missing');
+  });
+
+  test('advisory floor on non-gating cat13/ndcg5 reports breach without failing E1; advisory on gating row is refused', () => {
+    const goodAnswers = makeAnswersWithRecall({
+      pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    });
+    const suites = passingSuitesMap({
+      'cat13/ndcg5': makeSuite('cat13/ndcg5', 'E1', { pglite: { ndcg5: 0.2 }, postgres: { ndcg5: 0.2 }, rust: { ndcg5: 0.2 } }),
+    });
+    const advisoryTable: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      rules: [{ row: 'cat13/ndcg5', metrics: { ndcg5: { min: 0.5 } }, advisory: true }],
+    };
+    const res = evaluateAbsoluteFloors(evalGates(goodAnswers, suites), goodAnswers, advisoryTable);
+    expect(res.gates.E1.verdict).toBe('PASS');
+    expect(res.breaches).toHaveLength(1);
+    expect(res.breaches[0]).toMatchObject({ row_id: 'cat13/ndcg5', gating: false, advisory: true, kind: 'shared_floor_failure' });
+
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'cat13b/top1', metrics: { top1: { min: 0.5 } }, advisory: true }],
+      }),
+    ).toThrow(/advisory=true is not permitted on gating row/);
+  });
+
+  test('parseAbsoluteFloorTable fails closed on invalid schema, unknown rows, duplicates, overlaps, and bad bounds', () => {
+    expect(() => parseAbsoluteFloorTable({ schema_version: 'wrong', rules: [] })).toThrow(/schema_version/);
+    expect(() => parseAbsoluteFloorTable({ schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION, rules: [{ row: 'cat99', metrics: { x: { min: 0 } } }] })).toThrow(/unknown E1-E3 row/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [
+          { row: 'cat10', metrics: { ops_attempted: { minDenominator: 1 } } },
+          { row: 'cat10', metrics: { ops_attempted: { minDenominator: 2 } } },
+        ],
+      }),
+    ).toThrow(/duplicate rule/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [
+          { row: 'lme-s/keyword', metrics: { recall_all_at_5: { min: 0.5 } } },
+          { row: 'lme-s/keyword/vs-pglite', metrics: { recall_all_at_5: { min: 0.5 } } },
+        ],
+      }),
+    ).toThrow(/both arm rule/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'cat19', metrics: { brain_score: { min: 90, max: 80 } } }],
+      }),
+    ).toThrow(/min \(90\) exceeds max \(80\)/);
+  });
+
+  test('inactive-by-default preserves published Wave-1 v0.60.777.0 gates byte-for-byte', () => {
+    const published = JSON.parse(
+      readFileSync('eval/results/engine-bench/eval-gates/v0.60.777.0/8e36959c52cf4f327d1a20f634cde2e20b9069ae.json', 'utf8'),
+    );
+    const wave1Answers = JSON.parse(readFileSync('docs/benchmarks/2026-11-27-engine-bench/lme-recall/aggregate.json', 'utf8'));
+    const suiteInputs = published.receipt_links
+      .filter((l: { role: string }) => l.role === 'suite')
+      .map((l: { path: string }) => ({ path: l.path, json: JSON.parse(readFileSync(l.path, 'utf8')) }));
+    const rebuilt = evalGates(wave1Answers, readSuites(suiteInputs));
+    expect(rebuilt).toEqual(published.gates);
+  });
+
+  test('buildEvalGates records absolute_floors inactive by default and CLI --floors activates evaluation', () => {
+    const allZero = makeAnswersWithRecall({
+      pglite: { keyword: 0, vector: 0, hybrid: 0 },
+      postgres: { keyword: 0, vector: 0, hybrid: 0 },
+      rust: { keyword: 0, vector: 0, hybrid: 0 },
+    });
+    const inactive = buildEvalGates([input('answers', { ...allZero, ...identity() })], BASE_OPTS);
+    expect(inactive.absolute_floors).toEqual({ active: false, source: null });
+    expect(inactive.judge_model_check).toEqual({
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      checked_at: BASE_OPTS.generatedAt,
+      reason: 'deterministic E1-E3 retrieval/contract suites; no LLM judge',
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), 'eval-gates-floors-cli-'));
+    const ansPath = join(dir, 'answers.json');
+    const floorsPath = join(dir, 'floors.json');
+    const outPath = join(dir, 'eval-gates.json');
+    writeFileSync(ansPath, JSON.stringify({ ...allZero, ...identity({ counted: false }) }));
+    writeFileSync(
+      floorsPath,
+      JSON.stringify({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        approved_by: 'cli-test',
+        rules: [{ row: 'lme-s/keyword', metrics: { recall_all_at_5: { min: 0.5 } } }],
+      }),
+    );
+
+    expect(main(['--provisional', '--answers', ansPath, '--floors', floorsPath, '--out', outPath])).toBe(0);
+    const written = JSON.parse(readFileSync(outPath, 'utf8'));
+    expect(written.absolute_floors).toMatchObject({
+      active: true,
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      approved_by: 'cli-test',
+      rules_count: 1,
+    });
+    expect(written.absolute_floors.source).toEndWith('/floors.json');
+    expect(written.absolute_floors.breaches).toHaveLength(2);
+    expect(written.gates.E1.verdict).toBe('FAIL');
+
+    expect(() => main(['--provisional', '--answers', ansPath, '--out', outPath, '--floors'])).toThrow(/--floors requires a value/);
+  });
+});
+
+describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on counted receipts', () => {
+  const goodAnswers = makeAnswersWithRecall({
+    pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+  });
+
+  test('fails closed when a counted receipt carries an unexpected judge_model or judge_model_observed on a model_judge=false wave', () => {
+    expect(() =>
+      buildEvalGates([input('answers', { ...goodAnswers, ...identity({ judge_model: 'gpt-6.2-astra' }) })], BASE_OPTS),
+    ).toThrow(/unexpected judge model\(s\) \[gpt-6\.2-astra\]/);
+
+    expect(() =>
+      buildEvalGates([input('answers', { ...goodAnswers, ...identity({ judge_model_observed: 'claude-opus-5-5' }) })], BASE_OPTS),
+    ).toThrow(/unexpected judge model\(s\) \[claude-opus-5-5\]/);
+
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              judge_model_check: {
+                model_judge: false,
+                preregistered_judges: [],
+                observed_judges: [],
+                matched: false,
+                checked_at: '2026-12-07T00:00:00Z',
+              },
+            }),
+          }),
+        ],
+        BASE_OPTS,
+      ),
+    ).toThrow(/judge_model_check\.matched must be true/);
+  });
+
+  test('enforces preregistered judge list when supplied or resolved from manifest, and rejects omission or mismatch', () => {
+    const judgedOpts = { ...BASE_OPTS, preregisteredJudges: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5'] };
+
+    expect(() =>
+      buildEvalGates([input('answers', { ...goodAnswers, ...identity() })], judgedOpts),
+    ).toThrow(/omits judge_model \/ judge_model_check/);
+
+    expect(() =>
+      buildEvalGates([input('answers', { ...goodAnswers, ...identity({ judge_model: 'gpt-6.2-sol' }) })], judgedOpts),
+    ).toThrow(/do not match preregistered judge/);
+
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ judge_model: 'openai:gpt-6.2-astra', judge_model_observed: 'claude-opus-5-5' }) })],
+        judgedOpts,
+      ),
+    ).toThrow(/disagrees with requested judge_model/);
+
+    const cat10Det = makeSuite(
+      'cat10',
+      'E1',
+      {
+        pglite: { ops_succeeded: 133, ops_attempted: 133 },
+        postgres: { ops_succeeded: 133, ops_attempted: 133 },
+        rust: { ops_succeeded: 133, ops_attempted: 133 },
+      },
+      'PASS',
+      {
+        judge_model_check: {
+          model_judge: false,
+          preregistered_judges: [],
+          observed_judges: [],
+          matched: true,
+          checked_at: '2026-12-07T16:00:00.000Z',
+          reason: 'deterministic E1-E3 retrieval/contract suites; no LLM judge',
+        },
+      },
+    );
+    const ok = buildEvalGates(
+      [
+        input('answers', {
+          ...goodAnswers,
+          ...identity({ judge_model: 'openai:gpt-6.2-astra', judge_model_observed: 'gpt-6.2-astra-2026-08-15' }),
+        }),
+        input('suite', cat10Det, 'cat10.json'),
+      ],
+      judgedOpts,
+    );
+    expect(ok.judge_model_check).toEqual({
+      model_judge: true,
+      preregistered_judges: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5'],
+      observed_judges: ['gpt-6.2-astra-2026-08-15'],
+      matched: true,
+      checked_at: BASE_OPTS.generatedAt,
+    });
+  });
+
+  test('automatically discovers preregistered judges from receipt preregistration_attestation against manifest', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eval-gates-manifest-'));
+    mkdirSync(join(dir, 'docs/benchmarks'), { recursive: true });
+    writeFileSync(
+      join(dir, 'docs/benchmarks/preregistrations.json'),
+      JSON.stringify({
+        schema_version: 1,
+        experiments: [
+          {
+            id: 'judged-wave',
+            preregistration: 'docs/benchmarks/judged-wave-prereg.md',
+            results: ['docs/benchmarks/judged-wave/**'],
+            judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+            models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+          },
+        ],
+      }),
+    );
+
+    const attested = {
+      preregistration: 'docs/benchmarks/judged-wave-prereg.md',
+      preregistration_commit: 'a'.repeat(40),
+      runner_commit: 'b'.repeat(40),
+      worktree_clean_for_preregistration: true,
+      on_origin: true,
+      attested_at: '2026-12-07T00:00:00.000Z',
+    };
+
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ preregistration_attestation: attested }) })],
+        { ...BASE_OPTS, repoRoot: dir },
+      ),
+    ).toThrow(/omits judge_model \/ judge_model_check/);
+
+    const passing = buildEvalGates(
+      [
+        input('answers', {
+          ...goodAnswers,
+          ...identity({
+            preregistration_attestation: attested,
+            judge_model: 'gpt-6.2-astra',
+            judge_model_observed: 'gpt-6.2-astra-2026-08-15',
+          }),
+        }),
+      ],
+      { ...BASE_OPTS, repoRoot: dir },
+    );
+    expect(passing.judge_model_check.model_judge).toBe(true);
+    expect(passing.judge_model_check.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
+  });
+
+  test('aggregateLmeRows records deterministic judge_model_check on counted shards and refuses unexpected LLM judge shard', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lme-judge-check-'));
+    const build = {
+      version: '0.61.0',
+      overlay: { commit: 'c0ffee', ref: 'v0.61.0.0', checkout_dirty: false },
+      rust_addon: { sha256: 'addon-sha', target: 'linux-x64-glibc' },
+    };
+    const dataset = { sha256: 'lme-s', matches_published_sha256: true };
+    const att = {
+      preregistration: 'docs/benchmarks/2026-11-17-engine-bench-preregistration.md',
+      preregistration_commit: 'a'.repeat(40),
+      runner_commit: 'b'.repeat(40),
+      worktree_clean_for_preregistration: true,
+      on_origin: true,
+      attested_at: '2026-12-07T00:00:00.000Z',
+    };
+    const row = { ...qRow('pglite', 'q000', 1, 'keyword'), run_config_hash: 'h1' };
+
+    const cleanShard = join(dir, 'clean.ndjson');
+    writeFileSync(
+      cleanShard,
+      [
+        JSON.stringify({
+          preregistration_attestation: att,
+          judge_model_check: {
+            model_judge: false,
+            preregistered_judges: [],
+            observed_judges: [],
+            matched: true,
+            checked_at: '2026-12-07T00:00:00.000Z',
+            reason: 'deterministic E1-E3 retrieval/contract suites; no LLM judge',
+          },
+          gbrain: build,
+          dataset,
+        }),
+        JSON.stringify(row),
+      ].join('\n') + '\n',
+    );
+    const agg = aggregateLmeRows([cleanShard]);
+    expect(agg.counted).toBe(true);
+    expect(agg.judge_model_check).toMatchObject({
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+    });
+
+    const badShard = join(dir, 'bad.ndjson');
+    writeFileSync(
+      badShard,
+      [
+        JSON.stringify({
+          preregistration_attestation: att,
+          judge_model_check: {
+            model_judge: true,
+            preregistered_judges: ['gpt-6.2-astra'],
+            observed_judges: ['gpt-6.2-astra'],
+            matched: true,
+            checked_at: '2026-12-07T00:00:00.000Z',
+          },
+          gbrain: build,
+          dataset,
+        }),
+        JSON.stringify(row),
+      ].join('\n') + '\n',
+    );
+    expect(() => aggregateLmeRows([badShard])).toThrow(/unexpected LLM judge_model_check/);
+  });
+});

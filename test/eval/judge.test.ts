@@ -37,6 +37,7 @@ import type { AgentRunResult } from '../../eval/runner/adapters/claude-sonnet-wi
 // ─── Stub client ──────────────────────────────────────────────────────
 
 type StubResponse = {
+  model?: string;
   content: Array<
     | { type: 'text'; text: string }
     | { type: 'tool_use'; name: string; input: unknown; id: string }
@@ -813,5 +814,123 @@ describe('parseCriterionScores — numeric validity (shared with the Cat 29 pair
   test('still clamps finite out-of-range scores to 0-5', () => {
     expect(parseCriterionScores(entry(7), SAMPLE_RUBRIC).scores!.map(s => s.score)).toEqual([5, 5, 5]);
     expect(parseCriterionScores(entry(-2), SAMPLE_RUBRIC).scores!.map(s => s.score)).toEqual([0, 0, 0]);
+  });
+});
+
+describe('scoreAnswer — judge_model_observed and fail-closed preregistered judge verification', () => {
+  const validScores: Array<[string, number, string]> = [
+    ['names_entity', 5, 'Named Amara'],
+    ['cites_source', 5, 'Cited slug'],
+    ['no_hallucination', 5, 'Grounded'],
+  ];
+
+  test('captures provider-returned response.model as judge_model_observed (and null when omitted)', async () => {
+    const withModel = await scoreAnswer(makeEvidence(), {
+      model: 'openai:gpt-6.2-astra',
+      client: makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'gpt-6.2-astra-2026-08-01' }]),
+    });
+    expect(withModel.judge_model).toBe('openai:gpt-6.2-astra');
+    expect(withModel.judge_model_observed).toBe('gpt-6.2-astra-2026-08-01');
+
+    const withoutModel = await scoreAnswer(makeEvidence(), {
+      model: 'gpt-6.2-astra',
+      client: makeStubClient([scoreBlock(validScores, 'pass', 'Good')]),
+    });
+    expect(withoutModel.judge_model_observed).toBeNull();
+  });
+
+  test('preserves judge_model_observed on fallback judge_failed results', async () => {
+    const failed = await scoreAnswer(makeEvidence(), {
+      model: 'claude-opus-5-5',
+      expectedJudgeModel: 'anthropic:claude-opus-5-5',
+      client: makeStubClient([
+        { ...malformedBlock(), model: 'claude-opus-5-5-20260901' },
+        { ...malformedBlock(), model: 'claude-opus-5-5-20260901' },
+      ]),
+    });
+    expect(failed.verdict).toBe('judge_failed');
+    expect(failed.judge_model_observed).toBe('claude-opus-5-5-20260901');
+  });
+
+  test('fails closed BEFORE calling API when requested model disagrees with expectedJudgeModel or preregisteredJudges', async () => {
+    const captured: unknown[] = [];
+    const client = makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'gpt-6.2-sol' }], captured);
+
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'gpt-6.2-sol',
+        expectedJudgeModel: 'openai:gpt-6.2-astra',
+        client,
+      }),
+    ).rejects.toThrow(/refusing to call API/);
+    expect(captured).toHaveLength(0);
+
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'claude-sonnet-5-5',
+        preregisteredJudges: ['claude-opus-5-5', 'gpt-6.2-astra'],
+        client,
+      }),
+    ).rejects.toThrow(/refusing to call API/);
+    expect(captured).toHaveLength(0);
+
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'gpt-6.2-astra',
+        preregisteredJudges: [],
+        client,
+      }),
+    ).rejects.toThrow(/preregisteredJudges is empty/);
+    expect(captured).toHaveLength(0);
+  });
+
+  test('fails closed AFTER API call when response.model mismatches, is missing, or swaps on retry', async () => {
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'openai:gpt-6.2-astra',
+        expectedJudgeModel: 'gpt-6.2-astra',
+        client: makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'gpt-6.2-sol' }]),
+      }),
+    ).rejects.toThrow(/does not match preregistered judge/);
+
+    // Provider omits response.model under fail-closed verification.
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'openai:gpt-6.2-astra',
+        preregisteredJudges: ['openai:gpt-6.2-astra'],
+        client: makeStubClient([scoreBlock(validScores, 'pass', 'Good')]),
+      }),
+    ).rejects.toThrow(/omitted model ID/);
+
+    // Provider swaps to a different preregistered judge than the one requested.
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'openai:gpt-6.2-astra',
+        preregisteredJudges: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5'],
+        client: makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'claude-opus-5-5' }]),
+      }),
+    ).rejects.toThrow(/disagrees with requested judge model/);
+
+    // Attempt 2 switches models on retry.
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'openai:gpt-6.2-astra',
+        expectedJudgeModel: 'gpt-6.2-astra',
+        client: makeStubClient([
+          { ...malformedBlock(), model: 'gpt-6.2-astra-2026-08-01' },
+          { ...scoreBlock(validScores, 'pass', 'Good'), model: 'gpt-6-astra' },
+        ]),
+      }),
+    ).rejects.toThrow(/does not match preregistered judge/);
+
+    // Snapshot rejected when allowSnapshotSuffix=false.
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'claude-opus-5-5',
+        expectedJudgeModel: 'claude-opus-5-5',
+        allowSnapshotSuffix: false,
+        client: makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'claude-opus-5-5-20260901' }]),
+      }),
+    ).rejects.toThrow(/does not match preregistered judge/);
   });
 });

@@ -40,6 +40,7 @@ import { randomBytes } from 'crypto';
 import { fitAnthropicRequest, temperatureSent, toolChoiceSent, withThinkingRoom } from './anthropic-request.ts';
 import { getDefaultLlmBudget, type LlmBudget } from './llm-budget.ts';
 import { isOpenAIModel, judgeClientFor } from './openai-judge-shim.ts';
+import { matchesPreregisteredJudges } from './prereg.ts';
 
 // ─── Public types ────────────────────────────────────────────────────
 
@@ -113,8 +114,10 @@ export interface JudgeResult {
   fallback_used: boolean;
   /** 1 = clean first-try parse; 2 = corrective retry was needed (shared-infra-11). */
   attempts: 1 | 2;
-  /** Judge provenance for receipts: model + system prompt version actually used. */
+  /** Judge provenance for receipts: requested judge model ID. */
   judge_model: string;
+  /** Provider-returned model ID from the API response (response.model), or null when the provider/stub omitted it. */
+  judge_model_observed: string | null;
   /** Temperature sent on every attempt; null when the model rejects it and samples at the provider default. */
   temperature_sent: number | null;
   /** `tool`: forced `score_answer`; `auto`: an instruction to call it instead (Claude 5 family). */
@@ -129,6 +132,21 @@ export interface JudgeConfig {
   client?: Anthropic;
   /** Model ID. Default: DEFAULT_JUDGE_MODEL (gpt-6.2-astra, so no Claude judge grades the default Claude answers). */
   model?: string;
+  /**
+   * Optional fail-closed preregistered judge model ID: refuses BEFORE calling the API if requested `model` does not
+   * match, and refuses AFTER the API call if provider-returned `response.model` is missing or disagrees.
+   */
+  expectedJudgeModel?: string;
+  /**
+   * Optional fail-closed preregistered judge model allowlist: refuses BEFORE calling the API if requested `model` is
+   * not allowed (or the list is empty), and refuses AFTER the API call if `response.model` is missing or disagrees.
+   */
+  preregisteredJudges?: readonly string[];
+  /**
+   * Allow provider-returned dated snapshot suffixes (e.g. claude-opus-5-5-20260901) to satisfy an un-dated
+   * expectedJudgeModel / preregisteredJudges entry. Default: true.
+   */
+  allowSnapshotSuffix?: boolean;
   /** Max tokens for judge output. Default 800. */
   maxTokens?: number;
   /** System prompt version for reproducibility, recorded in the scorecard config. */
@@ -517,11 +535,71 @@ async function callJudgeOnce(
 
 // ─── Public entry point ──────────────────────────────────────────────
 
+function observedModelOf(response: Anthropic.Messages.Message): string | null {
+  const m = (response as { model?: unknown }).model;
+  return typeof m === 'string' && m.trim() !== '' ? m.trim() : null;
+}
+
+function resolveAllowedJudges(config: JudgeConfig, allowSnapshotSuffix: boolean): string[] | null {
+  const hasExpected = config.expectedJudgeModel !== undefined;
+  const hasPrereg = config.preregisteredJudges !== undefined;
+  if (!hasExpected && !hasPrereg) return null;
+
+  let preregList: string[] | null = null;
+  if (hasPrereg) {
+    if (config.preregisteredJudges!.length === 0) {
+      throw new Error('judge preregisteredJudges is empty; no LLM judge model is permitted');
+    }
+    preregList = config.preregisteredJudges!.map(m => {
+      if (typeof m !== 'string' || m.trim() === '') {
+        throw new Error('judge preregisteredJudges entries must be non-empty model IDs');
+      }
+      return m.trim();
+    });
+  }
+
+  if (hasExpected) {
+    const expected = typeof config.expectedJudgeModel === 'string' ? config.expectedJudgeModel.trim() : '';
+    if (!expected) {
+      throw new Error('judge expectedJudgeModel must be a non-empty model ID');
+    }
+    if (preregList !== null && !matchesPreregisteredJudges(preregList, expected, { allowSnapshotSuffix }).matched) {
+      throw new Error(`judge expectedJudgeModel "${expected}" is not in preregisteredJudges [${preregList.join(', ')}]`);
+    }
+    return [expected];
+  }
+
+  return preregList;
+}
+
+function assertObservedJudgeMatches(
+  allowedJudges: readonly string[],
+  observed: string | null,
+  requested: string,
+  allowSnapshotSuffix: boolean,
+): void {
+  if (observed === null) {
+    throw new Error(`judge API response omitted model ID; cannot verify against preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`);
+  }
+  if (!matchesPreregisteredJudges(allowedJudges, observed, { allowSnapshotSuffix }).matched) {
+    throw new Error(`judge API response returned model "${observed}", which does not match preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`);
+  }
+  if (!matchesPreregisteredJudges([requested], observed, { allowSnapshotSuffix }).matched) {
+    throw new Error(`judge API response returned model "${observed}", which disagrees with requested judge model "${requested}"`);
+  }
+}
+
 export async function scoreAnswer(
   evidence: JudgeEvidence,
   config: JudgeConfig = {},
 ): Promise<JudgeResult> {
   const model = config.model ?? DEFAULT_JUDGE_MODEL;
+  const allowSnapshotSuffix = config.allowSnapshotSuffix ?? true;
+  const allowedJudges = resolveAllowedJudges(config, allowSnapshotSuffix);
+  if (allowedJudges !== null && !matchesPreregisteredJudges(allowedJudges, model, { allowSnapshotSuffix }).matched) {
+    throw new Error(`requested judge model "${model}" does not match preregistered judge(s) [${allowedJudges.join(', ')}]; refusing to call API`);
+  }
+
   const client = config.client ?? judgeClientFor(model, getDefaultClient);
   const price = judgePrice(model);
   const sent = { temperature_sent: temperatureSent(model, JUDGE_TEMPERATURE), tool_choice_sent: toolChoiceSent(model) };
@@ -542,10 +620,15 @@ export async function scoreAnswer(
   const attempt1 = await budget.withLlmSlot(
     () => callJudgeOnce(client, model, price, maxTokens, systemPrompt, userContent, evidence.rubric),
   );
+  const observed1 = observedModelOf(attempt1.response);
+  if (allowedJudges !== null) {
+    assertObservedJudgeMatches(allowedJudges, observed1, model, allowSnapshotSuffix);
+  }
   inputTokensTotal += attempt1.response.usage.input_tokens;
   outputTokensTotal += attempt1.response.usage.output_tokens;
   costTotal += attempt1.cost_usd;
   let parsed = attempt1.parsed.input;
+  let observedModel: string | null = observed1;
 
   // Attempt 2 on malformed — carries corrective feedback naming the defect
   if (parsed === null) {
@@ -555,6 +638,11 @@ export async function scoreAnswer(
         attempt1.parsed.defect ?? 'invalid structured output',
       ),
     );
+    const observed2 = observedModelOf(attempt2.response);
+    if (allowedJudges !== null) {
+      assertObservedJudgeMatches(allowedJudges, observed2, model, allowSnapshotSuffix);
+    }
+    if (observed2 !== null) observedModel = observed2;
     inputTokensTotal += attempt2.response.usage.input_tokens;
     outputTokensTotal += attempt2.response.usage.output_tokens;
     costTotal += attempt2.cost_usd;
@@ -581,6 +669,7 @@ export async function scoreAnswer(
       fallback_used: true,
       attempts: 2,
       judge_model: model,
+      judge_model_observed: observedModel,
       ...sent,
       system_prompt_version: config.systemPromptVersion,
       judge_prompt_version: JUDGE_PROMPT_VERSION,
@@ -606,6 +695,7 @@ export async function scoreAnswer(
     fallback_used: false,
     attempts: attempt1.parsed.input !== null ? 1 : 2,
     judge_model: model,
+    judge_model_observed: observedModel,
     ...sent,
     system_prompt_version: config.systemPromptVersion,
     judge_prompt_version: JUDGE_PROMPT_VERSION,

@@ -25,7 +25,9 @@
  *
  *   bun eval/runner/engine-bench/eval-gates.ts [--out <eval-gates.json>] [--provisional]
  *     [--answers <lme-recall receipt or aggregate>] [--speed <speed receipt>] [--correctness <receipt>]
- *     [--surface-parity <receipt>] [--suite <gate-suite file>]... [--receipt <other receipt>]... [--engine-format-version <n>]
+ *     [--surface-parity <receipt>] [--suite <gate-suite file>]... [--receipt <other receipt>]...
+ *     [--floors <absolute-floors.json>] [--prereg <preregistration.md>] [--preregistered-judge <model>]...
+ *     [--engine-format-version <n>]
  */
 
 import { createHash } from 'node:crypto';
@@ -33,8 +35,45 @@ import { existsSync, linkSync, mkdirSync, readFileSync, unlinkSync } from 'node:
 import { dirname, relative, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EVAL_ENGINES, engineModesProblem, requireEngineModes, type EngineMode } from '../eval-engine.ts';
+import {
+  matchJudgeModelId,
+  matchesPreregisteredJudges,
+  resolvePreregisteredJudges,
+  type JudgeModelCheck,
+} from '../prereg.ts';
 import { writeScrubbedJson } from '../receipt.ts';
+import {
+  activeAbsoluteFloorsReport,
+  evaluateAbsoluteFloors,
+  inactiveAbsoluteFloorsReport,
+  parseAbsoluteFloorTable,
+  validateAbsoluteFloorTable,
+  type AbsoluteFloorTable,
+  type AbsoluteFloorsReport,
+  type FloorAnswersInput,
+} from './absolute-floors.ts';
+import { ENGINE_BENCH_NO_JUDGE_REASON } from './counted.ts';
 import { PAIRED_OPS } from './perf.ts';
+
+export {
+  ABSOLUTE_FLOORS_SCHEMA_VERSION,
+  FLOOR_ENGINES,
+  activeAbsoluteFloorsReport,
+  evaluateAbsoluteFloors,
+  inactiveAbsoluteFloorsReport,
+  parseAbsoluteFloorTable,
+  validateAbsoluteFloorTable,
+  type AbsoluteFloorBreach,
+  type AbsoluteFloorRule,
+  type AbsoluteFloorTable,
+  type AbsoluteFloorsReport,
+  type AnswersEngineRecall,
+  type AnswersEngineSummary,
+  type FloorAnswersInput,
+  type FloorBreachKind,
+  type FloorEngine,
+  type MetricFloorConstraint,
+} from './absolute-floors.ts';
 
 export const EVAL_GATES_SCHEMA_VERSION = 'engine-bench.eval-gates/1';
 export const DESIGN_SOURCE = 'docs/designs/RUST_ENGINE.md at garrytan/gbrain 09b9ac5c, "Eval gates" and "Swap readiness"';
@@ -181,14 +220,23 @@ function gate(threshold: string, rows: GateRow[], measured: unknown): Gate {
   return { verdict, threshold, measured, rows, losses };
 }
 
-export function evalGates(answers: { comparisons?: Comparison[] } | null, suites: Map<string, SuiteFile> = new Map()): Record<'E1' | 'E2' | 'E3', Gate> {
+export interface AnswersInput extends FloorAnswersInput {
+  comparisons?: Comparison[];
+}
+
+export function evalGates(
+  answers: AnswersInput | null,
+  suites: Map<string, SuiteFile> = new Map(),
+  options: { floors?: AbsoluteFloorTable | null } = {},
+): Record<'E1' | 'E2' | 'E3', Gate> {
   const lme = answersRows(answers);
   const rows = (g: keyof typeof SUITES) => SUITES[g].flatMap(d => suiteRows(d, suites.get(d.id)));
-  return {
+  const base: Record<'E1' | 'E2' | 'E3', Gate> = {
     E1: gate(THRESHOLDS.E1, [...lme, ...rows('E1')], lme.filter(r => r.measured).map(r => ({ id: r.id, ...r.measured }))),
     E2: gate(THRESHOLDS.E2, rows('E2'), null),
     E3: gate(THRESHOLDS.E3, rows('E3'), null),
   };
+  return options.floors ? evaluateAbsoluteFloors(base, answers, options.floors).gates : base;
 }
 
 type Ratio = { ratio: number; ci95: [number, number] | null };
@@ -241,7 +289,289 @@ export function peelReleaseTag(tag: string): string | null {
   return (lines.find(([, ref]) => ref === `refs/tags/${tag}^{}`) ?? lines.find(([, ref]) => ref === `refs/tags/${tag}`))?.[0] ?? null;
 }
 
-export function buildEvalGates(inputs: EvalGatesInput[], o: { provisional: boolean; evalsCommit: string; engineFormatVersion: string | null; generatedAt: string; ops: readonly string[]; peelTag?: (tag: string) => string | null }) {
+export interface BuildEvalGatesOptions {
+  provisional: boolean;
+  evalsCommit: string;
+  engineFormatVersion: string | null;
+  generatedAt: string;
+  ops: readonly string[];
+  peelTag?: (tag: string) => string | null;
+  /** Optional explicit E1-E3 absolute score floor table (defaults to null / inactive). */
+  floors?: AbsoluteFloorTable | null;
+  /** Source path or label for the active floor table. */
+  floorsSource?: string | null;
+  /** Optional wave-level preregistered judge model IDs (omit or pass [] when no LLM judge is preregistered). */
+  preregisteredJudges?: readonly string[];
+  /** Optional preregistration file path to resolve preregistered judge model IDs from the manifest. */
+  preregPath?: string | null;
+  /** Optional repository root override for resolving preregPath against docs/benchmarks/preregistrations.json. */
+  repoRoot?: string;
+  /** Allow provider-returned dated snapshot suffixes when verifying observed judge IDs. Default: true. */
+  allowJudgeSnapshotSuffix?: boolean;
+}
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function dedupe(xs: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const x of xs) {
+    if (!seen.has(x)) {
+      seen.add(x);
+      out.push(x);
+    }
+  }
+  return out;
+}
+
+function readJudgeField(path: string, field: string, value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) throw new Error(`${path}: ${field} must not be empty; failing closed`);
+    return trimmed;
+  }
+  if (isPlainRecord(value) && typeof value.model_id === 'string') {
+    const trimmed = value.model_id.trim();
+    if (!trimmed) throw new Error(`${path}: ${field}.model_id must not be empty; failing closed`);
+    return trimmed;
+  }
+  throw new Error(`${path}: ${field} has unsupported shape; failing closed`);
+}
+
+function validateReceiptJudgeCheck(path: string, raw: unknown, allowSnapshotSuffix: boolean): JudgeModelCheck {
+  if (!isPlainRecord(raw)) throw new Error(`${path}: judge_model_check must be an object; failing closed`);
+  if (typeof raw.model_judge !== 'boolean') throw new Error(`${path}: judge_model_check.model_judge must be a boolean; failing closed`);
+  if (raw.matched !== true) throw new Error(`${path}: judge_model_check.matched must be true (got ${JSON.stringify(raw.matched)}); failing closed`);
+  if (!Array.isArray(raw.preregistered_judges) || !raw.preregistered_judges.every(x => typeof x === 'string' && x.trim() !== '')) {
+    throw new Error(`${path}: judge_model_check.preregistered_judges must be an array of non-empty strings; failing closed`);
+  }
+  if (!Array.isArray(raw.observed_judges) || !raw.observed_judges.every(x => typeof x === 'string' && x.trim() !== '')) {
+    throw new Error(`${path}: judge_model_check.observed_judges must be an array of non-empty strings; failing closed`);
+  }
+  const prereg = dedupe((raw.preregistered_judges as string[]).map(s => s.trim()));
+  const observed = dedupe((raw.observed_judges as string[]).map(s => s.trim()));
+  if (!raw.model_judge && observed.length > 0) {
+    throw new Error(`${path}: judge_model_check sets model_judge=false but lists observed_judges [${observed.join(', ')}]; failing closed`);
+  }
+  if (raw.model_judge) {
+    if (prereg.length === 0) throw new Error(`${path}: judge_model_check sets model_judge=true with empty preregistered_judges; failing closed`);
+    if (observed.length === 0) throw new Error(`${path}: judge_model_check sets model_judge=true with empty observed_judges; failing closed`);
+    const bad = observed.filter(obs => !matchesPreregisteredJudges(prereg, obs, { allowSnapshotSuffix }).matched);
+    if (bad.length > 0) {
+      throw new Error(`${path}: judge_model_check observed_judges [${bad.join(', ')}] do not match its preregistered_judges [${prereg.join(', ')}]; failing closed`);
+    }
+  }
+  return {
+    model_judge: raw.model_judge,
+    preregistered_judges: prereg,
+    observed_judges: observed,
+    matched: true,
+    checked_at: typeof raw.checked_at === 'string' ? raw.checked_at : '',
+    ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+  };
+}
+
+function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOptions): JudgeModelCheck {
+  const allowSnapshotSuffix = o.allowJudgeSnapshotSuffix ?? true;
+  const cwd = o.repoRoot ?? REPO_ROOT;
+
+  let waveModelJudge = false;
+  let wavePrereg: string[] = [];
+  let waveReason: string | undefined = ENGINE_BENCH_NO_JUDGE_REASON;
+
+  if (o.preregisteredJudges !== undefined) {
+    const cleaned = o.preregisteredJudges.map(m => {
+      if (typeof m !== 'string' || m.trim() === '') throw new Error('preregisteredJudges entries must be non-empty model IDs');
+      return m.trim();
+    });
+    wavePrereg = dedupe(cleaned);
+    waveModelJudge = wavePrereg.length > 0;
+    waveReason = waveModelJudge ? undefined : ENGINE_BENCH_NO_JUDGE_REASON;
+    if (o.preregPath) {
+      const fromManifest = resolvePreregisteredJudges(o.preregPath, { cwd });
+      if (fromManifest.declared) {
+        if (fromManifest.model_judge !== waveModelJudge) {
+          throw new Error(`preregisteredJudges disagrees with ${o.preregPath} (manifest model_judge=${fromManifest.model_judge}); failing closed`);
+        }
+        const onlyArg = wavePrereg.filter(m => !fromManifest.preregistered_judges.some(j => matchJudgeModelId(j, m) === 'exact'));
+        const onlyManifest = fromManifest.preregistered_judges.filter(j => !wavePrereg.some(m => matchJudgeModelId(j, m) === 'exact'));
+        if (onlyArg.length > 0 || onlyManifest.length > 0) {
+          throw new Error(`preregisteredJudges [${wavePrereg.join(', ')}] disagrees with ${o.preregPath} [${fromManifest.preregistered_judges.join(', ')}]; failing closed`);
+        }
+      }
+    }
+  } else if (o.preregPath) {
+    const resolved = resolvePreregisteredJudges(o.preregPath, { cwd });
+    waveModelJudge = resolved.model_judge;
+    wavePrereg = resolved.preregistered_judges;
+    waveReason = resolved.model_judge ? undefined : (resolved.reason ?? ENGINE_BENCH_NO_JUDGE_REASON);
+  } else {
+    const attestedPaths = dedupe(
+      inputs
+        .filter(i => i.role !== 'receipt' && isPlainRecord(i.json))
+        .flatMap(i => {
+          const att = (i.json as Record<string, unknown>).preregistration_attestation;
+          const items = Array.isArray(att) ? att : att ? [att] : [];
+          return items
+            .filter(isPlainRecord)
+            .map(a => a.preregistration)
+            .filter((p): p is string => typeof p === 'string' && p.trim() !== '')
+            .map(p => p.trim());
+        }),
+    );
+    const declaredResolutions = attestedPaths
+      .map(p => ({ path: p, resolved: resolvePreregisteredJudges(p, { cwd }) }))
+      .filter(x => x.resolved.declared);
+    if (declaredResolutions.length > 0) {
+      const first = declaredResolutions[0]!.resolved;
+      for (const other of declaredResolutions.slice(1)) {
+        const r = other.resolved;
+        const sameJudges =
+          r.model_judge === first.model_judge &&
+          r.preregistered_judges.length === first.preregistered_judges.length &&
+          r.preregistered_judges.every(j => first.preregistered_judges.some(f => matchJudgeModelId(f, j) === 'exact'));
+        if (!sameJudges) {
+          throw new Error(
+            `counted receipts attest preregistrations that disagree on judge models (${declaredResolutions[0]!.path} vs ${other.path}); failing closed`,
+          );
+        }
+      }
+      waveModelJudge = first.model_judge;
+      wavePrereg = first.preregistered_judges;
+      waveReason = first.model_judge ? undefined : (first.reason ?? ENGINE_BENCH_NO_JUDGE_REASON);
+    }
+  }
+
+  const allObserved: string[] = [];
+  const inspected = inputs.filter(i => i.role !== 'receipt');
+
+  for (const input of inspected) {
+    const json = input.json;
+    if (!isPlainRecord(json)) continue;
+    const isCounted = !o.provisional || json.counted === true;
+
+    const topRequested = readJudgeField(input.path, 'judge_model', json.judge_model);
+    const topObserved = readJudgeField(input.path, 'judge_model_observed', json.judge_model_observed);
+    const cfg = isPlainRecord(json.resolved_config) ? json.resolved_config : null;
+    const cfgRequested = cfg ? readJudgeField(input.path, 'resolved_config.judge_model', cfg.judge_model) : null;
+    const cfgObserved = cfg ? readJudgeField(input.path, 'resolved_config.judge_model_observed', cfg.judge_model_observed) : null;
+
+    const resolvedMapModels: string[] = [];
+    if (json.judge_models_resolved !== undefined && json.judge_models_resolved !== null) {
+      if (Array.isArray(json.judge_models_resolved)) {
+        for (const m of json.judge_models_resolved) {
+          const val = readJudgeField(input.path, 'judge_models_resolved[]', m);
+          if (val) resolvedMapModels.push(val);
+        }
+      } else if (isPlainRecord(json.judge_models_resolved)) {
+        for (const key of Object.keys(json.judge_models_resolved)) {
+          if (key.trim() === '') throw new Error(`${input.path}: judge_models_resolved contains empty model key; failing closed`);
+          resolvedMapModels.push(key.trim());
+        }
+      } else {
+        throw new Error(`${input.path}: judge_models_resolved has unsupported shape; failing closed`);
+      }
+    }
+
+    const rowPairs: Array<{ requested: string | null; observed: string | null }> = [];
+    if (Array.isArray(json.rows)) {
+      for (const r of json.rows) {
+        if (!isPlainRecord(r)) continue;
+        const rReq = readJudgeField(input.path, 'rows[].judge_model', r.judge_model);
+        const rObs = readJudgeField(input.path, 'rows[].judge_model_observed', r.judge_model_observed);
+        if (rReq || rObs) rowPairs.push({ requested: rReq, observed: rObs });
+      }
+    }
+
+    // If both requested and provider-observed model IDs appear on the same receipt or row, they must agree.
+    const pairsToCrossCheck: Array<{ requested: string | null; observed: string | null; label: string }> = [
+      { requested: topRequested, observed: topObserved, label: 'top-level' },
+      { requested: cfgRequested, observed: cfgObserved, label: 'resolved_config' },
+      ...rowPairs.map((p, idx) => ({ ...p, label: `rows[${idx}]` })),
+    ];
+    for (const pair of pairsToCrossCheck) {
+      if (pair.requested && pair.observed && !matchesPreregisteredJudges([pair.requested], pair.observed, { allowSnapshotSuffix }).matched) {
+        throw new Error(
+          `${input.path} (${pair.label}): judge_model_observed "${pair.observed}" disagrees with requested judge_model "${pair.requested}"; failing closed`,
+        );
+      }
+    }
+
+    const receiptCheck = json.judge_model_check !== undefined && json.judge_model_check !== null
+      ? validateReceiptJudgeCheck(input.path, json.judge_model_check, allowSnapshotSuffix)
+      : null;
+
+    const directRequested = [topRequested, cfgRequested, ...rowPairs.map(p => p.requested)].filter((v): v is string => v !== null);
+    const directObserved = [topObserved, cfgObserved, ...resolvedMapModels, ...rowPairs.map(p => p.observed)].filter((v): v is string => v !== null);
+    const checkObserved = receiptCheck?.observed_judges ?? [];
+
+    const allMentioned = dedupe([...directRequested, ...directObserved, ...checkObserved]);
+    const preferredObserved = dedupe([
+      ...directObserved,
+      ...checkObserved,
+      ...(directObserved.length === 0 && checkObserved.length === 0 ? directRequested : []),
+    ]);
+
+    if (!waveModelJudge) {
+      if (receiptCheck?.model_judge === true) {
+        throw new Error(
+          `${input.path}: receipt records model_judge=true ([${receiptCheck.observed_judges.join(', ')}]), but this wave is configured with model_judge=false (no preregistered LLM judge); failing closed`,
+        );
+      }
+      if (allMentioned.length > 0) {
+        throw new Error(
+          `${input.path}: carries unexpected judge model(s) [${allMentioned.join(', ')}] on a wave with model_judge=false; failing closed`,
+        );
+      }
+      continue;
+    }
+
+    // Wave declares preregistered LLM judge(s).
+    if (receiptCheck && receiptCheck.model_judge === false && allMentioned.length === 0 && json.uses_llm_judge !== true) {
+      // Explicitly attested deterministic receipt in a mixed wave.
+      continue;
+    }
+
+    if (receiptCheck && receiptCheck.preregistered_judges.length > 0) {
+      const badPrereg = receiptCheck.preregistered_judges.filter(
+        j => !wavePrereg.some(w => matchJudgeModelId(w, j) === 'exact'),
+      );
+      if (badPrereg.length > 0) {
+        throw new Error(
+          `${input.path}: receipt judge_model_check preregistered_judges [${badPrereg.join(', ')}] disagrees with wave preregistered judges [${wavePrereg.join(', ')}]; failing closed`,
+        );
+      }
+    }
+
+    if (isCounted && allMentioned.length === 0) {
+      throw new Error(
+        `${input.path}: counted receipt omits judge_model / judge_model_check, but wave preregistered judge(s) [${wavePrereg.join(', ')}] are required; failing closed`,
+      );
+    }
+
+    const mismatched = allMentioned.filter(m => !matchesPreregisteredJudges(wavePrereg, m, { allowSnapshotSuffix }).matched);
+    if (mismatched.length > 0) {
+      throw new Error(
+        `${input.path}: judge model(s) [${mismatched.join(', ')}] do not match preregistered judge(s) [${wavePrereg.join(', ')}]; failing closed`,
+      );
+    }
+
+    allObserved.push(...preferredObserved);
+  }
+
+  return {
+    model_judge: waveModelJudge,
+    preregistered_judges: wavePrereg,
+    observed_judges: dedupe(allObserved),
+    matched: true,
+    checked_at: o.generatedAt,
+    ...(waveReason ? { reason: waveReason } : {}),
+  };
+}
+
+export function buildEvalGates(inputs: EvalGatesInput[], o: BuildEvalGatesOptions) {
   const suites = readSuites(inputs.filter(i => i.role === 'suite'));
   const unbuilt = inputs.filter(i => i.role === 'suite' && !i.json.gbrain);
   const stages = inputs.filter(i => i.role !== 'receipt' && !unbuilt.includes(i));
@@ -286,6 +616,16 @@ export function buildEvalGates(inputs: EvalGatesInput[], o: { provisional: boole
     if (!peeled) throw new Error(`${tag} is not a tag on garrytan/gbrain; a FINAL file needs a published release tag`);
     if (peeled !== commit) throw new Error(`${tag} on garrytan/gbrain is commit ${peeled}, but the receipts ran ${commit}`);
   }
+  const judge_model_check = verifyWaveJudgeModels(inputs, o);
+  const baseGates = evalGates(answers, suites);
+  let gates = baseGates;
+  let absolute_floors: AbsoluteFloorsReport = inactiveAbsoluteFloorsReport();
+  if (o.floors) {
+    const validated = validateAbsoluteFloorTable(o.floors);
+    const evaluated = evaluateAbsoluteFloors(baseGates, answers, validated);
+    gates = evaluated.gates;
+    absolute_floors = activeAbsoluteFloorsReport(validated, o.floorsSource ?? 'inline', evaluated.breaches);
+  }
   return {
     schema_version: EVAL_GATES_SCHEMA_VERSION,
     status: o.provisional ? 'PROVISIONAL' as const : 'FINAL' as const,
@@ -300,7 +640,9 @@ export function buildEvalGates(inputs: EvalGatesInput[], o: { provisional: boole
     evals_commit: o.evalsCommit,
     generated_at: o.generatedAt,
     design_source: DESIGN_SOURCE,
-    gates: evalGates(answers, suites),
+    judge_model_check,
+    absolute_floors,
+    gates,
     swap_readiness_criterion_8: criterion8(inputs.find(i => i.role === 'speed')?.json ?? null, o.ops),
     receipt_links: inputs.map(i => ({ role: i.role, path: i.path, sha256: i.sha256 })),
   };
@@ -337,7 +679,7 @@ export function writeFinal(path: string, file: unknown): void {
 export function main(argv: string[] = process.argv.slice(2)): number {
   const values = (name: string) => argv.flatMap((a, i) => (a === name && argv[i + 1] ? [argv[i + 1]] : []));
   const out = values('--out')[0];
-  if (argv.length === 0) { process.stderr.write('usage: bun eval/runner/engine-bench/eval-gates.ts [--out <file>] [--provisional] [--answers f] [--speed f] [--correctness f] [--surface-parity f] [--suite f]... [--receipt f]... [--engine-format-version n]\n'); return 2; }
+  if (argv.length === 0) { process.stderr.write('usage: bun eval/runner/engine-bench/eval-gates.ts [--out <file>] [--provisional] [--answers f] [--speed f] [--correctness f] [--surface-parity f] [--suite f]... [--receipt f]... [--floors f] [--prereg f] [--preregistered-judge model]... [--engine-format-version n]\n'); return 2; }
   const roles = ['answers', 'speed', 'correctness', 'surface-parity', 'suite', 'receipt'] as const;
   const inputs: EvalGatesInput[] = roles.flatMap(role => values(`--${role}`).map(p => {
     const bytes = readFileSync(p);
@@ -345,8 +687,51 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     const rel = relative(REPO_ROOT, abs);
     return { role, path: rel.startsWith('..') ? abs : rel, json: JSON.parse(bytes.toString('utf8')), sha256: createHash('sha256').update(bytes).digest('hex') };
   }));
+  const strictValues = (name: string): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === name) {
+        const next = argv[i + 1];
+        if (!next || next.startsWith('--')) throw new Error(`${name} requires a value`);
+        out.push(next);
+        i++;
+      } else if (a.startsWith(`${name}=`)) {
+        const val = a.slice(name.length + 1);
+        if (!val) throw new Error(`${name} requires a non-empty value`);
+        out.push(val);
+      }
+    }
+    return out;
+  };
+  const floorsArgs = strictValues('--floors');
+  if (floorsArgs.length > 1) throw new Error('more than one --floors file; pass a single absolute-floors JSON file');
+  let floors: AbsoluteFloorTable | null = null;
+  let floorsSource: string | null = null;
+  if (floorsArgs.length === 1) {
+    const absFloors = resolve(floorsArgs[0]!);
+    const relFloors = relative(REPO_ROOT, absFloors);
+    floorsSource = relFloors.startsWith('..') ? absFloors : relFloors;
+    floors = parseAbsoluteFloorTable(JSON.parse(readFileSync(absFloors, 'utf8')));
+  }
+  const preregArgs = strictValues('--prereg');
+  if (preregArgs.length > 1) throw new Error('more than one --prereg file; pass a single preregistration path');
+  const preregPath = preregArgs[0] ?? null;
+  const preregJudgesArgs = strictValues('--preregistered-judge');
+  const preregisteredJudges = preregJudgesArgs.length > 0 ? preregJudgesArgs : undefined;
   const evalsCommit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).stdout.trim();
-  const file = buildEvalGates(inputs, { provisional: argv.includes('--provisional'), evalsCommit, engineFormatVersion: values('--engine-format-version')[0] ?? null, generatedAt: new Date().toISOString(), ops: PAIRED_OPS, peelTag: peelReleaseTag });
+  const file = buildEvalGates(inputs, {
+    provisional: argv.includes('--provisional'),
+    evalsCommit,
+    engineFormatVersion: values('--engine-format-version')[0] ?? null,
+    generatedAt: new Date().toISOString(),
+    ops: PAIRED_OPS,
+    peelTag: peelReleaseTag,
+    floors,
+    floorsSource,
+    preregPath,
+    preregisteredJudges,
+  });
   const path = outputPath(file, out);
   if (file.status === 'FINAL') writeFinal(path, requireEngineModes(file));
   else writeScrubbedJson(path, requireEngineModes(file));

@@ -44,4 +44,18 @@ describe('countedRun', () => {
   test('a counted run refuses a load average above 2', () => {
     expect(() => countedRun(['--prereg', 'docs/x-prereg.md'], pushedRepo(), 2.5)).toThrow(/load average 2.50/);
   });
+
+  test('a counted run records deterministic judge_model_check and fails closed on unexpected judge', () => {
+    const dir = pushedRepo();
+    const run = countedRun(['--prereg', 'docs/x-prereg.md'], dir, 0.2);
+    expect(run.judge_model_check).toMatchObject({
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      reason: 'deterministic E1-E3 retrieval/contract suites; no LLM judge',
+    });
+    expect(run.preregistration_attestation?.judge_model_check).toEqual(run.judge_model_check ?? undefined);
+    expect(() => countedRun(['--prereg', 'docs/x-prereg.md'], dir, 0.2, { observedJudges: ['gpt-6.2-astra'] })).toThrow(/no preregistered judge models are declared/);
+  });
 });

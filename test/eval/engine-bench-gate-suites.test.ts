@@ -399,3 +399,34 @@ describe('Rust refusal sites', () => {
     }
   });
 });
+
+describe('judge_model_check on gate-suite files', () => {
+  test('counted deterministic gate-suite files record judge_model_check and fail closed on unexpected judge_model', () => {
+    const mk = (extra: Record<string, unknown> = {}) => Object.fromEntries(
+      (['pglite', 'postgres', 'rust'] as const).map(k => [k, {
+        kind: k,
+        receipt: {
+          run_status: 'completed',
+          verdict: 'pass',
+          engine: k,
+          gbrain_under_test: { overlay: { commit: 'c0ffee', ref: 'v0.61.0.0', checkout_dirty: false }, rust_addon: k === 'rust' ? { sha256: 'addon', target: 'linux-x64-glibc' } : null },
+          data: { results: [{ ops_succeeded: 133, ops_attempted: 133 }] },
+          ...extra,
+        },
+        refused: null,
+        exit: { code: 0, signal: null, gbrain: '/g@c0ffee', engine_mode: k === 'rust' ? { engine: 'rust' as const, multi_user: false } : { engine: k } },
+      }]),
+    ) as unknown as Parameters<typeof judgeSuite>[1];
+    const cat10 = GATE_SUITES.find(s => s.id === 'cat10')!;
+    const counted = judgeSuite(cat10, mk(), { counted: true });
+    expect(counted.judge_model_check).toMatchObject({
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      reason: 'deterministic E1-E3 retrieval/contract suites; no LLM judge',
+    });
+    expect(() => judgeSuite(cat10, mk({ judge_model: 'gpt-6.2-astra' }), { counted: true })).toThrow(/unexpected judge model/);
+    expect(() => judgeSuite(cat10, mk({ judge_model_observed: 'claude-opus-5-5' }), { counted: false })).toThrow(/unexpected judge model/);
+  });
+});
