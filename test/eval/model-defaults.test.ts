@@ -25,6 +25,7 @@ import { JUDGE_MODEL as LME_ANSWERS_JUDGE } from '../../eval/runner/longmemeval-
 import { READER_MODEL as A4_READER } from '../../eval/runner/a4-abstention.ts';
 import { DEFAULT_AGENT_MODEL as CHRONICLE_AGENT } from '../../eval/runner/chronicle-lift.ts';
 import { DEFAULT_DEV_MODEL as TEMPORAL_CONTRADICTIONS_DEV } from '../../eval/runner/temporal-contradictions.ts';
+import { SESSION_START_DEFAULT_JUDGES, SESSION_START_DEFAULT_SUBJECTS } from '../../eval/runner/session-start-memory.ts';
 import { B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
 import { DEFAULT_THINK_MODEL as PRECISIONMEMBENCH_THINK } from '../../eval/precisionmembench/gbrainThinkAdapter.ts';
 import { DEFAULT_JUDGE as QA_JUDGE, DEFAULT_READER as QA_READER } from '../../eval/runner/memory-qa/qa.ts';
@@ -131,6 +132,7 @@ const DEFAULTS: Record<string, Registered> = {
   'conditions-recall paraphrase writer (G2)': { test: [CONDITIONS_PARAPHRASER] },
   'chronicle-lift and plain-baseline plain model': { test: [DEFAULT_PLAIN_MODEL] },
   'nightly readers, QA judges and Cat 40 judges': { test: NIGHTLY_READERS, judge: NIGHTLY_READERS.flatMap(r => [nightlyQaJudgeFor(r), cat40JudgeFor(r)]) },
+  'session-start-memory Stage-0 subjects and cross-family judges': { test: [...SESSION_START_DEFAULT_SUBJECTS], judge: [...SESSION_START_DEFAULT_JUDGES] },
 };
 const models = (r: Registered): string[] => [...(r.test ?? []), ...(r.judge ?? [])];
 
