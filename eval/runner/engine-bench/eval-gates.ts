@@ -778,6 +778,9 @@ function verifyWaveJudgeModels(inputs: EvalGatesInput[], o: BuildEvalGatesOption
       `wave preregistration requires model judge(s) [${wavePrereg.join(', ')}], but no receipt recorded observed judge model IDs; failing closed`,
     );
   }
+  if (waveModelJudge && !o.provisional) {
+    throw new Error('a judged wave cannot build a FINAL eval-gates file yet: per-entry judge pairing and launch-time registry provenance are not checked; pass --provisional');
+  }
 
   return {
     model_judge: waveModelJudge,

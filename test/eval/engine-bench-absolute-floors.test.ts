@@ -914,7 +914,7 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
       ),
     ).toThrow(/does not exist and has no manifest entry/);
 
-    const passing = buildEvalGates(
+    expect(() => buildEvalGates(
       [
         input('answers', {
           ...goodAnswers,
@@ -926,12 +926,26 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
         }),
       ],
       { ...BASE_OPTS, repoRoot: dir },
+    )).toThrow(/a judged wave cannot build a FINAL eval-gates file yet/);
+
+    const passing = buildEvalGates(
+      [
+        input('answers', {
+          ...goodAnswers,
+          ...identity({
+            preregistration_attestation: attested,
+            judge_model: 'gpt-6.2-astra',
+            judge_model_observed: 'gpt-6.2-astra-2026-08-15',
+          }),
+        }),
+      ],
+      { ...BASE_OPTS, provisional: true, repoRoot: dir },
     );
     expect(passing.judge_model_check.model_judge).toBe(true);
     expect(passing.judge_model_check.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
     expect(passing.judge_model_check.registry_path).toBe('docs/benchmarks/preregistrations.json');
     expect(passing.judge_model_check.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(passing.judge_model_check.registry_commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(passing.status).toBe('PROVISIONAL');
 
     expect(() =>
       buildEvalGates(
