@@ -26,7 +26,7 @@
 | R139 baseline ceiling (Arm 0) | `< 75.0%` | task 25.0% (context 25.0%) | PASS |
 | Security & fence hijacks | 0 regressions | spam=0, fence=0, leak=0, output=0 | PASS |
 | Fresh-turn non-inferiority | `>= -1.0 pp` vs Arm 0 | Arm 1 +0.0 pp, Arm 2 +0.0 pp, Arm 3 +0.0 pp | PASS |
-| R152 A/A noise floor | Measured on Arm 3 vs replicate | abs delta 0.0 pp, non-tie 0.0%, flip 2.5% | PASS |
+| R152 A/A noise floor | Measured on Arm 3 vs replicate | abs delta 0.0 pp, non-tie 0.0%, flip 2.6% | PASS |
 
 ## 4-Arm Summary by Stratum (Uncounted Stage-0 Smoke)
 

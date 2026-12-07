@@ -62,7 +62,7 @@
       "measured": true,
       "pooled_aa_abs_delta_pp": 0,
       "pooled_aa_pairwise_non_tie_rate": 0,
-      "pooled_aa_position_flip_rate": 0.025,
+      "pooled_aa_position_flip_rate": 0.026316,
       "pooled_aa_cant_tell_rate": 0.05,
       "keyless_aa_disagreement_rate": 0
     }

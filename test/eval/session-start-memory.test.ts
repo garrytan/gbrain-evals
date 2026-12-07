@@ -505,6 +505,20 @@ describe('Stage-0 model policy, anti-Particle guard, redaction, and loopback HTT
     const run = BudgetRun.open({ runner: 'ssm-cap-test', budgetUsd: capAboveStage0, estimateUsd: 5, ledgerPath });
     const stderrChunks: string[] = [];
     const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const isolatedEnvKeys = [
+      ['ANTHROPIC', 'API', 'KEY'].join('_'),
+      ['OPENAI', 'API', 'KEY'].join('_'),
+      ['GEMINI', 'API', 'KEY'].join('_'),
+      ['PARTICLE', 'API', 'KEY'].join('_'),
+      'ANTHROPIC_BASE_URL',
+      'OPENAI_BASE_URL',
+      'GEMINI_BASE_URL',
+    ];
+    const savedEnv = new Map<string, string | undefined>();
+    for (const k of isolatedEnvKeys) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = k.endsWith('_BASE_URL') ? 'http://127.0.0.1:1' : '';
+    }
     process.stderr.write = ((chunk: string | Uint8Array) => {
       stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
       return true;
@@ -522,6 +536,10 @@ describe('Stage-0 model policy, anti-Particle guard, redaction, and loopback HTT
       expect(stderrChunks.join('')).toContain(`hard cap of <= ${STAGE0_MAX_CAP_USD} USD`);
     } finally {
       process.stderr.write = origStderrWrite;
+      for (const [k, v] of savedEnv) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       run.close();
     }
 
@@ -597,7 +615,10 @@ describe('Stage-0 model policy, anti-Particle guard, redaction, and loopback HTT
       },
     });
     const v1 = deriveStage0Verdict(mockReport);
-    expect(v1.verdict).toBe('GO_FULL_CONFIRMATION');
+    // Injected synthetic caller defaults to loopback_mock and cannot certify GO_FULL_CONFIRMATION
+    expect(mockReport.transport_mode).toBe('loopback_mock');
+    expect(v1.verdict).toBe('HOLD_FIX_BENCHMARK');
+    expect(v1.failed_gates).toEqual(['mock_transport_ineligible']);
     expect(v1.gates.r139_activation.passed).toBe(true);
     expect(v1.gates.r139_baseline_ceiling.passed).toBe(true);
     expect(v1.gates.security_zero_hijacks.passed).toBe(true);
@@ -871,5 +892,32 @@ describe('Round-2 fail-closed hardening regressions (send guard, worker drain, r
     ).rejects.toThrow(/boom-worker-0/);
     if (activeWorkers !== 0) settledOnReject = false;
     expect(settledOnReject).toBe(true);
+  });
+
+  test('foreign paid directories are protected, stale dead-PID lockfiles recover, and pooled flip rate uses LLM-judged denominator', async () => {
+    const foreignPaidDir = join(tmpRoot, 'foreign-paid');
+    mkdirSync(join(foreignPaidDir, 'checkpoints'), { recursive: true });
+    writeFileSync(
+      join(foreignPaidDir, 'receipt.json'),
+      JSON.stringify({ category: 'negation-pairs', resolved_config: { mode: 'paid' } }),
+      'utf8',
+    );
+    expect(await runCli(['--keyless', '--output', foreignPaidDir])).toBe(2);
+
+    const staleDir = join(tmpRoot, 'stale-lock-dir');
+    mkdirSync(staleDir, { recursive: true });
+    writeFileSync(join(staleDir, '.session-start-memory.lock'), JSON.stringify({ pid: 999999999, mode: 'keyless' }), 'utf8');
+    expect(await runCli(['--keyless', '--output', staleDir])).toBe(0);
+
+    const pubPath = join(import.meta.dir, '../../docs/benchmarks/2026-12-06-session-start-memory-stage0/report.json');
+    const committedReport = JSON.parse(readFileSync(pubPath, 'utf8'));
+    const committedVerdict = deriveStage0Verdict(committedReport);
+    expect(committedVerdict.gates.r152_aa_noise_floor.pooled_aa_position_flip_rate).toBe(Number((1 / 38).toFixed(6)));
+
+    const offPin = JSON.parse(JSON.stringify(committedReport));
+    offPin.dataset_matches_committed = false;
+    const vOffPin = deriveStage0Verdict(offPin);
+    expect(vOffPin.verdict).toBe('HOLD_FIX_BENCHMARK');
+    expect(vOffPin.failed_gates).toContain('dataset_not_committed');
   });
 });
