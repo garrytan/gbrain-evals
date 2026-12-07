@@ -598,6 +598,9 @@ describe('R152 selftest, keyless CI end-to-end, and paid-mode fail-closed guards
     expect('cost' in pub).toBe(false);
     expect(summaryRaw).toContain('## Disclosures');
     expect(summaryRaw).toContain("gbrain is Garry Tan's own project.");
+    expect(summaryRaw).toContain('Cross-encoder reranker ablation');
+    expect(summaryRaw).toContain('Attribution correction (2026-12-07)');
+    expect(summaryRaw).not.toContain('EverOS anti-reranker check');
     expect(summaryRaw).not.toMatch(/\$\d/);
   });
 
@@ -988,7 +991,10 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     });
     expect(decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
-    expect(decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+    expect(decisions.f1_reranker_ablation.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+    expect(decisions.f1_reranker_ablation.question).not.toMatch(/everos/i);
+    expect(decisions.f1_reranker_ablation.rationale).not.toMatch(/everos/i);
+    expect('f1_everos_anti_reranker' in decisions).toBe(false);
   });
 
   test('summarizeFullBudgetRun aggregates tokens, requests, spend, and cap across all joined participants of a shared run_id', () => {
@@ -1130,7 +1136,12 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
 
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.recommendation).toBe('KEEP_OPT_IN_OFF');
     expect(handoff.decisions.e1_subquery_fusion_max_rrf.search_expansion_recommendation).toBe('KEEP_OPT_IN_OFF');
-    expect(handoff.decisions.f1_everos_anti_reranker.recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+    // Immutable 2026-12-07 snapshot retains the legacy key for SHA-256 provenance; new runs emit f1_reranker_ablation.
+    expect((handoff.decisions.f1_reranker_ablation ?? handoff.decisions.f1_everos_anti_reranker).recommendation).toBe('CONFIRM_KEEP_DEFAULT_ON');
+    expect(summaryRaw).toContain('F1 (Cross-encoder reranker ablation');
+    expect(summaryRaw).toContain('Attribution correction (2026-12-07)');
+    expect(summaryRaw).not.toContain('EverOS anti-reranker check');
+    expect(summaryRaw).not.toContain('refutes EverOS anti-reranker claim');
 
     // Verify zero R79 dollar/cap/local-ledger leaks across all 4 public files
     const r79 = /\$\d|\busd\b|program_cap|window_cap|ledger\.sqlite|\/home\/user\//i;
@@ -1349,7 +1360,31 @@ describe('GST-5554 Step 0 Astra hardening regressions & Phase 2 stats/checkpoint
     expect(md).toContain('Non-publishable diagnostic run');
     expect(md).not.toContain('Full paired confirmation run.');
     expect(md).not.toContain('E1 (`search.subquery_fusion=max_rrf`)');
-    expect(md).not.toContain('F1 (EverOS anti-reranker check');
+    expect(md).not.toContain('F1 (Cross-encoder reranker ablation');
+    expect(md).not.toMatch(/everos/i);
+  });
+
+  test('R80 truthfulness: Arm 3 label, fresh counted decisions, and rendered summaries frame F1 as cross-encoder reranker ablation with zero EverOS wording', () => {
+    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).toContain('cross-encoder reranker ablation');
+    expect(ARM_SPECS.arm3_max_rrf_no_rerank.label).not.toMatch(/everos/i);
+
+    const dir = join(import.meta.dir, '../../docs/benchmarks/2026-12-07-max-rrf-ab');
+    const frozenReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    // Legacy frozen report still renders cleanly without crashing via f1_* fallback
+    const legacyMd = renderSummaryMarkdown(frozenReport, 'legacy123');
+    expect(legacyMd).toContain('F1 (Cross-encoder reranker ablation');
+
+    // Freshly recomputed counted decisions and summary contain zero EverOS wording
+    const freshDecisions = computeCountedDecisions({
+      contrasts_by_corpus: frozenReport.contrasts_by_corpus,
+      contrasts_overall: frozenReport.contrasts_overall,
+    });
+    const freshReport = { ...frozenReport, counted_decisions: freshDecisions };
+    const freshMd = renderSummaryMarkdown(freshReport, 'fresh123');
+    expect(freshMd).toContain('F1 (Cross-encoder reranker ablation');
+    expect(freshMd).toContain('LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)');
+    expect(freshMd).not.toMatch(/everos/i);
+    expect(freshMd).not.toMatch(/anti-reranker/i);
   });
 
   test('Pass-2 Astra #4 & #1: assembly fails closed on unclosed/stale ledger snapshot and mismatched collection receipt', () => {

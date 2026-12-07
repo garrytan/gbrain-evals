@@ -722,6 +722,30 @@ describe('committed live baseline report recount & R79 verification', () => {
     expect(verdict.report_sha256).toBe(reportSha);
     expect(verdict.dataset_sha256).toBe(COMMITTED_DATASET_SHA256);
     expect(verifySummaryAgainstReport(report, reportSha, summaryMd)).toEqual([]);
+    expect(summaryMd).toBe(renderSummaryMarkdown(report, reportSha));
+
+    // R80 truthfulness: very first takeaway bullet leads with the Opus denial caveat before strict-gate numbers
+    const takeawayBlock = summaryMd.split('## Takeaways')[1]?.split('## Configuration and Provenance')[0] ?? '';
+    const takeawayBullets = takeawayBlock
+      .split('\n')
+      .map(l => l.trim())
+      .filter(l => l.startsWith('- '));
+    expect(takeawayBullets.length).toBeGreaterThanOrEqual(3);
+    const firstTakeaway = takeawayBullets[0]!;
+    expect(firstTakeaway).toContain('91 of `anthropic:claude-opus-5-5`\'s 92 strict-gate failures');
+    expect(firstTakeaway).toContain('explicit denials');
+    expect(firstTakeaway).toContain('**0** unqualified wrong claims');
+    expect(firstTakeaway).toContain('**98.5%** factual grounding');
+    expect(firstTakeaway).toContain('`gemini:gemini-4-neon`\'s **100.0%**');
+    expect(firstTakeaway).toContain('Do not read the strict substring-gate split (**31.9%** vs. **97.8%**) as a factual hallucination gap.');
+
+    // Boundary check: if any trial actually has an unqualified wrong claim, renderSummaryMarkdown must NOT claim "not a hallucination gap"
+    const mutated = JSON.parse(reportText);
+    const firstOpusIdx = mutated.trials.findIndex((t: any) => t.model === 'anthropic:claude-opus-5-5');
+    mutated.trials[firstOpusIdx].score.gate2_zero_unqualified_hallucination = false;
+    const mutatedMd = renderSummaryMarkdown(mutated, reportSha);
+    expect(mutatedMd).not.toContain('not a hallucination gap');
+    expect(mutatedMd).not.toContain('Do not read the strict substring-gate split');
 
     // R79 public hygiene on receipt-public.json
     expect(pubReceipt.cost).toBeUndefined();

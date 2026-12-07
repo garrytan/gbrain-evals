@@ -7,7 +7,7 @@
  * using strictly deterministic retrieval metrics (ZERO LLM readers or judges):
  *   - Arm 1 (`arm1_shipped_baseline`):  expansion=false, subquery_fusion='legacy_sum', rerank=true  (voyage:rerank-3-lite)
  *   - Arm 2 (`arm2_max_rrf_rerank`):    expansion=true,  subquery_fusion='max_rrf',    rerank=true  (voyage:rerank-3-lite)
- *   - Arm 3 (`arm3_max_rrf_no_rerank`): expansion=true,  subquery_fusion='max_rrf',    rerank=false (EverOS anti-reranker test)
+ *   - Arm 3 (`arm3_max_rrf_no_rerank`): expansion=true,  subquery_fusion='max_rrf',    rerank=false (cross-encoder reranker ablation: reranker OFF vs ON)
  *   - Arm 4 (`arm4_legacy_sum_rerank`): expansion=true,  subquery_fusion='legacy_sum', rerank=true  (legacy expansion control)
  *   - A/A   (`arm1_aa_replicate`):      exact Arm 1 replicate for R152 determinism / noise-floor verification
  *
@@ -239,7 +239,7 @@ export const ARM_SPECS: Readonly<Record<ExecutionArmId, ArmSpec>> = Object.freez
   }),
   arm3_max_rrf_no_rerank: Object.freeze({
     id: 'arm3_max_rrf_no_rerank',
-    label: 'Arm 3: Expansion + MAX-RRF + reranker OFF (EverOS anti-reranker test)',
+    label: 'Arm 3: Expansion + MAX-RRF + reranker OFF (cross-encoder reranker ablation)',
     expansion: true,
     subquery_fusion: 'max_rrf',
     rerank: false,
@@ -3224,14 +3224,16 @@ export interface CountedDecisionEntry {
   key_metrics: Record<string, unknown>;
 }
 
+export type F1RerankerAblationDecision = CountedDecisionEntry & {
+  recommendation: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
+};
+
 export interface CountedDecisionSummary {
   e1_subquery_fusion_max_rrf: CountedDecisionEntry & {
     recommendation: 'FLIP_DEFAULT_ON' | 'KEEP_OPT_IN_OFF';
     search_expansion_recommendation: 'KEEP_OPT_IN_OFF' | 'FLIP_DEFAULT_ON';
   };
-  f1_everos_anti_reranker: CountedDecisionEntry & {
-    recommendation: 'CONFIRM_KEEP_DEFAULT_ON' | 'DROP_DEFAULT_OFF' | 'KEEP_DEFAULT_ON_INCONCLUSIVE';
-  };
+  f1_reranker_ablation: F1RerankerAblationDecision;
 }
 
 export function computeCountedDecisions(input: {
@@ -3396,7 +3398,7 @@ export function computeCountedDecisions(input: {
     ? `LongMemEval-S Arm 3 (OFF) vs Arm 2 (ON): recall_all@5 ${fmtPp(lme3v2.recall_all_at_5.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.recall_all_at_5.toFixed(4)}), nDCG@10 ${fmtSignedDec3(lme3v2.ndcg_at_10.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.ndcg_at_10.toFixed(4)}), MRR ${fmtSignedDec3(lme3v2.mrr.delta)} (4-endpoint Holm p=${lme3v2Fam.byKey.mrr.toFixed(4)})`
     : 'LongMemEval-S not included';
   const f1Rationale = f1Rec === 'CONFIRM_KEEP_DEFAULT_ON'
-    ? `Confirm keep voyage:rerank-3-lite default ON (refutes EverOS anti-reranker claim): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (${fmtBlmF1}; ${fmtLmeF1}).`
+    ? `Confirm keep voyage:rerank-3-lite default ON (cross-encoder reranker ablation: reranker OFF vs ON): turning the reranker off causes a statistically significant Holm-adjusted accuracy drop (${fmtBlmF1}; ${fmtLmeF1}).`
     : f1Rec === 'DROP_DEFAULT_OFF'
       ? `Drop voyage:rerank-3-lite default OFF: turning the reranker off yields a statistically significant Holm-adjusted gain without regression (${fmtBlmF1}; ${fmtLmeF1}).`
       : `Keep voyage:rerank-3-lite default ON (inconclusive difference): turning the reranker off does not clear Holm-adjusted significance in either direction (${fmtBlmF1}; ${fmtLmeF1}).`;
@@ -3414,8 +3416,8 @@ export function computeCountedDecisions(input: {
         longmemeval_s_arm2_vs_arm4: packContrast(lme2v4),
       },
     },
-    f1_everos_anti_reranker: {
-      question: 'Does the EverOS anti-reranker claim hold on gbrain, or should voyage:rerank-3-lite stay default ON?',
+    f1_reranker_ablation: {
+      question: 'Does dropping the cross-encoder reranker (reranker OFF vs ON) hold up on gbrain, or should voyage:rerank-3-lite stay default ON?',
       recommendation: f1Rec,
       rationale: f1Rationale,
       key_metrics: {
@@ -3500,17 +3502,20 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
           ? '## Overall 4-Arm Retrieval Summary'
           : '## Overall 4-Arm Retrieval Summary (Non-Publishable Diagnostic)';
   const decisions = isPublishableFull ? report.counted_decisions : undefined;
+  const f1Decision: F1RerankerAblationDecision | undefined = decisions
+    ? (decisions.f1_reranker_ablation ?? (Object.entries(decisions).find(([k]) => k.startsWith('f1_'))?.[1] as F1RerankerAblationDecision | undefined))
+    : undefined;
 
   const takeawayLines: string[] = isPublishableFull && decisions
     ? [
         `- **E1 (${code('search.subquery_fusion=max_rrf')}): ${code(decisions.e1_subquery_fusion_max_rrf.recommendation)}.** ${decisions.e1_subquery_fusion_max_rrf.rationale}`,
-        `- **F1 (EverOS anti-reranker check — ${code(report.models.reranker)}): ${code(decisions.f1_everos_anti_reranker.recommendation)}.** ${decisions.f1_everos_anti_reranker.rationale}`,
+        ...(f1Decision ? [`- **F1 (Cross-encoder reranker ablation — ${code(report.models.reranker)}): ${code(f1Decision.recommendation)}.** ${f1Decision.rationale}`] : []),
         `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults, ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, all **${report.invariants.knobs_hash_isolation.unique_primary_arm_hashes}/4** arm ${code('knobsHash')} digests isolated cleanly, **${report.invariants.frozen_expansion_parity.questions_verified}/${report.counts.total_scored_questions}** frozen expansions replayed identically, and R152 A/A measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 match).`,
       ]
     : [
         `- **${integrityHeadline}** Keyless R152 ${code('selftest')} caught **${report.invariants.r152_selftest.faults_caught}/${report.invariants.r152_selftest.faults_total}** planted faults (silent reranker error, empty 200 passthrough, ${code('legacy_sum')}/${code('max_rrf')} cache-key collision, and expansion drift), ${rerankScopeLabel} completed **${report.invariants.reranker_calls_succeeded}** scored reranks with **${report.invariants.reranker_fallbacks_observed}** silent fallbacks, and the R152 A/A replicate measured **${fmtPp(aa.abs_delta_recall_all_at_5)}** ${code('recall_all@5')} delta (${fmtPct(aa.exact_top10_match_rate)} exact top-10 order match). Gate verdict: **${code(report.gates.stage0_verdict)}**${report.gates.headroom_note ? ` — ${report.gates.headroom_note}` : ''}.`,
         `- **${report.mode === 'keyless' ? 'Synthetic plumbing check' : 'Early uncounted diagnostic signal'} (${report.counts.total_scored_questions} scored questions across ${report.corpora_included.join(' + ')}):** Arm 2 (${code('max_rrf + rerank-3-lite')}) vs Arm 1 (controlled no-expansion baseline) moved ${code('recall_all@5')} by **${fmtPp(c2v1.recall_all_at_5.delta)}** (${fmtPrimaryP(c2v1.recall_all_at_5)}) and ${code('nDCG@10')} by **${fmtSignedDec3(c2v1.ndcg_at_10.delta)}**; Arm 2 vs Arm 4 (${code('legacy_sum + rerank-3-lite')}) moved ${code('recall_all@5')} by **${fmtPp(c2v4.recall_all_at_5.delta)}** (${fmtPrimaryP(c2v4.recall_all_at_5)}).`,
-        `- **EverOS anti-reranker check (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code(report.models.reranker)} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (${fmtPrimaryP(c3v2.recall_all_at_5)}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}**.`,
+        `- **Cross-encoder reranker ablation (Arm 3 reranker OFF vs Arm 2 reranker ON):** Turning ${code(report.models.reranker)} off on ${code('max_rrf')} moved ${code('recall_all@5')} by **${fmtPp(c3v2.recall_all_at_5.delta)}** (${fmtPrimaryP(c3v2.recall_all_at_5)}), ${code('nDCG@10')} by **${fmtSignedDec3(c3v2.ndcg_at_10.delta)}**, and ${code('MRR')} by **${fmtSignedDec3(c3v2.mrr.delta)}**.`,
       ];
 
   const renderContrastTable = (suite: Record<ContrastId, FullContrastSummary>, heading: string, note: string): string[] => {
@@ -3632,7 +3637,7 @@ export function renderSummaryMarkdown(report: MaxRrfAbReport, reportSha256: stri
     ...(report.contrasts_by_corpus['longmemeval-s'] ? [
       ...renderContrastTable(
         report.contrasts_by_corpus['longmemeval-s'],
-        '## LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Anti-Reranker Check)',
+        '## LongMemEval-S Paired Contrasts (Unclustered Non-Inferiority & Reranker Ablation)',
         '> Inference unit: independent LongMemEval-S questions (`n_clusters == n_pairs`). Exact paired McNemar with Holm correction across the 3 primary contrasts governs binary `recall_all@5` and `recall_all@10`; paired bootstrap 95% CIs and Holm-adjusted sign-flip p-values govern `nDCG@10` and `MRR`.',
       ),
       '',
@@ -4599,7 +4604,7 @@ export async function runMaxRrfAb(argv: readonly string[]): Promise<{
     const headroomNote =
       nearCeilingCorpora.length > 0
         ? headroomCorpora.length > 0
-          ? `${headroomCorpora.join(', ')} has strong headroom (<75%), whereas ${nearCeilingCorpora.join(', ')} sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / anti-reranker checks`
+          ? `${headroomCorpora.join(', ')} has strong headroom (<75%), whereas ${nearCeilingCorpora.join(', ')} sits near ceiling; weight Phase 2 recall-lift power on headroom corpora and treat near-ceiling slices as non-inferiority / reranker-ablation checks`
           : `all sampled corpora sit above 75% baseline ceiling (${nearCeilingCorpora.join(', ')})`
         : null;
     const stage0Verdict = evaluateStage0Verdict({

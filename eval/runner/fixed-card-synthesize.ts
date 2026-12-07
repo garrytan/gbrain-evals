@@ -1674,6 +1674,75 @@ export function renderSummaryMarkdown(
   lines.push('');
   lines.push('## Takeaways');
   lines.push('');
+  const modelFailStats = verdict.models_table.map(row => {
+    const modelTrials = report.trials.filter(t => t.model === row.model);
+    const scoredTrials = modelTrials.filter(t => t.error === null);
+    const errorTrials = modelTrials.length - scoredTrials.length;
+    const strictFailures = modelTrials.filter(t => t.error !== null || !t.score.strict_pass).length;
+    const disclaimerFailures = scoredTrials.filter(
+      t => !t.score.strict_pass && !t.score.gate2_zero_hallucination && t.score.gate2_zero_unqualified_hallucination,
+    ).length;
+    const disclaimerAndGate3Overlap = scoredTrials.filter(
+      t => !t.score.gate2_zero_hallucination && t.score.gate2_zero_unqualified_hallucination && !t.score.gate3_strict_citations,
+    ).length;
+    const gate3OnlyFailures = scoredTrials.filter(
+      t => t.score.synthesis_ok
+        && t.score.gate1_grounded_recall
+        && t.score.gate2_zero_hallucination
+        && !t.score.gate3_strict_citations,
+    ).length;
+    const unqualifiedWrong = scoredTrials.filter(t => !t.score.gate2_zero_unqualified_hallucination).length;
+    return {
+      row,
+      errorTrials,
+      strictFailures,
+      disclaimerFailures,
+      disclaimerAndGate3Overlap,
+      gate3OnlyFailures,
+      unqualifiedWrong,
+    };
+  });
+  const topDiscl = [...modelFailStats]
+    .filter(m => m.disclaimerFailures > 0 && m.strictFailures > 0)
+    .sort((a, b) => b.disclaimerFailures - a.disclaimerFailures)[0];
+  if (topDiscl) {
+    const allZeroUnqualified = modelFailStats.every(m => m.unqualifiedWrong === 0 && m.errorTrials === 0);
+    const heading = allZeroUnqualified
+      ? '**Factual grounding vs. strict substring gate (not a hallucination gap):**'
+      : '**Factual grounding vs. strict substring gate:**';
+    const citeNote =
+      topDiscl.disclaimerAndGate3Overlap > 0
+      && topDiscl.gate3OnlyFailures > 0
+      && topDiscl.disclaimerFailures + topDiscl.gate3OnlyFailures === topDiscl.strictFailures
+        ? ` (${topDiscl.disclaimerAndGate3Overlap} of those ${topDiscl.disclaimerFailures} and the remaining ${topDiscl.gate3OnlyFailures} also missed an inline \`[K]\` citation)`
+        : topDiscl.gate3OnlyFailures > 0
+          && topDiscl.disclaimerAndGate3Overlap === 0
+          && topDiscl.disclaimerFailures + topDiscl.gate3OnlyFailures === topDiscl.strictFailures
+          ? ` (the remaining ${topDiscl.gate3OnlyFailures} missed an inline \`[K]\` citation)`
+          : topDiscl.disclaimerAndGate3Overlap > 0
+            && topDiscl.gate3OnlyFailures === 0
+            && topDiscl.disclaimerFailures === topDiscl.strictFailures
+            ? ` (${topDiscl.disclaimerAndGate3Overlap} of those ${topDiscl.disclaimerFailures} also missed an inline \`[K]\` citation)`
+            : '';
+    const otherParts = modelFailStats
+      .filter(m => m.row.model !== topDiscl.row.model)
+      .map(m => {
+        const extra =
+          m.unqualifiedWrong === 0 && m.disclaimerFailures > 0
+            ? `, also **0** unqualified wrong claims with ${m.disclaimerFailures} of ${m.strictFailures} strict-gate failures disclaimer-only`
+            : `, **${m.unqualifiedWrong}** unqualified wrong claims`;
+        return `\`${m.row.model}\`'s **${pct1(m.row.factual_grounding_pass_rate)}**${extra}`;
+      });
+    const comparisonClause = otherParts.length > 0 ? ` vs. ${otherParts.join('; ')}` : '';
+    const strictSplit = modelFailStats.map(m => `**${pct1(m.row.strict_pass_rate)}**`).join(' vs. ');
+    const splitSentence =
+      allZeroUnqualified && modelFailStats.length >= 2
+        ? ` Do not read the strict substring-gate split (${strictSplit}) as a factual hallucination gap.`
+        : '';
+    lines.push(
+      `- ${heading} **${topDiscl.disclaimerFailures} of \`${topDiscl.row.model}\`'s ${topDiscl.strictFailures} strict-gate failures** were explicit denials naming a superseded or unrelated distractor ("not X")${citeNote}, with **${topDiscl.unqualifiedWrong}** unqualified wrong claims (**${pct1(topDiscl.row.factual_grounding_pass_rate)}** factual grounding${comparisonClause}).${splitSentence}`,
+    );
+  }
   for (const row of verdict.models_table) {
     const p3 = row.pass_hat_3_unbiased !== null ? pct1(row.pass_hat_3_unbiased) : 'n/a';
     const fp3 = row.factual_grounding_pass_hat_3_unbiased !== null ? pct1(row.factual_grounding_pass_hat_3_unbiased) : 'n/a';
