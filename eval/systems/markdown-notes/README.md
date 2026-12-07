@@ -50,8 +50,7 @@ markdown-notes has no reference date in search, so `query_time` is ignored and t
 5. The MCP session starts with the container and serves every project; the vendor starts it after the first ingest.
 6. Item text is the row's `matched_chunk`, prefixed with the note title when the chunk lacks it, as the vendor's
    `assemble_context` does. The vendor's 12,000-character, 10-hit context budget is replaced by the harness packer.
-7. The MCP client is written here from scratch. markdown-notes's license is copyleft, so the container runs it unmodified and
-   this repository copies none of its code.
+7. The MCP client is written here from scratch. markdown-notes is copyleft, run unmodified, no vendor code copied.
 
 ## Build and run
 

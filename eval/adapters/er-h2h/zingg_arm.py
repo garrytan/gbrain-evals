@@ -1,24 +1,18 @@
-"""Zingg Community arm: Spark local mode, JSON config, the documented phases.
+"""ext-er-spark arm (copyleft, run unmodified as a separate process, no vendor code copied): Spark local mode, JSON config, documented phases.
 
-  uv run python zingg_arm.py --config configs/zingg-default.json --entity people \
-      --world WORLD --held-out HELD_OUT --labels LABELS --out-file OUT.json \
-      [--label-budget N] [--zingg-home DIR] [--spark-home DIR]
-
-Zingg's documented path is findTrainingData, then label, repeated until there
-are enough labelled pairs, then train, then match (scripts/zingg.sh --phase
-<phase> --conf config.json). Here the label phase's human is an oracle: after
-each findTrainingData round it reads the candidate pairs Zingg wrote under
-<zinggDir>/<modelId>/trainingData/unmarked, answers each pair from the
-held-out labels (1 match, 0 no match), and writes them where the label phase
-writes them (trainingData/marked). Every Zingg phase runs with standard input
-closed. --label-budget N stops after the round that reaches N answered pairs,
-answering only up to N within that round; without it the config's stop rule
-alone applies (the ceiling). Zingg Community has no seed setting, so the arm
-refuses --seed and each config runs once. For --entity companies, the
-config's "companies" section replaces the top-level keys it names. Training
-sees only the held-out world. match then runs the trained model on the scored
-world, and the output's z_cluster gives the clusters. Zingg Community has no
-threshold setting and no review band, so there is no proposed tier. Work
+The documented path is findTrainingData, then label, repeated until there
+are enough labelled pairs, then train, then match. Here the label phase's human
+is an oracle: after each findTrainingData round it reads the candidate pairs
+written under trainingData/unmarked, answers each pair from the held-out labels
+(1 match, 0 no match), and writes them under trainingData/marked. Every phase
+runs with standard input closed. --label-budget N stops after the round that
+reaches N answered pairs, answering only up to N within that round; without it
+the config's stop rule alone applies (the ceiling). ext-er-spark has no seed
+setting, so the arm refuses --seed and each config runs once. For --entity
+companies, the config's "companies" section replaces the top-level keys it
+names. Training sees only the held-out world. match then runs the trained model
+on the scored world, and the output's z_cluster gives the clusters. ext-er-spark
+has no threshold setting and no review band, so there is no proposed tier. Work
 files go to OUT.work/ and the run log to OUT.run.json.
 """
 

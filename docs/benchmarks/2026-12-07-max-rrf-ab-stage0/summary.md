@@ -17,7 +17,7 @@
 - **Frozen Expansions SHA-256:** `b8e9217fc845198809ee217f0a63ab44dcbd96e544865795b1e81fe7ebbfe033` (mean 2.00 variants/question replayed identically across Arms 2-4)
 - **Report SHA-256:** `e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2`
 - **Scored questions:** 66 (longmemeval-s=32, bitter-lesson=34; 20 abstentions excluded from recall denominators; 64/66 feasible for `recall_all@5` with `|gold|<=5`)
-- **Attribution correction (2026-12-07):** Arm 3 is a cross-encoder reranker ablation (`reranker OFF vs ON`) testing whether dropping `voyage:rerank-3-lite` holds up on `gbrain`'s corpora. An earlier version of this summary and the frozen run JSON files (`receipt-public.json`, `report.json`, `stage0-handoff.json`) misattributed an anti-reranker default to EverOS; EverOS's own retrieval docs (`https://docs.evermind.ai/open-source/retrieval`) recommend `hybrid` (BM25 + vectors + hierarchical fusion + LLM rerank) as their default. Those immutable JSON artifacts stay byte-identical so their SHA-256 provenance stays intact, and no measured score changed.
+- **Attribution correction (2026-12-07):** Arm 3 is a cross-encoder reranker ablation (`reranker OFF vs ON`) testing whether dropping `voyage:rerank-3-lite` holds up on `gbrain`'s corpora. An earlier version of this summary and the frozen run JSON files (`receipt-public.json`, `report.json`, `stage0-handoff.json`) misattributed an anti-reranker default to `ext-retrieval-writeup` (a third-party retrieval writeup we do not name), whose own retrieval documentation recommends hybrid search with reranking as its default. Those immutable JSON artifacts stay byte-identical so their SHA-256 provenance stays intact, and no measured score changed.
 
 ## Stage-0 Gate Scorecard (R139 / R152)
 

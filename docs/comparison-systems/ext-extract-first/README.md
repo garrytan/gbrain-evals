@@ -71,7 +71,7 @@ in a container with no route to Hugging Face.
 ```bash
 docker build -f docs/comparison-systems/ext-extract-first/Dockerfile -t shootout/mem0:2.2.1 eval/systems
 docker compose -f docs/comparison-systems/ext-extract-first/docker-compose.yml up -d
-python3 eval/systems/basic-memory/protocol_check.py --url http://127.0.0.1:8702
+python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:8702
 ```
 
 Compose puts the shim and Qdrant on an internal network. The only exits are `proxy`, a TCP relay to the metering proxy
@@ -95,7 +95,7 @@ shim speaks the protocol. Its scores say nothing about Mem0's quality.
 ```bash
 python3 docs/comparison-systems/ext-extract-first/fake_provider.py --port 8787 --log /tmp/fake-provider.jsonl   # in its own terminal
 docker compose -f docs/comparison-systems/ext-extract-first/docker-compose.yml up -d
-python3 eval/systems/basic-memory/protocol_check.py --url http://127.0.0.1:8702
+python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:8702
 ```
 
 ## Metered smoke, 2026-10-05

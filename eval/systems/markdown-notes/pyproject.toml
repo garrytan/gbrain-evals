@@ -7,7 +7,7 @@ dependencies = ["basic-memory==0.23.2"]
 [tool.uv]
 package = false
 prerelease = "if-necessary"
-# Every transitive dependency is held to the version in basic-memory's own uv.lock at tag v0.23.2
+# Every transitive dependency is held to the version in markdown-notes's own uv.lock at tag v0.23.2
 # (commit c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048), so the image runs the set the vendor tested.
 # Raised above that lock for security fixes (2026-11-11): aiohttp, certifi, cryptography, httpcore2, httpx2, pyjwt,
 # urllib3 and yarl.

@@ -1,7 +1,7 @@
-# Basic Memory shim
+# ext-markdown-kb shim
 
-This directory runs [Basic Memory](https://github.com/basicmachines-co/basic-memory) `0.23.2` behind the shootout's
-[shim protocol v1](../../../eval/systems/PROTOCOL.md). Basic Memory stores notes as Markdown files and indexes them in SQLite with
+This directory runs `ext-markdown-kb` `0.23.2` (tag `v0.23.2`, commit `c0bd87c6`; copyleft, run unmodified, no vendor code copied) behind the shootout's
+[shim protocol v1](../../../eval/systems/PROTOCOL.md). `ext-markdown-kb` stores notes as Markdown files and indexes them in SQLite with
 full-text search and local vector search (sqlite-vec). Its documented local install needs no API key, so the recipe
 configuration runs end to end without any provider call.
 
@@ -9,12 +9,12 @@ configuration runs end to end without any provider call.
 
 | Piece | Value |
 |---|---|
-| Package | `basic-memory==0.23.2`, every transitive dependency held to the vendor's own `uv.lock` at tag `v0.23.2` (commit `c0bd87c6`) through `constraint-dependencies` in `pyproject.toml`, except eight raised above it for security fixes on 2026-11-23: `aiohttp` 3.14.4, `certifi` 2026.10.19, `cryptography` 50.0.0, `httpcore2` and `httpx2` 2.12.0, `pyjwt` 2.15.0, `urllib3` 2.8.0 and `yarl` 1.25.1 |
-| Prereleases | `fastmcp==4.0.0b1` and `fastmcp-slim==4.0.0b1` (Basic Memory requires `fastmcp==4.0.0b1`), plus `opentelemetry-instrumentation` and `opentelemetry-semantic-conventions` `0.63b1` from the vendor lock. uv's default `if-necessary` prerelease mode resolves them; `prerelease = "allow"` is not needed and would pull newer betas |
+| Package | pinned `ext-markdown-kb` `0.23.2`, every transitive dependency held to the vendor's own `uv.lock` at tag `v0.23.2` (commit `c0bd87c6`) through `constraint-dependencies` in `pyproject.toml`, except eight raised above it for security fixes on 2026-11-23: `aiohttp` 3.14.4, `certifi` 2026.10.19, `cryptography` 50.0.0, `httpcore2` and `httpx2` 2.12.0, `pyjwt` 2.15.0, `urllib3` 2.8.0 and `yarl` 1.25.1 |
+| Prereleases | `fastmcp==4.0.0b1` and `fastmcp-slim==4.0.0b1` (`ext-markdown-kb` requires `fastmcp==4.0.0b1`), plus `opentelemetry-instrumentation` and `opentelemetry-semantic-conventions` `0.63b1` from the vendor lock. uv's default `if-necessary` prerelease mode resolves them; `prerelease = "allow"` is not needed and would pull newer betas |
 | Base image | `python:3.12-slim-bookworm@sha256:54c85f3c…`, uv `0.12.3` by digest |
 | Recipe embedder | FastEmbed `bge-small-en-v1.5` (384 dimensions), baked into the image at build time |
 | Reranker | off. `jinaai/jina-reranker-v1-tiny-en` is the configured local model, but `reranker_enabled` defaults to `False` (`config_models.py:430`) and the vendor benchmark leaves it off |
-| Common embedder | `text-embedding-3-large` at 1,536 dimensions through Basic Memory's LiteLLM provider, sent to `OPENAI_BASE_URL` |
+| Common embedder | `text-embedding-3-large` at 1,536 dimensions through `ext-markdown-kb`'s LiteLLM provider, sent to `OPENAI_BASE_URL` |
 | Agent surface | the vendor MCP server, `bm mcp` over stdio |
 
 `capability.json` is the full capability record. The shim adds the `uv.lock` hash at run time and the image digest
@@ -22,7 +22,7 @@ from `SHIM_IMAGE` when the harness sets it.
 
 ## How the shim maps the protocol
 
-The flow starts from Basic Memory's own LoCoMo benchmark (`benchmarks/` at tag `v0.23.2`): a converter writes one
+The flow starts from `ext-markdown-kb`'s own LoCoMo benchmark (`benchmarks/` at tag `v0.23.2`): a converter writes one
 note per session, the `bm-local` provider runs `bm project add` and `bm reindex --search --embeddings -p`, then calls
 `search_notes` with `search_type="hybrid"` and JSON output over a warm `bm mcp` stdio session.
 
@@ -34,7 +34,7 @@ note per session, the `bm-local` provider runs `bm project add` and `bm reindex 
 | `/retrieve` | `search_notes(query, project=<ns>, page_size=k, search_type="hybrid", output_format="json")`; k is 10 for `vendor-default` and 30 for `fixed-evidence`. Each row is one whole note, so each item cites exactly one session (`provenance_status: exact`) |
 | `/delete_source` | the `delete_note` MCP tool on `<ns>/<source_id>`, then a check that the file is gone |
 
-Basic Memory has no reference date in search, so `query_time` is ignored and the date lives in the note text.
+`ext-markdown-kb` has no reference date in search, so `query_time` is ignored and the date lives in the note text.
 
 ## Deviations from the vendor benchmark
 
@@ -48,19 +48,18 @@ Basic Memory has no reference date in search, so `query_time` is ignored and the
 5. The MCP session starts with the container and serves every project; the vendor starts it after the first ingest.
 6. Item text is the row's `matched_chunk`, prefixed with the note title when the chunk lacks it, as the vendor's
    `assemble_context` does. The vendor's 12,000-character, 10-hit context budget is replaced by the harness packer.
-7. The MCP client is written here from scratch. Basic Memory is AGPL-3.0, so the container runs it unmodified and
-   this repository copies none of its code.
+7. The MCP client is written here from scratch. `ext-markdown-kb` is copyleft, run unmodified, no vendor code copied.
 
 ## Build and run
 
 ```bash
-docker build -f docs/comparison-systems/ext-markdown-kb/Dockerfile -t shootout/basic-memory:0.23.2 eval/systems
+docker build -f docs/comparison-systems/ext-markdown-kb/Dockerfile -t shootout/ext-markdown-kb:0.23.2 .
 docker compose -f docs/comparison-systems/ext-markdown-kb/docker-compose.yml up -d
-python3 docs/comparison-systems/ext-markdown-kb/protocol_check.py --url http://127.0.0.1:8701
+python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:8701
 ```
 
 Compose puts the shim on an internal network. Its only exits are `proxy`, a TCP relay to the metering proxy
-(`PROXY_UPSTREAM`, default `host.docker.internal:8787`; calls go to `${PROXY_URL}/${PROXY_SLOT:-basic-memory}/openai/v1`), and `ingress`, which publishes the shim's port on
+(`PROXY_UPSTREAM`, default `host.docker.internal:8787`; calls go to `${PROXY_URL}/${PROXY_SLOT:-ext-markdown-kb}/openai/v1`), and `ingress`, which publishes the shim's port on
 `127.0.0.1:${SHIM_HOST_PORT:-8701}`. The container holds a dummy `OPENAI_API_KEY`. `SHIM_CONFIG=common` switches to
 the common embedder; the recipe never calls a provider.
 
@@ -70,7 +69,7 @@ two dated sessions, finish, dated probes, a namespace-isolation canary with a wi
 
 `SHIM_CONFIG=common` was checked keyless against `eval/systems/mem0/fake_provider.py` standing in for the proxy:
 every embedding request reached `OPENAI_BASE_URL` as `text-embedding-3-large` with `dimensions: 1536` and the dummy
-key. Two retrieval checks fail there because hashed fake vectors fall under Basic Memory's 0.55 similarity floor;
+key. Two retrieval checks fail there because hashed fake vectors fall under `ext-markdown-kb`'s 0.55 similarity floor;
 that is the fake embedder, not the shim.
 
 A keyless smoke on one real conversation (LoCoMo conversation 0 from the dataset file `memory-qa` pins, 19 sessions,
@@ -86,20 +85,20 @@ a 1.5-second first query that loads the embedder.
 ## Metered smoke, 2026-10-05
 
 The recipe makes no provider calls, so only the common configuration ran through the metering proxy (branch
-`capy/shootout-harness`, lease mode, $0.50 lease, run `smoke-basic-memory-common`), driven by `protocol_check.py`:
+`capy/shootout-harness`, lease mode, $0.50 lease, run `smoke-ext-markdown-kb-common`), driven by `protocol_check.py`:
 two dated sessions plus a canary session in a second namespace, then six retrievals.
 
 | Run | Checks | Requests | Input tokens | Dollars | Finish | Query |
 |---|---|---|---|---|---|---|
-| `smoke-basic-memory-common` | 24/26 | 12 embeddings, `text-embedding-3-large` at 1,536 | 342 | $0.00004 | 18.3 to 18.7 s | 270 to 510 ms (3.9 s first query) |
+| `smoke-ext-markdown-kb-common` | 24/26 | 12 embeddings, `text-embedding-3-large` at 1,536 | 342 | $0.00004 | 18.3 to 18.7 s | 270 to 510 ms (3.9 s first query) |
 
 No refusals and no tripwires. A follow-up probe of the failure added 3 requests (lease total $0.00006).
 
 The two failed checks are one query, "What did Caroline sign up for in May 2023?", which returned nothing. The
-pottery note scored 0.466 in vector search, under Basic Memory's default `semantic_min_similarity` of 0.55, and
+pottery note scored 0.466 in vector search, under `ext-markdown-kb`'s default `semantic_min_similarity` of 0.55, and
 full-text search found no match. The recipe embedder (bge-small) clears the floor on the same query. The common
 configuration changes only the embedder, so the floor stays at its default; text-embedding-3-large's lower absolute
-similarities mean Basic Memory returns fewer results in that row. The report should say this rather than tune it.
+similarities mean `ext-markdown-kb` returns fewer results in that row. The report should say this rather than tune it.
 
 ## Indexing time at BEAM-10M scale, 2026-10-17
 

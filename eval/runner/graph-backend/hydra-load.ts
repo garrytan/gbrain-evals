@@ -1,5 +1,5 @@
 /**
- * Projects one tier's fictional graph into HydraDB over its HTTP API: every
+ * Projects one tier's fictional graph into ext-graph-db over its HTTP API: every
  * vertex with label Page, then for every link type a forward T_<TYPE> and a
  * reversed R_<TYPE> relationship, plus catch-all LINK and LINK_R. Batches of
  * 1,000 (server cap 1,024); the edge batch deduplicates (src, dst, type), so a

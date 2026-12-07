@@ -1,11 +1,11 @@
 {
   "system": "ext-markdown-kb",
   "versions": {
-    "package": "basic-memory==0.23.2",
+    "package": "ext-markdown-kb 0.23.2 (tag v0.23.2, commit c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048; copyleft, run unmodified, no vendor code copied)",
     "lock_sha256": null,
     "image": null,
-    "vendor_benchmark_code": "basicmachines-co/basic-memory@c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048 (tag v0.23.2), benchmarks/src/basic_memory_benchmarks/{converters/locomo_to_corpus.py,providers/bm_local.py,scoring/qa.py}",
-    "resolved_dependencies": "uv.lock pins every transitive dependency to basic-memory's own uv.lock at the tag; prereleases resolved: fastmcp==4.0.0b1 and fastmcp-slim==4.0.0b1 (basic-memory requires fastmcp==4.0.0b1), opentelemetry-instrumentation==0.63b1 and opentelemetry-semantic-conventions==0.63b1"
+    "vendor_benchmark_code": "ext-markdown-kb@c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048 (tag v0.23.2), converters/locomo_to_corpus.py, providers/bm_local.py, scoring/qa.py (copyleft, run unmodified, no vendor code copied)",
+    "resolved_dependencies": "uv.lock pins every transitive dependency to ext-markdown-kb's own uv.lock at the tag; prereleases resolved: fastmcp==4.0.0b1 and fastmcp-slim==4.0.0b1 (ext-markdown-kb requires fastmcp==4.0.0b1), opentelemetry-instrumentation==0.63b1 and opentelemetry-semantic-conventions==0.63b1"
   },
   "configs": {
     "recipe": {
@@ -16,7 +16,7 @@
         "dims": 384,
         "reranker": null
       },
-      "notes": "documented local install (pip/uv install basic-memory, SQLite + sqlite-vec). Semantic search is on by default because fastembed and sqlite_vec import (config_models.py _default_semantic_search_enabled). The local reranker jinaai/jina-reranker-v1-tiny-en is configured but reranker_enabled defaults to False (config_models.py:430), and the vendor LoCoMo benchmark does not enable it, so the recipe runs without a reranker. No LLM anywhere in ingest or search: the recipe makes zero provider calls."
+      "notes": "documented local install (ext-markdown-kb 0.23.2, SQLite + sqlite-vec). Semantic search is on by default because fastembed and sqlite_vec import (config_models.py _default_semantic_search_enabled). The local reranker jinaai/jina-reranker-v1-tiny-en is configured but reranker_enabled defaults to False (config_models.py:430), and the vendor LoCoMo benchmark does not enable it, so the recipe runs without a reranker. No LLM anywhere in ingest or search: the recipe makes zero provider calls."
     },
     "common": {
       "model_roles": {
@@ -70,7 +70,7 @@
   "agent_surface": {
     "kind": "vendor-mcp",
     "transport": "stdio",
-    "version": "bm mcp (basic-memory 0.23.2, fastmcp 4.0.0b1, mcp 2.0.0)"
+    "version": "bm mcp (ext-markdown-kb 0.23.2, fastmcp 4.0.0b1, mcp 2.0.0)"
   },
   "deviations_from_vendor_code": [
     "Sessions arrive one at a time through /ingest and are written as notes in the vendor converter's format; the vendor converter writes a whole dataset first. Indexing happens at /finish with the vendor's reindex command.",
@@ -79,6 +79,6 @@
     "Real-time file watching is off (BASIC_MEMORY_INDEX_CHANGES=false) so the warm MCP server never indexes concurrently with the explicit `bm reindex`; indexing still runs only through the vendor's reindex command.",
     "The warm MCP session starts at container start instead of after the first ingest, and serves every project.",
     "Item text is matched_chunk with the note title prefixed when the chunk lacks it, mirroring the vendor's qa.assemble_context header; the vendor's character budget (12,000 chars, 10 hits) is replaced by the harness's shared packer.",
-    "The MCP client is an independent implementation (no vendor benchmark code is copied, because the repository is AGPL-3.0)."
+    "The MCP client is an independent implementation (copyleft, run unmodified, no vendor code copied)."
   ]
 }

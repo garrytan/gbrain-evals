@@ -2,6 +2,8 @@
 
 *Note added 2026-11-21:* the preregistered comparison is read and judged by `gpt-4o-2024-08-06` on LongMemEval-S, and LoCoMo is read by `gpt-4o-mini` and judged by `gpt-4o`; the frontier reader table further down keeps the `gpt-4o` judge. New runs no longer use gpt-4o or gpt-4o-mini in any role (suspended 2026-11-21), so these numbers stand as measured but aren't directly comparable with a run graded by a current frontier judge.
 
+*Note added 2026-12-07:* The frozen run JSON receipts under `docs/benchmarks/2026-10-06-oss-memory-shootout/results/` and `docs/benchmarks/2026-10-06-oss-memory-shootout-lifecycle-lite/results/` remain byte-identical to preserve their provenance hashes; `markdown-notes` (`ext-markdown-kb`) is copyleft, run unmodified, no vendor code copied.
+
 ## The finding
 
 We ran gbrain and five open-source memory systems through the same harness. Every system got the same conversations

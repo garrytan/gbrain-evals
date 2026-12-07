@@ -2,8 +2,8 @@
 # Bootstrap for the Company tier VM (Ubicloud, Ubuntu 24.04), run once as user ubi
 # in the synced gbrain-evals checkout. Installs Docker and Bun, checks out gbrain
 # at the two SHAs under test, and pulls the Postgres and MinIO images. The
-# HydraDB image is loaded separately (docker load of the image built from
-# hydra-db/hydradb on the Capy machine), so both tiers run the same image id.
+# ext-graph-db image is loaded separately (copyleft, run unmodified, no vendor
+# code copied), so both tiers run the same image id.
 set -euo pipefail
 GB_A_SHA=${GB_A_SHA:-b1fdcb843a5c58a63eda7416dc4965d1926c5232}
 GB_B_SHA=${GB_B_SHA:-fc1121cae5801f5bdc1eb8241432cf77b7ba5626}
