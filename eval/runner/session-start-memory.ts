@@ -3055,9 +3055,15 @@ export function assertCountedGbrainBuild(product: {
   declared_sha: string | null;
   version: string | null;
   package_sha256: string | null;
+  loaded_git_head?: string | null;
   error?: string;
 }): void {
   if (product.error) throw new PaidArmRefusal(`installed gbrain build is unreadable: ${product.error}`);
+  if (product.loaded_git_head && product.loaded_git_head !== CONFIRMATION_GBRAIN_SHA) {
+    throw new PaidArmRefusal(
+      `a counted run needs the preregistered gbrain at ${CONFIRMATION_GBRAIN_SHA}; node_modules/gbrain is a checkout at ${product.loaded_git_head}`,
+    );
+  }
   if (product.declared_sha !== CONFIRMATION_GBRAIN_SHA || product.version !== CONFIRMATION_GBRAIN_VERSION || !product.package_sha256) {
     throw new PaidArmRefusal(
       `a counted run needs the preregistered gbrain ${CONFIRMATION_GBRAIN_VERSION} at ${CONFIRMATION_GBRAIN_SHA}; installed ${product.version ?? 'unknown'} declared at ${product.declared_sha ?? 'unknown'}`,
@@ -4731,7 +4737,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         subjects: report.subjects,
         judges_by_subject: report.judges_by_subject,
         dataset_matches_committed: report.dataset_matches_committed,
-        gbrain_loaded: { version: product.version, declared_sha: product.declared_sha, package_sha256: product.package_sha256 },
+        gbrain_loaded: {
+          version: product.version,
+          declared_sha: product.declared_sha,
+          loaded_git_head: product.loaded_git_head,
+          package_sha256: product.package_sha256,
+        },
       },
       hashes: { dataset_sha256: dataset.dataset_sha256, report_sha256: reportSha256, ...(product.package_sha256 ? { gbrain_package_sha256: product.package_sha256 } : {}) },
       started_at: startedAt,

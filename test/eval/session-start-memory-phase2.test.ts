@@ -772,6 +772,8 @@ describe('round-cap fixes on the counted path', () => {
     expect(() => assertCountedGbrainBuild({ ...good, declared_sha: 'a'.repeat(40) })).toThrow(/preregistered gbrain/);
     expect(() => assertCountedGbrainBuild({ ...good, package_sha256: null })).toThrow(/preregistered gbrain/);
     expect(() => assertCountedGbrainBuild({ ...good, error: 'package unreadable' })).toThrow(/unreadable/);
+    expect(() => assertCountedGbrainBuild({ ...good, loaded_git_head: 'b'.repeat(40) })).toThrow(/is a checkout at/);
+    expect(() => assertCountedGbrainBuild({ ...good, loaded_git_head: CONFIRMATION_GBRAIN_SHA })).not.toThrow();
     const base = {
       dataset_sha256: 'd',
       subjects: ['s'],
