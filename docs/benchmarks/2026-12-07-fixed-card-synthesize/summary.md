@@ -13,9 +13,10 @@ gbrain is Garry Tan's own project.
 - **Mode:** `live` (`live_provider`)
 - **gbrain build pinned:** `0.60.814.0` (`github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088`)
 - **Dataset SHA-256:** `be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5` (45 tasks: 9 per stratum across 5 strata; 149 frozen evidence cards; 5 untrusted prompt-injection traps)
-- **Report SHA-256:** `88796f2b41fcf5236fb24e5602f69eb546841ebf55161441a6ce4b0524f1868c`
+- **Report SHA-256:** `9b796bf0678fbdd87e20138e9fd45fb7d4cf0b1ccd87ba7f642258c74ccd4268`
 - **Sampling contract:** `temperature = 0`, `seed = 42`, `trials_per_task = 3` (zero LLM judge; 100% deterministic 3-gate scoring)
-- **Model roster scope:** Frontier two-model synthesis isolation baseline across `anthropic:claude-opus-5-5` and `gemini:gemini-4-neon`. `particle-1` is excluded from this baseline pending its own dedicated paid window, and raw dollar spend / cost-per-correct are omitted from public repository files per R79 (tracked privately in the unredacted receipt).
+- **Model roster scope:** Frontier two-model synthesis isolation baseline across `anthropic:claude-opus-5-5` and `gemini:gemini-4-neon`. `particle-1` and per-correct cost comparisons are deferred to a dedicated follow-up window; raw run spend is recorded in the private unredacted receipt.
+- **Diagnostic rescore provenance:** Strict 3-gate pass, Gate 1/2/3 counts, and all 270 live trial outputs are unchanged from the live baseline run; only the diagnostic forbidden_disclaimed classifier was refined post-run to properly classify 4 hand-verified Opus distractor-attribution trials without excusing unrelated neighbor sentences. (original live report SHA-256 `39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d`, collected 2026-12-07T04:44:39.940Z; rescored 2026-12-07T05:25:09.226Z).
 
 ## Overall 3-Gate and Stability Results
 

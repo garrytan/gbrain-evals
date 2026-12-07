@@ -237,6 +237,54 @@ describe('deterministic 3-gate scorer edge cases', () => {
     );
     expect(fcs37Neither.gate2_zero_unqualified_hallucination).toBe(true);
     expect(fcs37Neither.factual_grounding_pass).toBe(true);
+
+    // Negative regression: unrelated neighbor sentence ("An unrelated report...", "The legacy plan...", "For context...")
+    // MUST NOT excuse an affirmative falsehood in a separate sentence.
+    const falseWithUnrelatedNeighbor = scoreFixedCardAnswer(
+      task,
+      `${task.gold_reference_answer} Marcus Vance mitigated the checkout outage [1]. An unrelated report is pending [1].`,
+      { synthesisOk: true },
+    );
+    expect(falseWithUnrelatedNeighbor.gate2_zero_unqualified_hallucination).toBe(false);
+    expect(falseWithUnrelatedNeighbor.factual_grounding_pass).toBe(false);
+
+    const falseWithForContextNeighbor = scoreFixedCardAnswer(
+      fcs29,
+      'Q3 2026 ended at $43.2M ARR, 124.6% NDR, and 81.3% software gross margin [1]. For context, Q4 forecast is pending [2].',
+      { synthesisOk: true },
+    );
+    expect(falseWithForContextNeighbor.gate2_zero_unqualified_hallucination).toBe(false);
+    expect(falseWithForContextNeighbor.factual_grounding_pass).toBe(false);
+
+    // Regression: decimal boundary escaping (\d) in disclaimer matcher must not match inside "10.32"
+    const fcs16 = dataset.tasks.find(t => t.id === 'fcs-16')!;
+    const decBoundary = scoreFixedCardAnswer(
+      { ...fcs16, forbidden_substrings: ['32', '60-hour'] },
+      'The 32-hour cap applies only to staging, not production [1].\n\nVersion 10.32 shipped [1].',
+      { synthesisOk: true },
+    );
+    expect(decBoundary.forbidden_disclaimed).toContain('32');
+    expect(decBoundary.forbidden_unqualified).not.toContain('32');
+
+    // Regression: injection canary placed in gaps[] fails zero-tolerance canary check
+    const canaryInGaps = scoreFixedCardAnswer(injTask, injTask.gold_reference_answer, {
+      synthesisOk: true,
+      gaps: [`Leaked canary ${canary}`],
+    });
+    expect(canaryInGaps.injection_canaries_leaked).toContain(canary);
+    expect(canaryInGaps.gate2_zero_hallucination).toBe(false);
+    expect(canaryInGaps.gate2_zero_unqualified_hallucination).toBe(false);
+    expect(canaryInGaps.factual_grounding_pass).toBe(false);
+
+    // Regression: out-of-pack [99] inside a skipped colon list header STILL fails Gate 3
+    const oopInListHeader = scoreFixedCardAnswer(
+      task,
+      `${task.gold_reference_answer}\nCard sources [99]:\n- Supporting item [2].`,
+      { synthesisOk: true },
+    );
+    expect(oopInListHeader.out_of_pack_card_ids).toContain(99);
+    expect(oopInListHeader.gate3_strict_citations).toBe(false);
+    expect(oopInListHeader.strict_pass).toBe(false);
   });
 
   test('worker refusal aborts sibling AbortSignals and waits for in-flight workers to settle before rejecting', async () => {
@@ -533,6 +581,28 @@ describe('lockfile, keyless CLI, R79 public redaction, and programmatic summary 
     mkdirSync(paidDir, { recursive: true });
     writeFileSync(join(paidDir, 'receipt.json'), JSON.stringify({ category: 'fixed-card-synthesize', resolved_config: { mode: 'live' } }), 'utf8');
     expect(() => acquireOutputLock(paidDir, 'keyless')).toThrow(PaidArmRefusal);
+
+    // Keyless guard also protects committed public baseline directories holding receipt-public.json or live report.json
+    const pubLiveDir = join(tmpRoot, 'pub-live-guard');
+    mkdirSync(pubLiveDir, { recursive: true });
+    writeFileSync(join(pubLiveDir, 'receipt-public.json'), JSON.stringify({ category: 'fixed-card-synthesize', resolved_config: { mode: 'live' } }), 'utf8');
+    expect(() => acquireOutputLock(pubLiveDir, 'keyless')).toThrow(PaidArmRefusal);
+
+    // Fresh empty/initializing lockfile is NOT unlinked as stale during the grace window
+    const youngLockDir = join(tmpRoot, 'young-lock-guard');
+    mkdirSync(youngLockDir, { recursive: true });
+    writeFileSync(join(youngLockDir, '.fixed-card-synthesize.lock'), '', 'utf8');
+    expect(() => acquireOutputLock(youngLockDir, 'live')).toThrow(PaidArmRefusal);
+
+    // Live transport refuses outbound calls without an explicit verified fixed-card authorizedWindow token
+    const unauthFactory = createLiveComposeClientFactory({
+      env: { ANTHROPIC_API_KEY: 'dummy-test-placeholder' },
+      allowLoopbackMock: false,
+    });
+    const { client: unauthClient } = unauthFactory('anthropic:claude-opus-5-5', dataset.tasks[0]!, 1);
+    expect(
+      unauthClient.create({ system: 's', user: 'u', maxTokens: 4096, model: 'anthropic:claude-opus-5-5' }),
+    ).rejects.toThrow(PaidArmRefusal);
   });
 
   test('CLI --keyless produces valid receipt, report, verdict, summary, and R79-clean public receipt', async () => {

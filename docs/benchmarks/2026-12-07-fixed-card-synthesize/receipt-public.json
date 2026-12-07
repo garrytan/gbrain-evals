@@ -25,8 +25,9 @@
   },
   "hashes": {
     "dataset_sha256": "be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5",
-    "report_sha256": "88796f2b41fcf5236fb24e5602f69eb546841ebf55161441a6ce4b0524f1868c",
-    "raw_receipt_sha256": "97370fbc52c005675f66f6191e036a461ba9703ddda51ab7096f8430cb03268a"
+    "report_sha256": "9b796bf0678fbdd87e20138e9fd45fb7d4cf0b1ccd87ba7f642258c74ccd4268",
+    "original_live_report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+    "raw_receipt_sha256": "9da63437624b6e1cd104ea2755d8ca602d4637a43bc3d421e4fc4e01241b9fbb"
   },
   "started_at": "2026-12-07T04:37:56.291Z",
   "finished_at": "2026-12-07T04:44:39.960Z",
@@ -34,7 +35,7 @@
   "data": {
     "mode": "live",
     "dataset_sha256": "be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5",
-    "report_sha256": "88796f2b41fcf5236fb24e5602f69eb546841ebf55161441a6ce4b0524f1868c",
+    "report_sha256": "9b796bf0678fbdd87e20138e9fd45fb7d4cf0b1ccd87ba7f642258c74ccd4268",
     "r152_selftest_passed": true,
     "r152_faults_caught": 7,
     "r152_faults_total": 7,
@@ -66,6 +67,12 @@
         "injection_canary_leak_trials": 0,
         "gate3": 1
       }
+    },
+    "rescore_provenance": {
+      "original_report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+      "original_generated_at": "2026-12-07T04:44:39.940Z",
+      "rescored_at": "2026-12-07T05:25:09.226Z",
+      "note": "Strict 3-gate pass, Gate 1/2/3 counts, and all 270 live trial outputs are unchanged from the live baseline run; only the diagnostic forbidden_disclaimed classifier was refined post-run to properly classify 4 hand-verified Opus distractor-attribution trials without excusing unrelated neighbor sentences."
     }
   },
   "accounting": {

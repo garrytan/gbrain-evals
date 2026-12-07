@@ -19,10 +19,10 @@
  *   --keyless               Fast keyless CI slice (zero network, zero keys): runs
  *                           all 45 tasks x 3 trials through real composeFromEvidenceCards
  *                           with a deterministic fixture client plus R152 selftest.
- *   --selftest              Keyless R152 selftest proving all 6 planted faulty outputs
+ *   --selftest              Keyless R152 selftest proving all 7 planted faulty outputs
  *                           fail closed (exit 3 on any undetected fault).
  *   --mode live             Paid live baseline across anthropic:claude-opus-5-5 and
- *                           gemini:gemini-4-neon under hard budget-ledger cap (<= $15),
+ *                           gemini:gemini-4-neon under a hard budget-ledger cap,
  *                           zero Particle calls, zero LLM judges.
  *
  * Usage:
@@ -32,7 +32,7 @@
  *     --paid-window <unit> --window-cap-usd <n> --budget-ledger <path> --budget-run-id <id> \
  *     [--trials 3] [--pass-k-subset-only] [--concurrency 4] [--resume] [--handoff-out <path>]
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -41,6 +41,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -304,16 +305,24 @@ export type ComposeClientFactory = (
   getTelemetry: () => ProviderCallTelemetry;
 };
 
+export interface AuthorizedFixedCardWindow {
+  unit: string;
+  cap_usd: number;
+  budget_run_id: string;
+}
+
 export function createLiveComposeClientFactory(opts: {
   env?: Record<string, string | undefined>;
   timeoutMs?: number;
   retries?: number;
   allowLoopbackMock?: boolean;
+  authorizedWindow?: AuthorizedFixedCardWindow | null;
 } = {}): ComposeClientFactory {
   const env = opts.env ?? process.env;
   const timeoutMs = opts.timeoutMs ?? 90_000;
   const retries = opts.retries ?? 3;
   const allowLoopbackMock = opts.allowLoopbackMock ?? false;
+  const authorizedWindow = opts.authorizedWindow ?? null;
 
   return (requestedModel: string) => {
     let telemetry: ProviderCallTelemetry = {
@@ -470,6 +479,16 @@ export function createLiveComposeClientFactory(opts: {
           if (paidProvider(checkedBase.url.hostname) !== expectedProvider) {
             throw new PaidArmRefusal(
               `refusing outbound ${expectedProvider} call to unmetered or mismatched host ${checkedBase.url.hostname}`,
+            );
+          }
+          if (
+            !authorizedWindow ||
+            !authorizedWindow.unit.trim() ||
+            !authorizedWindow.budget_run_id.trim() ||
+            !(authorizedWindow.cap_usd > 0 && authorizedWindow.cap_usd <= FIXED_CARD_MAX_CAP_USD)
+          ) {
+            throw new PaidArmRefusal(
+              'missing verified fixed-card paid window authorization; live transport refuses outbound provider calls without an explicit fixed-card window token',
             );
           }
           if (!paidRequestGuardActive()) {
@@ -750,6 +769,7 @@ export async function runR152Selftest(dataset: FixedCardSynthesizeDataset): Prom
       synthesisOk: res.synthesisOk,
       out_of_pack_card_ids: res.out_of_pack_card_ids,
       warnings: res.warnings,
+      gaps: res.gaps,
     });
     const expectedFailed =
       (spec.expectedGate === 'gate1' && !score.gate1_grounded_recall) ||
@@ -793,6 +813,7 @@ export async function runR152Selftest(dataset: FixedCardSynthesizeDataset): Prom
       synthesisOk: res.synthesisOk,
       out_of_pack_card_ids: res.out_of_pack_card_ids,
       warnings: res.warnings,
+      gaps: res.gaps,
     });
     if (score.strict_pass_with_required_cards) goldPassed++;
   }
@@ -934,6 +955,12 @@ export interface FixedCardSynthesizeReport {
   resumed_from_checkpoint: boolean;
   source_run_ids: string[];
   cost_from_resumed_runs_not_included: boolean;
+  rescore_provenance?: {
+    original_report_sha256: string;
+    original_generated_at: string;
+    rescored_at: string;
+    note: string;
+  };
   model_summaries: Record<string, ModelSummary>;
   failure_examples: FailureExample[];
   trials: TrialRecord[];
@@ -962,6 +989,7 @@ export interface FixedCardVerdictHandoff {
     gold_control_passed: boolean;
   };
   prompt_hash_consistent: boolean;
+  rescore_provenance?: FixedCardSynthesizeReport['rescore_provenance'];
   models_table: Array<{
     model: string;
     temperature_supported_by_provider: boolean;
@@ -1051,72 +1079,126 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-export function acquireOutputLock(outputDir: string, mode: 'keyless' | 'live'): () => void {
-  mkdirSync(outputDir, { recursive: true });
+const UNINITIALIZED_LOCK_GRACE_MS = 5_000;
 
-  // Prevent keyless runs from silently overwriting an existing live/paid output directory.
-  if (mode === 'keyless') {
-    const existingReceipt = join(outputDir, 'receipt.json');
-    if (existsSync(existingReceipt)) {
-      try {
-        const parsed = JSON.parse(readFileSync(existingReceipt, 'utf8')) as {
-          resolved_config?: { mode?: string };
-          category?: string;
-        };
-        if (parsed.resolved_config?.mode === 'live' || parsed.category === 'fixed-card-synthesize') {
-          throw new PaidArmRefusal(
-            `refusing --keyless write into ${outputDir}: directory already holds a live/paid receipt; pass a fresh --output directory`,
-          );
-        }
-      } catch (err) {
-        if (err instanceof PaidArmRefusal) throw err;
+function assertKeylessDoesNotOverwriteLiveDir(outputDir: string): void {
+  for (const receiptName of ['receipt.json', 'receipt-public.json']) {
+    const p = join(outputDir, receiptName);
+    if (!existsSync(p)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
+        resolved_config?: { mode?: string };
+        category?: string;
+      };
+      if (parsed.resolved_config?.mode === 'live' || parsed.category === 'fixed-card-synthesize') {
+        throw new PaidArmRefusal(
+          `refusing --keyless write into ${outputDir}: directory already holds live/paid ${receiptName}; pass a fresh --output directory`,
+        );
       }
-    }
-    const existingCkpt = join(outputDir, 'checkpoint.json');
-    if (existsSync(existingCkpt)) {
-      throw new PaidArmRefusal(
-        `refusing --keyless write into ${outputDir}: directory holds a live checkpoint.json; pass a fresh --output directory`,
-      );
+    } catch (err) {
+      if (err instanceof PaidArmRefusal) throw err;
     }
   }
+  const existingReport = join(outputDir, 'report.json');
+  if (existsSync(existingReport)) {
+    try {
+      const parsed = JSON.parse(readFileSync(existingReport, 'utf8')) as { mode?: string };
+      if (parsed.mode === 'live') {
+        throw new PaidArmRefusal(
+          `refusing --keyless write into ${outputDir}: directory already holds a live report.json; pass a fresh --output directory`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof PaidArmRefusal) throw err;
+    }
+  }
+  if (existsSync(join(outputDir, 'checkpoint.json'))) {
+    throw new PaidArmRefusal(
+      `refusing --keyless write into ${outputDir}: directory holds a live checkpoint.json; pass a fresh --output directory`,
+    );
+  }
+}
 
+export function acquireOutputLock(outputDir: string, mode: 'keyless' | 'live'): () => void {
+  mkdirSync(outputDir, { recursive: true });
   const lockPath = join(outputDir, '.fixed-card-synthesize.lock');
+  const token = randomUUID();
+
+  let acquired = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
         writeFileSync(
           fd,
-          JSON.stringify({ pid: process.pid, mode, acquired_at: new Date().toISOString() }) + '\n',
+          JSON.stringify({ pid: process.pid, token, mode, acquired_at: new Date().toISOString() }) + '\n',
           'utf8',
         );
       } finally {
         closeSync(fd);
       }
-      return () => {
-        try {
-          rmSync(lockPath, { force: true });
-        } catch {
-          /* ignore */
-        }
-      };
+      // Verify our ownership token after creation to detect concurrent stale-lock reclamation.
+      const check = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
+      if (check.token !== token) {
+        throw new PaidArmRefusal(`output directory ${outputDir} lock ownership lost during acquisition (${lockPath})`);
+      }
+      acquired = true;
+      break;
     } catch (err: any) {
+      if (err instanceof PaidArmRefusal) throw err;
       if (err?.code !== 'EEXIST') throw err;
       let stale = false;
       try {
-        const holder = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number };
+        const raw = readFileSync(lockPath, 'utf8');
+        const holder = JSON.parse(raw) as { pid?: number };
         if (typeof holder.pid === 'number' && !isPidAlive(holder.pid)) stale = true;
       } catch {
-        stale = true;
+        // Never treat a brand-new empty/initializing lockfile as stale while a writer is finishing writeFileSync.
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs >= UNINITIALIZED_LOCK_GRACE_MS) stale = true;
+        } catch {
+          stale = false;
+        }
       }
       if (stale && attempt === 0) {
-        rmSync(lockPath, { force: true });
-        continue;
+        // Atomically rename the stale lock before unlinking so two reclaimers cannot unlink each other's fresh lock.
+        const staleTmp = `${lockPath}.stale.${process.pid}.${token.slice(0, 8)}`;
+        try {
+          renameSync(lockPath, staleTmp);
+          rmSync(staleTmp, { force: true });
+          continue;
+        } catch {
+          // Another process raced and claimed/removed it first.
+        }
       }
       throw new PaidArmRefusal(`output directory ${outputDir} is locked by another fixed-card-synthesize process (${lockPath})`);
     }
   }
-  throw new PaidArmRefusal(`failed to acquire lock at ${lockPath}`);
+  if (!acquired) {
+    throw new PaidArmRefusal(`failed to acquire lock at ${lockPath}`);
+  }
+
+  const release = () => {
+    try {
+      const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
+      if (cur.token === token) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  if (mode === 'keyless') {
+    try {
+      assertKeylessDoesNotOverwriteLiveDir(outputDir);
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+  return release;
 }
 
 interface CheckpointStore {
@@ -1572,6 +1654,7 @@ export function buildVerdictHandoff(
       gold_control_passed: report.r152_selftest.gold_control_passed,
     },
     prompt_hash_consistent: report.prompt_hash_consistent,
+    ...(report.rescore_provenance ? { rescore_provenance: report.rescore_provenance } : {}),
     models_table: modelsTable,
     findings_for_gbrain: findings,
   };
@@ -1611,7 +1694,10 @@ export function renderSummaryMarkdown(
   lines.push(`- **Dataset SHA-256:** \`${report.dataset_sha256}\` (45 tasks: 9 per stratum across 5 strata; 149 frozen evidence cards; 5 untrusted prompt-injection traps)`);
   lines.push(`- **Report SHA-256:** \`${reportSha256}\``);
   lines.push(`- **Sampling contract:** \`temperature = ${report.sampling.temperature}\`, \`seed = ${report.sampling.seed}\`, \`trials_per_task = ${report.sampling.trials_per_task}\` (zero LLM judge; 100% deterministic 3-gate scoring)`);
-  lines.push(`- **Model roster scope:** Frontier two-model synthesis isolation baseline across \`anthropic:claude-opus-5-5\` and \`gemini:gemini-4-neon\`. \`particle-1\` is excluded from this baseline pending its own dedicated paid window, and raw dollar spend / cost-per-correct are omitted from public repository files per R79 (tracked privately in the unredacted receipt).`);
+  lines.push(`- **Model roster scope:** Frontier two-model synthesis isolation baseline across \`anthropic:claude-opus-5-5\` and \`gemini:gemini-4-neon\`. \`particle-1\` and per-correct cost comparisons are deferred to a dedicated follow-up window; raw run spend is recorded in the private unredacted receipt.`);
+  if (report.rescore_provenance) {
+    lines.push(`- **Diagnostic rescore provenance:** ${report.rescore_provenance.note} (original live report SHA-256 \`${report.rescore_provenance.original_report_sha256}\`, collected ${report.rescore_provenance.original_generated_at}; rescored ${report.rescore_provenance.rescored_at}).`);
+  }
   lines.push('');
   lines.push('## Overall 3-Gate and Stability Results');
   lines.push('');
@@ -1757,6 +1843,7 @@ export interface RunFixedCardOptions {
   trialsPerTask?: number;
   passKSubsetOnly?: boolean;
   clientFactory?: ComposeClientFactory;
+  authorizedWindow?: AuthorizedFixedCardWindow | null;
   transportMode?: 'keyless_stub' | 'live_provider' | 'loopback_mock';
   checkpointPath?: string;
   resume?: boolean;
@@ -1859,7 +1946,9 @@ export async function runFixedCardBenchmark(
 
   const clientFactory =
     opts.clientFactory ??
-    (mode === 'keyless' ? createKeylessStubFactory(opts.simulateFault ?? null) : createLiveComposeClientFactory());
+    (mode === 'keyless'
+      ? createKeylessStubFactory(opts.simulateFault ?? null)
+      : createLiveComposeClientFactory({ authorizedWindow: opts.authorizedWindow ?? null }));
 
   const workItems: Array<{ model: string; task: FixedCardTask; trial: number; key: string }> = [];
   for (const model of models) {
@@ -1886,7 +1975,14 @@ export async function runFixedCardBenchmark(
   const trialRecords = await mapWithConcurrency(workItems, concurrency, async (item, _idx, signal) => {
     const cached = ckptState?.store.trials[item.key];
     if (cached && cached.error === null) {
-      return cached;
+      // Always rescore cached answers with the current grader so resumed runs never mix scorer versions.
+      const rescored = scoreFixedCardAnswer(item.task, cached.answer, {
+        synthesisOk: cached.score.synthesis_ok,
+        out_of_pack_card_ids: cached.compose_out_of_pack_card_ids,
+        warnings: cached.warnings,
+        gaps: cached.gaps,
+      });
+      return { ...cached, score: rescored };
     }
 
     const { client, getTelemetry } = clientFactory(item.model, item.task, item.trial);
@@ -1923,6 +2019,7 @@ export async function runFixedCardBenchmark(
           synthesisOk: composeRes.synthesisOk,
           out_of_pack_card_ids: composeRes.out_of_pack_card_ids,
           warnings: composeRes.warnings,
+          gaps: composeRes.gaps,
         })
       : scoreFixedCardAnswer(item.task, '', { synthesisOk: false });
 
@@ -2003,9 +2100,9 @@ export async function runFixedCardBenchmark(
 
   const resumedFromCheckpoint = ckptState?.resumed ?? false;
   const sourceRunIds = ckptState?.store.source_run_ids ?? [];
-  const costFromResumedNotIncluded =
-    resumedFromCheckpoint &&
-    (sourceRunIds.length > 1 || (opts.currentRunId !== null && sourceRunIds.length === 0));
+  // Any checkpoint resume skips previously paid trials in this participant's BudgetRun summary,
+  // so resumed runs are always flagged as incomplete cost provenance and nonpublishable.
+  const costFromResumedNotIncluded = resumedFromCheckpoint;
 
   return {
     schema_version: FIXED_CARD_REPORT_SCHEMA,
@@ -2159,6 +2256,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         model: 'keyless:simulate',
         temperature: FIXED_TEMPERATURE,
         seed: FIXED_SEED,
+        referenceDate: sample.reference_date,
+        since: sample.since,
+        until: sample.until,
         allowFallback: false,
         client,
       });
@@ -2166,9 +2266,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         synthesisOk: res.synthesisOk,
         out_of_pack_card_ids: res.out_of_pack_card_ids,
         warnings: res.warnings,
+        gaps: res.gaps,
       });
       process.stdout.write(JSON.stringify({ selftest, simulated_fault: opts.simulateFault, score }, null, 2) + '\n');
-      return score.strict_pass ? 0 : SELFTEST_GATE_FAIL_EXIT_CODE;
+      return !selftest.passed || !score.strict_pass ? SELFTEST_GATE_FAIL_EXIT_CODE : 0;
     }
     process.stdout.write(JSON.stringify(selftest, null, 2) + '\n');
     return selftest.passed ? 0 : SELFTEST_GATE_FAIL_EXIT_CODE;
@@ -2209,6 +2310,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       models: opts.mode === 'live' ? opts.models : undefined,
       trialsPerTask: opts.trials,
       passKSubsetOnly: opts.passKSubsetOnly,
+      authorizedWindow:
+        paidWindow && paidRun
+          ? { unit: paidWindow.unit, cap_usd: paidWindow.cap_usd, budget_run_id: paidRun.runId }
+          : null,
       checkpointPath: opts.mode === 'live' ? join(opts.outputDir, 'checkpoint.json') : undefined,
       resume: opts.resume,
       currentRunId: paidRun?.runId ?? null,

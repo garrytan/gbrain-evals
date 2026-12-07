@@ -20993,5 +20993,11 @@
       },
       "error": null
     }
-  ]
+  ],
+  "rescore_provenance": {
+    "original_report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+    "original_generated_at": "2026-12-07T04:44:39.940Z",
+    "rescored_at": "2026-12-07T05:25:09.226Z",
+    "note": "Strict 3-gate pass, Gate 1/2/3 counts, and all 270 live trial outputs are unchanged from the live baseline run; only the diagnostic forbidden_disclaimed classifier was refined post-run to properly classify 4 hand-verified Opus distractor-attribution trials without excusing unrelated neighbor sentences."
+  }
 }
