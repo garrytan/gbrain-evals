@@ -230,6 +230,24 @@ describe('MemScore 3-tuple core invariants (sb2-11 / D1)', () => {
     expect(unstampedProvenance.complete).toBe(false);
     expect(unstampedProvenance.incomplete_reasons).toContain('unknown engine_kind');
     expect(unstampedProvenance.incomplete_reasons).toContain('missing host_fingerprint');
+
+    // Untagged retrieved_context_tokens keeps basis 'unknown' and suppresses complete:true (outside-voice#9)
+    const untaggedBasis = computeMemScore(
+      [
+        {
+          quality_value: 1,
+          search_latency_ms: 12,
+          retrieved_context_tokens: 400,
+          retrieved_context_token_basis: null,
+          engine_kind: 'pglite',
+          host_fingerprint: HOST_A,
+        },
+      ],
+      { quality_metric: 'qa_accuracy', expected_rows: 1 },
+    );
+    expect(untaggedBasis.retrieved_context_tokens.basis).toBe('unknown');
+    expect(untaggedBasis.complete).toBe(false);
+    expect(untaggedBasis.incomplete_reasons).toContain('unknown retrieved_context_token_basis');
   });
 
   test('stamps zero-PII host fingerprint and refuses cross-machine latency comparisons fail-closed', () => {
@@ -526,6 +544,56 @@ describe('MemScore integration: longmemeval.ts + longmemeval-aggregate.ts', () =
 
     const exp = sbExports.explain(dir, 's1-gbrain-8k', 'memscore');
     expect((exp.value as { schema: string }).schema).toBe(MEMSCORE_SCHEMA);
+
+    // Partial latency observations must be refused by compareMemScoreLatency (outside-voice#7)
+    const fullLat = computeMemScore(
+      [
+        { quality_value: 1, search_latency_ms: 40, retrieved_context_tokens: 500, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: HOST_A },
+        { quality_value: 1, search_latency_ms: 60, retrieved_context_tokens: 500, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: HOST_A },
+      ],
+      { quality_metric: 'qa_accuracy', expected_rows: 2 },
+    );
+    const partialLat = computeMemScore(
+      [
+        { quality_value: 1, search_latency_ms: 10, retrieved_context_tokens: 500, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: HOST_A },
+        { quality_value: 0, search_latency_ms: null, retrieved_context_tokens: 500, retrieved_context_token_basis: 'cl100k_base', engine_kind: 'pglite', host_fingerprint: HOST_A },
+      ],
+      { quality_metric: 'qa_accuracy', expected_rows: 2 },
+    );
+    const partialCmp = compareMemScoreLatency(fullLat, partialLat);
+    expect(partialCmp.comparable).toBe(false);
+    expect(partialCmp.refusal_reasons.some(r => r.includes('partial latency comparison refused'))).toBe(true);
+
+    // Search-stage error (search_started: true, no search_latency_ms) stays in expected denominators (outside-voice#6)
+    const errSummary = summarizeAdapterRows(
+      'gbrain-keyword',
+      [
+        {
+          adapter: 'gbrain-keyword', question_id: 'q1', question_type: 'single-session-user',
+          retrieved: ['s1'], ground_truth: ['s1'], hit_at_k: true, recall_all: 1, recall_any: 1, ndcg_any: 1,
+          num_haystack: 1, latency_ms: 50, search_started: true, search_latency_ms: 10,
+          retrieved_context_tokens: 200, retrieved_context_token_basis: 'cl100k_base',
+          engine_kind: 'pglite', host_fingerprint: HOST_A.fingerprint,
+        },
+        {
+          adapter: 'gbrain-keyword', question_id: 'q2', question_type: 'single-session-user',
+          retrieved: [], ground_truth: ['s2'], hit_at_k: false,
+          num_haystack: 1, latency_ms: 50, search_started: true, error: 'search timeout', error_origin: 'sut',
+          engine_kind: 'pglite', host_fingerprint: HOST_A.fingerprint,
+        },
+      ],
+      5, 'test-ds', 1, { expectedRows: 2 },
+    );
+    expect(errSummary.memscore!.search_latency_ms.n_expected).toBe(2);
+    expect(errSummary.memscore!.search_latency_ms.n_missing).toBe(1);
+    expect(errSummary.memscore!.complete).toBe(false);
+
+    // Host fingerprint scope distinguishes hardware class vs explicit instance_id (outside-voice#8)
+    const instA = collectHostFingerprint({ platform: 'linux', arch: 'x64', cpu_model: 'EPYC', cpu_count: 4, memory_gb: 16, runtime: 'bun-1.4.4', instance_id: 'vm-1' });
+    const instB = collectHostFingerprint({ platform: 'linux', arch: 'x64', cpu_model: 'EPYC', cpu_count: 4, memory_gb: 16, runtime: 'bun-1.4.4', instance_id: 'vm-2' });
+    expect(instA.fingerprint_scope).toBe('instance');
+    expect(instA.fingerprint).not.toBe(instB.fingerprint);
+    expect(HOST_A.fingerprint_scope).toBe('hardware_runtime_class');
 
     // Cross-host cells in renderReport() emit the latency comparability guard warning
     const mixedSb = {

@@ -44,6 +44,8 @@ export type EngineKind = (typeof VALID_ENGINE_KINDS)[number];
 export interface HostFingerprint {
   /** 16-char sha256 prefix over platform/arch/cpu model/cpu count/memory GiB/runtime (no PII/hostname). */
   fingerprint: string;
+  /** Scope of the digest: 'hardware_runtime_class' by default, or 'instance' when instance_id is supplied. */
+  fingerprint_scope?: 'hardware_runtime_class' | 'instance';
   platform: string;
   arch: string;
   cpu_model: string;
@@ -194,7 +196,7 @@ let cachedHostFingerprint: HostFingerprint | null = null;
  * hostnames, usernames, IP addresses, or paths (public-repo safe per R34).
  */
 export function collectHostFingerprint(
-  overrides: Partial<Omit<HostFingerprint, 'fingerprint'>> = {},
+  overrides: Partial<Omit<HostFingerprint, 'fingerprint'>> & { instance_id?: string } = {},
 ): HostFingerprint {
   const isDefault = Object.keys(overrides).length === 0;
   if (isDefault && cachedHostFingerprint) return cachedHostFingerprint;
@@ -209,10 +211,18 @@ export function collectHostFingerprint(
     ? `bun-${(globalThis as { Bun?: { version?: string } }).Bun!.version}`
     : `node-${process.version}`;
   const runtime = overrides.runtime ?? bunVer;
+  const instanceId = typeof overrides.instance_id === 'string' && overrides.instance_id.trim()
+    ? overrides.instance_id.trim()
+    : undefined;
+  const fingerprint_scope: HostFingerprint['fingerprint_scope'] = instanceId
+    ? 'instance'
+    : (overrides.fingerprint_scope ?? 'hardware_runtime_class');
 
-  const preimage = JSON.stringify({ platform, arch, cpu_model, cpu_count, memory_gb, runtime });
+  const preimage = instanceId
+    ? JSON.stringify({ platform, arch, cpu_model, cpu_count, memory_gb, runtime, instance_id: instanceId })
+    : JSON.stringify({ platform, arch, cpu_model, cpu_count, memory_gb, runtime });
   const fingerprint = createHash('sha256').update(preimage).digest('hex').slice(0, 16);
-  const out: HostFingerprint = { fingerprint, platform, arch, cpu_model, cpu_count, memory_gb, runtime };
+  const out: HostFingerprint = { fingerprint, fingerprint_scope, platform, arch, cpu_model, cpu_count, memory_gb, runtime };
   if (isDefault) cachedHostFingerprint = out;
   return out;
 }
@@ -479,6 +489,9 @@ export function computeMemScore(
   if (mixedTokenBasis) {
     incompleteReasons.push(`mixed retrieved_context_tokens bases (${[...observedBases].sort().join(', ')})`);
   }
+  if (retrievedObserved > 0 && tokenBasis === 'unknown') {
+    incompleteReasons.push('unknown retrieved_context_token_basis');
+  }
   if (mixedEngine) {
     incompleteReasons.push('mixed engine_kind across rows');
   }
@@ -578,6 +591,11 @@ export function compareMemScoreLatency(
   }
   if (baseline.search_latency_ms.p50_ms === null || candidate.search_latency_ms.p50_ms === null) {
     reasons.push('missing pure search_latency_ms telemetry on one or both MemScore blocks');
+  }
+  if (baseline.search_latency_ms.n_missing > 0 || candidate.search_latency_ms.n_missing > 0) {
+    reasons.push(
+      `incomplete search_latency_ms telemetry (baseline missing=${baseline.search_latency_ms.n_missing}/${baseline.search_latency_ms.n_expected}, candidate missing=${candidate.search_latency_ms.n_missing}/${candidate.search_latency_ms.n_expected}); partial latency comparison refused`,
+    );
   }
 
   const sameHost = Boolean(hostA && hostB && hostA === hostB);

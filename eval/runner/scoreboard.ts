@@ -992,7 +992,7 @@ export function deriveAll(receipt: string): Derivation {
         let retBasis: TokenCounterKind | null = null;
         if (typeof row?.retrieved_context_tokens === 'number' && Number.isFinite(row.retrieved_context_tokens)) {
           retTok = row.retrieved_context_tokens;
-          retBasis = row.retrieved_context_token_basis ?? 'cl100k_base';
+          retBasis = row.retrieved_context_token_basis ?? null;
         } else if (typeof row?.delivered_tokens?.cl100k_base === 'number' && Number.isFinite(row.delivered_tokens.cl100k_base)) {
           retTok = row.delivered_tokens.cl100k_base;
           retBasis = 'cl100k_base';

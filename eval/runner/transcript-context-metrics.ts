@@ -2219,9 +2219,14 @@ function isDistinctiveAlias(alias: string): boolean {
   return alias.length >= 6 && !STOPWORDS.has(alias);
 }
 
-function containsBoundedMatch(haystackLower: string, needleLower: string): boolean {
+function containsBoundedMatch(
+  haystackLower: string,
+  needleLower: string,
+  allowHashRightBoundary = false,
+): boolean {
   if (!needleLower || !haystackLower.includes(needleLower)) return false;
-  const re = new RegExp(`(?:^|[^a-z0-9_/#-])${escapeRegExp(needleLower)}(?:$|[^a-z0-9_/#-])`, 'i');
+  const rightBoundary = allowHashRightBoundary && !needleLower.includes('#') ? '[^a-z0-9_/-]' : '[^a-z0-9_/#-]';
+  const re = new RegExp(`(?:^|[^a-z0-9_/#-])${escapeRegExp(needleLower)}(?:$|${rightBoundary})`, 'i');
   return re.test(haystackLower);
 }
 
@@ -2326,13 +2331,20 @@ function computeAllocationEfficiency(
   const minSpanTokens = Math.max(2, opts.minSpanTokens ?? 4);
   const { text: finalAnswer, source: finalAnswerSource, submittedSources } = extractFinalAnswer(parsed, opts.finalAnswer);
   const finalAnswerLower = finalAnswer.toLowerCase();
-  const explicitSet = new Set(
-    [...(opts.explicitCitations ?? []), ...submittedSources]
-      .flatMap(c => {
-        const norm = normalizeUnitRef(c);
-        return norm ? [norm, stripMdExt(norm)] : [];
-      }),
-  );
+  const explicitSet = new Set<string>();
+  const explicitBaseSet = new Set<string>();
+  for (const c of [...(opts.explicitCitations ?? []), ...submittedSources]) {
+    const norm = normalizeUnitRef(c);
+    if (!norm) continue;
+    explicitSet.add(norm);
+    explicitSet.add(stripMdExt(norm));
+    const hashIdx = norm.indexOf('#');
+    if (hashIdx > 0) {
+      const base = norm.slice(0, hashIdx);
+      explicitBaseSet.add(base);
+      explicitBaseSet.add(stripMdExt(base));
+    }
+  }
 
   const answerSpans = finalAnswer ? buildAnswerSpanSet(finalAnswer, minSpanTokens) : [];
   const answerIdentifiers = finalAnswer ? extractAnswerIdentifiers(finalAnswer) : [];
@@ -2375,13 +2387,14 @@ function computeAllocationEfficiency(
       let matchedEvidence: string | null = null;
 
       if (!u.ungroundable && (finalAnswer.trim().length > 0 || explicitSet.size > 0)) {
+        const isWholePageUnit = !u.unit_id.includes('#');
         for (const alias of u.aliases) {
-          if (explicitSet.has(alias)) {
+          if (explicitSet.has(alias) || (isWholePageUnit && explicitBaseSet.has(alias))) {
             matchKind = 'citation';
             matchedEvidence = alias;
             break;
           }
-          if (finalAnswerLower && isDistinctiveAlias(alias) && containsBoundedMatch(finalAnswerLower, alias)) {
+          if (finalAnswerLower && isDistinctiveAlias(alias) && containsBoundedMatch(finalAnswerLower, alias, isWholePageUnit)) {
             matchKind = 'citation';
             matchedEvidence = alias;
             break;

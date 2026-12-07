@@ -1380,7 +1380,9 @@ function validateCliProbeCommandSafety(command: string, args: readonly string[])
     return `CLI warm-up probe refused gbrain subcommand "${target || '<none>'}" (only zero-spend health commands [${[...ZERO_SPEND_CLI_HEALTH_SUBCOMMANDS].join(', ')}] are allowed before spawning)`;
   }
   for (const rawArg of subArgs) {
-    if (rawArg === '--') break;
+    if (rawArg === '--') {
+      return `CLI warm-up probe refused argument delimiter "--" on "gbrain ${target}" (gbrain doctor scans flags across the full args array)`;
+    }
     const lower = rawArg.toLowerCase();
     if (
       /^--(?:probe|fix|yes|remediate|apply)(?:=|$)/.test(lower)

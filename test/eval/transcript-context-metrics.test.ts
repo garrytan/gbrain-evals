@@ -1191,5 +1191,24 @@ describe('transcript-context-metrics: Dialects, Aggregation, Formatters & CLI', 
     const multiMetrics = computeTranscriptContextMetrics(codexMultiStep, { tokenCounter: fixedCounter });
     expect(multiMetrics.rco.context_tokens_source).toBe('estimated_from_transcript');
     expect(multiMetrics.rco.turn_end_context_tokens).toBeLessThan(1000);
+
+    // Step-11 adversarial-native#1: section-anchor citation (people/alice-zephyr#bio) grounds base page people/alice-zephyr
+    // in both prose and explicitCitations, while distinct chunk_ids (slug#chunk1 vs slug#chunk2) remain distinct.
+    const pageBody = JSON.stringify({ slug: 'people/alice-zephyr', content: 'Alice Zephyr leads infrastructure.' });
+    const anchorProseLog = jsonl(
+      { type: 'assistant', message: { id: 'ap1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_ap1', name: 'mcp__gbrain__get_page', input: { slug: 'people/alice-zephyr' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_ap1', content: pageBody }] } },
+      { type: 'assistant', message: { id: 'ap2', role: 'assistant', content: [{ type: 'text', text: 'See people/alice-zephyr#bio for her role.' }] } },
+    );
+    const anchorProseRes = computeTranscriptContextMetrics(anchorProseLog, { tokenCounter: fixedCounter });
+    expect(anchorProseRes.allocation_efficiency.units[0]!.match_kind).toBe('citation');
+    expect(anchorProseRes.allocation_efficiency.used_bytes).toBe(Buffer.byteLength(pageBody, 'utf8'));
+
+    const anchorExplicitRes = computeTranscriptContextMetrics(anchorProseLog, {
+      tokenCounter: fixedCounter,
+      finalAnswer: 'Confirmed.',
+      explicitCitations: ['people/alice-zephyr#bio'],
+    });
+    expect(anchorExplicitRes.allocation_efficiency.units[0]!.match_kind).toBe('citation');
   });
 });

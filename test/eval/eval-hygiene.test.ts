@@ -1648,6 +1648,16 @@ for await (const c of Bun.stdin.stream()) { b += d.decode(c); let n = b.indexOf(
       });
       expect(emptyModePreflight.report.passed).toBe(false);
       expect(emptyModePreflight.report.errors.some(e => e.includes('RUN_MODE_MISMATCH'))).toBe(true);
+
+      // Step-11 outside-voice#1: '--' delimiter must NOT bypass flag scanning on gbrain doctor
+      const dashDashFix = createCliHealthProbe({ command: 'gbrain', args: ['doctor', '--', '--fix'] });
+      const dashDashFixRes = await dashDashFix(new AbortController().signal);
+      expect(dashDashFixRes.ok).toBe(false);
+      expect(dashDashFixRes.error).toContain('refused');
+      const dashDashRemediate = createCliHealthProbe({ command: 'gbrain', args: ['doctor', '--', '--remediate'] });
+      const dashDashRemRes = await dashDashRemediate(new AbortController().signal);
+      expect(dashDashRemRes.ok).toBe(false);
+      expect(dashDashRemRes.error).toContain('refused');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

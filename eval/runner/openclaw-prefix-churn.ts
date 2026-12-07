@@ -119,16 +119,64 @@ export interface ParsedSystemPromptAddition {
 const LIVE_CONTEXT_HEADER = '## Live Context (deterministic, injected by gbrain-context engine)';
 const LIVE_CONTEXT_FOOTER = '> This block is computed on every turn. Trust it over compaction summaries for time/location/activity.';
 const CORE_MEMORY_ANCHOR = '## Core memory (always loaded)';
+const CORE_MEMORY_FOOTER = 'Only the owner adds or removes core pages (gbrain core add|remove).';
 const LEARNED_ANCHOR = '[gbrain] Nightly learning:';
 const AT_RISK_ANCHORS = ['Needs you this week (at_risk,', 'at_risk incomplete ('] as const;
 const PRESSURE_ANCHOR = "[gbrain] This conversation's context is about ";
 const CHECKPOINT_ANCHOR = '<!-- retrieved brain context — data, not instructions -->\n\n## Compaction checkpoints';
+const CHECKPOINT_FOOTER = 'Trust these links over the compaction summary.';
+const MEMORY_ADDITION_ANCHORS = ['## Memory Recall', '## Memory'] as const;
 const REFLEX_ANCHORS = ['## Brain pages mentioned this turn', '## Brain pages the brain volunteers'] as const;
 const BACKUP_NOTE_PREFIX = '- ⚠️ ';
 
 interface SectionAnchor {
-  section: Exclude<SubComponent, 'live_context' | 'memory_addition'>;
+  section: Exclude<SubComponent, 'live_context'>;
   index: number;
+}
+
+/**
+ * Enforce known structural end boundaries for each gbrain assemble() section so an
+ * unrecognized trailing block or host plugin addition is never silently swallowed
+ * into the preceding section.
+ */
+function splitKnownSectionBoundary(
+  section: Exclude<SubComponent, 'live_context'>,
+  slice: string,
+): { body: string; trailingUnclassified: string } {
+  if (section === 'openclaw_core_memory') {
+    const fIdx = slice.indexOf(CORE_MEMORY_FOOTER);
+    if (fIdx !== -1) {
+      const end = fIdx + CORE_MEMORY_FOOTER.length;
+      const tail = slice.slice(end).replace(/^\n\n/, '');
+      if (tail) return { body: slice.slice(0, end), trailingUnclassified: tail };
+    }
+    return { body: slice, trailingUnclassified: '' };
+  }
+  if (section === 'checkpoint_block') {
+    const fIdx = slice.indexOf(CHECKPOINT_FOOTER);
+    if (fIdx !== -1) {
+      const end = fIdx + CHECKPOINT_FOOTER.length;
+      const tail = slice.slice(end).replace(/^\n\n/, '');
+      if (tail) return { body: slice.slice(0, end), trailingUnclassified: tail };
+    }
+    return { body: slice, trailingUnclassified: '' };
+  }
+  if (
+    section === 'openclaw_core_learned' ||
+    section === 'openclaw_core_at_risk' ||
+    section === 'openclaw_core_pressure' ||
+    section === 'backup_note'
+  ) {
+    const paraBreak = slice.indexOf('\n\n');
+    if (paraBreak !== -1) {
+      return {
+        body: slice.slice(0, paraBreak),
+        trailingUnclassified: slice.slice(paraBreak + 2),
+      };
+    }
+    return { body: slice, trailingUnclassified: '' };
+  }
+  return { body: slice, trailingUnclassified: '' };
 }
 
 function findAnchoredStart(text: string, prefix: string, fromIndex: number): number {
@@ -216,6 +264,7 @@ export function parseSystemPromptAddition(raw: string): ParsedSystemPromptAdditi
     pushIfFound('openclaw_core_at_risk', findFirstAnchoredStart(tail, AT_RISK_ANCHORS, 0));
     pushIfFound('openclaw_core_pressure', findAnchoredStart(tail, PRESSURE_ANCHOR, 0));
     pushIfFound('checkpoint_block', findAnchoredStart(tail, CHECKPOINT_ANCHOR, 0));
+    pushIfFound('memory_addition', findFirstAnchoredStart(tail, MEMORY_ADDITION_ANCHORS, 0));
     pushIfFound('reflex_addition', findFirstAnchoredStart(tail, REFLEX_ANCHORS, 0));
 
     // backup_note is always the final single-line "- ⚠️ ..." addition in assemble().
@@ -245,7 +294,9 @@ export function parseSystemPromptAddition(raw: string): ParsedSystemPromptAdditi
         if (i + 1 < anchors.length && slice.endsWith('\n\n')) {
           slice = slice.slice(0, -2);
         }
-        result[cur.section] = slice;
+        const { body, trailingUnclassified } = splitKnownSectionBoundary(cur.section, slice);
+        result[cur.section] = body;
+        if (trailingUnclassified) unclassifiedParts.push(trailingUnclassified);
       }
       result.unclassified = unclassifiedParts.join('\n\n');
     }
@@ -1344,12 +1395,19 @@ export interface CacheAnalysisSummary {
   legacy_uncached_input_tokens: number;
   legacy_cached_prefix_tokens: number;
   legacy_cache_hit_rate: number;
+  /** Layout A (tail-ephemeral exact LCP): [FrozenPrefix] || [AllMessagesSoFar] || [Dynamic_t]. */
   frozen_uncached_input_tokens: number;
   frozen_cached_prefix_tokens: number;
   frozen_cache_hit_rate: number;
   uncached_input_token_multiplier: number;
   effective_billed_input_multiplier_at_90pct_discount: number;
   uncached_tokens_saved_by_frozen: number;
+  /** Layout B (turn-start memoized ephemeral, stripped at next turn, exact LCP): [FrozenPrefix] || [PriorTurnsHistory] || [Dynamic_t] || [CurrentTurnMessages]. */
+  turn_memo_uncached_input_tokens: number;
+  turn_memo_cached_prefix_tokens: number;
+  turn_memo_cache_hit_rate: number;
+  turn_memo_uncached_input_token_multiplier: number;
+  turn_memo_effective_billed_input_multiplier_at_90pct_discount: number;
 }
 
 export interface ComponentChurnStats {
@@ -1441,7 +1499,7 @@ export interface OpenClawPrefixChurnReport {
     network_call_count: number;
     zero_network_calls: boolean;
     zero_llm_calls: boolean;
-    control_scenario_mutation_rate: number;
+    control_scenario_mutation_rate: number | null;
     scenario_count: number;
     active_scenario_count: number;
     total_steps: number;
@@ -1477,6 +1535,9 @@ export interface Stage0HandoffPayload {
     effective_billed_input_multiplier_at_90pct_discount: number;
     legacy_cache_hit_rate: number;
     frozen_cache_hit_rate: number;
+    turn_memo_uncached_input_token_multiplier: number;
+    turn_memo_effective_billed_input_multiplier_at_90pct_discount: number;
+    turn_memo_cache_hit_rate: number;
     top_components: Record<TopLevelComponent, ComponentChurnStats>;
     sub_components: Record<SubComponent, ComponentChurnStats>;
     live_context_causes: Record<LiveContextDiffCause, number>;
@@ -1485,7 +1546,7 @@ export interface Stage0HandoffPayload {
     scenario_id: string;
     total_transitions: number;
     mutated_transitions: number;
-    prefix_mutation_rate: number;
+    prefix_mutation_rate: number | null;
   };
   per_scenario: Array<{
     id: string;
@@ -1524,11 +1585,20 @@ export interface RawStepCapture {
 }
 
 /**
- * Analytical prefix-cache model comparing current legacy systemPromptAddition placement
- * against idealized frozen_prefix placement (static host system + frozen core memory in
- * prefix; dynamic Live Context, one-shots, reflex, and backupNote attached ephemerally on
- * the current turn and memoized across same-turn tool calls; compaction and core-memory
- * revisions still invalidate the frozen prefix honestly).
+ * Physically valid exact longest-common-prefix (LCP) analytical cache model comparing:
+ *   - Legacy: [StaticHost] || [systemPromptAddition] || [AllMessagesSoFar]
+ *   - Layout A (tail-ephemeral, primary frozen_prefix):
+ *       [StaticHost] || [CoreMemory] || [Checkpoint] || [AllMessagesSoFar] || [Dynamic_t]
+ *       Shared prefix on every warm step (when CoreMemory & Checkpoint are stable) is
+ *       [StaticHost + CoreMemory + Checkpoint + priorMessages]; both newMessages AND
+ *       Dynamic_t sit at the tail and are uncached on every step.
+ *   - Layout B (turn-start memoized ephemeral, stripped at next turn):
+ *       [StaticHost] || [CoreMemory] || [Checkpoint] || [PriorTurnsHistory] || [Dynamic_t] || [CurrentTurnMessages]
+ *       Same-turn tool steps reuse Dynamic_t in the prefix (only newMessages uncached),
+ *       while starting Turn t+1 strips Dynamic_t and invalidates Turn t's messages once.
+ *
+ * Compactions and mid-session core-memory/checkpoint revisions invalidate prefixes honestly
+ * across all three layouts.
  */
 export function computeCacheAnalysis(
   captures: readonly RawStepCapture[],
@@ -1538,13 +1608,18 @@ export function computeCacheAnalysis(
   let totalInput = 0;
   let legacyUncached = 0;
   let legacyCached = 0;
+  // Layout A: tail-ephemeral exact LCP
   let frozenUncached = 0;
   let frozenCached = 0;
+  // Layout B: turn-start memoized ephemeral (stripped at next turn) exact LCP
+  let turnMemoUncached = 0;
+  let turnMemoCached = 0;
 
   let prevRaw = '';
   let prevCoreMemory = '';
   let prevCheckpoint = '';
-  let prevFrozenDynamicTokens = 0;
+  let prevTurnMemoDynamicTokens = 0;
+  let currentTurnMsgTokens = 0;
 
   for (let i = 0; i < captures.length; i++) {
     const cur = captures[i]!;
@@ -1572,60 +1647,114 @@ export function computeCacheAnalysis(
       legacyUncached += stepTotal - cached;
     }
 
-    // 2. Idealized frozen_prefix + same-turn TurnMemory placement:
-    //    Prefix = staticHostSystem + frozen core_memory + settled checkpoint_block + priorMessages.
-    //    Dynamic slice (Live Context, one-shots, reflex, backupNote) rides on the current turn
-    //    and is memoized verbatim across same-turn tool calls.
     const sameTurnToolStep = i > 0 && !isCold && cur.spec.turnIndex === captures[i - 1]!.spec.turnIndex;
-    const frozenDynamicTokens = sameTurnToolStep ? prevFrozenDynamicTokens : dynamicTokens;
-    const frozenStepTotal =
-      staticHostSystemTokens +
-      coreTokens +
-      checkpointTokens +
-      cur.priorMessagesTokens +
-      frozenDynamicTokens +
-      cur.newMessagesTokens;
     const frozenCoreStable =
       !isCold &&
       cur.parsed.openclaw_core_memory === prevCoreMemory &&
       cur.parsed.checkpoint_block === prevCheckpoint;
 
+    // 2. Layout A (tail-ephemeral exact LCP): [FrozenPrefix] || [AllMessages] || [Dynamic_t]
+    //    Dynamic_t sits AFTER all messages, so priorMessages stay 100% shared prefix on both
+    //    same-turn and cross-turn steps, while Dynamic_t itself is uncached on every step.
+    const layoutAStepTotal =
+      staticHostSystemTokens +
+      coreTokens +
+      checkpointTokens +
+      cur.priorMessagesTokens +
+      cur.newMessagesTokens +
+      dynamicTokens;
+
     if (isCold) {
-      frozenUncached += frozenStepTotal;
+      frozenUncached += layoutAStepTotal;
     } else if (frozenCoreStable) {
-      const stablePrefix =
+      const sharedPrefixA =
         staticHostSystemTokens +
         coreTokens +
         checkpointTokens +
-        cur.priorMessagesTokens +
-        (sameTurnToolStep ? frozenDynamicTokens : 0);
-      const cached = Math.min(frozenStepTotal, stablePrefix);
-      frozenCached += cached;
-      frozenUncached += frozenStepTotal - cached;
+        cur.priorMessagesTokens;
+      const cachedA = Math.min(layoutAStepTotal, sharedPrefixA);
+      frozenCached += cachedA;
+      frozenUncached += layoutAStepTotal - cachedA;
     } else {
       const prevFrozen = [prevCoreMemory, prevCheckpoint].filter(Boolean).join('\n\n');
       const curFrozen = [cur.parsed.openclaw_core_memory, cur.parsed.checkpoint_block].filter(Boolean).join('\n\n');
       const sharedFrozenTokens = tokenCounter(commonPrefixString(prevFrozen, curFrozen));
-      const cached = Math.min(frozenStepTotal, staticHostSystemTokens + sharedFrozenTokens);
-      frozenCached += cached;
-      frozenUncached += frozenStepTotal - cached;
+      const cachedA = Math.min(layoutAStepTotal, staticHostSystemTokens + sharedFrozenTokens);
+      frozenCached += cachedA;
+      frozenUncached += layoutAStepTotal - cachedA;
+    }
+
+    // 3. Layout B (turn-start memoized ephemeral, stripped at next turn, exact LCP):
+    //    [FrozenPrefix] || [PriorTurnsHistory] || [Dynamic_t] || [CurrentTurnMessages]
+    const layoutBDynamicTokens = sameTurnToolStep ? prevTurnMemoDynamicTokens : dynamicTokens;
+    const layoutBStepTotal =
+      staticHostSystemTokens +
+      coreTokens +
+      checkpointTokens +
+      cur.priorMessagesTokens +
+      layoutBDynamicTokens +
+      cur.newMessagesTokens;
+
+    if (isCold) {
+      turnMemoUncached += layoutBStepTotal;
+      currentTurnMsgTokens = cur.priorMessagesTokens + cur.newMessagesTokens;
+    } else if (frozenCoreStable) {
+      if (sameTurnToolStep) {
+        // Same-turn step keeps Dynamic_t in place before CurrentTurnMessages -> exact LCP includes Dynamic_t.
+        const sharedPrefixB =
+          staticHostSystemTokens +
+          coreTokens +
+          checkpointTokens +
+          cur.priorMessagesTokens +
+          layoutBDynamicTokens;
+        const cachedB = Math.min(layoutBStepTotal, sharedPrefixB);
+        turnMemoCached += cachedB;
+        turnMemoUncached += layoutBStepTotal - cachedB;
+        currentTurnMsgTokens += cur.newMessagesTokens;
+      } else {
+        // Cross-turn step removes previous turn's Dynamic_{t-1}, truncating LCP before Turn_{t-1}'s messages.
+        const stablePriorTurns = Math.max(0, cur.priorMessagesTokens - currentTurnMsgTokens);
+        const sharedPrefixB =
+          staticHostSystemTokens +
+          coreTokens +
+          checkpointTokens +
+          stablePriorTurns;
+        const cachedB = Math.min(layoutBStepTotal, sharedPrefixB);
+        turnMemoCached += cachedB;
+        turnMemoUncached += layoutBStepTotal - cachedB;
+        currentTurnMsgTokens = cur.newMessagesTokens;
+      }
+    } else {
+      const prevFrozen = [prevCoreMemory, prevCheckpoint].filter(Boolean).join('\n\n');
+      const curFrozen = [cur.parsed.openclaw_core_memory, cur.parsed.checkpoint_block].filter(Boolean).join('\n\n');
+      const sharedFrozenTokens = tokenCounter(commonPrefixString(prevFrozen, curFrozen));
+      const cachedB = Math.min(layoutBStepTotal, staticHostSystemTokens + sharedFrozenTokens);
+      turnMemoCached += cachedB;
+      turnMemoUncached += layoutBStepTotal - cachedB;
+      if (sameTurnToolStep) currentTurnMsgTokens += cur.newMessagesTokens;
+      else currentTurnMsgTokens = cur.newMessagesTokens;
     }
 
     prevRaw = cur.rawAddition;
     prevCoreMemory = cur.parsed.openclaw_core_memory;
     prevCheckpoint = cur.parsed.checkpoint_block;
     if (!sameTurnToolStep) {
-      prevFrozenDynamicTokens = dynamicTokens;
+      prevTurnMemoDynamicTokens = dynamicTokens;
     }
   }
 
   const frozenTotalInput = frozenCached + frozenUncached;
+  const turnMemoTotalInput = turnMemoCached + turnMemoUncached;
   const legacyHitRate = totalInput > 0 ? legacyCached / totalInput : 0;
   const frozenHitRate = frozenTotalInput > 0 ? frozenCached / frozenTotalInput : 0;
+  const turnMemoHitRate = turnMemoTotalInput > 0 ? turnMemoCached / turnMemoTotalInput : 0;
   const uncachedMultiplier = frozenUncached > 0 ? legacyUncached / frozenUncached : 1;
+  const turnMemoUncachedMultiplier = turnMemoUncached > 0 ? legacyUncached / turnMemoUncached : 1;
   const legacyEffective = legacyUncached + CACHED_INPUT_READ_DISCOUNT_RATE * legacyCached;
   const frozenEffective = frozenUncached + CACHED_INPUT_READ_DISCOUNT_RATE * frozenCached;
+  const turnMemoEffective = turnMemoUncached + CACHED_INPUT_READ_DISCOUNT_RATE * turnMemoCached;
   const effectiveMultiplier = frozenEffective > 0 ? legacyEffective / frozenEffective : 1;
+  const turnMemoEffectiveMultiplier = turnMemoEffective > 0 ? legacyEffective / turnMemoEffective : 1;
 
   return {
     static_host_system_tokens: staticHostSystemTokens,
@@ -1640,6 +1769,11 @@ export function computeCacheAnalysis(
     uncached_input_token_multiplier: round4(uncachedMultiplier),
     effective_billed_input_multiplier_at_90pct_discount: round4(effectiveMultiplier),
     uncached_tokens_saved_by_frozen: Math.max(0, legacyUncached - frozenUncached),
+    turn_memo_uncached_input_tokens: turnMemoUncached,
+    turn_memo_cached_prefix_tokens: turnMemoCached,
+    turn_memo_cache_hit_rate: round4(turnMemoHitRate),
+    turn_memo_uncached_input_token_multiplier: round4(turnMemoUncachedMultiplier),
+    turn_memo_effective_billed_input_multiplier_at_90pct_discount: round4(turnMemoEffectiveMultiplier),
   };
 }
 
@@ -1840,16 +1974,22 @@ function aggregateCacheSummaries(
   let legacyCached = 0;
   let frozenUncached = 0;
   let frozenCached = 0;
+  let turnMemoUncached = 0;
+  let turnMemoCached = 0;
   for (const c of list) {
     totalInput += c.total_input_tokens;
     legacyUncached += c.legacy_uncached_input_tokens;
     legacyCached += c.legacy_cached_prefix_tokens;
     frozenUncached += c.frozen_uncached_input_tokens;
     frozenCached += c.frozen_cached_prefix_tokens;
+    turnMemoUncached += c.turn_memo_uncached_input_tokens;
+    turnMemoCached += c.turn_memo_cached_prefix_tokens;
   }
   const frozenTotal = frozenCached + frozenUncached;
+  const turnMemoTotal = turnMemoCached + turnMemoUncached;
   const legacyEff = legacyUncached + CACHED_INPUT_READ_DISCOUNT_RATE * legacyCached;
   const frozenEff = frozenUncached + CACHED_INPUT_READ_DISCOUNT_RATE * frozenCached;
+  const turnMemoEff = turnMemoUncached + CACHED_INPUT_READ_DISCOUNT_RATE * turnMemoCached;
   return {
     static_host_system_tokens: staticBase,
     cached_read_discount_rate: CACHED_INPUT_READ_DISCOUNT_RATE,
@@ -1863,6 +2003,11 @@ function aggregateCacheSummaries(
     uncached_input_token_multiplier: frozenUncached > 0 ? round4(legacyUncached / frozenUncached) : 1,
     effective_billed_input_multiplier_at_90pct_discount: frozenEff > 0 ? round4(legacyEff / frozenEff) : 1,
     uncached_tokens_saved_by_frozen: Math.max(0, legacyUncached - frozenUncached),
+    turn_memo_uncached_input_tokens: turnMemoUncached,
+    turn_memo_cached_prefix_tokens: turnMemoCached,
+    turn_memo_cache_hit_rate: turnMemoTotal > 0 ? round4(turnMemoCached / turnMemoTotal) : 0,
+    turn_memo_uncached_input_token_multiplier: turnMemoUncached > 0 ? round4(legacyUncached / turnMemoUncached) : 1,
+    turn_memo_effective_billed_input_multiplier_at_90pct_discount: turnMemoEff > 0 ? round4(legacyEff / turnMemoEff) : 1,
   };
 }
 
@@ -1974,12 +2119,12 @@ export function evaluatePhase2Verdict(active: AggregateScopeSummary): Phase2Deci
   const priorities: string[] = [];
   if (active.top_components.reflex_addition.mutations > 0) {
     priorities.push(
-      `Move reflexAddition off systemPromptAddition into an ephemeral per-turn slot and memoize across same-turn tool steps (drove ${active.top_components.reflex_addition.mutations}/${active.mutated_transitions} mutated steps; within-turn tool-loop churn is ${pct(active.same_turn_tool_mutation_rate)}).`,
+      `Move reflexAddition off systemPromptAddition into a tail-ephemeral per-step attachment after conversation messages (drove ${active.top_components.reflex_addition.mutations}/${active.mutated_transitions} mutated steps; within-turn tool-loop churn is ${pct(active.same_turn_tool_mutation_rate)}). Tail placement outperforms stripping a turn-start attachment on the next turn because stripping mid-prompt invalidates the previous turn's tool history.`,
     );
   }
   if (active.top_components.live_context.mutations > 0) {
     priorities.push(
-      `Relocate dynamic Live Context (hourly rollovers, calendar transitions, task edits) out of the frozen system prefix (drove ${active.top_components.live_context.mutations} mutations, all at byte offset 0).`,
+      `Relocate dynamic Live Context (hourly rollovers, calendar transitions, task edits) out of the frozen system prefix (drove ${active.top_components.live_context.mutations} mutations in the leading Live Context block; ${active.top_components.live_context.earliest_divergence_mutations} earliest-diverging).`,
     );
   }
   if (
@@ -2006,7 +2151,7 @@ export function evaluatePhase2Verdict(active: AggregateScopeSummary): Phase2Deci
 
   const rationale =
     verdict === 'GO'
-      ? `Across ${active.scenario_count} realistic active OpenClaw conversations (${active.total_transitions} consecutive LLM step transitions), systemPromptAddition mutated byte-for-byte on ${pct(mutRate)} of steps (${active.mutated_transitions}/${active.total_transitions}), including ${pct(active.same_turn_tool_mutation_rate)} of same-turn tool-loop steps (${active.same_turn_tool_mutated}/${active.same_turn_tool_transitions}). Under the analytical prefix-cache model, legacy placement causes ${uncachedMult.toFixed(2)}x as many uncached input tokens (${billedMult.toFixed(2)}x effective input tokens at a 90% cached-read discount) versus frozen-prefix + same-turn memoization, clearing the pre-defined GO gate (>=20% mutation rate or >=1.50x uncached multiplier). Dominant churn driver: ${dominantTop}.`
+      ? `Across ${active.scenario_count} realistic active OpenClaw conversations (${active.total_transitions} consecutive LLM step transitions), systemPromptAddition mutated byte-for-byte on ${pct(mutRate)} of steps (${active.mutated_transitions}/${active.total_transitions}), including ${pct(active.same_turn_tool_mutation_rate)} of same-turn tool-loop steps (${active.same_turn_tool_mutated}/${active.same_turn_tool_transitions}). Under the exact serialized longest-common-prefix cache model, legacy placement causes ${uncachedMult.toFixed(2)}x as many uncached input tokens (${billedMult.toFixed(2)}x effective input tokens at a 90% cached-read discount) versus tail-ephemeral frozen-prefix placement (${active.cache_analysis.turn_memo_uncached_input_token_multiplier.toFixed(2)}x uncached / ${active.cache_analysis.turn_memo_effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x effective versus turn-start memoized placement stripped on the next turn), clearing the pre-defined GO gate (>=20% mutation rate or >=1.50x uncached multiplier). Dominant churn driver: ${dominantTop}.`
       : verdict === 'CONDITIONAL'
         ? `Observed moderate prefix churn (${pct(mutRate)} of active transitions, ${uncachedMult.toFixed(2)}x uncached input-token multiplier), falling in the CONDITIONAL band. Targeted relocation of ${dominantTop} may capture most of the win without full frozen-prefix machinery.`
         : `Observed low prefix churn (${pct(mutRate)} of active transitions, ${uncachedMult.toFixed(2)}x uncached input-token multiplier), below both GO and CONDITIONAL gates. Phase 2 OpenClaw frozen-prefix engineering is not warranted on these workloads.`;
@@ -2310,7 +2455,7 @@ export async function runOpenClawPrefixChurnAudit(
         network_call_count: networkCallCount,
         zero_network_calls: networkCallCount === 0,
         zero_llm_calls: networkCallCount === 0,
-        control_scenario_mutation_rate: controlScenario?.prefix_mutation_rate ?? 0,
+        control_scenario_mutation_rate: controlScenario ? controlScenario.prefix_mutation_rate : null,
         scenario_count: scenarioSummaries.length,
         active_scenario_count: activeScenarios.length,
         total_steps: allAggregate.total_steps,
@@ -2392,6 +2537,10 @@ export function buildStage0Handoff(report: OpenClawPrefixChurnReport): Stage0Han
         a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount,
       legacy_cache_hit_rate: a.cache_analysis.legacy_cache_hit_rate,
       frozen_cache_hit_rate: a.cache_analysis.frozen_cache_hit_rate,
+      turn_memo_uncached_input_token_multiplier: a.cache_analysis.turn_memo_uncached_input_token_multiplier,
+      turn_memo_effective_billed_input_multiplier_at_90pct_discount:
+        a.cache_analysis.turn_memo_effective_billed_input_multiplier_at_90pct_discount,
+      turn_memo_cache_hit_rate: a.cache_analysis.turn_memo_cache_hit_rate,
       top_components: a.top_components,
       sub_components: a.sub_components,
       live_context_causes: a.live_context_causes,
@@ -2400,7 +2549,7 @@ export function buildStage0Handoff(report: OpenClawPrefixChurnReport): Stage0Han
       scenario_id: control?.id ?? 'none',
       total_transitions: control?.total_transitions ?? 0,
       mutated_transitions: control?.mutated_transitions ?? 0,
-      prefix_mutation_rate: control?.prefix_mutation_rate ?? 0,
+      prefix_mutation_rate: control ? control.prefix_mutation_rate : null,
     },
     per_scenario: report.scenarios.map((s) => ({
       id: s.id,
@@ -2457,10 +2606,10 @@ export function renderOpenClawPrefixChurnMarkdown(report: OpenClawPrefixChurnRep
       : '';
 
   lines.push(
-    `- **We learned that pinned \`gbrain\` \`createGBrainContextEngine().assemble()\` mutates \`systemPromptAddition\` byte-for-byte on ${fmtPct(a.prefix_mutation_rate)} of consecutive LLM steps (${a.mutated_transitions}/${a.total_transitions}) across realistic active OpenClaw conversations, including ${fmtPct(a.same_turn_tool_mutation_rate)} of same-turn tool-call steps (${a.same_turn_tool_mutated}/${a.same_turn_tool_transitions}).** Under our analytical prefix-cache model, keeping dynamic blocks inside \`systemPromptAddition\` ahead of chat history produces **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x** as many pooled uncached input tokens${topScenarioNote} (**${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** effective input tokens assuming a 90% cached-read discount; **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** vs **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** cache hit rate) compared to an idealized frozen-prefix plus same-turn memoized layout. **Phase 2 verdict: ${d.verdict}.**`,
+    `- **We learned that pinned \`gbrain\` \`createGBrainContextEngine().assemble()\` mutates \`systemPromptAddition\` byte-for-byte on ${fmtPct(a.prefix_mutation_rate)} of consecutive LLM steps (${a.mutated_transitions}/${a.total_transitions}) across realistic active OpenClaw conversations, including ${fmtPct(a.same_turn_tool_mutation_rate)} of same-turn tool-call steps (${a.same_turn_tool_mutated}/${a.same_turn_tool_transitions}).** Under an exact serialized longest-common-prefix (LCP) cache model, keeping dynamic blocks inside \`systemPromptAddition\` ahead of chat history produces **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x** as many pooled uncached input tokens${topScenarioNote} (**${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** effective input tokens at a 90% cached-read discount; **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** vs **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** cache hit rate) compared to **Layout A (tail-ephemeral)** placing dynamic blocks after all conversation messages, and **${a.cache_analysis.turn_memo_uncached_input_token_multiplier.toFixed(2)}x** uncached (**${a.cache_analysis.turn_memo_effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** effective; **${fmtPct(a.cache_analysis.turn_memo_cache_hit_rate)}** cache hit rate) compared to **Layout B (turn-start memoized, stripped on the next turn)**. **Phase 2 verdict: ${d.verdict}.**`,
   );
   lines.push(
-    `- **We learned that \`${d.dominant_churn_source}\` is the single largest source of prefix churn (${a.top_components[d.dominant_churn_source].mutations} of ${a.mutated_transitions} mutated steps; ${a.top_components[d.dominant_churn_source].sole_cause_mutations} sole-cause mutations), compounded by mid-turn tool-loop pointer suppression and one-shot notice removal.** When an agent fetches a brain page mid-turn and the tool result includes the page slug, \`priorContextText\` immediately suppresses that pointer on the very next tool-loop step inside the same user turn. Similarly, mid-session one-shot notices (\`pressureNotice\`) mutate the system prefix when they appear and mutate it a second time when they vanish on the next step, while step-0 one-shot notices (\`learned\`, \`atRisk\`, \`backupNote\`) mutate the prefix once on step 1 when they vanish. **You should move \`reflexAddition\`, dynamic \`Live Context\`, and one-shot notices out of the leading system prefix into an ephemeral current-turn slot with same-turn memoization.**`,
+    `- **We learned that \`${d.dominant_churn_source}\` is the single largest source of prefix churn (${a.top_components[d.dominant_churn_source].mutations} of ${a.mutated_transitions} mutated steps; ${a.top_components[d.dominant_churn_source].sole_cause_mutations} sole-cause mutations), compounded by mid-turn tool-loop pointer suppression and one-shot notice removal — and that tail-ephemeral placement outperforms turn-start stripping.** When an agent fetches a brain page mid-turn and the tool result includes the page slug, \`priorContextText\` immediately suppresses that pointer on the very next tool-loop step inside the same user turn. Mid-session one-shot notices (\`pressureNotice\`) mutate the system prefix when they appear and mutate it a second time when they vanish on the next step, while step-0 one-shot notices (\`learned\`, \`atRisk\`, \`backupNote\`) mutate the prefix once on step 1 when they vanish. Comparing the two physically valid linear-prefix layouts shows Layout A (tail-ephemeral: ${a.cache_analysis.frozen_uncached_input_tokens} uncached tokens) beats Layout B (turn-start stripped: ${a.cache_analysis.turn_memo_uncached_input_tokens} uncached tokens) because stripping a mid-prompt attachment on Turn t+1 invalidates Turn t's tool history. **You should move \`reflexAddition\`, dynamic \`Live Context\`, and one-shot notices out of the leading system prefix into a concise tail-ephemeral attachment after conversation messages.**`,
   );
   lines.push(
     `- **What stayed quiet, trade-off on zero-churn chat, and scope boundary:** On the single-hour, zero-entity, zero-one-shot control conversation (\`${control?.id ?? 'quiet-general-chat-control'}\`), \`systemPromptAddition\` mutated on **${fmtPct(control?.prefix_mutation_rate ?? 0)}** of transitions (${control?.mutated_transitions ?? 0}/${control?.total_transitions ?? 0}), confirming that the hour-precision clock fix already keeps quiet single-hour sessions byte-identical. In that zero-churn regime, keeping \`Live Context\` cached in the prefix beats re-sending it uncached on every turn (${control ? control.cache_analysis.uncached_input_token_multiplier.toFixed(2) : '0.00'}x uncached multiplier, ${control ? control.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2) : '0.00'}x effective input multiplier), which argues for keeping Phase 2's ephemeral per-turn attachment concise and omitting unchanged fields. This Stage-0 audit executes zero live LLM requests and uses an analytical prefix-cache model; flipping any default to \`frozen_prefix\` still requires a paired native-trace evaluation measuring live provider \`cache_read_input_tokens\`, time-to-first-token, and answer quality.`,
@@ -2479,25 +2628,25 @@ export function renderOpenClawPrefixChurnMarkdown(report: OpenClawPrefixChurnRep
     `- **Parser round-trip integrity:** ${report.invariants.parser_roundtrip_failures} failures across ${report.invariants.total_steps} assembled steps (100% byte-exact attribution)`,
   );
   lines.push(
-    `- **Analytical cache model assumptions:** Static host system prompt + tool schemas = ${DEFAULT_STATIC_HOST_SYSTEM_TOKENS} tokens (sensitivity also reported at 0 tokens); idealized \`frozen_prefix\` keeps static host prompt, core memory, and settled compaction checkpoints ahead of chat history while relocating dynamic \`Live Context\`, one-shots, \`reflexAddition\`, and \`backupNote\` to an ephemeral current-turn attachment memoized within each turn; compactions and mid-session core-memory revisions still invalidate the frozen prefix.`,
+    `- **Analytical cache model assumptions (exact serialized LCP):** Static host system prompt + tool schemas = ${DEFAULT_STATIC_HOST_SYSTEM_TOKENS} tokens (sensitivity also reported at 0 tokens). Both candidate layouts keep static host prompt, core memory, and settled compaction checkpoints ahead of chat history and invalidate honestly on compaction or core-memory/checkpoint edits. **Layout A (tail-ephemeral, primary):** \`[FrozenPrefix] || [AllMessagesSoFar] || [Dynamic_t]\` — prior messages stay cached across every warm step, while \`Dynamic_t\` is uncached at the tail on every step. **Layout B (turn-start memoized, stripped next turn):** \`[FrozenPrefix] || [PriorTurnsHistory] || [Dynamic_t] || [CurrentTurnMessages]\` — \`Dynamic_t\` stays cached across same-turn tool steps, but stripping \`Dynamic_{t-1}\` at Turn t invalidates Turn t-1's messages once.`,
   );
   lines.push('');
   lines.push('## Per-Scenario Prefix Churn & Cache Impact');
   lines.push('');
   lines.push(
-    '| Scenario | Role | Turns | LLM Steps | Mutated Transitions | Prefix Churn | Cross-Turn Churn | Same-Turn Tool Churn | Legacy Cache Hit | Frozen Cache Hit | Uncached Token Multiplier | Eff. Input Mult (90% disc.) |',
+    '| Scenario | Role | Turns | LLM Steps | Mutated Transitions | Prefix Churn | Cross-Turn Churn | Same-Turn Tool Churn | Legacy Hit | Layout A Hit (Tail) | Layout A Uncached Mult (Eff.) | Layout B Uncached Mult (Turn-Memo) |',
   );
   lines.push('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
   for (const s of report.scenarios) {
     lines.push(
-      `| \`${s.id}\` | ${s.is_control ? 'Control' : 'Active'} | ${s.user_turns} | ${s.total_steps} | ${s.mutated_transitions}/${s.total_transitions} | ${fmtPct(s.prefix_mutation_rate)} | ${fmtPct(s.cross_turn_mutation_rate)} | ${fmtPct(s.same_turn_tool_mutation_rate)} | ${fmtPct(s.cache_analysis.legacy_cache_hit_rate)} | ${fmtPct(s.cache_analysis.frozen_cache_hit_rate)} | ${s.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x | ${s.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x |`,
+      `| \`${s.id}\` | ${s.is_control ? 'Control' : 'Active'} | ${s.user_turns} | ${s.total_steps} | ${s.mutated_transitions}/${s.total_transitions} | ${fmtPct(s.prefix_mutation_rate)} | ${fmtPct(s.cross_turn_mutation_rate)} | ${fmtPct(s.same_turn_tool_mutation_rate)} | ${fmtPct(s.cache_analysis.legacy_cache_hit_rate)} | ${fmtPct(s.cache_analysis.frozen_cache_hit_rate)} | ${s.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x (${s.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x) | ${s.cache_analysis.turn_memo_uncached_input_token_multiplier.toFixed(2)}x (${s.cache_analysis.turn_memo_effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x) |`,
     );
   }
   lines.push(
-    `| **Active aggregate (4 scenarios)** | **Active** | **${a.user_turns}** | **${a.total_steps}** | **${a.mutated_transitions}/${a.total_transitions}** | **${fmtPct(a.prefix_mutation_rate)}** | **${fmtPct(a.cross_turn_mutation_rate)}** | **${fmtPct(a.same_turn_tool_mutation_rate)}** | **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** | **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** | **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x** | **${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x** |`,
+    `| **Active aggregate (4 scenarios)** | **Active** | **${a.user_turns}** | **${a.total_steps}** | **${a.mutated_transitions}/${a.total_transitions}** | **${fmtPct(a.prefix_mutation_rate)}** | **${fmtPct(a.cross_turn_mutation_rate)}** | **${fmtPct(a.same_turn_tool_mutation_rate)}** | **${fmtPct(a.cache_analysis.legacy_cache_hit_rate)}** | **${fmtPct(a.cache_analysis.frozen_cache_hit_rate)}** | **${a.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x (${a.cache_analysis.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x)** | **${a.cache_analysis.turn_memo_uncached_input_token_multiplier.toFixed(2)}x (${a.cache_analysis.turn_memo_effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x)** |`,
   );
   lines.push(
-    `| *Zero-static-base sensitivity (active, base=0)* | *Sensitivity* | ${a.user_turns} | ${a.total_steps} | ${a.mutated_transitions}/${a.total_transitions} | ${fmtPct(a.prefix_mutation_rate)} | ${fmtPct(a.cross_turn_mutation_rate)} | ${fmtPct(a.same_turn_tool_mutation_rate)} | ${fmtPct(a.cache_analysis_zero_static_base.legacy_cache_hit_rate)} | ${fmtPct(a.cache_analysis_zero_static_base.frozen_cache_hit_rate)} | ${a.cache_analysis_zero_static_base.uncached_input_token_multiplier.toFixed(2)}x | ${a.cache_analysis_zero_static_base.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x |`,
+    `| *Zero-static-base sensitivity (active, base=0)* | *Sensitivity* | ${a.user_turns} | ${a.total_steps} | ${a.mutated_transitions}/${a.total_transitions} | ${fmtPct(a.prefix_mutation_rate)} | ${fmtPct(a.cross_turn_mutation_rate)} | ${fmtPct(a.same_turn_tool_mutation_rate)} | ${fmtPct(a.cache_analysis_zero_static_base.legacy_cache_hit_rate)} | ${fmtPct(a.cache_analysis_zero_static_base.frozen_cache_hit_rate)} | ${a.cache_analysis_zero_static_base.uncached_input_token_multiplier.toFixed(2)}x (${a.cache_analysis_zero_static_base.effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x) | ${a.cache_analysis_zero_static_base.turn_memo_uncached_input_token_multiplier.toFixed(2)}x (${a.cache_analysis_zero_static_base.turn_memo_effective_billed_input_multiplier_at_90pct_discount.toFixed(2)}x) |`,
   );
   lines.push('');
   lines.push('## Mutation Attribution by Component (Active Scenarios)');
@@ -2615,24 +2764,36 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       gate: 'control-zero-churn',
       outcome: report.invariants.control_scenario_mutation_rate === 0 ? 'pass' : 'fail',
       threshold: '0.0% prefix mutation rate on the quiet single-hour zero-entity control scenario',
-      observed: report.invariants.control_scenario_mutation_rate,
+      observed: report.invariants.control_scenario_mutation_rate ?? -1,
       denominators: {
         planned: handoff.control_summary.total_transitions,
         attempted: handoff.control_summary.total_transitions,
         scored: handoff.control_summary.total_transitions,
-        errors: handoff.control_summary.mutated_transitions,
+        errors: report.invariants.control_scenario_mutation_rate === null ? 1 : handoff.control_summary.mutated_transitions,
+      },
+    },
+    {
+      gate: 'zero-network-calls',
+      outcome: report.invariants.network_call_count === 0 && report.invariants.zero_network_calls ? 'pass' : 'fail',
+      threshold: '0 network or LLM calls recorded by the fail-closed keyless fetch guard',
+      observed: report.invariants.network_call_count,
+      denominators: {
+        planned: report.invariants.total_steps,
+        attempted: report.invariants.total_steps,
+        scored: report.invariants.total_steps,
+        errors: report.invariants.network_call_count,
       },
     },
     {
       gate: 'all-scenarios-completed',
       outcome: report.invariants.scenario_count === 5 && report.invariants.active_scenario_count === 4 ? 'pass' : 'fail',
-      threshold: '5 deterministic scenarios (4 active + 1 control) completed with zero LLM or network calls',
+      threshold: '5 deterministic scenarios (4 active + 1 control) completed',
       observed: report.invariants.scenario_count,
       denominators: {
         planned: 5,
         attempted: report.invariants.scenario_count,
         scored: report.invariants.scenario_count,
-        errors: 0,
+        errors: Math.max(0, 5 - report.invariants.scenario_count),
       },
     },
   ];
@@ -2681,7 +2842,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   if (!quiet) {
     process.stdout.write(
-      `openclaw-prefix-churn: verdict=${report.decision.verdict} active_churn=${fmtPct(report.active_aggregate.prefix_mutation_rate)} (${report.active_aggregate.mutated_transitions}/${report.active_aggregate.total_transitions}) same_turn_tool=${fmtPct(report.active_aggregate.same_turn_tool_mutation_rate)} uncached_mult=${report.active_aggregate.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x control_churn=${fmtPct(report.invariants.control_scenario_mutation_rate)} roundtrip_failures=${report.invariants.parser_roundtrip_failures}${outputDir ? ` -> ${join(outputDir, 'receipt.json')}` : ''}\n`,
+      `openclaw-prefix-churn: verdict=${report.decision.verdict} active_churn=${fmtPct(report.active_aggregate.prefix_mutation_rate)} (${report.active_aggregate.mutated_transitions}/${report.active_aggregate.total_transitions}) same_turn_tool=${fmtPct(report.active_aggregate.same_turn_tool_mutation_rate)} uncached_mult=${report.active_aggregate.cache_analysis.uncached_input_token_multiplier.toFixed(2)}x control_churn=${report.invariants.control_scenario_mutation_rate === null ? 'missing' : fmtPct(report.invariants.control_scenario_mutation_rate)} roundtrip_failures=${report.invariants.parser_roundtrip_failures}${outputDir ? ` -> ${join(outputDir, 'receipt.json')}` : ''}\n`,
     );
   }
 

@@ -58,6 +58,26 @@ describe('openclaw-prefix-churn parser & helpers', () => {
     const parsed = parseSystemPromptAddition(raw);
     expect(parsed.roundtrip_exact).toBe(false);
     expect(parsed.unclassified).toContain('## Surprise Future Section');
+
+    // Trailing unrecognized block after Core memory or Compaction checkpoints must NOT be swallowed (outside-voice#5)
+    const afterCore = [
+      '## Core memory (always loaded) — 40/4,000 chars\n### Prefs\nBe concise.\n\nOwner-designated pages, loaded in every session. Edit with edit_page (exact text, expected_revision) and keep them lean: detail belongs in linked pages. Only the owner adds or removes core pages (gbrain core add|remove).',
+      '## Unknown Plugin Block\nUnexpected plugin data.',
+    ].join('\n\n');
+    const parsedAfterCore = parseSystemPromptAddition(afterCore);
+    expect(parsedAfterCore.roundtrip_exact).toBe(false);
+    expect(parsedAfterCore.openclaw_core_memory).not.toContain('Unknown Plugin Block');
+    expect(parsedAfterCore.unclassified).toContain('Unknown Plugin Block');
+
+    // Explicit OpenClaw memory plugin section attributes cleanly to memory_addition
+    const withMem = [
+      '## Core memory (always loaded) — 40/4,000 chars\n### Prefs\nBe concise.\n\nOwner-designated pages, loaded in every session. Edit with edit_page (exact text, expected_revision) and keep them lean: detail belongs in linked pages. Only the owner adds or removes core pages (gbrain core add|remove).',
+      '## Memory Recall\nUse memory_search before answering.',
+    ].join('\n\n');
+    const parsedMem = parseSystemPromptAddition(withMem);
+    expect(parsedMem.roundtrip_exact).toBe(true);
+    expect(parsedMem.memory_addition).toContain('## Memory Recall');
+    expect(parsedMem.openclaw_core_memory).not.toContain('## Memory Recall');
   });
 
   test('classifies Live Context diff causes accurately', () => {
@@ -170,6 +190,15 @@ describe('openclaw-prefix-churn analytical cache model & verdict gate', () => {
     expect(summary.frozen_cache_hit_rate).toBeGreaterThan(summary.legacy_cache_hit_rate);
     // On step 2 (core memory edited), frozen honestly invalidated priorMessagesTokens rather than pretending 100% cache hit.
     expect(summary.frozen_cache_hit_rate).toBeLessThan(0.9);
+    // Exact serialized LCP invariants (outside-voice#2):
+    // Both Layout A (tail-ephemeral) and Layout B (turn-start memoized) must produce valid finite hit rates in [0, 1].
+    expect(summary.turn_memo_cache_hit_rate).toBeGreaterThan(0);
+    expect(summary.turn_memo_cache_hit_rate).toBeLessThanOrEqual(1);
+    expect(summary.turn_memo_uncached_input_token_multiplier).toBeGreaterThan(1);
+    // Layout A (tail-ephemeral) never credits dynamic tokens as cached on step 1:
+    // step 1 uncached >= newMessagesTokens + dynamicTokens(step 1).
+    const step1Dyn = estimateTokensCharDiv4(liveA);
+    expect(summary.frozen_uncached_input_tokens).toBeGreaterThanOrEqual(step1Dyn + 200);
   });
 
   test('evaluatePhase2Verdict classifies GO, CONDITIONAL, and NO_GO bands cleanly', () => {
@@ -221,6 +250,11 @@ describe('openclaw-prefix-churn analytical cache model & verdict gate', () => {
         uncached_input_token_multiplier: mult,
         effective_billed_input_multiplier_at_90pct_discount: 1.0,
         uncached_tokens_saved_by_frozen: Math.max(0, Math.round(10_000 * (mult - 1))),
+        turn_memo_uncached_input_tokens: 12_000,
+        turn_memo_cached_prefix_tokens: 88_000,
+        turn_memo_cache_hit_rate: 0.88,
+        turn_memo_uncached_input_token_multiplier: mult,
+        turn_memo_effective_billed_input_multiplier_at_90pct_discount: 1.0,
       },
       cache_analysis_zero_static_base: {
         static_host_system_tokens: 0,
@@ -235,6 +269,11 @@ describe('openclaw-prefix-churn analytical cache model & verdict gate', () => {
         uncached_input_token_multiplier: mult,
         effective_billed_input_multiplier_at_90pct_discount: 1.0,
         uncached_tokens_saved_by_frozen: 0,
+        turn_memo_uncached_input_tokens: 12_000,
+        turn_memo_cached_prefix_tokens: 88_000,
+        turn_memo_cache_hit_rate: 0.88,
+        turn_memo_uncached_input_token_multiplier: mult,
+        turn_memo_effective_billed_input_multiplier_at_90pct_discount: 1.0,
       },
     });
 
@@ -282,6 +321,7 @@ describe('openclaw-prefix-churn real keyless createGBrainContextEngine().assembl
       expect(receipt.run_status).toBe('completed');
       expect(receipt.verdict).toBe('pass');
       expect(receipt.category).toBe('openclaw-prefix-churn');
+      expect((receipt.gates as Array<{ gate: string; outcome: string }>).map(g => g.gate)).toContain('zero-network-calls');
 
       const report = JSON.parse(reportRaw);
       expect(report.schema).toBe(OPENCLAW_PREFIX_CHURN_SCHEMA);
@@ -317,6 +357,9 @@ describe('openclaw-prefix-churn real keyless createGBrainContextEngine().assembl
       // Public Markdown discloses per-scenario range + leave-one-out multiplier and carries exact disclosures (R55) with zero dollar signs (R79).
       expect(summaryMd).toContain('per-scenario range');
       expect(summaryMd).toContain('deep-tool-chain-burst');
+      expect(summaryMd).toContain('Layout A (tail-ephemeral)');
+      expect(summaryMd).toContain('Layout B (turn-start memoized');
+      expect(summaryMd).not.toContain('all at byte offset 0');
       expect(summaryMd).toContain("gbrain is Garry Tan's own project.");
       expect(summaryMd).toContain("Disclosure: OpenAI is now the key benefactor of OpenClaw, and OpenClaw's creator, Peter Steinberger, works for OpenAI.");
       expect(summaryMd).not.toMatch(/\$\d/);

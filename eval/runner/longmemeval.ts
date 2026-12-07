@@ -757,6 +757,8 @@ export interface NdjsonRow {
   import_ms?: number;
   /** Pure search call latency alone in ms (excluding reset, import, and downstream reader). */
   search_latency_ms?: number;
+  /** True once the query reached the search/embed/expand stage (false only for pre-search reset/import failures). */
+  search_started?: boolean;
   /** Consistent deterministic token count over rendered top-K retrieved context (never mixed with reader_input_tokens). */
   retrieved_context_tokens?: number;
   /** Token counter basis from eval/runner/transcript-context-metrics.ts used for retrieved_context_tokens. */
@@ -958,7 +960,7 @@ export function summarizeAdapterRows(
       quality_excluded: qualityExcluded,
       search_latency_ms: typeof r.search_latency_ms === 'number' ? r.search_latency_ms : null,
       legacy_wall_latency_ms: !isErr && typeof r.latency_ms === 'number' ? r.latency_ms : null,
-      pre_search_failure: isErr && typeof r.search_latency_ms !== 'number',
+      pre_search_failure: isErr && r.search_started === false,
       retrieved_context_tokens: typeof r.retrieved_context_tokens === 'number' ? r.retrieved_context_tokens : null,
       retrieved_context_token_basis: r.retrieved_context_token_basis ?? null,
       reader_input_tokens: typeof r.reader_input_tokens === 'number' ? r.reader_input_tokens : null,
@@ -1393,6 +1395,7 @@ export async function run(opts: Opts): Promise<RunResult> {
         const qStart = Date.now();
         let resetMs: number | undefined;
         let importMs: number | undefined;
+        let searchStarted = false;
         let searchLatencyMs: number | undefined;
         let retrievedContextTokens: number | undefined;
         let retrievedContextTokenBasis: TokenCounterKind | undefined;
@@ -1421,6 +1424,7 @@ export async function run(opts: Opts): Promise<RunResult> {
           importMs = Math.round((performance.now() - importStart) * 1000) / 1000;
           const toOriginal = (ids: string[]) => ids.map(id => originalByOpaque.get(id) ?? id);
           let searchResults: SearchResult[];
+          searchStarted = true;
           const searchStart = performance.now();
           if (adapter.base === 'keyword') {
             searchResults = await engine.searchKeyword(q.question, { limit: fetchLimit });
@@ -1505,6 +1509,7 @@ export async function run(opts: Opts): Promise<RunResult> {
             latency_ms: Date.now() - qStart,
             reset_ms: resetMs,
             import_ms: importMs,
+            search_started: true,
             search_latency_ms: searchLatencyMs,
             retrieved_context_tokens: retrievedContextTokens,
             retrieved_context_token_basis: retrievedContextTokenBasis,
@@ -1567,6 +1572,7 @@ export async function run(opts: Opts): Promise<RunResult> {
             latency_ms: Date.now() - qStart,
             ...(resetMs !== undefined ? { reset_ms: resetMs } : {}),
             ...(importMs !== undefined ? { import_ms: importMs } : {}),
+            search_started: searchStarted,
             ...(searchLatencyMs !== undefined ? { search_latency_ms: searchLatencyMs } : {}),
             ...(retrievedContextTokens !== undefined ? { retrieved_context_tokens: retrievedContextTokens } : {}),
             ...(retrievedContextTokenBasis !== undefined ? { retrieved_context_token_basis: retrievedContextTokenBasis } : {}),
