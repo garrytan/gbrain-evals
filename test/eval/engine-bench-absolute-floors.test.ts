@@ -391,6 +391,67 @@ describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-r
         rules: [{ row: 'cat19', metrics: { brain_score: { min: 90, max: 80 } } }],
       }),
     ).toThrow(/min \(90\) exceeds max \(80\)/);
+
+    // Reject unknown keys at table, rule, shorthand, and constraint levels (catches misspelled bounds).
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        extra_table_key: true,
+        rules: [],
+      }),
+    ).toThrow(/unknown key/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'cat10', engins: ['rust'], metrics: { ops_attempted: { minDenominator: 1 } } }],
+      }),
+    ).toThrow(/unknown key/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'cat10', metrics: { ops_attempted: { minDenomnator: 100, max: 1e9 } } }],
+      }),
+    ).toThrow(/unknown key/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'cat10', minDenominator: { metric: 'ops_attempted', min: 10, typo: 1 } }],
+      }),
+    ).toThrow(/unknown key/);
+
+    // Reject pair-specific or arm-level LME rules whose engines would evaluate zero engines on a row.
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'lme-s/keyword/vs-pglite', engines: ['postgres'], metrics: { recall_all_at_5: { min: 0.5 } } }],
+      }),
+    ).toThrow(/do not belong to paired row/);
+    expect(() =>
+      parseAbsoluteFloorTable({
+        schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+        rules: [{ row: 'lme-s/keyword', engines: ['pglite'], metrics: { recall_all_at_5: { min: 0.5 } } }],
+      }),
+    ).toThrow(/checks zero engines on paired row/);
+  });
+
+  test('non-advisory floor on report-only row (cat13/ndcg5 or cat7) fails E1 consistently with row verdict', () => {
+    const goodAnswers = makeAnswersWithRecall({
+      pglite: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      postgres: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+      rust: { keyword: 0.85, vector: 0.9, hybrid: 0.9 },
+    });
+    const suites = passingSuitesMap({
+      'cat13/ndcg5': makeSuite('cat13/ndcg5', 'E1', { pglite: { ndcg5: 0.2 }, postgres: { ndcg5: 0.2 }, rust: { ndcg5: 0.2 } }),
+    });
+    const hardTable: AbsoluteFloorTable = {
+      schema_version: ABSOLUTE_FLOORS_SCHEMA_VERSION,
+      rules: [{ row: 'cat13/ndcg5', metrics: { ndcg5: { min: 0.5 } } }],
+    };
+    const res = evaluateAbsoluteFloors(evalGates(goodAnswers, suites), goodAnswers, hardTable);
+    expect(res.gates.E1.rows.find(r => r.id === 'cat13/ndcg5')!.verdict).toBe('FAIL');
+    expect(res.gates.E1.verdict).toBe('FAIL');
+    expect(res.breaches[0]).toMatchObject({ row_id: 'cat13/ndcg5', gating: true, advisory: false });
+    expect(res.gates.E1.losses.some(l => l.id === 'cat13/ndcg5:absolute-floor:ndcg5' && l.gating === true)).toBe(true);
   });
 
   test('inactive-by-default preserves published Wave-1 v0.60.777.0 gates byte-for-byte', () => {
@@ -445,6 +506,9 @@ describe('evaluateAbsoluteFloors — shared-failure, single-engine, anti-empty-r
       rules_count: 1,
     });
     expect(written.absolute_floors.source).toEndWith('/floors.json');
+    expect(written.absolute_floors.source_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(written.absolute_floors.table_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(written.absolute_floors.rules).toHaveLength(1);
     expect(written.absolute_floors.breaches).toHaveLength(2);
     expect(written.gates.E1.verdict).toBe('FAIL');
 
@@ -494,7 +558,20 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
 
     expect(() =>
       buildEvalGates([input('answers', { ...goodAnswers, ...identity() })], judgedOpts),
-    ).toThrow(/omits judge_model \/ judge_model_check/);
+    ).toThrow(/omits judge_model_observed \/ judge_model_check/);
+
+    // Requested judge_model without judge_model_observed is NEVER accepted as observed evidence.
+    expect(() =>
+      buildEvalGates(
+        [input('answers', { ...goodAnswers, ...identity({ judge_model: 'openai:gpt-6.2-astra', judge_model_observed: null }) })],
+        judgedOpts,
+      ),
+    ).toThrow(/requested model ID is not observed evidence/);
+
+    // No-judge wave rejects uses_llm_judge=true even without a model string.
+    expect(() =>
+      buildEvalGates([input('answers', { ...goodAnswers, ...identity({ uses_llm_judge: true }) })], BASE_OPTS),
+    ).toThrow(/uses_llm_judge=true/);
 
     expect(() =>
       buildEvalGates([input('answers', { ...goodAnswers, ...identity({ judge_model: 'gpt-6.2-sol' }) })], judgedOpts),
@@ -544,6 +621,11 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
       matched: true,
       checked_at: BASE_OPTS.generatedAt,
     });
+
+    // Judged wave containing ONLY deterministic receipts (zero observed judges) fails closed.
+    expect(() => buildEvalGates([input('suite', cat10Det, 'cat10.json')], judgedOpts)).toThrow(
+      /no receipt recorded observed judge model IDs/,
+    );
   });
 
   test('automatically discovers preregistered judges from receipt preregistration_attestation against manifest', () => {
@@ -579,7 +661,24 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
         [input('answers', { ...goodAnswers, ...identity({ preregistration_attestation: attested }) })],
         { ...BASE_OPTS, repoRoot: dir },
       ),
-    ).toThrow(/omits judge_model \/ judge_model_check/);
+    ).toThrow(/omits judge_model_observed \/ judge_model_check/);
+
+    // Explicit preregisteredJudges override CANNOT bypass or contradict the receipt's attested preregistration.
+    expect(() =>
+      buildEvalGates(
+        [
+          input('answers', {
+            ...goodAnswers,
+            ...identity({
+              preregistration_attestation: attested,
+              judge_model: 'gpt-6.2-sol',
+              judge_model_observed: 'gpt-6.2-sol',
+            }),
+          }),
+        ],
+        { ...BASE_OPTS, repoRoot: dir, preregisteredJudges: ['gpt-6.2-sol'] },
+      ),
+    ).toThrow(/disagrees with attested preregistration/);
 
     const passing = buildEvalGates(
       [
@@ -596,6 +695,8 @@ describe('eval-gates.ts and lme-recall.ts — fail-closed judge_model_check on c
     );
     expect(passing.judge_model_check.model_judge).toBe(true);
     expect(passing.judge_model_check.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
+    expect(passing.judge_model_check.registry_path).toBe('docs/benchmarks/preregistrations.json');
+    expect(passing.judge_model_check.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   test('aggregateLmeRows records deterministic judge_model_check on counted shards and refuses unexpected LLM judge shard', () => {

@@ -218,13 +218,15 @@ describe('judge model ID matching and assertPreregisteredJudgeModels', () => {
     ]);
     const now = new Date('2026-12-07T00:00:00Z');
     const exact = assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir, now });
-    expect(exact).toEqual({
+    expect(exact).toMatchObject({
       model_judge: true,
       preregistered_judges: ['openai:gpt-6.2-astra'],
       observed_judges: ['gpt-6.2-astra'],
       matched: true,
       checked_at: '2026-12-07T00:00:00.000Z',
+      registry_path: 'docs/benchmarks/preregistrations.json',
     });
+    expect(exact.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
     const addenda = assertPreregisteredJudgeModels('docs/x-prereg-addenda.md', ['gpt-6.2-astra-2026-08-15'], { cwd: dir, now });
     expect(addenda.observed_judges).toEqual(['gpt-6.2-astra-2026-08-15']);
     expect(() => assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra-2026-08-15'], { cwd: dir, now, allowSnapshotSuffix: false })).toThrow(/do not match preregistered judge/);
@@ -313,6 +315,94 @@ describe('judge model ID matching and assertPreregisteredJudgeModels', () => {
 
     const viaOpt = attestPreregistration('docs/x-prereg.md', dir, now, { observedJudges: ['gpt-6.2-astra'], requireDeclaredJudges: true });
     expect(viaOpt.judge_model_check?.matched).toBe(true);
+    expect(viaOpt.judge_model_check?.registry_commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(viaOpt.judge_model_check?.registry_sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(() => attestCountedRunWithJudges('docs/x-prereg.md', ['claude-sonnet-5-5'], { cwd: dir, now })).toThrow(/do not match preregistered judge/);
+  });
+
+  test('allows calibration-panel voters in models(role=judge) while enforcing judge_check.judges as scoring allowlist', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'panel-exp',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/**'],
+        registered: '2026-12-06',
+        judge_check: {
+          judges: [
+            { model: 'openai:gpt-6.2-astra', grades: ['claude-opus-5-5'], labelled_outputs: 100, kappa_min: 0.6 },
+            { model: 'anthropic:claude-opus-5-5', grades: ['gpt-6.2-sol'], labelled_outputs: 100, kappa_min: 0.6 },
+          ],
+          read_per_arm: true,
+        },
+        models: [
+          { model: 'gpt-6.2-astra', role: 'judge' },
+          { model: 'claude-opus-5-5', role: 'judge' },
+          { model: 'gemini-4-carbon', role: 'judge' },
+          { model: 'xai:grok-4.7', role: 'judge' },
+        ],
+      },
+    ]);
+    const ok = assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir });
+    expect(ok.preregistered_judges).toEqual(['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5']);
+    // Calibration-panel voters are NOT scoring judges for counted arms.
+    expect(() => assertPreregisteredJudgeModels('docs/x-prereg.md', ['gemini-4-carbon'], { cwd: dir })).toThrow(/do not match preregistered judge/);
+  });
+
+  test('disambiguates shared preregistration files via entryId and fails closed on conflicting multi-entry files without entryId', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'shared-det',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/det/**'],
+        judge_check: { model_judge: false, reason: 'deterministic' },
+      },
+      {
+        id: 'shared-judged',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/judged/**'],
+        judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+        models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+      },
+    ]);
+    expect(() => assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir })).toThrow(/multiple registry entries.*entryId/);
+    expect(assertPreregisteredJudgeModels('docs/x-prereg.md', [], { cwd: dir, entryId: 'shared-det' }).model_judge).toBe(false);
+    expect(assertPreregisteredJudgeModels('docs/x-prereg.md', ['gpt-6.2-astra'], { cwd: dir, entryId: 'shared-judged' }).model_judge).toBe(true);
+    expect(() => assertPreregisteredJudgeModels('docs/x-prereg.md', [], { cwd: dir, entryId: 'missing-id' })).toThrow(/not found/);
+  });
+
+  test('fails closed when registry fragment has uncommitted changes or is not pushed to origin during judge attestation', () => {
+    const { dir } = manifestRepo([
+      {
+        id: 'judged-exp',
+        preregistration: 'docs/x-prereg.md',
+        results: ['docs/x/**'],
+        registered: '2026-12-06',
+        judge_check: { judges: [{ model: 'openai:gpt-6.2-astra' }], read_per_arm: true },
+        models: [{ model: 'openai:gpt-6.2-astra', role: 'judge' }],
+      },
+    ]);
+    // Uncommitted edit to preregistrations.json swapping judge allowlist must be refused.
+    writeFileSync(
+      join(dir, 'docs/benchmarks/preregistrations.json'),
+      JSON.stringify({
+        schema_version: 1,
+        experiments: [
+          {
+            id: 'judged-exp',
+            preregistration: 'docs/x-prereg.md',
+            results: ['docs/x/**'],
+            registered: '2026-12-06',
+            judge_check: { judges: [{ model: 'gpt-6.2-sol' }], read_per_arm: true },
+            models: [{ model: 'gpt-6.2-sol', role: 'judge' }],
+          },
+        ],
+      }),
+    );
+    expect(() => attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-6.2-sol'], { cwd: dir })).toThrow(/preregistration registry .* uncommitted changes/);
+
+    // Committed locally but not pushed to origin must also be refused.
+    execFileSync('git', ['add', 'docs/benchmarks/preregistrations.json'], { cwd: dir });
+    execFileSync('git', ['commit', '-q', '-m', 'local-only registry edit'], { cwd: dir });
+    expect(() => attestCountedRunWithJudges('docs/x-prereg.md', ['gpt-6.2-sol'], { cwd: dir })).toThrow(/is not on origin/);
   });
 });

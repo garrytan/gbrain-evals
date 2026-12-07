@@ -572,20 +572,68 @@ function resolveAllowedJudges(config: JudgeConfig, allowSnapshotSuffix: boolean)
   return preregList;
 }
 
+export interface JudgeModelMismatchUsage {
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  attempt: 1 | 2;
+  requested_model: string;
+  observed_model: string | null;
+  allowed_judges: string[];
+}
+
+export class JudgeModelMismatchError extends Error {
+  readonly cost_usd: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly attempt: 1 | 2;
+  readonly requested_model: string;
+  readonly observed_model: string | null;
+  readonly allowed_judges: string[];
+
+  constructor(message: string, usage: JudgeModelMismatchUsage) {
+    super(message);
+    this.name = 'JudgeModelMismatchError';
+    this.cost_usd = usage.cost_usd;
+    this.input_tokens = usage.input_tokens;
+    this.output_tokens = usage.output_tokens;
+    this.attempt = usage.attempt;
+    this.requested_model = usage.requested_model;
+    this.observed_model = usage.observed_model;
+    this.allowed_judges = [...usage.allowed_judges];
+  }
+}
+
 function assertObservedJudgeMatches(
   allowedJudges: readonly string[],
   observed: string | null,
   requested: string,
   allowSnapshotSuffix: boolean,
+  usage: { cost_usd: number; input_tokens: number; output_tokens: number; attempt: 1 | 2 },
 ): void {
+  const meta: JudgeModelMismatchUsage = {
+    ...usage,
+    requested_model: requested,
+    observed_model: observed,
+    allowed_judges: [...allowedJudges],
+  };
   if (observed === null) {
-    throw new Error(`judge API response omitted model ID; cannot verify against preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`);
+    throw new JudgeModelMismatchError(
+      `judge API response omitted model ID; cannot verify against preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`,
+      meta,
+    );
   }
   if (!matchesPreregisteredJudges(allowedJudges, observed, { allowSnapshotSuffix }).matched) {
-    throw new Error(`judge API response returned model "${observed}", which does not match preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`);
+    throw new JudgeModelMismatchError(
+      `judge API response returned model "${observed}", which does not match preregistered judge(s) [${allowedJudges.join(', ')}] (requested "${requested}")`,
+      meta,
+    );
   }
   if (!matchesPreregisteredJudges([requested], observed, { allowSnapshotSuffix }).matched) {
-    throw new Error(`judge API response returned model "${observed}", which disagrees with requested judge model "${requested}"`);
+    throw new JudgeModelMismatchError(
+      `judge API response returned model "${observed}", which disagrees with requested judge model "${requested}"`,
+      meta,
+    );
   }
 }
 
@@ -621,12 +669,17 @@ export async function scoreAnswer(
     () => callJudgeOnce(client, model, price, maxTokens, systemPrompt, userContent, evidence.rubric),
   );
   const observed1 = observedModelOf(attempt1.response);
-  if (allowedJudges !== null) {
-    assertObservedJudgeMatches(allowedJudges, observed1, model, allowSnapshotSuffix);
-  }
   inputTokensTotal += attempt1.response.usage.input_tokens;
   outputTokensTotal += attempt1.response.usage.output_tokens;
   costTotal += attempt1.cost_usd;
+  if (allowedJudges !== null) {
+    assertObservedJudgeMatches(allowedJudges, observed1, model, allowSnapshotSuffix, {
+      cost_usd: costTotal,
+      input_tokens: inputTokensTotal,
+      output_tokens: outputTokensTotal,
+      attempt: 1,
+    });
+  }
   let parsed = attempt1.parsed.input;
   let observedModel: string | null = observed1;
 
@@ -639,13 +692,18 @@ export async function scoreAnswer(
       ),
     );
     const observed2 = observedModelOf(attempt2.response);
-    if (allowedJudges !== null) {
-      assertObservedJudgeMatches(allowedJudges, observed2, model, allowSnapshotSuffix);
-    }
-    if (observed2 !== null) observedModel = observed2;
     inputTokensTotal += attempt2.response.usage.input_tokens;
     outputTokensTotal += attempt2.response.usage.output_tokens;
     costTotal += attempt2.cost_usd;
+    if (allowedJudges !== null) {
+      assertObservedJudgeMatches(allowedJudges, observed2, model, allowSnapshotSuffix, {
+        cost_usd: costTotal,
+        input_tokens: inputTokensTotal,
+        output_tokens: outputTokensTotal,
+        attempt: 2,
+      });
+    }
+    observedModel = observed2;
     parsed = attempt2.parsed.input;
   }
 

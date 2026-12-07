@@ -26,6 +26,7 @@
  * eval-loop practice fields and a grandfather list that names a new plan.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { SUSPENDED_SINCE } from './model-defaults.ts';
@@ -40,6 +41,9 @@ export interface JudgeModelCheck {
   matched: true;
   checked_at: string;
   reason?: string;
+  registry_path?: string;
+  registry_sha256?: string;
+  registry_commit?: string;
 }
 
 export interface AssertPreregisteredJudgeModelsOptions {
@@ -49,6 +53,10 @@ export interface AssertPreregisteredJudgeModelsOptions {
   requireDeclared?: boolean;
   /** Allow provider-returned dated snapshot suffixes (e.g. -20260901 or -2026-09-01) when matching an un-dated preregistered judge ID. Default: true. */
   allowSnapshotSuffix?: boolean;
+  /** Disambiguate when multiple manifest entries share one preregistration file. */
+  entryId?: string;
+  /** Verify the registry file supplying the judge allowlist is clean, committed, and on origin. */
+  verifyRegistryOnOrigin?: boolean;
   /** Optional default reason recorded when no model judge is used and the registry entry provides no reason. */
   reason?: string;
 }
@@ -57,6 +65,7 @@ export interface AttestPreregistrationOptions {
   observedJudges?: readonly string[];
   requireDeclaredJudges?: boolean;
   allowSnapshotSuffix?: boolean;
+  entryId?: string;
   judgeCheckReason?: string;
 }
 
@@ -209,11 +218,72 @@ function dedupeStrings(values: readonly string[]): string[] {
   return out;
 }
 
-function resolveRegistryEntry(preregPath: string, cwd: string): PracticeEntry | undefined {
-  if (!existsSync(join(cwd, 'docs/benchmarks/preregistrations.json'))) return undefined;
+interface ManifestEntryWithSource {
+  entry: PracticeEntry;
+  source: string;
+}
+
+function loadManifestWithSources(root = process.cwd()): ManifestEntryWithSource[] {
+  const mainRel = 'docs/benchmarks/preregistrations.json';
+  const mainAbs = join(root, mainRel);
+  if (!existsSync(mainAbs)) return [];
+  const read = (absPath: string, relPath: string): ManifestEntryWithSource[] =>
+    ((JSON.parse(readFileSync(absPath, 'utf8')) as { experiments: PracticeEntry[] }).experiments ?? []).map(entry => ({
+      entry,
+      source: relPath,
+    }));
+  const dirRel = 'docs/benchmarks/preregistrations.d';
+  const dirAbs = join(root, dirRel);
+  const extra = existsSync(dirAbs)
+    ? readdirSync(dirAbs)
+        .filter(f => f.endsWith('.json'))
+        .sort()
+        .flatMap(f => read(join(dirAbs, f), join(dirRel, f)))
+    : [];
+  return [...read(mainAbs, mainRel), ...extra];
+}
+
+function sha256File(absPath: string): string {
+  return createHash('sha256').update(readFileSync(absPath)).digest('hex');
+}
+
+export function verifyRegistryFileOnOrigin(cwd: string, registryPath: string): string {
+  const abs = join(cwd, registryPath);
+  if (!existsSync(abs)) {
+    throw new Error(`preregistration registry ${registryPath} does not exist; commit and push it before running`);
+  }
+  if (git(cwd, ['status', '--porcelain', '--', registryPath]) !== '') {
+    throw new Error(`preregistration registry ${registryPath} has uncommitted changes; commit and push it before running`);
+  }
+  const commit = tryGit(cwd, ['log', '-n', '1', '--format=%H', '--', registryPath]);
+  if (!commit) {
+    throw new Error(`preregistration registry ${registryPath} is not committed; commit and push it before running`);
+  }
+  const remotes = git(cwd, ['branch', '-r', '--contains', commit]);
+  if (!remotes.split('\n').some(line => line.trim().startsWith('origin/'))) {
+    throw new Error(`preregistration registry commit ${commit.slice(0, 12)} (${registryPath}) is not on origin; run \`git push\` before running`);
+  }
+  return commit;
+}
+
+function resolveRegistryEntries(preregPath: string, cwd: string, entryId?: string): ManifestEntryWithSource[] {
+  const all = loadManifestWithSources(cwd);
+  if (all.length === 0) return [];
   const repoPath = (p: string) => relative(cwd, resolve(cwd, p));
   const target = repoPath(preregPath).replace(/-addenda\.md$/i, '.md');
-  return loadManifest(cwd).find(e => repoPath(e.preregistration) === target) as PracticeEntry | undefined;
+  const matched = all.filter(({ entry }) => repoPath(entry.preregistration) === target);
+  if (entryId !== undefined) {
+    const exact = matched.filter(({ entry }) => entry.id === entryId);
+    if (exact.length === 0) {
+      const available = matched.map(({ entry }) => entry.id);
+      throw new Error(
+        `preregistration ${preregPath}: registry entry "${entryId}" not found` +
+          (available.length > 0 ? ` (available for this preregistration: [${available.join(', ')}])` : ''),
+      );
+    }
+    return exact;
+  }
+  return matched;
 }
 
 const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -225,22 +295,13 @@ export interface ResolvedPreregisteredJudges {
   model_judge: boolean;
   preregistered_judges: string[];
   reason?: string;
+  registry_path?: string;
+  registry_sha256?: string;
 }
 
-/**
- * Resolve the preregistered judge model IDs for a preregistration file from its registry entry's
- * `judge_check` and `models` (where `role === 'judge'`). Fails closed if both exist and disagree.
- */
-export function resolvePreregisteredJudges(
-  preregPath: string,
-  options: { cwd?: string } = {},
-): ResolvedPreregisteredJudges {
-  const cwd = options.cwd ?? process.cwd();
-  const entry = resolveRegistryEntry(preregPath, cwd);
-  if (!entry) {
-    return { declared: false, entryId: null, model_judge: false, preregistered_judges: [] };
-  }
-
+function resolveEntryJudges(entry: PracticeEntry, source: string, cwd: string): ResolvedPreregisteredJudges {
+  const registry_path = source;
+  const registry_sha256 = sha256File(join(cwd, source));
   const hasJudgeCheck = entry.judge_check !== undefined && entry.judge_check !== null;
   let jcModelJudge: boolean | null = null;
   let jcJudges: string[] = [];
@@ -296,15 +357,15 @@ export function resolvePreregisteredJudges(
         `registry entry ${entry.id}: judge_check declares model_judge=false, but models declares role="judge" [${modelsJudges.join(', ')}]; failing closed`,
       );
     }
+    // Every scoring judge named in judge_check.judges must be declared in models(role=judge).
+    // models(role=judge) may additionally register calibration-panel voters that do not score counted arms.
     const onlyInJudgeCheck = jcJudges.filter(j => !modelsJudges.some(m => matchJudgeModelId(j, m) === 'exact'));
-    const onlyInModels = modelsJudges.filter(m => !jcJudges.some(j => matchJudgeModelId(m, j) === 'exact'));
-    if (onlyInJudgeCheck.length > 0 || onlyInModels.length > 0) {
-      const parts: string[] = [];
-      if (onlyInJudgeCheck.length > 0) parts.push(`only in judge_check: [${onlyInJudgeCheck.join(', ')}]`);
-      if (onlyInModels.length > 0) parts.push(`only in models(role=judge): [${onlyInModels.join(', ')}]`);
-      throw new Error(`registry entry ${entry.id}: judge_check.judges and models(role=judge) disagree (${parts.join('; ')}); failing closed`);
+    if (onlyInJudgeCheck.length > 0) {
+      throw new Error(
+        `registry entry ${entry.id}: judge_check.judges and models(role=judge) disagree (only in judge_check: [${onlyInJudgeCheck.join(', ')}]); failing closed`,
+      );
     }
-    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: jcJudges };
+    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: jcJudges, registry_path, registry_sha256 };
   }
 
   if (hasJudgeCheck) {
@@ -314,14 +375,57 @@ export function resolvePreregisteredJudges(
       model_judge: jcModelJudge === true,
       preregistered_judges: jcJudges,
       ...(jcReason ? { reason: jcReason } : {}),
+      registry_path,
+      registry_sha256,
     };
   }
 
   if (hasModelsJudges) {
-    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: modelsJudges };
+    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: modelsJudges, registry_path, registry_sha256 };
   }
 
-  return { declared: false, entryId: entry.id, model_judge: false, preregistered_judges: [] };
+  return { declared: false, entryId: entry.id, model_judge: false, preregistered_judges: [], registry_path, registry_sha256 };
+}
+
+function sameJudgeSet(a: readonly string[], b: readonly string[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every(x => b.some(y => matchJudgeModelId(x, y) === 'exact')) &&
+    b.every(y => a.some(x => matchJudgeModelId(y, x) === 'exact'))
+  );
+}
+
+/**
+ * Resolve the preregistered judge model IDs for a preregistration file from its registry entry's
+ * `judge_check` and `models` (where `role === 'judge'`). Fails closed if scoring judges are not registered
+ * in `models(role=judge)` or if multiple entries share one preregistration with conflicting judges without `entryId`.
+ */
+export function resolvePreregisteredJudges(
+  preregPath: string,
+  options: { cwd?: string; entryId?: string } = {},
+): ResolvedPreregisteredJudges {
+  const cwd = options.cwd ?? process.cwd();
+  const matched = resolveRegistryEntries(preregPath, cwd, options.entryId);
+  if (matched.length === 0) {
+    return { declared: false, entryId: null, model_judge: false, preregistered_judges: [] };
+  }
+  const resolved = matched.map(({ entry, source }) => resolveEntryJudges(entry, source, cwd));
+  if (resolved.length === 1) return resolved[0]!;
+  const first = resolved[0]!;
+  for (const other of resolved.slice(1)) {
+    const agrees =
+      other.declared === first.declared &&
+      other.model_judge === first.model_judge &&
+      sameJudgeSet(other.preregistered_judges, first.preregistered_judges) &&
+      other.registry_path === first.registry_path;
+    if (!agrees) {
+      const ids = matched.map(({ entry }) => entry.id);
+      throw new Error(
+        `preregistration ${preregPath} matches multiple registry entries with differing judge declarations [${ids.join(', ')}]; pass entryId to disambiguate`,
+      );
+    }
+  }
+  return first;
 }
 
 /**
@@ -347,9 +451,21 @@ export function assertPreregisteredJudgeModels(
   const observed = dedupeStrings(cleanedObserved);
 
   const hasManifest = existsSync(join(cwd, 'docs/benchmarks/preregistrations.json'));
-  const resolved = hasManifest
-    ? resolvePreregisteredJudges(preregPath, { cwd })
-    : { declared: false, entryId: null, model_judge: false, preregistered_judges: [] as string[] };
+  const resolved: ResolvedPreregisteredJudges = hasManifest
+    ? resolvePreregisteredJudges(preregPath, { cwd, entryId: options.entryId })
+    : { declared: false, entryId: null, model_judge: false, preregistered_judges: [] };
+
+  const registryCommit =
+    options.verifyRegistryOnOrigin && resolved.registry_path
+      ? verifyRegistryFileOnOrigin(cwd, resolved.registry_path)
+      : undefined;
+  const registryMeta = resolved.registry_path
+    ? {
+        registry_path: resolved.registry_path,
+        registry_sha256: resolved.registry_sha256,
+        ...(registryCommit ? { registry_commit: registryCommit } : {}),
+      }
+    : {};
 
   if (!resolved.declared) {
     if (options.requireDeclared) {
@@ -373,6 +489,7 @@ export function assertPreregisteredJudgeModels(
       matched: true,
       checked_at: now.toISOString(),
       reason,
+      ...registryMeta,
     };
   }
 
@@ -390,6 +507,7 @@ export function assertPreregisteredJudgeModels(
       matched: true,
       checked_at: now.toISOString(),
       ...(reason ? { reason } : {}),
+      ...registryMeta,
     };
   }
 
@@ -411,6 +529,7 @@ export function assertPreregisteredJudgeModels(
     matched: true,
     checked_at: now.toISOString(),
     ...(options.reason ? { reason: options.reason } : {}),
+    ...registryMeta,
   };
 }
 
@@ -450,6 +569,8 @@ export function attestPreregistration(
         now,
         requireDeclared: options.requireDeclaredJudges,
         allowSnapshotSuffix: options.allowSnapshotSuffix,
+        entryId: options.entryId,
+        verifyRegistryOnOrigin: true,
         reason: options.judgeCheckReason,
       })
     : undefined;
@@ -476,6 +597,7 @@ export function attestCountedRunWithJudges(
     observedJudges,
     requireDeclaredJudges: options.requireDeclared,
     allowSnapshotSuffix: options.allowSnapshotSuffix,
+    entryId: options.entryId,
     judgeCheckReason: options.reason,
   });
   return {

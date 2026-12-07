@@ -12,7 +12,9 @@
 
 import { describe, test, expect } from 'bun:test';
 import Anthropic from '@anthropic-ai/sdk';
+import { openAIMessagesShim } from '../../eval/runner/openai-judge-shim.ts';
 import {
+  JudgeModelMismatchError,
   scoreAnswer,
   assertNoRawToolOutput,
   renderEvidenceForJudge,
@@ -911,17 +913,28 @@ describe('scoreAnswer — judge_model_observed and fail-closed preregistered jud
       }),
     ).rejects.toThrow(/disagrees with requested judge model/);
 
-    // Attempt 2 switches models on retry.
-    await expect(
-      scoreAnswer(makeEvidence(), {
+    // Attempt 2 switches models on retry and attaches cumulative spend/tokens onto the thrown error.
+    let retryErr: unknown = null;
+    try {
+      await scoreAnswer(makeEvidence(), {
         model: 'openai:gpt-6.2-astra',
         expectedJudgeModel: 'gpt-6.2-astra',
         client: makeStubClient([
           { ...malformedBlock(), model: 'gpt-6.2-astra-2026-08-01' },
           { ...scoreBlock(validScores, 'pass', 'Good'), model: 'gpt-6-astra' },
         ]),
-      }),
-    ).rejects.toThrow(/does not match preregistered judge/);
+      });
+    } catch (e) {
+      retryErr = e;
+    }
+    expect(retryErr).toBeInstanceOf(JudgeModelMismatchError);
+    const mismatch = retryErr as JudgeModelMismatchError;
+    expect(mismatch.message).toMatch(/does not match preregistered judge/);
+    expect(mismatch.attempt).toBe(2);
+    expect(mismatch.cost_usd).toBeGreaterThan(0);
+    expect(mismatch.input_tokens).toBeGreaterThan(0);
+    expect(mismatch.output_tokens).toBeGreaterThan(0);
+    expect(mismatch.observed_model).toBe('gpt-6-astra');
 
     // Snapshot rejected when allowSnapshotSuffix=false.
     await expect(
@@ -932,5 +945,46 @@ describe('scoreAnswer — judge_model_observed and fail-closed preregistered jud
         client: makeStubClient([{ ...scoreBlock(validScores, 'pass', 'Good'), model: 'claude-opus-5-5-20260901' }]),
       }),
     ).rejects.toThrow(/does not match preregistered judge/);
+  });
+
+  test('openAIMessagesShim preserves missing provider model so scoreAnswer fails closed instead of substituting request', async () => {
+    const toolPayload = {
+      scores: validScores.map(([criterion_id, score, rationale]) => ({ criterion_id, score, rationale })),
+      verdict: 'pass',
+      overall_rationale: 'Good',
+    };
+    const fetchImpl = (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'resp_no_model',
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(toolPayload) }] }],
+          usage: { input_tokens: 100, output_tokens: 50 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+    const client = openAIMessagesShim({ apiKey: 'test-key-not-real', fetchImpl }) as unknown as Anthropic;
+    await expect(
+      scoreAnswer(makeEvidence(), {
+        model: 'openai:gpt-6.2-astra',
+        preregisteredJudges: ['openai:gpt-6.2-astra'],
+        client,
+      }),
+    ).rejects.toThrow(/omitted model ID/);
+
+    const unchecked = await scoreAnswer(makeEvidence(), { model: 'openai:gpt-6.2-astra', client });
+    expect(unchecked.judge_model_observed).toBeNull();
+  });
+
+  test('corrective retry that omits response.model does not inherit attempt 1 observed model', async () => {
+    const res = await scoreAnswer(makeEvidence(), {
+      model: 'openai:gpt-6.2-astra',
+      client: makeStubClient([
+        { ...malformedBlock(), model: 'gpt-6.2-astra-2026-08-01' },
+        scoreBlock(validScores, 'pass', 'Good'),
+      ]),
+    });
+    expect(res.attempts).toBe(2);
+    expect(res.judge_model_observed).toBeNull();
   });
 });

@@ -10,6 +10,7 @@
  * `--floors <path.json>` or by passing a validated `AbsoluteFloorTable` to `evalGates` / `buildEvalGates`.
  */
 
+import { createHash } from 'node:crypto';
 import type { EvalEngineKind } from '../eval-engine.ts';
 
 export const ABSOLUTE_FLOORS_SCHEMA_VERSION = 'engine-bench.absolute-floors/1';
@@ -77,9 +78,12 @@ export type AbsoluteFloorsReport =
   | {
       active: true;
       source: string;
+      source_sha256: string | null;
+      table_sha256: string;
       schema_version: typeof ABSOLUTE_FLOORS_SCHEMA_VERSION;
       approved_by: string | null;
       rules_count: number;
+      rules: AbsoluteFloorRule[];
       breaches: AbsoluteFloorBreach[];
     };
 
@@ -151,6 +155,18 @@ const KNOWN_LME_ROWS = new Set<string>(
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
+const ALLOWED_TABLE_KEYS = new Set(['schema_version', 'approved_by', 'rules']);
+const ALLOWED_RULE_KEYS = new Set(['row', 'metrics', 'minDenominator', 'minCount', 'engines', 'advisory', 'note']);
+const ALLOWED_CONSTRAINT_KEYS = new Set(['min', 'max', 'minCount', 'minDenominator', 'equalsMetric']);
+const ALLOWED_SHORTHAND_KEYS = new Set(['metric', 'min']);
+
+function rejectUnknownKeys(label: string, obj: Record<string, unknown>, allowed: ReadonlySet<string>): void {
+  const unknown = Object.keys(obj).filter(k => !allowed.has(k));
+  if (unknown.length > 0) {
+    throw new Error(`${label}: unknown key(s) [${unknown.join(', ')}] (allowed: [${[...allowed].join(', ')}])`);
+  }
+}
+
 function isKnownRowTarget(row: string): boolean {
   return Object.hasOwn(KNOWN_SUITE_ROWS, row) || KNOWN_LME_ARMS.has(row) || KNOWN_LME_ROWS.has(row);
 }
@@ -164,6 +180,7 @@ function validateConstraint(ruleRow: string, metric: string, c: unknown): Metric
   if (!isPlainObject(c)) {
     throw new Error(`absolute floor rule ${ruleRow}.${metric}: constraint must be an object`);
   }
+  rejectUnknownKeys(`absolute floor rule ${ruleRow}.${metric}`, c, ALLOWED_CONSTRAINT_KEYS);
   const out: MetricFloorConstraint = {};
   for (const key of ['min', 'max', 'minCount', 'minDenominator'] as const) {
     if (c[key] !== undefined) {
@@ -229,6 +246,7 @@ function mergedConstraints(rule: AbsoluteFloorRule): Map<string, MetricFloorCons
 /** Validate and normalize a parsed JSON value into an `AbsoluteFloorTable`. Fails closed on unknown rows or bad bounds. */
 export function parseAbsoluteFloorTable(raw: unknown): AbsoluteFloorTable {
   if (!isPlainObject(raw)) throw new Error('absolute floor table must be a JSON object');
+  rejectUnknownKeys('absolute floor table', raw, ALLOWED_TABLE_KEYS);
   if (raw.schema_version !== ABSOLUTE_FLOORS_SCHEMA_VERSION) {
     throw new Error(`absolute floor table schema_version must be "${ABSOLUTE_FLOORS_SCHEMA_VERSION}", got ${JSON.stringify(raw.schema_version)}`);
   }
@@ -243,6 +261,7 @@ export function parseAbsoluteFloorTable(raw: unknown): AbsoluteFloorTable {
   for (let i = 0; i < raw.rules.length; i++) {
     const r = raw.rules[i];
     if (!isPlainObject(r)) throw new Error(`absolute floor rules[${i}] must be an object`);
+    rejectUnknownKeys(`absolute floor rules[${i}]`, r, ALLOWED_RULE_KEYS);
     if (typeof r.row !== 'string' || r.row.trim() === '') {
       throw new Error(`absolute floor rules[${i}].row must be a non-empty string`);
     }
@@ -275,7 +294,30 @@ export function parseAbsoluteFloorTable(raw: unknown): AbsoluteFloorTable {
         }
         if (!deduped.includes(eng as FloorEngine)) deduped.push(eng as FloorEngine);
       }
+      const pair = lmeRowParts(row);
+      if (pair) {
+        const pairAllowed: readonly FloorEngine[] = [pair.tsEngine, 'rust'];
+        const outside = deduped.filter(e => !pairAllowed.includes(e));
+        if (outside.length > 0) {
+          throw new Error(
+            `absolute floor rule ${row}.engines: engine(s) [${outside.join(', ')}] do not belong to paired row "${row}" (allowed: [${pairAllowed.join(', ')}])`,
+          );
+        }
+      } else if (KNOWN_LME_ARMS.has(row)) {
+        for (const ts of TS_FLOOR_ENGINES) {
+          const pairEngines: readonly FloorEngine[] = [ts, 'rust'];
+          if (!pairEngines.some(e => deduped.includes(e))) {
+            throw new Error(
+              `absolute floor rule ${row}.engines [${deduped.join(', ')}] checks zero engines on paired row "${row}/vs-${ts}"; target "${row}/vs-${deduped[0]}" directly or include "rust"`,
+            );
+          }
+        }
+      }
       engines = deduped;
+    }
+
+    if (r.note !== undefined && typeof r.note !== 'string') {
+      throw new Error(`absolute floor rule ${row}.note must be a string`);
     }
 
     const metrics: Record<string, MetricFloorConstraint> = {};
@@ -291,7 +333,11 @@ export function parseAbsoluteFloorTable(raw: unknown): AbsoluteFloorTable {
 
     let minDenominator: { metric: string; min: number } | undefined;
     if (r.minDenominator !== undefined) {
-      if (!isPlainObject(r.minDenominator) || typeof r.minDenominator.metric !== 'string' || r.minDenominator.metric.trim() === '') {
+      if (!isPlainObject(r.minDenominator)) {
+        throw new Error(`absolute floor rule ${row}.minDenominator must be an object`);
+      }
+      rejectUnknownKeys(`absolute floor rule ${row}.minDenominator`, r.minDenominator, ALLOWED_SHORTHAND_KEYS);
+      if (typeof r.minDenominator.metric !== 'string' || r.minDenominator.metric.trim() === '') {
         throw new Error(`absolute floor rule ${row}.minDenominator.metric must be a non-empty string`);
       }
       if (typeof r.minDenominator.min !== 'number' || !Number.isFinite(r.minDenominator.min) || r.minDenominator.min < 0) {
@@ -302,7 +348,11 @@ export function parseAbsoluteFloorTable(raw: unknown): AbsoluteFloorTable {
 
     let minCount: { metric: string; min: number } | undefined;
     if (r.minCount !== undefined) {
-      if (!isPlainObject(r.minCount) || typeof r.minCount.metric !== 'string' || r.minCount.metric.trim() === '') {
+      if (!isPlainObject(r.minCount)) {
+        throw new Error(`absolute floor rule ${row}.minCount must be an object`);
+      }
+      rejectUnknownKeys(`absolute floor rule ${row}.minCount`, r.minCount, ALLOWED_SHORTHAND_KEYS);
+      if (typeof r.minCount.metric !== 'string' || r.minCount.metric.trim() === '') {
         throw new Error(`absolute floor rule ${row}.minCount.metric must be a non-empty string`);
       }
       if (typeof r.minCount.min !== 'number' || !Number.isFinite(r.minCount.min) || r.minCount.min < 0) {
@@ -456,18 +506,38 @@ function classifyBreachKind(breachedEngines: readonly FloorEngine[]): FloorBreac
   return hasRust && hasTs ? 'shared_floor_failure' : 'floor_breach';
 }
 
-function recomputeGate<TGate extends FloorGate>(g: TGate, rows: FloorGateRow[]): TGate {
+function recomputeGate<TGate extends FloorGate>(
+  g: TGate,
+  rows: FloorGateRow[],
+  nonAdvisoryFloorLossIds: ReadonlySet<string>,
+  nonAdvisoryBreachedRows: ReadonlySet<string>,
+): TGate {
   const gating = rows.filter(r => r.gating);
-  const verdict: FloorGate['verdict'] = gating.some(r => r.verdict === 'FAIL')
-    ? 'FAIL'
-    : gating.length > 0 && gating.every(r => r.verdict === 'PASS')
-      ? 'PASS'
-      : 'NOT_RUN';
+  const nonAdvisoryFailed = rows.some(r => nonAdvisoryBreachedRows.has(r.id));
+  const verdict: FloorGate['verdict'] =
+    gating.some(r => r.verdict === 'FAIL') || nonAdvisoryFailed
+      ? 'FAIL'
+      : gating.length > 0 && gating.every(r => r.verdict === 'PASS')
+        ? 'PASS'
+        : 'NOT_RUN';
   const losses = rows.flatMap(r =>
     (r.losses ?? (r.verdict === 'FAIL' ? [{ id: r.id, reason: r.reason ?? 'failed' }] : []))
-      .map(l => ({ ...l, gating: r.gating })),
+      .map(l => ({ ...l, gating: r.gating || nonAdvisoryFloorLossIds.has(l.id) })),
   );
   return { ...g, verdict, rows, losses };
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+export function canonicalFloorTableSha256(table: AbsoluteFloorTable): string {
+  return createHash('sha256').update(canonicalJson(validateAbsoluteFloorTable(table))).digest('hex');
 }
 
 /**
@@ -487,11 +557,17 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
 
   for (const gateId of ['E1', 'E2', 'E3'] as const) {
     const originalGate = gates[gateId];
+    const nonAdvisoryFloorLossIds = new Set<string>();
+    const nonAdvisoryBreachedRows = new Set<string>();
+
     const nextRows = originalGate.rows.map((row): FloorGateRow => {
       const rule = ruleForRow(table, row.id);
       if (!rule || row.verdict === 'NOT_RUN') return row;
 
       const engines = targetEnginesForRow(row.id, rule);
+      if (engines.length === 0) {
+        throw new Error(`absolute floor rule ${rule.row}: resolved zero target engines for row "${row.id}"; failing closed`);
+      }
       const lme = lmeRowParts(row.id);
       const constraints = mergedConstraints(rule);
       const rowBreaches: AbsoluteFloorBreach[] = [];
@@ -522,7 +598,7 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
             gate: gateId,
             row_id: row.id,
             rule_row: rule.row,
-            gating: row.gating,
+            gating: !advisory,
             advisory,
             kind,
             metric,
@@ -542,11 +618,13 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
         : row.verdict === 'FAIL'
           ? [{ id: row.id, reason: row.reason ?? 'failed' }]
           : [];
-      const addedLosses: FloorGateLoss[] = rowBreaches.map(b => ({
-        id: `${row.id}:absolute-floor:${b.metric}`,
-        reason: b.reason,
-      }));
+      const addedLosses: FloorGateLoss[] = rowBreaches.map(b => {
+        const id = `${row.id}:absolute-floor:${b.metric}`;
+        if (!b.advisory) nonAdvisoryFloorLossIds.add(id);
+        return { id, reason: b.reason };
+      });
       const nonAdvisory = rowBreaches.filter(b => !b.advisory);
+      if (nonAdvisory.length > 0) nonAdvisoryBreachedRows.add(row.id);
       const nextVerdict = nonAdvisory.length > 0 ? 'FAIL' : row.verdict;
       const addedReason = nonAdvisory.map(b => b.reason).join(' | ');
       const nextReason = addedReason
@@ -561,7 +639,7 @@ export function evaluateAbsoluteFloors<TGate extends FloorGate>(
       };
     });
 
-    nextGates[gateId] = recomputeGate(originalGate, nextRows);
+    nextGates[gateId] = recomputeGate(originalGate, nextRows, nonAdvisoryFloorLossIds, nonAdvisoryBreachedRows);
   }
 
   return { gates: nextGates, breaches };
@@ -575,13 +653,18 @@ export function activeAbsoluteFloorsReport(
   table: AbsoluteFloorTable,
   source: string,
   breaches: AbsoluteFloorBreach[],
+  sourceSha256: string | null = null,
 ): AbsoluteFloorsReport {
+  const validated = validateAbsoluteFloorTable(table);
   return {
     active: true,
     source,
-    schema_version: table.schema_version,
-    approved_by: table.approved_by ?? null,
-    rules_count: table.rules.length,
+    source_sha256: sourceSha256,
+    table_sha256: canonicalFloorTableSha256(validated),
+    schema_version: validated.schema_version,
+    approved_by: validated.approved_by ?? null,
+    rules_count: validated.rules.length,
+    rules: validated.rules,
     breaches,
   };
 }

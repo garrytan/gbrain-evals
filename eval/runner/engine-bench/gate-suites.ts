@@ -347,17 +347,31 @@ function belowEither(id: string, measured: Record<string, Measured | null>, keys
 }
 
 function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind, EngineRun>, besideRuns?: Record<EvalEngineKind, EngineRun>): void {
-  const inspect = (label: string, r: Receipt | null) => {
-    if (!r) return;
-    const found: string[] = [];
-    for (const v of [r.judge_model, r.judge_model_observed, r.resolved_config?.judge_model, r.resolved_config?.judge_model_observed]) {
-      if (typeof v === 'string' && v.trim() !== '') found.push(v.trim());
-      else if (v && typeof v === 'object' && typeof (v as { model_id?: unknown }).model_id === 'string' && (v as { model_id: string }).model_id.trim() !== '') {
-        found.push((v as { model_id: string }).model_id.trim());
+  const pushModelVal = (found: string[], v: unknown) => {
+    if (typeof v === 'string' && v.trim() !== '') found.push(v.trim());
+    else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const mid = (v as { model_id?: unknown }).model_id;
+      if (typeof mid === 'string' && mid.trim() !== '') found.push(mid.trim());
+    }
+  };
+  const pushResolvedModels = (found: string[], v: unknown) => {
+    if (Array.isArray(v)) {
+      for (const item of v) pushModelVal(found, item);
+    } else if (v && typeof v === 'object') {
+      for (const key of Object.keys(v as Record<string, unknown>)) {
+        if (key.trim() !== '') found.push(key.trim());
       }
     }
-    const check = r.judge_model_check;
-    if (check && typeof check === 'object') {
+  };
+  const inspectRecord = (label: string, obj: Record<string, unknown>, found: string[]) => {
+    if (obj.uses_llm_judge === true) {
+      throw new Error(`${s.id} (${label}): deterministic suite receipt sets uses_llm_judge=true; failing closed`);
+    }
+    pushModelVal(found, obj.judge_model);
+    pushModelVal(found, obj.judge_model_observed);
+    pushResolvedModels(found, obj.judge_models_resolved);
+    const check = obj.judge_model_check as Record<string, unknown> | null | undefined;
+    if (check && typeof check === 'object' && !Array.isArray(check)) {
       if (check.matched !== true) {
         throw new Error(`${s.id} (${label}): engine receipt carries judge_model_check with matched=${String(check.matched)}; failing closed`);
       }
@@ -366,8 +380,29 @@ function assertNoUnexpectedSuiteJudge(s: GateSuite, runs: Record<EvalEngineKind,
         throw new Error(`${s.id} (${label}): deterministic suite receipt unexpectedly declares LLM judge(s) [${obs}]; failing closed`);
       }
     }
+  };
+  const inspect = (label: string, r: Receipt | null) => {
+    if (!r || typeof r !== 'object') return;
+    const found: string[] = [];
+    inspectRecord(label, r as Record<string, unknown>, found);
+    if (r.resolved_config && typeof r.resolved_config === 'object' && !Array.isArray(r.resolved_config)) {
+      inspectRecord(`${label}.resolved_config`, r.resolved_config as Record<string, unknown>, found);
+    }
+    const rowArrays: Array<[string, unknown]> = [
+      ['rows', (r as Record<string, unknown>).rows],
+      ['data.rows', (r.data as Record<string, unknown> | undefined)?.rows],
+    ];
+    for (const [name, list] of rowArrays) {
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          inspectRecord(`${label}.${name}[${i}]`, item as Record<string, unknown>, found);
+        }
+      }
+    }
     if (found.length > 0) {
-      throw new Error(`${s.id} (${label}): deterministic suite receipt carries unexpected judge model(s) [${found.join(', ')}]; failing closed`);
+      throw new Error(`${s.id} (${label}): deterministic suite receipt carries unexpected judge model(s) [${[...new Set(found)].join(', ')}]; failing closed`);
     }
   };
   for (const k of EVAL_ENGINES) {
