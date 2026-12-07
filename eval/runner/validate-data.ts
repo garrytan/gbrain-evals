@@ -37,6 +37,7 @@ import { checkManifest as checkSkilloptMethodManifest } from '../generators/skil
 import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationError, loadNegationPairsDataset } from '../benchmarks/negation-pairs/loader.ts';
 import { DEFAULT_DATASET_PATH as IDF_VETO_DATASET_PATH, IdfVetoDatasetValidationError, loadIdfVetoDataset } from '../benchmarks/idf-veto-dedup/loader.ts';
 import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
+import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValidationError, loadFixedCardDataset } from '../benchmarks/fixed-card-synthesize/loader.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -327,10 +328,24 @@ export function checkSessionStartMemory(path = SESSION_START_DATASET_PATH): Chec
   }
 }
 
+// ─── 11. fixed-card-synthesize ──────────────────────────────────────
+
+export function checkFixedCardSynthesize(path = FIXED_CARD_DATASET_PATH): CheckResult {
+  try {
+    loadFixedCardDataset(path, { verifyCommittedHash: true });
+    return { check: 'fixed-card-synthesize', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof FixedCardDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'fixed-card-synthesize', failures, warnings: [] };
+  }
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────
 
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize()];
 }
 
 if (import.meta.main) {
