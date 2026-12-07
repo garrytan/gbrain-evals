@@ -255,10 +255,12 @@ git clone https://github.com/garrytan/gbrain.git ../gbrain-src
 git -C ../gbrain-src worktree add ../gbrain-A b1fdcb843a5c58a63eda7416dc4965d1926c5232
 git -C ../gbrain-src worktree add ../gbrain-B fc1121cae5801f5bdc1eb8241432cf77b7ba5626
 (cd ../gbrain-A && bun install) && (cd ../gbrain-B && bun install)
-# Load the verified prebuilt ext-graph-db image (pinned commit fe496d475be34b5f5ce60377108b039fd6d485d3, copyleft,
-# run unmodified over HTTP, no vendor code copied) and verify its digest matches sha256:574c68f9... before stack.sh
-docker load -i /path/to/ext-graph-db-prebuilt.tar
-docker image inspect "${HYDRA_IMAGE:?set to the loaded image tag}" --format '{{.Id}}'
+# ext-graph-db image (pinned commit fe496d475be34b5f5ce60377108b039fd6d485d3, copyleft, run unmodified over HTTP,
+# no vendor code copied): not redistributed here; load or build the unmodified image under the default local tag
+# configured in eval/runner/graph-backend/stack.sh (which run-tier.sh records in identities.json) and verify its
+# digest matches sha256:574c68f9... before starting Postgres:
+IMG=$(sed -n 's/^HYDRA_IMAGE=${HYDRA_IMAGE:-\([^}]*\)}$/\1/p' eval/runner/graph-backend/stack.sh)
+docker image inspect "$IMG" --format '{{.Id}}'
 # one tier, resumable by stage and by call
 eval/runner/graph-backend/stack.sh pg-up
 GB_A=$PWD/../gbrain-A GB_B=$PWD/../gbrain-B eval/runner/graph-backend/run-tier.sh personal
