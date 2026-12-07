@@ -61,7 +61,9 @@ python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:870
 Compose puts the shim on an internal network. Its only exits are `proxy`, a TCP relay to the metering proxy
 (`PROXY_UPSTREAM`, default `host.docker.internal:8787`; calls go to `${PROXY_URL}/${PROXY_SLOT:-ext-markdown-kb}/openai/v1`), and `ingress`, which publishes the shim's port on
 `127.0.0.1:${SHIM_HOST_PORT:-8701}`. The container holds a dummy `OPENAI_API_KEY`. `SHIM_CONFIG=common` switches to
-the common embedder; the recipe never calls a provider.
+the common embedder; the recipe never calls a provider. If an earlier checkout left a stack running on port 8701 under
+a prior Compose project name, run `docker compose down` on that stack before starting `shootout-ext-markdown-kb`;
+`eval/systems/bootstrap.sh restore` carries saved volumes across project names by logical volume key (`data`).
 
 `protocol_check.py` is a stdlib script that drives any running shim through health, the capability record, reset,
 two dated sessions, finish, dated probes, a namespace-isolation canary with a witness, delete and error shapes. Pass
@@ -84,13 +86,14 @@ a 1.5-second first query that loads the embedder.
 
 ## Metered smoke, 2026-10-05
 
-The recipe makes no provider calls, so only the common configuration ran through the metering proxy (branch
-`capy/shootout-harness`, lease mode, $0.50 lease, run `smoke-ext-markdown-kb-common`), driven by `protocol_check.py`:
-two dated sessions plus a canary session in a second namespace, then six retrievals.
+The recipe makes no provider calls, so only the common configuration ran through the metering proxy during the
+2026-10-05 common-config metered smoke (branch `capy/shootout-harness`, lease mode, $0.50 lease; no ledger committed
+in this repo), driven by `protocol_check.py`: two dated sessions plus a canary session in a second namespace, then six
+retrievals.
 
-| Run | Checks | Requests | Input tokens | Dollars | Finish | Query |
+| Config (display label) | Checks | Requests | Input tokens | Dollars | Finish | Query |
 |---|---|---|---|---|---|---|
-| `smoke-ext-markdown-kb-common` | 24/26 | 12 embeddings, `text-embedding-3-large` at 1,536 | 342 | $0.00004 | 18.3 to 18.7 s | 270 to 510 ms (3.9 s first query) |
+| `ext-markdown-kb` common (2026-10-05 smoke) | 24/26 | 12 embeddings, `text-embedding-3-large` at 1,536 | 342 | $0.00004 | 18.3 to 18.7 s | 270 to 510 ms (3.9 s first query) |
 
 No refusals and no tripwires. A follow-up probe of the failure added 3 requests (lease total $0.00006).
 

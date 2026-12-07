@@ -62,6 +62,7 @@ import { checkStack, checkWorldFor, chooseSetting, configLabel, resolveConfig, s
 import { DEV_SEED, HELD_OUT_SEED, SMOKE_PER_FAMILY, buildWorld, heldOutLabels, ingestOrder, loadWorld, manifestOf, opaque, readUsage, writeH2hWorld, type H2hWorld } from './world.ts';
 
 export const CLASSIC = ['splink', 'dedupe', 'zingg'] as const;
+export const CLASSIC_ALIASES: Readonly<Record<string, typeof CLASSIC[number]>> = { 'ext-er-spark': CLASSIC[2] };
 export const SYSTEMS = ['gbrain', ...CLASSIC, ...MEMORY_KINDS, 'llm-matcher'] as const;
 export const EXIT = { ok: 0, refusal: 2, error: 3, paused: 4, failed: 5 } as const;
 const ADAPTERS = resolve(import.meta.dir, '../../adapters/er-h2h');
@@ -539,8 +540,9 @@ export async function cli(argv: string[], log: (s: string) => void = s => consol
         return EXIT.ok;
       }
       case 'run': {
-        const system = a.need('--system');
-        if (!(SYSTEMS as readonly string[]).includes(system)) throw new Error(`entity-h2h: --system must be one of ${SYSTEMS.join(', ')}`);
+        const rawSystem = a.need('--system');
+        const system: string = CLASSIC_ALIASES[rawSystem] ?? rawSystem;
+        if (!(SYSTEMS as readonly string[]).includes(system)) throw new Error(`entity-h2h: --system must be one of ${SYSTEMS.join(', ')} (or alias ext-er-spark)`);
         if (system === 'gbrain') return runGbrain(a, log);
         if ((CLASSIC as readonly string[]).includes(system)) return runClassic(system as typeof CLASSIC[number], a, log);
         if (system === 'llm-matcher') return await matcherCell('run', a, log, fetchImpl);

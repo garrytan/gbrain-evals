@@ -89,7 +89,7 @@ hashes below. The [changelog](#2026-11-23-security-fixes-in-six-bundle-locks) li
     "image": null,
     "lock_file": "docs/comparison-systems/ext-markdown-kb/uv.lock",
     "lock_sha256": "90b883f1f3dbd094efb7c46fe647f8558ee2a94097ba513eba4ccfdcf97004ae",
-    "capability_sha256": "e71b2c17a5a3f5befa1f0b0ea193ddd898f8008dda7eca40056dc48d4fbd6390",
+    "capability_sha256": "ee6f886b0c7bd600cecc2f24ec519aada1f12c6ffd155ce4c163b23a19f821fd",
     "vendor_benchmark_code": "ext-markdown-kb@c0bd87c, benchmarks/ (copyleft, run unmodified, no vendor code copied)"
   },
   {
@@ -379,8 +379,10 @@ The scoreboard pin table, open-source comparison table, and `docs/comparison-sys
 refer to the Markdown notes comparator only by its coded aliases (`ext-markdown-kb` / `markdown-notes`) with its
 pinned release (`0.23.2`, tag `v0.23.2`, commit `c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048`) and status
 ("copyleft, run unmodified, no vendor code copied"). The `uv.lock` pin (`90b883f1`) is unchanged; the bundle
-`capability.json` hash moves from `4e95f8ef` to `e71b2c17`. Earlier published Q1 and shootout rows keep the
-hashes their runs recorded.
+`capability.json` hash moves from `4e95f8ef` to `ee6f886b`. Because `Dockerfile`, `docker-compose.yml`, `pyproject.toml`,
+`shim.py`, and `capability.json` are hashed by `eval/runner/q1/reuse-check.ts` (`BUNDLE_FILES`), `ext-markdown-kb` rows
+measured before this commit are no longer reusable under `q1/reuse-check` and a future Q1 wave would re-measure them.
+Earlier published Q1 and shootout rows keep the hashes their runs recorded.
 
 ### 2026-11-23: Security fixes in six bundle locks
 

@@ -63,6 +63,6 @@ The labels file the runner writes for the held-out world, covering people and co
 
 ## Changelog
 
-- 2026-12-07: Use coded alias `ext-er-spark` (0.7.0, Spark 3.5.5; copyleft, run unmodified as a separate process, no vendor code copied) in adapter documentation.
+- 2026-12-07: Use coded alias `ext-er-spark` (0.7.0, Spark 3.5.5; copyleft, run unmodified as a separate process, no vendor code copied) in adapter documentation and config `doc` metadata (committed dev run logs under `docs/benchmarks/2026-11-18-entity-dedupe-h2h/dev/` stay frozen while new reruns record the updated `doc` string).
 - 2026-11-18: Arms take `--entity people|companies`, `--out-file`, `--label-budget` (dedupe, `ext-er-spark`) and `--seed` (dedupe only), and `bun eval/runner/entity-h2h/run.ts` drives them in place of er-h2h-score.ts. world.py keys company pages `<source>:companies/<slug>`, builds a normalised `domains` list and reads the new labels file. Each config gains a `companies` section. dedupe's labeller seed now repeats a run exactly.
 - 2026-11-17: First version: Splink, dedupe and `ext-er-spark` on person pages, scored by er-h2h-score.ts.

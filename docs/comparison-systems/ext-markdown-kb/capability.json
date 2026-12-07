@@ -1,7 +1,7 @@
 {
   "system": "ext-markdown-kb",
   "versions": {
-    "package": "ext-markdown-kb 0.23.2 (tag v0.23.2, commit c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048; copyleft, run unmodified, no vendor code copied)",
+    "package": "ext-markdown-kb==0.23.2 (tag v0.23.2, commit c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048; copyleft, run unmodified, no vendor code copied)",
     "lock_sha256": null,
     "image": null,
     "vendor_benchmark_code": "ext-markdown-kb@c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048 (tag v0.23.2), converters/locomo_to_corpus.py, providers/bm_local.py, scoring/qa.py (copyleft, run unmodified, no vendor code copied)",
@@ -28,11 +28,11 @@
       "unsettable": [
         "extraction"
       ],
-      "notes": "Basic Memory has no extraction model. The embedder runs through the LiteLLM provider because the built-in openai provider never sends `dimensions` (openai_provider.py embed_documents), so text-embedding-3-large would return 3,072 dimensions; the LiteLLM provider forwards `dimensions` for text-embedding-3 models. Calls go to OPENAI_BASE_URL via semantic_embedding_api_base. Basic Memory keeps its default semantic_min_similarity of 0.55 in this config. text-embedding-3-large scores lower in absolute terms than bge-small: in the 2026-10-05 metered smoke the relevant note scored 0.466 for 'What did Caroline sign up for in May 2023?', so vector search dropped it and the query returned nothing (full-text search did not match either)."
+      "notes": "ext-markdown-kb has no extraction model. The embedder runs through the LiteLLM provider because the built-in openai provider never sends `dimensions` (openai_provider.py embed_documents), so text-embedding-3-large would return 3,072 dimensions; the LiteLLM provider forwards `dimensions` for text-embedding-3 models. Calls go to OPENAI_BASE_URL via semantic_embedding_api_base. ext-markdown-kb keeps its default semantic_min_similarity of 0.55 in this config. text-embedding-3-large scores lower in absolute terms than bge-small: in the 2026-10-05 metered smoke the relevant note scored 0.466 for 'What did Caroline sign up for in May 2023?', so vector search dropped it and the query returned nothing (full-text search did not match either)."
     }
   },
   "time": "in-text",
-  "time_notes": "The session date is rendered into the note title, a `session_date` frontmatter field and the heading, exactly where the vendor converter puts it. Basic Memory's own created/updated timestamps are file and index times, not event times. search_notes takes no reference date, so query_time is ignored.",
+  "time_notes": "The session date is rendered into the note title, a `session_date` frontmatter field and the heading, exactly where the vendor converter puts it. ext-markdown-kb's own created/updated timestamps are file and index times, not event times. search_notes takes no reference date, so query_time is ignored.",
   "provenance": {
     "status": "exact",
     "mechanism": "one note per session named <source_id>.md; each search_notes row maps back through its file_path. Rows are whole-note entities (entity_types default), so every item cites exactly one session."
@@ -40,7 +40,7 @@
   "delete": "native",
   "delete_notes": "delete_note MCP tool on the session's note removes the file and its index rows. Nothing is derived across notes, so no residue is expected.",
   "readiness": "synchronous: /finish runs `bm reindex --search --embeddings -p <ns>` (the vendor benchmark's command), which returns after full-text indexing and embedding. Completeness is `known` when its summary reports 0 embedding errors and `bm status --json` counts as many files as were written, else `degraded`. The vendor's `bm status --json` readiness poll has no readiness field to read at 0.23.2 (its helper returns None and proceeds).",
-  "namespace": "project: one Basic Memory project per namespace, named <ns>, rooted at /data/notes/<ns>",
+  "namespace": "project: one ext-markdown-kb project per namespace, named <ns>, rooted at /data/notes/<ns>",
   "parallel_namespaces": false,
   "retrieval_policies": {
     "vendor-default": {
