@@ -79,7 +79,7 @@ function scriptedSol(refuseAt = Infinity): ChatLike & { models: string[] } {
     async chat(model, prompt): Promise<ChatResult> {
       if (models.length + 1 >= refuseAt) throw new Error('budget: the lease has no room for this request');
       models.push(model);
-      return { text: prompt.includes('SOL-YES') ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META };
+      return { text: prompt.includes('SOL-YES') ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') };
     },
   };
 }
@@ -202,12 +202,12 @@ describe('the second-judge sensitivity', () => {
     let inFlight = 0, peak = 0;
     const seen: string[] = [];
     const slow: ChatLike = {
-      async chat(_model, prompt): Promise<ChatResult> {
+      async chat(model, prompt): Promise<ChatResult> {
         inFlight++; peak = Math.max(peak, inFlight);
         seen.push(/ANSWER-[^\s"]+/.exec(prompt)?.[0] ?? '');
         await new Promise(res => setTimeout(res, 5));
         inFlight--;
-        return { text: prompt.includes('SOL-YES') ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META };
+        return { text: prompt.includes('SOL-YES') ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') };
       },
     };
     const res = await runSecondJudge(prepareSecondJudge(def, arm, { roots, out: join(tmp, 'concurrent') }, { corpus }), { concurrency: 4 }, { judge: slow });

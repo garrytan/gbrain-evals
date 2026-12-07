@@ -89,7 +89,7 @@ function scripted(failWith: (n: number) => Error | null = () => null): ChatLike 
     calls.push(model);
     const e = failWith(calls.length);
     if (e) throw e;
-    return { text: JSON.stringify({ score: prompt.includes('FRONTIER-PASS') ? 1 : 0 }), input_tokens: 10, output_tokens: 2, cached: false, ...NO_META };
+    return { text: JSON.stringify({ score: prompt.includes('FRONTIER-PASS') ? 1 : 0 }), input_tokens: 10, output_tokens: 2, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') };
   } };
 }
 const budgetRefusal = () => Object.assign(new Error('openai 402: {"kind":"budget","type":"budget","message":"metering proxy: refused before forwarding: the lease has no room"}'), { status: 402 });
@@ -295,7 +295,7 @@ describe('judging, resume and stops', () => {
     const all = frontierTasks(loadSources(roots, out), ['A', 'B', 'C', 'D'], null);
     const target = all.tasks[0];
     let garbledCalls = 0;
-    const garbled: ChatLike = { async chat(): Promise<ChatResult> { garbledCalls++; return { text: 'no verdict here', input_tokens: 10, output_tokens: 2, cached: false, ...NO_META }; } };
+    const garbled: ChatLike = { async chat(model): Promise<ChatResult> { garbledCalls++; return { text: 'no verdict here', input_tokens: 10, output_tokens: 2, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
     const failed = await judgeTasks([target], question, log(out), { client: garbled });
     expect([failed.judged, failed.remaining, failed.request_errors, garbledCalls]).toEqual([1, 0, 0, 3]);
     const rest = scripted();

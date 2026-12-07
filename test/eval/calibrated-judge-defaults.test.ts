@@ -192,9 +192,9 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
         seenBodies.push(await req.json() as Record<string, unknown>);
         if (truncateNext) {
           truncateNext = false;
-          return Response.json({ choices: [{ message: { content: '' }, finish_reason: 'length' }], usage: { prompt_tokens: 12, completion_tokens: 2048 } });
+          return Response.json({ model: seenBodies.at(-1)!.model, choices: [{ message: { content: '' }, finish_reason: 'length' }], usage: { prompt_tokens: 12, completion_tokens: 2048 } });
         }
-        return Response.json({ choices: [{ message: { content: 'yes' }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 2 } });
+        return Response.json({ model: seenBodies.at(-1)!.model, choices: [{ message: { content: 'yes' }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 2 } });
       },
     });
     const prevKey = process.env.GEMINI_API_KEY;
@@ -405,7 +405,7 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
         }
         const prompt = String((body.messages as Array<{ content: string }>)[0]?.content ?? '');
         const text = prompt.includes('I will give you several history chats') ? 'blue' : 'yes';
-        return Response.json({ choices: [{ message: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+        return Response.json({ model: body.model, choices: [{ message: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
       },
     });
 

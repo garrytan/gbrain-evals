@@ -157,6 +157,7 @@ function row(overrides: Partial<QuestionResult> = {}): QuestionResult {
     judge_preference: 'think',
     position_consistent: true,
     judge_orders: [],
+    judge_served_models: [],
     ...overrides,
   };
 }

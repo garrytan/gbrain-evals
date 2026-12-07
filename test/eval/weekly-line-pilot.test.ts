@@ -393,7 +393,7 @@ describe('the judge check', () => {
     const file = join(scratch('labels'), 'labels.ndjson');
     let calls = 0;
     const attempts: number[] = [];
-    const client = { chat: async (_m: string, _p: string, o: { attempt?: number }) => { calls++; attempts.push(o.attempt ?? 0); return { text: 'not a verdict', usage: { input: 1, output: 1, cache_read: 0, cache_write: 0 }, cached: false, latency_ms: 1 } as any; } };
+    const client = { chat: async (m: string, _p: string, o: { attempt?: number }) => { calls++; attempts.push(o.attempt ?? 0); return { response_model: m.replace(/^[a-z]+:/, ''), text: 'not a verdict', usage: { input: 1, output: 1, cache_read: 0, cache_write: 0 }, cached: false, latency_ms: 1 } as any; } };
     const meter = metering(null, { meter: () => {} }, {});
     const byId = new Map(pool.map(a => [a.answer_id, a]));
     expect(await labelWithGemini(sample, byId, questions, client, meter, labelInstrument(), file)).toBeNull();
