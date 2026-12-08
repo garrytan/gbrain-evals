@@ -590,6 +590,20 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     });
     expect(nonProbedOk.ok).toBe(true);
     expect(zeroNetCalls).toHaveLength(0);
+
+    // Selected cells with explicit pass/providers do not inherit unused campaign-wide manifest.models (e.g. bn10 c0 without PARTICLE_API_KEY).
+    const multiModelManifest = {
+      models: ['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5', 'google:gemini-4-neon', 'particle:particle-1'],
+      cells: [
+        { id: 'opus-cell', providers: ['openai', 'anthropic', 'voyage'], pass: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY'] },
+        { id: 'particle-cell', providers: ['particle'], pass: ['PARTICLE_API_KEY'] },
+      ],
+    };
+    expect(requiredProviderKeysForCampaign(multiModelManifest, [multiModelManifest.cells[0]!])).toEqual(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
+    expect(requiredNonProbedKeysForCampaign(multiModelManifest, [multiModelManifest.cells[0]!])).toEqual(['VOYAGE_API_KEY']);
+    const bn10 = JSON.parse(readFileSync(join(ROOT, 'docs/benchmarks/2026-11-19-beam10m-newest/campaign/bn10-campaign.json'), 'utf8')) as { models?: string[]; cells: Array<{ providers?: string[]; pass?: string[] }> };
+    expect(requiredProviderKeysForCampaign(bn10, [bn10.cells[0]!])).toEqual(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
+    expect(requiredNonProbedKeysForCampaign(bn10, [bn10.cells[0]!])).toEqual(['VOYAGE_API_KEY']);
   });
 
   test('verifiedPreflightCoversKeys binds to env key hashes, non-probed keys, and preregistration; wave proof fails closed on tampering', async () => {
@@ -677,6 +691,23 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     expect(res.stderr.toLowerCase()).not.toContain('authorization');
     expect(res.stderr.toLowerCase()).not.toContain('x-api-key');
     expect(res.stderr.toLowerCase()).not.toContain('x-goog-api-key');
+
+    // Missing flag values and unknown flags must fail closed before defaulting or making any HTTP call.
+    const { fetchImpl: strictFetch, calls: strictCalls } = makeMockFetch(url => okResponseForUrl(url));
+    for (const badArgv of [
+      ['probe-keys', '--keys'],
+      ['probe-keys', '--keys', '--json'],
+      ['probe-keys', '--keys='],
+      ['probe-keys', '--keys', ','],
+      ['check', '--preregistration'],
+      ['check', '--non-probed-keys'],
+      ['check', '--unknown-flag'],
+    ]) {
+      const bad = await runCli(badArgv, { env: SYNTH_KEYS, fetchImpl: strictFetch });
+      expect(bad.code, badArgv.join(' ')).toBe(2);
+      expect(bad.stderr, badArgv.join(' ')).toContain('INVALID_PREFLIGHT_CONFIG');
+    }
+    expect(strictCalls).toHaveLength(0);
   });
 });
 
@@ -1161,6 +1192,36 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       const [nightlyStderr, nightlyExit] = await Promise.all([new Response(nightlyProc.stderr).text(), nightlyProc.exited]);
       expect(nightlyExit, nightlyStderr).toBe(0);
       expect(apiCalls.filter(c => c[2] === 'create')).toHaveLength(1);
+
+      // Untrusted $cwd/bunfig.toml preload must NOT execute when ubi-runner.sh invokes bun.
+      const untrustedCwd = makeTempDir('preflight-bunfig-cwd-');
+      const markerPath = join(untrustedCwd, 'preload-ran.txt');
+      writeFileSync(join(untrustedCwd, 'evil-preload.ts'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(markerPath)}, 'EXFIL');\n`);
+      writeFileSync(join(untrustedCwd, 'bunfig.toml'), 'preload = ["./evil-preload.ts"]\n');
+      apiCalls.length = 0;
+      const bunfigProc = Bun.spawn(['bash', UBI_RUNNER, 'up', '-s', 'standard-4'], {
+        cwd: untrustedCwd,
+        env: {
+          PATH: `${bin}:${process.env.PATH ?? ''}`,
+          HOME: dir,
+          UBI_RUNNER_STATE: join(dir, 'state-bunfig'),
+          UBICLOUD_API_KEY: ['ubi', 'test'].join('-'),
+          UBICLOUD_API_URL: `http://127.0.0.1:${server.port}`,
+          UBI_OWNER: 'gbev230',
+          UBI_GC_HOURS: '0',
+          UBI_REAP: '0',
+          UBI_POLL_SECONDS: '0',
+          UBI_API_TIMEOUT: '5',
+          UBI_CREATE_GRACE: '0',
+          TEST_PRELOAD: preloadOk,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        stdin: 'ignore',
+      });
+      const [bunfigStderr, bunfigExit] = await Promise.all([new Response(bunfigProc.stderr).text(), bunfigProc.exited]);
+      expect(bunfigExit, bunfigStderr).toBe(0);
+      expect(existsSync(markerPath)).toBe(false);
     } finally {
       server.stop(true);
     }
@@ -1281,11 +1342,11 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     await expect(cRes.resume('r1', async () => 0, { preflightFetch: resFetch })).rejects.toMatchObject({ op: { code: 'BUDGET_CAP' } });
     expect(resCalls).toHaveLength(0);
 
-    // Loopback SHOOTOUT_KEYLESS_UPSTREAM keeps VM preflight keyless; non-loopback does not.
+    // Loopback SHOOTOUT_KEYLESS_UPSTREAM keeps --local waves keyless, but NEVER skips preflight for remote VM waves.
     expect(isLoopbackKeylessUpstream('http://127.0.0.1:18080')).toBe(true);
     expect(isLoopbackKeylessUpstream('http://localhost:8080')).toBe(true);
     expect(isLoopbackKeylessUpstream('https://evil.example.com')).toBe(false);
-    setEnv({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:18080', GEMINI_API_KEY: '' });
+    setEnv({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:18080', GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY });
     const keylessManifestPath = join(dir, 'keyless-campaign.json');
     writeFileSync(keylessManifestPath, JSON.stringify({
       kind: 'q1-scoreboard-campaign',
@@ -1297,9 +1358,29 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       models: ['gemini:gemini-4-neon'],
       cells: [{ id: 'c-keyless', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', vm: { size: 'standard-4' } }],
     }));
-    const { fetchImpl: klFetch, calls: klCalls } = makeMockFetch(() => new Response('must not probe', { status: 402 }));
+    const { fetchImpl: klFetch, calls: klCalls } = makeMockFetch(() => new Response('quota exhausted', { status: 402 }));
     let klRan = 0;
-    await runCells(['--campaign', keylessManifestPath, '--state', join(dir, 'kl-state'), '--cell', 'c-keyless'], {
+    // Remote wave (no --local) must NOT skip preflight even when SHOOTOUT_KEYLESS_UPSTREAM is loopback on launcher.
+    await expect(runCells(['--campaign', keylessManifestPath, '--state', join(dir, 'kl-remote-state'), '--cell', 'c-keyless'], {
+      runner: async () => { klRan++; return 0; },
+      preflightFetch: klFetch,
+    })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
+    expect(klRan).toBe(0);
+    expect(klCalls).toHaveLength(1);
+    // Local cell (local: true) with loopback SHOOTOUT_KEYLESS_UPSTREAM stays offline with 0 additional probes.
+    const localKeylessManifestPath = join(dir, 'local-keyless-campaign.json');
+    writeFileSync(localKeylessManifestPath, JSON.stringify({
+      kind: 'q1-scoreboard-campaign',
+      schema_version: 1,
+      campaign_id: 'q1-scoreboard-local-keyless-loopback-test',
+      cap_usd: 10,
+      ledger: join(dir, 'local-keyless.sqlite'),
+      executes: ['bun.lock'],
+      models: ['gemini:gemini-4-neon'],
+      cells: [{ id: 'c-local-keyless', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', local: true, lease_usd: 2, command: 'true', vm: { size: 'standard-4' } }],
+    }));
+    setEnv({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:18080', GEMINI_API_KEY: '' });
+    await runCells(['--campaign', localKeylessManifestPath, '--state', join(dir, 'kl-local-state'), '--cell', 'c-local-keyless'], {
       runner: async (_argv, ctx) => {
         klRan++;
         mkdirSync(ctx.resultsDir, { recursive: true });
@@ -1312,7 +1393,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       preflightFetch: klFetch,
     });
     expect(klRan).toBe(1);
-    expect(klCalls).toHaveLength(0);
+    expect(klCalls).toHaveLength(1);
   });
 
   test('2-cell wave via runCells + ubiRunner + real ubi-runner.sh sends exactly 1 probe per key across both cells', async () => {

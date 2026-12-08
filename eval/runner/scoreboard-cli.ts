@@ -391,7 +391,7 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
   // Enforce block/campaign/window budget caps read-only before sending any live preflight request.
   c.checkCapHeadroom(cells[0].id);
   const fp = await import('./fleet-preflight.ts');
-  const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const keylessLoopback = (local || cells.every(x => !!x.local)) && fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
   const q1Manifest = isQ1(c.manifest);
   const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, cells, { fallbackOpenAI: q1Manifest });
   const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, cells);

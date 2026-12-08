@@ -1381,6 +1381,10 @@ const NON_PROBED_PROVIDER_TO_KEY: Readonly<Record<string, NonProbedProviderKeyEn
 };
 
 /** Extract non-probed declared keys (VOYAGE_API_KEY, PARTICLE_API_KEY) for env-presence checking (zero API calls). */
+function cellDeclaresProviders(c: { providers?: readonly string[]; pass?: readonly string[] }): boolean {
+  return (c.pass?.length ?? 0) > 0 || (c.providers?.length ?? 0) > 0;
+}
+
 export function requiredNonProbedKeysForCampaign(
   manifest: CampaignPreflightLike | null | undefined,
   cells?: ReadonlyArray<{ providers?: readonly string[]; pass?: readonly string[]; gemini_key_env?: string }>,
@@ -1397,10 +1401,14 @@ export function requiredNonProbedKeysForCampaign(
     const mapped = NON_PROBED_PROVIDER_TO_KEY[prefix];
     if (mapped) keys.add(mapped);
   };
-  for (const m of manifest?.models ?? []) {
-    if (m.includes(':')) addKey(m);
+  const targetCells = cells ?? manifest?.cells ?? [];
+  const needsManifestFallback = targetCells.length === 0 || targetCells.some(c => !cellDeclaresProviders(c));
+  if (needsManifestFallback) {
+    for (const m of manifest?.models ?? []) {
+      if (m.includes(':')) addKey(m);
+    }
   }
-  for (const c of cells ?? manifest?.cells ?? []) {
+  for (const c of targetCells) {
     for (const p of c.pass ?? []) addKey(p);
     for (const p of c.providers ?? []) addKey(p);
   }
@@ -1436,10 +1444,13 @@ export function requiredProviderKeysForCampaign(
     }
   }
   const allCellsOverrideGemini = targetCells.length > 0 && overrideGeminiEnvs.size > 0 && !hasUnoverriddenCell;
+  const needsManifestFallback = targetCells.length === 0 || targetCells.some(c => !cellDeclaresProviders(c));
 
-  for (const m of manifest?.models ?? []) {
-    if (m.includes(':')) addKey(m);
-    else addKey('openai');
+  if (needsManifestFallback) {
+    for (const m of manifest?.models ?? []) {
+      if (m.includes(':')) addKey(m);
+      else addKey('openai');
+    }
   }
 
   let explicitDefaultGeminiInCells = false;
@@ -1491,14 +1502,62 @@ export function campaignPreregistrationCheck(
 
 // ─── CLI ─────────────────────────────────────────────────────────────
 
+const CLI_VALUE_FLAGS = new Set([
+  '--keys',
+  '--non-probed-keys',
+  '--plant',
+  '--preregistration',
+  '--judge',
+  '--entry-id',
+  '--proof',
+]);
+const CLI_BOOL_FLAGS = new Set(['--json', '--allow-empty-keys']);
+
+function validateCliFlags(argv: readonly string[]): void {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (CLI_BOOL_FLAGS.has(arg)) continue;
+    const eq = arg.indexOf('=');
+    if (eq > 0) {
+      const name = arg.slice(0, eq);
+      const value = arg.slice(eq + 1);
+      if (!CLI_VALUE_FLAGS.has(name)) {
+        throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `unknown CLI flag "${name}"`);
+      }
+      if (value.trim() === '') {
+        throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `flag ${name} requires a non-empty value`);
+      }
+      continue;
+    }
+    if (CLI_VALUE_FLAGS.has(arg)) {
+      const next = argv[i + 1];
+      if (next === undefined || next.trim() === '' || next.startsWith('--')) {
+        throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `flag ${arg} requires a value`);
+      }
+      i++;
+      continue;
+    }
+    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `unknown CLI argument "${arg}"`);
+  }
+}
+
 function parseFlagValues(argv: readonly string[], name: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === name && argv[i + 1] !== undefined) {
-      out.push(argv[++i]!);
+    if (arg === name) {
+      const next = argv[i + 1];
+      if (next === undefined || next.trim() === '' || next.startsWith('--')) {
+        throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `flag ${name} requires a value`);
+      }
+      out.push(next);
+      i++;
     } else if (arg.startsWith(`${name}=`)) {
-      out.push(arg.slice(name.length + 1));
+      const value = arg.slice(name.length + 1);
+      if (value.trim() === '') {
+        throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', `flag ${name} requires a non-empty value`);
+      }
+      out.push(value);
     }
   }
   return out;
@@ -1516,6 +1575,9 @@ function parseKeysFlag(argv: readonly string[]): PreflightKeyEnv[] | undefined {
     .flatMap(v => v.split(','))
     .map(s => s.trim())
     .filter(Boolean);
+  if (raw.length === 0) {
+    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--keys must name at least one provider key env');
+  }
   for (const k of raw) {
     if (!isKnownKeyEnv(k)) {
       throw new FleetPreflightError(
@@ -1534,6 +1596,9 @@ function parseNonProbedKeysFlag(argv: readonly string[]): NonProbedProviderKeyEn
     .flatMap(v => v.split(','))
     .map(s => s.trim())
     .filter(Boolean);
+  if (raw.length === 0) {
+    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--non-probed-keys must name at least one provider key env');
+  }
   for (const k of raw) {
     if (!(NON_PROBED_PROVIDER_KEY_ENVS as readonly string[]).includes(k)) {
       throw new FleetPreflightError(
@@ -1557,9 +1622,10 @@ export async function runCli(
     if (cmd !== 'selftest' && cmd !== 'probe-keys' && cmd !== 'check') {
       throw new FleetPreflightError(
         'INVALID_PREFLIGHT_CONFIG',
-        'usage: bun eval/runner/fleet-preflight.ts <selftest|probe-keys|check> [--keys K1,K2] [--allow-empty-keys] [--plant <fault>] [--preregistration <path>] [--judge <model>] [--entry-id <id>] [--json]',
+        'usage: bun eval/runner/fleet-preflight.ts <selftest|probe-keys|check> [--keys K1,K2] [--non-probed-keys K1,K2] [--allow-empty-keys] [--plant <fault>] [--preregistration <path>] [--judge <model>] [--entry-id <id>] [--proof <path>] [--json]',
       );
     }
+    validateCliFlags(rest);
 
     const plantedFaults = parseFlagValues(rest, '--plant') as PlantedFault[];
     const preregPath = parseSingleFlag(rest, '--preregistration');

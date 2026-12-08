@@ -1107,7 +1107,7 @@ export class Campaign {
     opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown },
   ): Promise<unknown> {
     const fp = await import('./fleet-preflight.ts');
-    const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+    const keylessLoopback = !!c.local && fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
     const requiredKeys = keylessLoopback
       ? []
       : fp.requiredProviderKeysForCampaign(this.manifest, [c], { fallbackOpenAI: this.q1 });
@@ -1607,7 +1607,7 @@ export function ubiRunner(
   const run: Runner = async (argv, ctx) => {
     const fp = await import('./fleet-preflight.ts');
     const isQ1Manifest = campaign?.manifest ? isQ1(campaign.manifest) : false;
-    const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+    const keylessLoopback = !!ctx.cell.local && fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
     const requiredKeys = keylessLoopback
       ? []
       : fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], { fallbackOpenAI: isQ1Manifest });

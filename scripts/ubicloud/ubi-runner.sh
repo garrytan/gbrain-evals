@@ -161,6 +161,10 @@ fleet_preflight() {
     done
     args+=(--keys "$joined")
     if [ -n "$PREFLIGHT_PROOF" ]; then
+      case "$PREFLIGHT_PROOF" in
+        /*) ;;
+        *) PREFLIGHT_PROOF="$PWD/$PREFLIGHT_PROOF" ;;
+      esac
       args+=(--proof "$PREFLIGHT_PROOF")
     fi
   else
@@ -173,7 +177,9 @@ fleet_preflight() {
     done
     args+=(--non-probed-keys "$np_joined")
   fi
-  bun --no-install "${args[@]}" >/dev/null || die "fleet preflight refused VM boot before any create"
+  local preflight_dir
+  preflight_dir=$(dirname "$PREFLIGHT_SCRIPT")
+  (cd "$preflight_dir" && bun --no-install --config=/dev/null "${args[@]}") >/dev/null || die "fleet preflight refused VM boot before any create"
   PREFLIGHT_DONE=1
 }
 
