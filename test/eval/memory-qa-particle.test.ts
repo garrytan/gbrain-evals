@@ -127,7 +127,7 @@ describe('Anthropic and OpenAI calls are unchanged', () => {
       expect(seen).toHaveLength(1);
       expect(seen[0].url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
       expect(seen[0].auth).toBe('Bearer test-gemini-key');
-      expect(seen[0].body).toMatchObject({ model: 'gemini-4-neon', max_completion_tokens: 16_000, reasoning_effort: 'high' });
+      expect(seen[0].body).toMatchObject({ model: 'gemini-4-neon', max_completion_tokens: 32_768, reasoning_effort: 'high' });
       expect('prompt_cache_key' in seen[0].body).toBe(false);
       expect('temperature' in seen[0].body).toBe(false);
       expect(out.text).toBe('In May 2023.');

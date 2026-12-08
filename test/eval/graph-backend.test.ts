@@ -20,7 +20,7 @@ describe('graph-backend fixture', () => {
   });
 });
 
-/** In-memory stand-in for HydraDB's batched one-hop read and per-depth query. */
+/** In-memory stand-in for ext-graph-db's batched one-hop read and per-depth query. */
 function fakeHydra(edges: Array<[number, number, string]>): HydraClient {
   const adj = new Map<string, Map<number, number[]>>();
   const add = (rel: string, a: number, b: number) => {
@@ -55,7 +55,7 @@ function fakeHydra(edges: Array<[number, number, string]>): HydraClient {
 const hydrate = async (ids: number[]) => new Map(ids.map(id => [id, { slug: `p/${String(id).padStart(7, '0')}`, source_id: 'src-alpha', title: 't', type: 'note' }]));
 const cycle: Array<[number, number, string]> = [[1, 2, 'works_with'], [2, 3, 'works_with'], [3, 1, 'works_with'], [3, 4, 'mentions']];
 
-describe('HydraDB adapter semantics (gbrain breadth-first rules)', () => {
+describe('ext-graph-db adapter semantics (gbrain breadth-first rules)', () => {
   for (const strategy of ['layer', 'perdepth'] as const) {
     test(`traverseGraph keeps each page once at its shortest depth (${strategy})`, async () => {
       const rows = await new HydraWalker(fakeHydra(cycle), hydrate, strategy).traverseGraph(1, 5);

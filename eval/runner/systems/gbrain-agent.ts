@@ -45,6 +45,7 @@ import type { AgentRun, Arm, ScriptedModel, ToolCallEvent, ToolSpec } from '../c
 import { gbrainSpecFrom, importGbrain, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
 import { renderSessionPage } from '../memory-qa/corpus.ts';
 import { hashEmbed } from '../memory-qa/run-systems.ts';
+import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
 import { FRONTIER_READERS } from './baselines.ts';
 import { AttemptReceipts, answerWithArm, FILE_AGENT_EFFORT, FILE_AGENT_MAX_TURNS, PROSE_ANSWER_TOOL, proxiedFetch, type AgentAnswer, type AnswerOptions, type AnsweringSystem, type BlmSubmission, type DeliveryEvent } from './file-agent.ts';
 import { slugOf } from './gbrain.ts';
@@ -70,7 +71,7 @@ export const AGENT_ARM_PARITY = {
   max_turns: FILE_AGENT_MAX_TURNS,
   effort: FILE_AGENT_EFFORT,
   max_tool_chars: null,
-  output_tokens: { anthropic: 8192, openai: 16_000, gemini: 16_000, particle: 16_000 },
+  output_tokens: { anthropic: 8192, openai: 16_000, gemini: COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor, particle: COMPAT_PROVIDERS.particle.models['particle-1'].output_floor },
   submit_tool: PROSE_ANSWER_TOOL.name,
   user_turn: 'Current Date: <query time>\nQuestion: <question>',
   readers: [...FRONTIER_READERS, 'particle:particle-1'],

@@ -46,7 +46,7 @@ import { OPUS, PARTICLE } from '../../eval/runner/q1/cells/bg1.ts';
 import { BG1C_SOL } from '../../eval/runner/q1/cells/bg1c.ts';
 import { BG1C_CAMPAIGN } from '../../eval/runner/memory-qa/bg1-names.ts';
 import {
-  BG1C2_ALL_READERS, BG1C2_GBRAIN_BUILD, BG1C2_PREREGISTRATION, BG1C2_READERS, BG1C2_REREAD_READERS,
+  BG1C2_ALL_READERS, BG1C2_GBRAIN_BUILD, BG1C2_GBRAIN_LAUNCH, BG1C2_PREREGISTRATION, BG1C2_READERS, BG1C2_REREAD_READERS,
   bg1c2ManifestText, bg1c2RereadPlans, buildBG1C2Manifest,
 } from '../../eval/runner/q1/cells/bg1c2.ts';
 import {
@@ -63,6 +63,7 @@ const VALIDATE = join(REPO, 'eval/custody/bg1/validate.ts');
 const FILL = join(REPO, 'eval/custody/bg1/fill-manifest.ts');
 const SUPPLY = join(REPO, 'eval/custody/bg1/supply.ts');
 const sha = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
+const lastSunday = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() || 7))).toISOString().slice(0, 10); };
 
 const roots: string[] = [];
 const scratch = (name: string) => { const d = mkdtempSync(join(tmpdir(), `bg1c2-test-${name}-`)); roots.push(d); return d; };
@@ -100,8 +101,13 @@ describe('BG1-C2 preregistration and registry', () => {
     expect(checkModels(entry!)).toEqual([]);
     expect(entry!.preregistration).toBe(BG1C2_PREREGISTRATION);
     expect(entry!.paid_tier).toBe('over-500');
+    expect(BG1C2_GBRAIN_BUILD).toEqual({ release: 'v0.60.809.0', commit: '2006bf8fa90e10c44f173e8a0519f7d5f7966708' });
+    expect(BG1C2_GBRAIN_LAUNCH.env.GBRAIN_SHA).toBe(BG1C2_GBRAIN_BUILD.commit);
+    const preregText = readFileSync(join(REPO, BG1C2_PREREGISTRATION), 'utf8');
+    expect(preregText).toContain(BG1C2_GBRAIN_BUILD.release);
+    expect(preregText).toContain(BG1C2_GBRAIN_BUILD.commit);
     const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as { dependencies?: { gbrain?: string } };
-    expect(pkg.dependencies?.gbrain).toContain(BG1C2_GBRAIN_BUILD.commit);
+    expect(pkg.dependencies?.gbrain).toMatch(/^github:garrytan\/gbrain#[0-9a-f]{40}$/);
     const chosenModels = ((entry!.models ?? []) as Array<{ model: string; role?: string }>).filter(m => m.role !== 'system-internal').map(m => m.model);
     for (const m of chosenModels) expect(m).not.toMatch(/gpt-4o|gpt-5\.4-mini/);
     for (const req of ['anthropic:claude-opus-5-5', 'particle:particle-1', 'openai:gpt-6.2-sol', 'gemini:gemini-4-neon', 'openai:gpt-6.2-astra', 'gemini:gemini-4-carbon', 'xai:grok-4.7']) {
@@ -109,16 +115,91 @@ describe('BG1-C2 preregistration and registry', () => {
     }
   });
 
-  test('public preregistration doc, registry fragment, and changelog fragment contain zero dollar totals or caps (R79)', () => {
-    for (const rel of [
-      BG1C2_PREREGISTRATION,
-      'docs/benchmarks/preregistrations.d/bg1-c2-v060809.json',
-      'changelog.d/bg1-c2-v060809-preregistration.md',
-    ]) {
-      const text = readFileSync(join(REPO, rel), 'utf8');
-      expect(text).not.toMatch(/\$\s*\d/);
-      expect(text).not.toMatch(/\b\d[\d,]*(?:\.\d+)?\s*(?:USD|dollars)\b/i);
+  const BG1C2_REGISTRY = 'docs/benchmarks/preregistrations.d/bg1-c2-v060809.json';
+  const BG1C2_CHANGELOG_FRAGMENT = 'changelog.d/bg1-c2-v060809-preregistration.md';
+
+  function readBg1c2ChangelogText(repoRoot: string): string {
+    const fragmentPath = join(repoRoot, BG1C2_CHANGELOG_FRAGMENT);
+    if (existsSync(fragmentPath)) return readFileSync(fragmentPath, 'utf8');
+    const changelogPath = join(repoRoot, 'CHANGELOG.md');
+    if (existsSync(changelogPath)) {
+      const sections = readFileSync(changelogPath, 'utf8').split(/^(?=#{2,3}\s)/m);
+      const folded =
+        sections.find(s => /^###\s+Preregister BG1-C2\b/.test(s) && s.includes(BG1C2_PREREGISTRATION))
+        ?? sections.findLast(s => s.includes(BG1C2_PREREGISTRATION) && s.includes(BG1C2_REGISTRY));
+      if (folded) return folded;
     }
+    throw new Error(`BG1-C2 changelog entry not found in ${BG1C2_CHANGELOG_FRAGMENT} or CHANGELOG.md`);
+  }
+
+  function assertNoSpend(text: string) {
+    expect(text).not.toMatch(/\$\s*\d/);
+    expect(text).not.toMatch(/\b\d[\d,]*(?:\.\d+)?\s*(?:USD|dollars)\b/i);
+  }
+
+  test('public preregistration doc, registry fragment, and changelog fragment (or folded CHANGELOG.md entry) contain zero dollar totals or caps (R79)', () => {
+    for (const rel of [BG1C2_PREREGISTRATION, BG1C2_REGISTRY]) {
+      assertNoSpend(readFileSync(join(REPO, rel), 'utf8'));
+    }
+    assertNoSpend(readBg1c2ChangelogText(REPO));
+  });
+
+  test('changelog R79 lookup falls back to folded CHANGELOG.md entry once fragment is released', () => {
+    const entryText = readBg1c2ChangelogText(REPO);
+    const dir = scratch('changelog-fallback');
+    writeFileSync(
+      join(dir, 'CHANGELOG.md'),
+      [
+        '# Changelog',
+        '',
+        '## [0.10.295] - 2026-12-10',
+        '',
+        '### Publish BG1-C2 results',
+        '',
+        `- Results for [${BG1C2_PREREGISTRATION}](${BG1C2_PREREGISTRATION}) at $0.45 per correct answer.`,
+        '',
+        '## [0.10.292] - 2026-12-06',
+        '',
+        entryText.trim(),
+        '',
+        '## [0.10.291] - 2026-12-05',
+        '',
+        '- Prior release cost per correct ($0.42 vs $1.19).',
+        '',
+      ].join('\n'),
+    );
+    const folded = readBg1c2ChangelogText(dir);
+    expect(folded).toContain(BG1C2_PREREGISTRATION);
+    expect(folded).toContain(BG1C2_REGISTRY);
+    expect(folded).not.toContain('$0.45');
+    expect(folded).not.toContain('$0.42');
+    assertNoSpend(folded);
+
+    const reheadedDir = scratch('changelog-reheaded');
+    writeFileSync(
+      join(reheadedDir, 'CHANGELOG.md'),
+      [
+        '# Changelog',
+        '',
+        '## [0.10.292] - 2026-12-06',
+        '',
+        '### Added',
+        '',
+        `- Adds ${BG1C2_PREREGISTRATION} and ${BG1C2_REGISTRY}.`,
+        '',
+      ].join('\n'),
+    );
+    const reheaded = readBg1c2ChangelogText(reheadedDir);
+    expect(reheaded).toContain(BG1C2_PREREGISTRATION);
+    assertNoSpend(reheaded);
+
+    mkdirSync(join(dir, 'changelog.d'), { recursive: true });
+    writeFileSync(join(dir, BG1C2_CHANGELOG_FRAGMENT), '### Preregister BG1-C2\n\n- Fragment preferred when present.\n');
+    expect(readBg1c2ChangelogText(dir)).toContain('Fragment preferred when present.');
+
+    const emptyDir = scratch('changelog-missing');
+    writeFileSync(join(emptyDir, 'CHANGELOG.md'), '# Changelog\n\n## [0.10.291] - 2026-12-05\n\n- Unrelated.\n');
+    expect(() => readBg1c2ChangelogText(emptyDir)).toThrow('BG1-C2 changelog entry not found');
   });
 });
 
@@ -283,7 +364,7 @@ describe('BG1-C2 cell definitions, reread wiring, and launch gate', () => {
 
   test('bg1CampaignManifest and bg1LaunchProblems accept BG1-C2 and reject mixing with BG1-C', () => {
     const prevEnd = process.env.GBRAIN_EVALS_BG1_WORLD_END;
-    process.env.GBRAIN_EVALS_BG1_WORLD_END = '2026-12-06';
+    process.env.GBRAIN_EVALS_BG1_WORLD_END = lastSunday();
     try {
       const camp = bg1CampaignManifest(m, {
         smoke: false,

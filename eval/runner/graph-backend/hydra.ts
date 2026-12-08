@@ -1,11 +1,12 @@
 /**
- * Eval-only HydraDB adapter for gbrain's two graph walks (GBRA-123).
+ * Eval-only ext-graph-db adapter for gbrain's two graph walks (GBRA-123).
  *
- * Talks to a HydraDB graph-node over its HTTP query API only. Vertex id = gbrain
+ * Talks to an ext-graph-db graph-node over its HTTP query API only (copyleft,
+ * run unmodified, no vendor code copied). Vertex id = gbrain
  * page id. The projection holds, for every link type in the fixture's fixed
  * mapping table, a forward relationship T_<TYPE> (from -> to) and a reversed
  * one R_<TYPE> (to -> from), plus catch-all LINK / LINK_R over every link.
- * Reversed types exist because HydraDB's subset rejects incoming patterns in
+ * Reversed types exist because ext-graph-db's subset rejects incoming patterns in
  * variable-length MATCH and in batched UNWIND reads, so an incoming walk is an
  * outgoing walk over the reversed type.
  *

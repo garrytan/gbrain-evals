@@ -1,13 +1,13 @@
-# Basic Memory 0.23.2 shim image. Build from eval/systems:
-#   docker build -f docs/comparison-systems/ext-markdown-kb/Dockerfile -t shootout/basic-memory:0.23.2 .
+# ext-markdown-kb 0.23.2 shim image. Build from the repository root:
+#   docker build -f docs/comparison-systems/ext-markdown-kb/Dockerfile -t shootout/ext-markdown-kb:0.23.2 .
 FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3
 COPY --from=ghcr.io/astral-sh/uv:0.12.3@sha256:2d890623d310b57771ce840f0da5eed5fc6d657da05ffaa45d82797b53fa3abc /uv /usr/local/bin/uv
 
 ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 \
-    PATH=/app/basic-memory/.venv/bin:$PATH \
+    PATH=/app/ext-markdown-kb/.venv/bin:$PATH \
     FASTEMBED_CACHE_PATH=/opt/fastembed
 
-WORKDIR /app/basic-memory
+WORKDIR /app/ext-markdown-kb
 COPY docs/comparison-systems/ext-markdown-kb/pyproject.toml docs/comparison-systems/ext-markdown-kb/uv.lock ./
 RUN uv sync --frozen --no-dev && bm --version
 

@@ -26,7 +26,7 @@ were first written for the open-source comparison plan (gbrain-evals#73, branch 
 | `ext-memory-bank` | Hindsight | hindsight server 0.10.2 (vectorize-io/hindsight@5fc4ce20917b916240cef27c212c387a177f115b, tag v0.10.2) + hindsight-client==0.10.2 | vectorize-io/agent-memory-benchmark@f618ed7 |
 | `ext-graph-pipeline` | Cognee | cognee==1.6.2 | topoteretes/cognee@ba3631f, cognee/eval_framework/beam/ |
 | `ext-temporal-graph` | Graphiti (open-source; the hosted Zep service is built on it) | graphiti-core==0.30.2 (getzep/graphiti@eaa4128681bc53487138a4bbc22d58336ebe70d2, tag v0.30.2) | getzep/zep-papers@4b7f26c, LoCoMo scripts |
-| `ext-markdown-kb` | Basic Memory | basic-memory==0.23.2 | basicmachines-co/basic-memory@c0bd87c, benchmarks/ |
+| `ext-markdown-kb` | `ext-markdown-kb` (copyleft, run unmodified, no vendor code copied) | `ext-markdown-kb` 0.23.2 (tag `v0.23.2`, commit `c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048`) | pinned `ext-markdown-kb` benchmark reference at `c0bd87c`, `benchmarks/` (no vendor code copied) |
 | `ext-agent-runtime` | Letta Code | @letta-ai/letta-code@0.34.4 | none for memory QA |
 | `ext-verbatim-session` | MemPalace (raw vector mode and the LoCoMo hybrid mode with the LLM reranker off) | mempalace==3.10.0 (MemPalace/mempalace@22fd87f) | MemPalace/mempalace@22fd87f benchmarks/locomo_bench.py |
 
@@ -84,13 +84,13 @@ hashes below. The [changelog](#2026-11-23-security-fixes-in-six-bundle-locks) li
   },
   {
     "kind": "ext-markdown-kb",
-    "product": "Basic Memory",
-    "package": "basic-memory==0.23.2",
+    "product": "ext-markdown-kb (copyleft, run unmodified, no vendor code copied)",
+    "package": "ext-markdown-kb 0.23.2 (tag v0.23.2, commit c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048)",
     "image": null,
     "lock_file": "docs/comparison-systems/ext-markdown-kb/uv.lock",
     "lock_sha256": "90b883f1f3dbd094efb7c46fe647f8558ee2a94097ba513eba4ccfdcf97004ae",
-    "capability_sha256": "4e95f8ef9a892dc78778257ecf1664573414db807844e75378978735adaa5c37",
-    "vendor_benchmark_code": "basicmachines-co/basic-memory@c0bd87c, benchmarks/"
+    "capability_sha256": "ee6f886b0c7bd600cecc2f24ec519aada1f12c6ffd155ce4c163b23a19f821fd",
+    "vendor_benchmark_code": "ext-markdown-kb@c0bd87c, benchmarks/ (copyleft, run unmodified, no vendor code copied)"
   },
   {
     "kind": "ext-agent-runtime",
@@ -356,7 +356,7 @@ records, the receipts and the reports link here instead of naming projects, vers
 | `graph-pipeline` | a knowledge-graph pipeline | Cognee | `cognee` 1.6.2 (tag `v1.6.2`, commit `ba3631f2ed363a6ea50d649c34c56885af6b36fe`); vendor MCP server `cognee-mcp` 0.5.6 | Apache-2.0 | [topoteretes/cognee](https://github.com/topoteretes/cognee) | [topoteretes/cognee@ba3631f](https://github.com/topoteretes/cognee/tree/ba3631f2ed363a6ea50d649c34c56885af6b36fe): `cognee/eval_framework/beam/local_ingest.py`, `preprocessing/preprocess.py`, `report_artifacts/100k_fixed/beam_hybrid_completion_20_20_qa_v1_config.json` | id `cognee` |
 | `extract-first` | an extract-first memory server | Mem0 (open source, not the platform) | `mem0ai[nlp]` 2.2.1, Qdrant 1.19.2; vendor MCP server OpenMemory (being sunset, not used) | Apache-2.0 | [mem0ai/mem0](https://github.com/mem0ai/mem0) | [mem0ai/memory-benchmarks@4b61c5d](https://github.com/mem0ai/memory-benchmarks/tree/4b61c5d31b9c668a12b4f5e78064248a02c82d2b): `benchmarks/locomo/run.py`, `benchmarks/longmemeval/run.py`, `benchmarks/beam/run.py`, `benchmarks/common/mem0_client.py` | id `mem0`; env `MEM0_CHUNK_TURNS` |
 | `agent-runtime` | a stateful agent runtime | Letta (Letta Code App Server, local backend) | Letta Code 0.34.4 (`@letta-ai/letta-code@0.34.4`), image `letta/letta:0.34.4@sha256:8ee7fb697e7f08b121a487b48315d45c64b195c12418264b091371c9e8ab3a5c` (OCI revision `f898fda60932b34ddbcfd389ea414515b0a5d272`, tag `v0.34.4` of `letta-ai/letta-code`); CLI `letta` | Apache-2.0 | [letta-ai/letta-code](https://github.com/letta-ai/letta-code) | none | id `letta`; env `LETTA_APP_SERVER_PORT`, `LETTA_WS_TOKEN_FILE` |
-| `markdown-notes` | a Markdown notes server | Basic Memory | `basic-memory` 0.23.2 (tag `v0.23.2`, commit `c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048`) | AGPL-3.0 | [basicmachines-co/basic-memory](https://github.com/basicmachines-co/basic-memory) | [basicmachines-co/basic-memory@c0bd87c](https://github.com/basicmachines-co/basic-memory/tree/c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048/benchmarks): `benchmarks/src/basic_memory_benchmarks/{converters/locomo_to_corpus.py,providers/bm_local.py,scoring/qa.py}` | id `basic-memory` |
+| `markdown-notes` | a Markdown notes server | `markdown-notes` / `ext-markdown-kb` | `markdown-notes` 0.23.2 (tag `v0.23.2`, commit `c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048`) | copyleft, run unmodified, no vendor code copied | pinned via bundle lockfile (`docs/comparison-systems/ext-markdown-kb/uv.lock`) | pinned `ext-markdown-kb` benchmark reference at `c0bd87c` (`converters/locomo_to_corpus.py`, `providers/bm_local.py`, `scoring/qa.py`; no vendor code copied) | pre-A6 id and env names recorded in frozen receipts (see [rename-a6b.json](benchmarks/2026-10-06-oss-memory-shootout/rename-a6b.json)) |
 | `memory-bank` | a memory-bank server | Hindsight | server 0.10.2 (tag `v0.10.2`, commit `5fc4ce20917b916240cef27c212c387a177f115b`) and `hindsight-client` 0.10.2; image `ghcr.io/vectorize-io/hindsight:0.10.2@sha256:d1840062a5b79940ab7a9f4809ceb90fc776d4ad737cd9329e9b5836cc64ab70` | MIT | [vectorize-io/hindsight](https://github.com/vectorize-io/hindsight) | [vectorize-io/agent-memory-benchmark@f618ed7](https://github.com/vectorize-io/agent-memory-benchmark/blob/f618ed7b1f0eb9cad7b42e876f91a42f0eadb150/src/memory_bench/memory/hindsight.py): provider `hindsight-http`, the code `hindsight-system-evals` runs; `vectorize-io/hindsight-benchmarks@55c51f1d6e2477ee69c0a730a80b96a1596ff475` scores extraction LLMs directly and is not used | id `hindsight`; env `HINDSIGHT_LLM_PROVIDER`, `HINDSIGHT_URL`; Postgres user and database `hindsight` |
 
 Versions are the pins of the 2026-10-06 preregistrations. Each label's shim lives in `eval/systems/<label>/`, with its
@@ -372,6 +372,17 @@ before A6b use the former environment variable names. The hashes of every file A
 [rename-a6b.json](benchmarks/2026-10-06-oss-memory-shootout/rename-a6b.json).
 
 ## Changelog
+
+### 2026-12-07: Coded alias and capability record wording for `ext-markdown-kb`
+
+The scoreboard pin table, open-source comparison table, and `docs/comparison-systems/ext-markdown-kb/` bundle prose now
+refer to the Markdown notes comparator only by its coded aliases (`ext-markdown-kb` / `markdown-notes`) with its
+pinned release (`0.23.2`, tag `v0.23.2`, commit `c0bd87c6d5a4a58034b1d6c8c5018e443b0bd048`) and status
+("copyleft, run unmodified, no vendor code copied"). The `uv.lock` pin (`90b883f1`) is unchanged; the bundle
+`capability.json` hash moves from `4e95f8ef` to `ee6f886b`. Because `Dockerfile`, `docker-compose.yml`, `pyproject.toml`,
+`shim.py`, and `capability.json` are hashed by `eval/runner/q1/reuse-check.ts` (`BUNDLE_FILES`), `ext-markdown-kb` rows
+measured before this commit are no longer reusable under `q1/reuse-check` and a future Q1 wave would re-measure them.
+Earlier published Q1 and shootout rows keep the hashes their runs recorded.
 
 ### 2026-11-23: Security fixes in six bundle locks
 

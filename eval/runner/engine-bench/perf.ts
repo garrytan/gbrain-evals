@@ -43,7 +43,8 @@ import type { BrainEngine } from 'gbrain/engine';
 import type { SearchResult } from 'gbrain/types';
 import { redactUrlPasswords } from '../hermetic-env.ts';
 import { writeScrubbedJson } from '../receipt.ts';
-import { attestPreregistration, type Attestation } from '../prereg.ts';
+import { attestCountedRunWithJudges, type Attestation, type JudgeModelCheck } from '../prereg.ts';
+import { ENGINE_BENCH_NO_JUDGE_REASON } from './counted.ts';
 import { clusteredPairedDelta, seededRandom, type PairedItem } from '../stats/paired.ts';
 import { EvalEngineUnavailable, engineModes, isCapabilityMissing, openEvalEngine, requireEngineModes, rustAddonIdentity, rustEngineEnv, supportsRawSql, type EvalEngineKind } from '../eval-engine.ts';
 import { freshPostgresDatabase } from './surface-parity.ts';
@@ -1197,9 +1198,12 @@ export async function orchestrate(opts: Options, argv: string[]) {
   const started = Date.now();
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
   let attestation: Attestation | null = null;
+  let judgeModelCheck: JudgeModelCheck | null = null;
   let margins: Margins = { ...DEFAULT_MARGINS };
   if (!opts.dev) {
-    attestation = attestPreregistration(opts.prereg!, REPO_ROOT);
+    const attested = attestCountedRunWithJudges(opts.prereg!, [], { cwd: REPO_ROOT, stageUsesNoJudge: true, reason: ENGINE_BENCH_NO_JUDGE_REASON });
+    attestation = attested.preregistration_attestation;
+    judgeModelCheck = attested.judge_model_check;
     margins = marginsFromPrereg(readFileSync(join(REPO_ROOT, opts.prereg!), 'utf-8'));
     const load = loadavg()[0];
     if (load > 2) throw new Error(`load average ${load.toFixed(2)} is above 2 at launch; a counted run needs the machine to itself`);
@@ -1308,6 +1312,7 @@ export async function orchestrate(opts: Options, argv: string[]) {
     stage: 'speed',
     counted: !opts.dev,
     preregistration_attestation: attestation,
+    ...(judgeModelCheck ? { judge_model_check: judgeModelCheck } : {}),
     generated_at: new Date().toISOString(),
     run_seconds: (Date.now() - started) / 1000,
     command: recordedCommand(argv),

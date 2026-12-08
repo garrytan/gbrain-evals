@@ -420,7 +420,7 @@ describe('appendix rows and sensitivity views (v6)', () => {
     const d = deriveAll(dir);
     for (const f of renderAll(dir, d, loadCampaign(dir).campaign).files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
     const sb = d.scoreboard;
-    expect(sb.schema).toBe('gbrain-evals/scoreboard/v8');
+    expect(sb.schema).toBe('gbrain-evals/scoreboard/v9');
     expect(sb.appendix).toHaveLength(1);
     expect(sb.appendix[0]).toMatchObject({ cell_id: 's2a-gbrain-8k', pin: 'GBrain 0.60.95.0 (c5fb0201, 2026-10-01)', mean: s2a.mean, valued: s2a.valued, appendix: 'found and fixed' });
     expect(sb.comparisons.filter(c => c.set === 'S2a').map(c => c.anchor)).toEqual(before.comparisons.filter(c => c.set === 'S2a').map(c => c.anchor));
@@ -533,7 +533,7 @@ describe('derived columns: confident errors and the "I don\'t know" column', () 
 
   test('per cell, per system and set, and pooled over sets, from replicate-0 answers with a scored canonical judgment', () => {
     const { dir, sb } = fresh({ cells: scripted() });
-    expect(sb.schema).toBe('gbrain-evals/scoreboard/v8');
+    expect(sb.schema).toBe('gbrain-evals/scoreboard/v9');
     const s1 = sb.cells.find(c => c.cell_id === 's1-gbrain-8k')!.derived;
     expect(s1).toEqual({ answers: 177, wrong: 107, confident_wrong: 40, abstention_answers: 30, correct_abstentions: 10, answerable_answers: 147, false_abstentions: 27, confident_error_rate: Number((40 / 107).toFixed(6)), correct_abstention_rate: Number((10 / 30).toFixed(6)), false_abstention_rate: Number((27 / 147).toFixed(6)) });
     const s2a = sb.cells.find(c => c.cell_id === 's2a-gbrain-8k')!.derived;

@@ -79,6 +79,6 @@
     "Real-time file watching is off (BASIC_MEMORY_INDEX_CHANGES=false) so the warm MCP server never indexes concurrently with the explicit `bm reindex`; indexing still runs only through the vendor's reindex command.",
     "The warm MCP session starts at container start instead of after the first ingest, and serves every project.",
     "Item text is matched_chunk with the note title prefixed when the chunk lacks it, mirroring the vendor's qa.assemble_context header; the vendor's character budget (12,000 chars, 10 hits) is replaced by the harness's shared packer.",
-    "The MCP client is an independent implementation (no vendor benchmark code is copied, because the repository is AGPL-3.0)."
+    "The MCP client is an independent implementation (copyleft, run unmodified, no vendor code copied)."
   ]
 }

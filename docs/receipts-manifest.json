@@ -6,7 +6,7 @@
   "entries": [
     {
       "claim_id": "graph-backend-2026-10-17",
-      "readme_anchor": "docs/benchmarks/2026-10-17-graph-backend.md: HydraDB same answer as breadth-first Postgres on 54,842 calls; warm p95 6.28 s vs 1.44 s (Team) and 6.28 s vs 3.45 s (Company); decision rule not met",
+      "readme_anchor": "docs/benchmarks/2026-10-17-graph-backend.md: ext-graph-db same answer as breadth-first Postgres on 54,842 calls; warm p95 6.28 s vs 1.44 s (Team) and 6.28 s vs 3.45 s (Company); decision rule not met",
       "artifact_path": "docs/benchmarks/2026-10-17-graph-backend/summary.json",
       "artifact_sha256": "283ab4495de17eb3d819e8eaaf83df354bb07f9a5bf3f858459dbdefbc7cf725",
       "expected": {

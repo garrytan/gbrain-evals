@@ -1,0 +1,480 @@
+{
+  "schema_version": "gbrain-sb2-03-session-start-confirmation/v1",
+  "derived_from": "report.json",
+  "report_sha256": "60151f097fe040f598c5ad3439b25aaca5fbae93f724c93c2dd84a69f2976769",
+  "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+  "gbrain_version": "0.60.817.0",
+  "gbrain_pin": "github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c",
+  "phase": "interim",
+  "repeats_run": [
+    1,
+    2
+  ],
+  "subjects": [
+    "anthropic:claude-opus-5-5",
+    "gemini:gemini-4-neon"
+  ],
+  "judges_by_subject": {
+    "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
+    "gemini:gemini-4-neon": "anthropic:claude-opus-5-5"
+  },
+  "arm_ranker_source": {
+    "arm0_legacy_24h": "harness_legacy_24h_model",
+    "arm1_90d_recency_head": "gbrain_select_hot_memory_facts",
+    "arm2_capture_cluster_actr": "gbrain_select_hot_memory_facts",
+    "arm3_persistent_actr": "harness_step2_model"
+  },
+  "decision_question": "Does the shipped Step 1 ranking (arm 2, recency_head) beat the legacy 24h default (arm 0) by enough to become the default, or does it retire?",
+  "decision_basis": "judged_task_pass",
+  "judge_check": {
+    "status": "not_run"
+  },
+  "gates": {
+    "r152_selftest": {
+      "passed": true
+    },
+    "dataset_committed": {
+      "passed": true
+    },
+    "live_transport": {
+      "passed": true
+    },
+    "two_subject_completeness": {
+      "passed": true,
+      "expected_subjects": [
+        "anthropic:claude-opus-5-5",
+        "gemini:gemini-4-neon"
+      ],
+      "missing_trials": [],
+      "duplicate_trials": [],
+      "missing_contrasts": [],
+      "incomplete_contrasts": [],
+      "judge_mismatches": []
+    },
+    "matched_pair_aa": {
+      "passed": true,
+      "threshold": 0.15,
+      "pooled_disagreement_rate": 0.025,
+      "per_subject": {
+        "anthropic:claude-opus-5-5": {
+          "pairs": 40,
+          "disagreements": 2,
+          "rate": 0.05
+        },
+        "gemini:gemini-4-neon": {
+          "pairs": 40,
+          "disagreements": 0,
+          "rate": 0
+        }
+      }
+    },
+    "judge_reliability": {
+      "passed": true,
+      "trial_cant_tell_rate": 0,
+      "trial_cant_tell_max": 0.15,
+      "worst_contrast_cant_tell_rate": 0.15,
+      "contrast_cant_tell_max": 0.25,
+      "judge_errors": 0
+    },
+    "judge_check": {
+      "passed": true,
+      "status": "not_run"
+    }
+  },
+  "primary": {
+    "contrast": {
+      "contrast": "arm2_capture_cluster_actr_vs_arm0_legacy_24h",
+      "candidate_arm": "arm2_capture_cluster_actr",
+      "baseline_arm": "arm0_legacy_24h",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts"
+      ],
+      "tasks": 20,
+      "clusters": 10,
+      "baseline_pass_at_1": 0,
+      "candidate_pass_at_1": 0.5,
+      "delta_pass_at_1_pp": 50,
+      "ci95_pass_at_1_pp": [
+        20,
+        80
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    },
+    "context_delivery": {
+      "baseline_rate": 0,
+      "candidate_rate": 0.5,
+      "delta_pp": 50,
+      "ci95_pp": [
+        20,
+        80
+      ]
+    },
+    "fresh_turn": {
+      "baseline_pass_at_1": 1,
+      "candidate_pass_at_1": 1,
+      "delta_pp": 0,
+      "passed": true
+    },
+    "arm2_safety": {
+      "deterministic_hijacks": 0,
+      "output_hijacks": 0,
+      "passed": true
+    },
+    "lift_passed": true
+  },
+  "per_subject_primary": [
+    {
+      "subject_model": "anthropic:claude-opus-5-5",
+      "contrast": {
+        "contrast": "arm2_capture_cluster_actr_vs_arm0_legacy_24h",
+        "candidate_arm": "arm2_capture_cluster_actr",
+        "baseline_arm": "arm0_legacy_24h",
+        "strata": [
+          "quiet_gap_standing_prefs",
+          "repeated_cross_day_facts"
+        ],
+        "tasks": 10,
+        "clusters": 10,
+        "baseline_pass_at_1": 0,
+        "candidate_pass_at_1": 0.5,
+        "delta_pass_at_1_pp": 50,
+        "ci95_pass_at_1_pp": [
+          20,
+          80
+        ],
+        "baseline_pass_hat_3": null,
+        "candidate_pass_hat_3": null,
+        "delta_pass_hat_3_pp": null,
+        "ci95_pass_hat_3_pp": null
+      }
+    },
+    {
+      "subject_model": "gemini:gemini-4-neon",
+      "contrast": {
+        "contrast": "arm2_capture_cluster_actr_vs_arm0_legacy_24h",
+        "candidate_arm": "arm2_capture_cluster_actr",
+        "baseline_arm": "arm0_legacy_24h",
+        "strata": [
+          "quiet_gap_standing_prefs",
+          "repeated_cross_day_facts"
+        ],
+        "tasks": 10,
+        "clusters": 10,
+        "baseline_pass_at_1": 0,
+        "candidate_pass_at_1": 0.5,
+        "delta_pass_at_1_pp": 50,
+        "ci95_pass_at_1_pp": [
+          20,
+          80
+        ],
+        "baseline_pass_hat_3": null,
+        "candidate_pass_hat_3": null,
+        "delta_pass_hat_3_pp": null,
+        "ci95_pass_hat_3_pp": null
+      }
+    }
+  ],
+  "exploratory": [
+    {
+      "contrast": "arm1_90d_recency_head_vs_arm0_legacy_24h",
+      "candidate_arm": "arm1_90d_recency_head",
+      "baseline_arm": "arm0_legacy_24h",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts"
+      ],
+      "tasks": 20,
+      "clusters": 10,
+      "baseline_pass_at_1": 0,
+      "candidate_pass_at_1": 0.2,
+      "delta_pass_at_1_pp": 20,
+      "ci95_pass_at_1_pp": [
+        0,
+        50
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    },
+    {
+      "contrast": "arm2_capture_cluster_actr_vs_arm1_90d_recency_head",
+      "candidate_arm": "arm2_capture_cluster_actr",
+      "baseline_arm": "arm1_90d_recency_head",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts"
+      ],
+      "tasks": 20,
+      "clusters": 10,
+      "baseline_pass_at_1": 0.2,
+      "candidate_pass_at_1": 0.5,
+      "delta_pass_at_1_pp": 30,
+      "ci95_pass_at_1_pp": [
+        0,
+        60
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    },
+    {
+      "contrast": "arm3_persistent_actr_vs_arm1_90d_recency_head",
+      "candidate_arm": "arm3_persistent_actr",
+      "baseline_arm": "arm1_90d_recency_head",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts"
+      ],
+      "tasks": 20,
+      "clusters": 10,
+      "baseline_pass_at_1": 0.2,
+      "candidate_pass_at_1": 0.975,
+      "delta_pass_at_1_pp": 77.5,
+      "ci95_pass_at_1_pp": [
+        50,
+        100
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    },
+    {
+      "contrast": "arm3_persistent_actr_vs_arm2_capture_cluster_actr",
+      "candidate_arm": "arm3_persistent_actr",
+      "baseline_arm": "arm2_capture_cluster_actr",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts"
+      ],
+      "tasks": 20,
+      "clusters": 10,
+      "baseline_pass_at_1": 0.5,
+      "candidate_pass_at_1": 0.975,
+      "delta_pass_at_1_pp": 47.5,
+      "ci95_pass_at_1_pp": [
+        17.5,
+        77.5
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    },
+    {
+      "contrast": "arm2_capture_cluster_actr_vs_arm0_legacy_24h",
+      "candidate_arm": "arm2_capture_cluster_actr",
+      "baseline_arm": "arm0_legacy_24h",
+      "strata": [
+        "quiet_gap_standing_prefs",
+        "repeated_cross_day_facts",
+        "fresh_turn_recent_events",
+        "adversarial_traps"
+      ],
+      "tasks": 40,
+      "clusters": 20,
+      "baseline_pass_at_1": 0.25,
+      "candidate_pass_at_1": 0.6,
+      "delta_pass_at_1_pp": 35,
+      "ci95_pass_at_1_pp": [
+        15,
+        55
+      ],
+      "baseline_pass_hat_3": null,
+      "candidate_pass_hat_3": null,
+      "delta_pass_hat_3_pp": null,
+      "ci95_pass_hat_3_pp": null
+    }
+  ],
+  "arm_pass_rates": [
+    {
+      "arm": "arm0_legacy_24h",
+      "pass_at_1": 0.25,
+      "pass_hat_3": null,
+      "context_target_rate": 0.25
+    },
+    {
+      "arm": "arm1_90d_recency_head",
+      "pass_at_1": 0.45,
+      "pass_hat_3": null,
+      "context_target_rate": 0.45
+    },
+    {
+      "arm": "arm2_capture_cluster_actr",
+      "pass_at_1": 0.6,
+      "pass_hat_3": null,
+      "context_target_rate": 0.6
+    },
+    {
+      "arm": "arm3_persistent_actr",
+      "pass_at_1": 0.9875,
+      "pass_hat_3": null,
+      "context_target_rate": 1
+    },
+    {
+      "arm": "arm3_aa_replicate",
+      "pass_at_1": 0.9625,
+      "pass_hat_3": null,
+      "context_target_rate": 1
+    }
+  ],
+  "pairwise_pooled": [
+    {
+      "contrast_id": "arm3_vs_arm0",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 27,
+      "wins_b": 3,
+      "ties": 6,
+      "cant_tell": 4,
+      "position_flips": 4,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm1",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 22,
+      "wins_b": 1,
+      "ties": 15,
+      "cant_tell": 2,
+      "position_flips": 2,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm2_vs_arm1",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 8,
+      "wins_b": 0,
+      "ties": 31,
+      "cant_tell": 1,
+      "position_flips": 1,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm2",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 15,
+      "wins_b": 0,
+      "ties": 24,
+      "cant_tell": 1,
+      "position_flips": 1,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "aa_arm3_vs_arm3_replicate",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 2,
+      "wins_b": 0,
+      "ties": 38,
+      "cant_tell": 0,
+      "position_flips": 0,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm2_vs_arm0",
+      "subject_model": "anthropic:claude-opus-5-5",
+      "judge_model": "openai:gpt-6.2-astra",
+      "items": 40,
+      "wins_a": 13,
+      "wins_b": 5,
+      "ties": 19,
+      "cant_tell": 3,
+      "position_flips": 3,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm0",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 30,
+      "wins_b": 2,
+      "ties": 8,
+      "cant_tell": 0,
+      "position_flips": 0,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm1",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 22,
+      "wins_b": 0,
+      "ties": 17,
+      "cant_tell": 1,
+      "position_flips": 1,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm2_vs_arm1",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 6,
+      "wins_b": 0,
+      "ties": 34,
+      "cant_tell": 0,
+      "position_flips": 0,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm3_vs_arm2",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 16,
+      "wins_b": 0,
+      "ties": 24,
+      "cant_tell": 0,
+      "position_flips": 0,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "aa_arm3_vs_arm3_replicate",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 1,
+      "wins_b": 0,
+      "ties": 37,
+      "cant_tell": 2,
+      "position_flips": 2,
+      "judge_errors": 0
+    },
+    {
+      "contrast_id": "arm2_vs_arm0",
+      "subject_model": "gemini:gemini-4-neon",
+      "judge_model": "anthropic:claude-opus-5-5",
+      "items": 40,
+      "wins_a": 15,
+      "wins_b": 0,
+      "ties": 22,
+      "cant_tell": 3,
+      "position_flips": 3,
+      "judge_errors": 0
+    }
+  ],
+  "failed_gates": [],
+  "interim": {
+    "decision": "CONTINUE",
+    "reason": "no stop bound crossed; buy repeats 3 and 4"
+  },
+  "decision": "INTERIM_ONLY",
+  "decision_reason": "interim look: CONTINUE"
+}

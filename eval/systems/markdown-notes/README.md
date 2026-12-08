@@ -1,8 +1,8 @@
 # markdown-notes shim
 
 This directory runs markdown-notes at its pinned release (the
-[comparison table](../../../docs/comparison-systems.md#systems-in-the-open-source-comparison) names the project, its
-pin and its license) behind the shootout's
+[comparison table](../../../docs/comparison-systems.md#systems-in-the-open-source-comparison) gives its coded alias,
+its pin and its license status) behind the shootout's
 [shim protocol v1](../PROTOCOL.md). markdown-notes stores notes as Markdown files and indexes them in SQLite with
 full-text search and local vector search (sqlite-vec). Its documented local install needs no API key, so the recipe
 configuration runs end to end without any provider call.
@@ -50,8 +50,7 @@ markdown-notes has no reference date in search, so `query_time` is ignored and t
 5. The MCP session starts with the container and serves every project; the vendor starts it after the first ingest.
 6. Item text is the row's `matched_chunk`, prefixed with the note title when the chunk lacks it, as the vendor's
    `assemble_context` does. The vendor's 12,000-character, 10-hit context budget is replaced by the harness packer.
-7. The MCP client is written here from scratch. markdown-notes's license is copyleft, so the container runs it unmodified and
-   this repository copies none of its code.
+7. The MCP client is written here from scratch. markdown-notes is copyleft, run unmodified, no vendor code copied.
 
 ## Build and run
 
@@ -104,6 +103,12 @@ configuration changes only the embedder, so the floor stays at its default; text
 similarities mean markdown-notes returns fewer results in that row. The report should say this rather than tune it.
 
 ## Changelog
+
+### 2026-12-07: license wording
+
+Deviation 7 and `capability.json` now say markdown-notes is copyleft, run unmodified, no vendor code copied, without
+naming the license; the `pyproject.toml` comment calls the server markdown-notes; and the opening says the comparison
+table gives the coded alias, pin and license status. No shim behaviour changed.
 
 ### 2026-11-11: security fixes in the lock
 

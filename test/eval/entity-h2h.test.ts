@@ -450,6 +450,7 @@ describe('refusals', () => {
     await expect(cli(['run', '--system', 'splink', '--config', 'default', '--world', w, '--held-out', held, '--output', join(tmp, 'ro2')], quiet)).rejects.toThrow(/only from held-out seed 20261118/);
     await expect(cli(['run', '--system', 'dedupe', '--config', 'default', '--world', w, '--held-out', held, '--output', join(tmp, 'ro3')], quiet)).rejects.toThrow(/labeller seed/);
     await expect(cli(['run', '--system', 'zingg', '--config', 'default', '--world', w, '--held-out', held, '--output', join(tmp, 'ro4'), '--labeller-seed', '1'], quiet)).rejects.toThrow(/no seed setting/);
+    await expect(cli(['run', '--system', 'ext-er-spark', '--config', 'default', '--world', w, '--held-out', held, '--output', join(tmp, 'ro4-alias'), '--labeller-seed', '1'], quiet)).rejects.toThrow(/no seed setting/);
     await expect(cli(['run', '--system', 'splink', '--config', 'default', '--world', w, '--held-out', held, '--output', join(tmp, 'ro5'), '--label-budget', '100'], quiet)).rejects.toThrow(/takes no labels/);
     await expect(cli(['labels', '--world', w, '--out', join(tmp, 'l.json')], quiet)).rejects.toThrow(/only from held-out seed/);
   });

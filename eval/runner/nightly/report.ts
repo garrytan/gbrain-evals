@@ -81,6 +81,10 @@ export function signalRose(name: keyof Signals, x: number, ranT: number, y: numb
 
 export interface SuiteStatus {
   id: string; digest: string; k: number; readers: Array<string | null>;
+  /** Per-reader judge recorded when the night ran; when this changes between nights, compareNights starts a new baseline for that reader. */
+  judges?: Record<string, string>;
+  /** Per-reader harness settings (such as output floor or compaction) recorded when the night ran; when this changes, compareNights starts a new baseline for that reader only. */
+  reader_settings?: Record<string, string>;
   /** How many items the plan scheduled; nights recorded before this field existed lack it. */
   items?: number;
   /** pending while the suite runs; a night that stops leaves it pending, and a finished night records it as error. */
@@ -228,12 +232,18 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
     for (const reader of readers) {
       const t = mine.find(c => c.suite === id && c.reader === reader), p = theirs.find(c => c.suite === id && c.reader === reader);
       if (!t || !p) { suites.push({ suite: id, reader, compared: false, reason: `no ${reader ?? 'keyless'} rows ${!t ? 'tonight' : `on ${otherNight(against)}`}` }); continue; }
+      const cfgT = reader !== null ? a.reader_settings?.[reader] : undefined;
+      const cfgP = reader !== null ? b.reader_settings?.[reader] : undefined;
+      if (cfgT !== cfgP) { suites.push({ suite: id, reader, compared: false, reason: `reader settings changed (${cfgP ?? 'unrecorded'} to ${cfgT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
       const ranT = t.trials + t.harness, ranP = p.trials + p.harness;
       const perTrial = (n: number, ran: number) => `${n} in ${ran} trial${ran === 1 ? '' : 's'}${ran ? ` (${Number((n / ran).toPrecision(3))} per trial)` : ''}`;
       for (const name of SIGNAL_NAMES) {
         const x = t.signals[name], y = p.signals[name];
         if (signalRose(name, x, ranT, y, ranP)) flags.push({ kind: 'signal', against, suite: id, reader, detail: `${name.replace('_', ' ')} rose from ${perTrial(y, ranP)} to ${perTrial(x, ranT)}` });
       }
+      const judgeT = reader !== null ? a.judges?.[reader] : undefined;
+      const judgeP = reader !== null ? b.judges?.[reader] : undefined;
+      if (judgeT !== judgeP) { suites.push({ suite: id, reader, compared: false, reason: `judge changed (${judgeP ?? 'unrecorded'} to ${judgeT ?? 'unrecorded'}), so tonight starts a new baseline` }); continue; }
       const passDrop = (base: Record<string, { c: number; n: number }>) => {
         const common = Object.keys(t.per_item).filter(i => base[i]).sort();
         const boot = pairedBootstrap(common.map(i => t.per_item[i]!.c / t.per_item[i]!.n - base[i]!.c / base[i]!.n));

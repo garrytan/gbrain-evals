@@ -154,7 +154,7 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(retiringJudgeProblem(INSTRUMENTS['beam-500k']!, 'openai:gpt-4.1-mini')).toBeNull();
   });
 
-  test('gemini:gemini-4-neon judge sends low/2048/temp 0 without caching truncations, while low-effort readers keep 16000 floor and particle omits temperature', async () => {
+  test('gemini:gemini-4-neon judge sends low/2048/temp 0 without caching truncations, while low-effort readers keep 32768 floor and particle omits temperature', async () => {
     const fakeEnv = { GEMINI_API_KEY: 'keyless-test', PARTICLE_API_KEY: 'keyless-test' };
     const judgeReq = compatRequest('gemini:gemini-4-neon', [{ role: 'user', content: 'Grade this answer.' }], { effort: 'low', temperature: 0, maxOutputTokens: 2048, outputFloor: 2048 }, fakeEnv);
     expect(judgeReq.body).toMatchObject({ model: 'gemini-4-neon', reasoning_effort: 'low', max_completion_tokens: 2048, temperature: 0 });
@@ -162,10 +162,10 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(judgeReq.sent.output_limit).toBe(2048);
     expect(judgeReq.sent.temperature_sent).toBe(0);
 
-    // Reader calls (without judge outputFloor override) ALWAYS keep the 16,000-token floor even at low/minimal effort.
+    // Reader calls (without judge outputFloor override) ALWAYS keep the 32,768-token floor even at low/minimal effort.
     for (const effort of ['minimal', 'low', 'medium', 'high'] as const) {
       const readerReq = compatRequest('gemini:gemini-4-neon', [{ role: 'user', content: 'Answer this question.' }], { effort, maxOutputTokens: 1024 }, fakeEnv);
-      expect(readerReq.body).toMatchObject({ model: 'gemini-4-neon', reasoning_effort: effort, max_completion_tokens: 16_000 });
+      expect(readerReq.body).toMatchObject({ model: 'gemini-4-neon', reasoning_effort: effort, max_completion_tokens: 32_768 });
       expect('temperature' in readerReq.body).toBe(false);
     }
 

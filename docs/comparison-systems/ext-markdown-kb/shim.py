@@ -1,9 +1,9 @@
-"""Basic Memory 0.23.2 behind shim protocol v1 (eval/systems/PROTOCOL.md).
+"""ext-markdown-kb 0.23.2 behind shim protocol v1 (eval/systems/PROTOCOL.md).
 
-Ingestion follows Basic Memory's own LoCoMo benchmark (basicmachines-co/basic-memory, benchmarks/, tag v0.23.2):
+Ingestion follows ext-markdown-kb's own LoCoMo benchmark (benchmarks/ at tag v0.23.2, commit c0bd87c6):
 one Markdown note per session in a project directory, `bm project add`, `bm reindex --search --embeddings -p`, then
-`search_notes` (hybrid, JSON output) over a warm `bm mcp` stdio session. Basic Memory is AGPL-3.0; it runs unmodified
-in this container and no vendor code is copied here. README.md lists every deviation from the vendor benchmark.
+`search_notes` (hybrid, JSON output) over a warm `bm mcp` stdio session. ext-markdown-kb is copyleft, run unmodified,
+no vendor code copied. README.md lists every deviation from the vendor benchmark.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG = os.environ.get("SHIM_CONFIG", "recipe")
 if CONFIG not in ("recipe", "common"):
     raise SystemExit(f"SHIM_CONFIG must be recipe or common, not {CONFIG!r}")
-# Basic Memory writes env overrides into config.json, so each configuration keeps its own state; otherwise a recipe
+# ext-markdown-kb writes env overrides into config.json, so each configuration keeps its own state; otherwise a recipe
 # container on a volume a common run used would silently keep the common embedder.
 DATA = Path(os.environ.get("SHIM_DATA_DIR", "/data")) / CONFIG
 NOTES = DATA / "notes"
@@ -142,7 +142,7 @@ class McpSession:
         return parsed if isinstance(parsed, dict) else {"result": parsed}
 
 
-class BasicMemoryAdapter(Adapter):
+class MarkdownNotesAdapter(Adapter):
     def __init__(self) -> None:
         NOTES.mkdir(parents=True, exist_ok=True)
         META.mkdir(parents=True, exist_ok=True)
@@ -286,4 +286,4 @@ class BasicMemoryAdapter(Adapter):
 
 
 if __name__ == "__main__":
-    serve(BasicMemoryAdapter())
+    serve(MarkdownNotesAdapter())
