@@ -1329,7 +1329,7 @@ const VERIFIED_LIVE_CALLERS = new WeakMap<ModelCaller, PaidCallerSession>();
 /** OpenRouter list prices (USD per million tokens, checked 2026-12-07) sent as provider.max_price so the ledger can bound each call. */
 export const OPENROUTER_PANEL_MAX_PRICE: Readonly<Record<string, { prompt: number; completion: number }>> = Object.freeze({
   'x-ai/grok-4.7': { prompt: 2.2, completion: 6.6 },
-  'deepseek/deepseek-v4-pro': { prompt: 1.91, completion: 3.83 },
+  'meta/muse-spark-1.3': { prompt: 1.25, completion: 4.25 },
 });
 
 /**
@@ -3254,7 +3254,7 @@ export function renderConfirmationSummary(v: ConfirmationVerdict): string {
 /** 4th and 5th provider families, reached through OpenRouter, which the budget ledger meters with provider.max_price. */
 export const OPENROUTER_BACKUP_PANEL: readonly PanelMember[] = Object.freeze([
   { model: 'openrouter:x-ai/grok-4.7', family: 'xai' },
-  { model: 'openrouter:deepseek/deepseek-v4-pro', family: 'deepseek' },
+  { model: 'openrouter:meta/muse-spark-1.3', family: 'meta' },
 ]);
 export const JUDGE_CHECK_ITEMS_PER_ARM = 26;
 export const JUDGE_CHECK_DECISION_ARMS: readonly RunArmKey[] = Object.freeze(['arm0_legacy_24h', 'arm2_capture_cluster_actr']);

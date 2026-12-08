@@ -17,6 +17,7 @@ import {
   ARM_RANKER_SOURCE,
   CONFIRMATION_INTERIM_REPEATS,
   OPENROUTER_BACKUP_PANEL,
+  OPENROUTER_PANEL_MAX_PRICE,
   PANEL_VOTE_RETRIES,
   JUDGE_CHECK_DECISION_ARMS,
   JUDGE_CHECK_DECISION_ARM_ITEMS,
@@ -43,6 +44,7 @@ import {
   isPublishableConfirmationDecision,
   judgeCheckCompletion,
   judgeCheckPanelOptions,
+  judgeForSubject,
   judgeCheckQuestion,
   matchedPairAaDisagreement,
   mergeUsageIntoCheckpoint,
@@ -742,6 +744,22 @@ describe('judge check stops and fallback', () => {
     const sample = sampleJudgeCheckItems(finalReportForPanel(), dataset, 'anthropic:claude-opus-5-5');
     const noncritical = dataset.scenarios.flatMap(sc => sc.evaluation.rubric.filter(c => !c.critical).map(c => c.question));
     for (const it of sample.items) for (const text of noncritical) expect(it.question.includes(text)).toBe(false);
+  });
+
+  test('the OpenRouter backup panel is grok-4.7 and muse-spark-1.3, each with a registered max_price', () => {
+    expect(OPENROUTER_BACKUP_PANEL.map(m => [m.model, m.family])).toEqual([
+      ['openrouter:x-ai/grok-4.7', 'xai'],
+      ['openrouter:meta/muse-spark-1.3', 'meta'],
+    ]);
+    expect(Object.keys(OPENROUTER_PANEL_MAX_PRICE).sort()).toEqual(['meta/muse-spark-1.3', 'x-ai/grok-4.7']);
+    expect(OPENROUTER_PANEL_MAX_PRICE['meta/muse-spark-1.3']).toEqual({ prompt: 1.25, completion: 4.25 });
+    const prereg = JSON.parse(readFileSync('docs/benchmarks/preregistrations.d/session-start-memory-confirmation.json', 'utf8'));
+    const named = JSON.stringify(prereg);
+    for (const m of OPENROUTER_BACKUP_PANEL) expect(named).toContain(m.model);
+    expect(named).not.toContain('deepseek');
+    for (const subject of SESSION_START_DEFAULT_SUBJECTS) {
+      expect(panelFor(judgeForSubject(subject), 'family', judgeCheckPanelOptions(subject)).some(m => m.family === 'deepseek')).toBe(false);
+    }
   });
 
   test('OpenRouter panel voters are sent a low reasoning setting', async () => {
