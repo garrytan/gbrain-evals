@@ -2096,18 +2096,26 @@ async function main() {
     return;
   }
 
+  const strictFlagValue = (flag: string): string | undefined => {
+    const v = flagValue(argv, flag);
+    if (v !== undefined && v.startsWith('-')) {
+      throw new Error(`${flag} requires a value, not another option (${v})`);
+    }
+    return v;
+  };
+
   if (mode === 'stage0b-smoke') {
     const v2 = await import('./harness-loading-v2.ts');
-    const rawOutFlag = flagValue(argv, '--raw-output');
+    const rawOutFlag = strictFlagValue('--raw-output');
     if (!rawOutFlag) {
       throw new Error('--mode stage0b-smoke requires an explicit durable --raw-output <private-dir> (never defaults to /tmp)');
     }
-    const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
+    const outputDir = resolve(strictFlagValue('--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
     const rawOutputDir = resolve(rawOutFlag);
-    const model = flagValue(argv, '--model') ?? HARNESS_LOADING_DEFAULT_SUBJECT;
-    const repeats = Number(flagValue(argv, '--repeats') ?? STAGE0_DEFAULT_REPEATS);
-    const fixtureDir = flagValue(argv, '--fixture') ?? v2.STAGE0B_FIXTURE_DIR;
-    const preregPath = flagValue(argv, '--preregistration') ?? v2.STAGE0B_PREREGISTRATION_PATH;
+    const model = strictFlagValue('--model') ?? HARNESS_LOADING_DEFAULT_SUBJECT;
+    const repeats = Number(strictFlagValue('--repeats') ?? STAGE0_DEFAULT_REPEATS);
+    const fixtureDir = strictFlagValue('--fixture') ?? v2.STAGE0B_FIXTURE_DIR;
+    const preregPath = strictFlagValue('--preregistration') ?? v2.STAGE0B_PREREGISTRATION_PATH;
     const res = await v2.runStage0bSmokeMode({ argv, outputDir, rawOutputDir, model, repeats, fixtureDir, preregPath });
     console.log(JSON.stringify({
       verdict: res.verdict.verdict,
@@ -2120,12 +2128,12 @@ async function main() {
   }
 
   if (mode === 'rescore-raw') {
-    const rawInput = flagValue(argv, '--raw-input');
+    const rawInput = strictFlagValue('--raw-input');
     if (!rawInput) throw new Error('--mode rescore-raw requires --raw-input <receipt-raw.json>');
     const rawPath = resolve(rawInput);
     const rawHeader = JSON.parse(readFileSync(rawPath, 'utf8')) as { trace_schema?: string; category?: string };
     const isV2Raw = rawHeader.trace_schema === 'harness-loading-trace/v2' || rawHeader.category === 'harness-loading-registry-stage0b';
-    const fixtureFlag = flagValue(argv, '--fixture');
+    const fixtureFlag = strictFlagValue('--fixture');
     if (isV2Raw) {
       const v2 = await import('./harness-loading-v2.ts');
       const chosenFixture = fixtureFlag ?? v2.STAGE0B_FIXTURE_DIR;
@@ -2133,8 +2141,9 @@ async function main() {
       if (loaded.manifest.schema_version !== 'harness-loading-fixture/v2') {
         throw new Error(`raw receipt uses harness-loading-trace/v2, but --fixture ${chosenFixture} is ${loaded.manifest.schema_version}`);
       }
-      const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
-      const res = v2.rescoreRawStage0b({ rawInputPath: rawPath, outputDir, fixtureDir: chosenFixture });
+      const outputDir = resolve(strictFlagValue('--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
+      const allowOverwritePopulated = argv.includes('--allow-overwrite-populated');
+      const res = v2.rescoreRawStage0b({ rawInputPath: rawPath, outputDir, fixtureDir: chosenFixture, allowOverwritePopulated });
       console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
       return;
     }

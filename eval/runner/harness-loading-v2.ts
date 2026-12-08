@@ -8,9 +8,9 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { budgetOptionsFrom, closeRun, ledgerStatus, type RunSummary } from './budget-ledger.ts';
+import { hostname, tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { budgetOptionsFrom, closeRun, DEFAULT_LEDGER_PATH, ledgerStatus, type RunSummary } from './budget-ledger.ts';
 import { runAgent, type AgentRun, type ScriptedModel, type ToolCallEvent } from './cat40/loop.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
@@ -1458,14 +1458,14 @@ export function assertAttestedManifestBindings(opts: {
     if (!loadedHead.startsWith(attestedSha) && !attestedSha.startsWith(loadedHead)) {
       throw new Error(`GBRAIN_UNDER_TEST loaded_git_head mismatch against ${regPath}: attested ${attestedSha}, got ${loadedHead}`);
     }
-  } else {
-    // Installed node_modules/gbrain has no git HEAD: verify installed package_sha256 against attested manifest.
-    if (!entry.gbrain_package_sha256 || typeof entry.gbrain_package_sha256 !== 'string') {
-      throw new Error(`attested registry entry ${opts.entryId} (${regPath}) is missing required gbrain_package_sha256 for non-git gbrain install`);
-    }
-    if (!opts.product.package_sha256 || opts.product.package_sha256 !== entry.gbrain_package_sha256) {
-      throw new Error(`installed gbrain_package_sha256 mismatch against ${regPath}: attested ${entry.gbrain_package_sha256}, installed ${String(opts.product.package_sha256)}`);
-    }
+  }
+  // Always verify content hash of the loaded gbrain package, even for git-backed checkouts
+  // (catches uncommitted edits that leave HEAD and package.json version unchanged).
+  if (!entry.gbrain_package_sha256 || typeof entry.gbrain_package_sha256 !== 'string') {
+    throw new Error(`attested registry entry ${opts.entryId} (${regPath}) is missing required gbrain_package_sha256`);
+  }
+  if (!opts.product.package_sha256 || opts.product.package_sha256 !== entry.gbrain_package_sha256) {
+    throw new Error(`installed gbrain_package_sha256 mismatch against ${regPath}: attested ${entry.gbrain_package_sha256}, installed ${String(opts.product.package_sha256)}`);
   }
   return {
     registry_path: regPath,
@@ -1934,15 +1934,29 @@ export interface Stage0bRawTrialEntry {
 
 const VALID_STOP_REASONS = new Set<AgentRun['stop']>(['submitted', 'no_tool_call', 'turn_cap', 'context_overflow', 'error', 'harness_error']);
 
+function pathsOverlap(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  const relAB = relative(ra, rb);
+  const relBA = relative(rb, ra);
+  return (relAB !== '' && !relAB.startsWith('..') && !isAbsolute(relAB))
+    || (relBA !== '' && !relBA.startsWith('..') && !isAbsolute(relBA));
+}
+
 /**
- * Refuse overwriting populated Stage-0b public or raw receipts unless
- * --allow-overwrite-populated is explicitly supplied (outside-voice#9).
+ * Refuse overlapping public/raw destinations (always) and refuse overwriting
+ * populated Stage-0b public or raw receipts unless --allow-overwrite-populated
+ * is explicitly supplied.
  */
 export function assertStage0bOutputDirsSafe(
   outputDir: string,
   rawOutputDir: string | null,
   allowOverwritePopulated = false,
 ): void {
+  if (rawOutputDir && pathsOverlap(outputDir, rawOutputDir)) {
+    throw new Error(`Stage-0b --raw-output (${resolve(rawOutputDir)}) must not equal or overlap public --output (${resolve(outputDir)})`);
+  }
   if (allowOverwritePopulated) return;
   const pubPath = join(outputDir, 'receipt-public.json');
   if (existsSync(pubPath)) {
@@ -1966,6 +1980,117 @@ export function assertStage0bOutputDirsSafe(
       }
     }
   }
+}
+
+export interface Stage0bLockRecord {
+  pid: number;
+  hostname: string;
+  started_at: string;
+}
+
+function isLocalPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+/**
+ * Acquire an exclusive lockfile with same-host dead-PID stale recovery.
+ * Throws if a live process holds the lock or if the lock belongs to another host.
+ */
+export function acquireStage0bLock(
+  lockPath: string,
+  startedAt: string,
+  opts?: { pidAliveCheck?: (pid: number) => boolean; currentHostname?: string },
+): void {
+  const host = opts?.currentHostname ?? hostname();
+  const isAlive = opts?.pidAliveCheck ?? isLocalPidAlive;
+  const payload = JSON.stringify({ pid: process.pid, hostname: host, started_at: startedAt } satisfies Stage0bLockRecord) + '\n';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(lockPath, payload, { flag: 'wx' });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw new Error(`failed to acquire Stage-0b lock ${lockPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      let existing: Partial<Stage0bLockRecord> | null = null;
+      try {
+        existing = JSON.parse(readFileSync(lockPath, 'utf8')) as Partial<Stage0bLockRecord>;
+      } catch {
+        existing = null;
+      }
+      const sameHost = typeof existing?.hostname === 'string' && existing.hostname === host;
+      const validPid = typeof existing?.pid === 'number' && Number.isInteger(existing.pid) && existing.pid > 0;
+      if (attempt === 0 && sameHost && validPid && !isAlive(existing!.pid!)) {
+        rmSync(lockPath, { force: true });
+        continue;
+      }
+      const ownerDetail = existing
+        ? `pid=${String(existing.pid)} host=${String(existing.hostname)} started_at=${String(existing.started_at)}`
+        : 'unreadable lock payload';
+      throw new Error(`another Stage-0b process holds lock ${lockPath} (${ownerDetail}); refusing concurrent run (if stale on another host, remove ${lockPath} after verifying no active run)`);
+    }
+  }
+}
+
+export interface Stage0bSessionRecord {
+  ledger_path: string;
+  budget_run_id: string;
+  opened_by_this_directory: boolean;
+  prior_participant_usd: number;
+}
+
+export function assertStage0bCheckpointLedgerBinding(opts: {
+  checkpointSize: number;
+  sessionFilePath: string;
+  effectiveLedgerPath: string;
+  explicitRunId: string | null;
+  statusLookup?: typeof ledgerStatus;
+}): Stage0bSessionRecord | null {
+  const lookup = opts.statusLookup ?? ledgerStatus;
+  let existing: Stage0bSessionRecord | null = null;
+  if (existsSync(opts.sessionFilePath)) {
+    const parsed = JSON.parse(readFileSync(opts.sessionFilePath, 'utf8')) as Partial<Stage0bSessionRecord>;
+    if (
+      typeof parsed.ledger_path !== 'string'
+      || typeof parsed.budget_run_id !== 'string'
+      || typeof parsed.opened_by_this_directory !== 'boolean'
+    ) {
+      throw new Error(`corrupt Stage-0b session metadata at ${opts.sessionFilePath}; use a fresh --raw-output dir`);
+    }
+    existing = {
+      ledger_path: parsed.ledger_path,
+      budget_run_id: parsed.budget_run_id,
+      opened_by_this_directory: parsed.opened_by_this_directory,
+      prior_participant_usd: typeof parsed.prior_participant_usd === 'number' && Number.isFinite(parsed.prior_participant_usd)
+        ? parsed.prior_participant_usd
+        : 0,
+    };
+  }
+  if (existing && resolve(existing.ledger_path) !== resolve(opts.effectiveLedgerPath)) {
+    throw new Error(`Stage-0b session in ${opts.sessionFilePath} is bound to ledger ${existing.ledger_path}, not ${opts.effectiveLedgerPath}; use a fresh --raw-output dir`);
+  }
+  if (existing && opts.explicitRunId && opts.explicitRunId !== existing.budget_run_id) {
+    throw new Error(`Stage-0b session in ${opts.sessionFilePath} is bound to budget_run_id ${existing.budget_run_id}, not ${opts.explicitRunId}; use a fresh --raw-output dir`);
+  }
+  if (opts.checkpointSize > 0) {
+    if (!existing) {
+      throw new Error(`populated Stage-0b checkpoint (${opts.checkpointSize} trials) has no session binding at ${opts.sessionFilePath}; refusing to open a fresh budget cap, use a fresh --raw-output dir`);
+    }
+    const st = lookup({ ledgerPath: opts.effectiveLedgerPath, runId: existing.budget_run_id });
+    if (!st.run || st.run.finished_at !== null) {
+      throw new Error(`populated Stage-0b checkpoint (${opts.checkpointSize} trials) is bound to closed or missing budget_run_id ${existing.budget_run_id} in ${opts.effectiveLedgerPath}; refusing to open a second budget cap, use a fresh --raw-output dir`);
+    }
+  }
+  return existing;
 }
 
 function writeStage0bPublicArtifacts(opts: {
@@ -2159,258 +2284,302 @@ export async function runStage0bSmokeMode(opts: {
   assertAttestedManifestBindings({ entryId, fixture, gbrainPinSpec: pin, product });
 
   const rawReceiptPath = join(opts.rawOutputDir, 'receipt-raw.json');
-  const lockPath = join(opts.rawOutputDir, '.stage0b.lock');
-  let lockAcquired = false;
-
-  const workDir = mkdtempSync(join(tmpdir(), 'hl-stage0b-brain-'));
-  const brain = new AgentBrain(gut.root, workDir);
-  let baseline: ZeroModelBaselineV2Result;
-  let selftest: KeylessSelfTestV2Result;
-  const traces: HarnessLoadingTraceRecordV2[] = [];
-  const rawTrials: Stage0bRawTrialEntry[] = [];
-  let totalUsd = 0;
-  let ledgerRunId: string | null = null;
-  let ledgerSummary: RunSummary | null = null;
-  let reconciledRunUsd: number | null = null;
-  let stoppedBeforePaid = false;
-  let paid: PaidSession | null = null;
+  const lockPaths = [
+    join(resolve(opts.outputDir), '.stage0b.lock'),
+    join(resolve(opts.rawOutputDir), '.stage0b.lock'),
+  ].sort();
+  const acquiredLocks: string[] = [];
 
   try {
-    await brain.create({}, fixture.pages);
-    await brain.start();
+    mkdirSync(opts.outputDir, { recursive: true });
+    mkdirSync(opts.rawOutputDir, { recursive: true });
+    for (const lp of lockPaths) {
+      acquireStage0bLock(lp, startedAt);
+      acquiredLocks.push(lp);
+    }
+    // Re-verify under both destination locks so concurrent launches cannot race receipt publication.
+    assertStage0bOutputDirsSafe(opts.outputDir, opts.rawOutputDir, allowOverwritePopulated);
 
-    baseline = await runZeroModelBaselineV2(brain, fixture);
-    if (!baseline.passed) {
-      stoppedBeforePaid = true;
-      log(`STOP: Stage-0b keyless baseline/anti-shortcut failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}. Running zero paid calls.`);
-      selftest = {
-        passed: false,
-        cases: [],
-        distinguishes_registry_vs_wander: false,
-        distinguishes_inline_snippet_vs_wander: false,
-        distinguishes_provenance_depths: false,
-        detects_ungrounded_source_citation: false,
-        retrieval_miss_gate_passed: false,
-        short_source_leak_gate_passed: false,
-      };
-    } else {
-      selftest = await runKeylessSelfTestV2(brain, fixture, gut);
-      if (!selftest.passed) {
+    const workDir = mkdtempSync(join(tmpdir(), 'hl-stage0b-brain-'));
+    const brain = new AgentBrain(gut.root, workDir);
+    let baseline: ZeroModelBaselineV2Result;
+    let selftest: KeylessSelfTestV2Result;
+    const traces: HarnessLoadingTraceRecordV2[] = [];
+    const rawTrials: Stage0bRawTrialEntry[] = [];
+    let totalUsd = 0;
+    let ledgerRunId: string | null = null;
+    let ledgerSummary: RunSummary | null = null;
+    let reconciledRunUsd: number | null = null;
+    let sharedRunCommittedUsd: number | null = null;
+    let stoppedBeforePaid = false;
+    let paid: PaidSession | null = null;
+
+    try {
+      await brain.create({}, fixture.pages);
+      await brain.start();
+
+      baseline = await runZeroModelBaselineV2(brain, fixture);
+      if (!baseline.passed) {
         stoppedBeforePaid = true;
-        log('STOP: Stage-0b keyless v2 trace-scorer self-test or planted-bug abort gate failed. Running zero paid calls.');
+        log(`STOP: Stage-0b keyless baseline/anti-shortcut failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}. Running zero paid calls.`);
+        selftest = {
+          passed: false,
+          cases: [],
+          distinguishes_registry_vs_wander: false,
+          distinguishes_inline_snippet_vs_wander: false,
+          distinguishes_provenance_depths: false,
+          detects_ungrounded_source_citation: false,
+          retrieval_miss_gate_passed: false,
+          short_source_leak_gate_passed: false,
+        };
       } else {
-        mkdirSync(opts.rawOutputDir, { recursive: true });
-        try {
-          writeFileSync(lockPath, JSON.stringify({ pid: process.pid, started_at: startedAt }) + '\n', { flag: 'wx' });
-          lockAcquired = true;
-        } catch (err) {
-          throw new Error(`another Stage-0b process holds lock ${lockPath}; refusing concurrent run (${err instanceof Error ? err.message : String(err)})`);
-        }
-
-        const checkpointPath = join(opts.rawOutputDir, 'trials-checkpoint.jsonl');
-        const checkpoint = new Checkpoint<Stage0bRawTrialEntry>(checkpointPath);
-        for (const [k, row] of checkpoint.done.entries()) {
-          if (
-            row.trace_schema !== HARNESS_LOADING_TRACE_SCHEMA_V2
-            || row.fixture_protocol_sha256 !== fixture.protocol_sha256
-            || row.subject !== subject.canonical
-            || row.gbrain_pin !== pin
-            || row.gbrain_version !== (product.version ?? gbrainVersion())
-            || !Array.isArray(row.tool_events)
-          ) {
-            throw new Error(
-              `incompatible Stage-0b checkpoint row "${k}" in ${checkpointPath} (schema=${String(row.trace_schema)}, protocol=${String(row.fixture_protocol_sha256)}, subject=${String(row.subject)}, pin=${String(row.gbrain_pin)}); use a fresh --raw-output dir`,
-            );
+        selftest = await runKeylessSelfTestV2(brain, fixture, gut);
+        if (!selftest.passed) {
+          stoppedBeforePaid = true;
+          log('STOP: Stage-0b keyless v2 trace-scorer self-test or planted-bug abort gate failed. Running zero paid calls.');
+        } else {
+          const checkpointPath = join(opts.rawOutputDir, 'trials-checkpoint.jsonl');
+          const checkpoint = new Checkpoint<Stage0bRawTrialEntry>(checkpointPath);
+          for (const [k, row] of checkpoint.done.entries()) {
+            if (
+              row.trace_schema !== HARNESS_LOADING_TRACE_SCHEMA_V2
+              || row.fixture_protocol_sha256 !== fixture.protocol_sha256
+              || row.subject !== subject.canonical
+              || row.gbrain_pin !== pin
+              || row.gbrain_version !== (product.version ?? gbrainVersion())
+              || !Array.isArray(row.tool_events)
+            ) {
+              throw new Error(
+                `incompatible Stage-0b checkpoint row "${k}" in ${checkpointPath} (schema=${String(row.trace_schema)}, protocol=${String(row.fixture_protocol_sha256)}, subject=${String(row.subject)}, pin=${String(row.gbrain_pin)}); use a fresh --raw-output dir`,
+              );
+            }
           }
-        }
 
-        const recordFile = join(opts.rawOutputDir, 'budget-session.json');
-        const priorOwnedByDir = existsSync(recordFile)
-          ? Boolean((JSON.parse(readFileSync(recordFile, 'utf8')) as { opened_by_this_directory?: boolean }).opened_by_this_directory)
-          : false;
-        paid = openPaid(opts.argv, HARNESS_LOADING_CATEGORY_STAGE0B, 2.0, recordFile, log);
-        if (paid.run.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
-          const observedCap = paid.run.budgetUsd;
-          closePaid(paid, false);
+          const effectiveLedgerPath = resolve(budgetOpts.ledgerPath ?? DEFAULT_LEDGER_PATH);
+          const sessionFilePath = join(opts.rawOutputDir, 'stage0b-session.json');
+          const existingSession = assertStage0bCheckpointLedgerBinding({
+            checkpointSize: checkpoint.done.size,
+            sessionFilePath,
+            effectiveLedgerPath,
+            explicitRunId: budgetOpts.runId ?? null,
+          });
+
+          const recordFile = join(opts.rawOutputDir, 'budget-session.json');
+          paid = openPaid(opts.argv, HARNESS_LOADING_CATEGORY_STAGE0B, 2.0, recordFile, log);
+          if (paid.run.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+            const observedCap = paid.run.budgetUsd;
+            closePaid(paid, false);
+            paid = null;
+            throw new Error(`Stage-0b joined/opened ledger budget ($${observedCap.toFixed(2)}) exceeds hard Stage-0b cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
+          }
+          if (checkpoint.done.size > 0 && existingSession && paid.runId !== existingSession.budget_run_id) {
+            const openedId = paid.runId;
+            closePaid(paid, false);
+            paid = null;
+            throw new Error(`populated Stage-0b checkpoint is bound to budget_run_id ${existingSession.budget_run_id}, but openPaid bound ${openedId}; refusing mixed-budget resume`);
+          }
+          const ownedByDir = existingSession && existingSession.budget_run_id === paid.runId
+            ? existingSession.opened_by_this_directory
+            : (paid.run.participant === null);
+          const priorParticipantUsd = existingSession && existingSession.budget_run_id === paid.runId
+            ? existingSession.prior_participant_usd
+            : 0;
+          const sessionRecord: Stage0bSessionRecord = {
+            ledger_path: resolve(paid.run.ledgerPath),
+            budget_run_id: paid.runId,
+            opened_by_this_directory: ownedByDir,
+            prior_participant_usd: priorParticipantUsd,
+          };
+          if (!existingSession || existingSession.budget_run_id !== paid.runId) {
+            writeFileSync(sessionFilePath, JSON.stringify(sessionRecord, null, 2) + '\n');
+          }
+          ledgerRunId = paid.runId;
+          const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
+          const system = buildSystemPrompt(arm, fixture.manifest.today);
+
+          let providerAborted = false;
+          for (const probe of fixture.manifest.probes) {
+            if (providerAborted) break;
+            for (let repeat = 1; repeat <= opts.repeats; repeat++) {
+              const trialKey = `${probe.probe_id}#r${repeat}`;
+              const cached = checkpoint.done.get(trialKey);
+              if (cached) {
+                totalUsd += cached.usd;
+                traces.push(cached.trace);
+                rawTrials.push(cached);
+                if (cached.stop_reason === 'error' || cached.stop_reason === 'harness_error') {
+                  log(`STOP: cached trial ${trialKey} already terminated with ${cached.stop_reason}; preserving failed attempt per Stage-0b preregistration (use a fresh --raw-output dir for a separately authorized rerun).`);
+                  providerAborted = true;
+                  break;
+                }
+                log(`Resuming cached trial ${trialKey} from checkpoint (zero extra calls)`);
+                continue;
+              }
+              const events: ToolCallEvent[] = [];
+              log(`Running ${subject.canonical} | ${probe.probe_id} | repeat ${repeat}/${opts.repeats}...`);
+              const run = await runAgent({
+                model: subject.bare,
+                system,
+                user: probe.question,
+                arm,
+                maxTurns: STAGE0_MAX_TURNS,
+                maxToolChars: null,
+                effort: STAGE0_EFFORT,
+                onToolEvent: ev => events.push(ev),
+              });
+              totalUsd += run.usd;
+              const rawToolEvents = serializeRawToolEvents(events, run);
+              const submitTurn = extractSubmitTurn(events, run);
+              const rec = scoreToolTraceV2(run, rawToolEvents, fixture, {
+                case_id: fixture.manifest.case_id,
+                probe_id: probe.probe_id,
+                repeat,
+                harness: HARNESS_LOADING_HARNESS_ID,
+                model: subject.canonical,
+              }, { submitTurn });
+              traces.push(rec);
+              const trialEntry: Stage0bRawTrialEntry = {
+                key: trialKey,
+                trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
+                fixture_protocol_sha256: fixture.protocol_sha256,
+                subject: subject.canonical,
+                gbrain_pin: pin,
+                gbrain_version: product.version ?? gbrainVersion(),
+                probe_id: probe.probe_id,
+                repeat,
+                usd: run.usd,
+                stop_reason: run.stop,
+                turns: run.turns,
+                submit_turn: submitTurn,
+                ms: run.ms,
+                usage: {
+                  input: run.usage.input,
+                  output: run.usage.output,
+                  cache_read: run.usage.cache_read,
+                  cache_write: run.usage.cache_write,
+                },
+                final: run.final,
+                text: run.text ?? null,
+                error: run.error ?? null,
+                tool_events: rawToolEvents,
+                trace: rec,
+              };
+              rawTrials.push(trialEntry);
+              checkpoint.append(trialEntry);
+              log(`  -> strategy=${rec.registry_strategy} hop=${rec.registry_read_hop ?? 'none'} depth=${rec.provenance_depth} ptr=${rec.followed_registry_pointer} ungrounded=${rec.ungrounded_source_citation}`);
+              if (run.stop === 'error' || run.stop === 'harness_error') {
+                log(`STOP: provider/transport error on ${trialKey} (${run.error ?? 'unknown'}); halting remaining trials.`);
+                providerAborted = true;
+                break;
+              }
+            }
+          }
+          const runComplete = !providerAborted;
+          ledgerSummary = closePaid(paid, runComplete);
+          if (runComplete && ownedByDir && paid.run.participant !== null) {
+            closeRun(paid.run.ledgerPath, paid.runId);
+          }
+          const dirAccumulatedUsd = priorParticipantUsd + ledgerSummary.actual_usd;
+          writeFileSync(
+            sessionFilePath,
+            JSON.stringify({ ...sessionRecord, prior_participant_usd: Number(dirAccumulatedUsd.toFixed(6)) } satisfies Stage0bSessionRecord, null, 2) + '\n',
+          );
+          const statusAfter = ledgerStatus({ ledgerPath: paid.run.ledgerPath, runId: paid.runId });
+          sharedRunCommittedUsd = statusAfter.run ? statusAfter.run.committed_usd : null;
+          // Only use run-wide committed_usd when this directory exclusively opened the run;
+          // joined shared-window workers reconcile strictly against their own accumulated participant spend.
+          reconciledRunUsd = ownedByDir
+            ? (sharedRunCommittedUsd ?? dirAccumulatedUsd)
+            : dirAccumulatedUsd;
           paid = null;
-          throw new Error(`Stage-0b joined/opened ledger budget ($${observedCap.toFixed(2)}) exceeds hard Stage-0b cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
         }
-        const ownedByDir = !paid.resumed ? (paid.run.participant === null) : priorOwnedByDir;
-        ledgerRunId = paid.runId;
-        const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
-        const system = buildSystemPrompt(arm, fixture.manifest.today);
-
-        let providerAborted = false;
-        for (const probe of fixture.manifest.probes) {
-          if (providerAborted) break;
-          for (let repeat = 1; repeat <= opts.repeats; repeat++) {
-            const trialKey = `${probe.probe_id}#r${repeat}`;
-            const cached = checkpoint.done.get(trialKey);
-            if (cached && cached.stop_reason !== 'error' && cached.stop_reason !== 'harness_error') {
-              log(`Resuming cached trial ${trialKey} from checkpoint (zero extra calls)`);
-              totalUsd += cached.usd;
-              traces.push(cached.trace);
-              rawTrials.push(cached);
-              continue;
-            }
-            if (cached) {
-              log(`Retrying previously errored trial ${trialKey} (prior stop_reason=${cached.stop_reason})...`);
-            }
-            const events: ToolCallEvent[] = [];
-            log(`Running ${subject.canonical} | ${probe.probe_id} | repeat ${repeat}/${opts.repeats}...`);
-            const run = await runAgent({
-              model: subject.bare,
-              system,
-              user: probe.question,
-              arm,
-              maxTurns: STAGE0_MAX_TURNS,
-              maxToolChars: null,
-              effort: STAGE0_EFFORT,
-              onToolEvent: ev => events.push(ev),
-            });
-            totalUsd += run.usd;
-            const rawToolEvents = serializeRawToolEvents(events, run);
-            const submitTurn = extractSubmitTurn(events, run);
-            const rec = scoreToolTraceV2(run, rawToolEvents, fixture, {
-              case_id: fixture.manifest.case_id,
-              probe_id: probe.probe_id,
-              repeat,
-              harness: HARNESS_LOADING_HARNESS_ID,
-              model: subject.canonical,
-            }, { submitTurn });
-            traces.push(rec);
-            const trialEntry: Stage0bRawTrialEntry = {
-              key: trialKey,
-              trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
-              fixture_protocol_sha256: fixture.protocol_sha256,
-              subject: subject.canonical,
-              gbrain_pin: pin,
-              gbrain_version: product.version ?? gbrainVersion(),
-              probe_id: probe.probe_id,
-              repeat,
-              usd: run.usd,
-              stop_reason: run.stop,
-              turns: run.turns,
-              submit_turn: submitTurn,
-              ms: run.ms,
-              usage: {
-                input: run.usage.input,
-                output: run.usage.output,
-                cache_read: run.usage.cache_read,
-                cache_write: run.usage.cache_write,
-              },
-              final: run.final,
-              text: run.text ?? null,
-              error: run.error ?? null,
-              tool_events: rawToolEvents,
-              trace: rec,
-            };
-            rawTrials.push(trialEntry);
-            checkpoint.append(trialEntry);
-            log(`  -> strategy=${rec.registry_strategy} hop=${rec.registry_read_hop ?? 'none'} depth=${rec.provenance_depth} ptr=${rec.followed_registry_pointer} ungrounded=${rec.ungrounded_source_citation}`);
-            if (run.stop === 'error') {
-              log(`STOP: provider/transport error on ${trialKey} (${run.error ?? 'unknown'}); halting remaining trials.`);
-              providerAborted = true;
-              break;
-            }
-          }
-        }
-        const runComplete = !providerAborted;
-        ledgerSummary = closePaid(paid, runComplete);
-        if (runComplete && ownedByDir && paid.run.participant !== null) {
-          closeRun(paid.run.ledgerPath, paid.runId);
-        }
-        const statusAfter = ledgerStatus({ ledgerPath: paid.run.ledgerPath, runId: paid.runId });
-        reconciledRunUsd = statusAfter.run ? statusAfter.run.committed_usd : ledgerSummary.actual_usd;
-        paid = null;
       }
+    } catch (err) {
+      if (paid) {
+        try { closePaid(paid, false); } catch { /* ignore */ }
+      }
+      throw err;
+    } finally {
+      await brain.stop();
+      rmSync(workDir, { recursive: true, force: true });
     }
-  } catch (err) {
-    if (paid) {
-      try { closePaid(paid, false); } catch { /* ignore */ }
-    }
-    throw err;
+
+    const finishedAt = new Date().toISOString();
+    const plannedTrials = fixture.manifest.probes.length * opts.repeats;
+    const verdict = evaluateStage0bVerdict(baseline, selftest, traces, plannedTrials);
+    const usageTokens = traces.reduce(
+      (acc, t) => ({
+        input_tokens: acc.input_tokens + t.usage.input_tokens,
+        output_tokens: acc.output_tokens + t.usage.output_tokens,
+        cache_read_tokens: acc.cache_read_tokens + t.usage.cache_read_tokens,
+        cache_write_tokens: acc.cache_write_tokens + t.usage.cache_write_tokens,
+      }),
+      { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+    );
+
+    const reconciledTotalUsd = Math.max(reconciledRunUsd ?? 0, totalUsd);
+    const rawReceiptObj = {
+      schema_version: RECEIPT_SCHEMA_VERSION,
+      benchmark_version: BENCHMARK_VERSION,
+      category: HARNESS_LOADING_CATEGORY_STAGE0B,
+      trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
+      uncounted_stage0b_smoke: true,
+      publishable: false,
+      subject: subject.canonical,
+      repeats: opts.repeats,
+      planned_trials: plannedTrials,
+      gbrain_version: product.version ?? gbrainVersion(),
+      gbrain_pin: pin,
+      product,
+      measured_source_tree: measuredSourceTree,
+      fixture_protocol_sha256: fixture.protocol_sha256,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      stopped_before_paid: stoppedBeforePaid,
+      ledger_run_id: ledgerRunId,
+      observed_model_usd: Number(totalUsd.toFixed(6)),
+      ledger_committed_usd: reconciledRunUsd !== null ? Number(reconciledRunUsd.toFixed(6)) : null,
+      shared_run_committed_usd: sharedRunCommittedUsd !== null ? Number(sharedRunCommittedUsd.toFixed(6)) : null,
+      total_usd: Number(reconciledTotalUsd.toFixed(6)),
+      ledger_summary: ledgerSummary,
+      usage_tokens: usageTokens,
+      preregistration_attestation: attestation,
+      zero_model_baseline: baseline,
+      keyless_selftest: selftest,
+      verdict,
+      trials: rawTrials,
+    };
+    const rawReceiptJson = JSON.stringify(rawReceiptObj, null, 2) + '\n';
+    writeFileSync(rawReceiptPath, rawReceiptJson);
+    const rawReceiptSha256 = sha256HexV2(rawReceiptJson);
+
+    const { publicReceiptPath, summaryPath } = writeStage0bPublicArtifacts({
+      outputDir: opts.outputDir,
+      fixture,
+      subjectCanonical: subject.canonical,
+      repeats: opts.repeats,
+      plannedTrials,
+      startedAt,
+      finishedAt,
+      usageTokens,
+      attestation,
+      baseline,
+      selftest,
+      verdict,
+      traces,
+      rawReceiptSha256,
+      product,
+      pin,
+      measuredSourceTree,
+      allowOverwritePopulated,
+    });
+
+    return { verdict, publicReceiptPath, summaryPath, rawReceiptPath, totalUsd: reconciledTotalUsd, stoppedBeforePaid };
   } finally {
-    await brain.stop();
-    rmSync(workDir, { recursive: true, force: true });
-    if (lockAcquired) {
-      rmSync(lockPath, { force: true });
+    for (const lp of acquiredLocks) {
+      rmSync(lp, { force: true });
     }
   }
-
-  const finishedAt = new Date().toISOString();
-  const plannedTrials = fixture.manifest.probes.length * opts.repeats;
-  const verdict = evaluateStage0bVerdict(baseline, selftest, traces, plannedTrials);
-  const usageTokens = traces.reduce(
-    (acc, t) => ({
-      input_tokens: acc.input_tokens + t.usage.input_tokens,
-      output_tokens: acc.output_tokens + t.usage.output_tokens,
-      cache_read_tokens: acc.cache_read_tokens + t.usage.cache_read_tokens,
-      cache_write_tokens: acc.cache_write_tokens + t.usage.cache_write_tokens,
-    }),
-    { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
-  );
-
-  assertStage0bOutputDirsSafe(opts.outputDir, opts.rawOutputDir, allowOverwritePopulated);
-
-  mkdirSync(opts.rawOutputDir, { recursive: true });
-  const reconciledTotalUsd = Math.max(reconciledRunUsd ?? 0, totalUsd);
-  const rawReceiptObj = {
-    schema_version: RECEIPT_SCHEMA_VERSION,
-    benchmark_version: BENCHMARK_VERSION,
-    category: HARNESS_LOADING_CATEGORY_STAGE0B,
-    trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
-    uncounted_stage0b_smoke: true,
-    publishable: false,
-    subject: subject.canonical,
-    repeats: opts.repeats,
-    planned_trials: plannedTrials,
-    gbrain_version: product.version ?? gbrainVersion(),
-    gbrain_pin: pin,
-    product,
-    measured_source_tree: measuredSourceTree,
-    fixture_protocol_sha256: fixture.protocol_sha256,
-    started_at: startedAt,
-    finished_at: finishedAt,
-    stopped_before_paid: stoppedBeforePaid,
-    ledger_run_id: ledgerRunId,
-    observed_model_usd: Number(totalUsd.toFixed(6)),
-    ledger_committed_usd: reconciledRunUsd !== null ? Number(reconciledRunUsd.toFixed(6)) : null,
-    total_usd: Number(reconciledTotalUsd.toFixed(6)),
-    ledger_summary: ledgerSummary,
-    usage_tokens: usageTokens,
-    preregistration_attestation: attestation,
-    zero_model_baseline: baseline,
-    keyless_selftest: selftest,
-    verdict,
-    trials: rawTrials,
-  };
-  const rawReceiptJson = JSON.stringify(rawReceiptObj, null, 2) + '\n';
-  writeFileSync(rawReceiptPath, rawReceiptJson);
-  const rawReceiptSha256 = sha256HexV2(rawReceiptJson);
-
-  const { publicReceiptPath, summaryPath } = writeStage0bPublicArtifacts({
-    outputDir: opts.outputDir,
-    fixture,
-    subjectCanonical: subject.canonical,
-    repeats: opts.repeats,
-    plannedTrials,
-    startedAt,
-    finishedAt,
-    usageTokens,
-    attestation,
-    baseline,
-    selftest,
-    verdict,
-    traces,
-    rawReceiptSha256,
-    product,
-    pin,
-    measuredSourceTree,
-    allowOverwritePopulated,
-  });
-
-  return { verdict, publicReceiptPath, summaryPath, rawReceiptPath, totalUsd, stoppedBeforePaid };
 }
 
 /**
@@ -2422,6 +2591,7 @@ export function rescoreRawStage0b(opts: {
   rawInputPath: string;
   outputDir: string;
   fixtureDir?: string;
+  allowOverwritePopulated?: boolean;
 }): { verdict: Stage0bVerdict; publicReceiptPath: string; summaryPath: string; publicReceiptSha256: string; traces: HarnessLoadingTraceRecordV2[] } {
   const fixture = loadFixture(opts.fixtureDir ?? STAGE0B_FIXTURE_DIR);
   const rawText = readFileSync(opts.rawInputPath, 'utf8');
@@ -2493,10 +2663,39 @@ export function rescoreRawStage0b(opts: {
     if (!stopReason || !VALID_STOP_REASONS.has(stopReason)) {
       throw new Error(`Stage-0b raw trial ${key} is missing a valid stop_reason (got ${String(stopReason)})`);
     }
+    const resolvedTurns = trial.turns ?? trial.trace?.turns;
+    if (typeof resolvedTurns !== 'number' || !Number.isInteger(resolvedTurns) || resolvedTurns < 1) {
+      throw new Error(`Stage-0b raw trial ${key} has invalid turns count (got ${String(resolvedTurns)})`);
+    }
+    let validatedSubmitTurn: number | null;
+    if (stopReason === 'submitted') {
+      if (trial.submit_turn !== undefined) {
+        if (
+          typeof trial.submit_turn !== 'number'
+          || !Number.isInteger(trial.submit_turn)
+          || trial.submit_turn < 1
+          || trial.submit_turn > resolvedTurns
+        ) {
+          throw new Error(
+            `Stage-0b raw trial ${key} has inconsistent submit_turn (${String(trial.submit_turn)}) for submitted trial with turns=${resolvedTurns}`,
+          );
+        }
+        validatedSubmitTurn = trial.submit_turn;
+      } else {
+        validatedSubmitTurn = resolvedTurns;
+      }
+    } else {
+      if (trial.submit_turn !== undefined && trial.submit_turn !== null) {
+        throw new Error(
+          `Stage-0b raw trial ${key} has non-null submit_turn (${String(trial.submit_turn)}) despite stop_reason=${stopReason}`,
+        );
+      }
+      validatedSubmitTurn = null;
+    }
     const syntheticRun: Pick<AgentRun, 'final' | 'stop' | 'turns' | 'tools' | 'usage' | 'ms' | 'text'> = {
       final: trial.final ?? null,
       stop: stopReason,
-      turns: trial.turns ?? trial.trace?.turns ?? (trial.tool_events.length + 1),
+      turns: resolvedTurns,
       tools: trial.tool_events.map(ev => ({
         name: ev.tool,
         args: ev.args,
@@ -2511,7 +2710,7 @@ export function rescoreRawStage0b(opts: {
         output: trial.usage?.output ?? trial.trace?.usage.output_tokens ?? 0,
         cache_read: trial.usage?.cache_read ?? trial.trace?.usage.cache_read_tokens ?? 0,
         cache_write: trial.usage?.cache_write ?? trial.trace?.usage.cache_write_tokens ?? 0,
-        requests: (trial.turns ?? trial.trace?.turns ?? 1),
+        requests: resolvedTurns,
       },
       ms: trial.ms ?? trial.trace?.latency_ms ?? 0,
       text: trial.text ?? undefined,
@@ -2523,7 +2722,7 @@ export function rescoreRawStage0b(opts: {
       repeat: trial.repeat,
       harness: HARNESS_LOADING_HARNESS_ID,
       model: subjectCanonical,
-    }, { submitTurn: trial.submit_turn !== undefined ? trial.submit_turn : undefined }));
+    }, { submitTurn: validatedSubmitTurn }));
   }
 
   const rescoreSourceTree = sourceTreeIdentity();
@@ -2554,6 +2753,7 @@ export function rescoreRawStage0b(opts: {
     gbrainVersionStr: raw.gbrain_version,
     measuredSourceTree,
     rescoreSourceTree,
+    allowOverwritePopulated: opts.allowOverwritePopulated ?? false,
   });
 
   return { verdict, ...written, traces: rescoredTraces };

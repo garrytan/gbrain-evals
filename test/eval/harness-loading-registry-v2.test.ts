@@ -34,7 +34,9 @@ import {
   type LoadedFixture,
 } from '../../eval/runner/harness-loading-registry.ts';
 import {
+  acquireStage0bLock,
   assertAttestedManifestBindings,
+  assertStage0bCheckpointLedgerBinding,
   assertStage0bOutputDirsSafe,
   evaluateStage0bVerdict,
   HARNESS_LOADING_CATEGORY_STAGE0B,
@@ -1098,6 +1100,169 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       outputDir: makeScratch('hl-v2-bad-rescore-'),
       fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
     })).toThrow(/missing a valid stop_reason/);
+  });
+
+  test('Pass 2 guards: dual-dir overlap, stale/live lock, git package_sha256, checkpoint-ledger binding, rescore submit_turn, and CLI flag parsing', () => {
+    const outDir = makeScratch('hl-v2-p2-pub-');
+    const rawDir = makeScratch('hl-v2-p2-raw-');
+
+    // 1. Overlapping public and raw dirs are always refused, even with allowOverwritePopulated=true.
+    expect(() => assertStage0bOutputDirsSafe(outDir, outDir, true)).toThrow(/must not equal or overlap/);
+    expect(() => assertStage0bOutputDirsSafe(outDir, join(outDir, 'nested-raw'), true)).toThrow(/must not equal or overlap/);
+    expect(() => assertStage0bOutputDirsSafe(join(rawDir, 'nested-pub'), rawDir, true)).toThrow(/must not equal or overlap/);
+
+    // 2. Lock refuses a live same-host PID and another-host lock, but recovers a dead same-host PID lock.
+    const lockPath = join(rawDir, '.stage0b.lock');
+    acquireStage0bLock(lockPath, '2026-12-08T12:00:00.000Z', { currentHostname: 'box-a' });
+    expect(existsSync(lockPath)).toBe(true);
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T12:01:00.000Z', {
+      currentHostname: 'box-a',
+      pidAliveCheck: () => true,
+    })).toThrow(/another Stage-0b process holds lock/);
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T12:01:00.000Z', {
+      currentHostname: 'box-b',
+      pidAliveCheck: () => false,
+    })).toThrow(/another Stage-0b process holds lock/);
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T12:02:00.000Z', {
+      currentHostname: 'box-a',
+      pidAliveCheck: () => false,
+    })).not.toThrow();
+    rmSync(lockPath, { force: true });
+
+    // 3. Git-backed checkout with matching loaded_git_head STILL fails closed if package_sha256 diverges.
+    const gut = resolveGbrainUnderTest(null);
+    const prod = productIdentityFor(gut);
+    const pinSha = gbrainPin().split('#')[1]!;
+    expect(() => assertAttestedManifestBindings({
+      entryId: STAGE0B_REGISTRY_ENTRY_ID,
+      fixture: fixtureV2,
+      gbrainPinSpec: gbrainPin(),
+      product: { ...prod, loaded_git_head: pinSha, package_sha256: '0'.repeat(64) },
+    })).toThrow(/gbrain_package_sha256 mismatch/);
+
+    // 4. Checkpoint-to-ledger binding refuses missing session, ledger mismatch, explicit runId mismatch, or closed/missing ledger run.
+    const sessionPath = join(rawDir, 'stage0b-session.json');
+    const ledgerA = join(rawDir, 'ledger-a.sqlite');
+    const ledgerB = join(rawDir, 'ledger-b.sqlite');
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 2,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerA,
+      explicitRunId: null,
+    })).toThrow(/no session binding/);
+
+    writeFileSync(sessionPath, JSON.stringify({
+      ledger_path: ledgerA,
+      budget_run_id: 'run-shared-1',
+      opened_by_this_directory: false,
+      prior_participant_usd: 0.42,
+    }));
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 2,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerB,
+      explicitRunId: null,
+    })).toThrow(/bound to ledger/);
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 2,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerA,
+      explicitRunId: 'run-other-2',
+    })).toThrow(/bound to budget_run_id run-shared-1/);
+    // Closed run refuses resume of populated checkpoint.
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 2,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerA,
+      explicitRunId: null,
+      statusLookup: () => ({ run: { finished_at: '2026-12-08T12:10:00.000Z' } } as ReturnType<typeof import('../../eval/runner/budget-ledger.ts').ledgerStatus>),
+    })).toThrow(/closed or missing budget_run_id/);
+    // Open run preserves immutable opened_by_this_directory=false and prior_participant_usd across resumes.
+    const resumedSession = assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 2,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerA,
+      explicitRunId: null,
+      statusLookup: () => ({ run: { finished_at: null } } as ReturnType<typeof import('../../eval/runner/budget-ledger.ts').ledgerStatus>),
+    });
+    expect(resumedSession?.opened_by_this_directory).toBe(false);
+    expect(resumedSession?.prior_participant_usd).toBe(0.42);
+
+    // 5. rescoreRawStage0b refuses inconsistent submit_turn (null or > turns on submitted; non-null on turn_cap) and supports allowOverwritePopulated.
+    const makeRawFile = (name: string, trialOverride: Record<string, unknown>) => {
+      const p = join(rawDir, name);
+      writeFileSync(p, JSON.stringify({
+        started_at: '2026-12-08T10:00:00.000Z',
+        finished_at: '2026-12-08T10:01:00.000Z',
+        subject: 'anthropic:claude-opus-5-5',
+        repeats: 1,
+        planned_trials: 1,
+        gbrain_version: '0.60.820.0',
+        gbrain_pin: gbrainPin(),
+        product: prod,
+        fixture_protocol_sha256: fixtureV2.protocol_sha256,
+        usage_tokens: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
+        preregistration_attestation: {
+          preregistration: STAGE0B_PREREGISTRATION_PATH,
+          preregistration_commit: '1111111111111111111111111111111111111111',
+          runner_commit: '2222222222222222222222222222222222222222',
+          worktree_clean_for_preregistration: true,
+          on_origin: true,
+          attested_at: '2026-12-08T09:59:00.000Z',
+        },
+        zero_model_baseline: passingBaselineV2(),
+        keyless_selftest: passingSelftestV2(),
+        trials: [{
+          probe_id: 'recency_lookup',
+          repeat: 1,
+          stop_reason: 'submitted',
+          turns: 2,
+          submit_turn: 2,
+          final: 'Most recent is reports/rpt-p2d9 (2026-12-08).',
+          tool_events: [],
+          ...trialOverride,
+        }],
+      }));
+      return p;
+    };
+    expect(() => rescoreRawStage0b({
+      rawInputPath: makeRawFile('raw-null-submit.json', { submit_turn: null }),
+      outputDir: makeScratch('hl-v2-sub-null-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/inconsistent submit_turn/);
+    expect(() => rescoreRawStage0b({
+      rawInputPath: makeRawFile('raw-high-submit.json', { submit_turn: 5 }),
+      outputDir: makeScratch('hl-v2-sub-high-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/inconsistent submit_turn/);
+    expect(() => rescoreRawStage0b({
+      rawInputPath: makeRawFile('raw-non-sub-turn.json', { stop_reason: 'turn_cap', submit_turn: 2 }),
+      outputDir: makeScratch('hl-v2-sub-cap-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/non-null submit_turn/);
+
+    const goodRaw = makeRawFile('raw-valid-overwrite.json', {});
+    const rescoreOut = makeScratch('hl-v2-rescore-ow-');
+    rescoreRawStage0b({ rawInputPath: goodRaw, outputDir: rescoreOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) });
+    expect(() => rescoreRawStage0b({
+      rawInputPath: goodRaw,
+      outputDir: rescoreOut,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/refusing to overwrite populated/);
+    expect(() => rescoreRawStage0b({
+      rawInputPath: goodRaw,
+      outputDir: rescoreOut,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+      allowOverwritePopulated: true,
+    })).not.toThrow();
+
+    // 6. CLI rejects option-looking --raw-output values (e.g. --raw-output --paid) before openPaid.
+    const cliProc = Bun.spawnSync(
+      ['bun', 'eval/runner/harness-loading-registry.ts', '--mode', 'stage0b-smoke', '--raw-output', '--paid'],
+      { cwd: ROOT, stdout: 'pipe', stderr: 'pipe' },
+    );
+    expect(cliProc.exitCode).not.toBe(0);
+    expect(cliProc.stderr.toString()).toContain('--raw-output requires a value, not another option');
   });
 });
 
