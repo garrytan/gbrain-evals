@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import { spawnSync } from 'node:child_process';
-import { BudgetRun, closeLedgers, priceRequest } from '../../eval/runner/budget-ledger.ts';
-import { FAIL_CLOSED_ERROR, runAgent } from '../../eval/runner/cat40/loop.ts';
+import { BudgetRun, closeLedgers, installPaidRequestGuard, priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { FAIL_CLOSED_ERROR, ProviderError, runAgent } from '../../eval/runner/cat40/loop.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { validateReceipt, validateStoredReceipt } from '../../eval/runner/receipt.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
@@ -238,6 +238,37 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     expect(abortedVerdict.gates.all_sessions_complete).toBe(false);
     expect(abortedVerdict.non_cached_reduction_vs_arm2).toBeCloseTo((fullA2R1.non_cached_input - fullA1R1.non_cached_input) / fullA2R1.non_cached_input, 8);
 
+    // A 3-turn session whose final turn ended in an infra stop (e.g. harness_error) must NOT count as complete or enter matched-repeat reduction.
+    const t3InfraTurn: ScoredTurnRecord = {
+      ...fullA1R2.turns[2]!,
+      stop: 'harness_error',
+      error: 'synthetic turn-3 infra failure',
+      usage: { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 },
+      usd: 0,
+    };
+    const infraT3Session = summarizeSession({
+      session_id: 'arm1_proactive_tail-r2', arm: 'arm1_proactive_tail', repeat: 2,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [fullA1R2.turns[0]!, fullA1R2.turns[1]!, t3InfraTurn],
+    });
+    const infraT3Arm = summarizeArm('arm1_proactive_tail', [fullA1R1, infraT3Session]);
+    expect(infraT3Arm.sessions).toBe(2);
+    expect(infraT3Arm.complete_sessions).toBe(1);
+    expect(infraT3Arm.mean_non_cached_input_per_session).toBe(fullA1R1.non_cached_input);
+    const infraT3Verdict = evaluateStage0Gates({
+      arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false))),
+      arm1_proactive_tail: infraT3Arm,
+      arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true))),
+    }, 0, {
+      expectedRepeats: 2,
+      sessionsByArm: {
+        arm0_cold_start: [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false)),
+        arm1_proactive_tail: [fullA1R1, infraT3Session],
+        arm2_proactive_prefix_mutating: [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true)),
+      },
+    });
+    expect(infraT3Verdict.gates.all_sessions_complete).toBe(false);
+    expect(infraT3Verdict.passed).toBe(false);
+
     // JSON error responses from get_page must not count as opened_canonical_registry in scoreToolTrace.
     const jsonErrTrace = scoreToolTrace(corpus.turns[0]!, [{
       name: 'get_page', args: { slug: corpus.turns[0]!.registry_slug }, ms: 5, chars: 36, truncated: false,
@@ -425,40 +456,59 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
       expect(guard.count()).toBe(1);
     } finally { guard.restore(); }
 
-    // Item #6: live Particle preflight refuses unguarded live fetch, runs under explicit mock fetchImpl, and rewrites Anthropic URL/Request probes.
+    // Item #6: live Particle preflight refuses calls with no actively installed PaidRequestGuard (before install and after uninstall),
+    // routes through the active ledger guard when installed, and rejects 401/402/403/429 and empty 200 without leaking keys.
     const syntheticKey = ['ptcl', 'unit', 'mock', 'token'].join('_');
     const particleEnv = { ['PARTICLE' + '_API_KEY']: syntheticKey };
-    await expect(probeParticlePreflight('particle:particle-1', { env: particleEnv })).rejects.toThrow(/active PaidRequestGuard/);
-    await expect(probeParticlePreflight('particle:particle-1', { fetchImpl: globalThis.fetch, env: particleEnv })).rejects.toThrow(/active PaidRequestGuard/);
+    const preGuardCheck = installDeadFetch('particle-no-guard');
+    try {
+      await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+      expect(preGuardCheck.count()).toBe(0);
+    } finally { preGuardCheck.restore(); }
+
+    const pLedgerDir = mkdtempSync(join(tmpdir(), 'invp-particle-preflight-'));
+    const pLedgerPath = join(pLedgerDir, 'p.sqlite');
+    let nextParticleResp: () => Response = () => new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 8, completion_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
     let capturedParticleUrl = '';
     let capturedParticleBody: Record<string, unknown> = {};
-    const okParticle = await probeParticlePreflight('particle:particle-1', {
-      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
-        capturedParticleUrl = String(url);
-        capturedParticleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-        return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 8, completion_tokens: 2 } }), { status: 200 });
-      }) as unknown as typeof fetch,
-      env: particleEnv,
-    });
-    expect(okParticle.ok).toBe(true);
-    expect(priceRequest(capturedParticleUrl, capturedParticleBody)?.model).toBe('particle-1');
-    for (const badStatus of [401, 402, 403, 429]) {
-      let errMsg = '';
+    try {
+      const pRun = BudgetRun.open({ runner: 'particle-preflight-test', budgetUsd: 1, ledgerPath: pLedgerPath, programCapUsd: 10 });
+      const pGuard = installPaidRequestGuard(pRun, {
+        fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+          capturedParticleUrl = String(url);
+          capturedParticleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return nextParticleResp();
+        }) as unknown as typeof fetch,
+      });
       try {
-        await probeParticlePreflight('particle:particle-1', {
-          fetchImpl: (async () => new Response(JSON.stringify({ error: { message: syntheticKey } }), { status: badStatus })) as unknown as typeof fetch,
-          env: particleEnv,
-        });
-      } catch (err) { errMsg = (err as Error).message; }
-      expect(errMsg).toContain('HTTP ' + badStatus);
-      expect(errMsg).not.toContain(syntheticKey);
+        const okParticle = await probeParticlePreflight('particle:particle-1', particleEnv);
+        expect(okParticle.ok).toBe(true);
+        expect(priceRequest(capturedParticleUrl, capturedParticleBody)?.model).toBe('particle-1');
+        for (const badStatus of [401, 402, 403, 429]) {
+          nextParticleResp = () => new Response(JSON.stringify({ error: { message: syntheticKey } }), { status: badStatus });
+          let errMsg = '';
+          try { await probeParticlePreflight('particle:particle-1', particleEnv); } catch (err) { errMsg = (err as Error).message; }
+          expect(errMsg).toContain('HTTP ' + badStatus);
+          expect(errMsg).not.toContain(syntheticKey);
+        }
+        nextParticleResp = () => new Response('', { status: 200 });
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/empty body/);
+        nextParticleResp = () => new Response(JSON.stringify({ choices: [] }), { status: 200 });
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/empty completion/);
+      } finally {
+        pGuard.uninstall();
+        pRun.close({ finish: true });
+      }
+      // After uninstall, the guard is no longer active and preflight must refuse without touching transport.
+      const postGuardCheck = installDeadFetch('particle-post-uninstall');
+      try {
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+        expect(postGuardCheck.count()).toBe(0);
+      } finally { postGuardCheck.restore(); }
+    } finally {
+      closeLedgers();
+      rmSync(pLedgerDir, { recursive: true, force: true });
     }
-    await expect(probeParticlePreflight('particle:particle-1', {
-      fetchImpl: (async () => new Response('', { status: 200 })) as unknown as typeof fetch, env: particleEnv,
-    })).rejects.toThrow(/empty body/);
-    await expect(probeParticlePreflight('particle:particle-1', {
-      fetchImpl: (async () => new Response(JSON.stringify({ choices: [] }), { status: 200 })) as unknown as typeof fetch, env: particleEnv,
-    })).rejects.toThrow(/empty completion/);
 
     const anthInit = rewriteAnthropicPreflightBody(new URL('https://api.anthropic.com/v1/messages'), {
       method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 128, messages: [{ role: 'user', content: 'Reply with ok.' }] }),
@@ -495,11 +545,13 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     // and infra-stop aborts do not double-count errors or attempts.
     const synthAuth = ['Bea', 'rer ', 'testauth', '_secret_987654'].join('');
     const synthKey = ['s', 'k', '-ant-unitfake1234567890'].join('');
+    const synthApiVal = ['tok', 'quoted', 'secret999'].join('_');
+    const realProvErr = new ProviderError(401, JSON.stringify({ error: { ['api' + '_key']: synthApiVal, auth: synthAuth, key: synthKey } }));
     const failedTurnSession = summarizeSession({
       session_id: 'arm0_cold_start-r1', arm: 'arm0_cold_start', repeat: 1, model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
       turns: [{
         turn_index: 1, turn_id: 'active_inventory', registry_slug: corpus.turns[0]!.registry_slug,
-        stop: 'error', error: `ProviderError: HTTP 401 {"error":"invalid ${synthAuth} ${synthKey}"}`,
+        stop: 'error', error: realProvErr.message,
         answer: scoreTurnAnswer(corpus.turns[0]!, corpus.gold, null),
         trace: scoreToolTrace(corpus.turns[0]!, [], false),
         usage: { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 }, usd: 0, steps: [],
@@ -518,6 +570,9 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     expect(infraErrBuilt.receipt.accounting?.scored).toBe(0);
     expect(infraErrBuilt.receipt.accounting?.errors).toBe(1);
     expect(infraErrBuilt.receipt.errors).toHaveLength(1);
+    // Preserve ordinary hyphenated words and >320-char non-error strings in data while omitting raw provider error bodies.
+    const longReason = 'risk-assessment-registry and task-harbor-inventory ' + 'x'.repeat(340);
+    (infraErrBuilt.receipt.data as { verdict: { reasons: string[] } }).verdict.reasons.push(longReason);
     const pubInfraErr = buildPublicStage0Receipt(infraErrBuilt.receipt, {
       runnerCommit: infraErrBuilt.receipt.execution?.source_tree?.git_head ?? recordedHead,
       rawReceiptSha256: 'c'.repeat(64),
@@ -526,8 +581,10 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     const pubInfraJson = JSON.stringify(pubInfraErr);
     expect(pubInfraJson).not.toContain(synthAuth);
     expect(pubInfraJson).not.toContain(synthKey);
-    expect(pubInfraJson).toContain('provider_error HTTP 401');
+    expect(pubInfraJson).not.toContain(synthApiVal);
+    expect(pubInfraJson).toContain('stop=error http=401');
     expect(pubInfraJson).toContain('raw diagnostic kept in private receipt');
+    expect(pubInfraJson).toContain(longReason);
 
     const budgetErrBuilt = buildStage0Receipt({
       model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,

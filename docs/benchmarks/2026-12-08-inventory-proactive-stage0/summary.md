@@ -18,7 +18,7 @@ Settled call: **NO-GO** on the current Harbor Operations Stage-0 slice. Fix the 
 - **gbrain build:** `0.60.820.0` (`github:garrytan/gbrain#235b12cc36c6378eb80ef980d76ede2634759c79`)
 - **Subject model:** `anthropic:claude-opus-5-5` only (zero other model providers, zero cloud runner VMs)
 - **Attested runner commit:** `c26dc5d17e549897115742b18b8062ae2506db20` (clean worktree, source tree SHA-256 `39fb08163199f993bdebac9bd276093289c72bc1ad8b84c1f0b94e602e8ba4ff`)
-- **Uncounted evidence archive:** [receipt-public.json](./receipt-public.json) (SHA-256 `79d96c41aaa514c187a0cdc58ae74404f92b7d329d3004b2c7a2ea97e4e4b776`, `publishable: false`, `uncounted_stage0_smoke: true`, raw receipt SHA-256 `38c4d2593eb6c5c6b3f3f4a5bdd7c39d3c1d3703ba1c25a265575329a62fcd34`)
+- **Uncounted evidence archive:** [receipt-public.json](./receipt-public.json) (SHA-256 `c19c165e5da4ed0f803fa3cc0f9fb88686ff8edd772f0d7678ac34b24c92775d`, `publishable: false`, `uncounted_stage0_smoke: true`, raw receipt SHA-256 `78b14147416f830ff3207cd16e414b6ccf0c84d7713518a31360f0abc00ee622`)
 
 ## Pre-Live Gates
 

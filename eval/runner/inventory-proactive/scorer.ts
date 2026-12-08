@@ -71,6 +71,10 @@ export interface Stage0GateVerdict {
   reasons: string[];
 }
 
+export const INFRA_STOP_REASONS = new Set(['error', 'budget', 'timed_out', 'harness_error']);
+export function isCompleteSession(session: SessionScoreSummary): boolean {
+  return session.turns.length === 3 && session.turns.every(t => !INFRA_STOP_REASONS.has(t.stop));
+}
 const SEARCH_TOOLS = new Set(['search', 'query', 'recall']);
 const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);
 const ITEM_PREFIXES = ['stations/', 'sensors/', 'bulletins/'];
@@ -209,7 +213,7 @@ export function summarizeSession(params: { session_id: string; arm: ArmId; repea
   const exact = params.turns.filter(t => t.answer.exact_match).length;
   return {
     ...params,
-    session_all3_pass: params.turns.length === 3 && exact === 3,
+    session_all3_pass: params.turns.length === 3 && exact === 3 && params.turns.every(t => !INFRA_STOP_REASONS.has(t.stop)),
     turn1_standalone_exact_match: params.turns[0]?.answer.exact_match === true,
     exact_complete_turns: exact,
     unsubmitted_turns: params.turns.filter(t => !t.answer.submitted).length,
@@ -226,7 +230,7 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
   const exact = turns.filter(t => t.answer.exact_match).length;
   const usage = sumUsage(sessions.map(s => s.usage));
   const nonCached = usage.uncached_input + usage.cache_write;
-  const completeSessions = sessions.filter(s => s.turns.length === 3);
+  const completeSessions = sessions.filter(isCompleteSession);
   const completeNonCached = completeSessions.reduce((s, x) => s + x.non_cached_input, 0);
   const totalUsd = sessions.reduce((s, x) => s + x.usd, 0);
   const byTask = (['active_inventory', 'audit_and_supersession', 'recent_arrivals'] as const)
@@ -268,8 +272,8 @@ export function evaluateStage0Gates(
   );
   let reduction: number | null = null;
   if (opts?.sessionsByArm) {
-    const c1 = new Map(opts.sessionsByArm.arm1_proactive_tail.filter(s => s.turns.length === 3).map(s => [s.repeat, s.non_cached_input]));
-    const c2 = new Map(opts.sessionsByArm.arm2_proactive_prefix_mutating.filter(s => s.turns.length === 3).map(s => [s.repeat, s.non_cached_input]));
+    const c1 = new Map(opts.sessionsByArm.arm1_proactive_tail.filter(isCompleteSession).map(s => [s.repeat, s.non_cached_input]));
+    const c2 = new Map(opts.sessionsByArm.arm2_proactive_prefix_mutating.filter(isCompleteSession).map(s => [s.repeat, s.non_cached_input]));
     const matched = [...c1.keys()].filter(r => c2.has(r));
     if (matched.length > 0) {
       const m1 = matched.reduce((s, r) => s + c1.get(r)!, 0) / matched.length;

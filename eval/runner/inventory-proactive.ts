@@ -17,7 +17,7 @@ import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/conte
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, ledgerStatus, startPaidRun, type PaidRequestGuard, type RunSummary } from './budget-ledger.ts';
+import { budgetOptionsFrom, isPaidRequestGuardActive, ledgerStatus, startPaidRun, type RunSummary } from './budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
@@ -36,7 +36,7 @@ import {
   type BulletinPriority, type GeneratedCorpus, type InventoryTurnSpec, type TurnId,
 } from './inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
+  evaluateStage0Gates, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict,
 } from './inventory-proactive/scorer.ts';
 
@@ -141,7 +141,7 @@ export function installDeadFetch(label: string): { count: () => number; restore:
 
 const FROZEN_BASE_SYSTEM = 'You are answering Harbor Operations inventory questions using the gbrain MCP tools.\nAlways verify exact completeness from authoritative pages before answering, then call submit_answer exactly once with structured JSON.';
 const UNIX_SOCK_CAP = 103;
-const INFRA_STOPS = new Set(['error', 'budget', 'timed_out', 'harness_error']);
+const INFRA_STOPS = INFRA_STOP_REASONS;
 
 /** Pin Gemini's unpriced alias probe URL to a ledger-priced Gemini Flash model so preflight stays under budget-ledger.ts. */
 export function rewritePreflightUrlForLedger(url: string): string {
@@ -697,21 +697,18 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
   return { probed: ['OPENAI_API_KEY'], presence: [] };
 }
 
-/** 1-call live Particle preflight under an active PaidRequestGuard (or explicit mock fetchImpl); aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
+/** 1-call live Particle preflight bound to an actively installed PaidRequestGuard; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
 export async function probeParticlePreflight(
   model: string,
-  opts: { guard?: PaidRequestGuard; fetchImpl?: typeof fetch; env?: Record<string, string | undefined> } = {},
+  env: Record<string, string | undefined> = process.env,
 ): Promise<{ ok: true; status: number; model: string }> {
-  const hasExplicitMockFetch = opts.fetchImpl !== undefined && opts.fetchImpl !== globalThis.fetch;
-  if (!opts.guard && !hasExplicitMockFetch) {
-    throw new Error('Refusing live Particle preflight without an active PaidRequestGuard; pass { guard } for live runs or an explicit non-global { fetchImpl } for tests.');
+  if (!isPaidRequestGuardActive()) {
+    throw new Error('Refusing live Particle preflight without an actively installed PaidRequestGuard; open a budget-ledger run and install its guard first.');
   }
-  const fetchImpl = opts.guard ? globalThis.fetch : opts.fetchImpl!;
-  const env = opts.env ?? process.env;
   const canonical = model.includes(':') ? model : `particle:${model}`;
   const req = compatRequest(canonical, [{ role: 'user', content: 'Reply with ok.' }], { effort: 'none', maxOutputTokens: 16, outputFloor: 16 }, env);
   assertMetered(req);
-  const res = await fetchImpl(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body) });
+  const res = await globalThis.fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body) });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`Live Particle key/quota preflight failed for ${canonical} (HTTP ${res.status})`);
@@ -796,22 +793,30 @@ const PUBLIC_REDACT_KEYS = new Set([
 ]);
 const CAPY_LOCAL_PATH_RE = /(?:^|[\s"'=(:,\[])(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)/;
 const PUBLIC_DOLLAR_RE = /\$\s?\d[\d,]*(?:\.\d+)?/g;
-const PUBLIC_SECRET_RE = /(?:Bearer\s+\S+|(?:sk|pk|rk|key)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*[^\s,;'"}\]\)]+|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
-const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:Bearer\s+[A-Za-z0-9._-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:x-api-key|authorization)\s*[:=]\s*(?!<redacted>)[A-Za-z0-9._-]{6,})/i;
+const PUBLIC_SECRET_RE = /(?:\bBearer\s+\S+|\b(?:sk|pk|rk)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*["']?\s*[:=]\s*["']?[^\s,;'"}\]\)]+|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
+const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:x-api-key|authorization|api[_-]?key)\s*["']?\s*[:=]\s*["']?(?!<redacted>)[A-Za-z0-9._-]{6,})/i;
 
-function sanitizePublicDiagnostic(text: string): string {
-  const providerHttp = text.match(/ProviderError\b[^\n]*?\b(\d{3})\b/i) ?? text.match(/\bHTTP\s+(\d{3})\b/i);
-  if (providerHttp && (/ProviderError/i.test(text) || /\{\s*"error"/.test(text) || text.length > 260)) {
-    return `provider_error HTTP ${providerHttp[1]} (raw provider diagnostic omitted from public receipt)`;
+function sanitizePublicError(err: ProbeError): ProbeError {
+  const msg = err.message;
+  const stopMatch = msg.match(/\bstop=([a-z_]+)/i);
+  const statusMatch = msg.match(/\bprovider\s+error\s+(\d{3})\b/i)
+    ?? msg.match(/\bProviderError\b[^\n]*?\b(\d{3})\b/i)
+    ?? msg.match(/\bHTTP\s+(\d{3})\b/i);
+  if (err.origin === 'dependency' || statusMatch !== null || (stopMatch && INFRA_STOPS.has(stopMatch[1]!.toLowerCase()) && stopMatch[1]!.toLowerCase() !== 'harness_error')) {
+    const parts = [
+      stopMatch ? `stop=${stopMatch[1]!.toLowerCase()}` : 'provider_error',
+      ...(statusMatch ? [`http=${statusMatch[1]}`] : []),
+    ];
+    return { probe_id: err.probe_id, origin: err.origin, message: `${parts.join(' ')} (raw provider diagnostic omitted from public receipt)` };
   }
-  const clean = text
+  const clean = msg
     .replace(PUBLIC_DOLLAR_RE, '$<redacted>')
     .replace(PUBLIC_SECRET_RE, '<redacted>');
-  return clean.length > 320 ? `${clean.slice(0, 317)}...` : clean;
+  return { probe_id: err.probe_id, origin: err.origin, message: clean.length > 320 ? `${clean.slice(0, 317)}...` : clean };
 }
 
 function stripPublicSpendKeys(value: unknown, keyPath = ''): unknown {
-  if (typeof value === 'string') return sanitizePublicDiagnostic(value);
+  if (typeof value === 'string') return value.replace(PUBLIC_DOLLAR_RE, '$<redacted>');
   if (Array.isArray(value)) return value.map(item => stripPublicSpendKeys(item, keyPath));
   if (value && typeof value === 'object') {
     const obj = value as Record<string, unknown>;
@@ -842,11 +847,7 @@ export function buildPublicStage0Receipt(
   const data = (privateReceipt.data ?? {}) as Record<string, unknown>;
   const arms = (data.arms ?? {}) as Record<string, ArmAggregateSummary>;
   const totalUsage = sumUsage(Object.values(arms).map(a => a.usage).filter(Boolean));
-  const sanitizedErrors = privateReceipt.errors.map(e => ({
-    probe_id: e.probe_id,
-    origin: e.origin,
-    message: sanitizePublicDiagnostic(e.message),
-  }));
+  const sanitizedErrors = privateReceipt.errors.map(sanitizePublicError);
   const rawPublic = {
     schema_version: privateReceipt.schema_version,
     benchmark_version: privateReceipt.benchmark_version,
@@ -954,7 +955,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
       throw new Error(`Stage-0 joined/opened ledger budget ($${budgetRun.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
     }
     if (bareModel(model).startsWith('particle-')) {
-      await probeParticlePreflight(model, { guard });
+      await probeParticlePreflight(model);
     } else {
       const keys = requiredPreflightKeysFor(model);
       const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
