@@ -372,7 +372,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition), meta: { pointer_slugs: emitted, system_addition_chars: addition.length } };
         },
       });
-      if (agentRun.conversation) conversation = agentRun.conversation;
+      if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') conversation = agentRun.conversation;
       persistRawTurn(agentRun);
       const emitted = firstStepRef.slugs ?? [];
       const tp = emitted.includes(turn.registry_slug) ? 1 : 0;

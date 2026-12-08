@@ -533,6 +533,9 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         expect(rawLines[1]!.turn_index).toBe(2);
         expect(rawLines[1]!.stop).toBe('error');
         expect(rawLines[1]!.conversation?.transcript?.some(m => m.role === 'user' && m.content === corpus.turns[1]!.prompt)).toBe(true);
+        expect(rawLines[2]!.turn_index).toBe(3);
+        expect(rawLines[2]!.conversation?.transcript?.some(m => m.role === 'user' && m.content === corpus.turns[2]!.prompt)).toBe(true);
+        expect(rawLines[2]!.conversation?.transcript?.some(m => m.role === 'user' && m.content === corpus.turns[1]!.prompt)).toBe(false);
       } finally {
         rmSync(errDir, { recursive: true, force: true });
       }
