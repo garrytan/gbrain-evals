@@ -1060,7 +1060,6 @@ export class Campaign {
     const fp = await import('./fleet-preflight.ts');
     const requiredKeys = fp.requiredProviderKeysForCampaign(this.manifest, [c], {
       fallbackOpenAI: this.q1,
-      env: process.env,
     });
     const preregistration = fp.campaignPreregistrationCheck(this.manifest, REPO_ROOT);
     const waveOk = fp.isVerifiedPreflightResult(opts.verifiedWavePreflight)
@@ -1547,7 +1546,6 @@ export function ubiRunner(
     const isQ1Manifest = campaign?.manifest ? isQ1(campaign.manifest) : false;
     const requiredKeys = fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], {
       fallbackOpenAI: isQ1Manifest,
-      env: process.env,
     });
     const preregistration = fp.campaignPreregistrationCheck(campaign?.manifest ?? null, REPO_ROOT);
     const candidate = ctx.verifiedPreflight ?? verified;

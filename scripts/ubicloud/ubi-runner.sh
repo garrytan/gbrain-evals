@@ -137,19 +137,11 @@ fleet_preflight() {
     done
     [ "$added_extra" = 1 ] || die "UBI_PREFLIGHT_KEYS must name at least one provider key"
   fi
-  # When neither --pass nor UBI_PREFLIGHT_KEYS named a provider key, probe any set in the environment.
-  if [ ${#keys[@]} -eq 0 ]; then
-    for k in GEMINI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY; do
-      v=${!k:-}
-      if [ -n "$v" ]; then
-        add_preflight_key "$k"
-      fi
-    done
-  fi
+  # Probe only keys explicitly named via --pass or UBI_PREFLIGHT_KEYS; keyless VMs still run the selftest.
   local args=("$PREFLIGHT_SCRIPT" check)
   if [ ${#keys[@]} -gt 0 ]; then
     local joined=""
-    for k in "${keys[@]}"; do
+    for k in ${keys[@]+"${keys[@]}"}; do
       joined="${joined:+$joined,}$k"
     done
     args+=(--keys "$joined")

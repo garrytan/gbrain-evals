@@ -71,6 +71,7 @@ export type FleetPreflightErrorCode =
   | 'PREREG_JUDGE_CHECK_FAILED'
   | 'PROVIDER_KEY_MISSING'
   | 'PROVIDER_PREFLIGHT_HTTP_ERROR'
+  | 'PROVIDER_PREFLIGHT_MODEL_NOT_FOUND'
   | 'PROVIDER_PREFLIGHT_EMPTY_BODY'
   | 'PROVIDER_PREFLIGHT_NETWORK_ERROR'
   | 'INVALID_PREFLIGHT_CONFIG';
@@ -212,6 +213,25 @@ function scrubSecrets(text: string, secrets: readonly string[]): string {
 function safeErrorText(err: unknown, secrets: readonly string[]): string {
   const raw = err instanceof Error ? err.message : String(err);
   return scrubSecrets(raw, secrets).slice(0, 300);
+}
+
+function extractSafeErrorSnippet(bodyText: string, secrets: readonly string[]): string {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: unknown } | string; message?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) candidate = parsed.error.trim();
+      else if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+        candidate = parsed.error.message.trim();
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        candidate = parsed.message.trim();
+      }
+    } catch { /* fall back to scrubbed plain text */ }
+  }
+  const clean = scrubSecrets(candidate.replace(/\s+/g, ' ').trim(), secrets);
+  return clean.length > 160 ? `${clean.slice(0, 157)}...` : clean;
 }
 
 // ─── Check 1: Keyless planted-bug selftest ───────────────────────────
@@ -608,7 +628,10 @@ const GEMINI_PROBE_SPEC: ProviderProbeSpec = {
       },
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: 'Reply with ok.' }] }],
-        generationConfig: { maxOutputTokens: 16 },
+        generationConfig: {
+          maxOutputTokens: 128,
+          thinkingConfig: { thinkingBudget: 0 },
+        },
       }),
     },
   }),
@@ -660,21 +683,15 @@ const PROVIDER_SPECS: Readonly<Record<PreflightKeyEnv, ProviderProbeSpec>> = {
   },
   OPENROUTER_API_KEY: {
     provider: 'openrouter',
-    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-    model: 'google/gemini-2.5-flash',
+    endpoint: 'https://openrouter.ai/api/v1/key',
+    model: 'openrouter/key',
     buildRequest: key => ({
-      url: 'https://openrouter.ai/api/v1/chat/completions',
+      url: 'https://openrouter.ai/api/v1/key',
       init: {
-        method: 'POST',
+        method: 'GET',
         headers: {
-          'content-type': 'application/json',
           authorization: `Bearer ${key}`,
         },
-        body: JSON.stringify({
-          model: 'google/gemini-2.5-flash',
-          max_tokens: 16,
-          messages: [{ role: 'user', content: 'Reply with ok.' }],
-        }),
       },
     }),
   },
@@ -718,7 +735,26 @@ function responseBodyProblem(bodyText: string, status: number, contentType: stri
       const parts = (c as { content?: { parts?: Array<{ text?: unknown }> } })?.content?.parts;
       return Array.isArray(parts) && parts.some(p => typeof p?.text === 'string' && p.text.trim().length > 0);
     });
-    return hasText ? null : 'HTTP 200 with empty Gemini text parts';
+    if (hasText) return null;
+    const usage = obj.usageMetadata as { candidatesTokenCount?: unknown; thoughtsTokenCount?: unknown } | undefined;
+    const generatedTokens = (typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : 0)
+      + (typeof usage?.thoughtsTokenCount === 'number' ? usage.thoughtsTokenCount : 0);
+    const hitMaxTokens = candidates.some(c => (c as { finishReason?: unknown })?.finishReason === 'MAX_TOKENS');
+    if (hitMaxTokens && generatedTokens > 0) return null;
+    return 'HTTP 200 with empty Gemini text parts';
+  }
+
+  // OpenRouter /api/v1/key metadata response shape
+  if ('data' in obj && !('choices' in obj) && !('output' in obj) && !('content' in obj)) {
+    const data = obj.data;
+    if (data === null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data as Record<string, unknown>).length === 0) {
+      return 'HTTP 200 with empty OpenRouter key metadata';
+    }
+    const limitRemaining = (data as { limit_remaining?: unknown }).limit_remaining;
+    if (typeof limitRemaining === 'number' && Number.isFinite(limitRemaining) && limitRemaining <= 0) {
+      return 'HTTP 200 with exhausted OpenRouter key limit (limit_remaining <= 0)';
+    }
+    return null;
   }
 
   // OpenAI / OpenRouter chat completions response shape
@@ -834,16 +870,21 @@ export async function runProviderKeyPreflight(
       const response = await fetchImpl(url, { ...init, signal: controller.signal });
       const status = response.status;
       if (ABORT_HTTP_STATUS_SET.has(status) || status < 200 || status >= 300) {
-        try { await response.text(); } catch { /* ignore read error on failed status */ }
+        let rawErr = '';
+        try { rawErr = await response.text(); } catch { /* ignore read error on failed status */ }
+        const snippet = extractSafeErrorSnippet(rawErr, secretValues);
+        const isNotFound = status === 404;
         const kind = status === 401
           ? 'unauthorized'
           : status === 402
             ? 'payment/quota required'
             : status === 403
               ? 'forbidden'
-              : status === 429
-                ? 'rate limited or quota exhausted'
-                : 'unexpected non-2xx response';
+              : isNotFound
+                ? 'model or endpoint not found'
+                : status === 429
+                  ? 'rate limited or quota exhausted'
+                  : 'unexpected non-2xx response';
         probes.push({
           provider: spec.provider,
           key_env: keyEnv,
@@ -851,8 +892,8 @@ export async function runProviderKeyPreflight(
           model: spec.model,
           ok: false,
           status,
-          code: 'PROVIDER_PREFLIGHT_HTTP_ERROR',
-          detail: `${keyEnv} probe returned HTTP ${status} (${kind})`,
+          code: isNotFound ? 'PROVIDER_PREFLIGHT_MODEL_NOT_FOUND' : 'PROVIDER_PREFLIGHT_HTTP_ERROR',
+          detail: `${keyEnv} probe returned HTTP ${status} (${kind})${snippet ? `: ${snippet}` : ''}`,
         });
         continue;
       }
@@ -995,7 +1036,7 @@ export interface CampaignPreflightLike {
 export function requiredProviderKeysForCampaign(
   manifest: CampaignPreflightLike | null | undefined,
   cells?: ReadonlyArray<{ providers?: readonly string[]; pass?: readonly string[]; gemini_key_env?: string }>,
-  opts: { fallbackOpenAI?: boolean; env?: Record<string, string | undefined> } = {},
+  opts: { fallbackOpenAI?: boolean } = {},
 ): PreflightKeyEnv[] {
   const keys = new Set<PreflightKeyEnv>();
   const addKey = (raw: string) => {
@@ -1020,12 +1061,6 @@ export function requiredProviderKeysForCampaign(
     for (const p of c.pass ?? []) addKey(p);
     for (const p of c.providers ?? []) addKey(p);
     if (c.gemini_key_env) addKey(c.gemini_key_env);
-  }
-
-  if (keys.size === 0 && opts.env) {
-    for (const k of PROVIDER_KEY_ENVS) {
-      if ((opts.env[k] ?? '').trim() !== '') keys.add(k);
-    }
   }
 
   if (keys.size === 0) {

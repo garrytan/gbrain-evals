@@ -80,6 +80,12 @@ function okResponseForUrl(url: string): Response {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   }
+  if (url.includes('openrouter.ai/api/v1/key')) {
+    return new Response(
+      JSON.stringify({ data: { label: 'test-key', limit: 100, limit_remaining: 42 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }
   return new Response(
     JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
     { status: 200, headers: { 'content-type': 'application/json' } },
@@ -260,6 +266,15 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     expect(geminiCall.url).not.toContain(SYNTH_KEYS.GEMINI_API_KEY);
     expect(geminiCall.url).not.toContain('key=');
     expect((geminiCall.init?.headers as Record<string, string>)['x-goog-api-key']).toBe(SYNTH_KEYS.GEMINI_API_KEY);
+    const geminiBody = JSON.parse(String(geminiCall.init?.body ?? '{}')) as {
+      generationConfig?: { maxOutputTokens?: number; thinkingConfig?: { thinkingBudget?: number } };
+    };
+    expect(geminiBody.generationConfig?.maxOutputTokens).toBeGreaterThanOrEqual(64);
+    expect(geminiBody.generationConfig?.thinkingConfig?.thinkingBudget).toBe(0);
+
+    const openrouterCall = calls.find(c => c.url.includes('openrouter.ai'))!;
+    expect(openrouterCall.url).toBe('https://openrouter.ai/api/v1/key');
+    expect(openrouterCall.init?.method).toBe('GET');
 
     const serialized = JSON.stringify(report);
     for (const val of Object.values(SYNTH_KEYS)) {
@@ -302,6 +317,8 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
       JSON.stringify({ content: [{ type: 'text', text: '' }] }),
       JSON.stringify({ output: [] }),
       JSON.stringify({ choices: [{ message: { content: '' } }] }),
+      JSON.stringify({ data: {} }),
+      JSON.stringify({ data: { label: 'empty-quota', limit: 10, limit_remaining: 0 } }),
     ];
     for (const body of emptyBodies) {
       const { fetchImpl } = makeMockFetch(() => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
@@ -313,6 +330,41 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
       expect(report.ok, `expected failure for body: ${JSON.stringify(body)}`).toBe(false);
       expect(report.probes[0]?.code).toBe('PROVIDER_PREFLIGHT_EMPTY_BODY');
     }
+  });
+
+  test('accepts Gemini MAX_TOKENS thought-only replies with positive usage tokens and classifies HTTP 404 distinctly', async () => {
+    const { fetchImpl: maxTokensFetch } = makeMockFetch(() => new Response(
+      JSON.stringify({
+        candidates: [{ content: { role: 'model' }, finishReason: 'MAX_TOKENS' }],
+        usageMetadata: { promptTokenCount: 5, thoughtsTokenCount: 11, totalTokenCount: 16 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    const maxTokensOk = await runProviderKeyPreflight({
+      requiredKeys: ['GEMINI_API_KEY'],
+      env: SYNTH_KEYS,
+      fetchImpl: maxTokensFetch,
+    });
+    expect(maxTokensOk.ok).toBe(true);
+
+    const { fetchImpl: notFoundFetch } = makeMockFetch(() => new Response(
+      JSON.stringify({ error: { message: `model retired for key ${SYNTH_KEYS.OPENROUTER_API_KEY}` } }),
+      { status: 404, headers: { 'content-type': 'application/json' } },
+    ));
+    const notFound = await runProviderKeyPreflight({
+      requiredKeys: ['OPENROUTER_API_KEY'],
+      env: SYNTH_KEYS,
+      fetchImpl: notFoundFetch,
+    });
+    expect(notFound.ok).toBe(false);
+    expect(notFound.probes[0]).toMatchObject({
+      key_env: 'OPENROUTER_API_KEY',
+      status: 404,
+      code: 'PROVIDER_PREFLIGHT_MODEL_NOT_FOUND',
+    });
+    expect(notFound.probes[0]?.detail).toContain('model retired');
+    expect(notFound.probes[0]?.detail).not.toContain(SYNTH_KEYS.OPENROUTER_API_KEY);
+    expect(notFound.probes[0]?.detail).toContain('[REDACTED]');
   });
 
   test('fails closed on missing keys and scrubs leaked keys from network errors', async () => {
@@ -490,6 +542,23 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
 
     expect(requiredProviderKeysForCampaign(manifest)).toEqual(['GEMINI_API_KEY', 'OPENROUTER_API_KEY']);
+
+    // Bare ubiRunner() with no manifest or cell provider keys runs keyless selftest without sweeping ambient env keys
+    setEnv({ OPENAI_API_KEY: SYNTH_KEYS.OPENAI_API_KEY });
+    const { fetchImpl: noNetFetch, calls: noNetCalls } = makeMockFetch(() => new Response('must not probe', { status: 401 }));
+    const keylessRunner = ubiRunner(undefined, { preflightFetch: noNetFetch });
+    const rc = await keylessRunner(['true'], {
+      lease,
+      cell: c.cell('c0'),
+      vm: null,
+      remoteOut: 'out',
+      resultsDir: dir,
+      timeoutMs: null,
+      pullEveryMs: null,
+      runner: 'true',
+    });
+    expect(rc).toBe(0);
+    expect(noNetCalls).toHaveLength(0);
   });
 
   test('bg1/dev-loop runVms aborts on mocked 402 before writing run.json or booting any VM', async () => {
@@ -635,8 +704,11 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
         return { stdout, stderr, exit, creates };
       };
 
-      // 1. Mocked HTTP 402 on `up` aborts before any VM create (even if PREFLIGHT_DONE=1 is inherited)
-      const r402 = await runUbi(['up', '-s', 'standard-4'], preload402, { PREFLIGHT_DONE: '1' });
+      // 1. Mocked HTTP 402 on `up` with UBI_PREFLIGHT_KEYS aborts before any VM create (even if PREFLIGHT_DONE=1 is inherited)
+      const r402 = await runUbi(['up', '-s', 'standard-4'], preload402, {
+        PREFLIGHT_DONE: '1',
+        UBI_PREFLIGHT_KEYS: 'GEMINI_API_KEY',
+      });
       expect(r402.exit).not.toBe(0);
       expect(r402.creates).toEqual([]);
       expect(r402.stderr).toContain('HTTP 402');
@@ -650,30 +722,28 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       expect(rRun402.stdout + rRun402.stderr).not.toContain(SYNTH_KEYS.GEMINI_API_KEY);
 
       // 3. Mocked empty HTTP 200 aborts before any VM create
-      const rEmpty = await runUbi(['up', '-s', 'standard-4'], preloadEmpty200);
+      const rEmpty = await runUbi(['up', '-s', 'standard-4'], preloadEmpty200, {
+        UBI_PREFLIGHT_KEYS: 'GEMINI_API_KEY',
+      });
       expect(rEmpty.exit).not.toBe(0);
       expect(rEmpty.creates).toEqual([]);
       expect(rEmpty.stderr).toContain('empty response body');
 
       // 4. Mocked HTTP 200 with text passes preflight and creates the VM cleanly
-      const rOk = await runUbi(['up', '-s', 'standard-4'], preloadOk);
+      const rOk = await runUbi(['up', '-s', 'standard-4'], preloadOk, {
+        UBI_PREFLIGHT_KEYS: 'GEMINI_API_KEY',
+      });
       expect(rOk.exit, rOk.stderr).toBe(0);
       expect(rOk.creates).toHaveLength(1);
       expect(rOk.stdout.trim()).toMatch(/^ubirun-gbev230-\d{10}-[0-9a-f]{8}-t12$/);
       expect(rOk.stdout + rOk.stderr).not.toContain(SYNTH_KEYS.GEMINI_API_KEY);
 
-      // 5. Explicit UBI_PREFLIGHT_KEYS scopes probing to named keys without sweeping unrelated ambient keys
-      const preloadSelective = join(dir, 'preload-selective.ts');
-      writeFileSync(
-        preloadSelective,
-        'globalThis.fetch = (async (input: string | URL | Request) => { const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url; if (url.includes("openrouter.ai")) return new Response("payment required", { status: 402 }); return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }), { status: 200, headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch;\n',
-      );
-      const rScoped = await runUbi(['up', '-s', 'standard-4'], preloadSelective, {
+      // 5. Bare `up` without --pass or UBI_PREFLIGHT_KEYS runs only the keyless selftest without sweeping unrelated ambient keys
+      const rKeylessUp = await runUbi(['up', '-s', 'standard-4'], preload402, {
         OPENROUTER_API_KEY: SYNTH_KEYS.OPENROUTER_API_KEY,
-        UBI_PREFLIGHT_KEYS: 'GEMINI_API_KEY',
       });
-      expect(rScoped.exit, rScoped.stderr).toBe(0);
-      expect(rScoped.creates).toHaveLength(1);
+      expect(rKeylessUp.exit, rKeylessUp.stderr).toBe(0);
+      expect(rKeylessUp.creates).toHaveLength(1);
     } finally {
       server.stop(true);
     }
