@@ -838,6 +838,47 @@ export class Campaign {
     return this.events().map(l => JSON.parse(l) as LeaseEvent).filter((e): e is Extract<LeaseEvent, { event: 'realized' }> => e.event === 'realized');
   }
 
+  /** Read-only check that block, campaign, and paid-window caps still fit `cellId` before any live preflight call. */
+  checkCapHeadroom(cellId: string): void {
+    const c = this.cell(cellId);
+    const block = c.block !== undefined ? this.manifest.blocks?.[c.block] : undefined;
+    if (this.q1 && block && this.blockSpend(c.block!) + c.lease_usd > block.cap_usd + 1e-9) {
+      throw refuse({ code: 'BUDGET_CAP', partial: true, message: `cell ${cellId}: block ${c.block} holds ${usd(this.blockSpend(c.block!))} of its ${usd(block.cap_usd)} cap; a ${usd(c.lease_usd)} lease would pass it`,
+        why: 'each block stops at 1.5x its estimate so one overrun cannot eat the rest of the campaign; finished cells keep their rows',
+        fix: { next: 'ask_user', user_message: `Block ${c.block} reached its cap (estimate ${usd(block.estimate_usd)}, cap ${usd(block.cap_usd)}). Report the overrun and ask whether to stop the block or approve a higher block cap.`, verify: ['bun', 'run', 'eval:scoreboard', 'status', '--campaign', this.manifestPath, '--state', this.stateDir] },
+        state: { block: c.block, held_usd: this.blockSpend(c.block!), cap_usd: block.cap_usd } });
+    }
+    if (c.lease_usd > this.manifest.cap_usd + 1e-9) {
+      throw refuse({ code: 'BUDGET_CAP', partial: true, message: `cell ${cellId}: lease ${usd(c.lease_usd)} exceeds campaign cap ${usd(this.manifest.cap_usd)}`,
+        why: 'the sum of leases can never pass the campaign cap',
+        fix: { next: 'ask_user', user_message: `Cell ${cellId} exceeds the ${usd(this.manifest.cap_usd)} campaign cap.` },
+        state: { cap_usd: this.manifest.cap_usd, lease_usd: c.lease_usd } });
+    }
+    const window = this.manifest.paid_window;
+    if (existsSync(this.statePath)) {
+      const s = this.state();
+      const ledger = ledgerStatus({ ledgerPath: s.ledger, runId: s.run_id });
+      const runRem = ledger.run?.remaining_usd ?? null;
+      const progRem = ledger.totals?.remaining_usd ?? null;
+      if ((runRem !== null && runRem + 1e-9 < c.lease_usd) || (progRem !== null && progRem + 1e-9 < c.lease_usd)) {
+        const st = this.status();
+        throw refuse({ code: 'BUDGET_CAP', partial: true, message: `cell ${cellId}: the campaign cap${window ? ` or paid window ${window.unit}'s ${usd(window.cap_usd)} cap, which counts every campaign in the window,` : ''} stops this ${usd(c.lease_usd)} lease`,
+          why: 'the sum of leases can never pass the campaign cap; leases that never reported back stay charged at their full reservation until settled or abandoned',
+          fix: { next: 'ask_user', user_message: `The ${usd(this.manifest.cap_usd)} campaign cap is reached: ${usd(st.committed_usd ?? 0)} is held, including ${usd(st.unsettled_usd)} in leases still charged at their full reservation. Settle or abandon those, apply the preregistered scope reduction, or ask for a cap decision.`,
+            verify: ['bun', 'run', 'eval:scoreboard', 'status', '--campaign', this.manifestPath, '--state', this.stateDir] },
+          state: { cap_usd: this.manifest.cap_usd, committed_usd: st.committed_usd, remaining_usd: st.remaining_usd, charged_reservations_usd: st.unsettled_usd } });
+      }
+    } else if (existsSync(this.ledger)) {
+      const ledger = ledgerStatus({ ledgerPath: this.ledger });
+      if (ledger.totals && ledger.totals.remaining_usd + 1e-9 < c.lease_usd) {
+        throw refuse({ code: 'BUDGET_CAP', partial: true, message: `cell ${cellId}: the shared ledger cap${window ? ` (paid window ${window.unit}, ${usd(window.cap_usd)})` : ''} stops this ${usd(c.lease_usd)} lease`,
+          why: 'the sum of leases can never pass the campaign or paid-window cap',
+          fix: { next: 'ask_user', user_message: `Shared ledger remaining balance (${usd(ledger.totals.remaining_usd)}) cannot cover ${usd(c.lease_usd)} for cell ${cellId}.` },
+          state: { cap_usd: this.manifest.cap_usd, remaining_usd: ledger.totals.remaining_usd } });
+      }
+    }
+  }
+
   /** Q1: dollars held by a block's leases (reserved, running, settled or abandoned at their charge). */
   blockSpend(block: string): number {
     return this.leases().filter(l => this.manifest.cells.find(c => c.id === l.cell)?.block === block)
@@ -1058,19 +1099,28 @@ export class Campaign {
     opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown },
   ): Promise<unknown> {
     const fp = await import('./fleet-preflight.ts');
-    const requiredKeys = fp.requiredProviderKeysForCampaign(this.manifest, [c], {
-      fallbackOpenAI: this.q1,
-    });
+    const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+    const requiredKeys = keylessLoopback
+      ? []
+      : fp.requiredProviderKeysForCampaign(this.manifest, [c], { fallbackOpenAI: this.q1 });
+    const requiredNonProbedKeys = keylessLoopback
+      ? []
+      : fp.requiredNonProbedKeysForCampaign(this.manifest, [c]);
     const preregistration = fp.campaignPreregistrationCheck(this.manifest, REPO_ROOT);
     const waveOk = fp.isVerifiedPreflightResult(opts.verifiedWavePreflight)
-      && fp.verifiedPreflightCoversKeys(opts.verifiedWavePreflight, requiredKeys);
+      && fp.verifiedPreflightCoversKeys(opts.verifiedWavePreflight, requiredKeys, {
+        env: process.env,
+        preregistration,
+        requiredNonProbedKeys,
+      });
     if (waveOk) return opts.verifiedWavePreflight;
-    const needsLiveKeyProbe = opts.preflightFetch !== undefined || isUbiRunnerFn(runner);
+    const needsLiveKeyProbe = !keylessLoopback && (opts.preflightFetch !== undefined || isUbiRunnerFn(runner));
     try {
       if (needsLiveKeyProbe) {
         return await fp.assertFleetPreflight({
           requiredKeys,
-          allowEmptyKeys: !this.q1 && requiredKeys.length === 0,
+          requiredNonProbedKeys,
+          allowEmptyKeys: (!this.q1 && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
           preregistration,
           fetchImpl: opts.preflightFetch,
         });
@@ -1118,7 +1168,7 @@ export class Campaign {
     if (this.sealedQ1(cellId) && insideRepository(this.stateDir)) throw refuse({ code: 'SEALED_CELL_LOCAL', message: `cell ${cellId} is sealed and --state ${this.stateDir} is inside the repository`,
       why: 'a sealed cell\'s rows, checkpoints and snapshots are pulled into the state directory, which must be a custody directory outside the checkout (A17)',
       fix: { next: 'tell_user_to_run', argv: ['bun', 'run', 'eval:scoreboard', 'doctor', '--for', 'sealed', '--campaign', this.manifestPath, '--state', '<custody dir outside the repository>/state'], user_message: 'relaunch with --state under the custody root, outside the checkout' } });
-    const verifiedPreflight = !opts.local ? await this.preflightVmLaunch(c, runner, opts) : undefined;
+    const verifiedPreflight = !opts.local && !c.local ? await this.preflightVmLaunch(c, runner, opts) : undefined;
     const vm = this.q1 && !opts.local ? this.vmName(l) : null;
     const argv = opts.local ? this.localArgv(l, opts.local.port, opts.restore) : this.launchArgv(l, { vm, restore: opts.restore, restoreFrom: opts.restoreFrom });
     this.locked(() => {
@@ -1210,7 +1260,7 @@ export class Campaign {
       restore = { realization_id: usable?.realization_id ?? null, dir: sealed && !opts.local ? '~/custody/restore' : relative(REPO_ROOT, staged), ...(usable ? { restore_command: c.restore_command } : {}) };
     }
     let verifiedWavePreflight = opts.verifiedWavePreflight;
-    if (!opts.local) {
+    if (!opts.local && !c.local) {
       try {
         verifiedWavePreflight = await this.preflightVmLaunch(c, runner, opts);
       } catch (e) {
@@ -1544,19 +1594,29 @@ export function ubiRunner(
   const run: Runner = async (argv, ctx) => {
     const fp = await import('./fleet-preflight.ts');
     const isQ1Manifest = campaign?.manifest ? isQ1(campaign.manifest) : false;
-    const requiredKeys = fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], {
-      fallbackOpenAI: isQ1Manifest,
-    });
+    const keylessLoopback = !!ctx.cell.local || fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+    const requiredKeys = keylessLoopback
+      ? []
+      : fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], { fallbackOpenAI: isQ1Manifest });
+    const requiredNonProbedKeys = keylessLoopback
+      ? []
+      : fp.requiredNonProbedKeysForCampaign(campaign?.manifest ?? null, [ctx.cell]);
     const preregistration = fp.campaignPreregistrationCheck(campaign?.manifest ?? null, REPO_ROOT);
-    const candidate = ctx.verifiedPreflight ?? verified;
-    if (!fp.isVerifiedPreflightResult(candidate) || !fp.verifiedPreflightCoversKeys(candidate, requiredKeys)) {
+    let activeVerified = ctx.verifiedPreflight ?? verified;
+    if (!fp.isVerifiedPreflightResult(activeVerified) || !fp.verifiedPreflightCoversKeys(activeVerified, requiredKeys, {
+      env: process.env,
+      preregistration,
+      requiredNonProbedKeys,
+    })) {
       try {
-        verified = await fp.assertFleetPreflight({
+        activeVerified = await fp.assertFleetPreflight({
           requiredKeys,
-          allowEmptyKeys: !isQ1Manifest && requiredKeys.length === 0,
+          requiredNonProbedKeys,
+          allowEmptyKeys: keylessLoopback || (!isQ1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
           preregistration,
           fetchImpl: opts.preflightFetch,
         });
+        verified = activeVerified;
       } catch (e) {
         if (e instanceof fp.FleetPreflightError) {
           throw refuse({
@@ -1570,7 +1630,13 @@ export function ubiRunner(
         throw e;
       }
     }
-    const p = Bun.spawn(argv, { stdout: 'inherit', stderr: 'inherit', env: { ...process.env, UBI_GC_HOURS: '0' } });
+    let spawnArgv = argv;
+    let proofFile: string | null = null;
+    if (fp.isVerifiedPreflightResult(activeVerified) && requiredKeys.length > 0 && argv[0] === 'bash' && argv[2] === 'run' && /ubi-runner\.sh$/.test(argv[1] ?? '')) {
+      proofFile = fp.writeWavePreflightProof(activeVerified);
+      spawnArgv = [...argv.slice(0, 3), '--preflight-proof', proofFile, ...argv.slice(3)];
+    }
+    const p = Bun.spawn(spawnArgv, { stdout: 'inherit', stderr: 'inherit', env: { ...process.env, UBI_GC_HOURS: '0' } });
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     // The VM enforces the cell's timeout itself (from the cell's start); this backstop allows for VM setup and the
     // snapshot, and its SIGTERM makes ubi-runner stop the command and pull its output before the VM is destroyed (A22).
@@ -1589,7 +1655,7 @@ export function ubiRunner(
         } catch { /* the next interval retries */ } finally { pulling = false; }
       }, ctx.pullEveryMs));
     }
-    try { return await p.exited; } finally { for (const t of timers) clearTimeout(t); }
+    try { return await p.exited; } finally { for (const t of timers) clearTimeout(t); if (proofFile) rmSync(proofFile, { force: true }); }
   };
   (run as unknown as Record<symbol, boolean>)[UBI_RUNNER_BRAND] = true;
   return run;

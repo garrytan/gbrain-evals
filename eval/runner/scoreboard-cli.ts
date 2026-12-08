@@ -388,11 +388,18 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
       text: `dry run from ${hostname()}: ${cells.length} cell(s); rows land under ${join(resolve(state), 'results')}; preflight ${pre.ok ? 'passes' : 'FAILS'}` };
   }
   failPreflight(pre);
+  // Enforce block/campaign/window budget caps read-only before sending any live preflight request.
+  c.checkCapHeadroom(cells[0].id);
   const fp = await import('./fleet-preflight.ts');
+  const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, cells);
+  const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, cells);
   let wavePreflight: Awaited<ReturnType<typeof fp.assertFleetPreflight>>;
   try {
     wavePreflight = await fp.assertFleetPreflight({
-      requiredKeys: fp.requiredProviderKeysForCampaign(c.manifest, cells),
+      requiredKeys,
+      requiredNonProbedKeys,
+      allowEmptyKeys: keylessLoopback || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
       preregistration: fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT),
       fetchImpl: opts.preflightFetch,
     });

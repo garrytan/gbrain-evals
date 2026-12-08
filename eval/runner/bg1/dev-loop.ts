@@ -81,7 +81,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { bg1RunClock, loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import { DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_ROUTE_CAPS } from '../metering-proxy.ts';
@@ -493,9 +493,10 @@ export interface VmRun { argv: string[]; out: string; worlds: string[]; size: st
  * leaves room, waits for them and prints any still standing. False when a VM failed or still stands.
  */
 export async function runVms(o: VmRun): Promise<boolean> {
-  const { assertFleetPreflight } = await import('../fleet-preflight.ts');
-  await assertFleetPreflight({
+  const { assertFleetPreflight, writeWavePreflightProof } = await import('../fleet-preflight.ts');
+  const verifiedPreflight = await assertFleetPreflight({
     requiredKeys: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'],
+    requiredNonProbedKeys: ['VOYAGE_API_KEY'],
     fetchImpl: o.preflightFetch,
   });
   const location = o.argv.includes('--location') ? o.argv[o.argv.indexOf('--location') + 1] : 'eu-central-h1';
@@ -508,28 +509,34 @@ export async function runVms(o: VmRun): Promise<boolean> {
   const setup = join(o.out, 'setup', 'setup.sh');
   writeFileSync(setup, `set -euo pipefail\n${o.setup}\n`);
   writeFileSync(join(o.out, 'run.json'), JSON.stringify(o.run, null, 2) + '\n');
+  const proofFile = writeWavePreflightProof(verifiedPreflight);
   const running: Array<Promise<number>> = [];
   const launched: Array<{ name: string; remote: string; local: string }> = [];
-  const owner = ubi(['owner']).trim();
-  for (const [i, world] of o.worlds.entries()) {
-    if (i) await Bun.sleep(90_000);
-    for (;;) {
-      let usage = '';
-      try { usage = execFileSync('bash', [runner, 'usage'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { usage = ''; }
-      if (ubiRoom(usage, o.vcpus, crewOf(owner)) >= 1) break;
-      console.error(`dev loop: no room for a ${o.vcpus}-vCPU VM under the project's ${UBI_PROJECT_LINE} or this crew's ${UBI_CREW_LINE} (or usage unreadable); reading again in 5 minutes`);
-      await Bun.sleep(300_000);
+  let codes: number[];
+  try {
+    const owner = ubi(['owner']).trim();
+    for (const [i, world] of o.worlds.entries()) {
+      if (i) await Bun.sleep(90_000);
+      for (;;) {
+        let usage = '';
+        try { usage = execFileSync('bash', [runner, 'usage'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { usage = ''; }
+        if (ubiRoom(usage, o.vcpus, crewOf(owner)) >= 1) break;
+        console.error(`dev loop: no room for a ${o.vcpus}-vCPU VM under the project's ${UBI_PROJECT_LINE} or this crew's ${UBI_CREW_LINE} (or usage unreadable); reading again in 5 minutes`);
+        await Bun.sleep(300_000);
+      }
+      const p = o.payloadFor(world);
+      const vm = { name: devVmName(owner, world, Date.now()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
+      launched.push(vm);
+      const args = [runner, 'run', '--preflight-proof', proofFile, '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
+        ...VM_KEYS.flatMap(k => ['--pass', k]), '--pull', `${vm.remote}:${vm.local}`, '--', `bun eval/runner/shootout-cell.ts remote --cell-b64 ${Buffer.from(JSON.stringify(p)).toString('base64')}`];
+      const log = openSync(join(o.out, `${world}.log`), 'a');
+      const proc = Bun.spawn(['bash', ...args], { cwd: REPO_ROOT, env: { ...process.env, UBI_GC_HOURS: '0' }, stdin: 'ignore', stdout: log, stderr: log });
+      running.push(proc.exited.finally(() => closeSync(log)));
     }
-    const p = o.payloadFor(world);
-    const vm = { name: devVmName(owner, world, Date.now()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
-    launched.push(vm);
-    const args = [runner, 'run', '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
-      ...VM_KEYS.flatMap(k => ['--pass', k]), '--pull', `${vm.remote}:${vm.local}`, '--', `bun eval/runner/shootout-cell.ts remote --cell-b64 ${Buffer.from(JSON.stringify(p)).toString('base64')}`];
-    const log = openSync(join(o.out, `${world}.log`), 'a');
-    const proc = Bun.spawn(['bash', ...args], { cwd: REPO_ROOT, env: { ...process.env, UBI_GC_HOURS: '0' }, stdin: 'ignore', stdout: log, stderr: log });
-    running.push(proc.exited.finally(() => closeSync(log)));
+    codes = await Promise.all(running);
+  } finally {
+    rmSync(proofFile, { force: true });
   }
-  const codes = await Promise.all(running);
   console.error(`dev loop VMs exited ${codes.join(', ')}; outputs in ${join(o.out, 'worlds')}`);
   let kept: string[];
   try { kept = keptDevVms(ubi, runner, launched); } catch (e) { kept = [`could not list this owner's VMs (${(e as Error).message.split('\n')[0]}); run bash ${runner} list --mine and destroy any of ${launched.map(v => v.name).join(', ')}`]; }

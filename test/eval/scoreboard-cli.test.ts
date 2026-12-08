@@ -285,7 +285,11 @@ describe('run', () => {
     return exit;
   };
 
-  const okPreflightFetch: typeof fetch = (async () => new Response('ok', { status: 200 })) as unknown as typeof fetch;
+  const okPreflightFetch: typeof fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = url.includes('anthropic.com') ? { content: [{ type: 'text', text: 'ok' }] } : { output_text: 'ok' };
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
 
   test('a failed child cell makes the launcher fail (exit 2) after the other cells ran', async () => {
     const c = campaign([cell('a'), cell('b')]);
@@ -311,7 +315,7 @@ describe('run', () => {
     writeFileSync(runner, '#!/usr/bin/env bash\nexit 0\n');
     chmodSync(runner, 0o755);
     const preload = join(tmp, 'mock-preflight-fetch.ts');
-    writeFileSync(preload, 'globalThis.fetch = (async () => new Response("ok", { status: 200 })) as unknown as typeof fetch;\n');
+    writeFileSync(preload, 'globalThis.fetch = (async (u: unknown) => { const s = String(u); const b = s.includes("anthropic.com") ? { content: [{ type: "text", text: "ok" }] } : { output_text: "ok" }; return new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch;\n');
     const c = campaign([cell('a', { smoke: true }), cell('b')]);
     const notSmoke = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cell', 'b'], { smoke: true, preflightFetch: okPreflightFetch }));
     expect(notSmoke.op.code).toBe('USAGE');

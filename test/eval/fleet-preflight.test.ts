@@ -17,20 +17,27 @@
  */
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
 import { runVms } from '../../eval/runner/bg1/dev-loop.ts';
 import {
   assertFleetPreflight,
+  defaultVerifyJudgeGuard,
   FleetPreflightError,
+  isLoopbackKeylessUpstream,
   PLANTED_FAULTS,
   PROVIDER_KEY_ENVS,
+  requiredNonProbedKeysForCampaign,
   requiredProviderKeysForCampaign,
   runCli,
   runKeylessSelftest,
   runProviderKeyPreflight,
+  verifiedPreflightCoversKeys,
+  verifyWavePreflightProof,
+  writeWavePreflightProof,
+  type NonProbedProviderKeyEnv,
   type PreflightKeyEnv,
 } from '../../eval/runner/fleet-preflight.ts';
 import { defaultSteps, runOnUbicloud, type UbicloudClient } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
@@ -61,6 +68,11 @@ const SYNTH_KEYS: Record<PreflightKeyEnv, string> = {
   OPENROUTER_API_KEY: ['synth', 'openrouter', 'token', '66f7a8b9'].join('-'),
 };
 
+const SYNTH_NON_PROBED: Record<NonProbedProviderKeyEnv, string> = {
+  VOYAGE_API_KEY: ['synth', 'voyage', 'token', '11a2b3c4'].join('-'),
+  PARTICLE_API_KEY: ['synth', 'particle', 'token', '22b3c4d5'].join('-'),
+};
+
 function okResponseForUrl(url: string): Response {
   if (url.includes('generativelanguage.googleapis.com')) {
     return new Response(
@@ -80,9 +92,9 @@ function okResponseForUrl(url: string): Response {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   }
-  if (url.includes('openrouter.ai/api/v1/key')) {
+  if (url.includes('openrouter.ai/api/v1/credits')) {
     return new Response(
-      JSON.stringify({ data: { label: 'test-key', limit: 100, limit_remaining: 42 } }),
+      JSON.stringify({ data: { total_credits: 25, total_usage: 5 } }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   }
@@ -185,6 +197,33 @@ describe('Check 1: keyless planted-bug selftest', () => {
     }
   });
 
+  test('defaultVerifyJudgeGuard reports accepted=true if scoreAnswer resolves on a mismatch rather than masking it', async () => {
+    // If a regressed scoreAnswer resolves without throwing JudgeModelMismatchError, defaultVerifyJudgeGuard must report accepted=true.
+    const brokenScore = (async () => ({
+      question_id: 'q',
+      verdict: 'pass',
+      overall_score: 5,
+      scores: [],
+      overall_rationale: 'buggy bypass',
+      judge_model_observed: 'claude-sonnet-5-5',
+    })) as unknown as Parameters<typeof defaultVerifyJudgeGuard>[0]['scoreAnswerImpl'];
+    const unguarded = await defaultVerifyJudgeGuard({
+      registeredJudges: ['claude-opus-5-5'],
+      requestedModel: 'claude-opus-5-5',
+      observedModel: 'claude-sonnet-5-5',
+      scoreAnswerImpl: brokenScore,
+    });
+    expect(unguarded.accepted).toBe(true);
+    expect(unguarded.observedModel).toBe('claude-sonnet-5-5');
+    // With real scoreAnswer, a mismatched observed judge throws JudgeModelMismatchError and reports accepted=false.
+    const guarded = await defaultVerifyJudgeGuard({
+      registeredJudges: ['claude-opus-5-5'],
+      requestedModel: 'claude-opus-5-5',
+      observedModel: 'claude-sonnet-5-5',
+    });
+    expect(guarded.accepted).toBe(false);
+  });
+
   test('broken candidate guard probes also fail closed', async () => {
     const leakyJudge = await runKeylessSelftest({
       probes: {
@@ -234,6 +273,48 @@ describe('Check 1: keyless planted-bug selftest', () => {
       preregistration: { path: preregPath, observedJudges: ['claude-sonnet-5-5'], cwd: dir },
     })).rejects.toMatchObject({ code: 'PREREG_JUDGE_CHECK_FAILED' });
     expect(calls).toHaveLength(0);
+
+    // Nonexistent / unregistered preregistration fails closed even when observedJudges is omitted.
+    const missingPrereg = await runKeylessSelftest({
+      preregistration: { path: 'docs/benchmarks/does-not-exist.md', cwd: dir },
+    });
+    expect(missingPrereg.ok).toBe(false);
+    expect(missingPrereg.checks.find(c => c.id === 'prereg-judge-model')?.ok).toBe(false);
+
+    // Registered preregistration with valid judge passes when observedJudges is omitted.
+    const omittedObservedPass = await runKeylessSelftest({
+      preregistration: { path: preregPath, cwd: dir },
+    });
+    expect(omittedObservedPass.ok).toBe(true);
+    expect(omittedObservedPass.checks.find(c => c.id === 'prereg-judge-model')?.ok).toBe(true);
+
+    // Registered preregistration with no declared judge fails closed unless stageUsesNoJudge is set.
+    const noJudgeDir = makeTempDir('fleet-preflight-nojudge-');
+    const git = (args: string[]) => execFileSync('git', ['-C', noJudgeDir, ...args], {
+      env: { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid' },
+      stdio: 'pipe',
+    });
+    git(['init', '-q', '-b', 'main']);
+    mkdirSync(join(noJudgeDir, 'docs/benchmarks'), { recursive: true });
+    const noJudgePath = 'docs/benchmarks/no-judge-prereg.md';
+    writeFileSync(join(noJudgeDir, noJudgePath), '# No judge prereg\n');
+    writeFileSync(join(noJudgeDir, 'docs/benchmarks/preregistrations.json'), JSON.stringify({
+      schema_version: 1,
+      experiments: [{ id: 'no-judge-exp', preregistration: noJudgePath, results: ['docs/benchmarks/no-judge/**'], registered: '2026-12-06', models: [{ model: 'claude-opus-5-5', role: 'under-test' }] }],
+    }, null, 2));
+    git(['add', '.']);
+    git(['commit', '-q', '-m', 'add no-judge prereg']);
+
+    const undeclaredFail = await runKeylessSelftest({
+      preregistration: { path: noJudgePath, cwd: noJudgeDir },
+    });
+    expect(undeclaredFail.ok).toBe(false);
+    expect(undeclaredFail.checks.find(c => c.id === 'prereg-judge-model')?.ok).toBe(false);
+
+    const stageNoJudgePass = await runKeylessSelftest({
+      preregistration: { path: noJudgePath, cwd: noJudgeDir, stageUsesNoJudge: true },
+    });
+    expect(stageNoJudgePass.ok).toBe(true);
   });
 
   test('selftest failure aborts assertFleetPreflight before any HTTP probe is sent', async () => {
@@ -272,8 +353,17 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     expect(geminiBody.generationConfig?.maxOutputTokens).toBeGreaterThanOrEqual(64);
     expect(geminiBody.generationConfig?.thinkingConfig?.thinkingBudget).toBe(0);
 
+    const openaiCall = calls.find(c => c.url.includes('api.openai.com'))!;
+    expect(openaiCall.url).toBe('https://api.openai.com/v1/responses');
+    const openaiBody = JSON.parse(String(openaiCall.init?.body ?? '{}')) as {
+      model?: string; reasoning?: { effort?: string }; max_output_tokens?: number;
+    };
+    expect(openaiBody.model).toBe('gpt-6-luna');
+    expect(openaiBody.reasoning?.effort).toBe('low');
+    expect(openaiBody.max_output_tokens).toBeGreaterThanOrEqual(64);
+
     const openrouterCall = calls.find(c => c.url.includes('openrouter.ai'))!;
-    expect(openrouterCall.url).toBe('https://openrouter.ai/api/v1/key');
+    expect(openrouterCall.url).toBe('https://openrouter.ai/api/v1/credits');
     expect(openrouterCall.init?.method).toBe('GET');
 
     const serialized = JSON.stringify(report);
@@ -393,6 +483,148 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     const ok = await runProviderKeyPreflight({ requiredKeys: [], allowEmptyKeys: true, fetchImpl });
     expect(ok.ok).toBe(true);
     expect(ok.probes).toEqual([]);
+  });
+
+  test('handles OpenAI reasoning incomplete responses, OpenRouter credits balance, and strict per-provider schemas', async () => {
+    // OpenAI incomplete/max_output_tokens with positive output_tokens passes; 0 output_tokens fails.
+    const { fetchImpl: openaiReasoningOk } = makeMockFetch(() => new Response(
+      JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ type: 'reasoning', summary: [] }], usage: { output_tokens: 16 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    expect((await runProviderKeyPreflight({ requiredKeys: ['OPENAI_API_KEY'], env: SYNTH_KEYS, fetchImpl: openaiReasoningOk })).ok).toBe(true);
+
+    const { fetchImpl: openaiReasoningZero } = makeMockFetch(() => new Response(
+      JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage: { output_tokens: 0 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    const zeroRes = await runProviderKeyPreflight({ requiredKeys: ['OPENAI_API_KEY'], env: SYNTH_KEYS, fetchImpl: openaiReasoningZero });
+    expect(zeroRes.ok).toBe(false);
+    expect(zeroRes.probes[0]?.code).toBe('PROVIDER_PREFLIGHT_EMPTY_BODY');
+
+    // OpenRouter credits: positive remaining passes; exhausted or missing fails.
+    for (const badCredits of [
+      { data: { total_credits: 10, total_usage: 10 } },
+      { data: { total_credits: 10, total_usage: 12.5 } },
+      { data: {} },
+    ]) {
+      const { fetchImpl } = makeMockFetch(() => new Response(JSON.stringify(badCredits), { status: 200, headers: { 'content-type': 'application/json' } }));
+      const r = await runProviderKeyPreflight({ requiredKeys: ['OPENROUTER_API_KEY'], env: SYNTH_KEYS, fetchImpl });
+      expect(r.ok).toBe(false);
+      expect(r.probes[0]?.code).toBe('PROVIDER_PREFLIGHT_EMPTY_BODY');
+    }
+
+    // Reject HTML gateway 200, Gemini promptFeedback-only, and cross-provider mismatched schemas.
+    const badCases: Array<{ key: PreflightKeyEnv; body: string }> = [
+      { key: 'GEMINI_API_KEY', body: '<html><body>portal</body></html>' },
+      { key: 'GEMINI_API_KEY', body: JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }) },
+      { key: 'GEMINI_API_KEY', body: JSON.stringify({ output_text: 'wrong-provider' }) },
+      { key: 'ANTHROPIC_API_KEY', body: JSON.stringify({ data: { total_credits: 50, total_usage: 0 } }) },
+      { key: 'OPENAI_API_KEY', body: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'wrong' }] } }] }) },
+      { key: 'OPENROUTER_API_KEY', body: JSON.stringify({ content: [{ type: 'text', text: 'wrong' }] }) },
+    ];
+    for (const tc of badCases) {
+      const { fetchImpl } = makeMockFetch(() => new Response(tc.body, { status: 200 }));
+      const r = await runProviderKeyPreflight({ requiredKeys: [tc.key], env: SYNTH_KEYS, fetchImpl });
+      expect(r.ok, `expected strict rejection for ${tc.key}: ${tc.body}`).toBe(false);
+      expect(r.probes[0]?.code).toBe('PROVIDER_PREFLIGHT_EMPTY_BODY');
+    }
+  });
+
+  test('handles BG1_GEMINI_API_KEY replacement and non-probed VOYAGE/PARTICLE key presence with zero network calls', async () => {
+    const bg1Manifest = {
+      models: ['gemini:gemini-4-neon'],
+      cells: [{ gemini_key_env: 'BG1_GEMINI_API_KEY' }],
+    };
+    expect(requiredProviderKeysForCampaign(bg1Manifest)).toEqual(['BG1_GEMINI_API_KEY']);
+
+    const bg1AlsoPassDefault = {
+      models: ['gemini:gemini-4-neon'],
+      cells: [{ gemini_key_env: 'BG1_GEMINI_API_KEY', pass: ['GEMINI_API_KEY'] }],
+    };
+    expect(requiredProviderKeysForCampaign(bg1AlsoPassDefault)).toEqual(['GEMINI_API_KEY', 'BG1_GEMINI_API_KEY']);
+
+    const { fetchImpl: bg1Fetch, calls: bg1Calls } = makeMockFetch(url => okResponseForUrl(url));
+    const bg1Res = await runProviderKeyPreflight({
+      requiredKeys: ['BG1_GEMINI_API_KEY'],
+      env: { BG1_GEMINI_API_KEY: SYNTH_KEYS.BG1_GEMINI_API_KEY },
+      fetchImpl: bg1Fetch,
+    });
+    expect(bg1Res.ok).toBe(true);
+    expect(bg1Calls).toHaveLength(1);
+    expect((bg1Calls[0]?.init?.headers as Record<string, string>)['x-goog-api-key']).toBe(SYNTH_KEYS.BG1_GEMINI_API_KEY);
+
+    // Voyage-only / Particle-only campaigns do NOT fall back to OPENAI_API_KEY and make 0 HTTP calls.
+    const voyageManifest = { models: ['voyage:voyage-3'], cells: [{ providers: ['voyage'], pass: ['VOYAGE_API_KEY'] }] };
+    const particleManifest = { models: ['particle:particle-1'], cells: [{ providers: ['particle'] }] };
+    expect(requiredProviderKeysForCampaign(voyageManifest)).toEqual([]);
+    expect(requiredNonProbedKeysForCampaign(voyageManifest)).toEqual(['VOYAGE_API_KEY']);
+    expect(requiredProviderKeysForCampaign(particleManifest)).toEqual([]);
+    expect(requiredNonProbedKeysForCampaign(particleManifest)).toEqual(['PARTICLE_API_KEY']);
+
+    const { fetchImpl: zeroNetFetch, calls: zeroNetCalls } = makeMockFetch(() => new Response('must not call', { status: 500 }));
+    await expect(assertFleetPreflight({
+      requiredKeys: [],
+      requiredNonProbedKeys: ['VOYAGE_API_KEY'],
+      allowEmptyKeys: true,
+      env: {},
+      fetchImpl: zeroNetFetch,
+    })).rejects.toMatchObject({ code: 'PROVIDER_KEY_MISSING' });
+    expect(zeroNetCalls).toHaveLength(0);
+
+    const nonProbedOk = await assertFleetPreflight({
+      requiredKeys: [],
+      requiredNonProbedKeys: ['VOYAGE_API_KEY', 'PARTICLE_API_KEY'],
+      allowEmptyKeys: true,
+      env: SYNTH_NON_PROBED,
+      fetchImpl: zeroNetFetch,
+    });
+    expect(nonProbedOk.ok).toBe(true);
+    expect(zeroNetCalls).toHaveLength(0);
+  });
+
+  test('verifiedPreflightCoversKeys binds to env key hashes, non-probed keys, and preregistration; wave proof fails closed on tampering', async () => {
+    const { dir, preregPath } = makePreregFixtureRepo('gpt-6.2-astra');
+    const { fetchImpl } = makeMockFetch(url => okResponseForUrl(url));
+    const baseEnv = { ...SYNTH_KEYS, ...SYNTH_NON_PROBED };
+    const verified = await assertFleetPreflight({
+      requiredKeys: ['GEMINI_API_KEY'],
+      requiredNonProbedKeys: ['VOYAGE_API_KEY'],
+      preregistration: { path: preregPath, observedJudges: ['gpt-6.2-astra'], cwd: dir },
+      env: baseEnv,
+      fetchImpl,
+    });
+    expect(verifiedPreflightCoversKeys(verified, ['GEMINI_API_KEY'], {
+      env: baseEnv,
+      requiredNonProbedKeys: ['VOYAGE_API_KEY'],
+      preregistration: { path: preregPath, observedJudges: ['gpt-6.2-astra'], cwd: dir },
+    })).toBe(true);
+    // Rotated key value invalidates the cached preflight.
+    expect(verifiedPreflightCoversKeys(verified, ['GEMINI_API_KEY'], {
+      env: { ...baseEnv, GEMINI_API_KEY: ['synth', 'gemini', 'rotated'].join('-') },
+    })).toBe(false);
+    // Missing non-probed key invalidates the cached preflight.
+    expect(verifiedPreflightCoversKeys(verified, ['GEMINI_API_KEY'], {
+      env: { ...baseEnv, VOYAGE_API_KEY: '' },
+      requiredNonProbedKeys: ['VOYAGE_API_KEY'],
+    })).toBe(false);
+    // Changed preregistration invalidates the cached preflight.
+    expect(verifiedPreflightCoversKeys(verified, ['GEMINI_API_KEY'], {
+      env: baseEnv,
+      preregistration: { path: preregPath, observedJudges: ['claude-sonnet-5-5'], cwd: dir },
+    })).toBe(false);
+
+    // Wave proof file validation: valid for current/ancestor PID + matching key, rejected on tamper/expiry/mode/PID.
+    const proofDir = makeTempDir('preflight-proof-');
+    const proofPath = writeWavePreflightProof(verified, { dir: proofDir });
+    expect(readFileSync(proofPath, 'utf8')).not.toContain(SYNTH_KEYS.GEMINI_API_KEY);
+    expect(verifyWavePreflightProof(proofPath, ['GEMINI_API_KEY'], { env: baseEnv })).toBe(true);
+    expect(verifyWavePreflightProof(proofPath, ['GEMINI_API_KEY'], { env: { GEMINI_API_KEY: ['synth', 'other'].join('-') } })).toBe(false);
+    expect(verifyWavePreflightProof(proofPath, ['GEMINI_API_KEY'], { env: baseEnv, nowMs: Date.now() + 30 * 60_000 })).toBe(false);
+    chmodSync(proofPath, 0o644);
+    expect(verifyWavePreflightProof(proofPath, ['GEMINI_API_KEY'], { env: baseEnv })).toBe(false);
+    chmodSync(proofPath, 0o600);
+    const badPidProof = writeWavePreflightProof(verified, { dir: proofDir, pid: 999999 });
+    expect(verifyWavePreflightProof(badPidProof, ['GEMINI_API_KEY'], { env: baseEnv })).toBe(false);
   });
 
   test('CLI check exits non-zero on mocked 402 and never prints keys or request headers', async () => {
@@ -568,6 +800,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       ANTHROPIC_API_KEY: SYNTH_KEYS.ANTHROPIC_API_KEY,
       OPENAI_API_KEY: SYNTH_KEYS.OPENAI_API_KEY,
       GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+      VOYAGE_API_KEY: SYNTH_NON_PROBED.VOYAGE_API_KEY,
     });
     const { fetchImpl } = makeMockFetch(url => (
       url.includes('generativelanguage.googleapis.com')
@@ -627,6 +860,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
   test('scripts/ubicloud/ubi-runner.sh aborts on mocked 402 and empty-200 before any VM create request, and creates on 200 with text', async () => {
     const dir = makeTempDir('preflight-ubi-sh-');
     const apiCalls: string[][] = [];
+    const destroyed = new Set<string>();
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
@@ -635,8 +869,14 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
         apiCalls.push(argv);
         if (argv[0] === 'vm' && argv[1] === 'list') return new Response('');
         if (argv[2] === 'create') return new Response('VM created\n');
-        if (argv[2] === 'show') return new Response('size: standard-4\nstate: running\nip4: 127.0.0.1\n');
-        if (argv[2] === 'destroy') return new Response('destroyed\n');
+        if (argv[2] === 'show') {
+          if (destroyed.has(argv[1] ?? '')) return new Response('not found\n', { status: 404 });
+          return new Response('size: standard-4\nstate: running\nip4: 127.0.0.1\n');
+        }
+        if (argv[2] === 'destroy') {
+          destroyed.add(argv[1] ?? '');
+          return new Response('destroyed\n');
+        }
         return new Response('unexpected\n', { status: 500 });
       },
     });
@@ -644,7 +884,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     try {
       const bin = join(dir, 'bin');
       mkdirSync(bin, { recursive: true });
-      writeFileSync(join(bin, 'ssh'), '#!/usr/bin/env bash\nexit 0\n');
+      writeFileSync(join(bin, 'ssh'), '#!/usr/bin/env bash\ncat >/dev/null\ncase "$*" in\n  *ubirun-cmd.rc*) echo 0 ;;\n  *tar*czf*|*tar*cf*) tar czf - -T /dev/null ;;\nesac\nexit 0\n');
       chmodSync(join(bin, 'ssh'), 0o755);
 
       const preload402 = join(dir, 'preload-402.ts');
@@ -744,6 +984,233 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       });
       expect(rKeylessUp.exit, rKeylessUp.stderr).toBe(0);
       expect(rKeylessUp.creates).toHaveLength(1);
+
+      // 6. Smuggling a provider API key via --env is refused before any VM create and never prints the secret
+      const rEnvSmuggle = await runUbi(['run', '--env', `GEMINI_API_KEY=${SYNTH_KEYS.GEMINI_API_KEY}`, '--', 'true'], preloadOk);
+      expect(rEnvSmuggle.exit).not.toBe(0);
+      expect(rEnvSmuggle.creates).toEqual([]);
+      expect(rEnvSmuggle.stderr).toContain('--pass GEMINI_API_KEY');
+      expect(rEnvSmuggle.stdout + rEnvSmuggle.stderr).not.toContain(SYNTH_KEYS.GEMINI_API_KEY);
+
+      // 7. An operator-pinned copy of ubi-runner.sh outside the checkout resolves fleet-preflight.ts from repo root
+      const pinnedDir = join(dir, 'pinned-outside-repo');
+      mkdirSync(pinnedDir, { recursive: true });
+      const pinnedRunner = join(pinnedDir, 'ubi-runner.sh');
+      copyFileSync(UBI_RUNNER, pinnedRunner);
+      chmodSync(pinnedRunner, 0o755);
+      apiCalls.length = 0;
+      const pinned402 = Bun.spawnSync(['bash', pinnedRunner, 'up', '-s', 'standard-4'], {
+        cwd: ROOT,
+        env: {
+          PATH: `${bin}:${process.env.PATH ?? ''}`,
+          HOME: dir,
+          UBI_RUNNER_STATE: join(dir, 'state-pinned-402'),
+          UBICLOUD_API_KEY: ['ubi', 'test'].join('-'),
+          UBICLOUD_API_URL: `http://127.0.0.1:${server.port}`,
+          UBI_OWNER: 'gbev230',
+          UBI_GC_HOURS: '0',
+          UBI_REAP: '0',
+          UBI_POLL_SECONDS: '0',
+          UBI_API_TIMEOUT: '5',
+          UBI_CREATE_GRACE: '0',
+          GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+          UBI_PREFLIGHT_KEYS: 'GEMINI_API_KEY',
+          TEST_PRELOAD: preload402,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      expect(pinned402.exitCode).not.toBe(0);
+      expect(apiCalls.filter(c => c[2] === 'create')).toEqual([]);
+      expect(pinned402.stderr.toString()).toContain('HTTP 402');
+    } finally {
+      server.stop(true);
+    }
+  }, 30_000);
+
+  test('scoreboard-cli checks budget cap before sending live preflight calls, and local-mode / loopback keyless upstream stay offline', async () => {
+    const dir = makeTempDir('preflight-cap-local-');
+    const manifestPath = join(dir, 'campaign.json');
+    const stateDir = join(dir, 'state');
+    const manifest: CampaignManifest = {
+      kind: 'q1-scoreboard-campaign',
+      schema_version: 1,
+      campaign_id: 'q1-scoreboard-cap-first-test',
+      cap_usd: 5,
+      ledger: join(dir, 'campaign.sqlite'),
+      executes: ['bun.lock'],
+      models: ['gemini:gemini-4-neon'],
+      cells: [{
+        id: 'cell-over',
+        system: 'ext-markdown-kb',
+        benchmark: 'locomo',
+        config: 'recipe',
+        lease_usd: 10,
+        command: 'true',
+        vm: { size: 'standard-4' },
+      }],
+    };
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    setEnv({
+      GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+      UBICLOUD_API_TOKEN: ['ubi', 'test'].join('-'),
+      UBI_OWNER: 'gbev230',
+    });
+
+    const { fetchImpl: capFetch, calls: capCalls } = makeMockFetch(url => okResponseForUrl(url));
+    await expect(runCells(['--campaign', manifestPath, '--state', stateDir, '--cell', 'cell-over'], {
+      runner: async () => 0,
+      preflightFetch: capFetch,
+    })).rejects.toMatchObject({ op: { code: 'BUDGET_CAP' } });
+    expect(capCalls).toHaveLength(0);
+
+    // Cell marked local: true skips live provider preflight completely.
+    const localManifestPath = join(dir, 'local-campaign.json');
+    const localStateDir = join(dir, 'local-state');
+    writeFileSync(localManifestPath, JSON.stringify({
+      kind: 'oss-shootout-campaign',
+      schema_version: 1,
+      campaign_id: 'local-cell-test',
+      cap_usd: 10,
+      ledger: join(dir, 'local.sqlite'),
+      models: ['gemini:gemini-4-neon'],
+      cells: [{ id: 'c-local', system: 'fake', benchmark: 'fixture', config: 'common', lease_usd: 2, command: 'true', local: true }],
+    }));
+    const cLocal = new Campaign(localManifestPath, localStateDir);
+    cLocal.init();
+    cLocal.reserve('c-local');
+    const { fetchImpl: localFetch, calls: localCalls } = makeMockFetch(() => new Response('must not probe', { status: 402 }));
+    let localRan = 0;
+    await cLocal.launch('c-local', async () => { localRan++; return 0; }, { preflightFetch: localFetch });
+    expect(localRan).toBe(1);
+    expect(localCalls).toHaveLength(0);
+
+    // Loopback SHOOTOUT_KEYLESS_UPSTREAM keeps VM preflight keyless; non-loopback does not.
+    expect(isLoopbackKeylessUpstream('http://127.0.0.1:18080')).toBe(true);
+    expect(isLoopbackKeylessUpstream('http://localhost:8080')).toBe(true);
+    expect(isLoopbackKeylessUpstream('https://evil.example.com')).toBe(false);
+    setEnv({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:18080', GEMINI_API_KEY: '' });
+    const keylessManifestPath = join(dir, 'keyless-campaign.json');
+    writeFileSync(keylessManifestPath, JSON.stringify({
+      kind: 'q1-scoreboard-campaign',
+      schema_version: 1,
+      campaign_id: 'q1-scoreboard-keyless-loopback-test',
+      cap_usd: 10,
+      ledger: join(dir, 'keyless.sqlite'),
+      executes: ['bun.lock'],
+      models: ['gemini:gemini-4-neon'],
+      cells: [{ id: 'c-keyless', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', vm: { size: 'standard-4' } }],
+    }));
+    const { fetchImpl: klFetch, calls: klCalls } = makeMockFetch(() => new Response('must not probe', { status: 402 }));
+    let klRan = 0;
+    await runCells(['--campaign', keylessManifestPath, '--state', join(dir, 'kl-state'), '--cell', 'c-keyless'], {
+      runner: async (_argv, ctx) => {
+        klRan++;
+        mkdirSync(ctx.resultsDir, { recursive: true });
+        const l = BudgetRun.openLease({ runId: ctx.lease.lease_id, leaseUsd: ctx.lease.usd, ledgerPath: join(ctx.resultsDir, 'lease.sqlite') });
+        l.settle(l.reserve(0.1, 'keyless'), { usd: 0 });
+        closeLedgers();
+        writeFileSync(join(ctx.resultsDir, 'lease-summary.json'), JSON.stringify({ run_id: ctx.lease.lease_id, lease_usd: ctx.lease.usd, committed_usd: 0, requests: 0, cell_exit_code: 0 }));
+        return 0;
+      },
+      preflightFetch: klFetch,
+    });
+    expect(klRan).toBe(1);
+    expect(klCalls).toHaveLength(0);
+  });
+
+  test('2-cell wave via runCells + ubiRunner + real ubi-runner.sh sends exactly 1 probe per key across both cells', async () => {
+    const dir = makeTempDir('preflight-wave2-');
+    const apiCalls: string[][] = [];
+    const destroyed = new Set<string>();
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const { argv } = (await req.json()) as { argv: string[] };
+        apiCalls.push(argv);
+        if (argv[0] === 'vm' && argv[1] === 'list') return new Response('');
+        if (argv[2] === 'create') return new Response('VM created\n');
+        if (argv[2] === 'show') {
+          if (destroyed.has(argv[1] ?? '')) return new Response('not found\n', { status: 404 });
+          return new Response('size: standard-4\nstate: running\nip4: 127.0.0.1\n');
+        }
+        if (argv[2] === 'destroy') {
+          destroyed.add(argv[1] ?? '');
+          return new Response('destroyed\n');
+        }
+        return new Response('unexpected\n', { status: 500 });
+      },
+    });
+
+    try {
+      const bin = join(dir, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'ssh'), '#!/usr/bin/env bash\ncat >/dev/null\ncase "$*" in\n  *ubirun-cmd.rc*) echo 0 ;;\n  *tar*czf*|*tar*cf*) tar czf - -T /dev/null ;;\nesac\nexit 0\n');
+      chmodSync(join(bin, 'ssh'), 0o755);
+      writeFileSync(join(bin, 'rsync'), '#!/usr/bin/env bash\nexit 0\n');
+      chmodSync(join(bin, 'rsync'), 0o755);
+
+      // Child bun wrapper fails any unexpected network fetch so child ubi-runner.sh MUST honor --preflight-proof.
+      const childFailFetch = join(dir, 'child-fail-fetch.ts');
+      writeFileSync(
+        childFailFetch,
+        'globalThis.fetch = (async () => { throw new Error("child ubi-runner must not re-probe provider APIs when wave proof is valid"); }) as unknown as typeof fetch;\n',
+      );
+      writeFileSync(
+        join(bin, 'bun'),
+        `#!/usr/bin/env bash\nexec '${process.execPath}' --preload '${childFailFetch}' "$@"\n`,
+      );
+      chmodSync(join(bin, 'bun'), 0o755);
+
+      const manifestPath = join(dir, 'wave2.json');
+      const stateDir = join(dir, 'state');
+      const manifest: CampaignManifest = {
+        kind: 'q1-scoreboard-campaign',
+        schema_version: 1,
+        campaign_id: 'q1-scoreboard-wave2-proof-test',
+        cap_usd: 10,
+        ledger: join(dir, 'ledger.sqlite'),
+        executes: ['bun.lock'],
+        models: ['gemini:gemini-4-neon'],
+        cells: [
+          { id: 'w-a', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'], vm: { size: 'standard-4' } },
+          { id: 'w-b', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'], vm: { size: 'standard-4' } },
+        ],
+      };
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+
+      setEnv({
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        UBI_RUNNER_STATE: join(dir, 'ubi-state'),
+        UBICLOUD_API_KEY: ['ubi', 'test'].join('-'),
+        UBICLOUD_API_TOKEN: ['ubi', 'test'].join('-'),
+        UBICLOUD_API_URL: `http://127.0.0.1:${server.port}`,
+        UBI_OWNER: 'gbev230',
+        UBI_GC_HOURS: '0',
+        UBI_REAP: '0',
+        UBI_POLL_SECONDS: '0',
+        UBI_API_TIMEOUT: '5',
+        UBI_CREATE_GRACE: '0',
+        GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+      });
+
+      // Mocked 402 aborts the entire 2-cell wave with 0 VM creates and 0 leases.
+      const { fetchImpl: fail402Fetch, calls: fail402Calls } = makeMockFetch(() => new Response('quota exhausted', { status: 402 }));
+      await expect(runCells(['--campaign', manifestPath, '--state', stateDir, '--cells', 'w-a,w-b', '--parallel', '2'], {
+        preflightFetch: fail402Fetch,
+      })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
+      expect(fail402Calls).toHaveLength(1);
+      expect(apiCalls.filter(c => c[2] === 'create')).toHaveLength(0);
+      expect(existsSync(join(stateDir, 'leases.ndjson'))).toBe(false);
+
+      // Mocked 200 sends exactly 1 live Gemini probe for the entire 2-cell wave; both VMs created via real ubi-runner.sh.
+      const { fetchImpl, calls } = makeMockFetch(url => okResponseForUrl(url));
+      await expect(runCells(['--campaign', manifestPath, '--state', stateDir, '--cells', 'w-a,w-b', '--parallel', '2'], {
+        preflightFetch: fetchImpl,
+      })).rejects.toMatchObject({ op: { code: 'CELL_FAILED' } });
+      expect(calls).toHaveLength(1);
+      expect(apiCalls.filter(c => c[2] === 'create')).toHaveLength(2);
     } finally {
       server.stop(true);
     }

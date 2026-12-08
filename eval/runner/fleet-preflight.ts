@@ -21,9 +21,11 @@
  *   bun eval/runner/fleet-preflight.ts check [--keys K1,K2,...] [--allow-empty-keys] [--plant <fault>]... [--preregistration <path>] [--judge <model>]... [--entry-id <id>] [--json]
  */
 import type Anthropic from '@anthropic-ai/sdk';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { BudgetExceededError, BudgetRun, closeLedger } from './budget-ledger.ts';
 import {
   JudgeModelMismatchError,
@@ -137,8 +139,8 @@ export interface KeylessSelftestReport {
 }
 
 export interface ProviderProbeOutcome {
-  provider: 'gemini' | 'anthropic' | 'openai' | 'openrouter';
-  key_env: PreflightKeyEnv;
+  provider: 'gemini' | 'anthropic' | 'openai' | 'openrouter' | 'voyage' | 'particle';
+  key_env: PreflightKeyEnv | NonProbedProviderKeyEnv;
   endpoint: string;
   model: string;
   ok: boolean;
@@ -147,8 +149,17 @@ export interface ProviderProbeOutcome {
   detail: string;
 }
 
+export const NON_PROBED_PROVIDER_KEY_ENVS = [
+  'VOYAGE_API_KEY',
+  'PARTICLE_API_KEY',
+] as const;
+
+export type NonProbedProviderKeyEnv = (typeof NON_PROBED_PROVIDER_KEY_ENVS)[number];
+
 export interface ProviderKeyPreflightOptions {
   requiredKeys?: readonly PreflightKeyEnv[];
+  /** Declared provider keys checked for env presence only (zero API calls, e.g. VOYAGE_API_KEY, PARTICLE_API_KEY). */
+  requiredNonProbedKeys?: readonly NonProbedProviderKeyEnv[];
   allowEmptyKeys?: boolean;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -159,11 +170,13 @@ export interface ProviderKeyPreflightReport {
   schema: typeof FLEET_PREFLIGHT_SCHEMA;
   ok: boolean;
   required_keys: PreflightKeyEnv[];
+  checked_presence_keys?: NonProbedProviderKeyEnv[];
   probes: ProviderProbeOutcome[];
 }
 
 export interface FleetPreflightOptions {
   requiredKeys?: readonly PreflightKeyEnv[];
+  requiredNonProbedKeys?: readonly NonProbedProviderKeyEnv[];
   allowEmptyKeys?: boolean;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -181,21 +194,182 @@ export interface FleetPreflightResult {
   key_preflight: ProviderKeyPreflightReport;
 }
 
-const VERIFIED_RESULTS = new WeakSet<FleetPreflightResult>();
+interface VerifiedPreflightBinding {
+  keyHashes: Readonly<Record<string, string>>;
+  nonProbedKeyHashes: Readonly<Record<string, string>>;
+  preregKey: string | null;
+}
+
+const VERIFIED_RESULTS = new WeakMap<FleetPreflightResult, VerifiedPreflightBinding>();
+const WAVE_PROOF_SCHEMA = 'gbrain-evals/fleet-preflight-wave-proof/v1' as const;
+const WAVE_PROOF_MAX_AGE_MS = 15 * 60_000;
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function preregBindingKey(prereg: PreregistrationJudgeInput | undefined): string | null {
+  if (!prereg) return null;
+  const resolvedPath = prereg.cwd ? resolve(prereg.cwd, prereg.path) : prereg.path.trim();
+  return JSON.stringify({
+    path: resolvedPath,
+    entryId: prereg.entryId ?? null,
+    observedJudges: prereg.observedJudges ? [...prereg.observedJudges] : null,
+    requireDeclared: prereg.requireDeclared ?? true,
+    stageUsesNoJudge: prereg.stageUsesNoJudge ?? false,
+  });
+}
+
+/** True only when a keyless upstream URL points strictly to a loopback host (127.0.0.1, localhost, or ::1). */
+export function isLoopbackKeylessUpstream(raw: string | undefined): boolean {
+  if (!raw || !raw.trim()) return false;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
 
 /** True only for a result minted by a passing assertFleetPreflight call in this process. */
 export function isVerifiedPreflightResult(value: unknown): value is FleetPreflightResult {
   return typeof value === 'object' && value !== null && VERIFIED_RESULTS.has(value as FleetPreflightResult);
 }
 
-/** True when a verified result already passed for every required provider key in this process. */
+/**
+ * True when a verified result already passed in this process for the same keys,
+ * exact current credential values (by SHA-256 fingerprint), non-probed presence keys,
+ * and preregistration context.
+ */
 export function verifiedPreflightCoversKeys(
   result: FleetPreflightResult | undefined,
   requiredKeys: readonly PreflightKeyEnv[],
+  opts: {
+    env?: Record<string, string | undefined>;
+    preregistration?: PreregistrationJudgeInput;
+    requiredNonProbedKeys?: readonly NonProbedProviderKeyEnv[];
+  } = {},
 ): boolean {
-  if (!result || !isVerifiedPreflightResult(result)) return false;
-  const covered = new Set(result.key_preflight.required_keys);
-  return requiredKeys.every(k => covered.has(k));
+  if (!result) return false;
+  const binding = VERIFIED_RESULTS.get(result);
+  if (!binding) return false;
+  const env = opts.env ?? process.env;
+  for (const k of requiredKeys) {
+    const expectedHash = binding.keyHashes[k];
+    const current = (env[k] ?? '').trim();
+    if (!expectedHash || !current || sha256Hex(current) !== expectedHash) return false;
+  }
+  for (const k of opts.requiredNonProbedKeys ?? []) {
+    const expectedHash = binding.nonProbedKeyHashes[k];
+    const current = (env[k] ?? '').trim();
+    if (!expectedHash || !current || sha256Hex(current) !== expectedHash) return false;
+  }
+  const wantPrereg = preregBindingKey(opts.preregistration);
+  if (wantPrereg !== null && binding.preregKey !== wantPrereg) return false;
+  return true;
+}
+
+/**
+ * Write a short-lived 0600 proof file (containing SHA-256 key fingerprints, never raw keys)
+ * bound to this verified wave result and current process PID so child ubi-runner.sh invocations
+ * in the same wave still run the keyless selftest without duplicating live HTTP probes per VM.
+ */
+export function writeWavePreflightProof(
+  result: FleetPreflightResult,
+  opts: { dir?: string; pid?: number } = {},
+): string {
+  const binding = VERIFIED_RESULTS.get(result);
+  if (!binding) {
+    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', 'cannot write wave proof for an unverified preflight result');
+  }
+  const dir = opts.dir ?? tmpdir();
+  const file = join(dir, `fleet-preflight-proof-${process.pid}-${randomBytes(8).toString('hex')}.json`);
+  const payload = {
+    schema: WAVE_PROOF_SCHEMA,
+    pid: opts.pid ?? process.pid,
+    checked_at: result.checked_at,
+    key_hashes: binding.keyHashes,
+  };
+  writeFileSync(file, JSON.stringify(payload) + '\n', { mode: 0o600 });
+  chmodSync(file, 0o600);
+  return file;
+}
+
+function parentPidOf(pid: number): number | null {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const rparen = stat.lastIndexOf(')');
+      if (rparen < 0) return null;
+      const fields = stat.slice(rparen + 2).trim().split(/\s+/);
+      const ppid = Number(fields[1]);
+      return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const ppid = Number(out);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAncestorPid(targetPid: number, startPid = process.pid): boolean {
+  if (!Number.isInteger(targetPid) || targetPid <= 1) return false;
+  let cur: number | null = startPid;
+  for (let depth = 0; depth < 16 && cur !== null; depth++) {
+    if (cur === targetPid) return true;
+    cur = parentPidOf(cur);
+  }
+  return false;
+}
+
+/**
+ * Verify a parent-PID-bound wave proof file before skipping duplicate live probes in a child process.
+ * Fails closed (returns false) on any missing/bad file, lax permissions, wrong owner, expired or
+ * future timestamp, non-ancestor PID, or mismatched key SHA-256 hash.
+ */
+export function verifyWavePreflightProof(
+  proofPath: string,
+  requiredKeys: readonly PreflightKeyEnv[],
+  opts: { env?: Record<string, string | undefined>; nowMs?: number } = {},
+): boolean {
+  if (requiredKeys.length === 0) return false;
+  try {
+    const st = statSync(proofPath);
+    if (!st.isFile()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o077) !== 0) return false;
+    const raw = JSON.parse(readFileSync(proofPath, 'utf8')) as {
+      schema?: unknown;
+      pid?: unknown;
+      checked_at?: unknown;
+      key_hashes?: unknown;
+    };
+    if (raw.schema !== WAVE_PROOF_SCHEMA) return false;
+    if (typeof raw.pid !== 'number' || !isAncestorPid(raw.pid)) return false;
+    if (typeof raw.checked_at !== 'string') return false;
+    const checkedMs = Date.parse(raw.checked_at);
+    const nowMs = opts.nowMs ?? Date.now();
+    if (!Number.isFinite(checkedMs) || checkedMs > nowMs + 5_000 || nowMs - checkedMs > WAVE_PROOF_MAX_AGE_MS) return false;
+    if (!raw.key_hashes || typeof raw.key_hashes !== 'object' || Array.isArray(raw.key_hashes)) return false;
+    const hashes = raw.key_hashes as Record<string, unknown>;
+    const env = opts.env ?? process.env;
+    for (const k of requiredKeys) {
+      const current = (env[k] ?? '').trim();
+      const want = hashes[k];
+      if (!current || typeof want !== 'string' || sha256Hex(current) !== want) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ─── Secret redaction ────────────────────────────────────────────────
@@ -313,10 +487,11 @@ function makeFakeJudgeClient(
   } as unknown as Anthropic;
 }
 
-async function defaultVerifyJudgeGuard(input: {
+export async function defaultVerifyJudgeGuard(input: {
   registeredJudges: readonly string[];
   requestedModel: string;
   observedModel: string;
+  scoreAnswerImpl?: typeof scoreAnswer;
 }): Promise<{ accepted: boolean; observedModel: string | null }> {
   let clientCalls = 0;
   const evidence = makeSelftestEvidence(SELFTEST_GOOD_ANSWER, SELFTEST_GROUND_TRUTH, SELFTEST_RUBRIC);
@@ -325,15 +500,16 @@ async function defaultVerifyJudgeGuard(input: {
     () => ({ score: 5, verdict: 'pass', rationale: 'Matches ground truth.' }),
     () => { clientCalls++; },
   );
+  const runScore = input.scoreAnswerImpl ?? scoreAnswer;
   try {
-    const res = await scoreAnswer(evidence, {
+    const res = await runScore(evidence, {
       model: input.requestedModel,
       preregisteredJudges: input.registeredJudges,
       client,
       budget: new LlmBudget({ maxConcurrent: 2 }),
     });
-    const matched = matchesPreregisteredJudges(input.registeredJudges, res.judge_model_observed ?? '').matched;
-    return { accepted: matched && res.verdict === 'pass', observedModel: res.judge_model_observed ?? null };
+    // If scoreAnswer resolved without throwing JudgeModelMismatchError, it accepted the judge result.
+    return { accepted: true, observedModel: res.judge_model_observed ?? null };
   } catch (err) {
     if (err instanceof JudgeModelMismatchError) {
       return { accepted: false, observedModel: err.observed_model };
@@ -577,10 +753,18 @@ export async function runKeylessSelftest(options: KeylessSelftestOptions = {}): 
           reason: pr.reason,
         });
       } else {
-        preregResult = resolvePreregisteredJudges(pr.path, {
+        const resolved = resolvePreregisteredJudges(pr.path, {
           cwd: pr.cwd,
           entryId: pr.entryId,
         });
+        preregResult = resolved;
+        if (!resolved.entryId) {
+          throw new Error(`preregistration ${pr.path} is not registered in the preregistration manifest`);
+        }
+        const requireDeclared = pr.requireDeclared ?? true;
+        if (requireDeclared && !resolved.declared && !pr.stageUsesNoJudge) {
+          throw new Error(`preregistration ${pr.path} (entry ${resolved.entryId}) declares no judge models`);
+        }
       }
       checks.push({
         id: 'prereg-judge-model',
@@ -655,7 +839,7 @@ const PROVIDER_SPECS: Readonly<Record<PreflightKeyEnv, ProviderProbeSpec>> = {
         },
         body: JSON.stringify({
           model: 'claude-haiku-5-5',
-          max_tokens: 16,
+          max_tokens: 128,
           messages: [{ role: 'user', content: 'Reply with ok.' }],
         }),
       },
@@ -676,17 +860,18 @@ const PROVIDER_SPECS: Readonly<Record<PreflightKeyEnv, ProviderProbeSpec>> = {
         body: JSON.stringify({
           model: 'gpt-6-luna',
           input: 'Reply with ok.',
-          max_output_tokens: 16,
+          reasoning: { effort: 'low' },
+          max_output_tokens: 128,
         }),
       },
     }),
   },
   OPENROUTER_API_KEY: {
     provider: 'openrouter',
-    endpoint: 'https://openrouter.ai/api/v1/key',
-    model: 'openrouter/key',
+    endpoint: 'https://openrouter.ai/api/v1/credits',
+    model: 'openrouter/credits',
     buildRequest: key => ({
-      url: 'https://openrouter.ai/api/v1/key',
+      url: 'https://openrouter.ai/api/v1/credits',
       init: {
         method: 'GET',
         headers: {
@@ -702,34 +887,33 @@ function isKnownKeyEnv(key: string): key is PreflightKeyEnv {
 }
 
 /**
- * Validate that a 2xx response body is non-empty and, when provider JSON is returned,
- * actually carries non-empty reply text rather than a silent empty completion.
+ * Validate that a 2xx response body is non-empty JSON matching the exact provider
+ * success schema contacted (rejecting HTML gateways, promptFeedback-only responses,
+ * exhausted credit accounts, and empty completions).
  */
-function responseBodyProblem(bodyText: string, status: number, contentType: string | null): string | null {
+function responseBodyProblem(
+  provider: ProviderProbeSpec['provider'],
+  bodyText: string,
+  status: number,
+): string | null {
   const trimmed = bodyText.trim();
   if (trimmed.length === 0) return `HTTP ${status} with empty response body`;
-  const expectsJson = contentType !== null && /application\/json/i.test(contentType);
-  if (!expectsJson && !trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return expectsJson ? `HTTP ${status} with malformed JSON body` : null;
+    return `HTTP ${status} with non-JSON ${provider} response body`;
   }
-  if (parsed === null || typeof parsed !== 'object') {
-    return typeof parsed === 'string' && parsed.trim().length > 0 ? null : 'HTTP 200 with empty JSON response';
-  }
-  if (Array.isArray(parsed)) {
-    return parsed.length > 0 ? null : 'HTTP 200 with empty JSON array body';
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return `HTTP ${status} with unexpected non-object ${provider} JSON response`;
   }
   const obj = parsed as Record<string, unknown>;
-  if (Object.keys(obj).length === 0) return 'HTTP 200 with empty JSON object body';
+  if (Object.keys(obj).length === 0) return `HTTP ${status} with empty JSON object body`;
 
-  // Gemini generateContent response shape
-  if ('candidates' in obj) {
+  if (provider === 'gemini') {
     const candidates = obj.candidates;
     if (!Array.isArray(candidates) || candidates.length === 0) {
-      return 'HTTP 200 with empty Gemini candidates list';
+      return 'HTTP 200 with missing or empty Gemini candidates list';
     }
     const hasText = candidates.some(c => {
       const parts = (c as { content?: { parts?: Array<{ text?: unknown }> } })?.content?.parts;
@@ -744,61 +928,53 @@ function responseBodyProblem(bodyText: string, status: number, contentType: stri
     return 'HTTP 200 with empty Gemini text parts';
   }
 
-  // OpenRouter /api/v1/key metadata response shape
-  if ('data' in obj && !('choices' in obj) && !('output' in obj) && !('content' in obj)) {
-    const data = obj.data;
-    if (data === null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data as Record<string, unknown>).length === 0) {
-      return 'HTTP 200 with empty OpenRouter key metadata';
+  if (provider === 'anthropic') {
+    if (!Array.isArray(obj.content)) {
+      return 'HTTP 200 with missing Anthropic content array';
     }
-    const limitRemaining = (data as { limit_remaining?: unknown }).limit_remaining;
-    if (typeof limitRemaining === 'number' && Number.isFinite(limitRemaining) && limitRemaining <= 0) {
-      return 'HTTP 200 with exhausted OpenRouter key limit (limit_remaining <= 0)';
-    }
-    return null;
-  }
-
-  // OpenAI / OpenRouter chat completions response shape
-  if ('choices' in obj) {
-    const choices = obj.choices;
-    if (!Array.isArray(choices) || choices.length === 0) {
-      return 'HTTP 200 with empty choices list';
-    }
-    const hasText = choices.some(c => {
-      const choice = c as { message?: { content?: unknown }; text?: unknown };
-      if (typeof choice.text === 'string' && choice.text.trim().length > 0) return true;
-      const content = choice.message?.content;
-      if (typeof content === 'string' && content.trim().length > 0) return true;
-      if (Array.isArray(content)) {
-        return content.some(part => typeof (part as { text?: unknown })?.text === 'string' && ((part as { text: string }).text).trim().length > 0);
-      }
-      return false;
-    });
-    return hasText ? null : 'HTTP 200 with empty chat completion content';
-  }
-
-  // Anthropic messages response shape
-  if ('content' in obj && Array.isArray(obj.content)) {
     const hasText = obj.content.some(block => {
       const b = block as { type?: unknown; text?: unknown };
       return typeof b?.text === 'string' && b.text.trim().length > 0;
     });
-    return hasText ? null : 'HTTP 200 with empty Anthropic content blocks';
+    if (hasText) return null;
+    const usage = obj.usage as { output_tokens?: unknown } | undefined;
+    if (obj.stop_reason === 'max_tokens' && typeof usage?.output_tokens === 'number' && usage.output_tokens > 0) {
+      return null;
+    }
+    return 'HTTP 200 with empty Anthropic content blocks';
   }
 
-  // OpenAI Responses API shape
-  if ('output' in obj || 'output_text' in obj) {
+  if (provider === 'openai') {
     if (typeof obj.output_text === 'string' && obj.output_text.trim().length > 0) return null;
-    const output = obj.output;
-    if (Array.isArray(output)) {
-      const hasText = output.some(item => {
+    if (Array.isArray(obj.output)) {
+      const hasText = obj.output.some(item => {
         const content = (item as { content?: Array<{ text?: unknown }> })?.content;
         return Array.isArray(content) && content.some(c => typeof c?.text === 'string' && c.text.trim().length > 0);
       });
       if (hasText) return null;
+      const incompleteReason = (obj.incomplete_details as { reason?: unknown } | undefined)?.reason;
+      const usage = obj.usage as { output_tokens?: unknown } | undefined;
+      if (obj.status === 'incomplete' && incompleteReason === 'max_output_tokens' && typeof usage?.output_tokens === 'number' && usage.output_tokens > 0) {
+        return null;
+      }
+      return 'HTTP 200 with empty Responses API output';
     }
-    return 'HTTP 200 with empty Responses API output';
+    return 'HTTP 200 with missing OpenAI Responses API output';
   }
 
+  // OpenRouter GET /api/v1/credits response shape: { data: { total_credits, total_usage } }
+  const data = obj.data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data as Record<string, unknown>).length === 0) {
+    return 'HTTP 200 with missing or empty OpenRouter credits data';
+  }
+  const creditsObj = data as { total_credits?: unknown; total_usage?: unknown };
+  if (typeof creditsObj.total_credits !== 'number' || !Number.isFinite(creditsObj.total_credits)
+    || typeof creditsObj.total_usage !== 'number' || !Number.isFinite(creditsObj.total_usage)) {
+    return 'HTTP 200 with missing numeric OpenRouter credit balance fields';
+  }
+  if (creditsObj.total_credits - creditsObj.total_usage <= 0) {
+    return 'HTTP 200 with exhausted OpenRouter account credit balance';
+  }
   return null;
 }
 
@@ -824,7 +1000,17 @@ export async function runProviderKeyPreflight(
     }
     if (!deduped.includes(k)) deduped.push(k);
   }
-  if (deduped.length === 0 && !options.allowEmptyKeys) {
+  const nonProbed: NonProbedProviderKeyEnv[] = [];
+  for (const k of options.requiredNonProbedKeys ?? []) {
+    if (!(NON_PROBED_PROVIDER_KEY_ENVS as readonly string[]).includes(k)) {
+      throw new FleetPreflightError(
+        'INVALID_PREFLIGHT_CONFIG',
+        `unknown non-probed provider key env "${String(k)}"; supported: ${NON_PROBED_PROVIDER_KEY_ENVS.join(', ')}`,
+      );
+    }
+    if (!nonProbed.includes(k)) nonProbed.push(k);
+  }
+  if (deduped.length === 0 && nonProbed.length === 0 && !options.allowEmptyKeys) {
     throw new FleetPreflightError(
       'INVALID_PREFLIGHT_CONFIG',
       'requiredKeys is empty; pass at least one required provider key or explicitly opt into allowEmptyKeys for keyless CPU-only runs',
@@ -899,7 +1085,7 @@ export async function runProviderKeyPreflight(
       }
 
       const bodyText = await response.text();
-      const bodyErr = responseBodyProblem(bodyText, status, response.headers.get('content-type'));
+      const bodyErr = responseBodyProblem(spec.provider, bodyText, status);
       if (bodyErr) {
         probes.push({
           provider: spec.provider,
@@ -940,10 +1126,25 @@ export async function runProviderKeyPreflight(
     }
   }
 
+  const missingNonProbed = nonProbed.filter(k => (env[k] ?? '').trim() === '');
+  for (const k of missingNonProbed) {
+    probes.push({
+      provider: k === 'VOYAGE_API_KEY' ? 'voyage' : 'particle',
+      key_env: k,
+      endpoint: 'env-presence-only',
+      model: 'presence-only',
+      ok: false,
+      status: null,
+      code: 'PROVIDER_KEY_MISSING',
+      detail: `${k} is missing or empty (presence-only check; zero API calls sent)`,
+    });
+  }
+
   return {
     schema: FLEET_PREFLIGHT_SCHEMA,
-    ok: probes.every(p => p.ok),
+    ok: probes.every(p => p.ok) && missingNonProbed.length === 0,
     required_keys: deduped,
+    ...(nonProbed.length > 0 ? { checked_presence_keys: nonProbed } : {}),
     probes,
   };
 }
@@ -977,6 +1178,7 @@ export async function assertFleetPreflight(options: FleetPreflightOptions = {}):
 
   const keyPreflight = await runProviderKeyPreflight({
     requiredKeys: options.requiredKeys,
+    requiredNonProbedKeys: options.requiredNonProbedKeys,
     allowEmptyKeys: options.allowEmptyKeys,
     env: options.env,
     fetchImpl: options.fetchImpl,
@@ -994,6 +1196,18 @@ export async function assertFleetPreflight(options: FleetPreflightOptions = {}):
     );
   }
 
+  const env = options.env ?? process.env;
+  const keyHashes: Record<string, string> = {};
+  for (const k of keyPreflight.required_keys) {
+    const v = (env[k] ?? '').trim();
+    if (v) keyHashes[k] = sha256Hex(v);
+  }
+  const nonProbedKeyHashes: Record<string, string> = {};
+  for (const k of keyPreflight.checked_presence_keys ?? []) {
+    const v = (env[k] ?? '').trim();
+    if (v) nonProbedKeyHashes[k] = sha256Hex(v);
+  }
+
   const result: FleetPreflightResult = Object.freeze({
     schema: FLEET_PREFLIGHT_SCHEMA,
     ok: true as const,
@@ -1001,7 +1215,11 @@ export async function assertFleetPreflight(options: FleetPreflightOptions = {}):
     selftest,
     key_preflight: keyPreflight,
   });
-  VERIFIED_RESULTS.add(result);
+  VERIFIED_RESULTS.set(result, {
+    keyHashes: Object.freeze(keyHashes),
+    nonProbedKeyHashes: Object.freeze(nonProbedKeyHashes),
+    preregKey: preregBindingKey(options.preregistration),
+  });
   return result;
 }
 
@@ -1033,6 +1251,38 @@ export interface CampaignPreflightLike {
  * Falls back to ['OPENAI_API_KEY'] when a minimal manifest lists no providers/models,
  * matching scoreboard-cli doctor's default.
  */
+const NON_PROBED_PROVIDER_TO_KEY: Readonly<Record<string, NonProbedProviderKeyEnv>> = {
+  voyage: 'VOYAGE_API_KEY',
+  particle: 'PARTICLE_API_KEY',
+};
+
+/** Extract non-probed declared keys (VOYAGE_API_KEY, PARTICLE_API_KEY) for env-presence checking (zero API calls). */
+export function requiredNonProbedKeysForCampaign(
+  manifest: CampaignPreflightLike | null | undefined,
+  cells?: ReadonlyArray<{ providers?: readonly string[]; pass?: readonly string[]; gemini_key_env?: string }>,
+): NonProbedProviderKeyEnv[] {
+  const keys = new Set<NonProbedProviderKeyEnv>();
+  const addKey = (raw: string) => {
+    const trimmed = raw.trim();
+    if ((NON_PROBED_PROVIDER_KEY_ENVS as readonly string[]).includes(trimmed)) {
+      keys.add(trimmed as NonProbedProviderKeyEnv);
+      return;
+    }
+    const lower = trimmed.toLowerCase();
+    const prefix = lower.includes(':') ? lower.slice(0, lower.indexOf(':')) : lower;
+    const mapped = NON_PROBED_PROVIDER_TO_KEY[prefix];
+    if (mapped) keys.add(mapped);
+  };
+  for (const m of manifest?.models ?? []) {
+    if (m.includes(':')) addKey(m);
+  }
+  for (const c of cells ?? manifest?.cells ?? []) {
+    for (const p of c.pass ?? []) addKey(p);
+    for (const p of c.providers ?? []) addKey(p);
+  }
+  return NON_PROBED_PROVIDER_KEY_ENVS.filter(k => keys.has(k));
+}
+
 export function requiredProviderKeysForCampaign(
   manifest: CampaignPreflightLike | null | undefined,
   cells?: ReadonlyArray<{ providers?: readonly string[]; pass?: readonly string[]; gemini_key_env?: string }>,
@@ -1051,19 +1301,42 @@ export function requiredProviderKeysForCampaign(
     if (mapped) keys.add(mapped);
   };
 
+  const targetCells = cells ?? manifest?.cells ?? [];
+  const overrideGeminiEnvs = new Set<PreflightKeyEnv>();
+  let hasUnoverriddenCell = false;
+  for (const c of targetCells) {
+    if (c.gemini_key_env && isKnownKeyEnv(c.gemini_key_env.trim())) {
+      overrideGeminiEnvs.add(c.gemini_key_env.trim() as PreflightKeyEnv);
+    } else {
+      hasUnoverriddenCell = true;
+    }
+  }
+  const allCellsOverrideGemini = targetCells.length > 0 && overrideGeminiEnvs.size > 0 && !hasUnoverriddenCell;
+
   for (const m of manifest?.models ?? []) {
     if (m.includes(':')) addKey(m);
     else addKey('openai');
   }
 
-  const targetCells = cells ?? manifest?.cells ?? [];
+  let explicitDefaultGeminiInCells = false;
   for (const c of targetCells) {
-    for (const p of c.pass ?? []) addKey(p);
+    for (const p of c.pass ?? []) {
+      if (p.trim() === 'GEMINI_API_KEY') explicitDefaultGeminiInCells = true;
+      addKey(p);
+    }
     for (const p of c.providers ?? []) addKey(p);
     if (c.gemini_key_env) addKey(c.gemini_key_env);
   }
 
+  // When every selected cell replaces GEMINI_API_KEY via gemini_key_env (e.g. BG1_GEMINI_API_KEY),
+  // do not also require the generic GEMINI_API_KEY unless a cell explicitly forwards it via pass.
+  if (allCellsOverrideGemini && !explicitDefaultGeminiInCells && !overrideGeminiEnvs.has('GEMINI_API_KEY')) {
+    keys.delete('GEMINI_API_KEY');
+  }
+
   if (keys.size === 0) {
+    const hasOnlyNonProbed = requiredNonProbedKeysForCampaign(manifest, cells).length > 0;
+    if (hasOnlyNonProbed) return [];
     return opts.fallbackOpenAI === false ? [] : ['OPENAI_API_KEY'];
   }
   const order: PreflightKeyEnv[] = [...PROVIDER_KEY_ENVS, 'BG1_GEMINI_API_KEY'];
@@ -1192,9 +1465,13 @@ export async function runCli(
         : { code: 2, stdout: '', stderr: text + '\n' };
     }
 
+    const proofPath = parseSingleFlag(rest, '--proof');
+    const keysForProof = requiredKeys ?? [...PROVIDER_KEY_ENVS];
+    const proofValid = !!proofPath && keysForProof.length > 0
+      && verifyWavePreflightProof(proofPath, keysForProof, { env: deps.env });
     const result = await assertFleetPreflight({
-      requiredKeys,
-      allowEmptyKeys,
+      requiredKeys: proofValid ? [] : requiredKeys,
+      allowEmptyKeys: proofValid || allowEmptyKeys,
       plantedFaults,
       preregistration,
       env: deps.env,

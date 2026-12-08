@@ -97,8 +97,15 @@ log() { echo "ubi-runner: $*" >&2; }
 
 # Reset in-process so callers cannot bypass preflight through an inherited environment variable.
 PREFLIGHT_DONE=0
+PREFLIGHT_PROOF=""
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
+if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
+  _PREFLIGHT_TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$_PREFLIGHT_TOP" ] && [ -f "$_PREFLIGHT_TOP/eval/runner/fleet-preflight.ts" ]; then
+    PREFLIGHT_SCRIPT="$_PREFLIGHT_TOP/eval/runner/fleet-preflight.ts"
+  fi
+fi
 
 # fleet_preflight [KEY_NAME...]: fail closed before any VM create until both the keyless
 # planted-bug selftest and the one-call provider key/quota preflight pass.
@@ -106,7 +113,7 @@ fleet_preflight() {
   [ "$PREFLIGHT_DONE" = 1 ] && return 0
   command -v bun >/dev/null 2>&1 || die "fleet preflight requires bun on PATH; refusing to boot VM"
   [ -f "$PREFLIGHT_SCRIPT" ] || die "fleet preflight module missing at $PREFLIGHT_SCRIPT; refusing to boot VM"
-  local keys=() k v
+  local keys=() k
   add_preflight_key() {
     local name=$1 existing
     case "$name" in
@@ -145,6 +152,9 @@ fleet_preflight() {
       joined="${joined:+$joined,}$k"
     done
     args+=(--keys "$joined")
+    if [ -n "$PREFLIGHT_PROOF" ]; then
+      args+=(--proof "$PREFLIGHT_PROOF")
+    fi
   else
     args+=(--allow-empty-keys)
   fi
@@ -903,7 +913,13 @@ cmd_run() {
       --dest) dest=$2; shift 2 ;;
       --only) only=$2; shift 2 ;;
       --setup) setup=$2; shift 2 ;;
-      --env) envs+=("$2"); shift 2 ;;
+      --preflight-proof) PREFLIGHT_PROOF=$2; shift 2 ;;
+      --env)
+        case "${2%%=*}" in
+          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY)
+            die "--env ${2%%=*}: pass provider API keys via --pass ${2%%=*} so they stay off argv and run preflight" ;;
+        esac
+        envs+=("$2"); shift 2 ;;
       --pass) [ -n "${!2+x}" ] || die "--pass $2: not set locally"; pass_names+=("$2"); envs+=("$2=${!2}"); shift 2 ;;
       --pull) pulls+=("$2"); shift 2 ;;
       --push) pushes+=("$2"); shift 2 ;;
