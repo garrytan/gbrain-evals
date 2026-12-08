@@ -870,11 +870,12 @@ export class Campaign {
       }
     } else if (existsSync(this.ledger)) {
       const ledger = ledgerStatus({ ledgerPath: this.ledger });
-      if (ledger.totals && ledger.totals.remaining_usd + 1e-9 < c.lease_usd) {
+      const rem = ledger.totals?.remaining_usd ?? null;
+      if (rem !== null && rem + 1e-9 < c.lease_usd) {
         throw refuse({ code: 'BUDGET_CAP', partial: true, message: `cell ${cellId}: the shared ledger cap${window ? ` (paid window ${window.unit}, ${usd(window.cap_usd)})` : ''} stops this ${usd(c.lease_usd)} lease`,
           why: 'the sum of leases can never pass the campaign or paid-window cap',
-          fix: { next: 'ask_user', user_message: `Shared ledger remaining balance (${usd(ledger.totals.remaining_usd)}) cannot cover ${usd(c.lease_usd)} for cell ${cellId}.` },
-          state: { cap_usd: this.manifest.cap_usd, remaining_usd: ledger.totals.remaining_usd } });
+          fix: { next: 'ask_user', user_message: `Shared ledger remaining balance (${usd(rem)}) cannot cover ${usd(c.lease_usd)} for cell ${cellId}.` },
+          state: { cap_usd: this.manifest.cap_usd, remaining_usd: rem } });
       }
     }
   }
