@@ -623,6 +623,7 @@ docs/benchmarks/2026-12-07-session-start-memory-confirmation/final/records/repor
 docs/benchmarks/2026-12-07-session-start-memory-confirmation/judge-check/confirmation-verdict.json
 docs/benchmarks/2026-12-07-session-start-memory-confirmation/judge-check/receipt-public.json
 docs/benchmarks/2026-12-07-session-start-memory-confirmation/judge-check/records/report.json
+docs/benchmarks/2026-12-06-bg1-c2-v060809-results/
 docs/benchmarks/2026-12-08-harness-loading-registry-stage0/receipt-public.json
 docs/benchmarks/2026-11-27-engine-bench/gate-suites/
 docs/benchmarks/2026-11-27-engine-bench/lme-recall/aggregate.json

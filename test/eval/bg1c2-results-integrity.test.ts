@@ -62,6 +62,18 @@ describe('BG1-C2 committed results integrity', () => {
     expect(panelAstra.exclude_families).toContain('google');
     expect(panelOpus.judge).toBe('anthropic:claude-opus-5-5');
     expect(panelOpus.exclude_families).toContain('openai');
+    expect(panelAstra.opus_self_vote_excluded.decided).toBe(37);
+    expect(panelAstra.opus_self_vote_excluded.dropped).toBe(3);
+    expect(panelAstra.opus_self_vote_excluded.drop_rate).toBe(0.075);
+    expect(panelAstra.opus_self_vote_excluded.kappa).toBe(1);
+    expect(doc).toContain('37 decided items');
+    expect(doc).toContain('7.5% drop rate');
+  });
+
+  test('CI sparse checkout lists the BG1-C2 results directory and results prose avoids em dashes', () => {
+    const sparse = readFileSync(join(ROOT, 'scripts/ci-sparse-paths.txt'), 'utf8');
+    expect(sparse).toContain('docs/benchmarks/2026-12-06-bg1-c2-v060809-results/');
+    expect(doc).not.toContain('—');
   });
 
   test('results doc carries exact frozen outcome sentences, panel disclosure, R55 disclosures, and no R79 caps/totals', () => {

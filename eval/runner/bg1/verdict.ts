@@ -1187,7 +1187,7 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     };
     const tallies = allReaders.map(reader => tally(rereadSet.has(reader) ? rereadsByReader.get(reader)?.dir : u?.dir, reader));
     const cellUsd = num(u?.receipt.spend?.total_usd);
-    const liveUnpaid = !!u && (isBg1c2 ? u.receipt.upstream?.keyless !== false : u.receipt.upstream?.keyless === true);
+    const liveUnpaid = isBg1c2 && !!u && u.receipt.upstream?.keyless !== false;
     let unspent: string | null = !u ? 'no smoke receipt' : liveUnpaid ? 'the smoke cell is not paid' : cellUsd === null ? 'no metered spend on the smoke receipt' : null;
     let rereadUsdTotal = 0;
     if (!unspent) {
