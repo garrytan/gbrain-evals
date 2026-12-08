@@ -7,6 +7,9 @@ those notes: an exploratory simulation of the unshipped Step 2 repeat table foun
 
 Settled call: gbrain flips `context.hot_memory.ranking` to `recency_head` by default (arm 2 beat arm 0 on quiet-gap and cross-day task pass@1 by +48.8 points, 95% interval +18.8 to +78.8, with fresh turns unchanged, zero hijacks and the judge check passed).
 
+The default itself changes in gbrain, not in this repository: gbrain v0.60.817.0, the build measured here, still
+defaults to `recent`.
+
 This is the counted run the [preregistration](2026-12-07-session-start-memory-confirmation-preregistration.md) set up,
 on the 20 scenarios of the [Stage-0 smoke](2026-12-06-session-start-memory-stage0/summary.md). Tracking issue: GST-5534.
 It is a confirmation on the development set: no scenario is new, and the smoke changed two rubric details on these same
@@ -45,8 +48,9 @@ preference. The 24-hour default delivered none of the 10. Pairwise judging in bo
 ties, 7 can't-tell).
 
 `particle-1` is not in this run: its single paid slot was held by another experiment, as the preregistration states.
-Cost per correct answer is not reported because the arms differ only in which startup notes the harness loads, not in
-the model or the call shape.
+This run did not compute cost per correct answer. The arms differ in which startup notes reach the prompt, which
+changes input tokens a little, and on the primary strata arm 0 has no correct answers, so its cost per correct answer
+is undefined.
 
 ## All arms (all 20 scenarios)
 
@@ -90,7 +94,7 @@ disagreement (1.9% pooled: 3 of 80 pairs on Opus, 0 of 80 on Neon; bar 15% per s
 answers can't-tell; worst pairwise contrast 20% can't-tell against a 25% bar; 2 pairwise judge errors, both on
 exploratory Neon contrasts and counted in the report) and the judge check.
 
-## How it ran
+## Reproduce and inspect
 
 - gbrain v0.60.817.0 at `f8162176083ae75e374a41d2c88c404dba0c584c`; the runner checked the installed build and recorded
   its package hash.
@@ -99,7 +103,32 @@ exploratory Neon contrasts and counted in the report) and the judge check.
 - Preregistration and runner both at `2b5fe8fa8f4623e80401adbc4f3bc6fd0b211b1a` on `main`, attested on origin at launch.
 - 2 subjects x 20 scenarios x 5 arms x 4 repeats = 800 answers. The interim look after repeats 1 and 2 read `CONTINUE`
   with no gate failed; repeats 3 and 4 then ran on top of it, and the judge check ran on the final report.
-- One budget ledger outside the repository and one paid window covered all three phases.
+- One budget ledger outside the repository and one paid window covered all three phases. The run took about 97
+  minutes on a 4-vCPU machine at the runner's default concurrency of 4: about 32 minutes each for the interim and final
+  phases and 33 minutes for the judge check.
+
+Recount both verdicts and summaries from the committed reports, with no keys and no network:
+
+```sh
+bun install --frozen-lockfile
+bun test test/eval/session-start-memory-confirmation-results.test.ts
+```
+
+Rerunning the paid phases needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENROUTER_API_KEY`, the
+installed gbrain at the pin above, a budget ledger and an open run in it (`bun eval/runner/budget-ledger.ts init` and
+`open`; see [docs/budget-ledger.md](../budget-ledger.md)), and a paid window. From the repository root, with your own
+values for the placeholders:
+
+```sh
+PAID="--paid-window <unit> --window-cap-usd <cap> --budget-ledger <ledger> --budget-run-id <run id>"
+bun eval/runner/session-start-memory.ts --mode confirmation --counted --phase interim --output <dir> $PAID
+bun eval/runner/session-start-memory.ts --mode confirmation --counted --phase final --resume --output <dir> $PAID
+bun eval/runner/session-start-memory.ts --mode judge-check --counted --from <dir> --output <judge dir> $PAID
+```
+
+The final phase runs only when `<dir>/interim-look.json` reads `CONTINUE`. A counted run also refuses unless the
+preregistration is committed without local changes and its commit is on origin, and the receipt records the commit it
+ran from.
 
 ## Files
 
