@@ -3,9 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
-import { priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { spawnSync } from 'node:child_process';
+import { BudgetRun, closeLedgers, installPaidRequestGuard, priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { FAIL_CLOSED_ERROR, ProviderError, runAgent } from '../../eval/runner/cat40/loop.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
-import { validateReceipt } from '../../eval/runner/receipt.ts';
+import { validateReceipt, validateStoredReceipt } from '../../eval/runner/receipt.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import {
@@ -18,9 +20,11 @@ import {
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  buildHarborBrain, buildStage0Receipt, callMcpOk, claimFreshOutputDir, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
-  parseRegistryToSubmission, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
-  runPlantedBugSelftest, runStage0Smoke,
+  assertKeylessCiOutputSafe, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
+  claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+  InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed, parseRegistryToSubmission, probeParticlePreflight,
+  rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
+  runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -123,6 +127,14 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     expect(t2BadPair.exact_match).toBe(false);
     expect(t2BadPair.wrong_pairings).toEqual([{ id: firstDecomm, expected: corpus.gold.turn2.replacements[firstDecomm]!, got: 'sen-0000' }]);
 
+    // Conflicting case-insensitive replacement keys must be rejected rather than letting the last key win.
+    const t2CaseConflict = scoreTurnAnswer(corpus.turns[1], corpus.gold, {
+      ids: [...corpus.gold.turn2.missing_cert_ids],
+      replacements: { ...corpus.gold.turn2.replacements, [firstDecomm]: 'sen-0000', [firstDecomm.toUpperCase()]: corpus.gold.turn2.replacements[firstDecomm]! },
+    });
+    expect(t2CaseConflict.exact_match).toBe(false);
+    expect(t2CaseConflict.wrong_pairings.some(p => p.id === firstDecomm && p.got.includes('sen-0000'))).toBe(true);
+
     const t3Ok = scoreTurnAnswer(corpus.turns[2], corpus.gold, {
       bulletins: corpus.gold.turn3.recent_bulletins.map(b => ({ id: b.id, priority: b.priority })),
     });
@@ -145,6 +157,16 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     expect(hop1.hop1_registry_open).toBe(true);
     expect(hop1.pointer_followed).toBe(true);
     expect(hop1.tool_hops).toBe(1);
+
+    // MCP Error:/MCP error result strings must not be credited as successful get_page opens even when ev.error is unset.
+    const errOpen = scoreToolTrace(corpus.turns[0], [
+      { name: 'get_page', args: { slug: 'reference/network-roster' }, ms: 5, chars: 24, truncated: false, result: 'Error: page not found' },
+      { name: 'get_page', args: { slug: 'stations/stn-0001' }, ms: 5, chars: 26, truncated: false, result: 'MCP error -32602: invalid' },
+    ], true);
+    expect(errOpen.opened_canonical_registry).toBe(false);
+    expect(errOpen.hop1_registry_open).toBe(false);
+    expect(errOpen.pointer_followed).toBe(false);
+    expect(errOpen.item_page_reads).toBe(0);
 
     const wander = scoreToolTrace(corpus.turns[0], [
       ev('search', { query: 'active stations' }, 15),
@@ -184,6 +206,77 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     };
     expect(goodArms.arm1_proactive_tail.pass_hat_3_exact).toBe(1);
     expect(goodArms.arm1_proactive_tail.pass_hat_3_unbiased).toBe(1);
+    // Partial Stage-0 runs (<3 repeats completed before abort) must summarize cleanly with null pass^3,
+    // exclude incomplete sessions from per-session non-cached means, and fail all_sessions_complete while comparing matched complete repeats.
+    const fullA1R1 = makeSession('arm1_proactive_tail', 1, true, true, false);
+    const fullA1R2 = makeSession('arm1_proactive_tail', 2, true, true, false);
+    const fullA2R1 = makeSession('arm2_proactive_prefix_mutating', 1, true, true, true);
+    const partialA2R2 = summarizeSession({
+      session_id: 'arm2_proactive_prefix_mutating-r2', arm: 'arm2_proactive_prefix_mutating', repeat: 2,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [fullA2R1.turns[0]!],
+    });
+    const partialArm = summarizeArm('arm2_proactive_prefix_mutating', [fullA2R1, partialA2R2]);
+    expect(partialArm.sessions).toBe(2);
+    expect(partialArm.complete_sessions).toBe(1);
+    expect(partialArm.pass_hat_3_unbiased).toBeNull();
+    expect(partialArm.pass_hat_3_exact).toBeNull();
+    expect(partialArm.mean_non_cached_input_per_session).toBe(fullA2R1.non_cached_input);
+    const abortedArms: Record<ArmId, ArmAggregateSummary> = {
+      arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false))),
+      arm1_proactive_tail: summarizeArm('arm1_proactive_tail', [fullA1R1, fullA1R2]),
+      arm2_proactive_prefix_mutating: partialArm,
+    };
+    const abortedVerdict = evaluateStage0Gates(abortedArms, 0, {
+      expectedRepeats: 3,
+      sessionsByArm: {
+        arm0_cold_start: [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false)),
+        arm1_proactive_tail: [fullA1R1, fullA1R2],
+        arm2_proactive_prefix_mutating: [fullA2R1, partialA2R2],
+      },
+    });
+    expect(abortedVerdict.passed).toBe(false);
+    expect(abortedVerdict.gates.all_sessions_complete).toBe(false);
+    expect(abortedVerdict.non_cached_reduction_vs_arm2).toBeCloseTo((fullA2R1.non_cached_input - fullA1R1.non_cached_input) / fullA2R1.non_cached_input, 8);
+
+    // A 3-turn session whose final turn ended in an infra stop (e.g. harness_error) must NOT count as complete or enter matched-repeat reduction.
+    const t3InfraTurn: ScoredTurnRecord = {
+      ...fullA1R2.turns[2]!,
+      stop: 'harness_error',
+      error: 'synthetic turn-3 infra failure',
+      usage: { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 },
+      usd: 0,
+    };
+    const infraT3Session = summarizeSession({
+      session_id: 'arm1_proactive_tail-r2', arm: 'arm1_proactive_tail', repeat: 2,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [fullA1R2.turns[0]!, fullA1R2.turns[1]!, t3InfraTurn],
+    });
+    const infraT3Arm = summarizeArm('arm1_proactive_tail', [fullA1R1, infraT3Session]);
+    expect(infraT3Arm.sessions).toBe(2);
+    expect(infraT3Arm.complete_sessions).toBe(1);
+    expect(infraT3Arm.mean_non_cached_input_per_session).toBe(fullA1R1.non_cached_input);
+    const infraT3Verdict = evaluateStage0Gates({
+      arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false))),
+      arm1_proactive_tail: infraT3Arm,
+      arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true))),
+    }, 0, {
+      expectedRepeats: 2,
+      sessionsByArm: {
+        arm0_cold_start: [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false)),
+        arm1_proactive_tail: [fullA1R1, infraT3Session],
+        arm2_proactive_prefix_mutating: [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true)),
+      },
+    });
+    expect(infraT3Verdict.gates.all_sessions_complete).toBe(false);
+    expect(infraT3Verdict.passed).toBe(false);
+
+    // JSON error responses from get_page must not count as opened_canonical_registry in scoreToolTrace.
+    const jsonErrTrace = scoreToolTrace(corpus.turns[0]!, [{
+      name: 'get_page', args: { slug: corpus.turns[0]!.registry_slug }, ms: 5, chars: 36, truncated: false,
+      result: JSON.stringify({ ok: false, error: 'not found' }),
+    }], false);
+    expect(jsonErrTrace.opened_canonical_registry).toBe(false);
+    expect(jsonErrTrace.hop1_registry_open).toBe(false);
+
     expect(evaluateStage0Gates(goodArms, 0).passed).toBe(true);
     expect(evaluateStage0Gates(goodArms, 1).passed).toBe(false);
     expect(evaluateStage0Gates({ ...goodArms, arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2, 3].map(r => makeSession('arm0_cold_start', r, true, false, false))) }, 0).passed).toBe(false);
@@ -301,6 +394,302 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     expect((preflightErrBuilt.receipt.data as Record<string, unknown>).raw_sessions_file).toBeUndefined();
     expect(validateReceipt(preflightErrBuilt.receipt)).toEqual([]);
   });
+
+  test('Stage-0 hardening: CLI flag validation, keyless output isolation, joined ledger ceiling, Particle/Anthropic preflight, overlay version, dead-fetch counter, and public receipt scrub', async () => {
+    // Item #1: keyless CI output safety + explicit --output required for stage0-smoke CLI.
+    const safeDir = mkdtempSync(join(tmpdir(), 'invp-ci-safe-'));
+    try {
+      expect(() => assertKeylessCiOutputSafe(safeDir)).not.toThrow();
+      writeFileSync(join(safeDir, 'receipt.json'), JSON.stringify({ category: INVENTORY_PROACTIVE_CATEGORY_CI, data: {} }));
+      expect(() => assertKeylessCiOutputSafe(safeDir)).not.toThrow();
+      writeFileSync(join(safeDir, 'receipt.json'), JSON.stringify({ category: 'inventory-proactive-stage0', data: { uncounted_stage0_smoke: true } }));
+      expect(() => assertKeylessCiOutputSafe(safeDir)).toThrow(/non-CI receipt/);
+      rmSync(join(safeDir, 'receipt.json'));
+      writeFileSync(join(safeDir, '.run-claim.json'), '{}');
+      expect(() => assertKeylessCiOutputSafe(safeDir)).toThrow(/\.run-claim\.json/);
+    } finally { rmSync(safeDir, { recursive: true, force: true }); }
+
+    const noOutCli = spawnSync('bun', ['eval/runner/inventory-proactive.ts', '--mode', 'stage0-smoke'], { encoding: 'utf8' });
+    expect(noOutCli.status).not.toBe(0);
+    expect(noOutCli.stdout + '\n' + noOutCli.stderr).toMatch(/explicit fresh --output/);
+
+    // Strict CLI flag parsing rejects missing/flag-swallowing values before claiming directories or opening ledgers.
+    expect(() => strictFlagValue(['--output', '--paid'], '--output')).toThrow(/Missing value for CLI option --output/);
+    expect(() => strictFlagValue(['--repeats'], '--repeats')).toThrow(/Missing value for CLI option --repeats/);
+    expect(() => strictFlagValue(['--mode='], '--mode')).toThrow(/Missing value for CLI option --mode/);
+    expect(strictFlagValue(['--seed', '-7'], '--seed', { allowNegativeNumber: true })).toBe('-7');
+    expect(strictFlagValue(['--output=/tmp/foo'], '--output')).toBe('/tmp/foo');
+    const missingValCli = spawnSync('bun', ['eval/runner/inventory-proactive.ts', '--mode', 'stage0-smoke', '--output', '--paid'], { encoding: 'utf8' });
+    expect(missingValCli.status).not.toBe(0);
+    expect(missingValCli.stdout + '\n' + missingValCli.stderr).toMatch(/Missing value for CLI option --output/);
+
+    // Item #2: repeats/seed validation and Stage-0 joined campaign ledger ceiling BEFORE claiming output dir.
+    expect(parseBoundedRepeats('3')).toBe(3);
+    expect(parseFiniteSeed('20261208')).toBe(20261208);
+    for (const bad of [0, -1, 1.5, 11, 'abc', '', Number.NaN]) expect(() => parseBoundedRepeats(bad)).toThrow(/--repeats/);
+    for (const bad of [1.5, 'abc', '', Number.NaN, Number.POSITIVE_INFINITY]) expect(() => parseFiniteSeed(bad)).toThrow(/--seed/);
+
+    const untouched = mkdtempSync(join(tmpdir(), 'invp-untouched-'));
+    const ledgerDir = mkdtempSync(join(tmpdir(), 'invp-ledger-'));
+    const ledgerPath = join(ledgerDir, 'stage0.sqlite');
+    try {
+      await expect(runStage0Smoke({ argv: ['--paid'], outputDir: untouched, repeats: 0 })).rejects.toThrow(/--repeats/);
+      await expect(runStage0Smoke({ argv: ['--paid'], outputDir: untouched, seed: 1.5 })).rejects.toThrow(/--seed/);
+      const bigRun = BudgetRun.open({ runner: 'campaign', budgetUsd: 50, ledgerPath, programCapUsd: 100 });
+      await expect(runStage0Smoke({
+        argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', bigRun.runId],
+        outputDir: untouched,
+      })).rejects.toThrow(/exceeds hard Stage-0 cap/);
+      // Output dir stayed completely empty because validation failed before claiming output.
+      expect(() => claimFreshOutputDir(untouched)).not.toThrow();
+    } finally {
+      closeLedgers();
+      rmSync(untouched, { recursive: true, force: true });
+      rmSync(ledgerDir, { recursive: true, force: true });
+    }
+
+    // Item #5: dead-fetch stub counts real attempts and restores globalThis.fetch.
+    const guard = installDeadFetch('unit-test');
+    try {
+      expect(guard.count()).toBe(0);
+      await expect(globalThis.fetch('https://example.invalid/test')).rejects.toThrow(/blocked network fetch \(#1\)/);
+      expect(guard.count()).toBe(1);
+    } finally { guard.restore(); }
+
+    // Item #6: live Particle preflight refuses calls with no actively installed PaidRequestGuard (before install and after uninstall),
+    // routes through the active ledger guard when installed, and rejects 401/402/403/429 and empty 200 without leaking keys.
+    const syntheticKey = ['ptcl', 'unit', 'mock', 'token'].join('_');
+    const particleEnv = { ['PARTICLE' + '_API_KEY']: syntheticKey };
+    const preGuardCheck = installDeadFetch('particle-no-guard');
+    try {
+      await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+      expect(preGuardCheck.count()).toBe(0);
+    } finally { preGuardCheck.restore(); }
+
+    const pLedgerDir = mkdtempSync(join(tmpdir(), 'invp-particle-preflight-'));
+    const pLedgerPath = join(pLedgerDir, 'p.sqlite');
+    let nextParticleResp: () => Response = () => new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 8, completion_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    let capturedParticleUrl = '';
+    let capturedParticleBody: Record<string, unknown> = {};
+    try {
+      const pRun = BudgetRun.open({ runner: 'particle-preflight-test', budgetUsd: 1, ledgerPath: pLedgerPath, programCapUsd: 10 });
+      const pGuard = installPaidRequestGuard(pRun, {
+        fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+          capturedParticleUrl = String(url);
+          capturedParticleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return nextParticleResp();
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const okParticle = await probeParticlePreflight('particle:particle-1', particleEnv);
+        expect(okParticle.ok).toBe(true);
+        expect(priceRequest(capturedParticleUrl, capturedParticleBody)?.model).toBe('particle-1');
+        for (const badStatus of [401, 402, 403, 429]) {
+          nextParticleResp = () => new Response(JSON.stringify({ error: { message: syntheticKey } }), { status: badStatus });
+          let errMsg = '';
+          try { await probeParticlePreflight('particle:particle-1', particleEnv); } catch (err) { errMsg = (err as Error).message; }
+          expect(errMsg).toContain('HTTP ' + badStatus);
+          expect(errMsg).not.toContain(syntheticKey);
+        }
+        nextParticleResp = () => new Response('', { status: 200 });
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/empty body/);
+        nextParticleResp = () => new Response(JSON.stringify({ choices: [] }), { status: 200 });
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/empty completion/);
+      } finally {
+        pGuard.uninstall();
+        pRun.close({ finish: true });
+      }
+      // After uninstall, the guard is no longer active and preflight must refuse without touching transport.
+      const postGuardCheck = installDeadFetch('particle-post-uninstall');
+      try {
+        await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+        expect(postGuardCheck.count()).toBe(0);
+      } finally { postGuardCheck.restore(); }
+    } finally {
+      closeLedgers();
+      rmSync(pLedgerDir, { recursive: true, force: true });
+    }
+
+    const anthInit = rewriteAnthropicPreflightBody(new URL('https://api.anthropic.com/v1/messages'), {
+      method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 128, messages: [{ role: 'user', content: 'Reply with ok.' }] }),
+    }, 'anthropic:claude-opus-5-5');
+    expect(priceRequest('https://api.anthropic.com/v1/messages', JSON.parse(String(anthInit?.body)))?.model).toBe('claude-opus-5-5');
+
+    // Item #8 & #9: resolved overlay version stamped on top-level gbrain_version; callMcpOk rejects JSON errors; public receipt strips all dollar totals and paths.
+    await expect(callMcpOk({ call: async () => JSON.stringify({ ok: false, error: 'failed' }) }, 'put_page', {})).rejects.toThrow(/retrieval_not_harness/);
+    const corpus = generateHarborCorpus(DEFAULT_CORPUS_SEED);
+    const overlayProduct = { ...productIdentityFor(resolveGbrainUnderTest(null)), version: '0.60.999.0-overlay' };
+    const built = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: overlayProduct,
+      sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      budgetSummary: { actual_usd: 1.23, input_tokens: 1000, output_tokens: 100 },
+      rawSessionsFile: 'raw-sessions.jsonl',
+    });
+    expect(built.receipt.gbrain_version).toBe('0.60.999.0-overlay');
+    const recordedHead = built.receipt.execution?.source_tree?.git_head ?? '1234567890abcdef1234567890abcdef12345678';
+    expect(() => buildPublicStage0Receipt(built.receipt, { runnerCommit: 'deadbeef'.repeat(5), rawReceiptSha256: 'a'.repeat(64) })).toThrow(/does not match recorded/);
+    const pub = buildPublicStage0Receipt(built.receipt, { runnerCommit: recordedHead, rawReceiptSha256: 'a'.repeat(64) });
+    expect(pub.publishable).toBe(false);
+    expect(pub.uncounted_stage0_smoke).toBe(true);
+    expect(pub.cost).toBeNull();
+    expect(pub.delivered_tokens).toBeNull();
+    expect(validateStoredReceipt(pub)).toEqual([]);
+    const pubJson = JSON.stringify(pub);
+    expect(pubJson).not.toMatch(/"(?:total_usd|usd|usd_per_exact_complete_turn|budget_usd|actual_usd|raw_sessions_file)"/);
+    expect(pubJson).not.toMatch(/\$\s?\d/);
+    expect(pubJson).toContain(recordedHead);
+
+    // Public receipt scrubs dollar figures AND provider error bodies/credentials in both errors[] and turns[].error,
+    // and infra-stop aborts do not double-count errors or attempts.
+    const synthAuth = ['Bea', 'rer ', 'testauth', '_secret_987654'].join('');
+    const synthKey = ['s', 'k', '-ant-unitfake1234567890'].join('');
+    const synthApiVal = ['tok', 'quoted', 'secret999'].join('_');
+    const realProvErr = new ProviderError(401, JSON.stringify({ error: { ['api' + '_key']: synthApiVal, auth: synthAuth, key: synthKey } }));
+    const failedTurnSession = summarizeSession({
+      session_id: 'arm0_cold_start-r1', arm: 'arm0_cold_start', repeat: 1, model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+      turns: [{
+        turn_index: 1, turn_id: 'active_inventory', registry_slug: corpus.turns[0]!.registry_slug,
+        stop: 'error', error: realProvErr.message,
+        answer: scoreTurnAnswer(corpus.turns[0]!, corpus.gold, null),
+        trace: scoreToolTrace(corpus.turns[0]!, [], false),
+        usage: { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 }, usd: 0, steps: [],
+      }],
+    });
+    const infraErrBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: overlayProduct,
+      sessionsByArm: { arm0_cold_start: [failedTurnSession], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      budgetSummary: { actual_usd: 19.95, input_tokens: 1000, output_tokens: 100 },
+      fatalError: new Error('Stage-0 aborted after provider/infra stop'),
+      fatalFromInfraStop: true,
+    });
+    expect(infraErrBuilt.receipt.accounting?.attempted).toBe(1);
+    expect(infraErrBuilt.receipt.accounting?.scored).toBe(0);
+    expect(infraErrBuilt.receipt.accounting?.errors).toBe(1);
+    expect(infraErrBuilt.receipt.errors).toHaveLength(1);
+    // Preserve ordinary hyphenated words and >320-char non-error strings in data while omitting raw provider error bodies.
+    const longReason = 'risk-assessment-registry and task-harbor-inventory ' + 'x'.repeat(340);
+    (infraErrBuilt.receipt.data as { verdict: { reasons: string[] } }).verdict.reasons.push(longReason);
+    const pubInfraErr = buildPublicStage0Receipt(infraErrBuilt.receipt, {
+      runnerCommit: infraErrBuilt.receipt.execution?.source_tree?.git_head ?? recordedHead,
+      rawReceiptSha256: 'c'.repeat(64),
+    });
+    expect(validateStoredReceipt(pubInfraErr)).toEqual([]);
+    const pubInfraJson = JSON.stringify(pubInfraErr);
+    expect(pubInfraJson).not.toContain(synthAuth);
+    expect(pubInfraJson).not.toContain(synthKey);
+    expect(pubInfraJson).not.toContain(synthApiVal);
+    expect(pubInfraJson).toContain('stop=error http=401');
+    expect(pubInfraJson).toContain('raw diagnostic kept in private receipt');
+    expect(pubInfraJson).toContain(longReason);
+
+    const budgetErrBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: overlayProduct,
+      sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      budgetSummary: { actual_usd: 19.95, input_tokens: 1000, output_tokens: 100 },
+      fatalError: new Error('BudgetExceededError: reserving $0.1200 would take this run to $20.0700, over its $20.00 budget'),
+    });
+    const pubErr = buildPublicStage0Receipt(budgetErrBuilt.receipt, {
+      runnerCommit: budgetErrBuilt.receipt.execution?.source_tree?.git_head ?? recordedHead,
+      rawReceiptSha256: 'b'.repeat(64),
+    });
+    expect(validateStoredReceipt(pubErr)).toEqual([]);
+    const pubErrJson = JSON.stringify(pubErr);
+    expect(pubErrJson).not.toMatch(/\$\s?\d/);
+    expect(pubErrJson).toContain('$<redacted>');
+
+    // Item #10: explicit FAIL_CLOSED_ERROR symbol vs duck-typed failClosed, and multi-turn wrap-up role hygiene on compat & Anthropic.
+    const wrapArm = {
+      name: 'stub', tools: () => [{ name: 'search', description: 'search', input_schema: { type: 'object', properties: {} } }],
+      writeTools: () => [], systemHint: () => '', call: async () => 'ok',
+    };
+    await withMockProviderEnv(['ANTHROPIC' + '_API_KEY', 'GEMINI' + '_API_KEY'], async () => {
+      const duckRun = await runAgent({
+        model: 'claude-opus-5-5', system: 'sys', user: 'u1', arm: wrapArm, maxTurns: 1,
+        beforeModelRequest: async () => {
+          const e = new Error('plain duck error') as Error & { failClosed?: boolean };
+          e.failClosed = true;
+          throw e;
+        },
+        fetchImpl: (async () => { throw new Error('must not call network'); }) as unknown as typeof fetch,
+      });
+      expect(duckRun.stop).toBe('error');
+
+      await expect(runAgent({
+        model: 'claude-opus-5-5', system: 'sys', user: 'u1', arm: wrapArm, maxTurns: 1,
+        beforeModelRequest: async () => {
+          const e = new Error('symbol fail-closed') as Error & Record<symbol, unknown>;
+          e[FAIL_CLOSED_ERROR] = true;
+          throw e;
+        },
+        fetchImpl: (async () => { throw new Error('must not call network'); }) as unknown as typeof fetch,
+      })).rejects.toThrow(/symbol fail-closed/);
+
+      // Compat multi-turn: turn 1 exhausts maxTurns + wrapUp without submitting (ends on tool), turn 2 must insert assistant before next user.
+      const compatBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+      let cStep = 0;
+      const compatFetch = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        cStep++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
+        compatBodies.push(body);
+        if (cStep <= 3) {
+          return new Response(JSON.stringify({
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc-' + cStep, type: 'function', function: { name: 'search', arguments: '{}' } }] } }],
+            usage: { prompt_tokens: 20, completion_tokens: 10 },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc-' + cStep, type: 'function', function: { name: 'submit_answer', arguments: '{"sources":[]}' } }] } }],
+          usage: { prompt_tokens: 25, completion_tokens: 10 },
+        }), { status: 200 });
+      }) as unknown as typeof fetch;
+      const t1 = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'turn 1', arm: wrapArm, maxTurns: 1, wrapUpTurn: true, conversation: {}, fetchImpl: compatFetch });
+      expect(t1.stop).toBe('turn_cap');
+      const t2 = await runAgent({ model: 'gemini-4-neon', system: 'sys', user: 'turn 2', arm: wrapArm, maxTurns: 1, wrapUpTurn: true, conversation: t1.conversation, fetchImpl: compatFetch });
+      expect(t2.stop).toBe('submitted');
+      const turn2Msgs = compatBodies.at(-1)!.messages;
+      expect(turn2Msgs.at(-1)?.role).toBe('user');
+      expect(turn2Msgs.at(-2)?.role).toBe('assistant');
+      for (let i = 1; i < turn2Msgs.length; i++) {
+        expect(turn2Msgs[i - 1]!.role === 'user' && turn2Msgs[i]!.role === 'user').toBe(false);
+      }
+
+      // Anthropic multi-turn: wrap-up merges into trailing user tool_result (no consecutive user messages), and turn 2 closes unsubmitted turn 1 with assistant.
+      const anthBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+      let aStep = 0;
+      const anthFetch = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        aStep++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: unknown }> };
+        anthBodies.push(body);
+        if (aStep <= 3) {
+          return new Response(JSON.stringify({
+            model: 'claude-opus-5-5', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu-' + aStep, name: 'search', input: {} }],
+            usage: { input_tokens: 20, output_tokens: 10 },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          model: 'claude-opus-5-5', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'tu-' + aStep, name: 'submit_answer', input: { sources: [] } }],
+          usage: { input_tokens: 25, output_tokens: 10 },
+        }), { status: 200 });
+      }) as unknown as typeof fetch;
+      const a1 = await runAgent({ model: 'claude-opus-5-5', system: 'sys', user: 'turn 1', arm: wrapArm, maxTurns: 1, wrapUpTurn: true, conversation: {}, fetchImpl: anthFetch });
+      expect(a1.stop).toBe('turn_cap');
+      const a2 = await runAgent({ model: 'claude-opus-5-5', system: 'sys', user: 'turn 2', arm: wrapArm, maxTurns: 1, wrapUpTurn: true, conversation: a1.conversation, fetchImpl: anthFetch });
+      expect(a2.stop).toBe('submitted');
+      for (const b of anthBodies) {
+        for (let i = 1; i < b.messages.length; i++) {
+          expect(b.messages[i - 1]!.role === 'user' && b.messages[i]!.role === 'user').toBe(false);
+        }
+      }
+    });
+  });
 });
 
 describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP)', () => {
@@ -330,9 +719,13 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     expect(baseline.arm1_zero_tail_persisted_in_history).toBe(true);
     expect(baseline.arm2_prefix_mutations).toBeGreaterThanOrEqual(3);
     expect(baseline.arm2_post_get_page_suppression_mutated).toBe(true);
-    // Distinct session scope isolates Arm 0 and Arm 1 prompt-cache prefixes across sessions.
-    expect(baseline.arm_sessions.arm0_cold_start.turns[0]!.steps[0]!.prefix_sha256)
-      .not.toBe(baseline.arm_sessions.arm1_proactive_tail.turns[0]!.steps[0]!.prefix_sha256);
+    // Distinct per-session scope isolates BOTH tools_sha256 (Anthropic tools[last] breakpoint) and prefix_sha256 across all 3 arms.
+    expect(baseline.network_attempts).toBe(0);
+    const s0 = baseline.arm_sessions.arm0_cold_start.turns[0]!.steps[0]!;
+    const s1 = baseline.arm_sessions.arm1_proactive_tail.turns[0]!.steps[0]!;
+    const s2 = baseline.arm_sessions.arm2_proactive_prefix_mutating.turns[0]!.steps[0]!;
+    expect(new Set([s0.tools_sha256, s1.tools_sha256, s2.tools_sha256]).size).toBe(3);
+    expect(new Set([s0.prefix_sha256, s1.prefix_sha256, s2.prefix_sha256]).size).toBe(3);
     expect(baseline.arm_sessions.arm1_proactive_tail.first_step_cache_read).toBe(0);
   }, 60_000);
 
@@ -542,9 +935,119 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     });
   }, 30_000);
 
+  test('Stage-0 hardening (real brain): incremental turn checkpointing, abortOnInfraStop, step-0 missing-pointer fail-closed, and cross-repeat Anthropic tool-prefix isolation', async () => {
+    await withMockProviderEnv(['ANTHROPIC' + '_API_KEY'], async () => {
+      // Item #3: onTurnComplete checkpoints completed turns 1-2 even if turn 3 aborts on BudgetExceededError.
+      const checkpointed: ScoredTurnRecord[] = [];
+      let step = 0;
+      const turn3BudgetAbortFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const turnIdx = Math.floor(step / 2);
+        const stepInTurn = step % 2;
+        step++;
+        if (turnIdx === 2) {
+          const err = new Error('Budget cap hit on turn 3');
+          err.name = 'BudgetExceededError';
+          throw err;
+        }
+        const turn = corpus.turns[turnIdx]!;
+        if (stepInTurn === 0) {
+          return new Response(JSON.stringify({
+            model: 'claude-opus-5-5', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu-c' + step, name: 'get_page', input: { slug: turn.registry_slug } }],
+            usage: { input_tokens: 120, cache_creation_input_tokens: 2000, cache_read_input_tokens: 0, output_tokens: 30 },
+          }), { status: 200 });
+        }
+        const msgs = body.messages as Array<{ content: Array<{ type?: string; content?: string }> }>;
+        const toolRes = msgs.at(-1)?.content?.find(b => b.type === 'tool_result')?.content ?? '';
+        return new Response(JSON.stringify({
+          model: 'claude-opus-5-5', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'tu-c' + step, name: 'submit_answer', input: parseRegistryToSubmission(turn, toolRes) }],
+          usage: { input_tokens: 100, cache_creation_input_tokens: 100, cache_read_input_tokens: 2000, output_tokens: 90 },
+        }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      await expect(runInventorySession({
+        handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+        fetchImpl: turn3BudgetAbortFetch,
+        onTurnComplete: (t) => { checkpointed.push(t); },
+      })).rejects.toThrow(/Budget cap hit on turn 3/);
+      expect(checkpointed.map(t => t.turn_index)).toEqual([1, 2]);
+      expect(checkpointed.every(t => t.answer.exact_match)).toBe(true);
+
+      // Item #3: abortOnInfraStop halts immediately after an errored turn without spending on Turn 3.
+      let errCalls = 0;
+      const turn2InfraFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        errCalls++;
+        if (errCalls === 1) {
+          return new Response(JSON.stringify({
+            model: 'claude-opus-5-5', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu-i1', name: 'get_page', input: { slug: corpus.turns[0]!.registry_slug } }],
+            usage: { input_tokens: 100, output_tokens: 20 },
+          }), { status: 200 });
+        }
+        if (errCalls === 2) {
+          const msgs = body.messages as Array<{ content: Array<{ type?: string; content?: string }> }>;
+          const toolRes = msgs.at(-1)?.content?.find(b => b.type === 'tool_result')?.content ?? '';
+          return new Response(JSON.stringify({
+            model: 'claude-opus-5-5', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu-i2', name: 'submit_answer', input: parseRegistryToSubmission(corpus.turns[0]!, toolRes) }],
+            usage: { input_tokens: 100, output_tokens: 50 },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { message: 'provider failure' } }), { status: 400 });
+      }) as unknown as typeof fetch;
+      const aborted = await runInventorySession({
+        handle: handle!, corpus, armId: 'arm0_cold_start', model: 'anthropic:claude-opus-5-5', repeat: 1,
+        abortOnInfraStop: true, fetchImpl: turn2InfraFetch,
+      });
+      expect(aborted.summary.turns.map(t => t.turn_index)).toEqual([1, 2]);
+      expect(aborted.summary.turns[1]!.stop).toBe('error');
+      expect(errCalls).toBe(3);
+
+      // Item #4: Arm 1 and Arm 2 fail closed on step 0 before any HTTP request when pointer is missing.
+      const brokenCorpus = {
+        ...corpus,
+        turns: [{ ...corpus.turns[0], registry_slug: 'reference/nonexistent-registry' }, corpus.turns[1], corpus.turns[2]] as typeof corpus.turns,
+      };
+      for (const armId of ['arm1_proactive_tail', 'arm2_proactive_prefix_mutating'] as const) {
+        let netCalls = 0;
+        let caught: unknown = null;
+        try {
+          await runInventorySession({
+            handle: handle!, corpus: brokenCorpus, armId, model: 'anthropic:claude-opus-5-5', repeat: 1,
+            fetchImpl: (async () => { netCalls++; throw new Error('must not reach provider'); }) as unknown as typeof fetch,
+          });
+        } catch (err) { caught = err; }
+        expect(caught).toBeInstanceOf(InventoryHarnessError);
+        expect((caught as InventoryHarnessError).code).toBe('retrieval_not_harness');
+        expect(netCalls).toBe(0);
+      }
+
+      // Item #9: Repeat 1 and Repeat 2 of Arm 1 have distinct tools_sha256 (Anthropic tools[last] breakpoint isolated across repeats) while staying byte-identical across all steps within each repeat.
+      const r1 = await runInventorySession({
+        handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+        scriptedByTurn: (turn) => (hist) => hist.length === 0 ? { name: 'get_page', args: { slug: turn.registry_slug } } : { name: 'submit_answer', args: parseRegistryToSubmission(turn, hist[0]!.result) },
+      });
+      const r2 = await runInventorySession({
+        handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 2,
+        scriptedByTurn: (turn) => (hist) => hist.length === 0 ? { name: 'get_page', args: { slug: turn.registry_slug } } : { name: 'submit_answer', args: parseRegistryToSubmission(turn, hist[0]!.result) },
+      });
+      expect(r1.summary.prefix_sha256_mutated_steps).toBe(0);
+      expect(r2.summary.prefix_sha256_mutated_steps).toBe(0);
+      const r1Steps = r1.summary.turns.flatMap(t => t.steps);
+      const r2Steps = r2.summary.turns.flatMap(t => t.steps);
+      expect(new Set(r1Steps.map(s => s.tools_sha256)).size).toBe(1);
+      expect(new Set(r2Steps.map(s => s.tools_sha256)).size).toBe(1);
+      expect(r1Steps[0]!.tools_sha256).not.toBe(r2Steps[0]!.tools_sha256);
+    });
+  }, 60_000);
+
   test('planted-bug selftest aborts cleanly on all 4 injected defects', async () => {
     const report = await runPlantedBugSelftest(corpus, resolveGbrainUnderTest(null).root, handle!);
     expect(report.passed).toBe(true);
+    expect(report.network_attempts).toBe(0);
     expect(report.arm1_mutation_aborted).toBe(true);
     expect(report.tiny_registry_ceiling_aborted).toBe(true);
     expect(report.missing_registry_aborted).toBe(true);

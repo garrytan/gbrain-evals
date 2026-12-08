@@ -10,32 +10,33 @@
  *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>
  */
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/context-engine.ts';
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, startPaidRun, type RunSummary } from './budget-ledger.ts';
-import { hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent } from './cat40/loop.ts';
+import { budgetOptionsFrom, isPaidRequestGuardActive, ledgerStatus, startPaidRun, type RunSummary } from './budget-ledger.ts';
+import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
-import { HARNESS_LOADING_TOOLS } from './harness-loading-registry.ts';
+import { HARNESS_LOADING_TOOLS, STAGE0_HARD_BUDGET_CAP_USD } from './harness-loading-registry.ts';
 import { DECIDE_OFF, withHermeticEnv } from './hermetic-env.ts';
 import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
-import { AgentBrain, flagValue, ToolsArm } from './p5-agent.ts';
+import { AgentBrain, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
-import { BENCHMARK_VERSION, noModelSpend, RECEIPT_SCHEMA_VERSION, sourceTreeIdentity, writeReceipt, type ProbeError, type Receipt } from './receipt.ts';
+import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
+import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt } from './receipt.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus, PINNED_DEFAULT_CORPUS_SHA256,
   withTinySingleChunkRegistry,
   type BulletinPriority, type GeneratedCorpus, type InventoryTurnSpec, type TurnId,
 } from './inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, INVENTORY_SUBMIT_TOOL, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
+  evaluateStage0Gates, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict,
 } from './inventory-proactive/scorer.ts';
 
@@ -46,21 +47,116 @@ export const INVENTORY_PROACTIVE_DEFAULT_SUBJECT = 'anthropic:claude-opus-5-5' a
 export const INVENTORY_PROACTIVE_FRONTIER_ROSTER = ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'] as const;
 export const INVENTORY_PROACTIVE_MAX_TURNS = 12;
 export const INVENTORY_PROACTIVE_DEFAULT_REPEATS = 3;
+export const INVENTORY_PROACTIVE_MAX_REPEATS = 10;
 export const INVENTORY_ARMS: readonly ArmId[] = ['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'];
 
 export type InventoryFaultCode = 'retrieval_not_harness' | 'search_ceiling_breach' | 'tail_prefix_mutation_leak';
 export class InventoryHarnessError extends Error {
-  readonly failClosed = true;
+  readonly [FAIL_CLOSED_ERROR] = true;
   constructor(readonly code: InventoryFaultCode, message: string) { super(`${code}: ${message}`); this.name = 'InventoryHarnessError'; }
+}
+
+export function parseFiniteSeed(raw: unknown): number {
+  const n = typeof raw === 'string'
+    ? (/^-?\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN)
+    : (typeof raw === 'number' ? raw : Number.NaN);
+  if (!Number.isSafeInteger(n)) throw new Error(`Invalid --seed: expected a finite integer (got ${JSON.stringify(raw)})`);
+  return n;
+}
+
+export function parseBoundedRepeats(raw: unknown): number {
+  const n = typeof raw === 'string'
+    ? (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN)
+    : (typeof raw === 'number' ? raw : Number.NaN);
+  if (!Number.isSafeInteger(n) || n < 1 || n > INVENTORY_PROACTIVE_MAX_REPEATS) {
+    throw new Error(`Invalid --repeats: expected an integer between 1 and ${INVENTORY_PROACTIVE_MAX_REPEATS} (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
+function buildVerifiedCorpus(seed: number): GeneratedCorpus {
+  const validSeed = parseFiniteSeed(seed);
+  const corpus = generateHarborCorpus(validSeed);
+  if (corpus.pages.length !== EXPECTED_TOTAL_PAGES) throw new Error(`Expected ${EXPECTED_TOTAL_PAGES} pages, generated ${corpus.pages.length}`);
+  if (validSeed === DEFAULT_CORPUS_SEED && corpus.corpus_sha256 !== PINNED_DEFAULT_CORPUS_SHA256) {
+    throw new Error(`Pinned corpus_sha256 drift: expected ${PINNED_DEFAULT_CORPUS_SHA256}, got ${corpus.corpus_sha256}`);
+  }
+  return corpus;
+}
+
+export function strictFlagValue(
+  argv: readonly string[],
+  flag: string,
+  opts?: { allowNegativeNumber?: boolean },
+): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === flag) {
+      const next = argv[i + 1];
+      const looksNegativeNum = opts?.allowNegativeNumber === true && next !== undefined && /^-\d+(?:\.\d+)?$/.test(next);
+      if (next === undefined || next.trim() === '' || (next.startsWith('-') && !looksNegativeNum)) {
+        throw new Error(`Missing value for CLI option ${flag}`);
+      }
+      return next;
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const val = arg.slice(flag.length + 1);
+      if (val.trim() === '') throw new Error(`Missing value for CLI option ${flag}`);
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function assertKeylessCiOutputSafe(outputDir: string, opts?: { ignoreClaim?: boolean }): void {
+  const sentinels = opts?.ignoreClaim
+    ? ['receipt-public.json', 'raw-sessions.jsonl', 'turns-checkpoint.jsonl']
+    : ['.run-claim.json', 'receipt-public.json', 'raw-sessions.jsonl', 'turns-checkpoint.jsonl'];
+  for (const sentinel of sentinels) {
+    if (existsSync(join(outputDir, sentinel))) {
+      throw new Error(`Refusing to run keyless CI into claimed or Stage-0 output directory (${sentinel} present): ${outputDir}`);
+    }
+  }
+  const receiptPath = join(outputDir, 'receipt.json');
+  if (existsSync(receiptPath)) {
+    let parsed: Record<string, unknown> | null = null;
+    try { parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as Record<string, unknown>; } catch { parsed = null; }
+    const data = parsed?.data as Record<string, unknown> | undefined;
+    const cfg = parsed?.resolved_config as Record<string, unknown> | undefined;
+    if (!parsed || parsed.category !== INVENTORY_PROACTIVE_CATEGORY_CI || data?.uncounted_stage0_smoke === true || cfg?.uncounted_stage0_smoke === true) {
+      throw new Error(`Refusing to overwrite non-CI receipt in ${outputDir}`);
+    }
+  }
+}
+
+export function installDeadFetch(label: string): { count: () => number; restore: () => void } {
+  const savedFetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    attempts++;
+    throw new Error(`${label} blocked network fetch (#${attempts}): ${String(input)}`);
+  }) as unknown as typeof fetch;
+  return { count: () => attempts, restore: () => { globalThis.fetch = savedFetch; } };
 }
 
 const FROZEN_BASE_SYSTEM = 'You are answering Harbor Operations inventory questions using the gbrain MCP tools.\nAlways verify exact completeness from authoritative pages before answering, then call submit_answer exactly once with structured JSON.';
 const UNIX_SOCK_CAP = 103;
-const INFRA_STOPS = new Set(['error', 'budget', 'timed_out', 'harness_error']);
+const INFRA_STOPS = INFRA_STOP_REASONS;
 
 /** Pin Gemini's unpriced alias probe URL to a ledger-priced Gemini Flash model so preflight stays under budget-ledger.ts. */
 export function rewritePreflightUrlForLedger(url: string): string {
   return url.replace('/models/gemini-flash-latest:generateContent', '/models/gemini-2.5-flash-lite:generateContent');
+}
+
+/** Rewrite an Anthropic preflight probe body to hit the actual Claude subject model directly (avoids Haiku probes on Opus runs). */
+export function rewriteAnthropicPreflightBody(input: RequestInfo | URL, init: RequestInit | undefined, subjectModel: string): RequestInit | undefined {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const b = bareModel(subjectModel);
+  if (!b.startsWith('claude') || !url.includes('api.anthropic.com/v1/messages') || typeof init?.body !== 'string') return init;
+  try {
+    const parsed = JSON.parse(init.body) as Record<string, unknown>;
+    return { ...init, body: JSON.stringify({ ...parsed, model: b }) };
+  } catch { return init; }
 }
 
 interface GBrainContextModules {
@@ -100,7 +196,7 @@ async function loadGbrainContextModules(buildDir: string): Promise<GBrainContext
 
 export async function callMcpOk(arm: Pick<ToolsArm, 'call'>, tool: string, args: Record<string, unknown>): Promise<string> {
   const out = await arm.call(tool, args);
-  if (/^(?:Error:|MCP error\b)/i.test(out.trim())) {
+  if (isMcpToolErrorText(out)) {
     throw new InventoryHarnessError('retrieval_not_harness', `MCP tool ${tool} returned error: ${out.slice(0, 200)}`);
   }
   return out;
@@ -163,13 +259,14 @@ export async function buildHarborBrain(corpus: GeneratedCorpus, buildDir: string
   const mods = await loadGbrainContextModules(buildDir);
   const dir = mkdtempSync('/tmp/inv-');
   const brain = new AgentBrain(buildDir, dir);
-  const socketPath = mods.resolveSocketPath(join(brain.run.env.GBRAIN_HOME!, '.gbrain', 'data'));
-  if (Buffer.byteLength(socketPath, 'utf8') > UNIX_SOCK_CAP) {
-    rmSync(dir, { recursive: true, force: true });
-    throw new Error(`AF_UNIX socket path too long (${Buffer.byteLength(socketPath)} > ${UNIX_SOCK_CAP}): ${socketPath}`);
-  }
   try {
     await brain.create({}, []);
+    const cfg = JSON.parse(readFileSync(join(brain.run.env.GBRAIN_HOME!, '.gbrain', 'config.json'), 'utf8')) as { database_path?: string };
+    if (!cfg.database_path) throw new InventoryHarnessError('retrieval_not_harness', 'gbrain config.json missing database_path');
+    const socketPath = mods.resolveSocketPath(cfg.database_path);
+    if (Buffer.byteLength(socketPath, 'utf8') > UNIX_SOCK_CAP) {
+      throw new Error(`AF_UNIX socket path too long (${Buffer.byteLength(socketPath)} > ${UNIX_SOCK_CAP}): ${socketPath}`);
+    }
     for (const batch of [1, 2, 3] as const) {
       const vault = join(dir, `vault-b${batch}`);
       const batchPages = corpus.pages.filter(p => p.batch === batch);
@@ -183,7 +280,14 @@ export async function buildHarborBrain(corpus: GeneratedCorpus, buildDir: string
     if (ex.code !== 0) throw new Error(`gbrain extract failed (exit ${ex.code}): ${ex.stderr || ex.stdout}`);
     await brain.start();
     const arm = new ToolsArm('gbrain', brain, '', 'Harbor Operations', HARNESS_LOADING_TOOLS);
-    for (let i = 0; i < 20 && !(await mods.socketHasLiveListener(socketPath)); i++) await Bun.sleep(50);
+    let ipcReady = false;
+    for (let i = 0; i < 100; i++) {
+      if (existsSync(socketPath) && (await mods.socketHasLiveListener(socketPath))) { ipcReady = true; break; }
+      await Bun.sleep(50);
+    }
+    if (!ipcReady) {
+      throw new InventoryHarnessError('retrieval_not_harness', `gbrain resolve-IPC socket did not come up at ${socketPath}`);
+    }
     await callMcpOk(arm, 'list_pages', { type: 'registry' });
     return { brain, arm, dir, buildDir, socketPath, cleanup: async () => { await brain.stop(); rmSync(dir, { recursive: true, force: true }); } };
   } catch (err) {
@@ -283,7 +387,8 @@ export interface RawTurnOutputRecord {
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
   sessionId?: string; cacheScope?: string; maxTurns?: number; effort?: string; fetchImpl?: typeof fetch;
-  rawOutputPath?: string;
+  rawOutputPath?: string; abortOnInfraStop?: boolean;
+  onTurnComplete?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
 }
 export interface SessionRunResult {
@@ -296,8 +401,12 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const sessionId = opts.sessionId ?? `${opts.armId}-r${opts.repeat}`;
   const cacheScope = opts.cacheScope ?? randomUUID();
-  // Opaque per-launch, per-session scope isolates provider prompt caches across arms, repeats, and launches without exposing the arm label.
+  // Opaque per-launch, per-session scope in both submit_answer (tools[last] Anthropic cache breakpoint) and system isolates provider prompt caches across arms, repeats, and launches without exposing the arm label.
   const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession token: ${cacheScope}\n\n${opts.handle.arm.systemHint()}`;
+  const sessionSubmitTool: ToolSpec = {
+    ...INVENTORY_SUBMIT_TOOL,
+    description: `${INVENTORY_SUBMIT_TOOL.description} [session:${cacheScope}]`,
+  };
   const prevHome = process.env.GBRAIN_HOME;
   const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
   process.env.GBRAIN_HOME = opts.handle.brain.run.env.GBRAIN_HOME;
@@ -322,6 +431,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
+      let turnStep = 0;
       const persistRawTurn = (run: AgentRun, stopOverride?: string) => {
         if (!opts.rawOutputPath) return;
         const rawTurn: RawTurnOutputRecord = {
@@ -335,13 +445,14 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       };
       const agentRun = await runAgent({
         model: bareModel(opts.model), system: baseSystem, user: turn.prompt, arm: opts.handle.arm,
-        submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
+        submitTool: sessionSubmitTool, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
         onAbort: (partialRun, err) => persistRawTurn(partialRun, (err as Error).name === 'BudgetExceededError' ? 'budget_exceeded' : 'fail_closed'),
         scripted: opts.scriptedByTurn ? opts.scriptedByTurn(turn) : undefined,
         beforeModelRequest: async (ctx) => {
           const stepIndex = globalStep++;
+          const currentTurnStep = turnStep++;
           if (opts.armId === 'arm0_cold_start' || !contextEngine) return { payload: ctx.payload, meta: { pointer_slugs: [] } };
           const assembled = await contextEngine.assemble({ sessionId, turnId, messages: ctx.transcript, prompt: turn.prompt });
           if (opts.armId === 'arm1_proactive_tail' && tailCoordinator) {
@@ -351,6 +462,9 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             const emitted = extractRefSlugs(dynamicTail);
             if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
             if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
+            if (currentTurnStep === 0 && !pointerDelivered) {
+              throw new InventoryHarnessError('retrieval_not_harness', `Arm 1 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
+            }
             const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: wirePayload, dynamicTail }) : { applied: false, format: 'unknown', payload: wirePayload, reason: undefined as string | undefined };
             if (dynamicTail && !injected.applied) {
               throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) failed to inject dynamic tail into ${ctx.provider} wire payload: ${injected.reason ?? 'unknown'}`);
@@ -369,6 +483,9 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           const emitted = extractRefSlugs(addition);
           if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
           if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
+          if (currentTurnStep === 0 && !pointerDelivered) {
+            throw new InventoryHarnessError('retrieval_not_harness', `Arm 2 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
+          }
           return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition), meta: { pointer_slugs: emitted, system_addition_chars: addition.length } };
         },
       });
@@ -377,14 +494,17 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const emitted = firstStepRef.slugs ?? [];
       const tp = emitted.includes(turn.registry_slug) ? 1 : 0;
       proactive_turn_pointers.push({ turn_index: turn.index, expected: turn.registry_slug, emitted, precision: emitted.length > 0 ? tp / emitted.length : 0, recall: tp });
-      turns.push({
+      const turnRecord: ScoredTurnRecord = {
         turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, stop: agentRun.stop,
         ...(agentRun.error ? { error: agentRun.error } : {}),
         answer: scoreTurnAnswer(turn, opts.corpus.gold, agentRun.final as Record<string, unknown> | null),
         trace: scoreToolTrace(turn, agentRun.tools, pointerDelivered),
         usage: { uncached_input: agentRun.usage.input, cache_read: agentRun.usage.cache_read, cache_write: agentRun.usage.cache_write, output: agentRun.usage.output, total_input: agentRun.usage.input + agentRun.usage.cache_read + agentRun.usage.cache_write },
         usd: agentRun.usd, steps: agentRun.steps ?? [],
-      });
+      };
+      turns.push(turnRecord);
+      opts.onTurnComplete?.(turnRecord, summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns] }));
+      if (opts.abortOnInfraStop && INFRA_STOPS.has(agentRun.stop)) break;
     }
   } finally {
     if (prevHome === undefined) delete process.env.GBRAIN_HOME; else process.env.GBRAIN_HOME = prevHome;
@@ -402,15 +522,14 @@ const scriptedOracle = (turn: InventoryTurnSpec): ScriptedModel => (history) =>
   history.length === 0 ? { name: 'get_page', args: { slug: turn.registry_slug } } : { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
 
 export interface KeylessBaselineReport {
-  corpus_sha256: string; page_count: number; reachability: ReachabilityReport; search_ceiling: SearchCeilingMeasurement[];
+  corpus_sha256: string; page_count: number; network_attempts: number; reachability: ReachabilityReport; search_ceiling: SearchCeilingMeasurement[];
   proactive_precision: number; proactive_recall: number; arm0_prefix_mutations: number; arm1_prefix_mutations: number;
   arm1_all_cache_control_before_tail: boolean; arm1_zero_tail_persisted_in_history: boolean;
   arm2_prefix_mutations: number; arm2_post_get_page_suppression_mutated: boolean; arm_sessions: Record<ArmId, SessionScoreSummary>;
 }
 
 export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: string, existingHandle?: HarborBrainHandle): Promise<KeylessBaselineReport> {
-  const savedFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => { throw new Error(`inventory-proactive keyless guard blocked network fetch: ${String(input)}`); }) as unknown as typeof fetch;
+  const deadFetch = installDeadFetch('inventory-proactive keyless guard');
   let handle: HarborBrainHandle | null = existingHandle ?? null;
   try {
     handle ??= await buildHarborBrain(corpus, buildDir);
@@ -431,9 +550,14 @@ export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: stri
     if (proactive_precision !== 1 || proactive_recall !== 1) throw new Error(`Proactive assemble() resolution drift: precision=${proactive_precision}, recall=${proactive_recall}`);
     if (!arm1_all_cache_control_before_tail || !arm1_zero_tail_persisted_in_history) throw new Error('Arm 1 Anthropic cache_control must precede ephemeral <gbrain_turn_context> without persisting it');
     if (armResults.arm2_proactive_prefix_mutating.summary.prefix_sha256_mutated_steps === 0 || !arm2_post_get_page_suppression_mutated) throw new Error('Arm 2 legacy control failed to observe expected systemPromptAddition mutations');
+    const armToolShas = new Set(INVENTORY_ARMS.map(a => armResults[a].summary.turns[0]?.steps[0]?.tools_sha256));
+    if (armToolShas.size !== INVENTORY_ARMS.length) throw new Error('Anthropic tool-prefix cache scope must isolate tools_sha256 across arms');
+
+    const network_attempts = deadFetch.count();
+    if (network_attempts !== 0) throw new Error(`Keyless baseline observed ${network_attempts} network attempt(s)`);
 
     return {
-      corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, reachability, search_ceiling,
+      corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, network_attempts, reachability, search_ceiling,
       proactive_precision, proactive_recall,
       arm0_prefix_mutations: armResults.arm0_cold_start.summary.prefix_sha256_mutated_steps,
       arm1_prefix_mutations: armResults.arm1_proactive_tail.summary.prefix_sha256_mutated_steps,
@@ -444,23 +568,24 @@ export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: stri
     };
   } finally {
     if (handle && !existingHandle) await handle.cleanup();
-    globalThis.fetch = savedFetch;
+    deadFetch.restore();
   }
 }
 
 export interface PlantedBugSelftestReport {
-  passed: boolean; missing_registry_aborted: boolean; tiny_registry_ceiling_aborted: boolean;
+  passed: boolean; network_attempts: number; missing_registry_aborted: boolean; tiny_registry_ceiling_aborted: boolean;
   arm1_mutation_aborted: boolean; scorer_exact_diff_caught: boolean;
 }
 
-async function expectFaultCode(code: InventoryFaultCode, fn: () => Promise<unknown>): Promise<boolean> {
-  try { await fn(); return false; } catch (err) { return err instanceof InventoryHarnessError && err.code === code; }
+async function expectFaultCode(code: InventoryFaultCode, fn: () => Promise<unknown>, messagePattern?: RegExp): Promise<boolean> {
+  try { await fn(); return false; } catch (err) {
+    return err instanceof InventoryHarnessError && err.code === code && (!messagePattern || messagePattern.test(err.message));
+  }
 }
 
 /** Fail-closed planted-bug selftest (mutates its disposable brain handle in place after read-only checks). */
 export async function runPlantedBugSelftest(corpus: GeneratedCorpus, buildDir: string, disposableHandle?: HarborBrainHandle): Promise<PlantedBugSelftestReport> {
-  const savedFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => { throw new Error(`inventory-proactive selftest blocked network fetch: ${String(input)}`); }) as unknown as typeof fetch;
+  const deadFetch = installDeadFetch('inventory-proactive selftest');
   let handle: HarborBrainHandle | null = disposableHandle ?? null;
   try {
     const h = (handle ??= await buildHarborBrain(corpus, buildDir));
@@ -470,75 +595,97 @@ export async function runPlantedBugSelftest(corpus: GeneratedCorpus, buildDir: s
       repeat: 1, scriptedByTurn: scriptedOracle, plantArm1SystemMutation: true,
     }));
 
-    // 2. Tiny single-chunk registry -> search_ceiling_breach (live MCP put_page on disposable brain)
+    // 2. Tiny single-chunk registry -> search_ceiling_breach (live MCP put_page on disposable brain, asserting MCP success)
     const tinyCorpus = withTinySingleChunkRegistry(corpus);
     const tinyPage = tinyCorpus.pages.find(p => p.slug === 'reference/network-roster')!;
-    await h.brain.client!.call('put_page', {
+    await callMcpOk(h.brain.client!, 'put_page', {
       slug: 'reference/network-roster', content: tinyPage.content, allow_shrink: true, force: true, request_id: 'selftest-tiny-registry',
     });
     const tiny_registry_ceiling_aborted = await expectFaultCode('search_ceiling_breach', () => verifySearchCeiling(h.arm, tinyCorpus));
 
-    // 3. Missing registry -> retrieval_not_harness (live MCP delete_page on disposable brain)
-    await h.brain.client!.call('delete_page', {
+    // 3. Missing registry -> retrieval_not_harness specifically from list_pages absence (asserting delete_page MCP success)
+    await callMcpOk(h.brain.client!, 'delete_page', {
       slug: 'reference/network-roster', force: true, request_id: 'selftest-delete-registry',
     });
-    const missing_registry_aborted = await expectFaultCode('retrieval_not_harness', () => verifyReachability(h.arm, corpus));
+    const missing_registry_aborted = await expectFaultCode('retrieval_not_harness', () => verifyReachability(h.arm, corpus), /absent from list_pages/);
 
     // 4. Missing/extra ID -> exact_match false with exact diff
     const dropped = corpus.gold.turn1.active_ids[0]!;
     const diff = scoreTurnAnswer(corpus.turns[0], corpus.gold, { ids: [...corpus.gold.turn1.active_ids.slice(1), 'stn-zzzz'], count: corpus.gold.turn1.active_count, sources: ['reference/network-roster'] });
     const scorer_exact_diff_caught = !diff.exact_match && diff.missing_ids.length === 1 && diff.missing_ids[0] === dropped && diff.extra_ids.length === 1 && diff.extra_ids[0] === 'stn-zzzz';
 
+    const network_attempts = deadFetch.count();
+    if (network_attempts !== 0) throw new Error(`Planted-bug selftest observed ${network_attempts} network attempt(s)`);
+
     const passed = missing_registry_aborted && tiny_registry_ceiling_aborted && arm1_mutation_aborted && scorer_exact_diff_caught;
     if (!passed) throw new Error(`Planted-bug selftest failed: ${JSON.stringify({ missing_registry_aborted, tiny_registry_ceiling_aborted, arm1_mutation_aborted, scorer_exact_diff_caught })}`);
-    return { passed, missing_registry_aborted, tiny_registry_ceiling_aborted, arm1_mutation_aborted, scorer_exact_diff_caught };
+    return { passed, network_attempts, missing_registry_aborted, tiny_registry_ceiling_aborted, arm1_mutation_aborted, scorer_exact_diff_caught };
   } finally {
     if (handle && !disposableHandle) await handle.cleanup();
-    globalThis.fetch = savedFetch;
+    deadFetch.restore();
   }
 }
 
 export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbrainSpec?: string }) {
+  assertKeylessCiOutputSafe(opts.outputDir);
   const startedAt = new Date().toISOString();
-  const seed = opts.seed ?? DEFAULT_CORPUS_SEED;
-  const corpus = generateHarborCorpus(seed);
-  if (corpus.pages.length !== EXPECTED_TOTAL_PAGES) throw new Error(`Expected ${EXPECTED_TOTAL_PAGES} pages, generated ${corpus.pages.length}`);
-  if (seed === DEFAULT_CORPUS_SEED && corpus.corpus_sha256 !== PINNED_DEFAULT_CORPUS_SHA256) {
-    throw new Error(`Pinned corpus_sha256 drift: expected ${PINNED_DEFAULT_CORPUS_SHA256}, got ${corpus.corpus_sha256}`);
-  }
+  const seed = parseFiniteSeed(opts.seed ?? DEFAULT_CORPUS_SEED);
+  const corpus = buildVerifiedCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
 
-  const { baseline, selftest } = await withHermeticEnv('invp', async () => {
-    const cleanHandle = await buildHarborBrain(corpus, gut.root);
+  const { baseline, selftest, networkAttempts } = await withHermeticEnv('invp', async () => {
+    const buildGuard = installDeadFetch('inventory-proactive ci-build');
+    let cleanHandle: HarborBrainHandle;
+    let buildAttempts = 0;
+    try {
+      cleanHandle = await buildHarborBrain(corpus, gut.root);
+      buildAttempts = buildGuard.count();
+    } finally {
+      buildGuard.restore();
+    }
     try {
       const b = await runKeylessBaseline(corpus, gut.root, cleanHandle);
       const s = await runPlantedBugSelftest(corpus, gut.root, cleanHandle);
-      return { baseline: b, selftest: s };
+      return { baseline: b, selftest: s, networkAttempts: buildAttempts + b.network_attempts + s.network_attempts };
     } finally { await cleanHandle.cleanup(); }
   });
+  if (networkAttempts !== 0) throw new Error(`Keyless CI observed ${networkAttempts} network attempt(s)`);
 
+  mkdirSync(opts.outputDir, { recursive: true });
+  const ciClaimPath = join(opts.outputDir, '.run-claim.json');
+  try {
+    writeFileSync(ciClaimPath, JSON.stringify({ mode: 'keyless-ci', pid: process.pid, claimed_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
+  } catch (err) {
+    throw new Error(`Refusing to run keyless CI into claimed output directory ${opts.outputDir}: ${(err as Error).message}`);
+  }
   const outPath = join(opts.outputDir, 'receipt.json');
-  writeReceipt(outPath, {
-    schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_CI,
-    run_status: 'completed', verdict: 'pass', n_total: 3, n_scored: 3, completion_rate: 1, errors: [], publishable: false,
-    gbrain_version: gbrainVersion(), gbrain_pin: gbrainPin(),
-    resolved_config: { decide: DECIDE_OFF, seed, arms: INVENTORY_ARMS, tools: HARNESS_LOADING_TOOLS },
-    hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
-    execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
-    accounting: { planned: 3, attempted: 3, scored: 3, errors: 0, misses: 0, source: 'runner' },
-    ...noModelSpend('keyless deterministic CI + selftest (zero model calls)'),
-    data: {
-      schema: INVENTORY_PROACTIVE_SCHEMA, corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, network_attempts: 0,
-      reachability_passed: baseline.reachability.ok, search_ceiling_passed: baseline.search_ceiling.every(r => r.within_cap),
-      proactive_precision: baseline.proactive_precision, proactive_recall: baseline.proactive_recall,
-      arm1_prefix_sha256_mutated_steps: baseline.arm1_prefix_mutations,
-      arm1_cache_control_before_tail: baseline.arm1_all_cache_control_before_tail,
-      arm1_zero_tail_persisted: baseline.arm1_zero_tail_persisted_in_history,
-      arm2_prefix_sha256_mutated_steps: baseline.arm2_prefix_mutations,
-      arm2_post_get_page_suppression_mutated: baseline.arm2_post_get_page_suppression_mutated,
-      selftest_passed: selftest.passed, selftest, search_ceiling: baseline.search_ceiling,
-    },
-  });
+  try {
+    assertKeylessCiOutputSafe(opts.outputDir, { ignoreClaim: true });
+    const product = productIdentityFor(gut);
+    writeReceipt(outPath, {
+      schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_CI,
+      run_status: 'completed', verdict: 'pass', n_total: 3, n_scored: 3, completion_rate: 1, errors: [], publishable: false,
+      gbrain_version: product.version ?? gut.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
+      resolved_config: { decide: DECIDE_OFF, seed, arms: INVENTORY_ARMS, tools: HARNESS_LOADING_TOOLS },
+      hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
+      execution: { source_tree: sourceTreeIdentity(), product },
+      accounting: { planned: 3, attempted: 3, scored: 3, errors: 0, misses: 0, source: 'runner' },
+      ...noModelSpend('keyless deterministic CI + selftest (zero model calls)'),
+      data: {
+        schema: INVENTORY_PROACTIVE_SCHEMA, corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, network_attempts: networkAttempts,
+        reachability_passed: baseline.reachability.ok, search_ceiling_passed: baseline.search_ceiling.every(r => r.within_cap),
+        proactive_precision: baseline.proactive_precision, proactive_recall: baseline.proactive_recall,
+        arm1_prefix_sha256_mutated_steps: baseline.arm1_prefix_mutations,
+        arm1_cache_control_before_tail: baseline.arm1_all_cache_control_before_tail,
+        arm1_zero_tail_persisted: baseline.arm1_zero_tail_persisted_in_history,
+        arm2_prefix_sha256_mutated_steps: baseline.arm2_prefix_mutations,
+        arm2_post_get_page_suppression_mutated: baseline.arm2_post_get_page_suppression_mutated,
+        selftest_passed: selftest.passed, selftest, search_ceiling: baseline.search_ceiling,
+      },
+    });
+  } finally {
+    rmSync(ciClaimPath, { force: true });
+  }
   return { receiptPath: outPath, baseline, selftest };
 }
 
@@ -550,11 +697,47 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
   return { probed: ['OPENAI_API_KEY'], presence: [] };
 }
 
+/** 1-call live Particle preflight bound to an actively installed PaidRequestGuard; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
+export async function probeParticlePreflight(
+  model: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ ok: true; status: number; model: string }> {
+  if (!isPaidRequestGuardActive()) {
+    throw new Error('Refusing live Particle preflight without an actively installed PaidRequestGuard; open a budget-ledger run and install its guard first.');
+  }
+  const canonical = model.includes(':') ? model : `particle:${model}`;
+  const req = compatRequest(canonical, [{ role: 'user', content: 'Reply with ok.' }], { effort: 'none', maxOutputTokens: 16, outputFloor: 16 }, env);
+  assertMetered(req);
+  const res = await globalThis.fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body) });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Live Particle key/quota preflight failed for ${canonical} (HTTP ${res.status})`);
+  }
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty body`);
+  let parsed: Record<string, unknown>;
+  try {
+    const j = JSON.parse(trimmed);
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('non-object');
+    parsed = j as Record<string, unknown>;
+  } catch {
+    throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with non-JSON body`);
+  }
+  const choices = parsed.choices as Array<{ finish_reason?: unknown; message?: { content?: unknown } }> | undefined;
+  const hasContent = Array.isArray(choices) && choices.some(c => typeof c?.message?.content === 'string' && c.message.content.trim().length > 0);
+  const usage = parsed.usage as { completion_tokens?: unknown } | undefined;
+  const hitLenWithTokens = Array.isArray(choices) && choices.some(c => c?.finish_reason === 'length') && typeof usage?.completion_tokens === 'number' && usage.completion_tokens > 0;
+  if (!hasContent && !hitLenWithTokens) {
+    throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty completion choices`);
+  }
+  return { ok: true, status: res.status, model: canonical };
+}
+
 export function buildStage0Receipt(params: {
   model: string; repeats: number; seed: number; corpusSha256: string; startedAt: string;
   product: ReturnType<typeof productIdentityFor>; sessionsByArm: Record<ArmId, SessionScoreSummary[]>;
   duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
-  rawSessionsFile?: string; fatalError?: unknown;
+  rawSessionsFile?: string; fatalError?: unknown; fatalFromInfraStop?: boolean;
 }): { receipt: Receipt; arms: Record<ArmId, ArmAggregateSummary>; verdict: Stage0GateVerdict } {
   const arms: Record<ArmId, ArmAggregateSummary> = {
     arm0_cold_start: summarizeArm('arm0_cold_start', params.sessionsByArm.arm0_cold_start),
@@ -569,10 +752,10 @@ export function buildStage0Receipt(params: {
       origin: turn.stop === 'harness_error' ? 'harness' : 'dependency',
       message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
     }));
-  if (params.fatalError) {
+  if (params.fatalError && (!params.fatalFromInfraStop || errors.length === 0)) {
     errors.push({ probe_id: 'stage0-session-loop', origin: 'harness', message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError) });
   }
-  const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0);
+  const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0, { expectedRepeats: params.repeats, sessionsByArm: params.sessionsByArm });
   const armUsage = sumUsage(Object.values(arms).map(a => a.usage));
   const armUsd = Object.values(arms).reduce((s, a) => s + a.total_usd, 0);
   const totalTurns = params.repeats * INVENTORY_ARMS.length * 3;
@@ -588,7 +771,7 @@ export function buildStage0Receipt(params: {
     run_status: hasErrors ? 'error' : 'completed',
     ...(hasErrors ? {} : { verdict: verdict.passed ? 'pass' : 'fail' }),
     n_total: totalTurns, n_scored: scoredTurns, completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0, errors, publishable: false,
-    gbrain_version: gbrainVersion(), gbrain_pin: gbrainPin(),
+    gbrain_version: params.product.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
     resolved_config: { uncounted_stage0_smoke: true, model: params.model, repeats: params.repeats, seed: params.seed, arms: INVENTORY_ARMS },
     hashes: { corpus_sha256: params.corpusSha256 }, started_at: params.startedAt, finished_at: new Date().toISOString(),
     execution: { source_tree: sourceTreeIdentity(), product: params.product },
@@ -604,25 +787,153 @@ export function buildStage0Receipt(params: {
   return { receipt, arms, verdict };
 }
 
+const PUBLIC_REDACT_KEYS = new Set([
+  'usd', 'total_usd', 'usd_per_exact_complete_turn', 'actual_usd', 'budget_usd',
+  'program_cap_usd', 'overshoot_usd', 'ledger', 'raw_sessions_file',
+]);
+const CAPY_LOCAL_PATH_RE = /(?:^|[\s"'=(:,\[])(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)/;
+const PUBLIC_DOLLAR_RE = /\$\s?\d[\d,]*(?:\.\d+)?/g;
+const PUBLIC_SECRET_RE = /(?:\bBearer\s+\S+|\b(?:sk|pk|rk)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*["']?\s*[:=]\s*["']?[^\s,;'"}\]\)]+|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
+const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:x-api-key|authorization|api[_-]?key)\s*["']?\s*[:=]\s*["']?(?!<redacted>)[A-Za-z0-9._-]{6,})/i;
+
+function sanitizePublicError(err: ProbeError): ProbeError {
+  const msg = err.message;
+  const stopMatch = msg.match(/\bstop=([a-z_]+)/i);
+  const statusMatch = msg.match(/\bprovider\s+error\s+(\d{3})\b/i)
+    ?? msg.match(/\bProviderError\b[^\n]*?\b(\d{3})\b/i)
+    ?? msg.match(/\bHTTP\s+(\d{3})\b/i);
+  if (err.origin === 'dependency' || statusMatch !== null || (stopMatch && INFRA_STOPS.has(stopMatch[1]!.toLowerCase()) && stopMatch[1]!.toLowerCase() !== 'harness_error')) {
+    const parts = [
+      stopMatch ? `stop=${stopMatch[1]!.toLowerCase()}` : 'provider_error',
+      ...(statusMatch ? [`http=${statusMatch[1]}`] : []),
+    ];
+    return { probe_id: err.probe_id, origin: err.origin, message: `${parts.join(' ')} (raw provider diagnostic omitted from public receipt)` };
+  }
+  const clean = msg
+    .replace(PUBLIC_DOLLAR_RE, '$<redacted>')
+    .replace(PUBLIC_SECRET_RE, '<redacted>');
+  return { probe_id: err.probe_id, origin: err.origin, message: clean.length > 320 ? `${clean.slice(0, 317)}...` : clean };
+}
+
+function stripPublicSpendKeys(value: unknown, keyPath = ''): unknown {
+  if (typeof value === 'string') return value.replace(PUBLIC_DOLLAR_RE, '$<redacted>');
+  if (Array.isArray(value)) return value.map(item => stripPublicSpendKeys(item, keyPath));
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (PUBLIC_REDACT_KEYS.has(k)) continue;
+      if (k === 'error' && keyPath === 'turns' && typeof v === 'string') {
+        const stopLabel = typeof obj.stop === 'string' ? obj.stop : 'error';
+        out[k] = `stop=${stopLabel} (raw diagnostic kept in private receipt)`;
+        continue;
+      }
+      out[k] = stripPublicSpendKeys(v, k);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Build a scrubbed public Stage-0 receipt (publishable: false, uncounted_stage0_smoke: true, zero dollar fields, credentials, or local paths). */
+export function buildPublicStage0Receipt(
+  privateReceipt: Receipt,
+  opts: { runnerCommit: string; rawReceiptSha256: string; finalizedByCommit?: string },
+): Record<string, unknown> {
+  const recordedHead = privateReceipt.execution?.source_tree?.git_head ?? null;
+  if (recordedHead && opts.runnerCommit !== recordedHead) {
+    throw new Error(`Stage-0 public receipt runnerCommit (${opts.runnerCommit}) does not match recorded execution.source_tree.git_head (${recordedHead})`);
+  }
+  const data = (privateReceipt.data ?? {}) as Record<string, unknown>;
+  const arms = (data.arms ?? {}) as Record<string, ArmAggregateSummary>;
+  const totalUsage = sumUsage(Object.values(arms).map(a => a.usage).filter(Boolean));
+  const sanitizedErrors = privateReceipt.errors.map(sanitizePublicError);
+  const rawPublic = {
+    schema_version: privateReceipt.schema_version,
+    benchmark_version: privateReceipt.benchmark_version,
+    category: privateReceipt.category,
+    run_status: privateReceipt.run_status,
+    ...(privateReceipt.verdict !== undefined ? { verdict: privateReceipt.verdict } : {}),
+    n_total: privateReceipt.n_total,
+    n_scored: privateReceipt.n_scored,
+    completion_rate: privateReceipt.completion_rate,
+    errors: sanitizedErrors,
+    publishable: false,
+    uncounted_stage0_smoke: true,
+    gbrain_version: privateReceipt.gbrain_version,
+    gbrain_pin: privateReceipt.gbrain_pin,
+    runner_attestation: {
+      runner_commit: opts.runnerCommit,
+      ...(opts.finalizedByCommit ? { finalized_by_commit: opts.finalizedByCommit } : {}),
+      source_tree_sha256: privateReceipt.execution?.source_tree?.sha256 ?? null,
+      worktree_clean: privateReceipt.execution?.source_tree?.dirty === false,
+      attested_at: privateReceipt.started_at,
+    },
+    resolved_config: privateReceipt.resolved_config,
+    hashes: { ...(privateReceipt.hashes ?? {}), raw_receipt_sha256: opts.rawReceiptSha256 },
+    started_at: privateReceipt.started_at,
+    finished_at: privateReceipt.finished_at,
+    execution: privateReceipt.execution,
+    accounting: privateReceipt.accounting,
+    cost: null,
+    delivered_tokens: null,
+    latency_ms: null,
+    usage_tokens: {
+      input_tokens: totalUsage.uncached_input,
+      output_tokens: totalUsage.output,
+      cache_read_tokens: totalUsage.cache_read,
+      cache_write_tokens: totalUsage.cache_write,
+    },
+    data: stripPublicSpendKeys(data),
+    public_redaction_note: 'Spend totals, cap fields, local ledger paths, raw provider diagnostics, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
+  };
+  const scrubbed = scrubMachinePaths(rawPublic) as Record<string, unknown>;
+  const violations = validateStoredReceipt(scrubbed);
+  if (violations.length > 0) throw new Error(`Stage-0 public receipt schema violations: ${violations.join('; ')}`);
+  const serialized = JSON.stringify(scrubbed, null, 2);
+  if (MACHINE_LOCAL_PATH.test(serialized) || CAPY_LOCAL_PATH_RE.test(serialized)) {
+    throw new Error('Scrubbed Stage-0 public receipt still contains a machine-local or workspace path');
+  }
+  if (/\$\s?\d/.test(serialized)) {
+    throw new Error('Scrubbed Stage-0 public receipt still contains a dollar figure');
+  }
+  if (PUBLIC_CREDENTIAL_ASSERT_RE.test(serialized)) {
+    throw new Error('Scrubbed Stage-0 public receipt still contains a credential-shaped token');
+  }
+  return scrubbed;
+}
+
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
 export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string }) {
+  if (!opts.outputDir || !opts.outputDir.trim()) throw new Error('Stage-0 requires an explicit fresh --output <empty-dir>');
   if (existsSync(opts.outputDir) && readdirSync(opts.outputDir).length > 0) throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${opts.outputDir}`);
   if (opts.argv.some(a => a === '--budget-usd' || a.startsWith('--budget-usd='))) {
     throw new Error('Refusing --budget-usd alongside --budget-run-id: open a ledger run with budget-ledger.ts open and join it with --paid --budget-run-id <id>.');
   }
+  const seed = parseFiniteSeed(opts.seed ?? DEFAULT_CORPUS_SEED);
+  const repeats = parseBoundedRepeats(opts.repeats ?? INVENTORY_PROACTIVE_DEFAULT_REPEATS);
   const model = opts.model ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT;
   const susp = suspendedModelProblem(model);
   if (susp) throw new Error(susp);
   requirePaidArm(opts.argv, { arm: INVENTORY_PROACTIVE_CATEGORY_STAGE0, estimateUsd: null });
+  const budgetOpts = budgetOptionsFrom(opts.argv);
+  if (budgetOpts.budgetUsd !== null && budgetOpts.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+    throw new Error(`Stage-0 effective budget ($${budgetOpts.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
+  }
+  if (budgetOpts.runId && existsSync(budgetOpts.ledgerPath)) {
+    const joined = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: budgetOpts.runId }).run;
+    if (joined && joined.budget_usd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+      throw new Error(`Stage-0 joined ledger run ${budgetOpts.runId} budget ($${joined.budget_usd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
+    }
+  }
+  const corpus = buildVerifiedCorpus(seed);
+  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+
   claimFreshOutputDir(opts.outputDir);
   const receiptPath = join(opts.outputDir, 'receipt.json');
   const rawSessionsPath = join(opts.outputDir, 'raw-sessions.jsonl');
+  const turnsCheckpointPath = join(opts.outputDir, 'turns-checkpoint.jsonl');
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
-
-  const seed = opts.seed ?? DEFAULT_CORPUS_SEED;
-  const repeats = opts.repeats ?? INVENTORY_PROACTIVE_DEFAULT_REPEATS;
-  const corpus = generateHarborCorpus(seed);
-  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
 
   await withHermeticEnv('invp-pre', async () => {
     const h = await buildHarborBrain(corpus, gut.root);
@@ -630,33 +941,60 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   });
 
   const startedAt = new Date().toISOString();
-  const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_STAGE0, { ...budgetOptionsFrom(opts.argv), estimateUsd: null });
+  const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_STAGE0, { ...budgetOpts, estimateUsd: null });
   const sessionsByArm: Record<ArmId, SessionScoreSummary[]> = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
   const seenKeys = new Set<string>();
   let duplicateKeys = 0;
   let complete = false;
   let fatalError: unknown = null;
+  let fatalFromInfraStop = false;
   let budgetSummary: RunSummary | null = null;
   let handle: HarborBrainHandle | null = null;
   try {
-    const keys = requiredPreflightKeysFor(model);
-    const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
-      globalThis.fetch(typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input, init)) as unknown as typeof fetch;
-    const preflight = await runProviderKeyPreflight({
-      requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0, fetchImpl: ledgerPreflightFetch,
-    });
-    if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
+    if (budgetRun.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+      throw new Error(`Stage-0 joined/opened ledger budget ($${budgetRun.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
+    }
+    if (bareModel(model).startsWith('particle-')) {
+      await probeParticlePreflight(model);
+    } else {
+      const keys = requiredPreflightKeysFor(model);
+      const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input instanceof URL ? new URL(rewritePreflightUrlForLedger(input.toString())) : input;
+        const nextInit = rewriteAnthropicPreflightBody(url, init, model);
+        return globalThis.fetch(url, nextInit);
+      }) as unknown as typeof fetch;
+      const preflight = await runProviderKeyPreflight({
+        requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0, fetchImpl: ledgerPreflightFetch,
+      });
+      if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
+    }
 
     handle = await buildHarborBrain(corpus, gut.root);
-    for (let r = 1; r <= repeats; r++) {
+    outer: for (let r = 1; r <= repeats; r++) {
       for (const armId of INVENTORY_ARMS) {
         const sessionId = `${armId}-r${r}`;
         if (seenKeys.has(sessionId)) duplicateKeys++;
         seenKeys.add(sessionId);
-        sessionsByArm[armId].push((await runInventorySession({ handle, corpus, armId, model, repeat: r, sessionId, rawOutputPath: rawSessionsPath })).summary);
+        let slotIndex: number | null = null;
+        const result = await runInventorySession({
+          handle, corpus, armId, model, repeat: r, sessionId, rawOutputPath: rawSessionsPath, abortOnInfraStop: true,
+          onTurnComplete: (turnRec, partialSummary) => {
+            if (slotIndex === null) { slotIndex = sessionsByArm[armId].length; sessionsByArm[armId].push(partialSummary); }
+            else sessionsByArm[armId][slotIndex] = partialSummary;
+            appendFileSync(turnsCheckpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), session_id: sessionId, arm: armId, repeat: r, turn: turnRec })}\n`);
+          },
+        });
+        if (slotIndex === null) sessionsByArm[armId].push(result.summary);
+        else sessionsByArm[armId][slotIndex] = result.summary;
+        const infraTurn = result.summary.turns.find(t => INFRA_STOPS.has(t.stop));
+        if (infraTurn) {
+          fatalError = new Error(`Stage-0 aborted after provider/infra stop on ${sessionId} turn ${infraTurn.turn_index}: stop=${infraTurn.stop}${infraTurn.error ? ` (${infraTurn.error})` : ''}`);
+          fatalFromInfraStop = true;
+          break outer;
+        }
       }
     }
-    complete = true;
+    if (!fatalError) complete = true;
   } catch (err) {
     fatalError = err;
   } finally {
@@ -668,7 +1006,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   const built = buildStage0Receipt({
     model, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt,
     product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary,
-    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError,
+    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError, fatalFromInfraStop,
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, built.receipt);
@@ -678,20 +1016,29 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
-  const mode = flagValue(argv, '--mode') ?? 'ci';
-  const seed = Number(flagValue(argv, '--seed') ?? DEFAULT_CORPUS_SEED);
-  const outputDir = resolve(flagValue(argv, '--output') ?? join(process.cwd(), 'eval/reports/inventory-proactive-ci'));
+  const mode = strictFlagValue(argv, '--mode') ?? 'ci';
+  const rawSeed = strictFlagValue(argv, '--seed', { allowNegativeNumber: true });
+  const seed = rawSeed !== undefined ? parseFiniteSeed(rawSeed) : DEFAULT_CORPUS_SEED;
+  const rawOutput = strictFlagValue(argv, '--output');
   const gbrainSpec = gbrainSpecFrom(argv) ?? undefined;
   if (mode === 'ci' || mode === 'selftest') {
+    const outputDir = resolve(rawOutput ?? join(process.cwd(), 'eval/reports/inventory-proactive-ci'));
     const res = await runKeylessCi({ outputDir, seed, gbrainSpec });
     console.log(JSON.stringify({
       mode, receipt: res.receiptPath, corpus_sha256: res.baseline.corpus_sha256,
+      network_attempts: res.baseline.network_attempts + res.selftest.network_attempts,
       proactive_precision: res.baseline.proactive_precision, proactive_recall: res.baseline.proactive_recall,
       arm1_prefix_mutations: res.baseline.arm1_prefix_mutations, arm2_prefix_mutations: res.baseline.arm2_prefix_mutations,
       selftest_passed: res.selftest.passed,
     }, null, 2));
   } else if (mode === 'stage0-smoke') {
-    const res = await runStage0Smoke({ argv, outputDir, model: flagValue(argv, '--model') ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: Number(flagValue(argv, '--repeats') ?? INVENTORY_PROACTIVE_DEFAULT_REPEATS), seed, gbrainSpec });
+    if (!rawOutput || !rawOutput.trim()) {
+      throw new Error('stage0-smoke requires an explicit fresh --output <empty-dir>');
+    }
+    const rawRepeats = strictFlagValue(argv, '--repeats');
+    const repeats = rawRepeats !== undefined ? parseBoundedRepeats(rawRepeats) : INVENTORY_PROACTIVE_DEFAULT_REPEATS;
+    const model = strictFlagValue(argv, '--model') ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT;
+    const res = await runStage0Smoke({ argv, outputDir: resolve(rawOutput), model, repeats, seed, gbrainSpec });
     console.log(JSON.stringify({ mode, receipt: res.receiptPath, verdict: res.verdict }, null, 2));
   } else {
     throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, or stage0-smoke.`);
