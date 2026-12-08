@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "harness-loading-registry-stage0",
+      "preregistration": "docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-08-harness-loading-registry-stage0/**"
+      ],
+      "results_page": "docs/benchmarks/2026-12-08-harness-loading-registry-stage0/summary.md",
+      "registered": "2026-12-08",
+      "paid_tier": "quick-look",
+      "models": [
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "under-test"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "Deterministic code trace scorer reads tool calls and submitted answers; no LLM judge."
+      },
+      "quick_look": {
+        "question": "On a synthetic fixture brain with one canonical registry page pointing at a dated source report, does the existing gbrain MCP agent driver open the registry directly (or via deterministic lookup) vs burning semantic-search hops, and does it follow the pointer to the source page when asked why or for the original wording?",
+        "decision": "GO if the zero-model baseline passes, the deterministic trace scorer distinguishes registry reads from semantic-search wanders and scores shallow/medium/deep provenance cleanly, and all Stage-0 live trials classify unambiguously; NO-GO otherwise (including stopping before any paid call if zero-model lookup misses the registry).",
+        "stop_rule": "Stop immediately before paid calls if deterministic find_pages or get_page misses the registry; otherwise stop after 3 repeats x 2 probes (6 trials) on anthropic:claude-opus-5-5 within the Stage-0 smoke budget."
+      }
+    }
+  ]
+}

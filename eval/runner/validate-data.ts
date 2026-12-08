@@ -38,6 +38,7 @@ import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationE
 import { DEFAULT_DATASET_PATH as IDF_VETO_DATASET_PATH, IdfVetoDatasetValidationError, loadIdfVetoDataset } from '../benchmarks/idf-veto-dedup/loader.ts';
 import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
 import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValidationError, loadFixedCardDataset } from '../benchmarks/fixed-card-synthesize/loader.ts';
+import { DEFAULT_FIXTURE_DIR as HARNESS_LOADING_FIXTURE_DIR, FixtureValidationError as HarnessLoadingFixtureValidationError, loadFixture as loadHarnessLoadingFixture } from './harness-loading-registry.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -342,10 +343,24 @@ export function checkFixedCardSynthesize(path = FIXED_CARD_DATASET_PATH): CheckR
   }
 }
 
+// ─── 12. harness-loading-registry-v1 ───────────────────────────────
+
+export function checkHarnessLoadingRegistry(dir = join(REPO_ROOT, HARNESS_LOADING_FIXTURE_DIR)): CheckResult {
+  try {
+    loadHarnessLoadingFixture(dir);
+    return { check: 'harness-loading-registry-v1', failures: [], warnings: [] };
+  } catch (err) {
+    const msg = err instanceof HarnessLoadingFixtureValidationError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { check: 'harness-loading-registry-v1', failures: [msg], warnings: [] };
+  }
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────
 
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry()];
 }
 
 if (import.meta.main) {
