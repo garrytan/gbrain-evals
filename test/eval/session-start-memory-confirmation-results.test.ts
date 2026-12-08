@@ -23,11 +23,11 @@ const json = (rel: string) => JSON.parse(read(rel));
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 
 describe('committed sb2-03 Phase 2 counted confirmation results', () => {
-  const finalRaw = read('final/report.json');
+  const finalRaw = read('final/records/report.json');
   const finalSha = sha256(finalRaw);
   const finalReport = JSON.parse(finalRaw);
 
-  test('the final verdict and summary recompute byte-for-byte from final/report.json', () => {
+  test('the final verdict and summary recompute byte-for-byte from final/records/report.json', () => {
     const verdict = deriveConfirmationVerdict(finalReport, { reportSha256: finalSha });
     expect(verdict).toEqual(json('final/confirmation-verdict.json'));
     expect(renderConfirmationSummary(verdict)).toBe(read('final/summary.md'));
@@ -38,7 +38,7 @@ describe('committed sb2-03 Phase 2 counted confirmation results', () => {
   });
 
   test('the judge-checked call recomputes from the final report and the committed panel labels', () => {
-    const jc = json('judge-check/report.json').judge_check;
+    const jc = json('judge-check/records/report.json').judge_check;
     expect(jc.source_report_sha256).toBe(finalSha);
     expect(jc.status).toBe('passed');
     const verdict = deriveConfirmationVerdict(finalReport, {
@@ -92,12 +92,12 @@ describe('committed sb2-03 Phase 2 counted confirmation results', () => {
   test('public artifacts carry no spend, cap, ledger path or machine path, and the page carries its call and disclosure', () => {
     const forbidden = /(\/home\/|\/workspace\/|program_cap_usd|window_cap_usd|budget_usd|cost_usd|\.sqlite)/;
     const files = [
-      'final/report.json',
+      'final/records/report.json',
       'final/confirmation-verdict.json',
       'final/interim-look.json',
       'final/summary.md',
       'final/receipt-public.json',
-      'judge-check/report.json',
+      'judge-check/records/report.json',
       'judge-check/confirmation-verdict.json',
       'judge-check/summary.md',
       'judge-check/receipt-public.json',

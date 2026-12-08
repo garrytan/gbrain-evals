@@ -101,12 +101,12 @@ exploratory Neon contrasts and counted in the report) and the judge check.
 
 - [final/summary.md](2026-12-07-session-start-memory-confirmation/final/summary.md): the final run's summary
   (`PENDING_JUDGE_CHECK` until the judge check ran).
-- [final/report.json](2026-12-07-session-start-memory-confirmation/final/report.json): every answer, grade and pairwise
+- [final/records/report.json](2026-12-07-session-start-memory-confirmation/final/records/report.json): every answer, grade and pairwise
   verdict; [final/confirmation-verdict.json](2026-12-07-session-start-memory-confirmation/final/confirmation-verdict.json)
   and [final/interim-look.json](2026-12-07-session-start-memory-confirmation/final/interim-look.json).
 - [judge-check/summary.md](2026-12-07-session-start-memory-confirmation/judge-check/summary.md) and
   [judge-check/confirmation-verdict.json](2026-12-07-session-start-memory-confirmation/judge-check/confirmation-verdict.json):
-  the call with the judge check folded in; [judge-check/report.json](2026-12-07-session-start-memory-confirmation/judge-check/report.json)
+  the call with the judge check folded in; [judge-check/records/report.json](2026-12-07-session-start-memory-confirmation/judge-check/records/report.json)
   holds every panel label.
 - `receipt-public.json` in each folder: hashes, attestation and token counts.
 
