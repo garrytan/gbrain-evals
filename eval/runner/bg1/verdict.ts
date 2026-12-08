@@ -857,8 +857,9 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
         if (role !== 'floor') {
           for (const a of ans.filter(x => x.replicate === 0 && inScope(x.conversation))) {
             const wantCtx = liveContextByQ.get(a.question_id);
-            if (wantCtx === undefined) refuse(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
-            if (a.context_sha256 !== wantCtx) {
+            if (wantCtx === undefined) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
+            } else if (a.context_sha256 !== wantCtx) {
               refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
             }
             if (liveContextShas.size > 0 && a.outcome === 'scored' && !liveContextShas.has(a.context_sha256)) {

@@ -55,7 +55,7 @@ Every row below is verified directly against its merged report in `docs/benchmar
 2. **Window-sized chats (LoCoMo10, 200 Q, `v0.60.806.0`, `754180980e9f`):** Whole-conversation paste (~21K–34K tokens) beats single-shot `gbrain` by **15.0 to 18.0 pp** across all four models (pooled **86.8% vs 70.9%**, **−15.9 pp**, −21.8 to −10.5, `p = 0.0020`; Opus 93.0% vs 78.0%, `particle-1` 81.0% vs 63.0%) and costs **1.8x to 3.1x** less per correct answer on Anthropic, OpenAI, and Particle under prefix prompt caching. Temporal questions drive **66.7% to 76.7%** of each reader's net gap because the shootout adapter drops `SearchResult.title` and `effective_date` despite 100.0% temporal `recall_all@10` (0 of 2,115 chunks dated; no date-repack ablation ran yet) ([LoCoMo10 v0.60.806.0](docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)).
 3. **Chronology and summarization on BEAM-10M (`v0.60.793.0`, `e463caf11`):** Even with 40 interactive turns, Opus 5.5 with `gbrain` still trails raw `grep`+`read` on `event_ordering` (**−12.86 pp**, 46.08% vs 58.95%, `p = 0.0039`, 20 Q) and `summarization` (**−14.60 pp**, 58.78% vs 73.38%, 20 Q); passive single-shot `query {}` at `v0.60.748.0` trails the file agent by −12.2 pp (55.2% vs 67.4%) ([BEAM-10M 40-turn agent](docs/benchmarks/2026-12-01-beam10m-agent.md)).
 4. **Personal-notes recall on `gpt-6.2-sol` (Live Recall Phase 2, `v0.60.806.0`, `754180980e9f`):** `gpt-6.2-sol` did not beat `grep`+`read` (**67.3% vs 74.5%**, **−7.1 pp**, −15.0 to +1.0, `p = 0.1447`, no measurable difference): it saw the gold page in `gbrain` search results on 89.8% of tasks, opened it on only 44.9%, and answered confidently wrong on 27.6% (`gemini-4-neon` was +5.1 pp, `p = 0.2668`, also n.s.) ([Live recall v0.60.806.0](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)).
-5. **Changing facts on sealed histories (BG1-C, 40 worlds, 2,560 Q, `v0.60.753.0`, `fbf608cf`):** Published BG1-C trailed both leading memory servers on questions about the past (**−4.5 pp** vs `ext-memory-bank`, −6.5 to −2.6; **−3.0 pp** vs `ext-extract-first`, −5.2 to −0.8), while leading `ext-memory-bank` on what is true now (+1.2 pp) and matching `ext-extract-first` (+0.6 pp) ([BG1-C results](docs/benchmarks/2026-11-19-changing-facts-confirmation-results.md)). On public `dev20`, `v0.60.809.0` subsequently reached 480/480 on time-indexed questions, and fresh 40-world sealed confirmation is preregistered ([BG1-C2 preregistration](docs/benchmarks/2026-12-06-bg1-c2-v060809-preregistration.md)).
+5. **Changing facts on sealed histories — multi-step history (`s8_history`) (BG1-C2, 40 fresh worlds, 2,553 common Q, `v0.60.809.0`, `2006bf8fa90e`):** Fresh 40-world sealed confirmation across four models (`claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, `gemini-4-neon`) eliminated both BG1-C past-question losses — `gbrain v0.60.809.0` is now level with `ext-memory-bank` within 3 points on both current (+1.1 pp, −0.1 to +2.4) and past (−0.2 pp, −2.0 to +1.6) questions, not behind `ext-extract-first` by 3 points or more on either (+1.7 pp, +0.2 to +3.1; +1.4 pp, −0.4 to +3.2), and cheaper per correct answer than both servers (0.971x vs `ext-memory-bank`, 0.327x vs `ext-extract-first`, Holm `p = 0.0002`; judges checked by a model panel, not people, kappa 0.9324 and 0.9497). However, the `dev20` lead did not carry over to sealed worlds because `s8_history` ("how did it change") retrieval exposure reached 88.8% vs 97.2% (`ext-memory-bank`) and 97.5% (`ext-extract-first`), leaving `s8_history` **−7.4 pp** (−11.5 to −3.2) behind `ext-memory-bank` ([BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md); prior [BG1-C `v0.60.753.0`](docs/benchmarks/2026-11-19-changing-facts-confirmation-results.md) stayed behind on the past).
 6. **Hard company questions where sources disagree (`v0.60.742.0`, `ae8201041`):** On two new 55,000-document worlds, gbrain was near level with `grep` overall (325/400 = 81.25% vs 315/400 = 78.75%, +2.50 pp, −1.50 to +6.50; October build `09d21554d` scored 82.75% on the same tasks, so the smaller lead is not a gbrain regression) but trailed by **−16.25 pp** (66/80 vs 79/80) where two sources disagree ([hard company questions, newest build](docs/benchmarks/2026-11-19-cat40-hard-newest.md)). Section delivery (`search.long_page_unit=section`, default on since `v0.60.778.0`) recovers +9.58 pp on Opus on six unseen worlds with >=20k-char governing pages (still −4.58 pp behind files on Sol), while shorter governing documents (<20k chars) still receive no section delivery and shipping defaults at the current pin remain unmeasured ([section delivery confirmation](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
 
 ### Full results by benchmark
@@ -404,8 +404,9 @@ a model call without a measured gain.
 Where we can put other systems on the same footing, gbrain finds all the evidence a question needs more often than any
 system we can score strictly, and in matched, preregistered tests on sealed BEAM-1M conversations it stays within 3.5
 points of both leading memory servers while costing less per correct answer. On sealed histories where facts change,
-gbrain v0.60.753.0 is behind the memory-bank and extract-first servers on questions about the past, ahead of the
-memory-bank server on what is true now and level with the extract-first server there. On BEAM-10M, the set is too small
+gbrain v0.60.809.0 (BG1-C2) is level with the memory-bank server within 3 points and not behind the extract-first
+server by 3 points or more on both current values and questions about the past, while costing less per correct answer
+than both servers (eliminating BG1's and BG1-C's past-question losses, while `s8_history` retrieval still trails). On BEAM-10M, the set is too small
 to rank servers, and while a 40-turn file agent scores 12.2 points above gbrain's passive single-shot `query {}`
 retrieval, giving Opus 5.5 gbrain's 40-turn interactive agent tools at v0.60.793.0 proves non-inferior to that file
 agent (+1.35 points, −3.27 to +5.98) at 2.81x lower query cost per correct answer (excluding the one-time
@@ -496,13 +497,37 @@ speed.
 | ext-markdown-kb | not run: left out of this experiment's scope; its published limit was measured at BEAM-10M scale, so a run at this size is follow-up work |  |  |  |  |  |  |  | bundle lock e1a14a19 |  |
 | ext-agent-runtime | not run: it has no passive write and search interface: its agent edits its own memory, so a per-write cost and a write-to-queryable time aren't defined the same way |  |  |  |  |  |  |  | bundle capabilities d55c28c9 |  |
 
-**Facts that change: measured, preregistered.** The [changing-facts confirmation](docs/benchmarks/2026-11-19-changing-facts-confirmation-results.md)
-(BG1-C) gives gbrain v0.60.753.0, its newest release at launch, and two memory servers the same 40 newly minted,
-sealed, made-up chat histories of about 200,000 tokens, in which facts are updated, corrected, repeated after they went
-stale, contradicted or withdrawn. Each system hands three readers (claude-opus-5-5, gpt-6.2-sol, particle-1) 8,000
-tokens per question, and a judge from another model family grades every answer. gbrain is behind the memory-bank server
-on questions about the past (-4.5 points, 95% interval -6.5 to -2.6). gbrain is behind the extract-first server on
-questions about the past (-3.0 points, 95% interval -5.2 to -0.8).
+**Facts that change: measured, preregistered.** The [BG1-C2 changing-facts confirmation](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md)
+gives `gbrain v0.60.809.0` (`2006bf8fa90e`) and two memory servers the same 40 newly minted, sealed, made-up chat
+histories of about 200,000 tokens (slots `bg1-101` to `bg1-140`, disjoint from BG1 and BG1-C), in which facts are
+updated, corrected, repeated after they went stale, contradicted or withdrawn. Each system hands four readers
+(`claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, `gemini-4-neon`) 8,000 tokens per question, and a cross-family judge
+checked by a blind 3-family model panel, not people (kappa 0.9324 and 0.9497, 0% `cant_tell`), grades every answer.
+gbrain is level with the memory-bank server on what is true now, within 3 points (+1.1 points, 95% interval -0.1 to
++2.4). gbrain is not behind the extract-first server on what is true now by 3 points or more (+1.7 points, 95% interval
++0.2 to +3.1). gbrain is level with the memory-bank server on questions about the past, within 3 points (-0.2 points,
+95% interval -2.0 to +1.6). gbrain is not behind the extract-first server on questions about the past by 3 points or
+more (+1.4 points, 95% interval -0.4 to +3.2). Over all four readers, gbrain costs less per correct answer than both
+servers (0.971x vs memory-bank, 0.327x vs extract-first, Holm p = 0.0002; Opus 95.22% at $0.0520/correct, `particle-1`
+92.24% at $0.0069/correct, `gpt-6.2-sol` 96.04% at $0.0197, `gemini-4-neon` 96.91% at $0.0431).
+
+| gbrain v0.60.809.0, BG1-C2, minus | What is true now (1,594 common questions) | What was true or known at a date, and how it changed (959) |
+|---|---|---|
+| memory-bank server | +1.1 points (95% interval -0.1 to +2.4): level within 3 points | -0.2 (-2.0 to +1.6): level within 3 points |
+| extract-first server | +1.7 (+0.2 to +3.1): not behind by 3 points or more | +1.4 (-0.4 to +3.2): not behind by 3 points or more |
+
+On questions about the past, "level within 3 points" against the memory-bank server and "not behind by 3 points or
+more" against the extract-first server replace BG1's and BG1-C's "behind" for gbrain v0.60.809.0. gbrain reached 100.0%
+entity-scoped exposure on `s6_as_of` and `s7_as_known` (+6.3 and +5.4 points ahead of both servers on `s7_as_known`),
+but `s8_history` ("how did it change") exposure stayed at 88.8% vs 97.2% and 97.5% (-7.4 points vs memory-bank), so the
+lead gbrain showed on development worlds did not carry over to these sealed worlds. BG1-C's rows (gbrain v0.60.753.0,
+BG1-C) and BG1's rows (gbrain v0.60.593.0, BG1) stay published below it.
+
+The prior [changing-facts confirmation](docs/benchmarks/2026-11-19-changing-facts-confirmation-results.md) (BG1-C) gave
+gbrain v0.60.753.0 and the same two memory servers 40 sealed histories (slots `bg1-031` to `bg1-070`), read by three
+readers (claude-opus-5-5, gpt-6.2-sol, particle-1): gbrain was behind the memory-bank server on questions about the
+past (-4.5 points, 95% interval -6.5 to -2.6) and behind the extract-first server on questions about the past (-3.0
+points, 95% interval -5.2 to -0.8).
 
 | gbrain v0.60.753.0, BG1-C, minus | What is true now (1,600 questions) | What was true or known at a date, and how it changed (960) |
 |---|---|---|
@@ -817,6 +842,17 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-08: How gbrain compares adds BG1-C2 changing-facts confirmation results (gbrain v0.60.809.0)
+
+"How gbrain compares" and "Where gbrain still loses" now lead the "Facts that change" comparison with the
+[BG1-C2 changing-facts confirmation results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) for `gbrain v0.60.809.0`
+on 40 newly minted sealed worlds across four readers (`claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, `gemini-4-neon`):
+Row 6 (none ahead, none behind — level within 3 points vs `ext-memory-bank` on current and past, not behind
+`ext-extract-first` by 3 points or more on either, eliminating BG1's and BG1-C's past-question losses) and cheapest
+per correct answer across all three systems (0.971x vs `ext-memory-bank`, 0.327x vs `ext-extract-first`, Holm
+p = 0.0002), while `s8_history` retrieval exposure (88.8% vs 97.2% and 97.5%) remains the primary gap. BG1-C
+(`v0.60.753.0`) and BG1 (`v0.60.593.0`) rows stay published below it.
 
 ### 2026-12-07: The graph-walk row and footnote 9 name the graph database by its coded alias
 

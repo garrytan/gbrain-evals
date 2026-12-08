@@ -94,8 +94,18 @@ first.
   carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections, and their [docs index](README.md)
   rows carry all three, because all three report gbrain, `particle-1` and `gpt-6.2-sol` results. README's refreshed
   six-row results rely on README's closing Disclosures section.
+- The [December 6 BG1-C2 changing-facts confirmation results](benchmarks/2026-12-06-bg1-c2-v060809-results.md) carry
+  the gbrain, Particle and OpenAI lines in their closing Disclosures section, and their [docs index](README.md) row
+  carries all three, because they report gbrain, `particle-1` and `gpt-6.2-sol` results. README's changing-facts
+  section relies on README's closing Disclosures section.
 
 ## Changelog
+
+### 2026-12-08: BG1-C2 changing-facts confirmation results
+
+"In this repository" lists the [BG1-C2 changing-facts confirmation results](benchmarks/2026-12-06-bg1-c2-v060809-results.md)
+and their docs index row, which carry the gbrain, Particle and OpenAI lines because they report gbrain, `particle-1`
+and `gpt-6.2-sol` results.
 
 ### 2026-12-05: Stable v0.60.806.0 live recall (Row 1), LongMemEval-S (Row 2), and memory trust (Row 4) results
 
