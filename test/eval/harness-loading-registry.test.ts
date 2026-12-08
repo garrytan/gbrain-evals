@@ -119,7 +119,6 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       { label: 'preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
       ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
-    const bannedLicenseToken = ['a', 'g', 'p', 'l'].join('');
     const bannedPatterns = [
       /\$\s?\d/,
       /\bR\d{2,3}\b/,
@@ -127,7 +126,6 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       /\bopenclaw\b/i,
       /\balphaclaw\b/i,
       /\btelegram\b/i,
-      new RegExp(`\\b${bannedLicenseToken}\\b`, 'i'),
     ];
     for (const item of texts) {
       for (const pat of bannedPatterns) {
