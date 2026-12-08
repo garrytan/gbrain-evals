@@ -212,7 +212,7 @@
         "deep_pointer_ceiling_hit": false,
         "answer_shortcut_ceiling_hit": true,
         "case_too_easy": true,
-        "note": "Not at ceiling on get_page registry activation (0% one-hop direct reads), but the 18-page fixture hit a shortcut ceiling: dated slugs in list_pages and short ~1 KB pages returned whole inside search snippets let claude-opus-5-5 answer 100% of both probes accurately without calling get_page on the registry or source."
+        "note": "Not at ceiling on get_page registry activation (0.0% one-hop direct reads, 33.3% pooled registry activation), but the fixture hit a shortcut ceiling: anthropic:claude-opus-5-5 identified the recent report on 100.0% of recency_lookup trials and quoted source-only wording on 100.0% of provenance_deep_dive trials while calling get_page on 0.0% of provenance_deep_dive trials because short pages returned whole inside search snippets."
       },
       "by_probe": {
         "recency_lookup": {
@@ -778,10 +778,10 @@
   },
   "execution": {
     "source_tree": {
-      "sha256": "a44a35ae61377a2f6daf1225810236d9a8fe0acae337ee51aba0515f83384eda",
+      "sha256": "0a453fa3fd0d4e8ea8f929dba162ab1b0a2df177731fa55324d35660967d362e",
       "scheme": "git-index-blob-v1",
       "files": 18486,
-      "git_head": "2fe19ff29335456bdd429ce4db573946f9e65b8b",
+      "git_head": "7ca363d3e888642baeadb0df8050ee4d5907a4c7",
       "dirty": true
     },
     "product": {

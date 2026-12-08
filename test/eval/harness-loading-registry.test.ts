@@ -27,7 +27,10 @@ import {
   HARNESS_LOADING_PREREGISTRATION_PATH,
   HARNESS_LOADING_TOOLS,
   loadFixture,
+  renderStage0Summary,
+  rescoreRawStage0,
   runKeylessMode,
+  runStage0SmokeMode,
   runKeylessSelfTest,
   runZeroModelBaseline,
   scoreToolTrace,
@@ -412,6 +415,161 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(data.traces.length).toBe(6);
     expect(summaryText).toContain('Verdict: NO-GO.');
     expect(summaryText).toContain("gbrain is Garry Tan's own project.");
+  });
+
+  test('rescoreRawStage0 preserves measured pin/product, enforces planned_trials, and refuses missing provenance', () => {
+    const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
+    const dir = makeScratch('hl-rescore-');
+    const outDir = join(dir, 'out');
+    const rawPath = join(dir, 'receipt-raw.json');
+    const okBaseline = {
+      passed: true,
+      miss_cause: 'none' as const,
+      checks: {
+        find_pages_returned_registry: true,
+        find_pages_total: 1,
+        get_page_returned_registry: true,
+        registry_points_to_source: true,
+        get_page_returned_source: true,
+        list_pages_returned_registry: true,
+      },
+      missing_tools: [],
+      failure_reasons: [],
+    };
+    const okSelftest = {
+      passed: true,
+      cases: [],
+      distinguishes_registry_vs_wander: true,
+      distinguishes_provenance_depths: true,
+      retrieval_miss_gate_passed: true,
+    };
+    const snippetTools: AgentRun['tools'] = [
+      { name: 'search', args: { query: 'latency spike' }, ms: 3, chars: 12000, truncated: false, result: 'full source snippet' },
+    ];
+    const trace = scoreToolTrace(
+      fakeRun(snippetTools, `Harbor Relay Latency Audit (2026-12-06). ${fixture.manifest.recent_arrival.verbatim_quote}`, []),
+      toToolEvents(snippetTools),
+      fixture,
+      {
+        case_id: fixture.manifest.case_id,
+        probe_id: 'provenance_deep_dive',
+        repeat: 1,
+        harness: HARNESS_LOADING_HARNESS_ID,
+        model: HARNESS_LOADING_DEFAULT_SUBJECT,
+      },
+    );
+    const measuredPin = 'github:garrytan/gbrain#1111111111111111111111111111111111111111';
+    const baseRaw = {
+      started_at: '2026-12-08T07:00:00.000Z',
+      finished_at: '2026-12-08T07:01:00.000Z',
+      subject: HARNESS_LOADING_DEFAULT_SUBJECT,
+      repeats: 1,
+      planned_trials: 2,
+      gbrain_version: '0.60.000.0',
+      gbrain_pin: measuredPin,
+      product: {
+        package: 'gbrain',
+        declared_pin: measuredPin,
+        declared_sha: '1111111111111111111111111111111111111111',
+        version: '0.60.000.0',
+        package_sha256: 'a'.repeat(64),
+        loaded_git_head: '1111111111111111111111111111111111111111',
+      },
+      usage_tokens: { input_tokens: 10, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 },
+      preregistration_attestation: {
+        preregistration_path: HARNESS_LOADING_PREREGISTRATION_PATH,
+        preregistration_commit: '74048ca871970000000000000000000000000000',
+        preregistration_sha256: 'b'.repeat(64),
+        attested_at: '2026-12-08T07:00:00.000Z',
+      },
+      zero_model_baseline: okBaseline,
+      keyless_selftest: okSelftest,
+      trials: [{ trace }],
+    };
+
+    writeFileSync(rawPath, JSON.stringify(baseRaw, null, 2));
+    const rescored = rescoreRawStage0({ rawInputPath: rawPath, outputDir: outDir });
+    expect(rescored.verdict.verdict).toBe('NO-GO');
+    expect(rescored.verdict.live_trials_planned).toBe(2);
+    expect(rescored.verdict.live_trials_completed).toBe(1);
+    const pub = JSON.parse(readFileSync(rescored.publicReceiptPath, 'utf8')) as Record<string, unknown>;
+    expect(validateStoredReceipt(pub)).toEqual([]);
+    expect(pub.gbrain_pin).toBe(measuredPin);
+    expect(pub.gbrain_version).toBe('0.60.000.0');
+    expect(pub.n_total).toBe(2);
+
+    // Refuses missing gbrain_pin without explicit fallback
+    const missingPinPath = join(dir, 'missing-pin.json');
+    const { gbrain_pin: _dropPin, ...noPinRaw } = baseRaw;
+    writeFileSync(missingPinPath, JSON.stringify(noPinRaw));
+    expect(() => rescoreRawStage0({ rawInputPath: missingPinPath, outputDir: outDir })).toThrow(/gbrain_pin/i);
+
+    // Refuses traces exceeding planned_trials
+    const overPath = join(dir, 'over.json');
+    writeFileSync(overPath, JSON.stringify({ ...baseRaw, planned_trials: 0 }));
+    expect(() => rescoreRawStage0({ rawInputPath: overPath, outputDir: outDir })).toThrow(/exceeding planned_trials/i);
+
+    // Refuses zero-trace overwrite of populated public receipt
+    const zeroTracePath = join(dir, 'zero-trace.json');
+    writeFileSync(zeroTracePath, JSON.stringify({ ...baseRaw, trials: [] }));
+    expect(() => rescoreRawStage0({ rawInputPath: zeroTracePath, outputDir: outDir })).toThrow(/refusing to overwrite populated/i);
+  });
+
+  test('renderStage0Summary builds baseline-fail NO-GO strictly from computed state (no stale claims)', () => {
+    const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
+    const failBaseline = {
+      passed: false,
+      miss_cause: 'retrieval_not_harness' as const,
+      checks: {
+        find_pages_returned_registry: false,
+        find_pages_total: 0,
+        get_page_returned_registry: false,
+        registry_points_to_source: false,
+        get_page_returned_source: false,
+        list_pages_returned_registry: false,
+      },
+      missing_tools: [],
+      failure_reasons: ['find_pages missed canonical registry'],
+    };
+    const failSelftest = {
+      passed: false,
+      cases: [],
+      distinguishes_registry_vs_wander: false,
+      distinguishes_provenance_depths: false,
+      retrieval_miss_gate_passed: false,
+    };
+    const v = evaluateStage0Verdict(failBaseline, failSelftest, [], 6);
+    const md = renderStage0Summary({
+      verdict: v,
+      baseline: failBaseline,
+      selftest: failSelftest,
+      traces: [],
+      fixture,
+      gbrainVersion: '0.60.817.0',
+      gbrainPinSpec: 'github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c',
+      attestation: {
+        preregistration_path: HARNESS_LOADING_PREREGISTRATION_PATH,
+        preregistration_commit: '74048ca871970000000000000000000000000000',
+        preregistration_sha256: 'c'.repeat(64),
+        attested_at: '2026-12-08T07:00:00.000Z',
+        remote_url: 'origin',
+        remote_head: '74048ca871970000000000000000000000000000',
+      } as unknown as Parameters<typeof renderStage0Summary>[0]['attestation'],
+      publicReceiptSha256: 'd'.repeat(64),
+    });
+    expect(md).toContain('Zero-model baseline: FAIL (retrieval_not_harness)');
+    expect(md).not.toContain('PASS (miss is not retrieval)');
+    expect(md).not.toContain('3/3');
+  });
+
+  test('stage0-smoke rejects non-preregistered repeats unless explicitly overridden', async () => {
+    await expect(runStage0SmokeMode({
+      argv: ['--mode', 'stage0-smoke'],
+      outputDir: makeScratch('hl-rep-out-'),
+      rawOutputDir: makeScratch('hl-rep-raw-'),
+      model: HARNESS_LOADING_DEFAULT_SUBJECT,
+      repeats: 5,
+    })).rejects.toThrow(/--allow-non-preregistered-repeats/);
   });
 
   test('--keyless refuses overwriting a foreign receipt category', async () => {
