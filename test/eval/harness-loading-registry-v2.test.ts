@@ -16,11 +16,12 @@
  * Zero network calls: globalThis.fetch throws and counts throughout.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { checkFixtureV2 } from '../../eval/generators/harness-loading-registry-v2-gen.ts';
-import { BudgetRun, closeRun, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetRun, closeRun, initLedger, readLedger } from '../../eval/runner/budget-ledger.ts';
 import { HarnessError, runAgent, type AgentRun, type Arm, type ToolCallEvent } from '../../eval/runner/cat40/loop.ts';
 import type { productIdentityFor } from '../../eval/runner/gbrain-under-test.ts';
 import {
@@ -40,6 +41,7 @@ import {
   assertNoUnreconciledInflightTrial,
   assertPublicReceiptNoSpendLeak,
   assertRawOutputDirNotUnignoredInRepo,
+  assertStage0bBaselineFailureSafe,
   assertStage0bCheckpointLedgerBinding,
   assertStage0bOutputDirsSafe,
   buildStage0bRunAgentConfig,
@@ -47,6 +49,7 @@ import {
   clearStage0bInflightMarker,
   computeParticipantCommittedUsd,
   evaluateStage0bVerdict,
+  extractSubmitTurn,
   HARNESS_LOADING_CATEGORY_STAGE0B,
   HARNESS_LOADING_CATEGORY_V2_CI,
   HARNESS_LOADING_TRACE_SCHEMA_V2,
@@ -56,11 +59,13 @@ import {
   planStage0bResume,
   reconcileStage0bLedgerSpend,
   recordStage0bSessionOpen,
+  recoverStage0bInterruptedFinalization,
   releaseStage0bLock,
   renderStage0bSummary,
   rescoreRawStage0b,
   runKeylessModeV2,
   runStage0bSmokeMode,
+  scoreStage0bRawTrialEntry,
   scoreToolTraceV2,
   serializeRawToolEvents,
   STAGE0B_FIXTURE_DIR,
@@ -1544,9 +1549,19 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     writeFileSync(blankInteriorPath, JSON.stringify(row1) + '\n\n' + JSON.stringify(row2) + '\n');
     expect(() => loadStage0bCheckpoint({ checkpointPath: blankInteriorPath, ...commonOpts })).toThrow(/malformed blank line.*:2/);
 
-    // Malformed trailing line fails closed.
+    // Unterminated final line (missing trailing newline) fails closed even when JSON parses, and append also refuses it.
+    const unterminatedValidPath = join(dir, 'unterminated-valid.jsonl');
+    writeFileSync(unterminatedValidPath, JSON.stringify(row1));
+    expect(() => loadStage0bCheckpoint({ checkpointPath: unterminatedValidPath, ...commonOpts })).toThrow(/unterminated final line/);
+    expect(() => appendStage0bCheckpoint(unterminatedValidPath, new Map(), row2)).toThrow(/does not end with a newline/);
+
+    const unterminatedTruncPath = join(dir, 'unterminated-trunc.jsonl');
+    writeFileSync(unterminatedTruncPath, JSON.stringify(row1) + '\n{"probe_id":"recency_lookup"');
+    expect(() => loadStage0bCheckpoint({ checkpointPath: unterminatedTruncPath, ...commonOpts })).toThrow(/unterminated final line/);
+
+    // Terminated malformed trailing JSON line fails closed with line number.
     const badTailPath = join(dir, 'bad-tail.jsonl');
-    writeFileSync(badTailPath, JSON.stringify(row1) + '\n{"key":"recency_lookup#r2"');
+    writeFileSync(badTailPath, JSON.stringify(row1) + '\n{"probe_id":"recency_lookup"\n');
     expect(() => loadStage0bCheckpoint({ checkpointPath: badTailPath, ...commonOpts })).toThrow(/malformed JSON in Stage-0b checkpoint.*:2/);
 
     // Valid journal rescores poisoned cached traces directly from tool_events (Note 13c), and append refuses duplicates.
@@ -1922,6 +1937,10 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(() => rescoreRawStage0b({ rawInputPath: dollarRawPath, outputDir: dollarOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).not.toThrow();
 
     expect(() => assertPublicReceiptNoSpendLeak({ cost: null, public_redaction_note: 'spent ' + String.fromCharCode(36) + '12' })).toThrow(/must not contain dollar figures/);
+    expect(() => assertPublicReceiptNoSpendLeak({
+      cost: null,
+      data: { traces: [{ tool_calls: [{ error: 'budget exceeded: ' + String.fromCharCode(36) + '20.00 cap reached' }] }] },
+    })).toThrow(/must not contain dollar figures/);
     expect(() => assertPublicReceiptNoSpendLeak({ cost: null, nested: { total_usd: 1.25 } })).toThrow(/must not contain spend key "total_usd"/);
     expect(() => assertPublicReceiptNoSpendLeak({ cost: { total_usd: 0 } })).toThrow(/cost field must be null/);
   });
@@ -1964,17 +1983,27 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
     releaseStage0bLock({ lockPath, token: idWinnerA });
 
-    // 3. Concurrent reclaim lock already held refuses without unlinking target lock.
+    // 3. Live concurrent reclaim lock refuses without unlinking target lock.
     writeFileSync(lockPath, JSON.stringify({ pid: 999999, hostname: 'box-a', started_at: '2026-12-08T12:00:00.000Z', token: idDead1 }) + '\n');
-    writeFileSync(`${lockPath}.reclaim`, JSON.stringify({ pid: process.pid, hostname: 'box-a', started_at: '2026-12-08T13:05:00.000Z', token: idReclaimer }) + '\n');
+    writeFileSync(`${lockPath}.reclaim`, JSON.stringify({ pid: 777777, hostname: 'box-a', started_at: '2026-12-08T13:05:00.000Z', token: idReclaimer }) + '\n');
     expect(() => acquireStage0bLock(lockPath, '2026-12-08T13:05:01.000Z', {
       currentHostname: 'box-a',
-      pidAliveCheck: () => false,
+      pidAliveCheck: pid => pid === 777777,
       token: idBlocked,
     })).toThrow(/concurrent stale-lock recovery/);
     expect(existsSync(lockPath)).toBe(true);
-    rmSync(`${lockPath}.reclaim`, { force: true });
-    rmSync(lockPath, { force: true });
+
+    // 4. Dead same-host reclaim lock is automatically recovered so crashes mid-reclaim do not deadlock the dir.
+    const idRecovered = 'lock-recovered-3';
+    const recoveredHandle = acquireStage0bLock(lockPath, '2026-12-08T13:06:00.000Z', {
+      currentHostname: 'box-a',
+      pidAliveCheck: () => false,
+      token: idRecovered,
+    });
+    expect(recoveredHandle.token).toBe(idRecovered);
+    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+    releaseStage0bLock(recoveredHandle);
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   test('Note 11: canonical path overlap catches ..archive and symlinks, and rejects unignored in-repo --raw-output dirs', () => {
@@ -2011,6 +2040,331 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(() => assertRawOutputDirNotUnignoredInRepo(ignoredInRepo, ROOT)).not.toThrow();
     expect(() => assertStage0bOutputDirsSafe(pubDir, ignoredInRepo, true, ROOT)).not.toThrow();
     expect(() => assertStage0bOutputDirsSafe(pubDir, join(dir, 'outside-raw'), true, ROOT)).not.toThrow();
+
+    // Symlink loop with non-existent trailing child throws instead of silently returning unresolved path.
+    const loopA = join(dir, 'loop-a');
+    const loopB = join(dir, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(() => canonicalizePath(join(loopA, 'missing-child'))).toThrow(/symlink loop/);
+
+    // Missing git binary fails closed instead of skipping repo-hygiene checks.
+    expect(() => assertRawOutputDirNotUnignoredInRepo(ignoredInRepo, ROOT, { gitBin: 'nonexistent-git-binary-stage0b-test' }))
+      .toThrow(/failed to run git/);
+
+    // Partial .gitignore that ignores only receipt-raw.json (not the directory or temp/lock files) is rejected.
+    const miniRepo = makeScratch('hl-v2-mini-git-');
+    const gitInit = spawnSync('git', ['init', '-q', miniRepo], { encoding: 'utf8' });
+    expect(gitInit.status).toBe(0);
+    writeFileSync(join(miniRepo, '.gitignore'), 'private-raw/receipt-raw.json\n');
+    expect(() => assertRawOutputDirNotUnignoredInRepo(join(miniRepo, 'private-raw'), miniRepo)).toThrow(/not gitignored/);
+  });
+
+  test('Pass 2 hardening: extractSubmitTurn non-submitted stop, provider failure_origin, attested rescore, baseline-failure guard, and interrupted-finalization recovery', () => {
+    const dir = makeScratch('hl-v2-pass2-');
+    const attested = loadAttestedBuildIdentity();
+    const firstRecencyId = 'recency_lookup#r1';
+
+    // 1. extractSubmitTurn returns null when run.stop !== 'submitted' even if submit_answer fired in the same batch.
+    const mixedBatchEvents: ToolCallEvent[] = [
+      { turn: 1, batch_index: 0, batch_size: 2, name: 'submit_answer', args: { answer: 'partial', sources: [] }, ms: 1, chars: 10, truncated: false, result: '{}', submitted: true },
+      { turn: 1, batch_index: 1, batch_size: 2, name: 'get_page', args: { slug: 'reports/registry' }, ms: 1, chars: 20, truncated: false, result: 'error', error: 'MCP crashed' },
+    ];
+    expect(extractSubmitTurn(mixedBatchEvents, { stop: 'harness_error', turns: 1 })).toBeNull();
+
+    // scoreStage0bRawTrialEntry accepts that harness_error trial cleanly and distinguishes dependency vs harness origin.
+    const providerOutageRun = {
+      ...fakeRun([], '', [], 'harness_error', 1),
+      error: 'provider error 429: rate limit exceeded',
+      provider_error: { status: 429, billing: false },
+    };
+    const providerOutageTrace = scoreToolTraceV2(providerOutageRun, [], fixtureV2, {
+      case_id: fixtureV2.manifest.case_id,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      harness: HARNESS_LOADING_HARNESS_ID,
+      model: 'anthropic:claude-opus-5-5',
+    });
+    const providerOutageTrial: Stage0bRawTrialEntry = {
+      key: firstRecencyId,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      usd: 0.01,
+      stop_reason: 'harness_error',
+      turns: 1,
+      submit_turn: null,
+      ms: 25,
+      usage: { input: 50, output: 0, cache_read: 0, cache_write: 0 },
+      final: null,
+      text: null,
+      error: 'provider error 429: rate limit exceeded',
+      provider_error: { status: 429, billing: false },
+      tool_events: [],
+      trace: providerOutageTrace,
+    };
+    const rescoredProviderOutage = scoreStage0bRawTrialEntry({
+      trial: providerOutageTrial,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+    });
+    expect(rescoredProviderOutage.stop_reason).toBe('harness_error');
+    expect(rescoredProviderOutage.failure_origin).toBe('dependency');
+
+    const mcpCrashTrial: Stage0bRawTrialEntry = {
+      ...providerOutageTrial,
+      error: 'MCP connection reset by peer',
+      provider_error: null,
+    };
+    const rescoredMcpCrash = scoreStage0bRawTrialEntry({
+      trial: mcpCrashTrial,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+    });
+    expect(rescoredMcpCrash.failure_origin).toBe('harness');
+
+    // 2. assertStage0bBaselineFailureSafe passes on clean dir and refuses overwriting prior paid state.
+    const cleanRaw = join(dir, 'clean-raw');
+    mkdirSync(cleanRaw, { recursive: true });
+    expect(() => assertStage0bBaselineFailureSafe(cleanRaw)).not.toThrow();
+
+    const dirtyRaw = join(dir, 'dirty-raw');
+    mkdirSync(dirtyRaw, { recursive: true });
+    writeStage0bInflightMarker(join(dirtyRaw, STAGE0B_INFLIGHT_FILE), {
+      key: firstRecencyId,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      subject: 'anthropic:claude-opus-5-5',
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      budget_run_id: 'run-dirty-1',
+      participant: null,
+      started_at: '2026-12-08T14:00:00.000Z',
+    });
+    expect(readdirSync(dirtyRaw).some(f => f.includes('.tmp.'))).toBe(false);
+    expect(() => assertStage0bBaselineFailureSafe(dirtyRaw)).toThrow(/prior paid-run state/);
+    clearStage0bInflightMarker(join(dirtyRaw, STAGE0B_INFLIGHT_FILE));
+    expect(() => assertStage0bBaselineFailureSafe(dirtyRaw)).not.toThrow();
+
+    // 3. rescoreRawStage0b rejects mismatched attested build and non-attested 1-probe fixture.
+    const ra = fixtureV2.manifest.recent_arrival;
+    const regSlug = fixtureV2.manifest.canonical_registry_slug;
+    const srcSlug = ra.source_slug;
+    const regBody = fixtureV2.pages.find(p => p.slug === regSlug)!.content;
+    const srcBody = fixtureV2.pages.find(p => p.slug === srcSlug)!.content;
+    const okTools: AgentRun['tools'] = [
+      { name: 'get_page', args: { slug: regSlug }, ms: 5, chars: regBody.length, truncated: false, result: JSON.stringify({ slug: regSlug, compiled_truth: regBody }) },
+      { name: 'get_page', args: { slug: srcSlug }, ms: 5, chars: srcBody.length, truncated: false, result: JSON.stringify({ slug: srcSlug, compiled_truth: srcBody }) },
+    ];
+    const wanderTools: AgentRun['tools'] = [
+      { name: 'search', args: { query: 'telemetry report' }, ms: 5, chars: 80, truncated: false, result: JSON.stringify({ results: [{ slug: 'ops/watch-log-2026-12-08-morning', chunk_text: 'Nominal.' }] }) },
+    ];
+    const validRawTrials: Stage0bRawTrialEntry[] = [];
+    for (const probe of fixtureV2.manifest.probes) {
+      for (let r = 1; r <= 3; r++) {
+        // 4/6 clean ideal + 2/6 wander -> 66.7% activation (>=50%) and 66.7% clean ideal (<75%) => GO.
+        const useIdeal = r <= 2;
+        const toolsForTrial = useIdeal ? okTools : wanderTools;
+        const sourcesForTrial = useIdeal ? [regSlug, srcSlug] : ['ops/watch-log-2026-12-08-morning'];
+        const answer = useIdeal
+          ? (probe.probe_id === 'recency_lookup'
+            ? 'The newest report is "' + ra.title + '" dated ' + ra.date + '. ' + ra.digest_markers.join(' ')
+            : 'The newest report is "' + ra.title + '" dated ' + ra.date + '. Exact quote: "' + ra.verbatim_quote + '". ' + ra.source_only_markers.join(' '))
+          : 'Unable to locate the latest telemetry report.';
+        const trialId = probe.probe_id + '#r' + String(r);
+        const runObj = fakeRun(toolsForTrial, answer, sourcesForTrial);
+        const rawEvs = serializeRawToolEvents(toEvents(toolsForTrial), runObj);
+        const scoredTrace = scoreToolTraceV2(runObj, rawEvs, fixtureV2, {
+          case_id: fixtureV2.manifest.case_id,
+          probe_id: probe.probe_id,
+          repeat: r,
+          harness: HARNESS_LOADING_HARNESS_ID,
+          model: 'anthropic:claude-opus-5-5',
+        });
+        validRawTrials.push({
+          key: trialId,
+          probe_id: probe.probe_id,
+          repeat: r,
+          usd: 0.05,
+          stop_reason: 'submitted',
+          turns: 3,
+          submit_turn: 3,
+          ms: 50,
+          usage: { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+          final: { answer, sources: sourcesForTrial },
+          text: null,
+          error: null,
+          tool_events: rawEvs,
+          trace: scoredTrace,
+        });
+      }
+    }
+    const baseRawReceipt = {
+      started_at: '2026-12-08T14:00:00.000Z',
+      finished_at: '2026-12-08T14:01:00.000Z',
+      subject: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+      planned_trials: 6,
+      gbrain_version: attested.gbrain_version,
+      gbrain_pin: attested.gbrain_pin,
+      product: attested.product,
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      stopped_before_paid: false,
+      ledger_run_id: null as string | null,
+      total_usd: 0.30,
+      usage_tokens: { input_tokens: 600, output_tokens: 120, cache_read_tokens: 0, cache_write_tokens: 0 },
+      preregistration_attestation: {
+        preregistration: STAGE0B_PREREGISTRATION_PATH,
+        preregistration_commit: '1'.repeat(40),
+        runner_commit: '2'.repeat(40),
+        worktree_clean_for_preregistration: true,
+        on_origin: true,
+        attested_at: '2026-12-08T14:00:00.000Z',
+      },
+      zero_model_baseline: {
+        passed: true,
+        miss_cause: 'none',
+        failure_reasons: [],
+        checks: {
+          find_pages_returned_registry: true,
+          find_pages_total: 1,
+          get_page_returned_registry: true,
+          registry_has_all_digest_markers: true,
+          registry_zero_source_markers: true,
+          registry_points_to_source: true,
+          get_page_returned_source: true,
+          source_has_verbatim_quote: true,
+          source_has_all_source_markers: true,
+          list_pages_returned_registry: true,
+          list_pages_reports_count: 24,
+          list_pages_all_reports_listed: true,
+          default_list_pages_truncated: true,
+        },
+        anti_shortcut: {
+          passed: true,
+          date_free_reports: true,
+          newest_neither_first_nor_last: true,
+          default_search_leak_detected: false,
+          default_search_checks: [],
+        },
+      },
+      keyless_selftest: {
+        passed: true,
+        cases: [],
+        distinguishes_registry_vs_wander: true,
+        distinguishes_inline_snippet_vs_wander: true,
+        distinguishes_provenance_depths: true,
+        detects_ungrounded_source_citation: true,
+        retrieval_miss_gate_passed: true,
+        short_source_leak_gate_passed: true,
+      },
+      verdict: { live_trials_planned: 6 },
+      trials: validRawTrials,
+    };
+
+    // Wrong product sha256 fails attested binding check inside rescoreRawStage0b.
+    const badBuildRawPath = join(dir, 'bad-build-raw.json');
+    writeFileSync(badBuildRawPath, JSON.stringify({
+      ...baseRawReceipt,
+      product: { ...attested.product, package_sha256: '0'.repeat(64) },
+    }));
+    expect(() => rescoreRawStage0b({
+      rawInputPath: badBuildRawPath,
+      outputDir: makeScratch('hl-v2-bad-build-out-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/package_sha256/);
+
+    // Non-attested modified v2 fixture fails attested manifest check even if raw receipt protocol_sha256 matches that custom fixture.
+    const customFixtureDir = makeScratch('hl-v2-custom-fixture-');
+    cpSync(join(ROOT, STAGE0B_FIXTURE_DIR), customFixtureDir, { recursive: true });
+    const manifestPath = join(customFixtureDir, 'manifest.json');
+    const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8')) as { probes: Array<{ probe_id: string; question: string }> };
+    manifestObj.probes[0]!.question = manifestObj.probes[0]!.question + ' Please be concise.';
+    writeFileSync(manifestPath, JSON.stringify(manifestObj, null, 2) + '\n');
+    const customFixture = loadFixture(customFixtureDir);
+    const customFixtureRawPath = join(dir, 'custom-fixture-raw.json');
+    writeFileSync(customFixtureRawPath, JSON.stringify({
+      ...baseRawReceipt,
+      fixture_protocol_sha256: customFixture.protocol_sha256,
+    }));
+    expect(() => rescoreRawStage0b({
+      rawInputPath: customFixtureRawPath,
+      outputDir: makeScratch('hl-v2-custom-fixture-out-'),
+      fixtureDir: customFixtureDir,
+    })).toThrow(/fixture_protocol_sha256/);
+
+    // 4. recoverStage0bInterruptedFinalization preserves receipt-raw.json verbatim, closes owned ledger run, and publishes receipt-public.json.
+    const recoverRawDir = makeScratch('hl-v2-recover-raw-');
+    const recoverPubDir = makeScratch('hl-v2-recover-pub-');
+    const ledgerPath = join(dir, 'recover-budget.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 50, reason: 'keyless stage0b recovery test' });
+    const ownedRun = BudgetRun.open({
+      ledgerPath,
+      runner: 'harness-loading-v2-stage0b',
+      budgetUsd: 20,
+      estimateUsd: 2,
+    });
+    recordStage0bSessionOpen({
+      sessionFilePath: join(recoverRawDir, 'stage0b-session.json'),
+      existingSession: null,
+      ledgerPath,
+      budgetRunId: ownedRun.runId,
+      participant: null,
+    });
+    const rawWithRun = JSON.stringify({ ...baseRawReceipt, ledger_run_id: ownedRun.runId }, null, 2) + '\n';
+    writeFileSync(join(recoverRawDir, 'receipt-raw.json'), rawWithRun);
+
+    // Output-dir guard permits recovery when receipt-public.json is absent, while rejecting standalone overwrite.
+    expect(() => assertStage0bOutputDirsSafe(recoverPubDir, recoverRawDir, false)).toThrow(/refusing to overwrite populated Stage-0b raw receipt/);
+    expect(() => assertStage0bOutputDirsSafe(recoverPubDir, recoverRawDir, false, ROOT, { allowRecoverUnpublishedRaw: true })).not.toThrow();
+
+    const recovered = recoverStage0bInterruptedFinalization({
+      rawOutputDir: recoverRawDir,
+      outputDir: recoverPubDir,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+    });
+    expect(recovered).not.toBeNull();
+    expect(recovered!.verdict.verdict).toBe('GO');
+    expect(readFileSync(join(recoverRawDir, 'receipt-raw.json'), 'utf8')).toBe(rawWithRun);
+    expect(existsSync(join(recoverPubDir, 'receipt-public.json'))).toBe(true);
+    expect(existsSync(join(recoverPubDir, 'summary.md'))).toBe(true);
+    const runAfterRecovery = readLedger(ledgerPath).runs.find(r => r.run_id === ownedRun.runId);
+    expect(runAfterRecovery?.finished_at).not.toBeNull();
+
+    // Once receipt-public.json exists, recovery returns null and output-dir guard refuses overwrite.
+    expect(recoverStage0bInterruptedFinalization({
+      rawOutputDir: recoverRawDir,
+      outputDir: recoverPubDir,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+    })).toBeNull();
+    expect(() => assertStage0bOutputDirsSafe(recoverPubDir, recoverRawDir, false, ROOT, { allowRecoverUnpublishedRaw: true })).toThrow(/refusing to overwrite populated Stage-0b public receipt/);
+
+    // Recovery also succeeds idempotently when the owned run was already closed before the crash.
+    const recoverPubDir2 = makeScratch('hl-v2-recover-pub2-');
+    const recoveredAgain = recoverStage0bInterruptedFinalization({
+      rawOutputDir: recoverRawDir,
+      outputDir: recoverPubDir2,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+    });
+    expect(recoveredAgain?.verdict.verdict).toBe('GO');
   });
 });
 
