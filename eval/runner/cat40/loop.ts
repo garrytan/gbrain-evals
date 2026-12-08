@@ -235,6 +235,8 @@ export interface LoopConfig {
   beforeModelRequest?: (ctx: ModelRequestHookContext) => Promise<ModelRequestHookResult | void> | ModelRequestHookResult | void;
   /** Opt-in per-step observer receiving wire [tools, system] SHA-256 hashes and normalized provider usage. */
   onStep?: (step: LoopStepRecord) => void;
+  /** Opt-in observer called with partial run state right before fail-closed errors (such as BudgetExceededError) rethrow. */
+  onAbort?: (partialRun: AgentRun, error: unknown) => void;
 }
 
 export interface ToolCallEvent extends ToolEvent {
@@ -586,6 +588,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
         transcript.push({ role: 'user', content: cfg.user });
         anthMsgs.push({ role: 'user', content: [{ type: 'text', text: cfg.user }] });
       }
+      if (cfg.conversation !== undefined) run.conversation = { anthropic: anthMsgs, transcript };
       const runScriptedStep = async (wrapUp: boolean) => {
         if (trackSteps) {
           for (const m of anthMsgs) for (const c of m.content) delete c.cache_control;
@@ -644,7 +647,13 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       await openaiLoop(cfg, run, specs, execute, maxTurns, fetchImpl);
     }
   } catch (e) {
-    if ((e as Error).name === 'BudgetExceededError' || (e as { failClosed?: boolean }).failClosed === true) throw e;
+    if ((e as Error).name === 'BudgetExceededError' || (e as { failClosed?: boolean }).failClosed === true) {
+      run.stop = 'error';
+      run.error = (e as Error).message;
+      run.ms = Date.now() - t0;
+      cfg.onAbort?.(run, e);
+      throw e;
+    }
     run.stop = !cfg.classifyStops ? 'error'
       : isContextOverflow(e) ? 'context_overflow'
       : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
@@ -777,6 +786,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }]
     : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
+  saveConversation();
   const headers: Record<string, string> = { 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
   const request = sentRequest(cfg.effort, 'max_tokens', cfg.maxOutputTokens ?? 8192);
   const onAttempt = attemptHook(cfg, run, () => request);
@@ -892,6 +902,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
   const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
   const transcript: LoopTranscriptMessage[] = trackSteps ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }] : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { openai: input, transcript }; };
+  saveConversation();
   const sendOpenai = async (wrapUp: boolean) => {
     const rawPayload: Record<string, unknown> = {
       model: cfg.model, instructions: cfg.system, input: trackSteps ? input.slice() : input, tools: currentTools(),
@@ -991,6 +1002,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
   const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
   const transcript: LoopTranscriptMessage[] = trackSteps ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }] : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { compat: messages, transcript }; };
+  saveConversation();
   const promptCacheKey = cfg.promptCachePrefix !== undefined
     ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix)
     : createHash('sha256').update(`cat40\u0000${cfg.model}\u0000${cfg.system}\u0000${cfg.user}`).digest('hex').slice(0, 32);

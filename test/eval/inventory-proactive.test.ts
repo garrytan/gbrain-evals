@@ -289,6 +289,17 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     expect(errBuilt.receipt.cost?.usd).toBe(0.04);
     expect((errBuilt.receipt.data as Record<string, unknown>).raw_sessions_file).toBe('raw-sessions.jsonl');
     expect(validateReceipt(errBuilt.receipt)).toEqual([]);
+
+    // When no raw turns were written (e.g., preflight aborted before turn 1), raw_sessions_file is omitted from the receipt.
+    const preflightErrBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: productIdentityFor(resolveGbrainUnderTest(null)),
+      sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      fatalError: new Error('Live provider key preflight failed'),
+    });
+    expect((preflightErrBuilt.receipt.data as Record<string, unknown>).raw_sessions_file).toBeUndefined();
+    expect(validateReceipt(preflightErrBuilt.receipt)).toEqual([]);
   });
 });
 
@@ -382,10 +393,10 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
           expect(rec.stop).toBe('submitted');
           expect(scoreTurnAnswer(turn, corpus.gold, rec.final as Record<string, unknown> | null).exact_match).toBe(true);
           expect(rec.tools.some(t => t.name === 'get_page' && t.args.slug === turn.registry_slug && t.result.length > 100)).toBe(true);
-          expect(Array.isArray(rec.conversation.anthropic) && rec.conversation.anthropic.length > 0).toBe(true);
-          expect(Array.isArray(rec.conversation.transcript) && rec.conversation.transcript.length > 0).toBe(true);
+          expect(Array.isArray(rec.conversation?.anthropic) && rec.conversation.anthropic.length > 0).toBe(true);
+          expect(Array.isArray(rec.conversation?.transcript) && rec.conversation.transcript.length > 0).toBe(true);
         }
-        expect(rawLines[2]!.conversation.anthropic!.length).toBeGreaterThan(rawLines[0]!.conversation.anthropic!.length);
+        expect(rawLines[2]!.conversation!.anthropic!.length).toBeGreaterThan(rawLines[0]!.conversation!.anthropic!.length);
       } finally {
         rmSync(rawDir, { recursive: true, force: true });
       }
@@ -443,6 +454,87 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         expect(res.summary.prefix_sha256_mutated_steps).toBe(0);
         expect(res.summary.cache_read_share).toBeGreaterThan(0.7);
         for (const b of bodies) expect(extractCompatTailCount(b)).toBe(1);
+      }
+    });
+  }, 30_000);
+
+  test('raw-sessions.jsonl preserves partial paid steps on BudgetExceededError and current-turn conversation on provider errors', async () => {
+    await withMockProviderEnv(['ANTHROPIC' + '_API_KEY'], async () => {
+      const budgetDir = mkdtempSync(join(tmpdir(), 'invp-raw-budget-'));
+      const budgetRawPath = join(budgetDir, 'raw-sessions.jsonl');
+      try {
+        let reqIndex = 0;
+        const budgetAbortFetch = (async () => {
+          reqIndex++;
+          if (reqIndex === 1) {
+            return new Response(JSON.stringify({
+              model: 'claude-opus-5-5',
+              stop_reason: 'tool_use',
+              content: [{ type: 'tool_use', id: 'tu-b1', name: 'get_page', input: { slug: corpus.turns[0]!.registry_slug } }],
+              usage: { input_tokens: 180, cache_creation_input_tokens: 3000, cache_read_input_tokens: 0, output_tokens: 30 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          const err = new Error('Budget cap reached on step 2');
+          err.name = 'BudgetExceededError';
+          throw err;
+        }) as unknown as typeof fetch;
+
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          rawOutputPath: budgetRawPath, fetchImpl: budgetAbortFetch,
+        })).rejects.toThrow(/Budget cap reached/);
+
+        const rawLines = readFileSync(budgetRawPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as RawTurnOutputRecord);
+        expect(rawLines.length).toBe(1);
+        expect(rawLines[0]!.turn_index).toBe(1);
+        expect(rawLines[0]!.stop).toBe('budget_exceeded');
+        expect(rawLines[0]!.error).toContain('Budget cap reached');
+        expect(rawLines[0]!.tools.some(t => t.name === 'get_page' && t.args.slug === corpus.turns[0]!.registry_slug && t.result.length > 100)).toBe(true);
+        expect(rawLines[0]!.conversation?.transcript?.some(m => m.role === 'user' && m.content === corpus.turns[0]!.prompt)).toBe(true);
+      } finally {
+        rmSync(budgetDir, { recursive: true, force: true });
+      }
+
+      const errDir = mkdtempSync(join(tmpdir(), 'invp-raw-err-'));
+      const errRawPath = join(errDir, 'raw-sessions.jsonl');
+      try {
+        let reqIndex = 0;
+        const turn2ErrorFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          reqIndex++;
+          if (reqIndex === 1) {
+            return new Response(JSON.stringify({
+              model: 'claude-opus-5-5',
+              stop_reason: 'tool_use',
+              content: [{ type: 'tool_use', id: 'tu-e1', name: 'get_page', input: { slug: corpus.turns[0]!.registry_slug } }],
+              usage: { input_tokens: 180, cache_creation_input_tokens: 3000, cache_read_input_tokens: 0, output_tokens: 30 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (reqIndex === 2) {
+            const msgs = body.messages as Array<{ content: Array<{ type?: string; content?: string }> }>;
+            const lastToolResult = msgs.at(-1)?.content?.find(b => b.type === 'tool_result')?.content ?? '';
+            return new Response(JSON.stringify({
+              model: 'claude-opus-5-5',
+              stop_reason: 'tool_use',
+              content: [{ type: 'tool_use', id: 'tu-e2', name: 'submit_answer', input: parseRegistryToSubmission(corpus.turns[0]!, lastToolResult) }],
+              usage: { input_tokens: 120, cache_creation_input_tokens: 100, cache_read_input_tokens: 3000, output_tokens: 90 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({ error: { message: 'bad request on turn 2' } }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch;
+
+        await runInventorySession({
+          handle: handle!, corpus, armId: 'arm0_cold_start', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          rawOutputPath: errRawPath, fetchImpl: turn2ErrorFetch,
+        });
+
+        const rawLines = readFileSync(errRawPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as RawTurnOutputRecord);
+        expect(rawLines.length).toBe(3);
+        expect(rawLines[1]!.turn_index).toBe(2);
+        expect(rawLines[1]!.stop).toBe('error');
+        expect(rawLines[1]!.conversation?.transcript?.some(m => m.role === 'user' && m.content === corpus.turns[1]!.prompt)).toBe(true);
+      } finally {
+        rmSync(errDir, { recursive: true, force: true });
       }
     });
   }, 30_000);

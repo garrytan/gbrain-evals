@@ -18,7 +18,7 @@ import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/co
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
 import { budgetOptionsFrom, startPaidRun, type RunSummary } from './budget-ledger.ts';
-import { hashWirePrefix, runAgent, type LoopConversationState, type ScriptedModel, type ToolEvent } from './cat40/loop.ts';
+import { hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
@@ -278,7 +278,7 @@ export function parseRegistryToSubmission(turn: InventoryTurnSpec, pageText: str
 export interface RawTurnOutputRecord {
   recorded_at: string; session_id: string; arm: ArmId; repeat: number; model: string;
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; prompt: string;
-  stop: string; error?: string; final: unknown; tools: ToolEvent[]; conversation: LoopConversationState;
+  stop: string; error?: string; final: unknown; tools: ToolEvent[]; conversation: LoopConversationState | null;
 }
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
@@ -322,11 +322,23 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
+      const persistRawTurn = (run: AgentRun, stopOverride?: string) => {
+        if (!opts.rawOutputPath) return;
+        const rawTurn: RawTurnOutputRecord = {
+          recorded_at: new Date().toISOString(), session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model,
+          turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, prompt: turn.prompt,
+          stop: stopOverride ?? run.stop, ...(run.error ? { error: run.error } : {}),
+          final: run.final, tools: run.tools, conversation: run.conversation ?? null,
+        };
+        mkdirSync(dirname(opts.rawOutputPath), { recursive: true });
+        appendFileSync(opts.rawOutputPath, `${JSON.stringify(rawTurn)}\n`);
+      };
       const agentRun = await runAgent({
         model: bareModel(opts.model), system: baseSystem, user: turn.prompt, arm: opts.handle.arm,
         submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
+        onAbort: (partialRun, err) => persistRawTurn(partialRun, (err as Error).name === 'BudgetExceededError' ? 'budget_exceeded' : 'fail_closed'),
         scripted: opts.scriptedByTurn ? opts.scriptedByTurn(turn) : undefined,
         beforeModelRequest: async (ctx) => {
           const stepIndex = globalStep++;
@@ -361,16 +373,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         },
       });
       if (agentRun.conversation) conversation = agentRun.conversation;
-      if (opts.rawOutputPath) {
-        const rawTurn: RawTurnOutputRecord = {
-          recorded_at: new Date().toISOString(), session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model,
-          turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, prompt: turn.prompt,
-          stop: agentRun.stop, ...(agentRun.error ? { error: agentRun.error } : {}),
-          final: agentRun.final, tools: agentRun.tools, conversation,
-        };
-        mkdirSync(dirname(opts.rawOutputPath), { recursive: true });
-        appendFileSync(opts.rawOutputPath, `${JSON.stringify(rawTurn)}\n`);
-      }
+      persistRawTurn(agentRun);
       const emitted = firstStepRef.slugs ?? [];
       const tp = emitted.includes(turn.registry_slug) ? 1 : 0;
       proactive_turn_pointers.push({ turn_index: turn.index, expected: turn.registry_slug, emitted, precision: emitted.length > 0 ? tp / emitted.length : 0, recall: tp });
@@ -664,7 +667,8 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
 
   const built = buildStage0Receipt({
     model, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt,
-    product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary, rawSessionsFile: 'raw-sessions.jsonl', fatalError,
+    product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary,
+    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError,
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, built.receipt);
