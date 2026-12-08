@@ -75,6 +75,7 @@ const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);
 const ITEM_PREFIXES = ['stations/', 'sensors/', 'bulletins/'];
 const normId = (s: unknown) => String(s ?? '').trim().toLowerCase();
 const normSlug = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
+const isToolErrorResult = (text: string | undefined) => /^(?:Error:|MCP error\b)/i.test((text ?? '').trim());
 
 function prf(tp: number, pred: number, gold: number) {
   const precision = pred > 0 ? tp / pred : 0;
@@ -110,16 +111,22 @@ export function scoreTurnAnswer(turn: InventoryTurnSpec, gold: CorpusGold, submi
   if (turn.index === 2) {
     const cert = diffSets(gold.turn2.missing_cert_ids, submitted.ids);
     const rawRep = submitted.replacements && typeof submitted.replacements === 'object' && !Array.isArray(submitted.replacements) ? submitted.replacements as Record<string, unknown> : {};
-    const predRep = new Map(Object.entries(rawRep).map(([k, v]) => [normId(k), normId(v)] as const).filter(([k]) => Boolean(k)));
+    const predRep = new Map<string, Set<string>>();
+    for (const [rawK, rawV] of Object.entries(rawRep)) {
+      const k = normId(rawK);
+      if (!k) continue;
+      (predRep.get(k) ?? predRep.set(k, new Set()).get(k)!).add(normId(rawV));
+    }
     const goldRep = new Map(Object.entries(gold.turn2.replacements).map(([k, v]) => [normId(k), normId(v)]));
     const repMissing: string[] = [];
     const repExtra: string[] = [];
     const wrong_pairings: PairingMismatch[] = [];
     let tpRep = 0;
     for (const [k, exp] of goldRep) {
-      if (!predRep.has(k)) repMissing.push(k);
-      else if (predRep.get(k) === exp) tpRep++;
-      else wrong_pairings.push({ id: k, expected: exp, got: predRep.get(k)! });
+      const vals = predRep.get(k);
+      if (!vals) repMissing.push(k);
+      else if (vals.size === 1 && vals.has(exp)) tpRep++;
+      else wrong_pairings.push({ id: k, expected: exp, got: [...vals].sort().join('|') });
     }
     for (const k of predRep.keys()) if (!goldRep.has(k)) repExtra.push(k);
     const missing_ids = [...cert.missing, ...repMissing].sort();
@@ -156,7 +163,7 @@ export function scoreToolTrace(turn: InventoryTurnSpec, tools: readonly ToolEven
   tools.forEach((ev, idx) => {
     if (SEARCH_TOOLS.has(ev.name)) search_calls++;
     if (LIST_FIND_TOOLS.has(ev.name)) list_find_calls++;
-    if (ev.name === 'get_page' && !ev.error) {
+    if (ev.name === 'get_page' && !ev.error && !isToolErrorResult(ev.result)) {
       const slug = normSlug(ev.args.slug ?? ev.args.path ?? ev.args.id);
       if (slug === targetSlug) { opened_canonical_registry = true; if (idx === 0) hop1_registry_open = true; }
       else if (ITEM_PREFIXES.some(p => slug.startsWith(p))) item_page_reads++;

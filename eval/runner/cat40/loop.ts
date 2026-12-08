@@ -268,6 +268,9 @@ export const DEFAULT_MAX_TURNS = 16;
 export const NUDGE = 'Please call submit_answer now with your final answer.';
 export const WRAP_UP_PROMPT = 'Turn limit reached. Call submit_answer now with your best grounded answer based on the evidence you have gathered. Any other tool call will be rejected.';
 export const WRAP_UP_REJECT_MSG = 'Wrap-up turn: non-submit tools are disabled. Call submit_answer now with your final answer.';
+/** Explicit symbol marker for runner errors that must abort runAgent fail-closed instead of being swallowed as normal turn stops. */
+export const FAIL_CLOSED_ERROR = Symbol.for('gbrain-evals.loop.failClosed');
+const UNSUBMITTED_TURN_CLOSE = 'Turn closed without submission.';
 
 /** Safety margin below a compat model's context_tokens before pre-send trimming fires (matches Gemini's 64K headroom). */
 export const COMPAT_CONTEXT_HEADROOM_TOKENS = 65_536;
@@ -585,6 +588,10 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       const anthMsgs: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> =
         cfg.conversation?.anthropic ? structuredClone(cfg.conversation.anthropic) : [];
       if (trackSteps) {
+        if (anthMsgs.at(-1)?.role === 'user') {
+          anthMsgs.push({ role: 'assistant', content: [{ type: 'text', text: UNSUBMITTED_TURN_CLOSE }] });
+          transcript.push({ role: 'assistant', content: UNSUBMITTED_TURN_CLOSE });
+        }
         transcript.push({ role: 'user', content: cfg.user });
         anthMsgs.push({ role: 'user', content: [{ type: 'text', text: cfg.user }] });
       }
@@ -647,7 +654,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       await openaiLoop(cfg, run, specs, execute, maxTurns, fetchImpl);
     }
   } catch (e) {
-    if ((e as Error).name === 'BudgetExceededError' || (e as { failClosed?: boolean }).failClosed === true) {
+    if ((e as Error).name === 'BudgetExceededError' || Boolean(e && typeof e === 'object' && (e as Record<symbol, unknown>)[FAIL_CLOSED_ERROR] === true)) {
       run.stop = 'error';
       run.error = (e as Error).message;
       run.ms = Date.now() - t0;
@@ -777,13 +784,20 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
     return tools;
   });
+  const carriedAnthropic = cfg.conversation?.anthropic ? structuredClone(cfg.conversation.anthropic) : [];
+  const needAnthropicClose = carriedAnthropic.at(-1)?.role === 'user';
   const messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [
-    ...(cfg.conversation?.anthropic ? structuredClone(cfg.conversation.anthropic) : []),
+    ...carriedAnthropic,
+    ...(needAnthropicClose ? [{ role: 'assistant' as const, content: [{ type: 'text', text: UNSUBMITTED_TURN_CLOSE }] }] : []),
     { role: 'user', content: [{ type: 'text', text: cfg.user }] },
   ];
   const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
   const transcript: LoopTranscriptMessage[] = trackSteps
-    ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }]
+    ? [
+        ...(cfg.conversation?.transcript ?? []),
+        ...(needAnthropicClose ? [{ role: 'assistant' as const, content: UNSUBMITTED_TURN_CLOSE }] : []),
+        { role: 'user', content: cfg.user },
+      ]
     : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
   saveConversation();
@@ -852,7 +866,8 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     messages.push({ role: 'user', content: results });
   }
   if (!cfg.wrapUpTurn) { saveConversation(); return; }
-  messages.push({ role: 'user', content: [{ type: 'text', text: WRAP_UP_PROMPT }] });
+  if (messages.at(-1)?.role === 'user') messages.at(-1)!.content.push({ type: 'text', text: WRAP_UP_PROMPT });
+  else messages.push({ role: 'user', content: [{ type: 'text', text: WRAP_UP_PROMPT }] });
   if (trackSteps) transcript.push({ role: 'user', content: WRAP_UP_PROMPT });
   for (let w = 0; w < 2; w++) {
     run.turns++;
@@ -996,11 +1011,23 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     throw new Error(`${prov}:${cfg.model} is not registered as a ${prov} agent model in COMPAT_PROVIDERS (registered: ${Object.keys(table?.models ?? {}).join(', ')})`);
   }
   const currentTools = toolList(cfg, () => specs().map(s => ({ type: 'function' as const, function: { name: s.name, description: s.description, parameters: s.input_schema } })));
-  const messages: CompatMessage[] = cfg.conversation?.compat?.length
-    ? [...structuredClone(cfg.conversation.compat), { role: 'user', content: cfg.user }]
+  const carriedCompat = cfg.conversation?.compat?.length ? structuredClone(cfg.conversation.compat) : null;
+  const needCompatClose = Boolean(carriedCompat && (carriedCompat.at(-1)?.role === 'user' || carriedCompat.at(-1)?.role === 'tool'));
+  const messages: CompatMessage[] = carriedCompat
+    ? [
+        ...carriedCompat,
+        ...(needCompatClose ? [{ role: 'assistant' as const, content: UNSUBMITTED_TURN_CLOSE }] : []),
+        { role: 'user', content: cfg.user },
+      ]
     : [{ role: 'system', content: cfg.system }, { role: 'user', content: cfg.user }];
   const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
-  const transcript: LoopTranscriptMessage[] = trackSteps ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }] : [];
+  const transcript: LoopTranscriptMessage[] = trackSteps
+    ? [
+        ...(cfg.conversation?.transcript ?? []),
+        ...(needCompatClose ? [{ role: 'assistant' as const, content: UNSUBMITTED_TURN_CLOSE }] : []),
+        { role: 'user', content: cfg.user },
+      ]
+    : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { compat: messages, transcript }; };
   saveConversation();
   const promptCacheKey = cfg.promptCachePrefix !== undefined
@@ -1120,7 +1147,9 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     }
   }
   if (!cfg.wrapUpTurn) { saveConversation(); return; }
-  messages.push({ role: 'user', content: WRAP_UP_PROMPT });
+  const lastCompat = messages.at(-1);
+  if (lastCompat?.role === 'user') lastCompat.content = lastCompat.content ? `${lastCompat.content}\n\n${WRAP_UP_PROMPT}` : WRAP_UP_PROMPT;
+  else messages.push({ role: 'user', content: WRAP_UP_PROMPT });
   if (trackSteps) transcript.push({ role: 'user', content: WRAP_UP_PROMPT });
   for (let w = 0; w < 2; w++) {
     run.turns++;
