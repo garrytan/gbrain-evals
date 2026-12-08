@@ -486,13 +486,18 @@ async function launchComparator(argv: string[], system: Comparator, worlds: stri
   return 0;
 }
 
-interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload }
+export interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload; preflightFetch?: typeof fetch }
 
 /**
  * Clears this owner's stale dev-loop VMs, writes the run's setup and run.json, starts one VM per world as Ubicloud usage
  * leaves room, waits for them and prints any still standing. False when a VM failed or still stands.
  */
-async function runVms(o: VmRun): Promise<boolean> {
+export async function runVms(o: VmRun): Promise<boolean> {
+  const { assertFleetPreflight } = await import('../fleet-preflight.ts');
+  await assertFleetPreflight({
+    requiredKeys: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'],
+    fetchImpl: o.preflightFetch,
+  });
   const location = o.argv.includes('--location') ? o.argv[o.argv.indexOf('--location') + 1] : 'eu-central-h1';
   const runner = resolveRunner();
   const ubi: UbiRunner = args => execFileSync('bash', [runner, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });

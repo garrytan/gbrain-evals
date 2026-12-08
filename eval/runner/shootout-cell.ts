@@ -99,7 +99,7 @@ export const REPO_RUNNER = join(REPO_ROOT, 'scripts/ubicloud/ubi-runner.sh');
  * public dev worlds (corpus.ts BG1_DEV_ROOT). A Q1 launch sends only the tracked files under these and `executes`, without
  * .git (ubi-runner run --only), instead of the whole checkout with its benchmark docs and history (GST-2280).
  */
-export const Q1_VM_PATHS = ['patches', 'eval/runner/decide.ts', 'eval/runner/stats', 'eval/runner/bg1/launch.ts', 'eval/data/changing-facts-v1/dev'];
+export const Q1_VM_PATHS = ['patches', 'eval/runner/decide.ts', 'eval/runner/stats', 'eval/runner/bg1/launch.ts', 'eval/runner/fleet-preflight.ts', 'eval/runner/prereg.ts', 'eval/runner/prereg-practices.ts', 'eval/runner/judge.ts', 'eval/runner/llm-budget.ts', 'eval/runner/anthropic-request.ts', 'eval/data/changing-facts-v1/dev'];
 
 export const EXECUTES = ['eval/runner/q1/cell.ts', 'eval/runner/q1/cells', 'eval/runner/q1/scoreboard-errors.ts', 'eval/runner/q1/usage.ts', 'eval/runner/memory-qa', 'eval/runner/systems', 'eval/runner/cat40', 'eval/runner/decisions', 'eval/runner/providers',
   'eval/runner/metering-proxy.ts', 'eval/runner/budget-ledger.ts', 'eval/runner/usage-receipt.ts', 'eval/runner/openai-judge-shim.ts', 'eval/runner/paid-arm.ts', 'eval/runner/suspended-models.ts', 'eval/runner/model-defaults.ts', 'eval/runner/metrics.ts', 'eval/runner/sealed-confirmation-lib.ts', 'eval/runner/shootout-cell.ts',
@@ -241,6 +241,12 @@ export interface CampaignManifest {
   pull_interval_minutes?: number;
   /** Q1: every resolved model a cell may call (readers, judges, extraction, gbrain internals), checked priced before any lease. */
   models?: string[];
+  /** Optional preregistration path checked against registered judge models before fleet boot. */
+  preregistration?: string;
+  /** Optional registry entry id when a preregistration matches multiple entries. */
+  preregistration_entry_id?: string;
+  /** Optional configured judge model ids checked against the preregistration before fleet boot. */
+  judges?: string[];
 }
 
 export const isQ1 = (m: Pick<CampaignManifest, 'kind'>) => m.kind === Q1_KIND;
@@ -404,7 +410,7 @@ export interface RemotePayload {
 }
 
 /** What the executor needs beyond argv: the VM name (Q1), where its output lives remotely and locally, the deadline and the pull interval. */
-export interface LaunchContext { lease: LeaseState; cell: CellSpec; vm: string | null; remoteOut: string; resultsDir: string; timeoutMs: number | null; pullEveryMs: number | null; runner: string }
+export interface LaunchContext { lease: LeaseState; cell: CellSpec; vm: string | null; remoteOut: string; resultsDir: string; timeoutMs: number | null; pullEveryMs: number | null; runner: string; verifiedPreflight?: unknown }
 export type Runner = (argv: string[], ctx: LaunchContext) => Promise<number | null>;
 
 const expandHome = (p: string) => p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
@@ -1046,13 +1052,61 @@ export class Campaign {
     return [process.execPath, join(REPO_ROOT, 'eval/runner/shootout-cell.ts'), 'remote', '--cell-b64', Buffer.from(JSON.stringify(payload)).toString('base64'), '--port', String(port)];
   }
 
+  private async preflightVmLaunch(
+    c: CellSpec,
+    runner: Runner,
+    opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown },
+  ): Promise<unknown> {
+    const fp = await import('./fleet-preflight.ts');
+    const requiredKeys = fp.requiredProviderKeysForCampaign(this.manifest, [c], {
+      fallbackOpenAI: this.q1,
+      env: process.env,
+    });
+    const preregistration = fp.campaignPreregistrationCheck(this.manifest, REPO_ROOT);
+    const waveOk = fp.isVerifiedPreflightResult(opts.verifiedWavePreflight)
+      && fp.verifiedPreflightCoversKeys(opts.verifiedWavePreflight, requiredKeys);
+    if (waveOk) return opts.verifiedWavePreflight;
+    const needsLiveKeyProbe = opts.preflightFetch !== undefined || isUbiRunnerFn(runner);
+    try {
+      if (needsLiveKeyProbe) {
+        return await fp.assertFleetPreflight({
+          requiredKeys,
+          allowEmptyKeys: !this.q1 && requiredKeys.length === 0,
+          preregistration,
+          fetchImpl: opts.preflightFetch,
+        });
+      }
+      const selftest = await fp.runKeylessSelftest({ preregistration });
+      if (!selftest.ok) {
+        const failed = selftest.checks.filter(x => !x.ok);
+        throw new fp.FleetPreflightError(
+          'SELFTEST_FAILED',
+          'fleet preflight aborted before VM boot (keyless selftest failed): ' + failed.map(x => `${x.id}: ${x.detail}`).join('; '),
+          { selftest },
+        );
+      }
+      return undefined;
+    } catch (e) {
+      if (e instanceof fp.FleetPreflightError) {
+        throw refuse({
+          code: 'PREFLIGHT_FAILED',
+          message: e.message,
+          why: 'a Ubicloud VM cannot boot until the keyless planted-bug selftest and provider key/quota preflight pass',
+          fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
+          state: { preflight_code: e.code },
+        });
+      }
+      throw e;
+    }
+  }
+
   /**
    * Launch a reserved lease. The launch is recorded before the VM starts, so a
    * crash at any point leaves a launched lease that is never launched again. A BG1
    * launch records it under leases.lock, after re-reading the lease as reserved and
    * creating its results directory fresh, and releases the lock before the VM boots.
    */
-  async launch(cellId: string, runner: Runner, opts: { restore?: RemotePayload['restore']; restoreFrom?: string; local?: { port: number } } = {}): Promise<LeaseState> {
+  async launch(cellId: string, runner: Runner, opts: { restore?: RemotePayload['restore']; restoreFrom?: string; local?: { port: number }; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {}): Promise<LeaseState> {
     this.verifyFrozen('launch');
     const l = this.leases().find(x => x.cell === cellId && x.status === 'reserved');
     if (!l) {
@@ -1065,6 +1119,7 @@ export class Campaign {
     if (this.sealedQ1(cellId) && insideRepository(this.stateDir)) throw refuse({ code: 'SEALED_CELL_LOCAL', message: `cell ${cellId} is sealed and --state ${this.stateDir} is inside the repository`,
       why: 'a sealed cell\'s rows, checkpoints and snapshots are pulled into the state directory, which must be a custody directory outside the checkout (A17)',
       fix: { next: 'tell_user_to_run', argv: ['bun', 'run', 'eval:scoreboard', 'doctor', '--for', 'sealed', '--campaign', this.manifestPath, '--state', '<custody dir outside the repository>/state'], user_message: 'relaunch with --state under the custody root, outside the checkout' } });
+    const verifiedPreflight = !opts.local ? await this.preflightVmLaunch(c, runner, opts) : undefined;
     const vm = this.q1 && !opts.local ? this.vmName(l) : null;
     const argv = opts.local ? this.localArgv(l, opts.local.port, opts.restore) : this.launchArgv(l, { vm, restore: opts.restore, restoreFrom: opts.restoreFrom });
     this.locked(() => {
@@ -1080,7 +1135,8 @@ export class Campaign {
       this.append({ event: 'launched', lease_id: l.lease_id, at: new Date().toISOString(), argv, ...(this.q1 ? { vm, restore: opts.restore?.realization_id ?? null } : {}) });
     });
     const ctx: LaunchContext = { lease: l, cell: c, vm, remoteOut: this.remotePath(l), resultsDir: this.resultsDir(l), runner: argv[1],
-      timeoutMs: c.timeout_hours ? c.timeout_hours * 3_600_000 : null, pullEveryMs: this.q1 ? (this.manifest.pull_interval_minutes ?? 10) * 60_000 : null };
+      timeoutMs: c.timeout_hours ? c.timeout_hours * 3_600_000 : null, pullEveryMs: this.q1 ? (this.manifest.pull_interval_minutes ?? 10) * 60_000 : null,
+      ...(verifiedPreflight !== undefined ? { verifiedPreflight } : {}) };
     const code = await runner(argv, ctx);
     this.append({ event: 'finished', lease_id: l.lease_id, at: new Date().toISOString(), exit_code: code });
     if (this.q1) this.recordRealization(l.lease_id);
@@ -1117,7 +1173,7 @@ export class Campaign {
    * neither, it runs in full (mode `repeat`). A realization pulled after its lease closed (A23: a final pull that
    * failed, the lease abandoned, the kept VM pulled later) is recorded here first, so the resume can restore it.
    */
-  async resume(cellId: string, runner: Runner, opts: { local?: { port: number }; from?: Campaign } = {}): Promise<{ mode: 'snapshot' | 'answers' | 'repeat'; realization_id: string | null; snapshot_check: string; lease: LeaseState; note: string }> {
+  async resume(cellId: string, runner: Runner, opts: { local?: { port: number }; from?: Campaign; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {}): Promise<{ mode: 'snapshot' | 'answers' | 'repeat'; realization_id: string | null; snapshot_check: string; lease: LeaseState; note: string }> {
     if (!this.q1) throw new Error('resume is for Q1 scoreboard campaigns');
     this.verifyFrozen('resume');
     this.reconcileBg1();
@@ -1154,8 +1210,17 @@ export class Campaign {
       if (ckpt) cpSync(ckpt, join(staged, 'checkpoint'), { recursive: true });
       restore = { realization_id: usable?.realization_id ?? null, dir: sealed && !opts.local ? '~/custody/restore' : relative(REPO_ROOT, staged), ...(usable ? { restore_command: c.restore_command } : {}) };
     }
+    let verifiedWavePreflight = opts.verifiedWavePreflight;
+    if (!opts.local) {
+      try {
+        verifiedWavePreflight = await this.preflightVmLaunch(c, runner, opts);
+      } catch (e) {
+        if (staged) rmSync(staged, { recursive: true, force: true });
+        throw e;
+      }
+    }
     const lease = this.reserve(cellId);
-    try { await this.launch(cellId, runner, { restore, restoreFrom: staged ?? undefined, local: opts.local }); }
+    try { await this.launch(cellId, runner, { restore, restoreFrom: staged ?? undefined, local: opts.local, preflightFetch: opts.preflightFetch, verifiedWavePreflight }); }
     finally { if (staged) rmSync(staged, { recursive: true, force: true }); }
     const mode = usable ? 'snapshot' : last ? 'answers' : 'repeat';
     const why = realized && !usable ? (snapshotCheck !== 'verified' ? `realization ${realized.realization_id} is ${snapshotCheck}` : `cell ${cellId} has realization ${realized.realization_id} but no restore_command`) : 'no realization was pulled';
@@ -1466,9 +1531,47 @@ export const localPort = (leaseId: string) => 9000 + parseInt(createHash('sha256
  * destroys the VM), and pulls the VM's checkpoint and realization every pull
  * interval so a lost VM costs at most one interval.
  */
+const UBI_RUNNER_BRAND = Symbol('ubiRunner');
+function isUbiRunnerFn(fn: Runner): boolean {
+  return UBI_RUNNER_BRAND in (fn as unknown as Record<symbol, unknown>);
+}
+
 export const BACKSTOP_HOURS = 4;
-export function ubiRunner(campaign?: Campaign): Runner {
-  return async (argv, ctx) => {
+export function ubiRunner(
+  campaign?: Campaign,
+  opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {},
+): Runner {
+  let verified = opts.verifiedWavePreflight;
+  const run: Runner = async (argv, ctx) => {
+    const fp = await import('./fleet-preflight.ts');
+    const isQ1Manifest = campaign?.manifest ? isQ1(campaign.manifest) : false;
+    const requiredKeys = fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], {
+      fallbackOpenAI: isQ1Manifest,
+      env: process.env,
+    });
+    const preregistration = fp.campaignPreregistrationCheck(campaign?.manifest ?? null, REPO_ROOT);
+    const candidate = ctx.verifiedPreflight ?? verified;
+    if (!fp.isVerifiedPreflightResult(candidate) || !fp.verifiedPreflightCoversKeys(candidate, requiredKeys)) {
+      try {
+        verified = await fp.assertFleetPreflight({
+          requiredKeys,
+          allowEmptyKeys: !isQ1Manifest && requiredKeys.length === 0,
+          preregistration,
+          fetchImpl: opts.preflightFetch,
+        });
+      } catch (e) {
+        if (e instanceof fp.FleetPreflightError) {
+          throw refuse({
+            code: 'PREFLIGHT_FAILED',
+            message: e.message,
+            why: 'a Ubicloud VM cannot boot until the keyless planted-bug selftest and provider key/quota preflight pass',
+            fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
+            state: { preflight_code: e.code },
+          });
+        }
+        throw e;
+      }
+    }
     const p = Bun.spawn(argv, { stdout: 'inherit', stderr: 'inherit', env: { ...process.env, UBI_GC_HOURS: '0' } });
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     // The VM enforces the cell's timeout itself (from the cell's start); this backstop allows for VM setup and the
@@ -1490,6 +1593,8 @@ export function ubiRunner(campaign?: Campaign): Runner {
     }
     try { return await p.exited; } finally { for (const t of timers) clearTimeout(t); }
   };
+  (run as unknown as Record<symbol, boolean>)[UBI_RUNNER_BRAND] = true;
+  return run;
 }
 
 if (import.meta.main) {

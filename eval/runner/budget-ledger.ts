@@ -355,6 +355,17 @@ function ensureProgramCapMaxColumn(db: Database): void {
   catch (error) { if (!/duplicate column name/i.test((error as Error).message)) throw error; }
 }
 
+/** Close one ledger connection without affecting other open ledgers in this process. */
+export function closeLedger(ledgerPath: string): void {
+  const key = ledgerPaths(ledgerPath).ledger;
+  const cached = conns.get(key);
+  if (cached) {
+    cached.db.close();
+    conns.delete(key);
+  }
+  failedWrites.delete(key);
+}
+
 /** Close this process's ledger connections (tests, and before a file is moved). */
 export function closeLedgers(): void {
   for (const c of conns.values()) c.db.close();

@@ -153,10 +153,21 @@ export interface LifecycleOptions {
   now?: () => Date;
   hex?: () => string;
   log?: (line: string) => void;
+  /** Optional provider keys required on the VM; probed before the first VM create. */
+  requiredProviderKeys?: readonly ('GEMINI_API_KEY' | 'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'OPENROUTER_API_KEY')[];
+  /** Optional HTTP transport override for unit tests. */
+  preflightFetch?: typeof fetch;
 }
 
 export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleReport> {
   requirePaidArm(o.argv, { arm: 'scale-latency Ubicloud build', estimateUsd: null, ledgerPath: o.ledgerPath });
+  const { assertFleetPreflight } = await import('../../fleet-preflight.ts');
+  const requiredKeys = o.requiredProviderKeys ?? [];
+  await assertFleetPreflight({
+    requiredKeys,
+    allowEmptyKeys: requiredKeys.length === 0,
+    fetchImpl: o.preflightFetch,
+  });
   const now = o.now ?? (() => new Date());
   const hex = o.hex ?? (() => randomBytes(4).toString('hex'));
   const spec = o.spec ?? { size: 'standard-16', location: 'eu-central-h1' };
