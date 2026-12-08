@@ -95,6 +95,94 @@ export COPYFILE_DISABLE=1
 die() { echo "ubi-runner: $*" >&2; exit 1; }
 log() { echo "ubi-runner: $*" >&2; }
 
+# Reset in-process so callers cannot bypass preflight through an inherited environment variable.
+PREFLIGHT_DONE=0
+PREFLIGHT_PROOF=""
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Resolve fleet-preflight.ts strictly from this runner's own trusted installation, never from CWD.
+if [ -f "$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts" ]; then
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
+elif [ -f "$SCRIPT_DIR/fleet-preflight.ts" ]; then
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/fleet-preflight.ts"
+else
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
+fi
+
+# fleet_preflight [KEY_NAME...]: fail closed before any VM create until both the keyless
+# planted-bug selftest and the one-call provider key/quota preflight pass.
+fleet_preflight() {
+  [ "$PREFLIGHT_DONE" = 1 ] && return 0
+  command -v bun >/dev/null 2>&1 || die "fleet preflight requires bun on PATH; refusing to boot VM"
+  [ -f "$PREFLIGHT_SCRIPT" ] || die "fleet preflight module missing at $PREFLIGHT_SCRIPT; refusing to boot VM"
+  local keys=() non_probed_keys=() k
+  add_preflight_key() {
+    local name=$1 existing
+    case "$name" in
+      GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY)
+        for existing in ${keys[@]+"${keys[@]}"}; do
+          [ "$existing" = "$name" ] && return 0
+        done
+        keys+=("$name")
+        ;;
+      VOYAGE_API_KEY|PARTICLE_API_KEY)
+        for existing in ${non_probed_keys[@]+"${non_probed_keys[@]}"}; do
+          [ "$existing" = "$name" ] && return 0
+        done
+        non_probed_keys+=("$name")
+        ;;
+      *) return 0 ;;
+    esac
+  }
+  for k in "$@"; do
+    add_preflight_key "$k"
+  done
+  if [ -n "${UBI_PREFLIGHT_KEYS:-}" ]; then
+    local extra_keys=() added_extra=0
+    IFS=, read -r -a extra_keys <<<"$UBI_PREFLIGHT_KEYS"
+    for k in ${extra_keys[@]+"${extra_keys[@]}"}; do
+      k=$(printf %s "$k" | tr -d '[:space:]')
+      [ -n "$k" ] || continue
+      case "$k" in
+        GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
+          add_preflight_key "$k"
+          added_extra=1
+          ;;
+        *) die "UBI_PREFLIGHT_KEYS names unknown provider key '$k'" ;;
+      esac
+    done
+    [ "$added_extra" = 1 ] || die "UBI_PREFLIGHT_KEYS must name at least one provider key"
+  fi
+  # Probe only keys explicitly named via --pass or UBI_PREFLIGHT_KEYS; keyless VMs still run the selftest.
+  local args=("$PREFLIGHT_SCRIPT" check)
+  if [ ${#keys[@]} -gt 0 ]; then
+    local joined=""
+    for k in ${keys[@]+"${keys[@]}"}; do
+      joined="${joined:+$joined,}$k"
+    done
+    args+=(--keys "$joined")
+    if [ -n "$PREFLIGHT_PROOF" ]; then
+      case "$PREFLIGHT_PROOF" in
+        /*) ;;
+        *) PREFLIGHT_PROOF="$PWD/$PREFLIGHT_PROOF" ;;
+      esac
+      args+=(--proof "$PREFLIGHT_PROOF")
+    fi
+  else
+    args+=(--allow-empty-keys)
+  fi
+  if [ ${#non_probed_keys[@]} -gt 0 ]; then
+    local np_joined=""
+    for k in ${non_probed_keys[@]+"${non_probed_keys[@]}"}; do
+      np_joined="${np_joined:+$np_joined,}$k"
+    done
+    args+=(--non-probed-keys "$np_joined")
+  fi
+  local preflight_dir
+  preflight_dir=$(dirname "$PREFLIGHT_SCRIPT")
+  (cd "$preflight_dir" && bun --no-install --config=/dev/null "${args[@]}") >/dev/null || die "fleet preflight refused VM boot before any create"
+  PREFLIGHT_DONE=1
+}
+
 for bin in curl python3 ssh ssh-keygen tar; do
   command -v "$bin" >/dev/null || die "$bin is required"
 done
@@ -446,6 +534,7 @@ cmd_up() {
   [[ "$name" =~ ^$PREFIX-$OWNER-[0-9]{10}-[a-z0-9]([a-z0-9-]*[a-z0-9])?-t[1-9][0-9]{0,2}$ ]] \
     || die "invalid VM name '$name': a VM is named $PREFIX-$OWNER-<epoch>-<suffix>-t<hours>, so its owner's reaper can read the owner and TTL (omit -n for a generated name)"
   vcpus "$size" >/dev/null || die "up: cannot tell how many vCPUs size '$size' has (sizes are named like standard-16)"
+  fleet_preflight
   if [ "$REAP" != 0 ]; then
     cmd_reap || log "reap failed; continuing"
   fi
@@ -837,7 +926,7 @@ run_exit() {
 cmd_run() {
   require_owner
   require_ttl
-  local up_args=() src=. dest="" setup="" keep=0 pulls=() envs=() pushes=() only=""
+  local up_args=() src=. dest="" setup="" keep=0 pulls=() envs=() pass_names=() pushes=() only=""
   while [ $# -gt 0 ]; do
     case $1 in
       -s|--size|-l|--location|-n|--name|-S|--storage|-b|--image) up_args+=("$1" "$2"); shift 2 ;;
@@ -845,8 +934,21 @@ cmd_run() {
       --dest) dest=$2; shift 2 ;;
       --only) only=$2; shift 2 ;;
       --setup) setup=$2; shift 2 ;;
-      --env) envs+=("$2"); shift 2 ;;
-      --pass) [ -n "${!2+x}" ] || die "--pass $2: not set locally"; envs+=("$2=${!2}"); shift 2 ;;
+      --preflight-proof) PREFLIGHT_PROOF=$2; shift 2 ;;
+      --env)
+        case "${2%%=*}" in
+          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
+            die "--env ${2%%=*}: pass provider API keys via --pass ${2%%=*} so they stay off argv and run preflight" ;;
+        esac
+        envs+=("$2"); shift 2 ;;
+      --pass)
+        case "$2" in
+          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
+            [ -n "${!2:-}" ] || die "--pass $2: not set or empty locally" ;;
+          *)
+            [ -n "${!2+x}" ] || die "--pass $2: not set locally" ;;
+        esac
+        pass_names+=("$2"); envs+=("$2=${!2}"); shift 2 ;;
       --pull) pulls+=("$2"); shift 2 ;;
       --push) pushes+=("$2"); shift 2 ;;
       --keep) keep=1; shift ;;
@@ -861,6 +963,8 @@ cmd_run() {
   [ -n "$dest" ] || dest="work/$(basename "$src")"
   # A missing or untracked file under an --only path refuses here, before any VM exists.
   [ -z "$only" ] || pack_files "$src" "$only" >/dev/null
+  # Fail closed before any VM create until both selftest and provider key/quota preflight pass.
+  fleet_preflight ${pass_names[@]+"${pass_names[@]}"}
 
   local i name=""
   for (( i = 0; i < ${#up_args[@]}; i += 2 )); do

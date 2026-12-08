@@ -153,6 +153,10 @@ export interface LifecycleOptions {
   now?: () => Date;
   hex?: () => string;
   log?: (line: string) => void;
+  /** Optional provider keys required on the VM; probed before the first VM create. */
+  requiredProviderKeys?: readonly ('GEMINI_API_KEY' | 'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'OPENROUTER_API_KEY')[];
+  /** Optional HTTP transport override for unit tests. */
+  preflightFetch?: typeof fetch;
 }
 
 export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleReport> {
@@ -165,6 +169,31 @@ export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleRepor
   const state = loadState(o.statePath);
   const touched = new Set<string>();
   const save = () => saveState(o.statePath, state);
+  const { assertFleetPreflight } = await import('../../fleet-preflight.ts');
+  const requiredKeys = o.requiredProviderKeys ?? [];
+  try {
+    await assertFleetPreflight({
+      requiredKeys,
+      allowEmptyKeys: requiredKeys.length === 0,
+      fetchImpl: o.preflightFetch,
+    });
+  } catch (err) {
+    let cleanedAny = false;
+    for (const vm of state.vms) {
+      if (vm.status === 'down') continue;
+      cleanedAny = true;
+      try {
+        await o.client.down(vm.name);
+        vm.status = 'down';
+        delete vm.error;
+      } catch (e) {
+        vm.status = 'down_failed';
+        vm.error = message(e);
+      }
+    }
+    if (cleanedAny) save();
+    throw err;
+  }
   const record = (name: string) => state.vms.find(v => v.name === name)!;
 
   let live: string | null = null;

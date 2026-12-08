@@ -353,7 +353,7 @@ async function freePort(): Promise<number> {
 
 const cellFailed = (l: LeaseState) => l.timed_out || (l.exit_code !== undefined && l.exit_code !== 0) || (l.cell_exit_code !== undefined && l.cell_exit_code !== null && l.cell_exit_code !== 0) || l.status !== 'settled';
 
-export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner } = {}): Promise<Result> {
+export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch } = {}): Promise<Result> {
   const manifest = one(a, '--campaign'), state = one(a, '--state');
   if (!manifest || !state) throw refuse({ code: 'USAGE', message: `${opts.smoke ? 'smoke' : 'run'} needs --campaign <manifest.json> and --state <dir>`, why: 'every cell belongs to one campaign and its lease state',
     fix: { next: 'run', argv: [...FRONT, 'plan', '--campaign', '<manifest.json>'] } });
@@ -388,15 +388,45 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
       text: `dry run from ${hostname()}: ${cells.length} cell(s); rows land under ${join(resolve(state), 'results')}; preflight ${pre.ok ? 'passes' : 'FAILS'}` };
   }
   failPreflight(pre);
+  // Enforce block/campaign/window budget caps read-only before sending any live preflight request.
+  c.checkCapHeadroom(cells[0].id);
+  const fp = await import('./fleet-preflight.ts');
+  const loopbackUpstream = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const probeCells = loopbackUpstream ? (local ? [] : cells.filter(x => !x.local)) : cells;
+  const keylessLoopback = loopbackUpstream && probeCells.length === 0;
+  const q1Manifest = isQ1(c.manifest);
+  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, probeCells, { fallbackOpenAI: q1Manifest });
+  const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, probeCells);
+  let wavePreflight: Awaited<ReturnType<typeof fp.assertFleetPreflight>>;
+  try {
+    wavePreflight = await fp.assertFleetPreflight({
+      requiredKeys,
+      requiredNonProbedKeys,
+      allowEmptyKeys: keylessLoopback || (!q1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
+      preregistration: fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT),
+      fetchImpl: opts.preflightFetch,
+    });
+  } catch (e) {
+    if (e instanceof fp.FleetPreflightError) {
+      throw refuse({
+        code: 'PREFLIGHT_FAILED',
+        message: e.message,
+        why: 'a Ubicloud fleet cannot boot and a paid wave cannot start until both the keyless planted-bug selftest and the one-call provider key/quota preflight pass',
+        fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
+        state: { preflight_code: e.code },
+      });
+    }
+    throw e;
+  }
   c.init();
-  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c));
+  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c, { preflightFetch: opts.preflightFetch, verifiedWavePreflight: wavePreflight }));
   const results: Array<{ cell: string; lease: string | null; status: string; ok: boolean; exit_code: number | null; cell_exit_code: number | null; timed_out: boolean; note?: string }> = [];
   let capStop: ScoreboardError | null = null;
   for (const cell of cells) {
     if (capStop) break;
     let l: LeaseState;
     try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
-    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : {}); }
+    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight, preflightFetch: opts.preflightFetch }); }
     catch (e) {
       const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
       results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });
