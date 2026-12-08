@@ -1,0 +1,39 @@
+{
+  "schema": "gbrain-evals/bg1c2-look/v1",
+  "release": "v0.60.809.0",
+  "manifest_sha256": "08086cefb2eeab485229b70c807432b19e0e492060799f287aaa53a3bb6fc067",
+  "worlds": 20,
+  "left_out": [],
+  "comparisons": [
+    {
+      "key": "now|memory-bank",
+      "z": 1.1842,
+      "cp": 1,
+      "status": "open",
+      "reason": null
+    },
+    {
+      "key": "now|extract-first",
+      "z": 1.3541,
+      "cp": 0.9664,
+      "status": "open",
+      "reason": null
+    },
+    {
+      "key": "past|memory-bank",
+      "z": -0.8275,
+      "cp": 0.2738,
+      "status": "open",
+      "reason": null
+    },
+    {
+      "key": "past|extract-first",
+      "z": 1.2403,
+      "cp": 0.8735,
+      "status": "open",
+      "reason": null
+    }
+  ],
+  "decision": "continue",
+  "verdict": null
+}

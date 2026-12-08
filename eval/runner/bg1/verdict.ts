@@ -122,6 +122,7 @@ import {
 } from './confirm.ts';
 import { evidenceOf, exposure, isRawTextRow, summarizeExposure, type Exposure, type ExposureSummary } from './exposure.ts';
 import { matchAnswer, MATCH_CLASSES, type MatchClass } from './match.ts';
+import { fingerprintReceiptDirs } from './panel-check.ts';
 import { sizeFromPilot, type Bg1Pilot } from './power.ts';
 import { BG1_ALPHA, decideFamily, pairedT, type ComparisonVerdict, type VerdictWord } from './rule.ts';
 import { scopedExposure, slotEntity } from './scoped-exposure.ts';
@@ -173,6 +174,8 @@ export interface Bg1Input {
   systemRows?: readonly Bg1Row[];
   /** SHA-256 of the filled manifest loaded for this input, when a manifest was checked. */
   manifest_sha256?: string | null;
+  /** SHA-256 fingerprint of the receipt directories loaded for this input (panel-check.ts fingerprintReceiptDirs). */
+  source_fingerprint?: string | null;
 }
 
 const isDrop = (v: ReaderValue | undefined): v is { drop: string } | undefined => !v || 'drop' in v;
@@ -392,7 +395,7 @@ export function confirmBrainCounts(x: unknown): BrainCounts {
 }
 
 /** What confirm reads beside the receipts: the gbrain release under test, the server rows left out after a failed pilot with each one's reason (R111), the judge check's summary (or BG1-C2's R138 panel checks), and the counts from gbrain's kept brains. */
-export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; brainCounts?: BrainCounts }
+export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; brainCounts?: BrainCounts; sourceFingerprint?: string }
 
 const leftOutList = (leftOut: Readonly<Record<string, string>>) => CONFIRM_ROWS.filter(r => r in leftOut).map(row => ({ row, reason: leftOut[row] }));
 
@@ -416,7 +419,8 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   const diffs = run.map(c => worldDifferences(input, c.server, strataOf(c.cls), { keep }));
   const tests = testsOf(diffs);
   const fillOf = (row: Bg1Row) => (input.fill[row] === undefined || input.fill[row] === null ? null : r4(input.fill[row]!));
-  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks) : [];
+  const expectedFp = o.sourceFingerprint ?? raw.source_fingerprint ?? undefined;
+  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp) : [];
   const descriptive = run.map(c => {
     const d = classDrops[c.cls]!;
     return [
@@ -428,7 +432,7 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   });
   const confirmTests = tests ? run.map((c, i) => ({ key: c.key, test: tests[i], descriptive: descriptive[i] })) : null;
   const worst = () => { const t = testsOf(run.map(c => worldDifferences(input, c.server, strataOf(c.cls), { worstCase: true }))); return t ? run.map((c, i) => ({ key: c.key, test: t[i] })) : null; };
-  return { input, isBg1c2, confirmReaders, keep, leftOut, run, strataOf, classDrops, diffs, tests, descriptive, fillOf, confirmTests, worst };
+  return { input, isBg1c2, confirmReaders, keep, leftOut, run, strataOf, classDrops, diffs, tests, panelIssues, descriptive, fillOf, confirmTests, worst };
 }
 type ConfirmPrep = ReturnType<typeof confirmPrep>;
 type StageReading = { word: ConfirmWord; z: number; lower: number; upper: number; cp?: number; status?: LookStatus };
@@ -479,7 +483,7 @@ function confirmReport(p: ConfirmPrep, o: ConfirmOptions, stage: 'look' | 'final
     brain_counts: o.brainCounts ?? null,
     cost_per_correct: costPerCorrect(input, keep, { rows, comparators: servers, tableReaders }),
     judges: { versions: input.snapshots, mixed_snapshot: Object.entries(input.snapshots).filter(([, vs]) => vs.length > 1).map(([j]) => j) },
-    judge_check: o.judgeChecks?.length ? o.judgeChecks.map(c => c.report) : (o.judgeCheck ?? null),
+    judge_check: o.judgeChecks?.length ? o.judgeChecks.map(c => publicPanelSummary(c.report)) : (o.judgeCheck ?? null),
   };
 }
 export type ConfirmAnalysis = ReturnType<typeof confirmReport>;
@@ -504,6 +508,9 @@ export function analyzeConfirm(raw: Bg1Input, o: ConfirmOptions): ConfirmAnalysi
  */
 export function lookConfirm(raw: Bg1Input, o: ConfirmOptions) {
   const p = confirmPrep(raw, o, CONFIRM_LOOK_N);
+  if (p.isBg1c2 && p.panelIssues.length > 0) {
+    refuse(`BG1-C2 interim look refuses before writing look.json (pass valid R138 --judge-check reports): ${p.panelIssues.join('; ')}`);
+  }
   const plannedEffects = p.isBg1c2 ? CONFIRM2_PLANNED_EFFECTS : undefined;
   const look = p.confirmTests ? confirmLook(p.confirmTests, plannedEffects) : null;
   const comparisons = CONFIRM_COMPARISONS.map(c => {
@@ -753,8 +760,14 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
       }
     };
     const fills: number[] = [];
+    const liveContextByQ = new Map<string, string>();
+    const liveContextShas = new Set<string>();
+    const liveContextsFileShas = new Set<string>();
     for (const u of units) {
       if (u.receipt.run_status === 'invalid') refuse(`${u.dir} is invalid: ${(u.receipt.invalid_reasons ?? []).join('; ')}`);
+      if (isBg1c2 ? u.receipt.upstream?.keyless !== false : u.receipt.upstream?.keyless === true) {
+        refuse(`${u.dir} is not a paid cell run (upstream.keyless ${String(u.receipt.upstream?.keyless ?? 'unrecorded')}); a verdict reads only paid live cells`);
+      }
       const config = u.config ?? refuse(`${u.dir} has no run-config.json`);
       if (manifest) { const p = receiptManifestProblems(config.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${u.dir}: ${p.join('; ')}`); }
       if ((config.limit ?? null) !== null) refuse(`${u.dir} ran with --limit ${config.limit}; a verdict reads whole launch units, every scheduled question`);
@@ -767,10 +780,21 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
       for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); }
       for (const r of rows) { ids.add(String(r.id)); if (role !== 'floor') rowWorlds.add(String(r.conversation)); fills.push(typeof r.fill_rate === 'number' ? r.fill_rate : 0); }
       const ans = readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => inScope(a.conversation));
+      for (const a of ans.filter(x => x.replicate === 0)) {
+        const prev = liveContextByQ.get(a.question_id);
+        if (prev !== undefined && prev !== a.context_sha256) {
+          refuse(`${u.dir}: live answers for ${a.question_id} disagree on context_sha256 (${prev.slice(0, 12)} vs ${a.context_sha256.slice(0, 12)})`);
+        }
+        liveContextByQ.set(a.question_id, a.context_sha256);
+      }
       take(u.dir, ans);
       const runDir = join(u.root, 'runs', String(u.receipt.run_cell ?? def.id));
       if (role !== 'floor') {
-        const contexts = new Map(readLoose(join(runDir, 'contexts.ndjson')).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
+        const ctxPath = join(runDir, 'contexts.ndjson');
+        if (isBg1c2 && !existsSync(ctxPath)) refuse(`${u.dir}: missing frozen contexts file ${ctxPath}`);
+        if (existsSync(ctxPath)) liveContextsFileShas.add(sha256(readFileSync(ctxPath)));
+        const contexts = new Map(readLoose(ctxPath).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
+        for (const k of contexts.keys()) liveContextShas.add(k);
         for (const a of ans) {
           const prompt = contexts.get(a.context_sha256);
           if (prompt === undefined || exposed.has(a.question_id)) continue;
@@ -822,7 +846,27 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
         if (r.receipt.run_status === 'invalid') refuse(`${r.dir} is invalid: ${(r.receipt.invalid_reasons ?? []).join('; ')}`);
         if (manifest) { const p = receiptManifestProblems(r.receipt.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${r.dir}: ${p.join('; ')}`); }
         if (wrongInstrument(r)) refuse(`${r.dir} was judged under instrument ${r.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
+        if (role !== 'floor' && Array.isArray(r.receipt.source?.contexts) && liveContextsFileShas.size > 0) {
+          for (const srcCtx of r.receipt.source.contexts as Array<{ sha256?: unknown }>) {
+            if (typeof srcCtx?.sha256 === 'string' && !liveContextsFileShas.has(srcCtx.sha256)) {
+              refuse(`${r.dir}: source contexts.ndjson sha256 ${srcCtx.sha256.slice(0, 12)} does not match any live unit of ${armCell}`);
+            }
+          }
+        }
         const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
+        if (role !== 'floor') {
+          for (const a of ans.filter(x => x.replicate === 0 && inScope(x.conversation))) {
+            const wantCtx = liveContextByQ.get(a.question_id);
+            if (wantCtx === undefined) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
+            } else if (a.context_sha256 !== wantCtx) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
+            }
+            if (liveContextShas.size > 0 && a.outcome === 'scored' && !liveContextShas.has(a.context_sha256)) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in ${armCell}'s frozen contexts.ndjson`);
+            }
+          }
+        }
         for (const conv of new Set(ans.map(a => a.conversation))) { if (reheld.has(conv)) refuse(`${r.receipt.cell_id}: world ${conv} is re-read in both ${reheld.get(conv)} and ${r.dir}`); reheld.set(conv, r.dir); }
         if (plan) reread.set(plan.id, new Set([...(reread.get(plan.id) ?? []), ...ans.map(a => a.conversation)]));
         take(r.dir, ans);
@@ -850,7 +894,13 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     return { id, conversation, stratum: bg1!.stratum, rows, exposure: of(exposures), ...(entities ? { scoped_exposure: of(scopedExposures) } : {}) };
   });
   if (wave) { const absent = [...wave].filter(c => !rowWorlds.has(c)); if (absent.length) refuse(`the pilot needs every wave A world; ${absent.join(', ')} has no rows`); }
-  return { set: o.set, questions, fill, costs, snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])), ...(manifestSha ? { manifest_sha256: manifestSha } : {}) };
+  const sourceFp = dirs.length > 0 && dirs.every(d => existsSync(join(d, 'cells'))) ? fingerprintReceiptDirs(dirs) : null;
+  return {
+    set: o.set, questions, fill, costs,
+    snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])),
+    ...(manifestSha ? { manifest_sha256: manifestSha } : {}),
+    ...(sourceFp ? { source_fingerprint: sourceFp } : {}),
+  };
 }
 
 // ─── BG1-C pilot ─────────────────────────────────────────────────────
@@ -867,8 +917,67 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
     && r.stop === false && Array.isArray(r.gates) && r.gates.length > 0 && r.gates.every(g => (g as { pass?: unknown } | null)?.pass === true);
 };
 
+const PANEL_GROUP_KEYS = ['n', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
+const PANEL_OPUS_SENS_KEYS = ['excluded_voter', 'active_voters', 'total', 'decided', 'dropped', 'drop_rate', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
+const PANEL_KAPPA_KEYS = ['n', 'kappa', 'ci95', 'po', 'counts', 'refusal'] as const;
+
+function pickKeys(src: unknown, keys: readonly string[]): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const obj = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of keys) if (k in obj && obj[k] !== undefined) out[k] = obj[k];
+  return out;
+}
+
+function pickGroupMap(src: unknown): Record<string, Record<string, unknown>> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    const picked = pickKeys(v, PANEL_GROUP_KEYS);
+    if (picked) out[k] = picked;
+  }
+  return out;
+}
+
+/** Whitelist ONLY public summary fields of a BG1-C2 panel-check summary so local sealed records (e.g. labels, ledger, errors) can never echo into confirm.json. */
+export function publicPanelSummary(report: unknown): Record<string, unknown> | null {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+  const r = report as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of [
+    'schema', 'preregistration', 'benchmark', 'keyless', 'source_fingerprint', 'judge', 'readers', 'voters',
+    'voter_sources', 'exclude_families', 'min_families', 'seed', 'eligible', 'items', 'failed_votes',
+    'votes_sent_this_run', 'usage', 'disclosure',
+  ] as const) {
+    if (k in r && r[k] !== undefined) out[k] = r[k];
+  }
+  const att = pickKeys(r.attestation, ['preregistration', 'preregistration_commit', 'runner_commit', 'worktree_clean_for_preregistration', 'on_origin', 'attested_at']);
+  if (att) out.attestation = att;
+  const win = pickKeys(r.window, ['unit']);
+  if (win) out.window = win;
+  const ext = pickKeys(r.external_votes, ['sha256', 'models']);
+  if (ext) out.external_votes = ext;
+  if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
+    const ck = pickKeys(r.check, ['judge', 'voters', 'items', 'counted', 'cant_tell', 'drop_rate', 'no_verdict', 'failed_votes', 'passes', 'failures', 'disclosure']);
+    if (ck) {
+      const kappa = pickKeys((r.check as Record<string, unknown>).kappa, PANEL_KAPPA_KEYS);
+      if (kappa) ck.kappa = kappa;
+      out.check = ck;
+    }
+  }
+  const perArm = pickGroupMap(r.per_arm);
+  if (perArm) out.per_arm = perArm;
+  const perReader = pickGroupMap(r.per_reader);
+  if (perReader) out.per_reader = perReader;
+  const perStratum = pickGroupMap(r.per_stratum);
+  if (perStratum) out.per_stratum = perStratum;
+  const opusSens = pickKeys(r.opus_self_vote_excluded, PANEL_OPUS_SENS_KEYS);
+  if (opusSens) out.opus_self_vote_excluded = opusSens;
+  return out;
+}
+
 /** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
-export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2'): string[] {
+export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
   const r = c.report as {
     schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
     keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
@@ -885,6 +994,8 @@ export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-
   }
   if (typeof r.source_fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(r.source_fingerprint)) {
     problems.push('panel check missing 64-hex source_fingerprint');
+  } else if (expectedSourceFingerprint !== undefined && r.source_fingerprint !== expectedSourceFingerprint) {
+    problems.push(`source_fingerprint ${r.source_fingerprint.slice(0, 12)} does not match receipt directories (${expectedSourceFingerprint.slice(0, 12)})`);
   }
   if (r.keyless !== false) problems.push('panel check is not a paid run (keyless !== false)');
   if ((c.upstream as { keyless?: unknown } | null | undefined)?.keyless === true) problems.push('adjacent upstream.json marks run keyless');
@@ -935,19 +1046,19 @@ export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-
   return problems;
 }
 
-const panelCheckPasses = (c: PilotJudgeCheck): string | null => {
-  const problems = panelCheckProblems(c);
+const panelCheckPasses = (c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string | null => {
+  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
   return problems.length === 0 ? (c.report as { judge: string }).judge : null;
 };
 
 /** Why BG1-C2's pair of R138 judge panel checks is incomplete or failing; empty when both gating judges pass. */
-export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefined): string[] {
+export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefined, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
   const list = checks ?? [];
   if (list.length === 0) return [`missing passing R138 panel checks for ${CONFIRM2_GATING_JUDGES.join(' and ')}`];
   const problems: string[] = [];
   const passed = new Set<string>();
   for (const c of list) {
-    const ps = panelCheckProblems(c);
+    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
     if (ps.length) problems.push(...ps);
     else passed.add((c.report as { judge: string }).judge);
   }
@@ -974,10 +1085,11 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
   const found = findReceipts(dirs);
   const smoke = confirmCells(o.cells ?? (isBg1c2 ? buildBG1C2Manifest().smoke_cells : readCellSet(CONFIRM_CELLS_PATH, 'smoke_cells')), liveReaders, label);
   const reports = o.judgeChecks ?? [];
+  const expectedPilotFp = isBg1c2 && found.length > 0 && dirs.every(d => existsSync(join(d, 'cells'))) ? fingerprintReceiptDirs(dirs) : undefined;
   let judges: PilotCheck;
   if (isBg1c2) {
-    const passingJudges = new Set(reports.map(panelCheckPasses).filter((j): j is string => j !== null));
-    const passingCount = reports.filter(c => panelCheckPasses(c) !== null).length;
+    const passingJudges = new Set(reports.map(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp)).filter((j): j is string => j !== null));
+    const passingCount = reports.filter(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp) !== null).length;
     const missing = CONFIRM2_GATING_JUDGES.filter(j => !passingJudges.has(j));
     judges = {
       condition: 2,
@@ -1001,23 +1113,38 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
   let mintValue: number | string | null;
   let mintPass: boolean;
   if (isBg1c2) {
-    const mr = o.mintRate as { slots?: unknown; per_kept_world?: unknown } | null | undefined;
+    const mr = o.mintRate as { mode?: unknown; status?: unknown; slots?: unknown; per_kept_world?: unknown } | null | undefined;
     const rawSlots = Array.isArray(mr?.slots) ? mr!.slots as Array<{ world?: unknown; kept?: unknown; requests?: unknown }> : null;
     const validShape = !!rawSlots && rawSlots.length === CONFIRM_MINT_SLOTS
       && rawSlots.every((s, i) => s?.world === wantMintSlots[i] && typeof s?.kept === 'boolean' && typeof s?.requests === 'number' && Number.isInteger(s.requests) && s.requests >= 0);
     if (o.mintRate === undefined) {
       mintValue = null;
       mintPass = false;
+    } else if (mr?.mode !== 'real') {
+      mintValue = mr?.mode ? `not a real mint (mode ${String(mr.mode)})` : 'missing mint mode (must be real)';
+      mintPass = false;
+    } else if (mr?.status !== 'pass') {
+      mintValue = `supply status ${String(mr?.status ?? 'missing')}`;
+      mintPass = false;
     } else if (!validShape) {
       const gotWorlds = rawSlots ? rawSlots.map(s => String(s?.world ?? '?')).join(', ') : 'missing slots';
       mintValue = `wrong slots (${gotWorlds})`;
       mintPass = false;
     } else {
-      const kept = rawSlots!.filter(s => s.kept === true).length;
+      const keptSlots = rawSlots!.filter(s => s.kept === true);
+      const kept = keptSlots.length;
       const totalReqs = rawSlots!.reduce((n, s) => n + (s.requests as number), 0);
-      const recomputed = kept > 0 ? totalReqs / kept : null;
-      mintValue = recomputed === null ? 'no kept world' : Math.round(recomputed * 10) / 10;
-      mintPass = recomputed !== null && recomputed <= CONFIRM_MINT_LINE;
+      if (kept === 0) {
+        mintValue = 'no kept world';
+        mintPass = false;
+      } else if (keptSlots.some(s => (s.requests as number) <= 0) || totalReqs <= 0) {
+        mintValue = 'zero Gemini requests on kept slot';
+        mintPass = false;
+      } else {
+        const recomputed = totalReqs / kept;
+        mintValue = Math.round(recomputed * 10) / 10;
+        mintPass = recomputed <= CONFIRM_MINT_LINE;
+      }
     }
   } else {
     const supplied = (o.mintRate as { per_kept_world?: unknown } | null | undefined)?.per_kept_world, requests = num(supplied);
@@ -1034,15 +1161,25 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     const qRows = u ? readLoose(join(u.dir, 'rows.ndjson')) : [];
     const worlds = [...new Set(qRows.map(r => String(r.conversation)))];
     if (u && (worlds.length !== 1 || worlds[0] !== CONFIRM_PILOT_WORLD)) refuse(`${u.dir}: the pilot reads the smoke on ${CONFIRM_PILOT_WORLD}, and this receipt holds ${worlds.join(', ') || 'no rows'}`);
-    const frozen = new Set(u ? readLoose(join(u.root, 'runs', String(u.receipt.run_cell ?? u.receipt.cell_id), 'contexts.ndjson')).map(c => String(c.meta?.context_sha256)) : []);
-    const withContext = new Set((u ? readRecords(join(u.dir, 'answers.ndjson'), 'answer') : []).filter(a => a.replicate === 0 && frozen.has(a.context_sha256)).map(a => a.question_id));
+    const ctxPath = u ? join(u.root, 'runs', String(u.receipt.run_cell ?? u.receipt.cell_id), 'contexts.ndjson') : '';
+    const ctxFileSha = u && existsSync(ctxPath) ? sha256(readFileSync(ctxPath)) : null;
+    const frozen = new Set(u ? readLoose(ctxPath).map(c => String(c.meta?.context_sha256)) : []);
+    const liveAnswers = u ? readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0) : [];
+    const liveCtxByQ = new Map(liveAnswers.map(a => [a.question_id, a.context_sha256] as const));
+    const withContext = new Set(liveAnswers.filter(a => frozen.has(a.context_sha256)).map(a => a.question_id));
     const ids = new Set(qRows.map(r => String(r.id)));
     const nFrozen = [...ids].filter(id => withContext.has(id)).length;
     const fill = meanOf(qRows.map(r => (typeof r.fill_rate === 'number' ? r.fill_rate : 0)));
     const rereadsByReader = new Map(rereadReaders.map(r => [r, u ? found.find(f => f.receipt.cell_id === rereadCellId(cell, r)) : undefined] as const));
     const instrument = instrumentFor(c.canonical_instrument).id;
     const tally = (dir: string | undefined, reader: string) => {
-      const ans = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
+      const rr = rereadSet.has(reader) ? rereadsByReader.get(reader) : undefined;
+      if (rr && ctxFileSha && Array.isArray(rr.receipt.source?.contexts)) {
+        const badFile = (rr.receipt.source.contexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 === 'string' && x.sha256 !== ctxFileSha);
+        if (badFile) return { answered: 0, graded: 0 };
+      }
+      const rawAns = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
+      const ans = rereadSet.has(reader) ? rawAns.filter(a => liveCtxByQ.get(a.question_id) === a.context_sha256) : rawAns;
       const judge = judgeOf(reader);
       const graded = new Set((dir ? readRecords(join(dir, 'judgments.ndjson'), 'judgment') : [])
         .filter(j => j.judge_replicate === 0 && j.view === 'gating' && j.judge === judge && j.instrument_id === frontierInstrumentId(instrument, judge) && typeof j.score === 'number').map(j => j.answer_id));
@@ -1050,7 +1187,8 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     };
     const tallies = allReaders.map(reader => tally(rereadSet.has(reader) ? rereadsByReader.get(reader)?.dir : u?.dir, reader));
     const cellUsd = num(u?.receipt.spend?.total_usd);
-    let unspent: string | null = !u ? 'no smoke receipt' : cellUsd === null ? 'no metered spend on the smoke receipt' : null;
+    const liveUnpaid = isBg1c2 && !!u && u.receipt.upstream?.keyless !== false;
+    let unspent: string | null = !u ? 'no smoke receipt' : liveUnpaid ? 'the smoke cell is not paid' : cellUsd === null ? 'no metered spend on the smoke receipt' : null;
     let rereadUsdTotal = 0;
     if (!unspent) {
       for (const r of rereadReaders) {

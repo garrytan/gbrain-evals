@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BG1_CUSTODY_MARKER, PUBLIC_PHRASING } from '../../eval/generators/changing-facts-gen.ts';
 import { bg1c2WorldIdOf, worldIdOf } from '../../eval/custody/bg1/render.ts';
+import { supplyCheck } from '../../eval/custody/bg1/supply.ts';
 import {
   CONFIRM_COMPARISONS, CONFIRM_LOOK_N, CONFIRM_N, CONFIRM_PILOT_QUESTIONS, CONFIRM_PILOT_WORLD,
   CONFIRM2_CONVERSATIONS, CONFIRM2_GATING_JUDGES, CONFIRM2_LIVE_READERS, CONFIRM2_MANIFEST_REL, CONFIRM2_NEON,
@@ -22,15 +23,15 @@ import {
 } from '../../eval/runner/bg1/confirm.ts';
 import { bg1LaunchProblems } from '../../eval/runner/bg1/launch.ts';
 import {
-  assertSealedOutSafe, BG1_PANEL_TASK, defaultReadersForJudge, drawBg1Items, loadExternalVoter,
-  main as panelMain, requiredExcludeFamiliesForJudge, verifyPaidSourceReceipts, verifyRegisteredVoters,
+  assertSealedOutSafe, BG1_PANEL_TASK, defaultReadersForJudge, drawBg1Items, fingerprintReceiptDirs, loadExternalVoter,
+  main as panelMain, receiptConversations, requiredExcludeFamiliesForJudge, verifyPaidSourceReceipts, verifyRegisteredVoters,
 } from '../../eval/runner/bg1/panel-check.ts';
 import {
   BG1_CONVERSATIONS, BG1_STRATA, BG1C_CONVERSATIONS, BG1C2_CAMPAIGN, BG1C2_CONVERSATIONS, BG1C2_DATASET,
   BG1C2_FIRST_SLOT, BG1C2_LAST_SLOT, BG1C2_N_FINAL, type Bg1Stratum,
 } from '../../eval/runner/bg1/types.ts';
 import {
-  analyzeConfirm, bg1c2PanelProblems, confirmPilot, loadInput, lookConfirm, main as verdictMain,
+  analyzeConfirm, bg1c2PanelProblems, confirmPilot, loadInput, lookConfirm, main as verdictMain, publicPanelSummary,
   type WorldPlan,
 } from '../../eval/runner/bg1/verdict.ts';
 import {
@@ -421,7 +422,7 @@ function writeSyntheticUnit(
   questions: readonly MemoryQuestion[],
   dataset: Record<string, unknown>,
   scoreFor: (system: string, reader: string, q: MemoryQuestion) => number,
-  opts: { keylessReread?: boolean; skipRereadReader?: string; half?: 1 | 2 | null } = {},
+  opts: { keylessReread?: boolean; liveKeyless?: boolean | 'omit'; rereadBadContextSha?: boolean; rereadBadContextsFileSha?: boolean; skipRereadReader?: string; half?: 1 | 2 | null } = {},
 ) {
   const arm = def.arms[0]!;
   const instrument = instrumentFor(def.canonical_instrument);
@@ -461,11 +462,14 @@ function writeSyntheticUnit(
     }));
     meterLines.push(JSON.stringify({ phase: 'reader', key: `read:${aId.slice(0, 16)}`, usd: 0.05 }));
   }
+  const ctxBody = ctxLines.join('\n') + '\n';
+  const ctxFileSha = sha(ctxBody);
   writeFileSync(join(cellDir, 'rows.ndjson'), rowsLines.join('\n') + '\n');
-  writeFileSync(join(runDir, 'contexts.ndjson'), ctxLines.join('\n') + '\n');
+  writeFileSync(join(runDir, 'contexts.ndjson'), ctxBody);
   writeFileSync(join(cellDir, 'answers.ndjson'), liveAnsLines.join('\n') + '\n');
   writeFileSync(join(cellDir, 'judgments.ndjson'), liveJudgLines.join('\n') + '\n');
   writeFileSync(join(runDir, 'meters.ndjson'), meterLines.join('\n') + '\n');
+  const liveKeylessVal = opts.liveKeyless !== undefined ? opts.liveKeyless : (opts.keylessReread ? true : false);
   writeFileSync(join(cellDir, 'receipt.json'), JSON.stringify({
     schema: 'gbrain-evals/q1-cell-receipt/v1',
     cell_id: arm.cell_id,
@@ -473,7 +477,7 @@ function writeSyntheticUnit(
     benchmark: def.benchmark,
     block: def.block,
     system: { kind: def.system, configuration: def.configuration },
-    upstream: { keyless: opts.keylessReread ? true : false, paid_window: opts.keylessReread ? null : 'test-win' },
+    ...(liveKeylessVal === 'omit' ? {} : { upstream: { keyless: liveKeylessVal, paid_window: liveKeylessVal ? null : 'test-win' } }),
     config_sha256: configSha,
     run_status: 'complete',
     instrument: { id: instrument.id, sha256: instrument.sha256 },
@@ -494,7 +498,7 @@ function writeSyntheticUnit(
     const judgLines: string[] = [];
     const j = bg1c2JudgeOf(reader);
     for (const q of questions) {
-      const cSha = ctxShaByQ.get(q.id)!;
+      const cSha = opts.rereadBadContextSha && reader === PARTICLE ? sha(`tampered|${q.id}`) : ctxShaByQ.get(q.id)!;
       const aId = answerId(rrId, q.id, reader, 0);
       const sc = scoreFor(def.system, reader, q);
       ansLines.push(JSON.stringify({
@@ -521,7 +525,7 @@ function writeSyntheticUnit(
       keyless: opts.keylessReread ? true : false,
       run_status: 'complete',
       dataset,
-      source: { cell_id: arm.cell_id, system: def.system, config_sha256s: [configSha] },
+      source: { cell_id: arm.cell_id, system: def.system, config_sha256s: [configSha], contexts: [{ sha256: opts.rereadBadContextsFileSha && reader === PARTICLE ? sha('wrong-ctx-file') : ctxFileSha, records: questions.length, arm_records: questions.length }] },
       ...(plan ? { half: { plan: plan.id, half: plan.half, units: plan.units } } : {}),
       instrument: { id: instrument.id, sha256: instrument.sha256 },
       spend: { reader_usd: 0.4 * worlds.length, judge_usd: 0.2 * worlds.length },
@@ -563,7 +567,9 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       writeSyntheticUnit(h2Dir, c, half2, dataset, scoreFor, { half: 2 });
     }
 
-    const makePassingPanel = (judge: string) => {
+    const h1Fp = fingerprintReceiptDirs([h1Dir]);
+    const allFp = fingerprintReceiptDirs([h1Dir, h2Dir]);
+    const makePassingPanel = (judge: string, fp: string, extra: Record<string, unknown> = {}) => {
       const exclude_families = [...(CONFIRM2_PANEL_EXCLUDE_FAMILIES[judge] ?? [])];
       const voters = panelFor(judge, 'family', { excludeFamilies: exclude_families, minFamilies: 3 }).map(v => v.model);
       return {
@@ -571,7 +577,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
           schema: CONFIRM2_PANEL_SCHEMA,
           preregistration: BG1C2_PREREGISTRATION,
           benchmark: 'bg1c2',
-          source_fingerprint: sha(`bg1c2-receipts-${judge}`),
+          source_fingerprint: fp,
           keyless: false,
           judge,
           readers: defaultReadersForJudge(judge),
@@ -581,16 +587,19 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
           failed_votes: Object.fromEntries(voters.map(v => [v, 0])),
           per_arm: Object.fromEntries(CONFIRM2_SYSTEM_ARMS.map(a => [a, { n: 40 }])),
           check: { passes: true, counted: 120, drop_rate: 0.04, kappa: { kappa: 0.82 } },
+          ...extra,
         },
         upstream: { keyless: false },
       };
     };
-    const passingJudgeChecks = CONFIRM2_GATING_JUDGES.map(makePassingPanel);
+    const h1JudgeChecks = CONFIRM2_GATING_JUDGES.map(j => makePassingPanel(j, h1Fp));
+    const passingJudgeChecks = CONFIRM2_GATING_JUDGES.map(j => makePassingPanel(j, allFp));
 
     const inputH1 = loadInput([h1Dir], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 });
     expect(inputH1.set).toBe('BG1-C2');
     expect(inputH1.manifest_sha256).toBe(manifestSha);
-    const look = lookConfirm(inputH1, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: passingJudgeChecks });
+    expect(inputH1.source_fingerprint).toBe(h1Fp);
+    const look = lookConfirm(inputH1, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: h1JudgeChecks });
     expect(look.schema).toBe('gbrain-evals/bg1c2-look/v1');
     expect(look.manifest_sha256).toBe(manifestSha);
     expect(look.worlds).toBe(20);
@@ -646,6 +655,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
     const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
     const devDataset = { revision: 'dev', files: [] };
     for (const c of m.smoke_cells) writeSyntheticUnit(smokeDir, c, qsDev1, devDataset, () => 1);
+    const smokeFp = fingerprintReceiptDirs([smokeDir]);
     const makePanelReport = (judge: string, overrides: Record<string, unknown> = {}) => {
       const exclude_families = [...(CONFIRM2_PANEL_EXCLUDE_FAMILIES[judge] ?? [])];
       const voters = (overrides.voters as string[] | undefined)
@@ -656,7 +666,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
           schema: CONFIRM2_PANEL_SCHEMA,
           preregistration: BG1C2_PREREGISTRATION,
           benchmark: 'bg1-dev',
-          source_fingerprint: sha(`bg1c2-pilot-${judge}`),
+          source_fingerprint: smokeFp,
           keyless,
           judge,
           readers: defaultReadersForJudge(judge),
@@ -672,6 +682,7 @@ describe('BG1-C2 confirm verdict, Half-1 look, and pilot', () => {
       };
     };
     const validMintRate = {
+      mode: 'real',
       slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })),
       gemini_requests: 1600,
       kept: 5,
@@ -892,5 +903,357 @@ describe('BG1-C2 R138 blind 3-family panel-check.ts (keyless loopback + external
     } finally {
       await mock.close();
     }
+  });
+});
+
+// ─── 6. Ex 14 defensive hardening guards (p2/outside-voice#1..#7) ───
+
+describe('BG1-C2 Ex 14 defensive hardening (p2/outside-voice#1..#7)', () => {
+  const m = buildBG1C2Manifest();
+  const kept40 = CONFIRM2_CONVERSATIONS.slice(0, CONFIRM_N);
+  const manifestObj = { status: 'filled', dataset: BG1C2_DATASET, files: [], kept: kept40, n_final: CONFIRM_N };
+  const manifestBytes = Buffer.from(JSON.stringify(manifestObj, null, 2));
+  const manifestSha = sha(manifestBytes);
+  const dataset = { revision: 'filled', files: [{ path: CONFIRM2_MANIFEST_REL, sha256: manifestSha }] };
+  const qs40 = makeQuestions(kept40);
+  const half1 = qs40.filter(q => kept40.slice(0, CONFIRM_LOOK_N).includes(q.conversation));
+  const half2 = qs40.filter(q => kept40.slice(CONFIRM_LOOK_N).includes(q.conversation));
+  const plans40 = new Map<string, WorldPlan>(kept40.map(w => [w, { entities: [{ id: 'e0', name: 'Entity Zero' }] }]));
+  const scoreFor = (sys: string, _reader: string, q: MemoryQuestion) => {
+    const idx = Number(q.id.slice(-2));
+    const wIdx = kept40.indexOf(q.conversation);
+    return sys === 'gbrain-defaults' ? (idx <= 60 + (wIdx % 4) ? 1 : 0) : (idx <= 52 + (wIdx % 4) ? 1 : 0);
+  };
+  const makePanel = (judge: string, benchmark: 'bg1-dev' | 'bg1c2', fp: string, extra: Record<string, unknown> = {}) => {
+    const exclude_families = [...(CONFIRM2_PANEL_EXCLUDE_FAMILIES[judge] ?? [])];
+    const voters = panelFor(judge, 'family', { excludeFamilies: exclude_families, minFamilies: 3 }).map(v => v.model);
+    return {
+      report: {
+        schema: CONFIRM2_PANEL_SCHEMA,
+        preregistration: BG1C2_PREREGISTRATION,
+        benchmark,
+        source_fingerprint: fp,
+        keyless: false,
+        judge,
+        readers: defaultReadersForJudge(judge),
+        exclude_families,
+        voters,
+        items: CONFIRM2_PANEL_MIN_DRAWN,
+        failed_votes: Object.fromEntries(voters.map(v => [v, 0])),
+        per_arm: Object.fromEntries(CONFIRM2_SYSTEM_ARMS.map(a => [a, { n: 40 }])),
+        check: { passes: true, counted: 120, drop_rate: 0.04, kappa: { kappa: 0.82 } },
+        ...extra,
+      },
+      upstream: { keyless: false },
+    };
+  };
+
+  test('#1 confirmReport whitelists public panel summary fields so local sealed labels/ledger never leak into confirm.json', () => {
+    const dir = scratch('ex14-1');
+    const h1Dir = join(dir, 'h1'), h2Dir = join(dir, 'h2');
+    for (const c of m.cells) {
+      writeSyntheticUnit(h1Dir, c, half1, dataset, scoreFor, { half: 1 });
+      writeSyntheticUnit(h2Dir, c, half2, dataset, scoreFor, { half: 2 });
+    }
+    const allFp = fingerprintReceiptDirs([h1Dir, h2Dir]);
+    const inputAll = loadInput([h1Dir, h2Dir], { set: 'BG1-C2' }, { questions: qs40, manifestBytes, plans: plans40 });
+    const leakyChecks = CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1c2', allFp, {
+      attestation: {
+        preregistration: BG1C2_PREREGISTRATION,
+        preregistration_commit: '4eea55de60d9e8e3ccd65b2d7769e9404bb012b5',
+        runner_commit: '53969275fbb6d922b55d1daeb4a3cf6322cb465e',
+        worktree_clean_for_preregistration: true,
+        on_origin: true,
+        attested_at: '2026-12-06T00:00:00.000Z',
+        secret_extra: 'LEAK_ATT',
+      },
+      check: {
+        judge: j,
+        voters: ['a', 'b', 'c'],
+        items: 120,
+        counted: 115,
+        cant_tell: 5,
+        drop_rate: 5 / 120,
+        no_verdict: 0,
+        failed_votes: { a: 0 },
+        passes: true,
+        failures: [],
+        disclosure: PANEL_DISCLOSURE,
+        kappa: { n: 115, kappa: 0.82, ci95: [0.7, 0.94], po: 0.95, counts: { correct: 80, not_correct: 35 }, refusal: null },
+        secret_check_field: 'LEAK_CHECK',
+      },
+      labels: [{ id: 'secret-item', answer: 'SEALED_CANARY_TEXT_NEVER_PUBLISH', votes: [] }],
+      ledger: { run_committed_usd: 123.45 },
+      errors: [{ id: 'x', error: 'SECRET_ERR' }],
+      unexpected_private_blob: 'PRIVATE_DATA',
+    }));
+    const analysis = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: leakyChecks });
+    const serialized = JSON.stringify(analysis);
+    expect(serialized).not.toContain('SEALED_CANARY_TEXT_NEVER_PUBLISH');
+    expect(serialized).not.toContain('run_committed_usd');
+    expect(serialized).not.toContain('SECRET_ERR');
+    expect(serialized).not.toContain('PRIVATE_DATA');
+    expect(serialized).not.toContain('LEAK_ATT');
+    expect(serialized).not.toContain('LEAK_CHECK');
+    const jc = analysis.judge_check as Array<Record<string, unknown>>;
+    expect(jc).toHaveLength(2);
+    expect(jc[0]).not.toHaveProperty('labels');
+    expect(jc[0]).not.toHaveProperty('ledger');
+    expect(jc[0]).toHaveProperty('source_fingerprint', allFp);
+    expect(jc[0]!.attestation).toEqual({
+      preregistration: BG1C2_PREREGISTRATION,
+      preregistration_commit: '4eea55de60d9e8e3ccd65b2d7769e9404bb012b5',
+      runner_commit: '53969275fbb6d922b55d1daeb4a3cf6322cb465e',
+      worktree_clean_for_preregistration: true,
+      on_origin: true,
+      attested_at: '2026-12-06T00:00:00.000Z',
+    });
+    expect((jc[0]!.check as Record<string, unknown>).cant_tell).toBe(5);
+    expect((jc[0]!.check as Record<string, unknown>).no_verdict).toBe(0);
+    expect((jc[0]!.check as Record<string, unknown>).disclosure).toBe(PANEL_DISCLOSURE);
+    expect(publicPanelSummary(leakyChecks[0]!.report)).not.toHaveProperty('labels');
+  });
+
+  test('#2 loadInput and confirmPilot refuse live cell receipts without upstream.keyless === false', () => {
+    const dir = scratch('ex14-2');
+    const keylessH1 = join(dir, 'keyless-h1'), omittedH1 = join(dir, 'omitted-h1');
+    for (const c of m.cells) {
+      writeSyntheticUnit(keylessH1, c, half1, dataset, scoreFor, { half: 1, liveKeyless: true });
+      writeSyntheticUnit(omittedH1, c, half1, dataset, scoreFor, { half: 1, liveKeyless: 'omit' });
+    }
+    expect(() => loadInput([keylessH1], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 })).toThrow('not a paid cell run');
+    expect(() => loadInput([omittedH1], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 })).toThrow('not a paid cell run');
+
+    const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
+    const devDataset = { revision: 'dev', files: [] };
+    const keylessSmoke = join(dir, 'keyless-smoke'), omittedSmoke = join(dir, 'omitted-smoke');
+    for (const c of m.smoke_cells) {
+      writeSyntheticUnit(keylessSmoke, c, qsDev1, devDataset, () => 1, { liveKeyless: true });
+      writeSyntheticUnit(omittedSmoke, c, qsDev1, devDataset, () => 1, { liveKeyless: 'omit' });
+    }
+    const validMint = { mode: 'real', slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })), gemini_requests: 1600, kept: 5, per_kept_world: 320, limit: 504, status: 'pass' };
+    for (const sDir of [keylessSmoke, omittedSmoke]) {
+      const fp = fingerprintReceiptDirs([sDir]);
+      const p = confirmPilot([sDir], {
+        set: 'BG1-C2',
+        brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
+        memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
+        mintRate: validMint,
+        judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1-dev', fp)),
+      });
+      expect(p.pass).toBe(false);
+      expect(p.rows.every(r => !r.pass && r.checks.some(ch => ch.value === 'the smoke cell is not paid'))).toBe(true);
+    }
+  });
+
+  test('#3 loadInput and confirmPilot verify per-question context_sha256 and contexts.ndjson SHA-256 on re-reads against live units', () => {
+    const dir = scratch('ex14-3');
+    const badCtxQ = join(dir, 'bad-ctx-q'), badCtxFile = join(dir, 'bad-ctx-file');
+    for (const c of m.cells) {
+      writeSyntheticUnit(badCtxQ, c, half1, dataset, scoreFor, { half: 1, rereadBadContextSha: true });
+      writeSyntheticUnit(badCtxFile, c, half1, dataset, scoreFor, { half: 1, rereadBadContextsFileSha: true });
+    }
+    expect(() => loadInput([badCtxQ], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 })).toThrow('context_sha256');
+    expect(() => loadInput([badCtxFile], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 })).toThrow('source contexts.ndjson sha256');
+
+    const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
+    const devDataset = { revision: 'dev', files: [] };
+    const badSmoke = join(dir, 'bad-smoke-ctx');
+    for (const c of m.smoke_cells) writeSyntheticUnit(badSmoke, c, qsDev1, devDataset, () => 1, { rereadBadContextSha: true });
+    const fp = fingerprintReceiptDirs([badSmoke]);
+    const validMint = { mode: 'real', slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })), gemini_requests: 1600, kept: 5, per_kept_world: 320, limit: 504, status: 'pass' };
+    const p = confirmPilot([badSmoke], {
+      set: 'BG1-C2',
+      brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
+      memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
+      mintRate: validMint,
+      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1-dev', fp)),
+    });
+    expect(p.pass).toBe(false);
+    expect(p.rows.every(r => !r.pass)).toBe(true);
+  });
+
+  test('#4 panel-check passes kept-world only set into loadCorpus(bg1c2) so a partial custody dir never iterates unkept slots to bg1-166', async () => {
+    const dir = scratch('ex14-4');
+    const custodyRoot = join(dir, 'bg1-custody-bg1c2');
+    const setRoot = join(custodyRoot, 'set');
+    const keptSubset = ['bg1-101', 'bg1-102']; // bg1-103..bg1-166 deliberately absent!
+    const qsSubset = makeQuestions(keptSubset);
+    const manifestFiles: Array<{ path: string; sha256: string }> = [];
+    for (const wid of keptSubset) {
+      const wDir = join(setRoot, 'worlds', wid);
+      mkdirSync(wDir, { recursive: true });
+      const worldObj = {
+        schema: 'gbrain-evals/bg1-world/v1',
+        id: wid,
+        renderer: 'gemini-3.8-flash',
+        sessions: [{ id: 's01', day: -1, time: '10:00', turns: [{ speaker: 'user', content: 'Hello on [[D:-1]]' }, { speaker: 'assistant', content: 'Noted.' }] }],
+      };
+      const wQuestions = qsSubset.filter(q => q.conversation === wid).map(q => ({
+        id: q.id, question: q.question, answer: q.answer, evidence_sessions: ['s01'], bg1: q.bg1,
+      }));
+      const wText = JSON.stringify(worldObj, null, 2) + '\n';
+      const qText = JSON.stringify(wQuestions, null, 2) + '\n';
+      writeFileSync(join(wDir, 'world.json'), wText);
+      writeFileSync(join(wDir, 'questions.json'), qText);
+      manifestFiles.push({ path: `worlds/${wid}/world.json`, sha256: sha(wText) });
+      manifestFiles.push({ path: `worlds/${wid}/questions.json`, sha256: sha(qText) });
+    }
+    const manifestPath = join(dir, 'bg1c2-manifest.json');
+    const filledManifest = { dataset: BG1C2_DATASET, status: 'filled', layout: 'test', note: 'test', files: manifestFiles, filled_at: '2026-12-06T00:00:00Z', kept: keptSubset, n_final: 40 };
+    const mBytes = JSON.stringify(filledManifest, null, 2) + '\n';
+    writeFileSync(manifestPath, mBytes);
+    const subDataset = { revision: sha(mBytes).slice(0, 7), files: [{ path: CONFIRM2_MANIFEST_REL, sha256: sha(mBytes) }, ...manifestFiles] };
+    const receiptsDir = join(dir, 'receipts');
+    const scoreMix = (_sys: string, _reader: string, q: MemoryQuestion) => (Number(q.id.slice(-2)) % 3 === 0 ? 0 : 1);
+    for (const c of m.cells) writeSyntheticUnit(receiptsDir, c, qsSubset, subDataset, scoreMix, { half: 1 });
+
+    expect([...receiptConversations([receiptsDir], defaultReadersForJudge('openai:gpt-6.2-astra'))].sort()).toEqual(keptSubset);
+
+    const logPath = join(dir, 'custody-access.jsonl');
+    const outPanel = join(dir, 'panel-items-out');
+    const prevEnv = {
+      GBRAIN_EVALS_BG1C2_SOURCE: process.env.GBRAIN_EVALS_BG1C2_SOURCE,
+      GBRAIN_EVALS_BG1C2_MANIFEST: process.env.GBRAIN_EVALS_BG1C2_MANIFEST,
+      GBRAIN_EVALS_CUSTODY_LOG: process.env.GBRAIN_EVALS_CUSTODY_LOG,
+      GBRAIN_EVALS_BG1_WORLD_END: process.env.GBRAIN_EVALS_BG1_WORLD_END,
+    };
+    process.env.GBRAIN_EVALS_BG1C2_SOURCE = setRoot;
+    process.env.GBRAIN_EVALS_BG1C2_MANIFEST = manifestPath;
+    process.env.GBRAIN_EVALS_CUSTODY_LOG = logPath;
+    process.env.GBRAIN_EVALS_BG1_WORLD_END = '2026-11-29';
+    try {
+      // No deps.questions passed -> calls real loadCorpus('bg1c2', undefined, only)
+      await panelMain(['items', '--benchmark', 'bg1c2', '--receipts', receiptsDir, '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', outPanel]);
+      const prompts = readFileSync(join(outPanel, ['prompts', 'local', 'jsonl'].join('.')), 'utf8').trim().split('\n');
+      expect(prompts).toHaveLength(120);
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+    }
+  });
+
+  test('#5 supply.ts records real/drill mode, fails closed on missing Gemini logs in real mode, and confirmPilot rejects drill/zero-request mints', () => {
+    const dir = scratch('ex14-5');
+    const drillOut = join(dir, 'bg1-custody-drill');
+    mkdirSync(join(drillOut, 'render'), { recursive: true });
+    for (const wid of CONFIRM2_CONVERSATIONS.slice(0, 5)) {
+      writeFileSync(join(drillOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'drill', status: 'pass' }));
+    }
+    const drillRes = supplyCheck(['--bg1c2', '--out', drillOut]);
+    expect(drillRes.pass).toBe(true);
+    const drillSupply = JSON.parse(readFileSync(join(drillOut, 'render', 'supply.json'), 'utf8'));
+    expect(drillSupply.mode).toBe('drill');
+
+    const realMissingOut = join(dir, 'bg1-custody-real-missing');
+    mkdirSync(join(realMissingOut, 'render'), { recursive: true });
+    for (const wid of CONFIRM2_CONVERSATIONS.slice(0, 5)) {
+      writeFileSync(join(realMissingOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'real', status: 'pass' }));
+    }
+    expect(() => supplyCheck(['--bg1c2', '--out', realMissingOut])).toThrow('Gemini request log is missing');
+
+    const realZeroOut = join(dir, 'bg1-custody-real-zero');
+    mkdirSync(join(realZeroOut, 'render'), { recursive: true });
+    mkdirSync(join(realZeroOut, 'proxy', 'requests'), { recursive: true });
+    for (const wid of CONFIRM2_CONVERSATIONS.slice(0, 5)) {
+      writeFileSync(join(realZeroOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'real', status: 'pass' }));
+      writeFileSync(join(realZeroOut, 'proxy', 'requests', `${wid}-gemini.jsonl`), '');
+    }
+    expect(() => supplyCheck(['--bg1c2', '--out', realZeroOut])).toThrow('recorded 0 upstream requests');
+
+    const realOkOut = join(dir, 'bg1-custody-real-ok');
+    mkdirSync(join(realOkOut, 'render'), { recursive: true });
+    mkdirSync(join(realOkOut, 'proxy', 'requests'), { recursive: true });
+    for (const wid of CONFIRM2_CONVERSATIONS.slice(0, 5)) {
+      writeFileSync(join(realOkOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'real', status: 'pass' }));
+      writeFileSync(join(realOkOut, 'proxy', 'requests', `${wid}-gemini.jsonl`), '{"refused":false}\n'.repeat(320));
+    }
+    const realOk = supplyCheck(['--bg1c2', '--out', realOkOut]);
+    expect(realOk.pass).toBe(true);
+    const realSupply = JSON.parse(readFileSync(join(realOkOut, 'render', 'supply.json'), 'utf8'));
+    expect(realSupply.mode).toBe('real');
+
+    // confirmPilot rejects drill supply.json, missing-mode supply.json, and zero-request supply.json
+    const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
+    const devDataset = { revision: 'dev', files: [] };
+    const smokeDir = join(dir, 'smoke');
+    for (const c of m.smoke_cells) writeSyntheticUnit(smokeDir, c, qsDev1, devDataset, () => 1);
+    const fp = fingerprintReceiptDirs([smokeDir]);
+    const basePilot = {
+      set: 'BG1-C2' as const,
+      brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
+      memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
+      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1-dev', fp)),
+    };
+    expect(confirmPilot([smokeDir], { ...basePilot, mintRate: drillSupply }).mint.pass).toBe(false);
+    const { mode: _omitted, ...noModeSupply } = realSupply;
+    expect(confirmPilot([smokeDir], { ...basePilot, mintRate: noModeSupply }).mint.pass).toBe(false);
+    expect(confirmPilot([smokeDir], { ...basePilot, mintRate: { ...realSupply, slots: realSupply.slots.map((s: { world: string; kept: boolean }) => ({ ...s, requests: 0 })) } }).mint.pass).toBe(false);
+    expect(confirmPilot([smokeDir], { ...basePilot, mintRate: realSupply }).pass).toBe(true);
+  });
+
+  test('#6 verdict and confirmPilot enforce panel source_fingerprint matching fingerprintReceiptDirs(dirs)', () => {
+    const dir = scratch('ex14-6');
+    const h1Dir = join(dir, 'h1'), h2Dir = join(dir, 'h2');
+    for (const c of m.cells) {
+      writeSyntheticUnit(h1Dir, c, half1, dataset, scoreFor, { half: 1 });
+      writeSyntheticUnit(h2Dir, c, half2, dataset, scoreFor, { half: 2 });
+    }
+    const h1Fp = fingerprintReceiptDirs([h1Dir]);
+    const allFp = fingerprintReceiptDirs([h1Dir, h2Dir]);
+    expect(h1Fp).not.toBe(allFp);
+
+    // Passing Half-1 panel checks to Final [h1Dir, h2Dir] MUST force Row 1 (Incomplete)
+    const inputAll = loadInput([h1Dir, h2Dir], { set: 'BG1-C2' }, { questions: qs40, manifestBytes, plans: plans40 });
+    const wrongFpFinal = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release, judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1c2', h1Fp)) });
+    expect(wrongFpFinal.outcome.row).toBe(1);
+    expect(wrongFpFinal.outcome.readme.line).toContain('does not match receipt directories');
+
+    // Pilot fails condition 2 when panel source_fingerprint does not match smokeDir
+    const qsDev1 = makeQuestions([CONFIRM_PILOT_WORLD]);
+    const devDataset = { revision: 'dev', files: [] };
+    const smokeDir = join(dir, 'smoke');
+    for (const c of m.smoke_cells) writeSyntheticUnit(smokeDir, c, qsDev1, devDataset, () => 1);
+    const validMint = { mode: 'real', slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })), gemini_requests: 1600, kept: 5, per_kept_world: 320, limit: 504, status: 'pass' };
+    const badPilot = confirmPilot([smokeDir], {
+      set: 'BG1-C2',
+      brainCounts: { tagged_facts: 120, slotted_facts: 95, changing_slots: 40 },
+      memoryCounts: { 'memory-bank': 80, 'extract-first': 90 },
+      mintRate: validMint,
+      judgeChecks: CONFIRM2_GATING_JUDGES.map(j => makePanel(j, 'bg1-dev', sha('wrong-fp'))),
+    });
+    expect(badPilot.pass).toBe(false);
+    expect(badPilot.rows.every(r => !r.pass)).toBe(true);
+  });
+
+  test('#7 lookConfirm refuses BEFORE writing look.json when --judge-check is missing or failing', () => {
+    const dir = scratch('ex14-7');
+    const h1Dir = join(dir, 'h1'), outDir = join(dir, 'look-out');
+    for (const c of m.cells) writeSyntheticUnit(h1Dir, c, half1, dataset, scoreFor, { half: 1 });
+    const h1Fp = fingerprintReceiptDirs([h1Dir]);
+
+    // Direct call refuses without judgeChecks
+    const inputH1 = loadInput([h1Dir], { set: 'BG1-C2', look: true }, { questions: qs40, manifestBytes, plans: plans40 });
+    expect(() => lookConfirm(inputH1, { release: BG1C2_GBRAIN_BUILD.release })).toThrow('refuses before writing look.json');
+
+    // CLI call without --judge-check exits 2 and NEVER creates look.json (does not burn one-use look!)
+    const failCode = verdictMain(
+      ['confirm', '--look', '--set', 'BG1-C2', '--receipts', h1Dir, '--out', outDir],
+      { questions: qs40, manifestBytes, plans: plans40 },
+    );
+    expect(failCode).toBe(2);
+    expect(existsSync(join(outDir, 'look.json'))).toBe(false);
+
+    // Subsequent CLI call WITH valid --judge-check reports succeeds and writes look.json cleanly
+    const j1Path = join(dir, 'panel-astra.json'), j2Path = join(dir, 'panel-opus.json');
+    writeFileSync(j1Path, JSON.stringify(makePanel('openai:gpt-6.2-astra', 'bg1c2', h1Fp).report));
+    writeFileSync(j2Path, JSON.stringify(makePanel(OPUS, 'bg1c2', h1Fp).report));
+    const okCode = verdictMain(
+      ['confirm', '--look', '--set', 'BG1-C2', '--receipts', h1Dir, '--judge-check', j1Path, '--judge-check', j2Path, '--out', outDir],
+      { questions: qs40, manifestBytes, plans: plans40 },
+    );
+    expect(okCode).toBe(0);
+    expect(existsSync(join(outDir, 'look.json'))).toBe(true);
   });
 });
