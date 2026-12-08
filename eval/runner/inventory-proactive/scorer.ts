@@ -41,13 +41,13 @@ export interface TurnTraceFlags {
   pointer_delivered: boolean; pointer_followed: boolean;
 }
 export interface ScoredTurnRecord {
-  turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; stop: string;
+  turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; stop: string; error?: string;
   answer: TurnAnswerScore; trace: TurnTraceFlags; usage: NormalizedUsage; usd: number; steps: LoopStepRecord[];
 }
 export interface SessionScoreSummary {
   session_id: string; arm: ArmId; repeat: number; model: string; turns: ScoredTurnRecord[];
   session_all3_pass: boolean; turn1_standalone_exact_match: boolean; exact_complete_turns: number; unsubmitted_turns: number;
-  warm_steps: number; prefix_sha256_mutated_steps: number; usage: NormalizedUsage;
+  warm_steps: number; prefix_sha256_mutated_steps: number; first_step_cache_read: number; usage: NormalizedUsage;
   non_cached_input: number; cache_read_share: number; non_cached_input_ratio: number; usd: number; usd_per_exact_complete_turn: number | null;
 }
 export interface ArmAggregateSummary {
@@ -192,7 +192,7 @@ export function summarizeSession(params: { session_id: string; arm: ArmId; repea
     turn1_standalone_exact_match: params.turns[0]?.answer.exact_match === true,
     exact_complete_turns: exact,
     unsubmitted_turns: params.turns.filter(t => !t.answer.submitted).length,
-    warm_steps, prefix_sha256_mutated_steps: mutated_steps, usage, non_cached_input,
+    warm_steps, prefix_sha256_mutated_steps: mutated_steps, first_step_cache_read: params.turns[0]?.steps[0]?.usage?.cache_read ?? 0, usage, non_cached_input,
     cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
     non_cached_input_ratio: usage.total_input > 0 ? non_cached_input / usage.total_input : 0,
     usd, usd_per_exact_complete_turn: exact > 0 ? usd / exact : null,

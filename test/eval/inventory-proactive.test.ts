@@ -14,7 +14,7 @@ import {
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  buildHarborBrain, INVENTORY_PROACTIVE_DEFAULT_SUBJECT, parseRegistryToSubmission,
+  buildHarborBrain, callMcpOk, claimFreshOutputDir, INVENTORY_PROACTIVE_DEFAULT_SUBJECT, parseRegistryToSubmission,
   runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke,
   type HarborBrainHandle,
 } from '../../eval/runner/inventory-proactive.ts';
@@ -191,14 +191,26 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     const dir = mkdtempSync(join(tmpdir(), 'invp-nonempty-'));
     try {
       writeFileSync(join(dir, 'existing.txt'), 'occupied');
-      await expect(runStage0Smoke({ argv: ['--paid'], outputDir: dir })).rejects.toThrow(/non-empty output directory/);
+      expect(() => claimFreshOutputDir(dir)).toThrow(/non-empty output directory/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+
+    const claimDir = mkdtempSync(join(tmpdir(), 'invp-claim-'));
+    try {
+      claimFreshOutputDir(claimDir);
+      expect(() => claimFreshOutputDir(claimDir)).toThrow(/non-empty|already-claimed/);
+    } finally { rmSync(claimDir, { recursive: true, force: true }); }
 
     const empty = mkdtempSync(join(tmpdir(), 'invp-empty-'));
     try {
       await expect(runStage0Smoke({ argv: [], outputDir: empty })).rejects.toThrow(/--paid/);
+      await expect(runStage0Smoke({ argv: ['--paid', '--budget-usd', '10', '--budget-run-id', 'run-1'], outputDir: empty })).rejects.toThrow(/--budget-usd/);
       await expect(runStage0Smoke({ argv: ['--paid'], outputDir: empty, model: 'openai:gpt-4o' })).rejects.toThrow(/suspended/i);
     } finally { rmSync(empty, { recursive: true, force: true }); }
+
+    await expect(callMcpOk({ call: async () => 'Error: tool failed' }, 'search', { query: 'x' })).rejects.toThrow(/retrieval_not_harness/);
+    const fetchBefore = globalThis.fetch;
+    await expect(runKeylessBaseline(generateHarborCorpus(DEFAULT_CORPUS_SEED), '/nonexistent-gbrain-build-dir')).rejects.toThrow();
+    expect(globalThis.fetch).toBe(fetchBefore);
   });
 });
 
@@ -229,6 +241,10 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     expect(baseline.arm1_zero_tail_persisted_in_history).toBe(true);
     expect(baseline.arm2_prefix_mutations).toBeGreaterThanOrEqual(3);
     expect(baseline.arm2_post_get_page_suppression_mutated).toBe(true);
+    // Distinct session scope isolates Arm 0 and Arm 1 prompt-cache prefixes across sessions.
+    expect(baseline.arm_sessions.arm0_cold_start.turns[0]!.steps[0]!.prefix_sha256)
+      .not.toBe(baseline.arm_sessions.arm1_proactive_tail.turns[0]!.steps[0]!.prefix_sha256);
+    expect(baseline.arm_sessions.arm1_proactive_tail.first_step_cache_read).toBe(0);
   }, 60_000);
 
   test('mock HTTP Anthropic 3-turn Arm 1 vs Arm 2 verifies real wire JSON, cache_control ordering, and q1/usage cache accounting', async () => {

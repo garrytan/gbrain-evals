@@ -1751,7 +1751,7 @@ export const REGISTRY: readonly CategoryEntry[] = [
   {
     id: 'inventory-proactive-stage0', legacy_alias: 'inventory-proactive-stage0', name: 'Inventory-completeness and tail-ephemeral proactive-loading uncounted Stage-0 smoke',
     family: 'retrieval', tier: 'P', script: 'eval/runner/inventory-proactive.ts',
-    run: { kind: 'listed', reason: 'paid uncounted single-worker Stage-0 smoke comparing Arm 0 cold_start, Arm 1 tail_ephemeral proactive_tail, and Arm 2 legacy proactive_prefix_mutating over 3-turn sessions after keyless selftest and one-call live key preflight under budget-ledger.ts', command: 'bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-usd <limit> --output <empty-dir>' },
+    run: { kind: 'listed', reason: 'paid uncounted single-worker Stage-0 smoke comparing Arm 0 cold_start, Arm 1 tail_ephemeral proactive_tail, and Arm 2 legacy proactive_prefix_mutating over 3-turn sessions after keyless selftest and one-call live key preflight under budget-ledger.ts', command: 'bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>' },
     cost_estimate: UNMEASURED, receipt_path: 'the fresh empty --output path (receipt.json)',
     headline: { metric: 'exact-set inventory completeness, P/R/F1, session all-3 pass, hop-1 registry opens, [tools, system] prefix mutation count, real provider cache_read share, non-cached input ratio, and unit cost per exact-complete turn', denominator: '3 arms (cold_start, proactive_tail, proactive_prefix_mutating) x 3 repeats x 3-turn Harbor Operations session (27 scored turns) on claude-opus-5-5' },
     gate: 'report-only', evidence_maturity: 'synthetic-production-path',

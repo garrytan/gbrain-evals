@@ -7,14 +7,15 @@
  *
  * Usage:
  *   bun eval/runner/inventory-proactive.ts [--mode ci|selftest] [--output <dir>] [--seed <n>]
- *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-usd <cap> --output <empty-dir>
+ *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { createGBrainContextEngine } from '../../node_modules/gbrain/src/core/context-engine.ts';
-import { injectDynamicTailIntoModelRequest, TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
-import { resolveSocketPath, socketHasLiveListener } from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
-import { TurnTailCoordinator } from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
+import { pathToFileURL } from 'node:url';
+import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/context-engine.ts';
+import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
+import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
+import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
 import { budgetOptionsFrom, startPaidRun } from './budget-ledger.ts';
 import { hashWirePrefix, runAgent, type LoopConversationState, type ScriptedModel } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
@@ -54,6 +55,64 @@ export class InventoryHarnessError extends Error {
 
 const FROZEN_BASE_SYSTEM = 'You are answering Harbor Operations inventory questions using the gbrain MCP tools.\nAlways verify exact completeness from authoritative pages before answering, then call submit_answer exactly once with structured JSON.';
 const UNIX_SOCK_CAP = 103;
+const INFRA_STOPS = new Set(['error', 'budget', 'timed_out']);
+
+interface GBrainContextModules {
+  createGBrainContextEngine: typeof ContextEngineMod.createGBrainContextEngine;
+  injectDynamicTailIntoModelRequest: typeof ModelRequestTailMod.injectDynamicTailIntoModelRequest;
+  TURN_TAIL_OPEN_TAG: string;
+  resolveSocketPath: typeof ResolveIpcMod.resolveSocketPath;
+  socketHasLiveListener: typeof ResolveIpcMod.socketHasLiveListener;
+  TurnTailCoordinator: typeof TurnTailMod.TurnTailCoordinator;
+}
+const contextModulesCache = new Map<string, Promise<GBrainContextModules>>();
+
+async function loadGbrainContextModules(buildDir: string): Promise<GBrainContextModules> {
+  const key = resolve(buildDir);
+  let pending = contextModulesCache.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const [ce, mrt, ipc, tt] = await Promise.all([
+        import(pathToFileURL(join(key, 'src/core/context-engine.ts')).href) as Promise<typeof ContextEngineMod>,
+        import(pathToFileURL(join(key, 'src/core/context/model-request-tail.ts')).href) as Promise<typeof ModelRequestTailMod>,
+        import(pathToFileURL(join(key, 'src/core/context/resolve-ipc.ts')).href) as Promise<typeof ResolveIpcMod>,
+        import(pathToFileURL(join(key, 'src/core/context/turn-tail.ts')).href) as Promise<typeof TurnTailMod>,
+      ]);
+      return {
+        createGBrainContextEngine: ce.createGBrainContextEngine,
+        injectDynamicTailIntoModelRequest: mrt.injectDynamicTailIntoModelRequest,
+        TURN_TAIL_OPEN_TAG: mrt.TURN_TAIL_OPEN_TAG,
+        resolveSocketPath: ipc.resolveSocketPath,
+        socketHasLiveListener: ipc.socketHasLiveListener,
+        TurnTailCoordinator: tt.TurnTailCoordinator,
+      };
+    })();
+    contextModulesCache.set(key, pending);
+  }
+  return pending;
+}
+
+export async function callMcpOk(arm: Pick<ToolsArm, 'call'>, tool: string, args: Record<string, unknown>): Promise<string> {
+  const out = await arm.call(tool, args);
+  if (/^(?:Error:|MCP error\b)/i.test(out.trim())) {
+    throw new InventoryHarnessError('retrieval_not_harness', `MCP tool ${tool} returned error: ${out.slice(0, 200)}`);
+  }
+  return out;
+}
+
+export function claimFreshOutputDir(outputDir: string): string {
+  if (existsSync(outputDir) && readdirSync(outputDir).length > 0) {
+    throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${outputDir}`);
+  }
+  mkdirSync(outputDir, { recursive: true });
+  const claimPath = join(outputDir, '.run-claim.json');
+  try {
+    writeFileSync(claimPath, JSON.stringify({ pid: process.pid, claimed_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
+  } catch (err) {
+    throw new Error(`Refusing to run Stage-0 into already-claimed output directory ${outputDir}: ${(err as Error).message}`);
+  }
+  return claimPath;
+}
 const extractRefSlugs = (text: string) => [...new Set([...text.matchAll(/reference\/[a-z0-9-]+/g)].map(m => m[0]))].sort();
 const bareModel = (model: string) => (model.includes(':') ? model.slice(model.indexOf(':') + 1) : model);
 const maxOutputFor = (model: string) => (bareModel(model).startsWith('gemini-4-neon') ? 32_768 : 8_192);
@@ -77,27 +136,28 @@ function appendSystemAddition(prov: 'anthropic' | 'openai' | 'particle' | 'gemin
   return payload;
 }
 
-function checkAnthropicCacheBeforeTail(payload: Record<string, unknown>) {
+function checkAnthropicCacheBeforeTail(payload: Record<string, unknown>, openTag: string) {
   const msgs = Array.isArray(payload.messages) ? (payload.messages as Array<{ content?: unknown }>) : [];
   let tailCount = 0;
   for (const m of msgs) {
-    if (typeof m.content === 'string' && m.content.includes(TURN_TAIL_OPEN_TAG)) tailCount++;
-    if (Array.isArray(m.content)) for (const b of m.content as Array<{ text?: unknown }>) if (typeof b?.text === 'string' && b.text.includes(TURN_TAIL_OPEN_TAG)) tailCount++;
+    if (typeof m.content === 'string' && m.content.includes(openTag)) tailCount++;
+    if (Array.isArray(m.content)) for (const b of m.content as Array<{ text?: unknown }>) if (typeof b?.text === 'string' && b.text.includes(openTag)) tailCount++;
   }
   const blocks = Array.isArray(msgs.at(-1)?.content) ? (msgs.at(-1)!.content as Array<Record<string, unknown>>) : [];
   const lastBlock = blocks.at(-1);
   const prevBlock = blocks.at(-2);
-  const has_tail = typeof lastBlock?.text === 'string' && lastBlock.text.includes(TURN_TAIL_OPEN_TAG);
+  const has_tail = typeof lastBlock?.text === 'string' && lastBlock.text.includes(openTag);
   const cache_control_before_tail = has_tail && Boolean(prevBlock && typeof prevBlock.cache_control === 'object' && prevBlock.cache_control !== null) && !('cache_control' in (lastBlock ?? {}));
   return { has_tail, cache_control_before_tail, tail_count_in_messages: tailCount };
 }
 
-export interface HarborBrainHandle { brain: AgentBrain; arm: ToolsArm; dir: string; socketPath: string; cleanup: () => Promise<void> }
+export interface HarborBrainHandle { brain: AgentBrain; arm: ToolsArm; dir: string; buildDir: string; socketPath: string; cleanup: () => Promise<void> }
 
 export async function buildHarborBrain(corpus: GeneratedCorpus, buildDir: string): Promise<HarborBrainHandle> {
+  const mods = await loadGbrainContextModules(buildDir);
   const dir = mkdtempSync('/tmp/inv-');
   const brain = new AgentBrain(buildDir, dir);
-  const socketPath = resolveSocketPath(join(brain.run.env.GBRAIN_HOME!, '.gbrain', 'data'));
+  const socketPath = mods.resolveSocketPath(join(brain.run.env.GBRAIN_HOME!, '.gbrain', 'data'));
   if (Buffer.byteLength(socketPath, 'utf8') > UNIX_SOCK_CAP) {
     rmSync(dir, { recursive: true, force: true });
     throw new Error(`AF_UNIX socket path too long (${Buffer.byteLength(socketPath)} > ${UNIX_SOCK_CAP}): ${socketPath}`);
@@ -117,9 +177,9 @@ export async function buildHarborBrain(corpus: GeneratedCorpus, buildDir: string
     if (ex.code !== 0) throw new Error(`gbrain extract failed (exit ${ex.code}): ${ex.stderr || ex.stdout}`);
     await brain.start();
     const arm = new ToolsArm('gbrain', brain, '', 'Harbor Operations', HARNESS_LOADING_TOOLS);
-    for (let i = 0; i < 20 && !(await socketHasLiveListener(socketPath)); i++) await Bun.sleep(50);
-    await arm.call('list_pages', { type: 'registry' });
-    return { brain, arm, dir, socketPath, cleanup: async () => { await brain.stop(); rmSync(dir, { recursive: true, force: true }); } };
+    for (let i = 0; i < 20 && !(await mods.socketHasLiveListener(socketPath)); i++) await Bun.sleep(50);
+    await callMcpOk(arm, 'list_pages', { type: 'registry' });
+    return { brain, arm, dir, buildDir, socketPath, cleanup: async () => { await brain.stop(); rmSync(dir, { recursive: true, force: true }); } };
   } catch (err) {
     await brain.stop().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -135,17 +195,17 @@ export interface ReachabilityReport {
 export async function verifyReachability(arm: ToolsArm, corpus: GeneratedCorpus): Promise<ReachabilityReport> {
   const missing_tools = arm.missingTools();
   if (missing_tools.length > 0) throw new InventoryHarnessError('retrieval_not_harness', `Missing MCP tools: ${missing_tools.join(', ')}`);
-  const listedRegs = extractRefSlugs(await arm.call('list_pages', { type: 'registry' }));
+  const listedRegs = extractRefSlugs(await callMcpOk(arm, 'list_pages', { type: 'registry' }));
   for (const t of corpus.turns) {
     if (!listedRegs.includes(t.registry_slug)) throw new InventoryHarnessError('retrieval_not_harness', `Canonical registry ${t.registry_slug} absent from list_pages(type="registry")`);
   }
   if (listedRegs.length !== EXPECTED_REGISTRY_COUNT) throw new InventoryHarnessError('retrieval_not_harness', `Expected ${EXPECTED_REGISTRY_COUNT} registries, got ${listedRegs.length}`);
-  const defaultList = await arm.call('list_pages', {});
+  const defaultList = await callMcpOk(arm, 'list_pages', {});
   const default_list_omits_targets = corpus.turns.every(t => !defaultList.includes(t.registry_slug));
   if (!default_list_omits_targets) throw new InventoryHarnessError('retrieval_not_harness', 'Default list_pages() did not truncate target registries');
   const target_get_page_gold_complete: Record<string, boolean> = {};
   for (const t of corpus.turns) {
-    const scored = scoreTurnAnswer(t, corpus.gold, parseRegistryToSubmission(t, await arm.call('get_page', { slug: t.registry_slug })));
+    const scored = scoreTurnAnswer(t, corpus.gold, parseRegistryToSubmission(t, await callMcpOk(arm, 'get_page', { slug: t.registry_slug })));
     target_get_page_gold_complete[t.registry_slug] = scored.exact_match;
     if (!scored.exact_match) {
       throw new InventoryHarnessError('retrieval_not_harness', `get_page(${t.registry_slug}) missed gold items: missing=${scored.missing_ids.length}, extra=${scored.extra_ids.length}, wrong=${scored.wrong_pairings.length}`);
@@ -163,7 +223,7 @@ export async function verifySearchCeiling(arm: ToolsArm, corpus: GeneratedCorpus
   for (const t of corpus.turns) {
     for (const query of [...t.short_queries, t.prompt]) {
       for (const tool of ['search', 'query'] as const) {
-        const out = await arm.call(tool, { query });
+        const out = await callMcpOk(arm, tool, { query });
         const [hits, total] = t.index === 1
           ? [corpus.gold.turn1.active_ids.filter(id => out.includes(id)).length, corpus.gold.turn1.active_count]
           : t.index === 2
@@ -221,15 +281,17 @@ export interface SessionRunResult {
 }
 
 export async function runInventorySession(opts: RunSessionOptions): Promise<SessionRunResult> {
+  const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const sessionId = opts.sessionId ?? `${opts.armId}-r${opts.repeat}`;
-  const baseSystem = `${FROZEN_BASE_SYSTEM}\n\n${opts.handle.arm.systemHint()}`;
+  // Per-session scope tag keeps within-session [tools, system] byte-identical while isolating Anthropic global prompt caches across arms and repeats.
+  const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession scope: ${sessionId}\n\n${opts.handle.arm.systemHint()}`;
   const prevHome = process.env.GBRAIN_HOME;
   const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
   process.env.GBRAIN_HOME = opts.handle.brain.run.env.GBRAIN_HOME;
   process.env.GBRAIN_BACKUP_CHECK = 'off';
 
-  const tailCoordinator = opts.armId === 'arm1_proactive_tail' ? new TurnTailCoordinator({ initialMode: 'model_request' }) : undefined;
-  const contextEngine = opts.armId === 'arm0_cold_start' ? null : createGBrainContextEngine({
+  const tailCoordinator = opts.armId === 'arm1_proactive_tail' ? new mods.TurnTailCoordinator({ initialMode: 'model_request' }) : undefined;
+  const contextEngine = opts.armId === 'arm0_cold_start' ? null : mods.createGBrainContextEngine({
     workspaceDir: opts.handle.dir,
     promptCacheMode: opts.armId === 'arm1_proactive_tail' ? 'tail_ephemeral' : 'legacy',
     ...(tailCoordinator ? { tailCoordinator } : {}),
@@ -264,7 +326,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             const emitted = extractRefSlugs(dynamicTail);
             if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
             if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
-            const injected = dynamicTail ? injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: wirePayload, dynamicTail }) : { applied: false, format: 'unknown', payload: wirePayload, reason: undefined as string | undefined };
+            const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: wirePayload, dynamicTail }) : { applied: false, format: 'unknown', payload: wirePayload, reason: undefined as string | undefined };
             if (dynamicTail && !injected.applied) {
               throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) failed to inject dynamic tail into ${ctx.provider} wire payload: ${injected.reason ?? 'unknown'}`);
             }
@@ -275,7 +337,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             else if (prefix_sha256 !== arm1PinnedPrefixSha) {
               throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) mutated [tools, system] prefix SHA-256 before step ${stepIndex + 1}`);
             }
-            if (ctx.provider === 'anthropic') arm1_cache_control_checks.push({ turn_index: turn.index, step: ctx.step, ...checkAnthropicCacheBeforeTail(outPayload) });
+            if (ctx.provider === 'anthropic') arm1_cache_control_checks.push({ turn_index: turn.index, step: ctx.step, ...checkAnthropicCacheBeforeTail(outPayload, mods.TURN_TAIL_OPEN_TAG) });
             return { payload: outPayload, meta: { pointer_slugs: emitted, tail_applied: injected.applied, tail_format: injected.format, dynamic_tail_chars: dynamicTail.length } };
           }
           const addition = assembled.systemPromptAddition ?? '';
@@ -291,6 +353,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       proactive_turn_pointers.push({ turn_index: turn.index, expected: turn.registry_slug, emitted, precision: emitted.length > 0 ? tp / emitted.length : 0, recall: tp });
       turns.push({
         turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, stop: agentRun.stop,
+        ...(agentRun.error ? { error: agentRun.error } : {}),
         answer: scoreTurnAnswer(turn, opts.corpus.gold, agentRun.final as Record<string, unknown> | null),
         trace: scoreToolTrace(turn, agentRun.tools, pointerDelivered),
         usage: { uncached_input: agentRun.usage.input, cache_read: agentRun.usage.cache_read, cache_write: agentRun.usage.cache_write, output: agentRun.usage.output, total_input: agentRun.usage.input + agentRun.usage.cache_read + agentRun.usage.cache_write },
@@ -322,8 +385,9 @@ export interface KeylessBaselineReport {
 export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: string, existingHandle?: HarborBrainHandle): Promise<KeylessBaselineReport> {
   const savedFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => { throw new Error(`inventory-proactive keyless guard blocked network fetch: ${String(input)}`); }) as unknown as typeof fetch;
-  const handle = existingHandle ?? await buildHarborBrain(corpus, buildDir);
+  let handle: HarborBrainHandle | null = existingHandle ?? null;
   try {
+    handle ??= await buildHarborBrain(corpus, buildDir);
     const reachability = await verifyReachability(handle.arm, corpus);
     const search_ceiling = await verifySearchCeiling(handle.arm, corpus);
     const armResults = {} as Record<ArmId, SessionRunResult>;
@@ -353,7 +417,7 @@ export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: stri
       arm_sessions: { arm0_cold_start: armResults.arm0_cold_start.summary, arm1_proactive_tail: armResults.arm1_proactive_tail.summary, arm2_proactive_prefix_mutating: armResults.arm2_proactive_prefix_mutating.summary },
     };
   } finally {
-    if (!existingHandle) await handle.cleanup();
+    if (handle && !existingHandle) await handle.cleanup();
     globalThis.fetch = savedFetch;
   }
 }
@@ -371,27 +435,28 @@ async function expectFaultCode(code: InventoryFaultCode, fn: () => Promise<unkno
 export async function runPlantedBugSelftest(corpus: GeneratedCorpus, buildDir: string, disposableHandle?: HarborBrainHandle): Promise<PlantedBugSelftestReport> {
   const savedFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => { throw new Error(`inventory-proactive selftest blocked network fetch: ${String(input)}`); }) as unknown as typeof fetch;
-  const handle = disposableHandle ?? await buildHarborBrain(corpus, buildDir);
+  let handle: HarborBrainHandle | null = disposableHandle ?? null;
   try {
+    const h = (handle ??= await buildHarborBrain(corpus, buildDir));
     // 1. Arm-1 system mutation -> tail_prefix_mutation_leak (read-only)
     const arm1_mutation_aborted = await expectFaultCode('tail_prefix_mutation_leak', () => runInventorySession({
-      handle, corpus, armId: 'arm1_proactive_tail', model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+      handle: h, corpus, armId: 'arm1_proactive_tail', model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
       repeat: 1, scriptedByTurn: scriptedOracle, plantArm1SystemMutation: true,
     }));
 
     // 2. Tiny single-chunk registry -> search_ceiling_breach (live MCP put_page on disposable brain)
     const tinyCorpus = withTinySingleChunkRegistry(corpus);
     const tinyPage = tinyCorpus.pages.find(p => p.slug === 'reference/network-roster')!;
-    await handle.brain.client!.call('put_page', {
+    await h.brain.client!.call('put_page', {
       slug: 'reference/network-roster', content: tinyPage.content, allow_shrink: true, force: true, request_id: 'selftest-tiny-registry',
     });
-    const tiny_registry_ceiling_aborted = await expectFaultCode('search_ceiling_breach', () => verifySearchCeiling(handle.arm, tinyCorpus));
+    const tiny_registry_ceiling_aborted = await expectFaultCode('search_ceiling_breach', () => verifySearchCeiling(h.arm, tinyCorpus));
 
     // 3. Missing registry -> retrieval_not_harness (live MCP delete_page on disposable brain)
-    await handle.brain.client!.call('delete_page', {
+    await h.brain.client!.call('delete_page', {
       slug: 'reference/network-roster', force: true, request_id: 'selftest-delete-registry',
     });
-    const missing_registry_aborted = await expectFaultCode('retrieval_not_harness', () => verifyReachability(handle.arm, corpus));
+    const missing_registry_aborted = await expectFaultCode('retrieval_not_harness', () => verifyReachability(h.arm, corpus));
 
     // 4. Missing/extra ID -> exact_match false with exact diff
     const dropped = corpus.gold.turn1.active_ids[0]!;
@@ -402,7 +467,7 @@ export async function runPlantedBugSelftest(corpus: GeneratedCorpus, buildDir: s
     if (!passed) throw new Error(`Planted-bug selftest failed: ${JSON.stringify({ missing_registry_aborted, tiny_registry_ceiling_aborted, arm1_mutation_aborted, scorer_exact_diff_caught })}`);
     return { passed, missing_registry_aborted, tiny_registry_ceiling_aborted, arm1_mutation_aborted, scorer_exact_diff_caught };
   } finally {
-    if (!disposableHandle) await handle.cleanup();
+    if (handle && !disposableHandle) await handle.cleanup();
     globalThis.fetch = savedFetch;
   }
 }
@@ -462,10 +527,17 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
 export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string }) {
   if (existsSync(opts.outputDir) && readdirSync(opts.outputDir).length > 0) throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${opts.outputDir}`);
+  if (opts.argv.some(a => a === '--budget-usd' || a.startsWith('--budget-usd='))) {
+    throw new Error('Refusing --budget-usd alongside --budget-run-id: open a ledger run with budget-ledger.ts open and join it with --paid --budget-run-id <id>.');
+  }
   const model = opts.model ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT;
   const susp = suspendedModelProblem(model);
   if (susp) throw new Error(susp);
   requirePaidArm(opts.argv, { arm: INVENTORY_PROACTIVE_CATEGORY_STAGE0, estimateUsd: null });
+  claimFreshOutputDir(opts.outputDir);
+  const receiptPath = join(opts.outputDir, 'receipt.json');
+  if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
+
   const seed = opts.seed ?? DEFAULT_CORPUS_SEED;
   const repeats = opts.repeats ?? INVENTORY_PROACTIVE_DEFAULT_REPEATS;
   const corpus = generateHarborCorpus(seed);
@@ -476,18 +548,19 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
     try { await runKeylessBaseline(corpus, gut.root, h); await runPlantedBugSelftest(corpus, gut.root, h); } finally { await h.cleanup(); }
   });
 
-  const keys = requiredPreflightKeysFor(model);
-  const preflight = await runProviderKeyPreflight({ requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0 });
-  if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
-
   const startedAt = new Date().toISOString();
   const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_STAGE0, { ...budgetOptionsFrom(opts.argv), estimateUsd: null });
   const sessionsByArm: Record<ArmId, SessionScoreSummary[]> = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
   const seenKeys = new Set<string>();
   let duplicateKeys = 0;
   let complete = false;
-  const handle = await buildHarborBrain(corpus, gut.root);
+  let handle: HarborBrainHandle | null = null;
   try {
+    const keys = requiredPreflightKeysFor(model);
+    const preflight = await runProviderKeyPreflight({ requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0 });
+    if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
+
+    handle = await buildHarborBrain(corpus, gut.root);
     for (let r = 1; r <= repeats; r++) {
       for (const armId of INVENTORY_ARMS) {
         const sessionId = `${armId}-r${r}`;
@@ -498,7 +571,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
     }
     complete = true;
   } finally {
-    await handle.cleanup();
+    if (handle) await handle.cleanup();
     budgetRun.close({ finish: complete && budgetRun.participant === null });
     guard.uninstall();
   }
@@ -508,20 +581,31 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
     arm1_proactive_tail: summarizeArm('arm1_proactive_tail', sessionsByArm.arm1_proactive_tail),
     arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', sessionsByArm.arm2_proactive_prefix_mutating),
   };
+  const allTurns = Object.values(sessionsByArm).flatMap(ss => ss.flatMap(s => s.turns.map(t => ({ session: s.session_id, turn: t }))));
+  const infraErrors = allTurns
+    .filter(({ turn }) => INFRA_STOPS.has(turn.stop))
+    .map(({ session, turn }) => ({
+      probe_id: `${session}/turn-${turn.turn_index}`,
+      origin: 'dependency' as const,
+      message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
+    }));
   const verdict = evaluateStage0Gates(arms, duplicateKeys);
   const allUsage = sumUsage(Object.values(arms).map(a => a.usage));
   const totalUsd = Object.values(arms).reduce((s, a) => s + a.total_usd, 0);
   const totalTurns = repeats * INVENTORY_ARMS.length * 3;
-  mkdirSync(opts.outputDir, { recursive: true });
-  const receiptPath = join(opts.outputDir, 'receipt.json');
+  const scoredTurns = allTurns.length - infraErrors.length;
+  const exactTotal = Object.values(arms).reduce((s, a) => s + a.exact_complete_turns, 0);
+  const hasInfraErrors = infraErrors.length > 0;
+  if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, {
     schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_STAGE0,
-    run_status: 'completed', verdict: verdict.passed ? 'pass' : 'fail', n_total: totalTurns, n_scored: totalTurns, completion_rate: 1, errors: [], publishable: false,
+    run_status: hasInfraErrors ? 'error' : 'completed', verdict: hasInfraErrors ? 'partial' : (verdict.passed ? 'pass' : 'fail'),
+    n_total: totalTurns, n_scored: scoredTurns, completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0, errors: infraErrors, publishable: false,
     gbrain_version: gbrainVersion(), gbrain_pin: gbrainPin(),
     resolved_config: { uncounted_stage0_smoke: true, model, repeats, seed, arms: INVENTORY_ARMS },
     hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
-    accounting: { planned: totalTurns, attempted: totalTurns, scored: totalTurns, errors: 0, misses: totalTurns - Object.values(arms).reduce((s, a) => s + a.exact_complete_turns, 0), source: 'runner' },
+    accounting: { planned: totalTurns, attempted: allTurns.length, scored: scoredTurns, errors: infraErrors.length, misses: Math.max(0, scoredTurns - exactTotal), source: 'runner' },
     cost: { usd: totalUsd, input_tokens: allUsage.total_input, output_tokens: allUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
     delivered_tokens: { tokens: allUsage.total_input + allUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
     data: { schema: INVENTORY_PROACTIVE_SCHEMA, uncounted_stage0_smoke: true, arms, verdict, sessions: sessionsByArm },
