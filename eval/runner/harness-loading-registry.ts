@@ -1083,14 +1083,42 @@ export function renderStage0Summary(opts: {
   publicReceiptSha256: string;
 }): string {
   const { verdict, baseline, selftest, traces, fixture } = opts;
-  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
-  const rec = verdict.by_probe.recency_lookup;
-  const deep = verdict.by_probe.provenance_deep_dive;
+
+  const qualitativeReasons: string[] = [];
+  if (!baseline.passed) {
+    qualitativeReasons.push(`Deterministic zero-model lookup failed (${baseline.miss_cause}).`);
+  }
+  if (!selftest.passed) {
+    qualitativeReasons.push('Keyless scripted trace-scorer self-test failed.');
+  }
+  if (verdict.live_trials_completed !== verdict.live_trials_planned) {
+    qualitativeReasons.push('Not all planned Stage-0 trials completed.');
+  }
+  if (verdict.snippet_delivery_contradictions > 0) {
+    qualitativeReasons.push(
+      'Inline search snippets returned the full short source page without a get_page call, so the get_page-only trace scorer could not distinguish a successful snippet shortcut from a wasted semantic-search wander.',
+    );
+  }
+  if (!verdict.activation_passed) {
+    qualitativeReasons.push(
+      'Direct get_page registry activation stayed below the Stage-0 activation floor.',
+    );
+  }
+  if (qualitativeReasons.length === 0 && verdict.verdict === 'NO-GO') {
+    qualitativeReasons.push('Stage-0 smoke gates failed.');
+  }
+
+  const recTraces = traces.filter(t => t.probe_id === 'recency_lookup');
+  const deepTraces = traces.filter(t => t.probe_id === 'provenance_deep_dive');
+  const recOpened = recTraces.some(t => t.opened_registry);
+  const recOneHop = recTraces.some(t => t.one_hop_registry_read);
+  const deepOpened = deepTraces.some(t => t.opened_registry);
+  const deepOpenedSource = deepTraces.some(t => t.opened_source);
 
   const lines: string[] = [
-    '# Harness-Loading Canonical Registry — Uncounted Stage-0 Smoke',
+    '# Harness-Loading Canonical Registry: Uncounted Stage-0 Smoke',
     '',
-    '> **Uncounted Stage-0 smoke.** This run tests whether a deterministic tool-trace metric distinguishes a canonical registry read from a semantic-search wander and scores provenance depth (shallow, medium, deep). It publishes no counted benchmark number.',
+    '> **Uncounted Stage-0 quick look.** This smoke tests whether a deterministic tool-trace metric distinguishes a canonical registry read from a semantic-search wander and scores provenance depth (shallow, medium, deep). As a quick look, this summary publishes no benchmark numbers or trial rates; the uncounted machine-readable trace archive lives in [receipt-public.json](./receipt-public.json).',
     '',
     '## Takeaways',
     '',
@@ -1099,14 +1127,18 @@ export function renderStage0Summary(opts: {
           `- **Verdict: GO.** The zero-model baseline (\`find_pages\` and direct \`get_page\`) returned \`${fixture.manifest.canonical_registry_slug}\` and its linked source page, and both the keyless self-test and live Stage-0 traces cleanly distinguished registry reads from semantic-search wanders.`,
         ]
       : [
-          `- **Verdict: NO-GO.** Zero-model baseline: ${baseline.passed ? 'PASS (miss is not retrieval)' : `FAIL (${baseline.miss_cause})`}; keyless trace-scorer self-test: ${selftest.passed ? 'PASS' : 'FAIL'}. Reasons: ${verdict.reasons.join(' ')}`,
+          `- **Verdict: NO-GO.** Zero-model baseline: ${baseline.passed ? 'PASS (miss is not retrieval)' : `FAIL (${baseline.miss_cause})`}; keyless trace-scorer self-test: ${selftest.passed ? 'PASS' : 'FAIL'}. ${qualitativeReasons.join(' ')}`,
         ]),
-    `- **Live activation and search behavior (${HARNESS_LOADING_DEFAULT_SUBJECT}, uncounted smoke):** Pooled \`get_page\` registry activation was ${pct(verdict.registry_activation_rate)} (${traces.filter(t => t.opened_registry).length}/${traces.length} trials: ${pct(rec.registry_activation_rate)} on \`recency_lookup\`, ${pct(deep.registry_activation_rate)} on \`provenance_deep_dive\`), one-hop direct reads were ${pct(verdict.one_hop_registry_rate)}, and inline search-snippet contradictions occurred on ${verdict.snippet_delivery_contradictions}/${traces.length} trials.`,
-    `- **Ceiling check:** ${verdict.ceiling_assessment.note}`,
+    ...(traces.length > 0
+      ? [
+          `- **Observed mechanism (${HARNESS_LOADING_DEFAULT_SUBJECT}, uncounted quick look):** ${verdict.snippet_delivery_contradictions > 0 ? 'On provenance deep-dive trials, `search` returned the whole short source page inside its snippet, so the agent quoted the verbatim original text without calling `get_page` and the `get_page`-only scorer labeled those traces as semantic-search wanders with no provenance. On recency trials, the agent reached `reports/registry` only after catalog listing or search rather than on hop 1.' : 'Live tool traces ran against the synthetic fixture and are recorded in the uncounted evidence archive.'}`,
+          `- **Ceiling assessment (qualitative):** ${verdict.snippet_delivery_contradictions > 0 ? 'Direct one-hop registry loading did not hit ceiling, but the fixture hit a search-snippet shortcut ceiling because short synthetic pages returned whole inside search excerpts.' : verdict.ceiling_assessment.case_too_easy ? 'The synthetic fixture hit ceiling and should be enlarged before any counted run.' : 'Direct registry loading did not hit ceiling on this synthetic fixture.'}`,
+        ]
+      : []),
     '',
     verdict.verdict === 'GO'
-      ? `Settled call: GO on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus above 50 pages before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`
-      : 'Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or cross-model runs until a follow-up Stage-0b fixes the inline search-snippet blind spot, removes the lexical topic hint from Probe B, switches report slugs to opaque IDs in a >50-page corpus, and places verbatim source quotes past search snippet windows.',
+      ? `Settled call: GO on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`
+      : 'Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or cross-model runs until a follow-up Stage-0b fixes the inline search-snippet blind spot, removes the lexical topic hint from Probe B, switches report slugs to opaque IDs in a larger corpus, and places verbatim source quotes past search snippet windows.',
     '',
     '## Configuration',
     '',
@@ -1115,28 +1147,22 @@ export function renderStage0Summary(opts: {
     `- **gbrain build:** \`${opts.gbrainVersion}\` (\`${opts.gbrainPinSpec}\`)`,
     `- **Subject:** \`${HARNESS_LOADING_DEFAULT_SUBJECT}\` (effort \`${STAGE0_EFFORT}\`, max turns ${STAGE0_MAX_TURNS}, no LLM judge)`,
     `- **Preregistration:** [docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md](../2026-12-08-harness-loading-registry-stage0-preregistration.md) (attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`)`,
-    `- **Public receipt SHA-256:** \`${opts.publicReceiptSha256}\``,
+    `- **Uncounted evidence archive:** [receipt-public.json](./receipt-public.json) (SHA-256 \`${opts.publicReceiptSha256}\`, labeled uncounted)`,
     '',
     '## Zero-Model Baseline & Keyless Self-Test',
     '',
     `- Zero-model deterministic lookup: **${baseline.passed ? 'PASS' : 'FAIL'}** (\`find_pages\`: ${baseline.checks.find_pages_returned_registry}, \`get_page\` registry: ${baseline.checks.get_page_returned_registry}, pointer to source: ${baseline.checks.registry_points_to_source}, \`get_page\` source: ${baseline.checks.get_page_returned_source}, \`list_pages\`: ${baseline.checks.list_pages_returned_registry})`,
-    `- Keyless trace-scorer self-test: **${selftest.passed ? 'PASS' : 'FAIL'}** (${selftest.cases.filter(c => c.passed).length}/${selftest.cases.length} scripted traces + retrieval-miss fail-closed gate: ${selftest.retrieval_miss_gate_passed})`,
-    '',
-    '## Live Stage-0 Trace Summary (Uncounted)',
-    '',
-    '| Probe | Trials | Opened Registry | 1-Hop Direct | Zero-Search Registry | Search Then Registry | Semantic Search Wander | Deep Provenance | Followed Pointer | Mean Hops |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
-    `| \`recency_lookup\` | ${rec.n} | ${pct(rec.registry_activation_rate)} | ${pct(rec.one_hop_registry_rate)} | ${pct(rec.zero_search_registry_rate)} | ${pct(rec.search_before_registry_rate)} | ${pct(rec.semantic_search_wander_rate)} | ${pct(rec.deep_provenance_rate)} | ${pct(rec.followed_registry_pointer_rate)} | ${rec.mean_total_hops} |`,
-    `| \`provenance_deep_dive\` | ${deep.n} | ${pct(deep.registry_activation_rate)} | ${pct(deep.one_hop_registry_rate)} | ${pct(deep.zero_search_registry_rate)} | ${pct(deep.search_before_registry_rate)} | ${pct(deep.semantic_search_wander_rate)} | ${pct(deep.deep_provenance_rate)} | ${pct(deep.followed_registry_pointer_rate)} | ${deep.mean_total_hops} |`,
-    '',
-    '## Per-Trial Traces',
-    '',
-    '| Probe | Repeat | Strategy | Registry Hop | Search Hops Before | Provenance Depth | Followed Pointer | Identifies Recent | Cited Source Original | Tool Sequence |',
-    '|---|---:|---|---:|---:|---|---|---|---|---|',
-    ...traces.map(t => {
-      const seq = t.tool_calls.map(c => c.target_slug ? `${c.tool}(${c.target_slug})` : c.tool).join(' -> ');
-      return `| \`${t.probe_id}\` | ${t.repeat} | \`${t.registry_strategy}\` | ${t.registry_read_hop ?? 'none'} | ${t.search_hops_before_registry} | \`${t.provenance_depth}\` | ${t.followed_registry_pointer} | ${t.answer_identifies_recent} | ${t.cited_source_original} | \`${seq}\` |`;
-    }),
+    `- Keyless trace-scorer self-test: **${selftest.passed ? 'PASS' : 'FAIL'}** (scripted strategy/provenance checks + retrieval-miss fail-closed gate: ${selftest.retrieval_miss_gate_passed})`,
+    ...(traces.length > 0
+      ? [
+          '',
+          '## Observed Live Behavior (Uncounted Quick Look)',
+          '',
+          `- **\`recency_lookup\` (Probe A):** ${recOpened ? (recOneHop ? 'The agent opened `reports/registry` directly on hop 1 in at least one trace.' : 'The agent sometimes opened `reports/registry` after catalog listing (`find_pages` / `list_pages`) and followed its pointer to the latest source report, never on hop 1, and wandered via search on another trace.') : 'The agent did not open `reports/registry` via `get_page`.'}`,
+          `- **\`provenance_deep_dive\` (Probe B):** ${!deepOpened && !deepOpenedSource && verdict.snippet_delivery_contradictions > 0 ? 'The agent never called `get_page` on either `reports/registry` or the source report. Because `search` returned the short source report whole inside its excerpt, the agent quoted the verbatim original log straight from the search snippet while the `get_page`-only trace scorer classified those traces as `semantic_search_wander` with `provenance_depth: "none"`.' : 'Live trace classifications are preserved in the uncounted evidence archive.'}`,
+          '- **Evidence archive:** Per-trial tool sequences and uncounted diagnostics are archived in [receipt-public.json](./receipt-public.json) (`publishable: false`, `uncounted_stage0_smoke: true`).',
+        ]
+      : []),
     ...(verdict.verdict === 'NO-GO'
       ? [
           '',
@@ -1150,9 +1176,9 @@ export function renderStage0Summary(opts: {
             : []),
           ...(verdict.snippet_delivery_contradictions > 0
             ? [
-                `- **Inline search-snippet blind spot:** On ${verdict.snippet_delivery_contradictions}/${traces.length} live trials, the subject called \`search\` without \`get_page\` and its final answer matched >=2 source-only markers (\`cited_source_original: true\`), while the \`get_page\`-only trace scorer labeled those trials \`semantic_search_wander\` with \`provenance_depth: "none"\`.`,
-                `- **Fixture shortcut & Probe B design (${pct(deep.registry_activation_rate)} registry activation on \`provenance_deep_dive\`):** Naming the latency-spike topic in Probe B gave \`search\` a direct lexical query, and dated slugs in the ${fixture.manifest.page_count}-page catalog let \`list_pages\` expose recency by filename.`,
-                '- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a >50-page corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) record whether source-only markers appeared in returned search snippets so inline snippet delivery is separated from blind semantic-search wanders.',
+                '- **Inline search-snippet blind spot:** On provenance deep-dive trials, the subject called `search` without `get_page` and answered with source-only verbatim wording delivered whole inside search excerpts, while the `get_page`-only trace scorer labeled those traces `semantic_search_wander` with `provenance_depth: "none"`. The scorer could not tell a successful snippet shortcut from a wasted wander.',
+                '- **Fixture shortcut and Probe B design:** Naming the latency-spike topic in Probe B gave `search` a direct lexical query, and dated slugs in the small synthetic catalog let `list_pages` expose recency by filename.',
+                '- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a larger corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) record whether source-only markers appeared in returned search snippets so inline snippet delivery is separated from blind semantic-search wanders.',
               ]
             : []),
           ...((!verdict.activation_passed || verdict.snippet_delivery_contradictions > 0) && traces.length > 0
@@ -1160,11 +1186,11 @@ export function renderStage0Summary(opts: {
                 '',
                 '## Retrospective Gate Clarification',
                 '',
-                `The 6 live Stage-0 trials ran on attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`. The initial code gate in that commit checked only baseline pass, self-test pass, and trial submission, which initially printed GO. After inspecting the live traces (pooled \`get_page\` activation ${pct(verdict.registry_activation_rate)} and ${verdict.snippet_delivery_contradictions}/${traces.length} snippet-delivery contradictions), we added the explicit >=50% activation and zero-contradiction gates to enforce the preregistration's qualitative requirement (distinguishing registry reads from semantic-search wanders) and rescored the untouched live raw receipt at zero extra API calls to conservative **NO-GO**.`,
+                `The live Stage-0 quick look ran on attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`. The initial code gate in that commit checked only baseline pass, self-test pass, and trial submission, which initially printed GO. After inspecting the live traces, which showed low direct \`get_page\` registry activation and inline search-snippet contradictions, we added explicit activation and zero-contradiction gates to enforce the preregistration's qualitative requirement (distinguishing registry reads from semantic-search wanders) and rescored the untouched live raw receipt at zero extra API calls to conservative **NO-GO**.`,
               ]
             : []),
           ...(!verdict.activation_passed && verdict.snippet_delivery_contradictions === 0 && traces.length > 0
-            ? [`- **Low registry activation:** Pooled \`get_page\` registry activation was ${pct(verdict.registry_activation_rate)} (${traces.filter(t => t.opened_registry).length}/${traces.length}), below the 50.0% Stage-0 threshold.`]
+            ? ['- **Low registry activation:** Direct `get_page` registry activation stayed below the Stage-0 activation threshold.']
             : []),
         ]
       : []),
@@ -1178,6 +1204,12 @@ export function renderStage0Summary(opts: {
   const out = lines.join('\n');
   if (/\$\s?\d/.test(out)) {
     throw new Error('public summary must not contain dollar figures');
+  }
+  if (out.includes('\u2014')) {
+    throw new Error('public summary must not contain em dashes');
+  }
+  if (/\b\d+(?:\.\d+)?%/.test(out)) {
+    throw new Error('quick-look public summary must not publish percentage rates');
   }
   return out;
 }

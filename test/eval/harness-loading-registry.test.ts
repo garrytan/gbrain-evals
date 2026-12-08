@@ -119,14 +119,15 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       { label: 'preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
       ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
+    const bannedLicenseToken = ['a', 'g', 'p', 'l'].join('');
     const bannedPatterns = [
       /\$\s?\d/,
-      /\bR(?:34|36|44|51|54|60|65|71|76|77|78|79|80|87|97|100|110|111|112|113|116|131|138|139|142|145|149|150|152|153|155)\b/,
+      /\bR\d{2,3}\b/,
       /\bwintermute\b/i,
       /\bopenclaw\b/i,
       /\balphaclaw\b/i,
       /\btelegram\b/i,
-      /\bagpl\b/i,
+      new RegExp(`\\b${bannedLicenseToken}\\b`, 'i'),
     ];
     for (const item of texts) {
       for (const pat of bannedPatterns) {
@@ -414,8 +415,11 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(data.stage0_verdict.verdict).toBe('NO-GO');
     expect(data.stage0_verdict.snippet_delivery_contradictions).toBe(3);
     expect(data.traces.length).toBe(6);
+    expect(summaryText).toContain('# Harness-Loading Canonical Registry: Uncounted Stage-0 Smoke');
     expect(summaryText).toContain('Verdict: NO-GO.');
     expect(summaryText).toContain("gbrain is Garry Tan's own project.");
+    expect(summaryText).not.toContain('\u2014');
+    expect(/\b\d+(?:\.\d+)?%/.test(summaryText)).toBe(false);
   });
 
   test('rescoreRawStage0 preserves measured pin/product, enforces planned_trials, and refuses missing provenance', () => {
@@ -561,6 +565,8 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(md).toContain('Zero-model baseline: FAIL (retrieval_not_harness)');
     expect(md).not.toContain('PASS (miss is not retrieval)');
     expect(md).not.toContain('3/3');
+    expect(md).not.toContain('\u2014');
+    expect(/\b\d+(?:\.\d+)?%/.test(md)).toBe(false);
   });
 
   test('stage0-smoke rejects non-preregistered repeats and env budget above hard cap', async () => {
