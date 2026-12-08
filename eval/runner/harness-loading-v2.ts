@@ -8,7 +8,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { budgetOptionsFrom, closeRun, DEFAULT_LEDGER_PATH, ledgerStatus, readLedger, type RunSummary } from './budget-ledger.ts';
@@ -1982,6 +1982,8 @@ export async function runKeylessModeV2(opts: {
 
 export interface Stage0bRawTrialEntry {
   key: string;
+  dispatch_id?: string;
+  budget_run_id?: string;
   trace_schema?: typeof HARNESS_LOADING_TRACE_SCHEMA_V2;
   fixture_protocol_sha256?: string;
   subject?: string;
@@ -2060,6 +2062,63 @@ function fsyncDir(dir: string): void {
 }
 
 const STAGE0B_PRIVATE_FILE_MODE = 0o600;
+const O_NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
+
+/**
+ * Reject a symlink at filePath (exists and isSymbolicLink). Missing paths pass.
+ */
+export function assertPathNotSymlink(filePath: string): void {
+  try {
+    if (lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`refusing to follow symlinked Stage-0b artifact path: ${filePath}`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function readFileNoFollow(filePath: string): string {
+  assertPathNotSymlink(filePath);
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new Error(`refusing to follow symlinked Stage-0b artifact path: ${filePath}`);
+    }
+    throw err;
+  }
+  try {
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Compute an external, owner-scoped lockfile path keyed by the canonical target
+ * directory path so transient Stage-0b locks are never created inside git working
+ * trees (such as the default docs/benchmarks/... output directory).
+ */
+export function stage0bLockPathForDir(
+  targetDir: string,
+  lockRoot = join(tmpdir(), `gbrain-evals-stage0b-locks-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`),
+): string {
+  mkdirSync(lockRoot, { recursive: true, mode: 0o700 });
+  const rootStat = lstatSync(lockRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Stage-0b lock directory ${lockRoot} must be a real directory, not a symlink`);
+  }
+  if (typeof process.getuid === 'function' && rootStat.uid !== process.getuid()) {
+    throw new Error(`Stage-0b lock directory ${lockRoot} is not owned by the current user`);
+  }
+  const canonical = canonicalizePath(targetDir);
+  const digest = sha256HexV2(canonical);
+  return join(lockRoot, `${digest}.lock`);
+}
 
 function writeFileExclusive(targetPath: string, content: string, mode?: number): void {
   const fd = mode !== undefined ? openSync(targetPath, 'wx', mode) : openSync(targetPath, 'wx');
@@ -2075,6 +2134,7 @@ function writeFileExclusive(targetPath: string, content: string, mode?: number):
 }
 
 function writeFileAtomic(targetPath: string, content: string, mode?: number): void {
+  assertPathNotSymlink(targetPath);
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = `${targetPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
@@ -2088,7 +2148,13 @@ function writeFileAtomic(targetPath: string, content: string, mode?: number): vo
   } finally {
     closeSync(fd);
   }
-  renameSync(tmpPath, targetPath);
+  try {
+    assertPathNotSymlink(targetPath);
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
   fsyncDir(dir);
 }
 
@@ -2422,6 +2488,7 @@ export function acquireStage0bLock(
 
 export interface Stage0bInflightTrialRecord {
   key: string;
+  dispatch_id: string;
   probe_id: FixtureProbe['probe_id'];
   repeat: number;
   subject: string;
@@ -2436,6 +2503,7 @@ export function writeStage0bInflightMarker(inflightPath: string, record: Stage0b
 }
 
 export function clearStage0bInflightMarker(inflightPath: string): void {
+  assertPathNotSymlink(inflightPath);
   rmSync(inflightPath, { force: true });
   const dir = dirname(inflightPath);
   if (existsSync(dir)) {
@@ -2445,17 +2513,20 @@ export function clearStage0bInflightMarker(inflightPath: string): void {
 
 /**
  * Fail closed if a previous attempt crashed after persisting an in-flight trial
- * intent marker and before checkpointing that trial. If the trial already
- * reached trials-checkpoint.jsonl before the crash, clears the stale marker.
+ * intent marker and before checkpointing that trial. Clears the stale marker
+ * only when trials-checkpoint.jsonl contains a row matching the exact key,
+ * dispatch_id, budget_run_id, subject, and fixture_protocol_sha256.
  */
 export function assertNoUnreconciledInflightTrial(opts: {
   inflightPath: string;
   checkpointDone: ReadonlyMap<string, Stage0bRawTrialEntry>;
+  expectedBudgetRunId?: string | null;
 }): void {
+  assertPathNotSymlink(opts.inflightPath);
   if (!existsSync(opts.inflightPath)) return;
   let parsed: Partial<Stage0bInflightTrialRecord>;
   try {
-    const raw = JSON.parse(readFileSync(opts.inflightPath, 'utf8')) as unknown;
+    const raw = JSON.parse(readFileNoFollow(opts.inflightPath)) as unknown;
     if (!raw || typeof raw !== 'object') {
       throw new Error('not a JSON object');
     }
@@ -2466,17 +2537,35 @@ export function assertNoUnreconciledInflightTrial(opts: {
   if (
     typeof parsed.key !== 'string'
     || parsed.key.length === 0
+    || typeof parsed.dispatch_id !== 'string'
+    || parsed.dispatch_id.length === 0
     || typeof parsed.budget_run_id !== 'string'
+    || parsed.budget_run_id.length === 0
     || typeof parsed.started_at !== 'string'
   ) {
-    throw new Error(`corrupt Stage-0b in-flight trial marker at ${opts.inflightPath} (missing key/budget_run_id/started_at); inspect ledger reservations or use a fresh --raw-output dir`);
+    throw new Error(`corrupt Stage-0b in-flight trial marker at ${opts.inflightPath} (missing key/dispatch_id/budget_run_id/started_at); inspect ledger reservations or use a fresh --raw-output dir`);
   }
-  if (opts.checkpointDone.has(parsed.key)) {
-    clearStage0bInflightMarker(opts.inflightPath);
-    return;
+  if (opts.expectedBudgetRunId && parsed.budget_run_id !== opts.expectedBudgetRunId) {
+    throw new Error(
+      `Stage-0b in-flight trial marker "${parsed.key}" at ${opts.inflightPath} belongs to budget_run_id ${parsed.budget_run_id}, not session budget_run_id ${opts.expectedBudgetRunId}; inspect ledger reservations or use a fresh --raw-output dir`,
+    );
+  }
+  const matched = opts.checkpointDone.get(parsed.key);
+  if (matched) {
+    const dispatchMatches = matched.dispatch_id === parsed.dispatch_id;
+    const runMatches = matched.budget_run_id === parsed.budget_run_id;
+    const subjectMatches = !parsed.subject || matched.subject === parsed.subject;
+    const protoMatches = !parsed.fixture_protocol_sha256 || matched.fixture_protocol_sha256 === parsed.fixture_protocol_sha256;
+    if (dispatchMatches && runMatches && subjectMatches && protoMatches) {
+      clearStage0bInflightMarker(opts.inflightPath);
+      return;
+    }
+    throw new Error(
+      `Stage-0b in-flight trial marker "${parsed.key}" (dispatch_id=${parsed.dispatch_id}, budget_run_id=${parsed.budget_run_id}) does not match checkpoint entry (dispatch_id=${String(matched.dispatch_id)}, budget_run_id=${String(matched.budget_run_id)}); refusing to clear unresolved marker`,
+    );
   }
   throw new Error(
-    `unreconciled in-flight Stage-0b trial "${parsed.key}" (started_at=${parsed.started_at}, budget_run_id=${parsed.budget_run_id}) found at ${opts.inflightPath} without a checkpoint entry; inspect ledger reservations before resuming or use a fresh --raw-output dir`,
+    `unreconciled in-flight Stage-0b trial "${parsed.key}" (dispatch_id=${parsed.dispatch_id}, started_at=${parsed.started_at}, budget_run_id=${parsed.budget_run_id}) found at ${opts.inflightPath} without a checkpoint entry; inspect ledger reservations before resuming or use a fresh --raw-output dir`,
   );
 }
 
@@ -2599,9 +2688,10 @@ export function loadStage0bCheckpoint(opts: {
   repeats: number;
 }): Map<string, Stage0bRawTrialEntry> {
   const done = new Map<string, Stage0bRawTrialEntry>();
+  assertPathNotSymlink(opts.checkpointPath);
   if (!existsSync(opts.checkpointPath)) return done;
 
-  const text = readFileSync(opts.checkpointPath, 'utf8');
+  const text = readFileNoFollow(opts.checkpointPath);
   if (text.length === 0) return done;
   if (!text.endsWith('\n')) {
     throw new Error(`unterminated final line (missing trailing newline) in Stage-0b checkpoint at ${opts.checkpointPath}; inspect journal or use a fresh --raw-output dir`);
@@ -2672,24 +2762,47 @@ export function appendStage0bCheckpoint(
   if (done.has(entry.key)) {
     throw new Error(`refusing to append duplicate Stage-0b checkpoint trial "${entry.key}" to ${checkpointPath}`);
   }
+  assertPathNotSymlink(checkpointPath);
   const dir = dirname(checkpointPath);
   mkdirSync(dir, { recursive: true });
   if (existsSync(checkpointPath)) {
-    const st = statSync(checkpointPath);
-    if (st.size > 0) {
-      const checkFd = openSync(checkpointPath, 'r');
-      const lastByte = Buffer.alloc(1);
-      try {
+    let checkFd: number;
+    try {
+      checkFd = openSync(checkpointPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EMLINK') {
+        throw new Error(`refusing to follow symlinked Stage-0b checkpoint path: ${checkpointPath}`);
+      }
+      throw err;
+    }
+    try {
+      const st = fstatSync(checkFd);
+      if (st.size > 0) {
+        const lastByte = Buffer.alloc(1);
         readSync(checkFd, lastByte, 0, 1, st.size - 1);
-      } finally {
-        closeSync(checkFd);
+        if (lastByte[0] !== 0x0a) {
+          throw new Error(`refusing to append to Stage-0b checkpoint ${checkpointPath}: existing file does not end with a newline`);
+        }
       }
-      if (lastByte[0] !== 0x0a) {
-        throw new Error(`refusing to append to Stage-0b checkpoint ${checkpointPath}: existing file does not end with a newline`);
-      }
+    } finally {
+      closeSync(checkFd);
     }
   }
-  const fd = openSync(checkpointPath, 'a', STAGE0B_PRIVATE_FILE_MODE);
+  let fd: number;
+  try {
+    fd = openSync(
+      checkpointPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | O_NOFOLLOW_FLAG,
+      STAGE0B_PRIVATE_FILE_MODE,
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new Error(`refusing to follow symlinked Stage-0b checkpoint path: ${checkpointPath}`);
+    }
+    throw err;
+  }
   try {
     fchmodSync(fd, STAGE0B_PRIVATE_FILE_MODE);
     writeFileSync(fd, JSON.stringify(entry) + '\n', 'utf8');
@@ -2786,9 +2899,10 @@ export function assertStage0bCheckpointLedgerBinding(opts: {
   statusLookup?: typeof ledgerStatus;
 }): Stage0bSessionRecord | null {
   const lookup = opts.statusLookup ?? ledgerStatus;
+  assertPathNotSymlink(opts.sessionFilePath);
   let existing: Stage0bSessionRecord | null = null;
   if (existsSync(opts.sessionFilePath)) {
-    const parsed = JSON.parse(readFileSync(opts.sessionFilePath, 'utf8')) as Partial<Stage0bSessionRecord>;
+    const parsed = JSON.parse(readFileNoFollow(opts.sessionFilePath)) as Partial<Stage0bSessionRecord>;
     if (
       typeof parsed.ledger_path !== 'string'
       || typeof parsed.budget_run_id !== 'string'
@@ -2860,9 +2974,44 @@ export function assertStage0bRunnerTreeMatchesSession(
   }
 }
 
+export interface Stage0bPriorBudgetSession {
+  budget_run_id: string;
+  opened_by_this_directory: boolean;
+}
+
+/**
+ * Read budget-session.json before openPaid runs (rejecting symlinks via O_NOFOLLOW)
+ * so an automatic rejoin without --budget-run preserves the original shared vs owned
+ * flag even if openPaid overwrites budget-session.json on restart.
+ */
+export function readStage0bPriorBudgetSession(recordFile: string): Stage0bPriorBudgetSession | null {
+  assertPathNotSymlink(recordFile);
+  if (!existsSync(recordFile)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileNoFollow(recordFile));
+  } catch (err) {
+    throw new Error(`corrupt budget-session metadata at ${recordFile} (${err instanceof Error ? err.message : String(err)}); use a fresh --raw-output dir`);
+  }
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || typeof (parsed as Record<string, unknown>).budget_run_id !== 'string'
+    || ((parsed as Record<string, unknown>).budget_run_id as string).length === 0
+    || typeof (parsed as Record<string, unknown>).opened_by_this_directory !== 'boolean'
+  ) {
+    throw new Error(`corrupt budget-session metadata at ${recordFile} (missing budget_run_id or opened_by_this_directory); use a fresh --raw-output dir`);
+  }
+  return {
+    budget_run_id: (parsed as Record<string, unknown>).budget_run_id as string,
+    opened_by_this_directory: (parsed as Record<string, unknown>).opened_by_this_directory as boolean,
+  };
+}
+
 export function recordStage0bSessionOpen(opts: {
   sessionFilePath: string;
   existingSession: Stage0bSessionRecord | null;
+  priorBudgetSession?: Stage0bPriorBudgetSession | null;
   ledgerPath: string;
   budgetRunId: string;
   participant: string | null;
@@ -2871,9 +3020,16 @@ export function recordStage0bSessionOpen(opts: {
   measuredSourceTree?: ReturnType<typeof sourceTreeIdentity>;
 }): Stage0bSessionRecord {
   const sameRun = opts.existingSession !== null && opts.existingSession.budget_run_id === opts.budgetRunId;
-  const ownedByDir = sameRun
-    ? opts.existingSession!.opened_by_this_directory
-    : (opts.explicitRunId !== undefined ? opts.explicitRunId === null : opts.participant === null);
+  let ownedByDir: boolean;
+  if (sameRun) {
+    ownedByDir = opts.existingSession!.opened_by_this_directory;
+  } else if (opts.priorBudgetSession && opts.priorBudgetSession.budget_run_id === opts.budgetRunId) {
+    ownedByDir = opts.priorBudgetSession.opened_by_this_directory;
+  } else if (opts.explicitRunId !== undefined) {
+    ownedByDir = opts.explicitRunId === null && opts.participant === null;
+  } else {
+    ownedByDir = opts.participant === null;
+  }
   const priorParticipantUsd = sameRun ? opts.existingSession!.prior_participant_usd : 0;
   const participantIds = sameRun ? [...(opts.existingSession!.participant_ids ?? [])] : [];
   let addedParticipant = false;
@@ -3204,6 +3360,7 @@ export function recoverStage0bInterruptedFinalization(opts: {
   explicitRunId: string | null;
   entryId?: string;
   cwd?: string;
+  currentSourceTree?: ReturnType<typeof sourceTreeIdentity>;
 }): {
   verdict: Stage0bVerdict;
   publicReceiptPath: string;
@@ -3222,7 +3379,7 @@ export function recoverStage0bInterruptedFinalization(opts: {
     throw new Error(`cannot recover unpublished Stage-0b raw receipt at ${rawReceiptPath} while unreconciled in-flight marker ${inflightPath} exists`);
   }
   assertStage0bRequiredProbes(opts.fixture);
-  const rawText = readFileSync(rawReceiptPath, 'utf8');
+  const rawText = readFileNoFollow(rawReceiptPath);
   const rawReceiptSha256 = sha256HexV2(rawText);
   const raw = JSON.parse(rawText) as Stage0bRawReceiptFile;
   if (!Array.isArray(raw.trials)) {
@@ -3296,6 +3453,10 @@ export function recoverStage0bInterruptedFinalization(opts: {
     git_head: raw.preregistration_attestation.preregistration_commit,
     dirty: false,
   };
+  const recoverySourceTree = opts.currentSourceTree ?? sourceTreeIdentity();
+  const rescoreSourceTree = sourceTreesEqual(measuredSourceTree, recoverySourceTree)
+    ? undefined
+    : recoverySourceTree;
   const written = writeStage0bPublicArtifacts({
     outputDir: opts.outputDir,
     fixture: opts.fixture,
@@ -3315,6 +3476,7 @@ export function recoverStage0bInterruptedFinalization(opts: {
     pin: raw.gbrain_pin,
     gbrainVersionStr: raw.gbrain_version,
     measuredSourceTree,
+    ...(rescoreSourceTree ? { rescoreSourceTree } : {}),
     allowOverwritePopulated: false,
   });
 
@@ -3395,8 +3557,8 @@ export async function runStage0bSmokeMode(opts: {
 
   const rawReceiptPath = join(opts.rawOutputDir, 'receipt-raw.json');
   const lockPaths = [
-    join(canonicalizePath(opts.outputDir), '.stage0b.lock'),
-    join(canonicalizePath(opts.rawOutputDir), '.stage0b.lock'),
+    stage0bLockPathForDir(opts.outputDir),
+    stage0bLockPathForDir(opts.rawOutputDir),
   ].sort();
   const acquiredLocks: Stage0bLockHandle[] = [];
 
@@ -3424,6 +3586,7 @@ export async function runStage0bSmokeMode(opts: {
         effectiveLedgerPath,
         explicitRunId: budgetOpts.runId ?? null,
         entryId,
+        currentSourceTree,
       });
       if (recovered) {
         log(`Recovered unpublished Stage-0b raw receipt at ${recovered.rawReceiptPath}, closed bound owned run idempotently, and published public artifacts with zero extra calls.`);
@@ -3435,6 +3598,14 @@ export async function runStage0bSmokeMode(opts: {
     // corrupt journals or unreconciled crashes fail closed immediately rather than writing a fresh receipt.
     const checkpointPath = join(opts.rawOutputDir, 'trials-checkpoint.jsonl');
     const inflightPath = join(opts.rawOutputDir, STAGE0B_INFLIGHT_FILE);
+    const preSessionPath = join(opts.rawOutputDir, 'stage0b-session.json');
+    const preSession = assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 0,
+      sessionFilePath: preSessionPath,
+      effectiveLedgerPath,
+      explicitRunId: budgetOpts.runId ?? null,
+      allowClosedRun: true,
+    });
     const checkpointDone = loadStage0bCheckpoint({
       checkpointPath,
       fixture,
@@ -3443,7 +3614,11 @@ export async function runStage0bSmokeMode(opts: {
       gbrainVersionStr,
       repeats: opts.repeats,
     });
-    assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone });
+    assertNoUnreconciledInflightTrial({
+      inflightPath,
+      checkpointDone,
+      expectedBudgetRunId: preSession?.budget_run_id ?? null,
+    });
 
     const workDir = mkdtempSync(join(tmpdir(), 'hl-stage0b-brain-'));
     const brain = new AgentBrain(gut.root, workDir);
@@ -3540,6 +3715,7 @@ export async function runStage0bSmokeMode(opts: {
               effectiveStartedAt = existingSession.started_at;
             }
             const recordFile = join(opts.rawOutputDir, 'budget-session.json');
+            const priorBudgetSession = readStage0bPriorBudgetSession(recordFile);
             paid = openPaid(opts.argv, HARNESS_LOADING_CATEGORY_STAGE0B, 2.0, recordFile, log);
             if (paid.run.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
               const observedCap = paid.run.budgetUsd;
@@ -3556,6 +3732,7 @@ export async function runStage0bSmokeMode(opts: {
             const sessionRecord = recordStage0bSessionOpen({
               sessionFilePath,
               existingSession,
+              priorBudgetSession,
               ledgerPath: paid.run.ledgerPath,
               budgetRunId: paid.runId,
               participant: paid.run.participant,
@@ -3563,6 +3740,12 @@ export async function runStage0bSmokeMode(opts: {
               startedAt: effectiveStartedAt,
               measuredSourceTree: effectiveMeasuredSourceTree,
             });
+            // Preserve true ownership and 0600 permissions in budget-session.json (openPaid rewrites it as 0644 with !options.runId).
+            writeFileAtomic(
+              recordFile,
+              JSON.stringify({ budget_run_id: paid.runId, opened_by_this_directory: sessionRecord.opened_by_this_directory }, null, 2) + '\n',
+              STAGE0B_PRIVATE_FILE_MODE,
+            );
             ledgerRunId = paid.runId;
             const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
             const system = buildSystemPrompt(arm, fixture.manifest.today);
@@ -3594,9 +3777,11 @@ export async function runStage0bSmokeMode(opts: {
                   continue;
                 }
                 const events: ToolCallEvent[] = [];
+                const dispatchId = randomUUID();
                 log(`Running ${subject.canonical} | ${probe.probe_id} | repeat ${repeat}/${opts.repeats}...`);
                 writeStage0bInflightMarker(inflightPath, {
                   key: trialKey,
+                  dispatch_id: dispatchId,
                   probe_id: probe.probe_id,
                   repeat,
                   subject: subject.canonical,
@@ -3625,6 +3810,8 @@ export async function runStage0bSmokeMode(opts: {
                 traces.push(rec);
                 const trialEntry: Stage0bRawTrialEntry = {
                   key: trialKey,
+                  dispatch_id: dispatchId,
+                  budget_run_id: paid.runId,
                   trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
                   fixture_protocol_sha256: fixture.protocol_sha256,
                   subject: subject.canonical,
@@ -3898,7 +4085,7 @@ export function rescoreRawStage0b(opts: {
   const verdict = evaluateStage0bVerdict(raw.zero_model_baseline, raw.keyless_selftest, rescoredTraces, expectedPlannedTrials);
 
   mkdirSync(opts.outputDir, { recursive: true });
-  const pubLock = acquireStage0bLock(join(canonicalizePath(opts.outputDir), '.stage0b.lock'), new Date().toISOString());
+  const pubLock = acquireStage0bLock(stage0bLockPathForDir(opts.outputDir), new Date().toISOString());
   try {
     const written = writeStage0bPublicArtifacts({
       outputDir: opts.outputDir,

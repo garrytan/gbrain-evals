@@ -39,6 +39,7 @@ import {
   appendStage0bCheckpoint,
   assertAttestedManifestBindings,
   assertNoUnreconciledInflightTrial,
+  assertPathNotSymlink,
   assertPublicReceiptNoSpendLeak,
   assertRawOutputDirNotUnignoredInRepo,
   assertStage0bBaselineFailureSafe,
@@ -58,6 +59,7 @@ import {
   parseLeadingJson,
   pathsOverlap,
   planStage0bResume,
+  readStage0bPriorBudgetSession,
   reconcileStage0bLedgerSpend,
   recordStage0bSessionOpen,
   recoverStage0bInterruptedFinalization,
@@ -73,14 +75,16 @@ import {
   STAGE0B_INFLIGHT_FILE,
   STAGE0B_PREREGISTRATION_PATH,
   STAGE0B_REGISTRY_ENTRY_ID,
+  stage0bLockPathForDir,
   writeStage0bInflightMarker,
   type HarnessLoadingTraceRecordV2,
   type KeylessSelfTestV2Result,
   type Stage0bRawTrialEntry,
+  type Stage0bSessionRecord,
   type ZeroModelBaselineV2Result,
 } from '../../eval/runner/harness-loading-v2.ts';
 import { checkEntry, type PracticeEntry } from '../../eval/runner/prereg-practices.ts';
-import { MACHINE_LOCAL_PATH, validateStoredReceipt } from '../../eval/runner/receipt.ts';
+import { MACHINE_LOCAL_PATH, sourceTreeIdentity, validateStoredReceipt } from '../../eval/runner/receipt.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const REGISTRY_JSON_PATH = join(ROOT, 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0b.json');
@@ -1441,9 +1445,11 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).not.toThrow();
 
     const inflightTrialId = trialId('recency_lookup', 1);
+    const dispId1 = 'dispatch-inflight-1';
     // Unreconciled in-flight marker (not in checkpoint) fails closed.
     writeStage0bInflightMarker(inflightPath, {
       key: inflightTrialId,
+      dispatch_id: dispId1,
       probe_id: 'recency_lookup',
       repeat: 1,
       subject: 'anthropic:claude-opus-5-5',
@@ -1456,9 +1462,13 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).toThrow(/unreconciled in-flight Stage-0b trial "recency_lookup#r1"/);
     expect(existsSync(inflightPath)).toBe(true);
 
-    // If the trial already reached the checkpoint before crash, the stale marker is cleared.
+    // Checkpoint row from a different dispatch/run MUST NOT clear the marker.
     done.set(inflightTrialId, {
       key: inflightTrialId,
+      dispatch_id: 'dispatch-other-attempt',
+      budget_run_id: 'run-other-attempt',
+      subject: 'anthropic:claude-opus-5-5',
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
       probe_id: 'recency_lookup',
       repeat: 1,
       usd: 0.1,
@@ -1473,7 +1483,20 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       tool_events: [],
       trace: makeTraceV2({ probe_id: 'recency_lookup', repeat: 1 }),
     });
-    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).not.toThrow();
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done, expectedBudgetRunId: 'run-inflight-1' })).toThrow(/does not match checkpoint entry/);
+    expect(existsSync(inflightPath)).toBe(true);
+
+    // Mismatched expected session budget_run_id fails closed too.
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done, expectedBudgetRunId: 'run-session-other' })).toThrow(/not session budget_run_id/);
+    expect(existsSync(inflightPath)).toBe(true);
+
+    // Only when key, dispatch_id, budget_run_id, subject, and protocol all match is the stale marker cleared.
+    done.set(inflightTrialId, {
+      ...done.get(inflightTrialId)!,
+      dispatch_id: dispId1,
+      budget_run_id: 'run-inflight-1',
+    });
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done, expectedBudgetRunId: 'run-inflight-1' })).not.toThrow();
     expect(existsSync(inflightPath)).toBe(false);
 
     // Corrupt marker JSON fails closed.
@@ -1891,12 +1914,13 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(partialRes.verdict.live_trials_planned).toBe(6);
     expect(partialRes.verdict.live_trials_completed).toBe(1);
     expect(partialRes.verdict.verdict).toBe('NO-GO');
-    // Note 10: lock cleaned up after rescore.
+    // Note 10: external lock cleaned up after rescore and nothing left inside outputDir.
     expect(existsSync(join(partialOut, '.stage0b.lock'))).toBe(false);
+    expect(existsSync(stage0bLockPathForDir(partialOut))).toBe(false);
 
-    // Note 10: rescoreRawStage0b refuses when outputDir/.stage0b.lock is held by a live process.
+    // Note 10: rescoreRawStage0b refuses when the public outputDir lock is held by a live process.
     const lockedOut = makeScratch('hl-v2-n10-locked-');
-    const heldLock = acquireStage0bLock(join(lockedOut, '.stage0b.lock'), '2026-12-08T13:10:00.000Z');
+    const heldLock = acquireStage0bLock(stage0bLockPathForDir(lockedOut), '2026-12-08T13:10:00.000Z');
     try {
       expect(() => rescoreRawStage0b({ rawInputPath: partialPath, outputDir: lockedOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).toThrow(/another Stage-0b process holds lock/);
     } finally {
@@ -2139,6 +2163,7 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     mkdirSync(dirtyRaw, { recursive: true });
     writeStage0bInflightMarker(join(dirtyRaw, STAGE0B_INFLIGHT_FILE), {
       key: firstRecencyId,
+      dispatch_id: 'disp-dirty-1',
       probe_id: 'recency_lookup',
       repeat: 1,
       subject: 'anthropic:claude-opus-5-5',
@@ -2399,13 +2424,17 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(haltPlan.providerAborted).toBe(true);
     expect(haltPlan.needsLiveDispatch).toBe(false);
 
-    // #3 & #4 & #7: session ownership survives crash-rejoin when explicitRunId is null, persists execution tree/start_at with 0600 mode, and rejects mixed-runner live resume.
+    // #3 & #4 & #7: session ownership survives owned crash-rejoin via priorBudgetSession, persists execution tree/start_at with 0600 mode, and rejects mixed-runner live resume.
     const sessPath = join(dir, 'ownership-session.json');
     const origTree = { sha256: '1'.repeat(64), files: 10, git_head: 'a'.repeat(40), dirty: false };
     const newTree = { sha256: '2'.repeat(64), files: 10, git_head: 'b'.repeat(40), dirty: false };
+    const ownedBudgetSessPath = join(dir, 'owned-budget-session.json');
+    writeFileSync(ownedBudgetSessPath, JSON.stringify({ budget_run_id: ownedRun.runId, opened_by_this_directory: true }) + '\n');
+    const priorOwnedBudget = readStage0bPriorBudgetSession(ownedBudgetSessPath);
     const ownedAfterCrashRejoin = recordStage0bSessionOpen({
       sessionFilePath: sessPath,
       existingSession: null,
+      priorBudgetSession: priorOwnedBudget,
       ledgerPath,
       budgetRunId: ownedRun.runId,
       participant: 'rejoined-participant-1',
@@ -2436,6 +2465,7 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     const inflightModePath = join(modeDir, STAGE0B_INFLIGHT_FILE);
     writeStage0bInflightMarker(inflightModePath, {
       key: firstRecencyId,
+      dispatch_id: 'disp-mode-1',
       probe_id: 'recency_lookup',
       repeat: 1,
       subject: 'anthropic:claude-opus-5-5',
@@ -2510,6 +2540,158 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       outputDir: overlapDir,
       fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
     })).toThrow(/must not reside inside public --output/);
+
+    // 6. Pass-3 outside-voice findings (#1-#5):
+    // #1: crash after joining a shared run followed by restart without --budget-run preserves opened_by_this_directory=false (never closes shared run).
+    const sharedBudgetSessPath = join(dir, 'shared-crash-budget-session.json');
+    writeFileSync(sharedBudgetSessPath, JSON.stringify({ budget_run_id: 'shared-coord-run-1', opened_by_this_directory: false }) + '\n');
+    const priorSharedBudget = readStage0bPriorBudgetSession(sharedBudgetSessPath);
+    expect(priorSharedBudget).toEqual({ budget_run_id: 'shared-coord-run-1', opened_by_this_directory: false });
+    const rejoinedSharedAfterCrash = recordStage0bSessionOpen({
+      sessionFilePath: join(dir, 'shared-crash-stage0b-session.json'),
+      existingSession: null,
+      priorBudgetSession: priorSharedBudget,
+      ledgerPath,
+      budgetRunId: 'shared-coord-run-1',
+      participant: 'auto-rejoin-part-2',
+      explicitRunId: null,
+    });
+    expect(rejoinedSharedAfterCrash.opened_by_this_directory).toBe(false);
+    // Without priorBudgetSession, a joined participant with explicitRunId=null also fails closed to opened_by_this_directory=false.
+    const unknownParticipantRejoin = recordStage0bSessionOpen({
+      sessionFilePath: join(dir, 'unknown-part-session.json'),
+      existingSession: null,
+      priorBudgetSession: null,
+      ledgerPath,
+      budgetRunId: 'shared-coord-run-2',
+      participant: 'auto-rejoin-part-3',
+      explicitRunId: null,
+    });
+    expect(unknownParticipantRejoin.opened_by_this_directory).toBe(false);
+
+    // #2: stale lock for the default docs/benchmarks output dir lives outside the git repo and never changes sourceTreeIdentity on resume.
+    const defaultStage0bOut = join(ROOT, 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
+    const treeBeforeLock = sourceTreeIdentity();
+    const defaultLockPath = stage0bLockPathForDir(defaultStage0bOut);
+    expect(defaultLockPath.startsWith(ROOT)).toBe(false);
+    // Simulate a crashed process leaving a dead lock for the default public output directory.
+    const staleLockId = 'stale-default-1';
+    const reclaimedLockId = 'reclaimed-default-2';
+    writeFileSync(defaultLockPath, JSON.stringify({ pid: 999999, hostname: 'resume-box', started_at: '2026-12-08T15:00:00.000Z', token: staleLockId }) + '\n', { mode: 0o600 });
+    try {
+      expect(existsSync(join(defaultStage0bOut, '.stage0b.lock'))).toBe(false);
+      const treeDuringStaleLock = sourceTreeIdentity();
+      expect(treeDuringStaleLock).toEqual(treeBeforeLock);
+      const resumeSess: Stage0bSessionRecord = {
+        ledger_path: ledgerPath,
+        budget_run_id: ownedRun.runId,
+        opened_by_this_directory: true,
+        prior_participant_usd: 0,
+        measured_source_tree: treeBeforeLock,
+      };
+      expect(() => assertStage0bRunnerTreeMatchesSession(resumeSess, treeDuringStaleLock, 1)).not.toThrow();
+      const reclaimed = acquireStage0bLock(defaultLockPath, '2026-12-08T15:01:00.000Z', {
+        currentHostname: 'resume-box',
+        pidAliveCheck: () => false,
+        token: reclaimedLockId,
+      });
+      releaseStage0bLock(reclaimed);
+    } finally {
+      rmSync(defaultLockPath, { force: true });
+    }
+
+    // #3: symlinked private artifact paths (checkpoint, budget-session, inflight, session) are rejected via lstat + O_NOFOLLOW without modifying target.
+    const symDir = makeScratch('hl-v2-symlink-guard-');
+    const victimFile = join(symDir, 'public-victim.txt');
+    writeFileSync(victimFile, 'UNTOUCHED-PUBLIC-CONTENT', { mode: 0o644 });
+    const symCkpt = join(symDir, 'trials-checkpoint.jsonl');
+    symlinkSync(victimFile, symCkpt);
+    expect(() => assertPathNotSymlink(symCkpt)).toThrow(/refusing to follow symlink/);
+    expect(() => loadStage0bCheckpoint({
+      checkpointPath: symCkpt,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+    })).toThrow(/refusing to follow symlink/);
+    expect(() => appendStage0bCheckpoint(symCkpt, new Map(), validRawTrials[0]!)).toThrow(/refusing to follow symlink/);
+    expect(readFileSync(victimFile, 'utf8')).toBe('UNTOUCHED-PUBLIC-CONTENT');
+    expect(statSync(victimFile).mode & 0o777).toBe(0o644);
+
+    const symBudget = join(symDir, 'budget-session.json');
+    symlinkSync(victimFile, symBudget);
+    expect(() => readStage0bPriorBudgetSession(symBudget)).toThrow(/refusing to follow symlink/);
+
+    const symInflight = join(symDir, STAGE0B_INFLIGHT_FILE);
+    symlinkSync(victimFile, symInflight);
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath: symInflight, checkpointDone: new Map() })).toThrow(/refusing to follow symlink/);
+    expect(() => writeStage0bInflightMarker(symInflight, {
+      key: firstRecencyId,
+      dispatch_id: 'disp-sym-1',
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      subject: 'anthropic:claude-opus-5-5',
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      budget_run_id: ownedRun.runId,
+      participant: null,
+      started_at: '2026-12-08T15:00:00.000Z',
+    })).toThrow(/refusing to follow symlink/);
+
+    const symSession = join(symDir, 'stage0b-session.json');
+    symlinkSync(victimFile, symSession);
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 0,
+      sessionFilePath: symSession,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+    })).toThrow(/refusing to follow symlink/);
+
+    // #5: recoverStage0bInterruptedFinalization records rescore_source_tree when recovery checkout differs from raw.measured_source_tree.
+    const diffTreeRawDir = makeScratch('hl-v2-rec-tree-raw-');
+    const diffTreePubDir = makeScratch('hl-v2-rec-tree-pub-');
+    writeFileSync(join(diffTreeRawDir, 'receipt-raw.json'), JSON.stringify({
+      ...baseRawReceipt,
+      measured_source_tree: origTree,
+      ledger_run_id: null,
+    }, null, 2) + '\n');
+    const recDiffTree = recoverStage0bInterruptedFinalization({
+      rawOutputDir: diffTreeRawDir,
+      outputDir: diffTreePubDir,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+      currentSourceTree: newTree,
+    });
+    expect(recDiffTree?.verdict.verdict).toBe('GO');
+    const pubDiffObj = JSON.parse(readFileSync(join(diffTreePubDir, 'receipt-public.json'), 'utf8')) as {
+      execution: { source_tree: { git_head: string } };
+      data: { rescore_source_tree?: { git_head: string } };
+    };
+    expect(pubDiffObj.execution.source_tree.git_head).toBe(origTree.git_head);
+    expect(pubDiffObj.data.rescore_source_tree?.git_head).toBe(newTree.git_head);
+
+    const sameTreePubDir = makeScratch('hl-v2-rec-same-pub-');
+    recoverStage0bInterruptedFinalization({
+      rawOutputDir: diffTreeRawDir,
+      outputDir: sameTreePubDir,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+      currentSourceTree: origTree,
+    });
+    const pubSameObj = JSON.parse(readFileSync(join(sameTreePubDir, 'receipt-public.json'), 'utf8')) as {
+      data: { rescore_source_tree?: unknown };
+    };
+    expect(pubSameObj.data.rescore_source_tree).toBeUndefined();
   });
 });
 
