@@ -18,6 +18,9 @@ import {
   CONFIRMATION_INTERIM_REPEATS,
   OPENROUTER_BACKUP_PANEL,
   PANEL_VOTE_RETRIES,
+  JUDGE_CHECK_DECISION_ARMS,
+  JUDGE_CHECK_DECISION_ARM_ITEMS,
+  decisionArmFailures,
   SESSION_START_DEFAULT_SUBJECTS,
   acquireOutputLock,
   assertCallerSessionBinding,
@@ -57,6 +60,7 @@ import {
   type SessionStartMemoryReport,
 } from '../../eval/runner/session-start-memory.ts';
 import { panelFor } from '../../eval/runner/stats/panel.ts';
+import { cohenKappa, passesKappa } from '../../eval/runner/stats/agreement.ts';
 
 let tmpRoot: string;
 let dataset: SessionStartMemoryDataset;
@@ -626,8 +630,8 @@ describe('judge check panel', () => {
       expect(Object.keys(c.per_arm).sort()).toEqual(
         ['arm0_legacy_24h', 'arm1_90d_recency_head', 'arm2_capture_cluster_actr', 'arm3_aa_replicate', 'arm3_persistent_actr'],
       );
-      for (const r of Object.values(c.per_arm)) {
-        expect(r.items).toBe(26);
+      for (const [arm, r] of Object.entries(c.per_arm)) {
+        expect(r.items).toBe(JUDGE_CHECK_DECISION_ARMS.includes(arm as never) ? JUDGE_CHECK_DECISION_ARM_ITEMS : 26);
         expect(r.agreement).toBe(1);
         expect(r.net_lean_pp).toBe(0);
       }
@@ -649,7 +653,36 @@ describe('judge check stops and fallback', () => {
     });
     const sample = sampleJudgeCheckItems(live, dataset, 'gemini:gemini-4-neon');
     expect(sample.per_arm.arm2_capture_cluster_actr).toBe(10);
-    expect(sample.per_arm.arm0_legacy_24h).toBe(26);
+    expect(sample.per_arm.arm0_legacy_24h).toBe(JUDGE_CHECK_DECISION_ARM_ITEMS);
+    expect(sample.per_arm.arm1_90d_recency_head).toBe(26);
+  });
+
+  test('each decision arm must clear the label floor and the kappa bar on its own items; the pool cannot carry it', () => {
+    const sample = sampleJudgeCheckItems(finalReportForPanel(), dataset, 'anthropic:claude-opus-5-5');
+    const flip = (v: string) => (v === 'pass' ? 'fail' : 'pass');
+    const labelsWith = (pick: (id: string, verdict: string, n: number) => string) => {
+      const seen: Record<string, number> = {};
+      return sample.items.map(i => {
+        const arm = sample.arm_by_id.get(i.id)!;
+        seen[arm] = (seen[arm] ?? 0) + 1;
+        return { id: i.id, votes: [], label: pick(arm, sample.verdicts.get(i.id)!, seen[arm]) };
+      });
+    };
+    expect(decisionArmFailures(sample, labelsWith((_a, v) => v))).toEqual([]);
+
+    const thinArm2 = labelsWith((arm, v, n) => (arm === 'arm2_capture_cluster_actr' && n <= 25 ? flip(v) : v));
+    const counted = thinArm2.filter(l => l.label !== 'cant_tell');
+    const pooled = cohenKappa(counted.map(l => l.label), counted.map(l => sample.verdicts.get(l.id)!), { classes: ['pass', 'fail'], minPerClass: 10 });
+    expect(passesKappa(pooled, 0.6)).toBe(true);
+    const failures = decisionArmFailures(sample, thinArm2);
+    expect(failures.some(f => f.startsWith('arm arm2_capture_cluster_actr:'))).toBe(true);
+    expect(failures.some(f => f.startsWith('arm arm0_legacy_24h:'))).toBe(false);
+
+    const droppedArm0 = labelsWith((arm, v, n) => (arm === 'arm0_legacy_24h' && n <= 13 ? 'cant_tell' : v));
+    expect(decisionArmFailures(sample, droppedArm0).some(f => /arm arm0_legacy_24h: 13 of 80 items dropped/.test(f))).toBe(true);
+
+    const exploratoryOff = labelsWith((arm, v) => (arm === 'arm3_persistent_actr' ? flip(v) : v));
+    expect(decisionArmFailures(sample, exploratoryOff)).toEqual([]);
   });
 
   test('a budget refusal ends the check: later votes are refused without a send and the error is kept', async () => {

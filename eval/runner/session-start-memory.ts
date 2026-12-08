@@ -74,9 +74,12 @@ import {
   type BinaryCriterion,
   type PairwiseJudgeFn,
 } from './stats/bineval.ts';
+import { cohenKappa, passesKappa } from './stats/agreement.ts';
 import {
   CANT_TELL,
   PANEL_DISCLOSURE,
+  PANEL_KAPPA_MIN,
+  PANEL_MAX_DROP_SHARE,
   R131_PANEL,
   familyOf,
   labelWithPanel,
@@ -3223,11 +3226,11 @@ export function renderConfirmationSummary(v: ConfirmationVerdict): string {
   if (v.judge_check.per_arm) {
     lines.push('## Judge check per arm (checked by a model panel, not people)');
     lines.push('');
-    lines.push('| Judge | Arm | Items | Decided | Agreement | Judge pass, panel fail | Judge fail, panel pass | Net lean |');
-    lines.push('|---|---|---:|---:|---:|---:|---:|---:|');
+    lines.push('| Judge | Arm | Items | Decided | Agreement | Kappa | Judge pass, panel fail | Judge fail, panel pass | Net lean |');
+    lines.push('|---|---|---:|---:|---:|---:|---:|---:|---:|');
     for (const [judge, arms] of Object.entries(v.judge_check.per_arm)) {
       for (const [arm, r] of Object.entries(arms)) {
-        lines.push(`| \`${judge}\` | \`${arm}\` | ${r.items} | ${r.decided} | ${pct(r.agreement)} | ${r.judge_pass_panel_fail} | ${r.judge_fail_panel_pass} | ${r.net_lean_pp === null ? 'n/a' : signedPp(r.net_lean_pp)} |`);
+        lines.push(`| \`${judge}\` | \`${arm}\` | ${r.items} | ${r.decided} | ${pct(r.agreement)} | ${r.kappa == null ? 'n/a' : r.kappa.toFixed(3)} | ${r.judge_pass_panel_fail} | ${r.judge_fail_panel_pass} | ${r.net_lean_pp === null ? 'n/a' : signedPp(r.net_lean_pp)} |`);
       }
     }
     lines.push('');
@@ -3254,6 +3257,8 @@ export const OPENROUTER_BACKUP_PANEL: readonly PanelMember[] = Object.freeze([
   { model: 'openrouter:deepseek/deepseek-v4-pro', family: 'deepseek' },
 ]);
 export const JUDGE_CHECK_ITEMS_PER_ARM = 26;
+export const JUDGE_CHECK_DECISION_ARMS: readonly RunArmKey[] = Object.freeze(['arm0_legacy_24h', 'arm2_capture_cluster_actr']);
+export const JUDGE_CHECK_DECISION_ARM_ITEMS = 80;
 export const JUDGE_CHECK_MIN_PER_CLASS = 10;
 export const JUDGE_CHECK_SEED = 20261207;
 export const JUDGE_CHECK_SCHEMA = 'gbrain-sb2-03-session-start-judge-check/v1' as const;
@@ -3289,6 +3294,7 @@ export interface JudgeCheckArmRead {
   items: number;
   decided: number;
   agreement: number | null;
+  kappa: number | null;
   judge_pass_panel_fail: number;
   judge_fail_panel_pass: number;
   net_lean_pp: number | null;
@@ -3303,11 +3309,17 @@ export function readJudgeCheckPerArm(sample: JudgeCheckSample, labels: readonly 
     let agree = 0;
     let jpPf = 0;
     let jfPp = 0;
+    const panelLabels: string[] = [];
+    const judgeLabels: string[] = [];
     for (const id of ids) {
       const panel = byId.get(id)?.label;
       if (!panel || panel === CANT_TELL) continue;
       decided += 1;
       const judge = sample.verdicts.get(id);
+      if (judge !== undefined) {
+        panelLabels.push(panel);
+        judgeLabels.push(judge);
+      }
       if (judge === panel) agree += 1;
       else if (judge === 'pass') jpPf += 1;
       else jfPp += 1;
@@ -3316,12 +3328,39 @@ export function readJudgeCheckPerArm(sample: JudgeCheckSample, labels: readonly 
       items: ids.length,
       decided,
       agreement: decided > 0 ? round6(agree / decided) : null,
+      kappa: cohenKappa(panelLabels, judgeLabels, { classes: JUDGE_CHECK_TASK.labels }).kappa,
       judge_pass_panel_fail: jpPf,
       judge_fail_panel_pass: jfPp,
       net_lean_pp: decided > 0 ? round2(((jpPf - jfPp) / decided) * 100) : null,
     };
   }
   return out;
+}
+
+/**
+ * The per-arm gate for the two decision arms: each must clear the drop bar, the per-class label floor and the kappa bar
+ * on its own sampled items, so a thin arm is never carried by the other arms' pool. Exploratory arms are only reported.
+ */
+export function decisionArmFailures(sample: JudgeCheckSample, labels: readonly PanelLabel[]): string[] {
+  const byId = new Map(labels.map(l => [l.id, l]));
+  const failures: string[] = [];
+  for (const arm of JUDGE_CHECK_DECISION_ARMS) {
+    const ids = sample.items.filter(i => sample.arm_by_id.get(i.id) === arm).map(i => i.id);
+    const counted = ids.filter(id => (byId.get(id)?.label ?? CANT_TELL) !== CANT_TELL && sample.verdicts.has(id));
+    const dropped = ids.filter(id => (byId.get(id)?.label ?? CANT_TELL) === CANT_TELL).length;
+    if (ids.length === 0 || dropped * 100 > ids.length * Math.round(PANEL_MAX_DROP_SHARE * 100)) {
+      failures.push(`arm ${arm}: ${dropped} of ${ids.length} items dropped as cant_tell; each decision arm needs at most ${Math.round(PANEL_MAX_DROP_SHARE * 100)}%`);
+    }
+    const kappa = cohenKappa(
+      counted.map(id => byId.get(id)!.label!),
+      counted.map(id => sample.verdicts.get(id)!),
+      { classes: JUDGE_CHECK_TASK.labels, minPerClass: JUDGE_CHECK_MIN_PER_CLASS },
+    );
+    if (!passesKappa(kappa, PANEL_KAPPA_MIN)) {
+      failures.push(`arm ${arm}: ${kappa.refusal ? `no usable kappa (${kappa.reason})` : `kappa ${kappa.kappa!.toFixed(3)} < ${PANEL_KAPPA_MIN}`}`);
+    }
+  }
+  return failures;
 }
 
 /** The panel's question for one scenario: only the critical criteria, the ones the counted judge's pass or fail rests on. */
@@ -3347,6 +3386,7 @@ export function sampleJudgeCheckItems(
   subject: string,
   perArm = JUDGE_CHECK_ITEMS_PER_ARM,
   seed = JUDGE_CHECK_SEED,
+  decisionPerArm = JUDGE_CHECK_DECISION_ARM_ITEMS,
 ): JudgeCheckSample {
   const scenarios = new Map(dataset.scenarios.map(s => [s.id, s]));
   const judge = report.judges_by_subject[subject];
@@ -3368,7 +3408,7 @@ export function sampleJudgeCheckItems(
     const picked = eligible
       .map(t => ({ t, key: random() }))
       .sort((a, b) => a.key - b.key)
-      .slice(0, perArm)
+      .slice(0, JUDGE_CHECK_DECISION_ARMS.includes(arm) ? decisionPerArm : perArm)
       .map(x => x.t);
     perArmCount[arm] = picked.length;
     for (const t of picked) {
@@ -3438,6 +3478,11 @@ export async function runJudgeCheck(input: {
     if (emptyArms.length > 0) {
       check.passes = false;
       check.failures.push(`no decided panel label on arm ${emptyArms.join(', ')}`);
+    }
+    const armFailures = decisionArmFailures(sample, labels);
+    if (armFailures.length > 0) {
+      check.passes = false;
+      check.failures.push(...armFailures);
     }
     checks.push({ subject_model: subject, judge_model: sample.judge_model, per_arm_items: sample.per_arm, per_arm: perArmRead, check, labels });
   }
@@ -4573,9 +4618,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           category: 'session-start-memory',
           run_status: 'completed',
           verdict: verdict.failed_gates.length === 0 ? 'pass' : 'fail',
-          n_total: 0,
-          n_scored: 0,
-          completion_rate: 1,
+          ...judgeCheckCompletion([]),
           errors: [],
           publishable: isPublishableConfirmationDecision(verdict),
           gbrain_version: source!.report.gbrain_version,

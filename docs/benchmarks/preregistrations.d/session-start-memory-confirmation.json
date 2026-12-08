@@ -51,10 +51,11 @@
       ],
       "judge_check": {
         "judges": [
-          { "model": "openai:gpt-6.2-astra", "grades": ["claude-opus-5-5"], "labelled_outputs": 130, "kappa_min": 0.6 },
-          { "model": "anthropic:claude-opus-5-5", "grades": ["gemini-4-neon"], "labelled_outputs": 130, "kappa_min": 0.6 }
+          { "model": "openai:gpt-6.2-astra", "grades": ["claude-opus-5-5"], "labelled_outputs": 238, "kappa_min": 0.6 },
+          { "model": "anthropic:claude-opus-5-5", "grades": ["gemini-4-neon"], "labelled_outputs": 238, "kappa_min": 0.6 }
         ],
-        "read_per_arm": true
+        "read_per_arm": true,
+        "decision_arms_gated_alone": ["arm0_legacy_24h", "arm2_capture_cluster_actr"]
       },
       "interim_look": {
         "at_units_fraction": 0.5,
