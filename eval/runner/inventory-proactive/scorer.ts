@@ -221,7 +221,7 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
     exact_complete_turns: exact, exact_complete_rate: n > 0 ? exact / n : 0,
     turn1_standalone_exact_rate: sessions.length > 0 ? sessions.filter(s => s.turn1_standalone_exact_match).length / sessions.length : 0,
     session_all3_pass_rate: sessions.length > 0 ? sessions.filter(s => s.session_all3_pass).length / sessions.length : 0,
-    pass_hat_3_unbiased: byTask.length > 0 ? passHatKUnbiased(byTask, 3) : null,
+    pass_hat_3_unbiased: byTask.length > 0 && byTask.every(x => x.outcomes.length >= 3) ? passHatKUnbiased(byTask, 3) : null,
     pass_hat_3_exact: byTask.length > 0 ? passHatKExact(byTask, 3) : 0,
     opened_registry_rate: n > 0 ? turns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
     hop1_registry_open_rate: n > 0 ? turns.filter(t => t.trace.hop1_registry_open).length / n : 0,

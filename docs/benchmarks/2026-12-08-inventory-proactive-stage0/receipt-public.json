@@ -1,0 +1,2016 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "inventory-proactive-stage0",
+  "run_status": "error",
+  "n_total": 27,
+  "n_scored": 16,
+  "completion_rate": 0.5925925925925926,
+  "errors": [
+    {
+      "probe_id": "stage0-session-loop",
+      "origin": "harness",
+      "message": "retrieval_not_harness: Arm 2 (arm2_proactive_prefix_mutating-r2) turn 2 step 0 failed to deliver pointer for reference/calibration-ledger (emitted: []) [prior-context slug suppression triggered by Turn 1 list_pages output]; receipt finalized from turns-checkpoint.jsonl after summarizeArm passHatKUnbiased(trials < 3) threw during live abort finalization"
+    }
+  ],
+  "publishable": false,
+  "uncounted_stage0_smoke": true,
+  "gbrain_version": "0.60.820.0",
+  "gbrain_pin": "github:garrytan/gbrain#235b12cc36c6378eb80ef980d76ede2634759c79",
+  "runner_attestation": {
+    "runner_commit": "c26dc5d17e549897115742b18b8062ae2506db20",
+    "source_tree_sha256": "39fb08163199f993bdebac9bd276093289c72bc1ad8b84c1f0b94e602e8ba4ff",
+    "worktree_clean": true,
+    "attested_at": "2026-12-08T21:53:57.233Z"
+  },
+  "resolved_config": {
+    "uncounted_stage0_smoke": true,
+    "model": "anthropic:claude-opus-5-5",
+    "repeats": 3,
+    "seed": 20261208,
+    "arms": [
+      "arm0_cold_start",
+      "arm1_proactive_tail",
+      "arm2_proactive_prefix_mutating"
+    ]
+  },
+  "hashes": {
+    "corpus_sha256": "7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444",
+    "raw_receipt_sha256": "38c4d2593eb6c5c6b3f3f4a5bdd7c39d3c1d3703ba1c25a265575329a62fcd34"
+  },
+  "started_at": "2026-12-08T21:53:57.233Z",
+  "finished_at": "2026-12-08T21:57:30.810Z",
+  "execution": {
+    "source_tree": {
+      "sha256": "39fb08163199f993bdebac9bd276093289c72bc1ad8b84c1f0b94e602e8ba4ff",
+      "scheme": "git-index-blob-v1",
+      "files": 18581,
+      "git_head": "c26dc5d17e549897115742b18b8062ae2506db20",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#235b12cc36c6378eb80ef980d76ede2634759c79",
+      "declared_sha": "235b12cc36c6378eb80ef980d76ede2634759c79",
+      "version": "0.60.820.0",
+      "package_sha256": "b18f9185345903f877909b8a155e09397dea44c6bac7f50502b901748780fa4d",
+      "loaded_git_head": null
+    }
+  },
+  "accounting": {
+    "planned": 27,
+    "attempted": 17,
+    "scored": 16,
+    "errors": 1,
+    "misses": 0,
+    "source": "runner"
+  },
+  "cost": null,
+  "delivered_tokens": null,
+  "latency_ms": null,
+  "usage_tokens": {
+    "input_tokens": 7051,
+    "output_tokens": 13733,
+    "cache_read_tokens": 1786745,
+    "cache_write_tokens": 423988
+  },
+  "data": {
+    "schema": "gbrain-evals/inventory-proactive/v1",
+    "uncounted_stage0_smoke": true,
+    "arms": {
+      "arm0_cold_start": {
+        "arm": "arm0_cold_start",
+        "sessions": 2,
+        "turns_completed": 6,
+        "unsubmitted_turns": 0,
+        "exact_complete_turns": 6,
+        "exact_complete_rate": 1,
+        "turn1_standalone_exact_rate": 1,
+        "session_all3_pass_rate": 1,
+        "pass_hat_3_unbiased": null,
+        "pass_hat_3_exact": 1,
+        "opened_registry_rate": 1,
+        "hop1_registry_open_rate": 0.3333333333333333,
+        "pointer_delivered_rate": 0,
+        "pointer_followed_rate": 0,
+        "warm_steps": 25,
+        "prefix_sha256_mutated_steps": 0,
+        "max_first_step_cache_read": 0,
+        "usage": {
+          "uncached_input": 66,
+          "cache_read": 1186392,
+          "cache_write": 138046,
+          "output": 5983,
+          "total_input": 1324504
+        },
+        "mean_non_cached_input_per_session": 69056,
+        "cache_read_share": 0.8957254942227431,
+        "non_cached_input_ratio": 0.104274505777257
+      },
+      "arm1_proactive_tail": {
+        "arm": "arm1_proactive_tail",
+        "sessions": 2,
+        "turns_completed": 6,
+        "unsubmitted_turns": 0,
+        "exact_complete_turns": 6,
+        "exact_complete_rate": 1,
+        "turn1_standalone_exact_rate": 1,
+        "session_all3_pass_rate": 1,
+        "pass_hat_3_unbiased": null,
+        "pass_hat_3_exact": 1,
+        "opened_registry_rate": 1,
+        "hop1_registry_open_rate": 1,
+        "pointer_delivered_rate": 1,
+        "pointer_followed_rate": 1,
+        "warm_steps": 15,
+        "prefix_sha256_mutated_steps": 0,
+        "max_first_step_cache_read": 0,
+        "usage": {
+          "uncached_input": 6949,
+          "cache_read": 353752,
+          "cache_write": 73322,
+          "output": 4277,
+          "total_input": 434023
+        },
+        "mean_non_cached_input_per_session": 40135.5,
+        "cache_read_share": 0.8150535801098099,
+        "non_cached_input_ratio": 0.18494641989019014
+      },
+      "arm2_proactive_prefix_mutating": {
+        "arm": "arm2_proactive_prefix_mutating",
+        "sessions": 2,
+        "turns_completed": 4,
+        "unsubmitted_turns": 0,
+        "exact_complete_turns": 4,
+        "exact_complete_rate": 1,
+        "turn1_standalone_exact_rate": 1,
+        "session_all3_pass_rate": 0.5,
+        "pass_hat_3_unbiased": null,
+        "pass_hat_3_exact": 1,
+        "opened_registry_rate": 1,
+        "hop1_registry_open_rate": 1,
+        "pointer_delivered_rate": 1,
+        "pointer_followed_rate": 1,
+        "warm_steps": 12,
+        "prefix_sha256_mutated_steps": 7,
+        "max_first_step_cache_read": 0,
+        "usage": {
+          "uncached_input": 36,
+          "cache_read": 246601,
+          "cache_write": 212620,
+          "output": 3473,
+          "total_input": 459257
+        },
+        "mean_non_cached_input_per_session": 106328,
+        "cache_read_share": 0.5369564318018016,
+        "non_cached_input_ratio": 0.4630435681981984
+      }
+    },
+    "verdict": {
+      "passed": false,
+      "gates": {
+        "no_unsubmitted_or_duplicate": true,
+        "activation_ge_50pct": true,
+        "arm0_ceiling_lt_75pct": false,
+        "arm1_zero_prefix_mutations": true,
+        "arm1_non_cached_cut_ge_25pct": true,
+        "arm1_higher_cache_read_share": true,
+        "arm1_completeness_ge_arm2": true
+      },
+      "non_cached_reduction_vs_arm2": 0.6225312241366339,
+      "reasons": [
+        "Arm 0 completeness 100.0% >= 75%"
+      ]
+    },
+    "sessions": {
+      "arm0_cold_start": [
+        {
+          "session_id": "arm0_cold_start-r1",
+          "arm": "arm0_cold_start",
+          "repeat": 1,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": false,
+                "tool_hops": 4,
+                "search_calls": 2,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 10,
+                "cache_read": 55435,
+                "cache_write": 27671,
+                "output": 773,
+                "total_input": 83116
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 0,
+                    "cache_write": 9616,
+                    "output": 145,
+                    "total_input": 9620
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 9616,
+                    "cache_write": 10926,
+                    "output": 54,
+                    "total_input": 20544
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 20542,
+                    "cache_write": 4735,
+                    "output": 215,
+                    "total_input": 25279
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 25277,
+                    "cache_write": 2394,
+                    "output": 359,
+                    "total_input": 27673
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 2,
+              "turn_id": "audit_and_supersession",
+              "registry_slug": "reference/calibration-ledger",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": false,
+                "tool_hops": 3,
+                "search_calls": 1,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 8,
+                "cache_read": 90470,
+                "cache_write": 11165,
+                "output": 882,
+                "total_input": 101643
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 27671,
+                    "cache_write": 455,
+                    "output": 178,
+                    "total_input": 28130
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 28126,
+                    "cache_write": 6547,
+                    "output": 57,
+                    "total_input": 34675
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 34673,
+                    "cache_write": 4163,
+                    "output": 647,
+                    "total_input": 38838
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 3,
+              "turn_id": "recent_arrivals",
+              "registry_slug": "reference/dispatch-manifest",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": false,
+                "tool_hops": 3,
+                "search_calls": 1,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 8,
+                "cache_read": 125175,
+                "cache_write": 13113,
+                "output": 623,
+                "total_input": 138296
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 38836,
+                    "cache_write": 713,
+                    "output": 182,
+                    "total_input": 39553
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 39549,
+                    "cache_write": 7241,
+                    "output": 58,
+                    "total_input": 46792
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c8b82d0811397295adb78b0e865c879c192d4be5af173223806879e2b15f5a29",
+                  "tools_sha256": "42cbdef7e0461f6cd6a79a00b98a778f81eb9fdde300cf53bfeb3b8c5f49587c",
+                  "system_sha256": "68d71c5ac92b6c70a83017c861fa6e690401cac11aa0cf87df18b4417b34bba4",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 46790,
+                    "cache_write": 5159,
+                    "output": 383,
+                    "total_input": 51951
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": true,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 3,
+          "unsubmitted_turns": 0,
+          "warm_steps": 9,
+          "prefix_sha256_mutated_steps": 0,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 26,
+            "cache_read": 271080,
+            "cache_write": 51949,
+            "output": 2278,
+            "total_input": 323055
+          },
+          "non_cached_input": 51975,
+          "cache_read_share": 0.8391140827413289,
+          "non_cached_input_ratio": 0.16088591725867113
+        },
+        {
+          "session_id": "arm0_cold_start-r2",
+          "arm": "arm0_cold_start",
+          "repeat": 2,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": false,
+                "tool_hops": 9,
+                "search_calls": 4,
+                "list_find_calls": 2,
+                "item_page_reads": 2,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 16,
+                "cache_read": 195390,
+                "cache_write": 57102,
+                "output": 1421,
+                "total_input": 252508
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 0,
+                    "cache_write": 9613,
+                    "output": 140,
+                    "total_input": 9617
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 9613,
+                    "cache_write": 10241,
+                    "output": 54,
+                    "total_input": 19856
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 19854,
+                    "cache_write": 4735,
+                    "output": 268,
+                    "total_input": 24591
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 24589,
+                    "cache_write": 12644,
+                    "output": 233,
+                    "total_input": 37235
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 5,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 37233,
+                    "cache_write": 12620,
+                    "output": 205,
+                    "total_input": 49855
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 6,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 49853,
+                    "cache_write": 4395,
+                    "output": 153,
+                    "total_input": 54250
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 7,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 54248,
+                    "cache_write": 2854,
+                    "output": 368,
+                    "total_input": 57104
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 2,
+              "turn_id": "audit_and_supersession",
+              "registry_slug": "reference/calibration-ledger",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 5,
+                "search_calls": 1,
+                "list_find_calls": 1,
+                "item_page_reads": 2,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 10,
+                "cache_read": 245337,
+                "cache_write": 16639,
+                "output": 1162,
+                "total_input": 261986
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 57102,
+                    "cache_write": 466,
+                    "output": 57,
+                    "total_input": 57572
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 57568,
+                    "cache_write": 4165,
+                    "output": 312,
+                    "total_input": 61735
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 61733,
+                    "cache_write": 7201,
+                    "output": 334,
+                    "total_input": 68936
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 68934,
+                    "cache_write": 4807,
+                    "output": 459,
+                    "total_input": 73743
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 3,
+              "turn_id": "recent_arrivals",
+              "registry_slug": "reference/dispatch-manifest",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 5,
+                "search_calls": 3,
+                "list_find_calls": 0,
+                "item_page_reads": 1,
+                "pointer_delivered": false,
+                "pointer_followed": false
+              },
+              "usage": {
+                "uncached_input": 14,
+                "cache_read": 474585,
+                "cache_write": 12356,
+                "output": 1122,
+                "total_input": 486955
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 73741,
+                    "cache_write": 525,
+                    "output": 58,
+                    "total_input": 74270
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 74266,
+                    "cache_write": 5161,
+                    "output": 267,
+                    "total_input": 79429
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 79427,
+                    "cache_write": 2374,
+                    "output": 150,
+                    "total_input": 81803
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 81801,
+                    "cache_write": 281,
+                    "output": 178,
+                    "total_input": 82084
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 5,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 82082,
+                    "cache_write": 1186,
+                    "output": 156,
+                    "total_input": 83270
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                },
+                {
+                  "step": 6,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e9e01b343be90939c62b84127f302ebddb985f63c8d06b49b83ea605a7b7329d",
+                  "tools_sha256": "7622a3507dc1b9ea709cb373e380a7c3d236952f95c4289f1303040fad89250a",
+                  "system_sha256": "6e9049b95243f638f8492e6c9fac84e26d8d801f55b3d33c307c73212f81ee50",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 83268,
+                    "cache_write": 2829,
+                    "output": 313,
+                    "total_input": 86099
+                  },
+                  "meta": {
+                    "pointer_slugs": []
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": true,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 3,
+          "unsubmitted_turns": 0,
+          "warm_steps": 16,
+          "prefix_sha256_mutated_steps": 0,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 40,
+            "cache_read": 915312,
+            "cache_write": 86097,
+            "output": 3705,
+            "total_input": 1001449
+          },
+          "non_cached_input": 86137,
+          "cache_read_share": 0.913987631921346,
+          "non_cached_input_ratio": 0.08601236807865403
+        }
+      ],
+      "arm1_proactive_tail": [
+        {
+          "session_id": "arm1_proactive_tail-r1",
+          "arm": "arm1_proactive_tail",
+          "repeat": 1,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 4,
+                "search_calls": 2,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 1988,
+                "cache_read": 65910,
+                "cache_write": 30629,
+                "output": 931,
+                "total_input": 98527
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 396,
+                    "cache_read": 0,
+                    "cache_write": 9604,
+                    "output": 54,
+                    "total_input": 10000
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 9604,
+                    "cache_write": 4737,
+                    "output": 121,
+                    "total_input": 14739
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 14341,
+                    "cache_write": 6554,
+                    "output": 168,
+                    "total_input": 21293
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 20895,
+                    "cache_write": 175,
+                    "output": 172,
+                    "total_input": 21468
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 5,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 21070,
+                    "cache_write": 9559,
+                    "output": 416,
+                    "total_input": 31027
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 2,
+              "turn_id": "audit_and_supersession",
+              "registry_slug": "reference/calibration-ledger",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 2,
+                "search_calls": 1,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 1273,
+                "cache_read": 97076,
+                "cache_write": 5566,
+                "output": 926,
+                "total_input": 103915
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 423,
+                    "cache_read": 30629,
+                    "cache_write": 512,
+                    "output": 57,
+                    "total_input": 31564
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1100
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 425,
+                    "cache_read": 31141,
+                    "cache_write": 4165,
+                    "output": 421,
+                    "total_input": 35731
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1100
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 425,
+                    "cache_read": 35306,
+                    "cache_write": 889,
+                    "output": 448,
+                    "total_input": 36620
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1100
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 3,
+              "turn_id": "recent_arrivals",
+              "registry_slug": "reference/dispatch-manifest",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 1,
+                "search_calls": 0,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 824,
+                "cache_read": 72904,
+                "cache_write": 5675,
+                "output": 489,
+                "total_input": 79403
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 411,
+                    "cache_read": 36195,
+                    "cache_write": 514,
+                    "output": 58,
+                    "total_input": 37120
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/dispatch-manifest"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1049
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "c2bb899866616912275c99d3cd251b4188eb88f38d4ff055ae5ab47b9a9dc4cc",
+                  "tools_sha256": "47f674f8433ace4e3197f15754f794724f47fca39cf7d2f75b373a8613ddfd4f",
+                  "system_sha256": "7d82c12f5005ade2dbd0dc54c152fd04dd31a2eef748118773b6b5620fcb2c41",
+                  "usage": {
+                    "uncached_input": 413,
+                    "cache_read": 36709,
+                    "cache_write": 5161,
+                    "output": 431,
+                    "total_input": 42283
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/dispatch-manifest"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1049
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": true,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 3,
+          "unsubmitted_turns": 0,
+          "warm_steps": 9,
+          "prefix_sha256_mutated_steps": 0,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 4085,
+            "cache_read": 235890,
+            "cache_write": 41870,
+            "output": 2346,
+            "total_input": 281845
+          },
+          "non_cached_input": 45955,
+          "cache_read_share": 0.8369493870744558,
+          "non_cached_input_ratio": 0.16305061292554418
+        },
+        {
+          "session_id": "arm1_proactive_tail-r2",
+          "arm": "arm1_proactive_tail",
+          "repeat": 2,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 2,
+                "search_calls": 1,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 1192,
+                "cache_read": 23971,
+                "cache_write": 20717,
+                "output": 727,
+                "total_input": 45880
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 396,
+                    "cache_read": 0,
+                    "cache_write": 9617,
+                    "output": 54,
+                    "total_input": 10013
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 9617,
+                    "cache_write": 4737,
+                    "output": 127,
+                    "total_input": 14752
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 398,
+                    "cache_read": 14354,
+                    "cache_write": 6363,
+                    "output": 546,
+                    "total_input": 21115
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1045
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 2,
+              "turn_id": "audit_and_supersession",
+              "registry_slug": "reference/calibration-ledger",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 1,
+                "search_calls": 0,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 848,
+                "cache_read": 42076,
+                "cache_write": 4807,
+                "output": 758,
+                "total_input": 47731
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 423,
+                    "cache_read": 20717,
+                    "cache_write": 642,
+                    "output": 57,
+                    "total_input": 21782
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1100
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 425,
+                    "cache_read": 21359,
+                    "cache_write": 4165,
+                    "output": 701,
+                    "total_input": 25949
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1100
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 3,
+              "turn_id": "recent_arrivals",
+              "registry_slug": "reference/dispatch-manifest",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 1,
+                "search_calls": 0,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 824,
+                "cache_read": 51815,
+                "cache_write": 5928,
+                "output": 446,
+                "total_input": 58567
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 411,
+                    "cache_read": 25524,
+                    "cache_write": 767,
+                    "output": 58,
+                    "total_input": 26702
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/dispatch-manifest"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1049
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a666af12fab009d5d7bb2878da3e754cc3b600a55eff1883d80b72ad5872ce6f",
+                  "tools_sha256": "6acc1c0899547fc1c83c0c6955eab31c8b2c7a30e26dd2babf60680a5d2e3651",
+                  "system_sha256": "252f13009324a639fd2108a3305a77cb0835a20d7f7db4a8164b987951dd516a",
+                  "usage": {
+                    "uncached_input": 413,
+                    "cache_read": 26291,
+                    "cache_write": 5161,
+                    "output": 388,
+                    "total_input": 31865
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/dispatch-manifest"
+                    ],
+                    "tail_applied": true,
+                    "tail_format": "anthropic-messages",
+                    "dynamic_tail_chars": 1049
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": true,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 3,
+          "unsubmitted_turns": 0,
+          "warm_steps": 6,
+          "prefix_sha256_mutated_steps": 0,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 2864,
+            "cache_read": 117862,
+            "cache_write": 31452,
+            "output": 1931,
+            "total_input": 152178
+          },
+          "non_cached_input": 34316,
+          "cache_read_share": 0.77450091340404,
+          "non_cached_input_ratio": 0.22549908659596
+        }
+      ],
+      "arm2_proactive_prefix_mutating": [
+        {
+          "session_id": "arm2_proactive_prefix_mutating-r1",
+          "arm": "arm2_proactive_prefix_mutating",
+          "repeat": 1,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 4,
+                "search_calls": 2,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 12,
+                "cache_read": 53216,
+                "cache_write": 67190,
+                "output": 936,
+                "total_input": 120418
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a25485703eaf6669d424d2c2a2f262071665a6259826fe0b0251672f7e8dd0ed",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "346905c7806640980e53e6bceac2b0f6fdb39921c8b3b6b6091e88a79894fba1",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 0,
+                    "cache_write": 9989,
+                    "output": 54,
+                    "total_input": 9993
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "system_addition_chars": 1045
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 7858,
+                    "cache_write": 6660,
+                    "output": 95,
+                    "total_input": 14520
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 14518,
+                    "cache_write": 6333,
+                    "output": 130,
+                    "total_input": 20853
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 20851,
+                    "cache_write": 10282,
+                    "output": 236,
+                    "total_input": 31135
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 5,
+                  "provider": "anthropic",
+                  "prefix_sha256": "a25485703eaf6669d424d2c2a2f262071665a6259826fe0b0251672f7e8dd0ed",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "346905c7806640980e53e6bceac2b0f6fdb39921c8b3b6b6091e88a79894fba1",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 9989,
+                    "cache_write": 33926,
+                    "output": 421,
+                    "total_input": 43917
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "system_addition_chars": 1045
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 2,
+              "turn_id": "audit_and_supersession",
+              "registry_slug": "reference/calibration-ledger",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 1,
+                "search_calls": 0,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 6,
+                "cache_read": 38991,
+                "cache_write": 53857,
+                "output": 752,
+                "total_input": 92854
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e5056a955f6c0872caf0c807110a9ab034a8fd0f634e352c545ed0de1fdc3d64",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "a778c200bec5816a0fa009de54488fbad0e28ddf7763ecb01a3003090c60ef24",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 7858,
+                    "cache_write": 36601,
+                    "output": 57,
+                    "total_input": 44463
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/calibration-ledger"
+                    ],
+                    "system_addition_chars": 1100
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 31133,
+                    "cache_write": 17256,
+                    "output": 695,
+                    "total_input": 48391
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                }
+              ]
+            },
+            {
+              "turn_index": 3,
+              "turn_id": "recent_arrivals",
+              "registry_slug": "reference/dispatch-manifest",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": null,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 2,
+                "search_calls": 1,
+                "list_find_calls": 0,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 8,
+                "cache_read": 110558,
+                "cache_write": 49437,
+                "output": 643,
+                "total_input": 160003
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "e873c860f0287f8871d1f9a4c0241117a250ad7bc1fb1fd538e3064e5846030a",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "9d2bcc12dbdc542269698c9b884a1802304f07c0a44abfcef1a6182d748a3129",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 7858,
+                    "cache_write": 41515,
+                    "output": 58,
+                    "total_input": 49377
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/dispatch-manifest"
+                    ],
+                    "system_addition_chars": 1049
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 48389,
+                    "cache_write": 5922,
+                    "output": 291,
+                    "total_input": 54313
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "49b493efb21f6c800cec20af6e8053c05442790f2e47c6fb5bcdec4ebca4a137",
+                  "tools_sha256": "da43853a81a92cd3ae93dcc1d39faf7b539b681c3e7444bfcf39a73cd3fb8066",
+                  "system_sha256": "82f6f388d452ead283c14e9f5a85e77cec23f3604c2ddf8422db4446bdec5e92",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 54311,
+                    "cache_write": 2000,
+                    "output": 294,
+                    "total_input": 56313
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": true,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 3,
+          "unsubmitted_turns": 0,
+          "warm_steps": 9,
+          "prefix_sha256_mutated_steps": 6,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 26,
+            "cache_read": 202765,
+            "cache_write": 170484,
+            "output": 2331,
+            "total_input": 373275
+          },
+          "non_cached_input": 170510,
+          "cache_read_share": 0.5432054115598419,
+          "non_cached_input_ratio": 0.4567945884401581
+        },
+        {
+          "session_id": "arm2_proactive_prefix_mutating-r2",
+          "arm": "arm2_proactive_prefix_mutating",
+          "repeat": 2,
+          "model": "anthropic:claude-opus-5-5",
+          "turns": [
+            {
+              "turn_index": 1,
+              "turn_id": "active_inventory",
+              "registry_slug": "reference/network-roster",
+              "stop": "submitted",
+              "answer": {
+                "submitted": true,
+                "exact_match": true,
+                "precision": 1,
+                "recall": 1,
+                "f1": 1,
+                "count_match": true,
+                "missing_ids": [],
+                "extra_ids": [],
+                "wrong_pairings": []
+              },
+              "trace": {
+                "opened_canonical_registry": true,
+                "hop1_registry_open": true,
+                "tool_hops": 4,
+                "search_calls": 2,
+                "list_find_calls": 1,
+                "item_page_reads": 0,
+                "pointer_delivered": true,
+                "pointer_followed": true
+              },
+              "usage": {
+                "uncached_input": 10,
+                "cache_read": 43836,
+                "cache_write": 42136,
+                "output": 1142,
+                "total_input": 85982
+              },
+              "steps": [
+                {
+                  "step": 1,
+                  "provider": "anthropic",
+                  "prefix_sha256": "30cd83fecd711f7d546f08c2bb7ad94dd8858039fa2dc3332852c6a65c79d08b",
+                  "tools_sha256": "39d2ec289606d251285b5698ec3af96d0339d5f5be8d6bc517a8c8a24ae0bed6",
+                  "system_sha256": "f65db5901423c21a0fa366ac68ee267ce072aeecdb0a022c8f74c0bacb1f1438",
+                  "usage": {
+                    "uncached_input": 4,
+                    "cache_read": 0,
+                    "cache_write": 9984,
+                    "output": 54,
+                    "total_input": 9988
+                  },
+                  "meta": {
+                    "pointer_slugs": [
+                      "reference/network-roster"
+                    ],
+                    "system_addition_chars": 1045
+                  }
+                },
+                {
+                  "step": 2,
+                  "provider": "anthropic",
+                  "prefix_sha256": "eb9abc07951b497e30eb4c29413f76547fbd890cbb495af72b0aaf25e9c1154e",
+                  "tools_sha256": "39d2ec289606d251285b5698ec3af96d0339d5f5be8d6bc517a8c8a24ae0bed6",
+                  "system_sha256": "02656a6c06142066c1413c4b50cb809d4f19d24d69cd2c1797e4f3bbda49e4ec",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 7855,
+                    "cache_write": 6658,
+                    "output": 188,
+                    "total_input": 14515
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 3,
+                  "provider": "anthropic",
+                  "prefix_sha256": "eb9abc07951b497e30eb4c29413f76547fbd890cbb495af72b0aaf25e9c1154e",
+                  "tools_sha256": "39d2ec289606d251285b5698ec3af96d0339d5f5be8d6bc517a8c8a24ae0bed6",
+                  "system_sha256": "02656a6c06142066c1413c4b50cb809d4f19d24d69cd2c1797e4f3bbda49e4ec",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 14513,
+                    "cache_write": 6955,
+                    "output": 240,
+                    "total_input": 21470
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                },
+                {
+                  "step": 4,
+                  "provider": "anthropic",
+                  "prefix_sha256": "eb9abc07951b497e30eb4c29413f76547fbd890cbb495af72b0aaf25e9c1154e",
+                  "tools_sha256": "39d2ec289606d251285b5698ec3af96d0339d5f5be8d6bc517a8c8a24ae0bed6",
+                  "system_sha256": "02656a6c06142066c1413c4b50cb809d4f19d24d69cd2c1797e4f3bbda49e4ec",
+                  "usage": {
+                    "uncached_input": 2,
+                    "cache_read": 21468,
+                    "cache_write": 18539,
+                    "output": 660,
+                    "total_input": 40009
+                  },
+                  "meta": {
+                    "pointer_slugs": [],
+                    "system_addition_chars": 409
+                  }
+                }
+              ]
+            }
+          ],
+          "session_all3_pass": false,
+          "turn1_standalone_exact_match": true,
+          "exact_complete_turns": 1,
+          "unsubmitted_turns": 0,
+          "warm_steps": 3,
+          "prefix_sha256_mutated_steps": 1,
+          "first_step_cache_read": 0,
+          "usage": {
+            "uncached_input": 10,
+            "cache_read": 43836,
+            "cache_write": 42136,
+            "output": 1142,
+            "total_input": 85982
+          },
+          "non_cached_input": 42146,
+          "cache_read_share": 0.509827638342909,
+          "non_cached_input_ratio": 0.490172361657091
+        }
+      ]
+    }
+  },
+  "public_redaction_note": "Spend totals, cap fields, local ledger paths, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}

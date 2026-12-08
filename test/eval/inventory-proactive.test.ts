@@ -206,6 +206,10 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     };
     expect(goodArms.arm1_proactive_tail.pass_hat_3_exact).toBe(1);
     expect(goodArms.arm1_proactive_tail.pass_hat_3_unbiased).toBe(1);
+    // Partial Stage-0 runs (<3 repeats completed before abort) must still summarize cleanly with null unbiased pass^3.
+    const partialArm = summarizeArm('arm2_proactive_prefix_mutating', [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true)));
+    expect(partialArm.sessions).toBe(2);
+    expect(partialArm.pass_hat_3_unbiased).toBeNull();
     expect(evaluateStage0Gates(goodArms, 0).passed).toBe(true);
     expect(evaluateStage0Gates(goodArms, 1).passed).toBe(false);
     expect(evaluateStage0Gates({ ...goodArms, arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2, 3].map(r => makeSession('arm0_cold_start', r, true, false, false))) }, 0).passed).toBe(false);
