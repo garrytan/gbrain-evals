@@ -1,8 +1,49 @@
 import type { HybridSearchMeta } from 'gbrain/types';
 
 /** Explicit controls for comparisons that should not inherit a user's search mode. */
-export const RETRIEVAL_EMBEDDER = 'openai:text-embedding-3-large';
-export const RETRIEVAL_DIMENSIONS = 1536;
+export const DEFAULT_RETRIEVAL_EMBEDDER = 'openai:text-embedding-3-large';
+export const DEFAULT_RETRIEVAL_DIMENSIONS = 1536;
+
+export interface RetrievalEmbedderChoice {
+  embedder: string;
+  dimensions: number;
+  /** True when the environment replaced the default model; such a run is not publishable. */
+  overridden: boolean;
+}
+
+/**
+ * Pick the embedding model for the retrieval rows. By default every run embeds with
+ * DEFAULT_RETRIEVAL_EMBEDDER so published numbers stay comparable. BRAINBENCH_EMBEDDER
+ * (a gbrain model id such as `openai:nomic-embed-text-v1.5`) and
+ * BRAINBENCH_EMBEDDING_DIMENSIONS (its vector size) let a team measure the model it
+ * actually runs, for example a local OpenAI-compatible server reached through
+ * OPENAI_BASE_URL. Both must be set together.
+ */
+export function resolveRetrievalEmbedder(
+  env: Record<string, string | undefined> = process.env,
+): RetrievalEmbedderChoice {
+  const model = env.BRAINBENCH_EMBEDDER?.trim() || undefined;
+  const rawDims = env.BRAINBENCH_EMBEDDING_DIMENSIONS?.trim() || undefined;
+  if (model === undefined && rawDims === undefined) {
+    return { embedder: DEFAULT_RETRIEVAL_EMBEDDER, dimensions: DEFAULT_RETRIEVAL_DIMENSIONS, overridden: false };
+  }
+  if (model === undefined || rawDims === undefined) {
+    throw new Error('Set BRAINBENCH_EMBEDDER and BRAINBENCH_EMBEDDING_DIMENSIONS together, or neither.');
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*:\S+$/.test(model)) {
+    throw new Error(`BRAINBENCH_EMBEDDER must be a gbrain model id like provider:model, got ${JSON.stringify(model)}.`);
+  }
+  const dimensions = Number(rawDims);
+  if (!Number.isInteger(dimensions) || dimensions < 1) {
+    throw new Error(`BRAINBENCH_EMBEDDING_DIMENSIONS must be a positive integer, got ${JSON.stringify(rawDims)}.`);
+  }
+  return { embedder: model, dimensions, overridden: true };
+}
+
+const RETRIEVAL_EMBEDDER_CHOICE = resolveRetrievalEmbedder();
+export const RETRIEVAL_EMBEDDER = RETRIEVAL_EMBEDDER_CHOICE.embedder;
+export const RETRIEVAL_DIMENSIONS = RETRIEVAL_EMBEDDER_CHOICE.dimensions;
+export const RETRIEVAL_EMBEDDER_OVERRIDDEN = RETRIEVAL_EMBEDDER_CHOICE.overridden;
 export const RETRIEVAL_RERANKER = 'voyage:rerank-2.5';
 
 export function retrievalPins(reranker = false, autocut = false): Record<string, string> {

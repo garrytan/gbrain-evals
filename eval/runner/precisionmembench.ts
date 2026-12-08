@@ -68,7 +68,7 @@ import {
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, receiptPath, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION, type Receipt } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
-import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS } from './retrieval-pins.ts';
+import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS, RETRIEVAL_EMBEDDER_OVERRIDDEN } from './retrieval-pins.ts';
 
 const PMB_DIR = join(import.meta.dir, '..', 'precisionmembench');
 const FIXTURE_BELIEFS = join(PMB_DIR, 'fixtures', 'beliefs.seed.json');
@@ -494,7 +494,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       n_scored: summary.n_scored,
       completion_rate: summary.completion_rate,
       errors: summary.errors,
-      publishable: summary.publishable && !partial && !executionIncomplete,
+      publishable: summary.publishable && !partial && !executionIncomplete && !RETRIEVAL_EMBEDDER_OVERRIDDEN,
       finished_at: new Date().toISOString(),
       ...cost,
       data: {

@@ -50,6 +50,12 @@
  *                           values fall back to 5 with a warning instead of
  *                           producing zero runs + a crash
  *                           (audit orchestrators-12).
+ *   BRAINBENCH_EMBEDDER     gbrain embedding model id for the retrieval rows
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS  its vector size. Set both or neither.
+ *                           Default openai:text-embedding-3-large at 1536. Use
+ *                           them to measure the model a team actually runs, e.g.
+ *                           a local OpenAI-compatible server via OPENAI_BASE_URL.
+ *                           A run with a replaced model is not publishable.
  *
  * Receipt: eval/reports/multi-adapter/receipt.json (WS0 contract). Probe
  * universe = adapter x applicable gold-bearing query; an adapter crash is a
@@ -77,7 +83,7 @@ import { getTier5FuzzyQueries, getTier5_5SyntheticQueries } from './queries/inde
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
-import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS, observedSearchFailures } from './retrieval-pins.ts';
+import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS, RETRIEVAL_EMBEDDER_OVERRIDDEN, observedSearchFailures } from './retrieval-pins.ts';
 import { createHash } from 'crypto';
 
 export const BASELINE_SEARCH_CONFIG = retrievalPins();
@@ -854,7 +860,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     n_scored: summary.n_scored,
     completion_rate: summary.completion_rate,
     errors: summary.errors,
-    publishable: summary.publishable && failedAdapters.length === 0 && !stubEmbed,
+    publishable: summary.publishable && failedAdapters.length === 0 && !stubEmbed && !RETRIEVAL_EMBEDDER_OVERRIDDEN,
     gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersion(),
     gbrain_pin: gbrainPin(),
     ...gateRunnerReceiptFields(ctx),
