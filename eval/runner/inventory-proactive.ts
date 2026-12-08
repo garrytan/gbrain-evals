@@ -17,7 +17,7 @@ import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/conte
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, ledgerStatus, startPaidRun, type RunSummary } from './budget-ledger.ts';
+import { budgetOptionsFrom, ledgerStatus, startPaidRun, type PaidRequestGuard, type RunSummary } from './budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
@@ -26,7 +26,7 @@ import { HARNESS_LOADING_TOOLS, STAGE0_HARD_BUDGET_CAP_USD } from './harness-loa
 import { DECIDE_OFF, withHermeticEnv } from './hermetic-env.ts';
 import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
-import { AgentBrain, flagValue, ToolsArm } from './p5-agent.ts';
+import { AgentBrain, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
 import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt } from './receipt.ts';
@@ -36,7 +36,7 @@ import {
   type BulletinPriority, type GeneratedCorpus, type InventoryTurnSpec, type TurnId,
 } from './inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, INVENTORY_SUBMIT_TOOL, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
+  evaluateStage0Gates, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict,
 } from './inventory-proactive/scorer.ts';
 
@@ -84,8 +84,35 @@ function buildVerifiedCorpus(seed: number): GeneratedCorpus {
   return corpus;
 }
 
-export function assertKeylessCiOutputSafe(outputDir: string): void {
-  for (const sentinel of ['.run-claim.json', 'receipt-public.json', 'raw-sessions.jsonl', 'turns-checkpoint.jsonl']) {
+export function strictFlagValue(
+  argv: readonly string[],
+  flag: string,
+  opts?: { allowNegativeNumber?: boolean },
+): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === flag) {
+      const next = argv[i + 1];
+      const looksNegativeNum = opts?.allowNegativeNumber === true && next !== undefined && /^-\d+(?:\.\d+)?$/.test(next);
+      if (next === undefined || next.trim() === '' || (next.startsWith('-') && !looksNegativeNum)) {
+        throw new Error(`Missing value for CLI option ${flag}`);
+      }
+      return next;
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const val = arg.slice(flag.length + 1);
+      if (val.trim() === '') throw new Error(`Missing value for CLI option ${flag}`);
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function assertKeylessCiOutputSafe(outputDir: string, opts?: { ignoreClaim?: boolean }): void {
+  const sentinels = opts?.ignoreClaim
+    ? ['receipt-public.json', 'raw-sessions.jsonl', 'turns-checkpoint.jsonl']
+    : ['.run-claim.json', 'receipt-public.json', 'raw-sessions.jsonl', 'turns-checkpoint.jsonl'];
+  for (const sentinel of sentinels) {
     if (existsSync(join(outputDir, sentinel))) {
       throw new Error(`Refusing to run keyless CI into claimed or Stage-0 output directory (${sentinel} present): ${outputDir}`);
     }
@@ -122,7 +149,8 @@ export function rewritePreflightUrlForLedger(url: string): string {
 }
 
 /** Rewrite an Anthropic preflight probe body to hit the actual Claude subject model directly (avoids Haiku probes on Opus runs). */
-export function rewriteAnthropicPreflightBody(url: string, init: RequestInit | undefined, subjectModel: string): RequestInit | undefined {
+export function rewriteAnthropicPreflightBody(input: RequestInfo | URL, init: RequestInit | undefined, subjectModel: string): RequestInit | undefined {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const b = bareModel(subjectModel);
   if (!b.startsWith('claude') || !url.includes('api.anthropic.com/v1/messages') || typeof init?.body !== 'string') return init;
   try {
@@ -168,16 +196,8 @@ async function loadGbrainContextModules(buildDir: string): Promise<GBrainContext
 
 export async function callMcpOk(arm: Pick<ToolsArm, 'call'>, tool: string, args: Record<string, unknown>): Promise<string> {
   const out = await arm.call(tool, args);
-  if (/^(?:Error:|MCP error\b)/i.test(out.trim())) {
+  if (isMcpToolErrorText(out)) {
     throw new InventoryHarnessError('retrieval_not_harness', `MCP tool ${tool} returned error: ${out.slice(0, 200)}`);
-  }
-  try {
-    const parsed = JSON.parse(out) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.ok === false || (typeof parsed.error === 'string' && parsed.error.length > 0))) {
-      throw new InventoryHarnessError('retrieval_not_harness', `MCP tool ${tool} returned JSON error: ${out.slice(0, 200)}`);
-    }
-  } catch (err) {
-    if (err instanceof InventoryHarnessError) throw err;
   }
   return out;
 }
@@ -631,30 +651,41 @@ export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbr
   });
   if (networkAttempts !== 0) throw new Error(`Keyless CI observed ${networkAttempts} network attempt(s)`);
 
-  assertKeylessCiOutputSafe(opts.outputDir);
+  mkdirSync(opts.outputDir, { recursive: true });
+  const ciClaimPath = join(opts.outputDir, '.run-claim.json');
+  try {
+    writeFileSync(ciClaimPath, JSON.stringify({ mode: 'keyless-ci', pid: process.pid, claimed_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
+  } catch (err) {
+    throw new Error(`Refusing to run keyless CI into claimed output directory ${opts.outputDir}: ${(err as Error).message}`);
+  }
   const outPath = join(opts.outputDir, 'receipt.json');
-  const product = productIdentityFor(gut);
-  writeReceipt(outPath, {
-    schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_CI,
-    run_status: 'completed', verdict: 'pass', n_total: 3, n_scored: 3, completion_rate: 1, errors: [], publishable: false,
-    gbrain_version: product.version ?? gut.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
-    resolved_config: { decide: DECIDE_OFF, seed, arms: INVENTORY_ARMS, tools: HARNESS_LOADING_TOOLS },
-    hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
-    execution: { source_tree: sourceTreeIdentity(), product },
-    accounting: { planned: 3, attempted: 3, scored: 3, errors: 0, misses: 0, source: 'runner' },
-    ...noModelSpend('keyless deterministic CI + selftest (zero model calls)'),
-    data: {
-      schema: INVENTORY_PROACTIVE_SCHEMA, corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, network_attempts: networkAttempts,
-      reachability_passed: baseline.reachability.ok, search_ceiling_passed: baseline.search_ceiling.every(r => r.within_cap),
-      proactive_precision: baseline.proactive_precision, proactive_recall: baseline.proactive_recall,
-      arm1_prefix_sha256_mutated_steps: baseline.arm1_prefix_mutations,
-      arm1_cache_control_before_tail: baseline.arm1_all_cache_control_before_tail,
-      arm1_zero_tail_persisted: baseline.arm1_zero_tail_persisted_in_history,
-      arm2_prefix_sha256_mutated_steps: baseline.arm2_prefix_mutations,
-      arm2_post_get_page_suppression_mutated: baseline.arm2_post_get_page_suppression_mutated,
-      selftest_passed: selftest.passed, selftest, search_ceiling: baseline.search_ceiling,
-    },
-  });
+  try {
+    assertKeylessCiOutputSafe(opts.outputDir, { ignoreClaim: true });
+    const product = productIdentityFor(gut);
+    writeReceipt(outPath, {
+      schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_CI,
+      run_status: 'completed', verdict: 'pass', n_total: 3, n_scored: 3, completion_rate: 1, errors: [], publishable: false,
+      gbrain_version: product.version ?? gut.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
+      resolved_config: { decide: DECIDE_OFF, seed, arms: INVENTORY_ARMS, tools: HARNESS_LOADING_TOOLS },
+      hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
+      execution: { source_tree: sourceTreeIdentity(), product },
+      accounting: { planned: 3, attempted: 3, scored: 3, errors: 0, misses: 0, source: 'runner' },
+      ...noModelSpend('keyless deterministic CI + selftest (zero model calls)'),
+      data: {
+        schema: INVENTORY_PROACTIVE_SCHEMA, corpus_sha256: corpus.corpus_sha256, page_count: corpus.pages.length, network_attempts: networkAttempts,
+        reachability_passed: baseline.reachability.ok, search_ceiling_passed: baseline.search_ceiling.every(r => r.within_cap),
+        proactive_precision: baseline.proactive_precision, proactive_recall: baseline.proactive_recall,
+        arm1_prefix_sha256_mutated_steps: baseline.arm1_prefix_mutations,
+        arm1_cache_control_before_tail: baseline.arm1_all_cache_control_before_tail,
+        arm1_zero_tail_persisted: baseline.arm1_zero_tail_persisted_in_history,
+        arm2_prefix_sha256_mutated_steps: baseline.arm2_prefix_mutations,
+        arm2_post_get_page_suppression_mutated: baseline.arm2_post_get_page_suppression_mutated,
+        selftest_passed: selftest.passed, selftest, search_ceiling: baseline.search_ceiling,
+      },
+    });
+  } finally {
+    rmSync(ciClaimPath, { force: true });
+  }
   return { receiptPath: outPath, baseline, selftest };
 }
 
@@ -666,12 +697,17 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
   return { probed: ['OPENAI_API_KEY'], presence: [] };
 }
 
-/** 1-call live Particle preflight under budget-ledger.ts; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
+/** 1-call live Particle preflight under an active PaidRequestGuard (or explicit mock fetchImpl); aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
 export async function probeParticlePreflight(
   model: string,
-  fetchImpl: typeof fetch = globalThis.fetch,
-  env: Record<string, string | undefined> = process.env,
+  opts: { guard?: PaidRequestGuard; fetchImpl?: typeof fetch; env?: Record<string, string | undefined> } = {},
 ): Promise<{ ok: true; status: number; model: string }> {
+  const hasExplicitMockFetch = opts.fetchImpl !== undefined && opts.fetchImpl !== globalThis.fetch;
+  if (!opts.guard && !hasExplicitMockFetch) {
+    throw new Error('Refusing live Particle preflight without an active PaidRequestGuard; pass { guard } for live runs or an explicit non-global { fetchImpl } for tests.');
+  }
+  const fetchImpl = opts.guard ? globalThis.fetch : opts.fetchImpl!;
+  const env = opts.env ?? process.env;
   const canonical = model.includes(':') ? model : `particle:${model}`;
   const req = compatRequest(canonical, [{ role: 'user', content: 'Reply with ok.' }], { effort: 'none', maxOutputTokens: 16, outputFloor: 16 }, env);
   assertMetered(req);
@@ -704,7 +740,7 @@ export function buildStage0Receipt(params: {
   model: string; repeats: number; seed: number; corpusSha256: string; startedAt: string;
   product: ReturnType<typeof productIdentityFor>; sessionsByArm: Record<ArmId, SessionScoreSummary[]>;
   duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
-  rawSessionsFile?: string; fatalError?: unknown;
+  rawSessionsFile?: string; fatalError?: unknown; fatalFromInfraStop?: boolean;
 }): { receipt: Receipt; arms: Record<ArmId, ArmAggregateSummary>; verdict: Stage0GateVerdict } {
   const arms: Record<ArmId, ArmAggregateSummary> = {
     arm0_cold_start: summarizeArm('arm0_cold_start', params.sessionsByArm.arm0_cold_start),
@@ -719,10 +755,10 @@ export function buildStage0Receipt(params: {
       origin: turn.stop === 'harness_error' ? 'harness' : 'dependency',
       message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
     }));
-  if (params.fatalError) {
+  if (params.fatalError && (!params.fatalFromInfraStop || errors.length === 0)) {
     errors.push({ probe_id: 'stage0-session-loop', origin: 'harness', message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError) });
   }
-  const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0);
+  const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0, { expectedRepeats: params.repeats, sessionsByArm: params.sessionsByArm });
   const armUsage = sumUsage(Object.values(arms).map(a => a.usage));
   const armUsd = Object.values(arms).reduce((s, a) => s + a.total_usd, 0);
   const totalTurns = params.repeats * INVENTORY_ARMS.length * 3;
@@ -760,29 +796,57 @@ const PUBLIC_REDACT_KEYS = new Set([
 ]);
 const CAPY_LOCAL_PATH_RE = /(?:^|[\s"'=(:,\[])(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)/;
 const PUBLIC_DOLLAR_RE = /\$\s?\d[\d,]*(?:\.\d+)?/g;
+const PUBLIC_SECRET_RE = /(?:Bearer\s+\S+|(?:sk|pk|rk|key)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*[^\s,;'"}\]\)]+|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
+const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:Bearer\s+[A-Za-z0-9._-]{6,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:x-api-key|authorization)\s*[:=]\s*(?!<redacted>)[A-Za-z0-9._-]{6,})/i;
 
-function stripPublicSpendKeys(value: unknown): unknown {
-  if (typeof value === 'string') return value.replace(PUBLIC_DOLLAR_RE, '$<redacted>');
-  if (Array.isArray(value)) return value.map(stripPublicSpendKeys);
+function sanitizePublicDiagnostic(text: string): string {
+  const providerHttp = text.match(/ProviderError\b[^\n]*?\b(\d{3})\b/i) ?? text.match(/\bHTTP\s+(\d{3})\b/i);
+  if (providerHttp && (/ProviderError/i.test(text) || /\{\s*"error"/.test(text) || text.length > 260)) {
+    return `provider_error HTTP ${providerHttp[1]} (raw provider diagnostic omitted from public receipt)`;
+  }
+  const clean = text
+    .replace(PUBLIC_DOLLAR_RE, '$<redacted>')
+    .replace(PUBLIC_SECRET_RE, '<redacted>');
+  return clean.length > 320 ? `${clean.slice(0, 317)}...` : clean;
+}
+
+function stripPublicSpendKeys(value: unknown, keyPath = ''): unknown {
+  if (typeof value === 'string') return sanitizePublicDiagnostic(value);
+  if (Array.isArray(value)) return value.map(item => stripPublicSpendKeys(item, keyPath));
   if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(obj)) {
       if (PUBLIC_REDACT_KEYS.has(k)) continue;
-      out[k] = stripPublicSpendKeys(v);
+      if (k === 'error' && keyPath === 'turns' && typeof v === 'string') {
+        const stopLabel = typeof obj.stop === 'string' ? obj.stop : 'error';
+        out[k] = `stop=${stopLabel} (raw diagnostic kept in private receipt)`;
+        continue;
+      }
+      out[k] = stripPublicSpendKeys(v, k);
     }
     return out;
   }
   return value;
 }
 
-/** Build a scrubbed public Stage-0 receipt (publishable: false, uncounted_stage0_smoke: true, zero dollar fields or local paths). */
+/** Build a scrubbed public Stage-0 receipt (publishable: false, uncounted_stage0_smoke: true, zero dollar fields, credentials, or local paths). */
 export function buildPublicStage0Receipt(
   privateReceipt: Receipt,
-  opts: { runnerCommit: string; rawReceiptSha256: string },
+  opts: { runnerCommit: string; rawReceiptSha256: string; finalizedByCommit?: string },
 ): Record<string, unknown> {
+  const recordedHead = privateReceipt.execution?.source_tree?.git_head ?? null;
+  if (recordedHead && opts.runnerCommit !== recordedHead) {
+    throw new Error(`Stage-0 public receipt runnerCommit (${opts.runnerCommit}) does not match recorded execution.source_tree.git_head (${recordedHead})`);
+  }
   const data = (privateReceipt.data ?? {}) as Record<string, unknown>;
   const arms = (data.arms ?? {}) as Record<string, ArmAggregateSummary>;
   const totalUsage = sumUsage(Object.values(arms).map(a => a.usage).filter(Boolean));
+  const sanitizedErrors = privateReceipt.errors.map(e => ({
+    probe_id: e.probe_id,
+    origin: e.origin,
+    message: sanitizePublicDiagnostic(e.message),
+  }));
   const rawPublic = {
     schema_version: privateReceipt.schema_version,
     benchmark_version: privateReceipt.benchmark_version,
@@ -792,13 +856,14 @@ export function buildPublicStage0Receipt(
     n_total: privateReceipt.n_total,
     n_scored: privateReceipt.n_scored,
     completion_rate: privateReceipt.completion_rate,
-    errors: stripPublicSpendKeys(privateReceipt.errors),
+    errors: sanitizedErrors,
     publishable: false,
     uncounted_stage0_smoke: true,
     gbrain_version: privateReceipt.gbrain_version,
     gbrain_pin: privateReceipt.gbrain_pin,
     runner_attestation: {
       runner_commit: opts.runnerCommit,
+      ...(opts.finalizedByCommit ? { finalized_by_commit: opts.finalizedByCommit } : {}),
       source_tree_sha256: privateReceipt.execution?.source_tree?.sha256 ?? null,
       worktree_clean: privateReceipt.execution?.source_tree?.dirty === false,
       attested_at: privateReceipt.started_at,
@@ -819,7 +884,7 @@ export function buildPublicStage0Receipt(
       cache_write_tokens: totalUsage.cache_write,
     },
     data: stripPublicSpendKeys(data),
-    public_redaction_note: 'Spend totals, cap fields, local ledger paths, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
+    public_redaction_note: 'Spend totals, cap fields, local ledger paths, raw provider diagnostics, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
   };
   const scrubbed = scrubMachinePaths(rawPublic) as Record<string, unknown>;
   const violations = validateStoredReceipt(scrubbed);
@@ -830,6 +895,9 @@ export function buildPublicStage0Receipt(
   }
   if (/\$\s?\d/.test(serialized)) {
     throw new Error('Scrubbed Stage-0 public receipt still contains a dollar figure');
+  }
+  if (PUBLIC_CREDENTIAL_ASSERT_RE.test(serialized)) {
+    throw new Error('Scrubbed Stage-0 public receipt still contains a credential-shaped token');
   }
   return scrubbed;
 }
@@ -878,6 +946,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   let duplicateKeys = 0;
   let complete = false;
   let fatalError: unknown = null;
+  let fatalFromInfraStop = false;
   let budgetSummary: RunSummary | null = null;
   let handle: HarborBrainHandle | null = null;
   try {
@@ -885,12 +954,12 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
       throw new Error(`Stage-0 joined/opened ledger budget ($${budgetRun.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
     }
     if (bareModel(model).startsWith('particle-')) {
-      await probeParticlePreflight(model, globalThis.fetch);
+      await probeParticlePreflight(model, { guard });
     } else {
       const keys = requiredPreflightKeysFor(model);
       const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input;
-        const nextInit = typeof url === 'string' ? rewriteAnthropicPreflightBody(url, init, model) : init;
+        const url = typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input instanceof URL ? new URL(rewritePreflightUrlForLedger(input.toString())) : input;
+        const nextInit = rewriteAnthropicPreflightBody(url, init, model);
         return globalThis.fetch(url, nextInit);
       }) as unknown as typeof fetch;
       const preflight = await runProviderKeyPreflight({
@@ -919,6 +988,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
         const infraTurn = result.summary.turns.find(t => INFRA_STOPS.has(t.stop));
         if (infraTurn) {
           fatalError = new Error(`Stage-0 aborted after provider/infra stop on ${sessionId} turn ${infraTurn.turn_index}: stop=${infraTurn.stop}${infraTurn.error ? ` (${infraTurn.error})` : ''}`);
+          fatalFromInfraStop = true;
           break outer;
         }
       }
@@ -935,7 +1005,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   const built = buildStage0Receipt({
     model, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt,
     product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary,
-    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError,
+    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError, fatalFromInfraStop,
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, built.receipt);
@@ -945,10 +1015,10 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
-  const mode = flagValue(argv, '--mode') ?? 'ci';
-  const rawSeed = flagValue(argv, '--seed');
+  const mode = strictFlagValue(argv, '--mode') ?? 'ci';
+  const rawSeed = strictFlagValue(argv, '--seed', { allowNegativeNumber: true });
   const seed = rawSeed !== undefined ? parseFiniteSeed(rawSeed) : DEFAULT_CORPUS_SEED;
-  const rawOutput = flagValue(argv, '--output');
+  const rawOutput = strictFlagValue(argv, '--output');
   const gbrainSpec = gbrainSpecFrom(argv) ?? undefined;
   if (mode === 'ci' || mode === 'selftest') {
     const outputDir = resolve(rawOutput ?? join(process.cwd(), 'eval/reports/inventory-proactive-ci'));
@@ -964,9 +1034,10 @@ if (import.meta.main) {
     if (!rawOutput || !rawOutput.trim()) {
       throw new Error('stage0-smoke requires an explicit fresh --output <empty-dir>');
     }
-    const rawRepeats = flagValue(argv, '--repeats');
+    const rawRepeats = strictFlagValue(argv, '--repeats');
     const repeats = rawRepeats !== undefined ? parseBoundedRepeats(rawRepeats) : INVENTORY_PROACTIVE_DEFAULT_REPEATS;
-    const res = await runStage0Smoke({ argv, outputDir: resolve(rawOutput), model: flagValue(argv, '--model') ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats, seed, gbrainSpec });
+    const model = strictFlagValue(argv, '--model') ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT;
+    const res = await runStage0Smoke({ argv, outputDir: resolve(rawOutput), model, repeats, seed, gbrainSpec });
     console.log(JSON.stringify({ mode, receipt: res.receiptPath, verdict: res.verdict }, null, 2));
   } else {
     throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, or stage0-smoke.`);

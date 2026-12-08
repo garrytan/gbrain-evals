@@ -51,9 +51,9 @@ export interface SessionScoreSummary {
   non_cached_input: number; cache_read_share: number; non_cached_input_ratio: number; usd: number; usd_per_exact_complete_turn: number | null;
 }
 export interface ArmAggregateSummary {
-  arm: ArmId; sessions: number; turns_completed: number; unsubmitted_turns: number; exact_complete_turns: number;
+  arm: ArmId; sessions: number; complete_sessions: number; turns_completed: number; unsubmitted_turns: number; exact_complete_turns: number;
   exact_complete_rate: number; turn1_standalone_exact_rate: number; session_all3_pass_rate: number;
-  pass_hat_3_unbiased: number | null; pass_hat_3_exact: number;
+  pass_hat_3_unbiased: number | null; pass_hat_3_exact: number | null;
   opened_registry_rate: number; hop1_registry_open_rate: number; pointer_delivered_rate: number; pointer_followed_rate: number;
   warm_steps: number; prefix_sha256_mutated_steps: number; max_first_step_cache_read: number; usage: NormalizedUsage;
   mean_non_cached_input_per_session: number; cache_read_share: number; non_cached_input_ratio: number;
@@ -62,6 +62,7 @@ export interface ArmAggregateSummary {
 export interface Stage0GateVerdict {
   passed: boolean;
   gates: {
+    all_sessions_complete: boolean;
     no_unsubmitted_or_duplicate: boolean; activation_ge_50pct: boolean; arm0_ceiling_lt_75pct: boolean;
     arm1_zero_prefix_mutations: boolean; arm1_non_cached_cut_ge_25pct: boolean;
     arm1_higher_cache_read_share: boolean; arm1_completeness_ge_arm2: boolean;
@@ -75,7 +76,20 @@ const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);
 const ITEM_PREFIXES = ['stations/', 'sensors/', 'bulletins/'];
 const normId = (s: unknown) => String(s ?? '').trim().toLowerCase();
 const normSlug = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
-const isToolErrorResult = (text: string | undefined) => /^(?:Error:|MCP error\b)/i.test((text ?? '').trim());
+export function isMcpToolErrorText(text: string | undefined): boolean {
+  const trimmed = (text ?? '').trim();
+  if (/^(?:Error:|MCP error\b)/i.test(trimmed)) return true;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.ok === false || (typeof parsed.error === 'string' && parsed.error.length > 0))) {
+        return true;
+      }
+    } catch { /* non-JSON body */ }
+  }
+  return false;
+}
+const isToolErrorResult = isMcpToolErrorText;
 
 function prf(tp: number, pred: number, gold: number) {
   const precision = pred > 0 ? tp / pred : 0;
@@ -212,17 +226,20 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
   const exact = turns.filter(t => t.answer.exact_match).length;
   const usage = sumUsage(sessions.map(s => s.usage));
   const nonCached = usage.uncached_input + usage.cache_write;
+  const completeSessions = sessions.filter(s => s.turns.length === 3);
+  const completeNonCached = completeSessions.reduce((s, x) => s + x.non_cached_input, 0);
   const totalUsd = sessions.reduce((s, x) => s + x.usd, 0);
   const byTask = (['active_inventory', 'audit_and_supersession', 'recent_arrivals'] as const)
     .map(id => ({ task_id: id, outcomes: turns.filter(t => t.turn_id === id).map(t => t.answer.exact_match) }))
     .filter(x => x.outcomes.length > 0);
+  const hasThreeTrials = byTask.length > 0 && byTask.every(x => x.outcomes.length >= 3);
   return {
-    arm, sessions: sessions.length, turns_completed: n, unsubmitted_turns: turns.filter(t => !t.answer.submitted).length,
+    arm, sessions: sessions.length, complete_sessions: completeSessions.length, turns_completed: n, unsubmitted_turns: turns.filter(t => !t.answer.submitted).length,
     exact_complete_turns: exact, exact_complete_rate: n > 0 ? exact / n : 0,
     turn1_standalone_exact_rate: sessions.length > 0 ? sessions.filter(s => s.turn1_standalone_exact_match).length / sessions.length : 0,
     session_all3_pass_rate: sessions.length > 0 ? sessions.filter(s => s.session_all3_pass).length / sessions.length : 0,
-    pass_hat_3_unbiased: byTask.length > 0 && byTask.every(x => x.outcomes.length >= 3) ? passHatKUnbiased(byTask, 3) : null,
-    pass_hat_3_exact: byTask.length > 0 ? passHatKExact(byTask, 3) : 0,
+    pass_hat_3_unbiased: hasThreeTrials ? passHatKUnbiased(byTask, 3) : null,
+    pass_hat_3_exact: hasThreeTrials ? passHatKExact(byTask, 3) : null,
     opened_registry_rate: n > 0 ? turns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
     hop1_registry_open_rate: n > 0 ? turns.filter(t => t.trace.hop1_registry_open).length / n : 0,
     pointer_delivered_rate: n > 0 ? turns.filter(t => t.trace.pointer_delivered).length / n : 0,
@@ -230,18 +247,40 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
     warm_steps: sessions.reduce((s, x) => s + x.warm_steps, 0),
     prefix_sha256_mutated_steps: sessions.reduce((s, x) => s + x.prefix_sha256_mutated_steps, 0),
     max_first_step_cache_read: sessions.reduce((m, x) => Math.max(m, x.first_step_cache_read), 0),
-    usage, mean_non_cached_input_per_session: sessions.length > 0 ? nonCached / sessions.length : 0,
+    usage, mean_non_cached_input_per_session: completeSessions.length > 0 ? completeNonCached / completeSessions.length : 0,
     cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
     non_cached_input_ratio: usage.total_input > 0 ? nonCached / usage.total_input : 0,
     total_usd: totalUsd, usd_per_exact_complete_turn: exact > 0 ? totalUsd / exact : null,
   };
 }
 
-export function evaluateStage0Gates(arms: Record<ArmId, ArmAggregateSummary>, duplicateKeys = 0): Stage0GateVerdict {
+export function evaluateStage0Gates(
+  arms: Record<ArmId, ArmAggregateSummary>,
+  duplicateKeys = 0,
+  opts?: { expectedRepeats?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
+): Stage0GateVerdict {
   const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
   const unsubmitted = a0.unsubmitted_turns + a1.unsubmitted_turns + a2.unsubmitted_turns;
-  const reduction = a2.mean_non_cached_input_per_session > 0 ? (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session : null;
+  const allComplete = [a0, a1, a2].every(a =>
+    a.sessions > 0
+    && a.complete_sessions === a.sessions
+    && (opts?.expectedRepeats === undefined || a.complete_sessions === opts.expectedRepeats),
+  );
+  let reduction: number | null = null;
+  if (opts?.sessionsByArm) {
+    const c1 = new Map(opts.sessionsByArm.arm1_proactive_tail.filter(s => s.turns.length === 3).map(s => [s.repeat, s.non_cached_input]));
+    const c2 = new Map(opts.sessionsByArm.arm2_proactive_prefix_mutating.filter(s => s.turns.length === 3).map(s => [s.repeat, s.non_cached_input]));
+    const matched = [...c1.keys()].filter(r => c2.has(r));
+    if (matched.length > 0) {
+      const m1 = matched.reduce((s, r) => s + c1.get(r)!, 0) / matched.length;
+      const m2 = matched.reduce((s, r) => s + c2.get(r)!, 0) / matched.length;
+      if (m2 > 0) reduction = (m2 - m1) / m2;
+    }
+  } else if (a1.complete_sessions > 0 && a2.complete_sessions > 0 && a2.mean_non_cached_input_per_session > 0) {
+    reduction = (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session;
+  }
   const gates = {
+    all_sessions_complete: allComplete,
     no_unsubmitted_or_duplicate: unsubmitted === 0 && duplicateKeys === 0,
     activation_ge_50pct: a1.opened_registry_rate >= 0.50,
     arm0_ceiling_lt_75pct: a0.exact_complete_rate < 0.75,
@@ -251,6 +290,10 @@ export function evaluateStage0Gates(arms: Record<ArmId, ArmAggregateSummary>, du
     arm1_completeness_ge_arm2: a1.exact_complete_rate >= a2.exact_complete_rate,
   };
   const reasons: string[] = [];
+  if (!gates.all_sessions_complete) {
+    const denom = opts?.expectedRepeats !== undefined ? `/${opts.expectedRepeats}` : '';
+    reasons.push(`incomplete sessions: arm0=${a0.complete_sessions}${denom} (${a0.sessions} started), arm1=${a1.complete_sessions}${denom} (${a1.sessions} started), arm2=${a2.complete_sessions}${denom} (${a2.sessions} started)`);
+  }
   if (!gates.no_unsubmitted_or_duplicate) reasons.push(`unsubmitted=${unsubmitted}, duplicate_keys=${duplicateKeys}`);
   if (!gates.activation_ge_50pct) reasons.push(`Arm 1 registry activation ${(a1.opened_registry_rate * 100).toFixed(1)}% < 50%`);
   if (!gates.arm0_ceiling_lt_75pct) reasons.push(`Arm 0 completeness ${(a0.exact_complete_rate * 100).toFixed(1)}% >= 75%`);

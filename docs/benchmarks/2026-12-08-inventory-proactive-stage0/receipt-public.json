@@ -10,7 +10,7 @@
     {
       "probe_id": "stage0-session-loop",
       "origin": "harness",
-      "message": "retrieval_not_harness: Arm 2 (arm2_proactive_prefix_mutating-r2) turn 2 step 0 failed to deliver pointer for reference/calibration-ledger (emitted: []) [prior-context slug suppression triggered by Turn 1 list_pages output]; receipt finalized from turns-checkpoint.jsonl after summarizeArm passHatKUnbiased(trials < 3) threw during live abort finalization"
+      "message": "retrieval_not_harness: Arm 2 (arm2_proactive_prefix_mutating-r2) turn 2 step 0 failed to deliver pointer for reference/calibration-ledger (emitted: []) [prior-context slug suppression triggered by Turn 1 list_pages output]; receipt finalized from turns-checkpoint.jsonl"
     }
   ],
   "publishable": false,
@@ -36,7 +36,7 @@
   },
   "hashes": {
     "corpus_sha256": "7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444",
-    "raw_receipt_sha256": "38c4d2593eb6c5c6b3f3f4a5bdd7c39d3c1d3703ba1c25a265575329a62fcd34"
+    "raw_receipt_sha256": "78b14147416f830ff3207cd16e414b6ccf0c84d7713518a31360f0abc00ee622"
   },
   "started_at": "2026-12-08T21:53:57.233Z",
   "finished_at": "2026-12-08T21:57:30.810Z",
@@ -81,6 +81,7 @@
       "arm0_cold_start": {
         "arm": "arm0_cold_start",
         "sessions": 2,
+        "complete_sessions": 2,
         "turns_completed": 6,
         "unsubmitted_turns": 0,
         "exact_complete_turns": 6,
@@ -88,7 +89,7 @@
         "turn1_standalone_exact_rate": 1,
         "session_all3_pass_rate": 1,
         "pass_hat_3_unbiased": null,
-        "pass_hat_3_exact": 1,
+        "pass_hat_3_exact": null,
         "opened_registry_rate": 1,
         "hop1_registry_open_rate": 0.3333333333333333,
         "pointer_delivered_rate": 0,
@@ -110,6 +111,7 @@
       "arm1_proactive_tail": {
         "arm": "arm1_proactive_tail",
         "sessions": 2,
+        "complete_sessions": 2,
         "turns_completed": 6,
         "unsubmitted_turns": 0,
         "exact_complete_turns": 6,
@@ -117,7 +119,7 @@
         "turn1_standalone_exact_rate": 1,
         "session_all3_pass_rate": 1,
         "pass_hat_3_unbiased": null,
-        "pass_hat_3_exact": 1,
+        "pass_hat_3_exact": null,
         "opened_registry_rate": 1,
         "hop1_registry_open_rate": 1,
         "pointer_delivered_rate": 1,
@@ -139,6 +141,7 @@
       "arm2_proactive_prefix_mutating": {
         "arm": "arm2_proactive_prefix_mutating",
         "sessions": 2,
+        "complete_sessions": 1,
         "turns_completed": 4,
         "unsubmitted_turns": 0,
         "exact_complete_turns": 4,
@@ -146,7 +149,7 @@
         "turn1_standalone_exact_rate": 1,
         "session_all3_pass_rate": 0.5,
         "pass_hat_3_unbiased": null,
-        "pass_hat_3_exact": 1,
+        "pass_hat_3_exact": null,
         "opened_registry_rate": 1,
         "hop1_registry_open_rate": 1,
         "pointer_delivered_rate": 1,
@@ -161,7 +164,7 @@
           "output": 3473,
           "total_input": 459257
         },
-        "mean_non_cached_input_per_session": 106328,
+        "mean_non_cached_input_per_session": 170510,
         "cache_read_share": 0.5369564318018016,
         "non_cached_input_ratio": 0.4630435681981984
       }
@@ -169,6 +172,7 @@
     "verdict": {
       "passed": false,
       "gates": {
+        "all_sessions_complete": false,
         "no_unsubmitted_or_duplicate": true,
         "activation_ge_50pct": true,
         "arm0_ceiling_lt_75pct": false,
@@ -177,8 +181,9 @@
         "arm1_higher_cache_read_share": true,
         "arm1_completeness_ge_arm2": true
       },
-      "non_cached_reduction_vs_arm2": 0.6225312241366339,
+      "non_cached_reduction_vs_arm2": 0.7304850155416105,
       "reasons": [
+        "incomplete sessions: arm0=2/3 (2 started), arm1=2/3 (2 started), arm2=1/3 (2 started)",
         "Arm 0 completeness 100.0% >= 75%"
       ]
     },
@@ -2012,5 +2017,5 @@
       ]
     }
   },
-  "public_redaction_note": "Spend totals, cap fields, local ledger paths, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256."
+  "public_redaction_note": "Spend totals, cap fields, local ledger paths, raw provider diagnostics, and raw session transcripts are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256."
 }

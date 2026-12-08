@@ -24,7 +24,7 @@ import {
   claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
   InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed, parseRegistryToSubmission, probeParticlePreflight,
   rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
-  runPlantedBugSelftest, runStage0Smoke,
+  runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -206,10 +206,46 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     };
     expect(goodArms.arm1_proactive_tail.pass_hat_3_exact).toBe(1);
     expect(goodArms.arm1_proactive_tail.pass_hat_3_unbiased).toBe(1);
-    // Partial Stage-0 runs (<3 repeats completed before abort) must still summarize cleanly with null unbiased pass^3.
-    const partialArm = summarizeArm('arm2_proactive_prefix_mutating', [1, 2].map(r => makeSession('arm2_proactive_prefix_mutating', r, true, true, true)));
+    // Partial Stage-0 runs (<3 repeats completed before abort) must summarize cleanly with null pass^3,
+    // exclude incomplete sessions from per-session non-cached means, and fail all_sessions_complete while comparing matched complete repeats.
+    const fullA1R1 = makeSession('arm1_proactive_tail', 1, true, true, false);
+    const fullA1R2 = makeSession('arm1_proactive_tail', 2, true, true, false);
+    const fullA2R1 = makeSession('arm2_proactive_prefix_mutating', 1, true, true, true);
+    const partialA2R2 = summarizeSession({
+      session_id: 'arm2_proactive_prefix_mutating-r2', arm: 'arm2_proactive_prefix_mutating', repeat: 2,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [fullA2R1.turns[0]!],
+    });
+    const partialArm = summarizeArm('arm2_proactive_prefix_mutating', [fullA2R1, partialA2R2]);
     expect(partialArm.sessions).toBe(2);
+    expect(partialArm.complete_sessions).toBe(1);
     expect(partialArm.pass_hat_3_unbiased).toBeNull();
+    expect(partialArm.pass_hat_3_exact).toBeNull();
+    expect(partialArm.mean_non_cached_input_per_session).toBe(fullA2R1.non_cached_input);
+    const abortedArms: Record<ArmId, ArmAggregateSummary> = {
+      arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false))),
+      arm1_proactive_tail: summarizeArm('arm1_proactive_tail', [fullA1R1, fullA1R2]),
+      arm2_proactive_prefix_mutating: partialArm,
+    };
+    const abortedVerdict = evaluateStage0Gates(abortedArms, 0, {
+      expectedRepeats: 3,
+      sessionsByArm: {
+        arm0_cold_start: [1, 2].map(r => makeSession('arm0_cold_start', r, false, false, false)),
+        arm1_proactive_tail: [fullA1R1, fullA1R2],
+        arm2_proactive_prefix_mutating: [fullA2R1, partialA2R2],
+      },
+    });
+    expect(abortedVerdict.passed).toBe(false);
+    expect(abortedVerdict.gates.all_sessions_complete).toBe(false);
+    expect(abortedVerdict.non_cached_reduction_vs_arm2).toBeCloseTo((fullA2R1.non_cached_input - fullA1R1.non_cached_input) / fullA2R1.non_cached_input, 8);
+
+    // JSON error responses from get_page must not count as opened_canonical_registry in scoreToolTrace.
+    const jsonErrTrace = scoreToolTrace(corpus.turns[0]!, [{
+      name: 'get_page', args: { slug: corpus.turns[0]!.registry_slug }, ms: 5, chars: 36, truncated: false,
+      result: JSON.stringify({ ok: false, error: 'not found' }),
+    }], false);
+    expect(jsonErrTrace.opened_canonical_registry).toBe(false);
+    expect(jsonErrTrace.hop1_registry_open).toBe(false);
+
     expect(evaluateStage0Gates(goodArms, 0).passed).toBe(true);
     expect(evaluateStage0Gates(goodArms, 1).passed).toBe(false);
     expect(evaluateStage0Gates({ ...goodArms, arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2, 3].map(r => makeSession('arm0_cold_start', r, true, false, false))) }, 0).passed).toBe(false);
@@ -346,6 +382,16 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     expect(noOutCli.status).not.toBe(0);
     expect(noOutCli.stdout + '\n' + noOutCli.stderr).toMatch(/explicit fresh --output/);
 
+    // Strict CLI flag parsing rejects missing/flag-swallowing values before claiming directories or opening ledgers.
+    expect(() => strictFlagValue(['--output', '--paid'], '--output')).toThrow(/Missing value for CLI option --output/);
+    expect(() => strictFlagValue(['--repeats'], '--repeats')).toThrow(/Missing value for CLI option --repeats/);
+    expect(() => strictFlagValue(['--mode='], '--mode')).toThrow(/Missing value for CLI option --mode/);
+    expect(strictFlagValue(['--seed', '-7'], '--seed', { allowNegativeNumber: true })).toBe('-7');
+    expect(strictFlagValue(['--output=/tmp/foo'], '--output')).toBe('/tmp/foo');
+    const missingValCli = spawnSync('bun', ['eval/runner/inventory-proactive.ts', '--mode', 'stage0-smoke', '--output', '--paid'], { encoding: 'utf8' });
+    expect(missingValCli.status).not.toBe(0);
+    expect(missingValCli.stdout + '\n' + missingValCli.stderr).toMatch(/Missing value for CLI option --output/);
+
     // Item #2: repeats/seed validation and Stage-0 joined campaign ledger ceiling BEFORE claiming output dir.
     expect(parseBoundedRepeats('3')).toBe(3);
     expect(parseFiniteSeed('20261208')).toBe(20261208);
@@ -379,30 +425,42 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
       expect(guard.count()).toBe(1);
     } finally { guard.restore(); }
 
-    // Item #6: live Particle preflight (mocked) + Anthropic subject-model preflight rewrite.
+    // Item #6: live Particle preflight refuses unguarded live fetch, runs under explicit mock fetchImpl, and rewrites Anthropic URL/Request probes.
     const syntheticKey = ['ptcl', 'unit', 'mock', 'token'].join('_');
     const particleEnv = { ['PARTICLE' + '_API_KEY']: syntheticKey };
+    await expect(probeParticlePreflight('particle:particle-1', { env: particleEnv })).rejects.toThrow(/active PaidRequestGuard/);
+    await expect(probeParticlePreflight('particle:particle-1', { fetchImpl: globalThis.fetch, env: particleEnv })).rejects.toThrow(/active PaidRequestGuard/);
     let capturedParticleUrl = '';
     let capturedParticleBody: Record<string, unknown> = {};
-    const okParticle = await probeParticlePreflight('particle:particle-1', (async (url: RequestInfo | URL, init?: RequestInit) => {
-      capturedParticleUrl = String(url);
-      capturedParticleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 8, completion_tokens: 2 } }), { status: 200 });
-    }) as unknown as typeof fetch, particleEnv);
+    const okParticle = await probeParticlePreflight('particle:particle-1', {
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        capturedParticleUrl = String(url);
+        capturedParticleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 8, completion_tokens: 2 } }), { status: 200 });
+      }) as unknown as typeof fetch,
+      env: particleEnv,
+    });
     expect(okParticle.ok).toBe(true);
     expect(priceRequest(capturedParticleUrl, capturedParticleBody)?.model).toBe('particle-1');
     for (const badStatus of [401, 402, 403, 429]) {
       let errMsg = '';
       try {
-        await probeParticlePreflight('particle:particle-1', (async () => new Response(JSON.stringify({ error: { message: syntheticKey } }), { status: badStatus })) as unknown as typeof fetch, particleEnv);
+        await probeParticlePreflight('particle:particle-1', {
+          fetchImpl: (async () => new Response(JSON.stringify({ error: { message: syntheticKey } }), { status: badStatus })) as unknown as typeof fetch,
+          env: particleEnv,
+        });
       } catch (err) { errMsg = (err as Error).message; }
       expect(errMsg).toContain('HTTP ' + badStatus);
       expect(errMsg).not.toContain(syntheticKey);
     }
-    await expect(probeParticlePreflight('particle:particle-1', (async () => new Response('', { status: 200 })) as unknown as typeof fetch, particleEnv)).rejects.toThrow(/empty body/);
-    await expect(probeParticlePreflight('particle:particle-1', (async () => new Response(JSON.stringify({ choices: [] }), { status: 200 })) as unknown as typeof fetch, particleEnv)).rejects.toThrow(/empty completion/);
+    await expect(probeParticlePreflight('particle:particle-1', {
+      fetchImpl: (async () => new Response('', { status: 200 })) as unknown as typeof fetch, env: particleEnv,
+    })).rejects.toThrow(/empty body/);
+    await expect(probeParticlePreflight('particle:particle-1', {
+      fetchImpl: (async () => new Response(JSON.stringify({ choices: [] }), { status: 200 })) as unknown as typeof fetch, env: particleEnv,
+    })).rejects.toThrow(/empty completion/);
 
-    const anthInit = rewriteAnthropicPreflightBody('https://api.anthropic.com/v1/messages', {
+    const anthInit = rewriteAnthropicPreflightBody(new URL('https://api.anthropic.com/v1/messages'), {
       method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 128, messages: [{ role: 'user', content: 'Reply with ok.' }] }),
     }, 'anthropic:claude-opus-5-5');
     expect(priceRequest('https://api.anthropic.com/v1/messages', JSON.parse(String(anthInit?.body)))?.model).toBe('claude-opus-5-5');
@@ -420,7 +478,9 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
       rawSessionsFile: 'raw-sessions.jsonl',
     });
     expect(built.receipt.gbrain_version).toBe('0.60.999.0-overlay');
-    const pub = buildPublicStage0Receipt(built.receipt, { runnerCommit: '1234567890abcdef1234567890abcdef12345678', rawReceiptSha256: 'a'.repeat(64) });
+    const recordedHead = built.receipt.execution?.source_tree?.git_head ?? '1234567890abcdef1234567890abcdef12345678';
+    expect(() => buildPublicStage0Receipt(built.receipt, { runnerCommit: 'deadbeef'.repeat(5), rawReceiptSha256: 'a'.repeat(64) })).toThrow(/does not match recorded/);
+    const pub = buildPublicStage0Receipt(built.receipt, { runnerCommit: recordedHead, rawReceiptSha256: 'a'.repeat(64) });
     expect(pub.publishable).toBe(false);
     expect(pub.uncounted_stage0_smoke).toBe(true);
     expect(pub.cost).toBeNull();
@@ -429,9 +489,46 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     const pubJson = JSON.stringify(pub);
     expect(pubJson).not.toMatch(/"(?:total_usd|usd|usd_per_exact_complete_turn|budget_usd|actual_usd|raw_sessions_file)"/);
     expect(pubJson).not.toMatch(/\$\s?\d/);
-    expect(pubJson).toContain('1234567890abcdef1234567890abcdef12345678');
+    expect(pubJson).toContain(recordedHead);
 
-    // Public receipt also scrubs dollar amounts embedded inside BudgetExceededError / turn error messages.
+    // Public receipt scrubs dollar figures AND provider error bodies/credentials in both errors[] and turns[].error,
+    // and infra-stop aborts do not double-count errors or attempts.
+    const synthAuth = ['Bea', 'rer ', 'testauth', '_secret_987654'].join('');
+    const synthKey = ['s', 'k', '-ant-unitfake1234567890'].join('');
+    const failedTurnSession = summarizeSession({
+      session_id: 'arm0_cold_start-r1', arm: 'arm0_cold_start', repeat: 1, model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+      turns: [{
+        turn_index: 1, turn_id: 'active_inventory', registry_slug: corpus.turns[0]!.registry_slug,
+        stop: 'error', error: `ProviderError: HTTP 401 {"error":"invalid ${synthAuth} ${synthKey}"}`,
+        answer: scoreTurnAnswer(corpus.turns[0]!, corpus.gold, null),
+        trace: scoreToolTrace(corpus.turns[0]!, [], false),
+        usage: { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 }, usd: 0, steps: [],
+      }],
+    });
+    const infraErrBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: overlayProduct,
+      sessionsByArm: { arm0_cold_start: [failedTurnSession], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      budgetSummary: { actual_usd: 19.95, input_tokens: 1000, output_tokens: 100 },
+      fatalError: new Error('Stage-0 aborted after provider/infra stop'),
+      fatalFromInfraStop: true,
+    });
+    expect(infraErrBuilt.receipt.accounting?.attempted).toBe(1);
+    expect(infraErrBuilt.receipt.accounting?.scored).toBe(0);
+    expect(infraErrBuilt.receipt.accounting?.errors).toBe(1);
+    expect(infraErrBuilt.receipt.errors).toHaveLength(1);
+    const pubInfraErr = buildPublicStage0Receipt(infraErrBuilt.receipt, {
+      runnerCommit: infraErrBuilt.receipt.execution?.source_tree?.git_head ?? recordedHead,
+      rawReceiptSha256: 'c'.repeat(64),
+    });
+    expect(validateStoredReceipt(pubInfraErr)).toEqual([]);
+    const pubInfraJson = JSON.stringify(pubInfraErr);
+    expect(pubInfraJson).not.toContain(synthAuth);
+    expect(pubInfraJson).not.toContain(synthKey);
+    expect(pubInfraJson).toContain('provider_error HTTP 401');
+    expect(pubInfraJson).toContain('raw diagnostic kept in private receipt');
+
     const budgetErrBuilt = buildStage0Receipt({
       model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
       corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
@@ -440,7 +537,10 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
       budgetSummary: { actual_usd: 19.95, input_tokens: 1000, output_tokens: 100 },
       fatalError: new Error('BudgetExceededError: reserving $0.1200 would take this run to $20.0700, over its $20.00 budget'),
     });
-    const pubErr = buildPublicStage0Receipt(budgetErrBuilt.receipt, { runnerCommit: '1234567890abcdef1234567890abcdef12345678', rawReceiptSha256: 'b'.repeat(64) });
+    const pubErr = buildPublicStage0Receipt(budgetErrBuilt.receipt, {
+      runnerCommit: budgetErrBuilt.receipt.execution?.source_tree?.git_head ?? recordedHead,
+      rawReceiptSha256: 'b'.repeat(64),
+    });
     expect(validateStoredReceipt(pubErr)).toEqual([]);
     const pubErrJson = JSON.stringify(pubErr);
     expect(pubErrJson).not.toMatch(/\$\s?\d/);
