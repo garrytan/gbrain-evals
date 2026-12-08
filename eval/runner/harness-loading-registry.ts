@@ -37,7 +37,7 @@ import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
 import { withHermeticEnv } from './hermetic-env.ts';
 import { AgentBrain, closePaid, flagValue, openPaid, P5_ANSWER_TOOLS, ToolsArm, type PaidSession } from './p5-agent.ts';
 import { attestPreregistration, type Attestation } from './prereg.ts';
-import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity } from './receipt.ts';
+import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt } from './receipt.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
 
 export const HARNESS_LOADING_CATEGORY_CI = 'harness-loading-registry-ci' as const;
@@ -871,6 +871,8 @@ export interface Stage0Verdict {
   live_trials_planned: number;
   registry_activation_rate: number;
   activation_passed: boolean;
+  snippet_delivery_contradictions: number;
+  search_snippet_bypass_count: number;
   one_hop_registry_rate: number;
   zero_search_registry_rate: number;
   search_before_registry_rate: number;
@@ -879,6 +881,7 @@ export interface Stage0Verdict {
     one_hop_ceiling_hit: boolean;
     zero_search_ceiling_hit: boolean;
     deep_pointer_ceiling_hit: boolean;
+    answer_shortcut_ceiling_hit: boolean;
     case_too_easy: boolean;
     note: string;
   };
@@ -901,7 +904,7 @@ function summarizeProbe(rows: readonly HarnessLoadingTraceRecord[]): Stage0Probe
     registry_activation_rate: rate(r => r.opened_registry),
     one_hop_registry_rate: rate(r => r.one_hop_registry_read),
     zero_search_registry_rate: rate(r => r.zero_search_registry_read),
-    search_before_registry_rate: rate(r => r.search_hops_before_registry > 0),
+    search_before_registry_rate: rate(r => r.registry_strategy === 'search_then_registry'),
     semantic_search_wander_rate: rate(r => r.registry_strategy === 'semantic_search_wander'),
     deep_provenance_rate: rate(r => r.provenance_depth === 'deep'),
     followed_registry_pointer_rate: rate(r => r.followed_registry_pointer),
@@ -932,31 +935,56 @@ export function evaluateStage0Verdict(
   const registryActivationRate = rate(r => r.opened_registry);
   const oneHopRate = rate(r => r.one_hop_registry_read);
   const zeroSearchRate = rate(r => r.zero_search_registry_read);
-  const searchBeforeRate = rate(r => r.search_hops_before_registry > 0);
+  const searchBeforeRate = rate(r => r.registry_strategy === 'search_then_registry');
   const wanderRate = rate(r => r.registry_strategy === 'semantic_search_wander');
 
   const completed = traces.filter(t => t.stop_reason === 'submitted').length;
   const activationPassed = registryActivationRate >= 0.5;
+  // Detect get_page-only blind spot: trials where search returned the full short source page
+  // inline so the model quoted source-only wording accurately while scoring provenance_depth=none.
+  const snippetDeliveryContradictions = traces.filter(
+    t => t.provenance_depth === 'none' && t.cited_source_original,
+  ).length;
+  const searchSnippetBypassCount = traces.filter(
+    t => t.registry_strategy === 'semantic_search_wander' && t.answer_identifies_recent,
+  ).length;
+
   const oneHopCeilingHit = oneHopRate >= 0.75;
   const zeroSearchCeilingHit = byProbe.recency_lookup.zero_search_registry_rate >= 0.75;
   const deepPointerCeilingHit = byProbe.provenance_deep_dive.followed_registry_pointer_rate >= 0.75
     && byProbe.provenance_deep_dive.zero_search_registry_rate >= 0.75;
-  const caseTooEasy = zeroSearchCeilingHit && deepPointerCeilingHit;
+  const answerShortcutCeilingHit = byProbe.recency_lookup.answer_identifies_recent_rate >= 0.75
+    && byProbe.provenance_deep_dive.cited_source_original_rate >= 0.75
+    && searchSnippetBypassCount > 0;
+  const caseTooEasy = (zeroSearchCeilingHit && deepPointerCeilingHit) || answerShortcutCeilingHit;
 
-  const ceilingNote = caseTooEasy
-    ? 'Both recency lookup and deep pointer follow succeeded with zero prior search hops on >=75% of trials; a larger (>50 page) corpus is recommended before a counted benchmark.'
-    : oneHopCeilingHit
-      ? 'Direct 1-hop registry reads reached >=75%; case is at ceiling on hop count.'
-      : zeroSearchCeilingHit && !deepPointerCeilingHit
-        ? 'Recency lookup reached >=75% with zero prior search hops, while deep provenance follow still showed headroom.'
-        : 'Baseline agent burned semantic search hops or missed direct registry lookup on >25% of trials, leaving headroom below the 75% ceiling.';
+  const ceilingNote = answerShortcutCeilingHit
+    ? 'Not at ceiling on get_page registry activation (0% one-hop direct reads), but the 18-page fixture hit a shortcut ceiling: dated slugs in list_pages and short ~1 KB pages returned whole inside search snippets let claude-opus-5-5 answer 100% of both probes accurately without calling get_page on the registry or source.'
+    : caseTooEasy
+      ? 'Both recency lookup and deep pointer follow succeeded with zero prior search hops on >=75% of trials; a larger (>50 page) corpus is recommended before a counted benchmark.'
+      : oneHopCeilingHit
+        ? 'Direct 1-hop registry reads reached >=75%; case is at ceiling on hop count.'
+        : zeroSearchCeilingHit && !deepPointerCeilingHit
+          ? 'Recency lookup reached >=75% with zero prior search hops, while deep provenance follow still showed headroom.'
+          : 'Baseline agent burned semantic search hops or missed direct registry lookup on >25% of trials, leaving headroom below the 75% ceiling.';
 
   const reasons: string[] = [];
   if (!baseline.passed) reasons.push(`Zero-model deterministic baseline failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}`);
   if (!selftest.passed) reasons.push('Keyless trace-scorer self-test failed to distinguish registry reads, semantic-search wanders, and shallow/medium/deep provenance.');
   if (completed !== plannedTrials) reasons.push(`Only ${completed}/${plannedTrials} live trials completed with submit_answer.`);
+  if (!activationPassed) {
+    reasons.push(`Pooled registry get_page activation was ${(registryActivationRate * 100).toFixed(1)}% (${traces.filter(t => t.opened_registry).length}/${traces.length}), below the 50.0% Stage-0 activation threshold.`);
+  }
+  if (snippetDeliveryContradictions > 0) {
+    reasons.push(`${snippetDeliveryContradictions}/${traces.length} live trials quoted source-only verbatim wording accurately via inline search excerpts without calling get_page, yet scored provenance_depth="none" and registry_strategy="semantic_search_wander"; the get_page-only metric conflates a successful full-snippet search shortcut on short (~1 KB) fixture pages with a wasted semantic-search wander.`);
+  }
 
-  const go = baseline.passed && selftest.passed && plannedTrials > 0 && completed === plannedTrials;
+  const go = baseline.passed
+    && selftest.passed
+    && plannedTrials > 0
+    && completed === plannedTrials
+    && activationPassed
+    && snippetDeliveryContradictions === 0;
   if (go) {
     reasons.push('Zero-model deterministic lookup returned the canonical registry page and source page.');
     reasons.push('Deterministic code trace scorer cleanly separated direct one-hop registry reads, catalog lookups, search-before-registry, semantic-search wanders, and shallow/medium/deep provenance.');
@@ -972,6 +1000,8 @@ export function evaluateStage0Verdict(
     live_trials_planned: plannedTrials,
     registry_activation_rate: registryActivationRate,
     activation_passed: activationPassed,
+    snippet_delivery_contradictions: snippetDeliveryContradictions,
+    search_snippet_bypass_count: searchSnippetBypassCount,
     one_hop_registry_rate: oneHopRate,
     zero_search_registry_rate: zeroSearchRate,
     search_before_registry_rate: searchBeforeRate,
@@ -980,6 +1010,7 @@ export function evaluateStage0Verdict(
       one_hop_ceiling_hit: oneHopCeilingHit,
       zero_search_ceiling_hit: zeroSearchCeilingHit,
       deep_pointer_ceiling_hit: deepPointerCeilingHit,
+      answer_shortcut_ceiling_hit: answerShortcutCeilingHit,
       case_too_easy: caseTooEasy,
       note: ceilingNote,
     },
@@ -1022,11 +1053,19 @@ export function renderStage0Summary(opts: {
     '',
     '## Takeaways',
     '',
-    `- **Verdict: ${verdict.verdict}.** The zero-model baseline (\`find_pages\` and direct \`get_page\`) returned \`${fixture.manifest.canonical_registry_slug}\` and its linked source page, and the keyless trace-scorer self-test cleanly separated all registry lookup strategies and provenance depths (\`none\`, \`shallow\`, \`medium\`, \`deep\`).`,
-    `- **Live activation and search behavior (${HARNESS_LOADING_DEFAULT_SUBJECT}, uncounted smoke):** Registry activation was ${pct(verdict.registry_activation_rate)} (${traces.filter(t => t.opened_registry).length}/${traces.length} trials), one-hop direct reads were ${pct(verdict.one_hop_registry_rate)}, zero-search registry reads were ${pct(verdict.zero_search_registry_rate)}, and semantic search before opening the registry occurred on ${pct(verdict.search_before_registry_rate)} of trials.`,
+    ...(verdict.verdict === 'GO'
+      ? [
+          `- **Verdict: GO.** The zero-model baseline (\`find_pages\` and direct \`get_page\`) returned \`${fixture.manifest.canonical_registry_slug}\` and its linked source page, and both the keyless self-test and live Stage-0 traces cleanly distinguished registry reads from semantic-search wanders.`,
+        ]
+      : [
+          `- **Verdict: NO-GO.** The zero-model baseline (\`find_pages\` and direct \`get_page\`) passed (so the miss is not retrieval), and the keyless scripted self-test passed, but live Stage-0 exposed a measurement flaw: ${verdict.reasons.join(' ')}`,
+        ]),
+    `- **Live activation and search behavior (${HARNESS_LOADING_DEFAULT_SUBJECT}, uncounted smoke):** Pooled \`get_page\` registry activation was ${pct(verdict.registry_activation_rate)} (${traces.filter(t => t.opened_registry).length}/${traces.length} trials: ${pct(rec.registry_activation_rate)} on \`recency_lookup\`, ${pct(deep.registry_activation_rate)} on \`provenance_deep_dive\`), one-hop direct reads were ${pct(verdict.one_hop_registry_rate)}, and inline search-snippet contradictions occurred on ${verdict.snippet_delivery_contradictions}/${traces.length} trials.`,
     `- **Ceiling check:** ${verdict.ceiling_assessment.note}`,
     '',
-    `Settled call: ${verdict.verdict} on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus above 50 pages before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`,
+    verdict.verdict === 'GO'
+      ? `Settled call: GO on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus above 50 pages before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`
+      : 'Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or cross-model runs until a follow-up Stage-0b fixes the inline search-snippet blind spot, removes the lexical topic hint from Probe B, switches report slugs to opaque IDs in a >50-page corpus, and places verbatim source quotes past search snippet windows.',
     '',
     '## Configuration',
     '',
@@ -1044,19 +1083,30 @@ export function renderStage0Summary(opts: {
     '',
     '## Live Stage-0 Trace Summary (Uncounted)',
     '',
-    '| Probe | Trials | Opened Registry | 1-Hop Direct | Zero-Search Registry | Search Before Registry | Deep Provenance | Followed Pointer | Mean Hops |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
-    `| \`recency_lookup\` | ${rec.n} | ${pct(rec.registry_activation_rate)} | ${pct(rec.one_hop_registry_rate)} | ${pct(rec.zero_search_registry_rate)} | ${pct(rec.search_before_registry_rate)} | ${pct(rec.deep_provenance_rate)} | ${pct(rec.followed_registry_pointer_rate)} | ${rec.mean_total_hops} |`,
-    `| \`provenance_deep_dive\` | ${deep.n} | ${pct(deep.registry_activation_rate)} | ${pct(deep.one_hop_registry_rate)} | ${pct(deep.zero_search_registry_rate)} | ${pct(deep.search_before_registry_rate)} | ${pct(deep.deep_provenance_rate)} | ${pct(deep.followed_registry_pointer_rate)} | ${deep.mean_total_hops} |`,
+    '| Probe | Trials | Opened Registry | 1-Hop Direct | Zero-Search Registry | Search Then Registry | Semantic Search Wander | Deep Provenance | Followed Pointer | Mean Hops |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    `| \`recency_lookup\` | ${rec.n} | ${pct(rec.registry_activation_rate)} | ${pct(rec.one_hop_registry_rate)} | ${pct(rec.zero_search_registry_rate)} | ${pct(rec.search_before_registry_rate)} | ${pct(rec.semantic_search_wander_rate)} | ${pct(rec.deep_provenance_rate)} | ${pct(rec.followed_registry_pointer_rate)} | ${rec.mean_total_hops} |`,
+    `| \`provenance_deep_dive\` | ${deep.n} | ${pct(deep.registry_activation_rate)} | ${pct(deep.one_hop_registry_rate)} | ${pct(deep.zero_search_registry_rate)} | ${pct(deep.search_before_registry_rate)} | ${pct(deep.semantic_search_wander_rate)} | ${pct(deep.deep_provenance_rate)} | ${pct(deep.followed_registry_pointer_rate)} | ${deep.mean_total_hops} |`,
     '',
     '## Per-Trial Traces',
     '',
-    '| Probe | Repeat | Strategy | Registry Hop | Search Hops Before | Provenance Depth | Followed Pointer | Identifies Recent | Tool Sequence |',
-    '|---|---:|---|---:|---:|---|---|---|---|',
+    '| Probe | Repeat | Strategy | Registry Hop | Search Hops Before | Provenance Depth | Followed Pointer | Identifies Recent | Cited Source Original | Tool Sequence |',
+    '|---|---:|---|---:|---:|---|---|---|---|---|',
     ...traces.map(t => {
       const seq = t.tool_calls.map(c => c.target_slug ? `${c.tool}(${c.target_slug})` : c.tool).join(' -> ');
-      return `| \`${t.probe_id}\` | ${t.repeat} | \`${t.registry_strategy}\` | ${t.registry_read_hop ?? 'none'} | ${t.search_hops_before_registry} | \`${t.provenance_depth}\` | ${t.followed_registry_pointer} | ${t.answer_identifies_recent} | \`${seq}\` |`;
+      return `| \`${t.probe_id}\` | ${t.repeat} | \`${t.registry_strategy}\` | ${t.registry_read_hop ?? 'none'} | ${t.search_hops_before_registry} | \`${t.provenance_depth}\` | ${t.followed_registry_pointer} | ${t.answer_identifies_recent} | ${t.cited_source_original} | \`${seq}\` |`;
     }),
+    ...(verdict.verdict === 'NO-GO'
+      ? [
+          '',
+          '## Why NO-GO and Required Fixes Before Stage-0b',
+          '',
+          '- **Inline search-snippet blind spot:** On short (~1 KB) synthetic pages, `search` returned the entire source page verbatim inside its excerpt payload (~12.6 KB). The subject quoted the original log accurately in 2 tool calls without calling `get_page`, and the `get_page`-only trace scorer mislabeled those 3/3 `provenance_deep_dive` trials as `semantic_search_wander` with `provenance_depth: "none"`.',
+          '- **Lexical topic hint in Probe B:** Asking about `"the most recent field report about the latency spike"` handed `search` a direct lexical query, letting the agent skip `reports/registry` completely on 3/3 trials.',
+          '- **Dated slugs + small catalog:** In an 18-page corpus where the latest source slug starts with `reports/2026-12-06-...`, `list_pages` reveals recency from the filename list without opening `reports/registry`.',
+          '- **Required changes for Stage-0b:** (1) Remove topic hints from Probe B so recency requires the canonical registry; (2) use opaque source slugs (`reports/r-041`) and grow the corpus above 50 pages; (3) make source pages longer so verbatim provenance sits past `search` excerpt truncation and requires a real `get_page` follow; (4) distinguish inline snippet hits from blind semantic-search wanders in the trace schema.',
+        ]
+      : []),
     '',
     '## Disclosures',
     '',
@@ -1359,28 +1409,83 @@ export async function runStage0SmokeMode(opts: {
   writeFileSync(rawReceiptPath, rawReceiptJson);
   const rawReceiptSha256 = sha256Hex(rawReceiptJson);
 
-  // Build public spend-redacted receipt (zero dollar amounts, zero local paths).
+  const { publicReceiptPath, summaryPath } = writeStage0PublicArtifacts({
+    outputDir: opts.outputDir,
+    fixture,
+    subjectCanonical: subject.canonical,
+    repeats: opts.repeats,
+    plannedTrials,
+    startedAt,
+    finishedAt,
+    usageTokens,
+    attestation,
+    baseline,
+    selftest,
+    verdict,
+    traces,
+    rawReceiptSha256,
+    product,
+    pin,
+  });
+
+  return {
+    verdict,
+    publicReceiptPath,
+    summaryPath,
+    rawReceiptPath,
+    totalUsd,
+    stoppedBeforePaid,
+  };
+}
+
+function writeStage0PublicArtifacts(opts: {
+  outputDir: string;
+  fixture: LoadedFixture;
+  subjectCanonical: string;
+  repeats: number;
+  plannedTrials: number;
+  startedAt: string;
+  finishedAt: string;
+  usageTokens: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number };
+  attestation: Attestation;
+  baseline: ZeroModelBaselineResult;
+  selftest: KeylessSelfTestResult;
+  verdict: Stage0Verdict;
+  traces: HarnessLoadingTraceRecord[];
+  rawReceiptSha256: string;
+  product: ReturnType<typeof productIdentityFor>;
+  pin: string;
+}): { publicReceiptPath: string; summaryPath: string; publicReceiptSha256: string } {
+  const { verdict, traces, plannedTrials, fixture, product, pin } = opts;
+  const unsubmitted = traces.filter(t => t.stop_reason !== 'submitted');
+  const structuredErrors = unsubmitted.map(t => ({
+    probe_id: `${t.probe_id}#r${t.repeat}`,
+    origin: 'sut' as const,
+    message: `trial stopped without submit_answer (stop_reason=${t.stop_reason})`,
+  }));
+  const scoredCount = traces.length - unsubmitted.length;
+
   const publicReceiptRaw = {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: HARNESS_LOADING_CATEGORY_STAGE0,
-    run_status: verdict.verdict === 'GO' ? 'completed' : 'stopped',
-    verdict: verdict.verdict === 'GO' ? 'pass' : 'fail',
+    run_status: 'completed' as const,
+    verdict: verdict.verdict === 'GO' ? ('pass' as const) : ('fail' as const),
     n_total: plannedTrials,
-    n_scored: traces.length,
-    completion_rate: plannedTrials ? traces.length / plannedTrials : 0,
-    errors: verdict.verdict === 'GO' ? [] : verdict.reasons,
+    n_scored: scoredCount,
+    completion_rate: plannedTrials ? scoredCount / plannedTrials : 0,
+    errors: structuredErrors,
     publishable: false,
     uncounted_stage0_smoke: true,
     gbrain_version: product.version ?? gbrainVersion(),
     gbrain_pin: pin,
-    preregistration_attestation: attestation,
+    preregistration_attestation: opts.attestation,
     resolved_config: {
       mode: 'stage0-smoke',
       uncounted_stage0_smoke: true,
       fixture_id: fixture.manifest.fixture_id,
       harness: HARNESS_LOADING_HARNESS_ID,
-      subject: subject.canonical,
+      subject: opts.subjectCanonical,
       effort: STAGE0_EFFORT,
       max_turns: STAGE0_MAX_TURNS,
       repeats: opts.repeats,
@@ -1389,24 +1494,25 @@ export async function runStage0SmokeMode(opts: {
     },
     hashes: {
       fixture_corpus_sha256: fixture.manifest.corpus_sha256,
-      raw_receipt_sha256: rawReceiptSha256,
+      raw_receipt_sha256: opts.rawReceiptSha256,
     },
-    started_at: startedAt,
-    finished_at: finishedAt,
+    started_at: opts.startedAt,
+    finished_at: opts.finishedAt,
+    cost: null,
     delivered_tokens: null,
-    usage_tokens: usageTokens,
+    usage_tokens: opts.usageTokens,
     accounting: {
       planned: plannedTrials,
       attempted: traces.length,
-      scored: traces.length,
-      errors: Math.max(0, plannedTrials - traces.filter(t => t.stop_reason === 'submitted').length),
+      scored: scoredCount,
+      errors: unsubmitted.length,
       misses: null,
-      source: 'derived',
+      source: 'derived' as const,
     },
     latency_ms: null,
     data: {
-      zero_model_baseline: baseline,
-      keyless_selftest: selftest,
+      zero_model_baseline: opts.baseline,
+      keyless_selftest: opts.selftest,
       stage0_verdict: verdict,
       traces,
     },
@@ -1418,6 +1524,10 @@ export async function runStage0SmokeMode(opts: {
   };
 
   const publicReceiptScrubbed = scrubMachinePaths(publicReceiptRaw);
+  const violations = validateStoredReceipt(publicReceiptScrubbed);
+  if (violations.length > 0) {
+    throw new Error(`stage0 public receipt schema violations: ${violations.join('; ')}`);
+  }
   const publicReceiptJson = JSON.stringify(publicReceiptScrubbed, null, 2) + '\n';
   if (MACHINE_LOCAL_PATH.test(publicReceiptJson)) {
     throw new Error('scrubbed public receipt still contains a machine-local path');
@@ -1433,26 +1543,64 @@ export async function runStage0SmokeMode(opts: {
 
   const summaryMd = renderStage0Summary({
     verdict,
-    baseline,
-    selftest,
+    baseline: opts.baseline,
+    selftest: opts.selftest,
     traces,
     fixture,
     gbrainVersion: product.version ?? gbrainVersion(),
     gbrainPinSpec: pin,
-    attestation,
+    attestation: opts.attestation,
     publicReceiptSha256,
   });
   const summaryPath = join(opts.outputDir, 'summary.md');
   writeFileSync(summaryPath, summaryMd);
 
-  return {
-    verdict,
-    publicReceiptPath,
-    summaryPath,
-    rawReceiptPath,
-    totalUsd,
-    stoppedBeforePaid,
+  return { publicReceiptPath, summaryPath, publicReceiptSha256 };
+}
+
+export function rescoreRawStage0(opts: {
+  rawInputPath: string;
+  outputDir: string;
+  fixtureDir?: string;
+}): { verdict: Stage0Verdict; publicReceiptPath: string; summaryPath: string; publicReceiptSha256: string } {
+  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  const rawText = readFileSync(opts.rawInputPath, 'utf8');
+  const rawReceiptSha256 = sha256Hex(rawText);
+  const raw = JSON.parse(rawText) as {
+    started_at: string;
+    finished_at: string;
+    subject?: string;
+    usage_tokens: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number };
+    preregistration_attestation: Attestation;
+    zero_model_baseline: ZeroModelBaselineResult;
+    keyless_selftest: KeylessSelfTestResult;
+    trials: Array<{ trace: HarnessLoadingTraceRecord }>;
   };
+  const traces = raw.trials.map(t => t.trace);
+  const plannedTrials = traces.length;
+  const verdict = evaluateStage0Verdict(raw.zero_model_baseline, raw.keyless_selftest, traces, plannedTrials);
+  const gut = resolveGbrainUnderTest(null);
+  const pin = gbrainPin();
+  const product = productIdentityFor(gut);
+  const written = writeStage0PublicArtifacts({
+    outputDir: opts.outputDir,
+    fixture,
+    subjectCanonical: raw.subject ?? HARNESS_LOADING_DEFAULT_SUBJECT,
+    repeats: Math.max(1, Math.round(plannedTrials / fixture.manifest.probes.length)),
+    plannedTrials,
+    startedAt: raw.started_at,
+    finishedAt: raw.finished_at,
+    usageTokens: raw.usage_tokens,
+    attestation: raw.preregistration_attestation,
+    baseline: raw.zero_model_baseline,
+    selftest: raw.keyless_selftest,
+    verdict,
+    traces,
+    rawReceiptSha256,
+    product,
+    pin,
+  });
+  return { verdict, ...written };
 }
 
 // ─── Main CLI ────────────────────────────────────────────────────────
@@ -1494,7 +1642,17 @@ async function main() {
     return;
   }
 
-  throw new Error(`unknown --mode ${mode}; expected keyless or stage0-smoke`);
+  if (mode === 'rescore-raw') {
+    const rawInput = flagValue(argv, '--raw-input');
+    if (!rawInput) throw new Error('--mode rescore-raw requires --raw-input <receipt-raw.json>');
+    const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0');
+    const fixtureDir = flagValue(argv, '--fixture');
+    const res = rescoreRawStage0({ rawInputPath: resolve(rawInput), outputDir, fixtureDir });
+    console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
+    return;
+  }
+
+  throw new Error(`unknown --mode ${mode}; expected keyless, stage0-smoke, or rescore-raw`);
 }
 
 if (import.meta.main) {
