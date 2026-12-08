@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
-import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
+import { priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
+import { validateReceipt } from '../../eval/runner/receipt.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus,
@@ -14,8 +16,9 @@ import {
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  buildHarborBrain, callMcpOk, claimFreshOutputDir, INVENTORY_PROACTIVE_DEFAULT_SUBJECT, parseRegistryToSubmission,
-  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke,
+  buildHarborBrain, buildStage0Receipt, callMcpOk, claimFreshOutputDir, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+  parseRegistryToSubmission, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
+  runPlantedBugSelftest, runStage0Smoke,
   type HarborBrainHandle,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -211,6 +214,25 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     const fetchBefore = globalThis.fetch;
     await expect(runKeylessBaseline(generateHarborCorpus(DEFAULT_CORPUS_SEED), '/nonexistent-gbrain-build-dir')).rejects.toThrow();
     expect(globalThis.fetch).toBe(fetchBefore);
+
+    // Rewritten Gemini preflight URL prices cleanly under budget-ledger.ts.
+    const geminiProbeUrl = rewritePreflightUrlForLedger('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent');
+    expect(priceRequest(geminiProbeUrl, { contents: [{ role: 'user', parts: [{ text: 'Reply with ok.' }] }], generationConfig: { maxOutputTokens: 128 } })?.model).toBe('gemini-2.5-flash-lite');
+
+    // Stage-0 receipt with infra errors or fatal BudgetExceededError validates cleanly (omits verdict on run_status='error') and preserves participant ledger spend.
+    const corpus = generateHarborCorpus(DEFAULT_CORPUS_SEED);
+    const errBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: productIdentityFor(resolveGbrainUnderTest(null)),
+      sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      budgetSummary: { actual_usd: 0.04, input_tokens: 500, output_tokens: 40 },
+      fatalError: new Error('BudgetExceededError: cap reached'),
+    });
+    expect(errBuilt.receipt.run_status).toBe('error');
+    expect(errBuilt.receipt.verdict).toBeUndefined();
+    expect(errBuilt.receipt.cost?.usd).toBe(0.04);
+    expect(validateReceipt(errBuilt.receipt)).toEqual([]);
   });
 });
 
@@ -293,7 +315,10 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       expect(arm1.summary.prefix_sha256_mutated_steps).toBe(0);
       expect(arm1.summary.cache_read_share).toBeGreaterThan(0.7);
       expect(arm1.arm1_cache_control_checks.every(c => c.has_tail && c.cache_control_before_tail && c.tail_count_in_messages === 1)).toBe(true);
-      for (const b of capturedBodies.arm1_proactive_tail!) expect(extractAnthropicTailCount(b)).toBe(1);
+      for (const b of capturedBodies.arm1_proactive_tail!) {
+        expect(extractAnthropicTailCount(b)).toBe(1);
+        expect(JSON.stringify(b.system)).not.toContain('arm1_proactive_tail');
+      }
 
       expect(capturedBodies.arm2_proactive_prefix_mutating!.length).toBe(6);
       expect(arm2.summary.exact_complete_turns).toBe(3);

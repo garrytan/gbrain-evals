@@ -9,6 +9,7 @@
  *   bun eval/runner/inventory-proactive.ts [--mode ci|selftest] [--output <dir>] [--seed <n>]
  *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,7 +17,7 @@ import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/conte
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, startPaidRun } from './budget-ledger.ts';
+import { budgetOptionsFrom, startPaidRun, type RunSummary } from './budget-ledger.ts';
 import { hashWirePrefix, runAgent, type LoopConversationState, type ScriptedModel } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
@@ -27,7 +28,7 @@ import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
 import { AgentBrain, flagValue, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
-import { BENCHMARK_VERSION, noModelSpend, RECEIPT_SCHEMA_VERSION, sourceTreeIdentity, writeReceipt } from './receipt.ts';
+import { BENCHMARK_VERSION, noModelSpend, RECEIPT_SCHEMA_VERSION, sourceTreeIdentity, writeReceipt, type ProbeError, type Receipt } from './receipt.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus, PINNED_DEFAULT_CORPUS_SHA256,
   withTinySingleChunkRegistry,
@@ -55,7 +56,12 @@ export class InventoryHarnessError extends Error {
 
 const FROZEN_BASE_SYSTEM = 'You are answering Harbor Operations inventory questions using the gbrain MCP tools.\nAlways verify exact completeness from authoritative pages before answering, then call submit_answer exactly once with structured JSON.';
 const UNIX_SOCK_CAP = 103;
-const INFRA_STOPS = new Set(['error', 'budget', 'timed_out']);
+const INFRA_STOPS = new Set(['error', 'budget', 'timed_out', 'harness_error']);
+
+/** Pin Gemini's unpriced alias probe URL to a ledger-priced Gemini Flash model so preflight stays under budget-ledger.ts. */
+export function rewritePreflightUrlForLedger(url: string): string {
+  return url.replace('/models/gemini-flash-latest:generateContent', '/models/gemini-2.5-flash-lite:generateContent');
+}
 
 interface GBrainContextModules {
   createGBrainContextEngine: typeof ContextEngineMod.createGBrainContextEngine;
@@ -271,7 +277,7 @@ export function parseRegistryToSubmission(turn: InventoryTurnSpec, pageText: str
 
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
-  sessionId?: string; maxTurns?: number; effort?: string; fetchImpl?: typeof fetch;
+  sessionId?: string; cacheScope?: string; maxTurns?: number; effort?: string; fetchImpl?: typeof fetch;
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
 }
 export interface SessionRunResult {
@@ -283,8 +289,9 @@ export interface SessionRunResult {
 export async function runInventorySession(opts: RunSessionOptions): Promise<SessionRunResult> {
   const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const sessionId = opts.sessionId ?? `${opts.armId}-r${opts.repeat}`;
-  // Per-session scope tag keeps within-session [tools, system] byte-identical while isolating Anthropic global prompt caches across arms and repeats.
-  const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession scope: ${sessionId}\n\n${opts.handle.arm.systemHint()}`;
+  const cacheScope = opts.cacheScope ?? randomUUID();
+  // Opaque per-launch, per-session scope isolates provider prompt caches across arms, repeats, and launches without exposing the arm label.
+  const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession token: ${cacheScope}\n\n${opts.handle.arm.systemHint()}`;
   const prevHome = process.env.GBRAIN_HOME;
   const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
   process.env.GBRAIN_HOME = opts.handle.brain.run.env.GBRAIN_HOME;
@@ -312,8 +319,8 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const agentRun = await runAgent({
         model: bareModel(opts.model), system: baseSystem, user: turn.prompt, arm: opts.handle.arm,
         submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
-        maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: sessionId,
-        wrapUpTurn: true, conversation, fetchImpl: opts.fetchImpl,
+        maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
+        wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
         scripted: opts.scriptedByTurn ? opts.scriptedByTurn(turn) : undefined,
         beforeModelRequest: async (ctx) => {
           const stepIndex = globalStep++;
@@ -524,6 +531,56 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
   return { probed: ['OPENAI_API_KEY'], presence: [] };
 }
 
+export function buildStage0Receipt(params: {
+  model: string; repeats: number; seed: number; corpusSha256: string; startedAt: string;
+  product: ReturnType<typeof productIdentityFor>; sessionsByArm: Record<ArmId, SessionScoreSummary[]>;
+  duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
+  fatalError?: unknown;
+}): { receipt: Receipt; arms: Record<ArmId, ArmAggregateSummary>; verdict: Stage0GateVerdict } {
+  const arms: Record<ArmId, ArmAggregateSummary> = {
+    arm0_cold_start: summarizeArm('arm0_cold_start', params.sessionsByArm.arm0_cold_start),
+    arm1_proactive_tail: summarizeArm('arm1_proactive_tail', params.sessionsByArm.arm1_proactive_tail),
+    arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', params.sessionsByArm.arm2_proactive_prefix_mutating),
+  };
+  const allTurns = Object.values(params.sessionsByArm).flatMap(ss => ss.flatMap(s => s.turns.map(t => ({ session: s.session_id, turn: t }))));
+  const errors: ProbeError[] = allTurns
+    .filter(({ turn }) => INFRA_STOPS.has(turn.stop))
+    .map(({ session, turn }) => ({
+      probe_id: `${session}/turn-${turn.turn_index}`,
+      origin: turn.stop === 'harness_error' ? 'harness' : 'dependency',
+      message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
+    }));
+  if (params.fatalError) {
+    errors.push({ probe_id: 'stage0-session-loop', origin: 'harness', message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError) });
+  }
+  const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0);
+  const armUsage = sumUsage(Object.values(arms).map(a => a.usage));
+  const armUsd = Object.values(arms).reduce((s, a) => s + a.total_usd, 0);
+  const totalTurns = params.repeats * INVENTORY_ARMS.length * 3;
+  const infraTurnCount = allTurns.filter(({ turn }) => INFRA_STOPS.has(turn.stop)).length;
+  const scoredTurns = allTurns.length - infraTurnCount;
+  const exactTotal = Object.values(arms).reduce((s, a) => s + a.exact_complete_turns, 0);
+  const hasErrors = errors.length > 0 || scoredTurns < totalTurns;
+  const topUsd = params.budgetSummary ? Math.max(armUsd, params.budgetSummary.actual_usd) : armUsd;
+  const topIn = params.budgetSummary ? Math.max(armUsage.total_input, params.budgetSummary.input_tokens) : armUsage.total_input;
+  const topOut = params.budgetSummary ? Math.max(armUsage.output, params.budgetSummary.output_tokens) : armUsage.output;
+  const receipt: Receipt = {
+    schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_STAGE0,
+    run_status: hasErrors ? 'error' : 'completed',
+    ...(hasErrors ? {} : { verdict: verdict.passed ? 'pass' : 'fail' }),
+    n_total: totalTurns, n_scored: scoredTurns, completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0, errors, publishable: false,
+    gbrain_version: gbrainVersion(), gbrain_pin: gbrainPin(),
+    resolved_config: { uncounted_stage0_smoke: true, model: params.model, repeats: params.repeats, seed: params.seed, arms: INVENTORY_ARMS },
+    hashes: { corpus_sha256: params.corpusSha256 }, started_at: params.startedAt, finished_at: new Date().toISOString(),
+    execution: { source_tree: sourceTreeIdentity(), product: params.product },
+    accounting: { planned: totalTurns, attempted: Math.min(totalTurns, Math.max(allTurns.length, scoredTurns + errors.length)), scored: scoredTurns, errors: Math.min(totalTurns - scoredTurns, errors.length), misses: Math.max(0, scoredTurns - exactTotal), source: 'runner' },
+    cost: { usd: topUsd, input_tokens: topIn, output_tokens: topOut, basis: params.budgetSummary ? 'participant ledger summary (includes preflight)' : 'normalized provider usage via q1/usage.ts' },
+    delivered_tokens: { tokens: armUsage.total_input + armUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
+    data: { schema: INVENTORY_PROACTIVE_SCHEMA, uncounted_stage0_smoke: true, arms, verdict, sessions: params.sessionsByArm },
+  };
+  return { receipt, arms, verdict };
+}
+
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
 export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string }) {
   if (existsSync(opts.outputDir) && readdirSync(opts.outputDir).length > 0) throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${opts.outputDir}`);
@@ -554,10 +611,16 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   const seenKeys = new Set<string>();
   let duplicateKeys = 0;
   let complete = false;
+  let fatalError: unknown = null;
+  let budgetSummary: RunSummary | null = null;
   let handle: HarborBrainHandle | null = null;
   try {
     const keys = requiredPreflightKeysFor(model);
-    const preflight = await runProviderKeyPreflight({ requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0 });
+    const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      globalThis.fetch(typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input, init)) as unknown as typeof fetch;
+    const preflight = await runProviderKeyPreflight({
+      requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0, fetchImpl: ledgerPreflightFetch,
+    });
     if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
 
     handle = await buildHarborBrain(corpus, gut.root);
@@ -570,47 +633,22 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
       }
     }
     complete = true;
+  } catch (err) {
+    fatalError = err;
   } finally {
     if (handle) await handle.cleanup();
-    budgetRun.close({ finish: complete && budgetRun.participant === null });
+    budgetSummary = budgetRun.close({ finish: complete && budgetRun.participant === null });
     guard.uninstall();
   }
 
-  const arms: Record<ArmId, ArmAggregateSummary> = {
-    arm0_cold_start: summarizeArm('arm0_cold_start', sessionsByArm.arm0_cold_start),
-    arm1_proactive_tail: summarizeArm('arm1_proactive_tail', sessionsByArm.arm1_proactive_tail),
-    arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', sessionsByArm.arm2_proactive_prefix_mutating),
-  };
-  const allTurns = Object.values(sessionsByArm).flatMap(ss => ss.flatMap(s => s.turns.map(t => ({ session: s.session_id, turn: t }))));
-  const infraErrors = allTurns
-    .filter(({ turn }) => INFRA_STOPS.has(turn.stop))
-    .map(({ session, turn }) => ({
-      probe_id: `${session}/turn-${turn.turn_index}`,
-      origin: 'dependency' as const,
-      message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
-    }));
-  const verdict = evaluateStage0Gates(arms, duplicateKeys);
-  const allUsage = sumUsage(Object.values(arms).map(a => a.usage));
-  const totalUsd = Object.values(arms).reduce((s, a) => s + a.total_usd, 0);
-  const totalTurns = repeats * INVENTORY_ARMS.length * 3;
-  const scoredTurns = allTurns.length - infraErrors.length;
-  const exactTotal = Object.values(arms).reduce((s, a) => s + a.exact_complete_turns, 0);
-  const hasInfraErrors = infraErrors.length > 0;
-  if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
-  writeReceipt(receiptPath, {
-    schema_version: RECEIPT_SCHEMA_VERSION, benchmark_version: BENCHMARK_VERSION, category: INVENTORY_PROACTIVE_CATEGORY_STAGE0,
-    run_status: hasInfraErrors ? 'error' : 'completed', verdict: hasInfraErrors ? 'partial' : (verdict.passed ? 'pass' : 'fail'),
-    n_total: totalTurns, n_scored: scoredTurns, completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0, errors: infraErrors, publishable: false,
-    gbrain_version: gbrainVersion(), gbrain_pin: gbrainPin(),
-    resolved_config: { uncounted_stage0_smoke: true, model, repeats, seed, arms: INVENTORY_ARMS },
-    hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
-    execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
-    accounting: { planned: totalTurns, attempted: allTurns.length, scored: scoredTurns, errors: infraErrors.length, misses: Math.max(0, scoredTurns - exactTotal), source: 'runner' },
-    cost: { usd: totalUsd, input_tokens: allUsage.total_input, output_tokens: allUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
-    delivered_tokens: { tokens: allUsage.total_input + allUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
-    data: { schema: INVENTORY_PROACTIVE_SCHEMA, uncounted_stage0_smoke: true, arms, verdict, sessions: sessionsByArm },
+  const built = buildStage0Receipt({
+    model, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt,
+    product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary, fatalError,
   });
-  return { receiptPath, arms, verdict };
+  if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
+  writeReceipt(receiptPath, built.receipt);
+  if (fatalError) throw fatalError;
+  return { receiptPath, arms: built.arms, verdict: built.verdict };
 }
 
 if (import.meta.main) {

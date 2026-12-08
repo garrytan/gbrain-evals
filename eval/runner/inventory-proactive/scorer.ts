@@ -55,7 +55,7 @@ export interface ArmAggregateSummary {
   exact_complete_rate: number; turn1_standalone_exact_rate: number; session_all3_pass_rate: number;
   pass_hat_3_unbiased: number | null; pass_hat_3_exact: number;
   opened_registry_rate: number; hop1_registry_open_rate: number; pointer_delivered_rate: number; pointer_followed_rate: number;
-  warm_steps: number; prefix_sha256_mutated_steps: number; usage: NormalizedUsage;
+  warm_steps: number; prefix_sha256_mutated_steps: number; max_first_step_cache_read: number; usage: NormalizedUsage;
   mean_non_cached_input_per_session: number; cache_read_share: number; non_cached_input_ratio: number;
   total_usd: number; usd_per_exact_complete_turn: number | null;
 }
@@ -222,6 +222,7 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
     pointer_followed_rate: n > 0 ? turns.filter(t => t.trace.pointer_followed).length / n : 0,
     warm_steps: sessions.reduce((s, x) => s + x.warm_steps, 0),
     prefix_sha256_mutated_steps: sessions.reduce((s, x) => s + x.prefix_sha256_mutated_steps, 0),
+    max_first_step_cache_read: sessions.reduce((m, x) => Math.max(m, x.first_step_cache_read), 0),
     usage, mean_non_cached_input_per_session: sessions.length > 0 ? nonCached / sessions.length : 0,
     cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
     non_cached_input_ratio: usage.total_input > 0 ? nonCached / usage.total_input : 0,
