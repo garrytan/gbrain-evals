@@ -1,0 +1,1 @@
+- Record the uncounted Stage-0b canonical-registry smoke NO-GO summary and public receipt on `claude-opus-5-5` against `gbrain` `v0.60.820.0` (GST-5877): payload inspection caught a default `search` tail-chunk leak caused by a probe-word lexical match (`arrived`) inside the target report's merged root-cause and appendix tail.
