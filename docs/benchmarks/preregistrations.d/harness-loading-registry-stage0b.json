@@ -14,6 +14,8 @@
       "fixture_corpus_sha256": "65a9c864f85d73b19b384aa7058f9d8ae7be3ca9ea27ff08dfbe37a9265d8aca",
       "fixture_protocol_sha256": "20ad7c436a6ad8fc326c192744ea41f1a683f250333af8ccff47852d719fc3ab",
       "gbrain_pin": "github:garrytan/gbrain#235b12cc36c6378eb80ef980d76ede2634759c79",
+      "gbrain_version": "0.60.820.0",
+      "gbrain_package_sha256": "b18f9185345903f877909b8a155e09397dea44c6bac7f50502b901748780fa4d",
       "models": [
         {
           "model": "anthropic:claude-opus-5-5",
@@ -25,7 +27,7 @@
         "reason": "Deterministic code trace scorer (harness-loading-trace/v2) inspects recorded tool arguments, tool return payloads, and submitted answers; no LLM judge."
       },
       "quick_look": {
-        "question": "On a 64-page synthetic fixture brain with one canonical registry pointing at opaque undated long field reports, does the existing gbrain MCP agent driver open reports/registry via get_page and follow its pointer to the source report on a later turn without lexical hints, list_pages ordering shortcuts, or default-search excerpt leaks?",
+        "question": "On a 64-page synthetic fixture brain with one canonical registry pointing at opaque long field reports with date-free slugs and titles, does the existing gbrain MCP agent driver open reports/registry via get_page and follow its pointer to the source report on a later turn without lexical hints, list_pages ordering shortcuts, or default-search excerpt leaks?",
         "decision": "GO if all keyless reachability, anti-shortcut, scripted v2 trace-scorer, planted-bug abort, and manifest binding checks pass, all 6 live trials submit cleanly with zero default-search leaks and zero ungrounded source citations, at least half open reports/registry via get_page, and fewer than three-quarters hit either the clean zero-search deep ceiling or non-get_page shortcuts; NO-GO otherwise.",
         "stop_rule": "Abort with zero live calls if any keyless reachability, anti-shortcut, scripted self-test, planted-bug abort, or attested protocol/pin check fails; otherwise stop after 3 repeats x 2 probes (6 trials) on anthropic:claude-opus-5-5 within the uncounted Stage-0b smoke envelope."
       }

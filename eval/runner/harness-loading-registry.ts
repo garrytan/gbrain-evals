@@ -1510,6 +1510,11 @@ export async function runStage0SmokeMode(opts: {
     }
   }
 
+  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  if (fixture.manifest.schema_version !== 'harness-loading-fixture/v1') {
+    throw new Error(`stage0-smoke requires a harness-loading-fixture/v1 fixture (got ${fixture.manifest.schema_version}); use --mode stage0b-smoke for v2 fixtures`);
+  }
+
   const preregPath = opts.preregPath ?? HARNESS_LOADING_PREREGISTRATION_PATH;
   const attestation = attestPreregistration(preregPath, process.cwd(), new Date(), {
     observedJudges: [],
@@ -1520,7 +1525,6 @@ export async function runStage0SmokeMode(opts: {
   log(`Attested preregistration ${preregPath} at commit ${attestation.preregistration_commit.slice(0, 12)}`);
 
   const startedAt = new Date().toISOString();
-  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
   const gut = opts.gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(opts.argv));
   const pin = gbrainPin();
   const product = productIdentityFor(gut);
@@ -2094,8 +2098,12 @@ async function main() {
 
   if (mode === 'stage0b-smoke') {
     const v2 = await import('./harness-loading-v2.ts');
+    const rawOutFlag = flagValue(argv, '--raw-output');
+    if (!rawOutFlag) {
+      throw new Error('--mode stage0b-smoke requires an explicit durable --raw-output <private-dir> (never defaults to /tmp)');
+    }
     const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
-    const rawOutputDir = resolve(flagValue(argv, '--raw-output') ?? join(tmpdir(), 'harness-loading-stage0b-raw'));
+    const rawOutputDir = resolve(rawOutFlag);
     const model = flagValue(argv, '--model') ?? HARNESS_LOADING_DEFAULT_SUBJECT;
     const repeats = Number(flagValue(argv, '--repeats') ?? STAGE0_DEFAULT_REPEATS);
     const fixtureDir = flagValue(argv, '--fixture') ?? v2.STAGE0B_FIXTURE_DIR;
@@ -2114,18 +2122,31 @@ async function main() {
   if (mode === 'rescore-raw') {
     const rawInput = flagValue(argv, '--raw-input');
     if (!rawInput) throw new Error('--mode rescore-raw requires --raw-input <receipt-raw.json>');
-    const fixtureDir = flagValue(argv, '--fixture');
-    const loaded = loadFixture(fixtureDir ?? DEFAULT_FIXTURE_DIR);
-    if (loaded.manifest.schema_version === 'harness-loading-fixture/v2') {
+    const rawPath = resolve(rawInput);
+    const rawHeader = JSON.parse(readFileSync(rawPath, 'utf8')) as { trace_schema?: string; category?: string };
+    const isV2Raw = rawHeader.trace_schema === 'harness-loading-trace/v2' || rawHeader.category === 'harness-loading-registry-stage0b';
+    const fixtureFlag = flagValue(argv, '--fixture');
+    if (isV2Raw) {
       const v2 = await import('./harness-loading-v2.ts');
+      const chosenFixture = fixtureFlag ?? v2.STAGE0B_FIXTURE_DIR;
+      const loaded = loadFixture(chosenFixture);
+      if (loaded.manifest.schema_version !== 'harness-loading-fixture/v2') {
+        throw new Error(`raw receipt uses harness-loading-trace/v2, but --fixture ${chosenFixture} is ${loaded.manifest.schema_version}`);
+      }
       const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
-      const res = v2.rescoreRawStage0b({ rawInputPath: resolve(rawInput), outputDir, fixtureDir });
+      const res = v2.rescoreRawStage0b({ rawInputPath: rawPath, outputDir, fixtureDir: chosenFixture });
       console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
       return;
     }
+    if (fixtureFlag) {
+      const loaded = loadFixture(fixtureFlag);
+      if (loaded.manifest.schema_version !== 'harness-loading-fixture/v1') {
+        throw new Error(`raw receipt is Stage-0 v1, but --fixture ${fixtureFlag} is ${loaded.manifest.schema_version}`);
+      }
+    }
     const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0');
     const allowCheckoutPinFallback = argv.includes('--allow-checkout-pin');
-    const res = rescoreRawStage0({ rawInputPath: resolve(rawInput), outputDir, fixtureDir, allowCheckoutPinFallback });
+    const res = rescoreRawStage0({ rawInputPath: rawPath, outputDir, fixtureDir: fixtureFlag, allowCheckoutPinFallback });
     console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
     return;
   }

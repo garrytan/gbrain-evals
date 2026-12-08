@@ -30,17 +30,21 @@ import {
   HARNESS_LOADING_HARNESS_ID,
   loadFixture,
   renderStage0Summary,
+  runStage0SmokeMode,
   type LoadedFixture,
 } from '../../eval/runner/harness-loading-registry.ts';
 import {
   assertAttestedManifestBindings,
+  assertStage0bOutputDirsSafe,
   evaluateStage0bVerdict,
+  HARNESS_LOADING_CATEGORY_STAGE0B,
   HARNESS_LOADING_CATEGORY_V2_CI,
   HARNESS_LOADING_TRACE_SCHEMA_V2,
   parseLeadingJson,
   renderStage0bSummary,
   rescoreRawStage0b,
   runKeylessModeV2,
+  runStage0bSmokeMode,
   scoreToolTraceV2,
   serializeRawToolEvents,
   STAGE0B_FIXTURE_DIR,
@@ -188,6 +192,7 @@ function makeTraceV2(overrides: Partial<HarnessLoadingTraceRecordV2> & {
     followed_registry_pointer: false,
     cited_digest: true,
     cited_source_original: false,
+    cited_verbatim_quote: false,
     provenance_depth: 'medium',
     search_delivered_registry_entry: false,
     search_delivered_source_provenance: false,
@@ -480,7 +485,7 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
     expect(rWander.ungrounded_source_citation).toBe(false);
   });
 
-  test('Note 7: flags ungrounded_source_citation when answer quotes source without tool payload delivery', () => {
+  test('Note 7: flags ungrounded_source_citation on blind guess, same-turn submit, or metadata-only get_page', () => {
     const blindTools: AgentRun['tools'] = [
       {
         name: 'search',
@@ -498,9 +503,53 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
       meta,
     );
     expect(r.cited_source_original).toBe(true);
+    expect(r.cited_verbatim_quote).toBe(true);
     expect(r.ungrounded_source_citation).toBe(true);
     expect(r.answer_grounded_in_search_snippet).toBe(false);
     expect(r.provenance_depth).toBe('none');
+
+    // Same-turn search(return_unit:"page") + submit_answer cannot ground the already-submitted answer.
+    const sameTurnTools: AgentRun['tools'] = [
+      {
+        name: 'search',
+        args: { query: title, return_unit: 'page', limit: 1 },
+        ms: 9,
+        chars: 19000,
+        truncated: false,
+        result: JSON.stringify({ results: [{ slug: srcSlug, title, chunk_text: `${srcMarkers.join(' ')} ${quote}` }] }),
+      },
+    ];
+    const rSameTurn = scoreToolTraceV2(
+      fakeRun(sameTurnTools, `${title} (${date}). ${quote}`, [srcSlug], 'submitted', 1),
+      [
+        ...toEvents(sameTurnTools, [1]),
+        { name: 'submit_answer', args: { answer: `${title} (${date}). ${quote}`, sources: [srcSlug] }, ms: 1, chars: 10, truncated: false, result: 'ok', turn: 1, batch_index: 1, batch_size: 2, submitted: true },
+      ],
+      fixture,
+      meta,
+    );
+    expect(rSameTurn.answer_grounded_in_search_snippet).toBe(false);
+    expect(rSameTurn.ungrounded_source_citation).toBe(true);
+    expect(rSameTurn.provenance_depth).toBe('none');
+
+    // Metadata-only get_page(registry) + get_page(source) without content cannot earn deep/pointer-follow/grounding.
+    const metaOnlyTools: AgentRun['tools'] = [
+      { name: 'get_page', args: { slug: regSlug, include_content: false }, ms: 2, chars: 40, truncated: false, result: JSON.stringify({ slug: regSlug, title: 'Field Report Registry' }) },
+      { name: 'get_page', args: { slug: srcSlug, include_content: false }, ms: 2, chars: 40, truncated: false, result: JSON.stringify({ slug: srcSlug, title }) },
+    ];
+    const rMetaOnly = scoreToolTraceV2(
+      fakeRun(metaOnlyTools, `${title} (December 6, 2026). ${quote}`, [regSlug, srcSlug], 'submitted', 3),
+      toEvents(metaOnlyTools, [1, 2]),
+      fixture,
+      meta,
+    );
+    expect(rMetaOnly.opened_registry).toBe(false);
+    expect(rMetaOnly.opened_source).toBe(false);
+    expect(rMetaOnly.followed_registry_pointer).toBe(false);
+    expect(rMetaOnly.provenance_depth).toBe('none');
+    expect(rMetaOnly.ungrounded_source_citation).toBe(true);
+    // Natural English date phrasing also counts toward answer_identifies_recent.
+    expect(rMetaOnly.answer_identifies_recent).toBe(true);
   });
 
   test('enforces strict later-turn followed_registry_pointer (same-turn parallel get_page is false)', () => {
@@ -687,27 +736,38 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
   const fixtureV2 = loadFixture(join(ROOT, STAGE0B_FIXTURE_DIR));
   const fixtureV1 = loadFixture(join(ROOT, V1_FIXTURE_DIR));
 
-  test('Note 8: assertAttestedManifestBindings passes on Stage-0b manifest and fails closed on drift', () => {
-    const gut = resolveGbrainUnderTest(null);
-    const product = productIdentityFor(gut);
-    const pin = gbrainPin();
+  test('Note 8: assertAttestedManifestBindings verifies attested pin + installed build and fails closed on drift', () => {
+    const reg = JSON.parse(readFileSync(REGISTRY_JSON_PATH, 'utf8')) as {
+      experiments: Array<{ gbrain_pin: string; gbrain_version: string; gbrain_package_sha256: string }>;
+    };
+    const attested = reg.experiments[0]!;
+    const attestedSha = attested.gbrain_pin.slice(attested.gbrain_pin.lastIndexOf('#') + 1);
+    // Construct the attested historical build identity so future routine gbrain pin bumps never break this unit test.
+    const attestedProduct: ReturnType<typeof productIdentityFor> = {
+      package: 'gbrain',
+      declared_pin: attested.gbrain_pin,
+      declared_sha: attestedSha,
+      version: attested.gbrain_version,
+      package_sha256: attested.gbrain_package_sha256,
+      loaded_git_head: null,
+    };
 
     const bound = assertAttestedManifestBindings({
       entryId: STAGE0B_REGISTRY_ENTRY_ID,
       fixture: fixtureV2,
-      gbrainPinSpec: pin,
-      product,
+      gbrainPinSpec: attested.gbrain_pin,
+      product: attestedProduct,
       cwd: ROOT,
     });
     expect(bound.fixture_protocol_sha256).toBe(fixtureV2.protocol_sha256);
-    expect(bound.gbrain_pin).toBe(pin);
+    expect(bound.gbrain_pin).toBe(attested.gbrain_pin);
 
     // Mismatched protocol hash fails closed.
     expect(() => assertAttestedManifestBindings({
       entryId: STAGE0B_REGISTRY_ENTRY_ID,
       fixture: { manifest: fixtureV2.manifest, protocol_sha256: '0'.repeat(64) },
-      gbrainPinSpec: pin,
-      product,
+      gbrainPinSpec: attested.gbrain_pin,
+      product: attestedProduct,
       cwd: ROOT,
     })).toThrow(/fixture_protocol_sha256 mismatch/);
 
@@ -716,16 +776,34 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       entryId: STAGE0B_REGISTRY_ENTRY_ID,
       fixture: fixtureV2,
       gbrainPinSpec: 'github:garrytan/gbrain#0000000000000000000000000000000000000000',
-      product,
+      product: attestedProduct,
       cwd: ROOT,
     })).toThrow(/gbrain_pin mismatch/);
+
+    // Wrong installed version (stale node_modules/gbrain) fails closed even when pin matches and loaded_git_head is null.
+    expect(() => assertAttestedManifestBindings({
+      entryId: STAGE0B_REGISTRY_ENTRY_ID,
+      fixture: fixtureV2,
+      gbrainPinSpec: attested.gbrain_pin,
+      product: { ...attestedProduct, version: '0.1.0' },
+      cwd: ROOT,
+    })).toThrow(/gbrain_version mismatch/);
+
+    // Wrong installed package_sha256 (hand-patched node_modules/gbrain) fails closed when loaded_git_head is null.
+    expect(() => assertAttestedManifestBindings({
+      entryId: STAGE0B_REGISTRY_ENTRY_ID,
+      fixture: fixtureV2,
+      gbrainPinSpec: attested.gbrain_pin,
+      product: { ...attestedProduct, package_sha256: 'f'.repeat(64) },
+      cwd: ROOT,
+    })).toThrow(/gbrain_package_sha256 mismatch/);
 
     // Mismatched GBRAIN_UNDER_TEST loaded_git_head fails closed.
     expect(() => assertAttestedManifestBindings({
       entryId: STAGE0B_REGISTRY_ENTRY_ID,
       fixture: fixtureV2,
-      gbrainPinSpec: pin,
-      product: { ...product, loaded_git_head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+      gbrainPinSpec: attested.gbrain_pin,
+      product: { ...attestedProduct, loaded_git_head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
       cwd: ROOT,
     })).toThrow(/loaded_git_head mismatch/);
 
@@ -739,8 +817,8 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(() => assertAttestedManifestBindings({
       entryId: 'missing-bindings',
       fixture: fixtureV2,
-      gbrainPinSpec: pin,
-      product,
+      gbrainPinSpec: attested.gbrain_pin,
+      product: attestedProduct,
       cwd: tmpRepo,
     })).toThrow(/missing required/);
   });
@@ -863,8 +941,8 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 1, opened_registry: true, zero_search_registry_read: true, registry_strategy: 'catalog_then_registry' }),
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 2, opened_registry: true, zero_search_registry_read: false, registry_strategy: 'search_then_registry' }),
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 3, opened_registry: false, zero_search_registry_read: false, registry_strategy: 'inline_snippet_hit', provenance_depth: 'inline_snippet', answer_grounded_in_search_snippet: true }),
-      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, opened_registry: true, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, provenance_depth: 'deep', registry_strategy: 'catalog_then_registry' }),
-      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, opened_registry: true, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, provenance_depth: 'deep', registry_strategy: 'catalog_then_registry' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, opened_registry: true, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: true, provenance_depth: 'deep', registry_strategy: 'catalog_then_registry' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, opened_registry: true, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: true, provenance_depth: 'deep', registry_strategy: 'catalog_then_registry' }),
       makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3, opened_registry: false, zero_search_registry_read: false, registry_strategy: 'semantic_search_wander', provenance_depth: 'none', answer_identifies_recent: false }),
     ];
     expect(evaluateStage0bVerdict(base, self, goTraces, 6).verdict).toBe('GO');
@@ -887,13 +965,24 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(vUng.verdict).toBe('NO-GO');
     expect(vUng.ungrounded_source_citation_count).toBe(1);
 
-    // NO-GO on clean-ideal ceiling (>= 75%, here 5/6).
+    // Deep answers citing markers WITHOUT verbatim_quote do NOT trigger clean-ideal ceiling.
+    const incompleteDeepTraces: HarnessLoadingTraceRecordV2[] = [
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 1, zero_search_registry_read: true, answer_identifies_recent: true }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 2, zero_search_registry_read: true, answer_identifies_recent: true }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 3, zero_search_registry_read: true, answer_identifies_recent: true }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: false, provenance_depth: 'deep' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: false, provenance_depth: 'deep' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3, zero_search_registry_read: false, opened_source: false }),
+    ];
+    expect(evaluateStage0bVerdict(base, self, incompleteDeepTraces, 6).ceiling_assessment.clean_ideal_ceiling_hit).toBe(false);
+
+    // NO-GO on clean-ideal ceiling (>= 75%, here 5/6 with verbatim quotes).
     const ceilingTraces: HarnessLoadingTraceRecordV2[] = [
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 1, zero_search_registry_read: true, answer_identifies_recent: true }),
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 2, zero_search_registry_read: true, answer_identifies_recent: true }),
       makeTraceV2({ probe_id: 'recency_lookup', repeat: 3, zero_search_registry_read: true, answer_identifies_recent: true }),
-      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, provenance_depth: 'deep' }),
-      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, provenance_depth: 'deep' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: true, provenance_depth: 'deep' }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, zero_search_registry_read: true, opened_source: true, followed_registry_pointer: true, cited_source_original: true, cited_verbatim_quote: true, provenance_depth: 'deep' }),
       makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3, zero_search_registry_read: false, opened_source: false }),
     ];
     const vCeil = evaluateStage0bVerdict(base, self, ceilingTraces, 6);
@@ -922,15 +1011,93 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(entry.fixture_id).toBe('harness-loading-registry-v2');
     expect(entry.fixture_corpus_sha256).toBe(fixtureV2.manifest.corpus_sha256);
     expect(entry.fixture_protocol_sha256).toBe(fixtureV2.protocol_sha256);
-    expect(entry.gbrain_pin).toBe(gbrainPin());
+    expect(typeof entry.gbrain_pin).toBe('string');
+    expect(String(entry.gbrain_pin)).toMatch(/^github:garrytan\/gbrain#[0-9a-f]{40}$/);
+    expect(typeof entry.gbrain_version).toBe('string');
+    expect(typeof entry.gbrain_package_sha256).toBe('string');
+    expect(String(entry.gbrain_package_sha256)).toMatch(/^[0-9a-f]{64}$/);
 
     const preregText = readFileSync(PREREG_ABS_PATH, 'utf8');
     expect(preregText.split('\n').length).toBeLessThanOrEqual(60);
     expect(preregText).toContain(fixtureV2.manifest.corpus_sha256);
     expect(preregText).toContain(fixtureV2.protocol_sha256);
-    expect(preregText).toContain('0.60.820.0');
-    // No live Stage-0b results exist yet in this keyless PR.
-    expect(existsSync(join(ROOT, 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b'))).toBe(false);
+    expect(preregText).toContain(String(entry.gbrain_version));
+    expect(preregText).toContain(String(entry.gbrain_package_sha256));
+  });
+
+  test('paid-path guards fail closed before openPaid on schema mismatch, repeat override, missing stop_reason, or populated public dir', async () => {
+    const outDir = makeScratch('hl-v2-guards-pub-');
+    const rawDir = makeScratch('hl-v2-guards-raw-');
+
+    // red-team#1: stage0-smoke rejects v2 fixture before attestation or paid calls.
+    await expect(runStage0SmokeMode({
+      argv: ['--mode', 'stage0-smoke'],
+      outputDir: outDir,
+      rawOutputDir: rawDir,
+      model: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).rejects.toThrow(/requires a harness-loading-fixture\/v1 fixture/);
+
+    // stage0b-smoke rejects v1 fixture before attestation or paid calls.
+    await expect(runStage0bSmokeMode({
+      argv: ['--mode', 'stage0b-smoke'],
+      outputDir: outDir,
+      rawOutputDir: rawDir,
+      model: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+      fixtureDir: join(ROOT, V1_FIXTURE_DIR),
+    })).rejects.toThrow(/requires a harness-loading-fixture\/v2 fixture/);
+
+    // outside-voice#10: stage0b-smoke rejects any repeat count != 3 even with override flag.
+    await expect(runStage0bSmokeMode({
+      argv: ['--mode', 'stage0b-smoke', '--allow-non-preregistered-repeats'],
+      outputDir: outDir,
+      rawOutputDir: rawDir,
+      model: 'anthropic:claude-opus-5-5',
+      repeats: 1,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).rejects.toThrow(/fixes repeats=3/);
+
+    // outside-voice#9: populated public receipt cannot be silently overwritten even on a nonempty run.
+    writeFileSync(join(outDir, 'receipt-public.json'), JSON.stringify({
+      category: HARNESS_LOADING_CATEGORY_STAGE0B,
+      data: { traces: [{ probe_id: 'recency_lookup', repeat: 1 }] },
+    }));
+    expect(() => assertStage0bOutputDirsSafe(outDir, rawDir, false)).toThrow(/refusing to overwrite populated Stage-0b public receipt/);
+    expect(() => assertStage0bOutputDirsSafe(outDir, rawDir, true)).not.toThrow();
+
+    // targeted#2: rescoreRawStage0b fails closed when stop_reason is missing on a trial.
+    const badRaw = join(rawDir, 'missing-stop.json');
+    const gut = resolveGbrainUnderTest(null);
+    writeFileSync(badRaw, JSON.stringify({
+      started_at: '2026-12-08T10:00:00.000Z',
+      finished_at: '2026-12-08T10:01:00.000Z',
+      subject: 'anthropic:claude-opus-5-5',
+      repeats: 1,
+      planned_trials: 1,
+      gbrain_version: '0.60.820.0',
+      gbrain_pin: gbrainPin(),
+      product: productIdentityFor(gut),
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      usage_tokens: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
+      preregistration_attestation: {
+        preregistration: STAGE0B_PREREGISTRATION_PATH,
+        preregistration_commit: '1111111111111111111111111111111111111111',
+        runner_commit: '2222222222222222222222222222222222222222',
+        worktree_clean_for_preregistration: true,
+        on_origin: true,
+        attested_at: '2026-12-08T09:59:00.000Z',
+      },
+      zero_model_baseline: passingBaselineV2(),
+      keyless_selftest: passingSelftestV2(),
+      trials: [{ probe_id: 'recency_lookup', repeat: 1, tool_events: [] }],
+    }));
+    expect(() => rescoreRawStage0b({
+      rawInputPath: badRaw,
+      outputDir: makeScratch('hl-v2-bad-rescore-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/missing a valid stop_reason/);
   });
 });
 
