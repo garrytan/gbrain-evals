@@ -17,7 +17,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { checkFixtureV2 } from '../../eval/generators/harness-loading-registry-v2-gen.ts';
@@ -44,6 +44,7 @@ import {
   assertStage0bBaselineFailureSafe,
   assertStage0bCheckpointLedgerBinding,
   assertStage0bOutputDirsSafe,
+  assertStage0bRunnerTreeMatchesSession,
   buildStage0bRunAgentConfig,
   canonicalizePath,
   clearStage0bInflightMarker,
@@ -1983,26 +1984,31 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
     releaseStage0bLock({ lockPath, token: idWinnerA });
 
-    // 3. Live concurrent reclaim lock refuses without unlinking target lock.
+    // 3. Existing reclaim lock (whether live or orphaned) fails closed without check-then-unlink TOCTOU race.
     writeFileSync(lockPath, JSON.stringify({ pid: 999999, hostname: 'box-a', started_at: '2026-12-08T12:00:00.000Z', token: idDead1 }) + '\n');
     writeFileSync(`${lockPath}.reclaim`, JSON.stringify({ pid: 777777, hostname: 'box-a', started_at: '2026-12-08T13:05:00.000Z', token: idReclaimer }) + '\n');
     expect(() => acquireStage0bLock(lockPath, '2026-12-08T13:05:01.000Z', {
       currentHostname: 'box-a',
       pidAliveCheck: pid => pid === 777777,
       token: idBlocked,
-    })).toThrow(/concurrent stale-lock recovery/);
-    expect(existsSync(lockPath)).toBe(true);
-
-    // 4. Dead same-host reclaim lock is automatically recovered so crashes mid-reclaim do not deadlock the dir.
-    const idRecovered = 'lock-recovered-3';
-    const recoveredHandle = acquireStage0bLock(lockPath, '2026-12-08T13:06:00.000Z', {
+    })).toThrow(/stale-lock reclaim gate/);
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T13:06:00.000Z', {
       currentHostname: 'box-a',
       pidAliveCheck: () => false,
-      token: idRecovered,
+      token: idBlocked,
+    })).toThrow(/failing closed to prevent concurrent takeover/);
+    expect(existsSync(lockPath)).toBe(true);
+    rmSync(`${lockPath}.reclaim`, { force: true });
+    rmSync(lockPath, { force: true });
+
+    // 4. Fresh lock file is created with owner-only 0600 permissions.
+    const idModeCheck = 'lock-mode-0600';
+    const modeHandle = acquireStage0bLock(lockPath, '2026-12-08T13:07:00.000Z', {
+      currentHostname: 'box-a',
+      token: idModeCheck,
     });
-    expect(recoveredHandle.token).toBe(idRecovered);
-    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
-    releaseStage0bLock(recoveredHandle);
+    expect(statSync(lockPath).mode & 0o777).toBe(0o600);
+    releaseStage0bLock(modeHandle);
     expect(existsSync(lockPath)).toBe(false);
   });
 
@@ -2365,6 +2371,145 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       explicitRunId: null,
     });
     expect(recoveredAgain?.verdict.verdict).toBe('GO');
+
+    // 5. Pass-2 outside-voice fixes:
+    // #1: missing top-level stop_reason in checkpoint is rejected; planStage0bResume uses rescored.stop_reason for halt detection.
+    const noTopStopPath = join(dir, 'no-top-stop.jsonl');
+    const badStopEntry = { ...providerOutageTrial, trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2, fixture_protocol_sha256: fixtureV2.protocol_sha256, subject: 'anthropic:claude-opus-5-5', gbrain_pin: attested.gbrain_pin, gbrain_version: attested.gbrain_version } as Record<string, unknown>;
+    delete badStopEntry.stop_reason;
+    writeFileSync(noTopStopPath, JSON.stringify(badStopEntry) + '\n');
+    expect(() => loadStage0bCheckpoint({
+      checkpointPath: noTopStopPath,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+    })).toThrow(/incompatible Stage-0b checkpoint row/);
+
+    const fallbackStopMap = new Map<string, Stage0bRawTrialEntry>([
+      [firstRecencyId, badStopEntry as unknown as Stage0bRawTrialEntry],
+    ]);
+    const haltPlan = planStage0bResume({
+      fixture: fixtureV2,
+      checkpointDone: fallbackStopMap,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+    });
+    expect(haltPlan.providerAborted).toBe(true);
+    expect(haltPlan.needsLiveDispatch).toBe(false);
+
+    // #3 & #4 & #7: session ownership survives crash-rejoin when explicitRunId is null, persists execution tree/start_at with 0600 mode, and rejects mixed-runner live resume.
+    const sessPath = join(dir, 'ownership-session.json');
+    const origTree = { sha256: '1'.repeat(64), files: 10, git_head: 'a'.repeat(40), dirty: false };
+    const newTree = { sha256: '2'.repeat(64), files: 10, git_head: 'b'.repeat(40), dirty: false };
+    const ownedAfterCrashRejoin = recordStage0bSessionOpen({
+      sessionFilePath: sessPath,
+      existingSession: null,
+      ledgerPath,
+      budgetRunId: ownedRun.runId,
+      participant: 'rejoined-participant-1',
+      explicitRunId: null,
+      startedAt: '2026-12-08T14:00:00.000Z',
+      measuredSourceTree: origTree,
+    });
+    expect(ownedAfterCrashRejoin.opened_by_this_directory).toBe(true);
+    expect(ownedAfterCrashRejoin.started_at).toBe('2026-12-08T14:00:00.000Z');
+    expect(ownedAfterCrashRejoin.measured_source_tree?.git_head).toBe('a'.repeat(40));
+    expect(statSync(sessPath).mode & 0o777).toBe(0o600);
+    expect(() => assertStage0bRunnerTreeMatchesSession(ownedAfterCrashRejoin, origTree, 1)).not.toThrow();
+    expect(() => assertStage0bRunnerTreeMatchesSession(ownedAfterCrashRejoin, newTree, 1)).toThrow(/refusing mixed-runner live dispatch/);
+
+    const sharedSessPath = join(dir, 'shared-session.json');
+    const joinedShared = recordStage0bSessionOpen({
+      sessionFilePath: sharedSessPath,
+      existingSession: null,
+      ledgerPath,
+      budgetRunId: ownedRun.runId,
+      participant: 'shared-part-1',
+      explicitRunId: ownedRun.runId,
+    });
+    expect(joinedShared.opened_by_this_directory).toBe(false);
+
+    // #7: private inflight marker and checkpoint file both enforce mode 0600.
+    const modeDir = makeScratch('hl-v2-mode-');
+    const inflightModePath = join(modeDir, STAGE0B_INFLIGHT_FILE);
+    writeStage0bInflightMarker(inflightModePath, {
+      key: firstRecencyId,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      subject: 'anthropic:claude-opus-5-5',
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      budget_run_id: ownedRun.runId,
+      participant: null,
+      started_at: '2026-12-08T14:00:00.000Z',
+    });
+    expect(statSync(inflightModePath).mode & 0o777).toBe(0o600);
+    const ckptModePath = join(modeDir, 'trials-checkpoint.jsonl');
+    appendStage0bCheckpoint(ckptModePath, new Map(), validRawTrials[0]!);
+    expect(statSync(ckptModePath).mode & 0o777).toBe(0o600);
+
+    // #5: rescoreRawStage0b rejects contradictory per-trial gbrain_pin or fixture_protocol_sha256.
+    const badRowPinPath = join(dir, 'bad-row-pin.json');
+    writeFileSync(badRowPinPath, JSON.stringify({
+      ...baseRawReceipt,
+      trials: [{ ...validRawTrials[0]!, gbrain_pin: 'github:garrytan/gbrain#v0.0.1-wrong' }, ...validRawTrials.slice(1)],
+    }));
+    expect(() => rescoreRawStage0b({
+      rawInputPath: badRowPinPath,
+      outputDir: makeScratch('hl-v2-bad-row-pin-out-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/gbrain_pin mismatch/);
+
+    const badRowProtoPath = join(dir, 'bad-row-proto.json');
+    writeFileSync(badRowProtoPath, JSON.stringify({
+      ...baseRawReceipt,
+      trials: [{ ...validRawTrials[0]!, fixture_protocol_sha256: 'f'.repeat(64) }, ...validRawTrials.slice(1)],
+    }));
+    expect(() => rescoreRawStage0b({
+      rawInputPath: badRowProtoPath,
+      outputDir: makeScratch('hl-v2-bad-row-proto-out-'),
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/fixture_protocol_sha256 mismatch/);
+
+    // #6: interrupted-finalization recovery overwrites a stale/partial summary.md when receipt-public.json is absent.
+    const staleSummaryPubDir = makeScratch('hl-v2-stale-summary-');
+    writeFileSync(join(staleSummaryPubDir, 'summary.md'), 'STALE PARTIAL SUMMARY');
+    const recoveredOverStale = recoverStage0bInterruptedFinalization({
+      rawOutputDir: recoverRawDir,
+      outputDir: staleSummaryPubDir,
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: null,
+    });
+    expect(recoveredOverStale?.verdict.verdict).toBe('GO');
+    expect(readFileSync(join(staleSummaryPubDir, 'summary.md'), 'utf8')).not.toContain('STALE PARTIAL SUMMARY');
+    expect(existsSync(join(staleSummaryPubDir, 'receipt-public.json'))).toBe(true);
+
+    // #8: rescoreRawStage0b rejects overlapping rawInputPath and outputDir (including raw input named receipt-public.json) without modifying the input.
+    const overlapDir = makeScratch('hl-v2-rescore-overlap-');
+    const rawNamedPublic = join(overlapDir, 'receipt-public.json');
+    const rawOverlapBody = JSON.stringify(baseRawReceipt, null, 2) + '\n';
+    writeFileSync(rawNamedPublic, rawOverlapBody);
+    expect(() => rescoreRawStage0b({
+      rawInputPath: rawNamedPublic,
+      outputDir: overlapDir,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/must not reside inside public --output/);
+    expect(readFileSync(rawNamedPublic, 'utf8')).toBe(rawOverlapBody);
+    const nestedRawSubdir = join(overlapDir, 'nested-raw');
+    mkdirSync(nestedRawSubdir, { recursive: true });
+    const nestedRawFile = join(nestedRawSubdir, 'receipt-raw.json');
+    writeFileSync(nestedRawFile, rawOverlapBody);
+    expect(() => rescoreRawStage0b({
+      rawInputPath: nestedRawFile,
+      outputDir: overlapDir,
+      fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR),
+    })).toThrow(/must not reside inside public --output/);
   });
 });
 
