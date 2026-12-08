@@ -109,6 +109,8 @@ exploratory Neon contrasts and counted in the report) and the judge check.
   the call with the judge check folded in; [judge-check/records/report.json](2026-12-07-session-start-memory-confirmation/judge-check/records/report.json)
   holds every panel label.
 - `receipt-public.json` in each folder: hashes, attestation and token counts.
+- The raw reports sit under `records/` so reviews read the verdicts rather than every answer; each verdict's
+  `derived_from: report.json` names that file, and its sha256 is in the verdict and the receipt.
 
 A keyless test recomputes both verdicts and both summaries from the committed reports and checks the receipt hashes.
 
