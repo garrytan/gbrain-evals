@@ -57,6 +57,7 @@
   },
   "hashes": {
     "fixture_corpus_sha256": "326f92c6231f56be4d415b053783056f311aafca9d442c14f52d32452bdf5cde",
+    "fixture_protocol_sha256": "0b3f285e0ec583628487971f3e0dda8684b7137d9fc3fcf3bb6422cbe6be6e56",
     "raw_receipt_sha256": "f605cfeb0fda4fa113891bec9e0b45728eb5567bc89286ba2c46b21394debd3f"
   },
   "started_at": "2026-12-08T07:37:59.202Z",
@@ -201,7 +202,7 @@
       "registry_activation_rate": 0.3333333333333333,
       "activation_passed": false,
       "snippet_delivery_contradictions": 3,
-      "search_snippet_bypass_count": 4,
+      "search_snippet_bypass_count": 3,
       "one_hop_registry_rate": 0,
       "zero_search_registry_rate": 0.3333333333333333,
       "search_before_registry_rate": 0,
@@ -774,15 +775,21 @@
           "cache_write_tokens": 7672
         }
       }
-    ]
+    ],
+    "rescore_source_tree": {
+      "sha256": "09c589481a2a9f96c9dda5bff336693e3c4406c22e1be431cd801be515106137",
+      "scheme": "git-index-blob-v1",
+      "files": 18486,
+      "git_head": "41fb39cca36bcc6be16c21883ea98e65ee95f3f0",
+      "dirty": true
+    }
   },
   "execution": {
     "source_tree": {
-      "sha256": "0a453fa3fd0d4e8ea8f929dba162ab1b0a2df177731fa55324d35660967d362e",
-      "scheme": "git-index-blob-v1",
-      "files": 18486,
-      "git_head": "7ca363d3e888642baeadb0df8050ee4d5907a4c7",
-      "dirty": true
+      "sha256": null,
+      "files": 0,
+      "git_head": "74048ca871976a8824868410aa2c8cbd3dcf53ba",
+      "dirty": false
     },
     "product": {
       "package": "gbrain",

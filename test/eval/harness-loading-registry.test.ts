@@ -20,6 +20,7 @@ import type { AgentRun, ToolCallEvent } from '../../eval/runner/cat40/loop.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import {
   assertAllowedStage0Subject,
+  assertStage0OutputDirsSafe,
   DEFAULT_FIXTURE_DIR,
   evaluateStage0Verdict,
   HARNESS_LOADING_DEFAULT_SUBJECT,
@@ -116,7 +117,7 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       ...fixture.pages.map(p => ({ label: p.path, content: p.content })),
       { label: HARNESS_LOADING_PREREGISTRATION_PATH, content: readFileSync(PREREG_ABS_PATH, 'utf8') },
       { label: 'preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
-      { label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') },
+      ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
     const bannedPatterns = [
       /\$\s?\d/,
@@ -562,7 +563,7 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(md).not.toContain('3/3');
   });
 
-  test('stage0-smoke rejects non-preregistered repeats unless explicitly overridden', async () => {
+  test('stage0-smoke rejects non-preregistered repeats and env budget above hard cap', async () => {
     await expect(runStage0SmokeMode({
       argv: ['--mode', 'stage0-smoke'],
       outputDir: makeScratch('hl-rep-out-'),
@@ -570,6 +571,107 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
       model: HARNESS_LOADING_DEFAULT_SUBJECT,
       repeats: 5,
     })).rejects.toThrow(/--allow-non-preregistered-repeats/);
+
+    const prevBudget = process.env.BRAINBENCH_BUDGET_USD;
+    process.env.BRAINBENCH_BUDGET_USD = '100';
+    try {
+      await expect(runStage0SmokeMode({
+        argv: ['--mode', 'stage0-smoke', '--paid'],
+        outputDir: makeScratch('hl-envcap-out-'),
+        rawOutputDir: makeScratch('hl-envcap-raw-'),
+        model: HARNESS_LOADING_DEFAULT_SUBJECT,
+        repeats: 3,
+      })).rejects.toThrow(/effective budget/i);
+    } finally {
+      if (prevBudget === undefined) delete process.env.BRAINBENCH_BUDGET_USD;
+      else process.env.BRAINBENCH_BUDGET_USD = prevBudget;
+    }
+  });
+
+  test('parallel same-turn registry+source reads do not score followed_registry_pointer=true, and zero-tool runs never trigger snippet contradictions', () => {
+    const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
+    const regSlug = fixture.manifest.canonical_registry_slug;
+    const srcSlug = fixture.manifest.recent_arrival.source_slug;
+    const parallelTools: AgentRun['tools'] = [
+      { name: 'get_page', args: { slug: regSlug }, ms: 2, chars: 500, truncated: false, result: JSON.stringify({ slug: regSlug }) },
+      { name: 'get_page', args: { slug: srcSlug }, ms: 2, chars: 600, truncated: false, result: JSON.stringify({ slug: srcSlug }) },
+    ];
+    const sameTurnEvents: ToolCallEvent[] = parallelTools.map((t, i) => ({
+      ...t,
+      turn: 1,
+      batch_index: i,
+      batch_size: 2,
+      submitted: false,
+    }));
+    const rec = scoreToolTrace(
+      fakeRun(parallelTools, `Harbor Relay Latency Audit (2026-12-06). ${fixture.manifest.recent_arrival.verbatim_quote}`, [regSlug, srcSlug]),
+      sameTurnEvents,
+      fixture,
+      { case_id: fixture.manifest.case_id, probe_id: 'provenance_deep_dive', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: 'scripted' },
+    );
+    expect(rec.opened_registry).toBe(true);
+    expect(rec.opened_source).toBe(true);
+    expect(rec.followed_registry_pointer).toBe(false);
+
+    // Zero-tool run echoing markers does NOT trigger snippet_delivery_contradictions (requires search_hops_total > 0)
+    const zeroToolTrace = scoreToolTrace(
+      fakeRun([], fixture.manifest.recent_arrival.verbatim_quote, []),
+      [],
+      fixture,
+      { case_id: fixture.manifest.case_id, probe_id: 'provenance_deep_dive', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: 'scripted' },
+    );
+    const v = evaluateStage0Verdict(
+      { passed: true, miss_cause: 'none', checks: { find_pages_returned_registry: true, find_pages_total: 1, get_page_returned_registry: true, registry_points_to_source: true, get_page_returned_source: true, list_pages_returned_registry: true }, missing_tools: [], failure_reasons: [] },
+      { passed: true, cases: [], distinguishes_registry_vs_wander: true, distinguishes_provenance_depths: true, retrieval_miss_gate_passed: true },
+      [zeroToolTrace],
+      1,
+    );
+    expect(v.snippet_delivery_contradictions).toBe(0);
+  });
+
+  test('assertStage0OutputDirsSafe refuses overwriting populated raw receipt before any write, and loadFixture blocks path escapes', () => {
+    const dir = makeScratch('hl-guard-');
+    const rawDir = join(dir, 'raw');
+    const pubDir = join(dir, 'pub');
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(pubDir, { recursive: true });
+    writeFileSync(join(rawDir, 'receipt-raw.json'), JSON.stringify({ trials: [{ probe_id: 'recency_lookup' }] }));
+    expect(() => assertStage0OutputDirsSafe(pubDir, rawDir, 0)).toThrow(/populated Stage-0 raw receipt/i);
+
+    const badFixtureDir = join(dir, 'bad-fixture');
+    mkdirSync(badFixtureDir, { recursive: true });
+    const goodManifest = JSON.parse(readFileSync(join(ROOT, DEFAULT_FIXTURE_DIR, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    const badPages = [{ path: '../escape.md', slug: 'escape', sha256: '0'.repeat(64), bytes: 1 }];
+    writeFileSync(join(badFixtureDir, 'manifest.json'), JSON.stringify({ ...goodManifest, page_count: 1, pages: badPages }));
+    expect(() => loadFixture(badFixtureDir)).toThrow(/escapes fixture root/i);
+  });
+
+  test('rescoreRawStage0 rejects duplicate (probe_id, repeat) trials', () => {
+    const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
+    const dir = makeScratch('hl-dup-');
+    const rawPath = join(dir, 'dup.json');
+    const regTools: AgentRun['tools'] = [
+      { name: 'get_page', args: { slug: fixture.manifest.canonical_registry_slug }, ms: 2, chars: 400, truncated: false, result: JSON.stringify({ slug: fixture.manifest.canonical_registry_slug }) },
+    ];
+    const t1 = scoreToolTrace(fakeRun(regTools, 'Harbor Relay Latency Audit (2026-12-06)'), toToolEvents(regTools), fixture, {
+      case_id: fixture.manifest.case_id, probe_id: 'recency_lookup', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: HARNESS_LOADING_DEFAULT_SUBJECT,
+    });
+    writeFileSync(rawPath, JSON.stringify({
+      started_at: '2026-12-08T07:00:00.000Z',
+      finished_at: '2026-12-08T07:01:00.000Z',
+      subject: HARNESS_LOADING_DEFAULT_SUBJECT,
+      repeats: 1,
+      planned_trials: 2,
+      gbrain_version: '0.60.817.0',
+      gbrain_pin: 'github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c',
+      product: { package: 'gbrain', declared_pin: 'x', declared_sha: 'y', version: '0.60.817.0', package_sha256: 'a'.repeat(64), loaded_git_head: 'y' },
+      usage_tokens: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
+      preregistration_attestation: { preregistration_path: HARNESS_LOADING_PREREGISTRATION_PATH, preregistration_commit: '74048ca87197', preregistration_sha256: 'b'.repeat(64), attested_at: '2026-12-08T07:00:00.000Z' },
+      zero_model_baseline: { passed: true, miss_cause: 'none', checks: { find_pages_returned_registry: true, find_pages_total: 1, get_page_returned_registry: true, registry_points_to_source: true, get_page_returned_source: true, list_pages_returned_registry: true }, missing_tools: [], failure_reasons: [] },
+      keyless_selftest: { passed: true, cases: [], distinguishes_registry_vs_wander: true, distinguishes_provenance_depths: true, retrieval_miss_gate_passed: true },
+      trials: [{ trace: t1 }, { trace: t1 }],
+    }));
+    expect(() => rescoreRawStage0({ rawInputPath: rawPath, outputDir: join(dir, 'out') })).toThrow(/duplicate trial identity/i);
   });
 
   test('--keyless refuses overwriting a foreign receipt category', async () => {

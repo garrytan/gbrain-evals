@@ -17,7 +17,7 @@ Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or 
 - **gbrain build:** `0.60.817.0` (`github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c`)
 - **Subject:** `anthropic:claude-opus-5-5` (effort `medium`, max turns 16, no LLM judge)
 - **Preregistration:** [docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md](../2026-12-08-harness-loading-registry-stage0-preregistration.md) (attested commit `74048ca87197`)
-- **Public receipt SHA-256:** `6ac75258a7f4b4eebb1cc91634bd6d78535c1c085912c64635e7a125147720d3`
+- **Public receipt SHA-256:** `e41f051896b6046dc1469c6ab74e31b23dec5416f6aa7166f55f38261dca2ca1`
 
 ## Zero-Model Baseline & Keyless Self-Test
 
@@ -44,9 +44,13 @@ Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or 
 
 ## Why NO-GO and Required Fixes Before Stage-0b
 
-- **Inline search-snippet blind spot:** On 3/6 live trials, `search` returned enough of the short synthetic source page inline for the subject to quote source-only wording accurately without calling `get_page`, while the `get_page`-only trace scorer labeled those trials `semantic_search_wander` with `provenance_depth: "none"`.
-- **Fixture shortcut & Probe B design (0.0% registry activation on `provenance_deep_dive`):** Naming the latency-spike topic in Probe B handed `search` a direct lexical query, and dated slugs in the 18-page catalog let `list_pages` expose recency by filename.
-- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a >50-page corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) track inline snippet hits separately from blind semantic-search wanders in the trace schema.
+- **Inline search-snippet blind spot:** On 3/6 live trials, the subject called `search` without `get_page` and its final answer matched >=2 source-only markers (`cited_source_original: true`), while the `get_page`-only trace scorer labeled those trials `semantic_search_wander` with `provenance_depth: "none"`.
+- **Fixture shortcut & Probe B design (0.0% registry activation on `provenance_deep_dive`):** Naming the latency-spike topic in Probe B gave `search` a direct lexical query, and dated slugs in the 18-page catalog let `list_pages` expose recency by filename.
+- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a >50-page corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) record whether source-only markers appeared in returned search snippets so inline snippet delivery is separated from blind semantic-search wanders.
+
+## Retrospective Gate Clarification
+
+The 6 live Stage-0 trials ran on attested commit `74048ca87197`. The initial code gate in that commit checked only baseline pass, self-test pass, and trial submission, which initially printed GO. After inspecting the live traces (pooled `get_page` activation 33.3% and 3/6 snippet-delivery contradictions), we added the explicit >=50% activation and zero-contradiction gates to enforce the preregistration's qualitative requirement (distinguishing registry reads from semantic-search wanders) and rescored the untouched live raw receipt at zero extra API calls to conservative **NO-GO**.
 
 ## Disclosures
 

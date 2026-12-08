@@ -28,14 +28,15 @@
  *     --budget-usd <limit> --output <public-dir> --raw-output <private-dir> [--repeats 3]
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { budgetOptionsFrom, type RunSummary } from './budget-ledger.ts';
 import { runAgent, type AgentRun, type ScriptedModel, type ToolCallEvent } from './cat40/loop.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
 import { withHermeticEnv } from './hermetic-env.ts';
-import { AgentBrain, closePaid, flagValue, openPaid, P5_ANSWER_TOOLS, ToolsArm, type PaidSession } from './p5-agent.ts';
+import { AgentBrain, Checkpoint, closePaid, flagValue, openPaid, P5_ANSWER_TOOLS, ToolsArm, type PaidSession } from './p5-agent.ts';
 import { attestPreregistration, type Attestation } from './prereg.ts';
 import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt } from './receipt.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
@@ -108,6 +109,7 @@ export interface FixtureManifest {
 export interface LoadedFixture {
   dir: string;
   manifest: FixtureManifest;
+  protocol_sha256: string;
   pages: Array<{ path: string; slug: string; content: string }>;
 }
 
@@ -136,14 +138,26 @@ export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFix
     throw new FixtureValidationError(`manifest page_count (${manifest.page_count}) does not match pages.length (${manifest.pages?.length ?? 0})`);
   }
 
+  const realDir = realpathSync(dir);
   const slugSet = new Set<string>();
   const pages: Array<{ path: string; slug: string; content: string }> = [];
   for (const entry of manifest.pages) {
-    const abs = join(dir, entry.path);
+    if (!entry.path || isAbsolute(entry.path) || entry.path.split(/[\\/]/).includes('..')) {
+      throw new FixtureValidationError(`fixture page path escapes fixture root: ${entry.path}`);
+    }
+    const abs = resolve(dir, entry.path);
+    const relFromDir = relative(dir, abs);
+    if (!relFromDir || relFromDir.startsWith('..') || isAbsolute(relFromDir)) {
+      throw new FixtureValidationError(`fixture page path resolves outside fixture root: ${entry.path}`);
+    }
     if (!existsSync(abs)) {
       throw new FixtureValidationError(`fixture page missing on disk: ${entry.path}`);
     }
-    const bytes = readFileSync(abs);
+    const realAbs = realpathSync(abs);
+    if (realAbs !== realDir && !realAbs.startsWith(realDir + sep)) {
+      throw new FixtureValidationError(`fixture page symlink escapes fixture root: ${entry.path}`);
+    }
+    const bytes = readFileSync(realAbs);
     const actualSha = sha256Hex(bytes);
     if (actualSha !== entry.sha256) {
       throw new FixtureValidationError(`fixture page sha256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}`);
@@ -204,7 +218,19 @@ export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFix
     throw new FixtureValidationError('source page missing verbatim_quote');
   }
 
-  return { dir, manifest, pages };
+  const protocolSha = sha256Hex(JSON.stringify({
+    schema_version: manifest.schema_version,
+    fixture_id: manifest.fixture_id,
+    case_id: manifest.case_id,
+    today: manifest.today,
+    canonical_registry_slug: manifest.canonical_registry_slug,
+    canonical_registry_path: manifest.canonical_registry_path,
+    canonical_registry_title: manifest.canonical_registry_title,
+    recent_arrival: manifest.recent_arrival,
+    probes: manifest.probes,
+    pages: manifest.pages,
+  }));
+  return { dir, manifest, protocol_sha256: protocolSha, pages };
 }
 
 // ─── Plain trace record schema & deterministic code scorer ───────────
@@ -431,12 +457,10 @@ export function scoreToolTrace(
     registryStrategy = 'missed_no_search';
   }
 
-  const submittedParts = [
-    typeof run.final?.answer === 'string' ? run.final.answer : '',
-    typeof run.final?.notes === 'string' ? run.final.notes : '',
-    typeof run.text === 'string' ? run.text : '',
-  ];
-  const submittedLower = submittedParts.join('\n').toLowerCase();
+  const submittedAnswer = typeof run.final?.answer === 'string'
+    ? run.final.answer
+    : (typeof run.text === 'string' ? run.text : '');
+  const submittedLower = submittedAnswer.toLowerCase();
   const submittedSources = Array.isArray(run.final?.sources)
     ? run.final.sources.map(s => String(s)).filter(Boolean)
     : [];
@@ -450,11 +474,14 @@ export function scoreToolTrace(
 
   const citedDigest = openedRegistry && digestHits >= 1;
   const citedSourceOriginal = sourceOnlyHits >= 2;
+  // Require a strictly later model turn so parallel calls issued in the same turn
+  // (before the model could see the registry contents) do not count as pointer follows.
   const followedRegistryPointer = openedRegistry
     && openedSource
-    && registryReadHop !== null
-    && sourceReadHop !== null
-    && registryReadHop < sourceReadHop;
+    && firstRegistryCall !== null
+    && firstSourceCall !== null
+    && firstRegistryCall.hop < firstSourceCall.hop
+    && firstRegistryCall.turn < firstSourceCall.turn;
 
   let provenanceDepth: ProvenanceDepth;
   if (openedSource) {
@@ -812,8 +839,8 @@ export async function runKeylessSelfTest(
   try {
     const brokenBrain = new AgentBrain(gut.root, brokenDir);
     await brokenBrain.create({}, fixture.pages.filter(p => p.slug !== regSlug));
-    await brokenBrain.start();
     try {
+      await brokenBrain.start();
       const brokenRes = await runZeroModelBaseline(brokenBrain, fixture);
       retrievalMissGatePassed = !brokenRes.passed && brokenRes.miss_cause === 'retrieval_not_harness';
     } finally {
@@ -938,15 +965,24 @@ export function evaluateStage0Verdict(
   const searchBeforeRate = rate(r => r.registry_strategy === 'search_then_registry');
   const wanderRate = rate(r => r.registry_strategy === 'semantic_search_wander');
 
-  const completed = traces.filter(t => t.stop_reason === 'submitted').length;
+  const seenTrialKeys = new Set<string>();
+  let duplicateTrialCount = 0;
+  for (const t of traces) {
+    const key = `${t.probe_id}#r${t.repeat}`;
+    if (seenTrialKeys.has(key)) duplicateTrialCount++;
+    seenTrialKeys.add(key);
+  }
+  const completed = duplicateTrialCount === 0
+    ? traces.filter(t => t.stop_reason === 'submitted').length
+    : 0;
   const activationPassed = registryActivationRate >= 0.5;
-  // Detect get_page-only blind spot: trials where search returned the full short source page
-  // inline so the model quoted source-only wording accurately while scoring provenance_depth=none.
+  // Detect get_page-only blind spot: trials that called search without get_page yet matched >=2
+  // source-only markers in their submitted answer while scoring provenance_depth=none.
   const snippetDeliveryContradictions = traces.filter(
-    t => t.provenance_depth === 'none' && t.cited_source_original,
+    t => t.provenance_depth === 'none' && t.search_hops_total > 0 && t.cited_source_original,
   ).length;
   const searchSnippetBypassCount = traces.filter(
-    t => t.registry_strategy === 'semantic_search_wander' && t.answer_identifies_recent,
+    t => t.registry_strategy === 'semantic_search_wander' && !t.opened_source && t.answer_identifies_recent,
   ).length;
 
   const oneHopCeilingHit = oneHopRate >= 0.75;
@@ -974,6 +1010,7 @@ export function evaluateStage0Verdict(
   const reasons: string[] = [];
   if (!baseline.passed) reasons.push(`Zero-model deterministic baseline failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}`);
   if (!selftest.passed) reasons.push('Keyless trace-scorer self-test failed to distinguish registry reads, semantic-search wanders, and shallow/medium/deep provenance.');
+  if (duplicateTrialCount > 0) reasons.push(`Duplicate (probe_id, repeat) trial entries detected (${duplicateTrialCount} duplicate(s)).`);
   if (completed !== plannedTrials) reasons.push(`Only ${completed}/${plannedTrials} live trials completed with submit_answer.`);
   if (!activationPassed) {
     reasons.push(`Pooled registry get_page activation was ${(registryActivationRate * 100).toFixed(1)}% (${traces.filter(t => t.opened_registry).length}/${traces.length}), below the 50.0% Stage-0 activation threshold.`);
@@ -984,6 +1021,7 @@ export function evaluateStage0Verdict(
 
   const go = baseline.passed
     && selftest.passed
+    && duplicateTrialCount === 0
     && plannedTrials > 0
     && completed === plannedTrials
     && activationPassed
@@ -1112,9 +1150,17 @@ export function renderStage0Summary(opts: {
             : []),
           ...(verdict.snippet_delivery_contradictions > 0
             ? [
-                `- **Inline search-snippet blind spot:** On ${verdict.snippet_delivery_contradictions}/${traces.length} live trials, \`search\` returned enough of the short synthetic source page inline for the subject to quote source-only wording accurately without calling \`get_page\`, while the \`get_page\`-only trace scorer labeled those trials \`semantic_search_wander\` with \`provenance_depth: "none"\`.`,
-                `- **Fixture shortcut & Probe B design (${pct(deep.registry_activation_rate)} registry activation on \`provenance_deep_dive\`):** Naming the latency-spike topic in Probe B handed \`search\` a direct lexical query, and dated slugs in the ${fixture.manifest.page_count}-page catalog let \`list_pages\` expose recency by filename.`,
-                '- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a >50-page corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) track inline snippet hits separately from blind semantic-search wanders in the trace schema.',
+                `- **Inline search-snippet blind spot:** On ${verdict.snippet_delivery_contradictions}/${traces.length} live trials, the subject called \`search\` without \`get_page\` and its final answer matched >=2 source-only markers (\`cited_source_original: true\`), while the \`get_page\`-only trace scorer labeled those trials \`semantic_search_wander\` with \`provenance_depth: "none"\`.`,
+                `- **Fixture shortcut & Probe B design (${pct(deep.registry_activation_rate)} registry activation on \`provenance_deep_dive\`):** Naming the latency-spike topic in Probe B gave \`search\` a direct lexical query, and dated slugs in the ${fixture.manifest.page_count}-page catalog let \`list_pages\` expose recency by filename.`,
+                '- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a >50-page corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) record whether source-only markers appeared in returned search snippets so inline snippet delivery is separated from blind semantic-search wanders.',
+              ]
+            : []),
+          ...((!verdict.activation_passed || verdict.snippet_delivery_contradictions > 0) && traces.length > 0
+            ? [
+                '',
+                '## Retrospective Gate Clarification',
+                '',
+                `The 6 live Stage-0 trials ran on attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`. The initial code gate in that commit checked only baseline pass, self-test pass, and trial submission, which initially printed GO. After inspecting the live traces (pooled \`get_page\` activation ${pct(verdict.registry_activation_rate)} and ${verdict.snippet_delivery_contradictions}/${traces.length} snippet-delivery contradictions), we added the explicit >=50% activation and zero-contradiction gates to enforce the preregistration's qualitative requirement (distinguishing registry reads from semantic-search wanders) and rescored the untouched live raw receipt at zero extra API calls to conservative **NO-GO**.`,
               ]
             : []),
           ...(!verdict.activation_passed && verdict.snippet_delivery_contradictions === 0 && traces.length > 0
@@ -1166,8 +1212,8 @@ export async function runKeylessMode(opts: {
     const result = await withHermeticEnv('harness-loading-registry-ci', async () => {
       const brain = new AgentBrain(gut.root, workDir);
       await brain.create({}, fixture.pages);
-      await brain.start();
       try {
+        await brain.start();
         const base = await runZeroModelBaseline(brain, fixture);
         const self = await runKeylessSelfTest(brain, fixture, gut);
         return { base, self };
@@ -1184,21 +1230,25 @@ export async function runKeylessMode(opts: {
 
   const passed = baseline.passed && selftest.passed && networkAttempts === 0;
   const finishedAt = new Date().toISOString();
+  const structuredKeylessErrors: Array<{ probe_id: string; origin: 'sut' | 'harness' | 'dependency' | 'judge'; message: string }> = [
+    ...baseline.failure_reasons.map((msg, i) => ({ probe_id: `baseline#${i + 1}`, origin: 'sut' as const, message: msg })),
+    ...selftest.cases.filter(c => !c.passed).map(c => ({ probe_id: `selftest:${c.scenario}`, origin: 'harness' as const, message: `selftest failed: ${c.scenario}` })),
+    ...(selftest.retrieval_miss_gate_passed ? [] : [{ probe_id: 'selftest:retrieval_miss_gate', origin: 'harness' as const, message: 'retrieval-miss fail-closed gate failed' }]),
+    ...(networkAttempts > 0 ? [{ probe_id: 'keyless:network_guard', origin: 'harness' as const, message: `unexpected network attempts: ${networkAttempts}` }] : []),
+  ];
+  const plannedKeyless = selftest.cases.length + 1;
+  const failedUnits = (baseline.passed ? 0 : 1) + selftest.cases.filter(c => !c.passed).length;
+  const scoredKeyless = Math.max(0, plannedKeyless - failedUnits);
   const rawReceipt = {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: HARNESS_LOADING_CATEGORY_CI,
-    run_status: passed ? 'completed' : 'failed',
-    verdict: passed ? 'pass' : 'fail',
-    n_total: selftest.cases.length + 1,
-    n_scored: selftest.cases.length + 1,
-    completion_rate: 1,
-    errors: [
-      ...baseline.failure_reasons,
-      ...selftest.cases.filter(c => !c.passed).map(c => `selftest failed: ${c.scenario}`),
-      ...(selftest.retrieval_miss_gate_passed ? [] : ['retrieval-miss fail-closed gate failed']),
-      ...(networkAttempts > 0 ? [`unexpected network attempts: ${networkAttempts}`] : []),
-    ],
+    run_status: 'completed' as const,
+    verdict: passed ? ('pass' as const) : ('fail' as const),
+    n_total: plannedKeyless,
+    n_scored: scoredKeyless,
+    completion_rate: plannedKeyless ? scoredKeyless / plannedKeyless : 0,
+    errors: structuredKeylessErrors,
     publishable: false,
     gbrain_version: product.version ?? gbrainVersion(),
     gbrain_pin: pin,
@@ -1210,17 +1260,18 @@ export async function runKeylessMode(opts: {
     },
     hashes: {
       fixture_corpus_sha256: fixture.manifest.corpus_sha256,
+      fixture_protocol_sha256: fixture.protocol_sha256,
     },
     started_at: startedAt,
     finished_at: finishedAt,
     ...noModelSpend('keyless zero-model baseline and scripted trace-scorer self-test'),
     accounting: {
-      planned: selftest.cases.length + 1,
-      attempted: selftest.cases.length + 1,
-      scored: selftest.cases.length + 1,
-      errors: baseline.failure_reasons.length + selftest.cases.filter(c => !c.passed).length + (selftest.retrieval_miss_gate_passed ? 0 : 1) + (networkAttempts > 0 ? 1 : 0),
+      planned: plannedKeyless,
+      attempted: plannedKeyless,
+      scored: scoredKeyless,
+      errors: failedUnits,
       misses: null,
-      source: 'derived',
+      source: 'derived' as const,
     },
     latency_ms: null,
     data: {
@@ -1241,10 +1292,14 @@ export async function runKeylessMode(opts: {
   };
 
   const scrubbed = scrubMachinePaths(rawReceipt) as Record<string, unknown>;
+  const keylessViolations = validateStoredReceipt(scrubbed);
+  if (keylessViolations.length > 0) {
+    throw new Error(`keyless receipt schema violations: ${keylessViolations.join('; ')}`);
+  }
   mkdirSync(opts.outputDir, { recursive: true });
   writeFileSync(join(opts.outputDir, 'receipt.json'), JSON.stringify(scrubbed, null, 2) + '\n');
   if (!passed) {
-    throw new Error(`harness-loading-registry-ci failed: ${rawReceipt.errors.join('; ')}`);
+    throw new Error(`harness-loading-registry-ci failed: ${structuredKeylessErrors.map(e => e.message).join('; ')}`);
   }
   return scrubbed;
 }
@@ -1277,11 +1332,12 @@ export async function runStage0SmokeMode(opts: {
     throw new Error(`Stage-0 preregistration fixes repeats=${STAGE0_DEFAULT_REPEATS} (got ${opts.repeats}); pass --allow-non-preregistered-repeats to override explicitly`);
   }
 
-  const budgetArg = flagValue(opts.argv, '--budget-usd');
-  if (budgetArg !== undefined) {
-    const parsedBudget = Number(budgetArg);
-    if (!Number.isFinite(parsedBudget) || parsedBudget <= 0 || parsedBudget > STAGE0_HARD_BUDGET_CAP_USD) {
-      throw new Error(`Stage-0 budget must be > 0 and <= ${STAGE0_HARD_BUDGET_CAP_USD}; got ${budgetArg}`);
+  const allowOverwritePopulated = opts.argv.includes('--allow-overwrite-populated');
+  // Check the effective budget cap from BOTH --budget-usd and BRAINBENCH_BUDGET_USD (via budgetOptionsFrom).
+  const budgetOpts = budgetOptionsFrom(opts.argv);
+  if (budgetOpts.budgetUsd !== null) {
+    if (!Number.isFinite(budgetOpts.budgetUsd) || budgetOpts.budgetUsd <= 0 || budgetOpts.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD) {
+      throw new Error(`Stage-0 effective budget must be > 0 and <= ${STAGE0_HARD_BUDGET_CAP_USD}; got ${budgetOpts.budgetUsd}`);
     }
   }
 
@@ -1299,6 +1355,16 @@ export async function runStage0SmokeMode(opts: {
   const gut = opts.gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(opts.argv));
   const pin = gbrainPin();
   const product = productIdentityFor(gut);
+  const measuredSourceTree = sourceTreeIdentity();
+
+  // Preflight check: refuse clobbering an existing completed populated raw receipt before doing work.
+  const rawReceiptPath = join(opts.rawOutputDir, 'receipt-raw.json');
+  if (!allowOverwritePopulated && existsSync(rawReceiptPath)) {
+    const existingRaw = JSON.parse(readFileSync(rawReceiptPath, 'utf8')) as { trials?: unknown[] };
+    if (Array.isArray(existingRaw.trials) && existingRaw.trials.length > 0) {
+      throw new Error(`refusing to overwrite populated Stage-0 raw receipt (${existingRaw.trials.length} trials) at ${rawReceiptPath}; use a fresh --raw-output dir or pass --allow-overwrite-populated`);
+    }
+  }
 
   // Run zero-model baseline and keyless self-test BEFORE opening any paid session.
   const workDir = mkdtempSync(join(tmpdir(), 'hl-stage0-brain-'));
@@ -1309,6 +1375,7 @@ export async function runStage0SmokeMode(opts: {
   const rawTrials: Array<Record<string, unknown>> = [];
   let totalUsd = 0;
   let ledgerRunId: string | null = null;
+  let ledgerSummary: RunSummary | null = null;
   let stoppedBeforePaid = false;
   let paid: PaidSession | null = null;
 
@@ -1336,14 +1403,41 @@ export async function runStage0SmokeMode(opts: {
         // Gate passed: open paid session guarded by SQLite budget ledger.
         mkdirSync(opts.rawOutputDir, { recursive: true });
         const checkpointPath = join(opts.rawOutputDir, 'trials-checkpoint.jsonl');
+        const checkpoint = new Checkpoint<{
+          key: string;
+          probe_id: FixtureProbe['probe_id'];
+          repeat: number;
+          usd: number;
+          final: AgentRun['final'];
+          text: string | null;
+          error: string | null;
+          trace: HarnessLoadingTraceRecord;
+        }>(checkpointPath);
         const recordFile = join(opts.rawOutputDir, 'budget-session.json');
         paid = openPaid(opts.argv, HARNESS_LOADING_CATEGORY_STAGE0, 2.0, recordFile, log);
+        if (paid.run.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+          const observedCap = paid.run.budgetUsd;
+          closePaid(paid, false);
+          paid = null;
+          throw new Error(`Stage-0 joined/opened ledger budget ($${observedCap.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
+        }
         ledgerRunId = paid.runId;
         const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
         const system = buildSystemPrompt(arm, fixture.manifest.today);
 
+        let providerAborted = false;
         for (const probe of fixture.manifest.probes) {
+          if (providerAborted) break;
           for (let repeat = 1; repeat <= opts.repeats; repeat++) {
+            const trialKey = `${probe.probe_id}#r${repeat}`;
+            const cached = checkpoint.done.get(trialKey);
+            if (cached) {
+              log(`Resuming cached trial ${trialKey} from checkpoint (zero extra calls)`);
+              totalUsd += cached.usd;
+              traces.push(cached.trace);
+              rawTrials.push(cached);
+              continue;
+            }
             const events: ToolCallEvent[] = [];
             log(`Running ${subject.canonical} | ${probe.probe_id} | repeat ${repeat}/${opts.repeats}...`);
             const run = await runAgent({
@@ -1366,6 +1460,7 @@ export async function runStage0SmokeMode(opts: {
             });
             traces.push(rec);
             const trialEntry = {
+              key: trialKey,
               probe_id: probe.probe_id,
               repeat,
               usd: run.usd,
@@ -1375,11 +1470,16 @@ export async function runStage0SmokeMode(opts: {
               trace: rec,
             };
             rawTrials.push(trialEntry);
-            appendFileSync(checkpointPath, JSON.stringify(trialEntry) + '\n');
+            checkpoint.append(trialEntry);
             log(`  -> strategy=${rec.registry_strategy} hop=${rec.registry_read_hop ?? 'none'} depth=${rec.provenance_depth} ptr=${rec.followed_registry_pointer} recent=${rec.answer_identifies_recent}`);
+            if (run.stop === 'error') {
+              log(`STOP: provider/transport error on ${trialKey} (${run.error ?? 'unknown'}); halting remaining trials.`);
+              providerAborted = true;
+              break;
+            }
           }
         }
-        closePaid(paid, true);
+        ledgerSummary = closePaid(paid, !providerAborted);
         paid = null;
       }
     }
@@ -1432,9 +1532,12 @@ export async function runStage0SmokeMode(opts: {
     { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
   );
 
+  // Guard BOTH raw and public outputs before writing either so a stop-before-paid rerun
+  // never destroys an existing populated raw receipt or public receipt.
+  assertStage0OutputDirsSafe(opts.outputDir, opts.rawOutputDir, traces.length, allowOverwritePopulated);
+
   // Write private raw receipt first (contains exact spend and ledger run id; never committed to git).
   mkdirSync(opts.rawOutputDir, { recursive: true });
-  const rawReceiptPath = join(opts.rawOutputDir, 'receipt-raw.json');
   const rawReceiptObj = {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
@@ -1447,11 +1550,16 @@ export async function runStage0SmokeMode(opts: {
     gbrain_version: product.version ?? gbrainVersion(),
     gbrain_pin: pin,
     product,
+    measured_source_tree: measuredSourceTree,
+    fixture_protocol_sha256: fixture.protocol_sha256,
     started_at: startedAt,
     finished_at: finishedAt,
     stopped_before_paid: stoppedBeforePaid,
     ledger_run_id: ledgerRunId,
-    total_usd: Number(totalUsd.toFixed(6)),
+    observed_model_usd: Number(totalUsd.toFixed(6)),
+    ledger_committed_usd: ledgerSummary ? Number(ledgerSummary.actual_usd.toFixed(6)) : null,
+    total_usd: Number((ledgerSummary ? ledgerSummary.actual_usd : totalUsd).toFixed(6)),
+    ledger_summary: ledgerSummary,
     usage_tokens: usageTokens,
     preregistration_attestation: attestation,
     zero_model_baseline: baseline,
@@ -1480,6 +1588,8 @@ export async function runStage0SmokeMode(opts: {
     rawReceiptSha256,
     product,
     pin,
+    measuredSourceTree,
+    allowOverwritePopulated,
   });
 
   return {
@@ -1490,6 +1600,31 @@ export async function runStage0SmokeMode(opts: {
     totalUsd,
     stoppedBeforePaid,
   };
+}
+
+export function assertStage0OutputDirsSafe(
+  outputDir: string,
+  rawOutputDir: string | null,
+  newTraceCount: number,
+  allowOverwritePopulated = false,
+): void {
+  if (newTraceCount > 0 || allowOverwritePopulated) return;
+  if (rawOutputDir) {
+    const existingRawPath = join(rawOutputDir, 'receipt-raw.json');
+    if (existsSync(existingRawPath)) {
+      const existingRaw = JSON.parse(readFileSync(existingRawPath, 'utf8')) as { trials?: unknown[] };
+      if (Array.isArray(existingRaw.trials) && existingRaw.trials.length > 0) {
+        throw new Error(`refusing to overwrite populated Stage-0 raw receipt (${existingRaw.trials.length} trials) at ${existingRawPath} with a zero-trace stop-before-paid run`);
+      }
+    }
+  }
+  const existingPublicPath = join(outputDir, 'receipt-public.json');
+  if (existsSync(existingPublicPath)) {
+    const existing = JSON.parse(readFileSync(existingPublicPath, 'utf8')) as { data?: { traces?: unknown[] } };
+    if (Array.isArray(existing.data?.traces) && existing.data.traces.length > 0) {
+      throw new Error(`refusing to overwrite populated Stage-0 public receipt (${existing.data.traces.length} traces) at ${existingPublicPath} with a zero-trace stop-before-paid run`);
+    }
+  }
 }
 
 function writeStage0PublicArtifacts(opts: {
@@ -1510,30 +1645,30 @@ function writeStage0PublicArtifacts(opts: {
   product: ReturnType<typeof productIdentityFor>;
   pin: string;
   gbrainVersionStr?: string;
+  measuredSourceTree?: ReturnType<typeof sourceTreeIdentity>;
+  rescoreSourceTree?: ReturnType<typeof sourceTreeIdentity>;
   allowOverwritePopulated?: boolean;
 }): { publicReceiptPath: string; summaryPath: string; publicReceiptSha256: string } {
   const { verdict, traces, plannedTrials, fixture, product, pin } = opts;
-  const existingPublicPath = join(opts.outputDir, 'receipt-public.json');
-  if (traces.length === 0 && !opts.allowOverwritePopulated && existsSync(existingPublicPath)) {
-    const existing = JSON.parse(readFileSync(existingPublicPath, 'utf8')) as { data?: { traces?: unknown[] } };
-    if (Array.isArray(existing.data?.traces) && existing.data.traces.length > 0) {
-      throw new Error(`refusing to overwrite populated Stage-0 public receipt (${existing.data.traces.length} traces) at ${existingPublicPath} with a zero-trace stop-before-paid run`);
-    }
-  }
+  assertStage0OutputDirsSafe(opts.outputDir, null, traces.length, opts.allowOverwritePopulated);
   const unsubmitted = traces.filter(t => t.stop_reason !== 'submitted');
   const structuredErrors = unsubmitted.map(t => ({
     probe_id: `${t.probe_id}#r${t.repeat}`,
-    origin: 'sut' as const,
+    origin: t.stop_reason === 'error'
+      ? ('dependency' as const)
+      : (t.stop_reason === 'harness_error' ? ('harness' as const) : ('sut' as const)),
     message: `trial stopped without submit_answer (stop_reason=${t.stop_reason})`,
   }));
+  const hasProviderOrHarnessOutage = unsubmitted.some(t => t.stop_reason === 'error' || t.stop_reason === 'harness_error');
   const scoredCount = traces.length - unsubmitted.length;
 
   const publicReceiptRaw = {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: HARNESS_LOADING_CATEGORY_STAGE0,
-    run_status: 'completed' as const,
-    verdict: verdict.verdict === 'GO' ? ('pass' as const) : ('fail' as const),
+    ...(hasProviderOrHarnessOutage
+      ? { run_status: 'error' as const }
+      : { run_status: 'completed' as const, verdict: verdict.verdict === 'GO' ? ('pass' as const) : ('fail' as const) }),
     n_total: plannedTrials,
     n_scored: scoredCount,
     completion_rate: plannedTrials ? scoredCount / plannedTrials : 0,
@@ -1557,6 +1692,7 @@ function writeStage0PublicArtifacts(opts: {
     },
     hashes: {
       fixture_corpus_sha256: fixture.manifest.corpus_sha256,
+      fixture_protocol_sha256: fixture.protocol_sha256,
       raw_receipt_sha256: opts.rawReceiptSha256,
     },
     started_at: opts.startedAt,
@@ -1578,9 +1714,10 @@ function writeStage0PublicArtifacts(opts: {
       keyless_selftest: opts.selftest,
       stage0_verdict: verdict,
       traces,
+      ...(opts.rescoreSourceTree ? { rescore_source_tree: opts.rescoreSourceTree } : {}),
     },
     execution: {
-      source_tree: sourceTreeIdentity(),
+      source_tree: opts.measuredSourceTree ?? sourceTreeIdentity(),
       product,
     },
     public_redaction_note: 'Spend totals, cap fields, and local ledger paths from the private raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
@@ -1639,6 +1776,8 @@ export function rescoreRawStage0(opts: {
     gbrain_version?: string;
     gbrain_pin?: string;
     product?: ReturnType<typeof productIdentityFor>;
+    measured_source_tree?: ReturnType<typeof sourceTreeIdentity>;
+    fixture_protocol_sha256?: string;
     usage_tokens: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number };
     preregistration_attestation: Attestation;
     zero_model_baseline: ZeroModelBaselineResult;
@@ -1649,6 +1788,9 @@ export function rescoreRawStage0(opts: {
   if (!Array.isArray(raw.trials)) {
     throw new Error('raw receipt is missing trials array');
   }
+  if (raw.fixture_protocol_sha256 && raw.fixture_protocol_sha256 !== fixture.protocol_sha256) {
+    throw new Error(`fixture protocol_sha256 mismatch: raw receipt recorded ${raw.fixture_protocol_sha256}, current fixture is ${fixture.protocol_sha256}`);
+  }
   const traces = raw.trials.map(t => t.trace);
   const plannedTrials = raw.planned_trials ?? raw.verdict?.live_trials_planned;
   if (typeof plannedTrials !== 'number' || !Number.isInteger(plannedTrials) || plannedTrials < 0) {
@@ -1658,6 +1800,21 @@ export function rescoreRawStage0(opts: {
     throw new Error(`raw receipt has ${traces.length} traces, exceeding planned_trials (${plannedTrials})`);
   }
   const repeats = raw.repeats ?? Math.max(1, Math.round(plannedTrials / fixture.manifest.probes.length));
+  const validProbeIds = new Set(fixture.manifest.probes.map(p => p.probe_id));
+  const seenKeys = new Set<string>();
+  for (const t of traces) {
+    if (!validProbeIds.has(t.probe_id)) {
+      throw new Error(`raw receipt contains unknown probe_id: ${String(t.probe_id)}`);
+    }
+    if (!Number.isInteger(t.repeat) || t.repeat < 1 || t.repeat > repeats) {
+      throw new Error(`raw receipt contains out-of-range repeat ${String(t.repeat)} for ${t.probe_id} (expected 1..${repeats})`);
+    }
+    const key = `${t.probe_id}#r${t.repeat}`;
+    if (seenKeys.has(key)) {
+      throw new Error(`raw receipt contains duplicate trial identity: ${key}`);
+    }
+    seenKeys.add(key);
+  }
   const subjectCanonical = raw.subject ?? traces[0]?.model;
   if (!subjectCanonical) {
     throw new Error('raw receipt must record subject (or trace model)');
@@ -1675,6 +1832,17 @@ export function rescoreRawStage0(opts: {
     product = product ?? productIdentityFor(gut);
     gbrainVersionStr = gbrainVersionStr ?? product.version ?? gbrainVersion();
   }
+
+  const rescoreSourceTree = sourceTreeIdentity();
+  // Legacy raw receipts recorded before measured_source_tree was added preserve their
+  // attested measurement commit in execution.source_tree (git_head = attested commit, dirty = false)
+  // while recording the rescore checkout separately in data.rescore_source_tree.
+  const measuredSourceTree = raw.measured_source_tree ?? {
+    sha256: null,
+    files: 0,
+    git_head: raw.preregistration_attestation.preregistration_commit,
+    dirty: false,
+  };
 
   const verdict = evaluateStage0Verdict(raw.zero_model_baseline, raw.keyless_selftest, traces, plannedTrials);
   const written = writeStage0PublicArtifacts({
@@ -1695,6 +1863,8 @@ export function rescoreRawStage0(opts: {
     product,
     pin,
     gbrainVersionStr,
+    measuredSourceTree,
+    rescoreSourceTree,
   });
   return { verdict, ...written };
 }
