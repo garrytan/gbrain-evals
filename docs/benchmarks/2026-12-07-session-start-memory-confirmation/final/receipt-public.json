@@ -1,0 +1,125 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "session-start-memory",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 20,
+  "n_scored": 20,
+  "completion_rate": 1,
+  "errors": [
+    {
+      "probe_id": "gemini:gemini-4-neon::arm3_vs_arm1::r3::ssm-04",
+      "origin": "judge",
+      "message": "BA: judge reply is not valid JSON"
+    },
+    {
+      "probe_id": "gemini:gemini-4-neon::aa_arm3_vs_arm3_replicate::r3::ssm-06",
+      "origin": "judge",
+      "message": "BA: judge reply is not valid JSON"
+    }
+  ],
+  "publishable": false,
+  "gbrain_version": "0.60.817.0",
+  "gbrain_pin": "github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c",
+  "resolved_config": {
+    "mode": "confirmation",
+    "uncounted_stage0_smoke": false,
+    "phase": "final",
+    "repeats": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "transport_mode": "live_provider",
+    "subjects": [
+      "anthropic:claude-opus-5-5",
+      "gemini:gemini-4-neon"
+    ],
+    "judges_by_subject": {
+      "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
+      "gemini:gemini-4-neon": "anthropic:claude-opus-5-5"
+    },
+    "dataset_matches_committed": true,
+    "gbrain_loaded": {
+      "version": "0.60.817.0",
+      "declared_sha": "f8162176083ae75e374a41d2c88c404dba0c584c",
+      "loaded_git_head": null,
+      "package_sha256": "92c11b571651b5b57a71a37c62f364c617541fa1796e844581aafcac14a669f4"
+    }
+  },
+  "hashes": {
+    "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+    "report_sha256": "79c113b30fae663384c2158487dac72dd440aa3e0c381901361d56486f0d6825",
+    "gbrain_package_sha256": "92c11b571651b5b57a71a37c62f364c617541fa1796e844581aafcac14a669f4",
+    "raw_receipt_sha256": "c666351aadb98f93b13df7713efe08e6cfa700514976138a5026729ebcaa9673"
+  },
+  "started_at": "2026-12-08T02:54:10.910Z",
+  "finished_at": "2026-12-08T03:26:20.496Z",
+  "delivered_tokens": null,
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-07-session-start-memory-confirmation-preregistration.md",
+    "preregistration_commit": "2b5fe8fa8f4623e80401adbc4f3bc6fd0b211b1a",
+    "runner_commit": "2b5fe8fa8f4623e80401adbc4f3bc6fd0b211b1a",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "attested_at": "2026-12-08T02:54:11.403Z",
+    "judge_model_check": {
+      "model_judge": true,
+      "preregistered_judges": [
+        "openai:gpt-6.2-astra",
+        "anthropic:claude-opus-5-5"
+      ],
+      "observed_judges": [
+        "openai:gpt-6.2-astra",
+        "anthropic:claude-opus-5-5"
+      ],
+      "matched": true,
+      "checked_at": "2026-12-08T02:54:11.403Z",
+      "registry_path": "docs/benchmarks/preregistrations.d/session-start-memory-confirmation.json",
+      "registry_sha256": "ebdab6d0799512f0e7137fa083e1cb1892e37cf514d0b265e393304c81e73f98",
+      "registry_commit": "2b5fe8fa8f4623e80401adbc4f3bc6fd0b211b1a"
+    }
+  },
+  "data": {
+    "mode": "confirmation",
+    "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+    "report_sha256": "79c113b30fae663384c2158487dac72dd440aa3e0c381901361d56486f0d6825",
+    "phase": "final",
+    "decision": "PENDING_JUDGE_CHECK",
+    "decision_basis": "judged_task_pass",
+    "failed_gates": []
+  },
+  "accounting": {
+    "planned": 20,
+    "attempted": 20,
+    "scored": 20,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "execution": {
+    "source_tree": {
+      "sha256": "40261a03927a87f1b2500ee68401c4a4c4dc0444c791eaa3dabe42fbb5a5ea00",
+      "scheme": "git-index-blob-v1",
+      "files": 18447,
+      "git_head": "2b5fe8fa8f4623e80401adbc4f3bc6fd0b211b1a",
+      "dirty": false
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c",
+      "declared_sha": "f8162176083ae75e374a41d2c88c404dba0c584c",
+      "version": "0.60.817.0",
+      "package_sha256": "92c11b571651b5b57a71a37c62f364c617541fa1796e844581aafcac14a669f4",
+      "loaded_git_head": null
+    }
+  },
+  "usage_tokens": {
+    "input_tokens": 3445719,
+    "output_tokens": 1086116
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}
