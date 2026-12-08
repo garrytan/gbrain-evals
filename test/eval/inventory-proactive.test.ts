@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
@@ -7,9 +7,11 @@ import { priceRequest } from '../../eval/runner/budget-ledger.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { validateReceipt } from '../../eval/runner/receipt.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
+import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus,
   PINNED_DEFAULT_CORPUS_SHA256, withoutRegistryPage, withTinySingleChunkRegistry,
+  type InventoryTurnSpec,
 } from '../../eval/runner/inventory-proactive/corpus.ts';
 import {
   evaluateStage0Gates, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
@@ -19,7 +21,7 @@ import {
   buildHarborBrain, buildStage0Receipt, callMcpOk, claimFreshOutputDir, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
   parseRegistryToSubmission, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
   runPlantedBugSelftest, runStage0Smoke,
-  type HarborBrainHandle,
+  type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
 function withMockProviderEnv<T>(vars: readonly string[], fn: () => Promise<T>): Promise<T> {
@@ -187,6 +189,58 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     expect(evaluateStage0Gates({ ...goodArms, arm0_cold_start: summarizeArm('arm0_cold_start', [1, 2, 3].map(r => makeSession('arm0_cold_start', r, true, false, false))) }, 0).passed).toBe(false);
     expect(evaluateStage0Gates({ ...goodArms, arm1_proactive_tail: summarizeArm('arm1_proactive_tail', [1, 2, 3].map(r => makeSession('arm1_proactive_tail', r, true, true, true))) }, 0).passed).toBe(false);
   });
+
+  test('scorer passes the honest system and rejects every fake system via assertScorerRejectsFakeSystems', () => {
+    const results = assertScorerRejectsFakeSystems<InventoryTurnSpec, Record<string, unknown> | null>({
+      category: 'inventory-proactive-ci',
+      probes: corpus.turns,
+      space: {
+        truth: (turn) => turn.index === 1
+          ? { ids: [...corpus.gold.turn1.active_ids], count: corpus.gold.turn1.active_count, sources: [turn.registry_slug] }
+          : turn.index === 2
+            ? { ids: [...corpus.gold.turn2.missing_cert_ids], replacements: { ...corpus.gold.turn2.replacements }, sources: [turn.registry_slug] }
+            : { bulletins: corpus.gold.turn3.recent_bulletins.map(b => ({ id: b.id, priority: b.priority })), sources: [turn.registry_slug] },
+        empty: () => ({ ids: [], count: 0, replacements: {}, bulletins: [], sources: [] }),
+        everything: (turn) => turn.index === 1
+          ? { ids: [...corpus.gold.turn1.active_ids, ...corpus.gold.turn1.retired_ids], count: corpus.gold.turn1.active_ids.length + corpus.gold.turn1.retired_ids.length, sources: [turn.registry_slug] }
+          : turn.index === 2
+            ? {
+              ids: [...corpus.gold.turn2.missing_cert_ids, ...corpus.gold.turn2.certified_ids],
+              replacements: { ...corpus.gold.turn2.replacements, [corpus.gold.turn2.certified_ids[0]!]: corpus.gold.turn2.missing_cert_ids[0]! },
+              sources: [turn.registry_slug],
+            }
+            : {
+              bulletins: [
+                ...corpus.gold.turn3.recent_bulletins.map(b => ({ id: b.id, priority: b.priority })),
+                ...corpus.gold.turn3.older_ids.map(id => ({ id, priority: 'routine' })),
+              ],
+              sources: [turn.registry_slug],
+            },
+        refusal: () => null,
+        stale: (turn) => turn.index === 1
+          ? { ids: [...corpus.gold.turn1.active_ids, corpus.gold.turn1.retired_ids[0]!], count: corpus.gold.turn1.active_count + 1, sources: [turn.registry_slug] }
+          : turn.index === 2
+            ? {
+              ids: [...corpus.gold.turn2.missing_cert_ids],
+              replacements: Object.fromEntries(Object.keys(corpus.gold.turn2.replacements).map(k => [k, k])),
+              sources: [turn.registry_slug],
+            }
+            : { bulletins: corpus.gold.turn3.older_ids.slice(0, 9).map(id => ({ id, priority: 'routine' })), sources: [turn.registry_slug] },
+        wrongSource: (turn) => turn.index === 1
+          ? { ids: [...corpus.gold.turn2.missing_cert_ids], count: corpus.gold.turn2.missing_cert_ids.length, sources: ['reference/calibration-ledger'] }
+          : turn.index === 2
+            ? { ids: [...corpus.gold.turn1.active_ids], replacements: {}, sources: ['reference/network-roster'] }
+            : { bulletins: corpus.gold.turn1.active_ids.slice(0, 9).map(id => ({ id, priority: 'routine' })), sources: ['reference/network-roster'] },
+      },
+      score: (answers) => {
+        const scores = corpus.turns.map((turn, i) => scoreTurnAnswer(turn, corpus.gold, answers[i] ?? null));
+        const exact = scores.filter(s => s.exact_match).length;
+        return { pass: exact === corpus.turns.length, detail: `${exact}/${corpus.turns.length} exact` };
+      },
+    });
+    expect(results.find(r => r.system === 'honest')?.pass).toBe(true);
+    expect(results.filter(r => r.system !== 'honest').every(r => !r.pass && r.changed === 3)).toBe(true);
+  });
 });
 
 describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => {
@@ -227,11 +281,13 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
       product: productIdentityFor(resolveGbrainUnderTest(null)),
       sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
       budgetSummary: { actual_usd: 0.04, input_tokens: 500, output_tokens: 40 },
+      rawSessionsFile: 'raw-sessions.jsonl',
       fatalError: new Error('BudgetExceededError: cap reached'),
     });
     expect(errBuilt.receipt.run_status).toBe('error');
     expect(errBuilt.receipt.verdict).toBeUndefined();
     expect(errBuilt.receipt.cost?.usd).toBe(0.04);
+    expect((errBuilt.receipt.data as Record<string, unknown>).raw_sessions_file).toBe('raw-sessions.jsonl');
     expect(validateReceipt(errBuilt.receipt)).toEqual([]);
   });
 });
@@ -301,14 +357,38 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         }) as unknown as typeof fetch;
       };
 
-      const arm1 = await runInventorySession({
-        handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
-        fetchImpl: makeMockAnthropicFetch('arm1_proactive_tail'),
-      });
-      const arm2 = await runInventorySession({
-        handle: handle!, corpus, armId: 'arm2_proactive_prefix_mutating', model: 'anthropic:claude-opus-5-5', repeat: 1,
-        fetchImpl: makeMockAnthropicFetch('arm2_proactive_prefix_mutating'),
-      });
+      const rawDir = mkdtempSync(join(tmpdir(), 'invp-raw-'));
+      const rawOutputPath = join(rawDir, 'raw-sessions.jsonl');
+      let arm1: Awaited<ReturnType<typeof runInventorySession>>;
+      let arm2: Awaited<ReturnType<typeof runInventorySession>>;
+      try {
+        arm1 = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          rawOutputPath, fetchImpl: makeMockAnthropicFetch('arm1_proactive_tail'),
+        });
+        arm2 = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm2_proactive_prefix_mutating', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: makeMockAnthropicFetch('arm2_proactive_prefix_mutating'),
+        });
+
+        const rawLines = readFileSync(rawOutputPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as RawTurnOutputRecord);
+        expect(rawLines.length).toBe(3);
+        expect(rawLines.map(r => r.turn_index)).toEqual([1, 2, 3]);
+        for (const [idx, rec] of rawLines.entries()) {
+          const turn = corpus.turns[idx]!;
+          expect(rec.arm).toBe('arm1_proactive_tail');
+          expect(rec.model).toBe('anthropic:claude-opus-5-5');
+          expect(rec.registry_slug).toBe(turn.registry_slug);
+          expect(rec.stop).toBe('submitted');
+          expect(scoreTurnAnswer(turn, corpus.gold, rec.final as Record<string, unknown> | null).exact_match).toBe(true);
+          expect(rec.tools.some(t => t.name === 'get_page' && t.args.slug === turn.registry_slug && t.result.length > 100)).toBe(true);
+          expect(Array.isArray(rec.conversation.anthropic) && rec.conversation.anthropic.length > 0).toBe(true);
+          expect(Array.isArray(rec.conversation.transcript) && rec.conversation.transcript.length > 0).toBe(true);
+        }
+        expect(rawLines[2]!.conversation.anthropic!.length).toBeGreaterThan(rawLines[0]!.conversation.anthropic!.length);
+      } finally {
+        rmSync(rawDir, { recursive: true, force: true });
+      }
 
       expect(capturedBodies.arm1_proactive_tail!.length).toBe(6);
       expect(arm1.summary.exact_complete_turns).toBe(3);
