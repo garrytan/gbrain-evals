@@ -1421,52 +1421,44 @@ export function requiredProviderKeysForCampaign(
   opts: { fallbackOpenAI?: boolean } = {},
 ): PreflightKeyEnv[] {
   const keys = new Set<PreflightKeyEnv>();
-  const addKey = (raw: string) => {
+  const addTo = (dest: Set<PreflightKeyEnv>, raw: string) => {
     const trimmed = raw.trim();
     if (isKnownKeyEnv(trimmed)) {
-      keys.add(trimmed);
+      dest.add(trimmed);
       return;
     }
     const lower = trimmed.toLowerCase();
     const prefix = lower.includes(':') ? lower.slice(0, lower.indexOf(':')) : lower;
     const mapped = PROVIDER_TO_KEY[prefix];
-    if (mapped) keys.add(mapped);
+    if (mapped) dest.add(mapped);
+  };
+  const addManifestModels = (dest: Set<PreflightKeyEnv>) => {
+    for (const m of manifest?.models ?? []) {
+      if (m.includes(':')) addTo(dest, m);
+      else addTo(dest, 'openai');
+    }
   };
 
   const targetCells = cells ?? manifest?.cells ?? [];
-  const overrideGeminiEnvs = new Set<PreflightKeyEnv>();
-  let hasUnoverriddenCell = false;
-  for (const c of targetCells) {
-    if (c.gemini_key_env && isKnownKeyEnv(c.gemini_key_env.trim())) {
-      overrideGeminiEnvs.add(c.gemini_key_env.trim() as PreflightKeyEnv);
-    } else {
-      hasUnoverriddenCell = true;
+  if (targetCells.length === 0) {
+    addManifestModels(keys);
+  } else {
+    for (const c of targetCells) {
+      const cellKeys = new Set<PreflightKeyEnv>();
+      if (!cellDeclaresProviders(c)) addManifestModels(cellKeys);
+      let explicitDefaultGemini = false;
+      for (const p of c.pass ?? []) {
+        if (p.trim() === 'GEMINI_API_KEY') explicitDefaultGemini = true;
+        addTo(cellKeys, p);
+      }
+      for (const p of c.providers ?? []) addTo(cellKeys, p);
+      const override = c.gemini_key_env?.trim();
+      if (override && isKnownKeyEnv(override)) {
+        cellKeys.add(override);
+        if (override !== 'GEMINI_API_KEY' && !explicitDefaultGemini) cellKeys.delete('GEMINI_API_KEY');
+      }
+      for (const k of cellKeys) keys.add(k);
     }
-  }
-  const allCellsOverrideGemini = targetCells.length > 0 && overrideGeminiEnvs.size > 0 && !hasUnoverriddenCell;
-  const needsManifestFallback = targetCells.length === 0 || targetCells.some(c => !cellDeclaresProviders(c));
-
-  if (needsManifestFallback) {
-    for (const m of manifest?.models ?? []) {
-      if (m.includes(':')) addKey(m);
-      else addKey('openai');
-    }
-  }
-
-  let explicitDefaultGeminiInCells = false;
-  for (const c of targetCells) {
-    for (const p of c.pass ?? []) {
-      if (p.trim() === 'GEMINI_API_KEY') explicitDefaultGeminiInCells = true;
-      addKey(p);
-    }
-    for (const p of c.providers ?? []) addKey(p);
-    if (c.gemini_key_env) addKey(c.gemini_key_env);
-  }
-
-  // When every selected cell replaces GEMINI_API_KEY via gemini_key_env (e.g. BG1_GEMINI_API_KEY),
-  // do not also require the generic GEMINI_API_KEY unless a cell explicitly forwards it via pass.
-  if (allCellsOverrideGemini && !explicitDefaultGeminiInCells && !overrideGeminiEnvs.has('GEMINI_API_KEY')) {
-    keys.delete('GEMINI_API_KEY');
   }
 
   if (keys.size === 0) {
@@ -1571,12 +1563,13 @@ function parseSingleFlag(argv: readonly string[], name: string): string | undefi
 function parseKeysFlag(argv: readonly string[]): PreflightKeyEnv[] | undefined {
   const vals = parseFlagValues(argv, '--keys');
   if (vals.length === 0) return undefined;
-  const raw = vals
-    .flatMap(v => v.split(','))
-    .map(s => s.trim())
-    .filter(Boolean);
-  if (raw.length === 0) {
-    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--keys must name at least one provider key env');
+  const raw: string[] = [];
+  for (const v of vals) {
+    const parts = v.split(',').map(s => s.trim()).filter(Boolean);
+    if (parts.length === 0) {
+      throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--keys must name at least one provider key env');
+    }
+    raw.push(...parts);
   }
   for (const k of raw) {
     if (!isKnownKeyEnv(k)) {
@@ -1592,12 +1585,13 @@ function parseKeysFlag(argv: readonly string[]): PreflightKeyEnv[] | undefined {
 function parseNonProbedKeysFlag(argv: readonly string[]): NonProbedProviderKeyEnv[] | undefined {
   const vals = parseFlagValues(argv, '--non-probed-keys');
   if (vals.length === 0) return undefined;
-  const raw = vals
-    .flatMap(v => v.split(','))
-    .map(s => s.trim())
-    .filter(Boolean);
-  if (raw.length === 0) {
-    throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--non-probed-keys must name at least one provider key env');
+  const raw: string[] = [];
+  for (const v of vals) {
+    const parts = v.split(',').map(s => s.trim()).filter(Boolean);
+    if (parts.length === 0) {
+      throw new FleetPreflightError('INVALID_PREFLIGHT_CONFIG', '--non-probed-keys must name at least one provider key env');
+    }
+    raw.push(...parts);
   }
   for (const k of raw) {
     if (!(NON_PROBED_PROVIDER_KEY_ENVS as readonly string[]).includes(k)) {

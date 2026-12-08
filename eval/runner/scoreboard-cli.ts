@@ -391,10 +391,12 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
   // Enforce block/campaign/window budget caps read-only before sending any live preflight request.
   c.checkCapHeadroom(cells[0].id);
   const fp = await import('./fleet-preflight.ts');
-  const keylessLoopback = (local || cells.every(x => !!x.local)) && fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const loopbackUpstream = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const probeCells = loopbackUpstream ? (local ? [] : cells.filter(x => !x.local)) : cells;
+  const keylessLoopback = loopbackUpstream && probeCells.length === 0;
   const q1Manifest = isQ1(c.manifest);
-  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, cells, { fallbackOpenAI: q1Manifest });
-  const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, cells);
+  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, probeCells, { fallbackOpenAI: q1Manifest });
+  const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, probeCells);
   let wavePreflight: Awaited<ReturnType<typeof fp.assertFleetPreflight>>;
   try {
     wavePreflight = await fp.assertFleetPreflight({

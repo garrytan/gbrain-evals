@@ -604,6 +604,16 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
     const bn10 = JSON.parse(readFileSync(join(ROOT, 'docs/benchmarks/2026-11-19-beam10m-newest/campaign/bn10-campaign.json'), 'utf8')) as { models?: string[]; cells: Array<{ providers?: string[]; pass?: string[] }> };
     expect(requiredProviderKeysForCampaign(bn10, [bn10.cells[0]!])).toEqual(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
     expect(requiredNonProbedKeysForCampaign(bn10, [bn10.cells[0]!])).toEqual(['VOYAGE_API_KEY']);
+
+    // Mixed explicit OpenAI cell + BG1-alias-only cell must NOT add generic GEMINI_API_KEY.
+    const mixedAliasManifest = {
+      models: ['gemini:gemini-4-neon'],
+      cells: [
+        { id: 'openai-cell', providers: ['openai'], pass: ['OPENAI_API_KEY'] },
+        { id: 'bg1-alias-cell', gemini_key_env: 'BG1_GEMINI_API_KEY' },
+      ],
+    };
+    expect(requiredProviderKeysForCampaign(mixedAliasManifest, mixedAliasManifest.cells)).toEqual(['OPENAI_API_KEY', 'BG1_GEMINI_API_KEY']);
   });
 
   test('verifiedPreflightCoversKeys binds to env key hashes, non-probed keys, and preregistration; wave proof fails closed on tampering', async () => {
@@ -699,8 +709,10 @@ describe('Check 2: one-call live provider key and quota preflight', () => {
       ['probe-keys', '--keys', '--json'],
       ['probe-keys', '--keys='],
       ['probe-keys', '--keys', ','],
+      ['probe-keys', '--keys', ',', '--keys', 'OPENAI_API_KEY'],
       ['check', '--preregistration'],
       ['check', '--non-probed-keys'],
+      ['check', '--non-probed-keys', ',', '--non-probed-keys', 'VOYAGE_API_KEY'],
       ['check', '--unknown-flag'],
     ]) {
       const bad = await runCli(badArgv, { env: SYNTH_KEYS, fetchImpl: strictFetch });
@@ -1394,6 +1406,40 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     });
     expect(klRan).toBe(1);
     expect(klCalls).toHaveLength(1);
+
+    // Mixed local (Anthropic) + remote (OpenAI) wave with loopback upstream probes only the remote OpenAI cell.
+    const mixedWaveManifest = join(dir, 'mixed-wave-campaign.json');
+    writeFileSync(mixedWaveManifest, JSON.stringify({
+      kind: 'q1-scoreboard-campaign',
+      schema_version: 1,
+      campaign_id: 'q1-scoreboard-mixed-loopback-test',
+      cap_usd: 10,
+      ledger: join(dir, 'mixed-wave.sqlite'),
+      executes: ['bun.lock'],
+      models: ['anthropic:claude-opus-5-5', 'openai:gpt-6.2-astra'],
+      cells: [
+        { id: 'c-local-anth', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', local: true, providers: ['anthropic'], pass: ['ANTHROPIC_API_KEY'], lease_usd: 2, command: 'true', vm: { size: 'standard-4' } },
+        { id: 'c-remote-oai', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', providers: ['openai'], pass: ['OPENAI_API_KEY'], lease_usd: 2, command: 'true', vm: { size: 'standard-4' } },
+      ],
+    }));
+    setEnv({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:18080', OPENAI_API_KEY: SYNTH_KEYS.OPENAI_API_KEY, ANTHROPIC_API_KEY: SYNTH_KEYS.ANTHROPIC_API_KEY });
+    const { fetchImpl: mixFetch, calls: mixCalls } = makeMockFetch(url => okResponseForUrl(url));
+    let mixRan = 0;
+    await runCells(['--campaign', mixedWaveManifest, '--state', join(dir, 'mix-state'), '--cells', 'c-local-anth,c-remote-oai'], {
+      runner: async (_argv, ctx) => {
+        mixRan++;
+        mkdirSync(ctx.resultsDir, { recursive: true });
+        const l = BudgetRun.openLease({ runId: ctx.lease.lease_id, leaseUsd: ctx.lease.usd, ledgerPath: join(ctx.resultsDir, 'lease.sqlite') });
+        l.settle(l.reserve(0.1, 'mix'), { usd: 0 });
+        closeLedgers();
+        writeFileSync(join(ctx.resultsDir, 'lease-summary.json'), JSON.stringify({ run_id: ctx.lease.lease_id, lease_usd: ctx.lease.usd, committed_usd: 0, requests: 0, cell_exit_code: 0 }));
+        return 0;
+      },
+      preflightFetch: mixFetch,
+    });
+    expect(mixRan).toBe(2);
+    expect(mixCalls).toHaveLength(1);
+    expect(mixCalls[0]?.url).toContain('api.openai.com');
   });
 
   test('2-cell wave via runCells + ubiRunner + real ubi-runner.sh sends exactly 1 probe per key across both cells', async () => {
