@@ -126,6 +126,7 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       /\bopenclaw\b/i,
       /\balphaclaw\b/i,
       /\btelegram\b/i,
+      /\bcopyleft\b/i,
     ];
     for (const item of texts) {
       for (const pat of bannedPatterns) {
