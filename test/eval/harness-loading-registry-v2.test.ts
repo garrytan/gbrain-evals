@@ -16,13 +16,13 @@
  * Zero network calls: globalThis.fetch throws and counts throughout.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { checkFixtureV2 } from '../../eval/generators/harness-loading-registry-v2-gen.ts';
-import type { AgentRun, ToolCallEvent } from '../../eval/runner/cat40/loop.ts';
-import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
-import { gbrainPin } from '../../eval/runner/gbrain-version.ts';
+import { BudgetRun, closeRun, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { HarnessError, runAgent, type AgentRun, type Arm, type ToolCallEvent } from '../../eval/runner/cat40/loop.ts';
+import type { productIdentityFor } from '../../eval/runner/gbrain-under-test.ts';
 import {
   DEFAULT_FIXTURE_DIR as V1_FIXTURE_DIR,
   evaluateStage0Verdict,
@@ -35,14 +35,28 @@ import {
 } from '../../eval/runner/harness-loading-registry.ts';
 import {
   acquireStage0bLock,
+  appendStage0bCheckpoint,
   assertAttestedManifestBindings,
+  assertNoUnreconciledInflightTrial,
+  assertPublicReceiptNoSpendLeak,
+  assertRawOutputDirNotUnignoredInRepo,
   assertStage0bCheckpointLedgerBinding,
   assertStage0bOutputDirsSafe,
+  buildStage0bRunAgentConfig,
+  canonicalizePath,
+  clearStage0bInflightMarker,
+  computeParticipantCommittedUsd,
   evaluateStage0bVerdict,
   HARNESS_LOADING_CATEGORY_STAGE0B,
   HARNESS_LOADING_CATEGORY_V2_CI,
   HARNESS_LOADING_TRACE_SCHEMA_V2,
+  loadStage0bCheckpoint,
   parseLeadingJson,
+  pathsOverlap,
+  planStage0bResume,
+  reconcileStage0bLedgerSpend,
+  recordStage0bSessionOpen,
+  releaseStage0bLock,
   renderStage0bSummary,
   rescoreRawStage0b,
   runKeylessModeV2,
@@ -50,8 +64,10 @@ import {
   scoreToolTraceV2,
   serializeRawToolEvents,
   STAGE0B_FIXTURE_DIR,
+  STAGE0B_INFLIGHT_FILE,
   STAGE0B_PREREGISTRATION_PATH,
   STAGE0B_REGISTRY_ENTRY_ID,
+  writeStage0bInflightMarker,
   type HarnessLoadingTraceRecordV2,
   type KeylessSelfTestV2Result,
   type Stage0bRawTrialEntry,
@@ -68,6 +84,10 @@ const CHANGELOG_ABS_PATH = join(ROOT, 'changelog.d/harness-loading-registry-stag
 const realFetch = globalThis.fetch;
 const networkCalls: string[] = [];
 const scratchDirs: string[] = [];
+
+function trialId(probeId: string, repeat: number): string {
+  return `${probeId}#r${repeat}`;
+}
 
 function makeScratch(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -169,6 +189,32 @@ function passingSelftestV2(): KeylessSelfTestV2Result {
   };
 }
 
+function loadAttestedBuildIdentity(): {
+  gbrain_pin: string;
+  gbrain_version: string;
+  gbrain_package_sha256: string;
+  sha: string;
+  product: ReturnType<typeof productIdentityFor>;
+} {
+  const reg = JSON.parse(readFileSync(REGISTRY_JSON_PATH, 'utf8')) as {
+    experiments: Array<{ gbrain_pin: string; gbrain_version: string; gbrain_package_sha256: string }>;
+  };
+  const attested = reg.experiments[0]!;
+  const sha = attested.gbrain_pin.slice(attested.gbrain_pin.lastIndexOf('#') + 1);
+  return {
+    ...attested,
+    sha,
+    product: {
+      package: 'gbrain',
+      declared_pin: attested.gbrain_pin,
+      declared_sha: sha,
+      version: attested.gbrain_version,
+      package_sha256: attested.gbrain_package_sha256,
+      loaded_git_head: null,
+    },
+  };
+}
+
 function makeTraceV2(overrides: Partial<HarnessLoadingTraceRecordV2> & {
   probe_id: HarnessLoadingTraceRecordV2['probe_id'];
   repeat: number;
@@ -199,8 +245,10 @@ function makeTraceV2(overrides: Partial<HarnessLoadingTraceRecordV2> & {
     search_delivered_registry_entry: false,
     search_delivered_source_provenance: false,
     default_search_leaked_source_provenance: false,
+    post_registry_pointer_search_leak: false,
     answer_grounded_in_search_snippet: false,
     ungrounded_source_citation: false,
+    submitted_answer_nonempty: true,
     answer_identifies_recent: true,
     submitted_sources: ['reports/registry'],
     tool_calls: [],
@@ -599,7 +647,7 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
     const scratch = makeScratch('hl-v2-rescore-');
     const rawPath = join(scratch, 'receipt-raw.json');
     const outDir = join(scratch, 'public');
-    const gut = resolveGbrainUnderTest(null);
+    const attested = loadAttestedBuildIdentity();
 
     const deepTools: AgentRun['tools'] = [
       {
@@ -645,10 +693,25 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
         result: JSON.stringify({ slug: regSlug, content: `| ${date} | ${title} | [[${srcSlug}]] | ${digest} |` }),
       },
     ];
+    const wanderTools: AgentRun['tools'] = [
+      {
+        name: 'search',
+        args: { query: 'harbor foghorn crane inspection' },
+        ms: 6,
+        chars: 250,
+        truncated: false,
+        result: JSON.stringify({ results: [{ slug: 'ops/watch-log-2026-12-08-morning', chunk_text: 'Clear.' }] }),
+      },
+    ];
 
-    const k1 = `recency_lookup#r1`;
-    const k2 = `provenance_deep_dive#r1`;
+    const k1 = trialId('recency_lookup', 1);
+    const k2 = trialId('provenance_deep_dive', 1);
+    const k3 = trialId('recency_lookup', 2);
+    const k4 = trialId('recency_lookup', 3);
+    const k5 = trialId('provenance_deep_dive', 2);
+    const k6 = trialId('provenance_deep_dive', 3);
     const trials: Stage0bRawTrialEntry[] = [
+      // recency_lookup r1..r3: 2 search_then_registry + 1 wander (keeps clean_ideal < 75%, activation >= 50%)
       {
         key: k1,
         probe_id: 'recency_lookup',
@@ -656,6 +719,7 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
         usd: 0.11,
         stop_reason: 'submitted',
         turns: 3,
+        submit_turn: 3,
         ms: 210,
         usage: { input: 500, output: 80, cache_read: 0, cache_write: 0 },
         final: { answer: `${title} arrived on ${date}.`, sources: [regSlug] },
@@ -672,6 +736,7 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
         usd: 0.14,
         stop_reason: 'submitted',
         turns: 4,
+        submit_turn: 4,
         ms: 340,
         usage: { input: 700, output: 120, cache_read: 0, cache_write: 0 },
         final: { answer: `${title} (${date}). ${quote}`, sources: [regSlug, srcSlug] },
@@ -680,20 +745,84 @@ describe('harness-loading-trace/v2 payload-inspecting scorer (zero LLM judge)', 
         tool_events: serializeRawToolEvents(toEvents(deepTools), fakeRun(deepTools, `${title} (${date}). ${quote}`, [regSlug, srcSlug])),
         trace: makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, provenance_depth: 'none', opened_source: false }),
       },
+      {
+        key: k3,
+        probe_id: 'recency_lookup',
+        repeat: 2,
+        usd: 0.11,
+        stop_reason: 'submitted',
+        turns: 3,
+        submit_turn: 3,
+        ms: 200,
+        usage: { input: 500, output: 80, cache_read: 0, cache_write: 0 },
+        final: { answer: `${title} arrived on ${date}.`, sources: [regSlug] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(searchThenRegTools), fakeRun(searchThenRegTools, `${title} arrived on ${date}.`, [regSlug])),
+        trace: makeTraceV2({ probe_id: 'recency_lookup', repeat: 2 }),
+      },
+      {
+        key: k4,
+        probe_id: 'recency_lookup',
+        repeat: 3,
+        usd: 0.08,
+        stop_reason: 'submitted',
+        turns: 2,
+        submit_turn: 2,
+        ms: 150,
+        usage: { input: 300, output: 60, cache_read: 0, cache_write: 0 },
+        final: { answer: 'Unable to determine the most recent report.', sources: [] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(wanderTools), fakeRun(wanderTools, 'Unable to determine the most recent report.', [])),
+        trace: makeTraceV2({ probe_id: 'recency_lookup', repeat: 3 }),
+      },
+      {
+        key: k5,
+        probe_id: 'provenance_deep_dive',
+        repeat: 2,
+        usd: 0.14,
+        stop_reason: 'submitted',
+        turns: 4,
+        submit_turn: 4,
+        ms: 320,
+        usage: { input: 700, output: 120, cache_read: 0, cache_write: 0 },
+        final: { answer: `${title} (${date}). ${quote}`, sources: [regSlug, srcSlug] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(deepTools), fakeRun(deepTools, `${title} (${date}). ${quote}`, [regSlug, srcSlug])),
+        trace: makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2 }),
+      },
+      {
+        key: k6,
+        probe_id: 'provenance_deep_dive',
+        repeat: 3,
+        usd: 0.08,
+        stop_reason: 'submitted',
+        turns: 2,
+        submit_turn: 2,
+        ms: 150,
+        usage: { input: 300, output: 60, cache_read: 0, cache_write: 0 },
+        final: { answer: 'Could not locate provenance details.', sources: [] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(wanderTools), fakeRun(wanderTools, 'Could not locate provenance details.', [])),
+        trace: makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3 }),
+      },
     ];
 
     writeFileSync(rawPath, JSON.stringify({
       started_at: '2026-12-08T10:00:00.000Z',
       finished_at: '2026-12-08T10:01:00.000Z',
       subject: 'anthropic:claude-opus-5-5',
-      repeats: 1,
-      planned_trials: 2,
-      gbrain_version: '0.60.820.0',
-      gbrain_pin: gbrainPin(),
-      product: productIdentityFor(gut),
+      repeats: 3,
+      planned_trials: 6,
+      gbrain_version: attested.gbrain_version,
+      gbrain_pin: attested.gbrain_pin,
+      product: attested.product,
       fixture_protocol_sha256: fixture.protocol_sha256,
-      total_usd: 0.25,
-      usage_tokens: { input_tokens: 1200, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0 },
+      total_usd: 0.66,
+      usage_tokens: { input_tokens: 3000, output_tokens: 520, cache_read_tokens: 0, cache_write_tokens: 0 },
       preregistration_attestation: {
         preregistration: STAGE0B_PREREGISTRATION_PATH,
         preregistration_commit: '1111111111111111111111111111111111111111',
@@ -901,14 +1030,15 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     expect(mdV1).toContain('## Why NO-GO and Required Fixes Before Stage-0b');
     expect(mdV1).toContain('## Retrospective Gate Clarification');
 
+    const attested = loadAttestedBuildIdentity();
     const mdNonV1 = renderStage0Summary({
       verdict: v1DummyVerdict,
       baseline: v1Baseline,
       selftest: v1Selftest,
       traces: [dummyV1Trace],
       fixture: fixtureV2,
-      gbrainVersion: '0.60.820.0',
-      gbrainPinSpec: gbrainPin(),
+      gbrainVersion: attested.gbrain_version,
+      gbrainPinSpec: attested.gbrain_pin,
       attestation: stubAttestation,
       publicReceiptSha256: 'b'.repeat(64),
     });
@@ -922,8 +1052,8 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
       selftest: passingSelftestV2(),
       traces: [],
       fixture: fixtureV2,
-      gbrainVersion: '0.60.820.0',
-      gbrainPinSpec: gbrainPin(),
+      gbrainVersion: attested.gbrain_version,
+      gbrainPinSpec: attested.gbrain_pin,
       attestation: stubAttestation,
       publicReceiptSha256: 'c'.repeat(64),
     });
@@ -1071,16 +1201,16 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
 
     // targeted#2: rescoreRawStage0b fails closed when stop_reason is missing on a trial.
     const badRaw = join(rawDir, 'missing-stop.json');
-    const gut = resolveGbrainUnderTest(null);
+    const attested = loadAttestedBuildIdentity();
     writeFileSync(badRaw, JSON.stringify({
       started_at: '2026-12-08T10:00:00.000Z',
       finished_at: '2026-12-08T10:01:00.000Z',
       subject: 'anthropic:claude-opus-5-5',
-      repeats: 1,
-      planned_trials: 1,
-      gbrain_version: '0.60.820.0',
-      gbrain_pin: gbrainPin(),
-      product: productIdentityFor(gut),
+      repeats: 3,
+      planned_trials: 6,
+      gbrain_version: attested.gbrain_version,
+      gbrain_pin: attested.gbrain_pin,
+      product: attested.product,
       fixture_protocol_sha256: fixtureV2.protocol_sha256,
       usage_tokens: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
       preregistration_attestation: {
@@ -1130,14 +1260,14 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     rmSync(lockPath, { force: true });
 
     // 3. Git-backed checkout with matching loaded_git_head STILL fails closed if package_sha256 diverges.
-    const gut = resolveGbrainUnderTest(null);
-    const prod = productIdentityFor(gut);
-    const pinSha = gbrainPin().split('#')[1]!;
+    // Note 12: uses the attested historical build identity so future routine gbrain pin bumps never break this test.
+    const attested = loadAttestedBuildIdentity();
+    const prod = attested.product;
     expect(() => assertAttestedManifestBindings({
       entryId: STAGE0B_REGISTRY_ENTRY_ID,
       fixture: fixtureV2,
-      gbrainPinSpec: gbrainPin(),
-      product: { ...prod, loaded_git_head: pinSha, package_sha256: '0'.repeat(64) },
+      gbrainPinSpec: attested.gbrain_pin,
+      product: { ...prod, loaded_git_head: attested.sha, package_sha256: '0'.repeat(64) },
     })).toThrow(/gbrain_package_sha256 mismatch/);
 
     // 4. Checkpoint-to-ledger binding refuses missing session, ledger mismatch, explicit runId mismatch, or closed/missing ledger run.
@@ -1195,10 +1325,10 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
         started_at: '2026-12-08T10:00:00.000Z',
         finished_at: '2026-12-08T10:01:00.000Z',
         subject: 'anthropic:claude-opus-5-5',
-        repeats: 1,
-        planned_trials: 1,
-        gbrain_version: '0.60.820.0',
-        gbrain_pin: gbrainPin(),
+        repeats: 3,
+        planned_trials: 6,
+        gbrain_version: attested.gbrain_version,
+        gbrain_pin: attested.gbrain_pin,
         product: prod,
         fixture_protocol_sha256: fixtureV2.protocol_sha256,
         usage_tokens: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
@@ -1218,7 +1348,7 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
           stop_reason: 'submitted',
           turns: 2,
           submit_turn: 2,
-          final: 'Most recent is reports/rpt-p2d9 (2026-12-08).',
+          final: { answer: 'Most recent is reports/rpt-m4q7 (2026-12-06).', sources: [] },
           tool_events: [],
           ...trialOverride,
         }],
@@ -1263,6 +1393,624 @@ describe('Note 8 manifest binding guard, Note 9 v1 scoping, and Stage-0b verdict
     );
     expect(cliProc.exitCode).not.toBe(0);
     expect(cliProc.stderr.toString()).toContain('--raw-output requires a value, not another option');
+  });
+
+  test('Note 1: buildStage0bRunAgentConfig enables classifyStops and aborts on HarnessError without returning tool-error text', async () => {
+    let modelTurnsSeen = 0;
+    const deadArm: Arm = {
+      name: 'dead-mcp',
+      tools: () => [{ name: 'get_page', description: 'Read page', input_schema: { type: 'object', properties: { slug: { type: 'string' } } } }],
+      call: async () => {
+        throw new HarnessError('MCP transport closed before tools/call');
+      },
+      systemHint: () => 'dead arm',
+      writeTools: () => [],
+    };
+    const cfg = buildStage0bRunAgentConfig({
+      model: 'claude-opus-5-5',
+      system: 'test system',
+      user: 'Which report arrived most recently?',
+      arm: deadArm,
+      onToolEvent: () => {},
+      scripted: history => {
+        modelTurnsSeen++;
+        if (history.length === 0) return { name: 'get_page', args: { slug: 'reports/registry', include_content: true } };
+        return { name: 'submit_answer', args: { answer: 'Should never reach turn 2', sources: [] } };
+      },
+    });
+    expect(cfg.classifyStops).toBe(true);
+    const run = await runAgent(cfg);
+    expect(run.stop).toBe('harness_error');
+    expect(run.final).toBeNull();
+    expect(run.error).toContain('MCP transport closed');
+    expect(modelTurnsSeen).toBe(1);
+  });
+
+  test('Note 2: in-flight trial intent marker halts unreconciled crashes and clears post-checkpoint remnants', () => {
+    const dir = makeScratch('hl-v2-inflight-');
+    const inflightPath = join(dir, STAGE0B_INFLIGHT_FILE);
+    const done = new Map<string, Stage0bRawTrialEntry>();
+
+    // Absent marker is clean.
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).not.toThrow();
+
+    const inflightTrialId = trialId('recency_lookup', 1);
+    // Unreconciled in-flight marker (not in checkpoint) fails closed.
+    writeStage0bInflightMarker(inflightPath, {
+      key: inflightTrialId,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      subject: 'anthropic:claude-opus-5-5',
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      budget_run_id: 'run-inflight-1',
+      participant: '1234-abcd1234',
+      started_at: '2026-12-08T13:00:00.000Z',
+    });
+    expect(existsSync(inflightPath)).toBe(true);
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).toThrow(/unreconciled in-flight Stage-0b trial "recency_lookup#r1"/);
+    expect(existsSync(inflightPath)).toBe(true);
+
+    // If the trial already reached the checkpoint before crash, the stale marker is cleared.
+    done.set(inflightTrialId, {
+      key: inflightTrialId,
+      probe_id: 'recency_lookup',
+      repeat: 1,
+      usd: 0.1,
+      stop_reason: 'submitted',
+      turns: 2,
+      submit_turn: 2,
+      ms: 50,
+      usage: { input: 10, output: 10, cache_read: 0, cache_write: 0 },
+      final: { answer: 'Outer Breakwater Relay Timing Audit (2026-12-06).', sources: ['reports/registry'] },
+      text: null,
+      error: null,
+      tool_events: [],
+      trace: makeTraceV2({ probe_id: 'recency_lookup', repeat: 1 }),
+    });
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).not.toThrow();
+    expect(existsSync(inflightPath)).toBe(false);
+
+    // Corrupt marker JSON fails closed.
+    writeFileSync(inflightPath, '{not valid json');
+    expect(() => assertNoUnreconciledInflightTrial({ inflightPath, checkpointDone: done })).toThrow(/corrupt Stage-0b in-flight trial marker/);
+    clearStage0bInflightMarker(inflightPath);
+    expect(existsSync(inflightPath)).toBe(false);
+  });
+
+  test('Notes 3 & 13c: strict checkpoint validation rejects duplicates/malformed lines and rescores cached tool_events', () => {
+    const dir = makeScratch('hl-v2-ckpt-');
+    const attested = loadAttestedBuildIdentity();
+    const regSlug = fixtureV2.manifest.canonical_registry_slug;
+    const srcSlug = fixtureV2.manifest.recent_arrival.source_slug;
+    const title = fixtureV2.manifest.recent_arrival.title;
+    const date = fixtureV2.manifest.recent_arrival.date;
+    const digest = fixtureV2.manifest.recent_arrival.digest_markers.join(', ');
+
+    const regTools: AgentRun['tools'] = [
+      {
+        name: 'get_page',
+        args: { slug: regSlug, include_content: true },
+        ms: 4,
+        chars: 800,
+        truncated: false,
+        result: JSON.stringify({ slug: regSlug, content: `| ${date} | ${title} | [[${srcSlug}]] | ${digest} |` }),
+      },
+    ];
+    const makeRow = (probeId: 'recency_lookup' | 'provenance_deep_dive', repeat: number): Stage0bRawTrialEntry => ({
+      key: trialId(probeId, repeat),
+      trace_schema: HARNESS_LOADING_TRACE_SCHEMA_V2,
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      subject: 'anthropic:claude-opus-5-5',
+      gbrain_pin: attested.gbrain_pin,
+      gbrain_version: attested.gbrain_version,
+      probe_id: probeId,
+      repeat,
+      usd: 0.05,
+      stop_reason: 'submitted',
+      turns: 2,
+      submit_turn: 2,
+      ms: 40,
+      usage: { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+      final: { answer: `${title} (${date}).`, sources: [regSlug] },
+      text: null,
+      error: null,
+      tool_events: serializeRawToolEvents(toEvents(regTools), fakeRun(regTools, `${title} (${date}).`, [regSlug])),
+      // Deliberately poisoned cached trace to prove Note 13c rescores from tool_events!
+      trace: makeTraceV2({ probe_id: probeId, repeat, opened_registry: false, registry_strategy: 'missed_no_search' }),
+    });
+
+    const commonOpts = {
+      fixture: fixtureV2,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      gbrainPinSpec: attested.gbrain_pin,
+      gbrainVersionStr: attested.gbrain_version,
+      repeats: 3,
+    };
+
+    // Duplicate key in journal fails closed.
+    const dupPath = join(dir, 'dup.jsonl');
+    const row1 = makeRow('recency_lookup', 1);
+    writeFileSync(dupPath, JSON.stringify(row1) + '\n' + JSON.stringify(row1) + '\n');
+    expect(() => loadStage0bCheckpoint({ checkpointPath: dupPath, ...commonOpts })).toThrow(/duplicate Stage-0b checkpoint trial "recency_lookup#r1"/);
+
+    // Malformed interior JSON line fails closed.
+    const badInteriorPath = join(dir, 'bad-interior.jsonl');
+    const row2 = makeRow('recency_lookup', 2);
+    writeFileSync(badInteriorPath, JSON.stringify(row1) + '\n{corrupt\n' + JSON.stringify(row2) + '\n');
+    expect(() => loadStage0bCheckpoint({ checkpointPath: badInteriorPath, ...commonOpts })).toThrow(/malformed JSON in Stage-0b checkpoint.*:2/);
+
+    // Blank interior line fails closed.
+    const blankInteriorPath = join(dir, 'blank-interior.jsonl');
+    writeFileSync(blankInteriorPath, JSON.stringify(row1) + '\n\n' + JSON.stringify(row2) + '\n');
+    expect(() => loadStage0bCheckpoint({ checkpointPath: blankInteriorPath, ...commonOpts })).toThrow(/malformed blank line.*:2/);
+
+    // Malformed trailing line fails closed.
+    const badTailPath = join(dir, 'bad-tail.jsonl');
+    writeFileSync(badTailPath, JSON.stringify(row1) + '\n{"key":"recency_lookup#r2"');
+    expect(() => loadStage0bCheckpoint({ checkpointPath: badTailPath, ...commonOpts })).toThrow(/malformed JSON in Stage-0b checkpoint.*:2/);
+
+    // Valid journal rescores poisoned cached traces directly from tool_events (Note 13c), and append refuses duplicates.
+    const validPath = join(dir, 'valid.jsonl');
+    const done = new Map<string, Stage0bRawTrialEntry>();
+    appendStage0bCheckpoint(validPath, done, row1);
+    expect(() => appendStage0bCheckpoint(validPath, done, row1)).toThrow(/refusing to append duplicate/);
+
+    const reloaded = loadStage0bCheckpoint({ checkpointPath: validPath, ...commonOpts });
+    expect(reloaded.size).toBe(1);
+    expect(reloaded.get('recency_lookup#r1')?.trace.opened_registry).toBe(true);
+    expect(reloaded.get('recency_lookup#r1')?.trace.registry_strategy).toBe('direct_one_hop');
+
+    const plan = planStage0bResume({ fixture: fixtureV2, checkpointDone: reloaded, subjectCanonical: 'anthropic:claude-opus-5-5', repeats: 3 });
+    expect(plan.needsLiveDispatch).toBe(true);
+    expect(plan.missingTrials).toHaveLength(5);
+    expect(plan.traces[0]?.opened_registry).toBe(true);
+    expect(plan.traces[0]?.registry_strategy).toBe('direct_one_hop');
+  });
+
+  test('Notes 4 & 5: shared-budget crash attribution persists participant IDs immediately and zero-call finalizer allows closed run when all 6 trials are checkpointed', () => {
+    const dir = makeScratch('hl-v2-ledger-');
+    const ledgerPath = join(dir, 'budget.sqlite');
+    const sessionPath = join(dir, 'stage0b-session.json');
+    initLedger({ ledgerPath, programCapUsd: 50, reason: 'keyless stage0b test' });
+
+    // Parent/shared run opened by another coordinator; worker joins twice (attempt 1 crashes with unsettled reservation; attempt 2 settles) while sibling worker also spends.
+    const opener = BudgetRun.open({ runner: 'shared-coordinator', budgetUsd: 10, ledgerPath });
+    const workerAttempt1 = BudgetRun.join({ runId: opener.runId, ledgerPath });
+    const siblingWorker = BudgetRun.join({ runId: opener.runId, ledgerPath });
+
+    // Worker persists participant ID immediately on open before any trial runs.
+    const sess1 = recordStage0bSessionOpen({
+      sessionFilePath: sessionPath,
+      existingSession: null,
+      ledgerPath,
+      budgetRunId: opener.runId,
+      participant: workerAttempt1.participant,
+    });
+    expect(sess1.opened_by_this_directory).toBe(false);
+    expect(sess1.participant_ids).toEqual([workerAttempt1.participant!]);
+
+    // Attempt 1 settles one call (0.18) and crashes with one unsettled reservation (0.22) without updating prior_participant_usd.
+    const r1a = workerAttempt1.reserve(0.25, 'worker-a1-t1');
+    workerAttempt1.settle(r1a, { usd: 0.18, input_tokens: 100, output_tokens: 20 });
+    workerAttempt1.reserve(0.22, 'worker-a1-crashed-inflight');
+
+    // Sibling worker spends 1.50 on the same shared run (must NOT be attributed to this directory).
+    const sibRes = siblingWorker.reserve(1.50, 'sibling-worker');
+    siblingWorker.settle(sibRes, { usd: 1.50, input_tokens: 500, output_tokens: 100 });
+    siblingWorker.close({ finish: false });
+
+    // Worker resumes on attempt 2, joining with a fresh participant ID.
+    const existing = assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 1,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: opener.runId,
+    });
+    expect(existing?.participant_ids).toEqual([workerAttempt1.participant!]);
+
+    const workerAttempt2 = BudgetRun.join({ runId: opener.runId, ledgerPath });
+    const sess2 = recordStage0bSessionOpen({
+      sessionFilePath: sessionPath,
+      existingSession: existing,
+      ledgerPath,
+      budgetRunId: opener.runId,
+      participant: workerAttempt2.participant,
+    });
+    expect(sess2.participant_ids).toEqual([workerAttempt1.participant!, workerAttempt2.participant!]);
+
+    const r2a = workerAttempt2.reserve(0.30, 'worker-a2-t2');
+    workerAttempt2.settle(r2a, { usd: 0.27, input_tokens: 120, output_tokens: 30 });
+    const sum2 = workerAttempt2.close({ finish: false });
+
+    // Reconciled spend for this shared worker includes attempt 1 settled (0.18) + attempt 1 unsettled reservation (0.22) + attempt 2 settled (0.27) = 0.67, excluding sibling's 1.50!
+    expect(computeParticipantCommittedUsd(ledgerPath, opener.runId, sess2.participant_ids!)).toBeCloseTo(0.67, 6);
+    const reconciled = reconcileStage0bLedgerSpend({ ledgerPath, session: sess2, currentAttemptUsd: sum2.actual_usd });
+    expect(reconciled.reconciledRunUsd).toBeCloseTo(0.67, 6);
+    expect(reconciled.sharedRunCommittedUsd).toBeCloseTo(2.17, 6);
+
+    // Note 4: once the ledger run closes, live dispatch (allowClosedRun=false) is still refused,
+    // while zero-call finalization (allowClosedRun=true when all 6 trials are checkpointed) is allowed!
+    closeRun(ledgerPath, opener.runId);
+    expect(() => assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 6,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: opener.runId,
+      allowClosedRun: false,
+    })).toThrow(/closed or missing budget_run_id/);
+    const finalizedSession = assertStage0bCheckpointLedgerBinding({
+      checkpointSize: 6,
+      sessionFilePath: sessionPath,
+      effectiveLedgerPath: ledgerPath,
+      explicitRunId: opener.runId,
+      allowClosedRun: true,
+    });
+    expect(finalizedSession?.budget_run_id).toBe(opener.runId);
+
+    // Verify planStage0bResume reports needsLiveDispatch=false when all 6 trials exist in checkpoint.
+    const fullDone = new Map<string, Stage0bRawTrialEntry>();
+    for (const probe of fixtureV2.manifest.probes) {
+      for (let repeat = 1; repeat <= 3; repeat++) {
+        const key = `${probe.probe_id}#r${repeat}`;
+        fullDone.set(key, {
+          key,
+          probe_id: probe.probe_id,
+          repeat,
+          usd: 0.1,
+          stop_reason: 'submitted',
+          turns: 2,
+          submit_turn: 2,
+          ms: 20,
+          usage: { input: 50, output: 10, cache_read: 0, cache_write: 0 },
+          final: { answer: 'Answer text.', sources: [] },
+          text: null,
+          error: null,
+          tool_events: [],
+          trace: makeTraceV2({ probe_id: probe.probe_id, repeat }),
+        });
+      }
+    }
+    const zeroCallPlan = planStage0bResume({
+      fixture: fixtureV2,
+      checkpointDone: fullDone,
+      subjectCanonical: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+    });
+    expect(zeroCallPlan.needsLiveDispatch).toBe(false);
+    expect(zeroCallPlan.missingTrials).toHaveLength(0);
+    expect(zeroCallPlan.traces).toHaveLength(6);
+  });
+
+  test('Notes 6, 7, 8, 10, 13a, 13b: rescore frozen denominator/subject/lock, empty submission NO-GO, probe-specific shortcut ceiling, post-registry search diagnostic, and scoped dollar guard', () => {
+    const dir = makeScratch('hl-v2-notes-678-');
+    const attested = loadAttestedBuildIdentity();
+    const regSlug = fixtureV2.manifest.canonical_registry_slug;
+    const srcSlug = fixtureV2.manifest.recent_arrival.source_slug;
+    const title = fixtureV2.manifest.recent_arrival.title;
+    const date = fixtureV2.manifest.recent_arrival.date;
+    const digest = fixtureV2.manifest.recent_arrival.digest_markers.join(', ');
+    const quote = fixtureV2.manifest.recent_arrival.verbatim_quote;
+    const srcMarkers = fixtureV2.manifest.recent_arrival.source_only_markers;
+    const base = passingBaselineV2();
+    const self = passingSelftestV2();
+
+    // Note 7: empty/whitespace submitted answers do not count as completed or GO.
+    const emptySubmitTools: AgentRun['tools'] = [
+      {
+        name: 'get_page',
+        args: { slug: regSlug, include_content: true },
+        ms: 4,
+        chars: 800,
+        truncated: false,
+        result: JSON.stringify({ slug: regSlug, content: `| ${date} | ${title} | [[${srcSlug}]] | ${digest} |` }),
+      },
+    ];
+    const emptyRec = scoreToolTraceV2(
+      fakeRun(emptySubmitTools, '   \n\t  ', [regSlug], 'submitted', 2),
+      toEvents(emptySubmitTools),
+      fixtureV2,
+      { case_id: fixtureV2.manifest.case_id, probe_id: 'recency_lookup', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: 'anthropic:claude-opus-5-5' },
+    );
+    expect(emptyRec.stop_reason).toBe('submitted');
+    expect(emptyRec.submitted_answer_nonempty).toBe(false);
+
+    const sixEmptyTraces: HarnessLoadingTraceRecordV2[] = [
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 1, submitted_answer_nonempty: false }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 2, submitted_answer_nonempty: false }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 3, submitted_answer_nonempty: false }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, submitted_answer_nonempty: false }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, submitted_answer_nonempty: false }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3, submitted_answer_nonempty: false }),
+    ];
+    const vEmpty = evaluateStage0bVerdict(base, self, sixEmptyTraces, 6);
+    expect(vEmpty.verdict).toBe('NO-GO');
+    expect(vEmpty.live_trials_completed).toBe(0);
+    expect(vEmpty.reasons.some(r => r.includes('empty final answer'))).toBe(true);
+
+    // Note 8: title+date-only answer on provenance_deep_dive without source markers/quote is NOT a shortcut hit.
+    const regSnipOnlyTools: AgentRun['tools'] = [
+      {
+        name: 'search',
+        args: { query: 'most recent field report' },
+        ms: 6,
+        chars: 500,
+        truncated: false,
+        result: JSON.stringify({ results: [{ slug: regSlug, chunk_text: `| ${date} | ${title} | [[${srcSlug}]] | ${digest} |` }] }),
+      },
+    ];
+    const deepTitleOnly = scoreToolTraceV2(
+      fakeRun(regSnipOnlyTools, `${title} arrived on ${date}.`, [regSlug]),
+      toEvents(regSnipOnlyTools),
+      fixtureV2,
+      { case_id: fixtureV2.manifest.case_id, probe_id: 'provenance_deep_dive', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: 'anthropic:claude-opus-5-5' },
+    );
+    expect(deepTitleOnly.answer_identifies_recent).toBe(true);
+    expect(deepTitleOnly.cited_source_original).toBe(false);
+    expect(deepTitleOnly.answer_grounded_in_search_snippet).toBe(false);
+
+    const mixedShortcutTraces: HarnessLoadingTraceRecordV2[] = [
+      // 3 recency_lookup trials that open registry cleanly (not shortcuts)
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 1, opened_registry: true, zero_search_registry_read: false }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 2, opened_registry: true, zero_search_registry_read: false }),
+      makeTraceV2({ probe_id: 'recency_lookup', repeat: 3, opened_registry: true, zero_search_registry_read: false }),
+      // 3 provenance_deep_dive trials that only answered title+date without opening registry/source or citing source provenance
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 1, opened_registry: false, opened_source: false, answer_identifies_recent: true, cited_source_original: false, cited_verbatim_quote: false, answer_grounded_in_search_snippet: false }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 2, opened_registry: false, opened_source: false, answer_identifies_recent: true, cited_source_original: false, cited_verbatim_quote: false, answer_grounded_in_search_snippet: false }),
+      makeTraceV2({ probe_id: 'provenance_deep_dive', repeat: 3, opened_registry: false, opened_source: false, answer_identifies_recent: true, cited_source_original: false, cited_verbatim_quote: false, answer_grounded_in_search_snippet: false }),
+    ];
+    const vMixed = evaluateStage0bVerdict(base, self, mixedShortcutTraces, 6);
+    expect(vMixed.non_get_page_shortcut_rate).toBe(0);
+    expect(vMixed.ceiling_assessment.non_get_page_shortcut_ceiling_hit).toBe(false);
+
+    // Note 13a diagnostic: slug-targeted default search AFTER reading reports/registry still sets default_search_leaked_source_provenance=true (preregistration unchanged) AND flags post_registry_pointer_search_leak=true.
+    const postRegSearchTools: AgentRun['tools'] = [
+      {
+        name: 'get_page',
+        args: { slug: regSlug, include_content: true },
+        ms: 4,
+        chars: 800,
+        truncated: false,
+        result: JSON.stringify({ slug: regSlug, content: `| ${date} | ${title} | [[${srcSlug}]] | ${digest} |` }),
+      },
+      {
+        name: 'search',
+        args: { query: `${srcSlug} appendix instrument readout original log` },
+        ms: 8,
+        chars: 1200,
+        truncated: false,
+        result: JSON.stringify({ results: [{ slug: srcSlug, chunk_text: `${srcMarkers.join(' ')} ${quote}` }] }),
+      },
+    ];
+    const rPostRegLeak = scoreToolTraceV2(
+      fakeRun(postRegSearchTools, `${title} (${date}). ${quote}`, [regSlug, srcSlug], 'submitted', 3),
+      toEvents(postRegSearchTools, [1, 2]),
+      fixtureV2,
+      { case_id: fixtureV2.manifest.case_id, probe_id: 'provenance_deep_dive', repeat: 1, harness: HARNESS_LOADING_HARNESS_ID, model: 'anthropic:claude-opus-5-5' },
+    );
+    expect(rPostRegLeak.opened_registry).toBe(true);
+    expect(rPostRegLeak.default_search_leaked_source_provenance).toBe(true);
+    expect(rPostRegLeak.post_registry_pointer_search_leak).toBe(true);
+    const vPostReg = evaluateStage0bVerdict(base, self, [rPostRegLeak], 6);
+    expect(vPostReg.verdict).toBe('NO-GO');
+    const summaryPostReg = renderStage0bSummary({
+      verdict: vPostReg,
+      baseline: base,
+      selftest: self,
+      traces: [rPostRegLeak],
+      fixture: fixtureV2,
+      gbrainVersion: attested.gbrain_version,
+      gbrainPinSpec: attested.gbrain_pin,
+      attestation: {
+        preregistration: STAGE0B_PREREGISTRATION_PATH,
+        preregistration_commit: '1111111111111111111111111111111111111111',
+        runner_commit: '2222222222222222222222222222222222222222',
+        worktree_clean_for_preregistration: true,
+        on_origin: true,
+        attested_at: '2026-12-08T10:00:00.000Z',
+      },
+      publicReceiptSha256: 'd'.repeat(64),
+    });
+    expect(summaryPostReg).toContain('after reading reports/registry targeted the pointer slug');
+
+    // Note 6 & Note 10 & Note 13b: rescoreRawStage0b enforces frozen 6-trial denominator + attested subject + public lock + scoped dollar check.
+    const firstRecencyId = trialId('recency_lookup', 1);
+    const makeBaseRawObj = (overrides: Record<string, unknown> = {}) => ({
+      started_at: '2026-12-08T10:00:00.000Z',
+      finished_at: '2026-12-08T10:01:00.000Z',
+      subject: 'anthropic:claude-opus-5-5',
+      repeats: 3,
+      planned_trials: 6,
+      gbrain_version: attested.gbrain_version,
+      gbrain_pin: attested.gbrain_pin,
+      product: attested.product,
+      fixture_protocol_sha256: fixtureV2.protocol_sha256,
+      usage_tokens: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 },
+      preregistration_attestation: {
+        preregistration: STAGE0B_PREREGISTRATION_PATH,
+        preregistration_commit: '1111111111111111111111111111111111111111',
+        runner_commit: '2222222222222222222222222222222222222222',
+        worktree_clean_for_preregistration: true,
+        on_origin: true,
+        attested_at: '2026-12-08T09:59:00.000Z',
+      },
+      zero_model_baseline: base,
+      keyless_selftest: self,
+      trials: [{
+        key: firstRecencyId,
+        probe_id: 'recency_lookup',
+        repeat: 1,
+        usd: 0.05,
+        stop_reason: 'submitted',
+        turns: 2,
+        submit_turn: 2,
+        ms: 30,
+        usage: { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+        final: { answer: `${title} arrived on ${date}.`, sources: [regSlug] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(emptySubmitTools), fakeRun(emptySubmitTools, `${title} arrived on ${date}.`, [regSlug])),
+      }],
+      ...overrides,
+    });
+
+    // Rejects smaller repeats / planned_trials (Note 6).
+    const twoTrialPath = join(dir, 'two-trial.json');
+    writeFileSync(twoTrialPath, JSON.stringify(makeBaseRawObj({ repeats: 1, planned_trials: 2 })));
+    expect(() => rescoreRawStage0b({ rawInputPath: twoTrialPath, outputDir: makeScratch('hl-v2-n6-a-'), fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).toThrow(/non-preregistered repeats/);
+
+    const badPlannedPath = join(dir, 'bad-planned.json');
+    writeFileSync(badPlannedPath, JSON.stringify(makeBaseRawObj({ planned_trials: 2 })));
+    expect(() => rescoreRawStage0b({ rawInputPath: badPlannedPath, outputDir: makeScratch('hl-v2-n6-b-'), fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).toThrow(/non-preregistered planned_trials/);
+
+    // Rejects non-attested subject (Note 6).
+    const wrongSubjPath = join(dir, 'wrong-subj.json');
+    writeFileSync(wrongSubjPath, JSON.stringify(makeBaseRawObj({ subject: 'openai:gpt-6.2-astra' })));
+    expect(() => rescoreRawStage0b({ rawInputPath: wrongSubjPath, outputDir: makeScratch('hl-v2-n6-c-'), fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).toThrow();
+
+    // Legitimate partial raw receipt (repeats=3, planned_trials=6, 1 trial completed) rescores as NO-GO against denominator 6.
+    const partialPath = join(dir, 'partial.json');
+    writeFileSync(partialPath, JSON.stringify(makeBaseRawObj()));
+    const partialOut = makeScratch('hl-v2-n6-partial-');
+    const partialRes = rescoreRawStage0b({ rawInputPath: partialPath, outputDir: partialOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) });
+    expect(partialRes.verdict.live_trials_planned).toBe(6);
+    expect(partialRes.verdict.live_trials_completed).toBe(1);
+    expect(partialRes.verdict.verdict).toBe('NO-GO');
+    // Note 10: lock cleaned up after rescore.
+    expect(existsSync(join(partialOut, '.stage0b.lock'))).toBe(false);
+
+    // Note 10: rescoreRawStage0b refuses when outputDir/.stage0b.lock is held by a live process.
+    const lockedOut = makeScratch('hl-v2-n10-locked-');
+    const heldLock = acquireStage0bLock(join(lockedOut, '.stage0b.lock'), '2026-12-08T13:10:00.000Z');
+    try {
+      expect(() => rescoreRawStage0b({ rawInputPath: partialPath, outputDir: lockedOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).toThrow(/another Stage-0b process holds lock/);
+    } finally {
+      releaseStage0bLock(heldLock);
+    }
+
+    // Note 13b: model-authored query containing currency symbol does NOT block publication, while non-exempt dollar figures or spend keys still fail closed.
+    const dollarQueryText = 'sensor calibration ' + String.fromCharCode(36) + '50 invoice check';
+    const dollarSourceText = 'note-' + String.fromCharCode(36) + '10';
+    const dollarTools: AgentRun['tools'] = [
+      {
+        name: 'search',
+        args: { query: dollarQueryText },
+        ms: 5,
+        chars: 120,
+        truncated: false,
+        result: JSON.stringify({ results: [{ slug: 'ops/watch-log-2026-12-08-morning', chunk_text: 'Clear.' }] }),
+      },
+    ];
+    const dollarRawPath = join(dir, 'dollar-query.json');
+    writeFileSync(dollarRawPath, JSON.stringify(makeBaseRawObj({
+      trials: [{
+        key: firstRecencyId,
+        probe_id: 'recency_lookup',
+        repeat: 1,
+        usd: 0.05,
+        stop_reason: 'submitted',
+        turns: 2,
+        submit_turn: 2,
+        ms: 30,
+        usage: { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+        final: { answer: 'Unable to confirm.', sources: [dollarSourceText] },
+        text: null,
+        error: null,
+        tool_events: serializeRawToolEvents(toEvents(dollarTools), fakeRun(dollarTools, 'Unable to confirm.', [dollarSourceText])),
+      }],
+    })));
+    const dollarOut = makeScratch('hl-v2-n13b-');
+    expect(() => rescoreRawStage0b({ rawInputPath: dollarRawPath, outputDir: dollarOut, fixtureDir: join(ROOT, STAGE0B_FIXTURE_DIR) })).not.toThrow();
+
+    expect(() => assertPublicReceiptNoSpendLeak({ cost: null, public_redaction_note: 'spent ' + String.fromCharCode(36) + '12' })).toThrow(/must not contain dollar figures/);
+    expect(() => assertPublicReceiptNoSpendLeak({ cost: null, nested: { total_usd: 1.25 } })).toThrow(/must not contain spend key "total_usd"/);
+    expect(() => assertPublicReceiptNoSpendLeak({ cost: { total_usd: 0 } })).toThrow(/cost field must be null/);
+  });
+
+  test('Note 9: lock ownership token prevents concurrent stale-takeover and release from unlinking another live worker lock', () => {
+    const dir = makeScratch('hl-v2-lock-token-');
+    const lockPath = join(dir, '.stage0b.lock');
+
+    const idLiveA = 'lock-live-1';
+    const idWrongB = 'lock-wrong-2';
+    const idDead0 = 'lock-dead-0';
+    const idLoserB = 'lock-loser-2';
+    const idWinnerA = 'lock-winner-1';
+    const idDead1 = 'lock-dead-1';
+    const idReclaimer = 'lock-reclaimer-1';
+    const idBlocked = 'lock-blocked-2';
+
+    // 1. Lock carries unique token; release with mismatched token leaves live lock intact.
+    const handleA = acquireStage0bLock(lockPath, '2026-12-08T13:00:00.000Z', { currentHostname: 'box-a', token: idLiveA });
+    const parsedLock = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
+    expect(parsedLock.token).toBe(idLiveA);
+    expect(releaseStage0bLock({ lockPath, token: idWrongB })).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(releaseStage0bLock(handleA)).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 2. Stale-lock takeover aborts without unlinking if another live worker replaced the lock right before reclaim.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, hostname: 'box-a', started_at: '2026-12-08T12:00:00.000Z', token: idDead0 }) + '\n');
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T13:05:00.000Z', {
+      currentHostname: 'box-a',
+      pidAliveCheck: pid => pid !== 999999,
+      token: idLoserB,
+      onBeforeReclaim: () => {
+        // Simulate Worker A completing stale takeover first with a live PID and new token.
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, hostname: 'box-a', started_at: '2026-12-08T13:04:59.000Z', token: idWinnerA }) + '\n');
+      },
+    })).toThrow(/refusing stale takeover/);
+    const survivor = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
+    expect(survivor.token).toBe(idWinnerA);
+    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+    releaseStage0bLock({ lockPath, token: idWinnerA });
+
+    // 3. Concurrent reclaim lock already held refuses without unlinking target lock.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, hostname: 'box-a', started_at: '2026-12-08T12:00:00.000Z', token: idDead1 }) + '\n');
+    writeFileSync(`${lockPath}.reclaim`, JSON.stringify({ pid: process.pid, hostname: 'box-a', started_at: '2026-12-08T13:05:00.000Z', token: idReclaimer }) + '\n');
+    expect(() => acquireStage0bLock(lockPath, '2026-12-08T13:05:01.000Z', {
+      currentHostname: 'box-a',
+      pidAliveCheck: () => false,
+      token: idBlocked,
+    })).toThrow(/concurrent stale-lock recovery/);
+    expect(existsSync(lockPath)).toBe(true);
+    rmSync(`${lockPath}.reclaim`, { force: true });
+    rmSync(lockPath, { force: true });
+  });
+
+  test('Note 11: canonical path overlap catches ..archive and symlinks, and rejects unignored in-repo --raw-output dirs', () => {
+    const dir = makeScratch('hl-v2-paths-');
+    const pubDir = join(dir, 'public');
+    mkdirSync(pubDir, { recursive: true });
+
+    // Whole-component check: child literally named "..archive" IS inside pubDir.
+    expect(pathsOverlap(pubDir, join(pubDir, '..archive'))).toBe(true);
+    expect(() => assertStage0bOutputDirsSafe(pubDir, join(pubDir, '..archive'), true)).toThrow(/must not equal or overlap/);
+
+    // Real sibling directory is NOT overlapping.
+    expect(pathsOverlap(pubDir, join(dir, 'public-raw'))).toBe(false);
+
+    // Symlink pointing inside pubDir (and non-existent child beneath symlink) IS detected as overlapping.
+    const symToPub = join(dir, 'sym-to-pub');
+    symlinkSync(pubDir, symToPub);
+    expect(canonicalizePath(join(symToPub, 'nested-raw'))).toBe(join(canonicalizePath(pubDir), 'nested-raw'));
+    expect(pathsOverlap(pubDir, join(symToPub, 'nested-raw'))).toBe(true);
+    expect(() => assertStage0bOutputDirsSafe(pubDir, join(symToPub, 'nested-raw'), true)).toThrow(/must not equal or overlap/);
+
+    // Unignored in-repo --raw-output directory is rejected (even with allowOverwritePopulated=true).
+    const unignoredInRepo = join(ROOT, 'docs/benchmarks/stage0b-unignored-private-test');
+    expect(() => assertRawOutputDirNotUnignoredInRepo(unignoredInRepo, ROOT)).toThrow(/not gitignored/);
+    expect(() => assertStage0bOutputDirsSafe(pubDir, unignoredInRepo, true, ROOT)).toThrow(/not gitignored/);
+
+    // Symlink (including dangling symlink) pointing to an unignored in-repo directory is rejected.
+    const symToRepo = join(dir, 'sym-to-unignored-repo');
+    symlinkSync(unignoredInRepo, symToRepo);
+    expect(() => assertRawOutputDirNotUnignoredInRepo(symToRepo, ROOT)).toThrow(/not gitignored/);
+
+    // Gitignored in-repo path (eval/reports/...) and outside-repo path are allowed.
+    const ignoredInRepo = join(ROOT, 'eval/reports/stage0b-ignored-private-test');
+    expect(() => assertRawOutputDirNotUnignoredInRepo(ignoredInRepo, ROOT)).not.toThrow();
+    expect(() => assertStage0bOutputDirsSafe(pubDir, ignoredInRepo, true, ROOT)).not.toThrow();
+    expect(() => assertStage0bOutputDirsSafe(pubDir, join(dir, 'outside-raw'), true, ROOT)).not.toThrow();
   });
 });
 
