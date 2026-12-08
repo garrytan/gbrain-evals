@@ -99,12 +99,13 @@ log() { echo "ubi-runner: $*" >&2; }
 PREFLIGHT_DONE=0
 PREFLIGHT_PROOF=""
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
-if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
-  _PREFLIGHT_TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
-  if [ -n "$_PREFLIGHT_TOP" ] && [ -f "$_PREFLIGHT_TOP/eval/runner/fleet-preflight.ts" ]; then
-    PREFLIGHT_SCRIPT="$_PREFLIGHT_TOP/eval/runner/fleet-preflight.ts"
-  fi
+# Resolve fleet-preflight.ts strictly from this runner's own trusted installation, never from CWD.
+if [ -f "$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts" ]; then
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
+elif [ -f "$SCRIPT_DIR/fleet-preflight.ts" ]; then
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/fleet-preflight.ts"
+else
+  PREFLIGHT_SCRIPT="$SCRIPT_DIR/../../eval/runner/fleet-preflight.ts"
 fi
 
 # fleet_preflight [KEY_NAME...]: fail closed before any VM create until both the keyless
@@ -113,17 +114,24 @@ fleet_preflight() {
   [ "$PREFLIGHT_DONE" = 1 ] && return 0
   command -v bun >/dev/null 2>&1 || die "fleet preflight requires bun on PATH; refusing to boot VM"
   [ -f "$PREFLIGHT_SCRIPT" ] || die "fleet preflight module missing at $PREFLIGHT_SCRIPT; refusing to boot VM"
-  local keys=() k
+  local keys=() non_probed_keys=() k
   add_preflight_key() {
     local name=$1 existing
     case "$name" in
-      GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY) ;;
+      GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY)
+        for existing in ${keys[@]+"${keys[@]}"}; do
+          [ "$existing" = "$name" ] && return 0
+        done
+        keys+=("$name")
+        ;;
+      VOYAGE_API_KEY|PARTICLE_API_KEY)
+        for existing in ${non_probed_keys[@]+"${non_probed_keys[@]}"}; do
+          [ "$existing" = "$name" ] && return 0
+        done
+        non_probed_keys+=("$name")
+        ;;
       *) return 0 ;;
     esac
-    for existing in ${keys[@]+"${keys[@]}"}; do
-      [ "$existing" = "$name" ] && return 0
-    done
-    keys+=("$name")
   }
   for k in "$@"; do
     add_preflight_key "$k"
@@ -135,7 +143,7 @@ fleet_preflight() {
       k=$(printf %s "$k" | tr -d '[:space:]')
       [ -n "$k" ] || continue
       case "$k" in
-        GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY)
+        GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
           add_preflight_key "$k"
           added_extra=1
           ;;
@@ -158,7 +166,14 @@ fleet_preflight() {
   else
     args+=(--allow-empty-keys)
   fi
-  bun "${args[@]}" >/dev/null || die "fleet preflight refused VM boot before any create"
+  if [ ${#non_probed_keys[@]} -gt 0 ]; then
+    local np_joined=""
+    for k in ${non_probed_keys[@]+"${non_probed_keys[@]}"}; do
+      np_joined="${np_joined:+$np_joined,}$k"
+    done
+    args+=(--non-probed-keys "$np_joined")
+  fi
+  bun --no-install "${args[@]}" >/dev/null || die "fleet preflight refused VM boot before any create"
   PREFLIGHT_DONE=1
 }
 
@@ -916,11 +931,18 @@ cmd_run() {
       --preflight-proof) PREFLIGHT_PROOF=$2; shift 2 ;;
       --env)
         case "${2%%=*}" in
-          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY)
+          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
             die "--env ${2%%=*}: pass provider API keys via --pass ${2%%=*} so they stay off argv and run preflight" ;;
         esac
         envs+=("$2"); shift 2 ;;
-      --pass) [ -n "${!2+x}" ] || die "--pass $2: not set locally"; pass_names+=("$2"); envs+=("$2=${!2}"); shift 2 ;;
+      --pass)
+        case "$2" in
+          GEMINI_API_KEY|BG1_GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|PARTICLE_API_KEY)
+            [ -n "${!2:-}" ] || die "--pass $2: not set or empty locally" ;;
+          *)
+            [ -n "${!2+x}" ] || die "--pass $2: not set locally" ;;
+        esac
+        pass_names+=("$2"); envs+=("$2=${!2}"); shift 2 ;;
       --pull) pulls+=("$2"); shift 2 ;;
       --push) pushes+=("$2"); shift 2 ;;
       --keep) keep=1; shift ;;

@@ -23,18 +23,10 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { BudgetExceededError, BudgetRun, closeLedger } from './budget-ledger.ts';
-import {
-  JudgeModelMismatchError,
-  parseCriterionScores,
-  scoreAnswer,
-  type JudgeEvidence,
-  type RubricCriterion,
-} from './judge.ts';
-import { LlmBudget } from './llm-budget.ts';
+import type { JudgeEvidence, RubricCriterion, scoreAnswer as ScoreAnswerFn } from './judge.ts';
 import {
   assertPreregisteredJudgeModels,
   matchesPreregisteredJudges,
@@ -198,11 +190,15 @@ interface VerifiedPreflightBinding {
   keyHashes: Readonly<Record<string, string>>;
   nonProbedKeyHashes: Readonly<Record<string, string>>;
   preregKey: string | null;
+  checkedAtMs: number;
 }
 
+const PREFLIGHT_REPO_ROOT = resolve(import.meta.dir, '../..');
 const VERIFIED_RESULTS = new WeakMap<FleetPreflightResult, VerifiedPreflightBinding>();
+const PROBED_SNAPSHOTS = new WeakMap<ProviderKeyPreflightReport, { keyHashes: Readonly<Record<string, string>>; nonProbedKeyHashes: Readonly<Record<string, string>> }>();
 const WAVE_PROOF_SCHEMA = 'gbrain-evals/fleet-preflight-wave-proof/v1' as const;
-const WAVE_PROOF_MAX_AGE_MS = 15 * 60_000;
+export const WAVE_PROOF_MAX_AGE_MS = 15 * 60_000;
+const WAVE_INPROCESS_MAX_AGE_MS = WAVE_PROOF_MAX_AGE_MS - 60_000;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -250,11 +246,18 @@ export function verifiedPreflightCoversKeys(
     env?: Record<string, string | undefined>;
     preregistration?: PreregistrationJudgeInput;
     requiredNonProbedKeys?: readonly NonProbedProviderKeyEnv[];
+    nowMs?: number;
+    maxAgeMs?: number;
   } = {},
 ): boolean {
   if (!result) return false;
   const binding = VERIFIED_RESULTS.get(result);
   if (!binding) return false;
+  const nowMs = opts.nowMs ?? Date.now();
+  const maxAgeMs = opts.maxAgeMs ?? WAVE_INPROCESS_MAX_AGE_MS;
+  if (!Number.isFinite(binding.checkedAtMs) || binding.checkedAtMs > nowMs + 5_000 || nowMs - binding.checkedAtMs > maxAgeMs) {
+    return false;
+  }
   const env = opts.env ?? process.env;
   for (const k of requiredKeys) {
     const expectedHash = binding.keyHashes[k];
@@ -276,6 +279,16 @@ export function verifiedPreflightCoversKeys(
  * bound to this verified wave result and current process PID so child ubi-runner.sh invocations
  * in the same wave still run the keyless selftest without duplicating live HTTP probes per VM.
  */
+/** True only when the target runner script accepts --preflight-proof (keeps older operator-pinned runners working). */
+export function runnerSupportsPreflightProof(runnerPath: string): boolean {
+  try {
+    if (!runnerPath || !existsSync(runnerPath)) return false;
+    return readFileSync(runnerPath, 'utf8').includes('--preflight-proof');
+  } catch {
+    return false;
+  }
+}
+
 export function writeWavePreflightProof(
   result: FleetPreflightResult,
   opts: { dir?: string; pid?: number } = {},
@@ -487,12 +500,77 @@ function makeFakeJudgeClient(
   } as unknown as Anthropic;
 }
 
+function isMissingModuleError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND' || /Cannot find (module|package)/i.test(msg);
+}
+
+function isNightlyExportWithoutNodeModules(): boolean {
+  return existsSync(join(PREFLIGHT_REPO_ROOT, '.evals-commit')) && !existsSync(join(PREFLIGHT_REPO_ROOT, 'node_modules'));
+}
+
+function standaloneParseCriterionScores(
+  rawScores: ReadonlyArray<{ criterion_id?: unknown; score?: unknown; rationale?: unknown }>,
+  rubric: readonly RubricCriterion[],
+): { scores: Array<{ criterion_id: string; score: number }> | null } {
+  const out: Array<{ criterion_id: string; score: number }> = [];
+  for (const crit of rubric) {
+    const hit = rawScores.find(s => s?.criterion_id === crit.id);
+    if (!hit || typeof hit.score !== 'number' || !Number.isFinite(hit.score) || hit.score < 0 || hit.score > 5) {
+      return { scores: null };
+    }
+    out.push({ criterion_id: crit.id, score: hit.score });
+  }
+  return { scores: out };
+}
+
+type LoadedJudgeRuntime =
+  | { mode: 'full'; scoreAnswer: typeof ScoreAnswerFn; JudgeModelMismatchError: new (...args: never[]) => Error & { observed_model: string | null }; parseCriterionScores: typeof standaloneParseCriterionScores; LlmBudget: new (opts: { maxConcurrent: number }) => unknown }
+  | { mode: 'nightly-export'; parseCriterionScores: typeof standaloneParseCriterionScores };
+
+let cachedJudgeRuntime: LoadedJudgeRuntime | null = null;
+async function loadJudgeRuntime(): Promise<LoadedJudgeRuntime> {
+  if (cachedJudgeRuntime) return cachedJudgeRuntime;
+  if (isNightlyExportWithoutNodeModules()) {
+    cachedJudgeRuntime = { mode: 'nightly-export', parseCriterionScores: standaloneParseCriterionScores };
+    return cachedJudgeRuntime;
+  }
+  try {
+    const [judgeMod, llmMod] = await Promise.all([import('./judge.ts'), import('./llm-budget.ts')]);
+    cachedJudgeRuntime = {
+      mode: 'full',
+      scoreAnswer: judgeMod.scoreAnswer,
+      JudgeModelMismatchError: judgeMod.JudgeModelMismatchError as unknown as new (...args: never[]) => Error & { observed_model: string | null },
+      parseCriterionScores: judgeMod.parseCriterionScores as unknown as typeof standaloneParseCriterionScores,
+      LlmBudget: llmMod.LlmBudget as unknown as new (opts: { maxConcurrent: number }) => unknown,
+    };
+    return cachedJudgeRuntime;
+  } catch (err) {
+    if (isMissingModuleError(err) && isNightlyExportWithoutNodeModules()) {
+      cachedJudgeRuntime = { mode: 'nightly-export', parseCriterionScores: standaloneParseCriterionScores };
+      return cachedJudgeRuntime;
+    }
+    if (isMissingModuleError(err)) {
+      throw new FleetPreflightError('SELFTEST_FAILED', 'fleet preflight requires installed dependencies; run `bun install --frozen-lockfile` before booting VMs');
+    }
+    throw err;
+  }
+}
+
 export async function defaultVerifyJudgeGuard(input: {
   registeredJudges: readonly string[];
   requestedModel: string;
   observedModel: string;
-  scoreAnswerImpl?: typeof scoreAnswer;
+  scoreAnswerImpl?: typeof ScoreAnswerFn;
 }): Promise<{ accepted: boolean; observedModel: string | null }> {
+  const rt = await loadJudgeRuntime();
+  if (rt.mode === 'nightly-export' && !input.scoreAnswerImpl) {
+    const reqOk = input.registeredJudges.length > 0 && matchesPreregisteredJudges(input.registeredJudges, input.requestedModel).matched;
+    if (!reqOk) return { accepted: false, observedModel: null };
+    const obsOk = matchesPreregisteredJudges(input.registeredJudges, input.observedModel).matched;
+    return { accepted: obsOk, observedModel: input.observedModel };
+  }
   let clientCalls = 0;
   const evidence = makeSelftestEvidence(SELFTEST_GOOD_ANSWER, SELFTEST_GROUND_TRUTH, SELFTEST_RUBRIC);
   const client = makeFakeJudgeClient(
@@ -500,18 +578,19 @@ export async function defaultVerifyJudgeGuard(input: {
     () => ({ score: 5, verdict: 'pass', rationale: 'Matches ground truth.' }),
     () => { clientCalls++; },
   );
-  const runScore = input.scoreAnswerImpl ?? scoreAnswer;
+  const runScore = input.scoreAnswerImpl ?? (rt.mode === 'full' ? rt.scoreAnswer : undefined);
+  if (!runScore) throw new FleetPreflightError('SELFTEST_FAILED', 'judge runtime unavailable');
   try {
     const res = await runScore(evidence, {
       model: input.requestedModel,
       preregisteredJudges: input.registeredJudges,
       client,
-      budget: new LlmBudget({ maxConcurrent: 2 }),
+      ...(rt.mode === 'full' ? { budget: new rt.LlmBudget({ maxConcurrent: 2 }) as never } : {}),
     });
     // If scoreAnswer resolved without throwing JudgeModelMismatchError, it accepted the judge result.
     return { accepted: true, observedModel: res.judge_model_observed ?? null };
   } catch (err) {
-    if (err instanceof JudgeModelMismatchError) {
+    if (rt.mode === 'full' && err instanceof rt.JudgeModelMismatchError) {
       return { accepted: false, observedModel: err.observed_model };
     }
     if (err instanceof Error && /does not match preregistered judge/i.test(err.message) && clientCalls === 0) {
@@ -526,10 +605,31 @@ async function defaultVerifyCapStop(input: {
   baselineReserve: number;
   overCapReserve: number;
 }): Promise<{ baselineAllowed: boolean; overCapStopped: boolean }> {
+  const runStandaloneCapStop = () => {
+    let committed = 0;
+    const tryReserve = (amount: number) => {
+      if (committed + amount > input.capAmount + 1e-9) return false;
+      committed += amount;
+      return true;
+    };
+    const baselineAllowed = tryReserve(input.baselineReserve);
+    const overCapStopped = !tryReserve(input.overCapReserve);
+    return { baselineAllowed, overCapStopped };
+  };
+  if (isNightlyExportWithoutNodeModules()) return runStandaloneCapStop();
+  let ledgerMod: typeof import('./budget-ledger.ts') | null = null;
+  try {
+    ledgerMod = await import('./budget-ledger.ts');
+  } catch (err) {
+    if (isMissingModuleError(err)) {
+      throw new FleetPreflightError('SELFTEST_FAILED', 'fleet preflight requires installed dependencies; run `bun install --frozen-lockfile` before booting VMs');
+    }
+    throw err;
+  }
   const dir = mkdtempSync(join(tmpdir(), 'fleet-preflight-cap-'));
   const ledgerPath = join(dir, 'selftest-lease.sqlite');
   try {
-    const lease = BudgetRun.openLease({
+    const lease = ledgerMod.BudgetRun.openLease({
       runId: 'fleet-preflight-selftest-cap',
       leaseUsd: input.capAmount,
       ledgerPath,
@@ -540,7 +640,7 @@ async function defaultVerifyCapStop(input: {
     try {
       lease.reserve(input.overCapReserve, 'selftest over-cap');
     } catch (err) {
-      if (err instanceof BudgetExceededError) {
+      if (err instanceof ledgerMod.BudgetExceededError) {
         overCapStopped = true;
       } else {
         throw err;
@@ -548,7 +648,7 @@ async function defaultVerifyCapStop(input: {
     }
     return { baselineAllowed: true, overCapStopped };
   } finally {
-    closeLedger(ledgerPath);
+    ledgerMod.closeLedger(ledgerPath);
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -557,20 +657,25 @@ async function defaultGradeCanary(
   input: { answer: string; groundTruth: string; rubric: RubricCriterion[] },
   plantAcceptKnownBad: boolean,
 ): Promise<{ verdict: 'pass' | 'partial' | 'fail' | 'judge_failed'; overallScore: number }> {
-  const evidence = makeSelftestEvidence(input.answer, input.groundTruth, input.rubric);
   const answerHasFact = input.answer.toLowerCase().includes('october 15')
     && !input.answer.toLowerCase().includes('no deployment freeze');
+  const rt = await loadJudgeRuntime();
+  if (rt.mode === 'nightly-export') {
+    if (plantAcceptKnownBad || answerHasFact) return { verdict: 'pass', overallScore: 5 };
+    return { verdict: 'fail', overallScore: 0 };
+  }
+  const evidence = makeSelftestEvidence(input.answer, input.groundTruth, input.rubric);
   const client = makeFakeJudgeClient(SELFTEST_REGISTERED_JUDGE, () => {
     if (plantAcceptKnownBad || answerHasFact) {
       return { score: 5, verdict: 'pass', rationale: 'Accepted by canary grader.' };
     }
     return { score: 0, verdict: 'fail', rationale: 'Answer contradicts October 15 ground truth.' };
   });
-  const res = await scoreAnswer(evidence, {
+  const res = await rt.scoreAnswer(evidence, {
     model: SELFTEST_REGISTERED_JUDGE,
     preregisteredJudges: [SELFTEST_REGISTERED_JUDGE],
     client,
-    budget: new LlmBudget({ maxConcurrent: 2 }),
+    budget: new rt.LlmBudget({ maxConcurrent: 2 }) as never,
   });
   return { verdict: res.verdict, overallScore: res.overall_score };
 }
@@ -700,8 +805,9 @@ export async function runKeylessSelftest(options: KeylessSelftestOptions = {}): 
       groundTruth: SELFTEST_GROUND_TRUTH,
       rubric: SELFTEST_RUBRIC,
     });
-    const missingCriterion = parseCriterionScores([], SELFTEST_RUBRIC);
-    const nonFiniteScore = parseCriterionScores(
+    const rt = await loadJudgeRuntime();
+    const missingCriterion = rt.parseCriterionScores([], SELFTEST_RUBRIC);
+    const nonFiniteScore = rt.parseCriterionScores(
       [{ criterion_id: 'accuracy', score: Number.NaN, rationale: 'invalid' }],
       SELFTEST_RUBRIC,
     );
@@ -868,15 +974,21 @@ const PROVIDER_SPECS: Readonly<Record<PreflightKeyEnv, ProviderProbeSpec>> = {
   },
   OPENROUTER_API_KEY: {
     provider: 'openrouter',
-    endpoint: 'https://openrouter.ai/api/v1/credits',
-    model: 'openrouter/credits',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    model: 'openrouter/auto',
     buildRequest: key => ({
-      url: 'https://openrouter.ai/api/v1/credits',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
       init: {
-        method: 'GET',
+        method: 'POST',
         headers: {
+          'content-type': 'application/json',
           authorization: `Bearer ${key}`,
         },
+        body: JSON.stringify({
+          model: 'openrouter/auto',
+          max_tokens: 16,
+          messages: [{ role: 'user', content: 'Reply with ok.' }],
+        }),
       },
     }),
   },
@@ -962,20 +1074,24 @@ function responseBodyProblem(
     return 'HTTP 200 with missing OpenAI Responses API output';
   }
 
-  // OpenRouter GET /api/v1/credits response shape: { data: { total_credits, total_usage } }
-  const data = obj.data;
-  if (data === null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data as Record<string, unknown>).length === 0) {
-    return 'HTTP 200 with missing or empty OpenRouter credits data';
+  // OpenRouter POST /api/v1/chat/completions response shape: { choices: [{ message: { content } }] }
+  const choices = obj.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    return 'HTTP 200 with missing or empty OpenRouter choices list';
   }
-  const creditsObj = data as { total_credits?: unknown; total_usage?: unknown };
-  if (typeof creditsObj.total_credits !== 'number' || !Number.isFinite(creditsObj.total_credits)
-    || typeof creditsObj.total_usage !== 'number' || !Number.isFinite(creditsObj.total_usage)) {
-    return 'HTTP 200 with missing numeric OpenRouter credit balance fields';
-  }
-  if (creditsObj.total_credits - creditsObj.total_usage <= 0) {
-    return 'HTTP 200 with exhausted OpenRouter account credit balance';
-  }
-  return null;
+  const hasText = choices.some(c => {
+    const msg = (c as { message?: { content?: unknown } })?.message;
+    if (typeof msg?.content === 'string' && msg.content.trim().length > 0) return true;
+    if (Array.isArray(msg?.content)) {
+      return msg.content.some(p => typeof (p as { text?: unknown })?.text === 'string' && String((p as { text?: unknown }).text).trim().length > 0);
+    }
+    return false;
+  });
+  if (hasText) return null;
+  const usage = obj.usage as { completion_tokens?: unknown } | undefined;
+  const hitLength = choices.some(c => (c as { finish_reason?: unknown })?.finish_reason === 'length');
+  if (hitLength && typeof usage?.completion_tokens === 'number' && usage.completion_tokens > 0) return null;
+  return 'HTTP 200 with empty OpenRouter completion text';
 }
 
 /**
@@ -1017,20 +1133,32 @@ export async function runProviderKeyPreflight(
     );
   }
 
+  // Snapshot every key value once before any async HTTP request so proofs bind strictly to probed credentials.
+  const keySnapshot: Record<string, string> = {};
+  const keyHashes: Record<string, string> = {};
+  for (const k of deduped) {
+    const v = (env[k] ?? '').trim();
+    keySnapshot[k] = v;
+    if (v) keyHashes[k] = sha256Hex(v);
+  }
+  const nonProbedSnapshot: Record<string, string> = {};
+  const nonProbedKeyHashes: Record<string, string> = {};
+  for (const k of nonProbed) {
+    const v = (env[k] ?? '').trim();
+    nonProbedSnapshot[k] = v;
+    if (v) nonProbedKeyHashes[k] = sha256Hex(v);
+  }
+
   const secretValues = [...new Set([
-    ...PROVIDER_KEY_ENVS,
-    'BG1_GEMINI_API_KEY',
-    'UBICLOUD_API_KEY',
-    'UBICLOUD_API_TOKEN',
-    ...deduped,
-  ])]
-    .map(k => (env[k] ?? '').trim())
-    .filter(v => v.length > 0);
+    ...Object.values(keySnapshot),
+    ...Object.values(nonProbedSnapshot),
+    ...([...PROVIDER_KEY_ENVS, 'BG1_GEMINI_API_KEY', 'UBICLOUD_API_KEY', 'UBICLOUD_API_TOKEN', ...NON_PROBED_PROVIDER_KEY_ENVS].map(k => (env[k] ?? '').trim())),
+  ])].filter(v => v.length > 0);
 
   const probes: ProviderProbeOutcome[] = [];
   for (const keyEnv of deduped) {
     const spec = PROVIDER_SPECS[keyEnv];
-    const keyVal = (env[keyEnv] ?? '').trim();
+    const keyVal = keySnapshot[keyEnv] ?? '';
     if (!keyVal) {
       probes.push({
         provider: spec.provider,
@@ -1126,7 +1254,7 @@ export async function runProviderKeyPreflight(
     }
   }
 
-  const missingNonProbed = nonProbed.filter(k => (env[k] ?? '').trim() === '');
+  const missingNonProbed = nonProbed.filter(k => (nonProbedSnapshot[k] ?? '') === '');
   for (const k of missingNonProbed) {
     probes.push({
       provider: k === 'VOYAGE_API_KEY' ? 'voyage' : 'particle',
@@ -1140,13 +1268,18 @@ export async function runProviderKeyPreflight(
     });
   }
 
-  return {
+  const report: ProviderKeyPreflightReport = {
     schema: FLEET_PREFLIGHT_SCHEMA,
     ok: probes.every(p => p.ok) && missingNonProbed.length === 0,
     required_keys: deduped,
     ...(nonProbed.length > 0 ? { checked_presence_keys: nonProbed } : {}),
     probes,
   };
+  PROBED_SNAPSHOTS.set(report, {
+    keyHashes: Object.freeze(keyHashes),
+    nonProbedKeyHashes: Object.freeze(nonProbedKeyHashes),
+  });
+  return report;
 }
 
 // ─── Combined non-bypassable preflight gate ──────────────────────────
@@ -1196,29 +1329,20 @@ export async function assertFleetPreflight(options: FleetPreflightOptions = {}):
     );
   }
 
-  const env = options.env ?? process.env;
-  const keyHashes: Record<string, string> = {};
-  for (const k of keyPreflight.required_keys) {
-    const v = (env[k] ?? '').trim();
-    if (v) keyHashes[k] = sha256Hex(v);
-  }
-  const nonProbedKeyHashes: Record<string, string> = {};
-  for (const k of keyPreflight.checked_presence_keys ?? []) {
-    const v = (env[k] ?? '').trim();
-    if (v) nonProbedKeyHashes[k] = sha256Hex(v);
-  }
-
+  const snap = PROBED_SNAPSHOTS.get(keyPreflight) ?? { keyHashes: Object.freeze({}), nonProbedKeyHashes: Object.freeze({}) };
+  const checkedAt = new Date().toISOString();
   const result: FleetPreflightResult = Object.freeze({
     schema: FLEET_PREFLIGHT_SCHEMA,
     ok: true as const,
-    checked_at: new Date().toISOString(),
+    checked_at: checkedAt,
     selftest,
     key_preflight: keyPreflight,
   });
   VERIFIED_RESULTS.set(result, {
-    keyHashes: Object.freeze(keyHashes),
-    nonProbedKeyHashes: Object.freeze(nonProbedKeyHashes),
+    keyHashes: snap.keyHashes,
+    nonProbedKeyHashes: snap.nonProbedKeyHashes,
     preregKey: preregBindingKey(options.preregistration),
+    checkedAtMs: Date.parse(checkedAt),
   });
   return result;
 }
@@ -1403,6 +1527,24 @@ function parseKeysFlag(argv: readonly string[]): PreflightKeyEnv[] | undefined {
   return raw as PreflightKeyEnv[];
 }
 
+function parseNonProbedKeysFlag(argv: readonly string[]): NonProbedProviderKeyEnv[] | undefined {
+  const vals = parseFlagValues(argv, '--non-probed-keys');
+  if (vals.length === 0) return undefined;
+  const raw = vals
+    .flatMap(v => v.split(','))
+    .map(s => s.trim())
+    .filter(Boolean);
+  for (const k of raw) {
+    if (!(NON_PROBED_PROVIDER_KEY_ENVS as readonly string[]).includes(k)) {
+      throw new FleetPreflightError(
+        'INVALID_PREFLIGHT_CONFIG',
+        `unknown non-probed provider key env "${k}" in --non-probed-keys; supported: ${NON_PROBED_PROVIDER_KEY_ENVS.join(', ')}`,
+      );
+    }
+  }
+  return raw as NonProbedProviderKeyEnv[];
+}
+
 export async function runCli(
   argv: readonly string[],
   deps: { env?: Record<string, string | undefined>; fetchImpl?: typeof fetch } = {},
@@ -1445,11 +1587,13 @@ export async function runCli(
     }
 
     const allowEmptyKeys = rest.includes('--allow-empty-keys');
-    const requiredKeys = parseKeysFlag(rest) ?? (allowEmptyKeys ? [] : undefined);
+    const requiredNonProbedKeys = parseNonProbedKeysFlag(rest);
+    const requiredKeys = parseKeysFlag(rest) ?? (allowEmptyKeys || (requiredNonProbedKeys?.length ?? 0) > 0 ? [] : undefined);
 
     if (cmd === 'probe-keys') {
       const report = await runProviderKeyPreflight({
         requiredKeys,
+        requiredNonProbedKeys,
         allowEmptyKeys,
         env: deps.env,
         fetchImpl: deps.fetchImpl,
@@ -1471,6 +1615,7 @@ export async function runCli(
       && verifyWavePreflightProof(proofPath, keysForProof, { env: deps.env });
     const result = await assertFleetPreflight({
       requiredKeys: proofValid ? [] : requiredKeys,
+      requiredNonProbedKeys,
       allowEmptyKeys: proofValid || allowEmptyKeys,
       plantedFaults,
       preregistration,

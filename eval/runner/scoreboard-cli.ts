@@ -392,14 +392,15 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
   c.checkCapHeadroom(cells[0].id);
   const fp = await import('./fleet-preflight.ts');
   const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
-  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, cells);
+  const q1Manifest = isQ1(c.manifest);
+  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, cells, { fallbackOpenAI: q1Manifest });
   const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, cells);
   let wavePreflight: Awaited<ReturnType<typeof fp.assertFleetPreflight>>;
   try {
     wavePreflight = await fp.assertFleetPreflight({
       requiredKeys,
       requiredNonProbedKeys,
-      allowEmptyKeys: keylessLoopback || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
+      allowEmptyKeys: keylessLoopback || (!q1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
       preregistration: fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT),
       fetchImpl: opts.preflightFetch,
     });
@@ -423,7 +424,7 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
     if (capStop) break;
     let l: LeaseState;
     try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
-    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight }); }
+    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight, preflightFetch: opts.preflightFetch }); }
     catch (e) {
       const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
       results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });

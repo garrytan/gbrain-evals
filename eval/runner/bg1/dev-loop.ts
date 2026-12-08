@@ -486,30 +486,41 @@ async function launchComparator(argv: string[], system: Comparator, worlds: stri
   return 0;
 }
 
-export interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload; preflightFetch?: typeof fetch }
+export interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload; preflightFetch?: typeof fetch; ubi?: UbiRunner }
 
 /**
  * Clears this owner's stale dev-loop VMs, writes the run's setup and run.json, starts one VM per world as Ubicloud usage
  * leaves room, waits for them and prints any still standing. False when a VM failed or still stands.
  */
 export async function runVms(o: VmRun): Promise<boolean> {
-  const { assertFleetPreflight, writeWavePreflightProof } = await import('../fleet-preflight.ts');
-  const verifiedPreflight = await assertFleetPreflight({
-    requiredKeys: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'],
-    requiredNonProbedKeys: ['VOYAGE_API_KEY'],
-    fetchImpl: o.preflightFetch,
-  });
   const location = o.argv.includes('--location') ? o.argv[o.argv.indexOf('--location') + 1] : 'eu-central-h1';
   const runner = resolveRunner();
-  const ubi: UbiRunner = args => execFileSync('bash', [runner, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  try { reapDevVms(ubi, Date.now()); } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
+  const ubi: UbiRunner = o.ubi ?? (args => execFileSync('bash', [runner, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  let reaped = false;
+  if (o.ubi || process.env.UBI_OWNER) {
+    try { reapDevVms(ubi, Date.now()); reaped = true; } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
+  }
+  const { assertFleetPreflight, runnerSupportsPreflightProof, verifiedPreflightCoversKeys, writeWavePreflightProof } = await import('../fleet-preflight.ts');
+  const requiredKeys = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'] as const;
+  const requiredNonProbedKeys = ['VOYAGE_API_KEY'] as const;
+  let verifiedPreflight = await assertFleetPreflight({
+    requiredKeys,
+    requiredNonProbedKeys,
+    fetchImpl: o.preflightFetch,
+  });
+  if (!reaped) {
+    try { reapDevVms(ubi, Date.now()); } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
+  }
   mkdirSync(join(o.out, 'setup'), { recursive: true });
   const shipFile = join(o.out, 'setup', 'ship.txt');
   writeFileSync(shipFile, SHIP_PATHS.join('\n') + '\n');
   const setup = join(o.out, 'setup', 'setup.sh');
   writeFileSync(setup, `set -euo pipefail\n${o.setup}\n`);
   writeFileSync(join(o.out, 'run.json'), JSON.stringify(o.run, null, 2) + '\n');
-  const proofFile = writeWavePreflightProof(verifiedPreflight);
+  const supportsProof = runnerSupportsPreflightProof(runner);
+  const proofFiles: string[] = [];
+  let proofFile = supportsProof ? writeWavePreflightProof(verifiedPreflight) : null;
+  if (proofFile) proofFiles.push(proofFile);
   const running: Array<Promise<number>> = [];
   const launched: Array<{ name: string; remote: string; local: string }> = [];
   let codes: number[];
@@ -524,10 +535,18 @@ export async function runVms(o: VmRun): Promise<boolean> {
         console.error(`dev loop: no room for a ${o.vcpus}-vCPU VM under the project's ${UBI_PROJECT_LINE} or this crew's ${UBI_CREW_LINE} (or usage unreadable); reading again in 5 minutes`);
         await Bun.sleep(300_000);
       }
+      if (!verifiedPreflightCoversKeys(verifiedPreflight, requiredKeys, { requiredNonProbedKeys })) {
+        verifiedPreflight = await assertFleetPreflight({ requiredKeys, requiredNonProbedKeys, fetchImpl: o.preflightFetch });
+        if (supportsProof) {
+          proofFile = writeWavePreflightProof(verifiedPreflight);
+          proofFiles.push(proofFile);
+        }
+      }
       const p = o.payloadFor(world);
       const vm = { name: devVmName(owner, world, Date.now()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
       launched.push(vm);
-      const args = [runner, 'run', '--preflight-proof', proofFile, '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
+      const proofArgs = proofFile ? ['--preflight-proof', proofFile] : [];
+      const args = [runner, 'run', ...proofArgs, '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
         ...VM_KEYS.flatMap(k => ['--pass', k]), '--pull', `${vm.remote}:${vm.local}`, '--', `bun eval/runner/shootout-cell.ts remote --cell-b64 ${Buffer.from(JSON.stringify(p)).toString('base64')}`];
       const log = openSync(join(o.out, `${world}.log`), 'a');
       const proc = Bun.spawn(['bash', ...args], { cwd: REPO_ROOT, env: { ...process.env, UBI_GC_HOURS: '0' }, stdin: 'ignore', stdout: log, stderr: log });
@@ -535,7 +554,7 @@ export async function runVms(o: VmRun): Promise<boolean> {
     }
     codes = await Promise.all(running);
   } finally {
-    rmSync(proofFile, { force: true });
+    for (const f of proofFiles) rmSync(f, { force: true });
   }
   console.error(`dev loop VMs exited ${codes.join(', ')}; outputs in ${join(o.out, 'worlds')}`);
   let kept: string[];

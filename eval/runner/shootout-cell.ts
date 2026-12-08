@@ -838,8 +838,16 @@ export class Campaign {
     return this.events().map(l => JSON.parse(l) as LeaseEvent).filter((e): e is Extract<LeaseEvent, { event: 'realized' }> => e.event === 'realized');
   }
 
-  /** Read-only check that block, campaign, and paid-window caps still fit `cellId` before any live preflight call. */
+  /** Read-only check that grant consistency and block, campaign, and paid-window caps fit `cellId` before any live preflight call. */
   checkCapHeadroom(cellId: string): void {
+    if (existsSync(this.statePath)) this.reconcileBg1();
+    const window = this.manifest.paid_window;
+    if (window && existsSync(this.ledger)) {
+      const recorded = ledgerStatus({ ledgerPath: this.ledger }).totals?.program_cap_usd ?? null;
+      if (recorded !== null && Math.abs(recorded - window.cap_usd) > 1e-6) {
+        throw new Error(`paid window ${window.unit}'s ledger ${relative(REPO_ROOT, this.ledger)} already holds a $${recorded.toFixed(2)} cap, and campaign ${this.manifest.campaign_id} names $${window.cap_usd.toFixed(2)}: a window name is used for one grant only, so give a new grant its own unit name`);
+      }
+    }
     const c = this.cell(cellId);
     const block = c.block !== undefined ? this.manifest.blocks?.[c.block] : undefined;
     if (this.q1 && block && this.blockSpend(c.block!) + c.lease_usd > block.cap_usd + 1e-9) {
@@ -854,7 +862,6 @@ export class Campaign {
         fix: { next: 'ask_user', user_message: `Cell ${cellId} exceeds the ${usd(this.manifest.cap_usd)} campaign cap.` },
         state: { cap_usd: this.manifest.cap_usd, lease_usd: c.lease_usd } });
     }
-    const window = this.manifest.paid_window;
     if (existsSync(this.statePath)) {
       const s = this.state();
       const ledger = ledgerStatus({ ledgerPath: s.ledger, runId: s.run_id });
@@ -1169,19 +1176,23 @@ export class Campaign {
     if (this.sealedQ1(cellId) && insideRepository(this.stateDir)) throw refuse({ code: 'SEALED_CELL_LOCAL', message: `cell ${cellId} is sealed and --state ${this.stateDir} is inside the repository`,
       why: 'a sealed cell\'s rows, checkpoints and snapshots are pulled into the state directory, which must be a custody directory outside the checkout (A17)',
       fix: { next: 'tell_user_to_run', argv: ['bun', 'run', 'eval:scoreboard', 'doctor', '--for', 'sealed', '--campaign', this.manifestPath, '--state', '<custody dir outside the repository>/state'], user_message: 'relaunch with --state under the custody root, outside the checkout' } });
-    const verifiedPreflight = !opts.local && !c.local ? await this.preflightVmLaunch(c, runner, opts) : undefined;
+    const verifiedPreflight = !opts.local ? await this.preflightVmLaunch(c, runner, opts) : undefined;
     const vm = this.q1 && !opts.local ? this.vmName(l) : null;
     const argv = opts.local ? this.localArgv(l, opts.local.port, opts.restore) : this.launchArgv(l, { vm, restore: opts.restore, restoreFrom: opts.restoreFrom });
     this.locked(() => {
+      const now = this.leases().find(x => x.lease_id === l.lease_id)?.status ?? 'missing';
       if (this.bg1) {
-        const dir = this.resultsDir(l), now = this.leases().find(x => x.lease_id === l.lease_id)?.status ?? 'missing';
+        const dir = this.resultsDir(l);
         mkdirSync(dirname(dir), { recursive: true });
         let claimed = now === 'reserved';
         if (claimed) try { mkdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; claimed = false; }
         if (!claimed) throw refuse({ code: 'LEASE_STATE', message: `lease ${l.lease_id} (ledger entry ${l.entry_id}) ${now === 'reserved' ? `already has a results directory, ${dir}` : `is ${now} in the lease log`}, so it may already have booted; launch refused`,
           why: 'a lease is used once: a BG1 launch re-reads the lease log and claims the lease\'s results directory under leases.lock, so a stale or restored log, or a second process, never boots a second VM on one reservation',
           fix: { next: 'ask_user', user_message: `Stop and ask the campaign owner before touching lease ${l.lease_id} (ledger entry ${l.entry_id}): it may be running or have run. Do not restore an older leases.ndjson or leases.sha256, remove ${dir}, or start a fresh --state over this campaign's leases.` } });
-      } else mkdirSync(this.resultsDir(l), { recursive: true });
+      } else {
+        if (now !== 'reserved') throw new Error(`lease ${l.lease_id} was already ${now}; a lease is used once (settle or abandon it, then reserve again)`);
+        mkdirSync(this.resultsDir(l), { recursive: true });
+      }
       this.append({ event: 'launched', lease_id: l.lease_id, at: new Date().toISOString(), argv, ...(this.q1 ? { vm, restore: opts.restore?.realization_id ?? null } : {}) });
     });
     const ctx: LaunchContext = { lease: l, cell: c, vm, remoteOut: this.remotePath(l), resultsDir: this.resultsDir(l), runner: argv[1],
@@ -1261,8 +1272,9 @@ export class Campaign {
       restore = { realization_id: usable?.realization_id ?? null, dir: sealed && !opts.local ? '~/custody/restore' : relative(REPO_ROOT, staged), ...(usable ? { restore_command: c.restore_command } : {}) };
     }
     let verifiedWavePreflight = opts.verifiedWavePreflight;
-    if (!opts.local && !c.local) {
+    if (!opts.local) {
       try {
+        this.checkCapHeadroom(cellId);
         verifiedWavePreflight = await this.preflightVmLaunch(c, runner, opts);
       } catch (e) {
         if (staged) rmSync(staged, { recursive: true, force: true });
@@ -1595,7 +1607,7 @@ export function ubiRunner(
   const run: Runner = async (argv, ctx) => {
     const fp = await import('./fleet-preflight.ts');
     const isQ1Manifest = campaign?.manifest ? isQ1(campaign.manifest) : false;
-    const keylessLoopback = !!ctx.cell.local || fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+    const keylessLoopback = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
     const requiredKeys = keylessLoopback
       ? []
       : fp.requiredProviderKeysForCampaign(campaign?.manifest ?? null, [ctx.cell], { fallbackOpenAI: isQ1Manifest });
@@ -1633,7 +1645,7 @@ export function ubiRunner(
     }
     let spawnArgv = argv;
     let proofFile: string | null = null;
-    if (fp.isVerifiedPreflightResult(activeVerified) && requiredKeys.length > 0 && argv[0] === 'bash' && argv[2] === 'run' && /ubi-runner\.sh$/.test(argv[1] ?? '')) {
+    if (fp.isVerifiedPreflightResult(activeVerified) && requiredKeys.length > 0 && argv[0] === 'bash' && argv[2] === 'run' && fp.runnerSupportsPreflightProof(argv[1] ?? '')) {
       proofFile = fp.writeWavePreflightProof(activeVerified);
       spawnArgv = [...argv.slice(0, 3), '--preflight-proof', proofFile, ...argv.slice(3)];
     }

@@ -161,13 +161,6 @@ export interface LifecycleOptions {
 
 export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleReport> {
   requirePaidArm(o.argv, { arm: 'scale-latency Ubicloud build', estimateUsd: null, ledgerPath: o.ledgerPath });
-  const { assertFleetPreflight } = await import('../../fleet-preflight.ts');
-  const requiredKeys = o.requiredProviderKeys ?? [];
-  await assertFleetPreflight({
-    requiredKeys,
-    allowEmptyKeys: requiredKeys.length === 0,
-    fetchImpl: o.preflightFetch,
-  });
   const now = o.now ?? (() => new Date());
   const hex = o.hex ?? (() => randomBytes(4).toString('hex'));
   const spec = o.spec ?? { size: 'standard-16', location: 'eu-central-h1' };
@@ -176,6 +169,31 @@ export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleRepor
   const state = loadState(o.statePath);
   const touched = new Set<string>();
   const save = () => saveState(o.statePath, state);
+  const { assertFleetPreflight } = await import('../../fleet-preflight.ts');
+  const requiredKeys = o.requiredProviderKeys ?? [];
+  try {
+    await assertFleetPreflight({
+      requiredKeys,
+      allowEmptyKeys: requiredKeys.length === 0,
+      fetchImpl: o.preflightFetch,
+    });
+  } catch (err) {
+    let cleanedAny = false;
+    for (const vm of state.vms) {
+      if (vm.status === 'down') continue;
+      cleanedAny = true;
+      try {
+        await o.client.down(vm.name);
+        vm.status = 'down';
+        delete vm.error;
+      } catch (e) {
+        vm.status = 'down_failed';
+        vm.error = message(e);
+      }
+    }
+    if (cleanedAny) save();
+    throw err;
+  }
   const record = (name: string) => state.vms.find(v => v.name === name)!;
 
   let live: string | null = null;
