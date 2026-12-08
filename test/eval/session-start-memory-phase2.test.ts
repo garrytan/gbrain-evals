@@ -22,6 +22,7 @@ import {
   assertCallerSessionBinding,
   assertCountedGbrainBuild,
   assertInterimLookAllowsFinal,
+  assertInterimNotTaken,
   assertJudgeCheckAllowed,
   budgetStoppingVoter,
   CONFIRMATION_GBRAIN_SHA,
@@ -763,6 +764,29 @@ describe('round-cap fixes on the counted path', () => {
     expect(() => assertJudgeCheckAllowed(from, sha, 'unseated')).toThrow(/already records/);
     expect(() => assertJudgeCheckAllowed(from, 'd'.repeat(64), 'check')).toThrow(/does not belong/);
     expect(classifyOutputDir(from)).toBe('session_start_paid');
+  });
+
+  test('a second interim in a folder that holds a look or a final verdict is refused', () => {
+    const dir = join(tmpRoot, 'interim-once');
+    mkdirSync(dir, { recursive: true });
+    expect(() => assertInterimNotTaken(dir)).not.toThrow();
+    writeFileSync(join(dir, 'checkpoints.json'), '{}');
+    expect(() => assertInterimNotTaken(dir)).not.toThrow();
+    writeFileSync(join(dir, 'interim-look.json'), '{}');
+    expect(() => assertInterimNotTaken(dir)).toThrow(/interim look is taken/);
+    rmSync(join(dir, 'interim-look.json'));
+    writeFileSync(join(dir, 'confirmation-verdict.json'), '{}');
+    expect(() => assertInterimNotTaken(dir)).toThrow(/confirmation-verdict.json/);
+  });
+
+  test('two judge checks on one --from cannot both hold its lock', () => {
+    const from = join(tmpRoot, 'jc-lock-from');
+    mkdirSync(from, { recursive: true });
+    const first = acquireOutputLock(from, { pid: process.pid, mode: 'judge-check' });
+    expect(() => acquireOutputLock(from, { pid: process.pid, mode: 'judge-check' })).toThrow();
+    releaseOutputLock(first);
+    const again = acquireOutputLock(from, { pid: process.pid, mode: 'judge-check' });
+    releaseOutputLock(again);
   });
 
   test('a counted run needs the preregistered gbrain build, and the installed package is bound into the checkpoint', () => {

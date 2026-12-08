@@ -3048,6 +3048,14 @@ export function assertInterimLookAllowsFinal(outputDir: string, datasetSha256: s
   }
 }
 
+/** The one interim look is taken once: a folder that already holds a look or a final verdict refuses another interim. */
+export function assertInterimNotTaken(outputDir: string): void {
+  const taken = ['interim-look.json', 'confirmation-verdict.json'].filter(name => existsSync(join(outputDir, name)));
+  if (taken.length > 0) {
+    throw new PaidArmRefusal(`--phase interim refused: ${outputDir} already holds ${taken.join(' and ')}; the one interim look is taken`);
+  }
+}
+
 /** The preregistered gbrain build: a counted run refuses any other installed build. */
 export const CONFIRMATION_GBRAIN_SHA = 'f8162176083ae75e374a41d2c88c404dba0c584c';
 export const CONFIRMATION_GBRAIN_VERSION = '0.60.817.0';
@@ -4337,6 +4345,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   const startedAt = new Date().toISOString();
   const product = productIdentity('gbrain');
   let lock: OutputLockHandle | null = null;
+  let sourceLock: OutputLockHandle | null = null;
   let paidSession: ReturnType<typeof startPaidRun> | null = null;
   let paidClosed = false;
   let usageMerged = false;
@@ -4484,6 +4493,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (opts.mode === 'confirmation' && opts.phase === 'final') {
       assertInterimLookAllowsFinal(opts.outputDir, dataset.dataset_sha256, product.declared_pin ?? 'unknown');
     }
+    if (opts.mode === 'confirmation' && opts.phase === 'interim') assertInterimNotTaken(opts.outputDir);
 
     let source: { report: SessionStartMemoryReport; sha256: string } | null = null;
     let panelModels: string[] = [];
@@ -4502,6 +4512,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ];
     }
     if (opts.mode === 'judge-check') {
+      sourceLock = acquireOutputLock(opts.fromDir!, { pid: process.pid, started_at: startedAt, mode: 'judge-check', run_id: explicitRunId });
       assertJudgeCheckAllowed(opts.fromDir!, source!.sha256, opts.panelUnseated === null ? 'check' : 'unseated');
       const missing = missingProviderKeys(panelModels);
       if (opts.panelUnseated === null && missing.length > 0) {
@@ -4777,9 +4788,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (savedParticle !== undefined) {
       process.env[particleEnvVar] = savedParticle;
     }
-    if (lock) {
+    for (const held of [sourceLock, lock]) {
+      if (!held) continue;
       try {
-        releaseOutputLock(lock);
+        releaseOutputLock(held);
       } catch {
         // ignore cleanup errors
       }
