@@ -11,15 +11,15 @@ describe('BrainBench offline shards (ci.yml brainbench job)', () => {
     expect(Object.keys(SHARD_SECONDS).filter(id => !dispatch.some(c => c.id === id))).toEqual([]);
   });
 
-  test('three shards cover the offline tier exactly once, the same way every time', () => {
-    const parts = shardPlan(dispatch, 3, 2);
+  test('four shards cover the offline tier exactly once, the same way every time', () => {
+    const parts = shardPlan(dispatch, 4, 2);
     expect(parts.flat().map(c => c.id).sort()).toEqual(dispatch.map(c => c.id).sort());
     expect(new Set(parts.flat()).size).toBe(dispatch.length);
-    expect(shardPlan(dispatch, 3, 2).map(part => part.map(c => c.id))).toEqual(parts.map(part => part.map(c => c.id)));
+    expect(shardPlan(dispatch, 4, 2).map(part => part.map(c => c.id))).toEqual(parts.map(part => part.map(c => c.id)));
   });
 
   test('each shard expects at most 40% of its 900 s bound, so a runner twice as slow still fits', () => {
-    const walls = shardPlan(dispatch, 3, 2).map(part => wall(part));
+    const walls = shardPlan(dispatch, 4, 2).map(part => wall(part));
     for (const w of walls) expect(w).toBeLessThanOrEqual(0.4 * 900);
     expect(wall(dispatch)).toBeGreaterThan(0.75 * 900);
   });
