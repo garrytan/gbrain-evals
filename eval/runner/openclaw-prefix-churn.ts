@@ -2449,8 +2449,9 @@ export async function runOpenClawPrefixChurnAudit(
           }
           if (stepSpec.mutation.triggerCompact) {
             compactedBeforeStep = true;
+            const compactOwner = ['agent', 'main', sessionId].join(':');
             await withSimulatedClock(stepSpec.atEpochMs - 1000, async () => {
-              await engine.compact({ sessionId, sessionKey: sessionId });
+              await engine.compact({ sessionId, sessionKey: compactOwner });
             });
             activeIpcState = {
               ...activeIpcState,
@@ -2493,10 +2494,11 @@ export async function runOpenClawPrefixChurnAudit(
           await options.onBeforeAssembleForTest(captures.length);
         }
 
+        const assembleOwner = ['agent', 'main', sessionId].join(':');
         const assembled = await withSimulatedClock(stepSpec.atEpochMs, async () =>
           engine.assemble({
             sessionId,
-            sessionKey: sessionId,
+            sessionKey: assembleOwner,
             messages: transcript.map((m) => ({ ...m })),
             tokenBudget: scenario.tokenBudget,
             availableTools: toolsSet,
