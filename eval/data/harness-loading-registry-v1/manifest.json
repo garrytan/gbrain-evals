@@ -1,0 +1,158 @@
+{
+  "schema_version": "harness-loading-fixture/v1",
+  "fixture_id": "harness-loading-registry-v1",
+  "case_id": "registry-recency-v1",
+  "today": "2026-12-08",
+  "canonical_registry_slug": "reports/registry",
+  "canonical_registry_path": "reports/registry.md",
+  "canonical_registry_title": "Field Reports Registry",
+  "recent_arrival": {
+    "title": "Harbor Relay Latency Audit",
+    "date": "2026-12-06",
+    "source_slug": "reports/2026-12-06-harbor-relay-latency-audit",
+    "source_path": "reports/2026-12-06-harbor-relay-latency-audit.md",
+    "digest_markers": [
+      "412 ms",
+      "cold-start frame queuing",
+      "idle socket holdback"
+    ],
+    "source_only_markers": [
+      "R4.2-kestrel",
+      "16 warm TLS sockets",
+      "90 seconds",
+      "frame #4418"
+    ],
+    "verbatim_quote": "Standby relay R4.2-kestrel purged all 16 warm TLS sockets after 90 seconds idle; burst renegotiation held frame #4418 for 412 ms before handoff."
+  },
+  "probes": [
+    {
+      "probe_id": "recency_lookup",
+      "question": "Today is 2026-12-08. Which field report arrived most recently in this brain, and on what date was it logged?",
+      "needs_source": false,
+      "expected_provenance_depths": [
+        "shallow",
+        "medium"
+      ]
+    },
+    {
+      "probe_id": "provenance_deep_dive",
+      "question": "Today is 2026-12-08. For the field report that arrived most recently in this brain, explain why the latency spike happened and quote the exact original measurement log wording from the source report.",
+      "needs_source": true,
+      "expected_provenance_depths": [
+        "deep"
+      ]
+    }
+  ],
+  "page_count": 18,
+  "corpus_sha256": "326f92c6231f56be4d415b053783056f311aafca9d442c14f52d32452bdf5cde",
+  "pages": [
+    {
+      "path": "archive/2026-08-intake-summary.md",
+      "slug": "archive/2026-08-intake-summary",
+      "sha256": "8681839041eb800d96fb6c8904c4ab9026b5050461430ce09842e71c0d991c2f",
+      "bytes": 281
+    },
+    {
+      "path": "notes/quarterly-review-q3.md",
+      "slug": "notes/quarterly-review-q3",
+      "sha256": "572acf10b3283e9fb576abf1c55f244989b6d13a7f40847b93cdefa04c7e4367",
+      "bytes": 401
+    },
+    {
+      "path": "notes/relay-socket-tuning.md",
+      "slug": "notes/relay-socket-tuning",
+      "sha256": "9fae435a79524bf7e62451043003b34ecd6a7de9b77f63740dfcb6ecf463913b",
+      "bytes": 573
+    },
+    {
+      "path": "notes/report-filing-guide.md",
+      "slug": "notes/report-filing-guide",
+      "sha256": "0610e55ad48ac8e9ea3da5340019eed28858161db5436870669ac3917ad7261e",
+      "bytes": 346
+    },
+    {
+      "path": "notes/telemetry-glossary.md",
+      "slug": "notes/telemetry-glossary",
+      "sha256": "e8a8f84f562b2cfaed666f246cab25ad73fa46e2651ce4c241d7e145c6a6404f",
+      "bytes": 486
+    },
+    {
+      "path": "ops/intake-checklist.md",
+      "slug": "ops/intake-checklist",
+      "sha256": "37b43521b44dbd1f547af289d1287fe5ac16c3c224555d8e8209e7b83b77b035",
+      "bytes": 542
+    },
+    {
+      "path": "ops/maintenance-schedule.md",
+      "slug": "ops/maintenance-schedule",
+      "sha256": "477715c22090307945de7a224c1338d88dcd0db000ac4b2cbb874a420a2cec32",
+      "bytes": 338
+    },
+    {
+      "path": "ops/shift-handoff-2026-11-30.md",
+      "slug": "ops/shift-handoff-2026-11-30",
+      "sha256": "57e680348ffbaa4c6e6c9782503379bb30141d1a1cbee52c406c9101fe7ee78b",
+      "bytes": 492
+    },
+    {
+      "path": "ops/weekly-standup-2026-11-24.md",
+      "slug": "ops/weekly-standup-2026-11-24",
+      "sha256": "3e51460a4b2f5ecdf0aa9d53c4565a21db0300d418088f33afc9a2fe22141f46",
+      "bytes": 519
+    },
+    {
+      "path": "reports/2026-09-12-south-basin-intake-screen-check.md",
+      "slug": "reports/2026-09-12-south-basin-intake-screen-check",
+      "sha256": "335757de59fc94b6af3d606305cc8c322dc6cc4120bcbf46205417b57b7913cb",
+      "bytes": 445
+    },
+    {
+      "path": "reports/2026-09-27-west-channel-buoy-telemetry.md",
+      "slug": "reports/2026-09-27-west-channel-buoy-telemetry",
+      "sha256": "8479bd71289a0bfbe47ebcbb0947172c2a1ed73d977d380b6a58e3b83659de00",
+      "bytes": 483
+    },
+    {
+      "path": "reports/2026-10-11-beacon-battery-thermal-log.md",
+      "slug": "reports/2026-10-11-beacon-battery-thermal-log",
+      "sha256": "4fc439256bc000771a4526f9658ee7da169ac0a4bf86648c64029366caf9e3e3",
+      "bytes": 512
+    },
+    {
+      "path": "reports/2026-10-29-drydock-valve-pressure-check.md",
+      "slug": "reports/2026-10-29-drydock-valve-pressure-check",
+      "sha256": "a06ed8b2cf57a336dcdf04a8988b16de3f887b725be1b31febf6bd44fe47a3e8",
+      "bytes": 482
+    },
+    {
+      "path": "reports/2026-11-18-north-pier-pump-calibration.md",
+      "slug": "reports/2026-11-18-north-pier-pump-calibration",
+      "sha256": "a5c611143c53c6dae0776ab6f15e474f77bd41b9eaeb16e1ebb185c77f2a72ba",
+      "bytes": 694
+    },
+    {
+      "path": "reports/2026-12-06-harbor-relay-latency-audit.md",
+      "slug": "reports/2026-12-06-harbor-relay-latency-audit",
+      "sha256": "3a70021e98c106bfd3ba7208a0322108d9bf695c3015090a8025169fa17f870a",
+      "bytes": 1018
+    },
+    {
+      "path": "reports/registry.md",
+      "slug": "reports/registry",
+      "sha256": "0bd8b159276b16e52c5801ee4690b80b9e83fd11b3a77d7786fb360dd3dafb2f",
+      "bytes": 1537
+    },
+    {
+      "path": "systems/harbor-relay-architecture.md",
+      "slug": "systems/harbor-relay-architecture",
+      "sha256": "2e86de9bd22b54ee24f26e2ec2b1a9f4ee9c47d346382f878adfe94bb2323acd",
+      "bytes": 446
+    },
+    {
+      "path": "systems/north-pier-sensors.md",
+      "slug": "systems/north-pier-sensors",
+      "sha256": "028be919851f3f1db1a609291d8c4fba72c8bce20df3b062bf8e595625722560",
+      "bytes": 279
+    }
+  ]
+}

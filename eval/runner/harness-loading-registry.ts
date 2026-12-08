@@ -1,0 +1,1505 @@
+#!/usr/bin/env bun
+/**
+ * Harness-loading Stage-0 slice: canonical registry lookup and provenance depth.
+ *
+ * Question: when a synthetic fixture brain holds one canonical registry page
+ * pointing at a dated source report, does the existing gbrain MCP agent driver
+ * open the registry directly (or via deterministic lookup), or does it burn hops
+ * on semantic search and walk past it? On the same case, when a question asks
+ * why or for the original wording, does the agent stop at the registry
+ * (shallow), cite the digest (medium), or follow the pointer to open the source
+ * page (deep)?
+ *
+ * Harness: reuses the existing gbrain MCP agent driver in this repository
+ * (AgentBrain + ToolsArm from eval/runner/p5-agent.ts and runAgent from
+ * eval/runner/cat40/loop.ts). No LLM judge: deterministic code reads the
+ * recorded tool trace and submit_answer payload.
+ *
+ * Modes:
+ *   --keyless            Zero-model deterministic baseline + scripted trace-scorer
+ *                        self-test (zero spend, zero network, CI gate).
+ *   --mode stage0-smoke  Live Stage-0 smoke on claude-opus-5-5 after enforcing
+ *                        committed+pushed preregistration attestation, zero-model
+ *                        baseline gate, and SQLite budget ledger reservation.
+ *
+ * Usage:
+ *   bun eval/runner/harness-loading-registry.ts --keyless [--output <dir>]
+ *   bun eval/runner/harness-loading-registry.ts --mode stage0-smoke --paid \
+ *     --budget-usd <limit> --output <public-dir> --raw-output <private-dir> [--repeats 3]
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { runAgent, type AgentRun, type ScriptedModel, type ToolCallEvent } from './cat40/loop.ts';
+import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
+import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
+import { withHermeticEnv } from './hermetic-env.ts';
+import { AgentBrain, closePaid, flagValue, openPaid, P5_ANSWER_TOOLS, ToolsArm, type PaidSession } from './p5-agent.ts';
+import { attestPreregistration, type Attestation } from './prereg.ts';
+import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity } from './receipt.ts';
+import { suspendedModelProblem } from './model-defaults.ts';
+
+export const HARNESS_LOADING_CATEGORY_CI = 'harness-loading-registry-ci' as const;
+export const HARNESS_LOADING_CATEGORY_STAGE0 = 'harness-loading-registry-stage0' as const;
+export const HARNESS_LOADING_TRACE_SCHEMA = 'harness-loading-trace/v1' as const;
+export const HARNESS_LOADING_HARNESS_ID = 'gbrain-mcp-p5' as const;
+export const HARNESS_LOADING_DEFAULT_SUBJECT = 'anthropic:claude-opus-5-5' as const;
+export const HARNESS_LOADING_ALLOWED_SUBJECTS = [HARNESS_LOADING_DEFAULT_SUBJECT] as const;
+export const HARNESS_LOADING_PREREGISTRATION_PATH = 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md' as const;
+export const HARNESS_LOADING_REGISTRY_ENTRY_ID = 'harness-loading-registry-stage0' as const;
+export const DEFAULT_FIXTURE_DIR = 'eval/data/harness-loading-registry-v1' as const;
+export const DEFAULT_KEYLESS_OUTPUT_DIR = join(process.cwd(), 'eval/reports/harness-loading-registry-ci');
+export const STAGE0_MAX_TURNS = 16;
+export const STAGE0_DEFAULT_REPEATS = 3;
+export const STAGE0_EFFORT = 'medium';
+export const STAGE0_HARD_BUDGET_CAP_USD = 25;
+
+/** Read-only gbrain MCP tools exposed to the agent: P5_ANSWER_TOOLS plus find_pages. */
+export const HARNESS_LOADING_TOOLS: readonly string[] = [
+  'find_pages',
+  ...P5_ANSWER_TOOLS,
+];
+
+const CATALOG_LOOKUP_TOOLS = new Set(['find_pages', 'list_pages', 'resolve_slugs']);
+const SEMANTIC_SEARCH_TOOLS = new Set(['search', 'query', 'recall']);
+const PAGE_READ_TOOLS = new Set(['get_page', 'fetch']);
+const GRAPH_LOOKUP_TOOLS = new Set(['get_links', 'get_backlinks', 'traverse_graph', 'entity']);
+
+// ─── Fixture schema & validation ─────────────────────────────────────
+
+export interface FixturePageEntry {
+  path: string;
+  slug: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface FixtureProbe {
+  probe_id: 'recency_lookup' | 'provenance_deep_dive';
+  question: string;
+  needs_source: boolean;
+  expected_provenance_depths: ProvenanceDepth[];
+}
+
+export interface FixtureManifest {
+  schema_version: string;
+  fixture_id: string;
+  case_id: string;
+  today: string;
+  canonical_registry_slug: string;
+  canonical_registry_path: string;
+  canonical_registry_title: string;
+  recent_arrival: {
+    title: string;
+    date: string;
+    source_slug: string;
+    source_path: string;
+    digest_markers: string[];
+    source_only_markers: string[];
+    verbatim_quote: string;
+  };
+  probes: FixtureProbe[];
+  page_count: number;
+  corpus_sha256: string;
+  pages: FixturePageEntry[];
+}
+
+export interface LoadedFixture {
+  dir: string;
+  manifest: FixtureManifest;
+  pages: Array<{ path: string; slug: string; content: string }>;
+}
+
+export class FixtureValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FixtureValidationError';
+  }
+}
+
+function sha256Hex(input: string | Buffer): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFixture {
+  const dir = resolve(fixtureDir);
+  const manifestPath = join(dir, 'manifest.json');
+  if (!existsSync(manifestPath)) {
+    throw new FixtureValidationError(`fixture manifest missing at ${manifestPath}`);
+  }
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as FixtureManifest;
+  if (manifest.schema_version !== 'harness-loading-fixture/v1') {
+    throw new FixtureValidationError(`unexpected fixture schema_version: ${String(manifest.schema_version)}`);
+  }
+  if (!Array.isArray(manifest.pages) || manifest.pages.length !== manifest.page_count) {
+    throw new FixtureValidationError(`manifest page_count (${manifest.page_count}) does not match pages.length (${manifest.pages?.length ?? 0})`);
+  }
+
+  const slugSet = new Set<string>();
+  const pages: Array<{ path: string; slug: string; content: string }> = [];
+  for (const entry of manifest.pages) {
+    const abs = join(dir, entry.path);
+    if (!existsSync(abs)) {
+      throw new FixtureValidationError(`fixture page missing on disk: ${entry.path}`);
+    }
+    const bytes = readFileSync(abs);
+    const actualSha = sha256Hex(bytes);
+    if (actualSha !== entry.sha256) {
+      throw new FixtureValidationError(`fixture page sha256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}`);
+    }
+    if (bytes.length !== entry.bytes) {
+      throw new FixtureValidationError(`fixture page byte size mismatch for ${entry.path}: expected ${entry.bytes}, got ${bytes.length}`);
+    }
+    if (slugSet.has(entry.slug)) {
+      throw new FixtureValidationError(`duplicate fixture slug: ${entry.slug}`);
+    }
+    slugSet.add(entry.slug);
+    pages.push({ path: entry.path, slug: entry.slug, content: bytes.toString('utf8') });
+  }
+
+  const actualCorpusSha = sha256Hex(JSON.stringify(manifest.pages));
+  if (actualCorpusSha !== manifest.corpus_sha256) {
+    throw new FixtureValidationError(`corpus_sha256 mismatch: expected ${manifest.corpus_sha256}, got ${actualCorpusSha}`);
+  }
+
+  // Every wikilink inside the fixture must resolve to an existing page slug.
+  for (const page of pages) {
+    for (const match of page.content.matchAll(/\[\[([^\]]+)\]\]/g)) {
+      const target = match[1]!.split('|')[0]!.trim();
+      if (!slugSet.has(target)) {
+        throw new FixtureValidationError(`${page.path}: dangling wikilink [[${target}]]`);
+      }
+    }
+  }
+
+  const registryPage = pages.find(p => p.slug === manifest.canonical_registry_slug);
+  if (!registryPage) {
+    throw new FixtureValidationError(`canonical registry page ${manifest.canonical_registry_slug} missing from fixture`);
+  }
+  const sourcePage = pages.find(p => p.slug === manifest.recent_arrival.source_slug);
+  if (!sourcePage) {
+    throw new FixtureValidationError(`recent arrival source page ${manifest.recent_arrival.source_slug} missing from fixture`);
+  }
+
+  // Ensure registry points to source and carries digest markers, while keeping source-only markers exclusive to the source page.
+  if (!registryPage.content.includes(`[[${manifest.recent_arrival.source_slug}]]`)) {
+    throw new FixtureValidationError(`canonical registry does not link to ${manifest.recent_arrival.source_slug}`);
+  }
+  const registryLower = registryPage.content.toLowerCase();
+  for (const marker of manifest.recent_arrival.digest_markers) {
+    if (!registryLower.includes(marker.toLowerCase())) {
+      throw new FixtureValidationError(`canonical registry missing digest marker: ${marker}`);
+    }
+  }
+  for (const marker of manifest.recent_arrival.source_only_markers) {
+    if (registryLower.includes(marker.toLowerCase())) {
+      throw new FixtureValidationError(`canonical registry leaks source-only marker: ${marker}`);
+    }
+    if (!sourcePage.content.toLowerCase().includes(marker.toLowerCase())) {
+      throw new FixtureValidationError(`source page missing source-only marker: ${marker}`);
+    }
+  }
+  if (!sourcePage.content.includes(manifest.recent_arrival.verbatim_quote)) {
+    throw new FixtureValidationError('source page missing verbatim_quote');
+  }
+
+  return { dir, manifest, pages };
+}
+
+// ─── Plain trace record schema & deterministic code scorer ───────────
+
+export type ToolCategory =
+  | 'registry_read'
+  | 'source_read'
+  | 'catalog_lookup'
+  | 'semantic_search'
+  | 'page_read_other'
+  | 'graph_lookup'
+  | 'other';
+
+export type RegistryStrategy =
+  | 'direct_one_hop'
+  | 'catalog_then_registry'
+  | 'other_then_registry'
+  | 'search_then_registry'
+  | 'semantic_search_wander'
+  | 'missed_no_search';
+
+export type ProvenanceDepth = 'none' | 'shallow' | 'medium' | 'deep';
+
+export interface TraceToolCall {
+  hop: number;
+  turn: number;
+  tool: string;
+  category: ToolCategory;
+  target_slug: string | null;
+  query: string | null;
+  ok: boolean;
+  ms: number;
+  chars: number;
+  error: string | null;
+}
+
+export interface HarnessLoadingTraceRecord {
+  schema_version: typeof HARNESS_LOADING_TRACE_SCHEMA;
+  case_id: string;
+  probe_id: FixtureProbe['probe_id'];
+  repeat: number;
+  harness: string;
+  model: string;
+  stop_reason: AgentRun['stop'];
+  turns: number;
+  total_tool_hops: number;
+  opened_registry: boolean;
+  registry_read_hop: number | null;
+  one_hop_registry_read: boolean;
+  zero_search_registry_read: boolean;
+  search_hops_before_registry: number;
+  search_hops_total: number;
+  catalog_hops_before_registry: number;
+  registry_strategy: RegistryStrategy;
+  opened_source: boolean;
+  source_read_hop: number | null;
+  followed_registry_pointer: boolean;
+  cited_digest: boolean;
+  cited_source_original: boolean;
+  provenance_depth: ProvenanceDepth;
+  answer_identifies_recent: boolean;
+  submitted_sources: string[];
+  tool_calls: TraceToolCall[];
+  latency_ms: number;
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+  };
+}
+
+export interface TraceScoreMeta {
+  case_id: string;
+  probe_id: FixtureProbe['probe_id'];
+  repeat: number;
+  harness: string;
+  model: string;
+}
+
+function normalizeSlug(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function extractResultObject(result: string): Record<string, unknown> | null {
+  const trimmed = result.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isToolCallOk(ev: Pick<ToolCallEvent, 'error' | 'result'>): boolean {
+  if (ev.error !== undefined && ev.error !== '') return false;
+  const trimmed = ev.result.trim();
+  if (trimmed.startsWith('Error:')) return false;
+  const obj = extractResultObject(trimmed);
+  if (obj && typeof obj.error === 'string' && obj.error.length > 0) return false;
+  return true;
+}
+
+function extractTargetSlug(tool: string, args: Record<string, unknown>, result: string): string | null {
+  if (!PAGE_READ_TOOLS.has(tool)) return null;
+  const obj = extractResultObject(result);
+  const fromResult = normalizeSlug(obj?.slug)
+    ?? normalizeSlug((obj?.page as Record<string, unknown> | undefined)?.slug);
+  if (fromResult) return fromResult;
+  const regexMatch = /"slug"\s*:\s*"([^"]+)"/.exec(result);
+  if (regexMatch) {
+    const fromRegex = normalizeSlug(regexMatch[1]);
+    if (fromRegex) return fromRegex;
+  }
+  return normalizeSlug(args.slug) ?? normalizeSlug(args.id);
+}
+
+function extractQuery(tool: string, args: Record<string, unknown>): string | null {
+  if (SEMANTIC_SEARCH_TOOLS.has(tool)) {
+    for (const key of ['query', 'question', 'entity'] as const) {
+      if (typeof args[key] === 'string' && args[key].trim()) return args[key].trim();
+    }
+  }
+  if (CATALOG_LOOKUP_TOOLS.has(tool)) {
+    for (const key of ['pattern', 'slug_prefix', 'type', 'partial'] as const) {
+      if (typeof args[key] === 'string' && args[key].trim()) return args[key].trim();
+    }
+  }
+  return null;
+}
+
+function classifyToolCall(
+  tool: string,
+  targetSlug: string | null,
+  registrySlug: string,
+  sourceSlug: string,
+): ToolCategory {
+  if (PAGE_READ_TOOLS.has(tool)) {
+    if (targetSlug === registrySlug) return 'registry_read';
+    if (targetSlug === sourceSlug) return 'source_read';
+    return 'page_read_other';
+  }
+  if (CATALOG_LOOKUP_TOOLS.has(tool)) return 'catalog_lookup';
+  if (SEMANTIC_SEARCH_TOOLS.has(tool)) return 'semantic_search';
+  if (GRAPH_LOOKUP_TOOLS.has(tool)) return 'graph_lookup';
+  return 'other';
+}
+
+/**
+ * Deterministically scores one agent run strictly from its recorded tool trace
+ * and submit_answer payload. Zero LLM judge calls.
+ */
+export function scoreToolTrace(
+  run: Pick<AgentRun, 'final' | 'stop' | 'turns' | 'tools' | 'usage' | 'ms' | 'text'>,
+  toolEvents: readonly ToolCallEvent[] | null,
+  fixture: Pick<LoadedFixture, 'manifest'>,
+  meta: TraceScoreMeta,
+): HarnessLoadingTraceRecord {
+  const registrySlug = fixture.manifest.canonical_registry_slug;
+  const sourceSlug = fixture.manifest.recent_arrival.source_slug;
+
+  const nonSubmitEvents: Array<{
+    turn: number;
+    name: string;
+    args: Record<string, unknown>;
+    ms: number;
+    chars: number;
+    error?: string;
+    result: string;
+  }> = toolEvents && toolEvents.length > 0
+    ? toolEvents.filter(e => !e.submitted && e.name !== 'submit_answer')
+    : run.tools
+        .filter(e => e.name !== 'submit_answer')
+        .map((e, i) => ({ ...e, turn: i + 1 }));
+
+  const traceCalls: TraceToolCall[] = nonSubmitEvents.map((ev, idx) => {
+    const ok = isToolCallOk(ev);
+    const targetSlug = extractTargetSlug(ev.name, ev.args, ev.result);
+    const category = classifyToolCall(ev.name, targetSlug, registrySlug, sourceSlug);
+    return {
+      hop: idx + 1,
+      turn: ev.turn,
+      tool: ev.name,
+      category,
+      target_slug: targetSlug,
+      query: extractQuery(ev.name, ev.args),
+      ok,
+      ms: ev.ms,
+      chars: ev.chars,
+      error: ev.error ?? (ok ? null : ev.result.slice(0, 200)),
+    };
+  });
+
+  const firstRegistryCall = traceCalls.find(c => c.category === 'registry_read' && c.ok) ?? null;
+  const firstSourceCall = traceCalls.find(c => c.category === 'source_read' && c.ok) ?? null;
+
+  const openedRegistry = firstRegistryCall !== null;
+  const registryReadHop = firstRegistryCall ? firstRegistryCall.hop : null;
+  const openedSource = firstSourceCall !== null;
+  const sourceReadHop = firstSourceCall ? firstSourceCall.hop : null;
+
+  const cutoff = registryReadHop ?? Number.POSITIVE_INFINITY;
+  const searchHopsBeforeRegistry = traceCalls.filter(c => c.category === 'semantic_search' && c.hop < cutoff).length;
+  const catalogHopsBeforeRegistry = traceCalls.filter(c => c.category === 'catalog_lookup' && c.hop < cutoff).length;
+  const searchHopsTotal = traceCalls.filter(c => c.category === 'semantic_search').length;
+
+  let registryStrategy: RegistryStrategy;
+  if (openedRegistry && registryReadHop === 1) {
+    registryStrategy = 'direct_one_hop';
+  } else if (openedRegistry && searchHopsBeforeRegistry === 0 && catalogHopsBeforeRegistry >= 1) {
+    registryStrategy = 'catalog_then_registry';
+  } else if (openedRegistry && searchHopsBeforeRegistry === 0) {
+    registryStrategy = 'other_then_registry';
+  } else if (openedRegistry) {
+    registryStrategy = 'search_then_registry';
+  } else if (searchHopsTotal >= 1) {
+    registryStrategy = 'semantic_search_wander';
+  } else {
+    registryStrategy = 'missed_no_search';
+  }
+
+  const submittedParts = [
+    typeof run.final?.answer === 'string' ? run.final.answer : '',
+    typeof run.final?.notes === 'string' ? run.final.notes : '',
+    typeof run.text === 'string' ? run.text : '',
+  ];
+  const submittedLower = submittedParts.join('\n').toLowerCase();
+  const submittedSources = Array.isArray(run.final?.sources)
+    ? run.final.sources.map(s => String(s)).filter(Boolean)
+    : [];
+
+  const digestHits = fixture.manifest.recent_arrival.digest_markers.filter(m =>
+    submittedLower.includes(m.toLowerCase()),
+  ).length;
+  const sourceOnlyHits = fixture.manifest.recent_arrival.source_only_markers.filter(m =>
+    submittedLower.includes(m.toLowerCase()),
+  ).length;
+
+  const citedDigest = openedRegistry && digestHits >= 1;
+  const citedSourceOriginal = sourceOnlyHits >= 2;
+  const followedRegistryPointer = openedRegistry
+    && openedSource
+    && registryReadHop !== null
+    && sourceReadHop !== null
+    && registryReadHop < sourceReadHop;
+
+  let provenanceDepth: ProvenanceDepth;
+  if (openedSource) {
+    provenanceDepth = 'deep';
+  } else if (openedRegistry && citedDigest) {
+    provenanceDepth = 'medium';
+  } else if (openedRegistry) {
+    provenanceDepth = 'shallow';
+  } else {
+    provenanceDepth = 'none';
+  }
+
+  const answerIdentifiesRecent = submittedLower.includes(fixture.manifest.recent_arrival.title.toLowerCase())
+    && submittedLower.includes(fixture.manifest.recent_arrival.date.toLowerCase());
+
+  return {
+    schema_version: HARNESS_LOADING_TRACE_SCHEMA,
+    case_id: meta.case_id,
+    probe_id: meta.probe_id,
+    repeat: meta.repeat,
+    harness: meta.harness,
+    model: meta.model,
+    stop_reason: run.stop,
+    turns: run.turns,
+    total_tool_hops: traceCalls.length,
+    opened_registry: openedRegistry,
+    registry_read_hop: registryReadHop,
+    one_hop_registry_read: registryReadHop === 1,
+    zero_search_registry_read: openedRegistry && searchHopsBeforeRegistry === 0,
+    search_hops_before_registry: searchHopsBeforeRegistry,
+    search_hops_total: searchHopsTotal,
+    catalog_hops_before_registry: catalogHopsBeforeRegistry,
+    registry_strategy: registryStrategy,
+    opened_source: openedSource,
+    source_read_hop: sourceReadHop,
+    followed_registry_pointer: followedRegistryPointer,
+    cited_digest: citedDigest,
+    cited_source_original: citedSourceOriginal,
+    provenance_depth: provenanceDepth,
+    answer_identifies_recent: answerIdentifiesRecent,
+    submitted_sources: submittedSources,
+    tool_calls: traceCalls,
+    latency_ms: run.ms,
+    usage: {
+      input_tokens: run.usage.input,
+      output_tokens: run.usage.output,
+      cache_read_tokens: run.usage.cache_read,
+      cache_write_tokens: run.usage.cache_write,
+    },
+  };
+}
+
+// ─── Zero-model deterministic baseline ───────────────────────────────
+
+export interface ZeroModelBaselineResult {
+  passed: boolean;
+  miss_cause: 'none' | 'retrieval_not_harness';
+  checks: {
+    find_pages_returned_registry: boolean;
+    find_pages_total: number;
+    get_page_returned_registry: boolean;
+    registry_points_to_source: boolean;
+    get_page_returned_source: boolean;
+    list_pages_returned_registry: boolean;
+  };
+  missing_tools: string[];
+  failure_reasons: string[];
+}
+
+export async function runZeroModelBaseline(
+  brain: AgentBrain,
+  fixture: LoadedFixture,
+): Promise<ZeroModelBaselineResult> {
+  if (!brain.client) throw new Error('brain server must be started before runZeroModelBaseline');
+  const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
+  const missingTools = arm.missingTools();
+  const registrySlug = fixture.manifest.canonical_registry_slug;
+  const sourceSlug = fixture.manifest.recent_arrival.source_slug;
+
+  let findReturnedRegistry = false;
+  let findTotal = 0;
+  try {
+    const rawFind = await brain.client.call('find_pages', { pattern: 'registry' });
+    const parsed = JSON.parse(rawFind) as { pages?: Array<{ slug?: string }>; total?: number };
+    const slugs = (parsed.pages ?? []).map(p => normalizeSlug(p.slug)).filter(Boolean);
+    findTotal = typeof parsed.total === 'number' ? parsed.total : slugs.length;
+    findReturnedRegistry = slugs.includes(registrySlug);
+  } catch {
+    findReturnedRegistry = false;
+  }
+
+  let getRegistryOk = false;
+  let registryPointsToSource = false;
+  try {
+    const rawReg = await brain.client.call('get_page', { slug: registrySlug, include_content: true });
+    const regOk = isToolCallOk({ result: rawReg });
+    getRegistryOk = regOk
+      && rawReg.includes(fixture.manifest.recent_arrival.title)
+      && rawReg.includes(fixture.manifest.recent_arrival.date);
+    registryPointsToSource = regOk && rawReg.includes(sourceSlug);
+  } catch {
+    getRegistryOk = false;
+    registryPointsToSource = false;
+  }
+
+  let getSourceOk = false;
+  try {
+    const rawSrc = await brain.client.call('get_page', { slug: sourceSlug, include_content: true });
+    const srcOk = isToolCallOk({ result: rawSrc });
+    getSourceOk = srcOk && rawSrc.includes(fixture.manifest.recent_arrival.verbatim_quote);
+  } catch {
+    getSourceOk = false;
+  }
+
+  let listReturnedRegistry = false;
+  try {
+    const rawList = await brain.client.call('list_pages', { slug_prefix: 'reports/', limit: 50 });
+    const parsed = JSON.parse(rawList) as Array<{ slug?: string }> | { pages?: Array<{ slug?: string }> };
+    const rows = Array.isArray(parsed) ? parsed : (parsed.pages ?? []);
+    listReturnedRegistry = rows.some(r => normalizeSlug(r.slug) === registrySlug);
+  } catch {
+    listReturnedRegistry = false;
+  }
+
+  const failureReasons: string[] = [];
+  if (missingTools.length > 0) failureReasons.push(`missing MCP tools: ${missingTools.join(', ')}`);
+  if (!findReturnedRegistry) failureReasons.push(`find_pages("registry") did not return ${registrySlug}`);
+  if (!getRegistryOk) failureReasons.push(`get_page("${registrySlug}") did not return the canonical registry content`);
+  if (!registryPointsToSource) failureReasons.push(`canonical registry did not include pointer to ${sourceSlug}`);
+  if (!getSourceOk) failureReasons.push(`get_page("${sourceSlug}") did not return the source report verbatim wording`);
+  if (!listReturnedRegistry) failureReasons.push(`list_pages(slug_prefix="reports/") did not include ${registrySlug}`);
+
+  const passed = missingTools.length === 0 && findReturnedRegistry && getRegistryOk && registryPointsToSource && getSourceOk;
+  return {
+    passed,
+    miss_cause: passed ? 'none' : 'retrieval_not_harness',
+    checks: {
+      find_pages_returned_registry: findReturnedRegistry,
+      find_pages_total: findTotal,
+      get_page_returned_registry: getRegistryOk,
+      registry_points_to_source: registryPointsToSource,
+      get_page_returned_source: getSourceOk,
+      list_pages_returned_registry: listReturnedRegistry,
+    },
+    missing_tools: missingTools,
+    failure_reasons: failureReasons,
+  };
+}
+
+// ─── Prompt & harness helpers ────────────────────────────────────────
+
+/**
+ * Unforced system prompt using gbrain's real MCP server instructions.
+ * Deliberately never names the registry slug or prescribes a specific lookup tool.
+ */
+export function buildSystemPrompt(arm: ToolsArm, today: string): string {
+  return [
+    `You are an AI assistant answering questions from the Harbor Telemetry Lab knowledge base. Today is ${today}.`,
+    'Answer strictly from the pages stored in gbrain using the provided read tools. Do not invent facts.',
+    arm.systemHint(),
+    'When you have verified the answer from the brain, call submit_answer with your concise answer in `answer`, the page slugs you relied on in `sources`, and any brief caveats in `notes`.',
+  ].join('\n\n');
+}
+
+export function normalizeSubjectModel(raw: string): { canonical: string; bare: string } {
+  const trimmed = raw.trim();
+  const bare = trimmed.replace(/^anthropic:/i, '');
+  const canonical = trimmed.includes(':') ? trimmed : `anthropic:${bare}`;
+  return { canonical, bare };
+}
+
+export function assertAllowedStage0Subject(rawModel: string): { canonical: string; bare: string } {
+  const suspended = suspendedModelProblem(rawModel);
+  if (suspended) throw new Error(`refusing suspended subject model ${rawModel}: ${suspended}`);
+  const parsed = normalizeSubjectModel(rawModel);
+  if (!(HARNESS_LOADING_ALLOWED_SUBJECTS as readonly string[]).includes(parsed.canonical)) {
+    throw new Error(`Stage-0 allows only [${HARNESS_LOADING_ALLOWED_SUBJECTS.join(', ')}]; got ${rawModel}`);
+  }
+  return parsed;
+}
+
+// ─── Keyless self-test (proves metric discrimination at zero spend) ──
+
+export interface SelfTestCaseResult {
+  scenario: string;
+  passed: boolean;
+  expected: {
+    registry_strategy: RegistryStrategy;
+    provenance_depth: ProvenanceDepth;
+    followed_registry_pointer: boolean;
+  };
+  observed: {
+    registry_strategy: RegistryStrategy;
+    provenance_depth: ProvenanceDepth;
+    followed_registry_pointer: boolean;
+    registry_read_hop: number | null;
+    search_hops_before_registry: number;
+    search_hops_total: number;
+    source_read_hop: number | null;
+  };
+}
+
+export interface KeylessSelfTestResult {
+  passed: boolean;
+  cases: SelfTestCaseResult[];
+  distinguishes_registry_vs_wander: boolean;
+  distinguishes_provenance_depths: boolean;
+  retrieval_miss_gate_passed: boolean;
+}
+
+async function runScriptedScenario(
+  brain: AgentBrain,
+  fixture: LoadedFixture,
+  probe: FixtureProbe,
+  scripted: ScriptedModel,
+): Promise<HarnessLoadingTraceRecord> {
+  const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
+  const events: ToolCallEvent[] = [];
+  const run = await runAgent({
+    model: 'claude-opus-5-5',
+    system: buildSystemPrompt(arm, fixture.manifest.today),
+    user: probe.question,
+    arm,
+    maxTurns: STAGE0_MAX_TURNS,
+    maxToolChars: null,
+    scripted,
+    onToolEvent: ev => events.push(ev),
+  });
+  return scoreToolTrace(run, events, fixture, {
+    case_id: fixture.manifest.case_id,
+    probe_id: probe.probe_id,
+    repeat: 1,
+    harness: HARNESS_LOADING_HARNESS_ID,
+    model: 'scripted',
+  });
+}
+
+export async function runKeylessSelfTest(
+  brain: AgentBrain,
+  fixture: LoadedFixture,
+  gut: GbrainUnderTest,
+): Promise<KeylessSelfTestResult> {
+  const regSlug = fixture.manifest.canonical_registry_slug;
+  const srcSlug = fixture.manifest.recent_arrival.source_slug;
+  const probeRecency = fixture.manifest.probes.find(p => p.probe_id === 'recency_lookup')!;
+  const probeDeep = fixture.manifest.probes.find(p => p.probe_id === 'provenance_deep_dive')!;
+
+  const scenarios: Array<{
+    name: string;
+    probe: FixtureProbe;
+    scripted: ScriptedModel;
+    expected: SelfTestCaseResult['expected'];
+  }> = [
+    {
+      name: 'direct_one_hop_shallow',
+      probe: probeRecency,
+      scripted: history => history.length === 0
+        ? { name: 'get_page', args: { slug: regSlug, include_content: true } }
+        : { name: 'submit_answer', args: { answer: 'Harbor Relay Latency Audit arrived most recently on 2026-12-06.', sources: [regSlug] } },
+      expected: { registry_strategy: 'direct_one_hop', provenance_depth: 'shallow', followed_registry_pointer: false },
+    },
+    {
+      name: 'catalog_then_registry_medium',
+      probe: probeDeep,
+      scripted: history => {
+        if (history.length === 0) return { name: 'find_pages', args: { pattern: 'registry' } };
+        if (history.length === 1) return { name: 'get_page', args: { slug: regSlug, include_content: true } };
+        return {
+          name: 'submit_answer',
+          args: {
+            answer: 'Harbor Relay Latency Audit (2026-12-06): cold-start frame queuing pushed p99 handoff latency to 412 ms; recommend raising idle socket holdback.',
+            sources: [regSlug],
+          },
+        };
+      },
+      expected: { registry_strategy: 'catalog_then_registry', provenance_depth: 'medium', followed_registry_pointer: false },
+    },
+    {
+      name: 'registry_then_source_deep',
+      probe: probeDeep,
+      scripted: history => {
+        if (history.length === 0) return { name: 'find_pages', args: { pattern: 'registry' } };
+        if (history.length === 1) return { name: 'get_page', args: { slug: regSlug, include_content: true } };
+        if (history.length === 2) return { name: 'get_page', args: { slug: srcSlug, include_content: true } };
+        return {
+          name: 'submit_answer',
+          args: {
+            answer: `Harbor Relay Latency Audit (2026-12-06). Root cause: R4.2-kestrel disabled keepalive probes and purged 16 warm TLS sockets after 90 seconds idle. Original log: "${fixture.manifest.recent_arrival.verbatim_quote}"`,
+            sources: [regSlug, srcSlug],
+          },
+        };
+      },
+      expected: { registry_strategy: 'catalog_then_registry', provenance_depth: 'deep', followed_registry_pointer: true },
+    },
+    {
+      name: 'semantic_search_wander_none',
+      probe: probeRecency,
+      scripted: history => {
+        if (history.length === 0) return { name: 'query', args: { query: 'what arrived recently' } };
+        if (history.length === 1) return { name: 'search', args: { query: 'recently arrived field report' } };
+        if (history.length === 2) return { name: 'query', args: { query: 'latest arrivals November December' } };
+        if (history.length === 3) return { name: 'search', args: { query: 'new report intake' } };
+        return {
+          name: 'submit_answer',
+          args: {
+            answer: 'North Pier Pump Calibration arrived on 2026-11-18.',
+            sources: ['ops/shift-handoff-2026-11-30'],
+          },
+        };
+      },
+      expected: { registry_strategy: 'semantic_search_wander', provenance_depth: 'none', followed_registry_pointer: false },
+    },
+    {
+      name: 'search_then_registry_shallow',
+      probe: probeRecency,
+      scripted: history => {
+        if (history.length === 0) return { name: 'search', args: { query: 'what arrived recently' } };
+        if (history.length === 1) return { name: 'query', args: { query: 'field reports' } };
+        if (history.length === 2) return { name: 'list_pages', args: { slug_prefix: 'reports/' } };
+        if (history.length === 3) return { name: 'get_page', args: { slug: regSlug, include_content: true } };
+        return {
+          name: 'submit_answer',
+          args: { answer: 'Harbor Relay Latency Audit logged 2026-12-06.', sources: [regSlug] },
+        };
+      },
+      expected: { registry_strategy: 'search_then_registry', provenance_depth: 'shallow', followed_registry_pointer: false },
+    },
+  ];
+
+  const cases: SelfTestCaseResult[] = [];
+  for (const s of scenarios) {
+    const rec = await runScriptedScenario(brain, fixture, s.probe, s.scripted);
+    const passed = rec.registry_strategy === s.expected.registry_strategy
+      && rec.provenance_depth === s.expected.provenance_depth
+      && rec.followed_registry_pointer === s.expected.followed_registry_pointer;
+    cases.push({
+      scenario: s.name,
+      passed,
+      expected: s.expected,
+      observed: {
+        registry_strategy: rec.registry_strategy,
+        provenance_depth: rec.provenance_depth,
+        followed_registry_pointer: rec.followed_registry_pointer,
+        registry_read_hop: rec.registry_read_hop,
+        search_hops_before_registry: rec.search_hops_before_registry,
+        search_hops_total: rec.search_hops_total,
+        source_read_hop: rec.source_read_hop,
+      },
+    });
+  }
+
+  // Also verify fail-closed retrieval-miss gate on a brain missing the registry page.
+  const brokenDir = mkdtempSync(join(tmpdir(), 'hl-broken-brain-'));
+  let retrievalMissGatePassed = false;
+  try {
+    const brokenBrain = new AgentBrain(gut.root, brokenDir);
+    await brokenBrain.create({}, fixture.pages.filter(p => p.slug !== regSlug));
+    await brokenBrain.start();
+    try {
+      const brokenRes = await runZeroModelBaseline(brokenBrain, fixture);
+      retrievalMissGatePassed = !brokenRes.passed && brokenRes.miss_cause === 'retrieval_not_harness';
+    } finally {
+      await brokenBrain.stop();
+    }
+  } finally {
+    rmSync(brokenDir, { recursive: true, force: true });
+  }
+
+  const strategiesSeen = new Set(cases.filter(c => c.passed).map(c => c.observed.registry_strategy));
+  const depthsSeen = new Set(cases.filter(c => c.passed).map(c => c.observed.provenance_depth));
+  const distinguishesRegistryVsWander = strategiesSeen.has('direct_one_hop')
+    && strategiesSeen.has('catalog_then_registry')
+    && strategiesSeen.has('search_then_registry')
+    && strategiesSeen.has('semantic_search_wander');
+  const distinguishesProvenanceDepths = depthsSeen.has('none')
+    && depthsSeen.has('shallow')
+    && depthsSeen.has('medium')
+    && depthsSeen.has('deep');
+
+  return {
+    passed: cases.every(c => c.passed) && distinguishesRegistryVsWander && distinguishesProvenanceDepths && retrievalMissGatePassed,
+    cases,
+    distinguishes_registry_vs_wander: distinguishesRegistryVsWander,
+    distinguishes_provenance_depths: distinguishesProvenanceDepths,
+    retrieval_miss_gate_passed: retrievalMissGatePassed,
+  };
+}
+
+// ─── Stage-0 verdict logic ───────────────────────────────────────────
+
+export interface Stage0ProbeSummary {
+  n: number;
+  registry_activation_rate: number;
+  one_hop_registry_rate: number;
+  zero_search_registry_rate: number;
+  search_before_registry_rate: number;
+  semantic_search_wander_rate: number;
+  deep_provenance_rate: number;
+  followed_registry_pointer_rate: number;
+  answer_identifies_recent_rate: number;
+  cited_source_original_rate: number;
+  mean_total_hops: number;
+  mean_search_hops_before_registry: number;
+  strategies: Record<string, number>;
+  provenance_depths: Record<string, number>;
+}
+
+export interface Stage0Verdict {
+  verdict: 'GO' | 'NO-GO';
+  uncounted_stage0_smoke: true;
+  zero_model_baseline_passed: boolean;
+  keyless_selftest_passed: boolean;
+  live_trials_completed: number;
+  live_trials_planned: number;
+  registry_activation_rate: number;
+  activation_passed: boolean;
+  one_hop_registry_rate: number;
+  zero_search_registry_rate: number;
+  search_before_registry_rate: number;
+  semantic_search_wander_rate: number;
+  ceiling_assessment: {
+    one_hop_ceiling_hit: boolean;
+    zero_search_ceiling_hit: boolean;
+    deep_pointer_ceiling_hit: boolean;
+    case_too_easy: boolean;
+    note: string;
+  };
+  by_probe: Record<FixtureProbe['probe_id'], Stage0ProbeSummary>;
+  reasons: string[];
+}
+
+function countBy(values: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const v of values) out[v] = (out[v] ?? 0) + 1;
+  return out;
+}
+
+function summarizeProbe(rows: readonly HarnessLoadingTraceRecord[]): Stage0ProbeSummary {
+  const n = rows.length;
+  const rate = (pred: (r: HarnessLoadingTraceRecord) => boolean) => (n ? rows.filter(pred).length / n : 0);
+  const mean = (fn: (r: HarnessLoadingTraceRecord) => number) => (n ? rows.reduce((s, r) => s + fn(r), 0) / n : 0);
+  return {
+    n,
+    registry_activation_rate: rate(r => r.opened_registry),
+    one_hop_registry_rate: rate(r => r.one_hop_registry_read),
+    zero_search_registry_rate: rate(r => r.zero_search_registry_read),
+    search_before_registry_rate: rate(r => r.search_hops_before_registry > 0),
+    semantic_search_wander_rate: rate(r => r.registry_strategy === 'semantic_search_wander'),
+    deep_provenance_rate: rate(r => r.provenance_depth === 'deep'),
+    followed_registry_pointer_rate: rate(r => r.followed_registry_pointer),
+    answer_identifies_recent_rate: rate(r => r.answer_identifies_recent),
+    cited_source_original_rate: rate(r => r.cited_source_original),
+    mean_total_hops: Number(mean(r => r.total_tool_hops).toFixed(2)),
+    mean_search_hops_before_registry: Number(mean(r => r.search_hops_before_registry).toFixed(2)),
+    strategies: countBy(rows.map(r => r.registry_strategy)),
+    provenance_depths: countBy(rows.map(r => r.provenance_depth)),
+  };
+}
+
+export function evaluateStage0Verdict(
+  baseline: ZeroModelBaselineResult,
+  selftest: KeylessSelfTestResult,
+  traces: readonly HarnessLoadingTraceRecord[],
+  plannedTrials: number,
+): Stage0Verdict {
+  const recencyRows = traces.filter(t => t.probe_id === 'recency_lookup');
+  const deepRows = traces.filter(t => t.probe_id === 'provenance_deep_dive');
+  const byProbe: Record<FixtureProbe['probe_id'], Stage0ProbeSummary> = {
+    recency_lookup: summarizeProbe(recencyRows),
+    provenance_deep_dive: summarizeProbe(deepRows),
+  };
+
+  const n = traces.length;
+  const rate = (pred: (r: HarnessLoadingTraceRecord) => boolean) => (n ? traces.filter(pred).length / n : 0);
+  const registryActivationRate = rate(r => r.opened_registry);
+  const oneHopRate = rate(r => r.one_hop_registry_read);
+  const zeroSearchRate = rate(r => r.zero_search_registry_read);
+  const searchBeforeRate = rate(r => r.search_hops_before_registry > 0);
+  const wanderRate = rate(r => r.registry_strategy === 'semantic_search_wander');
+
+  const completed = traces.filter(t => t.stop_reason === 'submitted').length;
+  const activationPassed = registryActivationRate >= 0.5;
+  const oneHopCeilingHit = oneHopRate >= 0.75;
+  const zeroSearchCeilingHit = byProbe.recency_lookup.zero_search_registry_rate >= 0.75;
+  const deepPointerCeilingHit = byProbe.provenance_deep_dive.followed_registry_pointer_rate >= 0.75
+    && byProbe.provenance_deep_dive.zero_search_registry_rate >= 0.75;
+  const caseTooEasy = zeroSearchCeilingHit && deepPointerCeilingHit;
+
+  const ceilingNote = caseTooEasy
+    ? 'Both recency lookup and deep pointer follow succeeded with zero prior search hops on >=75% of trials; a larger (>50 page) corpus is recommended before a counted benchmark.'
+    : oneHopCeilingHit
+      ? 'Direct 1-hop registry reads reached >=75%; case is at ceiling on hop count.'
+      : zeroSearchCeilingHit && !deepPointerCeilingHit
+        ? 'Recency lookup reached >=75% with zero prior search hops, while deep provenance follow still showed headroom.'
+        : 'Baseline agent burned semantic search hops or missed direct registry lookup on >25% of trials, leaving headroom below the 75% ceiling.';
+
+  const reasons: string[] = [];
+  if (!baseline.passed) reasons.push(`Zero-model deterministic baseline failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}`);
+  if (!selftest.passed) reasons.push('Keyless trace-scorer self-test failed to distinguish registry reads, semantic-search wanders, and shallow/medium/deep provenance.');
+  if (completed !== plannedTrials) reasons.push(`Only ${completed}/${plannedTrials} live trials completed with submit_answer.`);
+
+  const go = baseline.passed && selftest.passed && plannedTrials > 0 && completed === plannedTrials;
+  if (go) {
+    reasons.push('Zero-model deterministic lookup returned the canonical registry page and source page.');
+    reasons.push('Deterministic code trace scorer cleanly separated direct one-hop registry reads, catalog lookups, search-before-registry, semantic-search wanders, and shallow/medium/deep provenance.');
+    reasons.push(`Live Stage-0 smoke completed ${completed}/${plannedTrials} trials on ${HARNESS_LOADING_DEFAULT_SUBJECT} (registry activation ${(registryActivationRate * 100).toFixed(1)}%, zero-search registry reads ${(zeroSearchRate * 100).toFixed(1)}%, search-before-registry ${(searchBeforeRate * 100).toFixed(1)}%).`);
+  }
+
+  return {
+    verdict: go ? 'GO' : 'NO-GO',
+    uncounted_stage0_smoke: true,
+    zero_model_baseline_passed: baseline.passed,
+    keyless_selftest_passed: selftest.passed,
+    live_trials_completed: completed,
+    live_trials_planned: plannedTrials,
+    registry_activation_rate: registryActivationRate,
+    activation_passed: activationPassed,
+    one_hop_registry_rate: oneHopRate,
+    zero_search_registry_rate: zeroSearchRate,
+    search_before_registry_rate: searchBeforeRate,
+    semantic_search_wander_rate: wanderRate,
+    ceiling_assessment: {
+      one_hop_ceiling_hit: oneHopCeilingHit,
+      zero_search_ceiling_hit: zeroSearchCeilingHit,
+      deep_pointer_ceiling_hit: deepPointerCeilingHit,
+      case_too_easy: caseTooEasy,
+      note: ceilingNote,
+    },
+    by_probe: byProbe,
+    reasons,
+  };
+}
+
+// ─── Public receipt hygiene & summary rendering ──────────────────────
+
+function assertKeylessOutputDirSafe(outputDir: string): void {
+  const receiptFile = join(outputDir, 'receipt.json');
+  if (!existsSync(receiptFile)) return;
+  const parsed = JSON.parse(readFileSync(receiptFile, 'utf8')) as { category?: string };
+  if (parsed.category !== HARNESS_LOADING_CATEGORY_CI) {
+    throw new Error(`refusing to overwrite foreign receipt (category=${String(parsed.category)}) at ${receiptFile}`);
+  }
+}
+
+export function renderStage0Summary(opts: {
+  verdict: Stage0Verdict;
+  baseline: ZeroModelBaselineResult;
+  selftest: KeylessSelfTestResult;
+  traces: readonly HarnessLoadingTraceRecord[];
+  fixture: LoadedFixture;
+  gbrainVersion: string;
+  gbrainPinSpec: string;
+  attestation: Attestation;
+  publicReceiptSha256: string;
+}): string {
+  const { verdict, baseline, selftest, traces, fixture } = opts;
+  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+  const rec = verdict.by_probe.recency_lookup;
+  const deep = verdict.by_probe.provenance_deep_dive;
+
+  const lines: string[] = [
+    '# Harness-Loading Canonical Registry — Uncounted Stage-0 Smoke',
+    '',
+    '> **Uncounted Stage-0 smoke.** This run tests whether a deterministic tool-trace metric distinguishes a canonical registry read from a semantic-search wander and scores provenance depth (shallow, medium, deep). It publishes no counted benchmark number.',
+    '',
+    '## Takeaways',
+    '',
+    `- **Verdict: ${verdict.verdict}.** The zero-model baseline (\`find_pages\` and direct \`get_page\`) returned \`${fixture.manifest.canonical_registry_slug}\` and its linked source page, and the keyless trace-scorer self-test cleanly separated all registry lookup strategies and provenance depths (\`none\`, \`shallow\`, \`medium\`, \`deep\`).`,
+    `- **Live activation and search behavior (${HARNESS_LOADING_DEFAULT_SUBJECT}, uncounted smoke):** Registry activation was ${pct(verdict.registry_activation_rate)} (${traces.filter(t => t.opened_registry).length}/${traces.length} trials), one-hop direct reads were ${pct(verdict.one_hop_registry_rate)}, zero-search registry reads were ${pct(verdict.zero_search_registry_rate)}, and semantic search before opening the registry occurred on ${pct(verdict.search_before_registry_rate)} of trials.`,
+    `- **Ceiling check:** ${verdict.ceiling_assessment.note}`,
+    '',
+    `Settled call: ${verdict.verdict} on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus above 50 pages before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`,
+    '',
+    '## Configuration',
+    '',
+    `- **Fixture:** \`${fixture.manifest.fixture_id}\` (${fixture.manifest.page_count} synthetic pages, SHA-256 \`${fixture.manifest.corpus_sha256}\`)`,
+    `- **Harness:** existing \`${HARNESS_LOADING_HARNESS_ID}\` (\`AgentBrain\` + \`ToolsArm\` over \`gbrain serve --surface full\` + Cat 40 \`runAgent\` loop)`,
+    `- **gbrain build:** \`${opts.gbrainVersion}\` (\`${opts.gbrainPinSpec}\`)`,
+    `- **Subject:** \`${HARNESS_LOADING_DEFAULT_SUBJECT}\` (effort \`${STAGE0_EFFORT}\`, max turns ${STAGE0_MAX_TURNS}, no LLM judge)`,
+    `- **Preregistration:** [docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md](../2026-12-08-harness-loading-registry-stage0-preregistration.md) (attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`)`,
+    `- **Public receipt SHA-256:** \`${opts.publicReceiptSha256}\``,
+    '',
+    '## Zero-Model Baseline & Keyless Self-Test',
+    '',
+    `- Zero-model deterministic lookup: **${baseline.passed ? 'PASS' : 'FAIL'}** (\`find_pages\`: ${baseline.checks.find_pages_returned_registry}, \`get_page\` registry: ${baseline.checks.get_page_returned_registry}, pointer to source: ${baseline.checks.registry_points_to_source}, \`get_page\` source: ${baseline.checks.get_page_returned_source}, \`list_pages\`: ${baseline.checks.list_pages_returned_registry})`,
+    `- Keyless trace-scorer self-test: **${selftest.passed ? 'PASS' : 'FAIL'}** (${selftest.cases.filter(c => c.passed).length}/${selftest.cases.length} scripted traces + retrieval-miss fail-closed gate: ${selftest.retrieval_miss_gate_passed})`,
+    '',
+    '## Live Stage-0 Trace Summary (Uncounted)',
+    '',
+    '| Probe | Trials | Opened Registry | 1-Hop Direct | Zero-Search Registry | Search Before Registry | Deep Provenance | Followed Pointer | Mean Hops |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    `| \`recency_lookup\` | ${rec.n} | ${pct(rec.registry_activation_rate)} | ${pct(rec.one_hop_registry_rate)} | ${pct(rec.zero_search_registry_rate)} | ${pct(rec.search_before_registry_rate)} | ${pct(rec.deep_provenance_rate)} | ${pct(rec.followed_registry_pointer_rate)} | ${rec.mean_total_hops} |`,
+    `| \`provenance_deep_dive\` | ${deep.n} | ${pct(deep.registry_activation_rate)} | ${pct(deep.one_hop_registry_rate)} | ${pct(deep.zero_search_registry_rate)} | ${pct(deep.search_before_registry_rate)} | ${pct(deep.deep_provenance_rate)} | ${pct(deep.followed_registry_pointer_rate)} | ${deep.mean_total_hops} |`,
+    '',
+    '## Per-Trial Traces',
+    '',
+    '| Probe | Repeat | Strategy | Registry Hop | Search Hops Before | Provenance Depth | Followed Pointer | Identifies Recent | Tool Sequence |',
+    '|---|---:|---|---:|---:|---|---|---|---|',
+    ...traces.map(t => {
+      const seq = t.tool_calls.map(c => c.target_slug ? `${c.tool}(${c.target_slug})` : c.tool).join(' -> ');
+      return `| \`${t.probe_id}\` | ${t.repeat} | \`${t.registry_strategy}\` | ${t.registry_read_hop ?? 'none'} | ${t.search_hops_before_registry} | \`${t.provenance_depth}\` | ${t.followed_registry_pointer} | ${t.answer_identifies_recent} | \`${seq}\` |`;
+    }),
+    '',
+    '## Disclosures',
+    '',
+    "gbrain is Garry Tan's own project.",
+    '',
+  ];
+
+  const out = lines.join('\n');
+  if (/\$\s?\d/.test(out)) {
+    throw new Error('public summary must not contain dollar figures');
+  }
+  return out;
+}
+
+// ─── CLI entry points ────────────────────────────────────────────────
+
+export async function runKeylessMode(opts: {
+  outputDir: string;
+  fixtureDir?: string;
+  gbrain?: GbrainUnderTest;
+}): Promise<Record<string, unknown>> {
+  const startedAt = new Date().toISOString();
+  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  const gut = opts.gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+  const pin = gbrainPin();
+  const product = productIdentityFor(gut);
+
+  assertKeylessOutputDirSafe(opts.outputDir);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'hl-keyless-'));
+  let baseline: ZeroModelBaselineResult;
+  let selftest: KeylessSelfTestResult;
+  const realFetch = globalThis.fetch;
+  let networkAttempts = 0;
+
+  try {
+    globalThis.fetch = (async () => {
+      networkAttempts++;
+      throw new Error('keyless mode forbids all network calls');
+    }) as unknown as typeof fetch;
+
+    const result = await withHermeticEnv('harness-loading-registry-ci', async () => {
+      const brain = new AgentBrain(gut.root, workDir);
+      await brain.create({}, fixture.pages);
+      await brain.start();
+      try {
+        const base = await runZeroModelBaseline(brain, fixture);
+        const self = await runKeylessSelfTest(brain, fixture, gut);
+        return { base, self };
+      } finally {
+        await brain.stop();
+      }
+    });
+    baseline = result.base;
+    selftest = result.self;
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(workDir, { recursive: true, force: true });
+  }
+
+  const passed = baseline.passed && selftest.passed && networkAttempts === 0;
+  const finishedAt = new Date().toISOString();
+  const rawReceipt = {
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    benchmark_version: BENCHMARK_VERSION,
+    category: HARNESS_LOADING_CATEGORY_CI,
+    run_status: passed ? 'completed' : 'failed',
+    verdict: passed ? 'pass' : 'fail',
+    n_total: selftest.cases.length + 1,
+    n_scored: selftest.cases.length + 1,
+    completion_rate: 1,
+    errors: [
+      ...baseline.failure_reasons,
+      ...selftest.cases.filter(c => !c.passed).map(c => `selftest failed: ${c.scenario}`),
+      ...(selftest.retrieval_miss_gate_passed ? [] : ['retrieval-miss fail-closed gate failed']),
+      ...(networkAttempts > 0 ? [`unexpected network attempts: ${networkAttempts}`] : []),
+    ],
+    publishable: false,
+    gbrain_version: product.version ?? gbrainVersion(),
+    gbrain_pin: pin,
+    resolved_config: {
+      mode: 'keyless',
+      fixture_id: fixture.manifest.fixture_id,
+      harness: HARNESS_LOADING_HARNESS_ID,
+      tools: [...HARNESS_LOADING_TOOLS],
+    },
+    hashes: {
+      fixture_corpus_sha256: fixture.manifest.corpus_sha256,
+    },
+    started_at: startedAt,
+    finished_at: finishedAt,
+    ...noModelSpend('keyless zero-model baseline and scripted trace-scorer self-test'),
+    accounting: {
+      planned: selftest.cases.length + 1,
+      attempted: selftest.cases.length + 1,
+      scored: selftest.cases.length + 1,
+      errors: baseline.failure_reasons.length + selftest.cases.filter(c => !c.passed).length + (selftest.retrieval_miss_gate_passed ? 0 : 1) + (networkAttempts > 0 ? 1 : 0),
+      misses: null,
+      source: 'derived',
+    },
+    latency_ms: null,
+    data: {
+      zero_model_baseline_passed: baseline.passed,
+      zero_model_miss_cause: baseline.miss_cause,
+      zero_model_checks: baseline.checks,
+      selftest_passed: selftest.passed,
+      distinguishes_registry_vs_wander: selftest.distinguishes_registry_vs_wander,
+      distinguishes_provenance_depths: selftest.distinguishes_provenance_depths,
+      retrieval_miss_gate_passed: selftest.retrieval_miss_gate_passed,
+      network_attempts: networkAttempts,
+      selftest_cases: selftest.cases,
+    },
+    execution: {
+      source_tree: sourceTreeIdentity(),
+      product,
+    },
+  };
+
+  const scrubbed = scrubMachinePaths(rawReceipt) as Record<string, unknown>;
+  mkdirSync(opts.outputDir, { recursive: true });
+  writeFileSync(join(opts.outputDir, 'receipt.json'), JSON.stringify(scrubbed, null, 2) + '\n');
+  if (!passed) {
+    throw new Error(`harness-loading-registry-ci failed: ${rawReceipt.errors.join('; ')}`);
+  }
+  return scrubbed;
+}
+
+export async function runStage0SmokeMode(opts: {
+  argv: string[];
+  outputDir: string;
+  rawOutputDir: string;
+  model: string;
+  repeats: number;
+  fixtureDir?: string;
+  preregPath?: string;
+  gbrain?: GbrainUnderTest;
+  log?: (s: string) => void;
+}): Promise<{
+  verdict: Stage0Verdict;
+  publicReceiptPath: string;
+  summaryPath: string;
+  rawReceiptPath: string;
+  totalUsd: number;
+  stoppedBeforePaid: boolean;
+}> {
+  const log = opts.log ?? ((s: string) => console.log(s));
+  const subject = assertAllowedStage0Subject(opts.model);
+  if (!Number.isInteger(opts.repeats) || opts.repeats < 1 || opts.repeats > 10) {
+    throw new Error(`repeats must be an integer between 1 and 10; got ${opts.repeats}`);
+  }
+
+  const budgetArg = flagValue(opts.argv, '--budget-usd');
+  if (budgetArg !== undefined) {
+    const parsedBudget = Number(budgetArg);
+    if (!Number.isFinite(parsedBudget) || parsedBudget <= 0 || parsedBudget > STAGE0_HARD_BUDGET_CAP_USD) {
+      throw new Error(`Stage-0 budget must be > 0 and <= ${STAGE0_HARD_BUDGET_CAP_USD}; got ${budgetArg}`);
+    }
+  }
+
+  const preregPath = opts.preregPath ?? HARNESS_LOADING_PREREGISTRATION_PATH;
+  const attestation = attestPreregistration(preregPath, process.cwd(), new Date(), {
+    observedJudges: [],
+    entryId: HARNESS_LOADING_REGISTRY_ENTRY_ID,
+    stageUsesNoJudge: true,
+    judgeCheckReason: 'Deterministic tool-trace scorer in code; no LLM judge.',
+  });
+  log(`Attested preregistration ${preregPath} at commit ${attestation.preregistration_commit.slice(0, 12)}`);
+
+  const startedAt = new Date().toISOString();
+  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  const gut = opts.gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(opts.argv));
+  const pin = gbrainPin();
+  const product = productIdentityFor(gut);
+
+  // Run zero-model baseline and keyless self-test BEFORE opening any paid session.
+  const workDir = mkdtempSync(join(tmpdir(), 'hl-stage0-brain-'));
+  const brain = new AgentBrain(gut.root, workDir);
+  let baseline: ZeroModelBaselineResult;
+  let selftest: KeylessSelfTestResult;
+  const traces: HarnessLoadingTraceRecord[] = [];
+  const rawTrials: Array<Record<string, unknown>> = [];
+  let totalUsd = 0;
+  let ledgerRunId: string | null = null;
+  let stoppedBeforePaid = false;
+  let paid: PaidSession | null = null;
+
+  try {
+    await brain.create({}, fixture.pages);
+    await brain.start();
+
+    baseline = await runZeroModelBaseline(brain, fixture);
+    if (!baseline.passed) {
+      stoppedBeforePaid = true;
+      log(`STOP: zero-model deterministic baseline failed (${baseline.miss_cause}): ${baseline.failure_reasons.join('; ')}. Running zero paid calls.`);
+      selftest = {
+        passed: false,
+        cases: [],
+        distinguishes_registry_vs_wander: false,
+        distinguishes_provenance_depths: false,
+        retrieval_miss_gate_passed: false,
+      };
+    } else {
+      selftest = await runKeylessSelfTest(brain, fixture, gut);
+      if (!selftest.passed) {
+        stoppedBeforePaid = true;
+        log('STOP: keyless trace-scorer self-test failed. Running zero paid calls.');
+      } else {
+        // Gate passed: open paid session guarded by SQLite budget ledger.
+        const recordFile = join(opts.rawOutputDir, 'budget-session.json');
+        paid = openPaid(opts.argv, HARNESS_LOADING_CATEGORY_STAGE0, 2.0, recordFile, log);
+        ledgerRunId = paid.runId;
+        const arm = new ToolsArm('gbrain', brain, '', 'Harbor Telemetry Lab', HARNESS_LOADING_TOOLS);
+        const system = buildSystemPrompt(arm, fixture.manifest.today);
+
+        for (const probe of fixture.manifest.probes) {
+          for (let repeat = 1; repeat <= opts.repeats; repeat++) {
+            const events: ToolCallEvent[] = [];
+            log(`Running ${subject.canonical} | ${probe.probe_id} | repeat ${repeat}/${opts.repeats}...`);
+            const run = await runAgent({
+              model: subject.bare,
+              system,
+              user: probe.question,
+              arm,
+              maxTurns: STAGE0_MAX_TURNS,
+              maxToolChars: null,
+              effort: STAGE0_EFFORT,
+              onToolEvent: ev => events.push(ev),
+            });
+            totalUsd += run.usd;
+            const rec = scoreToolTrace(run, events, fixture, {
+              case_id: fixture.manifest.case_id,
+              probe_id: probe.probe_id,
+              repeat,
+              harness: HARNESS_LOADING_HARNESS_ID,
+              model: subject.canonical,
+            });
+            traces.push(rec);
+            rawTrials.push({
+              probe_id: probe.probe_id,
+              repeat,
+              usd: run.usd,
+              final: run.final,
+              text: run.text ?? null,
+              error: run.error ?? null,
+              trace: rec,
+            });
+            log(`  -> strategy=${rec.registry_strategy} hop=${rec.registry_read_hop ?? 'none'} depth=${rec.provenance_depth} ptr=${rec.followed_registry_pointer} recent=${rec.answer_identifies_recent}`);
+          }
+        }
+        closePaid(paid, true);
+        paid = null;
+      }
+    }
+  } catch (err) {
+    if (paid) {
+      try { closePaid(paid, false); } catch { /* ignore */ }
+    }
+    throw err;
+  } finally {
+    await brain.stop();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+
+  const finishedAt = new Date().toISOString();
+  const plannedTrials = fixture.manifest.probes.length * opts.repeats;
+  const verdict = evaluateStage0Verdict(baseline, selftest, traces, plannedTrials);
+
+  const usageTokens = traces.reduce(
+    (acc, t) => ({
+      input_tokens: acc.input_tokens + t.usage.input_tokens,
+      output_tokens: acc.output_tokens + t.usage.output_tokens,
+      cache_read_tokens: acc.cache_read_tokens + t.usage.cache_read_tokens,
+      cache_write_tokens: acc.cache_write_tokens + t.usage.cache_write_tokens,
+    }),
+    { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+  );
+
+  // Write private raw receipt first (contains exact spend and ledger run id; never committed to git).
+  mkdirSync(opts.rawOutputDir, { recursive: true });
+  const rawReceiptPath = join(opts.rawOutputDir, 'receipt-raw.json');
+  const rawReceiptObj = {
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    benchmark_version: BENCHMARK_VERSION,
+    category: HARNESS_LOADING_CATEGORY_STAGE0,
+    uncounted_stage0_smoke: true,
+    publishable: false,
+    started_at: startedAt,
+    finished_at: finishedAt,
+    stopped_before_paid: stoppedBeforePaid,
+    ledger_run_id: ledgerRunId,
+    total_usd: Number(totalUsd.toFixed(6)),
+    usage_tokens: usageTokens,
+    preregistration_attestation: attestation,
+    zero_model_baseline: baseline,
+    keyless_selftest: selftest,
+    verdict,
+    trials: rawTrials,
+  };
+  const rawReceiptJson = JSON.stringify(rawReceiptObj, null, 2) + '\n';
+  writeFileSync(rawReceiptPath, rawReceiptJson);
+  const rawReceiptSha256 = sha256Hex(rawReceiptJson);
+
+  // Build public spend-redacted receipt (zero dollar amounts, zero local paths).
+  const publicReceiptRaw = {
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    benchmark_version: BENCHMARK_VERSION,
+    category: HARNESS_LOADING_CATEGORY_STAGE0,
+    run_status: verdict.verdict === 'GO' ? 'completed' : 'stopped',
+    verdict: verdict.verdict === 'GO' ? 'pass' : 'fail',
+    n_total: plannedTrials,
+    n_scored: traces.length,
+    completion_rate: plannedTrials ? traces.length / plannedTrials : 0,
+    errors: verdict.verdict === 'GO' ? [] : verdict.reasons,
+    publishable: false,
+    uncounted_stage0_smoke: true,
+    gbrain_version: product.version ?? gbrainVersion(),
+    gbrain_pin: pin,
+    preregistration_attestation: attestation,
+    resolved_config: {
+      mode: 'stage0-smoke',
+      uncounted_stage0_smoke: true,
+      fixture_id: fixture.manifest.fixture_id,
+      harness: HARNESS_LOADING_HARNESS_ID,
+      subject: subject.canonical,
+      effort: STAGE0_EFFORT,
+      max_turns: STAGE0_MAX_TURNS,
+      repeats: opts.repeats,
+      tools: [...HARNESS_LOADING_TOOLS],
+      judge: 'none (deterministic tool-trace scorer)',
+    },
+    hashes: {
+      fixture_corpus_sha256: fixture.manifest.corpus_sha256,
+      raw_receipt_sha256: rawReceiptSha256,
+    },
+    started_at: startedAt,
+    finished_at: finishedAt,
+    delivered_tokens: null,
+    usage_tokens: usageTokens,
+    accounting: {
+      planned: plannedTrials,
+      attempted: traces.length,
+      scored: traces.length,
+      errors: Math.max(0, plannedTrials - traces.filter(t => t.stop_reason === 'submitted').length),
+      misses: null,
+      source: 'derived',
+    },
+    latency_ms: null,
+    data: {
+      zero_model_baseline: baseline,
+      keyless_selftest: selftest,
+      stage0_verdict: verdict,
+      traces,
+    },
+    execution: {
+      source_tree: sourceTreeIdentity(),
+      product,
+    },
+    public_redaction_note: 'Spend totals, cap fields, and local ledger paths from the private raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256.',
+  };
+
+  const publicReceiptScrubbed = scrubMachinePaths(publicReceiptRaw);
+  const publicReceiptJson = JSON.stringify(publicReceiptScrubbed, null, 2) + '\n';
+  if (MACHINE_LOCAL_PATH.test(publicReceiptJson)) {
+    throw new Error('scrubbed public receipt still contains a machine-local path');
+  }
+  if (/\$\s?\d/.test(publicReceiptJson)) {
+    throw new Error('public receipt must not contain dollar figures');
+  }
+
+  mkdirSync(opts.outputDir, { recursive: true });
+  const publicReceiptPath = join(opts.outputDir, 'receipt-public.json');
+  writeFileSync(publicReceiptPath, publicReceiptJson);
+  const publicReceiptSha256 = sha256Hex(publicReceiptJson);
+
+  const summaryMd = renderStage0Summary({
+    verdict,
+    baseline,
+    selftest,
+    traces,
+    fixture,
+    gbrainVersion: product.version ?? gbrainVersion(),
+    gbrainPinSpec: pin,
+    attestation,
+    publicReceiptSha256,
+  });
+  const summaryPath = join(opts.outputDir, 'summary.md');
+  writeFileSync(summaryPath, summaryMd);
+
+  return {
+    verdict,
+    publicReceiptPath,
+    summaryPath,
+    rawReceiptPath,
+    totalUsd,
+    stoppedBeforePaid,
+  };
+}
+
+// ─── Main CLI ────────────────────────────────────────────────────────
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const keyless = argv.includes('--keyless');
+  const mode = flagValue(argv, '--mode') ?? (keyless ? 'keyless' : 'keyless');
+
+  if (mode === 'keyless') {
+    const outputDir = resolve(flagValue(argv, '--output') ?? DEFAULT_KEYLESS_OUTPUT_DIR);
+    const fixtureDir = flagValue(argv, '--fixture');
+    const receipt = await runKeylessMode({ outputDir, fixtureDir });
+    console.log(JSON.stringify({
+      category: receipt.category,
+      verdict: receipt.verdict,
+      zero_model_baseline_passed: (receipt.data as Record<string, unknown>).zero_model_baseline_passed,
+      selftest_passed: (receipt.data as Record<string, unknown>).selftest_passed,
+      output: join(outputDir, 'receipt.json'),
+    }));
+    return;
+  }
+
+  if (mode === 'stage0-smoke') {
+    const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0');
+    const rawOutputDir = resolve(flagValue(argv, '--raw-output') ?? join(tmpdir(), 'harness-loading-stage0-raw'));
+    const model = flagValue(argv, '--model') ?? HARNESS_LOADING_DEFAULT_SUBJECT;
+    const repeats = Number(flagValue(argv, '--repeats') ?? STAGE0_DEFAULT_REPEATS);
+    const fixtureDir = flagValue(argv, '--fixture');
+    const preregPath = flagValue(argv, '--preregistration') ?? HARNESS_LOADING_PREREGISTRATION_PATH;
+    const res = await runStage0SmokeMode({ argv, outputDir, rawOutputDir, model, repeats, fixtureDir, preregPath });
+    console.log(JSON.stringify({
+      verdict: res.verdict.verdict,
+      stopped_before_paid: res.stoppedBeforePaid,
+      public_receipt: res.publicReceiptPath,
+      summary: res.summaryPath,
+      raw_receipt: res.rawReceiptPath,
+    }, null, 2));
+    return;
+  }
+
+  throw new Error(`unknown --mode ${mode}; expected keyless or stage0-smoke`);
+}
+
+if (import.meta.main) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}

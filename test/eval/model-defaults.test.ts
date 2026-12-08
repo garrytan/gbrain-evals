@@ -28,6 +28,7 @@ import { DEFAULT_DEV_MODEL as TEMPORAL_CONTRADICTIONS_DEV } from '../../eval/run
 import { SESSION_START_DEFAULT_JUDGES, SESSION_START_DEFAULT_SUBJECTS } from '../../eval/runner/session-start-memory.ts';
 import { FIXED_CARD_DEFAULT_MODELS } from '../../eval/runner/fixed-card-synthesize.ts';
 import { MAX_RRF_AB_DEFAULT_EXPANSION_MODEL } from '../../eval/runner/max-rrf-ab.ts';
+import { HARNESS_LOADING_DEFAULT_SUBJECT } from '../../eval/runner/harness-loading-registry.ts';
 import { B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
 import { DEFAULT_THINK_MODEL as PRECISIONMEMBENCH_THINK } from '../../eval/precisionmembench/gbrainThinkAdapter.ts';
 import { DEFAULT_JUDGE as QA_JUDGE, DEFAULT_READER as QA_READER } from '../../eval/runner/memory-qa/qa.ts';
@@ -137,6 +138,7 @@ const DEFAULTS: Record<string, Registered> = {
   'session-start-memory Stage-0 subjects and cross-family judges': { test: [...SESSION_START_DEFAULT_SUBJECTS], judge: [...SESSION_START_DEFAULT_JUDGES] },
   'fixed-card-synthesize frontier models under test': { test: [...FIXED_CARD_DEFAULT_MODELS] },
   'max-rrf-ab frozen query expansion generator': { test: [MAX_RRF_AB_DEFAULT_EXPANSION_MODEL] },
+  'harness-loading-registry Stage-0 subject': { test: [HARNESS_LOADING_DEFAULT_SUBJECT] },
 };
 const models = (r: Registered): string[] => [...(r.test ?? []), ...(r.judge ?? [])];
 
