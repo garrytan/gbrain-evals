@@ -9,6 +9,8 @@ Settled call: gbrain flips `context.hot_memory.ranking` to `recency_head` by def
 
 This is the counted run the [preregistration](2026-12-07-session-start-memory-confirmation-preregistration.md) set up,
 on the 20 scenarios of the [Stage-0 smoke](2026-12-06-session-start-memory-stage0/summary.md). Tracking issue: GST-5534.
+It is a confirmation on the development set: no scenario is new, and the smoke changed two rubric details on these same
+scenarios before this run was registered.
 
 ## The question
 
@@ -67,7 +69,9 @@ Each judge was checked blind on 238 of its counted answers (80 from arm 0, 80 fr
 against a model panel with one vote per provider family and none from the judge's own family. `gpt-6.2-astra` (grading
 Opus rows) was checked by `claude-opus-5-5`, `gemini-4-neon` with `gemini-4-carbon` (sharing Google's one vote) and
 `x-ai/grok-4.7`. `claude-opus-5-5` (grading Neon rows) was checked by `gpt-6.2-astra`, `x-ai/grok-4.7` and
-`meta/muse-spark-1.3`, with no Google voter on Neon rows.
+`meta/muse-spark-1.3`, with no Google voter on Neon rows. As the preregistration set it, the Astra panel's Anthropic
+vote comes from `claude-opus-5-5`, the same family as the Opus answers it labels; only Google is kept off its own
+subject's rows.
 
 | Judge | Items | Dropped | Kappa | Arm 0 kappa | Arm 2 kappa |
 |---|---:|---:|---:|---:|---:|
@@ -100,7 +104,8 @@ exploratory Neon contrasts and counted in the report) and the judge check.
 ## Files
 
 - [final/summary.md](2026-12-07-session-start-memory-confirmation/final/summary.md): the final run's summary
-  (`PENDING_JUDGE_CHECK` until the judge check ran).
+  (`PENDING_JUDGE_CHECK` until the judge check ran). Its gate list shows `judge_check: PASS` although the check had not
+  run yet (`status: not_run`); the runner fails that gate only on a failed check, and the call stays pending there.
 - [final/records/report.json](2026-12-07-session-start-memory-confirmation/final/records/report.json): every answer, grade and pairwise
   verdict; [final/confirmation-verdict.json](2026-12-07-session-start-memory-confirmation/final/confirmation-verdict.json)
   and [final/interim-look.json](2026-12-07-session-start-memory-confirmation/final/interim-look.json).
@@ -109,8 +114,12 @@ exploratory Neon contrasts and counted in the report) and the judge check.
   the call with the judge check folded in; [judge-check/records/report.json](2026-12-07-session-start-memory-confirmation/judge-check/records/report.json)
   holds every panel label.
 - `receipt-public.json` in each folder: hashes, attestation and token counts.
-- The raw reports sit under `records/` so reviews read the verdicts rather than every answer; each verdict's
-  `derived_from: report.json` names that file, and its sha256 is in the verdict and the receipt.
+- The raw reports sit under `records/` so reviews read the verdicts rather than every answer. The final verdict and
+  receipt carry the sha256 of `final/records/report.json` (`79c113b3…`). The judge-check verdict and receipt carry that
+  same final-report hash, the report the panel checked; the panel labels in `judge-check/records/report.json` have
+  sha256 `42b4f983ecde39376af308dcee1753e647809fb5abceb21cd55b75a807ccaae4`, which no receipt records.
+- `final/interim-look.json` hashes the report as it stood after repeats 1 and 2. That report is not committed: the final
+  report holds the same repeats plus 3 and 4.
 
 A keyless test recomputes both verdicts and both summaries from the committed reports and checks the receipt hashes.
 
