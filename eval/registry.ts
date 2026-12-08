@@ -1723,6 +1723,41 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Runs the uncounted Stage-0b smoke for canonical registry harness loading on anthropic:claude-opus-5-5 using the existing gbrain MCP agent driver (AgentBrain + ToolsArm + Cat 40 runAgent) with zero LLM judges. Attests the committed and pushed Stage-0b preregistration and verifies fixture_protocol_sha256 and gbrain_pin against the attested manifest before opening the ledger, halts with zero spend if any keyless reachability, anti-shortcut, or self-test gate fails, scores saved tool payloads with harness-loading-trace/v2, and writes a spend-redacted public receipt beside the private raw receipt.',
   },
   {
+    id: 'inventory-proactive-ci', legacy_alias: 'inventory-proactive-ci', name: 'Inventory-completeness and tail-ephemeral proactive-loading keyless CI and planted-bug selftest',
+    family: 'retrieval', tier: 'H', script: 'eval/runner/inventory-proactive.ts',
+    run: { kind: 'dispatched', args: ['--mode', 'ci'], outputFlag: '--output', timeoutMs: 240_000 },
+    cost_estimate: FREE, receipt_path: 'eval/reports/inventory-proactive-ci/receipt.json (or --output)',
+    headline: { metric: 'zero-LLM reachability, physical top-k search completeness ceiling (<100%), real assemble() proactive precision/recall, Arm 1 zero [tools, system] prefix mutations vs Arm 2 legacy mutations, and 4/4 planted-bug aborts', denominator: '142 synthetic Harbor Operations pages + 18 unmodified default search/query calls + 3-arm scripted 3-turn sessions + 4 planted-bug selftest checks' },
+    gate: 'gate', evidence_maturity: 'regression-only',
+    promotion: {
+      preregistered: '2026-12-08',
+      basis: 'Keyless CI gate for the inventory-completeness and tail-ephemeral proactive-loading harness: proves 142-page Harbor Operations corpus reachability, physical top-k search ceiling strictly under cap on every turn, real gbrain assemble() proactive pointer precision/recall of 1.0, zero [tools, system] SHA-256 mutations on Arm 1 with Anthropic cache_control ahead of ephemeral turn context, observed systemPromptAddition mutations on Arm 2, and fail-closed planted-bug selftest.',
+      safety_contracts: [
+        { id: 'reachability-passed', path: 'data.reachability_passed', op: '==', value: true, description: 'all 11 read-only MCP tools advertised, list_pages(type=registry) returns 12, default list_pages omits all 3 targets, and 1-hop get_page recovers 100% gold' },
+        { id: 'search-ceiling-passed', path: 'data.search_ceiling_passed', op: '==', value: true, description: 'short and full-prompt unmodified default search and query calls stay strictly below 100% and within per-turn recall caps' },
+        { id: 'proactive-precision-exact', path: 'data.proactive_precision', op: '==', value: 1, description: 'real gbrain assemble() emits only the active turn canonical registry pointer across all 3 turns' },
+        { id: 'proactive-recall-exact', path: 'data.proactive_recall', op: '==', value: 1, description: 'real gbrain assemble() emits the expected canonical registry pointer on every turn' },
+        zero('arm1-zero-prefix-mutations', 'data.arm1_prefix_sha256_mutated_steps', 'Arm 1 tail_ephemeral keeps [tools, system] SHA-256 byte-identical across 100% of warm steps'),
+        { id: 'arm1-cache-control-before-tail', path: 'data.arm1_cache_control_before_tail', op: '==', value: true, description: 'Anthropic rolling cache_control breakpoint sits strictly ahead of ephemeral <gbrain_turn_context>' },
+        { id: 'arm2-post-get-page-suppression-mutated', path: 'data.arm2_post_get_page_suppression_mutated', op: '==', value: true, description: 'Arm 2 legacy control mutates systemPromptAddition on turn shifts and post-get_page suppression' },
+        { id: 'selftest-passed', path: 'data.selftest_passed', op: '==', value: true, description: 'all 4 planted faults (missing registry, tiny registry, Arm 1 system mutation, scorer ID diff) fail closed' },
+        zero('zero-network-attempts', 'data.network_attempts', 'keyless CI makes zero network or provider calls'),
+      ],
+      quality_thresholds: [],
+      exploratory: ['live uncounted Stage-0 smoke activation, baseline ceiling, and provider KV-cache savings run under inventory-proactive-stage0'],
+    },
+    contract: 'Generates the seeded 142-page synthetic Harbor Operations corpus in code and drives pinned gbrain serve --surface full plus createGBrainContextEngine, TurnTailCoordinator, and injectDynamicTailIntoModelRequest in deterministic keyless mode with fetch blocked. Verifies tool and registry reachability, physical top-k search completeness ceiling, 1.0 proactive resolution precision/recall, Arm 1 zero [tools, system] prefix mutations vs Arm 2 legacy mutations, and all four fail-closed planted-bug selftest aborts.',
+  },
+  {
+    id: 'inventory-proactive-stage0', legacy_alias: 'inventory-proactive-stage0', name: 'Inventory-completeness and tail-ephemeral proactive-loading uncounted Stage-0 smoke',
+    family: 'retrieval', tier: 'P', script: 'eval/runner/inventory-proactive.ts',
+    run: { kind: 'listed', reason: 'paid uncounted single-worker Stage-0 smoke comparing Arm 0 cold_start, Arm 1 tail_ephemeral proactive_tail, and Arm 2 legacy proactive_prefix_mutating over 3-turn sessions after keyless selftest and one-call live key preflight under budget-ledger.ts', command: 'bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>' },
+    cost_estimate: UNMEASURED, receipt_path: 'the fresh empty --output path (receipt.json)',
+    headline: { metric: 'exact-set inventory completeness, P/R/F1, session all-3 pass, hop-1 registry opens, [tools, system] prefix mutation count, real provider cache_read share, non-cached input ratio, and unit cost per exact-complete turn', denominator: '3 arms (cold_start, proactive_tail, proactive_prefix_mutating) x 3 repeats x 3-turn Harbor Operations session (27 scored turns) on claude-opus-5-5' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    contract: 'Runs a bounded uncounted single-worker Stage-0 smoke into a fresh empty output directory using AgentBrain + ToolsArm over gbrain serve --surface full and pinned gbrain tail_ephemeral vs legacy context-engine modules. Aborts before spending if the output directory is non-empty, if keyless baseline/selftest fails, if fleet-preflight key check fails, or if Arm 1 mutates [tools, system] prefix SHA-256.',
+  },
+  {
     id: 'qrels-regression', legacy_alias: 'qrels', name: 'qrels / baseline regression fixture',
     family: 'retrieval', tier: 'H', script: 'scripts/generate-v0.41-launch.ts',
     run: { kind: 'listed', reason: 'checked in CI; the corpus is synthesized from the queries, so it is a regression smoke only', command: 'bun scripts/generate-v0.41-launch.ts --check' },
@@ -1939,4 +1974,4 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
 };
 
 /** Subdirectories of eval/runner/ holding helper modules only. */
-export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line'];
+export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'inventory-proactive', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line'];

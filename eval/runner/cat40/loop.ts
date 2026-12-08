@@ -122,6 +122,47 @@ export interface AgentRun {
   timed_out?: true;
   /** Anthropic and OpenAI runs: each distinct model id the provider said served a turn (the response's `model`), in order. */
   served_models?: string[];
+  /** Per-step wire-prefix SHA-256 and normalized usage records when `conversation`, `beforeModelRequest`, or `onStep` is set. */
+  steps?: LoopStepRecord[];
+  /** Updated multi-turn conversation state when `cfg.conversation` is supplied. */
+  conversation?: LoopConversationState;
+}
+
+export interface LoopTranscriptMessage {
+  role: 'user' | 'assistant' | 'tool';
+  content: string;
+  [key: string]: unknown;
+}
+
+export interface LoopConversationState {
+  anthropic?: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }>;
+  openai?: unknown[];
+  compat?: CompatMessage[];
+  transcript?: LoopTranscriptMessage[];
+}
+
+export interface ModelRequestHookContext {
+  provider: 'anthropic' | 'openai' | 'particle' | 'gemini';
+  model: string;
+  step: number;
+  payload: Record<string, unknown>;
+  transcript: LoopTranscriptMessage[];
+}
+
+export interface ModelRequestHookResult {
+  payload?: Record<string, unknown>;
+  meta?: Record<string, unknown>;
+}
+
+export interface LoopStepRecord {
+  step: number;
+  provider: 'anthropic' | 'openai' | 'particle' | 'gemini';
+  prefix_sha256: string;
+  tools_sha256: string;
+  system_sha256: string;
+  usage: { uncached_input: number; cache_read: number; cache_write: number; output: number; total_input: number } | null;
+  usd: number;
+  meta?: Record<string, unknown>;
 }
 
 export const SUBMIT_TOOL: ToolSpec = {
@@ -188,6 +229,14 @@ export interface LoopConfig {
   compactContext?: boolean;
   /** Override the model's context window limit (tokens) for compat pre-send trimming; defaults to the model row's context_tokens. */
   compatContextTokens?: number;
+  /** Opt-in multi-turn session continuity: prior conversation state carried from an earlier runAgent call. */
+  conversation?: LoopConversationState;
+  /** Opt-in per-step wire-payload hook invoked right before each model request (including scripted runs). */
+  beforeModelRequest?: (ctx: ModelRequestHookContext) => Promise<ModelRequestHookResult | void> | ModelRequestHookResult | void;
+  /** Opt-in per-step observer receiving wire [tools, system] SHA-256 hashes and normalized provider usage. */
+  onStep?: (step: LoopStepRecord) => void;
+  /** Opt-in observer called with partial run state right before fail-closed errors (such as BudgetExceededError) rethrow. */
+  onAbort?: (partialRun: AgentRun, error: unknown) => void;
 }
 
 export interface ToolCallEvent extends ToolEvent {
@@ -530,22 +579,66 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
   try {
     if (cfg.scripted) {
       const history: Array<{ name: string; args: Record<string, unknown>; result: string }> = [];
+      const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
+      const prov = trackSteps ? provider(cfg.model) : 'anthropic';
+      const transcript: LoopTranscriptMessage[] = cfg.conversation?.transcript ? [...cfg.conversation.transcript] : [];
+      const anthMsgs: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> =
+        cfg.conversation?.anthropic ? structuredClone(cfg.conversation.anthropic) : [];
+      if (trackSteps) {
+        transcript.push({ role: 'user', content: cfg.user });
+        anthMsgs.push({ role: 'user', content: [{ type: 'text', text: cfg.user }] });
+      }
+      if (cfg.conversation !== undefined) run.conversation = { anthropic: anthMsgs, transcript };
+      const runScriptedStep = async (wrapUp: boolean) => {
+        if (trackSteps) {
+          for (const m of anthMsgs) for (const c of m.content) delete c.cache_control;
+          const last = anthMsgs[anthMsgs.length - 1]!.content;
+          last[last.length - 1]!.cache_control = { type: 'ephemeral' };
+          const tools = specs().map(s => ({ name: s.name, description: s.description, input_schema: s.input_schema })) as Array<Record<string, unknown>>;
+          if (tools.length) tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
+          const rawPayload: Record<string, unknown> = prov === 'anthropic'
+            ? {
+                model: cfg.model,
+                max_tokens: cfg.maxOutputTokens ?? 8192,
+                system: [{ type: 'text', text: cfg.system, cache_control: { type: 'ephemeral' } }],
+                tools,
+                messages: anthMsgs.map(m => ({ role: m.role, content: m.content.map(c => ({ ...c })) })),
+              }
+            : {
+                model: cfg.model,
+                tools: specs().map(s => ({ type: 'function', function: { name: s.name, description: s.description, parameters: s.input_schema } })),
+                messages: [{ role: 'system', content: cfg.system }, ...transcript.map(m => ({ role: m.role, content: m.content }))],
+              };
+          const prepared = await applyBeforeModelRequest(prov, cfg, run.turns, rawPayload, transcript);
+          recordStep(cfg, run, run.turns, prov, prepared.hashes, prepared.meta, null);
+        }
+        const next = cfg.scripted!(history);
+        const r = await execute(next.name, next.args, { turn: run.turns, batchIndex: 0, batchSize: 1, ...(wrapUp ? { wrapUp: true } : {}) });
+        history.push({ ...next, result: r.text });
+        if (trackSteps) {
+          const callId = `scripted_${run.turns}`;
+          anthMsgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: callId, name: next.name, input: next.args }] });
+          anthMsgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: r.text }] });
+          transcript.push({ role: 'assistant', content: `[tool_use ${next.name}] ${JSON.stringify(next.args)}` });
+          transcript.push({ role: 'tool', content: r.text });
+          if (r.submitted) {
+            anthMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'Answer recorded.' }] });
+            transcript.push({ role: 'assistant', content: 'Answer recorded.' });
+          }
+        }
+        return r.submitted;
+      };
       for (let turn = 0; turn < maxTurns; turn++) {
         run.turns++;
-        const next = cfg.scripted(history);
-        const r = await execute(next.name, next.args, { turn: run.turns, batchIndex: 0, batchSize: 1 });
-        history.push({ ...next, result: r.text });
-        if (r.submitted) { run.stop = 'submitted'; break; }
+        if (await runScriptedStep(false)) { run.stop = 'submitted'; break; }
       }
       if (cfg.wrapUpTurn && run.stop !== 'submitted') {
         for (let w = 0; w < 2; w++) {
           run.turns++;
-          const next = cfg.scripted(history);
-          const r = await execute(next.name, next.args, { turn: run.turns, batchIndex: 0, batchSize: 1, wrapUp: true });
-          history.push({ ...next, result: r.text });
-          if (r.submitted) { run.stop = 'submitted'; break; }
+          if (await runScriptedStep(true)) { run.stop = 'submitted'; break; }
         }
       }
+      if (cfg.conversation !== undefined) run.conversation = { anthropic: anthMsgs, transcript };
     } else if (provider(cfg.model) === 'anthropic') {
       await anthropicLoop(cfg, run, specs, execute, maxTurns, fetchImpl);
     } else if (provider(cfg.model) === 'particle' || provider(cfg.model) === 'gemini') {
@@ -554,7 +647,13 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       await openaiLoop(cfg, run, specs, execute, maxTurns, fetchImpl);
     }
   } catch (e) {
-    if ((e as Error).name === 'BudgetExceededError') throw e;
+    if ((e as Error).name === 'BudgetExceededError' || (e as { failClosed?: boolean }).failClosed === true) {
+      run.stop = 'error';
+      run.error = (e as Error).message;
+      run.ms = Date.now() - t0;
+      cfg.onAbort?.(run, e);
+      throw e;
+    }
     run.stop = !cfg.classifyStops ? 'error'
       : isContextOverflow(e) ? 'context_overflow'
       : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
@@ -571,16 +670,72 @@ function addServed(run: AgentRun, model: unknown) {
   if (typeof model === 'string' && !(run.served_models ??= []).includes(model)) run.served_models.push(model);
 }
 
-function addUsage(run: AgentRun, usage: unknown) {
+function addUsage(run: AgentRun, usage: unknown): { usage: NonNullable<LoopStepRecord['usage']>; usd: number } {
   const p = provider(run.model);
   const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', usage as object | undefined);
   const raw = (usage ?? {}) as Record<string, unknown>;
   const output = p === 'gemini' && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
     ? Math.max(u.output, raw.total_tokens - raw.prompt_tokens) : u.output;
+  const usd = responseUsd(p, run.model, { usage }) ?? 0;
   run.usage.input += u.uncached_input; run.usage.output += output;
   run.usage.cache_read += u.cache_read; run.usage.cache_write += u.cache_write;
   run.usage.requests++;
-  run.usd += responseUsd(p, run.model, { usage }) ?? 0;
+  run.usd += usd;
+  return { usage: { uncached_input: u.uncached_input, cache_read: u.cache_read, cache_write: u.cache_write, output, total_input: u.total_input }, usd };
+}
+
+const sha256Json = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+
+/** Hash the actual wire-request [tools, system] bytes for prompt-cache prefix invariance verification. */
+export function hashWirePrefix(prov: 'anthropic' | 'openai' | 'particle' | 'gemini', payload: Record<string, unknown>): { prefix_sha256: string; tools_sha256: string; system_sha256: string } {
+  const tools = payload.tools ?? null;
+  const system = prov === 'anthropic'
+    ? (payload.system ?? null)
+    : prov === 'openai'
+      ? (payload.instructions ?? null)
+      : Array.isArray(payload.messages)
+        ? (payload.messages as Array<{ role?: string; content?: unknown }>).filter(m => m.role === 'system').map(m => m.content)
+        : null;
+  return {
+    prefix_sha256: sha256Json([tools, system]),
+    tools_sha256: sha256Json(tools),
+    system_sha256: sha256Json(system),
+  };
+}
+
+async function applyBeforeModelRequest(
+  prov: 'anthropic' | 'openai' | 'particle' | 'gemini',
+  cfg: LoopConfig,
+  step: number,
+  rawPayload: Record<string, unknown>,
+  transcript: LoopTranscriptMessage[],
+): Promise<{ payload: Record<string, unknown>; hashes: ReturnType<typeof hashWirePrefix>; meta?: Record<string, unknown> }> {
+  const res = cfg.beforeModelRequest
+    ? await cfg.beforeModelRequest({ provider: prov, model: cfg.model, step, payload: rawPayload, transcript: transcript.slice() })
+    : undefined;
+  const payload = res?.payload ?? rawPayload;
+  return { payload, hashes: hashWirePrefix(prov, payload), meta: res?.meta };
+}
+
+function recordStep(
+  cfg: LoopConfig,
+  run: AgentRun,
+  step: number,
+  prov: 'anthropic' | 'openai' | 'particle' | 'gemini',
+  hashes: ReturnType<typeof hashWirePrefix>,
+  meta: Record<string, unknown> | undefined,
+  usageOut: { usage: NonNullable<LoopStepRecord['usage']>; usd: number } | null,
+) {
+  const rec: LoopStepRecord = {
+    step,
+    provider: prov,
+    ...hashes,
+    usage: usageOut ? usageOut.usage : null,
+    usd: usageOut ? usageOut.usd : 0,
+    ...(meta !== undefined ? { meta } : {}),
+  };
+  (run.steps ??= []).push(rec);
+  cfg.onStep?.(rec);
 }
 
 type ExecCtx = { turn?: number; batchIndex?: number; batchSize?: number; wrapUp?: boolean };
@@ -622,34 +777,59 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
     return tools;
   });
-  const messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [{ role: 'user', content: [{ type: 'text', text: cfg.user }] }];
+  const messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [
+    ...(cfg.conversation?.anthropic ? structuredClone(cfg.conversation.anthropic) : []),
+    { role: 'user', content: [{ type: 'text', text: cfg.user }] },
+  ];
+  const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
+  const transcript: LoopTranscriptMessage[] = trackSteps
+    ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }]
+    : [];
+  const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
+  saveConversation();
   const headers: Record<string, string> = { 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
   const request = sentRequest(cfg.effort, 'max_tokens', cfg.maxOutputTokens ?? 8192);
   const onAttempt = attemptHook(cfg, run, () => request);
-  let nudged = false;
-  for (let turn = 0; turn < maxTurns; turn++) {
-    run.turns++;
+  const sendAnthropic = async (wrapUp: boolean) => {
     // Rolling cache breakpoint on the newest message; older breakpoints are removed (at most 4 allowed).
     for (const m of messages) for (const c of m.content) delete c.cache_control;
     const last = messages[messages.length - 1].content;
     last[last.length - 1].cache_control = { type: 'ephemeral' };
-    const s = Date.now();
-    const res = await postJson(fetchImpl, 'https://api.anthropic.com/v1/messages', headers, {
+    const rawPayload: Record<string, unknown> = {
       model: cfg.model, max_tokens: cfg.maxOutputTokens ?? 8192,
-      system: [{ type: 'text', text: cfg.system, cache_control: { type: 'ephemeral' } }], tools: currentTools(), messages,
+      system: [{ type: 'text', text: cfg.system, cache_control: { type: 'ephemeral' } }], tools: currentTools(),
+      ...(wrapUp ? { tool_choice: { type: 'auto' } } : {}),
+      messages: trackSteps ? messages.map(m => ({ role: m.role, content: m.content.map(c => ({ ...c })) })) : messages,
       ...(cfg.effort !== undefined ? { output_config: { effort: cfg.effort } } : {}),
-    }, onAttempt);
+    };
+    const prepared = trackSteps ? await applyBeforeModelRequest('anthropic', cfg, run.turns, rawPayload, transcript) : null;
+    const s = Date.now();
+    const res = await postJson(fetchImpl, 'https://api.anthropic.com/v1/messages', headers, prepared ? prepared.payload : rawPayload, onAttempt);
     run.model_ms += Date.now() - s;
-    addUsage(run, res.usage);
+    const usageOut = addUsage(run, res.usage);
+    if (prepared) recordStep(cfg, run, run.turns, 'anthropic', prepared.hashes, prepared.meta, usageOut);
     addServed(run, res.model);
+    return res;
+  };
+  const appendAssistantTranscript = (content: Array<Record<string, unknown>>) => {
+    if (!trackSteps) return;
+    const parts = content.flatMap(c => c.type === 'text' ? [String(c.text ?? '')] : c.type === 'tool_use' ? [`[tool_use ${String(c.name)}] ${JSON.stringify(c.input ?? {})}`] : []);
+    if (parts.length) transcript.push({ role: 'assistant', content: parts.join('\n') });
+  };
+  let nudged = false;
+  for (let turn = 0; turn < maxTurns; turn++) {
+    run.turns++;
+    const res = await sendAnthropic(false);
     const content = (res.content ?? []) as Array<Record<string, unknown>>;
     messages.push({ role: 'assistant', content });
+    appendAssistantTranscript(content);
     const calls = content.filter(c => c.type === 'tool_use');
     if (!calls.length) {
       run.text = content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-      if (nudged) { run.stop = 'no_tool_call'; return; }
+      if (nudged) { run.stop = 'no_tool_call'; saveConversation(); return; }
       nudged = true;
       messages.push({ role: 'user', content: [{ type: 'text', text: NUDGE }] });
+      if (trackSteps) transcript.push({ role: 'user', content: NUDGE });
       continue;
     }
     const results: Array<Record<string, unknown>> = [];
@@ -658,34 +838,37 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       submitted ||= r.submitted;
     }
-    if (submitted) { run.stop = 'submitted'; return; }
+    if (submitted) {
+      if (cfg.conversation !== undefined) {
+        messages.push({ role: 'user', content: results });
+        messages.push({ role: 'assistant', content: [{ type: 'text', text: 'Answer recorded.' }] });
+        transcript.push({ role: 'assistant', content: 'Answer recorded.' });
+      }
+      run.stop = 'submitted'; saveConversation(); return;
+    }
     messages.push({ role: 'user', content: results });
   }
-  if (!cfg.wrapUpTurn) return;
+  if (!cfg.wrapUpTurn) { saveConversation(); return; }
   messages.push({ role: 'user', content: [{ type: 'text', text: WRAP_UP_PROMPT }] });
+  if (trackSteps) transcript.push({ role: 'user', content: WRAP_UP_PROMPT });
   for (let w = 0; w < 2; w++) {
     run.turns++;
-    for (const m of messages) for (const c of m.content) delete c.cache_control;
-    const last = messages[messages.length - 1].content;
-    last[last.length - 1].cache_control = { type: 'ephemeral' };
-    const s = Date.now();
-    const res = await postJson(fetchImpl, 'https://api.anthropic.com/v1/messages', headers, {
-      model: cfg.model, max_tokens: cfg.maxOutputTokens ?? 8192,
-      system: [{ type: 'text', text: cfg.system, cache_control: { type: 'ephemeral' } }], tools: currentTools(), tool_choice: { type: 'auto' }, messages,
-      ...(cfg.effort !== undefined ? { output_config: { effort: cfg.effort } } : {}),
-    }, onAttempt);
-    run.model_ms += Date.now() - s;
-    addUsage(run, res.usage);
-    addServed(run, res.model);
+    const res = await sendAnthropic(true);
     const content = (res.content ?? []) as Array<Record<string, unknown>>;
     messages.push({ role: 'assistant', content });
+    appendAssistantTranscript(content);
     const calls = content.filter(c => c.type === 'tool_use');
     if (!calls.length) {
       run.text = content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-      if (w === 0) { messages.push({ role: 'user', content: [{ type: 'text', text: NUDGE }] }); continue; }
-      return;
+      if (w === 0) {
+        messages.push({ role: 'user', content: [{ type: 'text', text: NUDGE }] });
+        if (trackSteps) transcript.push({ role: 'user', content: NUDGE });
+        continue;
+      }
+      saveConversation(); return;
     }
     const results: Array<Record<string, unknown>> = [];
     let submitted = false;
@@ -693,11 +876,20 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       submitted ||= r.submitted;
     }
-    if (submitted) { run.stop = 'submitted'; return; }
+    if (submitted) {
+      if (cfg.conversation !== undefined) {
+        messages.push({ role: 'user', content: results });
+        messages.push({ role: 'assistant', content: [{ type: 'text', text: 'Answer recorded.' }] });
+        transcript.push({ role: 'assistant', content: 'Answer recorded.' });
+      }
+      run.stop = 'submitted'; saveConversation(); return;
+    }
     messages.push({ role: 'user', content: results });
   }
+  saveConversation();
 }
 
 async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[], execute: Exec, maxTurns: number, fetchImpl: typeof fetch) {
@@ -706,27 +898,45 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
   const request = sentRequest(cfg.effort, 'max_output_tokens', cfg.maxOutputTokens ?? 16_000);
   const onAttempt = attemptHook(cfg, run, () => request);
   const promptCacheKey = cfg.promptCachePrefix !== undefined ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix) : undefined;
-  let input: unknown[] = [{ role: 'user', content: cfg.user }];
-  let nudged = false;
-  for (let turn = 0; turn < maxTurns; turn++) {
-    run.turns++;
-    const s = Date.now();
-    const res = await postJson(fetchImpl, 'https://api.openai.com/v1/responses', headers, {
-      model: cfg.model, instructions: cfg.system, input, tools: currentTools(), max_output_tokens: cfg.maxOutputTokens ?? 16_000,
+  let input: unknown[] = [...(cfg.conversation?.openai ? structuredClone(cfg.conversation.openai) : []), { role: 'user', content: cfg.user }];
+  const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
+  const transcript: LoopTranscriptMessage[] = trackSteps ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }] : [];
+  const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { openai: input, transcript }; };
+  saveConversation();
+  const sendOpenai = async (wrapUp: boolean) => {
+    const rawPayload: Record<string, unknown> = {
+      model: cfg.model, instructions: cfg.system, input: trackSteps ? input.slice() : input, tools: currentTools(),
+      ...(wrapUp ? { tool_choice: 'auto' } : {}),
+      max_output_tokens: cfg.maxOutputTokens ?? 16_000,
       ...(cfg.effort !== undefined ? { reasoning: { effort: cfg.effort } } : {}),
       ...(promptCacheKey !== undefined ? { prompt_cache_key: promptCacheKey } : {}),
       store: false, include: ['reasoning.encrypted_content'],
-    }, onAttempt);
+    };
+    const prepared = trackSteps ? await applyBeforeModelRequest('openai', cfg, run.turns, rawPayload, transcript) : null;
+    const s = Date.now();
+    const res = await postJson(fetchImpl, 'https://api.openai.com/v1/responses', headers, prepared ? prepared.payload : rawPayload, onAttempt);
     run.model_ms += Date.now() - s;
-    addUsage(run, res.usage);
+    const usageOut = addUsage(run, res.usage);
+    if (prepared) recordStep(cfg, run, run.turns, 'openai', prepared.hashes, prepared.meta, usageOut);
     addServed(run, res.model);
+    return res;
+  };
+  let nudged = false;
+  for (let turn = 0; turn < maxTurns; turn++) {
+    run.turns++;
+    const res = await sendOpenai(false);
     const output = (res.output ?? []) as Array<Record<string, unknown>>;
     const calls = output.filter(o => o.type === 'function_call');
+    if (trackSteps) {
+      const parts = output.flatMap(o => o.type === 'message' ? ((o.content as Array<Record<string, unknown>>) ?? []).map(c => String(c.text ?? '')) : o.type === 'function_call' ? [`[tool_use ${String(o.name)}] ${String(o.arguments ?? '')}`] : []);
+      if (parts.length) transcript.push({ role: 'assistant', content: parts.join('\n') });
+    }
     if (!calls.length) {
       run.text = output.filter(o => o.type === 'message').flatMap(o => (o.content as Array<Record<string, unknown>>) ?? []).map(c => c.text).join('\n');
-      if (nudged) { run.stop = 'no_tool_call'; return; }
+      if (nudged) { run.stop = 'no_tool_call'; saveConversation(); return; }
       nudged = true;
       input = [...input, ...output, { role: 'user', content: NUDGE }];
+      if (trackSteps) transcript.push({ role: 'user', content: NUDGE });
       continue;
     }
     const outputs: unknown[] = [];
@@ -737,31 +947,24 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       submitted ||= r.submitted;
     }
-    if (submitted) { run.stop = 'submitted'; return; }
     input = [...input, ...output, ...outputs];
+    if (submitted) { run.stop = 'submitted'; saveConversation(); return; }
   }
-  if (!cfg.wrapUpTurn) return;
+  if (!cfg.wrapUpTurn) { saveConversation(); return; }
   input = [...input, { role: 'user', content: WRAP_UP_PROMPT }];
+  if (trackSteps) transcript.push({ role: 'user', content: WRAP_UP_PROMPT });
   for (let w = 0; w < 2; w++) {
     run.turns++;
-    const s = Date.now();
-    const res = await postJson(fetchImpl, 'https://api.openai.com/v1/responses', headers, {
-      model: cfg.model, instructions: cfg.system, input, tools: currentTools(), tool_choice: 'auto', max_output_tokens: cfg.maxOutputTokens ?? 16_000,
-      ...(cfg.effort !== undefined ? { reasoning: { effort: cfg.effort } } : {}),
-      ...(promptCacheKey !== undefined ? { prompt_cache_key: promptCacheKey } : {}),
-      store: false, include: ['reasoning.encrypted_content'],
-    }, onAttempt);
-    run.model_ms += Date.now() - s;
-    addUsage(run, res.usage);
-    addServed(run, res.model);
+    const res = await sendOpenai(true);
     const output = (res.output ?? []) as Array<Record<string, unknown>>;
     const calls = output.filter(o => o.type === 'function_call');
     if (!calls.length) {
       run.text = output.filter(o => o.type === 'message').flatMap(o => (o.content as Array<Record<string, unknown>>) ?? []).map(c => c.text).join('\n');
-      if (w === 0) { input = [...input, ...output, { role: 'user', content: NUDGE }]; continue; }
-      return;
+      if (w === 0) { input = [...input, ...output, { role: 'user', content: NUDGE }]; if (trackSteps) transcript.push({ role: 'user', content: NUDGE }); continue; }
+      saveConversation(); return;
     }
     const outputs: unknown[] = [];
     let submitted = false;
@@ -771,11 +974,13 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       submitted ||= r.submitted;
     }
-    if (submitted) { run.stop = 'submitted'; return; }
     input = [...input, ...output, ...outputs];
+    if (submitted) { run.stop = 'submitted'; saveConversation(); return; }
   }
+  saveConversation();
 }
 
 /**
@@ -791,7 +996,13 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     throw new Error(`${prov}:${cfg.model} is not registered as a ${prov} agent model in COMPAT_PROVIDERS (registered: ${Object.keys(table?.models ?? {}).join(', ')})`);
   }
   const currentTools = toolList(cfg, () => specs().map(s => ({ type: 'function' as const, function: { name: s.name, description: s.description, parameters: s.input_schema } })));
-  const messages: CompatMessage[] = [{ role: 'system', content: cfg.system }, { role: 'user', content: cfg.user }];
+  const messages: CompatMessage[] = cfg.conversation?.compat?.length
+    ? [...structuredClone(cfg.conversation.compat), { role: 'user', content: cfg.user }]
+    : [{ role: 'system', content: cfg.system }, { role: 'user', content: cfg.user }];
+  const trackSteps = Boolean(cfg.beforeModelRequest || cfg.onStep || cfg.conversation);
+  const transcript: LoopTranscriptMessage[] = trackSteps ? [...(cfg.conversation?.transcript ?? []), { role: 'user', content: cfg.user }] : [];
+  const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { compat: messages, transcript }; };
+  saveConversation();
   const promptCacheKey = cfg.promptCachePrefix !== undefined
     ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix)
     : createHash('sha256').update(`cat40\u0000${cfg.model}\u0000${cfg.system}\u0000${cfg.user}`).digest('hex').slice(0, 32);
@@ -817,12 +1028,14 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
   const sendTurn = async (tools: CompatTool[]) => {
     if (compact) trimCompatMessagesToBudget(messages, tools, contextTokens, { tokenScale, onToolMutate: syncFirstDelivery });
     let baseEstimate = compact ? estimateCompatInputTokens(messages, tools, 1) : 0;
+    const preparedRef: { value: Awaited<ReturnType<typeof applyBeforeModelRequest>> | null } = { value: null };
     const dispatch = async () => {
       const req = compatRequest(`${prov}:${cfg.model}`, messages, { effort: cfg.effort ?? 'high', maxOutputTokens: cfg.maxOutputTokens ?? 16_000, tools, toolChoice: 'auto', promptCacheKey }, reqEnv);
       assertMetered(req);
+      preparedRef.value = trackSteps ? await applyBeforeModelRequest(prov, cfg, run.turns, req.body as Record<string, unknown>, transcript) : null;
       const s = Date.now();
       const onAttempt = attemptHook(cfg, run, () => req.sent);
-      const raw = await postJson(fetchImpl, req.url, req.headers, req.body, onAttempt, req.provider).catch(e => {
+      const raw = await postJson(fetchImpl, req.url, req.headers, preparedRef.value ? preparedRef.value.payload : req.body, onAttempt, req.provider).catch(e => {
         if (compatMayHaveBilled(e)) run.timed_out = true;
         throw e;
       });
@@ -853,7 +1066,8 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
         observedScale = true;
       }
     }
-    addUsage(run, res.usage);
+    const usageOut = addUsage(run, res.usage);
+    if (preparedRef.value) recordStep(cfg, run, run.turns, prov, preparedRef.value.hashes, preparedRef.value.meta, usageOut);
     return res;
   };
   let nudged = false;
@@ -867,11 +1081,16 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       ...(c.extra_content !== undefined ? { extra_content: c.extra_content } : {}),
     }));
     messages.push({ role: 'assistant', content: calls.length ? res.text || null : res.text, ...(calls.length ? { tool_calls: calls } : {}) });
+    if (trackSteps) {
+      const parts = [...(res.text ? [res.text] : []), ...calls.map(c => `[tool_use ${c.function.name}] ${c.function.arguments}`)];
+      if (parts.length) transcript.push({ role: 'assistant', content: parts.join('\n') });
+    }
     if (!calls.length) {
       run.text = res.text;
-      if (nudged) { run.stop = 'no_tool_call'; return; }
+      if (nudged) { run.stop = 'no_tool_call'; saveConversation(); return; }
       nudged = true;
       messages.push({ role: 'user', content: NUDGE });
+      if (trackSteps) transcript.push({ role: 'user', content: NUDGE });
       continue;
     }
     let submitted = false;
@@ -887,14 +1106,22 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
     if (unparseable) run.unparseable_tool_turns = (run.unparseable_tool_turns ?? 0) + 1;
-    if (submitted) { run.stop = 'submitted'; return; }
+    if (submitted) {
+      if (cfg.conversation !== undefined) {
+        messages.push({ role: 'assistant', content: 'Answer recorded.' });
+        transcript.push({ role: 'assistant', content: 'Answer recorded.' });
+      }
+      run.stop = 'submitted'; saveConversation(); return;
+    }
   }
-  if (!cfg.wrapUpTurn) return;
+  if (!cfg.wrapUpTurn) { saveConversation(); return; }
   messages.push({ role: 'user', content: WRAP_UP_PROMPT });
+  if (trackSteps) transcript.push({ role: 'user', content: WRAP_UP_PROMPT });
   for (let w = 0; w < 2; w++) {
     run.turns++;
     const res = await sendTurn(currentTools());
@@ -905,10 +1132,14 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       ...(c.extra_content !== undefined ? { extra_content: c.extra_content } : {}),
     }));
     messages.push({ role: 'assistant', content: calls.length ? res.text || null : res.text, ...(calls.length ? { tool_calls: calls } : {}) });
+    if (trackSteps) {
+      const parts = [...(res.text ? [res.text] : []), ...calls.map(c => `[tool_use ${c.function.name}] ${c.function.arguments}`)];
+      if (parts.length) transcript.push({ role: 'assistant', content: parts.join('\n') });
+    }
     if (!calls.length) {
       run.text = res.text;
-      if (w === 0) { messages.push({ role: 'user', content: NUDGE }); continue; }
-      return;
+      if (w === 0) { messages.push({ role: 'user', content: NUDGE }); if (trackSteps) transcript.push({ role: 'user', content: NUDGE }); continue; }
+      saveConversation(); return;
     }
     let submitted = false;
     let unparseable = false;
@@ -923,12 +1154,20 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
     if (unparseable) run.unparseable_tool_turns = (run.unparseable_tool_turns ?? 0) + 1;
-    if (submitted) { run.stop = 'submitted'; return; }
+    if (submitted) {
+      if (cfg.conversation !== undefined) {
+        messages.push({ role: 'assistant', content: 'Answer recorded.' });
+        transcript.push({ role: 'assistant', content: 'Answer recorded.' });
+      }
+      run.stop = 'submitted'; saveConversation(); return;
+    }
   }
+  saveConversation();
 }
 
 /**

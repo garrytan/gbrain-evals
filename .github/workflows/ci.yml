@@ -95,7 +95,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Every keyless category through all.ts (--tier offline), in three shards
+  # Every keyless category through all.ts (--tier offline), in four shards
   # balanced by measured seconds (eval/runner/brainbench-shard-weights.json).
   # One job took about 800 s of its 900 s bound on 2026-10-23 runners; each
   # shard keeps that bound and writes its share of it to the job summary.
@@ -111,7 +111,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -129,8 +129,8 @@ jobs:
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: "BrainBench offline tier, shard ${{ matrix.shard }}/3 (all.ts --tier offline)"
-        run: BRAINBENCH_ALLOW_SKIP=1 BRAINBENCH_BOUND_S=900 timeout 900 bun run eval:brainbench --shard ${{ matrix.shard }}/3
+      - name: "BrainBench offline tier, shard ${{ matrix.shard }}/4 (all.ts --tier offline)"
+        run: BRAINBENCH_ALLOW_SKIP=1 BRAINBENCH_BOUND_S=900 timeout 900 bun run eval:brainbench --shard ${{ matrix.shard }}/4
 
       - name: Upload reports on failure
         if: failure()

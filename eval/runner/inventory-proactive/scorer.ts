@@ -1,0 +1,255 @@
+/**
+ * Deterministic zero-LLM-judge scorer, tool-trace classifier, prefix-hash tracker,
+ * and normalized provider cache metric summarizer for the inventory-proactive evaluation.
+ */
+import type { LoopStepRecord, ToolEvent, ToolSpec } from '../cat40/loop.ts';
+import { normalizeUsage, type NormalizedUsage, type UsageConvention } from '../q1/usage.ts';
+import { passHatKExact, passHatKUnbiased } from '../stats/pass-k.ts';
+import type { CorpusGold, InventoryTurnSpec, TurnId } from './corpus.ts';
+
+export type ArmId = 'arm0_cold_start' | 'arm1_proactive_tail' | 'arm2_proactive_prefix_mutating';
+
+/** Single frozen submit_answer schema shared across all 3 arms and all 3 turns so tool bytes never mutate. */
+export const INVENTORY_SUBMIT_TOOL: ToolSpec = {
+  name: 'submit_answer',
+  description: 'Submit your structured final inventory answer for the current turn. Call exactly once when ready.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      ids: { type: 'array', items: { type: 'string' }, description: 'Turn 1: active station IDs (stn-xxxx). Turn 2: deployed sensor IDs missing a Calibration Certificate (sen-xxxx).' },
+      count: { type: 'number', description: 'Turn 1: exact integer count of active stations.' },
+      replacements: { type: 'object', additionalProperties: { type: 'string' }, description: 'Turn 2: map of decommissioned sensor ID -> replacement sensor ID.' },
+      bulletins: {
+        type: 'array',
+        items: { type: 'object', properties: { id: { type: 'string' }, priority: { type: 'string', enum: ['routine', 'elevated', 'critical'] } }, required: ['id', 'priority'] },
+        description: 'Turn 3: array of {id, priority} for every bulletin entered on or after 2026-12-01.',
+      },
+      sources: { type: 'array', items: { type: 'string' }, description: 'Slugs of the gbrain pages you relied on.' },
+    },
+    required: ['sources'],
+  },
+};
+
+export interface PairingMismatch { id: string; expected: string; got: string }
+export interface TurnAnswerScore {
+  submitted: boolean; exact_match: boolean; precision: number; recall: number; f1: number;
+  count_match: boolean | null; missing_ids: string[]; extra_ids: string[]; wrong_pairings: PairingMismatch[];
+}
+export interface TurnTraceFlags {
+  opened_canonical_registry: boolean; hop1_registry_open: boolean; tool_hops: number;
+  search_calls: number; list_find_calls: number; item_page_reads: number;
+  pointer_delivered: boolean; pointer_followed: boolean;
+}
+export interface ScoredTurnRecord {
+  turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; stop: string; error?: string;
+  answer: TurnAnswerScore; trace: TurnTraceFlags; usage: NormalizedUsage; usd: number; steps: LoopStepRecord[];
+}
+export interface SessionScoreSummary {
+  session_id: string; arm: ArmId; repeat: number; model: string; turns: ScoredTurnRecord[];
+  session_all3_pass: boolean; turn1_standalone_exact_match: boolean; exact_complete_turns: number; unsubmitted_turns: number;
+  warm_steps: number; prefix_sha256_mutated_steps: number; first_step_cache_read: number; usage: NormalizedUsage;
+  non_cached_input: number; cache_read_share: number; non_cached_input_ratio: number; usd: number; usd_per_exact_complete_turn: number | null;
+}
+export interface ArmAggregateSummary {
+  arm: ArmId; sessions: number; turns_completed: number; unsubmitted_turns: number; exact_complete_turns: number;
+  exact_complete_rate: number; turn1_standalone_exact_rate: number; session_all3_pass_rate: number;
+  pass_hat_3_unbiased: number | null; pass_hat_3_exact: number;
+  opened_registry_rate: number; hop1_registry_open_rate: number; pointer_delivered_rate: number; pointer_followed_rate: number;
+  warm_steps: number; prefix_sha256_mutated_steps: number; max_first_step_cache_read: number; usage: NormalizedUsage;
+  mean_non_cached_input_per_session: number; cache_read_share: number; non_cached_input_ratio: number;
+  total_usd: number; usd_per_exact_complete_turn: number | null;
+}
+export interface Stage0GateVerdict {
+  passed: boolean;
+  gates: {
+    no_unsubmitted_or_duplicate: boolean; activation_ge_50pct: boolean; arm0_ceiling_lt_75pct: boolean;
+    arm1_zero_prefix_mutations: boolean; arm1_non_cached_cut_ge_25pct: boolean;
+    arm1_higher_cache_read_share: boolean; arm1_completeness_ge_arm2: boolean;
+  };
+  non_cached_reduction_vs_arm2: number | null;
+  reasons: string[];
+}
+
+const SEARCH_TOOLS = new Set(['search', 'query', 'recall']);
+const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);
+const ITEM_PREFIXES = ['stations/', 'sensors/', 'bulletins/'];
+const normId = (s: unknown) => String(s ?? '').trim().toLowerCase();
+const normSlug = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
+
+function prf(tp: number, pred: number, gold: number) {
+  const precision = pred > 0 ? tp / pred : 0;
+  const recall = gold > 0 ? tp / gold : 0;
+  return { precision, recall, f1: precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0 };
+}
+
+function diffSets(gold: readonly string[], rawPred: unknown) {
+  const g = new Set(gold.map(normId));
+  const p = new Set(Array.isArray(rawPred) ? rawPred.map(normId).filter(Boolean) : []);
+  const missing = [...g].filter(id => !p.has(id)).sort();
+  const extra = [...p].filter(id => !g.has(id)).sort();
+  return { tp: g.size - missing.length, predSize: p.size, goldSize: g.size, missing, extra };
+}
+
+export function normalizeProviderUsage(convention: UsageConvention, raw: object | null | undefined): NormalizedUsage {
+  return normalizeUsage(convention, raw);
+}
+
+export function scoreTurnAnswer(turn: InventoryTurnSpec, gold: CorpusGold, submitted: Record<string, unknown> | null): TurnAnswerScore {
+  if (!submitted) {
+    const missing = turn.index === 1 ? [...gold.turn1.active_ids]
+      : turn.index === 2 ? [...gold.turn2.missing_cert_ids, ...Object.keys(gold.turn2.replacements)].sort()
+        : gold.turn3.recent_bulletins.map(b => b.id).sort();
+    return { submitted: false, exact_match: false, precision: 0, recall: 0, f1: 0, count_match: turn.index === 1 ? false : null, missing_ids: missing, extra_ids: [], wrong_pairings: [] };
+  }
+  if (turn.index === 1) {
+    const d = diffSets(gold.turn1.active_ids, submitted.ids);
+    const countVal = typeof submitted.count === 'number' ? submitted.count : Number(submitted.count);
+    const count_match = Number.isInteger(countVal) && countVal === gold.turn1.active_count;
+    return { submitted: true, exact_match: d.missing.length === 0 && d.extra.length === 0 && count_match, ...prf(d.tp, d.predSize, d.goldSize), count_match, missing_ids: d.missing, extra_ids: d.extra, wrong_pairings: [] };
+  }
+  if (turn.index === 2) {
+    const cert = diffSets(gold.turn2.missing_cert_ids, submitted.ids);
+    const rawRep = submitted.replacements && typeof submitted.replacements === 'object' && !Array.isArray(submitted.replacements) ? submitted.replacements as Record<string, unknown> : {};
+    const predRep = new Map(Object.entries(rawRep).map(([k, v]) => [normId(k), normId(v)] as const).filter(([k]) => Boolean(k)));
+    const goldRep = new Map(Object.entries(gold.turn2.replacements).map(([k, v]) => [normId(k), normId(v)]));
+    const repMissing: string[] = [];
+    const repExtra: string[] = [];
+    const wrong_pairings: PairingMismatch[] = [];
+    let tpRep = 0;
+    for (const [k, exp] of goldRep) {
+      if (!predRep.has(k)) repMissing.push(k);
+      else if (predRep.get(k) === exp) tpRep++;
+      else wrong_pairings.push({ id: k, expected: exp, got: predRep.get(k)! });
+    }
+    for (const k of predRep.keys()) if (!goldRep.has(k)) repExtra.push(k);
+    const missing_ids = [...cert.missing, ...repMissing].sort();
+    const extra_ids = [...cert.extra, ...repExtra].sort();
+    wrong_pairings.sort((a, b) => a.id.localeCompare(b.id));
+    return { submitted: true, exact_match: missing_ids.length === 0 && extra_ids.length === 0 && wrong_pairings.length === 0, ...prf(cert.tp + tpRep, cert.predSize + predRep.size, cert.goldSize + goldRep.size), count_match: null, missing_ids, extra_ids, wrong_pairings };
+  }
+  const goldMap = new Map(gold.turn3.recent_bulletins.map(b => [normId(b.id), normId(b.priority)]));
+  const predMulti = new Map<string, Set<string>>();
+  for (const item of Array.isArray(submitted.bulletins) ? submitted.bulletins : []) {
+    if (!item || typeof item !== 'object') continue;
+    const id = normId((item as Record<string, unknown>).id);
+    if (!id) continue;
+    (predMulti.get(id) ?? predMulti.set(id, new Set()).get(id)!).add(normId((item as Record<string, unknown>).priority));
+  }
+  const missing_ids: string[] = [];
+  const extra_ids: string[] = [];
+  const wrong_pairings: PairingMismatch[] = [];
+  let tp = 0;
+  for (const [id, exp] of goldMap) {
+    const vals = predMulti.get(id);
+    if (!vals) missing_ids.push(id);
+    else if (vals.size === 1 && vals.has(exp)) tp++;
+    else wrong_pairings.push({ id, expected: exp, got: [...vals].sort().join('|') });
+  }
+  for (const id of predMulti.keys()) if (!goldMap.has(id)) extra_ids.push(id);
+  missing_ids.sort(); extra_ids.sort(); wrong_pairings.sort((a, b) => a.id.localeCompare(b.id));
+  return { submitted: true, exact_match: missing_ids.length === 0 && extra_ids.length === 0 && wrong_pairings.length === 0, ...prf(tp, predMulti.size, goldMap.size), count_match: null, missing_ids, extra_ids, wrong_pairings };
+}
+
+export function scoreToolTrace(turn: InventoryTurnSpec, tools: readonly ToolEvent[], pointerDelivered: boolean): TurnTraceFlags {
+  const targetSlug = normSlug(turn.registry_slug);
+  let opened_canonical_registry = false, hop1_registry_open = false, search_calls = 0, list_find_calls = 0, item_page_reads = 0;
+  tools.forEach((ev, idx) => {
+    if (SEARCH_TOOLS.has(ev.name)) search_calls++;
+    if (LIST_FIND_TOOLS.has(ev.name)) list_find_calls++;
+    if (ev.name === 'get_page' && !ev.error) {
+      const slug = normSlug(ev.args.slug ?? ev.args.path ?? ev.args.id);
+      if (slug === targetSlug) { opened_canonical_registry = true; if (idx === 0) hop1_registry_open = true; }
+      else if (ITEM_PREFIXES.some(p => slug.startsWith(p))) item_page_reads++;
+    }
+  });
+  return { opened_canonical_registry, hop1_registry_open, tool_hops: tools.length, search_calls, list_find_calls, item_page_reads, pointer_delivered: pointerDelivered, pointer_followed: pointerDelivered && opened_canonical_registry };
+}
+
+export function countPrefixMutations(steps: readonly LoopStepRecord[]): { warm_steps: number; mutated_steps: number } {
+  let mutated_steps = 0;
+  for (let i = 1; i < steps.length; i++) if (steps[i]!.prefix_sha256 !== steps[i - 1]!.prefix_sha256) mutated_steps++;
+  return { warm_steps: Math.max(0, steps.length - 1), mutated_steps };
+}
+
+export function sumUsage(items: readonly NormalizedUsage[]): NormalizedUsage {
+  const out: NormalizedUsage = { uncached_input: 0, cache_read: 0, cache_write: 0, output: 0, total_input: 0 };
+  for (const u of items) {
+    out.uncached_input += u.uncached_input; out.cache_read += u.cache_read;
+    out.cache_write += u.cache_write; out.output += u.output; out.total_input += u.total_input;
+  }
+  return out;
+}
+
+export function summarizeSession(params: { session_id: string; arm: ArmId; repeat: number; model: string; turns: ScoredTurnRecord[] }): SessionScoreSummary {
+  const { warm_steps, mutated_steps } = countPrefixMutations(params.turns.flatMap(t => t.steps));
+  const usage = sumUsage(params.turns.map(t => t.usage));
+  const non_cached_input = usage.uncached_input + usage.cache_write;
+  const usd = params.turns.reduce((s, t) => s + t.usd, 0);
+  const exact = params.turns.filter(t => t.answer.exact_match).length;
+  return {
+    ...params,
+    session_all3_pass: params.turns.length === 3 && exact === 3,
+    turn1_standalone_exact_match: params.turns[0]?.answer.exact_match === true,
+    exact_complete_turns: exact,
+    unsubmitted_turns: params.turns.filter(t => !t.answer.submitted).length,
+    warm_steps, prefix_sha256_mutated_steps: mutated_steps, first_step_cache_read: params.turns[0]?.steps[0]?.usage?.cache_read ?? 0, usage, non_cached_input,
+    cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
+    non_cached_input_ratio: usage.total_input > 0 ? non_cached_input / usage.total_input : 0,
+    usd, usd_per_exact_complete_turn: exact > 0 ? usd / exact : null,
+  };
+}
+
+export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[]): ArmAggregateSummary {
+  const turns = sessions.flatMap(s => s.turns);
+  const n = turns.length;
+  const exact = turns.filter(t => t.answer.exact_match).length;
+  const usage = sumUsage(sessions.map(s => s.usage));
+  const nonCached = usage.uncached_input + usage.cache_write;
+  const totalUsd = sessions.reduce((s, x) => s + x.usd, 0);
+  const byTask = (['active_inventory', 'audit_and_supersession', 'recent_arrivals'] as const)
+    .map(id => ({ task_id: id, outcomes: turns.filter(t => t.turn_id === id).map(t => t.answer.exact_match) }))
+    .filter(x => x.outcomes.length > 0);
+  return {
+    arm, sessions: sessions.length, turns_completed: n, unsubmitted_turns: turns.filter(t => !t.answer.submitted).length,
+    exact_complete_turns: exact, exact_complete_rate: n > 0 ? exact / n : 0,
+    turn1_standalone_exact_rate: sessions.length > 0 ? sessions.filter(s => s.turn1_standalone_exact_match).length / sessions.length : 0,
+    session_all3_pass_rate: sessions.length > 0 ? sessions.filter(s => s.session_all3_pass).length / sessions.length : 0,
+    pass_hat_3_unbiased: byTask.length > 0 ? passHatKUnbiased(byTask, 3) : null,
+    pass_hat_3_exact: byTask.length > 0 ? passHatKExact(byTask, 3) : 0,
+    opened_registry_rate: n > 0 ? turns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
+    hop1_registry_open_rate: n > 0 ? turns.filter(t => t.trace.hop1_registry_open).length / n : 0,
+    pointer_delivered_rate: n > 0 ? turns.filter(t => t.trace.pointer_delivered).length / n : 0,
+    pointer_followed_rate: n > 0 ? turns.filter(t => t.trace.pointer_followed).length / n : 0,
+    warm_steps: sessions.reduce((s, x) => s + x.warm_steps, 0),
+    prefix_sha256_mutated_steps: sessions.reduce((s, x) => s + x.prefix_sha256_mutated_steps, 0),
+    max_first_step_cache_read: sessions.reduce((m, x) => Math.max(m, x.first_step_cache_read), 0),
+    usage, mean_non_cached_input_per_session: sessions.length > 0 ? nonCached / sessions.length : 0,
+    cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
+    non_cached_input_ratio: usage.total_input > 0 ? nonCached / usage.total_input : 0,
+    total_usd: totalUsd, usd_per_exact_complete_turn: exact > 0 ? totalUsd / exact : null,
+  };
+}
+
+export function evaluateStage0Gates(arms: Record<ArmId, ArmAggregateSummary>, duplicateKeys = 0): Stage0GateVerdict {
+  const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
+  const unsubmitted = a0.unsubmitted_turns + a1.unsubmitted_turns + a2.unsubmitted_turns;
+  const reduction = a2.mean_non_cached_input_per_session > 0 ? (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session : null;
+  const gates = {
+    no_unsubmitted_or_duplicate: unsubmitted === 0 && duplicateKeys === 0,
+    activation_ge_50pct: a1.opened_registry_rate >= 0.50,
+    arm0_ceiling_lt_75pct: a0.exact_complete_rate < 0.75,
+    arm1_zero_prefix_mutations: a1.prefix_sha256_mutated_steps === 0,
+    arm1_non_cached_cut_ge_25pct: reduction !== null && reduction >= 0.25,
+    arm1_higher_cache_read_share: a1.cache_read_share > a2.cache_read_share,
+    arm1_completeness_ge_arm2: a1.exact_complete_rate >= a2.exact_complete_rate,
+  };
+  const reasons: string[] = [];
+  if (!gates.no_unsubmitted_or_duplicate) reasons.push(`unsubmitted=${unsubmitted}, duplicate_keys=${duplicateKeys}`);
+  if (!gates.activation_ge_50pct) reasons.push(`Arm 1 registry activation ${(a1.opened_registry_rate * 100).toFixed(1)}% < 50%`);
+  if (!gates.arm0_ceiling_lt_75pct) reasons.push(`Arm 0 completeness ${(a0.exact_complete_rate * 100).toFixed(1)}% >= 75%`);
+  if (!gates.arm1_zero_prefix_mutations) reasons.push(`Arm 1 prefix_sha256_mutated_steps=${a1.prefix_sha256_mutated_steps} > 0`);
+  if (!gates.arm1_non_cached_cut_ge_25pct) reasons.push(`Arm 1 non-cached cut vs Arm 2 = ${reduction === null ? 'n/a' : `${(reduction * 100).toFixed(1)}%`} < 25%`);
+  if (!gates.arm1_higher_cache_read_share) reasons.push(`Arm 1 cache_read_share ${(a1.cache_read_share * 100).toFixed(1)}% <= Arm 2 ${(a2.cache_read_share * 100).toFixed(1)}%`);
+  if (!gates.arm1_completeness_ge_arm2) reasons.push(`Arm 1 completeness ${(a1.exact_complete_rate * 100).toFixed(1)}% < Arm 2 ${(a2.exact_complete_rate * 100).toFixed(1)}%`);
+  return { passed: Object.values(gates).every(Boolean), gates, non_cached_reduction_vs_arm2: reduction, reasons };
+}
