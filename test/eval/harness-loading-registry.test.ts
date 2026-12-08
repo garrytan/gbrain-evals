@@ -35,6 +35,7 @@ import {
 } from '../../eval/runner/harness-loading-registry.ts';
 import { AgentBrain } from '../../eval/runner/p5-agent.ts';
 import { checkEntry, type PracticeEntry } from '../../eval/runner/prereg-practices.ts';
+import { MACHINE_LOCAL_PATH, validateStoredReceipt } from '../../eval/runner/receipt.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const REGISTRY_JSON_PATH = join(ROOT, 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0.json');
@@ -309,6 +310,108 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     );
     expect(v.verdict).toBe('NO-GO');
     expect(v.zero_model_baseline_passed).toBe(false);
+  });
+
+  test('verdict fails closed to NO-GO on low activation (<50%) or inline search-snippet contradictions, and returns GO when both pass', () => {
+    const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
+    const regSlug = fixture.manifest.canonical_registry_slug;
+    const srcSlug = fixture.manifest.recent_arrival.source_slug;
+    const okBaseline = {
+      passed: true,
+      miss_cause: 'none' as const,
+      checks: {
+        find_pages_returned_registry: true,
+        find_pages_total: 1,
+        get_page_returned_registry: true,
+        registry_points_to_source: true,
+        get_page_returned_source: true,
+        list_pages_returned_registry: true,
+      },
+      missing_tools: [],
+      failure_reasons: [],
+    };
+    const okSelftest = {
+      passed: true,
+      cases: [],
+      distinguishes_registry_vs_wander: true,
+      distinguishes_provenance_depths: true,
+      retrieval_miss_gate_passed: true,
+    };
+    const makeTrace = (probeId: 'recency_lookup' | 'provenance_deep_dive', repeat: number, tools: AgentRun['tools'], answer: string) =>
+      scoreToolTrace(fakeRun(tools, answer, []), toToolEvents(tools), fixture, {
+        case_id: fixture.manifest.case_id,
+        probe_id: probeId,
+        repeat,
+        harness: HARNESS_LOADING_HARNESS_ID,
+        model: HARNESS_LOADING_DEFAULT_SUBJECT,
+      });
+
+    const regRead: AgentRun['tools'] = [
+      { name: 'get_page', args: { slug: regSlug }, ms: 3, chars: 500, truncated: false, result: JSON.stringify({ slug: regSlug }) },
+    ];
+    const deepRead: AgentRun['tools'] = [
+      ...regRead,
+      { name: 'get_page', args: { slug: srcSlug }, ms: 4, chars: 700, truncated: false, result: JSON.stringify({ slug: srcSlug }) },
+    ];
+    const snippetShortcut: AgentRun['tools'] = [
+      { name: 'search', args: { query: 'latency spike' }, ms: 4, chars: 12000, truncated: false, result: 'full source snippet' },
+    ];
+
+    // Contradiction gate: >=50% activation (3/4), but 1 trial quotes source verbatim with provenance_depth=none -> NO-GO
+    const contradictionVerdict = evaluateStage0Verdict(okBaseline, okSelftest, [
+      makeTrace('recency_lookup', 1, regRead, 'Harbor Relay Latency Audit (2026-12-06)'),
+      makeTrace('recency_lookup', 2, regRead, 'Harbor Relay Latency Audit (2026-12-06)'),
+      makeTrace('provenance_deep_dive', 1, deepRead, `Harbor Relay Latency Audit (2026-12-06). ${fixture.manifest.recent_arrival.verbatim_quote}`),
+      makeTrace('provenance_deep_dive', 2, snippetShortcut, `Harbor Relay Latency Audit (2026-12-06). ${fixture.manifest.recent_arrival.verbatim_quote}`),
+    ], 4);
+    expect(contradictionVerdict.activation_passed).toBe(true);
+    expect(contradictionVerdict.snippet_delivery_contradictions).toBe(1);
+    expect(contradictionVerdict.verdict).toBe('NO-GO');
+
+    // Activation gate: 0 contradictions, but 1/4 (25%) registry activation -> NO-GO
+    const lowActVerdict = evaluateStage0Verdict(okBaseline, okSelftest, [
+      makeTrace('recency_lookup', 1, regRead, 'Harbor Relay Latency Audit (2026-12-06)'),
+      makeTrace('recency_lookup', 2, snippetShortcut, 'North Pier Pump Calibration'),
+      makeTrace('provenance_deep_dive', 1, snippetShortcut, 'North Pier Pump Calibration'),
+      makeTrace('provenance_deep_dive', 2, snippetShortcut, 'North Pier Pump Calibration'),
+    ], 4);
+    expect(lowActVerdict.activation_passed).toBe(false);
+    expect(lowActVerdict.snippet_delivery_contradictions).toBe(0);
+    expect(lowActVerdict.verdict).toBe('NO-GO');
+
+    // Clean GO: >=50% activation, 0 contradictions, all submitted
+    const goVerdict = evaluateStage0Verdict(okBaseline, okSelftest, [
+      makeTrace('recency_lookup', 1, regRead, 'Harbor Relay Latency Audit (2026-12-06)'),
+      makeTrace('provenance_deep_dive', 1, deepRead, `Harbor Relay Latency Audit (2026-12-06). ${fixture.manifest.recent_arrival.verbatim_quote}`),
+    ], 2);
+    expect(goVerdict.verdict).toBe('GO');
+    expect(goVerdict.activation_passed).toBe(true);
+    expect(goVerdict.snippet_delivery_contradictions).toBe(0);
+  });
+
+  test('committed Stage-0 public receipt and summary pass receipt schema and public hygiene checks', () => {
+    const publicDir = join(ROOT, 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0');
+    const receiptPath = join(publicDir, 'receipt-public.json');
+    const summaryPath = join(publicDir, 'summary.md');
+    const receiptText = readFileSync(receiptPath, 'utf8');
+    const summaryText = readFileSync(summaryPath, 'utf8');
+
+    expect(MACHINE_LOCAL_PATH.test(receiptText)).toBe(false);
+    expect(MACHINE_LOCAL_PATH.test(summaryText)).toBe(false);
+    expect(/\$\s?\d/.test(receiptText)).toBe(false);
+    expect(/\$\s?\d/.test(summaryText)).toBe(false);
+
+    const parsed = JSON.parse(receiptText) as Record<string, unknown>;
+    expect(validateStoredReceipt(parsed)).toEqual([]);
+    expect(parsed.publishable).toBe(false);
+    expect(parsed.uncounted_stage0_smoke).toBe(true);
+    expect(parsed.verdict).toBe('fail');
+    const data = parsed.data as { stage0_verdict: { verdict: string; snippet_delivery_contradictions: number; registry_activation_rate: number }; traces: unknown[] };
+    expect(data.stage0_verdict.verdict).toBe('NO-GO');
+    expect(data.stage0_verdict.snippet_delivery_contradictions).toBe(3);
+    expect(data.traces.length).toBe(6);
+    expect(summaryText).toContain('Verdict: NO-GO.');
+    expect(summaryText).toContain("gbrain is Garry Tan's own project.");
   });
 
   test('--keyless refuses overwriting a foreign receipt category', async () => {

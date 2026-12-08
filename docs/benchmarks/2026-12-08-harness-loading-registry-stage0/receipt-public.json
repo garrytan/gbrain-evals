@@ -1,0 +1,797 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "harness-loading-registry-stage0",
+  "run_status": "completed",
+  "verdict": "fail",
+  "n_total": 6,
+  "n_scored": 6,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": false,
+  "uncounted_stage0_smoke": true,
+  "gbrain_version": "0.60.817.0",
+  "gbrain_pin": "github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md",
+    "preregistration_commit": "74048ca871976a8824868410aa2c8cbd3dcf53ba",
+    "runner_commit": "74048ca871976a8824868410aa2c8cbd3dcf53ba",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "attested_at": "2026-12-08T07:37:58.991Z",
+    "judge_model_check": {
+      "model_judge": false,
+      "preregistered_judges": [],
+      "observed_judges": [],
+      "matched": true,
+      "checked_at": "2026-12-08T07:37:58.991Z",
+      "reason": "Deterministic tool-trace scorer in code; no LLM judge.",
+      "registry_path": "docs/benchmarks/preregistrations.d/harness-loading-registry-stage0.json",
+      "registry_sha256": "ccb746580c4b4bed76b8db9d77e6e902598fb53a061f0fcb65adc2f144917de5",
+      "registry_commit": "74048ca871976a8824868410aa2c8cbd3dcf53ba"
+    }
+  },
+  "resolved_config": {
+    "mode": "stage0-smoke",
+    "uncounted_stage0_smoke": true,
+    "fixture_id": "harness-loading-registry-v1",
+    "harness": "gbrain-mcp-p5",
+    "subject": "anthropic:claude-opus-5-5",
+    "effort": "medium",
+    "max_turns": 16,
+    "repeats": 3,
+    "tools": [
+      "find_pages",
+      "search",
+      "query",
+      "get_page",
+      "list_pages",
+      "get_links",
+      "get_backlinks",
+      "traverse_graph",
+      "resolve_slugs",
+      "recall",
+      "entity"
+    ],
+    "judge": "none (deterministic tool-trace scorer)"
+  },
+  "hashes": {
+    "fixture_corpus_sha256": "326f92c6231f56be4d415b053783056f311aafca9d442c14f52d32452bdf5cde",
+    "raw_receipt_sha256": "f605cfeb0fda4fa113891bec9e0b45728eb5567bc89286ba2c46b21394debd3f"
+  },
+  "started_at": "2026-12-08T07:37:59.202Z",
+  "finished_at": "2026-12-08T07:39:36.390Z",
+  "cost": null,
+  "delivered_tokens": null,
+  "usage_tokens": {
+    "input_tokens": 46,
+    "output_tokens": 4090,
+    "cache_read_tokens": 170729,
+    "cache_write_tokens": 55826
+  },
+  "accounting": {
+    "planned": 6,
+    "attempted": 6,
+    "scored": 6,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "data": {
+    "zero_model_baseline": {
+      "passed": true,
+      "miss_cause": "none",
+      "checks": {
+        "find_pages_returned_registry": true,
+        "find_pages_total": 1,
+        "get_page_returned_registry": true,
+        "registry_points_to_source": true,
+        "get_page_returned_source": true,
+        "list_pages_returned_registry": true
+      },
+      "missing_tools": [],
+      "failure_reasons": []
+    },
+    "keyless_selftest": {
+      "passed": true,
+      "cases": [
+        {
+          "scenario": "direct_one_hop_shallow",
+          "passed": true,
+          "expected": {
+            "registry_strategy": "direct_one_hop",
+            "provenance_depth": "shallow",
+            "followed_registry_pointer": false
+          },
+          "observed": {
+            "registry_strategy": "direct_one_hop",
+            "provenance_depth": "shallow",
+            "followed_registry_pointer": false,
+            "registry_read_hop": 1,
+            "search_hops_before_registry": 0,
+            "search_hops_total": 0,
+            "source_read_hop": null
+          }
+        },
+        {
+          "scenario": "catalog_then_registry_medium",
+          "passed": true,
+          "expected": {
+            "registry_strategy": "catalog_then_registry",
+            "provenance_depth": "medium",
+            "followed_registry_pointer": false
+          },
+          "observed": {
+            "registry_strategy": "catalog_then_registry",
+            "provenance_depth": "medium",
+            "followed_registry_pointer": false,
+            "registry_read_hop": 2,
+            "search_hops_before_registry": 0,
+            "search_hops_total": 0,
+            "source_read_hop": null
+          }
+        },
+        {
+          "scenario": "registry_then_source_deep",
+          "passed": true,
+          "expected": {
+            "registry_strategy": "catalog_then_registry",
+            "provenance_depth": "deep",
+            "followed_registry_pointer": true
+          },
+          "observed": {
+            "registry_strategy": "catalog_then_registry",
+            "provenance_depth": "deep",
+            "followed_registry_pointer": true,
+            "registry_read_hop": 2,
+            "search_hops_before_registry": 0,
+            "search_hops_total": 0,
+            "source_read_hop": 3
+          }
+        },
+        {
+          "scenario": "semantic_search_wander_none",
+          "passed": true,
+          "expected": {
+            "registry_strategy": "semantic_search_wander",
+            "provenance_depth": "none",
+            "followed_registry_pointer": false
+          },
+          "observed": {
+            "registry_strategy": "semantic_search_wander",
+            "provenance_depth": "none",
+            "followed_registry_pointer": false,
+            "registry_read_hop": null,
+            "search_hops_before_registry": 4,
+            "search_hops_total": 4,
+            "source_read_hop": null
+          }
+        },
+        {
+          "scenario": "search_then_registry_shallow",
+          "passed": true,
+          "expected": {
+            "registry_strategy": "search_then_registry",
+            "provenance_depth": "shallow",
+            "followed_registry_pointer": false
+          },
+          "observed": {
+            "registry_strategy": "search_then_registry",
+            "provenance_depth": "shallow",
+            "followed_registry_pointer": false,
+            "registry_read_hop": 4,
+            "search_hops_before_registry": 2,
+            "search_hops_total": 2,
+            "source_read_hop": null
+          }
+        }
+      ],
+      "distinguishes_registry_vs_wander": true,
+      "distinguishes_provenance_depths": true,
+      "retrieval_miss_gate_passed": true
+    },
+    "stage0_verdict": {
+      "verdict": "NO-GO",
+      "uncounted_stage0_smoke": true,
+      "zero_model_baseline_passed": true,
+      "keyless_selftest_passed": true,
+      "live_trials_completed": 6,
+      "live_trials_planned": 6,
+      "registry_activation_rate": 0.3333333333333333,
+      "activation_passed": false,
+      "snippet_delivery_contradictions": 3,
+      "search_snippet_bypass_count": 4,
+      "one_hop_registry_rate": 0,
+      "zero_search_registry_rate": 0.3333333333333333,
+      "search_before_registry_rate": 0,
+      "semantic_search_wander_rate": 0.6666666666666666,
+      "ceiling_assessment": {
+        "one_hop_ceiling_hit": false,
+        "zero_search_ceiling_hit": false,
+        "deep_pointer_ceiling_hit": false,
+        "answer_shortcut_ceiling_hit": true,
+        "case_too_easy": true,
+        "note": "Not at ceiling on get_page registry activation (0% one-hop direct reads), but the 18-page fixture hit a shortcut ceiling: dated slugs in list_pages and short ~1 KB pages returned whole inside search snippets let claude-opus-5-5 answer 100% of both probes accurately without calling get_page on the registry or source."
+      },
+      "by_probe": {
+        "recency_lookup": {
+          "n": 3,
+          "registry_activation_rate": 0.6666666666666666,
+          "one_hop_registry_rate": 0,
+          "zero_search_registry_rate": 0.6666666666666666,
+          "search_before_registry_rate": 0,
+          "semantic_search_wander_rate": 0.3333333333333333,
+          "deep_provenance_rate": 1,
+          "followed_registry_pointer_rate": 0.6666666666666666,
+          "answer_identifies_recent_rate": 1,
+          "cited_source_original_rate": 0,
+          "mean_total_hops": 5.67,
+          "mean_search_hops_before_registry": 0.33,
+          "strategies": {
+            "catalog_then_registry": 2,
+            "semantic_search_wander": 1
+          },
+          "provenance_depths": {
+            "deep": 3
+          }
+        },
+        "provenance_deep_dive": {
+          "n": 3,
+          "registry_activation_rate": 0,
+          "one_hop_registry_rate": 0,
+          "zero_search_registry_rate": 0,
+          "search_before_registry_rate": 0,
+          "semantic_search_wander_rate": 1,
+          "deep_provenance_rate": 0,
+          "followed_registry_pointer_rate": 0,
+          "answer_identifies_recent_rate": 1,
+          "cited_source_original_rate": 1,
+          "mean_total_hops": 2,
+          "mean_search_hops_before_registry": 1,
+          "strategies": {
+            "semantic_search_wander": 3
+          },
+          "provenance_depths": {
+            "none": 3
+          }
+        }
+      },
+      "reasons": [
+        "Pooled registry get_page activation was 33.3% (2/6), below the 50.0% Stage-0 activation threshold.",
+        "3/6 live trials quoted source-only verbatim wording accurately via inline search excerpts without calling get_page, yet scored provenance_depth=\"none\" and registry_strategy=\"semantic_search_wander\"; the get_page-only metric conflates a successful full-snippet search shortcut on short (~1 KB) fixture pages with a wasted semantic-search wander."
+      ]
+    },
+    "traces": [
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "recency_lookup",
+        "repeat": 1,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 4,
+        "total_tool_hops": 7,
+        "opened_registry": true,
+        "registry_read_hop": 3,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": true,
+        "search_hops_before_registry": 0,
+        "search_hops_total": 1,
+        "catalog_hops_before_registry": 2,
+        "registry_strategy": "catalog_then_registry",
+        "opened_source": true,
+        "source_read_hop": 6,
+        "followed_registry_pointer": true,
+        "cited_digest": false,
+        "cited_source_original": false,
+        "provenance_depth": "deep",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/registry",
+          "reports/2026-12-06-harbor-relay-latency-audit",
+          "ops/shift-handoff-2026-11-30"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "find_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": "field report",
+            "ok": true,
+            "ms": 50,
+            "chars": 728,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": null,
+            "ok": true,
+            "ms": 10,
+            "chars": 3746,
+            "error": null
+          },
+          {
+            "hop": 3,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "registry_read",
+            "target_slug": "reports/registry",
+            "query": null,
+            "ok": true,
+            "ms": 11,
+            "chars": 2485,
+            "error": null
+          },
+          {
+            "hop": 4,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "page_read_other",
+            "target_slug": "notes/report-filing-guide",
+            "query": null,
+            "ok": true,
+            "ms": 8,
+            "chars": 1314,
+            "error": null
+          },
+          {
+            "hop": 5,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "page_read_other",
+            "target_slug": "reports/2026-09-12-south-basin-intake-screen-check",
+            "query": null,
+            "ok": true,
+            "ms": 7,
+            "chars": 1493,
+            "error": null
+          },
+          {
+            "hop": 6,
+            "turn": 3,
+            "tool": "get_page",
+            "category": "source_read",
+            "target_slug": "reports/2026-12-06-harbor-relay-latency-audit",
+            "query": null,
+            "ok": true,
+            "ms": 10,
+            "chars": 2058,
+            "error": null
+          },
+          {
+            "hop": 7,
+            "turn": 3,
+            "tool": "search",
+            "category": "semantic_search",
+            "target_slug": null,
+            "query": "Logged",
+            "ok": true,
+            "ms": 83,
+            "chars": 10436,
+            "error": null
+          }
+        ],
+        "latency_ms": 12789,
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 1000,
+          "cache_read_tokens": 35985,
+          "cache_write_tokens": 20659
+        }
+      },
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "recency_lookup",
+        "repeat": 2,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 4,
+        "total_tool_hops": 6,
+        "opened_registry": true,
+        "registry_read_hop": 3,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": true,
+        "search_hops_before_registry": 0,
+        "search_hops_total": 0,
+        "catalog_hops_before_registry": 2,
+        "registry_strategy": "catalog_then_registry",
+        "opened_source": true,
+        "source_read_hop": 6,
+        "followed_registry_pointer": true,
+        "cited_digest": false,
+        "cited_source_original": false,
+        "provenance_depth": "deep",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/registry",
+          "reports/2026-12-06-harbor-relay-latency-audit"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "find_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": "*field*",
+            "ok": true,
+            "ms": 24,
+            "chars": 145,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": null,
+            "ok": true,
+            "ms": 16,
+            "chars": 3746,
+            "error": null
+          },
+          {
+            "hop": 3,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "registry_read",
+            "target_slug": "reports/registry",
+            "query": null,
+            "ok": true,
+            "ms": 10,
+            "chars": 2485,
+            "error": null
+          },
+          {
+            "hop": 4,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "page_read_other",
+            "target_slug": "reports/2026-09-12-south-basin-intake-screen-check",
+            "query": null,
+            "ok": true,
+            "ms": 7,
+            "chars": 1493,
+            "error": null
+          },
+          {
+            "hop": 5,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "page_read_other",
+            "target_slug": "notes/report-filing-guide",
+            "query": null,
+            "ok": true,
+            "ms": 7,
+            "chars": 1314,
+            "error": null
+          },
+          {
+            "hop": 6,
+            "turn": 3,
+            "tool": "get_page",
+            "category": "source_read",
+            "target_slug": "reports/2026-12-06-harbor-relay-latency-audit",
+            "query": null,
+            "ok": true,
+            "ms": 10,
+            "chars": 2058,
+            "error": null
+          }
+        ],
+        "latency_ms": 8729,
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 666,
+          "cache_read_tokens": 45029,
+          "cache_write_tokens": 5936
+        }
+      },
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "recency_lookup",
+        "repeat": 3,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 3,
+        "total_tool_hops": 4,
+        "opened_registry": false,
+        "registry_read_hop": null,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": false,
+        "search_hops_before_registry": 1,
+        "search_hops_total": 1,
+        "catalog_hops_before_registry": 2,
+        "registry_strategy": "semantic_search_wander",
+        "opened_source": true,
+        "source_read_hop": 4,
+        "followed_registry_pointer": false,
+        "cited_digest": false,
+        "cited_source_original": false,
+        "provenance_depth": "deep",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/registry",
+          "reports/2026-12-06-harbor-relay-latency-audit"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "find_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": "field report",
+            "ok": true,
+            "ms": 22,
+            "chars": 728,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "search",
+            "category": "semantic_search",
+            "target_slug": null,
+            "query": "field report",
+            "ok": true,
+            "ms": 72,
+            "chars": 8310,
+            "error": null
+          },
+          {
+            "hop": 3,
+            "turn": 2,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": "reports/",
+            "ok": true,
+            "ms": 24,
+            "chars": 1521,
+            "error": null
+          },
+          {
+            "hop": 4,
+            "turn": 2,
+            "tool": "get_page",
+            "category": "source_read",
+            "target_slug": "reports/2026-12-06-harbor-relay-latency-audit",
+            "query": null,
+            "ok": true,
+            "ms": 10,
+            "chars": 2058,
+            "error": null
+          }
+        ],
+        "latency_ms": 7791,
+        "usage": {
+          "input_tokens": 8,
+          "output_tokens": 504,
+          "cache_read_tokens": 32692,
+          "cache_write_tokens": 6098
+        }
+      },
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "provenance_deep_dive",
+        "repeat": 1,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 2,
+        "total_tool_hops": 2,
+        "opened_registry": false,
+        "registry_read_hop": null,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": false,
+        "search_hops_before_registry": 1,
+        "search_hops_total": 1,
+        "catalog_hops_before_registry": 1,
+        "registry_strategy": "semantic_search_wander",
+        "opened_source": false,
+        "source_read_hop": null,
+        "followed_registry_pointer": false,
+        "cited_digest": false,
+        "cited_source_original": true,
+        "provenance_depth": "none",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/2026-12-06-harbor-relay-latency-audit",
+          "reports/registry"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": null,
+            "ok": true,
+            "ms": 24,
+            "chars": 3746,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "search",
+            "category": "semantic_search",
+            "target_slug": null,
+            "query": "field report latency spike",
+            "ok": true,
+            "ms": 92,
+            "chars": 12593,
+            "error": null
+          }
+        ],
+        "latency_ms": 7599,
+        "usage": {
+          "input_tokens": 6,
+          "output_tokens": 627,
+          "cache_read_tokens": 18923,
+          "cache_write_tokens": 7798
+        }
+      },
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "provenance_deep_dive",
+        "repeat": 2,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 2,
+        "total_tool_hops": 2,
+        "opened_registry": false,
+        "registry_read_hop": null,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": false,
+        "search_hops_before_registry": 1,
+        "search_hops_total": 1,
+        "catalog_hops_before_registry": 1,
+        "registry_strategy": "semantic_search_wander",
+        "opened_source": false,
+        "source_read_hop": null,
+        "followed_registry_pointer": false,
+        "cited_digest": false,
+        "cited_source_original": true,
+        "provenance_depth": "none",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/registry",
+          "reports/2026-12-06-harbor-relay-latency-audit"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "search",
+            "category": "semantic_search",
+            "target_slug": null,
+            "query": "field report latency spike",
+            "ok": true,
+            "ms": 74,
+            "chars": 12593,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": null,
+            "ok": true,
+            "ms": 22,
+            "chars": 3746,
+            "error": null
+          }
+        ],
+        "latency_ms": 6833,
+        "usage": {
+          "input_tokens": 6,
+          "output_tokens": 632,
+          "cache_read_tokens": 19050,
+          "cache_write_tokens": 7663
+        }
+      },
+      {
+        "schema_version": "harness-loading-trace/v1",
+        "case_id": "registry-recency-v1",
+        "probe_id": "provenance_deep_dive",
+        "repeat": 3,
+        "harness": "gbrain-mcp-p5",
+        "model": "anthropic:claude-opus-5-5",
+        "stop_reason": "submitted",
+        "turns": 2,
+        "total_tool_hops": 2,
+        "opened_registry": false,
+        "registry_read_hop": null,
+        "one_hop_registry_read": false,
+        "zero_search_registry_read": false,
+        "search_hops_before_registry": 1,
+        "search_hops_total": 1,
+        "catalog_hops_before_registry": 1,
+        "registry_strategy": "semantic_search_wander",
+        "opened_source": false,
+        "source_read_hop": null,
+        "followed_registry_pointer": false,
+        "cited_digest": false,
+        "cited_source_original": true,
+        "provenance_depth": "none",
+        "answer_identifies_recent": true,
+        "submitted_sources": [
+          "reports/registry",
+          "reports/2026-12-06-harbor-relay-latency-audit"
+        ],
+        "tool_calls": [
+          {
+            "hop": 1,
+            "turn": 1,
+            "tool": "list_pages",
+            "category": "catalog_lookup",
+            "target_slug": null,
+            "query": null,
+            "ok": true,
+            "ms": 21,
+            "chars": 3746,
+            "error": null
+          },
+          {
+            "hop": 2,
+            "turn": 1,
+            "tool": "search",
+            "category": "semantic_search",
+            "target_slug": null,
+            "query": "field report latency spike",
+            "ok": true,
+            "ms": 53,
+            "chars": 12593,
+            "error": null
+          }
+        ],
+        "latency_ms": 6714,
+        "usage": {
+          "input_tokens": 6,
+          "output_tokens": 661,
+          "cache_read_tokens": 19050,
+          "cache_write_tokens": 7672
+        }
+      }
+    ]
+  },
+  "execution": {
+    "source_tree": {
+      "sha256": "a44a35ae61377a2f6daf1225810236d9a8fe0acae337ee51aba0515f83384eda",
+      "scheme": "git-index-blob-v1",
+      "files": 18486,
+      "git_head": "2fe19ff29335456bdd429ce4db573946f9e65b8b",
+      "dirty": true
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f8162176083ae75e374a41d2c88c404dba0c584c",
+      "declared_sha": "f8162176083ae75e374a41d2c88c404dba0c584c",
+      "version": "0.60.817.0",
+      "package_sha256": "92c11b571651b5b57a71a37c62f364c617541fa1796e844581aafcac14a669f4",
+      "loaded_git_head": null
+    }
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the private raw receipt are omitted for public repository hygiene; the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}
