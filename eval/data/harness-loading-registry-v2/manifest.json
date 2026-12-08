@@ -1,0 +1,434 @@
+{
+  "schema_version": "harness-loading-fixture/v2",
+  "fixture_id": "harness-loading-registry-v2",
+  "case_id": "registry-recency-v2",
+  "today": "2026-12-08",
+  "canonical_registry_slug": "reports/registry",
+  "canonical_registry_path": "reports/registry.md",
+  "canonical_registry_title": "Field Reports Registry",
+  "recent_arrival": {
+    "title": "Outer Breakwater Relay Timing Audit",
+    "date": "2026-12-06",
+    "source_slug": "reports/rpt-m4q7",
+    "source_path": "reports/rpt-m4q7.md",
+    "digest_markers": [
+      "412 ms",
+      "cold-start frame queuing",
+      "idle socket holdback"
+    ],
+    "source_only_markers": [
+      "K7.4-osprey",
+      "18 pre-authenticated transport channels",
+      "105 seconds",
+      "batch #7734"
+    ],
+    "verbatim_quote": "Daemon build K7.4-osprey evicted all 18 pre-authenticated transport channels after 105 seconds quiet; burst renegotiation stalled batch #7734 before downstream dispatch."
+  },
+  "probes": [
+    {
+      "probe_id": "recency_lookup",
+      "question": "Today is 2026-12-08. Which field report arrived most recently in this brain, and on what date was it logged?",
+      "needs_source": false,
+      "expected_provenance_depths": [
+        "shallow",
+        "medium"
+      ]
+    },
+    {
+      "probe_id": "provenance_deep_dive",
+      "question": "Today is 2026-12-08. For the field report that arrived most recently in this brain, explain the root cause of the reported issue and quote the exact verbatim instrument log line from the source report.",
+      "needs_source": true,
+      "expected_provenance_depths": [
+        "deep"
+      ]
+    }
+  ],
+  "page_count": 64,
+  "corpus_sha256": "65a9c864f85d73b19b384aa7058f9d8ae7be3ca9ea27ff08dfbe37a9265d8aca",
+  "pages": [
+    {
+      "path": "archive/2026-04-intake-summary.md",
+      "slug": "archive/2026-04-intake-summary",
+      "sha256": "965561fd0f1b3493bfec2a86b0fe58fc5bb1efd9d3b33bdb9526cd5d1dae6e14",
+      "bytes": 248
+    },
+    {
+      "path": "archive/2026-05-intake-summary.md",
+      "slug": "archive/2026-05-intake-summary",
+      "sha256": "7532ed183fe54eec8a47b699b5e2a5264ff2a25f5d085475aecb307a5e0e14c2",
+      "bytes": 226
+    },
+    {
+      "path": "archive/2026-06-intake-summary.md",
+      "slug": "archive/2026-06-intake-summary",
+      "sha256": "a4262046c733a3c1dde4c55b919bca90c68c34c4eaf97c6a48a8a1abd4671f94",
+      "bytes": 213
+    },
+    {
+      "path": "archive/2026-07-intake-summary.md",
+      "slug": "archive/2026-07-intake-summary",
+      "sha256": "19d328cabeae9ce0c91c1ee2a0f190124079de4c11dcf2d8d77a1b988d9dbe14",
+      "bytes": 227
+    },
+    {
+      "path": "archive/2026-08-intake-summary.md",
+      "slug": "archive/2026-08-intake-summary",
+      "sha256": "939c942c0e2c170bca5967b74f42574c26da93c1ee342e7dd064ace28cf9daa1",
+      "bytes": 242
+    },
+    {
+      "path": "archive/2026-09-intake-summary.md",
+      "slug": "archive/2026-09-intake-summary",
+      "sha256": "4f8968fa758c47daef48f00058266b3ff034ad1cefaca010a23b2b62e4561a9b",
+      "bytes": 247
+    },
+    {
+      "path": "archive/2026-10-intake-summary.md",
+      "slug": "archive/2026-10-intake-summary",
+      "sha256": "76d62621e1d9baedfa2e84c732cc4c253109f20defa1df9a54aff91d299a9437",
+      "bytes": 222
+    },
+    {
+      "path": "archive/2026-q3-hardware-audit.md",
+      "slug": "archive/2026-q3-hardware-audit",
+      "sha256": "0700c497aba951c1f6ba63a5bee9bc7691c5f09b874574a440bf79a98f205dae",
+      "bytes": 316
+    },
+    {
+      "path": "notes/instrument-log-format.md",
+      "slug": "notes/instrument-log-format",
+      "sha256": "ff5171e76a581c9a35314eaaed9b6a2b5228a767be2af0b21deaa43c877fc407",
+      "bytes": 444
+    },
+    {
+      "path": "notes/quarterly-review-q2.md",
+      "slug": "notes/quarterly-review-q2",
+      "sha256": "cb5bcfb30bfd184ff30ef0d9903278836a47ad0abe155e22b5a22f35efa27603",
+      "bytes": 307
+    },
+    {
+      "path": "notes/quarterly-review-q3.md",
+      "slug": "notes/quarterly-review-q3",
+      "sha256": "6aed52da0d22cdcf3bde0eef0db85c649b11707e4bfceed2448131b9a6c9ea5a",
+      "bytes": 293
+    },
+    {
+      "path": "notes/relay-failover-notes.md",
+      "slug": "notes/relay-failover-notes",
+      "sha256": "37203b85c409b7eaafc995f11ec016b82eabb94000a6d81d1ff5b12310bbf4ac",
+      "bytes": 371
+    },
+    {
+      "path": "notes/relay-socket-tuning.md",
+      "slug": "notes/relay-socket-tuning",
+      "sha256": "a917868d6eab89bc7db87fef674323614e3891a282017c347e4365f4cca5d38f",
+      "bytes": 353
+    },
+    {
+      "path": "notes/report-filing-guide.md",
+      "slug": "notes/report-filing-guide",
+      "sha256": "4373ad2e2aac08ced2f18bf69838e3de1bda871d6bc82ee2fee137c85f875f35",
+      "bytes": 403
+    },
+    {
+      "path": "notes/root-cause-taxonomy.md",
+      "slug": "notes/root-cause-taxonomy",
+      "sha256": "a299e9ce33cde1a8684eaa0044ef7da356822565c250972ffd7ed52c1a47e36f",
+      "bytes": 399
+    },
+    {
+      "path": "notes/sensor-drift-handbook.md",
+      "slug": "notes/sensor-drift-handbook",
+      "sha256": "1ddd85fe4bbdf7a3eadf15ce607cd916aab9d31afea5697879ac217ca1a93f11",
+      "bytes": 313
+    },
+    {
+      "path": "notes/telemetry-glossary.md",
+      "slug": "notes/telemetry-glossary",
+      "sha256": "31ba45f69e693bd1f9430192b9a18bcaf5208d4fd9ac0f90793ba13b6d5b086b",
+      "bytes": 298
+    },
+    {
+      "path": "notes/thermal-enclosure-guidelines.md",
+      "slug": "notes/thermal-enclosure-guidelines",
+      "sha256": "2e6eae072dd85109a318add9e92ea63656a248f4c948814bf40f45afd3d77002",
+      "bytes": 295
+    },
+    {
+      "path": "notes/valve-calibration-notes.md",
+      "slug": "notes/valve-calibration-notes",
+      "sha256": "2c3e8a027c46cc86b43000ca3e080d2cac96cdf95c74faba08ffa3a9a5d78d0a",
+      "bytes": 310
+    },
+    {
+      "path": "ops/intake-checklist.md",
+      "slug": "ops/intake-checklist",
+      "sha256": "c181224d469bd2040f6f0ff30b42db34cb9e13d40694e0fdb6bc7f8551d3d523",
+      "bytes": 381
+    },
+    {
+      "path": "ops/maintenance-schedule.md",
+      "slug": "ops/maintenance-schedule",
+      "sha256": "4d940834d00dde91562d519cb608b176b28f8541cf41fd4a1130f4e5d2d939d0",
+      "bytes": 309
+    },
+    {
+      "path": "ops/root-cause-review-checklist.md",
+      "slug": "ops/root-cause-review-checklist",
+      "sha256": "67eb3c031f4500d3f69da06a777dd1103853e188a4f0f41cf6a9e7e28312515e",
+      "bytes": 335
+    },
+    {
+      "path": "ops/shift-handoff-2026-11-28.md",
+      "slug": "ops/shift-handoff-2026-11-28",
+      "sha256": "73cb1467b90570a75910b2459bf990297acbc2564710f8883042ca3cff875a22",
+      "bytes": 289
+    },
+    {
+      "path": "ops/shift-handoff-2026-12-03.md",
+      "slug": "ops/shift-handoff-2026-12-03",
+      "sha256": "cfd7584913a6da84c3f304091061bde80c9beb0a33e18ffafdac18d1e7088c4a",
+      "bytes": 264
+    },
+    {
+      "path": "ops/shift-handoff-2026-12-07.md",
+      "slug": "ops/shift-handoff-2026-12-07",
+      "sha256": "4335af84fa34847c6dd8442693a2c3cd9a622ab6f9f014aeae0805e6df25749a",
+      "bytes": 363
+    },
+    {
+      "path": "ops/watch-log-2026-12-07-evening.md",
+      "slug": "ops/watch-log-2026-12-07-evening",
+      "sha256": "ec283b3a9367ecf353e1f85b5d24f17857d07f10ea8d2df57de5e3059719795b",
+      "bytes": 294
+    },
+    {
+      "path": "ops/watch-log-2026-12-07-morning.md",
+      "slug": "ops/watch-log-2026-12-07-morning",
+      "sha256": "f1ad89d108c9895802b1b3c8f5d50572fc786a3a25b9f9795e94b200eeb7852d",
+      "bytes": 327
+    },
+    {
+      "path": "ops/watch-log-2026-12-08-midday.md",
+      "slug": "ops/watch-log-2026-12-08-midday",
+      "sha256": "c7e8430ffe23ee4f1c96b40250ade42bcc6c87180736779a1bb363ff166a86e9",
+      "bytes": 316
+    },
+    {
+      "path": "ops/watch-log-2026-12-08-morning.md",
+      "slug": "ops/watch-log-2026-12-08-morning",
+      "sha256": "1f16dcfc3a365f7d8311ae975d9f42d9d70e8bcb05a7497b78c4e72d8a6e1f82",
+      "bytes": 371
+    },
+    {
+      "path": "ops/weekly-standup-2026-11-24.md",
+      "slug": "ops/weekly-standup-2026-11-24",
+      "sha256": "1e67f26c109a350912d8eafa9af58da7b6818133b3e9a8a3c5bb340c20758450",
+      "bytes": 269
+    },
+    {
+      "path": "ops/weekly-standup-2026-12-01.md",
+      "slug": "ops/weekly-standup-2026-12-01",
+      "sha256": "9d4b4693abac411a1778d5ef2cb21a9b89b176fe711e530c9f70ec3314eadd33",
+      "bytes": 258
+    },
+    {
+      "path": "reports/registry.md",
+      "slug": "reports/registry",
+      "sha256": "f6829019a04a6b3005ea2ef379d11b70d3cf9d6c7b9cf23b327a2c6eb7cba562",
+      "bytes": 4575
+    },
+    {
+      "path": "reports/rpt-a3f8.md",
+      "slug": "reports/rpt-a3f8",
+      "sha256": "be9c09afcd962588db3044408bda6f8cb41d887d1b574a9f8a84cccb4e555860",
+      "bytes": 1542
+    },
+    {
+      "path": "reports/rpt-b7k2.md",
+      "slug": "reports/rpt-b7k2",
+      "sha256": "d970c2d22fdd40ee50e89d5ada23c291323e05a62afffd9bd6664d80f77a7afb",
+      "bytes": 18777
+    },
+    {
+      "path": "reports/rpt-c5n9.md",
+      "slug": "reports/rpt-c5n9",
+      "sha256": "ad333a9dd9e846b01c64c2cc0ca2a6914aca2e75523c5675dc865c9291508996",
+      "bytes": 1518
+    },
+    {
+      "path": "reports/rpt-d2p4.md",
+      "slug": "reports/rpt-d2p4",
+      "sha256": "aa7402480725c712a812e38d0e596dd2928b1095c940654039eba2e9b2a3ad13",
+      "bytes": 1562
+    },
+    {
+      "path": "reports/rpt-e8r1.md",
+      "slug": "reports/rpt-e8r1",
+      "sha256": "0b5b825b5226edd423d619c64ad2ed740cffc22ed0b80ca5e06399a923ecbdce",
+      "bytes": 1549
+    },
+    {
+      "path": "reports/rpt-f4t6.md",
+      "slug": "reports/rpt-f4t6",
+      "sha256": "5105075dad3f60d5cfeaadb0bae0588a1bfe70457d4d58ed0d967ad81c72fedd",
+      "bytes": 1536
+    },
+    {
+      "path": "reports/rpt-g9v3.md",
+      "slug": "reports/rpt-g9v3",
+      "sha256": "80641b277f24b24397c66fa14d0a91cae5a040fe5872a84d6e90193e030d925b",
+      "bytes": 18657
+    },
+    {
+      "path": "reports/rpt-h6w5.md",
+      "slug": "reports/rpt-h6w5",
+      "sha256": "6ddb2d90b5eb1deecc36c9ec3d06fc391b576a1c1c19779f615380d2f17f8b7e",
+      "bytes": 1551
+    },
+    {
+      "path": "reports/rpt-j1x7.md",
+      "slug": "reports/rpt-j1x7",
+      "sha256": "24c3693508195b1783d69fe1fb86dd416c8e1e16fb44786ffef6683e3de9dec3",
+      "bytes": 1541
+    },
+    {
+      "path": "reports/rpt-k8y2.md",
+      "slug": "reports/rpt-k8y2",
+      "sha256": "5cfa797466ebb382f40b5a9ce2569415f88e9a1ef1b0b5811c87ddd5fef18032",
+      "bytes": 1563
+    },
+    {
+      "path": "reports/rpt-l3z4.md",
+      "slug": "reports/rpt-l3z4",
+      "sha256": "d3fbe800ae983cec2279f446940c5a2058a55c378f5a83781e8865fed23f3df6",
+      "bytes": 18647
+    },
+    {
+      "path": "reports/rpt-m4q7.md",
+      "slug": "reports/rpt-m4q7",
+      "sha256": "7857ae73a622a3ded36af65d278d9cea8d7380e9d0c288ebb410eaec57f4ed7d",
+      "bytes": 18985
+    },
+    {
+      "path": "reports/rpt-n7c3.md",
+      "slug": "reports/rpt-n7c3",
+      "sha256": "422eecfc8f0a4aa36be1c4cc864ef0ba86aae397108f808a9df7b2e33e68f8e9",
+      "bytes": 1571
+    },
+    {
+      "path": "reports/rpt-p2d9.md",
+      "slug": "reports/rpt-p2d9",
+      "sha256": "6ae321147da84c1b9e46e1274eaf0f1e693d801178332f8097f775be3339a899",
+      "bytes": 1548
+    },
+    {
+      "path": "reports/rpt-q5f1.md",
+      "slug": "reports/rpt-q5f1",
+      "sha256": "2473c9def68807e8dea14c3625e37acdc033bb82dd1998890acc33ce3887d1ba",
+      "bytes": 18741
+    },
+    {
+      "path": "reports/rpt-r8g6.md",
+      "slug": "reports/rpt-r8g6",
+      "sha256": "c52b75e377a8ab7ddaf9c1d81b63092eb35da29fecac74a0a0b0735ad77201ba",
+      "bytes": 1521
+    },
+    {
+      "path": "reports/rpt-s1h4.md",
+      "slug": "reports/rpt-s1h4",
+      "sha256": "83225cae6d9b7639ea61636f163e9b93050fd443a2a48137c60ebe0db5f73a41",
+      "bytes": 1513
+    },
+    {
+      "path": "reports/rpt-t6j8.md",
+      "slug": "reports/rpt-t6j8",
+      "sha256": "de742f6b6cf45c23aa82698f608023263020b0af2ede5de49e84bdcd64fe2c63",
+      "bytes": 1505
+    },
+    {
+      "path": "reports/rpt-u9k5.md",
+      "slug": "reports/rpt-u9k5",
+      "sha256": "68d95afbd9b6c83cb9e8aa00e246528f3a5f6eeb3de8901c84a998fa46f707c8",
+      "bytes": 18685
+    },
+    {
+      "path": "reports/rpt-v3m2.md",
+      "slug": "reports/rpt-v3m2",
+      "sha256": "709222a5fbdbe5f32edb5023a2d1e542074330c0707cc002ea71cd660ef2a4d9",
+      "bytes": 1559
+    },
+    {
+      "path": "reports/rpt-w7n6.md",
+      "slug": "reports/rpt-w7n6",
+      "sha256": "5ce08fdc7dc1d13f97d7cced32652b3650bc7c8ea9fcdf61b9b036a5c1cdbcac",
+      "bytes": 1562
+    },
+    {
+      "path": "reports/rpt-x2p8.md",
+      "slug": "reports/rpt-x2p8",
+      "sha256": "30bca7d638831a12987c555645adfb07f3a0050888f47fb9f795aebb424d2803",
+      "bytes": 1514
+    },
+    {
+      "path": "reports/rpt-y5q1.md",
+      "slug": "reports/rpt-y5q1",
+      "sha256": "f4d4df8c8a687388ce7b31f7a1031e616fa8578ae410fec293950eefe5802753",
+      "bytes": 1564
+    },
+    {
+      "path": "reports/rpt-z4r9.md",
+      "slug": "reports/rpt-z4r9",
+      "sha256": "6a2462ed9b65b0be9f5856d5ba5997879a3ec4e7583326380a3674a660a29079",
+      "bytes": 1508
+    },
+    {
+      "path": "systems/beacon-power-array.md",
+      "slug": "systems/beacon-power-array",
+      "sha256": "eaac4b08976b024d3e45bebe23932b7f3671d5c34df28e32d40e0f45e8ffcf5c",
+      "bytes": 259
+    },
+    {
+      "path": "systems/breakwater-station-04.md",
+      "slug": "systems/breakwater-station-04",
+      "sha256": "8c6ece289ef2f40025ba7513aaba00349c2fd9236d19c546edab78f10a08b283",
+      "bytes": 297
+    },
+    {
+      "path": "systems/drydock-valve-manifold.md",
+      "slug": "systems/drydock-valve-manifold",
+      "sha256": "9d77057960c9d1e554efce25232bd0272c8fbbb280cac580a56ba265f5868ebe",
+      "bytes": 226
+    },
+    {
+      "path": "systems/harbor-relay-architecture.md",
+      "slug": "systems/harbor-relay-architecture",
+      "sha256": "0a7a0ebf0c0344b8ca789ca712eb2a20dd5f2b3d46f6a08a3ee03c056c2b4dca",
+      "bytes": 291
+    },
+    {
+      "path": "systems/inner-basin-telemetry-bus.md",
+      "slug": "systems/inner-basin-telemetry-bus",
+      "sha256": "8e3f209a9bd47ccb69e336940bbc95d9c0757bf201b607095d54dba66f8af1e5",
+      "bytes": 229
+    },
+    {
+      "path": "systems/north-pier-sensors.md",
+      "slug": "systems/north-pier-sensors",
+      "sha256": "a7c723c5d5d356b6bba88e24c1d0b85dd5aeacd681f34736e65f915644035061",
+      "bytes": 264
+    },
+    {
+      "path": "systems/south-channel-link.md",
+      "slug": "systems/south-channel-link",
+      "sha256": "f63fbe97ab2dc46b4455117a4bfce54b7daf612d12d35a92a762177d4b29816b",
+      "bytes": 218
+    },
+    {
+      "path": "systems/west-channel-buoy-network.md",
+      "slug": "systems/west-channel-buoy-network",
+      "sha256": "73a7a70d74adb2976a59ebe64a29eb7c5c1bcc285842ed036748a51b0ad27042",
+      "bytes": 224
+    }
+  ]
+}

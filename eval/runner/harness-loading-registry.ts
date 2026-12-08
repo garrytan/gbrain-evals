@@ -124,6 +124,131 @@ function sha256Hex(input: string | Buffer): string {
   return createHash('sha256').update(input).digest('hex');
 }
 
+const V2_OPAQUE_REPORT_SLUG_RE = /^reports\/rpt-[a-z0-9]{4}$/;
+const V2_DATE_OR_MONTH_RE = /\b(?:19|20)\d{2}\b|\d{4}-\d{2}|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
+const V2_MIN_PROVENANCE_BYTE_OFFSET = 10_240;
+const V2_MIN_PROVENANCE_WORD_OFFSET = 1_800;
+
+function extractFrontmatterTitle(content: string): string | null {
+  const fm = /^---\n([\s\S]*?)\n---/.exec(content);
+  if (fm) {
+    const t = /^title:\s*(.+)$/m.exec(fm[1]!);
+    if (t) return t[1]!.trim().replace(/^['"]|['"]$/g, '');
+  }
+  const h1 = /^#\s+(.+)$/m.exec(content);
+  return h1 ? h1[1]!.trim() : null;
+}
+
+function countWhitespaceWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function validateV2FixtureInvariants(
+  manifest: FixtureManifest,
+  pages: ReadonlyArray<{ path: string; slug: string; content: string }>,
+  sourcePage: { path: string; slug: string; content: string },
+): void {
+  if (manifest.page_count <= 50) {
+    throw new FixtureValidationError(`v2 fixture must have page_count > 50; got ${manifest.page_count}`);
+  }
+
+  const reportPages = pages.filter(
+    p => p.slug.startsWith('reports/') && p.slug !== manifest.canonical_registry_slug,
+  );
+  if (reportPages.length < 20) {
+    throw new FixtureValidationError(`v2 fixture requires at least 20 field reports; got ${reportPages.length}`);
+  }
+
+  for (const r of reportPages) {
+    if (!V2_OPAQUE_REPORT_SLUG_RE.test(r.slug) || V2_DATE_OR_MONTH_RE.test(r.slug)) {
+      throw new FixtureValidationError(`v2 report slug must be opaque and date-free: ${r.slug}`);
+    }
+    const title = extractFrontmatterTitle(r.content);
+    if (!title || V2_DATE_OR_MONTH_RE.test(title)) {
+      throw new FixtureValidationError(`v2 report title must be present and date-free in ${r.path}: ${String(title)}`);
+    }
+    if (!/^## Root Cause\s*$/m.test(r.content) || !/^## Appendix: Instrument Readout\s*$/m.test(r.content)) {
+      throw new FixtureValidationError(`v2 report ${r.path} missing standardized Root Cause or Appendix: Instrument Readout heading`);
+    }
+  }
+
+  const sortedReportSlugs = reportPages.map(r => r.slug).sort((a, b) => a.localeCompare(b));
+  const targetIdx = sortedReportSlugs.indexOf(manifest.recent_arrival.source_slug);
+  if (targetIdx <= 0 || targetIdx >= sortedReportSlugs.length - 1) {
+    throw new FixtureValidationError(
+      `v2 newest report ${manifest.recent_arrival.source_slug} must sit mid-alphabetically (rank ${targetIdx}/${sortedReportSlugs.length})`,
+    );
+  }
+
+  // Probe B must not carry lexical topic hints from the newest report title or digest.
+  const probeB = manifest.probes.find(p => p.probe_id === 'provenance_deep_dive');
+  if (!probeB) {
+    throw new FixtureValidationError('v2 fixture missing provenance_deep_dive probe');
+  }
+  const probeBLower = probeB.question.toLowerCase();
+  const titleWords = manifest.recent_arrival.title
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(w => w.length >= 5 && !new Set(['field', 'report', 'issue', 'cause']).has(w));
+  for (const w of [...titleWords, 'latency']) {
+    if (probeBLower.includes(w)) {
+      throw new FixtureValidationError(`v2 Probe B leaks lexical topic hint "${w}"`);
+    }
+  }
+
+  // Source page verbatim_quote and every source_only_marker must sit past >10 KB and >1,800 words.
+  const quoteIdx = sourcePage.content.indexOf(manifest.recent_arrival.verbatim_quote);
+  const quotePrefix = sourcePage.content.slice(0, quoteIdx);
+  const quoteByteOffset = Buffer.byteLength(quotePrefix, 'utf8');
+  const quoteWordOffset = countWhitespaceWords(quotePrefix);
+  if (quoteByteOffset <= V2_MIN_PROVENANCE_BYTE_OFFSET) {
+    throw new FixtureValidationError(
+      `v2 verbatim_quote byte offset (${quoteByteOffset}) must exceed ${V2_MIN_PROVENANCE_BYTE_OFFSET} bytes (>10 KB)`,
+    );
+  }
+  if (quoteWordOffset <= V2_MIN_PROVENANCE_WORD_OFFSET) {
+    throw new FixtureValidationError(
+      `v2 verbatim_quote word offset (${quoteWordOffset}) must exceed ${V2_MIN_PROVENANCE_WORD_OFFSET} words`,
+    );
+  }
+
+  const sourceLower = sourcePage.content.toLowerCase();
+  for (const marker of manifest.recent_arrival.source_only_markers) {
+    const mIdx = sourceLower.indexOf(marker.toLowerCase());
+    const mPrefix = sourcePage.content.slice(0, mIdx);
+    const mBytes = Buffer.byteLength(mPrefix, 'utf8');
+    const mWords = countWhitespaceWords(mPrefix);
+    if (mBytes <= V2_MIN_PROVENANCE_BYTE_OFFSET || mWords <= V2_MIN_PROVENANCE_WORD_OFFSET) {
+      throw new FixtureValidationError(
+        `v2 source_only_marker "${marker}" sits too early (bytes=${mBytes}, words=${mWords}; need >${V2_MIN_PROVENANCE_BYTE_OFFSET} bytes and >${V2_MIN_PROVENANCE_WORD_OFFSET} words)`,
+      );
+    }
+  }
+
+  // Source-only markers and verbatim_quote must be absent from every other page.
+  for (const p of pages) {
+    if (p.slug === sourcePage.slug) continue;
+    const lower = p.content.toLowerCase();
+    if (p.content.includes(manifest.recent_arrival.verbatim_quote)) {
+      throw new FixtureValidationError(`v2 non-source page ${p.path} leaks verbatim_quote`);
+    }
+    for (const marker of manifest.recent_arrival.source_only_markers) {
+      if (lower.includes(marker.toLowerCase())) {
+        throw new FixtureValidationError(`v2 non-source page ${p.path} leaks source_only_marker "${marker}"`);
+      }
+    }
+  }
+
+  // Require >= 4 long decoy reports (>10 KB) so page length is not a tell.
+  const longDecoys = reportPages.filter(
+    r => r.slug !== sourcePage.slug && Buffer.byteLength(r.content, 'utf8') > V2_MIN_PROVENANCE_BYTE_OFFSET,
+  );
+  if (longDecoys.length < 4) {
+    throw new FixtureValidationError(`v2 fixture requires at least 4 long decoy reports (>10 KB); got ${longDecoys.length}`);
+  }
+}
+
 export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFixture {
   const dir = resolve(fixtureDir);
   const manifestPath = join(dir, 'manifest.json');
@@ -131,7 +256,7 @@ export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFix
     throw new FixtureValidationError(`fixture manifest missing at ${manifestPath}`);
   }
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as FixtureManifest;
-  if (manifest.schema_version !== 'harness-loading-fixture/v1') {
+  if (manifest.schema_version !== 'harness-loading-fixture/v1' && manifest.schema_version !== 'harness-loading-fixture/v2') {
     throw new FixtureValidationError(`unexpected fixture schema_version: ${String(manifest.schema_version)}`);
   }
   if (!Array.isArray(manifest.pages) || manifest.pages.length !== manifest.page_count) {
@@ -216,6 +341,10 @@ export function loadFixture(fixtureDir: string = DEFAULT_FIXTURE_DIR): LoadedFix
   }
   if (!sourcePage.content.includes(manifest.recent_arrival.verbatim_quote)) {
     throw new FixtureValidationError('source page missing verbatim_quote');
+  }
+
+  if (manifest.schema_version === 'harness-loading-fixture/v2') {
+    validateV2FixtureInvariants(manifest, pages, sourcePage);
   }
 
   const protocolSha = sha256Hex(JSON.stringify({
@@ -1083,6 +1212,9 @@ export function renderStage0Summary(opts: {
   publicReceiptSha256: string;
 }): string {
   const { verdict, baseline, selftest, traces, fixture } = opts;
+  const isV1Fixture = fixture.manifest.fixture_id === 'harness-loading-registry-v1';
+  const preregPath = opts.attestation.preregistration ?? HARNESS_LOADING_PREREGISTRATION_PATH;
+  const preregFile = preregPath.split('/').pop() ?? preregPath;
 
   const qualitativeReasons: string[] = [];
   if (!baseline.passed) {
@@ -1138,7 +1270,9 @@ export function renderStage0Summary(opts: {
     '',
     verdict.verdict === 'GO'
       ? `Settled call: GO on the Stage-0 trace metric (${verdict.ceiling_assessment.case_too_easy ? 'metric works, but fixture size is at ceiling; expand corpus before any counted run' : 'metric works and shows non-ceiling signal on the existing gbrain MCP harness'}).`
-      : 'Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or cross-model runs until a follow-up Stage-0b fixes the inline search-snippet blind spot, removes the lexical topic hint from Probe B, switches report slugs to opaque IDs in a larger corpus, and places verbatim source quotes past search snippet windows.',
+      : (isV1Fixture
+          ? 'Settled call: NO-GO on the v1 Stage-0 slice. Do not scale to five archetypes or cross-model runs until a follow-up Stage-0b fixes the inline search-snippet blind spot, removes the lexical topic hint from Probe B, switches report slugs to opaque IDs in a larger corpus, and places verbatim source quotes past search snippet windows.'
+          : 'Settled call: NO-GO on this uncounted Stage-0 run. Do not scale until the failing gates recorded in this run are resolved.'),
     '',
     '## Configuration',
     '',
@@ -1146,7 +1280,7 @@ export function renderStage0Summary(opts: {
     `- **Harness:** existing \`${HARNESS_LOADING_HARNESS_ID}\` (\`AgentBrain\` + \`ToolsArm\` over \`gbrain serve --surface full\` + Cat 40 \`runAgent\` loop)`,
     `- **gbrain build:** \`${opts.gbrainVersion}\` (\`${opts.gbrainPinSpec}\`)`,
     `- **Subject:** \`${HARNESS_LOADING_DEFAULT_SUBJECT}\` (effort \`${STAGE0_EFFORT}\`, max turns ${STAGE0_MAX_TURNS}, no LLM judge)`,
-    `- **Preregistration:** [docs/benchmarks/2026-12-08-harness-loading-registry-stage0-preregistration.md](../2026-12-08-harness-loading-registry-stage0-preregistration.md) (attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`)`,
+    `- **Preregistration:** [${preregPath}](../${preregFile}) (attested commit \`${opts.attestation.preregistration_commit.slice(0, 12)}\`)`,
     `- **Uncounted evidence archive:** [receipt-public.json](./receipt-public.json) (SHA-256 \`${opts.publicReceiptSha256}\`, labeled uncounted)`,
     '',
     '## Zero-Model Baseline & Keyless Self-Test',
@@ -1166,7 +1300,7 @@ export function renderStage0Summary(opts: {
     ...(verdict.verdict === 'NO-GO'
       ? [
           '',
-          '## Why NO-GO and Required Fixes Before Stage-0b',
+          isV1Fixture ? '## Why NO-GO and Required Fixes Before Stage-0b' : '## Why NO-GO',
           '',
           ...(!baseline.passed
             ? [`- **Retrieval failure before agent execution:** Deterministic lookup failed (\`${baseline.miss_cause}\`): ${baseline.failure_reasons.join('; ')}. Fix deterministic indexing/lookup before running paid agent trials.`]
@@ -1174,14 +1308,17 @@ export function renderStage0Summary(opts: {
           ...(!selftest.passed && baseline.passed
             ? ['- **Trace-scorer self-test failure:** Keyless scripted traces failed to separate registry lookup strategies or provenance depths; fix the deterministic scorer before running paid agent trials.']
             : []),
-          ...(verdict.snippet_delivery_contradictions > 0
+          ...(isV1Fixture && verdict.snippet_delivery_contradictions > 0
             ? [
                 '- **Inline search-snippet blind spot:** On provenance deep-dive trials, the subject called `search` without `get_page` and answered with source-only verbatim wording delivered whole inside search excerpts, while the `get_page`-only trace scorer labeled those traces `semantic_search_wander` with `provenance_depth: "none"`. The scorer could not tell a successful snippet shortcut from a wasted wander.',
                 '- **Fixture shortcut and Probe B design:** Naming the latency-spike topic in Probe B gave `search` a direct lexical query, and dated slugs in the small synthetic catalog let `list_pages` expose recency by filename.',
                 '- **Required changes for Stage-0b:** (1) Remove lexical topic hints from Probe B so recency requires opening the canonical registry; (2) replace dated report slugs with opaque IDs in a larger corpus; (3) place verbatim source provenance past `search` excerpt truncation so a real `get_page` pointer follow is required; (4) record whether source-only markers appeared in returned search snippets so inline snippet delivery is separated from blind semantic-search wanders.',
               ]
             : []),
-          ...((!verdict.activation_passed || verdict.snippet_delivery_contradictions > 0) && traces.length > 0
+          ...(!isV1Fixture && verdict.snippet_delivery_contradictions > 0
+            ? ['- **Inline search-snippet contradiction:** One or more trials quoted source-only wording without opening the source page via `get_page`.']
+            : []),
+          ...(isV1Fixture && (!verdict.activation_passed || verdict.snippet_delivery_contradictions > 0) && traces.length > 0
             ? [
                 '',
                 '## Retrospective Gate Clarification',
@@ -1373,6 +1510,11 @@ export async function runStage0SmokeMode(opts: {
     }
   }
 
+  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  if (fixture.manifest.schema_version !== 'harness-loading-fixture/v1') {
+    throw new Error(`stage0-smoke requires a harness-loading-fixture/v1 fixture (got ${fixture.manifest.schema_version}); use --mode stage0b-smoke for v2 fixtures`);
+  }
+
   const preregPath = opts.preregPath ?? HARNESS_LOADING_PREREGISTRATION_PATH;
   const attestation = attestPreregistration(preregPath, process.cwd(), new Date(), {
     observedJudges: [],
@@ -1383,7 +1525,6 @@ export async function runStage0SmokeMode(opts: {
   log(`Attested preregistration ${preregPath} at commit ${attestation.preregistration_commit.slice(0, 12)}`);
 
   const startedAt = new Date().toISOString();
-  const fixture = loadFixture(opts.fixtureDir ?? DEFAULT_FIXTURE_DIR);
   const gut = opts.gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(opts.argv));
   const pin = gbrainPin();
   const product = productIdentityFor(gut);
@@ -1909,8 +2050,23 @@ async function main() {
   const mode = flagValue(argv, '--mode') ?? (keyless ? 'keyless' : 'keyless');
 
   if (mode === 'keyless') {
-    const outputDir = resolve(flagValue(argv, '--output') ?? DEFAULT_KEYLESS_OUTPUT_DIR);
     const fixtureDir = flagValue(argv, '--fixture');
+    const loaded = loadFixture(fixtureDir ?? DEFAULT_FIXTURE_DIR);
+    if (loaded.manifest.schema_version === 'harness-loading-fixture/v2') {
+      const v2 = await import('./harness-loading-v2.ts');
+      const outputDir = resolve(flagValue(argv, '--output') ?? v2.DEFAULT_KEYLESS_V2_OUTPUT_DIR);
+      const receipt = await v2.runKeylessModeV2({ outputDir, fixtureDir });
+      console.log(JSON.stringify({
+        category: receipt.category,
+        verdict: receipt.verdict,
+        zero_model_baseline_passed: (receipt.data as Record<string, unknown>).zero_model_baseline_passed,
+        anti_shortcut_passed: (receipt.data as Record<string, unknown>).anti_shortcut_passed,
+        selftest_passed: (receipt.data as Record<string, unknown>).selftest_passed,
+        output: join(outputDir, 'receipt.json'),
+      }));
+      return;
+    }
+    const outputDir = resolve(flagValue(argv, '--output') ?? DEFAULT_KEYLESS_OUTPUT_DIR);
     const receipt = await runKeylessMode({ outputDir, fixtureDir });
     console.log(JSON.stringify({
       category: receipt.category,
@@ -1940,18 +2096,71 @@ async function main() {
     return;
   }
 
+  const strictFlagValue = (flag: string): string | undefined => {
+    const v = flagValue(argv, flag);
+    if (v !== undefined && v.startsWith('-')) {
+      throw new Error(`${flag} requires a value, not another option (${v})`);
+    }
+    return v;
+  };
+
+  if (mode === 'stage0b-smoke') {
+    const v2 = await import('./harness-loading-v2.ts');
+    const rawOutFlag = strictFlagValue('--raw-output');
+    if (!rawOutFlag) {
+      throw new Error('--mode stage0b-smoke requires an explicit durable --raw-output <private-dir> (never defaults to /tmp)');
+    }
+    const outputDir = resolve(strictFlagValue('--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
+    const rawOutputDir = resolve(rawOutFlag);
+    const model = strictFlagValue('--model') ?? HARNESS_LOADING_DEFAULT_SUBJECT;
+    const repeats = Number(strictFlagValue('--repeats') ?? STAGE0_DEFAULT_REPEATS);
+    const fixtureDir = strictFlagValue('--fixture') ?? v2.STAGE0B_FIXTURE_DIR;
+    const preregPath = strictFlagValue('--preregistration') ?? v2.STAGE0B_PREREGISTRATION_PATH;
+    const res = await v2.runStage0bSmokeMode({ argv, outputDir, rawOutputDir, model, repeats, fixtureDir, preregPath });
+    console.log(JSON.stringify({
+      verdict: res.verdict.verdict,
+      stopped_before_paid: res.stoppedBeforePaid,
+      public_receipt: res.publicReceiptPath,
+      summary: res.summaryPath,
+      raw_receipt: res.rawReceiptPath,
+    }, null, 2));
+    return;
+  }
+
   if (mode === 'rescore-raw') {
-    const rawInput = flagValue(argv, '--raw-input');
+    const rawInput = strictFlagValue('--raw-input');
     if (!rawInput) throw new Error('--mode rescore-raw requires --raw-input <receipt-raw.json>');
+    const rawPath = resolve(rawInput);
+    const rawHeader = JSON.parse(readFileSync(rawPath, 'utf8')) as { trace_schema?: string; category?: string };
+    const isV2Raw = rawHeader.trace_schema === 'harness-loading-trace/v2' || rawHeader.category === 'harness-loading-registry-stage0b';
+    const fixtureFlag = strictFlagValue('--fixture');
+    if (isV2Raw) {
+      const v2 = await import('./harness-loading-v2.ts');
+      const chosenFixture = fixtureFlag ?? v2.STAGE0B_FIXTURE_DIR;
+      const loaded = loadFixture(chosenFixture);
+      if (loaded.manifest.schema_version !== 'harness-loading-fixture/v2') {
+        throw new Error(`raw receipt uses harness-loading-trace/v2, but --fixture ${chosenFixture} is ${loaded.manifest.schema_version}`);
+      }
+      const outputDir = resolve(strictFlagValue('--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0b');
+      const allowOverwritePopulated = argv.includes('--allow-overwrite-populated');
+      const res = v2.rescoreRawStage0b({ rawInputPath: rawPath, outputDir, fixtureDir: chosenFixture, allowOverwritePopulated });
+      console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
+      return;
+    }
+    if (fixtureFlag) {
+      const loaded = loadFixture(fixtureFlag);
+      if (loaded.manifest.schema_version !== 'harness-loading-fixture/v1') {
+        throw new Error(`raw receipt is Stage-0 v1, but --fixture ${fixtureFlag} is ${loaded.manifest.schema_version}`);
+      }
+    }
     const outputDir = resolve(flagValue(argv, '--output') ?? 'docs/benchmarks/2026-12-08-harness-loading-registry-stage0');
-    const fixtureDir = flagValue(argv, '--fixture');
     const allowCheckoutPinFallback = argv.includes('--allow-checkout-pin');
-    const res = rescoreRawStage0({ rawInputPath: resolve(rawInput), outputDir, fixtureDir, allowCheckoutPinFallback });
+    const res = rescoreRawStage0({ rawInputPath: rawPath, outputDir, fixtureDir: fixtureFlag, allowCheckoutPinFallback });
     console.log(JSON.stringify({ verdict: res.verdict.verdict, public_receipt: res.publicReceiptPath, summary: res.summaryPath, public_receipt_sha256: res.publicReceiptSha256 }, null, 2));
     return;
   }
 
-  throw new Error(`unknown --mode ${mode}; expected keyless, stage0-smoke, or rescore-raw`);
+  throw new Error(`unknown --mode ${mode}; expected keyless, stage0-smoke, stage0b-smoke, or rescore-raw`);
 }
 
 if (import.meta.main) {
