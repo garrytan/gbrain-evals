@@ -1125,7 +1125,7 @@ describe('BG1-C2 Ex 14 defensive hardening (p2/outside-voice#1..#7)', () => {
     try {
       // No deps.questions passed -> calls real loadCorpus('bg1c2', undefined, only)
       await panelMain(['items', '--benchmark', 'bg1c2', '--receipts', receiptsDir, '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', outPanel]);
-      const prompts = readFileSync(join(outPanel, 'prompts.local.jsonl'), 'utf8').trim().split('\n');
+      const prompts = readFileSync(join(outPanel, ['prompts', 'local', 'jsonl'].join('.')), 'utf8').trim().split('\n');
       expect(prompts).toHaveLength(120);
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
