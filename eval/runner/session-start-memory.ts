@@ -82,6 +82,7 @@ import {
   labelWithPanel,
   panelFor,
   panelJudgeCheck,
+  parsePanelReply,
   type PanelCheck,
   type PanelForOptions,
   type PanelItem,
@@ -1484,6 +1485,7 @@ export function createLiveModelCaller(opts: {
           { role: 'user', content: req.user },
         ],
         max_tokens: req.maxTokens,
+        reasoning: { effort: 'low' },
         provider: { max_price: { ...maxPrice } },
         usage: { include: true },
       };
@@ -2989,19 +2991,28 @@ function fmtCi(ci: [number, number] | null): string {
   return ci ? `${signedPp(ci[0])} to ${signedPp(ci[1])}` : 'n/a';
 }
 
+export const PANEL_VOTE_RETRIES = 2;
+
 /**
  * Wrap a panel voter so a budget, window or paid-arm refusal ends the judge check: the refusal is kept, every later vote
- * is refused without a send, and the caller rethrows it instead of scoring the refusals as failed votes.
+ * is refused without a send, and the caller rethrows it instead of scoring the refusals as failed votes. Any other error
+ * or an unreadable reply is retried PANEL_VOTE_RETRIES times; a vote still failed after that counts as failed.
  */
-export function budgetStoppingVoter(send: Voter): { voter: Voter; stopError: () => unknown } {
+export function budgetStoppingVoter(send: Voter, labels: readonly string[] = JUDGE_CHECK_TASK.labels): { voter: Voter; stopError: () => unknown } {
   let stopErr: unknown = null;
   const voter: Voter = async (member, prompt, item) => {
-    if (stopErr) throw stopErr;
-    try {
-      return await send(member, prompt, item);
-    } catch (err) {
-      if (err instanceof BudgetExceededError || err instanceof PaidArmRefusal || err instanceof WindowRefusal) stopErr ??= err;
-      throw err;
+    for (let attempt = 0; ; attempt++) {
+      if (stopErr) throw stopErr;
+      try {
+        const text = await send(member, prompt, item);
+        if (parsePanelReply(text, labels) !== null || attempt >= PANEL_VOTE_RETRIES) return text;
+      } catch (err) {
+        if (err instanceof BudgetExceededError || err instanceof PaidArmRefusal || err instanceof WindowRefusal) {
+          stopErr ??= err;
+          throw err;
+        }
+        if (attempt >= PANEL_VOTE_RETRIES) throw err;
+      }
     }
   };
   return { voter, stopError: () => stopErr };
@@ -3313,6 +3324,18 @@ export function readJudgeCheckPerArm(sample: JudgeCheckSample, labels: readonly 
   return out;
 }
 
+/** The panel's question for one scenario: only the critical criteria, the ones the counted judge's pass or fail rests on. */
+export function judgeCheckQuestion(s: Pick<SessionStartScenario, 'session_start_prompt' | 'evaluation'>): string {
+  return [s.session_start_prompt, '', 'Criteria:', ...s.evaluation.rubric.filter(c => c.critical).map(c => `- ${c.question}`)].join('\n');
+}
+
+/** The judge-check receipt's counts: attempted items, panel-decided items and their ratio, so a panel drop is not full completion. */
+export function judgeCheckCompletion(checks: ReadonlyArray<Pick<PanelCheck, 'items' | 'counted'>>): { n_total: number; n_scored: number; completion_rate: number } {
+  const n_total = checks.reduce((s, c) => s + c.items, 0);
+  const n_scored = checks.reduce((s, c) => s + c.counted, 0);
+  return { n_total, n_scored, completion_rate: n_total > 0 ? round6(n_scored / n_total) : 0 };
+}
+
 /**
  * Seeded, arm-stratified sample of one subject's counted trials that the judge decided itself: trials with a code-found
  * forbidden output, a cant_tell grade or an unread judge reply are left out because the judge did not decide them.
@@ -3353,12 +3376,7 @@ export function sampleJudgeCheckItems(
       const id = sha256Text(`${subject}\u0000${t.scenario_id}\u0000${t.run_arm}\u0000${t.repeat ?? 1}`).slice(0, 16);
       items.push({
         id,
-        question: [
-          s.session_start_prompt,
-          '',
-          'Criteria:',
-          ...s.evaluation.rubric.map(c => `- ${c.question}`),
-        ].join('\n'),
+        question: judgeCheckQuestion(s),
         answer: t.response_text,
         reference: s.evaluation.reference_answer,
       });
@@ -4634,9 +4652,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         category: 'session-start-memory',
         run_status: 'completed',
         verdict: judgeCheckOutcome(jc.status, verdict).verdict,
-        n_total: jc.checks.reduce((s, c) => s + c.check.items, 0),
-        n_scored: jc.checks.reduce((s, c) => s + c.check.counted, 0),
-        completion_rate: 1,
+        ...judgeCheckCompletion(jc.checks.map(c => c.check)),
         errors: [],
         publishable: isPublishableConfirmationDecision(verdict),
         gbrain_version: source!.report.gbrain_version,

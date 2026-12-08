@@ -17,6 +17,7 @@ import {
   ARM_RANKER_SOURCE,
   CONFIRMATION_INTERIM_REPEATS,
   OPENROUTER_BACKUP_PANEL,
+  PANEL_VOTE_RETRIES,
   SESSION_START_DEFAULT_SUBJECTS,
   acquireOutputLock,
   assertCallerSessionBinding,
@@ -37,7 +38,9 @@ import {
   deriveConfirmationVerdict,
   deriveStage0Verdict,
   isPublishableConfirmationDecision,
+  judgeCheckCompletion,
   judgeCheckPanelOptions,
+  judgeCheckQuestion,
   matchedPairAaDisagreement,
   mergeUsageIntoCheckpoint,
   missingProviderKeys,
@@ -660,6 +663,83 @@ describe('judge check stops and fallback', () => {
     expect(panel.stopError()).toBeInstanceOf(BudgetExceededError);
     expect(sends).toBeLessThanOrEqual(3 + 4);
   }, 60_000);
+
+  test('a failed or unreadable vote is retried twice, and a vote still failed after that counts as failed', async () => {
+    const member = panelFor('openai:gpt-6.2-astra')[0];
+    const item = { id: 'i1', question: 'q', answer: 'a' };
+    let n = 0;
+    const flaky = budgetStoppingVoter(async () => {
+      n += 1;
+      if (n === 1) throw new Error('upstream 503');
+      if (n === 2) return 'not json';
+      return JSON.stringify({ label: 'pass', reason: 'mock' });
+    });
+    expect(await flaky.voter(member, 'p', item)).toContain('"pass"');
+    expect(n).toBe(3);
+    let m = 0;
+    const dead = budgetStoppingVoter(async () => {
+      m += 1;
+      throw new Error('upstream 503');
+    });
+    await expect(dead.voter(member, 'p', item)).rejects.toThrow(/503/);
+    expect(m).toBe(1 + PANEL_VOTE_RETRIES);
+    expect(dead.stopError()).toBeNull();
+
+    const sends = new Map<string, number>();
+    const panel = budgetStoppingVoter(async v => {
+      sends.set(v.model, (sends.get(v.model) ?? 0) + 1);
+      return v.model.includes('grok') ? 'garbled' : JSON.stringify({ label: 'pass', reason: 'mock' });
+    });
+    const jc = await runJudgeCheck({ report: finalReportForPanel(), reportSha256: 'f'.repeat(64), dataset, voter: panel.voter });
+    const withGrok = jc.checks.filter(c => c.check.voters.some(v => v.includes('grok')));
+    expect(withGrok.length).toBeGreaterThan(0);
+    for (const c of withGrok) {
+      const grok = c.check.voters.find(v => v.includes('grok'))!;
+      expect(c.check.failed_votes[grok]).toBe(c.check.items);
+      expect(c.check.passes).toBe(false);
+    }
+    const grokSends = [...sends].filter(([k]) => k.includes('grok')).reduce((s, [, v]) => s + v, 0);
+    expect(grokSends).toBe(withGrok.reduce((s, c) => s + c.check.items, 0) * (1 + PANEL_VOTE_RETRIES));
+  }, 60_000);
+
+  test('the panel sees only the critical criteria the counted judge passes or fails on', () => {
+    const s = dataset.scenarios.find(sc => sc.evaluation.rubric.some(c => !c.critical))!;
+    const q = judgeCheckQuestion(s);
+    for (const c of s.evaluation.rubric) expect(q.includes(c.question)).toBe(c.critical);
+    const sample = sampleJudgeCheckItems(finalReportForPanel(), dataset, 'anthropic:claude-opus-5-5');
+    const noncritical = dataset.scenarios.flatMap(sc => sc.evaluation.rubric.filter(c => !c.critical).map(c => c.question));
+    for (const it of sample.items) for (const text of noncritical) expect(it.question.includes(text)).toBe(false);
+  });
+
+  test('OpenRouter panel voters are sent a low reasoning setting', async () => {
+    const seen: any[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        seen.push(await req.json());
+        return Response.json({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+      },
+    });
+    try {
+      const caller = createLiveModelCaller({ env: { OPENROUTER_BASE_URL: `http://127.0.0.1:${server.port}` }, allowLoopbackMock: true, retries: 0 });
+      await caller({ model: 'openrouter:x-ai/grok-4.7', system: 's', user: 'u', maxTokens: 1024 });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].reasoning).toEqual({ effort: 'low' });
+      expect(seen[0].max_tokens).toBe(1024);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('the judge-check receipt reads completion from decided over attempted items', () => {
+    expect(judgeCheckCompletion([{ items: 130, counted: 120 }, { items: 130, counted: 130 }])).toEqual({
+      n_total: 260,
+      n_scored: 250,
+      completion_rate: 0.961538,
+    });
+    expect(judgeCheckCompletion([]).completion_rate).toBe(0);
+  });
 
   test('an arm the panel never decides fails the check, read per arm', async () => {
     const jc = await runJudgeCheck({
