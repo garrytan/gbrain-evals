@@ -30,9 +30,14 @@
  */
 
 import type { Adapter, AdapterConfig, BrainState, Page, Query, RankedDoc } from '../types.ts';
-import { embed, embedBatch } from 'gbrain/embedding';
+import { embedQuery, embedBatch } from 'gbrain/embedding';
 import { configureGateway, getEmbeddingModel } from 'gbrain/ai/gateway';
 import { assertEvalAdapterConfig, type EvalAdapterConfig } from '../eval-adapter-config.ts';
+import {
+  gatewayEnvForRetrieval,
+  isRetrievalEmbedderOverridden,
+  localProviderBaseUrls,
+} from '../retrieval-pins.ts';
 
 // ─── Vector math ────────────────────────────────────────────────────
 
@@ -107,12 +112,15 @@ export class VectorOnlyAdapter implements Adapter {
 
     // v0.35.1.0: per-cell embedder swap. Fail-loud at init time so a typo
     // in {embedder, dim, reranker} surfaces BEFORE we embed 240 pages.
+    const baseUrls = localProviderBaseUrls(process.env);
     if (config.shootout) {
       assertEvalAdapterConfig(config.shootout);
+      const allowKeyless = isRetrievalEmbedderOverridden(config.shootout.embedder, config.shootout.dim, process.env);
       configureGateway({
         embedding_model: config.shootout.embedder,
         embedding_dimensions: config.shootout.dim,
-        env: process.env as Record<string, string | undefined>,
+        ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
+        env: gatewayEnvForRetrieval(process.env, allowKeyless),
       });
     } else {
       // v0.40+ requires explicit gateway configuration. Default to OpenAI
@@ -121,6 +129,7 @@ export class VectorOnlyAdapter implements Adapter {
       configureGateway({
         embedding_model: 'openai:text-embedding-3-large',
         embedding_dimensions: 1536,
+        ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
         env: process.env as Record<string, string | undefined>,
       });
     }
@@ -163,7 +172,7 @@ export class VectorOnlyAdapter implements Adapter {
 
   async query(q: Query, state: BrainState): Promise<RankedDoc[]> {
     const s = state as VectorOnlyState;
-    const queryVec = await embed(q.text);
+    const queryVec = await embedQuery(q.text);
 
     const scored: { id: string; score: number }[] = [];
     for (const [docId, docVec] of s.vectors) {

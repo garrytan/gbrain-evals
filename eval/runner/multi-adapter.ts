@@ -52,7 +52,9 @@
  *                           (audit orchestrators-12).
  *   BRAINBENCH_EMBEDDER     optional provider:model override for local
  *                           retrieval runs (default openai:text-embedding-3-large),
- *                           e.g. openai:nomic-embed-text with OPENAI_BASE_URL.
+ *                           e.g. llama-server:nomic-embed-text with
+ *                           LLAMA_SERVER_BASE_URL, or openai:nomic-embed-text
+ *                           with OPENAI_BASE_URL.
  *                           Must be paired with BRAINBENCH_EMBEDDING_DIMENSIONS
  *                           (both or neither). Marks the receipt publishable: false.
  *   BRAINBENCH_EMBEDDING_DIMENSIONS

@@ -7,12 +7,12 @@ export const RETRIEVAL_RERANKER = 'voyage:rerank-2.5';
 
 /**
  * Optional environment-variable override for local retrieval benchmarks (for
- * example, a local llama-server or other OpenAI-compatible embedding endpoint
- * reached via OPENAI_BASE_URL):
+ * example, llama-server:<alias> with LLAMA_SERVER_BASE_URL, or openai:<model>
+ * with OPENAI_BASE_URL for OpenAI-compatible servers that accept OpenAI batch sizes):
  *
  *   BRAINBENCH_EMBEDDER              provider:model id with non-empty provider
  *                                    and model and no whitespace
- *                                    (e.g. openai:nomic-embed-text)
+ *                                    (e.g. llama-server:nomic-embed-text)
  *   BRAINBENCH_EMBEDDING_DIMENSIONS  positive integer vector width in 1..16000
  *
  * Both or neither must be set (blank or whitespace-only values count as unset).
@@ -62,19 +62,19 @@ export function resolveRetrievalEmbedder(
 
   if (!isValidRetrievalEmbedderId(rawModel)) {
     throw new Error(
-      `${BRAINBENCH_EMBEDDER_ENV} must use provider:model format with non-empty provider and model and no whitespace, got ${JSON.stringify(rawModel)}.`,
+      `${BRAINBENCH_EMBEDDER_ENV} must use provider:model format with non-empty provider and model and no whitespace (e.g. llama-server:nomic-embed-text or openai:nomic-embed-text).`,
     );
   }
 
   if (!/^\d+$/.test(rawDims)) {
     throw new Error(
-      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}, got ${JSON.stringify(rawDims)}.`,
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}.`,
     );
   }
   const dimensions = Number(rawDims);
   if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > MAX_RETRIEVAL_EMBEDDING_DIMENSIONS) {
     throw new Error(
-      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}, got ${JSON.stringify(rawDims)}.`,
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}.`,
     );
   }
 
@@ -83,6 +83,59 @@ export function resolveRetrievalEmbedder(
     dimensions,
     overridden: true,
   };
+}
+
+export function hasCustomOpenAIBaseUrl(rawUrl: string | undefined): boolean {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && parsed.hostname.toLowerCase() !== 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
+export function isRetrievalEmbedderOverridden(
+  embeddingModel: string,
+  embeddingDimensions: number,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return Boolean(
+    env[BRAINBENCH_EMBEDDER_ENV]?.trim()
+    || env[BRAINBENCH_EMBEDDING_DIMENSIONS_ENV]?.trim()
+    || embeddingModel !== RETRIEVAL_EMBEDDER
+    || embeddingDimensions !== RETRIEVAL_DIMENSIONS,
+  );
+}
+
+export function localProviderBaseUrls(
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (env.LLAMA_SERVER_BASE_URL?.trim()) out['llama-server'] = env.LLAMA_SERVER_BASE_URL.trim();
+  if (env.OLLAMA_BASE_URL?.trim()) out.ollama = env.OLLAMA_BASE_URL.trim();
+  if (env.LMSTUDIO_BASE_URL?.trim()) out.lmstudio = env.LMSTUDIO_BASE_URL.trim();
+  if (env.LITELLM_BASE_URL?.trim()) out.litellm = env.LITELLM_BASE_URL.trim();
+  if (env.OPENROUTER_BASE_URL?.trim()) out.openrouter = env.OPENROUTER_BASE_URL.trim();
+  return out;
+}
+
+export function gatewayEnvForRetrieval(
+  env: Record<string, string | undefined> = process.env,
+  allowKeylessOpenAI = false,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env };
+  if (
+    allowKeylessOpenAI
+    && hasCustomOpenAIBaseUrl(out.OPENAI_BASE_URL)
+    && out.OPENAI_API_KEY !== undefined
+    && out.OPENAI_API_KEY.trim() === ''
+  ) {
+    delete out.OPENAI_API_KEY;
+  }
+  return out;
 }
 
 export function retrievalPins(reranker = false, autocut = false): Record<string, string> {

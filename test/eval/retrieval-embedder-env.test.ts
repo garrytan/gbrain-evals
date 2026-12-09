@@ -16,7 +16,7 @@ async function runBun(
   args: string[],
   env: Record<string, string>,
 ): Promise<{ status: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn([process.execPath, ...args], {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', ...args], {
     cwd: ROOT,
     env,
     stdout: 'pipe',
@@ -53,24 +53,31 @@ afterAll(() => {
   rmSync(sandbox, { recursive: true, force: true });
 });
 
+const ALLOWLISTED_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'SHELL',
+  'TERM',
+  'TZ',
+  'NODE_OPTIONS',
+  'BUN_INSTALL',
+  'XDG_CACHE_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+] as const;
+
 function keylessEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   const clean: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) clean[k] = v;
-  }
-  for (const key of [
-    'OPENAI_API_KEY',
-    'OPENAI_BASE_URL',
-    'ANTHROPIC_API_KEY',
-    'VOYAGE_API_KEY',
-    'GEMINI_API_KEY',
-    'OPENROUTER_API_KEY',
-    'PARTICLE_API_KEY',
-    'EXA_API_KEY',
-    BRAINBENCH_EMBEDDER_ENV,
-    BRAINBENCH_EMBEDDING_DIMENSIONS_ENV,
-  ]) {
-    delete clean[key];
+  for (const key of ALLOWLISTED_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) clean[key] = val;
   }
   for (const [k, v] of Object.entries(extra)) {
     if (v === undefined) delete clean[k];
@@ -90,9 +97,11 @@ function deterministicVector(text: string, dims: number): number[] {
   return vec.map(x => x / norm);
 }
 
-function startMockEmbeddingServer(dims: number) {
+function startMockEmbeddingServer(dims: number, opts: { maxBatchItems?: number } = {}) {
   const seenModels: string[] = [];
+  const seenInputTypes: Array<string | undefined> = [];
   let requestCount = 0;
+  let maxSeenBatch = 0;
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -100,9 +109,17 @@ function startMockEmbeddingServer(dims: number) {
       const url = new URL(req.url);
       if (req.method === 'POST' && url.pathname.endsWith('/embeddings')) {
         requestCount++;
-        const body = (await req.json()) as { model?: string; input?: string | string[] };
+        const body = (await req.json()) as { model?: string; input?: string | string[]; input_type?: string };
         if (typeof body.model === 'string') seenModels.push(body.model);
+        seenInputTypes.push(body.input_type);
         const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+        if (inputs.length > maxSeenBatch) maxSeenBatch = inputs.length;
+        if (opts.maxBatchItems !== undefined && inputs.length > opts.maxBatchItems) {
+          return Response.json(
+            { error: { message: `batch size ${inputs.length} > maximum allowed batch size ${opts.maxBatchItems}` } },
+            { status: 400 },
+          );
+        }
         return Response.json({
           object: 'list',
           model: body.model ?? 'mock-embedder',
@@ -120,7 +137,9 @@ function startMockEmbeddingServer(dims: number) {
   return {
     baseUrl: `http://127.0.0.1:${server.port}/v1`,
     seenModels,
+    seenInputTypes,
     get requestCount() { return requestCount; },
+    get maxSeenBatch() { return maxSeenBatch; },
     stop() { server.stop(true); },
   };
 }
@@ -390,20 +409,86 @@ describe('precisionmembench parseOpts, missingKeys, and reportFileName', () => {
       BRAINBENCH_EMBEDDING_DIMENSIONS: '1024',
     });
     expect(missingKeys('gbrain-hybrid', voyageOpts, {})).toEqual(['VOYAGE_API_KEY']);
+
+    // Recipe-driven auth: azure-openai with Entra (keyless) needs endpoint + deployment, not API key.
+    const azureOpts = parseOpts([], {
+      BRAINBENCH_EMBEDDER: 'azure-openai:text-embedding-3-large',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '1536',
+    });
+    expect(missingKeys('gbrain-hybrid', azureOpts, {
+      AZURE_OPENAI_ENDPOINT: SYNTHETIC_LOCAL_OPENAI_URL,
+      AZURE_OPENAI_DEPLOYMENT: 'embed-deploy',
+      AZURE_OPENAI_USE_ENTRA: '1',
+    })).toEqual([]);
+    expect(missingKeys('gbrain-hybrid', azureOpts, {
+      AZURE_OPENAI_ENDPOINT: SYNTHETIC_LOCAL_OPENAI_URL,
+      AZURE_OPENAI_DEPLOYMENT: 'embed-deploy',
+    })).toEqual(['AZURE_OPENAI_API_KEY']);
+
+    // Google recipe accepts GEMINI_API_KEY alias.
+    const googleOpts = parseOpts([], {
+      BRAINBENCH_EMBEDDER: 'google:gemini-embedding-001',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+    });
+    expect(missingKeys('gbrain-hybrid', googleOpts, {})).toEqual(['GOOGLE_GENERATIVE_AI_API_KEY']);
+    expect(missingKeys('gbrain-hybrid', googleOpts, { GEMINI_API_KEY: ['fake', 'gemini', 'val'].join('-') })).toEqual([]);
   });
 
-  test('reportFileName sanitizes slashes and extra colons while preserving the default format', () => {
+  test('validation errors never echo rejected embedder or dimension values', () => {
+    const sentinel = ['cred', 'sentinel', '99123'].join('_');
+    const badUrl = ['https://', sentinel, '@example.invalid/v1'].join('');
+    let envErr = '';
+    try {
+      resolveRetrievalEmbedder({
+        BRAINBENCH_EMBEDDER: badUrl,
+        BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+      });
+    } catch (err) {
+      envErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(envErr).toContain('provider:model');
+    expect(envErr).not.toContain(sentinel);
+
+    let dimErr = '';
+    try {
+      resolveRetrievalEmbedder({
+        BRAINBENCH_EMBEDDER: 'openai:nomic-embed-text',
+        BRAINBENCH_EMBEDDING_DIMENSIONS: sentinel,
+      });
+    } catch (err) {
+      dimErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(dimErr).toContain('positive integer');
+    expect(dimErr).not.toContain(sentinel);
+
+    let cliErr = '';
+    try {
+      parseOpts(['--embedding-model', badUrl], {});
+    } catch (err) {
+      cliErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(cliErr).toContain('provider:model');
+    expect(cliErr).not.toContain(sentinel);
+  });
+
+  test('reportFileName preserves default format and prevents collisions on lossy sanitization', () => {
     const def = parseOpts(['--mode', 'gbrain-hybrid'], {});
     expect(reportFileName('2026-12-09', def)).toBe('2026-12-09-gbrain-hybrid-body-text-openai-text-embedding-3-large-1536.json');
 
     const slashModel = parseOpts([], {
-      BRAINBENCH_EMBEDDER: 'openai:Qwen/Qwen3-Embedding-4B',
-      BRAINBENCH_EMBEDDING_DIMENSIONS: '2560',
+      BRAINBENCH_EMBEDDER: 'openai:org/model',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+    });
+    const dashModel = parseOpts([], {
+      BRAINBENCH_EMBEDDER: 'openai:org-model',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
     });
     const slashName = reportFileName('2026-12-09', slashModel);
+    const dashName = reportFileName('2026-12-09', dashModel);
     expect(slashName).not.toContain('/');
     expect(slashName).not.toContain(':');
-    expect(slashName).toBe('2026-12-09-gbrain-hybrid-body-text-openai-Qwen-Qwen3-Embedding-4B-2560.json');
+    expect(slashName).not.toBe(dashName);
+    expect(dashName).toBe('2026-12-09-gbrain-hybrid-body-text-openai-org-model-768.json');
   });
 });
 
@@ -571,4 +656,123 @@ describe('end-to-end receipt publishable: false and 768-dim local server executi
     expect(receipt.resolved_config?.embedding_dimensions).toBe(768);
     expect(receipt.resolved_config?.embedding_override).toBe(true);
   }, 240_000);
+
+  test('llama-server recipe via LLAMA_SERVER_BASE_URL enforces 32-input batch cap on vector adapter and runs precisionmembench', async () => {
+    const mock = startMockEmbeddingServer(768, { maxBatchItems: 32 });
+    const maReceiptPath = join(sandbox, 'ma-llama-server-768.json');
+    const pmbReportDir = join(sandbox, 'pmb-llama-server-report');
+    const pmbReceiptPath = join(sandbox, 'pmb-llama-server-receipt.json');
+    try {
+      const maRes = await runBun(
+        ['eval/runner/multi-adapter.ts', '--adapter', 'vector', '--queries', 'relational', '--json', '--receipt-path', maReceiptPath],
+        keylessEnv({
+          BRAINBENCH_N: '1',
+          LLAMA_SERVER_BASE_URL: mock.baseUrl,
+          BRAINBENCH_EMBEDDER: 'llama-server:nomic-embed-text',
+          BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+        }),
+      );
+      expect(maRes.status).toBe(0);
+      expect(mock.requestCount).toBeGreaterThan(0);
+      expect(mock.maxSeenBatch).toBeLessThanOrEqual(32);
+      expect(mock.seenModels.every(m => m === 'nomic-embed-text')).toBe(true);
+      const maReceipt = loadReceipt(maReceiptPath);
+      expect(validateStoredReceipt(maReceipt)).toEqual([]);
+      expect(maReceipt.publishable).toBe(false);
+      expect(maReceipt.resolved_config?.embedding_model).toBe('llama-server:nomic-embed-text');
+
+      const pmbRes = await runBun(
+        [
+          'eval/runner/precisionmembench.ts',
+          '--mode', 'gbrain-hybrid',
+          '--limit', '1',
+          '--report-dir', pmbReportDir,
+          '--receipt-path', pmbReceiptPath,
+        ],
+        keylessEnv({
+          LLAMA_SERVER_BASE_URL: mock.baseUrl,
+          BRAINBENCH_EMBEDDER: 'llama-server:nomic-embed-text',
+          BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+        }),
+      );
+      expect(pmbRes.status).toBe(0);
+      const pmbReceipt = loadReceipt(pmbReceiptPath);
+      expect(validateStoredReceipt(pmbReceipt)).toEqual([]);
+      expect(pmbReceipt.publishable).toBe(false);
+      expect(pmbReceipt.resolved_config?.embedding_model).toBe('llama-server:nomic-embed-text');
+    } finally {
+      mock.stop();
+    }
+  }, 240_000);
+
+  test('empty OPENAI_API_KEY string with custom OPENAI_BASE_URL works on overridden precisionmembench and multi-adapter runs', async () => {
+    const mock = startMockEmbeddingServer(768);
+    const maReceiptPath = join(sandbox, 'ma-empty-key.json');
+    const pmbReportDir = join(sandbox, 'pmb-empty-key-report');
+    const pmbReceiptPath = join(sandbox, 'pmb-empty-key-receipt.json');
+    try {
+      const maRes = await runBun(
+        ['eval/runner/multi-adapter.ts', '--adapter', 'vector', '--queries', 'relational', '--json', '--receipt-path', maReceiptPath],
+        keylessEnv({
+          BRAINBENCH_N: '1',
+          OPENAI_API_KEY: '',
+          OPENAI_BASE_URL: mock.baseUrl,
+          BRAINBENCH_EMBEDDER: 'openai:nomic-embed-text',
+          BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+        }),
+      );
+      expect(maRes.status).toBe(0);
+
+      const pmbRes = await runBun(
+        [
+          'eval/runner/precisionmembench.ts',
+          '--mode', 'gbrain-hybrid',
+          '--limit', '1',
+          '--report-dir', pmbReportDir,
+          '--receipt-path', pmbReceiptPath,
+        ],
+        keylessEnv({
+          OPENAI_API_KEY: '',
+          OPENAI_BASE_URL: mock.baseUrl,
+          BRAINBENCH_EMBEDDER: 'openai:nomic-embed-text',
+          BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+        }),
+      );
+      expect(pmbRes.status).toBe(0);
+      expect(loadReceipt(pmbReceiptPath).publishable).toBe(false);
+    } finally {
+      mock.stop();
+    }
+  }, 240_000);
+
+  test('VectorOnlyAdapter.query uses embedQuery (query input_type for asymmetric embedders)', async () => {
+    const res = await runBun(
+      [
+        '-e',
+        [
+          "const inputTypes = [];",
+          "globalThis.fetch = (async (_url, init) => {",
+          "  const body = JSON.parse(String(init?.body ?? '{}'));",
+          "  inputTypes.push(body.input_type ?? null);",
+          "  const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];",
+          "  const vec = Array.from({ length: 1024 }, (_, i) => (i === 0 ? 1 : 0));",
+          "  return Response.json({ object: 'list', model: body.model ?? 'mock', data: inputs.map((_, index) => ({ object: 'embedding', index, embedding: vec })), usage: { prompt_tokens: 4, total_tokens: 4 } });",
+          "}) as typeof fetch;",
+          "const { VectorOnlyAdapter } = await import('./eval/runner/adapters/vector.ts');",
+          "const adapter = new VectorOnlyAdapter();",
+          "const pages = [{ slug: 'p1', type: 'concept', title: 'Asymmetric', compiled_truth: 'Query vs passage embedding test.', timeline: '' }];",
+          "const state = await adapter.init(pages, { name: 'vector', shootout: { embedder: 'nvidia:nv-embedqa-e5-v5', dim: 1024, searchMode: 'balanced' } });",
+          "const hits = await adapter.query({ id: 'q1', tier: 'easy', text: 'asymmetric embedding', expected_output_type: 'cited-source-pages' }, state);",
+          "console.log(JSON.stringify({ inputTypes, hits: hits.map(h => h.page_id) }));",
+        ].join(' '),
+      ],
+      keylessEnv({
+        NVIDIA_API_KEY: ['fake', 'nv', 'val'].join('-'),
+      }),
+    );
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout.trim().split('\n').pop()!) as { inputTypes: Array<string | null>; hits: string[] };
+    expect(parsed.inputTypes).toEqual(['passage', 'query']);
+    expect(parsed.hits).toEqual(['p1']);
+  }, 60_000);
 });
