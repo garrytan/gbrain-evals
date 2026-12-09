@@ -217,6 +217,10 @@ export function parseOpts(argv: string[], env: Record<string, string | undefined
   if (!isValidRetrievalEmbedderId(embeddingModel)) {
     throw new Error('--embedding-model must use provider:model format with non-empty provider and model and no whitespace (e.g. llama-server:nomic-embed-text or openai:nomic-embed-text)');
   }
+  const embedProvider = (embeddingModel.split(':')[0] ?? '').toLowerCase();
+  if (!getRecipe(embedProvider)?.touchpoints?.embedding) {
+    throw new Error('--embedding-model must name a supported gbrain embedding provider recipe (e.g. openai, voyage, llama-server, ollama)');
+  }
   opts.embeddingModel = embeddingModel;
   opts.embedderOverridden =
     envEmbedder.overridden ||
@@ -237,9 +241,11 @@ export function parseOpts(argv: string[], env: Record<string, string | undefined
  * absent from both filename and payload, so same-day runs with different caps
  * silently overwrote each other and published numbers lost provenance.
  */
+const MAX_MODEL_SLUG_CHARS = 80;
+
 export function reportFileName(
   date: string,
-  opts: Pick<Opts, 'mode' | 'fidelity' | 'limit' | 'noEmbed' | 'entityMax' | 'otherMax'> & Partial<Pick<Opts, 'reranker' | 'autocut' | 'embeddingModel' | 'embeddingDimensions' | 'minKeep'>>,
+  opts: Pick<Opts, 'mode' | 'fidelity' | 'limit' | 'noEmbed' | 'entityMax' | 'otherMax'> & Partial<Pick<Opts, 'reranker' | 'autocut' | 'embeddingModel' | 'embeddingDimensions' | 'embedderOverridden' | 'minKeep'>>,
 ): string {
   const provider = `${opts.mode}-${opts.fidelity}`;
   const parts: string[] = [];
@@ -249,20 +255,23 @@ export function reportFileName(
   if (opts.limit != null) parts.push(`limit${opts.limit}`);
   if (opts.reranker === 'on') parts.push('rerank');
   if (opts.autocut === 'on') parts.push('autocut');
+  if (opts.embedderOverridden) parts.push('override');
   if (opts.embeddingModel && opts.mode !== 'gbrain-keyword') {
     const lossless = /^[A-Za-z0-9_]+:[A-Za-z0-9._-]+$/.test(opts.embeddingModel)
       && !opts.embeddingModel.includes('..')
-      && !/-[0-9a-f]{8}$/i.test(opts.embeddingModel);
+      && !/-[0-9a-f]{8}$/i.test(opts.embeddingModel)
+      && opts.embeddingModel.length <= MAX_MODEL_SLUG_CHARS;
     let safeModel: string;
     if (lossless) {
       safeModel = opts.embeddingModel.replace(':', '-');
     } else {
-      const baseSlug = opts.embeddingModel
+      const rawSlug = opts.embeddingModel
         .replace(/[^A-Za-z0-9._-]+/g, '-')
         .replace(/\.{2,}/g, '-')
         .replace(/^-+|-+$/g, '') || 'embedder';
+      const capped = rawSlug.slice(0, MAX_MODEL_SLUG_CHARS).replace(/-+$/g, '') || 'embedder';
       const digest = createHash('sha256').update(opts.embeddingModel).digest('hex').slice(0, 8);
-      safeModel = `${baseSlug}-${digest}`;
+      safeModel = `${capped}-${digest}`;
     }
     parts.push(`${safeModel}-${opts.embeddingDimensions}`);
   }
@@ -335,7 +344,7 @@ function requiredEmbedKeyEnvs(
   env: Record<string, string | undefined>,
   allowKeylessBaseUrl: boolean,
 ): string[] {
-  const provider = embeddingModel.split(':')[0] ?? '';
+  const provider = (embeddingModel.split(':')[0] ?? '').trim().toLowerCase();
   const recipe = getRecipe(provider);
   if (!recipe) return [];
   const required = [...(recipe.auth_env?.required ?? [])];

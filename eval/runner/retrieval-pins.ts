@@ -127,6 +127,9 @@ export function gatewayEnvForRetrieval(
   allowKeylessOpenAI = false,
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = { ...env };
+  if (!out.GOOGLE_GENERATIVE_AI_API_KEY?.trim() && out.GEMINI_API_KEY?.trim()) {
+    out.GOOGLE_GENERATIVE_AI_API_KEY = out.GEMINI_API_KEY.trim();
+  }
   if (
     allowKeylessOpenAI
     && hasCustomOpenAIBaseUrl(out.OPENAI_BASE_URL)

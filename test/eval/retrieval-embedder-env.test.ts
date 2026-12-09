@@ -9,7 +9,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 async function runBun(
@@ -35,6 +35,7 @@ import {
   MAX_RETRIEVAL_EMBEDDING_DIMENSIONS,
   RETRIEVAL_DIMENSIONS,
   RETRIEVAL_EMBEDDER,
+  gatewayEnvForRetrieval,
   isValidRetrievalEmbedderId,
   resolveRetrievalEmbedder,
 } from '../../eval/runner/retrieval-pins.ts';
@@ -48,6 +49,9 @@ import { loadReceipt, validateStoredReceipt } from '../../eval/runner/receipt.ts
 const ROOT = resolve(import.meta.dir, '../..');
 const SYNTHETIC_LOCAL_OPENAI_URL = ['http://127.0.0.1', '8080/v1'].join(':');
 const sandbox = mkdtempSync(join(tmpdir(), 'retrieval-embedder-env-'));
+const emptyHome = join(sandbox, 'empty-home');
+const emptyGbrainHome = join(emptyHome, '.gbrain');
+mkdirSync(emptyGbrainHome, { recursive: true });
 
 afterAll(() => {
   rmSync(sandbox, { recursive: true, force: true });
@@ -55,7 +59,6 @@ afterAll(() => {
 
 const ALLOWLISTED_ENV_KEYS = [
   'PATH',
-  'HOME',
   'TMPDIR',
   'TEMP',
   'TMP',
@@ -68,13 +71,16 @@ const ALLOWLISTED_ENV_KEYS = [
   'TZ',
   'NODE_OPTIONS',
   'BUN_INSTALL',
-  'XDG_CACHE_HOME',
-  'XDG_CONFIG_HOME',
-  'XDG_DATA_HOME',
 ] as const;
 
 function keylessEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
-  const clean: Record<string, string> = {};
+  const clean: Record<string, string> = {
+    HOME: emptyHome,
+    GBRAIN_HOME: emptyGbrainHome,
+    XDG_CACHE_HOME: join(emptyHome, '.cache'),
+    XDG_CONFIG_HOME: join(emptyHome, '.config'),
+    XDG_DATA_HOME: join(emptyHome, '.local', 'share'),
+  };
   for (const key of ALLOWLISTED_ENV_KEYS) {
     const val = process.env[key];
     if (val !== undefined) clean[key] = val;
@@ -425,13 +431,20 @@ describe('precisionmembench parseOpts, missingKeys, and reportFileName', () => {
       AZURE_OPENAI_DEPLOYMENT: 'embed-deploy',
     })).toEqual(['AZURE_OPENAI_API_KEY']);
 
-    // Google recipe accepts GEMINI_API_KEY alias.
+    // Google recipe accepts GEMINI_API_KEY alias and forwards it in gatewayEnvForRetrieval.
     const googleOpts = parseOpts([], {
       BRAINBENCH_EMBEDDER: 'google:gemini-embedding-001',
       BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
     });
+    const fakeGemini = ['fake', 'gemini', 'val'].join('-');
     expect(missingKeys('gbrain-hybrid', googleOpts, {})).toEqual(['GOOGLE_GENERATIVE_AI_API_KEY']);
-    expect(missingKeys('gbrain-hybrid', googleOpts, { GEMINI_API_KEY: ['fake', 'gemini', 'val'].join('-') })).toEqual([]);
+    expect(missingKeys('gbrain-hybrid', googleOpts, { GEMINI_API_KEY: fakeGemini })).toEqual([]);
+    expect(gatewayEnvForRetrieval({ GEMINI_API_KEY: fakeGemini }).GOOGLE_GENERATIVE_AI_API_KEY).toBe(fakeGemini);
+
+    // Case-insensitive provider canonicalization + rejecting unknown embedding providers.
+    const upperOpenAI = parseOpts(['--embedding-model', 'OpenAI:text-embedding-3-large', '--embedding-dims', '1536'], {});
+    expect(missingKeys('gbrain-hybrid', upperOpenAI, {})).toEqual(['OPENAI_API_KEY']);
+    expect(() => parseOpts(['--embedding-model', 'unknownprov:model', '--embedding-dims', '768'], {})).toThrow(/supported gbrain embedding provider recipe/);
   });
 
   test('validation errors never echo rejected embedder or dimension values', () => {
@@ -488,7 +501,38 @@ describe('precisionmembench parseOpts, missingKeys, and reportFileName', () => {
     expect(slashName).not.toContain('/');
     expect(slashName).not.toContain(':');
     expect(slashName).not.toBe(dashName);
-    expect(dashName).toBe('2026-12-09-gbrain-hybrid-body-text-openai-org-model-768.json');
+    expect(dashName).toBe('2026-12-09-gbrain-hybrid-body-text-override-openai-org-model-768.json');
+
+    // Explicit same-default override uses a distinct filename so it never overwrites a publishable default report.
+    const sameDefaultOverride = parseOpts(['--mode', 'gbrain-hybrid'], {
+      BRAINBENCH_EMBEDDER: RETRIEVAL_EMBEDDER,
+      BRAINBENCH_EMBEDDING_DIMENSIONS: String(RETRIEVAL_DIMENSIONS),
+    });
+    expect(reportFileName('2026-12-09', sameDefaultOverride)).not.toBe(reportFileName('2026-12-09', def));
+    expect(reportFileName('2026-12-09', sameDefaultOverride)).toContain('-override-');
+
+    const defaultKw = parseOpts(['--mode', 'gbrain-keyword'], {});
+    const overrideKw = parseOpts(['--mode', 'gbrain-keyword'], {
+      BRAINBENCH_EMBEDDER: RETRIEVAL_EMBEDDER,
+      BRAINBENCH_EMBEDDING_DIMENSIONS: String(RETRIEVAL_DIMENSIONS),
+    });
+    expect(reportFileName('2026-12-09', defaultKw)).toBe('2026-12-09-gbrain-keyword-body-text.json');
+    expect(reportFileName('2026-12-09', overrideKw)).toBe('2026-12-09-gbrain-keyword-body-text-override.json');
+
+    // Very long model aliases stay strictly under Linux/macOS 255-byte component limits while remaining distinct.
+    const longA = parseOpts([], {
+      BRAINBENCH_EMBEDDER: 'llama-server:' + 'a'.repeat(220) + '1',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+    });
+    const longB = parseOpts([], {
+      BRAINBENCH_EMBEDDER: 'llama-server:' + 'a'.repeat(220) + '2',
+      BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
+    });
+    const longNameA = reportFileName('2026-12-09', longA);
+    const longNameB = reportFileName('2026-12-09', longB);
+    expect(Buffer.byteLength(longNameA, 'utf8')).toBeLessThan(200);
+    expect(Buffer.byteLength(longNameB, 'utf8')).toBeLessThan(200);
+    expect(longNameA).not.toBe(longNameB);
   });
 });
 
