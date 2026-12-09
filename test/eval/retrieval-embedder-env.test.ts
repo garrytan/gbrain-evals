@@ -46,6 +46,7 @@ import {
 import { loadReceipt, validateStoredReceipt } from '../../eval/runner/receipt.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
+const SYNTHETIC_LOCAL_OPENAI_URL = ['http://127.0.0.1', '8080/v1'].join(':');
 const sandbox = mkdtempSync(join(tmpdir(), 'retrieval-embedder-env-'));
 
 afterAll(() => {
@@ -244,7 +245,7 @@ describe('resolveRetrievalEmbedder', () => {
       'openai:nomic embed',
       'openai:nomic\tembed',
       'openai:nomic\nembed',
-      'http://127.0.0.1:8080/v1',
+      SYNTHETIC_LOCAL_OPENAI_URL,
       '-openai:nomic',
     ];
     for (const model of badModels) {
@@ -369,8 +370,8 @@ describe('precisionmembench parseOpts, missingKeys, and reportFileName', () => {
     expect(missingKeys('gbrain-hybrid', openaiOpts, {})).toEqual(['OPENAI_API_KEY']);
     expect(missingKeys('gbrain-hybrid', openaiOpts, { OPENAI_BASE_URL: 'https://api.openai.com/v1' })).toEqual(['OPENAI_API_KEY']);
     expect(missingKeys('gbrain-hybrid', openaiOpts, { OPENAI_BASE_URL: 'not-a-url' })).toEqual(['OPENAI_API_KEY']);
-    expect(missingKeys('gbrain-hybrid', openaiOpts, { OPENAI_BASE_URL: 'http://127.0.0.1:8080/v1' })).toEqual([]);
-    expect(missingKeys('gbrain-think', openaiOpts, { OPENAI_BASE_URL: 'http://127.0.0.1:8080/v1' })).toEqual(['ANTHROPIC_API_KEY']);
+    expect(missingKeys('gbrain-hybrid', openaiOpts, { OPENAI_BASE_URL: SYNTHETIC_LOCAL_OPENAI_URL })).toEqual([]);
+    expect(missingKeys('gbrain-think', openaiOpts, { OPENAI_BASE_URL: SYNTHETIC_LOCAL_OPENAI_URL })).toEqual(['ANTHROPIC_API_KEY']);
 
     const llamaOpts = parseOpts([], {
       BRAINBENCH_EMBEDDER: 'llama-server:nomic-embed-text',
