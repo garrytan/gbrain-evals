@@ -56,7 +56,7 @@ const mint = (out: string, i: ReturnType<typeof inputs>, extra: string[]) => run
 const refusal = (r: ReturnType<typeof run>, text: string) => { expect(r.code).toBe(2); expect(r.out).toBe(''); expect(r.err).toContain(text); };
 /** A mint refusal after the batch or supply line it prints on its way. */
 const stopped = (r: ReturnType<typeof run>, text: string) => { expect(r.code).toBe(2); expect(r.err).toContain(text); };
-const record = (out: string, world: string) => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${world}.validation.json`), JSON.stringify({ world, status: 'pass' })); };
+const record = (out: string, world: string, mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${world}.validation.json`), JSON.stringify({ world, mode, status: 'pass' })); };
 /** A throwaway git checkout whose HEAD commits the set's preregistration holding the given hashes. */
 const PREREG = { bgw: 'docs/benchmarks/2026-11-23-weekly-outcome-line-preregistration.md', bg1c: 'docs/benchmarks/2026-11-19-changing-facts-confirmation-preregistration.md' } as const;
 function published(set: keyof typeof PREREG, ...hashes: string[]) {

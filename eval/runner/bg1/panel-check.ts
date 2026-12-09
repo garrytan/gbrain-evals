@@ -5,7 +5,7 @@
  *
  *   bun eval/runner/bg1/panel-check.ts items --receipts <out dir>... --judge <provider:model> --out <dir>
  *       [--benchmark bg1-dev|bg1c2] [--readers <csv>] [--total <n>] [--seed <n>]
- *       [--exclude-family <csv>] [--min-families <n>] [--preregistration <path>]
+ *       [--exclude-family <csv>] [--min-families <n>] [--left-out <server row>=<reason>] [--preregistration <path>]
  *   bun eval/runner/bg1/panel-check.ts label --receipts <out dir>... --judge <provider:model> --out <dir>
  *       --budget-ledger <file> --budget-usd <n>
  *       (--paid-window <unit> --window-cap-usd <n> | --keyless-upstream <loopback url>)
@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ledgerStatus } from '../budget-ledger.ts';
-import { loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
+import { BG1C2_SET, loadCorpus, readBg1Manifest, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import { BG1_ORDERED_RULE, BG1_UNORDERED_RULE, instrumentFor } from '../memory-qa/instruments.ts';
 import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-qa/records.ts';
 import { loadManifest } from '../prereg.ts';
@@ -40,7 +40,7 @@ import {
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import {
   CONFIRM2_GATING_JUDGES, CONFIRM2_PANEL_EXCLUDE_FAMILIES, CONFIRM2_PANEL_MIN_DRAWN,
-  CONFIRM2_PANEL_SCHEMA, CONFIRM2_SYSTEM_ARMS,
+  CONFIRM2_PANEL_SCHEMA, CONFIRM2_SYSTEM_ARMS, leftOutProblems,
 } from './confirm.ts';
 import { BG1_PRIMARY, BG1_SECONDARY, type Bg1Stratum } from './types.ts';
 
@@ -56,6 +56,18 @@ const KNOWN_FAMILIES = new Set(['google', 'openai', 'anthropic', 'xai', 'deepsee
 const PRIMARY_STRATA = new Set<string>(BG1_PRIMARY);
 const SECONDARY_STRATA = new Set<string>(BG1_SECONDARY);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const SERVER_ROW_ARM: Readonly<Record<string, string>> = {
+  'memory-bank': 'ext-memory-bank',
+  'extract-first': 'ext-extract-first',
+};
+
+/** Resolve required BG1-C2 system arms after validating any pilot-failed comparator rows left out (R111). */
+export function requiredArmsForLeftOut(leftOut: Readonly<Record<string, string>> = {}): string[] {
+  const problems = leftOutProblems(leftOut);
+  if (problems.length > 0) throw new Error(problems.join('; '));
+  const omitted = new Set(Object.keys(leftOut).map(r => SERVER_ROW_ARM[r]!));
+  return CONFIRM2_SYSTEM_ARMS.filter(a => !omitted.has(a));
+}
 
 export const BG1_PANEL_TASK: PanelTask = {
   instructions: [
@@ -277,7 +289,17 @@ export function drawBg1Items(opts: {
   total?: number;
   seed?: number;
   allowSmallTotal?: boolean;
+  requiredArms?: readonly string[];
 }): Bg1Drawn {
+  const requiredArms = opts.requiredArms ? [...new Set(opts.requiredArms)] : [...CONFIRM2_SYSTEM_ARMS];
+  const invalidArms = requiredArms.filter(a => !CONFIRM2_SYSTEM_ARMS.includes(a));
+  if (invalidArms.length > 0) {
+    throw new Error(`unknown required arm(s): ${invalidArms.join(', ')}; expected subset of ${CONFIRM2_SYSTEM_ARMS.join(', ')}`);
+  }
+  if (!requiredArms.includes('gbrain-defaults') || requiredArms.length < 2) {
+    throw new Error(`requiredArms must include gbrain-defaults and at least one comparator arm; got [${requiredArms.join(', ')}]`);
+  }
+  const requiredArmSet = new Set(requiredArms);
   const judge = validateJudge(opts.judge);
   const judgeFamily = familyOf(judge);
   const readers = new Set(opts.readers?.length ? opts.readers : defaultReadersForJudge(judge));
@@ -383,15 +405,19 @@ export function drawBg1Items(opts: {
     by_arm_reader[`${c.arm}|${c.reader}`] = (by_arm_reader[`${c.arm}|${c.reader}`] ?? 0) + 1;
     by_stratum[c.stratum] = (by_stratum[c.stratum] ?? 0) + 1;
   }
-  const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(by_arm[a] > 0));
+  const omittedPresent = CONFIRM2_SYSTEM_ARMS.filter(a => !requiredArmSet.has(a) && (by_arm[a] ?? 0) > 0);
+  if (omittedPresent.length > 0) {
+    throw new Error(`panel draw for ${judge} received answers from omitted arm(s): ${omittedPresent.join(', ')}`);
+  }
+  const missingArms = requiredArms.filter(a => !(by_arm[a] > 0));
   if (missingArms.length > 0) {
-    throw new Error(`panel draw for ${judge} must cover all three systems (${CONFIRM2_SYSTEM_ARMS.join(', ')}); missing ${missingArms.join(', ')}`);
+    throw new Error(`panel draw for ${judge} must cover required systems (${requiredArms.join(', ')}); missing ${missingArms.join(', ')}`);
   }
   const missingReaders = [...readers].filter(r => !(by_reader[r] > 0));
   if (missingReaders.length > 0) {
     throw new Error(`panel draw for ${judge} is missing reader(s): ${missingReaders.join(', ')}`);
   }
-  const missingPairs = CONFIRM2_SYSTEM_ARMS.flatMap(a => [...readers].filter(r => !(by_arm_reader[`${a}|${r}`] > 0)).map(r => `${a}|${r}`));
+  const missingPairs = requiredArms.flatMap(a => [...readers].filter(r => !(by_arm_reader[`${a}|${r}`] > 0)).map(r => `${a}|${r}`));
   if (missingPairs.length > 0) {
     throw new Error(`panel draw for ${judge} is missing (arm, reader) pairing(s): ${missingPairs.join(', ')}`);
   }
@@ -553,7 +579,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   const out = flag(argv, '--out');
   const judgeArg = flag(argv, '--judge');
   if ((cmd !== 'items' && cmd !== 'label') || receiptDirs.length === 0 || !out || !judgeArg) {
-    throw new Error('usage: eval/runner/bg1/panel-check.ts (items|label) --receipts <out dir>... --judge <openai:gpt-6.2-astra|anthropic:claude-opus-5-5> --out <dir> [--benchmark bg1-dev|bg1c2] [--readers <csv>] [--total <n>] [--min-families 3] [--exclude-family <csv>] [--external-votes <jsonl>] [--preregistration <path>]');
+    throw new Error('usage: eval/runner/bg1/panel-check.ts (items|label) --receipts <out dir>... --judge <openai:gpt-6.2-astra|anthropic:claude-opus-5-5> --out <dir> [--benchmark bg1-dev|bg1c2] [--readers <csv>] [--total <n>] [--min-families 3] [--exclude-family <csv>] [--left-out <server row>=<reason>] [--external-votes <jsonl>] [--preregistration <path>]');
   }
   const judge = validateJudge(judgeArg);
   const benchmark = flag(argv, '--benchmark') ?? 'bg1-dev';
@@ -570,14 +596,40 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   const voters = panelFor(judge, 'family', panelOptions);
   const apiVoters = voters.filter(m => API_FAMILIES.has(m.family));
   const externalVoters = voters.filter(m => !API_FAMILIES.has(m.family));
+  const leftOut: Record<string, string> = {};
+  for (const spec of flags(argv, '--left-out')) {
+    const eq = spec.indexOf('='), row = eq < 0 ? spec : spec.slice(0, eq);
+    if (row in leftOut) throw new Error(`--left-out names ${row} twice`);
+    leftOut[row] = eq < 0 ? '' : spec.slice(eq + 1);
+  }
+  const requiredArms = requiredArmsForLeftOut(leftOut);
   const preregistration = flag(argv, '--preregistration') ?? DEFAULT_PREREGISTRATION;
   const onlyConvs = deps.questions ? null : receiptConversations(receiptDirs, readers);
   if (onlyConvs && benchmark === 'bg1c2' && onlyConvs.size === 0) {
     throw new Error('no eligible answers found in --receipts for bg1c2; cannot determine kept-world subset for loadCorpus');
   }
   const keylessLoad = cmd === 'label' && flag(argv, '--keyless-upstream') !== undefined;
-  const questions = deps.questions ?? loadCorpus(benchmark, undefined, onlyConvs && onlyConvs.size > 0 ? onlyConvs : undefined, { keyless: keylessLoad }).questions;
-  const drawn = drawBg1Items({ receiptDirs, judge, readers, questions, total, seed });
+  let questions: readonly MemoryQuestion[];
+  if (deps.questions) {
+    questions = deps.questions;
+  } else {
+    if (benchmark === 'bg1c2') {
+      const manifestEnv = process.env.GBRAIN_EVALS_BG1C2_MANIFEST?.trim();
+      if (!manifestEnv) {
+        throw new Error('bg1c2 panel check requires GBRAIN_EVALS_BG1C2_MANIFEST to point to the filled BG1-C2 manifest (refusing unpinned custody load)');
+      }
+      const { manifest } = readBg1Manifest(undefined, BG1C2_SET);
+      if (manifest.status !== 'filled') {
+        throw new Error(`bg1c2 panel check refuses unfilled manifest (${manifestEnv}); custody files must be hash-pinned`);
+      }
+    }
+    const corpus = loadCorpus(benchmark, undefined, onlyConvs && onlyConvs.size > 0 ? onlyConvs : undefined, { keyless: keylessLoad });
+    if (benchmark !== 'bg1-dev' && corpus.source.revision === 'unfilled') {
+      throw new Error(`${benchmark} panel check refuses unpinned custody load (manifest is unfilled)`);
+    }
+    questions = corpus.questions;
+  }
+  const drawn = drawBg1Items({ receiptDirs, judge, readers, questions, total, seed, requiredArms });
   const sourceFingerprint = fingerprintReceiptDirs(receiptDirs);
 
   if (cmd === 'items') {

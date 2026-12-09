@@ -49,8 +49,8 @@ function inputs(name: string, phrasing: object = { ...PUBLIC_PHRASING, custody: 
 const mint = (out: string, i: ReturnType<typeof inputs>, extra: string[]) =>
   run('bash', [MINT, '--out', out, '--seed-file', i.seed, '--phrasing', i.phrasing, '--target-tokens', '30000', '--tolerance', '0.25', ...extra]);
 const refusal = (r: ReturnType<typeof run>, text: string) => { expect(r.code).toBe(2); expect(r.out).toBe(''); expect(r.err).toContain(text); };
-const record = (out: string, slot: number, status: 'pass' | 'fail') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), status })); };
-const dropped = (out: string, slot: number) => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), status: 'dropped' })); };
+const record = (out: string, slot: number, status: 'pass' | 'fail', mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), mode, status })); };
+const dropped = (out: string, slot: number, mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), mode, status: 'dropped' })); };
 const validation = (out: string, slot: number) => JSON.parse(readFileSync(join(out, 'render', `${id(slot)}.validation.json`), 'utf8')) as { status: string; failed: string[]; tokens: number | null };
 
 describe('mint.sh --bg1c keeps minting until 40 worlds pass validation', () => {
@@ -175,19 +175,19 @@ describe('supply.ts: Gemini requests per kept world over slots 31 to 35 (R111)',
   // Value: protects=the preregistered supply condition (at most 1.5 x 336 Gemini requests per kept world over the first five slots) is measured from the mint's own proxy logs before the mint goes on; fails_when=the check counts refused requests, divides by minted rather than kept worlds, passes over 504, or runs before slots 31 to 35 are resolved; why_new=BG1-C harness item 5 (R111 pilot, condition 3); seam=supply.ts over synthetic request logs and records; no_claim=the real mint's request counts
   test('passes at 504 requests per kept world, fails above it, counts only requests sent upstream, and refuses before slot 35 is resolved', () => {
     const out = join(scratch('supply'), 'bg1-custody-s');
-    for (const slot of range(31, 34)) record(out, slot, 'pass');
+    for (const slot of range(31, 34)) record(out, slot, 'pass', 'real');
     const logs = join(out, 'proxy', 'requests');
     mkdirSync(logs, { recursive: true });
     for (const [slot, n] of [[32, 500], [33, 450], [34, 300], [35, 380]]) writeFileSync(join(logs, `${id(slot)}-gemini.jsonl`), lines(n));
     writeFileSync(join(logs, 'bg1-031-gemini.jsonl'), lines(390, 4));
     writeFileSync(join(logs, 'bg1-031-anthropic.jsonl'), lines(900));
     expect(run('bun', [SUPPLY, '--out', out])).toMatchObject({ code: 2, out: '', err: expect.stringContaining('bg1-035 has neither a validation record nor a dropped render record') });
-    dropped(out, 35);
+    dropped(out, 35, 'real');
     expect(run('bun', [SUPPLY, '--out', out])).toEqual({ code: 0, out: 'bg1-supply slots=31-35 gemini_requests=2016 kept=4 per_kept_world=504.0 limit=504 status=pass\n', err: '' });
-    expect(JSON.parse(readFileSync(join(out, 'render', 'supply.json'), 'utf8'))).toMatchObject({ gemini_requests: 2016, kept: 4, per_kept_world: 504, limit: 504, status: 'pass' });
+    expect(JSON.parse(readFileSync(join(out, 'render', 'supply.json'), 'utf8'))).toMatchObject({ mode: 'real', gemini_requests: 2016, kept: 4, per_kept_world: 504, limit: 504, status: 'pass' });
     writeFileSync(join(logs, 'bg1-031-gemini.jsonl'), lines(391, 4));
     expect(run('bun', [SUPPLY, '--out', out])).toMatchObject({ code: 12, out: 'bg1-supply slots=31-35 gemini_requests=2017 kept=4 per_kept_world=504.3 limit=504 status=fail\n' });
-    for (const slot of range(31, 34)) record(out, slot, 'fail');
+    for (const slot of range(31, 34)) record(out, slot, 'fail', 'real');
     expect(run('bun', [SUPPLY, '--out', out])).toMatchObject({ code: 12, out: expect.stringContaining('kept=0 per_kept_world=none limit=504 status=fail') });
   });
 });

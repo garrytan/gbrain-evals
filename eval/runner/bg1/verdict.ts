@@ -420,7 +420,8 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   const tests = testsOf(diffs);
   const fillOf = (row: Bg1Row) => (input.fill[row] === undefined || input.fill[row] === null ? null : r4(input.fill[row]!));
   const expectedFp = o.sourceFingerprint ?? raw.source_fingerprint ?? undefined;
-  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp) : [];
+  const expectedArms = input.systemRows!.map(r => ROW_SYSTEM[r]);
+  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp, expectedArms) : [];
   const descriptive = run.map(c => {
     const d = classDrops[c.cls]!;
     return [
@@ -761,8 +762,10 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     };
     const fills: number[] = [];
     const liveContextByQ = new Map<string, string>();
-    const liveContextShas = new Set<string>();
-    const liveContextsFileShas = new Set<string>();
+    interface LiveUnitContext { dir: string; configSha: string; ctxFileSha: string | null; contextShas: Set<string> }
+    const liveUnits: LiveUnitContext[] = [];
+    const unitByConv = new Map<string, LiveUnitContext>();
+    const unitByQ = new Map<string, LiveUnitContext>();
     for (const u of units) {
       if (u.receipt.run_status === 'invalid') refuse(`${u.dir} is invalid: ${(u.receipt.invalid_reasons ?? []).join('; ')}`);
       if (isBg1c2 ? u.receipt.upstream?.keyless !== false : u.receipt.upstream?.keyless === true) {
@@ -777,7 +780,9 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
       const allRows = readLoose(join(u.dir, 'rows.ndjson'));
       const rows = allRows.filter(r => inScope(String(r.conversation)));
       const convs = new Set([...allRows.map(r => String(r.conversation)), ...((u.receipt.realizations ?? []) as Array<{ conversation: string }>).map(r => String(r.conversation))]);
-      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); }
+      const unitCtx: LiveUnitContext = { dir: u.dir, configSha: String(u.receipt.config_sha256), ctxFileSha: null, contextShas: new Set() };
+      liveUnits.push(unitCtx);
+      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); unitByConv.set(conv, unitCtx); }
       for (const r of rows) { ids.add(String(r.id)); if (role !== 'floor') rowWorlds.add(String(r.conversation)); fills.push(typeof r.fill_rate === 'number' ? r.fill_rate : 0); }
       const ans = readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => inScope(a.conversation));
       for (const a of ans.filter(x => x.replicate === 0)) {
@@ -786,15 +791,16 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
           refuse(`${u.dir}: live answers for ${a.question_id} disagree on context_sha256 (${prev.slice(0, 12)} vs ${a.context_sha256.slice(0, 12)})`);
         }
         liveContextByQ.set(a.question_id, a.context_sha256);
+        unitByQ.set(a.question_id, unitCtx);
       }
       take(u.dir, ans);
       const runDir = join(u.root, 'runs', String(u.receipt.run_cell ?? def.id));
       if (role !== 'floor') {
         const ctxPath = join(runDir, 'contexts.ndjson');
         if (isBg1c2 && !existsSync(ctxPath)) refuse(`${u.dir}: missing frozen contexts file ${ctxPath}`);
-        if (existsSync(ctxPath)) liveContextsFileShas.add(sha256(readFileSync(ctxPath)));
+        if (existsSync(ctxPath)) unitCtx.ctxFileSha = sha256(readFileSync(ctxPath));
         const contexts = new Map(readLoose(ctxPath).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
-        for (const k of contexts.keys()) liveContextShas.add(k);
+        for (const k of contexts.keys()) unitCtx.contextShas.add(k);
         for (const a of ans) {
           const prompt = contexts.get(a.context_sha256);
           if (prompt === undefined || exposed.has(a.question_id)) continue;
@@ -846,24 +852,52 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
         if (r.receipt.run_status === 'invalid') refuse(`${r.dir} is invalid: ${(r.receipt.invalid_reasons ?? []).join('; ')}`);
         if (manifest) { const p = receiptManifestProblems(r.receipt.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${r.dir}: ${p.join('; ')}`); }
         if (wrongInstrument(r)) refuse(`${r.dir} was judged under instrument ${r.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
-        if (role !== 'floor' && Array.isArray(r.receipt.source?.contexts) && liveContextsFileShas.size > 0) {
-          for (const srcCtx of r.receipt.source.contexts as Array<{ sha256?: unknown }>) {
-            if (typeof srcCtx?.sha256 === 'string' && !liveContextsFileShas.has(srcCtx.sha256)) {
-              refuse(`${r.dir}: source contexts.ndjson sha256 ${srcCtx.sha256.slice(0, 12)} does not match any live unit of ${armCell}`);
-            }
-          }
-        }
         const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
+        const rConfigs = new Set((r.receipt.source?.config_sha256s ?? []) as string[]);
         if (role !== 'floor') {
+          const rUnits = new Set<LiveUnitContext>();
           for (const a of ans.filter(x => x.replicate === 0 && inScope(x.conversation))) {
             const wantCtx = liveContextByQ.get(a.question_id);
-            if (wantCtx === undefined) {
+            const ownerUnit = unitByQ.get(a.question_id) ?? unitByConv.get(a.conversation);
+            if (wantCtx === undefined || !ownerUnit) {
               refuse(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
             } else if (a.context_sha256 !== wantCtx) {
               refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
             }
-            if (liveContextShas.size > 0 && a.outcome === 'scored' && !liveContextShas.has(a.context_sha256)) {
-              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in ${armCell}'s frozen contexts.ndjson`);
+            rUnits.add(ownerUnit);
+            if (!rConfigs.has(ownerUnit.configSha)) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} belongs to live unit ${ownerUnit.dir} (${ownerUnit.configSha.slice(0, 12)}), which is not listed in source.config_sha256s`);
+            }
+            if (ownerUnit.contextShas.size > 0 && a.outcome === 'scored' && !ownerUnit.contextShas.has(a.context_sha256)) {
+              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in live unit ${ownerUnit.dir}'s frozen contexts.ndjson`);
+            }
+          }
+          const boundUnits = rUnits.size > 0 ? [...rUnits] : liveUnits.filter(u => rConfigs.has(u.configSha));
+          const expectedFileShas = boundUnits.map(u => u.ctxFileSha).filter((s): s is string => s !== null).sort();
+          if (expectedFileShas.length > 0) {
+            const rawSrcContexts = r.receipt.source?.contexts;
+            if (isBg1c2 && !Array.isArray(rawSrcContexts)) {
+              refuse(`${r.dir}: missing source contexts.ndjson sha256 list for live unit(s) of ${armCell}`);
+            }
+            if (Array.isArray(rawSrcContexts)) {
+              const entries = rawSrcContexts as Array<{ sha256?: unknown; config_sha256?: unknown }>;
+              const gotFileShas: string[] = [];
+              for (const srcCtx of entries) {
+                if (typeof srcCtx?.sha256 !== 'string' || srcCtx.sha256.length === 0) {
+                  refuse(`${r.dir}: source contexts.ndjson sha256 entry is missing or non-string`);
+                }
+                if (typeof srcCtx.config_sha256 === 'string') {
+                  const matched = boundUnits.some(u => u.configSha === srcCtx.config_sha256 && u.ctxFileSha === srcCtx.sha256);
+                  if (!matched) {
+                    refuse(`${r.dir}: source contexts.ndjson sha256 ${srcCtx.sha256.slice(0, 12)} does not match live unit ${srcCtx.config_sha256.slice(0, 12)} of ${armCell}`);
+                  }
+                }
+                gotFileShas.push(srcCtx.sha256);
+              }
+              gotFileShas.sort();
+              if (gotFileShas.length !== expectedFileShas.length || gotFileShas.some((s, i) => s !== expectedFileShas[i])) {
+                refuse(`${r.dir}: source contexts.ndjson sha256 list [${gotFileShas.map(s => s.slice(0, 12)).join(', ')}] does not match the live unit(s) covered by this re-read of ${armCell} (expected [${expectedFileShas.map(s => s.slice(0, 12)).join(', ')}])`);
+              }
             }
           }
         }
@@ -917,15 +951,78 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
     && r.stop === false && Array.isArray(r.gates) && r.gates.length > 0 && r.gates.every(g => (g as { pass?: unknown } | null)?.pass === true);
 };
 
-const PANEL_GROUP_KEYS = ['n', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
-const PANEL_OPUS_SENS_KEYS = ['excluded_voter', 'active_voters', 'total', 'decided', 'dropped', 'drop_rate', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
-const PANEL_KAPPA_KEYS = ['n', 'kappa', 'ci95', 'po', 'counts', 'refusal'] as const;
+const PANEL_GROUP_KEYS = ['n', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'refusal'] as const;
+const PANEL_OPUS_SENS_KEYS = ['excluded_voter', 'active_voters', 'total', 'decided', 'dropped', 'drop_rate', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'refusal'] as const;
+const PANEL_KAPPA_KEYS = ['n', 'kappa', 'ci95', 'po', 'refusal'] as const;
+const PANEL_COUNT_LABELS = new Set(['correct', 'not_correct']);
+
+function projectNumberMap(src: unknown): Record<string, number> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
+
+function projectUsage(src: unknown): Record<string, Record<string, number>> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, Record<string, number>> = {};
+  for (const [voter, stats] of Object.entries(src as Record<string, unknown>)) {
+    const nums = projectNumberMap(stats);
+    if (nums) out[voter] = nums;
+  }
+  return out;
+}
+
+function projectCounts(src: unknown): Array<{ label: string; a: number; b: number }> | Record<string, number> | undefined {
+  if (Array.isArray(src)) {
+    const rows: Array<{ label: string; a: number; b: number }> = [];
+    for (const item of src) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      if (
+        typeof r.label === 'string' && PANEL_COUNT_LABELS.has(r.label)
+        && typeof r.a === 'number' && Number.isFinite(r.a)
+        && typeof r.b === 'number' && Number.isFinite(r.b)
+      ) {
+        rows.push({ label: r.label, a: r.a, b: r.b });
+      }
+    }
+    return rows;
+  }
+  return projectNumberMap(src);
+}
+
+function projectCi95(src: unknown): [number, number] | null | undefined {
+  if (src === null) return null;
+  if (Array.isArray(src) && src.length === 2 && typeof src[0] === 'number' && Number.isFinite(src[0]) && typeof src[1] === 'number' && Number.isFinite(src[1])) {
+    return [src[0], src[1]];
+  }
+  return undefined;
+}
 
 function pickKeys(src: unknown, keys: readonly string[]): Record<string, unknown> | null {
   if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
   const obj = src as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  for (const k of keys) if (k in obj && obj[k] !== undefined) out[k] = obj[k];
+  for (const k of keys) {
+    if (!(k in obj) || obj[k] === undefined) continue;
+    if (k === 'ci95') {
+      const ci = projectCi95(obj[k]);
+      if (ci !== undefined) out[k] = ci;
+    } else {
+      out[k] = obj[k];
+    }
+  }
+  return out;
+}
+
+function pickMetricsBlock(src: unknown, keys: readonly string[]): Record<string, unknown> | null {
+  const out = pickKeys(src, keys);
+  if (!out) return null;
+  const counts = projectCounts((src as Record<string, unknown>).counts);
+  if (counts !== undefined) out.counts = counts;
   return out;
 }
 
@@ -933,7 +1030,7 @@ function pickGroupMap(src: unknown): Record<string, Record<string, unknown>> | u
   if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
   const out: Record<string, Record<string, unknown>> = {};
   for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-    const picked = pickKeys(v, PANEL_GROUP_KEYS);
+    const picked = pickMetricsBlock(v, PANEL_GROUP_KEYS);
     if (picked) out[k] = picked;
   }
   return out;
@@ -946,11 +1043,15 @@ export function publicPanelSummary(report: unknown): Record<string, unknown> | n
   const out: Record<string, unknown> = {};
   for (const k of [
     'schema', 'preregistration', 'benchmark', 'keyless', 'source_fingerprint', 'judge', 'readers', 'voters',
-    'voter_sources', 'exclude_families', 'min_families', 'seed', 'eligible', 'items', 'failed_votes',
-    'votes_sent_this_run', 'usage', 'disclosure',
+    'voter_sources', 'exclude_families', 'min_families', 'seed', 'eligible', 'items',
+    'votes_sent_this_run', 'disclosure',
   ] as const) {
     if (k in r && r[k] !== undefined) out[k] = r[k];
   }
+  const failedVotes = projectNumberMap(r.failed_votes);
+  if (failedVotes) out.failed_votes = failedVotes;
+  const usage = projectUsage(r.usage);
+  if (usage) out.usage = usage;
   const att = pickKeys(r.attestation, ['preregistration', 'preregistration_commit', 'runner_commit', 'worktree_clean_for_preregistration', 'on_origin', 'attested_at']);
   if (att) out.attestation = att;
   const win = pickKeys(r.window, ['unit']);
@@ -958,9 +1059,12 @@ export function publicPanelSummary(report: unknown): Record<string, unknown> | n
   const ext = pickKeys(r.external_votes, ['sha256', 'models']);
   if (ext) out.external_votes = ext;
   if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
-    const ck = pickKeys(r.check, ['judge', 'voters', 'items', 'counted', 'cant_tell', 'drop_rate', 'no_verdict', 'failed_votes', 'passes', 'failures', 'disclosure']);
+    const rawCk = r.check as Record<string, unknown>;
+    const ck = pickKeys(rawCk, ['judge', 'voters', 'items', 'counted', 'cant_tell', 'drop_rate', 'no_verdict', 'passes', 'failures', 'disclosure']);
     if (ck) {
-      const kappa = pickKeys((r.check as Record<string, unknown>).kappa, PANEL_KAPPA_KEYS);
+      const ckFailed = projectNumberMap(rawCk.failed_votes);
+      if (ckFailed) ck.failed_votes = ckFailed;
+      const kappa = pickMetricsBlock(rawCk.kappa, PANEL_KAPPA_KEYS);
       if (kappa) ck.kappa = kappa;
       out.check = ck;
     }
@@ -971,13 +1075,18 @@ export function publicPanelSummary(report: unknown): Record<string, unknown> | n
   if (perReader) out.per_reader = perReader;
   const perStratum = pickGroupMap(r.per_stratum);
   if (perStratum) out.per_stratum = perStratum;
-  const opusSens = pickKeys(r.opus_self_vote_excluded, PANEL_OPUS_SENS_KEYS);
+  const opusSens = pickMetricsBlock(r.opus_self_vote_excluded, PANEL_OPUS_SENS_KEYS);
   if (opusSens) out.opus_self_vote_excluded = opusSens;
   return out;
 }
 
 /** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
-export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
+export function panelCheckProblems(
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
   const r = c.report as {
     schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
     keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
@@ -1040,25 +1149,37 @@ export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-
   if (!perArm || typeof perArm !== 'object' || Array.isArray(perArm)) {
     problems.push(`${r.judge} panel missing per_arm breakdown`);
   } else {
-    const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
+    const missingArms = expectedArms.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
     if (missingArms.length) problems.push(`${r.judge} panel per_arm missing ${missingArms.join(', ')}`);
+    const unexpectedArms = Object.keys(perArm).filter(a => !expectedArms.includes(a));
+    if (unexpectedArms.length) problems.push(`${r.judge} panel per_arm includes omitted/unexpected arm(s) ${unexpectedArms.join(', ')}`);
   }
   return problems;
 }
 
-const panelCheckPasses = (c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string | null => {
-  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
+const panelCheckPasses = (
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string | null => {
+  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
   return problems.length === 0 ? (c.report as { judge: string }).judge : null;
 };
 
 /** Why BG1-C2's pair of R138 judge panel checks is incomplete or failing; empty when both gating judges pass. */
-export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefined, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
+export function bg1c2PanelProblems(
+  checks: readonly PilotJudgeCheck[] | undefined,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
   const list = checks ?? [];
   if (list.length === 0) return [`missing passing R138 panel checks for ${CONFIRM2_GATING_JUDGES.join(' and ')}`];
   const problems: string[] = [];
   const passed = new Set<string>();
   for (const c of list) {
-    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
+    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
     if (ps.length) problems.push(...ps);
     else passed.add((c.report as { judge: string }).judge);
   }
@@ -1174,9 +1295,13 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     const instrument = instrumentFor(c.canonical_instrument).id;
     const tally = (dir: string | undefined, reader: string) => {
       const rr = rereadSet.has(reader) ? rereadsByReader.get(reader) : undefined;
-      if (rr && ctxFileSha && Array.isArray(rr.receipt.source?.contexts)) {
-        const badFile = (rr.receipt.source.contexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 === 'string' && x.sha256 !== ctxFileSha);
-        if (badFile) return { answered: 0, graded: 0 };
+      if (rr && ctxFileSha) {
+        const srcContexts = rr.receipt.source?.contexts;
+        if (isBg1c2 && (!Array.isArray(srcContexts) || srcContexts.length !== 1)) return { answered: 0, graded: 0 };
+        if (Array.isArray(srcContexts)) {
+          const badFile = srcContexts.length === 0 || (srcContexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 !== 'string' || x.sha256 !== ctxFileSha);
+          if (badFile) return { answered: 0, graded: 0 };
+        }
       }
       const rawAns = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
       const ans = rereadSet.has(reader) ? rawAns.filter(a => liveCtxByQ.get(a.question_id) === a.context_sha256) : rawAns;
