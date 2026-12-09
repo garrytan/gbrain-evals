@@ -1101,10 +1101,19 @@ export class Campaign {
     return [process.execPath, join(REPO_ROOT, 'eval/runner/shootout-cell.ts'), 'remote', '--cell-b64', Buffer.from(JSON.stringify(payload)).toString('base64'), '--port', String(port)];
   }
 
+  /** Verify or refresh wave preflight proof for a cell before reserving or launching its lease. */
+  async ensurePreflightForCell(
+    cellId: string,
+    runner: Runner,
+    opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; maxAgeMs?: number; preflightNowMs?: () => number } = {},
+  ): Promise<unknown> {
+    return this.preflightVmLaunch(this.cell(cellId), runner, opts);
+  }
+
   private async preflightVmLaunch(
     c: CellSpec,
     runner: Runner,
-    opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown },
+    opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; maxAgeMs?: number; preflightNowMs?: () => number },
   ): Promise<unknown> {
     const fp = await import('./fleet-preflight.ts');
     const keylessLoopback = !!c.local && fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
@@ -1120,6 +1129,8 @@ export class Campaign {
         env: process.env,
         preregistration,
         requiredNonProbedKeys,
+        ...(opts.maxAgeMs !== undefined ? { maxAgeMs: opts.maxAgeMs } : {}),
+        ...(opts.preflightNowMs ? { nowMs: opts.preflightNowMs() } : {}),
       });
     if (waveOk) return opts.verifiedWavePreflight;
     const needsLiveKeyProbe = !keylessLoopback && (opts.preflightFetch !== undefined || isUbiRunnerFn(runner));
@@ -1131,6 +1142,7 @@ export class Campaign {
           allowEmptyKeys: (!this.q1 && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
           preregistration,
           fetchImpl: opts.preflightFetch,
+          nowMs: opts.preflightNowMs,
         });
       }
       const selftest = await fp.runKeylessSelftest({ preregistration });
@@ -1163,7 +1175,7 @@ export class Campaign {
    * launch records it under leases.lock, after re-reading the lease as reserved and
    * creating its results directory fresh, and releases the lock before the VM boots.
    */
-  async launch(cellId: string, runner: Runner, opts: { restore?: RemotePayload['restore']; restoreFrom?: string; local?: { port: number }; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {}): Promise<LeaseState> {
+  async launch(cellId: string, runner: Runner, opts: { restore?: RemotePayload['restore']; restoreFrom?: string; local?: { port: number }; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; preflightNowMs?: () => number } = {}): Promise<LeaseState> {
     this.verifyFrozen('launch');
     const l = this.leases().find(x => x.cell === cellId && x.status === 'reserved');
     if (!l) {
@@ -1234,7 +1246,7 @@ export class Campaign {
    * neither, it runs in full (mode `repeat`). A realization pulled after its lease closed (A23: a final pull that
    * failed, the lease abandoned, the kept VM pulled later) is recorded here first, so the resume can restore it.
    */
-  async resume(cellId: string, runner: Runner, opts: { local?: { port: number }; from?: Campaign; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {}): Promise<{ mode: 'snapshot' | 'answers' | 'repeat'; realization_id: string | null; snapshot_check: string; lease: LeaseState; note: string }> {
+  async resume(cellId: string, runner: Runner, opts: { local?: { port: number }; from?: Campaign; preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; preflightNowMs?: () => number } = {}): Promise<{ mode: 'snapshot' | 'answers' | 'repeat'; realization_id: string | null; snapshot_check: string; lease: LeaseState; note: string }> {
     if (!this.q1) throw new Error('resume is for Q1 scoreboard campaigns');
     this.verifyFrozen('resume');
     this.reconcileBg1();
@@ -1275,14 +1287,15 @@ export class Campaign {
     if (!opts.local) {
       try {
         this.checkCapHeadroom(cellId);
-        verifiedWavePreflight = await this.preflightVmLaunch(c, runner, opts);
+        const fp = await import('./fleet-preflight.ts');
+        verifiedWavePreflight = await this.preflightVmLaunch(c, runner, { ...opts, maxAgeMs: fp.WAVE_PRE_RESERVE_MAX_AGE_MS });
       } catch (e) {
         if (staged) rmSync(staged, { recursive: true, force: true });
         throw e;
       }
     }
     const lease = this.reserve(cellId);
-    try { await this.launch(cellId, runner, { restore, restoreFrom: staged ?? undefined, local: opts.local, preflightFetch: opts.preflightFetch, verifiedWavePreflight }); }
+    try { await this.launch(cellId, runner, { restore, restoreFrom: staged ?? undefined, local: opts.local, preflightFetch: opts.preflightFetch, verifiedWavePreflight, preflightNowMs: opts.preflightNowMs }); }
     finally { if (staged) rmSync(staged, { recursive: true, force: true }); }
     const mode = usable ? 'snapshot' : last ? 'answers' : 'repeat';
     const why = realized && !usable ? (snapshotCheck !== 'verified' ? `realization ${realized.realization_id} is ${snapshotCheck}` : `cell ${cellId} has realization ${realized.realization_id} but no restore_command`) : 'no realization was pulled';
@@ -1601,7 +1614,7 @@ function isUbiRunnerFn(fn: Runner): boolean {
 export const BACKSTOP_HOURS = 4;
 export function ubiRunner(
   campaign?: Campaign,
-  opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown } = {},
+  opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; preflightNowMs?: () => number } = {},
 ): Runner {
   let verified = opts.verifiedWavePreflight;
   const run: Runner = async (argv, ctx) => {
@@ -1620,6 +1633,7 @@ export function ubiRunner(
       env: process.env,
       preregistration,
       requiredNonProbedKeys,
+      ...(opts.preflightNowMs ? { nowMs: opts.preflightNowMs() } : {}),
     })) {
       try {
         activeVerified = await fp.assertFleetPreflight({
@@ -1628,6 +1642,7 @@ export function ubiRunner(
           allowEmptyKeys: keylessLoopback || (!isQ1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
           preregistration,
           fetchImpl: opts.preflightFetch,
+          nowMs: opts.preflightNowMs,
         });
         verified = activeVerified;
       } catch (e) {

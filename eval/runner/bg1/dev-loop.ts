@@ -486,7 +486,7 @@ async function launchComparator(argv: string[], system: Comparator, worlds: stri
   return 0;
 }
 
-export interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload; preflightFetch?: typeof fetch; ubi?: UbiRunner }
+export interface VmRun { argv: string[]; out: string; worlds: string[]; size: string; vcpus: number; setup: string; run: Record<string, unknown>; payloadFor: (world: string) => RemotePayload; preflightFetch?: typeof fetch; ubi?: UbiRunner; runner?: string; staggerMs?: number; nowMs?: () => number }
 
 /**
  * Clears this owner's stale dev-loop VMs, writes the run's setup and run.json, starts one VM per world as Ubicloud usage
@@ -494,11 +494,13 @@ export interface VmRun { argv: string[]; out: string; worlds: string[]; size: st
  */
 export async function runVms(o: VmRun): Promise<boolean> {
   const location = o.argv.includes('--location') ? o.argv[o.argv.indexOf('--location') + 1] : 'eu-central-h1';
-  const runner = resolveRunner();
+  const runner = o.runner ?? resolveRunner();
+  const staggerMs = o.staggerMs ?? 90_000;
+  const nowMs = o.nowMs ?? Date.now;
   const ubi: UbiRunner = o.ubi ?? (args => execFileSync('bash', [runner, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
   let reaped = false;
   if (o.ubi || process.env.UBI_OWNER) {
-    try { reapDevVms(ubi, Date.now()); reaped = true; } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
+    try { reapDevVms(ubi, nowMs()); reaped = true; } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
   }
   const { assertFleetPreflight, runnerSupportsPreflightProof, verifiedPreflightCoversKeys, writeWavePreflightProof } = await import('../fleet-preflight.ts');
   const requiredKeys = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'] as const;
@@ -507,9 +509,10 @@ export async function runVms(o: VmRun): Promise<boolean> {
     requiredKeys,
     requiredNonProbedKeys,
     fetchImpl: o.preflightFetch,
+    nowMs,
   });
   if (!reaped) {
-    try { reapDevVms(ubi, Date.now()); } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
+    try { reapDevVms(ubi, nowMs()); } catch (e) { throw new DevLoopRefusal(`could not clear this owner's dev-loop VMs older than ${DEV_VM_HOURS} hours (${(e as Error).message.split('\n')[0]}); check \`bash ${runner} list --mine\` before launching more`); }
   }
   mkdirSync(join(o.out, 'setup'), { recursive: true });
   const shipFile = join(o.out, 'setup', 'ship.txt');
@@ -524,26 +527,27 @@ export async function runVms(o: VmRun): Promise<boolean> {
   const running: Array<Promise<number>> = [];
   const launched: Array<{ name: string; remote: string; local: string }> = [];
   let codes: number[];
+  let drained = false;
   try {
     const owner = ubi(['owner']).trim();
     for (const [i, world] of o.worlds.entries()) {
-      if (i) await Bun.sleep(90_000);
+      if (i && staggerMs > 0) await Bun.sleep(staggerMs);
       for (;;) {
         let usage = '';
-        try { usage = execFileSync('bash', [runner, 'usage'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { usage = ''; }
+        try { usage = ubi(['usage']); } catch { usage = ''; }
         if (ubiRoom(usage, o.vcpus, crewOf(owner)) >= 1) break;
         console.error(`dev loop: no room for a ${o.vcpus}-vCPU VM under the project's ${UBI_PROJECT_LINE} or this crew's ${UBI_CREW_LINE} (or usage unreadable); reading again in 5 minutes`);
         await Bun.sleep(300_000);
       }
-      if (!verifiedPreflightCoversKeys(verifiedPreflight, requiredKeys, { requiredNonProbedKeys })) {
-        verifiedPreflight = await assertFleetPreflight({ requiredKeys, requiredNonProbedKeys, fetchImpl: o.preflightFetch });
+      if (!verifiedPreflightCoversKeys(verifiedPreflight, requiredKeys, { requiredNonProbedKeys, nowMs: nowMs() })) {
+        verifiedPreflight = await assertFleetPreflight({ requiredKeys, requiredNonProbedKeys, fetchImpl: o.preflightFetch, nowMs });
         if (supportsProof) {
           proofFile = writeWavePreflightProof(verifiedPreflight);
           proofFiles.push(proofFile);
         }
       }
       const p = o.payloadFor(world);
-      const vm = { name: devVmName(owner, world, Date.now()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
+      const vm = { name: devVmName(owner, world, nowMs()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
       launched.push(vm);
       const proofArgs = proofFile ? ['--preflight-proof', proofFile] : [];
       const args = [runner, 'run', ...proofArgs, '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
@@ -553,7 +557,20 @@ export async function runVms(o: VmRun): Promise<boolean> {
       running.push(proc.exited.finally(() => closeSync(log)));
     }
     codes = await Promise.all(running);
+    drained = true;
   } finally {
+    if (!drained && running.length > 0) {
+      console.error(`dev loop: aborting remaining worlds; waiting for ${running.length} running VM(s) to drain before exiting`);
+      await Promise.allSettled(running);
+      if (launched.length > 0) {
+        try {
+          const kept = keptDevVms(ubi, runner, launched);
+          for (const line of kept) console.error(`dev loop: ${line}`);
+        } catch (e) {
+          console.error(`dev loop: could not list this owner's VMs after drain (${(e as Error).message.split('\n')[0]}); run bash ${runner} list --mine and destroy any of ${launched.map(v => v.name).join(', ')}`);
+        }
+      }
+    }
     for (const f of proofFiles) rmSync(f, { force: true });
   }
   console.error(`dev loop VMs exited ${codes.join(', ')}; outputs in ${join(o.out, 'worlds')}`);

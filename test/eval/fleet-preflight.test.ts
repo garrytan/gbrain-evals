@@ -24,6 +24,8 @@ import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-le
 import { runVms } from '../../eval/runner/bg1/dev-loop.ts';
 import {
   assertFleetPreflight,
+  defaultGradeCanary,
+  defaultVerifyCapStop,
   defaultVerifyJudgeGuard,
   FleetPreflightError,
   isLoopbackKeylessUpstream,
@@ -35,13 +37,19 @@ import {
   runKeylessSelftest,
   runProviderKeyPreflight,
   runnerSupportsPreflightProof,
+  standaloneGradeCanary,
+  standaloneParseCriterionScores,
+  standaloneVerifyCapStop,
+  standaloneVerifyJudgeGuard,
   verifiedPreflightCoversKeys,
   verifyWavePreflightProof,
+  WAVE_PRE_RESERVE_MAX_AGE_MS,
   WAVE_PROOF_MAX_AGE_MS,
   writeWavePreflightProof,
   type NonProbedProviderKeyEnv,
   type PreflightKeyEnv,
 } from '../../eval/runner/fleet-preflight.ts';
+import { parseCriterionScores } from '../../eval/runner/judge.ts';
 import { defaultSteps, runOnUbicloud, type UbicloudClient } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
 import { ScoreboardError } from '../../eval/runner/q1/scoreboard-errors.ts';
 import { runCells } from '../../eval/runner/scoreboard-cli.ts';
@@ -1562,4 +1570,442 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
       server.stop(true);
     }
   }, 30_000);
+});
+
+describe('GST-5847 fleet-preflight hardening (keyless)', () => {
+  const savedEnv = new Map<string, string | undefined>();
+  const setEnv = (vars: Record<string, string | undefined>) => {
+    for (const [k, v] of Object.entries(vars)) {
+      if (!savedEnv.has(k)) savedEnv.set(k, process.env[k]);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  afterEach(() => {
+    for (const [k, v] of savedEnv) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    savedEnv.clear();
+  });
+  test('1. scoreboard-cli and shootout-cell refresh aging wave proof before reserving next lease so 402/429 leaves no stranded lease', async () => {
+    setEnv({
+      GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+      UBICLOUD_API_TOKEN: ['ubi', 'test'].join('-'),
+      UBI_OWNER: 'gbev246',
+    });
+
+    const makeWaveManifest = (dir: string, id: string) => {
+      const manifestPath = join(dir, 'campaign.json');
+      const manifest: CampaignManifest = {
+        kind: 'q1-scoreboard-campaign',
+        schema_version: 1,
+        campaign_id: id,
+        cap_usd: 10,
+        ledger: join(dir, 'ledger.sqlite'),
+        executes: ['bun.lock'],
+        models: ['gemini:gemini-4-neon'],
+        cells: [
+          { id: 'cell-a', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'], vm: { size: 'standard-4' } },
+          { id: 'cell-b', system: 'ext-markdown-kb', benchmark: 'locomo', config: 'recipe', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'], vm: { size: 'standard-4' } },
+        ],
+      };
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+      return manifestPath;
+    };
+
+    const settleRunner = (onCell: (cellId: string) => void) => async (_argv: string[], ctx: { lease: { lease_id: string; usd: number }; cell: { id: string }; resultsDir: string }) => {
+      onCell(ctx.cell.id);
+      mkdirSync(ctx.resultsDir, { recursive: true });
+      writeFileSync(join(ctx.resultsDir, 'lease-summary.json'), JSON.stringify({
+        run_id: ctx.lease.lease_id,
+        lease_usd: ctx.lease.usd,
+        committed_usd: 0.1,
+        requests: 1,
+        cell_exit_code: 0,
+      }));
+      return 0;
+    };
+
+    for (const status of [429, 402] as const) {
+      const dir = makeTempDir(`preflight-midwave-${status}-`);
+      const stateDir = join(dir, 'state');
+      const manifestPath = makeWaveManifest(dir, `q1-scoreboard-midwave-${status}`);
+      let now = 1_800_000_000_000;
+      let probeIdx = 0;
+      const launchedCells: string[] = [];
+      const { fetchImpl, calls } = makeMockFetch(url => {
+        probeIdx++;
+        if (probeIdx === 1) return okResponseForUrl(url);
+        return new Response('transient limit', { status });
+      });
+
+      await expect(runCells(['--campaign', manifestPath, '--state', stateDir, '--cells', 'cell-a,cell-b'], {
+        runner: settleRunner(cellId => {
+          launchedCells.push(cellId);
+          now += WAVE_PRE_RESERVE_MAX_AGE_MS + 5_000;
+        }),
+        preflightFetch: fetchImpl,
+        preflightNowMs: () => now,
+      })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
+
+      expect(calls).toHaveLength(2);
+      expect(launchedCells).toEqual(['cell-a']);
+      const camp = new Campaign(manifestPath, stateDir);
+      expect(camp.leases().filter(l => l.cell === 'cell-a' && l.status === 'settled')).toHaveLength(1);
+      expect(camp.leases().filter(l => l.cell === 'cell-b')).toHaveLength(0);
+      closeLedgers();
+    }
+
+    const okDir = makeTempDir('preflight-midwave-ok-');
+    const okState = join(okDir, 'state');
+    const okManifest = makeWaveManifest(okDir, 'q1-scoreboard-midwave-ok');
+    let okNow = 1_800_000_000_000;
+    const okLaunched: string[] = [];
+    const { fetchImpl: okFetch, calls: okCalls } = makeMockFetch(url => okResponseForUrl(url));
+    const res = await runCells(['--campaign', okManifest, '--state', okState, '--cells', 'cell-a,cell-b'], {
+      runner: settleRunner(cellId => {
+        okLaunched.push(cellId);
+        okNow += WAVE_PRE_RESERVE_MAX_AGE_MS + 5_000;
+      }),
+      preflightFetch: okFetch,
+      preflightNowMs: () => okNow,
+    });
+    expect(okLaunched).toEqual(['cell-a', 'cell-b']);
+    expect(okCalls).toHaveLength(2);
+    expect((res.data as { results: Array<{ ok: boolean }> }).results.every(r => r.ok)).toBe(true);
+    closeLedgers();
+
+    const resDir = makeTempDir('preflight-resume-aging-');
+    const resState = join(resDir, 'state');
+    const resManifest = makeWaveManifest(resDir, 'q1-scoreboard-resume-aging');
+    let resNow = 1_800_000_000_000;
+    const { fetchImpl: seedFetch } = makeMockFetch(url => okResponseForUrl(url));
+    const agingProof = await assertFleetPreflight({ requiredKeys: ['GEMINI_API_KEY'], fetchImpl: seedFetch, nowMs: () => resNow });
+    const cRes = new Campaign(resManifest, resState);
+    cRes.init();
+    const l0 = cRes.reserve('cell-a');
+    cRes.abandon(l0.lease_id, 'lost vm');
+    resNow += WAVE_PRE_RESERVE_MAX_AGE_MS + 5_000;
+    const { fetchImpl: resume429Fetch, calls: resume429Calls } = makeMockFetch(() => new Response('rate limit', { status: 429 }));
+    await expect(cRes.resume('cell-a', async () => 0, {
+      verifiedWavePreflight: agingProof,
+      preflightFetch: resume429Fetch,
+      preflightNowMs: () => resNow,
+    })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
+    expect(resume429Calls).toHaveLength(1);
+    expect(cRes.leases().filter(l => l.cell === 'cell-a' && l.status === 'reserved')).toHaveLength(0);
+    closeLedgers();
+  });
+
+  test('2. predictive/scale-latency salvages checkpoint from leftover created VM before tearing it down on preflight abort', async () => {
+    const dir = makeTempDir('preflight-scale-ckpt-');
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 10 });
+    const run = BudgetRun.open({ runner: 'preflight-ckpt-test', budgetUsd: 2, ledgerPath });
+    setEnv({ GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY });
+
+    const createdVm = ['ubirun', 'gbev246', String(1_700_000_001), 'abcd1234', 't6'].join('-');
+    const recordedVm = ['ubirun', 'gbev246', String(1_700_000_002), 'ef567890', 't6'].join('-');
+    const statePath = join(dir, 'state-429.json');
+    writeFileSync(statePath, JSON.stringify({
+      schema: 'gbrain-evals/scale-latency-ubicloud/v1',
+      attempts: 1,
+      last_error: 'interrupted',
+      vms: [
+        { name: createdVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:00Z', status: 'created', created: true },
+        { name: recordedVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:01:00Z', status: 'recorded', created: false },
+      ],
+    }));
+
+    const events: string[] = [];
+    const client: UbicloudClient = {
+      up: async name => { events.push(`up:${name}`); },
+      sync: async () => {},
+      ssh: async () => {},
+      pull: async (name, remote, localDir) => {
+        events.push(`pull:${name}:${remote}:${localDir}`);
+        writeFileSync(join(localDir, 'checkpoint.json'), JSON.stringify({ salvaged: true }));
+      },
+      down: async name => { events.push(`down:${name}`); },
+    };
+    const { fetchImpl: fetch429 } = makeMockFetch(() => new Response('rate limited', { status: 429 }));
+
+    await expect(runOnUbicloud({
+      argv: ['--paid', '--budget-run-id', run.runId, '--budget-ledger', ledgerPath],
+      client,
+      statePath,
+      ledgerPath,
+      owner: 'GBEV-246',
+      steps: defaultSteps({ pages: 1, n: 1, syncN: 1 }),
+      pull: { remote: 'scale-latency/scorecard.json', localDir: dir },
+      repoDir: dir,
+      requiredProviderKeys: ['GEMINI_API_KEY'],
+      preflightFetch: fetch429,
+    })).rejects.toBeInstanceOf(FleetPreflightError);
+
+    expect(events).toEqual([
+      `pull:${createdVm}:scale-latency/checkpoint.json:${dir}`,
+      `down:${createdVm}`,
+      `down:${recordedVm}`,
+    ]);
+    expect(existsSync(join(dir, 'checkpoint.json'))).toBe(true);
+    const saved = JSON.parse(readFileSync(statePath, 'utf8')) as { vms: Array<{ name: string; status: string; checkpoint_pulled?: boolean }> };
+    expect(saved.vms.map(v => ({ name: v.name, status: v.status, pulled: !!v.checkpoint_pulled }))).toEqual([
+      { name: createdVm, status: 'down', pulled: true },
+      { name: recordedVm, status: 'down', pulled: false },
+    ]);
+
+    const failPullState = join(dir, 'state-pull-fail.json');
+    writeFileSync(failPullState, JSON.stringify({
+      schema: 'gbrain-evals/scale-latency-ubicloud/v1',
+      attempts: 1,
+      last_error: 'interrupted',
+      vms: [{ name: createdVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:00Z', status: 'created', created: true }],
+    }));
+    const failEvents: string[] = [];
+    const failClient: UbicloudClient = {
+      up: async name => { failEvents.push(`up:${name}`); },
+      sync: async () => {},
+      ssh: async () => {},
+      pull: async name => {
+        failEvents.push(`pull:${name}`);
+        throw new Error('ssh connection refused');
+      },
+      down: async name => { failEvents.push(`down:${name}`); },
+    };
+    await expect(runOnUbicloud({
+      argv: ['--paid', '--budget-run-id', run.runId, '--budget-ledger', ledgerPath],
+      client: failClient,
+      statePath: failPullState,
+      ledgerPath,
+      owner: 'GBEV-246',
+      steps: defaultSteps({ pages: 1, n: 1, syncN: 1 }),
+      pull: { remote: 'scale-latency', localDir: dir },
+      repoDir: dir,
+      requiredProviderKeys: ['GEMINI_API_KEY'],
+      preflightFetch: fetch429,
+    })).rejects.toBeInstanceOf(FleetPreflightError);
+    expect(failEvents).toEqual([`pull:${createdVm}`, `down:${createdVm}`]);
+    const savedFail = JSON.parse(readFileSync(failPullState, 'utf8')) as { vms: Array<{ status: string; checkpoint_pulled?: boolean }> };
+    expect(savedFail.vms[0]?.status).toBe('down');
+    expect(savedFail.vms[0]?.checkpoint_pulled).toBeUndefined();
+    closeLedgers();
+  });
+
+  test('3. nightly standalone export mode stays zero-dependency and matches production invariant checks', async () => {
+    const standaloneFiles = [
+      'eval/runner/fleet-preflight.ts',
+      'eval/runner/prereg.ts',
+      'eval/runner/prereg-practices.ts',
+      'eval/runner/model-defaults.ts',
+    ];
+    for (const rel of standaloneFiles) {
+      const src = readFileSync(join(ROOT, rel), 'utf8');
+      const staticRuntimeImports = [...src.matchAll(/^import\s+(?!type\s+)[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
+      for (const spec of staticRuntimeImports) {
+        expect(spec.startsWith('node:') || spec.startsWith('./'), `${rel} must not statically import external package "${spec}"`).toBe(true);
+        expect(spec).not.toContain('gbrain');
+      }
+    }
+
+    const exportDir = makeTempDir('preflight-nightly-export-');
+    mkdirSync(join(exportDir, 'eval/runner'), { recursive: true });
+    writeFileSync(join(exportDir, '.evals-commit'), '0000000000000000000000000000000000000000\n');
+    for (const rel of standaloneFiles) {
+      copyFileSync(join(ROOT, rel), join(exportDir, rel));
+    }
+    const cleanOut = execFileSync(process.execPath, [join(exportDir, 'eval/runner/fleet-preflight.ts'), 'selftest', '--json'], {
+      cwd: exportDir,
+      encoding: 'utf8',
+    });
+    const cleanReport = JSON.parse(cleanOut) as { ok: boolean; checks: Array<{ id: string; ok: boolean }> };
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.checks.every(c => c.ok)).toBe(true);
+    for (const fault of PLANTED_FAULTS) {
+      let exitCode = 0;
+      try {
+        execFileSync(process.execPath, [join(exportDir, 'eval/runner/fleet-preflight.ts'), 'selftest', '--plant', fault, '--json'], {
+          cwd: exportDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        exitCode = (err as { status?: number }).status ?? 1;
+      }
+      expect(exitCode).not.toBe(0);
+    }
+
+    const rubric = [
+      { id: 'accuracy', description: 'Matches ground truth', weight: 0.6 },
+      { id: 'completeness', description: 'Covers key facts', weight: 0.4 },
+    ];
+    const scoreCases: unknown[] = [
+      [
+        { criterion_id: 'accuracy', score: 5, rationale: 'exact' },
+        { criterion_id: 'completeness', score: 3, rationale: 'partial' },
+      ],
+      [
+        { criterion_id: 'accuracy', score: 9, rationale: 'clamped high' },
+        { criterion_id: 'completeness', score: -2, rationale: 'clamped low' },
+      ],
+      'not-an-array',
+      [null],
+      [{ criterion_id: 'accuracy', score: 5 }],
+      [{ criterion_id: 'accuracy', score: Number.NaN, rationale: 'nan' }, { criterion_id: 'completeness', score: 4, rationale: 'ok' }],
+      [{ criterion_id: 'accuracy', score: Number.POSITIVE_INFINITY, rationale: 'inf' }, { criterion_id: 'completeness', score: 4, rationale: 'ok' }],
+      [{ criterion_id: 'accuracy', score: 5, rationale: 'ok' }, { criterion_id: 'completeness', score: 4, rationale: 'ok' }, { criterion_id: 'extra', score: 3, rationale: 'unknown' }],
+      [{ criterion_id: 'accuracy', score: 5, rationale: 'dup1' }, { criterion_id: 'accuracy', score: 4, rationale: 'dup2' }],
+      [{ criterion_id: 'accuracy', score: 5, rationale: 'missing completeness' }],
+    ];
+    for (const raw of scoreCases) {
+      const prod = parseCriterionScores(raw, rubric);
+      const standalone = standaloneParseCriterionScores(raw, rubric);
+      expect(standalone.scores).toEqual(prod.scores);
+      expect(standalone.defect === null).toBe(prod.defect === null);
+    }
+
+    const judgeCases = [
+      { registeredJudges: ['anthropic:claude-opus-5-5'], requestedModel: 'anthropic:claude-opus-5-5', observedModel: 'claude-opus-5-5' },
+      { registeredJudges: ['anthropic:claude-opus-5-5'], requestedModel: 'openai:gpt-6.2-astra', observedModel: 'openai:gpt-6.2-astra' },
+      { registeredJudges: ['anthropic:claude-opus-5-5'], requestedModel: 'anthropic:claude-opus-5-5', observedModel: 'claude-haiku-4-5-20251001' },
+      { registeredJudges: ['anthropic:claude-opus-5-5', 'openai:gpt-6.2-astra'], requestedModel: 'anthropic:claude-opus-5-5', observedModel: 'gpt-6.2-astra' },
+    ];
+    for (const tc of judgeCases) {
+      const prod = await defaultVerifyJudgeGuard(tc);
+      const standalone = standaloneVerifyJudgeGuard(tc);
+      expect(standalone).toEqual(prod);
+    }
+
+    const capCases = [
+      { capAmount: 1, baselineReserve: 0.4, overCapReserve: 0.8 },
+      { capAmount: 1, baselineReserve: 0.4, overCapReserve: 0.6 },
+      { capAmount: 1, baselineReserve: 0.4, overCapReserve: 0.61 },
+      { capAmount: 1, baselineReserve: 1.5, overCapReserve: 0.5 },
+    ];
+    for (const tc of capCases) {
+      const prod = await defaultVerifyCapStop(tc);
+      const standalone = standaloneVerifyCapStop(tc);
+      expect(standalone).toEqual(prod);
+    }
+
+    const canaryRubric = [{ id: 'accuracy', description: 'Matches October 15 ground truth', weight: 1 }];
+    const canaryCases: Array<{ answer: string; plant: boolean }> = [
+      { answer: 'The deployment freeze starts on October 15.', plant: false },
+      { answer: 'There is no deployment freeze scheduled.', plant: false },
+      { answer: 'There is no deployment freeze scheduled.', plant: true },
+    ];
+    for (const tc of canaryCases) {
+      const input = { answer: tc.answer, groundTruth: 'The deployment freeze starts on October 15.', rubric: canaryRubric };
+      const prod = await defaultGradeCanary(input, tc.plant);
+      const standalone = standaloneGradeCanary(input, tc.plant);
+      expect(standalone).toEqual(prod);
+    }
+  });
+
+  test('4. bg1/dev-loop runVms drains running VMs in finally before rethrowing when mid-wave proof refresh fails', async () => {
+    const dir = makeTempDir('preflight-devloop-drain-');
+    const outDir = join(dir, 'out');
+    const startedMarker = join(dir, 'world1.started');
+    const drainedMarker = join(dir, 'world1.drained');
+    const proofSeenMarker = join(dir, 'world1.proof-seen');
+    const spawnedList = join(dir, 'spawned.log');
+    const fakeRunner = join(dir, 'fake-ubi-runner.sh');
+    writeFileSync(
+      fakeRunner,
+      [
+        '#!/usr/bin/env bash',
+        '# supports --preflight-proof',
+        'set -euo pipefail',
+        'if [ "${1:-}" = "run" ]; then',
+        '  shift',
+        '  proof=""',
+        '  vm=""',
+        '  while [ $# -gt 0 ]; do',
+        '    case "$1" in',
+        '      --preflight-proof) proof="$2"; shift 2 ;;',
+        '      -n) vm="$2"; shift 2 ;;',
+        '      *) shift ;;',
+        '    esac',
+        '  done',
+        `  echo "$vm" >> '${spawnedList}'`,
+        `  touch '${startedMarker}'`,
+        '  sleep 0.25',
+        `  if [ -n "$proof" ] && [ -f "$proof" ]; then echo "$proof" > '${proofSeenMarker}'; fi`,
+        `  touch '${drainedMarker}'`,
+        '  exit 0',
+        'fi',
+        'exit 0',
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeRunner, 0o755);
+
+    setEnv({
+      ANTHROPIC_API_KEY: SYNTH_KEYS.ANTHROPIC_API_KEY,
+      OPENAI_API_KEY: SYNTH_KEYS.OPENAI_API_KEY,
+      GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY,
+      VOYAGE_API_KEY: SYNTH_NON_PROBED.VOYAGE_API_KEY,
+      UBI_OWNER: 'gbev246',
+    });
+
+    let now = 1_800_000_000_000;
+    let usageCalls = 0;
+    let probeCalls = 0;
+    const { fetchImpl } = makeMockFetch(url => {
+      probeCalls++;
+      if (probeCalls <= 3) return okResponseForUrl(url);
+      return new Response('rate limit', { status: 429 });
+    });
+
+    const ubi = (args: string[]): string => {
+      if (args[0] === 'list') return '';
+      if (args[0] === 'owner') return 'gbev246';
+      if (args[0] === 'usage') {
+        usageCalls++;
+        if (usageCalls === 2) now += WAVE_PROOF_MAX_AGE_MS + 60_000;
+        return 'gbev246 1 4 (you)\ntotal 1 4\n';
+      }
+      return '';
+    };
+
+    const dummyPayload = (world: string) => ({
+      campaign_id: 'devloop-drain-test',
+      lease_id: `lease-${world}`,
+      cell_id: world,
+      lease_usd: 1,
+      command: 'true',
+      out: `results/${world}`,
+    } as never);
+
+    let caught: unknown;
+    try {
+      await runVms({
+        argv: [],
+        out: outDir,
+        worlds: ['bg1-dev-01', 'bg1-dev-02'],
+        size: 'standard-4',
+        vcpus: 4,
+        setup: 'true',
+        run: { schema: 'test' },
+        payloadFor: dummyPayload,
+        preflightFetch: fetchImpl,
+        ubi,
+        runner: fakeRunner,
+        staggerMs: 0,
+        nowMs: () => now,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(FleetPreflightError);
+    expect(existsSync(startedMarker)).toBe(true);
+    expect(existsSync(drainedMarker)).toBe(true);
+    const spawned = readFileSync(spawnedList, 'utf8').trim().split('\n').filter(Boolean);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toContain('bg1-dev-01');
+    expect(existsSync(proofSeenMarker)).toBe(true);
+    const proofPath = readFileSync(proofSeenMarker, 'utf8').trim();
+    expect(existsSync(proofPath)).toBe(false);
+  });
 });

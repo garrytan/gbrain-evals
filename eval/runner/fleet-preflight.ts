@@ -176,6 +176,8 @@ export interface FleetPreflightOptions {
   plantedFaults?: readonly PlantedFault[];
   probes?: SelftestProbes;
   preregistration?: PreregistrationJudgeInput;
+  /** Optional clock override (ms since epoch) for deterministic unit tests. */
+  nowMs?: () => number;
 }
 
 export interface FleetPreflightResult {
@@ -198,7 +200,9 @@ const VERIFIED_RESULTS = new WeakMap<FleetPreflightResult, VerifiedPreflightBind
 const PROBED_SNAPSHOTS = new WeakMap<ProviderKeyPreflightReport, { keyHashes: Readonly<Record<string, string>>; nonProbedKeyHashes: Readonly<Record<string, string>> }>();
 const WAVE_PROOF_SCHEMA = 'gbrain-evals/fleet-preflight-wave-proof/v1' as const;
 export const WAVE_PROOF_MAX_AGE_MS = 15 * 60_000;
-const WAVE_INPROCESS_MAX_AGE_MS = WAVE_PROOF_MAX_AGE_MS - 60_000;
+export const WAVE_INPROCESS_MAX_AGE_MS = WAVE_PROOF_MAX_AGE_MS - 60_000;
+/** Margin before reserving a later cell in a wave so proofs approaching expiry refresh before any lease is reserved. */
+export const WAVE_PRE_RESERVE_MAX_AGE_MS = WAVE_INPROCESS_MAX_AGE_MS - 60_000;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -510,19 +514,96 @@ function isNightlyExportWithoutNodeModules(): boolean {
   return existsSync(join(PREFLIGHT_REPO_ROOT, '.evals-commit')) && !existsSync(join(PREFLIGHT_REPO_ROOT, 'node_modules'));
 }
 
-function standaloneParseCriterionScores(
-  rawScores: ReadonlyArray<{ criterion_id?: unknown; score?: unknown; rationale?: unknown }>,
+/**
+ * Zero-dependency standalone invariant checks used ONLY in nightly export trees
+ * (.evals-commit present, node_modules intentionally omitted). Never import gbrain
+ * or node_modules packages here; parity with production judge.ts and budget-ledger.ts
+ * is verified by keyless tests in test/eval/fleet-preflight.test.ts.
+ */
+export function standaloneParseCriterionScores(
+  raw: unknown,
   rubric: readonly RubricCriterion[],
-): { scores: Array<{ criterion_id: string; score: number }> | null } {
-  const out: Array<{ criterion_id: string; score: number }> = [];
-  for (const crit of rubric) {
-    const hit = rawScores.find(s => s?.criterion_id === crit.id);
-    if (!hit || typeof hit.score !== 'number' || !Number.isFinite(hit.score) || hit.score < 0 || hit.score > 5) {
-      return { scores: null };
+): { scores: Array<{ criterion_id: string; score: number; rationale: string }> | null; defect: string | null } {
+  if (!Array.isArray(raw)) return { scores: null, defect: 'scores was not an array' };
+  const scores: Array<{ criterion_id: string; score: number; rationale: string }> = [];
+  for (const s of raw) {
+    if (!s || typeof s !== 'object') return { scores: null, defect: 'scores[] entry was not an object' };
+    const sc = s as Record<string, unknown>;
+    if (typeof sc.criterion_id !== 'string' || typeof sc.score !== 'number' || typeof sc.rationale !== 'string') {
+      return { scores: null, defect: 'scores[] entries require {criterion_id, score, rationale}' };
     }
-    out.push({ criterion_id: crit.id, score: hit.score });
+    if (!Number.isFinite(sc.score)) {
+      return { scores: null, defect: `score for criterion_id "${sc.criterion_id}" must be a finite number from 0 to 5` };
+    }
+    scores.push({
+      criterion_id: sc.criterion_id,
+      score: Math.max(0, Math.min(5, sc.score)),
+      rationale: sc.rationale,
+    });
   }
-  return { scores: out };
+  const rubricIds = new Set(rubric.map(c => c.id));
+  const seen = new Set<string>();
+  for (const s of scores) {
+    if (!rubricIds.has(s.criterion_id)) {
+      return { scores: null, defect: `unknown criterion_id "${s.criterion_id}" — score ONLY the rubric ids: ${[...rubricIds].join(', ')}` };
+    }
+    if (seen.has(s.criterion_id)) {
+      return { scores: null, defect: `criterion_id "${s.criterion_id}" scored twice — score each rubric id exactly once` };
+    }
+    seen.add(s.criterion_id);
+  }
+  const missing = [...rubricIds].filter(id => !seen.has(id));
+  if (missing.length > 0) {
+    return { scores: null, defect: `missing scores for rubric ids: ${missing.join(', ')} — every criterion must be scored` };
+  }
+  return { scores, defect: null };
+}
+
+/** Zero-dependency standalone parity check for judge.ts requested/observed model matching. */
+export function standaloneVerifyJudgeGuard(input: {
+  registeredJudges: readonly string[];
+  requestedModel: string;
+  observedModel: string | null;
+}): { accepted: boolean; observedModel: string | null } {
+  const reqOk = input.registeredJudges.length > 0
+    && matchesPreregisteredJudges(input.registeredJudges, input.requestedModel).matched;
+  if (!reqOk) return { accepted: false, observedModel: null };
+  if (input.observedModel === null) return { accepted: false, observedModel: null };
+  const obsAllowed = matchesPreregisteredJudges(input.registeredJudges, input.observedModel).matched;
+  const obsMatchesRequested = matchesPreregisteredJudges([input.requestedModel], input.observedModel).matched;
+  return { accepted: obsAllowed && obsMatchesRequested, observedModel: input.observedModel };
+}
+
+/** Zero-dependency standalone parity check for budget-ledger.ts BudgetRun.reserve cap enforcement. */
+export function standaloneVerifyCapStop(input: {
+  capAmount: number;
+  baselineReserve: number;
+  overCapReserve: number;
+}): { baselineAllowed: boolean; overCapStopped: boolean } {
+  if (!Number.isFinite(input.capAmount) || input.capAmount < 0) {
+    return { baselineAllowed: false, overCapStopped: true };
+  }
+  let committed = 0;
+  const tryReserve = (amount: number) => {
+    if (!Number.isFinite(amount) || amount < 0) return false;
+    if (committed + amount > input.capAmount + 1e-9) return false;
+    committed += amount;
+    return true;
+  };
+  const baselineAllowed = tryReserve(input.baselineReserve);
+  const overCapStopped = !tryReserve(input.overCapReserve);
+  return { baselineAllowed, overCapStopped };
+}
+
+/** Zero-dependency standalone parity check for canary known-good / known-bad grading. */
+export function standaloneGradeCanary(
+  input: { answer: string; groundTruth: string; rubric: RubricCriterion[] },
+  plantAcceptKnownBad: boolean,
+): { verdict: 'pass' | 'partial' | 'fail' | 'judge_failed'; overallScore: number } {
+  const answerHasFact = input.answer.toLowerCase().includes('october 15')
+    && !input.answer.toLowerCase().includes('no deployment freeze');
+  if (plantAcceptKnownBad || answerHasFact) return { verdict: 'pass', overallScore: 5 };
+  return { verdict: 'fail', overallScore: 0 };
 }
 
 type LoadedJudgeRuntime =
@@ -566,10 +647,7 @@ export async function defaultVerifyJudgeGuard(input: {
 }): Promise<{ accepted: boolean; observedModel: string | null }> {
   const rt = await loadJudgeRuntime();
   if (rt.mode === 'nightly-export' && !input.scoreAnswerImpl) {
-    const reqOk = input.registeredJudges.length > 0 && matchesPreregisteredJudges(input.registeredJudges, input.requestedModel).matched;
-    if (!reqOk) return { accepted: false, observedModel: null };
-    const obsOk = matchesPreregisteredJudges(input.registeredJudges, input.observedModel).matched;
-    return { accepted: obsOk, observedModel: input.observedModel };
+    return standaloneVerifyJudgeGuard(input);
   }
   let clientCalls = 0;
   const evidence = makeSelftestEvidence(SELFTEST_GOOD_ANSWER, SELFTEST_GROUND_TRUTH, SELFTEST_RUBRIC);
@@ -600,23 +678,12 @@ export async function defaultVerifyJudgeGuard(input: {
   }
 }
 
-async function defaultVerifyCapStop(input: {
+export async function defaultVerifyCapStop(input: {
   capAmount: number;
   baselineReserve: number;
   overCapReserve: number;
 }): Promise<{ baselineAllowed: boolean; overCapStopped: boolean }> {
-  const runStandaloneCapStop = () => {
-    let committed = 0;
-    const tryReserve = (amount: number) => {
-      if (committed + amount > input.capAmount + 1e-9) return false;
-      committed += amount;
-      return true;
-    };
-    const baselineAllowed = tryReserve(input.baselineReserve);
-    const overCapStopped = !tryReserve(input.overCapReserve);
-    return { baselineAllowed, overCapStopped };
-  };
-  if (isNightlyExportWithoutNodeModules()) return runStandaloneCapStop();
+  if (isNightlyExportWithoutNodeModules()) return standaloneVerifyCapStop(input);
   let ledgerMod: typeof import('./budget-ledger.ts') | null = null;
   try {
     ledgerMod = await import('./budget-ledger.ts');
@@ -634,8 +701,14 @@ async function defaultVerifyCapStop(input: {
       leaseUsd: input.capAmount,
       ledgerPath,
     });
-    const entry = lease.reserve(input.baselineReserve, 'selftest baseline');
-    lease.settle(entry, { usd: input.baselineReserve });
+    let baselineAllowed = false;
+    try {
+      const entry = lease.reserve(input.baselineReserve, 'selftest baseline');
+      lease.settle(entry, { usd: input.baselineReserve });
+      baselineAllowed = true;
+    } catch (err) {
+      if (!(err instanceof ledgerMod.BudgetExceededError)) throw err;
+    }
     let overCapStopped = false;
     try {
       lease.reserve(input.overCapReserve, 'selftest over-cap');
@@ -646,14 +719,14 @@ async function defaultVerifyCapStop(input: {
         throw err;
       }
     }
-    return { baselineAllowed: true, overCapStopped };
+    return { baselineAllowed, overCapStopped };
   } finally {
     ledgerMod.closeLedger(ledgerPath);
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-async function defaultGradeCanary(
+export async function defaultGradeCanary(
   input: { answer: string; groundTruth: string; rubric: RubricCriterion[] },
   plantAcceptKnownBad: boolean,
 ): Promise<{ verdict: 'pass' | 'partial' | 'fail' | 'judge_failed'; overallScore: number }> {
@@ -661,8 +734,7 @@ async function defaultGradeCanary(
     && !input.answer.toLowerCase().includes('no deployment freeze');
   const rt = await loadJudgeRuntime();
   if (rt.mode === 'nightly-export') {
-    if (plantAcceptKnownBad || answerHasFact) return { verdict: 'pass', overallScore: 5 };
-    return { verdict: 'fail', overallScore: 0 };
+    return standaloneGradeCanary(input, plantAcceptKnownBad);
   }
   const evidence = makeSelftestEvidence(input.answer, input.groundTruth, input.rubric);
   const client = makeFakeJudgeClient(SELFTEST_REGISTERED_JUDGE, () => {
@@ -1330,7 +1402,8 @@ export async function assertFleetPreflight(options: FleetPreflightOptions = {}):
   }
 
   const snap = PROBED_SNAPSHOTS.get(keyPreflight) ?? { keyHashes: Object.freeze({}), nonProbedKeyHashes: Object.freeze({}) };
-  const checkedAt = new Date().toISOString();
+  const checkedAtMs = options.nowMs ? options.nowMs() : Date.now();
+  const checkedAt = new Date(checkedAtMs).toISOString();
   const result: FleetPreflightResult = Object.freeze({
     schema: FLEET_PREFLIGHT_SCHEMA,
     ok: true as const,

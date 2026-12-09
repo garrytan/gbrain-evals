@@ -353,7 +353,7 @@ async function freePort(): Promise<number> {
 
 const cellFailed = (l: LeaseState) => l.timed_out || (l.exit_code !== undefined && l.exit_code !== 0) || (l.cell_exit_code !== undefined && l.cell_exit_code !== null && l.cell_exit_code !== 0) || l.status !== 'settled';
 
-export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch } = {}): Promise<Result> {
+export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch; preflightNowMs?: () => number } = {}): Promise<Result> {
   const manifest = one(a, '--campaign'), state = one(a, '--state');
   if (!manifest || !state) throw refuse({ code: 'USAGE', message: `${opts.smoke ? 'smoke' : 'run'} needs --campaign <manifest.json> and --state <dir>`, why: 'every cell belongs to one campaign and its lease state',
     fix: { next: 'run', argv: [...FRONT, 'plan', '--campaign', '<manifest.json>'] } });
@@ -395,46 +395,88 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
   const probeCells = loopbackUpstream ? (local ? [] : cells.filter(x => !x.local)) : cells;
   const keylessLoopback = loopbackUpstream && probeCells.length === 0;
   const q1Manifest = isQ1(c.manifest);
+  const preregistration = fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT);
   const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, probeCells, { fallbackOpenAI: q1Manifest });
   const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, probeCells);
-  let wavePreflight: Awaited<ReturnType<typeof fp.assertFleetPreflight>>;
-  try {
-    wavePreflight = await fp.assertFleetPreflight({
-      requiredKeys,
-      requiredNonProbedKeys,
-      allowEmptyKeys: keylessLoopback || (!q1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
-      preregistration: fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT),
-      fetchImpl: opts.preflightFetch,
-    });
-  } catch (e) {
-    if (e instanceof fp.FleetPreflightError) {
-      throw refuse({
-        code: 'PREFLIGHT_FAILED',
-        message: e.message,
-        why: 'a Ubicloud fleet cannot boot and a paid wave cannot start until both the keyless planted-bug selftest and the one-call provider key/quota preflight pass',
-        fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
-        state: { preflight_code: e.code },
+  const runWavePreflight = async (
+    keys: readonly import('./fleet-preflight.ts').PreflightKeyEnv[],
+    nonProbedKeys: readonly import('./fleet-preflight.ts').NonProbedProviderKeyEnv[],
+    allowEmpty: boolean,
+    extraState?: Record<string, unknown>,
+  ) => {
+    try {
+      return await fp.assertFleetPreflight({
+        requiredKeys: keys,
+        requiredNonProbedKeys: nonProbedKeys,
+        allowEmptyKeys: allowEmpty,
+        preregistration,
+        fetchImpl: opts.preflightFetch,
+        nowMs: opts.preflightNowMs,
       });
+    } catch (e) {
+      if (e instanceof fp.FleetPreflightError) {
+        throw refuse({
+          code: 'PREFLIGHT_FAILED',
+          message: e.message,
+          why: 'a Ubicloud fleet cannot boot and a paid wave cannot start until both the keyless planted-bug selftest and the one-call provider key/quota preflight pass',
+          fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
+          state: { preflight_code: e.code, ...(extraState ?? {}) },
+        });
+      }
+      throw e;
     }
-    throw e;
-  }
+  };
+  let wavePreflight = await runWavePreflight(
+    requiredKeys,
+    requiredNonProbedKeys,
+    keylessLoopback || (!q1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
+  );
   c.init();
-  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c, { preflightFetch: opts.preflightFetch, verifiedWavePreflight: wavePreflight }));
+  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c, { preflightFetch: opts.preflightFetch, verifiedWavePreflight: wavePreflight, preflightNowMs: opts.preflightNowMs }));
   const results: Array<{ cell: string; lease: string | null; status: string; ok: boolean; exit_code: number | null; cell_exit_code: number | null; timed_out: boolean; note?: string }> = [];
   let capStop: ScoreboardError | null = null;
-  for (const cell of cells) {
-    if (capStop) break;
-    let l: LeaseState;
-    try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
-    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight, preflightFetch: opts.preflightFetch }); }
-    catch (e) {
-      const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
-      results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });
-      continue;
+  try {
+    for (const [idx, cell] of cells.entries()) {
+      if (capStop) break;
+      try { c.checkCapHeadroom(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
+      // Refresh or verify wave preflight proof BEFORE reserving the next lease when proof age approaches expiry,
+      // so a transient 402/429 fails closed without stranding a reserved lease.
+      if (!local) {
+        const cellKeylessLoopback = !!cell.local && loopbackUpstream;
+        const cellKeys = cellKeylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, [cell], { fallbackOpenAI: q1Manifest });
+        const cellNonProbedKeys = cellKeylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, [cell]);
+        const covered = fp.verifiedPreflightCoversKeys(wavePreflight, cellKeys, {
+          env: process.env,
+          preregistration,
+          requiredNonProbedKeys: cellNonProbedKeys,
+          maxAgeMs: fp.WAVE_PRE_RESERVE_MAX_AGE_MS,
+          ...(opts.preflightNowMs ? { nowMs: opts.preflightNowMs() } : {}),
+        });
+        if (!covered && !cellKeylessLoopback) {
+          const remainingCells = loopbackUpstream ? cells.slice(idx).filter(x => !x.local) : cells.slice(idx);
+          const remKeys = fp.requiredProviderKeysForCampaign(c.manifest, remainingCells, { fallbackOpenAI: q1Manifest });
+          const remNonProbedKeys = fp.requiredNonProbedKeysForCampaign(c.manifest, remainingCells);
+          wavePreflight = await runWavePreflight(
+            remKeys,
+            remNonProbedKeys,
+            (!q1Manifest && remKeys.length === 0) || (remKeys.length === 0 && remNonProbedKeys.length > 0),
+            { cell: cell.id, results },
+          );
+        }
+      }
+      let l: LeaseState;
+      try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
+      try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight, preflightFetch: opts.preflightFetch, preflightNowMs: opts.preflightNowMs }); }
+      catch (e) {
+        const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
+        results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });
+        continue;
+      }
+      results.push({ cell: cell.id, lease: l.lease_id, status: l.status, ok: !cellFailed(l), exit_code: l.exit_code ?? null, cell_exit_code: l.cell_exit_code ?? null, timed_out: !!l.timed_out });
     }
-    results.push({ cell: cell.id, lease: l.lease_id, status: l.status, ok: !cellFailed(l), exit_code: l.exit_code ?? null, cell_exit_code: l.cell_exit_code ?? null, timed_out: !!l.timed_out });
+  } finally {
+    closeLedgers();
   }
-  closeLedgers();
   const failed = results.filter(r => !r.ok);
   const data = { campaign_id: c.manifest.campaign_id, executor: local ? 'local' : 'ubicloud', results, status: c.status() };
   if (capStop) throw refuse({ ...capStop.op, partial: true, message: `${capStop.op.message}; ${results.length} of ${cells.length} cell(s) ran (${failed.length} failed)`, state: { ...(capStop.op.state ?? {}), results } });

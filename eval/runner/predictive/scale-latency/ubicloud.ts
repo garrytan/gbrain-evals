@@ -57,7 +57,7 @@ export interface UbicloudClient {
 }
 
 export type VmStatus = 'recorded' | 'created' | 'down' | 'down_failed';
-export interface VmRecord { name: string; spec: VmSpec; recorded_at: string; status: VmStatus; created: boolean; error?: string }
+export interface VmRecord { name: string; spec: VmSpec; recorded_at: string; status: VmStatus; created: boolean; error?: string; checkpoint_pulled?: boolean }
 export interface LifecycleState { schema: typeof LIFECYCLE_SCHEMA; vms: VmRecord[]; attempts: number; last_error: string | null }
 export interface SideEffect { vm: string; created: boolean | 'unknown'; torn_down: boolean; error?: string }
 export interface LifecycleReport {
@@ -153,10 +153,23 @@ export interface LifecycleOptions {
   now?: () => Date;
   hex?: () => string;
   log?: (line: string) => void;
+  /** Optional remote checkpoint path to salvage before tearing down a leftover created VM on preflight abort. */
+  checkpointRemote?: string;
   /** Optional provider keys required on the VM; probed before the first VM create. */
   requiredProviderKeys?: readonly ('GEMINI_API_KEY' | 'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'OPENROUTER_API_KEY')[];
   /** Optional HTTP transport override for unit tests. */
   preflightFetch?: typeof fetch;
+}
+
+function defaultCheckpointRemote(pullRemote: string): string {
+  const trimmed = pullRemote.replace(/\/+$/, '');
+  if (!trimmed) return 'scale-latency/checkpoint.json';
+  if (trimmed === 'checkpoint.json' || trimmed.endsWith('/checkpoint.json')) return trimmed;
+  if (/\.[a-z0-9]+$/i.test(basename(trimmed))) {
+    const dir = dirname(trimmed);
+    return dir === '.' ? 'checkpoint.json' : `${dir}/checkpoint.json`;
+  }
+  return `${trimmed}/checkpoint.json`;
 }
 
 export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleReport> {
@@ -179,9 +192,19 @@ export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleRepor
     });
   } catch (err) {
     let cleanedAny = false;
+    const checkpointRemote = o.checkpointRemote ?? defaultCheckpointRemote(o.pull.remote);
     for (const vm of state.vms) {
       if (vm.status === 'down') continue;
       cleanedAny = true;
+      if (vm.status === 'created' && !vm.checkpoint_pulled) {
+        try {
+          await o.client.pull(vm.name, checkpointRemote, o.pull.localDir);
+          vm.checkpoint_pulled = true;
+          log(`salvaged ${checkpointRemote} from leftover ${vm.name} into ${o.pull.localDir} before preflight-abort teardown`);
+        } catch (e) {
+          log(`could not pull ${checkpointRemote} from leftover ${vm.name} before teardown (${message(e)}); tearing down anyway`);
+        }
+      }
       try {
         await o.client.down(vm.name);
         vm.status = 'down';
