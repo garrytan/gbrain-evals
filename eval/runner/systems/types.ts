@@ -64,6 +64,12 @@ export interface Item {
    * C1 header.
    */
   event_date?: string | null;
+  /**
+   * Optional title carried from the memory system's search result (for example
+   * under the opt-in date-repack ablation); printed in the v2 native header
+   * when set, omitted otherwise so default packing stays byte-identical.
+   */
+  title?: string | null;
 }
 
 /**
@@ -180,7 +186,8 @@ export function checkItem(raw: unknown, index: number): Item {
   if (!Array.isArray(i.source_ids) || i.source_ids.some(s => typeof s !== 'string')) fail('source_ids must be an array of strings');
   if (!['exact', 'partial', 'unavailable'].includes(i.provenance_status as string)) fail('provenance_status must be exact, partial or unavailable');
   if (i.provenance_status === 'unavailable' && (i.source_ids as string[]).length) fail('provenance unavailable but source_ids given');
-  for (const k of ['valid_from', 'valid_to'] as const) if (i[k] !== undefined && i[k] !== null && typeof i[k] !== 'string') fail(`${k} must be a string or null`);
+  for (const k of ['valid_from', 'valid_to', 'title'] as const) if (i[k] !== undefined && i[k] !== null && typeof i[k] !== 'string') fail(`${k} must be a string or null`);
   return { id: i.id as string, rank: i.rank as number, type: i.type as ItemType, text: i.text as string, source_ids: [...(i.source_ids as string[])],
-    valid_from: (i.valid_from as string | null | undefined) ?? null, valid_to: (i.valid_to as string | null | undefined) ?? null, provenance_status: i.provenance_status as ProvenanceStatus };
+    valid_from: (i.valid_from as string | null | undefined) ?? null, valid_to: (i.valid_to as string | null | undefined) ?? null, provenance_status: i.provenance_status as ProvenanceStatus,
+    ...(i.title !== undefined ? { title: i.title as string | null } : {}) };
 }
