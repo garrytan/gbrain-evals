@@ -64,6 +64,12 @@ export interface Item {
    * C1 header.
    */
   event_date?: string | null;
+  /**
+   * Optional title carried from the memory system's search result (for example
+   * under the opt-in date-repack ablation); printed in the v2 native header
+   * when set, omitted otherwise so default packing stays byte-identical.
+   */
+  title?: string | null;
 }
 
 /**

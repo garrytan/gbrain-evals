@@ -128,6 +128,7 @@ export interface ContextRow {
   tokens: number;
   context_sha256: string;
   prompt: string;
+  date_repack?: boolean;
 }
 
 export interface AnswerRow {
@@ -453,6 +454,29 @@ function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
 }
 
+export function parseDateRepackFlag(argv: readonly string[]): boolean {
+  const eq = argv.find(a => a.startsWith('--date-repack='));
+  if (eq !== undefined) {
+    const val = eq.slice('--date-repack='.length);
+    if (val === 'true') return true;
+    if (val === 'false') return false;
+    throw new Error(`--date-repack must be true or false, got ${JSON.stringify(val)}`);
+  }
+  return hasFlag(argv, '--date-repack');
+}
+
+export function assertContextDateRepackMatch(
+  existing: ReadonlyArray<Pick<ContextRow, 'date_repack'>>,
+  dateRepack: boolean,
+): void {
+  const mismatch = existing.find(row => Boolean(row.date_repack) !== dateRepack);
+  if (mismatch) {
+    throw new Error(
+      `refusing to mix date_repack=${dateRepack} with existing contexts written under date_repack=${Boolean(mismatch.date_repack)}; use a fresh --out directory`,
+    );
+  }
+}
+
 function convFallbackDate(conv: Conversation): string {
   const times = conv.sessions
     .map(s => ({ raw: s.date ?? '', iso: eventTimeOf(s) ?? '' }))
@@ -557,6 +581,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const gbrainSpec = flag(argv, '--gbrain');
   if (!gbrainSpec) throw new Error('--gbrain <checkout>@<sha> is required');
   const pilot = hasFlag(argv, '--pilot');
+  const dateRepack = parseDateRepackFlag(argv);
   const auth = parsePaidAuth(argv, 'retrieve');
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
 
@@ -573,6 +598,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
   const existingC = readJsonl<ContextRow>(contextsPath);
+  assertContextDateRepackMatch(existingC, dateRepack);
   const doneQs = new Set(existingR.map(r => r.question_id));
   const doneCtx = new Set(existingC.map(c => c.question_id));
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && (!doneQs.has(q.id) || !doneCtx.has(q.id))));
@@ -597,7 +623,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
       importFromContent: (await importGbrain<{ importFromContent: GbrainModules['importFromContent'] }>(gut, 'src/core/import-file.ts')).importFromContent,
       hybridSearch: (await importGbrain<{ hybridSearch: GbrainModules['hybridSearch'] }>(gut, 'src/core/search/hybrid.ts')).hybridSearch,
     };
-    const system = new GbrainShootoutSystem(mods, {}, { version: gut.version, commit: resolvedCommit });
+    const system = new GbrainShootoutSystem(mods, {}, { version: gut.version, commit: resolvedCommit }, { dateRepack });
     const sanitizer = new Sanitizer(corpus, 'e6-locomo-v060806');
     const counter = readerCounter([...READERS]);
     const byConv = new Map(corpus.conversations.map(c => [c.id, c]));
@@ -676,6 +702,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
             tokens: pack.tokens,
             context_sha256: pack.context_sha256,
             prompt: pack.prompt,
+            ...(dateRepack ? { date_repack: true } : {}),
           });
         }
       }
@@ -710,6 +737,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const receipt = {
     schema: 'e6-locomo-retrieve-receipt/v1',
     pilot,
+    ...(dateRepack ? { date_repack: true } : {}),
     gbrain_commit: resolvedCommit,
     gbrain_version: gut.version,
     gbrain_tree: gut.overlay?.build.tree ?? null,

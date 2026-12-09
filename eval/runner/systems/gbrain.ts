@@ -34,10 +34,59 @@
 import { renderSessionPage } from '../memory-qa/corpus.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type Item, type MemorySystem, type PublicQuestion, type RetrievalPolicy, type RetrieveResult, type SessionInput } from './types.ts';
 
+export interface GbrainSearchHit {
+  slug: string;
+  title?: string | null;
+  chunk_text?: string;
+  rerank_score?: number;
+  effective_date?: string | Date | null;
+  effective_date_source?: string | null;
+}
+
 export interface GbrainModules {
   PGLiteEngine: new () => any;
   importFromContent: (e: unknown, slug: string, content: string, o?: Record<string, unknown>) => Promise<{ embedding_deferred?: boolean }>;
-  hybridSearch: (e: unknown, q: string, o?: Record<string, unknown>) => Promise<Array<{ slug: string; chunk_text?: string; rerank_score?: number }>>;
+  hybridSearch: (e: unknown, q: string, o?: Record<string, unknown>) => Promise<Array<GbrainSearchHit>>;
+}
+
+/** Content-date sources from gbrain (matching src/core/think/temporal-context.ts); excludes row-write fallbacks. */
+export const CONTENT_DATE_SOURCES: ReadonlySet<string> = new Set(['event_date', 'date', 'published', 'filename']);
+const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/;
+
+/**
+ * Validated content-level ISO day (`YYYY-MM-DD`) from a gbrain SearchResult,
+ * or null when missing, malformed, out of range, or derived from a row-write
+ * fallback (`effective_date_source` not in `CONTENT_DATE_SOURCES`).
+ */
+export function contentEffectiveDate(hit: Pick<GbrainSearchHit, 'effective_date' | 'effective_date_source'>): string | null {
+  if (!hit.effective_date_source || !CONTENT_DATE_SOURCES.has(hit.effective_date_source)) return null;
+  const raw = hit.effective_date;
+  if (raw == null) return null;
+  const iso = raw instanceof Date
+    ? (Number.isNaN(raw.getTime()) ? null : raw.toISOString().slice(0, 10))
+    : typeof raw === 'string' ? raw.trim() : null;
+  if (!iso) return null;
+  const m = ISO_DAY_RE.exec(iso);
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 1900 || y > 2199) return null;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+export function normalizeHitTitle(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  return trimmed.length ? trimmed : null;
+}
+
+function resolveDateRepack(defaultOn: boolean, raw: unknown): boolean {
+  if (raw === undefined) return defaultOn;
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new SystemError('invalid_request', `policy.settings.date_repack must be a boolean or 'true'/'false' (got ${JSON.stringify(raw)})`);
 }
 
 const RECYCLE_EVERY = 25;
@@ -166,6 +215,17 @@ export class GbrainLegacySystem extends GbrainBrain {
 export class GbrainShootoutSystem extends GbrainBrain {
   readonly name = 'gbrain-shootout';
   static readonly POLICIES: Record<'vendor-default' | 'fixed-evidence', { limit?: number }> = { 'vendor-default': {}, 'fixed-evidence': { limit: 40 } };
+  private readonly dateRepackDefault: boolean;
+
+  constructor(
+    mods: GbrainModules,
+    settings: Record<string, string>,
+    identity: Record<string, unknown>,
+    storage: { databasePath?: string; dateRepack?: boolean } = {},
+  ) {
+    super(mods, settings, identity, storage);
+    this.dateRepackDefault = Boolean(storage.dateRepack);
+  }
 
   async capabilities(): Promise<CapabilityRecord> {
     return baseCapabilities('gbrain-shootout', this.identity, {
@@ -183,12 +243,43 @@ export class GbrainShootoutSystem extends GbrainBrain {
     if (policy.mode !== 'vendor-default' && policy.mode !== 'fixed-evidence') throw new SystemError('invalid_request', 'policy.mode must be vendor-default or fixed-evidence');
     const raw = policy.settings?.limit ?? GbrainShootoutSystem.POLICIES[policy.mode].limit;
     const limit = raw === undefined ? undefined : Number(raw);
+    const dateRepack = resolveDateRepack(this.dateRepackDefault, policy.settings?.date_repack);
     const { results, service_ms } = await this.search(ns, question.text, limit === undefined ? {} : { limit }, false);
     const items: Item[] = results.map((r, i) => {
       const src = sourceOfSlug(r.slug);
-      return { id: `${r.slug}#${i}`, rank: i + 1, type: 'chunk', text: r.chunk_text ?? '', source_ids: src ? [src] : [], valid_from: null, valid_to: null, provenance_status: src ? 'exact' : 'unavailable' };
+      if (!dateRepack) {
+        return { id: `${r.slug}#${i}`, rank: i + 1, type: 'chunk', text: r.chunk_text ?? '', source_ids: src ? [src] : [], valid_from: null, valid_to: null, provenance_status: src ? 'exact' : 'unavailable' };
+      }
+      const validFrom = contentEffectiveDate(r);
+      const title = normalizeHitTitle(r.title);
+      return {
+        id: `${r.slug}#${i}`,
+        rank: i + 1,
+        type: 'chunk',
+        text: r.chunk_text ?? '',
+        source_ids: src ? [src] : [],
+        valid_from: validFrom,
+        valid_to: null,
+        provenance_status: src ? 'exact' : 'unavailable',
+        ...(title ? { title } : {}),
+      };
     });
-    return { items, applied_settings: { limit: limit ?? 'search mode default' }, truncated: false, service_ms,
-      accounting: { kind: 'gbrain-shootout', version: 1, hits: results.length, rerank_present: results.some(r => r.rerank_score !== undefined) } };
+    return {
+      items,
+      applied_settings: { limit: limit ?? 'search mode default', ...(dateRepack ? { date_repack: true } : {}) },
+      truncated: false,
+      service_ms,
+      accounting: {
+        kind: 'gbrain-shootout',
+        version: 1,
+        hits: results.length,
+        rerank_present: results.some(r => r.rerank_score !== undefined),
+        ...(dateRepack ? {
+          date_repack: true,
+          dated_hits: items.filter(it => it.valid_from !== null).length,
+          titled_hits: items.filter(it => Boolean(it.title)).length,
+        } : {}),
+      },
+    };
   }
 }

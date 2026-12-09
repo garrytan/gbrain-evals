@@ -74,7 +74,9 @@ export function bodyLines(text: string): string[] {
 
 function header(item: Item, cut: boolean): string {
   const window = item.valid_from || item.valid_to ? ` [valid ${item.valid_from?.slice(0, 10) ?? 'unknown'} to ${item.valid_to?.slice(0, 10) ?? 'present'}]` : '';
-  return `- (${item.rank}, ${item.type}${item.valid_to ? ', superseded' : ''}${cut ? ', cut to fit' : ''})${window}`;
+  const title = item.title?.replace(/\s+/g, ' ').trim();
+  const titleTag = title ? ` [${title}]` : '';
+  return `- (${item.rank}, ${item.type}${item.valid_to ? ', superseded' : ''}${cut ? ', cut to fit' : ''})${window}${titleTag}`;
 }
 
 function renderLines(item: Item, lines: readonly string[], multiline: boolean, cut: boolean): string {
