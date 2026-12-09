@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "2026-12-09-locomo10-date-repack-v060829",
+      "preregistration": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md",
+        "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/**"
+      ],
+      "results_page": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md",
+      "registered": "2026-12-09",
+      "paid_tier": "under-500",
+      "gbrain_pin": "github:garrytan/gbrain#165907e964c651b8693c64ce50a370f2cc0b7d4b",
+      "gbrain_version": "0.60.829.0",
+      "gbrain_package_sha256": "e37b024c67a1481ed55f6fc77030cf72cdcf7c960fc433d83d92a43ea64fc4ed",
+      "decision": [
+        {
+          "if": "all three active readers complete 200-Q paired coverage with zero retrieval-fidelity failures and openai:gpt-6.2-astra passes its 120-draw R138 blind 3-family panel check (kappa >= 0.6, >=100 decided items, <=15% cant_tell drop, <=1% per-voter failures)",
+          "then": "replace README Row 6 with the counted v0.60.829.0 --date-repack scoreboard reporting exact overall accuracy, temporal/per-category breakdown, paired delta vs whole-conversation-paste, and cost per correct answer (whether gbrain wins, ties, or trails paste), and archive the v0.60.806.0 pre-fix row with a plain one-line note that the earlier adapter dropped date and title headers"
+        },
+        {
+          "if": "coverage is incomplete, retrieval fidelity fails (deferred embeddings or missing reranking), or the R138 blind 3-family judge panel fails its kappa, sample, drop-rate, or voter-failure gate",
+          "then": "hold judged accuracy numbers unpublished as unchecked, keep existing README Row 6 intact, and repair the defect by dated amendment before publishing"
+        }
+      ],
+      "arms": [
+        "gbrain-v060829-date-repack",
+        "whole-conversation-paste"
+      ],
+      "models": [
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.2-astra",
+          "role": "judge"
+        },
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "judge"
+        },
+        {
+          "model": "xai:grok-4.7",
+          "role": "judge"
+        },
+        {
+          "model": "meta:muse-spark-1.3",
+          "role": "judge"
+        },
+        {
+          "model": "openai:text-embedding-3-large",
+          "role": "embedder"
+        },
+        {
+          "model": "voyage:rerank-3-lite",
+          "role": "system-internal",
+          "system": "gbrain-v060829-date-repack (shipped retrieval reranker)"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "gbrain-v060829-date-repack",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "10-question (<=10%) stratified pilot confirms gbrain v0.60.829.0 ingests chronologically with zero deferred embeddings, 100% rerank coverage, and date/title headers preserved under dateRepack: true",
+          "judge_passes": "pilot judge calls parse cleanly on openai:gpt-6.2-astra across all three readers; full 120-draw R138 blind 3-family panel (anthropic, xai, meta; zero OpenAI or Google voters) gates publication with per-arm FP/FN error rates",
+          "units_supplied_at_rate": "pilot questions complete across claude-opus-5-5, gemini-4-neon, and particle-1 without rate-limit stops, stranded reservations, or empty replies"
+        },
+        {
+          "arm": "whole-conversation-paste",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "10-question (<=10%) stratified pilot confirms full conversations paste cleanly in numeric session-date order within all three readers' context windows",
+          "judge_passes": "pilot judge calls parse cleanly on openai:gpt-6.2-astra across all three readers; per-arm error rates are checked separately in the 120-draw R138 panel",
+          "units_supplied_at_rate": "pilot whole-conversation prompts complete across claude-opus-5-5, gemini-4-neon, and particle-1 with zero context-cap or rate-limit failures"
+        }
+      ],
+      "judge_check": {
+        "judges": [
+          {
+            "model": "openai:gpt-6.2-astra",
+            "grades": [
+              "anthropic:claude-opus-5-5",
+              "gemini:gemini-4-neon",
+              "particle:particle-1"
+            ],
+            "labelled_outputs": 120,
+            "kappa_min": 0.6
+          }
+        ],
+        "read_per_arm": true
+      },
+      "interim_look": {
+        "not_required": "under-500 paid tier; fixed 200-Q LoCoMo10 refresh with no early stopping rule"
+      }
+    }
+  ]
+}

@@ -1758,6 +1758,19 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Runs a bounded uncounted single-worker Stage-0 smoke into a fresh empty output directory using AgentBrain + ToolsArm over gbrain serve --surface full and pinned gbrain tail_ephemeral vs legacy context-engine modules. Aborts before spending if the output directory is non-empty, if keyless baseline/selftest fails, if fleet-preflight key check fails, or if Arm 1 mutates [tools, system] prefix SHA-256.',
   },
   {
+    id: '2026-12-09-locomo10-date-repack-v060829', legacy_alias: '2026-12-09-locomo10-date-repack-v060829', name: 'Counted 200-Q LoCoMo10 --date-repack refresh on gbrain v0.60.829.0',
+    family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
+    run: {
+      kind: 'listed',
+      reason: 'paid Row 6 LoCoMo10 200-question refresh comparing gbrain-v060829-date-repack (dateRepack: true) vs whole-conversation-paste across claude-opus-5-5, gemini-4-neon, and particle-1 with cross-family openai:gpt-6.2-astra judge and R138 blind 3-family panel (anthropic, xai, meta); also reproduces historical v0.60.806.0 Row 6 by default',
+      command: 'bun eval/runner/e6-locomo-refresh.ts preflight --campaign 2026-12-09-locomo10-date-repack-v060829 --out <empty-dir>',
+    },
+    cost_estimate: UNMEASURED, receipt_path: 'docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md and --out directory',
+    headline: { metric: 'overall accuracy, temporal and per-category breakdown, conversation-clustered paired delta vs whole-conversation-paste, and reader plus end-to-end cost per correct answer', denominator: '200 stratified LoCoMo10 questions across 10 conversations (seed q1-locomo, >=40 adversarial) x 2 arms x 3 active readers' },
+    gate: 'report-only', evidence_maturity: 'independently-labeled-held-out',
+    contract: 'Runs the preregistered Row 6 LoCoMo10 --date-repack refresh (docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md) on pinned gbrain v0.60.829.0 (165907e964c651b8693c64ce50a370f2cc0b7d4b) with dateRepack: true against whole-conversation-paste across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1, judged cross-family by openai:gpt-6.2-astra and verified by a 120-draw R138 blind 3-family panel (anthropic:claude-opus-5-5, xai:grok-4.7, meta:muse-spark-1.3; zero OpenAI or Google voters) after fail-closed keyless selftest, live key preflight, fresh --out guard, and 10-question per-arm pilots.',
+  },
+  {
     id: 'qrels-regression', legacy_alias: 'qrels', name: 'qrels / baseline regression fixture',
     family: 'retrieval', tier: 'H', script: 'scripts/generate-v0.41-launch.ts',
     run: { kind: 'listed', reason: 'checked in CI; the corpus is synthesized from the queries, so it is a regression smoke only', command: 'bun scripts/generate-v0.41-launch.ts --check' },
@@ -1851,7 +1864,6 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'lhf-wave-2-attendance-gate.ts': { role: 'keyless scorer for the LHF wave 2 attendance paraphrase gate over base and branch N9 receipts (docs/benchmarks/2026-10-16-lhf-wave-2-attendance-preregistration.md)', part_of: 'multi-hop-paraphrase' },
   'parse-relational-questions.ts': { role: "the relation a gbrain checkout's parser chooses for each question in Query-shaped JSONL, for the attendance gate", part_of: 'multi-hop-paraphrase' },
   'decide.ts': { role: 'held-out decision kit CLI (bun run eval:decide): decision specs, dev runs of baseline vs candidate gbrain builds, paired verdicts' },
-  'e6-locomo-refresh.ts': { role: 'Row 6 LoCoMo10 200-question refresh harness (gbrain v0.60.806.0 vs whole-conversation paste, cross-family judges, blind R138 three-family panel checks; docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md)' },
   'eval-adapter-config.ts': { role: 'typed adapter config for matrix cells' },
   'gbrain-pin.ts': { role: 'moves the gbrain pin in package.json and bun.lock to gbrain\'s newest release tag (bump)' },
   'gbrain-under-test.ts': { role: 'pinned gbrain or a copied --gbrain overlay, with receipt identity' },
