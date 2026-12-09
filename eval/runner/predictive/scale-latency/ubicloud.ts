@@ -226,7 +226,7 @@ export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleRepor
     for (const vm of state.vms) {
       if (vm.status === 'down') continue;
       cleanedAny = true;
-      const canSalvage = (vm.status === 'created' || (vm.status === 'down_failed' && vm.created)) && !vm.checkpoint_pulled;
+      const canSalvage = vm.status === 'created' || (vm.status === 'down_failed' && vm.created);
       if (canSalvage) {
         const salvageDir = join(o.pull.localDir, 'preflight-salvage', vm.name);
         try {
@@ -343,12 +343,21 @@ export function ubiRunnerClient(script: string, o: { owner: string; ttlHours: nu
   const run = (args: string[], cwd?: string, signal?: AbortSignal) => new Promise<void>((resolveRun, reject) => {
     if (signal?.aborted) { reject(new Error(`ubi-runner ${args[0]} aborted`)); return; }
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => UBI_RUNNER_ENV.has(name) || name.startsWith('UBI_')));
-    const child = spawn('bash', [script, ...args], { cwd, env: { ...env, UBI_OWNER: o.owner, UBI_TTL_HOURS: String(o.ttlHours) }, stdio: ['ignore', 'inherit', 'pipe'] });
+    const useGroup = Boolean(signal) && process.platform !== 'win32';
+    const child = spawn('bash', [script, ...args], { cwd, detached: useGroup, env: { ...env, UBI_OWNER: o.owner, UBI_TTL_HOURS: String(o.ttlHours) }, stdio: ['ignore', 'inherit', 'pipe'] });
     let tail = '';
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const killTree = (sig: NodeJS.Signals) => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
+      } catch {
+        try { child.kill(sig); } catch {}
+      }
+    };
     const onAbort = () => {
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      killTree('SIGTERM');
+      killTimer = setTimeout(() => killTree('SIGKILL'), 2000);
     };
     const cleanup = () => {
       if (killTimer) clearTimeout(killTimer);

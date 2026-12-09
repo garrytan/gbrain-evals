@@ -353,7 +353,7 @@ async function freePort(): Promise<number> {
 
 const cellFailed = (l: LeaseState) => l.timed_out || (l.exit_code !== undefined && l.exit_code !== 0) || (l.cell_exit_code !== undefined && l.cell_exit_code !== null && l.cell_exit_code !== 0) || l.status !== 'settled';
 
-export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch; preflightNowMs?: () => number } = {}): Promise<Result> {
+export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch; preflightNowMs?: () => number; doctorImpl?: typeof doctor } = {}): Promise<Result> {
   const manifest = one(a, '--campaign'), state = one(a, '--state');
   if (!manifest || !state) throw refuse({ code: 'USAGE', message: `${opts.smoke ? 'smoke' : 'run'} needs --campaign <manifest.json> and --state <dir>`, why: 'every cell belongs to one campaign and its lease state',
     fix: { next: 'run', argv: [...FRONT, 'plan', '--campaign', '<manifest.json>'] } });
@@ -379,7 +379,7 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
     why: 'a sealed launch is never implicit: the custodian host keeps dataset caches, rows and snapshots, and only aggregates leave it',
     fix: { next: 'tell_user_to_run', argv: [...FRONT, 'run', '--campaign', manifest, '--state', state, ...ids.flatMap(i => ['--cell', i]).slice(0, 2), '--sealed'], user_message: 'ask the custodian to run this on their host' } });
   const forWhat: DoctorFor = local ? 'local' : sealedCells.length ? 'sealed' : 'run';
-  const pre = await doctor(['--campaign', manifest, '--state', state, '--for', forWhat, ...ids.flatMap(id => ['--cell', id])]);
+  const pre = await (opts.doctorImpl ?? doctor)(['--campaign', manifest, '--state', state, '--for', forWhat, ...ids.flatMap(id => ['--cell', id])]);
   if (dry) {
     return { data: { dry_run: true, preflight: pre, launcher_host: hostname(), executor: local ? 'this machine (shootout-cell.ts remote)' : (() => { try { return resolveRunner(); } catch { return null; } })(),
       cells: cells.map(x => ({ cell: x.id, rows_to: join(resolve(state), 'results', x.id, '<lease>'), checkpoints_every_rows: isQ1(c.manifest) ? c.manifest.row_pull_every ?? 20 : null,

@@ -50,7 +50,7 @@ import {
   type PreflightKeyEnv,
 } from '../../eval/runner/fleet-preflight.ts';
 import { parseCriterionScores } from '../../eval/runner/judge.ts';
-import { defaultSteps, runOnUbicloud, type UbicloudClient } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
+import { defaultSteps, runOnUbicloud, ubiRunnerClient, type UbicloudClient } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
 import { ScoreboardError } from '../../eval/runner/q1/scoreboard-errors.ts';
 import { runCells } from '../../eval/runner/scoreboard-cli.ts';
 import { Campaign, ubiRunner, type CampaignManifest } from '../../eval/runner/shootout-cell.ts';
@@ -1699,7 +1699,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
 
     // Subcase E: Q1 mixed wave (default-provider cell + Gemini cell, no manifest.models) unions per-cell keys (OpenAI + Gemini).
     const mixedKeys = requiredProviderKeysForCampaign(
-      { kind: 'q1-scoreboard-campaign', cells: [{}, { pass: ['GEMINI_API_KEY'] }] },
+      { cells: [{}, { pass: ['GEMINI_API_KEY'] }] },
       [{}, { pass: ['GEMINI_API_KEY'] }],
       { fallbackOpenAI: true },
     );
@@ -1733,6 +1733,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       runner: settleRunner(() => { localNow += WAVE_PRE_RESERVE_MAX_AGE_MS + 5_000; }),
       preflightFetch: localFetch,
       preflightNowMs: () => localNow,
+      doctorImpl: async () => ({ for: 'local', ok: true, checks: [] }),
     })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED', partial: true } });
     expect(localCalls).toHaveLength(2);
     const localCamp = new Campaign(localManifest, localState);
@@ -1850,6 +1851,48 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     const savedHang = JSON.parse(readFileSync(hangState, 'utf8')) as { vms: Array<{ status: string; checkpoint_pulled?: boolean }> };
     expect(savedHang.vms[0]?.status).toBe('down');
     expect(savedHang.vms[0]?.checkpoint_pulled).toBeUndefined();
+
+    // A previously pulled VM whose teardown failed (down_failed, created=true, checkpoint_pulled=true) refreshes its salvage copy before retrying down().
+    const refreshState = join(dir, 'state-refresh-pull.json');
+    writeFileSync(refreshState, JSON.stringify({
+      schema: 'gbrain-evals/scale-latency-ubicloud/v1',
+      attempts: 1,
+      last_error: 'down failed earlier',
+      vms: [{ name: createdVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:00Z', status: 'down_failed', created: true, checkpoint_pulled: true }],
+    }));
+    const refreshEvents: string[] = [];
+    const refreshClient: UbicloudClient = {
+      up: async name => { refreshEvents.push(`up:${name}`); },
+      sync: async () => {},
+      ssh: async () => {},
+      pull: async (name, remote) => { refreshEvents.push(`pull:${name}:${remote}`); },
+      down: async name => { refreshEvents.push(`down:${name}`); },
+    };
+    await expect(runOnUbicloud({
+      argv: ['--paid', '--budget-run-id', run.runId, '--budget-ledger', ledgerPath],
+      client: refreshClient,
+      statePath: refreshState,
+      ledgerPath,
+      owner: 'GBEV-246',
+      steps: defaultSteps({ pages: 1, n: 1, syncN: 1 }),
+      pull: { remote: 'scale-latency', localDir: dir },
+      repoDir: dir,
+      requiredProviderKeys: ['GEMINI_API_KEY'],
+      preflightFetch: fetch429,
+    })).rejects.toBeInstanceOf(FleetPreflightError);
+    expect(refreshEvents).toEqual([`pull:${createdVm}:scale-latency`, `down:${createdVm}`]);
+
+    // ubiRunnerClient pull honors pre-aborted and in-flight AbortSignal by terminating the child promptly.
+    const fakeScript = join(dir, 'slow-pull.sh');
+    writeFileSync(fakeScript, '#!/usr/bin/env bash\nsleep 30\n');
+    chmodSync(fakeScript, 0o755);
+    const realClient = ubiRunnerClient(fakeScript, { owner: 'gbev246', ttlHours: 1 });
+    const preAc = new AbortController();
+    preAc.abort();
+    await expect(realClient.pull(createdVm, 'scale-latency', dir, preAc.signal)).rejects.toThrow(/aborted/);
+    const liveAc = new AbortController();
+    setTimeout(() => liveAc.abort(), 50);
+    await expect(realClient.pull(createdVm, 'scale-latency', dir, liveAc.signal)).rejects.toThrow(/aborted/);
     closeLedgers();
   });
 
