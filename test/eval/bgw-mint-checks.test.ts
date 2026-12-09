@@ -57,8 +57,8 @@ function inputs(name: string, kind: 'bgw' | 'bg1' = 'bgw', phrasing: object = cu
 const mint = (out: string, i: ReturnType<typeof inputs>, extra: string[]) =>
   run('bash', [MINT, '--out', out, '--seed-file', i.seed, '--phrasing', i.phrasing, '--target-tokens', '30000', '--tolerance', '0.25', ...BATCH, ...extra]);
 const refusal = (r: ReturnType<typeof run>, text: string) => { expect(r.code).toBe(2); expect(r.out).toBe(''); expect(r.err).toContain(text); };
-const record = (out: string, slot: number, status: 'pass' | 'fail') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), status })); };
-const dropped = (out: string, slot: number) => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), status: 'dropped' })); };
+const record = (out: string, slot: number, status: 'pass' | 'fail', mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), mode, status })); };
+const dropped = (out: string, slot: number, mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), mode, status: 'dropped' })); };
 const validation = (out: string, slot: number) => JSON.parse(readFileSync(join(out, 'render', `${id(slot)}.validation.json`), 'utf8')) as { status: string; failed: string[]; tokens: number | null };
 
 describe('mint.sh --bgw keeps minting until 34 worlds pass validation', () => {
@@ -132,7 +132,7 @@ describe('supply.ts on a Set W batch\'s first five slots (R111)', () => {
     const measured = (first: number) => {
       const out = join(scratch(`supply-${first}`), 'custody');
       mkdirSync(join(out, 'proxy', 'requests'), { recursive: true });
-      for (const slot of range(first, first + 4)) { record(out, slot, 'pass'); writeFileSync(join(out, 'proxy', 'requests', `${id(slot)}-gemini.jsonl`), '{"refused":false}\n'.repeat(400)); }
+      for (const slot of range(first, first + 4)) { record(out, slot, 'pass', 'real'); writeFileSync(join(out, 'proxy', 'requests', `${id(slot)}-gemini.jsonl`), '{"refused":false}\n'.repeat(400)); }
       return { out, r: run('bun', [SUPPLY, '--bgw', '--batch', String(first), '--out', out]) };
     };
     const w1 = measured(1001);

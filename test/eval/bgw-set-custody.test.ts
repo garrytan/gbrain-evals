@@ -60,8 +60,8 @@ const mint = (out: string, i: ReturnType<typeof inputs>, extra: string[]) =>
 const plain = (out: string, i: ReturnType<typeof inputs>, extra: string[]) => run('bash', [MINT, '--out', out, '--seed-file', i.seed, '--phrasing', i.phrasing, '--target-tokens', '30000', ...extra]);
 const refusal = (r: ReturnType<typeof run>, text: string) => { expect(r.code).toBe(2); expect(r.out).toBe(''); expect(r.err).toContain(text); };
 const BATCH_LINE = 'bgw-batch batch=bgw-1001 set=W1 slots=1001-1056 previous=none status=pass\n';
-const record = (out: string, slot: number, status: 'pass' | 'fail') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), status })); };
-const dropped = (out: string, slot: number) => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), status: 'dropped' })); };
+const record = (out: string, slot: number, status: 'pass' | 'fail', mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.validation.json`), JSON.stringify({ world: id(slot), mode, status })); };
+const dropped = (out: string, slot: number, mode: 'real' | 'drill' = 'drill') => { mkdirSync(join(out, 'render'), { recursive: true }); writeFileSync(join(out, 'render', `${id(slot)}.json`), JSON.stringify({ world: id(slot), mode, status: 'dropped' })); };
 
 describe('mint.sh --bgw keeps a Set W batch on its own slots, ids and custody --out', () => {
   // Value: protects=a Set W mint covers one committed batch's four-digit slots, with Set W's own seed and phrasing files; fails_when=--bgw mints without a batch, outside its batch's 56 slots, with BG1's seed or phrasing files, into a bg1-custody --out, or a BG1 mint renders a Set W slot; why_new=weekly-line preregistration "The worlds" and harness item 2; seam=mint.sh argument checks and bgw-checks.ts batch; no_claim=a paid render

@@ -146,7 +146,7 @@ export const SYSTEM_ROWS: readonly Bg1Row[] = ['gbrain', ...COMPARATOR_ROWS, 'hy
 export type View = 'gating' | 'canonical';
 
 export class VerdictError extends Error {}
-const refuse = (m: string): never => { throw new VerdictError(m); };
+const refuse: (m: string) => never = (m) => { throw new VerdictError(m); };
 const sha256 = (b: string | Uint8Array) => createHash('sha256').update(b).digest('hex');
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 const meanOf = (xs: readonly number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
@@ -420,7 +420,8 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   const tests = testsOf(diffs);
   const fillOf = (row: Bg1Row) => (input.fill[row] === undefined || input.fill[row] === null ? null : r4(input.fill[row]!));
   const expectedFp = o.sourceFingerprint ?? raw.source_fingerprint ?? undefined;
-  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp) : [];
+  const expectedArms = input.systemRows!.map(r => ROW_SYSTEM[r]);
+  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp, expectedArms) : [];
   const descriptive = run.map(c => {
     const d = classDrops[c.cls]!;
     return [
@@ -761,8 +762,10 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     };
     const fills: number[] = [];
     const liveContextByQ = new Map<string, string>();
-    const liveContextShas = new Set<string>();
-    const liveContextsFileShas = new Set<string>();
+    interface LiveUnitContext { dir: string; configSha: string; ctxFileSha: string | null; contextShas: Set<string> }
+    const liveUnits: LiveUnitContext[] = [];
+    const unitByConv = new Map<string, LiveUnitContext>();
+    const unitByQ = new Map<string, LiveUnitContext>();
     for (const u of units) {
       if (u.receipt.run_status === 'invalid') refuse(`${u.dir} is invalid: ${(u.receipt.invalid_reasons ?? []).join('; ')}`);
       if (isBg1c2 ? u.receipt.upstream?.keyless !== false : u.receipt.upstream?.keyless === true) {
@@ -777,7 +780,10 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
       const allRows = readLoose(join(u.dir, 'rows.ndjson'));
       const rows = allRows.filter(r => inScope(String(r.conversation)));
       const convs = new Set([...allRows.map(r => String(r.conversation)), ...((u.receipt.realizations ?? []) as Array<{ conversation: string }>).map(r => String(r.conversation))]);
-      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); }
+      const unitCtx: LiveUnitContext = { dir: u.dir, configSha: String(u.receipt.config_sha256), ctxFileSha: null, contextShas: new Set() };
+      liveUnits.push(unitCtx);
+      for (const conv of convs) { if (!unitByConv.has(conv)) unitByConv.set(conv, unitCtx); }
+      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); unitByConv.set(conv, unitCtx); }
       for (const r of rows) { ids.add(String(r.id)); if (role !== 'floor') rowWorlds.add(String(r.conversation)); fills.push(typeof r.fill_rate === 'number' ? r.fill_rate : 0); }
       const ans = readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => inScope(a.conversation));
       for (const a of ans.filter(x => x.replicate === 0)) {
@@ -786,15 +792,16 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
           refuse(`${u.dir}: live answers for ${a.question_id} disagree on context_sha256 (${prev.slice(0, 12)} vs ${a.context_sha256.slice(0, 12)})`);
         }
         liveContextByQ.set(a.question_id, a.context_sha256);
+        unitByQ.set(a.question_id, unitCtx);
       }
       take(u.dir, ans);
       const runDir = join(u.root, 'runs', String(u.receipt.run_cell ?? def.id));
       if (role !== 'floor') {
         const ctxPath = join(runDir, 'contexts.ndjson');
         if (isBg1c2 && !existsSync(ctxPath)) refuse(`${u.dir}: missing frozen contexts file ${ctxPath}`);
-        if (existsSync(ctxPath)) liveContextsFileShas.add(sha256(readFileSync(ctxPath)));
+        if (existsSync(ctxPath)) unitCtx.ctxFileSha = sha256(readFileSync(ctxPath));
         const contexts = new Map(readLoose(ctxPath).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
-        for (const k of contexts.keys()) liveContextShas.add(k);
+        for (const k of contexts.keys()) unitCtx.contextShas.add(k);
         for (const a of ans) {
           const prompt = contexts.get(a.context_sha256);
           if (prompt === undefined || exposed.has(a.question_id)) continue;
@@ -846,24 +853,57 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
         if (r.receipt.run_status === 'invalid') refuse(`${r.dir} is invalid: ${(r.receipt.invalid_reasons ?? []).join('; ')}`);
         if (manifest) { const p = receiptManifestProblems(r.receipt.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${r.dir}: ${p.join('; ')}`); }
         if (wrongInstrument(r)) refuse(`${r.dir} was judged under instrument ${r.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
-        if (role !== 'floor' && Array.isArray(r.receipt.source?.contexts) && liveContextsFileShas.size > 0) {
-          for (const srcCtx of r.receipt.source.contexts as Array<{ sha256?: unknown }>) {
-            if (typeof srcCtx?.sha256 === 'string' && !liveContextsFileShas.has(srcCtx.sha256)) {
-              refuse(`${r.dir}: source contexts.ndjson sha256 ${srcCtx.sha256.slice(0, 12)} does not match any live unit of ${armCell}`);
+        const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
+        const rConfigs = new Set((r.receipt.source?.config_sha256s ?? []) as string[]);
+        if (role !== 'floor') {
+          const rUnits = new Set<LiveUnitContext>();
+          for (const a of ans.filter(x => x.replicate === 0)) {
+            const convUnit = unitByConv.get(a.conversation);
+            if (convUnit) rUnits.add(convUnit);
+            if (!inScope(a.conversation)) continue;
+            const wantCtx = liveContextByQ.get(a.question_id);
+            const ownerUnit = unitByQ.get(a.question_id) ?? convUnit;
+            if (wantCtx === undefined || !ownerUnit) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
+            }
+            if (a.context_sha256 !== wantCtx) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
+            }
+            rUnits.add(ownerUnit);
+            if (!rConfigs.has(ownerUnit.configSha)) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} belongs to live unit ${ownerUnit.dir} (${ownerUnit.configSha.slice(0, 12)}), which is not listed in source.config_sha256s`);
+            }
+            if (ownerUnit.contextShas.size > 0 && a.outcome === 'scored' && !ownerUnit.contextShas.has(a.context_sha256)) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in live unit ${ownerUnit.dir}'s frozen contexts.ndjson`);
             }
           }
-        }
-        const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
-        if (role !== 'floor') {
-          for (const a of ans.filter(x => x.replicate === 0 && inScope(x.conversation))) {
-            const wantCtx = liveContextByQ.get(a.question_id);
-            if (wantCtx === undefined) {
-              refuse(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
-            } else if (a.context_sha256 !== wantCtx) {
-              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
+          const boundUnits = rUnits.size > 0 ? [...rUnits] : liveUnits.filter(u => rConfigs.has(u.configSha));
+          const expectedUnitFileShas = boundUnits.map(u => u.ctxFileSha);
+          const hasAnyExpectedFile = expectedUnitFileShas.some(s => s !== null);
+          if (hasAnyExpectedFile) {
+            const rawSrcContexts = r.receipt.source?.contexts;
+            if (isBg1c2 && !Array.isArray(rawSrcContexts)) {
+              throw new VerdictError(`${r.dir}: missing source contexts.ndjson sha256 list for live unit(s) of ${armCell}`);
             }
-            if (liveContextShas.size > 0 && a.outcome === 'scored' && !liveContextShas.has(a.context_sha256)) {
-              refuse(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in ${armCell}'s frozen contexts.ndjson`);
+            if (Array.isArray(rawSrcContexts)) {
+              const entries = rawSrcContexts as Array<{ sha256?: unknown }>;
+              const gotKeys: string[] = [];
+              for (const srcCtx of entries) {
+                const shaVal = srcCtx?.sha256;
+                if (typeof shaVal === 'string' && shaVal.length > 0) {
+                  gotKeys.push(shaVal);
+                } else if (!isBg1c2 && shaVal === null) {
+                  gotKeys.push('');
+                } else {
+                  throw new VerdictError(`${r.dir}: source contexts.ndjson sha256 entry is missing or non-string`);
+                }
+              }
+              const expectedKeys = expectedUnitFileShas.map(s => s ?? '').sort();
+              gotKeys.sort();
+              if (gotKeys.length !== expectedKeys.length || gotKeys.some((s, i) => s !== expectedKeys[i])) {
+                const fmt = (xs: string[]) => xs.map(s => (s ? s.slice(0, 12) : 'null')).join(', ');
+                throw new VerdictError(`${r.dir}: source contexts.ndjson sha256 list [${fmt(gotKeys)}] does not match the live unit(s) covered by this re-read of ${armCell} (expected [${fmt(expectedKeys)}])`);
+              }
             }
           }
         }
@@ -917,72 +957,232 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
     && r.stop === false && Array.isArray(r.gates) && r.gates.length > 0 && r.gates.every(g => (g as { pass?: unknown } | null)?.pass === true);
 };
 
-const PANEL_GROUP_KEYS = ['n', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
-const PANEL_OPUS_SENS_KEYS = ['excluded_voter', 'active_voters', 'total', 'decided', 'dropped', 'drop_rate', 'agree', 'judge_false_pos', 'judge_false_neg', 'error_rate', 'kappa', 'ci95', 'counts', 'refusal'] as const;
-const PANEL_KAPPA_KEYS = ['n', 'kappa', 'ci95', 'po', 'counts', 'refusal'] as const;
+const PANEL_COUNT_LABELS = new Set(['correct', 'not_correct']);
+const PANEL_KAPPA_REFUSALS = new Set(['empty', 'length_mismatch', 'unknown_label', 'single_class', 'class_below_minimum']);
+const PANEL_USAGE_KEYS = new Set([
+  'votes', 'input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens',
+  'prompt_tokens', 'completion_tokens', 'total_tokens', 'reasoning_tokens', 'cached_tokens',
+  'prompt_token_count', 'candidates_token_count', 'thoughts_token_count', 'total_token_count',
+]);
+const PANEL_MODEL_ID_RE = /^[a-z0-9._-]+:[a-z0-9._-]+$/i;
+const PANEL_ARM_ALLOWLIST = new Set<string>(CONFIRM2_SYSTEM_ARMS);
+const PANEL_READER_ALLOWLIST = new Set<string>(BG1C2_ALL_READERS);
+const PANEL_STRATUM_ALLOWLIST = new Set<string>(BG1_STRATA);
 
-function pickKeys(src: unknown, keys: readonly string[]): Record<string, unknown> | null {
-  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
-  const obj = src as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const k of keys) if (k in obj && obj[k] !== undefined) out[k] = obj[k];
+const asFiniteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const asNullableNum = (v: unknown): number | null | undefined => (v === null ? null : asFiniteNum(v));
+const asString = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+const asBool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
+const asStringList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? [...(v as string[])] : undefined);
+const asModelId = (v: unknown): string | undefined => (typeof v === 'string' && PANEL_MODEL_ID_RE.test(v) ? v : undefined);
+const asModelIdList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? (v as string[]).filter(x => PANEL_MODEL_ID_RE.test(x)) : undefined);
+const asKappaRefusal = (v: unknown): string | null | undefined => (v === null ? null : typeof v === 'string' && PANEL_KAPPA_REFUSALS.has(v) ? v : undefined);
+
+function projectAllowedNumberMap(src: unknown, allowKey: (k: string) => boolean): Record<string, number> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    if (allowKey(k) && typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
   return out;
 }
 
-function pickGroupMap(src: unknown): Record<string, Record<string, unknown>> | undefined {
+function projectUsage(src: unknown, allowVoter: (k: string) => boolean): Record<string, Record<string, number>> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, Record<string, number>> = {};
+  for (const [voter, stats] of Object.entries(src as Record<string, unknown>)) {
+    if (!allowVoter(voter)) continue;
+    const nums = projectAllowedNumberMap(stats, k => PANEL_USAGE_KEYS.has(k));
+    if (nums) out[voter] = nums;
+  }
+  return out;
+}
+
+function projectCounts(src: unknown): Array<{ label: string; a: number; b: number }> | Record<string, number> | undefined {
+  if (Array.isArray(src)) {
+    const rows: Array<{ label: string; a: number; b: number }> = [];
+    for (const item of src) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      if (
+        typeof r.label === 'string' && PANEL_COUNT_LABELS.has(r.label)
+        && typeof r.a === 'number' && Number.isFinite(r.a)
+        && typeof r.b === 'number' && Number.isFinite(r.b)
+      ) {
+        rows.push({ label: r.label, a: r.a, b: r.b });
+      }
+    }
+    return rows;
+  }
+  return projectAllowedNumberMap(src, k => PANEL_COUNT_LABELS.has(k));
+}
+
+function projectCi95(src: unknown): [number, number] | null | undefined {
+  if (src === null) return null;
+  if (Array.isArray(src) && src.length === 2 && typeof src[0] === 'number' && Number.isFinite(src[0]) && typeof src[1] === 'number' && Number.isFinite(src[1])) {
+    return [src[0], src[1]];
+  }
+  return undefined;
+}
+
+const assignIf = (out: Record<string, unknown>, key: string, val: unknown) => { if (val !== undefined) out[key] = val; };
+
+function projectKappa(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'n', asFiniteNum(o.n));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'po', asNullableNum(o.po));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function projectGroupMetrics(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'n', asFiniteNum(o.n));
+  assignIf(out, 'agree', asFiniteNum(o.agree));
+  assignIf(out, 'judge_false_pos', asFiniteNum(o.judge_false_pos));
+  assignIf(out, 'judge_false_neg', asFiniteNum(o.judge_false_neg));
+  assignIf(out, 'error_rate', asNullableNum(o.error_rate));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function projectOpusSens(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'excluded_voter', asString(o.excluded_voter));
+  assignIf(out, 'active_voters', asStringList(o.active_voters));
+  assignIf(out, 'total', asFiniteNum(o.total));
+  assignIf(out, 'decided', asFiniteNum(o.decided));
+  assignIf(out, 'dropped', asFiniteNum(o.dropped));
+  assignIf(out, 'drop_rate', asNullableNum(o.drop_rate));
+  assignIf(out, 'agree', asFiniteNum(o.agree));
+  assignIf(out, 'judge_false_pos', asFiniteNum(o.judge_false_pos));
+  assignIf(out, 'judge_false_neg', asFiniteNum(o.judge_false_neg));
+  assignIf(out, 'error_rate', asNullableNum(o.error_rate));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function pickGroupMap(src: unknown, allowKey: ReadonlySet<string>): Record<string, Record<string, unknown>> | undefined {
   if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
   const out: Record<string, Record<string, unknown>> = {};
   for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-    const picked = pickKeys(v, PANEL_GROUP_KEYS);
+    if (!allowKey.has(k)) continue;
+    const picked = projectGroupMetrics(v);
     if (picked) out[k] = picked;
   }
   return out;
 }
 
-/** Whitelist ONLY public summary fields of a BG1-C2 panel-check summary so local sealed records (e.g. labels, ledger, errors) can never echo into confirm.json. */
+/** Whitelist ONLY typed public summary leaves of a BG1-C2 panel-check summary so local sealed records or private keys can never echo into confirm.json. */
 export function publicPanelSummary(report: unknown): Record<string, unknown> | null {
   if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
   const r = report as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  for (const k of [
-    'schema', 'preregistration', 'benchmark', 'keyless', 'source_fingerprint', 'judge', 'readers', 'voters',
-    'voter_sources', 'exclude_families', 'min_families', 'seed', 'eligible', 'items', 'failed_votes',
-    'votes_sent_this_run', 'usage', 'disclosure',
-  ] as const) {
-    if (k in r && r[k] !== undefined) out[k] = r[k];
+  assignIf(out, 'schema', asString(r.schema));
+  assignIf(out, 'preregistration', asString(r.preregistration));
+  assignIf(out, 'benchmark', asString(r.benchmark));
+  if (r.attestation && typeof r.attestation === 'object' && !Array.isArray(r.attestation)) {
+    const a = r.attestation as Record<string, unknown>;
+    const att: Record<string, unknown> = {};
+    assignIf(att, 'preregistration', asString(a.preregistration));
+    assignIf(att, 'preregistration_commit', asString(a.preregistration_commit));
+    assignIf(att, 'runner_commit', asString(a.runner_commit));
+    assignIf(att, 'worktree_clean_for_preregistration', asBool(a.worktree_clean_for_preregistration));
+    assignIf(att, 'on_origin', asBool(a.on_origin));
+    assignIf(att, 'attested_at', asString(a.attested_at));
+    out.attestation = att;
   }
-  const att = pickKeys(r.attestation, ['preregistration', 'preregistration_commit', 'runner_commit', 'worktree_clean_for_preregistration', 'on_origin', 'attested_at']);
-  if (att) out.attestation = att;
-  const win = pickKeys(r.window, ['unit']);
-  if (win) out.window = win;
-  const ext = pickKeys(r.external_votes, ['sha256', 'models']);
-  if (ext) out.external_votes = ext;
-  if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
-    const ck = pickKeys(r.check, ['judge', 'voters', 'items', 'counted', 'cant_tell', 'drop_rate', 'no_verdict', 'failed_votes', 'passes', 'failures', 'disclosure']);
-    if (ck) {
-      const kappa = pickKeys((r.check as Record<string, unknown>).kappa, PANEL_KAPPA_KEYS);
-      if (kappa) ck.kappa = kappa;
-      out.check = ck;
+  if (r.window && typeof r.window === 'object' && !Array.isArray(r.window)) {
+    const w = r.window as Record<string, unknown>;
+    const win: Record<string, unknown> = {};
+    assignIf(win, 'unit', asString(w.unit));
+    out.window = win;
+  }
+  assignIf(out, 'keyless', asBool(r.keyless));
+  assignIf(out, 'source_fingerprint', asString(r.source_fingerprint));
+  assignIf(out, 'judge', asModelId(r.judge));
+  const readers = asStringList(r.readers)?.filter(x => PANEL_READER_ALLOWLIST.has(x));
+  assignIf(out, 'readers', readers);
+  const topVoters = asModelIdList(r.voters);
+  assignIf(out, 'voters', topVoters);
+  const allowTopVoter = (k: string) => PANEL_MODEL_ID_RE.test(k) && (!topVoters || topVoters.includes(k));
+  if (r.voter_sources && typeof r.voter_sources === 'object' && !Array.isArray(r.voter_sources)) {
+    const vs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.voter_sources as Record<string, unknown>)) {
+      if (allowTopVoter(k) && (v === 'api' || v === 'external')) vs[k] = v;
     }
+    out.voter_sources = vs;
   }
-  const perArm = pickGroupMap(r.per_arm);
-  if (perArm) out.per_arm = perArm;
-  const perReader = pickGroupMap(r.per_reader);
-  if (perReader) out.per_reader = perReader;
-  const perStratum = pickGroupMap(r.per_stratum);
-  if (perStratum) out.per_stratum = perStratum;
-  const opusSens = pickKeys(r.opus_self_vote_excluded, PANEL_OPUS_SENS_KEYS);
+  if (r.external_votes && typeof r.external_votes === 'object' && !Array.isArray(r.external_votes)) {
+    const e = r.external_votes as Record<string, unknown>;
+    const ext: Record<string, unknown> = {};
+    assignIf(ext, 'sha256', asString(e.sha256));
+    assignIf(ext, 'models', asStringList(e.models));
+    out.external_votes = ext;
+  }
+  assignIf(out, 'exclude_families', asStringList(r.exclude_families));
+  assignIf(out, 'min_families', asFiniteNum(r.min_families));
+  assignIf(out, 'seed', asFiniteNum(r.seed));
+  assignIf(out, 'eligible', asFiniteNum(r.eligible));
+  assignIf(out, 'items', asFiniteNum(r.items));
+  assignIf(out, 'failed_votes', projectAllowedNumberMap(r.failed_votes, allowTopVoter));
+  assignIf(out, 'votes_sent_this_run', asFiniteNum(r.votes_sent_this_run));
+  assignIf(out, 'usage', projectUsage(r.usage, allowTopVoter));
+  assignIf(out, 'disclosure', asString(r.disclosure));
+  if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
+    const rawCk = r.check as Record<string, unknown>;
+    const ck: Record<string, unknown> = {};
+    const ckVoters = asModelIdList(rawCk.voters)?.filter(allowTopVoter);
+    assignIf(ck, 'judge', asModelId(rawCk.judge));
+    assignIf(ck, 'voters', ckVoters);
+    assignIf(ck, 'items', asFiniteNum(rawCk.items));
+    assignIf(ck, 'counted', asFiniteNum(rawCk.counted));
+    assignIf(ck, 'cant_tell', asFiniteNum(rawCk.cant_tell));
+    assignIf(ck, 'drop_rate', asNullableNum(rawCk.drop_rate));
+    assignIf(ck, 'no_verdict', asFiniteNum(rawCk.no_verdict));
+    assignIf(ck, 'failed_votes', projectAllowedNumberMap(rawCk.failed_votes, allowTopVoter));
+    const kappa = projectKappa(rawCk.kappa);
+    if (kappa) ck.kappa = kappa;
+    assignIf(ck, 'passes', asBool(rawCk.passes));
+    assignIf(ck, 'failures', Array.isArray(rawCk.failures) ? (rawCk.failures.length ? [`${rawCk.failures.length} panel failure(s)`] : []) : undefined);
+    assignIf(ck, 'disclosure', asString(rawCk.disclosure));
+    out.check = ck;
+  }
+  assignIf(out, 'per_arm', pickGroupMap(r.per_arm, PANEL_ARM_ALLOWLIST));
+  assignIf(out, 'per_reader', pickGroupMap(r.per_reader, PANEL_READER_ALLOWLIST));
+  assignIf(out, 'per_stratum', pickGroupMap(r.per_stratum, PANEL_STRATUM_ALLOWLIST));
+  const opusSens = projectOpusSens(r.opus_self_vote_excluded);
   if (opusSens) out.opus_self_vote_excluded = opusSens;
   return out;
 }
 
 /** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
-export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
+export function panelCheckProblems(
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
   const r = c.report as {
     schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
     keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
     exclude_families?: unknown; items?: unknown; failed_votes?: unknown; per_arm?: unknown;
-    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; kappa?: { kappa?: unknown } };
+    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; voters?: unknown; failures?: unknown; kappa?: { kappa?: unknown } };
   } | null;
   if (!r || typeof r !== 'object') return ['panel check report is missing'];
   const problems: string[] = [];
@@ -1010,18 +1210,21 @@ export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-
   const wantVoters = panelFor(r.judge, 'family', { excludeFamilies: [...reqExcl], minFamilies: 3 }).map(m => m.model).sort();
   const gotVoters = Array.isArray(r.voters) && r.voters.every(v => typeof v === 'string') ? [...(r.voters as string[])].sort() : null;
   if (!gotVoters || JSON.stringify(gotVoters) !== JSON.stringify(wantVoters)) {
-    problems.push(`${r.judge} panel voters [${(gotVoters ?? []).join(', ')}] do not match preregistered [${wantVoters.join(', ')}]`);
+    problems.push(`${r.judge} panel voters do not match preregistered [${wantVoters.join(', ')}]`);
   }
   const wantReaders = BG1C2_ALL_READERS.filter(rd => bg1c2JudgeOf(rd) === r.judge).sort();
   const gotReaders = Array.isArray(r.readers) && r.readers.every(v => typeof v === 'string') ? [...(r.readers as string[])].sort() : null;
   if (!gotReaders || JSON.stringify(gotReaders) !== JSON.stringify(wantReaders)) {
-    problems.push(`${r.judge} panel readers [${(gotReaders ?? []).join(', ')}] do not match [${wantReaders.join(', ')}]`);
+    problems.push(`${r.judge} panel readers do not match [${wantReaders.join(', ')}]`);
   }
   if (typeof r.items !== 'number' || !Number.isFinite(r.items) || r.items < CONFIRM2_PANEL_MIN_DRAWN) {
     problems.push(`${r.judge} panel drew ${String(r.items ?? 'unknown')} items, below ${CONFIRM2_PANEL_MIN_DRAWN}`);
   }
   const ck = r.check;
   if (!ck || ck.passes !== true) problems.push(`${r.judge} panel check.passes is not true`);
+  const gotCkVoters = Array.isArray(ck?.voters) && ck.voters.every(v => typeof v === 'string') ? [...(ck.voters as string[])].sort() : null;
+  if (ck?.voters !== undefined && (!gotCkVoters || JSON.stringify(gotCkVoters) !== JSON.stringify(wantVoters))) problems.push(`${r.judge} panel check.voters do not match preregistered voters`);
+  if (Array.isArray(ck?.failures) && ck.failures.length > 0) problems.push(`${r.judge} panel check.failures is non-empty (${ck.failures.length})`);
   if (typeof ck?.counted !== 'number' || ck.counted < PANEL_MIN_LABELS) problems.push(`${r.judge} panel counted ${String(ck?.counted ?? 'unknown')} < ${PANEL_MIN_LABELS}`);
   if (typeof ck?.drop_rate !== 'number' || ck.drop_rate > PANEL_MAX_DROP_SHARE) problems.push(`${r.judge} panel drop_rate ${String(ck?.drop_rate ?? 'unknown')} > ${PANEL_MAX_DROP_SHARE}`);
   if (typeof ck?.kappa?.kappa !== 'number' || ck.kappa.kappa < PANEL_KAPPA_MIN) problems.push(`${r.judge} panel kappa ${String(ck?.kappa?.kappa ?? 'unknown')} < ${PANEL_KAPPA_MIN}`);
@@ -1040,25 +1243,41 @@ export function panelCheckProblems(c: PilotJudgeCheck, expectedBenchmark?: 'bg1-
   if (!perArm || typeof perArm !== 'object' || Array.isArray(perArm)) {
     problems.push(`${r.judge} panel missing per_arm breakdown`);
   } else {
-    const missingArms = CONFIRM2_SYSTEM_ARMS.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
+    const missingArms = expectedArms.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
     if (missingArms.length) problems.push(`${r.judge} panel per_arm missing ${missingArms.join(', ')}`);
+    const unexpectedArms = Object.keys(perArm).filter(a => !expectedArms.includes(a));
+    if (unexpectedArms.length) {
+      const known = unexpectedArms.filter(a => CONFIRM2_SYSTEM_ARMS.includes(a));
+      const unknown = unexpectedArms.length - known.length;
+      problems.push(`${r.judge} panel per_arm includes ${[...(known.length ? [`omitted arm(s) ${known.join(', ')}`] : []), ...(unknown ? [`${unknown} unknown arm key(s)`] : [])].join(' and ')}`);
+    }
   }
   return problems;
 }
 
-const panelCheckPasses = (c: PilotJudgeCheck, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string | null => {
-  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
+const panelCheckPasses = (
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string | null => {
+  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
   return problems.length === 0 ? (c.report as { judge: string }).judge : null;
 };
 
 /** Why BG1-C2's pair of R138 judge panel checks is incomplete or failing; empty when both gating judges pass. */
-export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefined, expectedBenchmark?: 'bg1-dev' | 'bg1c2', expectedSourceFingerprint?: string): string[] {
+export function bg1c2PanelProblems(
+  checks: readonly PilotJudgeCheck[] | undefined,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
   const list = checks ?? [];
   if (list.length === 0) return [`missing passing R138 panel checks for ${CONFIRM2_GATING_JUDGES.join(' and ')}`];
   const problems: string[] = [];
   const passed = new Set<string>();
   for (const c of list) {
-    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint);
+    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
     if (ps.length) problems.push(...ps);
     else passed.add((c.report as { judge: string }).judge);
   }
@@ -1067,7 +1286,7 @@ export function bg1c2PanelProblems(checks: readonly PilotJudgeCheck[] | undefine
   return problems;
 }
 
-export interface PilotInputs { set?: 'BG1-C' | 'BG1-C2'; brainCounts?: unknown; memoryCounts?: unknown; mintRate?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; cells?: readonly CellDefinition[] }
+export interface PilotInputs { set?: 'BG1-C' | 'BG1-C2'; leftOut?: Readonly<Record<string, string>>; brainCounts?: unknown; memoryCounts?: unknown; mintRate?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; cells?: readonly CellDefinition[] }
 
 /**
  * BG1-C / BG1-C2 pilot (Amendment 1, R111): each row's smoke cell in the cell set, on bg1-dev-01, read from that cell's
@@ -1076,6 +1295,9 @@ export interface PilotInputs { set?: 'BG1-C' | 'BG1-C2'; brainCounts?: unknown; 
 export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
   const isBg1c2 = o.set === 'BG1-C2';
   const label = isBg1c2 ? 'BG1-C2' : 'BG1-C';
+  const leftOut = o.leftOut ?? {};
+  const badLeftOut = leftOutProblems(leftOut);
+  if (badLeftOut.length) refuse(badLeftOut.join('; '));
   const liveReaders = isBg1c2 ? CONFIRM2_LIVE_READERS : CONFIRM_LIVE_READERS;
   const rereadReaders: readonly string[] = isBg1c2 ? CONFIRM2_REREAD_READERS : [PARTICLE];
   const rereadSet = new Set(rereadReaders);
@@ -1083,13 +1305,15 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
   const judgeOf = isBg1c2 ? bg1c2JudgeOf : bg1JudgeOf;
   const convs = isBg1c2 ? CONFIRM2_CONVERSATIONS : CONFIRM_CONVERSATIONS;
   const found = findReceipts(dirs);
-  const smoke = confirmCells(o.cells ?? (isBg1c2 ? buildBG1C2Manifest().smoke_cells : readCellSet(CONFIRM_CELLS_PATH, 'smoke_cells')), liveReaders, label);
+  const smoke = confirmCells(o.cells ?? (isBg1c2 ? buildBG1C2Manifest().smoke_cells : readCellSet(CONFIRM_CELLS_PATH, 'smoke_cells')), liveReaders, label)
+    .filter(c => !(ROLES[c.system] in leftOut));
+  const expectedPilotArms = smoke.map(c => c.system);
   const reports = o.judgeChecks ?? [];
   const expectedPilotFp = isBg1c2 && found.length > 0 && dirs.every(d => existsSync(join(d, 'cells'))) ? fingerprintReceiptDirs(dirs) : undefined;
   let judges: PilotCheck;
   if (isBg1c2) {
-    const passingJudges = new Set(reports.map(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp)).filter((j): j is string => j !== null));
-    const passingCount = reports.filter(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp) !== null).length;
+    const passingJudges = new Set(reports.map(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp, expectedPilotArms)).filter((j): j is string => j !== null));
+    const passingCount = reports.filter(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp, expectedPilotArms) !== null).length;
     const missing = CONFIRM2_GATING_JUDGES.filter(j => !passingJudges.has(j));
     judges = {
       condition: 2,
@@ -1174,9 +1398,13 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     const instrument = instrumentFor(c.canonical_instrument).id;
     const tally = (dir: string | undefined, reader: string) => {
       const rr = rereadSet.has(reader) ? rereadsByReader.get(reader) : undefined;
-      if (rr && ctxFileSha && Array.isArray(rr.receipt.source?.contexts)) {
-        const badFile = (rr.receipt.source.contexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 === 'string' && x.sha256 !== ctxFileSha);
-        if (badFile) return { answered: 0, graded: 0 };
+      if (rr && ctxFileSha) {
+        const srcContexts = rr.receipt.source?.contexts;
+        if (isBg1c2 && (!Array.isArray(srcContexts) || srcContexts.length !== 1)) return { answered: 0, graded: 0 };
+        if (Array.isArray(srcContexts)) {
+          const badFile = srcContexts.length === 0 || (srcContexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 !== 'string' || x.sha256 !== ctxFileSha);
+          if (badFile) return { answered: 0, graded: 0 };
+        }
       }
       const rawAns = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
       const ans = rereadSet.has(reader) ? rawAns.filter(a => liveCtxByQ.get(a.question_id) === a.context_sha256) : rawAns;
@@ -1216,7 +1444,7 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     ];
     return { row, cell, checks, wall_ms_per_world: ingest === null || !worlds.length ? null : Math.round(ingest / worlds.length), pass: checks.every(x => x.pass) };
   });
-  return { schema: isBg1c2 ? 'gbrain-evals/bg1c2-pilot/v1' : 'gbrain-evals/bg1c-pilot/v1', world: CONFIRM_PILOT_WORLD, rows, mint, pass: rows.every(r => r.pass) && mint.pass };
+  return { schema: isBg1c2 ? 'gbrain-evals/bg1c2-pilot/v1' : 'gbrain-evals/bg1c-pilot/v1', world: CONFIRM_PILOT_WORLD, ...(Object.keys(leftOut).length ? { left_out: leftOutList(leftOut) } : {}), rows, mint, pass: rows.every(r => r.pass) && mint.pass };
 }
 export type ConfirmPilot = ReturnType<typeof confirmPilot>;
 
@@ -1234,7 +1462,13 @@ function confirmPilotMain(argv: readonly string[], dirs: readonly string[], out:
       const marker = join(dirname(resolve(path)), 'upstream.json');
       return { report: read(path), upstream: existsSync(marker) ? read(marker) : undefined };
     });
-    const p = confirmPilot(dirs, { set, brainCounts: input('--brain-counts'), memoryCounts: input('--memory-counts'), mintRate: input('--mint-rate'), judgeChecks,
+    const leftOut: Record<string, string> = {};
+    for (const spec of many('--left-out')) {
+      const eq = spec.indexOf('='), row = eq < 0 ? spec : spec.slice(0, eq);
+      if (row in leftOut) refuse(`--left-out names ${row} twice`);
+      leftOut[row] = eq < 0 ? '' : spec.slice(eq + 1);
+    }
+    const p = confirmPilot(dirs, { set, ...(Object.keys(leftOut).length ? { leftOut } : {}), brainCounts: input('--brain-counts'), memoryCounts: input('--memory-counts'), mintRate: input('--mint-rate'), judgeChecks,
       ...(cells ? { cells: readCellSet(resolve(cells), 'smoke_cells') } : {}) });
     mkdirSync(resolve(out), { recursive: true });
     writeFileSync(join(resolve(out), 'pilot.json'), JSON.stringify(p, null, 2) + '\n');
