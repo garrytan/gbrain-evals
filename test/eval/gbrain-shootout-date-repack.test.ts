@@ -4,10 +4,16 @@
  * Zero live model calls, zero provider keys, zero network traffic.
  */
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   READERS,
+  acquireRetrieveLock,
   assertContextDateRepackMatch,
+  main as runE6Main,
   parseDateRepackFlag,
+  resolveAnalysisDateRepack,
 } from '../../eval/runner/e6-locomo-refresh.ts';
 import { importGbrain, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
@@ -512,5 +518,50 @@ describe('e6-locomo-refresh --date-repack flag and mixed-context guard', () => {
     expect(() => assertContextDateRepackMatch([{ date_repack: true }], true)).not.toThrow();
     expect(() => assertContextDateRepackMatch([{}], true)).toThrow(/refusing to mix/);
     expect(() => assertContextDateRepackMatch([{ date_repack: true }], false)).toThrow(/refusing to mix/);
+  });
+
+  test('enforces single-writer retrieve lock and propagates date_repack in partial analysis without receipt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'e6-date-repack-'));
+    try {
+      const lockPath = join(dir, '.retrieve.lock');
+      const release = acquireRetrieveLock(lockPath);
+      expect(() => acquireRetrieveLock(lockPath)).toThrow(/already holds/);
+      release();
+      const release2 = acquireRetrieveLock(lockPath);
+      release2();
+
+      expect(resolveAnalysisDateRepack([], null)).toBe(false);
+      expect(resolveAnalysisDateRepack([{}], null)).toBe(false);
+      expect(resolveAnalysisDateRepack([{ date_repack: true }], null)).toBe(true);
+      expect(() => resolveAnalysisDateRepack([{}, { date_repack: true }], null)).toThrow(/mixed date_repack/);
+      expect(() => resolveAnalysisDateRepack([{ date_repack: true }], { date_repack: false })).toThrow(/contradictory/);
+
+      // Partial analyze with one tagged retrieval row and no retrieve-receipt.json preserves date_repack: true.
+      writeFileSync(join(dir, 'questions.json'), JSON.stringify([Q]) + '\n');
+      writeFileSync(join(dir, 'retrievals.ndjson'), JSON.stringify({
+        question_id: Q.id,
+        conversation: Q.conversation,
+        category: Q.category,
+        abstention: false,
+        gold_count: 1,
+        service_ms: 10,
+        hits: 1,
+        rerank_present: true,
+        recall_all_5: 1,
+        recall_any_5: 1,
+        recall_all_10: 1,
+        recall_any_10: 1,
+        packed_tokens: 100,
+        packed_sources: 1,
+        context_sha256: 'abc',
+        date_repack: true,
+      }) + '\n');
+      await runE6Main(['analyze', '--allow-partial', '--out', dir]);
+      const analysis = JSON.parse(readFileSync(join(dir, 'analysis.json'), 'utf8')) as { date_repack?: boolean; partial: boolean };
+      expect(analysis.partial).toBe(true);
+      expect(analysis.date_repack).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

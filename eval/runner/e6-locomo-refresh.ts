@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   BudgetRun,
@@ -498,6 +498,44 @@ export function assertContextDateRepackMatch(
   }
 }
 
+export function acquireRetrieveLock(lockPath: string): () => void {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  let fd: number;
+  try {
+    fd = openSync(lockPath, 'wx');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      throw new Error(`another retrieve process already holds ${lockPath}; wait for it to finish or remove the stale lock`);
+    }
+    throw err;
+  }
+  try {
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n');
+  } finally {
+    closeSync(fd);
+  }
+  return () => {
+    try { rmSync(lockPath, { force: true }); } catch { /* ignore cleanup errors */ }
+  };
+}
+
+export function resolveAnalysisDateRepack(
+  retrievals: ReadonlyArray<Pick<RetrievalRow, 'date_repack'>>,
+  retrieveReceipt: { date_repack?: boolean } | null,
+): boolean {
+  const rowModes = new Set(retrievals.map(r => Boolean(r.date_repack)));
+  if (rowModes.size > 1) {
+    throw new Error('refusing to analyze mixed date_repack and default retrieval rows in the same output directory');
+  }
+  const fromRows = rowModes.size === 1 ? [...rowModes][0] : null;
+  if (retrieveReceipt && fromRows !== null && Boolean(retrieveReceipt.date_repack) !== fromRows) {
+    throw new Error(
+      `refusing to analyze contradictory date_repack state: retrieve-receipt.json has ${Boolean(retrieveReceipt.date_repack)} while retrievals.ndjson has ${fromRows}`,
+    );
+  }
+  return Boolean(retrieveReceipt?.date_repack ?? fromRows ?? false);
+}
+
 function convFallbackDate(conv: Conversation): string {
   const times = conv.sessions
     .map(s => ({ raw: s.date ?? '', iso: eventTimeOf(s) ?? '' }))
@@ -617,6 +655,9 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
 
   const retrievalsPath = pilot ? join(out, 'pilot', 'retrievals.ndjson') : join(out, 'retrievals.ndjson');
   const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
+  const lockPath = pilot ? join(out, 'pilot', '.retrieve.lock') : join(out, '.retrieve.lock');
+  const releaseLock = acquireRetrieveLock(lockPath);
+  try {
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
   const existingC = readJsonl<ContextRow>(contextsPath);
   assertContextDateRepackMatch([...existingC, ...existingR], dateRepack);
@@ -776,6 +817,9 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   };
   writeFileSync(join(out, pilot ? 'pilot-retrieve-receipt.json' : 'retrieve-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify(receipt, null, 2));
+  } finally {
+    releaseLock();
+  }
 }
 
 export async function runPool<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -1483,6 +1527,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
   const retrieveReceipt = existsSync(join(out, 'retrieve-receipt.json'))
     ? JSON.parse(readFileSync(join(out, 'retrieve-receipt.json'), 'utf8'))
     : null;
+  const analysisDateRepack = resolveAnalysisDateRepack(retrievals, retrieveReceipt);
 
   const arms: ArmName[] = ['gbrain-v060806', 'whole-conversation-paste'];
   const answerableR = retrievals.filter(r => r.recall_all_5 !== null);
@@ -1627,7 +1672,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
   const analysis = {
     schema: 'e6-locomo-analysis/v1',
     partial: !gate.passes,
-    ...(retrieveReceipt?.date_repack ? { date_repack: true } : {}),
+    ...(analysisDateRepack ? { date_repack: true } : {}),
     publication_gate: gate,
     gbrain_commit: retrieveReceipt?.gbrain_commit ?? TARGET_GBRAIN_COMMIT,
     gbrain_version: retrieveReceipt?.gbrain_version ?? TARGET_GBRAIN_VERSION,
