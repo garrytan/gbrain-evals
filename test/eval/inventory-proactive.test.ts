@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import { spawnSync } from 'node:child_process';
-import { BudgetRun, closeLedgers, installPaidRequestGuard, priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { BudgetRun, closeLedgers, installPaidRequestGuard, paidRequestGuardActive, priceRequest } from '../../eval/runner/budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, ProviderError, runAgent } from '../../eval/runner/cat40/loop.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
-import { validateReceipt, validateStoredReceipt } from '../../eval/runner/receipt.ts';
+import { validateReceipt, validateStoredReceipt, type SourceTreeIdentity } from '../../eval/runner/receipt.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import {
@@ -21,10 +21,10 @@ import {
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
   assertKeylessCiOutputSafe, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
-  claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
-  InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed, parseRegistryToSubmission, probeParticlePreflight,
-  rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runInventorySession, runKeylessBaseline,
-  runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
+  checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
+  INVENTORY_PROACTIVE_DEFAULT_SUBJECT, InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed,
+  parseRegistryToSubmission, probeParticlePreflight, readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger,
+  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -283,6 +283,95 @@ describe('inventory-proactive deterministic scorer and Stage-0 gates', () => {
     expect(evaluateStage0Gates({ ...goodArms, arm1_proactive_tail: summarizeArm('arm1_proactive_tail', [1, 2, 3].map(r => makeSession('arm1_proactive_tail', r, true, true, true))) }, 0).passed).toBe(false);
   });
 
+  test('summarizeArm excludes infra-stopped turns from accuracy, trace, and pass^3 denominators without dropping billed usage', () => {
+    const ev = (name: string, args: Record<string, unknown>) => ({ name, args, ms: 5, chars: 10, truncated: false, result: '' });
+    const makePassingTurn = (turnIdx: 0 | 1 | 2): ScoredTurnRecord => {
+      const t = corpus.turns[turnIdx]!;
+      const sub = t.index === 1
+        ? { ids: corpus.gold.turn1.active_ids, count: corpus.gold.turn1.active_count, sources: [t.registry_slug] }
+        : t.index === 2
+          ? { ids: corpus.gold.turn2.missing_cert_ids, replacements: corpus.gold.turn2.replacements, sources: [t.registry_slug] }
+          : { bulletins: corpus.gold.turn3.recent_bulletins, sources: [t.registry_slug] };
+      return {
+        turn_index: t.index, turn_id: t.id, registry_slug: t.registry_slug, stop: 'submitted',
+        answer: scoreTurnAnswer(t, corpus.gold, sub),
+        trace: scoreToolTrace(t, [ev('get_page', { slug: t.registry_slug })], true),
+        usage: { uncached_input: 100, cache_read: 900, cache_write: 100, output: 50, total_input: 1100 },
+        usd: 0.01,
+        steps: [{ step: 1, provider: 'anthropic', prefix_sha256: 'pinned', tools_sha256: 't', system_sha256: 's', usage: { uncached_input: 100, cache_read: 900, cache_write: 100, output: 50, total_input: 1100 }, usd: 0.01 }],
+      };
+    };
+    const makeInfraTurn = (turnIdx: 0 | 1 | 2, stop: 'error' | 'budget' | 'harness_error' | 'timed_out'): ScoredTurnRecord => {
+      const t = corpus.turns[turnIdx]!;
+      return {
+        turn_index: t.index, turn_id: t.id, registry_slug: t.registry_slug, stop, error: `synthetic ${stop}`,
+        answer: scoreTurnAnswer(t, corpus.gold, null),
+        trace: scoreToolTrace(t, [], false),
+        usage: { uncached_input: 75, cache_read: 0, cache_write: 225, output: 15, total_input: 300 },
+        usd: 0.004,
+        steps: [{ step: 1, provider: 'anthropic', prefix_sha256: 'pinned', tools_sha256: 't', system_sha256: 's', usage: { uncached_input: 75, cache_read: 0, cache_write: 225, output: 15, total_input: 300 }, usd: 0.004 }],
+      };
+    };
+    const makeFullPass = (repeat: number) => summarizeSession({
+      session_id: `arm1_proactive_tail-r${repeat}`, arm: 'arm1_proactive_tail', repeat,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [makePassingTurn(0), makePassingTurn(1), makePassingTurn(2)],
+    });
+
+    // Case A: 3 full passing repeats + 1 repeat aborted by an infra error on Turn 2 must keep exact_complete_rate=1 and pass^3=1.
+    const r4Turn2Infra = summarizeSession({
+      session_id: 'arm1_proactive_tail-r4', arm: 'arm1_proactive_tail', repeat: 4,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [makePassingTurn(0), makeInfraTurn(1, 'error')],
+    });
+    const armWithExtraInfra = summarizeArm('arm1_proactive_tail', [makeFullPass(1), makeFullPass(2), makeFullPass(3), r4Turn2Infra]);
+    expect(armWithExtraInfra.sessions).toBe(4);
+    expect(armWithExtraInfra.complete_sessions).toBe(3);
+    expect(armWithExtraInfra.turns_completed).toBe(10);
+    expect(armWithExtraInfra.exact_complete_turns).toBe(10);
+    expect(armWithExtraInfra.unsubmitted_turns).toBe(0);
+    expect(armWithExtraInfra.exact_complete_rate).toBe(1);
+    expect(armWithExtraInfra.turn1_standalone_exact_rate).toBe(1);
+    expect(armWithExtraInfra.session_all3_pass_rate).toBe(1);
+    expect(armWithExtraInfra.pass_hat_3_unbiased).toBe(1);
+    expect(armWithExtraInfra.pass_hat_3_exact).toBe(1);
+    expect(armWithExtraInfra.opened_registry_rate).toBe(1);
+    expect(armWithExtraInfra.hop1_registry_open_rate).toBe(1);
+    // Billed tokens and USD from the infra-stopped turn are still accounted for in arm usage.
+    expect(armWithExtraInfra.usage.total_input).toBe(10 * 1100 + 300);
+    expect(armWithExtraInfra.total_usd).toBeCloseTo(10 * 0.01 + 0.004, 8);
+
+    // Case B: 2 full passing repeats + 1 repeat with Turn 3 harness_error leaves only 2 scored Turn-3 trials -> exact_complete_rate=1 and pass^3=null.
+    const r3Turn3Infra = summarizeSession({
+      session_id: 'arm1_proactive_tail-r3', arm: 'arm1_proactive_tail', repeat: 3,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [makePassingTurn(0), makePassingTurn(1), makeInfraTurn(2, 'harness_error')],
+    });
+    const armUnderThree = summarizeArm('arm1_proactive_tail', [makeFullPass(1), makeFullPass(2), r3Turn3Infra]);
+    expect(armUnderThree.turns_completed).toBe(8);
+    expect(armUnderThree.exact_complete_turns).toBe(8);
+    expect(armUnderThree.exact_complete_rate).toBe(1);
+    expect(armUnderThree.session_all3_pass_rate).toBe(1);
+    expect(armUnderThree.pass_hat_3_unbiased).toBeNull();
+    expect(armUnderThree.pass_hat_3_exact).toBeNull();
+
+    // Case C: Turn 1 budget stop is excluded from turn1_standalone_exact_rate denominator, and 3 Turn-1-only sessions do not produce a bogus pass^3.
+    const r3Turn1Budget = summarizeSession({
+      session_id: 'arm1_proactive_tail-r3', arm: 'arm1_proactive_tail', repeat: 3,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [makeInfraTurn(0, 'budget')],
+    });
+    const armTurn1Budget = summarizeArm('arm1_proactive_tail', [makeFullPass(1), makeFullPass(2), r3Turn1Budget]);
+    expect(armTurn1Budget.turn1_standalone_exact_rate).toBe(1);
+    expect(armTurn1Budget.exact_complete_rate).toBe(1);
+    expect(armTurn1Budget.pass_hat_3_unbiased).toBeNull();
+
+    const threeTurn1Only = [1, 2, 3].map(r => summarizeSession({
+      session_id: `arm1_proactive_tail-t1-${r}`, arm: 'arm1_proactive_tail', repeat: r,
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, turns: [makePassingTurn(0), makeInfraTurn(1, 'timed_out')],
+    }));
+    const armMissingTasks = summarizeArm('arm1_proactive_tail', threeTurn1Only);
+    expect(armMissingTasks.exact_complete_rate).toBe(1);
+    expect(armMissingTasks.pass_hat_3_unbiased).toBeNull();
+    expect(armMissingTasks.pass_hat_3_exact).toBeNull();
+  });
+
   test('scorer passes the honest system and rejects every fake system via assertScorerRejectsFakeSystems', () => {
     const results = assertScorerRejectsFakeSystems<InventoryTurnSpec, Record<string, unknown> | null>({
       category: 'inventory-proactive-ci',
@@ -481,6 +570,15 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
         }) as unknown as typeof fetch,
       });
       try {
+        expect(paidRequestGuardActive()).toBe(true);
+        // Replacing globalThis.fetch while a guard is installed must be detected by paidRequestGuardActive() and refused before any fetch.
+        const bypassCheck = installDeadFetch('particle-fetch-bypass');
+        try {
+          expect(paidRequestGuardActive()).toBe(false);
+          await expect(probeParticlePreflight('particle:particle-1', particleEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+          expect(bypassCheck.count()).toBe(0);
+        } finally { bypassCheck.restore(); }
+        expect(paidRequestGuardActive()).toBe(true);
         const okParticle = await probeParticlePreflight('particle:particle-1', particleEnv);
         expect(okParticle.ok).toBe(true);
         expect(priceRequest(capturedParticleUrl, capturedParticleBody)?.model).toBe('particle-1');
@@ -540,6 +638,53 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     expect(pubJson).not.toMatch(/"(?:total_usd|usd|usd_per_exact_complete_turn|budget_usd|actual_usd|raw_sessions_file)"/);
     expect(pubJson).not.toMatch(/\$\s?\d/);
     expect(pubJson).toContain(recordedHead);
+
+    // Launch-captured sourceTreeIdentity passed into buildStage0Receipt is preserved verbatim instead of re-hashing at finalization.
+    const launchTree: SourceTreeIdentity = {
+      sha256: '2'.repeat(64),
+      scheme: 'git-index-blob-v1',
+      files: 42,
+      git_head: '1'.repeat(40),
+      dirty: false,
+    };
+    const launchBuilt = buildStage0Receipt({
+      model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+      corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+      product: overlayProduct, sourceTree: launchTree,
+      sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+    });
+    expect(launchBuilt.receipt.execution?.source_tree).toEqual(launchTree);
+    const launchPub = buildPublicStage0Receipt(launchBuilt.receipt, {
+      runnerCommit: launchTree.git_head!,
+      rawReceiptSha256: 'd'.repeat(64),
+    });
+    expect(launchPub.runner_attestation).toEqual({
+      runner_commit: launchTree.git_head,
+      source_tree_sha256: launchTree.sha256,
+      worktree_clean: true,
+      attested_at: launchBuilt.receipt.started_at,
+    });
+    expect(validateStoredReceipt(launchPub)).toEqual([]);
+
+    // Persisted launch source_tree in .run-claim.json survives crash-recovery receipt finalization and refuses claims missing source_tree.
+    const claimTreeDir = mkdtempSync(join(tmpdir(), 'invp-claim-tree-'));
+    const legacyClaimDir = mkdtempSync(join(tmpdir(), 'invp-legacy-claim-'));
+    try {
+      claimFreshOutputDir(claimTreeDir, { sourceTree: launchTree });
+      expect(readClaimedSourceTree(claimTreeDir)).toEqual(launchTree);
+      const recoveredBuilt = buildStage0Receipt({
+        model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+        corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+        product: overlayProduct, claimOutputDir: claimTreeDir,
+        sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      });
+      expect(recoveredBuilt.receipt.execution?.source_tree).toEqual(launchTree);
+      claimFreshOutputDir(legacyClaimDir);
+      expect(() => readClaimedSourceTree(legacyClaimDir)).toThrow(/does not record source_tree/);
+    } finally {
+      rmSync(claimTreeDir, { recursive: true, force: true });
+      rmSync(legacyClaimDir, { recursive: true, force: true });
+    }
 
     // Public receipt scrubs dollar figures AND provider error bodies/credentials in both errors[] and turns[].error,
     // and infra-stop aborts do not double-count errors or attempts.
@@ -1043,6 +1188,222 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       expect(r1Steps[0]!.tools_sha256).not.toBe(r2Steps[0]!.tools_sha256);
     });
   }, 60_000);
+
+  test('onAbort persists partialRun.steps usage into aborted turn records and public usage_tokens', async () => {
+    await withMockProviderEnv(['ANTHROPIC' + '_API_KEY'], async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'invp-abort-usage-'));
+      const rawOutputPath = join(dir, 'raw-sessions.jsonl');
+      try {
+        let reqIndex = 0;
+        const step2BudgetAbortFetch = (async () => {
+          reqIndex++;
+          if (reqIndex === 1) {
+            return new Response(JSON.stringify({
+              model: 'claude-opus-5-5',
+              stop_reason: 'tool_use',
+              content: [{ type: 'tool_use', id: 'tu-ab1', name: 'get_page', input: { slug: corpus.turns[0]!.registry_slug } }],
+              usage: { input_tokens: 180, cache_creation_input_tokens: 3000, cache_read_input_tokens: 450, output_tokens: 30 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          const err = new Error('Budget cap reached on step 2');
+          err.name = 'BudgetExceededError';
+          throw err;
+        }) as unknown as typeof fetch;
+
+        const abortedTurns: ScoredTurnRecord[] = [];
+        const abortedSummaries: SessionScoreSummary[] = [];
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          rawOutputPath, fetchImpl: step2BudgetAbortFetch,
+          onTurnAbort: (t, summary) => { abortedTurns.push(t); abortedSummaries.push(summary); },
+        })).rejects.toThrow(/Budget cap reached on step 2/);
+
+        expect(abortedTurns).toHaveLength(1);
+        expect(abortedTurns[0]!.stop).toBe('budget');
+        expect(abortedTurns[0]!.steps).toHaveLength(1);
+        expect(abortedTurns[0]!.usage).toEqual({
+          uncached_input: 180, cache_read: 450, cache_write: 3000, output: 30, total_input: 3630,
+        });
+
+        const rawLines = readFileSync(rawOutputPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as RawTurnOutputRecord);
+        expect(rawLines).toHaveLength(1);
+        expect(rawLines[0]!.stop).toBe('budget_exceeded');
+        expect(rawLines[0]!.usage).toEqual({
+          uncached_input: 180, cache_read: 450, cache_write: 3000, output: 30, total_input: 3630,
+        });
+        expect(rawLines[0]!.steps).toHaveLength(1);
+
+        const built = buildStage0Receipt({
+          model: 'anthropic:claude-opus-5-5', repeats: 1, seed: DEFAULT_CORPUS_SEED,
+          corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+          product: productIdentityFor(resolveGbrainUnderTest(null)),
+          sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: abortedSummaries, arm2_proactive_prefix_mutating: [] },
+          fatalError: new Error('Budget cap reached on step 2'),
+          fatalFromInfraStop: true,
+        });
+        expect(validateReceipt(built.receipt)).toEqual([]);
+        expect(built.receipt.errors).toHaveLength(1);
+        expect(built.receipt.delivered_tokens?.tokens).toBe(3660);
+        expect(built.arms.arm1_proactive_tail.turns_completed).toBe(0);
+        const pub = buildPublicStage0Receipt(built.receipt, {
+          runnerCommit: built.receipt.execution?.source_tree?.git_head ?? '1'.repeat(40),
+          rawReceiptSha256: 'e'.repeat(64),
+        });
+        expect(validateStoredReceipt(pub)).toEqual([]);
+        expect(pub.usage_tokens).toEqual({
+          input_tokens: 180,
+          output_tokens: 30,
+          cache_read_tokens: 450,
+          cache_write_tokens: 3000,
+        });
+
+        // When only onTurnComplete is provided (no onTurnAbort), a mid-turn abort with completed step usage still forwards the partial turn.
+        reqIndex = 0;
+        const fallbackTurns: ScoredTurnRecord[] = [];
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: step2BudgetAbortFetch,
+          onTurnComplete: (t) => { fallbackTurns.push(t); },
+        })).rejects.toThrow(/Budget cap reached on step 2/);
+        expect(fallbackTurns).toHaveLength(1);
+        expect(fallbackTurns[0]!.usage.cache_write).toBe(3000);
+
+        // Zero-usage Step-0 BudgetExceededError still invokes onTurnAbort (keeping sessions and checkpoints aligned) and a throwing hook never masks the original abort error.
+        const step0AbortFetch = (async () => {
+          const err = new Error('Budget cap reached on step 1');
+          err.name = 'BudgetExceededError';
+          throw err;
+        }) as unknown as typeof fetch;
+        const step0Aborts: ScoredTurnRecord[] = [];
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: step0AbortFetch,
+          onTurnAbort: (t) => { step0Aborts.push(t); },
+        })).rejects.toThrow(/Budget cap reached on step 1/);
+        expect(step0Aborts).toHaveLength(1);
+        expect(step0Aborts[0]!.stop).toBe('budget');
+        expect(step0Aborts[0]!.usage.total_input).toBe(0);
+
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: step0AbortFetch,
+          onTurnAbort: () => { throw new Error('secondary checkpoint disk failure'); },
+        })).rejects.toThrow(/Budget cap reached on step 1/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }, 30_000);
+
+  test('checkListPagesSuppressionSafe catches suppression fail-closed, passes when pointers are preserved, and gates runStage0Smoke before paid calls', async () => {
+    const gut = resolveGbrainUnderTest(null);
+
+    // 1. Fail-closed path: Turn 1 runs real list_pages({ limit: 100, sort: "slug" }); simulated Turn-2 suppression must throw InventoryHarnessError('list_pages_slug_suppression').
+    const suppressedReport = await checkListPagesSuppressionSafe(corpus, gut.root, handle!, {
+      failClosed: false,
+      assembleOverride: async () => ({ emitted: [] }),
+    });
+    expect(suppressedReport.safe).toBe(false);
+    expect(suppressedReport.network_attempts).toBe(0);
+    expect(suppressedReport.arms.arm1_proactive_tail.list_pages_contained_slug).toBe(true);
+    expect(suppressedReport.arms.arm1_proactive_tail.preserved).toBe(false);
+    expect(suppressedReport.arms.arm2_proactive_prefix_mutating.list_pages_contained_slug).toBe(true);
+    expect(suppressedReport.arms.arm2_proactive_prefix_mutating.preserved).toBe(false);
+    let suppressedErr: unknown = null;
+    try {
+      await checkListPagesSuppressionSafe(corpus, gut.root, handle!, {
+        assembleOverride: async () => ({ emitted: [] }),
+      });
+    } catch (err) { suppressedErr = err; }
+    expect(suppressedErr).toBeInstanceOf(InventoryHarnessError);
+    expect((suppressedErr as InventoryHarnessError).code).toBe('list_pages_slug_suppression');
+
+    // 2. Pass path: Turn 1 runs real list_pages({ limit: 100, sort: "slug" }); when Turn-2 pointer is preserved on both proactive arms, probe resolves safe=true.
+    const preservedReport = await checkListPagesSuppressionSafe(corpus, gut.root, handle!, {
+      assembleOverride: async () => ({ emitted: [corpus.turns[1].registry_slug] }),
+    });
+    expect(preservedReport.safe).toBe(true);
+    expect(preservedReport.network_attempts).toBe(0);
+    expect(preservedReport.arms.arm1_proactive_tail.list_pages_contained_slug).toBe(true);
+    expect(preservedReport.arms.arm1_proactive_tail.preserved).toBe(true);
+    expect(preservedReport.arms.arm2_proactive_prefix_mutating.list_pages_contained_slug).toBe(true);
+    expect(preservedReport.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
+
+    // 2b. Ordinary error thrown during Turn-2 assembly causes runAgent stop='error' and must fail closed instead of authorizing paid runs.
+    let turn2Err: unknown = null;
+    try {
+      await checkListPagesSuppressionSafe(corpus, gut.root, handle!, {
+        assembleOverride: async () => { throw new Error('synthetic Turn-2 assembly failure'); },
+      });
+    } catch (err) { turn2Err = err; }
+    expect(turn2Err).toBeInstanceOf(InventoryHarnessError);
+    expect((turn2Err as InventoryHarnessError).code).toBe('retrieval_not_harness');
+
+    // 3. Real pinned gbrain empirical probe (CI-safe before and after GST-5938 lands in gbrain):
+    const empirical = await checkListPagesSuppressionSafe(corpus, gut.root, handle!, { failClosed: false });
+    expect(empirical.network_attempts).toBe(0);
+    expect(empirical.arms.arm1_proactive_tail.list_pages_contained_slug).toBe(true);
+    expect(empirical.arms.arm2_proactive_prefix_mutating.list_pages_contained_slug).toBe(true);
+    if (!empirical.safe) {
+      let realErr: unknown = null;
+      try {
+        await checkListPagesSuppressionSafe(corpus, gut.root, handle!);
+      } catch (err) { realErr = err; }
+      expect(realErr).toBeInstanceOf(InventoryHarnessError);
+      expect((realErr as InventoryHarnessError).code).toBe('list_pages_slug_suppression');
+    } else {
+      const passed = await checkListPagesSuppressionSafe(corpus, gut.root, handle!);
+      expect(passed.safe).toBe(true);
+      expect(passed.arms.arm1_proactive_tail.preserved).toBe(true);
+      expect(passed.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
+    }
+
+    // 4. Paid runner pre-paid wiring + launch-time sourceTreeIdentity() capture before preflight (zero network calls):
+    const outDir = mkdtempSync(join(tmpdir(), 'invp-stage0-gate-'));
+    const ledgerDir = mkdtempSync(join(tmpdir(), 'invp-stage0-gate-ledger-'));
+    const ledgerPath = join(ledgerDir, 'stage0.sqlite');
+    const savedAnthKey = process.env['ANTHROPIC' + '_API_KEY'];
+    delete process.env['ANTHROPIC' + '_API_KEY'];
+    const deadFetch = installDeadFetch('stage0-prepaid-gate');
+    let captureCalls = 0;
+    const launchTree: SourceTreeIdentity = {
+      sha256: '3'.repeat(64),
+      scheme: 'git-index-blob-v1',
+      files: 99,
+      git_head: '4'.repeat(40),
+      dirty: false,
+    };
+    try {
+      const run = BudgetRun.open({ runner: 'stage0-gate-test', budgetUsd: 1, ledgerPath, programCapUsd: 10 });
+      let stage0Err: unknown = null;
+      try {
+        await runStage0Smoke({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', run.runId],
+          outputDir: outDir,
+          repeats: 1,
+          captureSourceTree: () => { captureCalls++; return launchTree; },
+        });
+      } catch (err) { stage0Err = err; }
+      expect(captureCalls).toBe(1);
+      expect(deadFetch.count()).toBe(0);
+      expect(readClaimedSourceTree(outDir)).toEqual(launchTree);
+      if (!empirical.safe) {
+        expect(stage0Err).toBeInstanceOf(InventoryHarnessError);
+        expect((stage0Err as InventoryHarnessError).code).toBe('list_pages_slug_suppression');
+      } else {
+        expect(stage0Err).toBeInstanceOf(Error);
+        const written = JSON.parse(readFileSync(join(outDir, 'receipt.json'), 'utf8')) as { execution?: { source_tree?: SourceTreeIdentity } };
+        expect(written.execution?.source_tree).toEqual(launchTree);
+      }
+      run.close({ finish: false });
+    } finally {
+      deadFetch.restore();
+      if (savedAnthKey === undefined) delete process.env['ANTHROPIC' + '_API_KEY']; else process.env['ANTHROPIC' + '_API_KEY'] = savedAnthKey;
+      closeLedgers();
+      rmSync(outDir, { recursive: true, force: true });
+      rmSync(ledgerDir, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   test('planted-bug selftest aborts cleanly on all 4 injected defects', async () => {
     const report = await runPlantedBugSelftest(corpus, resolveGbrainUnderTest(null).root, handle!);
