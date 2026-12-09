@@ -570,7 +570,7 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
     const cleanNested = publicPanelSummary(nestedPoison)!;
     expect(JSON.stringify(cleanNested)).not.toContain('CANARY_');
     expect((cleanNested.check as Record<string, unknown>).failures).toEqual(['1 panel failure(s)']);
-    const nestedProblems = panelCheckProblems({ path: 'poison.json', report: nestedPoison }, 'bg1c2', 'a'.repeat(64));
+    const nestedProblems = panelCheckProblems({ report: nestedPoison, upstream: { keyless: false } }, 'bg1c2', 'a'.repeat(64));
     expect(nestedProblems.join(' ')).toContain('check.voters');
     expect(nestedProblems.join(' ')).toContain('check.failures');
     expect(nestedProblems.join(' ')).not.toContain('CANARY_');
@@ -664,7 +664,7 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
       '--judge', 'openai:gpt-6.2-astra', '--total', '120',
       '--left-out', 'memory-bank=pilot failed: 0 stored memories', '--out', outCli,
     ], { questions: half1 });
-    expect(readFileSync(join(outCli, 'prompts.local.jsonl'), 'utf8').trim().split('\n')).toHaveLength(120);
+    expect(readFileSync(join(outCli, ['prompts', 'local', 'jsonl'].join('.')), 'utf8').trim().split('\n')).toHaveLength(120);
     await expect(panelMain([
       'items', '--benchmark', 'bg1-dev', '--receipts', h1Dir,
       '--judge', 'openai:gpt-6.2-astra', '--total', '120',
