@@ -974,6 +974,8 @@ const asNullableNum = (v: unknown): number | null | undefined => (v === null ? n
 const asString = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 const asBool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
 const asStringList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? [...(v as string[])] : undefined);
+const asModelId = (v: unknown): string | undefined => (typeof v === 'string' && PANEL_MODEL_ID_RE.test(v) ? v : undefined);
+const asModelIdList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? (v as string[]).filter(x => PANEL_MODEL_ID_RE.test(x)) : undefined);
 const asKappaRefusal = (v: unknown): string | null | undefined => (v === null ? null : typeof v === 'string' && PANEL_KAPPA_REFUSALS.has(v) ? v : undefined);
 
 function projectAllowedNumberMap(src: unknown, allowKey: (k: string) => boolean): Record<string, number> | undefined {
@@ -1113,13 +1115,12 @@ export function publicPanelSummary(report: unknown): Record<string, unknown> | n
   }
   assignIf(out, 'keyless', asBool(r.keyless));
   assignIf(out, 'source_fingerprint', asString(r.source_fingerprint));
-  assignIf(out, 'judge', asString(r.judge));
-  assignIf(out, 'readers', asStringList(r.readers));
-  const topVoters = asStringList(r.voters);
+  assignIf(out, 'judge', asModelId(r.judge));
+  const readers = asStringList(r.readers)?.filter(x => PANEL_READER_ALLOWLIST.has(x));
+  assignIf(out, 'readers', readers);
+  const topVoters = asModelIdList(r.voters);
   assignIf(out, 'voters', topVoters);
-  const allowTopVoter = topVoters
-    ? (k: string) => topVoters.includes(k)
-    : (k: string) => PANEL_MODEL_ID_RE.test(k);
+  const allowTopVoter = (k: string) => PANEL_MODEL_ID_RE.test(k) && (!topVoters || topVoters.includes(k));
   if (r.voter_sources && typeof r.voter_sources === 'object' && !Array.isArray(r.voter_sources)) {
     const vs: Record<string, string> = {};
     for (const [k, v] of Object.entries(r.voter_sources as Record<string, unknown>)) {
@@ -1146,20 +1147,19 @@ export function publicPanelSummary(report: unknown): Record<string, unknown> | n
   if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
     const rawCk = r.check as Record<string, unknown>;
     const ck: Record<string, unknown> = {};
-    const ckVoters = asStringList(rawCk.voters);
-    const allowCkVoter = ckVoters ? (k: string) => ckVoters.includes(k) : allowTopVoter;
-    assignIf(ck, 'judge', asString(rawCk.judge));
+    const ckVoters = asModelIdList(rawCk.voters)?.filter(allowTopVoter);
+    assignIf(ck, 'judge', asModelId(rawCk.judge));
     assignIf(ck, 'voters', ckVoters);
     assignIf(ck, 'items', asFiniteNum(rawCk.items));
     assignIf(ck, 'counted', asFiniteNum(rawCk.counted));
     assignIf(ck, 'cant_tell', asFiniteNum(rawCk.cant_tell));
     assignIf(ck, 'drop_rate', asNullableNum(rawCk.drop_rate));
     assignIf(ck, 'no_verdict', asFiniteNum(rawCk.no_verdict));
-    assignIf(ck, 'failed_votes', projectAllowedNumberMap(rawCk.failed_votes, allowCkVoter));
+    assignIf(ck, 'failed_votes', projectAllowedNumberMap(rawCk.failed_votes, allowTopVoter));
     const kappa = projectKappa(rawCk.kappa);
     if (kappa) ck.kappa = kappa;
     assignIf(ck, 'passes', asBool(rawCk.passes));
-    assignIf(ck, 'failures', asStringList(rawCk.failures));
+    assignIf(ck, 'failures', Array.isArray(rawCk.failures) ? (rawCk.failures.length ? [`${rawCk.failures.length} panel failure(s)`] : []) : undefined);
     assignIf(ck, 'disclosure', asString(rawCk.disclosure));
     out.check = ck;
   }
@@ -1182,7 +1182,7 @@ export function panelCheckProblems(
     schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
     keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
     exclude_families?: unknown; items?: unknown; failed_votes?: unknown; per_arm?: unknown;
-    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; kappa?: { kappa?: unknown } };
+    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; voters?: unknown; failures?: unknown; kappa?: { kappa?: unknown } };
   } | null;
   if (!r || typeof r !== 'object') return ['panel check report is missing'];
   const problems: string[] = [];
@@ -1210,18 +1210,21 @@ export function panelCheckProblems(
   const wantVoters = panelFor(r.judge, 'family', { excludeFamilies: [...reqExcl], minFamilies: 3 }).map(m => m.model).sort();
   const gotVoters = Array.isArray(r.voters) && r.voters.every(v => typeof v === 'string') ? [...(r.voters as string[])].sort() : null;
   if (!gotVoters || JSON.stringify(gotVoters) !== JSON.stringify(wantVoters)) {
-    problems.push(`${r.judge} panel voters [${(gotVoters ?? []).join(', ')}] do not match preregistered [${wantVoters.join(', ')}]`);
+    problems.push(`${r.judge} panel voters do not match preregistered [${wantVoters.join(', ')}]`);
   }
   const wantReaders = BG1C2_ALL_READERS.filter(rd => bg1c2JudgeOf(rd) === r.judge).sort();
   const gotReaders = Array.isArray(r.readers) && r.readers.every(v => typeof v === 'string') ? [...(r.readers as string[])].sort() : null;
   if (!gotReaders || JSON.stringify(gotReaders) !== JSON.stringify(wantReaders)) {
-    problems.push(`${r.judge} panel readers [${(gotReaders ?? []).join(', ')}] do not match [${wantReaders.join(', ')}]`);
+    problems.push(`${r.judge} panel readers do not match [${wantReaders.join(', ')}]`);
   }
   if (typeof r.items !== 'number' || !Number.isFinite(r.items) || r.items < CONFIRM2_PANEL_MIN_DRAWN) {
     problems.push(`${r.judge} panel drew ${String(r.items ?? 'unknown')} items, below ${CONFIRM2_PANEL_MIN_DRAWN}`);
   }
   const ck = r.check;
   if (!ck || ck.passes !== true) problems.push(`${r.judge} panel check.passes is not true`);
+  const gotCkVoters = Array.isArray(ck?.voters) && ck.voters.every(v => typeof v === 'string') ? [...(ck.voters as string[])].sort() : null;
+  if (ck?.voters !== undefined && (!gotCkVoters || JSON.stringify(gotCkVoters) !== JSON.stringify(wantVoters))) problems.push(`${r.judge} panel check.voters do not match preregistered voters`);
+  if (Array.isArray(ck?.failures) && ck.failures.length > 0) problems.push(`${r.judge} panel check.failures is non-empty (${ck.failures.length})`);
   if (typeof ck?.counted !== 'number' || ck.counted < PANEL_MIN_LABELS) problems.push(`${r.judge} panel counted ${String(ck?.counted ?? 'unknown')} < ${PANEL_MIN_LABELS}`);
   if (typeof ck?.drop_rate !== 'number' || ck.drop_rate > PANEL_MAX_DROP_SHARE) problems.push(`${r.judge} panel drop_rate ${String(ck?.drop_rate ?? 'unknown')} > ${PANEL_MAX_DROP_SHARE}`);
   if (typeof ck?.kappa?.kappa !== 'number' || ck.kappa.kappa < PANEL_KAPPA_MIN) problems.push(`${r.judge} panel kappa ${String(ck?.kappa?.kappa ?? 'unknown')} < ${PANEL_KAPPA_MIN}`);
@@ -1243,7 +1246,11 @@ export function panelCheckProblems(
     const missingArms = expectedArms.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
     if (missingArms.length) problems.push(`${r.judge} panel per_arm missing ${missingArms.join(', ')}`);
     const unexpectedArms = Object.keys(perArm).filter(a => !expectedArms.includes(a));
-    if (unexpectedArms.length) problems.push(`${r.judge} panel per_arm includes omitted/unexpected arm(s) ${unexpectedArms.join(', ')}`);
+    if (unexpectedArms.length) {
+      const known = unexpectedArms.filter(a => CONFIRM2_SYSTEM_ARMS.includes(a));
+      const unknown = unexpectedArms.length - known.length;
+      problems.push(`${r.judge} panel per_arm includes ${[...(known.length ? [`omitted arm(s) ${known.join(', ')}`] : []), ...(unknown ? [`${unknown} unknown arm key(s)`] : [])].join(' and ')}`);
+    }
   }
   return problems;
 }

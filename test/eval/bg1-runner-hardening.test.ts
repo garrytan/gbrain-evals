@@ -339,6 +339,36 @@ describe('GST-5849 #1: panel-check refuses unpinned bg1c2 custody when GBRAIN_EV
         'items', '--benchmark', 'bg1c2', '--receipts', wrongEndReceipts,
         '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-wrong-end'),
       ])).rejects.toThrow('differs from receipt world end');
+
+      // Receipts lacking any parseable world end fail closed (no silent skip)
+      const missingEndReceipts = join(dir, 'receipts-missing-end');
+      const missingEndDs = { name: 'BG1-C2 no date', revision: filledSha.slice(0, 7), files: [{ path: CONFIRM2_MANIFEST_REL, sha256: filledSha }, ...files] };
+      for (const c of m.cells) writeUnit(missingEndReceipts, c, qs, missingEndDs, { half: 1 });
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1c2', '--receipts', missingEndReceipts,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-missing-end'),
+      ])).rejects.toThrow('differs from receipt world end missing');
+
+      // Tampered adjacent run-config.json whose digest does not match receipt.config_sha256 fails closed
+      const tamperedReceipts = join(dir, 'receipts-tampered-cfg');
+      const goodDs = { name: 'BG1-C2 changing-facts set (minted in custody, world end 2026-11-29)', revision: filledSha.slice(0, 7), files: [{ path: CONFIRM2_MANIFEST_REL, sha256: filledSha }, ...files] };
+      for (const c of m.cells) writeUnit(tamperedReceipts, c, qs, goodDs, { half: 1 });
+      const firstCellCfg = join(tamperedReceipts, 'cells', m.cells[0]!.arms[0]!.cell_id, 'run-config.json');
+      writeFileSync(firstCellCfg, readFileSync(firstCellCfg, 'utf8') + ' ');
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1c2', '--receipts', tamperedReceipts,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-tampered-cfg'),
+      ])).rejects.toThrow('run-config.json sha256 does not match receipt.config_sha256');
+
+      // bg1-dev pilot calibration also checks receipt world_end against GBRAIN_EVALS_BG1_WORLD_END
+      const devReceipts = join(dir, 'receipts-dev-wrong-end');
+      const qsDev1 = makeQuestions(['bg1-dev-01'], 64);
+      const devWrongEndDs = { name: 'BG1 changing-facts dev worlds (world end 2026-11-22)', revision: 'repo', files: [] };
+      for (const c of m.smoke_cells) writeUnit(devReceipts, c, qsDev1, devWrongEndDs);
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1-dev', '--receipts', devReceipts,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-dev-wrong-end'),
+      ])).rejects.toThrow('differs from receipt world end 2026-11-22');
     } finally {
       for (const [k, v] of Object.entries(prev)) {
         if (v === undefined) delete process.env[k]; else process.env[k] = v;
@@ -526,6 +556,24 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
     expect((clean.opus_self_vote_excluded as Record<string, unknown>).counts).toEqual([
       { label: 'correct', a: 21, b: 20 },
     ]);
+
+    // Nested check.voters, check.failed_votes, and check.failures cannot self-allowlist or leak private strings
+    const nestedPoison = {
+      ...dirtyReport,
+      check: {
+        ...(dirtyReport.check as Record<string, unknown>),
+        voters: ['anthropic:claude-opus-5-5', 'xai:grok-4.7', 'private:CANARY_NESTED_VOTER'],
+        failed_votes: { 'anthropic:claude-opus-5-5': 0, 'private:CANARY_NESTED_VOTER': 1 },
+        failures: ['CANARY_RAW_FAILURE_DETAIL'],
+      },
+    };
+    const cleanNested = publicPanelSummary(nestedPoison)!;
+    expect(JSON.stringify(cleanNested)).not.toContain('CANARY_');
+    expect((cleanNested.check as Record<string, unknown>).failures).toEqual(['1 panel failure(s)']);
+    const nestedProblems = panelCheckProblems({ path: 'poison.json', report: nestedPoison }, 'bg1c2', 'a'.repeat(64));
+    expect(nestedProblems.join(' ')).toContain('check.voters');
+    expect(nestedProblems.join(' ')).toContain('check.failures');
+    expect(nestedProblems.join(' ')).not.toContain('CANARY_');
   });
 });
 
@@ -584,7 +632,15 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
 
     expect(panelCheckProblems(twoArmH1[0]!, 'bg1c2', h1Fp).join(' ')).toContain('missing ext-memory-bank');
     expect(bg1c2PanelProblems(twoArmH1, 'bg1c2', h1Fp, activeArms)).toEqual([]);
-    expect(bg1c2PanelProblems(threeArmAll, 'bg1c2', allFp, activeArms).join(' ')).toContain('omitted/unexpected arm(s) ext-memory-bank');
+    expect(bg1c2PanelProblems(threeArmAll, 'bg1c2', allFp, activeArms).join(' ')).toContain('omitted arm(s) ext-memory-bank');
+
+    // Unknown private per_arm key is reported by count only and never leaks into analyzeConfirm descriptive text
+    const poisonedPerArm = twoArmAll.map((c, idx) => idx === 0
+      ? { ...c, report: { ...(c.report as Record<string, unknown>), per_arm: { ...((c.report as Record<string, any>).per_arm), CANARY_PRIVATE_ARM: { n: 5, agree: 5 } } } }
+      : c);
+    const poisonedProblems = bg1c2PanelProblems(poisonedPerArm, 'bg1c2', allFp, activeArms).join(' ');
+    expect(poisonedProblems).toContain('1 unknown arm key(s)');
+    expect(poisonedProblems).not.toContain('CANARY_PRIVATE_ARM');
 
     // End-to-end Half-1 look and 40-world final analysis pass cleanly with --left-out memory-bank
     const leftOut = { 'memory-bank': 'pilot failed: 0 stored memories' };
@@ -597,6 +653,9 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
     expect(final.outcome.row).not.toBe(1);
     expect(final.left_out).toEqual([{ row: 'memory-bank', reason: leftOut['memory-bank'] }]);
     expect(final.comparisons.every(c => c.descriptive === null)).toBe(true);
+    const poisonedFinal = analyzeConfirm(inputAll, { release: BG1C2_GBRAIN_BUILD.release, leftOut, judgeChecks: poisonedPerArm });
+    expect(JSON.stringify(poisonedFinal)).not.toContain('CANARY_PRIVATE_ARM');
+    expect(poisonedFinal.comparisons[0]!.descriptive).toContain('1 unknown arm key(s)');
 
     // panelMain items CLI supports --left-out matching verdict.ts and refuses invalid --left-out
     const outCli = join(dir, 'panel-leftout-out');
@@ -643,6 +702,30 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
     });
     expect(p2PassWithFlag.pass).toBe(true);
     expect(p2PassWithFlag.rows.map(r => r.row)).toEqual(['gbrain', 'extract-first']);
+
+    // Combined 3-arm pilot receipt dir (where memory-bank answered smoke before failing a pilot gate) cleanly draws
+    // a 2-arm panel under --left-out while preserving the combined directory's source_fingerprint for confirmPilot
+    const combinedPilotDir = join(dir, 'pilot-combined-3arm');
+    for (const c of m.smoke_cells) writeUnit(combinedPilotDir, c, qsDev1, devDataset);
+    const combinedDrawn = drawBg1Items({
+      receiptDirs: [combinedPilotDir],
+      judge: 'openai:gpt-6.2-astra',
+      questions: qsDev1,
+      total: 120,
+      requiredArms: activeArms,
+    });
+    expect(Object.keys(combinedDrawn.by_arm).sort()).toEqual(['ext-extract-first', 'gbrain-defaults']);
+    const combinedFp = fingerprintReceiptDirs([combinedPilotDir]);
+    const combinedPanels = CONFIRM2_GATING_JUDGES.map(j => makePanelCheck(j, 'bg1-dev', combinedFp, activeArms));
+    const combinedPilotRes = confirmPilot([combinedPilotDir], {
+      set: 'BG1-C2',
+      leftOut,
+      brainCounts: { tagged_facts: 100, slotted_facts: 80, changing_slots: 20 },
+      memoryCounts: { 'extract-first': 80 },
+      mintRate: validMint,
+      judgeChecks: combinedPanels,
+    });
+    expect(combinedPilotRes.pass).toBe(true);
   });
 });
 

@@ -1103,7 +1103,7 @@ describe('BG1-C2 Ex 14 defensive hardening (p2/outside-voice#1..#7)', () => {
     const filledManifest = { dataset: BG1C2_DATASET, status: 'filled', layout: 'test', note: 'test', files: manifestFiles, filled_at: '2026-12-06T00:00:00Z', kept: keptSubset, n_final: 40 };
     const mBytes = JSON.stringify(filledManifest, null, 2) + '\n';
     writeFileSync(manifestPath, mBytes);
-    const subDataset = { revision: sha(mBytes).slice(0, 7), files: [{ path: CONFIRM2_MANIFEST_REL, sha256: sha(mBytes) }, ...manifestFiles] };
+    const subDataset = { name: `${BG1C2_DATASET} (minted in custody, world end 2026-11-29)`, revision: sha(mBytes).slice(0, 7), files: [{ path: CONFIRM2_MANIFEST_REL, sha256: sha(mBytes) }, ...manifestFiles] };
     const receiptsDir = join(dir, 'receipts');
     const scoreMix = (_sys: string, _reader: string, q: MemoryQuestion) => (Number(q.id.slice(-2)) % 3 === 0 ? 0 : 1);
     for (const c of m.cells) writeSyntheticUnit(receiptsDir, c, qsSubset, subDataset, scoreMix, { half: 1 });

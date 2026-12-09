@@ -76,30 +76,41 @@ export function verifyBg1c2ReceiptCorpusPin(
   receiptDirs: readonly string[],
   readers: readonly string[],
   source: Corpus['source'],
-  manifest: Bg1Manifest,
-  manifestSha: string,
+  manifest: Bg1Manifest | null,
+  manifestSha: string | null,
+  requiredArms?: readonly string[],
 ): void {
   const readerSet = new Set(readers);
+  const armSet = requiredArms ? new Set(requiredArms) : null;
   const loadedPins = new Map(source.files.map(f => [f.path, f.sha256] as const));
   const loadedWorldEnd = WORLD_END_RE.exec(source.name)?.[1] ?? null;
-  const acceptedManifestShas = new Set([manifestSha, ...(manifest.earlier_fills ?? [])]);
+  const acceptedManifestShas = manifest && manifestSha ? new Set([manifestSha, ...(manifest.earlier_fills ?? [])]) : null;
   let checked = 0;
   for (const { dir, receipt } of collectCellDirs(receiptDirs)) {
+    if (armSet && !armSet.has(receiptSystemKind(receipt))) continue;
     const ansPath = join(dir, 'answers.ndjson');
     if (!existsSync(ansPath)) continue;
     const answers = readRecords(ansPath, 'answer') as AnswerRecord[];
     if (!answers.some(a => a.replicate === 0 && a.outcome === 'scored' && readerSet.has(a.reader))) continue;
     checked++;
     const cfgPath = join(dir, 'run-config.json');
-    const dataset = (existsSync(cfgPath)
-      ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as { dataset?: Record<string, unknown> }).dataset
-      : receipt.dataset) as { name?: unknown; revision?: unknown; files?: Array<{ path?: unknown; sha256?: unknown }> } | undefined;
+    const useCfg = receipt.schema !== REREAD_RECEIPT_SCHEMA && !('keyless' in receipt) && existsSync(cfgPath);
+    const cfgRaw = useCfg ? readFileSync(cfgPath) : null;
+    if (cfgRaw && (typeof receipt.config_sha256 !== 'string' || createHash('sha256').update(cfgRaw).digest('hex') !== receipt.config_sha256)) {
+      throw new Error(`panel check refuses ${dir}: run-config.json sha256 does not match receipt.config_sha256`);
+    }
+    const dataset = (cfgRaw ? (JSON.parse(cfgRaw.toString('utf8')) as { dataset?: Record<string, unknown> }).dataset : receipt.dataset) as { name?: unknown; revision?: unknown; files?: Array<{ path?: unknown; sha256?: unknown }> } | undefined;
     if (!dataset || typeof dataset !== 'object') {
       throw new Error(`bg1c2 panel check refuses ${dir}: receipt records no dataset identity to match against the loaded manifest`);
     }
-    if (dataset.revision === 'unfilled') {
+    if (acceptedManifestShas && dataset.revision === 'unfilled') {
       throw new Error(`bg1c2 panel check refuses ${dir}: receipt dataset revision is unfilled`);
     }
+    if (loadedWorldEnd !== null) {
+      const receiptWorldEnd = typeof dataset.name === 'string' ? WORLD_END_RE.exec(dataset.name)?.[1] ?? null : null;
+      if (receiptWorldEnd !== loadedWorldEnd) throw new Error(`panel check refuses ${dir}: loaded world end ${loadedWorldEnd} differs from receipt world end ${receiptWorldEnd ?? 'missing'}`);
+    }
+    if (!acceptedManifestShas || !manifestSha) continue;
     const files = Array.isArray(dataset.files) ? dataset.files : [];
     const head = files[0];
     if (head?.path !== BG1C2_SET.manifest || typeof head.sha256 !== 'string' || !acceptedManifestShas.has(head.sha256)) {
@@ -112,12 +123,7 @@ export function verifyBg1c2ReceiptCorpusPin(
         throw new Error(`bg1c2 panel check refuses ${dir}: loaded ${f.path} (${loadedSha.slice(0, 12)}) differs from receipt pin (${f.sha256.slice(0, 12)})`);
       }
     }
-    if (typeof dataset.name === 'string' && loadedWorldEnd !== null) {
-      const receiptWorldEnd = WORLD_END_RE.exec(dataset.name)?.[1] ?? null;
-      if (receiptWorldEnd !== null && receiptWorldEnd !== loadedWorldEnd) {
-        throw new Error(`bg1c2 panel check refuses ${dir}: loaded world end ${loadedWorldEnd} differs from receipt world end ${receiptWorldEnd}`);
-      }
-    }
+
   }
   if (checked === 0) {
     throw new Error('bg1c2 panel check found no contributing receipt to verify against the loaded manifest');
@@ -248,11 +254,13 @@ function collectCellDirs(receiptDirs: readonly string[]): Array<{ dir: string; r
 }
 
 /** Distinct world/conversation ids present in the given receipt directories (used as `only` for loadCorpus so sealed sets never iterate unkept slots). */
-export function receiptConversations(receiptDirs: readonly string[], readers?: readonly string[]): Set<string> {
+export function receiptConversations(receiptDirs: readonly string[], readers?: readonly string[], requiredArms?: readonly string[]): Set<string> {
   const readerSet = readers?.length ? new Set(readers) : null;
+  const armSet = requiredArms ? new Set(requiredArms) : null;
   const scoped = new Set<string>();
   const all = new Set<string>();
-  for (const { dir } of collectCellDirs(receiptDirs)) {
+  for (const { dir, receipt } of collectCellDirs(receiptDirs)) {
+    if (armSet && !armSet.has(receiptSystemKind(receipt))) continue;
     const p = join(dir, 'answers.ndjson');
     if (!existsSync(p)) continue;
     for (const a of readRecords(p, 'answer') as AnswerRecord[]) {
@@ -287,11 +295,14 @@ export function verifyPaidSourceReceipts(
   judge: string,
   readers: readonly string[],
   benchmark: string,
+  requiredArms?: readonly string[],
 ): void {
   const readerSet = new Set(readers);
+  const armSet = requiredArms ? new Set(requiredArms) : null;
   const expectedInst = instrumentFor(benchmark === 'bg1-dev' ? 'bg1-dev' : 'bg1');
   let checked = 0;
   for (const { dir, receipt } of collectCellDirs(receiptDirs)) {
+    if (armSet && !armSet.has(receiptSystemKind(receipt))) continue;
     const answers = readRecords(join(dir, 'answers.ndjson'), 'answer')
       .filter((a: AnswerRecord) => a.replicate === 0 && readerSet.has(a.reader) && a.outcome === 'scored');
     if (answers.length === 0) continue;
@@ -373,6 +384,7 @@ export function drawBg1Items(opts: {
   const pool: Bg1Candidate[] = [];
   for (const { dir, receipt } of cells) {
     const arm = receiptSystemKind(receipt);
+    if (!requiredArmSet.has(arm)) continue;
     const answers = readRecords(join(dir, 'answers.ndjson'), 'answer').filter((a: AnswerRecord) => a.replicate === 0 && readers.has(a.reader) && a.outcome === 'scored');
     const judgments = readRecords(join(dir, 'judgments.ndjson'), 'judgment').filter((j: JudgmentRecord) => j.judge_replicate === 0 && j.view === 'gating' && j.judge === judge && typeof j.score === 'number');
     const byAnswer = new Map(judgments.map(j => [j.answer_id, j]));
@@ -659,7 +671,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   }
   const requiredArms = requiredArmsForLeftOut(leftOut);
   const preregistration = flag(argv, '--preregistration') ?? DEFAULT_PREREGISTRATION;
-  const onlyConvs = deps.questions ? null : receiptConversations(receiptDirs, readers);
+  const onlyConvs = deps.questions ? null : receiptConversations(receiptDirs, readers, requiredArms);
   if (onlyConvs && benchmark === 'bg1c2' && onlyConvs.size === 0) {
     throw new Error('no eligible answers found in --receipts for bg1c2; cannot determine kept-world subset for loadCorpus');
   }
@@ -680,9 +692,9 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
       }
     }
     const corpus = loadCorpus(benchmark, undefined, onlyConvs && onlyConvs.size > 0 ? onlyConvs : undefined, { keyless: keylessLoad });
-    if (loadedManifest) {
-      verifyBg1c2ReceiptCorpusPin(receiptDirs, readers, corpus.source, loadedManifest.manifest, loadedManifest.sha256);
-    } else if (benchmark !== 'bg1-dev' && corpus.source.revision === 'unfilled') {
+    if (loadedManifest || benchmark === 'bg1-dev') {
+      verifyBg1c2ReceiptCorpusPin(receiptDirs, readers, corpus.source, loadedManifest?.manifest ?? null, loadedManifest?.sha256 ?? null, requiredArms);
+    } else if (corpus.source.revision === 'unfilled') {
       throw new Error(`${benchmark} panel check refuses unpinned custody load (manifest is unfilled)`);
     }
     questions = corpus.questions;
@@ -734,7 +746,7 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
     verifySource: ({ upstream }) => {
       if (extLoaded) extLoaded.verifyCoverage(items, sourceFingerprint, upstream === null);
       if (upstream !== null) return;
-      verifyPaidSourceReceipts(receiptDirs, judge, readers, benchmark);
+      verifyPaidSourceReceipts(receiptDirs, judge, readers, benchmark, requiredArms);
       verifyRegisteredVoters(preregistration, voters);
     },
   }, async r => {
