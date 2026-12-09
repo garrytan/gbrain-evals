@@ -1940,8 +1940,8 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     }
 
     const rubric = [
-      { id: 'accuracy', description: 'Matches ground truth', weight: 0.6 },
-      { id: 'completeness', description: 'Covers key facts', weight: 0.4 },
+      { id: 'accuracy', criterion: 'Matches ground truth', weight: 0.6 },
+      { id: 'completeness', criterion: 'Covers key facts', weight: 0.4 },
     ];
     const scoreCases: unknown[] = [
       [
@@ -1992,7 +1992,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       expect(standalone).toEqual(prod);
     }
 
-    const canaryRubric = [{ id: 'accuracy', description: 'Matches October 15 ground truth', weight: 1 }];
+    const canaryRubric = [{ id: 'accuracy', criterion: 'Matches October 15 ground truth', weight: 1 }];
     const canaryCases: Array<{ answer: string; plant: boolean }> = [
       { answer: 'The deployment freeze starts on October 15.', plant: false },
       { answer: 'There is no deployment freeze scheduled.', plant: false },
