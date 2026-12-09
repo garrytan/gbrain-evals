@@ -351,8 +351,10 @@ export function ubiRunnerClient(script: string, o: { owner: string; ttlHours: nu
       try {
         if (useGroup && child.pid) process.kill(-child.pid, sig);
         else child.kill(sig);
-      } catch {
-        try { child.kill(sig); } catch {}
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+          child.kill(sig);
+        }
       }
     };
     const onAbort = () => {
