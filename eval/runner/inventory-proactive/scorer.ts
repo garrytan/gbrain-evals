@@ -210,13 +210,14 @@ export function summarizeSession(params: { session_id: string; arm: ArmId; repea
   const usage = sumUsage(params.turns.map(t => t.usage));
   const non_cached_input = usage.uncached_input + usage.cache_write;
   const usd = params.turns.reduce((s, t) => s + t.usd, 0);
-  const exact = params.turns.filter(t => t.answer.exact_match).length;
+  const scoredTurns = params.turns.filter(t => !INFRA_STOP_REASONS.has(t.stop));
+  const exact = scoredTurns.filter(t => t.answer.exact_match).length;
   return {
     ...params,
-    session_all3_pass: params.turns.length === 3 && exact === 3 && params.turns.every(t => !INFRA_STOP_REASONS.has(t.stop)),
-    turn1_standalone_exact_match: params.turns[0]?.answer.exact_match === true,
+    session_all3_pass: params.turns.length === 3 && exact === 3 && scoredTurns.length === 3,
+    turn1_standalone_exact_match: params.turns[0] !== undefined && !INFRA_STOP_REASONS.has(params.turns[0].stop) && params.turns[0].answer.exact_match === true,
     exact_complete_turns: exact,
-    unsubmitted_turns: params.turns.filter(t => !t.answer.submitted).length,
+    unsubmitted_turns: scoredTurns.filter(t => !t.answer.submitted).length,
     warm_steps, prefix_sha256_mutated_steps: mutated_steps, first_step_cache_read: params.turns[0]?.steps[0]?.usage?.cache_read ?? 0, usage, non_cached_input,
     cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
     non_cached_input_ratio: usage.total_input > 0 ? non_cached_input / usage.total_input : 0,
@@ -226,28 +227,29 @@ export function summarizeSession(params: { session_id: string; arm: ArmId; repea
 
 export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[]): ArmAggregateSummary {
   const turns = sessions.flatMap(s => s.turns);
-  const n = turns.length;
-  const exact = turns.filter(t => t.answer.exact_match).length;
+  const scoredTurns = turns.filter(t => !INFRA_STOP_REASONS.has(t.stop));
+  const n = scoredTurns.length;
+  const exact = scoredTurns.filter(t => t.answer.exact_match).length;
   const usage = sumUsage(sessions.map(s => s.usage));
   const nonCached = usage.uncached_input + usage.cache_write;
   const completeSessions = sessions.filter(isCompleteSession);
   const completeNonCached = completeSessions.reduce((s, x) => s + x.non_cached_input, 0);
   const totalUsd = sessions.reduce((s, x) => s + x.usd, 0);
+  const turn1ScoredSessions = sessions.filter(s => s.turns[0] !== undefined && !INFRA_STOP_REASONS.has(s.turns[0].stop));
   const byTask = (['active_inventory', 'audit_and_supersession', 'recent_arrivals'] as const)
-    .map(id => ({ task_id: id, outcomes: turns.filter(t => t.turn_id === id).map(t => t.answer.exact_match) }))
-    .filter(x => x.outcomes.length > 0);
-  const hasThreeTrials = byTask.length > 0 && byTask.every(x => x.outcomes.length >= 3);
+    .map(id => ({ task_id: id, outcomes: scoredTurns.filter(t => t.turn_id === id).map(t => t.answer.exact_match) }));
+  const hasThreeTrials = byTask.every(x => x.outcomes.length >= 3);
   return {
-    arm, sessions: sessions.length, complete_sessions: completeSessions.length, turns_completed: n, unsubmitted_turns: turns.filter(t => !t.answer.submitted).length,
+    arm, sessions: sessions.length, complete_sessions: completeSessions.length, turns_completed: n, unsubmitted_turns: scoredTurns.filter(t => !t.answer.submitted).length,
     exact_complete_turns: exact, exact_complete_rate: n > 0 ? exact / n : 0,
-    turn1_standalone_exact_rate: sessions.length > 0 ? sessions.filter(s => s.turn1_standalone_exact_match).length / sessions.length : 0,
-    session_all3_pass_rate: sessions.length > 0 ? sessions.filter(s => s.session_all3_pass).length / sessions.length : 0,
+    turn1_standalone_exact_rate: turn1ScoredSessions.length > 0 ? turn1ScoredSessions.filter(s => s.turn1_standalone_exact_match).length / turn1ScoredSessions.length : 0,
+    session_all3_pass_rate: completeSessions.length > 0 ? completeSessions.filter(s => s.session_all3_pass).length / completeSessions.length : 0,
     pass_hat_3_unbiased: hasThreeTrials ? passHatKUnbiased(byTask, 3) : null,
     pass_hat_3_exact: hasThreeTrials ? passHatKExact(byTask, 3) : null,
-    opened_registry_rate: n > 0 ? turns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
-    hop1_registry_open_rate: n > 0 ? turns.filter(t => t.trace.hop1_registry_open).length / n : 0,
-    pointer_delivered_rate: n > 0 ? turns.filter(t => t.trace.pointer_delivered).length / n : 0,
-    pointer_followed_rate: n > 0 ? turns.filter(t => t.trace.pointer_followed).length / n : 0,
+    opened_registry_rate: n > 0 ? scoredTurns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
+    hop1_registry_open_rate: n > 0 ? scoredTurns.filter(t => t.trace.hop1_registry_open).length / n : 0,
+    pointer_delivered_rate: n > 0 ? scoredTurns.filter(t => t.trace.pointer_delivered).length / n : 0,
+    pointer_followed_rate: n > 0 ? scoredTurns.filter(t => t.trace.pointer_followed).length / n : 0,
     warm_steps: sessions.reduce((s, x) => s + x.warm_steps, 0),
     prefix_sha256_mutated_steps: sessions.reduce((s, x) => s + x.prefix_sha256_mutated_steps, 0),
     max_first_step_cache_read: sessions.reduce((m, x) => Math.max(m, x.first_step_cache_read), 0),

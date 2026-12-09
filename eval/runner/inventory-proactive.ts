@@ -17,8 +17,8 @@ import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/conte
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, isPaidRequestGuardActive, ledgerStatus, startPaidRun, type RunSummary } from './budget-ledger.ts';
-import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
+import { budgetOptionsFrom, ledgerStatus, paidRequestGuardActive, startPaidRun, type RunSummary } from './budget-ledger.ts';
+import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type LoopStepRecord, type LoopTranscriptMessage, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
@@ -29,7 +29,8 @@ import { suspendedModelProblem } from './model-defaults.ts';
 import { AgentBrain, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
-import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt } from './receipt.ts';
+import type { NormalizedUsage } from './q1/usage.ts';
+import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt, type SourceTreeIdentity } from './receipt.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus, PINNED_DEFAULT_CORPUS_SHA256,
   withTinySingleChunkRegistry,
@@ -50,7 +51,7 @@ export const INVENTORY_PROACTIVE_DEFAULT_REPEATS = 3;
 export const INVENTORY_PROACTIVE_MAX_REPEATS = 10;
 export const INVENTORY_ARMS: readonly ArmId[] = ['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'];
 
-export type InventoryFaultCode = 'retrieval_not_harness' | 'search_ceiling_breach' | 'tail_prefix_mutation_leak';
+export type InventoryFaultCode = 'retrieval_not_harness' | 'search_ceiling_breach' | 'tail_prefix_mutation_leak' | 'list_pages_slug_suppression';
 export class InventoryHarnessError extends Error {
   readonly [FAIL_CLOSED_ERROR] = true;
   constructor(readonly code: InventoryFaultCode, message: string) { super(`${code}: ${message}`); this.name = 'InventoryHarnessError'; }
@@ -383,13 +384,29 @@ export interface RawTurnOutputRecord {
   recorded_at: string; session_id: string; arm: ArmId; repeat: number; model: string;
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; prompt: string;
   stop: string; error?: string; final: unknown; tools: ToolEvent[]; conversation: LoopConversationState | null;
+  usage?: NormalizedUsage; usd?: number; steps?: LoopStepRecord[];
 }
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
   sessionId?: string; cacheScope?: string; maxTurns?: number; effort?: string; fetchImpl?: typeof fetch;
   rawOutputPath?: string; abortOnInfraStop?: boolean;
   onTurnComplete?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
+  onTurnAbort?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
+}
+
+function extractRunUsage(run: AgentRun): { usage: NormalizedUsage; usd: number } {
+  const stepUsage = sumUsage((run.steps ?? []).map(s => s.usage).filter((u): u is NormalizedUsage => u !== null));
+  const stepUsd = (run.steps ?? []).reduce((s, st) => s + st.usd, 0);
+  const runUsage: NormalizedUsage = {
+    uncached_input: run.usage.input,
+    cache_read: run.usage.cache_read,
+    cache_write: run.usage.cache_write,
+    output: run.usage.output,
+    total_input: run.usage.input + run.usage.cache_read + run.usage.cache_write,
+  };
+  const useRun = runUsage.total_input > stepUsage.total_input || runUsage.output > stepUsage.output;
+  return { usage: useRun ? runUsage : stepUsage, usd: Math.max(run.usd, stepUsd) };
 }
 export interface SessionRunResult {
   summary: SessionScoreSummary;
@@ -432,13 +449,15 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
       let turnStep = 0;
-      const persistRawTurn = (run: AgentRun, stopOverride?: string) => {
+      const persistRawTurn = (run: AgentRun, stopOverride?: string, usage?: NormalizedUsage, usd?: number) => {
         if (!opts.rawOutputPath) return;
+        const steps = run.steps ?? [];
         const rawTurn: RawTurnOutputRecord = {
           recorded_at: new Date().toISOString(), session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model,
           turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, prompt: turn.prompt,
           stop: stopOverride ?? run.stop, ...(run.error ? { error: run.error } : {}),
           final: run.final, tools: run.tools, conversation: run.conversation ?? null,
+          ...(usage ? { usage } : {}), ...(usd !== undefined ? { usd } : {}), ...(steps.length > 0 ? { steps } : {}),
         };
         mkdirSync(dirname(opts.rawOutputPath), { recursive: true });
         appendFileSync(opts.rawOutputPath, `${JSON.stringify(rawTurn)}\n`);
@@ -448,7 +467,25 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         submitTool: sessionSubmitTool, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
-        onAbort: (partialRun, err) => persistRawTurn(partialRun, (err as Error).name === 'BudgetExceededError' ? 'budget_exceeded' : 'fail_closed'),
+        onAbort: (partialRun, err) => {
+          const isBudget = (err as Error).name === 'BudgetExceededError';
+          const { usage, usd } = extractRunUsage(partialRun);
+          persistRawTurn(partialRun, isBudget ? 'budget_exceeded' : 'fail_closed', usage, usd);
+          const steps = partialRun.steps ?? [];
+          if (steps.some(s => s.usage !== null) || usage.total_input > 0 || usage.output > 0) {
+            const abortedTurn: ScoredTurnRecord = {
+              turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug,
+              stop: isBudget ? 'budget' : 'harness_error',
+              ...(partialRun.error ? { error: partialRun.error } : {}),
+              answer: scoreTurnAnswer(turn, opts.corpus.gold, partialRun.final as Record<string, unknown> | null),
+              trace: scoreToolTrace(turn, partialRun.tools, pointerDelivered),
+              usage, usd, steps,
+            };
+            const partialSummary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns, abortedTurn] });
+            if (opts.onTurnAbort) opts.onTurnAbort(abortedTurn, partialSummary);
+            else opts.onTurnComplete?.(abortedTurn, partialSummary);
+          }
+        },
         scripted: opts.scriptedByTurn ? opts.scriptedByTurn(turn) : undefined,
         beforeModelRequest: async (ctx) => {
           const stepIndex = globalStep++;
@@ -490,7 +527,8 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         },
       });
       if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') conversation = agentRun.conversation;
-      persistRawTurn(agentRun);
+      const { usage: runUsage, usd: runUsd } = extractRunUsage(agentRun);
+      persistRawTurn(agentRun, undefined, runUsage, runUsd);
       const emitted = firstStepRef.slugs ?? [];
       const tp = emitted.includes(turn.registry_slug) ? 1 : 0;
       proactive_turn_pointers.push({ turn_index: turn.index, expected: turn.registry_slug, emitted, precision: emitted.length > 0 ? tp / emitted.length : 0, recall: tp });
@@ -499,8 +537,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         ...(agentRun.error ? { error: agentRun.error } : {}),
         answer: scoreTurnAnswer(turn, opts.corpus.gold, agentRun.final as Record<string, unknown> | null),
         trace: scoreToolTrace(turn, agentRun.tools, pointerDelivered),
-        usage: { uncached_input: agentRun.usage.input, cache_read: agentRun.usage.cache_read, cache_write: agentRun.usage.cache_write, output: agentRun.usage.output, total_input: agentRun.usage.input + agentRun.usage.cache_read + agentRun.usage.cache_write },
-        usd: agentRun.usd, steps: agentRun.steps ?? [],
+        usage: runUsage, usd: runUsd, steps: agentRun.steps ?? [],
       };
       turns.push(turnRecord);
       opts.onTurnComplete?.(turnRecord, summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns] }));
@@ -572,6 +609,155 @@ export async function runKeylessBaseline(corpus: GeneratedCorpus, buildDir: stri
   }
 }
 
+export type ProactiveArmId = 'arm1_proactive_tail' | 'arm2_proactive_prefix_mutating';
+const PROACTIVE_ARMS: readonly ProactiveArmId[] = ['arm1_proactive_tail', 'arm2_proactive_prefix_mutating'];
+
+export interface ListPagesSuppressionArmCheck {
+  arm: ProactiveArmId;
+  expected_slug: string;
+  list_pages_contained_slug: boolean;
+  turn2_step0_emitted: string[];
+  preserved: boolean;
+}
+export interface ListPagesSuppressionReport {
+  safe: boolean;
+  network_attempts: number;
+  arms: Record<ProactiveArmId, ListPagesSuppressionArmCheck>;
+}
+
+/**
+ * Deterministic keyless probe running Turn 1 ending in list_pages({ limit: 100, sort: "slug" })
+ * followed by Turn 2 Step 0 proactive assembly on real gbrain to verify unopened Turn-2 registry
+ * pointers are not suppressed by prior-turn directory listings. Fails closed by default.
+ */
+export async function checkListPagesSuppressionSafe(
+  corpus: GeneratedCorpus,
+  buildDir: string,
+  existingHandle?: HarborBrainHandle,
+  opts?: {
+    failClosed?: boolean;
+    assembleOverride?: (params: {
+      arm: ProactiveArmId;
+      sessionId: string;
+      turnId: string;
+      messages: LoopTranscriptMessage[];
+      prompt: string;
+    }) => Promise<{ emitted: string[] }>;
+  },
+): Promise<ListPagesSuppressionReport> {
+  const deadFetch = installDeadFetch('inventory-proactive list-pages suppression probe');
+  let handle: HarborBrainHandle | null = existingHandle ?? null;
+  const prevHome = process.env.GBRAIN_HOME;
+  const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
+  try {
+    const h = (handle ??= await buildHarborBrain(corpus, buildDir));
+    const mods = await loadGbrainContextModules(h.buildDir);
+    process.env.GBRAIN_HOME = h.brain.run.env.GBRAIN_HOME;
+    process.env.GBRAIN_BACKUP_CHECK = 'off';
+
+    const turn1 = corpus.turns[0];
+    const turn2 = corpus.turns[1];
+    const baseSystem = `${FROZEN_BASE_SYSTEM}\n\n${h.arm.systemHint()}`;
+    const arms = {} as Record<ProactiveArmId, ListPagesSuppressionArmCheck>;
+
+    for (const armId of PROACTIVE_ARMS) {
+      const sessionId = `${armId}-list-pages-probe`;
+      const tailCoordinator = armId === 'arm1_proactive_tail' ? new mods.TurnTailCoordinator({ initialMode: 'model_request' }) : undefined;
+      const contextEngine = mods.createGBrainContextEngine({
+        workspaceDir: h.dir,
+        promptCacheMode: armId === 'arm1_proactive_tail' ? 'tail_ephemeral' : 'legacy',
+        ...(tailCoordinator ? { tailCoordinator } : {}),
+      });
+
+      const turn1Step0Ref: { slugs: string[] | null } = { slugs: null };
+      const turn1Id = `${sessionId}-turn-1`;
+      const turn1Run = await runAgent({
+        model: bareModel(INVENTORY_PROACTIVE_DEFAULT_SUBJECT), system: baseSystem, user: turn1.prompt, arm: h.arm,
+        submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: 6, wrapUpTurn: false, conversation: {},
+        scripted: (history) => {
+          if (history.length === 0) return { name: 'get_page', args: { slug: turn1.registry_slug } };
+          if (history.length === 1) return { name: 'list_pages', args: { limit: 100, sort: 'slug' } };
+          return { name: 'submit_answer', args: parseRegistryToSubmission(turn1, history[0]!.result) };
+        },
+        beforeModelRequest: async (ctx) => {
+          const assembled = await contextEngine.assemble({ sessionId, turnId: turn1Id, messages: ctx.transcript, prompt: turn1.prompt });
+          if (armId === 'arm1_proactive_tail' && tailCoordinator) {
+            const dynamicTail = tailCoordinator.resolveForModelRequest({ sessionId, turnId: turn1Id }) ?? '';
+            if (turn1Step0Ref.slugs === null) turn1Step0Ref.slugs = extractRefSlugs(dynamicTail);
+            const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail }) : { applied: false, payload: ctx.payload };
+            if (injected.applied) tailCoordinator.markModelRequestDelivered({ sessionId });
+            return { payload: injected.payload as Record<string, unknown> };
+          }
+          const addition = assembled.systemPromptAddition ?? '';
+          if (turn1Step0Ref.slugs === null) turn1Step0Ref.slugs = extractRefSlugs(addition);
+          return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition) };
+        },
+      });
+      if (!turn1Step0Ref.slugs || !turn1Step0Ref.slugs.includes(turn1.registry_slug)) {
+        throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) failed Turn-1 Step-0 baseline pointer delivery for ${turn1.registry_slug} (emitted: ${JSON.stringify(turn1Step0Ref.slugs ?? [])})`);
+      }
+      const listEv = turn1Run.tools.find(ev => ev.name === 'list_pages');
+      if (!listEv || listEv.error || isMcpToolErrorText(listEv.result)) {
+        throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) failed to execute Turn-1 list_pages: ${listEv?.error ?? listEv?.result?.slice(0, 200) ?? 'missing'}`);
+      }
+      const list_pages_contained_slug = listEv.result.includes(turn2.registry_slug);
+      if (!list_pages_contained_slug) {
+        throw new InventoryHarnessError('retrieval_not_harness', `list_pages({ limit: 100, sort: "slug" }) did not list ${turn2.registry_slug}, so suppression probe would be vacuous`);
+      }
+
+      let turn2Emitted: string[] = [];
+      const turn2Id = `${sessionId}-turn-2`;
+      await runAgent({
+        model: bareModel(INVENTORY_PROACTIVE_DEFAULT_SUBJECT), system: baseSystem, user: turn2.prompt, arm: h.arm,
+        submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: 1, wrapUpTurn: false, conversation: turn1Run.conversation ?? {},
+        scripted: () => ({ name: 'submit_answer', args: { sources: [] } }),
+        beforeModelRequest: async (ctx) => {
+          if (opts?.assembleOverride) {
+            const over = await opts.assembleOverride({ arm: armId, sessionId, turnId: turn2Id, messages: ctx.transcript, prompt: turn2.prompt });
+            turn2Emitted = over.emitted;
+            return { payload: ctx.payload };
+          }
+          const assembled = await contextEngine.assemble({ sessionId, turnId: turn2Id, messages: ctx.transcript, prompt: turn2.prompt });
+          if (armId === 'arm1_proactive_tail' && tailCoordinator) {
+            const dynamicTail = tailCoordinator.resolveForModelRequest({ sessionId, turnId: turn2Id }) ?? '';
+            turn2Emitted = extractRefSlugs(dynamicTail);
+            const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail }) : { applied: false, payload: ctx.payload };
+            if (injected.applied) tailCoordinator.markModelRequestDelivered({ sessionId });
+            return { payload: injected.payload as Record<string, unknown> };
+          }
+          const addition = assembled.systemPromptAddition ?? '';
+          turn2Emitted = extractRefSlugs(addition);
+          return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition) };
+        },
+      });
+      arms[armId] = {
+        arm: armId,
+        expected_slug: turn2.registry_slug,
+        list_pages_contained_slug,
+        turn2_step0_emitted: turn2Emitted,
+        preserved: turn2Emitted.includes(turn2.registry_slug),
+      };
+    }
+
+    const network_attempts = deadFetch.count();
+    if (network_attempts !== 0) throw new Error(`list_pages suppression probe observed ${network_attempts} network attempt(s)`);
+    const safe = PROACTIVE_ARMS.every(a => arms[a].list_pages_contained_slug && arms[a].preserved);
+    if (!safe && opts?.failClosed !== false) {
+      const suppressed = PROACTIVE_ARMS.filter(a => !arms[a].preserved).map(a => `${a} emitted=${JSON.stringify(arms[a].turn2_step0_emitted)}`).join('; ');
+      throw new InventoryHarnessError(
+        'list_pages_slug_suppression',
+        `Turn-1 list_pages({ limit: 100, sort: "slug" }) suppressed unopened Turn-2 pointer ${turn2.registry_slug} on real gbrain (${suppressed}); upgrade gbrain past GST-5938 before launching paid runs`,
+      );
+    }
+    return { safe, network_attempts, arms };
+  } finally {
+    if (prevHome === undefined) delete process.env.GBRAIN_HOME; else process.env.GBRAIN_HOME = prevHome;
+    if (prevBackup === undefined) delete process.env.GBRAIN_BACKUP_CHECK; else process.env.GBRAIN_BACKUP_CHECK = prevBackup;
+    if (handle && !existingHandle) await handle.cleanup();
+    deadFetch.restore();
+  }
+}
+
 export interface PlantedBugSelftestReport {
   passed: boolean; network_attempts: number; missing_registry_aborted: boolean; tiny_registry_ceiling_aborted: boolean;
   arm1_mutation_aborted: boolean; scorer_exact_diff_caught: boolean;
@@ -629,6 +815,7 @@ export async function runPlantedBugSelftest(corpus: GeneratedCorpus, buildDir: s
 export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbrainSpec?: string }) {
   assertKeylessCiOutputSafe(opts.outputDir);
   const startedAt = new Date().toISOString();
+  const sourceTree = sourceTreeIdentity();
   const seed = parseFiniteSeed(opts.seed ?? DEFAULT_CORPUS_SEED);
   const corpus = buildVerifiedCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
@@ -668,7 +855,7 @@ export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbr
       gbrain_version: product.version ?? gut.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
       resolved_config: { decide: DECIDE_OFF, seed, arms: INVENTORY_ARMS, tools: HARNESS_LOADING_TOOLS },
       hashes: { corpus_sha256: corpus.corpus_sha256 }, started_at: startedAt, finished_at: new Date().toISOString(),
-      execution: { source_tree: sourceTreeIdentity(), product },
+      execution: { source_tree: sourceTree, product },
       accounting: { planned: 3, attempted: 3, scored: 3, errors: 0, misses: 0, source: 'runner' },
       ...noModelSpend('keyless deterministic CI + selftest (zero model calls)'),
       data: {
@@ -702,7 +889,7 @@ export async function probeParticlePreflight(
   model: string,
   env: Record<string, string | undefined> = process.env,
 ): Promise<{ ok: true; status: number; model: string }> {
-  if (!isPaidRequestGuardActive()) {
+  if (!paidRequestGuardActive()) {
     throw new Error('Refusing live Particle preflight without an actively installed PaidRequestGuard; open a budget-ledger run and install its guard first.');
   }
   const canonical = model.includes(':') ? model : `particle:${model}`;
@@ -736,6 +923,7 @@ export async function probeParticlePreflight(
 export function buildStage0Receipt(params: {
   model: string; repeats: number; seed: number; corpusSha256: string; startedAt: string;
   product: ReturnType<typeof productIdentityFor>; sessionsByArm: Record<ArmId, SessionScoreSummary[]>;
+  sourceTree?: SourceTreeIdentity;
   duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
   rawSessionsFile?: string; fatalError?: unknown; fatalFromInfraStop?: boolean;
 }): { receipt: Receipt; arms: Record<ArmId, ArmAggregateSummary>; verdict: Stage0GateVerdict } {
@@ -774,7 +962,7 @@ export function buildStage0Receipt(params: {
     gbrain_version: params.product.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
     resolved_config: { uncounted_stage0_smoke: true, model: params.model, repeats: params.repeats, seed: params.seed, arms: INVENTORY_ARMS },
     hashes: { corpus_sha256: params.corpusSha256 }, started_at: params.startedAt, finished_at: new Date().toISOString(),
-    execution: { source_tree: sourceTreeIdentity(), product: params.product },
+    execution: { source_tree: params.sourceTree ?? sourceTreeIdentity(), product: params.product },
     accounting: { planned: totalTurns, attempted: Math.min(totalTurns, Math.max(allTurns.length, scoredTurns + errors.length)), scored: scoredTurns, errors: Math.min(totalTurns - scoredTurns, errors.length), misses: Math.max(0, scoredTurns - exactTotal), source: 'runner' },
     cost: { usd: topUsd, input_tokens: topIn, output_tokens: topOut, basis: params.budgetSummary ? 'participant ledger summary (includes preflight)' : 'normalized provider usage via q1/usage.ts' },
     delivered_tokens: { tokens: armUsage.total_input + armUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
@@ -904,7 +1092,10 @@ export function buildPublicStage0Receipt(
 }
 
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
-export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string }) {
+export async function runStage0Smoke(opts: {
+  argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string;
+  captureSourceTree?: () => SourceTreeIdentity;
+}) {
   if (!opts.outputDir || !opts.outputDir.trim()) throw new Error('Stage-0 requires an explicit fresh --output <empty-dir>');
   if (existsSync(opts.outputDir) && readdirSync(opts.outputDir).length > 0) throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${opts.outputDir}`);
   if (opts.argv.some(a => a === '--budget-usd' || a.startsWith('--budget-usd='))) {
@@ -928,6 +1119,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
   }
   const corpus = buildVerifiedCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+  const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
 
   claimFreshOutputDir(opts.outputDir);
   const receiptPath = join(opts.outputDir, 'receipt.json');
@@ -937,7 +1129,11 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
 
   await withHermeticEnv('invp-pre', async () => {
     const h = await buildHarborBrain(corpus, gut.root);
-    try { await runKeylessBaseline(corpus, gut.root, h); await runPlantedBugSelftest(corpus, gut.root, h); } finally { await h.cleanup(); }
+    try {
+      await runKeylessBaseline(corpus, gut.root, h);
+      await checkListPagesSuppressionSafe(corpus, gut.root, h);
+      await runPlantedBugSelftest(corpus, gut.root, h);
+    } finally { await h.cleanup(); }
   });
 
   const startedAt = new Date().toISOString();
@@ -976,12 +1172,17 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
         if (seenKeys.has(sessionId)) duplicateKeys++;
         seenKeys.add(sessionId);
         let slotIndex: number | null = null;
+        const recordTurn = (turnRec: ScoredTurnRecord, partialSummary: SessionScoreSummary) => {
+          if (slotIndex === null) { slotIndex = sessionsByArm[armId].length; sessionsByArm[armId].push(partialSummary); }
+          else sessionsByArm[armId][slotIndex] = partialSummary;
+          appendFileSync(turnsCheckpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), session_id: sessionId, arm: armId, repeat: r, turn: turnRec })}\n`);
+        };
         const result = await runInventorySession({
           handle, corpus, armId, model, repeat: r, sessionId, rawOutputPath: rawSessionsPath, abortOnInfraStop: true,
-          onTurnComplete: (turnRec, partialSummary) => {
-            if (slotIndex === null) { slotIndex = sessionsByArm[armId].length; sessionsByArm[armId].push(partialSummary); }
-            else sessionsByArm[armId][slotIndex] = partialSummary;
-            appendFileSync(turnsCheckpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), session_id: sessionId, arm: armId, repeat: r, turn: turnRec })}\n`);
+          onTurnComplete: recordTurn,
+          onTurnAbort: (turnRec, partialSummary) => {
+            recordTurn(turnRec, partialSummary);
+            fatalFromInfraStop = true;
           },
         });
         if (slotIndex === null) sessionsByArm[armId].push(result.summary);
@@ -1005,7 +1206,7 @@ export async function runStage0Smoke(opts: { argv: readonly string[]; outputDir:
 
   const built = buildStage0Receipt({
     model, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt,
-    product: productIdentityFor(gut), sessionsByArm, duplicateKeys, budgetSummary,
+    product: productIdentityFor(gut), sourceTree, sessionsByArm, duplicateKeys, budgetSummary,
     rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined, fatalError, fatalFromInfraStop,
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);

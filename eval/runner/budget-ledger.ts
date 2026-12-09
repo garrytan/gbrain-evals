@@ -1630,8 +1630,6 @@ export interface PaidRequestGuard {
 const baseFetch = globalThis.fetch;
 const rawFetch = (input: RequestInfo | URL, init?: RequestInit) => (ledgerTestHooks.baseFetch ?? baseFetch)(input, init);
 let active: { handle: (input: RequestInfo | URL, init?: RequestInit, nested?: boolean) => Promise<Response> } | null = null;
-/** True while an installed PaidRequestGuard is actively intercepting globalThis.fetch in this process. */
-export function isPaidRequestGuardActive(): boolean { return active !== null; }
 interface ForwardContext {
   init: RequestInit;
   url: string;
