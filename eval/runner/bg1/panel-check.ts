@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ledgerStatus } from '../budget-ledger.ts';
-import { BG1C2_SET, loadCorpus, readBg1Manifest, type MemoryQuestion } from '../memory-qa/corpus.ts';
+import { BG1C2_SET, loadCorpus, readBg1Manifest, type Bg1Manifest, type Corpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import { BG1_ORDERED_RULE, BG1_UNORDERED_RULE, instrumentFor } from '../memory-qa/instruments.ts';
 import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-qa/records.ts';
 import { loadManifest } from '../prereg.ts';
@@ -67,6 +67,61 @@ export function requiredArmsForLeftOut(leftOut: Readonly<Record<string, string>>
   if (problems.length > 0) throw new Error(problems.join('; '));
   const omitted = new Set(Object.keys(leftOut).map(r => SERVER_ROW_ARM[r]!));
   return CONFIRM2_SYSTEM_ARMS.filter(a => !omitted.has(a));
+}
+
+const WORLD_END_RE = /world end (\d{4}-\d{2}-\d{2})/;
+
+/** Verify loaded bg1c2 corpus manifest pins and world-end date match every contributing receipt's dataset identity. */
+export function verifyBg1c2ReceiptCorpusPin(
+  receiptDirs: readonly string[],
+  readers: readonly string[],
+  source: Corpus['source'],
+  manifest: Bg1Manifest,
+  manifestSha: string,
+): void {
+  const readerSet = new Set(readers);
+  const loadedPins = new Map(source.files.map(f => [f.path, f.sha256] as const));
+  const loadedWorldEnd = WORLD_END_RE.exec(source.name)?.[1] ?? null;
+  const acceptedManifestShas = new Set([manifestSha, ...(manifest.earlier_fills ?? [])]);
+  let checked = 0;
+  for (const { dir, receipt } of collectCellDirs(receiptDirs)) {
+    const ansPath = join(dir, 'answers.ndjson');
+    if (!existsSync(ansPath)) continue;
+    const answers = readRecords(ansPath, 'answer') as AnswerRecord[];
+    if (!answers.some(a => a.replicate === 0 && a.outcome === 'scored' && readerSet.has(a.reader))) continue;
+    checked++;
+    const cfgPath = join(dir, 'run-config.json');
+    const dataset = (existsSync(cfgPath)
+      ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as { dataset?: Record<string, unknown> }).dataset
+      : receipt.dataset) as { name?: unknown; revision?: unknown; files?: Array<{ path?: unknown; sha256?: unknown }> } | undefined;
+    if (!dataset || typeof dataset !== 'object') {
+      throw new Error(`bg1c2 panel check refuses ${dir}: receipt records no dataset identity to match against the loaded manifest`);
+    }
+    if (dataset.revision === 'unfilled') {
+      throw new Error(`bg1c2 panel check refuses ${dir}: receipt dataset revision is unfilled`);
+    }
+    const files = Array.isArray(dataset.files) ? dataset.files : [];
+    const head = files[0];
+    if (head?.path !== BG1C2_SET.manifest || typeof head.sha256 !== 'string' || !acceptedManifestShas.has(head.sha256)) {
+      throw new Error(`bg1c2 panel check refuses ${dir}: receipt manifest pin ${String(head?.sha256 ?? 'missing').slice(0, 12)} does not match loaded BG1-C2 manifest ${manifestSha.slice(0, 12)}`);
+    }
+    for (const f of files.slice(1)) {
+      if (typeof f?.path !== 'string' || typeof f?.sha256 !== 'string') continue;
+      const loadedSha = loadedPins.get(f.path);
+      if (loadedSha !== undefined && loadedSha !== f.sha256) {
+        throw new Error(`bg1c2 panel check refuses ${dir}: loaded ${f.path} (${loadedSha.slice(0, 12)}) differs from receipt pin (${f.sha256.slice(0, 12)})`);
+      }
+    }
+    if (typeof dataset.name === 'string' && loadedWorldEnd !== null) {
+      const receiptWorldEnd = WORLD_END_RE.exec(dataset.name)?.[1] ?? null;
+      if (receiptWorldEnd !== null && receiptWorldEnd !== loadedWorldEnd) {
+        throw new Error(`bg1c2 panel check refuses ${dir}: loaded world end ${loadedWorldEnd} differs from receipt world end ${receiptWorldEnd}`);
+      }
+    }
+  }
+  if (checked === 0) {
+    throw new Error('bg1c2 panel check found no contributing receipt to verify against the loaded manifest');
+  }
 }
 
 export const BG1_PANEL_TASK: PanelTask = {
@@ -613,18 +668,21 @@ export async function main(argv: string[], deps: { questions?: readonly MemoryQu
   if (deps.questions) {
     questions = deps.questions;
   } else {
+    let loadedManifest: { manifest: Bg1Manifest; sha256: string } | null = null;
     if (benchmark === 'bg1c2') {
-      const manifestEnv = process.env.GBRAIN_EVALS_BG1C2_MANIFEST?.trim();
-      if (!manifestEnv) {
+      const rawManifestEnv = process.env.GBRAIN_EVALS_BG1C2_MANIFEST;
+      if (!rawManifestEnv || !rawManifestEnv.trim() || rawManifestEnv !== rawManifestEnv.trim()) {
         throw new Error('bg1c2 panel check requires GBRAIN_EVALS_BG1C2_MANIFEST to point to the filled BG1-C2 manifest (refusing unpinned custody load)');
       }
-      const { manifest } = readBg1Manifest(undefined, BG1C2_SET);
-      if (manifest.status !== 'filled') {
-        throw new Error(`bg1c2 panel check refuses unfilled manifest (${manifestEnv}); custody files must be hash-pinned`);
+      loadedManifest = readBg1Manifest(undefined, BG1C2_SET);
+      if (loadedManifest.manifest.status !== 'filled') {
+        throw new Error(`bg1c2 panel check refuses unfilled manifest (${rawManifestEnv}); custody files must be hash-pinned`);
       }
     }
     const corpus = loadCorpus(benchmark, undefined, onlyConvs && onlyConvs.size > 0 ? onlyConvs : undefined, { keyless: keylessLoad });
-    if (benchmark !== 'bg1-dev' && corpus.source.revision === 'unfilled') {
+    if (loadedManifest) {
+      verifyBg1c2ReceiptCorpusPin(receiptDirs, readers, corpus.source, loadedManifest.manifest, loadedManifest.sha256);
+    } else if (benchmark !== 'bg1-dev' && corpus.source.revision === 'unfilled') {
       throw new Error(`${benchmark} panel check refuses unpinned custody load (manifest is unfilled)`);
     }
     questions = corpus.questions;

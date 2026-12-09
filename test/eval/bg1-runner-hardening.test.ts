@@ -294,6 +294,51 @@ describe('GST-5849 #1: panel-check refuses unpinned bg1c2 custody when GBRAIN_EV
         '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-unfilled'),
       ])).rejects.toThrow('unfilled manifest');
       expect(existsSync(logPath)).toBe(false);
+
+      // Filled manifest whose hash or world_end differs from the receipts' dataset identity must fail closed
+      const files = kept.flatMap(wid => ['world.json', 'questions.json'].map(f => ({
+        path: `worlds/${wid}/${f}`,
+        sha256: sha(readFileSync(join(setRoot, 'worlds', wid, f))),
+      })));
+      const filledPath = join(dir, 'filled-manifest.json');
+      const filledBytes = JSON.stringify({
+        dataset: BG1C2_DATASET, status: 'filled', layout: 'test', note: 'test', files,
+        filled_at: '2026-12-06T00:00:00Z', kept, n_final: 40,
+      });
+      writeFileSync(filledPath, filledBytes);
+      const filledSha = sha(filledBytes);
+      process.env.GBRAIN_EVALS_BG1C2_MANIFEST = filledPath;
+      // Receipts still carry dummyDataset (revision: unfilled) -> refused
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1c2', '--receipts', receiptsDir,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-bad-receipt-ds'),
+      ])).rejects.toThrow('dataset revision is unfilled');
+
+      // Receipts pinned to a different manifest SHA -> refused
+      const wrongManReceipts = join(dir, 'receipts-wrong-man');
+      const wrongManDs = {
+        name: 'BG1-C2 changing-facts set (minted in custody, world end 2026-11-29)',
+        revision: 'deadbee',
+        files: [{ path: CONFIRM2_MANIFEST_REL, sha256: sha('other-mint') }, ...files],
+      };
+      for (const c of m.cells) writeUnit(wrongManReceipts, c, qs, wrongManDs, { half: 1 });
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1c2', '--receipts', wrongManReceipts,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-wrong-man'),
+      ])).rejects.toThrow('does not match loaded BG1-C2 manifest');
+
+      // Receipts pinned to matching manifest SHA but different world_end -> refused
+      const wrongEndReceipts = join(dir, 'receipts-wrong-end');
+      const wrongEndDs = {
+        name: 'BG1-C2 changing-facts set (minted in custody, world end 2026-11-22)',
+        revision: filledSha.slice(0, 7),
+        files: [{ path: CONFIRM2_MANIFEST_REL, sha256: filledSha }, ...files],
+      };
+      for (const c of m.cells) writeUnit(wrongEndReceipts, c, qs, wrongEndDs, { half: 1 });
+      await expect(panelMain([
+        'items', '--benchmark', 'bg1c2', '--receipts', wrongEndReceipts,
+        '--judge', 'openai:gpt-6.2-astra', '--total', '120', '--out', join(dir, 'out-wrong-end'),
+      ])).rejects.toThrow('differs from receipt world end');
     } finally {
       for (const [k, v] of Object.entries(prev)) {
         if (v === undefined) delete process.env[k]; else process.env[k] = v;
@@ -391,9 +436,11 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
     const dirtyReport = {
       schema: CONFIRM2_PANEL_SCHEMA,
       judge: 'openai:gpt-6.2-astra',
+      voters: ['anthropic:claude-opus-5-5', 'xai:grok-4.7'],
       failed_votes: {
         'anthropic:claude-opus-5-5': 0,
         'xai:grok-4.7': 1,
+        CANARY_NUMERIC_FV_KEY: 99,
         leaked_error: 'CANARY_FAILED_VOTE_TEXT',
         nested_err: { raw: 'CANARY_NESTED' },
       },
@@ -402,17 +449,20 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
           votes: 120,
           input_tokens: 101532,
           output_tokens: 9621,
+          CANARY_NUMERIC_USAGE_KEY: 7,
           raw_prompt: 'CANARY_USAGE_PROMPT',
           nested: { leak: 'CANARY_USAGE_NESTED' },
           bad_nan: Number.NaN,
         },
+        CANARY_UNLISTED_VOTER: { votes: 1 },
         bogus_non_object: 'CANARY_TOP_USAGE',
       },
       check: {
         judge: 'openai:gpt-6.2-astra',
+        voters: ['anthropic:claude-opus-5-5', 'xai:grok-4.7'],
         passes: true,
         counted: 120,
-        failed_votes: { 'anthropic:claude-opus-5-5': 0, leak: 'CANARY_CK_FV' },
+        failed_votes: { 'anthropic:claude-opus-5-5': 0, CANARY_CK_NUM_KEY: 2, leak: 'CANARY_CK_FV' },
         kappa: {
           n: 120,
           kappa: 0.93,
@@ -428,15 +478,16 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
       },
       per_arm: {
         'gbrain-defaults': {
-          n: 40, agree: 40, judge_false_pos: 0, judge_false_neg: 0, error_rate: 0, kappa: 1, ci95: [1, 1],
+          n: 40, agree: { leaked_obj: 'CANARY_AGREE_OBJ' }, judge_false_pos: 0, judge_false_neg: 0, error_rate: 0, kappa: 1, ci95: [1, 1],
           counts: [{ label: 'correct', a: 23, b: 23, secret: 'CANARY_ARM_COUNT' }],
-          refusal: null,
+          refusal: 'CANARY_BAD_REFUSAL',
         },
+        CANARY_UNKNOWN_ARM: { n: 10, agree: 10 },
       },
       per_reader: {
         'anthropic:claude-opus-5-5': {
           n: 40, agree: 39, judge_false_pos: 0, judge_false_neg: 1, error_rate: 0.025, kappa: 0.95, ci95: [0.85, 1.0],
-          counts: { correct: 22, not_correct: 18, leaked_str: 'CANARY_OBJ_COUNT' },
+          counts: { correct: 22, not_correct: 18, CANARY_PRIVATE_HIST_KEY: 5, leaked_str: 'CANARY_OBJ_COUNT' },
           refusal: null,
         },
       },
@@ -461,7 +512,11 @@ describe('GST-5849 #3: publicPanelSummary projects numeric leaves from usage, co
       { label: 'correct', a: 68, b: 66 },
       { label: 'not_correct', a: 52, b: 54 },
     ]);
-    expect(((clean.per_arm as Record<string, Record<string, unknown>>)['gbrain-defaults']).counts).toEqual([
+    const gbrainArm = (clean.per_arm as Record<string, Record<string, unknown>>)['gbrain-defaults']!;
+    expect(gbrainArm).not.toHaveProperty('agree');
+    expect(gbrainArm).not.toHaveProperty('refusal');
+    expect(clean.per_arm).not.toHaveProperty('CANARY_UNKNOWN_ARM');
+    expect(gbrainArm.counts).toEqual([
       { label: 'correct', a: 23, b: 23 },
     ]);
     expect(((clean.per_reader as Record<string, Record<string, unknown>>)['anthropic:claude-opus-5-5']).counts).toEqual({
@@ -556,6 +611,38 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
       '--judge', 'openai:gpt-6.2-astra', '--total', '120',
       '--left-out', 'gbrain=invalid', '--out', join(dir, 'panel-bad-leftout'),
     ], { questions: half1 })).rejects.toThrow("gbrain's row can't be left out");
+
+    // confirmPilot also reconciles --left-out with a 2-arm bg1-dev panel check
+    const qsDev1 = makeQuestions(['bg1-dev-01'], 64);
+    const devDataset = { revision: 'dev', files: [] };
+    const pilot2Dir = join(dir, 'pilot-2arm');
+    for (const c of m.smoke_cells.filter(x => x.system !== 'ext-memory-bank')) {
+      writeUnit(pilot2Dir, c, qsDev1, devDataset);
+    }
+    const p2Fp = fingerprintReceiptDirs([pilot2Dir]);
+    const twoArmPilotPanels = CONFIRM2_GATING_JUDGES.map(j => makePanelCheck(j, 'bg1-dev', p2Fp, activeArms));
+    const validMint = {
+      mode: 'real', status: 'pass', per_kept_world: 320, gemini_requests: 1600, kept: 5, limit: 504,
+      slots: CONFIRM2_CONVERSATIONS.slice(0, 5).map(world => ({ world, kept: true, requests: 320 })),
+    };
+    const p2FailWithoutFlag = confirmPilot([pilot2Dir], {
+      set: 'BG1-C2',
+      brainCounts: { tagged_facts: 100, slotted_facts: 80, changing_slots: 20 },
+      memoryCounts: { 'extract-first': 80 },
+      mintRate: validMint,
+      judgeChecks: twoArmPilotPanels,
+    });
+    expect(p2FailWithoutFlag.pass).toBe(false);
+    const p2PassWithFlag = confirmPilot([pilot2Dir], {
+      set: 'BG1-C2',
+      leftOut,
+      brainCounts: { tagged_facts: 100, slotted_facts: 80, changing_slots: 20 },
+      memoryCounts: { 'extract-first': 80 },
+      mintRate: validMint,
+      judgeChecks: twoArmPilotPanels,
+    });
+    expect(p2PassWithFlag.pass).toBe(true);
+    expect(p2PassWithFlag.rows.map(r => r.row)).toEqual(['gbrain', 'extract-first']);
   });
 });
 
@@ -618,6 +705,26 @@ describe('GST-5849 #5: supply.ts fails closed on missing, unrecognized, conflict
       writeFileSync(join(realOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'real', status: 'pass' }));
     }
     expect(() => supplyCheck(['--bg1c2', '--fake', '--out', realOut])).toThrow('real-mode records while --fake was passed');
+
+    // JSON null render record beside a passing real validation record must fail closed (not treated as absent)
+    const nullRenderOut = join(dir, 'bg1-custody-null-render');
+    mkdirSync(join(nullRenderOut, 'render'), { recursive: true });
+    prepLogs(nullRenderOut);
+    for (const wid of slots5) {
+      writeFileSync(join(nullRenderOut, 'render', `${wid}.validation.json`), JSON.stringify({ world: wid, mode: 'real', status: 'pass' }));
+    }
+    writeFileSync(join(nullRenderOut, 'render', `${slots5[0]}.json`), 'null\n');
+    expect(() => supplyCheck(['--bg1c2', '--out', nullRenderOut])).toThrow('must be a JSON object');
+
+    // JSON null validation record beside a dropped render record must fail closed
+    const nullValOut = join(dir, 'bg1-custody-null-val');
+    mkdirSync(join(nullValOut, 'render'), { recursive: true });
+    prepLogs(nullValOut);
+    for (const wid of slots5) {
+      writeFileSync(join(nullValOut, 'render', `${wid}.json`), JSON.stringify({ world: wid, mode: 'real', status: 'dropped' }));
+    }
+    writeFileSync(join(nullValOut, 'render', `${slots5[0]}.validation.json`), 'null\n');
+    expect(() => supplyCheck(['--bg1c2', '--out', nullValOut])).toThrow('must be a JSON object');
 
     // Explicit real mode with logs succeeds and writes mode: real
     const ok = supplyCheck(['--bg1c2', '--out', realOut]);

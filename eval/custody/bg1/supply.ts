@@ -53,14 +53,22 @@ export function supplyCheck(argv: string[]): { pass: boolean; line: string } {
   if (bgw) { try { first = bgwBatchSlots(Number(batch))[0]; } catch (e) { throw new RenderRefusal((e as Error).message); } }
   const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : bg1c2 ? 'BG1-C2' : 'BG1-C');
   const checked = Array.from({ length: 5 }, (_, i) => first + i), worldId = bgw ? bgwWorldId : bg1WorldId, span = `${checked[0]} to ${checked[4]}`;
-  const readRec = (path: string) => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { status?: string; mode?: string }) : undefined);
+  const readRec = (path: string, label: string): { status?: string; mode?: unknown } | undefined => {
+    if (!existsSync(path)) return undefined;
+    let parsed: unknown;
+    try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new RenderRefusal(`${label} is not valid JSON`); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new RenderRefusal(`${label} must be a JSON object with mode real or drill`);
+    }
+    return parsed as { status?: string; mode?: unknown };
+  };
   const parseSlotMode = (rec: { mode?: unknown }, label: string): 'real' | 'drill' => {
     if (rec.mode === 'real' || rec.mode === 'drill') return rec.mode;
     throw new RenderRefusal(`${label} has missing or unrecognized mode (${String(rec.mode ?? 'missing')}); expected real or drill`);
   };
   const resolved = checked.map(slot => {
     const id = worldId(slot), render = join(resolve(out), 'render');
-    const valRec = readRec(join(render, `${id}.validation.json`)), renderRec = readRec(join(render, `${id}.json`));
+    const valRec = readRec(join(render, `${id}.validation.json`), `${id}.validation.json`), renderRec = readRec(join(render, `${id}.json`), `${id}.json`);
     const validation = valRec?.status, dropped = renderRec?.status === 'dropped';
     if (!validation && !dropped) throw new RenderRefusal(`slots ${span} are not all resolved: ${id} has neither a validation record nor a dropped render record`);
     const valMode = valRec ? parseSlotMode(valRec, `${id}.validation.json`) : null;
