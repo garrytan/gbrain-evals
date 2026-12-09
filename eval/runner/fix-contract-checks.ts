@@ -489,8 +489,10 @@ async function main(argv: string[]): Promise<number> {
   const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
   const kind = evalEngineKind();
   const only = flag('--only')?.split(',');
-  const checks = only ? CONTRACT_CHECKS.filter((c) => only.includes(c.id)) : CONTRACT_CHECKS;
-  if (checks.length === 0) throw new Error(`--only matched no check; known: ${CONTRACT_CHECKS.map((c) => c.id).join(', ')}`);
+  // Loaded here, not at the top, so a check module that imports these helpers never meets a half-built module.
+  const all: readonly ContractCheck[] = [...CONTRACT_CHECKS, ...(await import('./fix-contract/index.ts')).EXTRA_CONTRACT_CHECKS];
+  const checks = only ? all.filter((c) => only.includes(c.id)) : all;
+  if (checks.length === 0) throw new Error(`--only matched no check; known: ${all.map((c) => c.id).join(', ')}`);
   const guard = installNetworkGuard();
   const gut: GbrainUnderTest = resolveGbrainUnderTest(gbrainSpecFrom(argv));
   const pgAdminUrl = flag('--pg-url') ?? process.env.LIFECYCLE_PG_URL;
@@ -522,7 +524,7 @@ async function main(argv: string[]): Promise<number> {
   if (out) {
     writeFileSync(out, JSON.stringify({
       gbrain: { version: gut.version, commit, ref: gut.overlay?.ref ?? null }, engine: kind,
-      network_calls_refused: guard.blocked.length, results: results.map((r) => ({ ...r, pr: CONTRACT_CHECKS.find((c) => c.id === r.id)?.pr })),
+      network_calls_refused: guard.blocked.length, results: results.map((r) => ({ ...r, pr: all.find((c) => c.id === r.id)?.pr })),
     }, null, 2) + '\n');
   }
   return exitCodeFor(results);
