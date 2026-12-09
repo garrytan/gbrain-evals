@@ -32,7 +32,14 @@ import { assertEmbedded } from '../import-embedded.ts';
 import type { HybridSearchMeta, SearchResult } from 'gbrain/types';
 import type { Adapter, AdapterConfig, BrainState, Page, PublicQuery, RankedDoc } from '../types.ts';
 import { pagesInResultOrder } from './page-results.ts';
-import { recordSearchObservation, searchObservation, type SearchObservedStats } from '../retrieval-pins.ts';
+import {
+  gatewayEnvForRetrieval,
+  isRetrievalEmbedderOverridden,
+  localProviderBaseUrls,
+  recordSearchObservation,
+  searchObservation,
+  type SearchObservedStats,
+} from '../retrieval-pins.ts';
 import { openScratchEvalEngine, type EvalEngineKind, type ScratchEvalEngine } from '../eval-engine.ts';
 import { resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 
@@ -186,11 +193,15 @@ export class GbrainInlineAdapter implements Adapter {
     // v0.40+ requires the gateway configured before any embed call —
     // Imports embed inline; assertEmbedded turns a deferred embedding into a throw.
     const product = await loadProduct(this.opts.productPackage ?? 'gbrain', this.opts.productRoot);
+    const embeddingModel = this.opts.embeddingModel ?? 'openai:text-embedding-3-large';
+    const embeddingDimensions = this.opts.embeddingDimensions ?? 1536;
+    const baseUrls = localProviderBaseUrls(process.env);
+    const allowKeyless = isRetrievalEmbedderOverridden(embeddingModel, embeddingDimensions, process.env);
     product.configureGateway({
-      embedding_model: this.opts.embeddingModel ?? 'openai:text-embedding-3-large',
-      embedding_dimensions: this.opts.embeddingDimensions ?? 1536,
-      env: process.env as Record<string, string | undefined>,
-      ...(process.env.OLLAMA_BASE_URL ? { base_urls: { ollama: process.env.OLLAMA_BASE_URL } } : {}),
+      embedding_model: embeddingModel,
+      embedding_dimensions: embeddingDimensions,
+      env: gatewayEnvForRetrieval(process.env, allowKeyless),
+      ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
     });
     if (this.opts.expectStubTransport) assertStubEmbedTransport('init', product.diagnoseEmbedding);
 

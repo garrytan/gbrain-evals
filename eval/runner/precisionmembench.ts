@@ -36,6 +36,15 @@
  *     as a harness error, never scored, and the run as incomplete. The other
  *     modes join the ledger the same way when given --paid or --budget-run-id.
  *
+ * Env:
+ *   BRAINBENCH_EMBEDDER              optional provider:model override for local
+ *                                    retrieval runs (default openai:text-embedding-3-large).
+ *                                    Must be paired with BRAINBENCH_EMBEDDING_DIMENSIONS
+ *                                    (both or neither). Marks the receipt publishable: false.
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS  positive integer vector width in 1..16000
+ *                                    (default 1536), paired with BRAINBENCH_EMBEDDER.
+ *   CLI --embedding-model / --embedding-dims override the env vars when passed.
+ *
  * Run:
  *   bun eval/runner/precisionmembench.ts --mode gbrain-hybrid
  *   bun eval/runner/precisionmembench.ts --mode gbrain-keyword   # no embed key
@@ -44,8 +53,10 @@
  *   bun eval/runner/precisionmembench.ts --mode gbrain-hybrid --json
  */
 
+import { createHash } from 'crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
+import { getRecipe } from '../../node_modules/gbrain/src/core/ai/recipes/index.ts';
 import { budgetOptionsFrom, receiptCost, startPaidRun, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
 import { PaidArmRefusal, paidRequested, requirePaidArm } from './paid-arm.ts';
 import { buildReportPayload } from '../precisionmembench/scorer/buildRetrievalReport.ts';
@@ -68,7 +79,15 @@ import {
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, receiptPath, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION, type Receipt } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
-import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS } from './retrieval-pins.ts';
+import {
+  retrievalPins,
+  RETRIEVAL_EMBEDDER,
+  RETRIEVAL_DIMENSIONS,
+  MAX_RETRIEVAL_EMBEDDING_DIMENSIONS,
+  hasCustomOpenAIBaseUrl,
+  isValidRetrievalEmbedderId,
+  resolveRetrievalEmbedder,
+} from './retrieval-pins.ts';
 
 const PMB_DIR = join(import.meta.dir, '..', 'precisionmembench');
 const FIXTURE_BELIEFS = join(PMB_DIR, 'fixtures', 'beliefs.seed.json');
@@ -105,6 +124,7 @@ export interface Opts {
   minKeep: number;
   embeddingModel: string;
   embeddingDimensions: number;
+  embedderOverridden: boolean;
   reranker: 'on' | 'off';
   autocut: 'on' | 'off';
   allowSkip: boolean;
@@ -118,7 +138,8 @@ export interface Opts {
  * Previously `--mode gbrain-adaptive-tight` silently ran plain hybrid while
  * stamping the bogus mode into the provider label, filename, and payload.
  */
-export function parseOpts(argv: string[]): Opts {
+export function parseOpts(argv: string[], env: Record<string, string | undefined> = process.env): Opts {
+  const envEmbedder = resolveRetrievalEmbedder(env);
   const opts: Opts = {
     mode: 'gbrain-hybrid',
     fidelity: 'body-text',
@@ -128,8 +149,9 @@ export function parseOpts(argv: string[]): Opts {
     entityMax: null,
     otherMax: null,
     minKeep: 1,
-    embeddingModel: RETRIEVAL_EMBEDDER,
-    embeddingDimensions: RETRIEVAL_DIMENSIONS,
+    embeddingModel: envEmbedder.model,
+    embeddingDimensions: envEmbedder.dimensions,
+    embedderOverridden: envEmbedder.overridden,
     reranker: 'off',
     autocut: 'off',
     allowSkip: false,
@@ -143,10 +165,23 @@ export function parseOpts(argv: string[]): Opts {
       if (v === undefined) throw new Error(`${a} requires a value`);
       return v;
     };
-    const nextInt = (min: number): number => {
+    const nextInt = (min: number, max?: number): number => {
       const raw = next();
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(
+          max !== undefined
+            ? `${a} must be an integer in ${min}..${max}`
+            : `${a} must be an integer >= ${min}`,
+        );
+      }
       const n = Number(raw);
-      if (!Number.isInteger(n) || n < min) throw new Error(`${a} must be an integer >= ${min}, got '${raw}'`);
+      if (!Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) {
+        throw new Error(
+          max !== undefined
+            ? `${a} must be an integer in ${min}..${max}`
+            : `${a} must be an integer >= ${min}`,
+        );
+      }
       return n;
     };
     if (a === '--mode') opts.mode = next() as BenchMode;
@@ -158,7 +193,7 @@ export function parseOpts(argv: string[]): Opts {
     else if (a === '--other-max') opts.otherMax = nextInt(1);
     else if (a === '--min-keep') opts.minKeep = nextInt(1);
     else if (a === '--embedding-model') opts.embeddingModel = next();
-    else if (a === '--embedding-dims') opts.embeddingDimensions = nextInt(1);
+    else if (a === '--embedding-dims') opts.embeddingDimensions = nextInt(1, MAX_RETRIEVAL_EMBEDDING_DIMENSIONS);
     else if (a === '--reranker') opts.reranker = next() as 'on' | 'off';
     else if (a === '--autocut') opts.autocut = next() as 'on' | 'off';
     else if (a === '--allow-skip') opts.allowSkip = true;
@@ -178,7 +213,19 @@ export function parseOpts(argv: string[]): Opts {
   for (const key of ['reranker', 'autocut'] as const) {
     if (!['on', 'off'].includes(opts[key])) throw new Error(`--${key} must be on or off`);
   }
-  if (!/^(openai|voyage):\S+$/.test(opts.embeddingModel)) throw new Error('--embedding-model must name an openai: or voyage: model');
+  const embeddingModel = opts.embeddingModel.trim();
+  if (!isValidRetrievalEmbedderId(embeddingModel)) {
+    throw new Error('--embedding-model must use provider:model format with non-empty provider and model and no whitespace (e.g. llama-server:nomic-embed-text or openai:nomic-embed-text)');
+  }
+  const embedProvider = (embeddingModel.split(':')[0] ?? '').toLowerCase();
+  if (!getRecipe(embedProvider)?.touchpoints?.embedding) {
+    throw new Error('--embedding-model must name a supported gbrain embedding provider recipe (e.g. openai, voyage, llama-server, ollama)');
+  }
+  opts.embeddingModel = embeddingModel;
+  opts.embedderOverridden =
+    envEmbedder.overridden ||
+    opts.embeddingModel !== RETRIEVAL_EMBEDDER ||
+    opts.embeddingDimensions !== RETRIEVAL_DIMENSIONS;
   if (opts.mode === 'gbrain-keyword' && (opts.reranker === 'on' || opts.autocut === 'on')) {
     throw new Error('keyword mode does not run reranking or autocut');
   }
@@ -194,9 +241,11 @@ export function parseOpts(argv: string[]): Opts {
  * absent from both filename and payload, so same-day runs with different caps
  * silently overwrote each other and published numbers lost provenance.
  */
+const MAX_MODEL_SLUG_CHARS = 80;
+
 export function reportFileName(
   date: string,
-  opts: Pick<Opts, 'mode' | 'fidelity' | 'limit' | 'noEmbed' | 'entityMax' | 'otherMax'> & Partial<Pick<Opts, 'reranker' | 'autocut' | 'embeddingModel' | 'embeddingDimensions' | 'minKeep'>>,
+  opts: Pick<Opts, 'mode' | 'fidelity' | 'limit' | 'noEmbed' | 'entityMax' | 'otherMax'> & Partial<Pick<Opts, 'reranker' | 'autocut' | 'embeddingModel' | 'embeddingDimensions' | 'embedderOverridden' | 'minKeep'>>,
 ): string {
   const provider = `${opts.mode}-${opts.fidelity}`;
   const parts: string[] = [];
@@ -206,7 +255,26 @@ export function reportFileName(
   if (opts.limit != null) parts.push(`limit${opts.limit}`);
   if (opts.reranker === 'on') parts.push('rerank');
   if (opts.autocut === 'on') parts.push('autocut');
-  if (opts.embeddingModel && opts.mode !== 'gbrain-keyword') parts.push(`${opts.embeddingModel.replace(':', '-')}-${opts.embeddingDimensions}`);
+  if (opts.embedderOverridden) parts.push('override');
+  if (opts.embeddingModel && opts.mode !== 'gbrain-keyword') {
+    const lossless = /^[A-Za-z0-9_]+:[A-Za-z0-9._-]+$/.test(opts.embeddingModel)
+      && !opts.embeddingModel.includes('..')
+      && !/-[0-9a-f]{8}$/i.test(opts.embeddingModel)
+      && opts.embeddingModel.length <= MAX_MODEL_SLUG_CHARS;
+    let safeModel: string;
+    if (lossless) {
+      safeModel = opts.embeddingModel.replace(':', '-');
+    } else {
+      const rawSlug = opts.embeddingModel
+        .replace(/[^A-Za-z0-9._-]+/g, '-')
+        .replace(/\.{2,}/g, '-')
+        .replace(/^-+|-+$/g, '') || 'embedder';
+      const capped = rawSlug.slice(0, MAX_MODEL_SLUG_CHARS).replace(/-+$/g, '') || 'embedder';
+      const digest = createHash('sha256').update(opts.embeddingModel).digest('hex').slice(0, 8);
+      safeModel = `${capped}-${digest}`;
+    }
+    parts.push(`${safeModel}-${opts.embeddingDimensions}`);
+  }
   if (opts.minKeep != null && opts.mode === 'gbrain-adaptive') parts.push(`min${opts.minKeep}`);
   return `${date}-${provider}${parts.length > 0 ? '-' + parts.join('-') : ''}.json`;
 }
@@ -265,12 +333,48 @@ export function missEntryForCrash(tc: RetrievalCase, pinnedInSeed: Set<string>, 
   };
 }
 
-export function missingKeys(mode: BenchMode, opts = parseOpts(['--mode', mode])): string[] {
+function hasEnvValue(env: Record<string, string | undefined>, key: string): boolean {
+  if (env[key]?.trim()) return true;
+  if (key === 'GOOGLE_GENERATIVE_AI_API_KEY' && env.GEMINI_API_KEY?.trim()) return true;
+  return false;
+}
+
+function requiredEmbedKeyEnvs(
+  embeddingModel: string,
+  env: Record<string, string | undefined>,
+  allowKeylessBaseUrl: boolean,
+): string[] {
+  const provider = (embeddingModel.split(':')[0] ?? '').trim().toLowerCase();
+  const recipe = getRecipe(provider);
+  if (!recipe) return [];
+  const required = [...(recipe.auth_env?.required ?? [])];
+  if (recipe.id === 'openai' && allowKeylessBaseUrl && hasCustomOpenAIBaseUrl(env.OPENAI_BASE_URL)) {
+    return required.filter((k) => k !== 'OPENAI_API_KEY');
+  }
+  if (recipe.id === 'azure-openai' && env.AZURE_OPENAI_USE_ENTRA !== '1' && !required.includes('AZURE_OPENAI_API_KEY')) {
+    required.push('AZURE_OPENAI_API_KEY');
+  }
+  return required;
+}
+
+export function missingKeys(
+  mode: BenchMode,
+  opts?: Opts,
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const resolved = opts ?? parseOpts(['--mode', mode], env);
   const missing: string[] = [];
-  const embedKey = opts.embeddingModel.startsWith('voyage:') ? 'VOYAGE_API_KEY' : 'OPENAI_API_KEY';
-  if (mode !== 'gbrain-keyword' && !process.env[embedKey]) missing.push(embedKey);
-  if (opts.reranker === 'on' && !process.env.VOYAGE_API_KEY && !missing.includes('VOYAGE_API_KEY')) missing.push('VOYAGE_API_KEY');
-  if (mode === 'gbrain-think' && !process.env.ANTHROPIC_API_KEY) missing.push('ANTHROPIC_API_KEY');
+  if (mode !== 'gbrain-keyword') {
+    for (const embedKey of requiredEmbedKeyEnvs(resolved.embeddingModel, env, resolved.embedderOverridden)) {
+      if (!hasEnvValue(env, embedKey) && !missing.includes(embedKey)) missing.push(embedKey);
+    }
+  }
+  if (resolved.reranker === 'on' && !hasEnvValue(env, 'VOYAGE_API_KEY') && !missing.includes('VOYAGE_API_KEY')) {
+    missing.push('VOYAGE_API_KEY');
+  }
+  if (mode === 'gbrain-think' && !hasEnvValue(env, 'ANTHROPIC_API_KEY') && !missing.includes('ANTHROPIC_API_KEY')) {
+    missing.push('ANTHROPIC_API_KEY');
+  }
   return missing;
 }
 
@@ -297,6 +401,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     min_keep: opts.minKeep,
     embedding_model: opts.embeddingModel,
     embedding_dimensions: opts.embeddingDimensions,
+    ...(opts.embedderOverridden ? { embedding_override: true } : {}),
     search_config: retrievalPins(opts.reranker === 'on', opts.autocut === 'on'),
     adaptive_return: { enabled: opts.mode === 'gbrain-adaptive', entityMax: opts.entityMax ?? 2, otherMax: opts.otherMax ?? 6, minKeep: opts.minKeep },
     partial,
@@ -367,7 +472,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   try {
     // hybrid + adaptive + think all need embeddings (think's gather uses hybridSearch).
     const needsEmbed = opts.mode !== 'gbrain-keyword';
-    if (needsEmbed) configureGatewayForBench({ embeddingModel: opts.embeddingModel, embeddingDimensions: opts.embeddingDimensions });
+    if (needsEmbed) configureGatewayForBench({ embeddingModel: opts.embeddingModel, embeddingDimensions: opts.embeddingDimensions, allowKeylessOpenAI: opts.embedderOverridden });
 
     // Silence gbrain's chatty import/extract logs so the scorecard is readable.
     const origLog = console.log;
@@ -484,7 +589,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const cost = closePaid();
 
     const summary = acc.summary();
-    // A prefix-slice partial run is never publishable as a benchmark result.
+    // A prefix-slice partial run or embedder override is never publishable as a benchmark result.
+    const publishable = summary.publishable && !partial && !executionIncomplete && !opts.embedderOverridden;
     const verdict: Receipt['verdict'] = executionIncomplete ? 'fail' : partial ? 'partial' : summary.n_scored === summary.n_total ? 'pass' : 'fail';
     writeReceipt(opts.receiptFile, {
       ...receiptBase,
@@ -494,7 +600,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       n_scored: summary.n_scored,
       completion_rate: summary.completion_rate,
       errors: summary.errors,
-      publishable: summary.publishable && !partial && !executionIncomplete,
+      publishable,
       finished_at: new Date().toISOString(),
       ...cost,
       data: {
@@ -541,7 +647,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       origLog(`  ${c.category.padEnd(34)} ${c.passed}/${c.caseCount}  prec=${c.meanPrecision ?? '—'}  recall=${c.meanRecall ?? '—'}`);
     }
     origLog(`\nReport:  ${reportPath}`);
-    origLog(`Receipt: ${opts.receiptFile} (run_status=${executionIncomplete ? 'error' : 'completed'} verdict=${verdict}${partial ? ', publishable=false' : ''})`);
+    origLog(`Receipt: ${opts.receiptFile} (run_status=${executionIncomplete ? 'error' : 'completed'} verdict=${verdict}${!publishable ? ', publishable=false' : ''})`);
     return summary.run_invalid || executionIncomplete ? 3 : 0;
   } catch (err) {
     const summary = acc.summary();

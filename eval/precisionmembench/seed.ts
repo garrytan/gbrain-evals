@@ -34,6 +34,7 @@ import { configureGateway } from '../../node_modules/gbrain/src/core/ai/gateway.
 import type { BrainEngine } from 'gbrain/engine';
 import type { Belief } from './scorer/belief.ts';
 import { scopeToSourceId, distinctSourceIds } from './scope.ts';
+import { gatewayEnvForRetrieval, localProviderBaseUrls } from '../runner/retrieval-pins.ts';
 
 export type SeedFidelity = 'body-text' | 'structured';
 
@@ -44,16 +45,22 @@ export interface SeedOpts {
 }
 
 /** Configure the AI gateway once (mirrors cli.ts#connectEngine + longmemeval). */
-export function configureGatewayForBench(overrides: { embeddingModel?: string; embeddingDimensions?: number } = {}): void {
+export function configureGatewayForBench(
+  overrides: { embeddingModel?: string; embeddingDimensions?: number; allowKeylessOpenAI?: boolean } = {},
+): void {
   const cfg = (loadConfig() as unknown as Record<string, unknown>) || {};
+  const baseUrls = {
+    ...localProviderBaseUrls(process.env),
+    ...((cfg.provider_base_urls as Record<string, string> | undefined) ?? {}),
+  };
   configureGateway({
     embedding_model: overrides.embeddingModel ?? cfg.embedding_model,
     embedding_dimensions: overrides.embeddingDimensions ?? cfg.embedding_dimensions,
     expansion_model: cfg.expansion_model,
     chat_model: cfg.chat_model,
     chat_fallback_chain: cfg.chat_fallback_chain,
-    base_urls: cfg.provider_base_urls,
-    env: { ...process.env },
+    base_urls: Object.keys(baseUrls).length > 0 ? baseUrls : undefined,
+    env: gatewayEnvForRetrieval(process.env, overrides.allowKeylessOpenAI ?? false),
   } as Parameters<typeof configureGateway>[0]);
 }
 
