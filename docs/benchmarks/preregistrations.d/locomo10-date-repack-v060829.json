@@ -11,6 +11,9 @@
       "results_page": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md",
       "registered": "2026-12-09",
       "paid_tier": "under-500",
+      "gbrain_pin": "github:garrytan/gbrain#165907e964c651b8693c64ce50a370f2cc0b7d4b",
+      "gbrain_version": "0.60.829.0",
+      "gbrain_package_sha256": "e37b024c67a1481ed55f6fc77030cf72cdcf7c960fc433d83d92a43ea64fc4ed",
       "decision": [
         {
           "if": "all three active readers complete 200-Q paired coverage with zero retrieval-fidelity failures and openai:gpt-6.2-astra passes its 120-draw R138 blind 3-family panel check (kappa >= 0.6, >=100 decided items, <=15% cant_tell drop, <=1% per-voter failures)",

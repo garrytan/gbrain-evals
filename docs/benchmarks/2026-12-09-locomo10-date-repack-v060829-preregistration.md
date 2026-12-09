@@ -13,7 +13,7 @@ What accuracy, per-category breakdown (including temporal recall), paired delta 
 
 ## Build, Corpus, and Arms
 
-- **Build under test (frozen):** `gbrain v0.60.829.0` (`165907e964c651b8693c64ce50a370f2cc0b7d4b`), verified at launch and held constant across every pilot and counted stage.
+- **Build under test (frozen):** `gbrain v0.60.829.0` (`165907e964c651b8693c64ce50a370f2cc0b7d4b`, `package_sha256` `e37b024c67a1481ed55f6fc77030cf72cdcf7c960fc433d83d92a43ea64fc4ed`), verified by overlay commit tree or installed package hash at launch and held constant across every pilot and counted stage.
 - **Corpus & sample:** LoCoMo10 (`locomo10.json`, SHA-256 `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`, 10 conversations, 200 stratified questions under seed `q1-locomo`, `>=40` adversarial) — identical to the 2026-12-05 Row 6 protocol so results compare directly.
 - **Arms:**
   - `gbrain-v060829-date-repack`: `GbrainShootoutSystem` with `dateRepack: true`, `openai:text-embedding-3-large` embeddings, `voyage:rerank-3-lite` reranking, `fixed-evidence` (`limit = 40`), and `packContext('native', ...)` capped at 8,000 tokens.
@@ -23,7 +23,7 @@ What accuracy, per-category breakdown (including temporal recall), paired delta 
 
 - **Models under test:** `anthropic:claude-opus-5-5`, `gemini:gemini-4-neon`, and `particle:particle-1` only (dropping `gpt-6.2-sol` per 2026-12-06 roster policy; zero Sonnet/Haiku; zero suspended models). First table pairs `claude-opus-5-5` and `particle-1` with cost per correct answer.
 - **Primary cross-family judge:** `openai:gpt-6.2-astra` (`effort: "low"`, `max_tokens: 2048`, LoCoMo instrument) grades all three readers — zero same-family judging for Opus, Neon, or `particle-1`.
-- **R138 blind 3-family panel:** 120 stratified draws (60 per arm across all three readers and both judge verdicts) excluding OpenAI (judge's family) and Google (keeping Google voters off `gemini-4-neon` rows), seating `anthropic:claude-opus-5-5`, `xai:grok-4.7`, and `meta:muse-spark-1.3` (weight 1.0 per provider family). Requires `>=100` decided items, `kappa >= 0.6`, `<=15%` `cant_tell` drop rate, `<=1%` per-voter failure rate, and per-arm FP/FN error reporting; labeled `checked by a model panel, not people`.
+- **R138 blind 3-family panel:** 120 stratified draws under fixed seed `20261209` (60 per arm across all three readers and both judge verdicts) excluding OpenAI (judge's family) and Google (keeping Google voters off `gemini-4-neon` rows), seating `anthropic:claude-opus-5-5` (direct API), `xai:grok-4.7`, and `meta:muse-spark-1.3` (blind shuffled chunks, weight 1.0 per provider family). Requires `>=100` decided items, `kappa >= 0.6`, `<=15%` `cant_tell` drop rate, `<=1%` per-voter failure rate, and per-arm FP/FN error reporting; labeled `checked by a model panel, not people`.
 - **Pre-flight, pilots & interim look:** Before counted spend, pass the fail-closed keyless planted-bug selftest, one-call live API key preflight, fresh empty `--out` directory check, and a 10-question (`<=10%` per arm) stratified pilot verifying zero deferred embeddings, 100% reranking, clean answering, and clean judge parsing. No interim stopping look is planned (`under-500` paid tier; fixed 200-Q design).
 
 ## Disclosures

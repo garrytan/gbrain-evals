@@ -3,7 +3,7 @@
  * on pinned gbrain v0.60.829.0 (GST-6063). Zero live API calls, zero VMs.
  */
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registryEntry } from '../../eval/registry.ts';
@@ -12,6 +12,7 @@ import {
   DATE_REPACK_BACKUP_PANEL,
   DATE_REPACK_CAMPAIGN_ID,
   DATE_REPACK_GBRAIN_COMMIT,
+  DATE_REPACK_GBRAIN_PACKAGE_SHA256,
   DATE_REPACK_GBRAIN_VERSION,
   DATE_REPACK_JUDGE_FOR_READER,
   DATE_REPACK_PREREGISTRATION_PATH,
@@ -20,18 +21,23 @@ import {
   TARGET_GBRAIN_COMMIT,
   TARGET_GBRAIN_VERSION,
   assertCampaignManifestMatch,
+  assertCountedLaunchGates,
   assertFreshOutDir,
   assertGbrainTarget,
+  assertPanelCompleteness,
   judgeForReader,
   judgeGroupsForCampaign,
+  mergeRetrieveRuns,
   panelOptionsFor,
   parseCampaignFlag,
   parseOutDirFlag,
   requiredJudgesForCampaign,
   resolveCampaign,
+  resolveCampaignForOutDir,
   resolveDateRepackForCampaign,
   runCampaignPreflight,
   runPool,
+  validatePublicationGate,
 } from '../../eval/runner/e6-locomo-refresh.ts';
 import { resolvePreregisteredJudges } from '../../eval/runner/prereg.ts';
 import { checkEntry } from '../../eval/runner/prereg-practices.ts';
@@ -51,9 +57,10 @@ describe('locomo10-date-repack-v060829 campaign configuration', () => {
     expect(campaign.requireFreshOutDirOnPrepare).toBe(true);
     expect(campaign.attestPreregistrationOnPaid).toBe(true);
 
-    expect(() => assertGbrainTarget(DATE_REPACK_GBRAIN_COMMIT, DATE_REPACK_GBRAIN_VERSION, campaign)).not.toThrow();
+    expect(() => assertGbrainTarget(DATE_REPACK_GBRAIN_COMMIT, DATE_REPACK_GBRAIN_VERSION, campaign, DATE_REPACK_GBRAIN_PACKAGE_SHA256)).not.toThrow();
     expect(() => assertGbrainTarget(TARGET_GBRAIN_COMMIT, TARGET_GBRAIN_VERSION, campaign)).toThrow(/commit mismatch/);
     expect(() => assertGbrainTarget(DATE_REPACK_GBRAIN_COMMIT, '0.60.828.0', campaign)).toThrow(/version mismatch/);
+    expect(() => assertGbrainTarget(DATE_REPACK_GBRAIN_COMMIT, DATE_REPACK_GBRAIN_VERSION, campaign, '0'.repeat(64))).toThrow(/package_sha256 mismatch/);
 
     // Legacy v0.60.806.0 reproduction stays unchanged by default
     expect(resolveCampaign().id).toBe(LEGACY_CAMPAIGN_ID);
@@ -142,6 +149,8 @@ describe('locomo10-date-repack-v060829 campaign configuration', () => {
     expect(parseOutDirFlag(['--out-dir', '/tmp/foo'])).toBe('/tmp/foo');
     expect(parseOutDirFlag(['--out=/tmp/bar'])).toBe('/tmp/bar');
     expect(() => parseOutDirFlag(['--out', '/tmp/a', '--out-dir', '/tmp/b'])).toThrow(/conflicting/);
+    expect(() => parseOutDirFlag(['--out', '/tmp/a', '--out', '/tmp/b'])).toThrow(/duplicate --out/);
+    expect(() => parseOutDirFlag(['--out=/tmp/a', '--out=/tmp/b'])).toThrow(/duplicate --out/);
   });
 
   test('rejects non-empty --out directory and campaign-manifest mismatches', () => {
@@ -171,10 +180,13 @@ describe('preregistration document and registries (R79, R112, R145)', () => {
     // Concise ~1 page (R145)
     expect(md.split('\n').length).toBeLessThanOrEqual(70);
 
-    // Zero dollar figures, spend totals, caps, or quick-look numbers (R79 & R112)
+    // Zero dollar figures, spend totals, caps, or unpublished quick-look stats (R79 & R112)
     expect(md).not.toMatch(/\$\s?\d/);
     expect(md).not.toMatch(/\b\d[\d,.]*\s?(?:USD|dollars?)\b/i);
-    expect(md).not.toMatch(/64\.6|64\.58|156-1|1\.73e-45|82\.92|87\.50|86\.25/);
+    const stage0Line = md.split('\n').find(l => l.includes('Stage-0')) ?? '';
+    expect(stage0Line.length).toBeGreaterThan(0);
+    expect(stage0Line).not.toMatch(/\d+(?:\.\d+)?\s*(?:%|pp\b|e-\d)/i);
+    expect(stage0Line).not.toMatch(/\bp\s*[<=>]\s*0?\.\d|\b\d+\s*-\s*\d+\b/i);
 
     // Verbatim Disclosures section
     expect(md).toContain('## Disclosures');
@@ -297,9 +309,28 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
       return new Response(JSON.stringify({ output_text: 'ok' }), { status: 200 });
     }) as unknown as typeof fetch;
 
+    // Refuse liveKeys without explicit paidWindow BEFORE touching fetch
+    let spyCalls = 0;
+    const spyFetch = (async (...args: Parameters<typeof fetch>) => {
+      spyCalls++;
+      return okFetch(...args);
+    }) as unknown as typeof fetch;
+    await expect(
+      runCampaignPreflight({
+        campaign,
+        liveKeys: true,
+        gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
+        env: mockEnv,
+        fetchImpl: spyFetch,
+        cwd: ROOT,
+      }),
+    ).rejects.toThrow(/requires explicit paidWindow/i);
+    expect(spyCalls).toBe(0);
+
     const okReport = await runCampaignPreflight({
       campaign,
       liveKeys: true,
+      paidWindow: 'w-preflight-test',
       gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
       env: mockEnv,
       fetchImpl: okFetch,
@@ -307,6 +338,7 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
     });
     expect(okReport.ok).toBe(true);
     expect(okReport.mode).toBe('live');
+    expect(okReport.paid_window).toBe('w-preflight-test');
     expect(okReport.live_preflight?.ok).toBe(true);
 
     // Abort on HTTP 401, 402, 403, 429
@@ -316,6 +348,7 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
         runCampaignPreflight({
           campaign,
           liveKeys: true,
+          paidWindow: 'w-preflight-test',
           gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
           env: mockEnv,
           fetchImpl: failFetch,
@@ -330,6 +363,7 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
       runCampaignPreflight({
         campaign,
         liveKeys: true,
+        paidWindow: 'w-preflight-test',
         gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
         env: mockEnv,
         fetchImpl: emptyFetch,
@@ -344,6 +378,7 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
       runCampaignPreflight({
         campaign,
         liveKeys: true,
+        paidWindow: 'w-preflight-test',
         gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
         env: missingParticleEnv,
         fetchImpl: okFetch,
@@ -377,5 +412,145 @@ describe('fail-closed preflight and Promise.allSettled concurrency safety (R152)
     expect(events).not.toContain('start:3');
     expect(events).not.toContain('start:4');
     expect(events).not.toContain('start:5');
+  });
+});
+
+describe('counted launch gates, provenance guards, cumulative retrieval cost, and panel completeness', () => {
+  const campaign = CAMPAIGNS[DATE_REPACK_CAMPAIGN_ID];
+
+  test('CLI preflight refuses --keyless-upstream and refuses --live-keys without paid-window flags', () => {
+    const runnerPath = join(ROOT, 'eval/runner/e6-locomo-refresh.ts');
+    const cleanEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' };
+
+    const keylessUp = Bun.spawnSync(['bun', runnerPath, 'preflight', '--campaign', DATE_REPACK_CAMPAIGN_ID, '--keyless-upstream'], { cwd: ROOT, env: cleanEnv });
+    expect(keylessUp.exitCode).not.toBe(0);
+    expect(keylessUp.stderr.toString()).toMatch(/does not support --keyless-upstream/i);
+
+    const liveNoAuth = Bun.spawnSync(['bun', runnerPath, 'preflight', '--campaign', DATE_REPACK_CAMPAIGN_ID, '--live-keys'], { cwd: ROOT, env: cleanEnv });
+    expect(liveNoAuth.exitCode).not.toBe(0);
+    expect(liveNoAuth.stderr.toString()).toMatch(/--paid-window/i);
+  });
+
+  test('prepare without --campaign refuses to overwrite an existing date-repack output directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-prepare-guard-'));
+    try {
+      const manifestPath = join(dir, 'manifest.json');
+      const origManifest = JSON.stringify({ campaign: DATE_REPACK_CAMPAIGN_ID, date_repack: true }, null, 2) + '\n';
+      writeFileSync(manifestPath, origManifest);
+      expect(resolveCampaignForOutDir([], dir).id).toBe(DATE_REPACK_CAMPAIGN_ID);
+
+      const runnerPath = join(ROOT, 'eval/runner/e6-locomo-refresh.ts');
+      const res = Bun.spawnSync(['bun', runnerPath, 'prepare', '--out', dir], { cwd: ROOT });
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr.toString()).toMatch(/non-empty output directory/i);
+      expect(readFileSync(manifestPath, 'utf8')).toBe(origManifest);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('assertCountedLaunchGates blocks counted runs until live preflight and full 3-reader pilot receipts/answers/judgments pass', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-launch-gates-'));
+    const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    try {
+      // 1. Missing preflight-receipt.json
+      expect(() => assertCountedLaunchGates(dir, campaign)).toThrow(/preflight receipt/i);
+
+      // 2. Keyless preflight receipt is insufficient
+      writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
+        ok: true, mode: 'keyless', campaign: campaign.id, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+      }));
+      expect(() => assertCountedLaunchGates(dir, campaign)).toThrow(/passing live preflight/i);
+
+      // 3. Valid live preflight receipt, but missing pilot-retrieve-receipt.json
+      writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
+        ok: true, mode: 'live', campaign: campaign.id, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+      }));
+      expect(() => assertCountedLaunchGates(dir, campaign)).toThrow(/pilot retrieve receipt/i);
+
+      // 4. Valid pilot retrieve receipt, but missing pilot answers
+      writeFileSync(join(dir, 'pilot-retrieve-receipt.json'), JSON.stringify({
+        pilot: true, campaign: campaign.id, date_repack: true, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+        questions_retrieved: 10, fidelity: { embedding_deferred_pages: 0, rerank_missing_queries: 0 },
+      }));
+      expect(() => assertCountedLaunchGates(dir, campaign)).toThrow(/missing pilot answers/i);
+
+      // 5. Write scored pilot answers for all 3 readers x 2 arms, but no judgments yet
+      const arms = [campaign.gbrainArm, 'whole-conversation-paste'] as const;
+      const judgmentLines: string[] = [];
+      for (const arm of arms) {
+        const armDir = join(dir, 'pilot', 'answers', arm);
+        mkdirSync(armDir, { recursive: true });
+        for (const reader of campaign.readers) {
+          writeFileSync(join(armDir, `${slug(reader)}.ndjson`), JSON.stringify({
+            question_id: 'q-1', arm, reader, outcome: 'scored', answer: 'ok',
+          }) + '\n');
+          judgmentLines.push(JSON.stringify({
+            question_id: 'q-1', arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1,
+          }));
+        }
+      }
+      expect(() => assertCountedLaunchGates(dir, campaign)).toThrow(/missing or failed pilot judgment/i);
+
+      // 6. Write complete scored pilot judgments -> passes
+      mkdirSync(join(dir, 'pilot', 'judgments'), { recursive: true });
+      writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), judgmentLines.join('\n') + '\n');
+      expect(() => assertCountedLaunchGates(dir, campaign)).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('validatePublicationGate enforces retrieve-receipt provenance and full retrieval coverage/fidelity', () => {
+    const baseCoverage = campaign.readers.flatMap(reader => [
+      { reader, arm: campaign.gbrainArm, accounted: 200, readerErrors: 0, judgeErrors: 0 },
+      { reader, arm: 'whole-conversation-paste' as const, accounted: 200, readerErrors: 0, judgeErrors: 0 },
+    ]);
+    const okPanels = { 'openai:gpt-6.2-astra': { check: { passes: true } } };
+
+    const missingReceipt = validatePublicationGate({
+      expectedQuestions: 200, armCoverage: baseCoverage, panelReports: okPanels, requiredJudges: ['openai:gpt-6.2-astra'],
+      retrievalCheck: { receiptPresent: false, receiptCommitMatches: false, receiptVersionMatches: false, uniqueQuestionIds: 200, deferredPages: 0, rerankMissing: 0 },
+    });
+    expect(missingReceipt.passes).toBe(false);
+    expect(missingReceipt.reasons.join('; ')).toMatch(/missing retrieve-receipt\.json/);
+
+    const badCoverage = validatePublicationGate({
+      expectedQuestions: 200, armCoverage: baseCoverage, panelReports: okPanels, requiredJudges: ['openai:gpt-6.2-astra'],
+      retrievalCheck: { receiptPresent: true, receiptCommitMatches: true, receiptVersionMatches: true, uniqueQuestionIds: 199, deferredPages: 1, rerankMissing: 2 },
+    });
+    expect(badCoverage.passes).toBe(false);
+    expect(badCoverage.reasons.join('; ')).toMatch(/incomplete retrieval coverage/);
+    expect(badCoverage.reasons.join('; ')).toMatch(/deferred embedding pages/);
+    expect(badCoverage.reasons.join('; ')).toMatch(/missing rerank queries/);
+
+    const clean = validatePublicationGate({
+      expectedQuestions: 200, armCoverage: baseCoverage, panelReports: okPanels, requiredJudges: ['openai:gpt-6.2-astra'],
+      retrievalCheck: { receiptPresent: true, receiptCommitMatches: true, receiptVersionMatches: true, uniqueQuestionIds: 200, deferredPages: 0, rerankMissing: 0 },
+    });
+    expect(clean.passes).toBe(true);
+    expect(clean.reasons).toEqual([]);
+  });
+
+  test('mergeRetrieveRuns preserves cumulative retrieval spend across partial and no-op resumes', () => {
+    const r1 = mergeRetrieveRuns(null, { runId: 'run-1', committedUsd: 0.25 });
+    expect(r1.cumulative_retrieve_usd).toBeCloseTo(0.25, 6);
+    const r2 = mergeRetrieveRuns({ retrieve_runs: r1.retrieve_runs }, { runId: 'run-2', committedUsd: 0.15 });
+    expect(r2.cumulative_retrieve_usd).toBeCloseTo(0.4, 6);
+    // No-op resume must keep cumulative spend intact
+    const r3 = mergeRetrieveRuns({ retrieve_runs: r2.retrieve_runs }, null);
+    expect(r3.cumulative_retrieve_usd).toBeCloseTo(0.4, 6);
+    // Legacy single-run receipt upgrades cleanly
+    const legacy = mergeRetrieveRuns({ budget_run_id: 'legacy-1', ledger_status: { run: { committed_usd: 0.3 } } }, null);
+    expect(legacy.cumulative_retrieve_usd).toBeCloseTo(0.3, 6);
+  });
+
+  test('assertPanelCompleteness rejects undersized, unbalanced, or missing-reader panel draws', () => {
+    const allReaders = new Set(campaign.readers);
+    expect(() => assertPanelCompleteness(campaign, 120, { [campaign.gbrainArm]: 60, 'whole-conversation-paste': 60 }, allReaders, campaign.readers)).not.toThrow();
+    expect(() => assertPanelCompleteness(campaign, 100, { [campaign.gbrainArm]: 50, 'whole-conversation-paste': 50 }, allReaders, campaign.readers)).toThrow(/at least 120/);
+    expect(() => assertPanelCompleteness(campaign, 120, { [campaign.gbrainArm]: 80, 'whole-conversation-paste': 40 }, allReaders, campaign.readers)).toThrow(/at least 60/);
+    const missingReader = new Set(campaign.readers.slice(0, 2));
+    expect(() => assertPanelCompleteness(campaign, 120, { [campaign.gbrainArm]: 60, 'whole-conversation-paste': 60 }, missingReader, campaign.readers)).toThrow(/missing reader/);
   });
 });

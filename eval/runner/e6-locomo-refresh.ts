@@ -100,6 +100,7 @@ export const LEGACY_CAMPAIGN_ID = 'readme-refresh-v060806-locomo' as const;
 export const DATE_REPACK_CAMPAIGN_ID = '2026-12-09-locomo10-date-repack-v060829' as const;
 export const DATE_REPACK_GBRAIN_COMMIT = '165907e964c651b8693c64ce50a370f2cc0b7d4b';
 export const DATE_REPACK_GBRAIN_VERSION = '0.60.829.0';
+export const DATE_REPACK_GBRAIN_PACKAGE_SHA256 = 'e37b024c67a1481ed55f6fc77030cf72cdcf7c960fc433d83d92a43ea64fc4ed';
 export const DATE_REPACK_PREREGISTRATION_PATH = 'docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md';
 
 export const DATE_REPACK_READERS = [
@@ -126,12 +127,16 @@ export interface CampaignConfig {
   preregistration: string;
   gbrainCommit: string;
   gbrainVersion: string;
+  gbrainPackageSha256?: string;
   gbrainArm: 'gbrain-v060806' | 'gbrain-v060829-date-repack';
   sanitizerScope: string;
   dateRepackRequired: boolean;
   requireExplicitGbrainFlag: boolean;
   requireFreshOutDirOnPrepare: boolean;
   attestPreregistrationOnPaid: boolean;
+  requireLaunchGatesBeforeCounted: boolean;
+  minPanelDraws?: number;
+  lockDefaultSeed: boolean;
   readers: readonly string[];
   judgeForReader: Readonly<Record<string, string>>;
   panelBackupVoters?: readonly PanelMember[];
@@ -152,6 +157,8 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     requireExplicitGbrainFlag: true,
     requireFreshOutDirOnPrepare: false,
     attestPreregistrationOnPaid: false,
+    requireLaunchGatesBeforeCounted: false,
+    lockDefaultSeed: false,
     readers: READERS,
     judgeForReader: JUDGE_FOR_READER,
     defaultSeed: 20261205,
@@ -163,12 +170,16 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     preregistration: DATE_REPACK_PREREGISTRATION_PATH,
     gbrainCommit: DATE_REPACK_GBRAIN_COMMIT,
     gbrainVersion: DATE_REPACK_GBRAIN_VERSION,
+    gbrainPackageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256,
     gbrainArm: 'gbrain-v060829-date-repack',
     sanitizerScope: 'e6-locomo-v060829-date-repack',
     dateRepackRequired: true,
     requireExplicitGbrainFlag: false,
     requireFreshOutDirOnPrepare: true,
     attestPreregistrationOnPaid: true,
+    requireLaunchGatesBeforeCounted: true,
+    minPanelDraws: 120,
+    lockDefaultSeed: true,
     readers: DATE_REPACK_READERS,
     judgeForReader: DATE_REPACK_JUDGE_FOR_READER,
     panelBackupVoters: DATE_REPACK_BACKUP_PANEL,
@@ -347,12 +358,18 @@ export function assertGbrainTarget(
   commit: string | null | undefined,
   version: string | null | undefined,
   campaign: CampaignConfig = CAMPAIGNS[LEGACY_CAMPAIGN_ID],
+  packageSha256?: string | null,
 ): void {
   if (commit !== campaign.gbrainCommit) {
     throw new Error(`gbrain commit mismatch: expected ${campaign.gbrainCommit}, got ${commit ?? 'null'}`);
   }
   if (version !== campaign.gbrainVersion) {
     throw new Error(`gbrain version mismatch: expected ${campaign.gbrainVersion}, got ${version ?? 'null'}`);
+  }
+  if (campaign.gbrainPackageSha256 && packageSha256 !== undefined && packageSha256 !== campaign.gbrainPackageSha256) {
+    throw new Error(
+      `gbrain package_sha256 mismatch: expected ${campaign.gbrainPackageSha256}, got ${packageSha256 ?? 'null'} (refresh node_modules or pass --gbrain <checkout>@${campaign.gbrainCommit})`,
+    );
   }
 }
 
@@ -546,13 +563,36 @@ export function completedPanelVoteIds(
   return done;
 }
 
+export interface RetrievalGateCheck {
+  receiptPresent: boolean;
+  receiptCommitMatches: boolean;
+  receiptVersionMatches: boolean;
+  uniqueQuestionIds: number;
+  deferredPages: number;
+  rerankMissing: number;
+}
+
 export function validatePublicationGate(input: {
   expectedQuestions: number;
   armCoverage: ReadonlyArray<{ reader: string; arm: ArmName; accounted: number; readerErrors: number; judgeErrors: number }>;
   panelReports: Readonly<Record<string, { check?: { passes?: boolean } }>>;
   requiredJudges: readonly string[];
+  retrievalCheck?: RetrievalGateCheck;
 }): { passes: boolean; reasons: string[] } {
   const reasons: string[] = [];
+  if (input.retrievalCheck) {
+    const rc = input.retrievalCheck;
+    if (!rc.receiptPresent) reasons.push('missing retrieve-receipt.json');
+    else {
+      if (!rc.receiptCommitMatches) reasons.push('retrieve-receipt.json gbrain_commit does not match campaign target');
+      if (!rc.receiptVersionMatches) reasons.push('retrieve-receipt.json gbrain_version does not match campaign target');
+    }
+    if (rc.uniqueQuestionIds < input.expectedQuestions) {
+      reasons.push(`incomplete retrieval coverage: ${rc.uniqueQuestionIds}/${input.expectedQuestions} expected questions`);
+    }
+    if (rc.deferredPages > 0) reasons.push(`retrieval has deferred embedding pages: ${rc.deferredPages}`);
+    if (rc.rerankMissing > 0) reasons.push(`retrieval has missing rerank queries: ${rc.rerankMissing}`);
+  }
   for (const c of input.armCoverage) {
     if (c.accounted < input.expectedQuestions) {
       reasons.push(`incomplete coverage for ${c.reader} / ${c.arm}: ${c.accounted}/${input.expectedQuestions}`);
@@ -687,20 +727,25 @@ export function parseCampaignFlag(argv: readonly string[]): CampaignId | null {
 export function parseOutDirFlag(argv: readonly string[]): string | null {
   const readOne = (name: string): string | null => {
     const eqPrefix = `${name}=`;
-    const eqArg = argv.find(a => a.startsWith(eqPrefix));
-    const idx = argv.indexOf(name);
-    if (eqArg && idx >= 0) throw new Error(`duplicate ${name} flag`);
-    if (eqArg) {
-      const val = eqArg.slice(eqPrefix.length);
-      if (!val.trim()) throw new Error(`${name} requires a directory path`);
-      return val;
+    let found: string | null = null;
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      let val: string | null = null;
+      if (a.startsWith(eqPrefix)) {
+        val = a.slice(eqPrefix.length);
+        if (!val.trim()) throw new Error(`${name} requires a directory path`);
+      } else if (a === name) {
+        const next = argv[i + 1];
+        if (!next || next.startsWith('-')) throw new Error(`${name} requires a directory path`);
+        val = next;
+        i++;
+      }
+      if (val !== null) {
+        if (found !== null) throw new Error(`duplicate ${name} flag`);
+        found = val;
+      }
     }
-    if (idx >= 0) {
-      const next = argv[idx + 1];
-      if (!next || next.startsWith('-')) throw new Error(`${name} requires a directory path`);
-      return next;
-    }
-    return null;
+    return found;
   };
   const outVal = readOne('--out');
   const outDirVal = readOne('--out-dir');
@@ -712,11 +757,119 @@ export function parseOutDirFlag(argv: readonly string[]): string | null {
 
 export function assertFreshOutDir(out: string): void {
   if (!existsSync(out)) return;
-  const entries = readdirSync(out);
+  const entries = readdirSync(out).sort();
   if (entries.length > 0) {
     throw new Error(
       `refusing to start in non-empty output directory ${out} (${entries.length} existing entr${entries.length === 1 ? 'y' : 'ies'}); pass a fresh empty --out / --out-dir directory`,
     );
+  }
+}
+
+export function mergeRetrieveRuns(
+  priorReceipt: { retrieve_runs?: Record<string, number>; budget_run_id?: string | null; ledger_status?: { run?: { committed_usd?: number } } } | null,
+  nextRun: { runId: string; committedUsd: number } | null,
+): { retrieve_runs: Record<string, number>; cumulative_retrieve_usd: number } {
+  const runs: Record<string, number> = {};
+  if (priorReceipt?.retrieve_runs && typeof priorReceipt.retrieve_runs === 'object') {
+    for (const [k, v] of Object.entries(priorReceipt.retrieve_runs)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) runs[k] = v;
+    }
+  } else if (priorReceipt?.budget_run_id && typeof priorReceipt.ledger_status?.run?.committed_usd === 'number') {
+    runs[priorReceipt.budget_run_id] = priorReceipt.ledger_status.run.committed_usd;
+  }
+  if (nextRun) {
+    runs[nextRun.runId] = nextRun.committedUsd;
+  }
+  const total = Object.values(runs).reduce((s, v) => s + v, 0);
+  return { retrieve_runs: runs, cumulative_retrieve_usd: total };
+}
+
+export function assertCountedLaunchGates(out: string, campaign: CampaignConfig): void {
+  if (!campaign.requireLaunchGatesBeforeCounted) return;
+  const preflightPath = join(out, 'preflight-receipt.json');
+  if (!existsSync(preflightPath)) {
+    throw new Error(`refusing counted run without passing live preflight receipt at ${preflightPath}; run preflight --live-keys first`);
+  }
+  const pf = JSON.parse(readFileSync(preflightPath, 'utf8')) as {
+    ok?: boolean; mode?: string; campaign?: string; gbrain_commit?: string; gbrain_version?: string;
+  };
+  if (pf.ok !== true || pf.mode !== 'live' || pf.campaign !== campaign.id || pf.gbrain_commit !== campaign.gbrainCommit || pf.gbrain_version !== campaign.gbrainVersion) {
+    throw new Error(`preflight receipt ${preflightPath} does not match passing live preflight for ${campaign.id} (${campaign.gbrainVersion}@${campaign.gbrainCommit})`);
+  }
+  const pilotRetrievePath = join(out, 'pilot-retrieve-receipt.json');
+  if (!existsSync(pilotRetrievePath)) {
+    throw new Error(`refusing counted run without completed pilot retrieve receipt at ${pilotRetrievePath}; run --pilot stages first`);
+  }
+  const pr = JSON.parse(readFileSync(pilotRetrievePath, 'utf8')) as {
+    pilot?: boolean; campaign?: string; date_repack?: boolean; gbrain_commit?: string; gbrain_version?: string;
+    questions_retrieved?: number; fidelity?: { embedding_deferred_pages?: number; rerank_missing_queries?: number };
+  };
+  if (
+    pr.pilot !== true ||
+    pr.campaign !== campaign.id ||
+    (campaign.dateRepackRequired && pr.date_repack !== true) ||
+    pr.gbrain_commit !== campaign.gbrainCommit ||
+    pr.gbrain_version !== campaign.gbrainVersion ||
+    !(typeof pr.questions_retrieved === 'number' && pr.questions_retrieved > 0) ||
+    (pr.fidelity?.embedding_deferred_pages ?? 1) !== 0 ||
+    (pr.fidelity?.rerank_missing_queries ?? 1) !== 0
+  ) {
+    throw new Error(`pilot retrieve receipt ${pilotRetrievePath} failed launch-gate validation for ${campaign.id}`);
+  }
+  const pilotArms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
+  const pilotJudgments = new Map<string, JudgmentRow>();
+  for (const j of requiredJudgesForCampaign(campaign)) {
+    for (const row of readJsonl<JudgmentRow>(join(out, 'pilot', 'judgments', `${slug(j)}.ndjson`))) {
+      pilotJudgments.set(`${row.arm}|${row.reader}|${row.question_id}`, row);
+    }
+  }
+  for (const reader of campaign.readers) {
+    for (const arm of pilotArms) {
+      const ansPath = join(out, 'pilot', 'answers', arm, `${slug(reader)}.ndjson`);
+      const ansRows = [...latestBy(readJsonl<AnswerRow>(ansPath), r => r.question_id).values()];
+      if (ansRows.length === 0) {
+        throw new Error(`refusing counted run: missing pilot answers for ${reader} / ${arm} (${ansPath})`);
+      }
+      const badAns = ansRows.filter(r => r.outcome === 'reader_error' || r.outcome === 'budget_not_run' || r.outcome === 'may_have_billed');
+      if (badAns.length > 0) {
+        throw new Error(`refusing counted run: ${badAns.length} failed pilot answer(s) for ${reader} / ${arm}`);
+      }
+      const scoredAns = ansRows.filter(r => r.outcome === 'scored');
+      if (scoredAns.length === 0) {
+        throw new Error(`refusing counted run: zero scored pilot answers for ${reader} / ${arm}`);
+      }
+      for (const a of scoredAns) {
+        const j = pilotJudgments.get(`${arm}|${reader}|${a.question_id}`);
+        if (!j || j.outcome !== 'scored' || j.score === null) {
+          throw new Error(`refusing counted run: missing or failed pilot judgment for ${reader} / ${arm} / ${a.question_id}`);
+        }
+      }
+    }
+  }
+}
+
+export function assertPanelCompleteness(
+  campaign: CampaignConfig,
+  itemsCount: number,
+  armCounts: Readonly<Record<string, number>>,
+  readersSeen: ReadonlySet<string>,
+  requiredReaders: readonly string[],
+): void {
+  if (!campaign.minPanelDraws) return;
+  if (itemsCount < campaign.minPanelDraws) {
+    throw new Error(`campaign ${campaign.id} requires at least ${campaign.minPanelDraws} panel draws, got ${itemsCount}`);
+  }
+  const minPerArm = Math.floor(campaign.minPanelDraws / 2);
+  for (const arm of [campaign.gbrainArm, 'whole-conversation-paste'] as const) {
+    const count = armCounts[arm] ?? 0;
+    if (count < minPerArm) {
+      throw new Error(`campaign ${campaign.id} requires at least ${minPerArm} panel draws for arm ${arm}, got ${count}`);
+    }
+  }
+  for (const r of requiredReaders) {
+    if (!readersSeen.has(r)) {
+      throw new Error(`campaign ${campaign.id} panel draw is missing reader ${r}`);
+    }
   }
 }
 
@@ -776,8 +929,9 @@ export interface CampaignPreflightOptions {
   out?: string;
   requireFreshOut?: boolean;
   liveKeys?: boolean;
+  paidWindow?: string | null;
   gbrainSpec?: string | null;
-  gbrainTargetOverride?: { commit: string | null; version: string | null };
+  gbrainTargetOverride?: { commit: string | null; version: string | null; packageSha256?: string | null };
   plantedFaults?: readonly PlantedFault[];
   probes?: SelftestProbes;
   env?: Record<string, string | undefined>;
@@ -790,8 +944,9 @@ export interface CampaignPreflightReport {
   ok: true;
   campaign: CampaignId;
   mode: 'keyless' | 'live';
+  paid_window?: string;
   date_repack: boolean;
-  gbrain_target: { commit: string; version: string; checked: boolean };
+  gbrain_target: { commit: string; version: string; checked: boolean; source?: string; package_sha256?: string | null };
   readers: string[];
   judges: Record<string, string>;
   panels: Record<string, { voters: string[]; families: string[] }>;
@@ -829,16 +984,31 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
     panels[grp.judge] = { voters: voters.map(v => v.model), families };
   }
 
+  if (options.liveKeys && (!options.paidWindow || !VALID_WINDOW_RE.test(options.paidWindow))) {
+    throw new Error('preflight --live-keys requires explicit paidWindow authorization before contacting paid providers');
+  }
+
   let gbrainChecked = false;
+  let gbrainSource: string | undefined;
+  let gbrainPkgSha: string | null | undefined;
   if (options.gbrainTargetOverride) {
-    assertGbrainTarget(options.gbrainTargetOverride.commit, options.gbrainTargetOverride.version, campaign);
+    assertGbrainTarget(
+      options.gbrainTargetOverride.commit,
+      options.gbrainTargetOverride.version,
+      campaign,
+      options.gbrainTargetOverride.packageSha256,
+    );
     gbrainChecked = true;
+    gbrainSource = 'override';
+    gbrainPkgSha = options.gbrainTargetOverride.packageSha256 ?? null;
   } else if (options.gbrainSpec || !campaign.requireExplicitGbrainFlag) {
     const gut = resolveGbrainUnderTest(options.gbrainSpec ?? null);
     const id = productIdentityFor(gut);
     const commit = gut.overlay?.build.commit ?? id.loaded_git_head ?? id.declared_sha;
-    assertGbrainTarget(commit, gut.version, campaign);
+    assertGbrainTarget(commit, gut.version, campaign, gut.overlay ? undefined : id.package_sha256);
     gbrainChecked = true;
+    gbrainSource = gut.overlay ? 'overlay' : id.loaded_git_head ? 'git_head' : 'verified_package_sha256';
+    gbrainPkgSha = id.package_sha256;
   }
 
   let pinGuardCaught = false;
@@ -890,8 +1060,9 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
       ok: true,
       campaign: campaign.id,
       mode: 'live',
+      paid_window: options.paidWindow!,
       date_repack: campaign.dateRepackRequired,
-      gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked },
+      gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked, source: gbrainSource, package_sha256: gbrainPkgSha },
       readers: [...campaign.readers],
       judges,
       panels,
@@ -916,7 +1087,7 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
     campaign: campaign.id,
     mode: 'keyless',
     date_repack: campaign.dateRepackRequired,
-    gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked },
+    gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked, source: gbrainSource, package_sha256: gbrainPkgSha },
     readers: [...campaign.readers],
     judges,
     panels,
@@ -939,7 +1110,7 @@ function recallAt(found: readonly string[], gold: readonly string[], k: number):
 }
 
 async function cmdPrepare(argv: readonly string[], out: string, pilotCount: number) {
-  const campaign = resolveCampaign(parseCampaignFlag(argv));
+  const campaign = resolveCampaignForOutDir(argv, out);
   if (campaign.requireFreshOutDirOnPrepare || hasFlag(argv, '--require-empty-out')) {
     assertFreshOutDir(out);
   }
@@ -1044,8 +1215,10 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const gut = resolveGbrainUnderTest(gbrainSpec);
   const prod = productIdentityFor(gut);
   const resolvedCommit = gut.overlay?.build.commit ?? prod.loaded_git_head ?? prod.declared_sha;
-  assertGbrainTarget(resolvedCommit, gut.version, campaign);
+  const gbrainCommitSource = gut.overlay ? 'overlay' : prod.loaded_git_head ? 'git_head' : 'verified_package_sha256';
+  assertGbrainTarget(resolvedCommit, gut.version, campaign, gut.overlay ? undefined : prod.package_sha256);
   attestCampaignPreregistration(campaign);
+  if (!pilot) assertCountedLaunchGates(out, campaign);
 
   const corpus = loadCorpus('locomo');
   const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
@@ -1054,29 +1227,35 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
 
   const retrievalsPath = pilot ? join(out, 'pilot', 'retrievals.ndjson') : join(out, 'retrievals.ndjson');
   const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
+  const receiptPath = join(out, pilot ? 'pilot-retrieve-receipt.json' : 'retrieve-receipt.json');
   const lockPath = pilot ? join(out, 'pilot', '.retrieve.lock') : join(out, '.retrieve.lock');
   const releaseLock = acquireRetrieveLock(lockPath);
   try {
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
   const existingC = readJsonl<ContextRow>(contextsPath);
   assertContextDateRepackMatch([...existingC, ...existingR], dateRepack);
+  const priorReceipt = existsSync(receiptPath) ? JSON.parse(readFileSync(receiptPath, 'utf8')) : null;
   const doneQs = new Set(existingR.map(r => r.question_id));
   const doneCtx = new Set(existingC.map(c => c.question_id));
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && (!doneQs.has(q.id) || !doneCtx.has(q.id))));
 
-  const { run, guard } = startPaidRun(`e6-locomo-retrieve${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
-    ledgerPath,
-    budgetUsd: auth.budgetUsd,
-    programCapUsd: auth.programCapUsd,
-    estimateUsd: pilot ? 0.1 : 0.4,
-    log: l => console.log(`[retrieve] ${l}`),
-  });
-
+  let runId: string | null = priorReceipt?.budget_run_id ?? null;
+  let latestLedgerStatus = priorReceipt?.ledger_status ?? null;
   let totalDeferred = 0;
   let totalRerankMissing = 0;
   let totalReranked = 0;
+  let nextRunCost: { runId: string; committedUsd: number } | null = null;
 
-  try {
+  if (pendingConvs.length > 0) {
+    const { run, guard } = startPaidRun(`e6-locomo-retrieve${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
+      ledgerPath,
+      budgetUsd: auth.budgetUsd,
+      programCapUsd: auth.programCapUsd,
+      estimateUsd: pilot ? 0.1 : 0.4,
+      log: l => console.log(`[retrieve] ${l}`),
+    });
+    runId = run.runId;
+    try {
     const gateway = await importGbrain<{ configureGateway: (c: Record<string, unknown>) => void }>(gut, 'src/core/ai/gateway.ts');
     gateway.configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: process.env });
     const mods: GbrainModules = {
@@ -1183,11 +1362,15 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     if (totalDeferred > 0 || totalRerankMissing > 0) {
       throw new Error(`gbrain retrieval fidelity failure: deferred=${totalDeferred}, rerank_missing=${totalRerankMissing}`);
     }
-  } finally {
-    guard.uninstall();
-    closeRun(ledgerPath, run.runId);
+    } finally {
+      guard.uninstall();
+      closeRun(ledgerPath, run.runId);
+    }
+    latestLedgerStatus = ledgerStatus({ ledgerPath, runId: run.runId });
+    nextRunCost = { runId: run.runId, committedUsd: latestLedgerStatus?.run?.committed_usd ?? 0 };
   }
 
+  const { retrieve_runs, cumulative_retrieve_usd } = mergeRetrieveRuns(priorReceipt, nextRunCost);
   const allR = latestBy(readJsonl<RetrievalRow>(retrievalsPath), r => r.question_id);
   const scopedR = questions.map(q => allR.get(q.id)).filter((r): r is RetrievalRow => Boolean(r));
   const persistedDeferred = scopedR.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0);
@@ -1203,9 +1386,13 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     pilot,
     ...(dateRepack ? { date_repack: true } : {}),
     gbrain_commit: resolvedCommit,
+    gbrain_commit_source: gbrainCommitSource,
     gbrain_version: gut.version,
+    gbrain_package_sha256: prod.package_sha256,
     gbrain_tree: gut.overlay?.build.tree ?? null,
-    budget_run_id: run.runId,
+    budget_run_id: runId,
+    retrieve_runs,
+    cumulative_retrieve_usd,
     questions_retrieved: scopedR.length,
     answerable_questions: answerable.length,
     recall_all_5: answerable.length ? answerable.reduce((s, r) => s + r.recall_all_5!, 0) / answerable.length : null,
@@ -1213,10 +1400,10 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     recall_all_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_all_10!, 0) / answerable.length : null,
     recall_any_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_any_10!, 0) / answerable.length : null,
     fidelity: { embedding_deferred_pages: persistedDeferred, rerank_missing_queries: persistedRerankMissing, reranked_queries: scopedR.filter(r => r.rerank_present).length },
-    ledger_status: ledgerStatus({ ledgerPath, runId: run.runId }),
-    program_ledger_status: ledgerStatus({ ledgerPath }),
+    ledger_status: latestLedgerStatus,
+    program_ledger_status: existsSync(ledgerPath) ? ledgerStatus({ ledgerPath }) : null,
   };
-  writeFileSync(join(out, pilot ? 'pilot-retrieve-receipt.json' : 'retrieve-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
+  writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify(receipt, null, 2));
   } finally {
     releaseLock();
@@ -1574,8 +1761,14 @@ async function cmdJudge(argv: readonly string[], out: string) {
 async function cmdPanelExport(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const perJudge = parsePositiveInt(flag(argv, '--per-judge'), 120, '--per-judge');
+  if (campaign.minPanelDraws && (perJudge < campaign.minPanelDraws || perJudge % 2 !== 0)) {
+    throw new Error(`campaign ${campaign.id} requires an even --per-judge >= ${campaign.minPanelDraws}, got ${perJudge}`);
+  }
   const seed = Number(flag(argv, '--seed') ?? campaign.defaultSeed);
   if (!Number.isSafeInteger(seed)) throw new Error(`--seed must be an integer, got ${flag(argv, '--seed')}`);
+  if (campaign.lockDefaultSeed && seed !== campaign.defaultSeed) {
+    throw new Error(`campaign ${campaign.id} locks panel draw seed to ${campaign.defaultSeed} (got ${seed}); change only by dated amendment`);
+  }
   const chunkSize = parsePositiveInt(flag(argv, '--chunk-size'), 30, '--chunk-size');
 
   const questions = JSON.parse(readFileSync(join(out, 'questions.json'), 'utf8')) as MemoryQuestion[];
@@ -1626,6 +1819,13 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
       }
       chosen.push(...armPicked);
     }
+    assertPanelCompleteness(
+      campaign,
+      chosen.length,
+      Object.fromEntries(arms.map(a => [a, chosen.filter(r => r.arm === a).length])),
+      new Set(chosen.map(r => r.reader)),
+      grp.readers,
+    );
 
     const rng = seededRandom(seed ^ (grp.judge.includes('astra') ? 0x5a5a : 0x1337));
     for (let i = chosen.length - 1; i > 0; i--) {
@@ -1734,6 +1934,9 @@ async function cmdPanelLabel(argv: readonly string[], out: string) {
   const concurrency = parsePositiveInt(flag(argv, '--concurrency'), 4, '--concurrency');
   const seed = Number(flag(argv, '--seed') ?? campaign.defaultSeed);
   if (!Number.isSafeInteger(seed)) throw new Error(`--seed must be an integer, got ${flag(argv, '--seed')}`);
+  if (campaign.lockDefaultSeed && seed !== campaign.defaultSeed) {
+    throw new Error(`campaign ${campaign.id} locks panel seed to ${campaign.defaultSeed} (got ${seed})`);
+  }
   const ledgerPath = resolve(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite'));
   if (auth.keylessUpstream === null) attestCampaignPreregistration(campaign);
 
@@ -1848,6 +2051,14 @@ function cmdPanelCheck(argv: readonly string[], out: string) {
   const items = readJsonl<PanelItem>(join(panelDir, 'items.jsonl'));
   const metas = readJsonl<BlindPanelMeta>(join(panelDir, 'meta.jsonl'));
   const metaById = new Map(metas.map(m => [m.id, m]));
+  const grpForJudge = judgeGroupsForCampaign(campaign).find(g => g.judge === judge);
+  assertPanelCompleteness(
+    campaign,
+    items.length,
+    Object.fromEntries([campaign.gbrainArm, 'whole-conversation-paste'].map(a => [a, metas.filter(m => m.arm === a).length])),
+    new Set(metas.map(m => m.reader)),
+    grpForJudge?.readers ?? campaign.readers,
+  );
   const panelOpts = panelOptionsFor(judge, campaign);
   const voters: PanelMember[] = panelFor(judge, 'family', panelOpts);
 
@@ -1959,7 +2170,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
     recall_all_10: answerableR.length ? answerableR.reduce((s, r) => s + r.recall_all_10!, 0) / answerableR.length : null,
     recall_any_10: answerableR.length ? answerableR.reduce((s, r) => s + r.recall_any_10!, 0) / answerableR.length : null,
     avg_packed_tokens: retrievals.length ? retrievals.reduce((s, r) => s + r.packed_tokens, 0) / retrievals.length : null,
-    retrieve_usd: retrieveReceipt?.ledger_status?.run?.committed_usd ?? null,
+    retrieve_usd: retrieveReceipt?.cumulative_retrieve_usd ?? retrieveReceipt?.ledger_status?.run?.committed_usd ?? null,
   };
 
   const judgmentsByKey = new Map<string, JudgmentRow>();
@@ -2079,11 +2290,21 @@ function cmdAnalyze(argv: readonly string[], out: string) {
     const p = join(out, 'panel', slug(j), 'report.json');
     if (existsSync(p)) panelReports[j] = JSON.parse(readFileSync(p, 'utf8'));
   }
+  const uniqueRetrievalMap = latestBy(retrievals, r => r.question_id);
+  const expectedRetrievalRows = questions.map(q => uniqueRetrievalMap.get(q.id)).filter((r): r is RetrievalRow => Boolean(r));
   const gate = validatePublicationGate({
     expectedQuestions: questions.length,
     armCoverage,
     panelReports,
     requiredJudges,
+    retrievalCheck: {
+      receiptPresent: Boolean(retrieveReceipt),
+      receiptCommitMatches: retrieveReceipt?.gbrain_commit === campaign.gbrainCommit,
+      receiptVersionMatches: retrieveReceipt?.gbrain_version === campaign.gbrainVersion,
+      uniqueQuestionIds: expectedRetrievalRows.length,
+      deferredPages: expectedRetrievalRows.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0),
+      rerankMissing: expectedRetrievalRows.filter(r => !r.rerank_present).length,
+    },
   });
   if (!gate.passes && !allowPartial) {
     throw new Error(`publication gate failed (pass --allow-partial for diagnostic-only output): ${gate.reasons.join('; ')}`);
@@ -2109,8 +2330,8 @@ function cmdAnalyze(argv: readonly string[], out: string) {
     partial: !gate.passes,
     ...(analysisDateRepack ? { date_repack: true } : {}),
     publication_gate: gate,
-    gbrain_commit: retrieveReceipt?.gbrain_commit ?? campaign.gbrainCommit,
-    gbrain_version: retrieveReceipt?.gbrain_version ?? campaign.gbrainVersion,
+    gbrain_commit: retrieveReceipt?.gbrain_commit ?? null,
+    gbrain_version: retrieveReceipt?.gbrain_version ?? null,
     retrieval: retrievalSummary,
     per_reader: perReader,
     pooled_readers: pooledBlock,
@@ -2122,9 +2343,19 @@ function cmdAnalyze(argv: readonly string[], out: string) {
 }
 
 async function cmdPreflight(argv: readonly string[], outRaw: string | null) {
-  const campaign = resolveCampaign(parseCampaignFlag(argv) ?? DATE_REPACK_CAMPAIGN_ID);
+  if (argv.includes('--keyless-upstream') || argv.some(a => a.startsWith('--keyless-upstream='))) {
+    throw new Error('preflight does not support --keyless-upstream; omit --live-keys for keyless selftest');
+  }
+  const resolvedOut = outRaw ? resolve(outRaw) : undefined;
+  const explicitCampaign = parseCampaignFlag(argv);
+  const hasManifest = resolvedOut ? existsSync(join(resolvedOut, 'manifest.json')) : false;
+  const campaign = hasManifest
+    ? resolveCampaignForOutDir(argv, resolvedOut!)
+    : resolveCampaign(explicitCampaign ?? DATE_REPACK_CAMPAIGN_ID);
   const liveKeys = hasFlag(argv, '--live-keys');
-  const allowExistingOut = hasFlag(argv, '--allow-existing-out');
+  const auth = liveKeys ? parsePaidAuth(argv, 'preflight --live-keys') : null;
+  const allowExistingOut = hasFlag(argv, '--allow-existing-out') || hasManifest;
+  const requireFreshOut = Boolean(resolvedOut) && (hasFlag(argv, '--require-empty-out') || !allowExistingOut);
   const gbrainSpec = flag(argv, '--gbrain') ?? null;
   const plantedFaults: PlantedFault[] = [];
   const validFaults = new Set<string>(PLANTED_FAULTS);
@@ -2147,12 +2378,31 @@ async function cmdPreflight(argv: readonly string[], outRaw: string | null) {
   }
   const report = await runCampaignPreflight({
     campaign,
-    out: outRaw ? resolve(outRaw) : undefined,
-    requireFreshOut: Boolean(outRaw) && !allowExistingOut,
+    out: resolvedOut,
+    requireFreshOut,
     liveKeys,
+    paidWindow: auth?.paidWindow ?? null,
     gbrainSpec,
     plantedFaults,
   });
+  if (liveKeys && resolvedOut) {
+    mkdirSync(resolvedOut, { recursive: true });
+    writeFileSync(
+      join(resolvedOut, 'preflight-receipt.json'),
+      JSON.stringify({
+        schema: 'e6-locomo-preflight-receipt/v1',
+        ok: true,
+        mode: 'live',
+        campaign: campaign.id,
+        paid_window: auth!.paidWindow,
+        gbrain_commit: campaign.gbrainCommit,
+        gbrain_version: campaign.gbrainVersion,
+        gbrain_commit_source: report.gbrain_target.source ?? null,
+        gbrain_package_sha256: report.gbrain_target.package_sha256 ?? null,
+        checked_at: report.live_preflight?.checked_at ?? new Date().toISOString(),
+      }, null, 2) + '\n',
+    );
+  }
   console.log(JSON.stringify(report, null, 2));
 }
 
