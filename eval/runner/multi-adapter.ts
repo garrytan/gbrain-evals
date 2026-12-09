@@ -50,6 +50,14 @@
  *                           values fall back to 5 with a warning instead of
  *                           producing zero runs + a crash
  *                           (audit orchestrators-12).
+ *   BRAINBENCH_EMBEDDER     optional provider:model override for local
+ *                           retrieval runs (default openai:text-embedding-3-large),
+ *                           e.g. openai:nomic-embed-text with OPENAI_BASE_URL.
+ *                           Must be paired with BRAINBENCH_EMBEDDING_DIMENSIONS
+ *                           (both or neither). Marks the receipt publishable: false.
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS
+ *                           positive integer vector width in 1..16000 (default
+ *                           1536), paired with BRAINBENCH_EMBEDDER.
  *
  * Receipt: eval/reports/multi-adapter/receipt.json (WS0 contract). Probe
  * universe = adapter x applicable gold-bearing query; an adapter crash is a
@@ -77,7 +85,12 @@ import { getTier5FuzzyQueries, getTier5_5SyntheticQueries } from './queries/inde
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
-import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS, observedSearchFailures } from './retrieval-pins.ts';
+import {
+  retrievalPins,
+  resolveRetrievalEmbedder,
+  observedSearchFailures,
+  type ResolvedRetrievalEmbedder,
+} from './retrieval-pins.ts';
 import { createHash } from 'crypto';
 
 export const BASELINE_SEARCH_CONFIG = retrievalPins();
@@ -95,14 +108,24 @@ export const GBRAIN_PRODUCT_SEARCH_CONFIG: Readonly<Record<string, string>> = {
 /** Adapters that record one search observation per query and must account for every one. */
 const OBSERVED_ADAPTERS = new Set(['gbrain', 'vector-grep-rrf-fusion']);
 
-export function createGbrainProductAdapter(o: { engine?: { kind: EvalEngineKind; pgAdminUrl?: string }; productRoot?: string; expectStubTransport?: boolean } = {}): GbrainInlineAdapter {
+export function createGbrainProductAdapter(o: {
+  engine?: { kind: EvalEngineKind; pgAdminUrl?: string };
+  productRoot?: string;
+  expectStubTransport?: boolean;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
+} = {}): GbrainInlineAdapter {
+  const { embeddingModel, embeddingDimensions, ...rest } = o;
+  const embedder = embeddingModel !== undefined && embeddingDimensions !== undefined
+    ? { model: embeddingModel, dimensions: embeddingDimensions }
+    : resolveRetrievalEmbedder();
   return new GbrainInlineAdapter({
     topK: TOP_K,
     extract: true,
     searchConfig: { ...GBRAIN_PRODUCT_SEARCH_CONFIG },
-    embeddingModel: RETRIEVAL_EMBEDDER,
-    embeddingDimensions: RETRIEVAL_DIMENSIONS,
-    ...o,
+    ...rest,
+    embeddingModel: embeddingModel ?? embedder.model,
+    embeddingDimensions: embeddingDimensions ?? embedder.dimensions,
   }, 'gbrain');
 }
 
@@ -429,6 +452,7 @@ async function scoreOneRun(
   adapter: Adapter,
   pages: Page[],
   families: QueryFamily[],
+  embedder: ResolvedRetrievalEmbedder,
 ): Promise<{ perQuery: PerQueryScore[]; config: unknown; observed: unknown }> {
   // Day 9 sealed qrels enforcement (codex fix #1, #2, #3):
   // Build sanitized copies with no `_facts` and no `gold` fields before
@@ -438,7 +462,7 @@ async function scoreOneRun(
   const state = await adapter.init(publicPages, {
     name: adapter.name,
     searchConfig: BASELINE_SEARCH_CONFIG,
-    shootout: { embedder: RETRIEVAL_EMBEDDER, dim: RETRIEVAL_DIMENSIONS, searchMode: 'balanced' },
+    shootout: { embedder: embedder.model, dim: embedder.dimensions, searchMode: 'balanced' },
   });
   const out: PerQueryScore[] = [];
   try {
@@ -532,6 +556,7 @@ async function scoreAdapter(
   pages: Page[],
   families: QueryFamily[],
   runs: number,
+  embedder: ResolvedRetrievalEmbedder,
 ): Promise<{ scorecards: AdapterScorecard[]; firstRun: PerQueryScore[]; runDetails: Array<{ seed: number; perQuery: PerQueryScore[]; config: unknown; observed: unknown }> }> {
   const perRunAggregates: Map<string, FamilyRunAggregate>[] = [];
   let firstRun: PerQueryScore[] = [];
@@ -542,7 +567,7 @@ async function scoreAdapter(
     // that produces a minimally-scrambled permutation; doesn't matter
     // for correctness since we aggregate across runs.
     const shuffled = shuffleSeeded(pages, i + 1);
-    const detail = await scoreOneRun(adapter, shuffled, families);
+    const detail = await scoreOneRun(adapter, shuffled, families, embedder);
     const perQuery = detail.perQuery;
     runDetails.push({ seed: i + 1, ...detail });
     if (i === 0) firstRun = perQuery;
@@ -691,6 +716,7 @@ export function selectAdapters(all: Adapter[], only: string | undefined): Adapte
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const cli = parseCliArgs(argv);
+  const embedder = resolveRetrievalEmbedder();
   const startedAt = new Date().toISOString();
   const runsPerAdapter = resolveRunsPerAdapter(process.env.BRAINBENCH_N);
   const log = cli.json ? () => {} : console.log;
@@ -733,6 +759,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(ctx.requested ? { engine: { kind: ctx.kind, pgAdminUrl: ctx.pgAdminUrl } } : {}),
       ...(ctx.gut.overlay ? { productRoot: ctx.gut.root } : {}),
       ...(stubEmbed ? { expectStubTransport: true } : {}),
+      embeddingModel: embedder.model,
+      embeddingDimensions: embedder.dimensions,
     }),
     new GraphOracleParseAdapter(ctx),
     new HybridNoGraphAdapter(),
@@ -742,6 +770,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const adapters = selectAdapters(gated ? allAdapters.filter(a => ENGINE_ADAPTERS.has(a.name)) : allAdapters, cli.adapter);
   if (gated) {
     log(`Engine: ${ctx.kind}${ctx.requested ? '' : ' (default)'}, gbrain ${ctx.gut.version}${stubEmbed ? ', stub embeddings (token-hash, keyless)' : ''}; rows not run on it: ${allAdapters.filter(a => !ENGINE_ADAPTERS.has(a.name)).map(a => a.name).join(', ')}\n`);
+  }
+  if (embedder.overridden) {
+    log(`Embedder override: ${embedder.model} (${embedder.dimensions}d, publishable=false)\n`);
   }
 
   // Probe universe: adapter x applicable gold-bearing query.
@@ -768,7 +799,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     log(`- ${a.name} ...`);
     const t0 = Date.now();
     try {
-      const { scorecards: sc, firstRun, runDetails } = await scoreAdapter(a, pages, fams, runsPerAdapter);
+      const { scorecards: sc, firstRun, runDetails } = await scoreAdapter(a, pages, fams, runsPerAdapter, embedder);
       runsByAdapter[a.name] = runDetails;
       for (const p of firstRun) {
         if (p.error) acc.error(`${a.name}:${p.query_id}`, 'sut', p.error);
@@ -854,7 +885,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     n_scored: summary.n_scored,
     completion_rate: summary.completion_rate,
     errors: summary.errors,
-    publishable: summary.publishable && failedAdapters.length === 0 && !stubEmbed,
+    publishable: summary.publishable && failedAdapters.length === 0 && !stubEmbed && !embedder.overridden,
     gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersion(),
     gbrain_pin: gbrainPin(),
     ...gateRunnerReceiptFields(ctx),
@@ -864,8 +895,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       runs_per_adapter: runsPerAdapter,
       top_k: TOP_K,
       result_unit: 'first five ranked page results from each adapter; adapter retrieval pools differ',
-      embedding_model: RETRIEVAL_EMBEDDER,
-      embedding_dimensions: RETRIEVAL_DIMENSIONS,
+      embedding_model: embedder.model,
+      embedding_dimensions: embedder.dimensions,
+      ...(embedder.overridden ? { embedding_override: true } : {}),
       hybrid_search_config: BASELINE_SEARCH_CONFIG,
       corpus_sha256: createHash('sha256').update(JSON.stringify(pages)).digest('hex'),
       queries_sha256: createHash('sha256').update(JSON.stringify(families)).digest('hex'),

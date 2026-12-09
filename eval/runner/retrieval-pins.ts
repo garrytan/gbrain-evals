@@ -5,6 +5,86 @@ export const RETRIEVAL_EMBEDDER = 'openai:text-embedding-3-large';
 export const RETRIEVAL_DIMENSIONS = 1536;
 export const RETRIEVAL_RERANKER = 'voyage:rerank-2.5';
 
+/**
+ * Optional environment-variable override for local retrieval benchmarks (for
+ * example, a local llama-server or other OpenAI-compatible embedding endpoint
+ * reached via OPENAI_BASE_URL):
+ *
+ *   BRAINBENCH_EMBEDDER              provider:model id with non-empty provider
+ *                                    and model and no whitespace
+ *                                    (e.g. openai:nomic-embed-text)
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS  positive integer vector width in 1..16000
+ *
+ * Both or neither must be set (blank or whitespace-only values count as unset).
+ * Resolved lazily by runners so importing this module never throws on env state.
+ * Any active override marks the run's receipt publishable: false.
+ */
+export const BRAINBENCH_EMBEDDER_ENV = 'BRAINBENCH_EMBEDDER';
+export const BRAINBENCH_EMBEDDING_DIMENSIONS_ENV = 'BRAINBENCH_EMBEDDING_DIMENSIONS';
+/** pgvector vector(N) column upper bound (VECTOR_MAX_DIM). */
+export const MAX_RETRIEVAL_EMBEDDING_DIMENSIONS = 16000;
+
+export interface ResolvedRetrievalEmbedder {
+  model: string;
+  dimensions: number;
+  overridden: boolean;
+}
+
+const EMBEDDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*:[^:\s]\S*$/;
+
+export function isValidRetrievalEmbedderId(value: string): boolean {
+  return EMBEDDER_ID_RE.test(value) && !value.includes('://');
+}
+
+export function resolveRetrievalEmbedder(
+  env: Record<string, string | undefined> = process.env,
+): ResolvedRetrievalEmbedder {
+  const rawModel = env[BRAINBENCH_EMBEDDER_ENV]?.trim() ?? '';
+  const rawDims = env[BRAINBENCH_EMBEDDING_DIMENSIONS_ENV]?.trim() ?? '';
+  const hasModel = rawModel.length > 0;
+  const hasDims = rawDims.length > 0;
+
+  if (!hasModel && !hasDims) {
+    return {
+      model: RETRIEVAL_EMBEDDER,
+      dimensions: RETRIEVAL_DIMENSIONS,
+      overridden: false,
+    };
+  }
+
+  if (hasModel !== hasDims) {
+    const setVar = hasModel ? BRAINBENCH_EMBEDDER_ENV : BRAINBENCH_EMBEDDING_DIMENSIONS_ENV;
+    const missingVar = hasModel ? BRAINBENCH_EMBEDDING_DIMENSIONS_ENV : BRAINBENCH_EMBEDDER_ENV;
+    throw new Error(
+      `${BRAINBENCH_EMBEDDER_ENV} and ${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must either both be set or both be unset (${setVar} is set without ${missingVar}).`,
+    );
+  }
+
+  if (!isValidRetrievalEmbedderId(rawModel)) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDER_ENV} must use provider:model format with non-empty provider and model and no whitespace, got ${JSON.stringify(rawModel)}.`,
+    );
+  }
+
+  if (!/^\d+$/.test(rawDims)) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}, got ${JSON.stringify(rawDims)}.`,
+    );
+  }
+  const dimensions = Number(rawDims);
+  if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > MAX_RETRIEVAL_EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}, got ${JSON.stringify(rawDims)}.`,
+    );
+  }
+
+  return {
+    model: rawModel,
+    dimensions,
+    overridden: true,
+  };
+}
+
 export function retrievalPins(reranker = false, autocut = false): Record<string, string> {
   return {
     'search.mode': 'balanced',
