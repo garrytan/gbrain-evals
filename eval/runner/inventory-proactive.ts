@@ -203,18 +203,41 @@ export async function callMcpOk(arm: Pick<ToolsArm, 'call'>, tool: string, args:
   return out;
 }
 
-export function claimFreshOutputDir(outputDir: string): string {
+export function claimFreshOutputDir(outputDir: string, opts?: { sourceTree?: SourceTreeIdentity }): string {
   if (existsSync(outputDir) && readdirSync(outputDir).length > 0) {
     throw new Error(`Refusing to run Stage-0 into non-empty output directory: ${outputDir}`);
   }
   mkdirSync(outputDir, { recursive: true });
   const claimPath = join(outputDir, '.run-claim.json');
+  const payload: Record<string, unknown> = {
+    pid: process.pid,
+    claimed_at: new Date().toISOString(),
+    ...(opts?.sourceTree ? { source_tree: opts.sourceTree } : {}),
+  };
   try {
-    writeFileSync(claimPath, JSON.stringify({ pid: process.pid, claimed_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
+    writeFileSync(claimPath, `${JSON.stringify(payload)}\n`, { flag: 'wx' });
   } catch (err) {
     throw new Error(`Refusing to run Stage-0 into already-claimed output directory ${outputDir}: ${(err as Error).message}`);
   }
   return claimPath;
+}
+
+export function readClaimedSourceTree(outputDir: string): SourceTreeIdentity {
+  const claimPath = join(outputDir, '.run-claim.json');
+  if (!existsSync(claimPath)) {
+    throw new Error(`Missing launch run claim (.run-claim.json) in ${outputDir}; cannot recover launch source_tree identity`);
+  }
+  let parsed: { source_tree?: SourceTreeIdentity } | null = null;
+  try {
+    parsed = JSON.parse(readFileSync(claimPath, 'utf8')) as { source_tree?: SourceTreeIdentity };
+  } catch (err) {
+    throw new Error(`Unreadable launch run claim (.run-claim.json) in ${outputDir}: ${(err as Error).message}`);
+  }
+  const tree = parsed?.source_tree;
+  if (!tree || typeof tree !== 'object' || typeof tree.scheme !== 'string' || typeof tree.files !== 'number') {
+    throw new Error(`Launch run claim in ${outputDir} does not record source_tree; refusing to substitute current checkout identity`);
+  }
+  return tree;
 }
 const extractRefSlugs = (text: string) => [...new Set([...text.matchAll(/reference\/[a-z0-9-]+/g)].map(m => m[0]))].sort();
 const bareModel = (model: string) => (model.includes(':') ? model.slice(model.indexOf(':') + 1) : model);
@@ -398,15 +421,14 @@ export interface RunSessionOptions {
 function extractRunUsage(run: AgentRun): { usage: NormalizedUsage; usd: number } {
   const stepUsage = sumUsage((run.steps ?? []).map(s => s.usage).filter((u): u is NormalizedUsage => u !== null));
   const stepUsd = (run.steps ?? []).reduce((s, st) => s + st.usd, 0);
-  const runUsage: NormalizedUsage = {
-    uncached_input: run.usage.input,
-    cache_read: run.usage.cache_read,
-    cache_write: run.usage.cache_write,
-    output: run.usage.output,
-    total_input: run.usage.input + run.usage.cache_read + run.usage.cache_write,
+  const uncached_input = Math.max(run.usage.input, stepUsage.uncached_input);
+  const cache_read = Math.max(run.usage.cache_read, stepUsage.cache_read);
+  const cache_write = Math.max(run.usage.cache_write, stepUsage.cache_write);
+  const output = Math.max(run.usage.output, stepUsage.output);
+  return {
+    usage: { uncached_input, cache_read, cache_write, output, total_input: uncached_input + cache_read + cache_write },
+    usd: Math.max(run.usd, stepUsd),
   };
-  const useRun = runUsage.total_input > stepUsage.total_input || runUsage.output > stepUsage.output;
-  return { usage: useRun ? runUsage : stepUsage, usd: Math.max(run.usd, stepUsd) };
 }
 export interface SessionRunResult {
   summary: SessionScoreSummary;
@@ -470,21 +492,26 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         onAbort: (partialRun, err) => {
           const isBudget = (err as Error).name === 'BudgetExceededError';
           const { usage, usd } = extractRunUsage(partialRun);
-          persistRawTurn(partialRun, isBudget ? 'budget_exceeded' : 'fail_closed', usage, usd);
-          const steps = partialRun.steps ?? [];
-          if (steps.some(s => s.usage !== null) || usage.total_input > 0 || usage.output > 0) {
-            const abortedTurn: ScoredTurnRecord = {
-              turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug,
-              stop: isBudget ? 'budget' : 'harness_error',
-              ...(partialRun.error ? { error: partialRun.error } : {}),
-              answer: scoreTurnAnswer(turn, opts.corpus.gold, partialRun.final as Record<string, unknown> | null),
-              trace: scoreToolTrace(turn, partialRun.tools, pointerDelivered),
-              usage, usd, steps,
-            };
-            const partialSummary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns, abortedTurn] });
-            if (opts.onTurnAbort) opts.onTurnAbort(abortedTurn, partialSummary);
-            else opts.onTurnComplete?.(abortedTurn, partialSummary);
-          }
+          try {
+            persistRawTurn(partialRun, isBudget ? 'budget_exceeded' : 'fail_closed', usage, usd);
+          } catch { /* never mask original abort error */ }
+          try {
+            const steps = partialRun.steps ?? [];
+            const hasPartialWork = steps.some(s => s.usage !== null) || usage.total_input > 0 || usage.output > 0;
+            if (opts.onTurnAbort || (opts.onTurnComplete && hasPartialWork)) {
+              const abortedTurn: ScoredTurnRecord = {
+                turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug,
+                stop: isBudget ? 'budget' : 'harness_error',
+                ...(partialRun.error ? { error: partialRun.error } : {}),
+                answer: scoreTurnAnswer(turn, opts.corpus.gold, partialRun.final as Record<string, unknown> | null),
+                trace: scoreToolTrace(turn, partialRun.tools, pointerDelivered),
+                usage, usd, steps,
+              };
+              const partialSummary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns, abortedTurn] });
+              if (opts.onTurnAbort) opts.onTurnAbort(abortedTurn, partialSummary);
+              else opts.onTurnComplete?.(abortedTurn, partialSummary);
+            }
+          } catch { /* never mask original abort error */ }
         },
         scripted: opts.scriptedByTurn ? opts.scriptedByTurn(turn) : undefined,
         beforeModelRequest: async (ctx) => {
@@ -683,16 +710,25 @@ export async function checkListPagesSuppressionSafe(
           const assembled = await contextEngine.assemble({ sessionId, turnId: turn1Id, messages: ctx.transcript, prompt: turn1.prompt });
           if (armId === 'arm1_proactive_tail' && tailCoordinator) {
             const dynamicTail = tailCoordinator.resolveForModelRequest({ sessionId, turnId: turn1Id }) ?? '';
-            if (turn1Step0Ref.slugs === null) turn1Step0Ref.slugs = extractRefSlugs(dynamicTail);
-            const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail }) : { applied: false, payload: ctx.payload };
+            const injected = dynamicTail
+              ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail })
+              : { applied: false, payload: ctx.payload, reason: undefined as string | undefined };
+            if (dynamicTail && !injected.applied) {
+              throw new InventoryHarnessError('tail_prefix_mutation_leak', `list_pages suppression probe (${armId}) failed to inject Turn-1 dynamic tail into ${ctx.provider} wire payload: ${injected.reason ?? 'unknown'}`);
+            }
             if (injected.applied) tailCoordinator.markModelRequestDelivered({ sessionId });
+            if (turn1Step0Ref.slugs === null) turn1Step0Ref.slugs = injected.applied ? extractRefSlugs(dynamicTail) : [];
             return { payload: injected.payload as Record<string, unknown> };
           }
           const addition = assembled.systemPromptAddition ?? '';
+          const outPayload = appendSystemAddition(ctx.provider, ctx.payload, addition);
           if (turn1Step0Ref.slugs === null) turn1Step0Ref.slugs = extractRefSlugs(addition);
-          return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition) };
+          return { payload: outPayload };
         },
       });
+      if (turn1Run.stop !== 'submitted') {
+        throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) Turn 1 did not submit cleanly (stop=${turn1Run.stop}${turn1Run.error ? `: ${turn1Run.error}` : ''})`);
+      }
       if (!turn1Step0Ref.slugs || !turn1Step0Ref.slugs.includes(turn1.registry_slug)) {
         throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) failed Turn-1 Step-0 baseline pointer delivery for ${turn1.registry_slug} (emitted: ${JSON.stringify(turn1Step0Ref.slugs ?? [])})`);
       }
@@ -700,42 +736,55 @@ export async function checkListPagesSuppressionSafe(
       if (!listEv || listEv.error || isMcpToolErrorText(listEv.result)) {
         throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) failed to execute Turn-1 list_pages: ${listEv?.error ?? listEv?.result?.slice(0, 200) ?? 'missing'}`);
       }
-      const list_pages_contained_slug = listEv.result.includes(turn2.registry_slug);
+      const list_pages_contained_slug = extractRefSlugs(listEv.result).includes(turn2.registry_slug);
       if (!list_pages_contained_slug) {
         throw new InventoryHarnessError('retrieval_not_harness', `list_pages({ limit: 100, sort: "slug" }) did not list ${turn2.registry_slug}, so suppression probe would be vacuous`);
       }
 
-      let turn2Emitted: string[] = [];
+      const turn2Ref: { emitted: string[] | null; delivered: boolean } = { emitted: null, delivered: false };
       const turn2Id = `${sessionId}-turn-2`;
-      await runAgent({
+      const turn2Run = await runAgent({
         model: bareModel(INVENTORY_PROACTIVE_DEFAULT_SUBJECT), system: baseSystem, user: turn2.prompt, arm: h.arm,
         submitTool: INVENTORY_SUBMIT_TOOL, maxTurns: 1, wrapUpTurn: false, conversation: turn1Run.conversation ?? {},
         scripted: () => ({ name: 'submit_answer', args: { sources: [] } }),
         beforeModelRequest: async (ctx) => {
           if (opts?.assembleOverride) {
             const over = await opts.assembleOverride({ arm: armId, sessionId, turnId: turn2Id, messages: ctx.transcript, prompt: turn2.prompt });
-            turn2Emitted = over.emitted;
+            turn2Ref.emitted = over.emitted;
+            turn2Ref.delivered = over.emitted.length > 0;
             return { payload: ctx.payload };
           }
           const assembled = await contextEngine.assemble({ sessionId, turnId: turn2Id, messages: ctx.transcript, prompt: turn2.prompt });
           if (armId === 'arm1_proactive_tail' && tailCoordinator) {
             const dynamicTail = tailCoordinator.resolveForModelRequest({ sessionId, turnId: turn2Id }) ?? '';
-            turn2Emitted = extractRefSlugs(dynamicTail);
-            const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail }) : { applied: false, payload: ctx.payload };
+            const injected = dynamicTail
+              ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: ctx.payload, dynamicTail })
+              : { applied: false, payload: ctx.payload, reason: undefined as string | undefined };
+            if (dynamicTail && !injected.applied) {
+              throw new InventoryHarnessError('tail_prefix_mutation_leak', `list_pages suppression probe (${armId}) failed to inject Turn-2 dynamic tail into ${ctx.provider} wire payload: ${injected.reason ?? 'unknown'}`);
+            }
             if (injected.applied) tailCoordinator.markModelRequestDelivered({ sessionId });
+            turn2Ref.emitted = injected.applied ? extractRefSlugs(dynamicTail) : [];
+            turn2Ref.delivered = injected.applied;
             return { payload: injected.payload as Record<string, unknown> };
           }
           const addition = assembled.systemPromptAddition ?? '';
-          turn2Emitted = extractRefSlugs(addition);
-          return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition) };
+          const outPayload = appendSystemAddition(ctx.provider, ctx.payload, addition);
+          turn2Ref.emitted = extractRefSlugs(addition);
+          turn2Ref.delivered = addition.length > 0;
+          return { payload: outPayload };
         },
       });
+      if (turn2Run.stop !== 'submitted') {
+        throw new InventoryHarnessError('retrieval_not_harness', `list_pages suppression probe (${armId}) Turn 2 did not submit cleanly (stop=${turn2Run.stop}${turn2Run.error ? `: ${turn2Run.error}` : ''})`);
+      }
+      const turn2Emitted = turn2Ref.emitted ?? [];
       arms[armId] = {
         arm: armId,
         expected_slug: turn2.registry_slug,
         list_pages_contained_slug,
         turn2_step0_emitted: turn2Emitted,
-        preserved: turn2Emitted.includes(turn2.registry_slug),
+        preserved: turn2Ref.delivered && turn2Emitted.includes(turn2.registry_slug),
       };
     }
 
@@ -923,7 +972,7 @@ export async function probeParticlePreflight(
 export function buildStage0Receipt(params: {
   model: string; repeats: number; seed: number; corpusSha256: string; startedAt: string;
   product: ReturnType<typeof productIdentityFor>; sessionsByArm: Record<ArmId, SessionScoreSummary[]>;
-  sourceTree?: SourceTreeIdentity;
+  sourceTree?: SourceTreeIdentity; claimOutputDir?: string;
   duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
   rawSessionsFile?: string; fatalError?: unknown; fatalFromInfraStop?: boolean;
 }): { receipt: Receipt; arms: Record<ArmId, ArmAggregateSummary>; verdict: Stage0GateVerdict } {
@@ -962,7 +1011,7 @@ export function buildStage0Receipt(params: {
     gbrain_version: params.product.version ?? gbrainVersion(), gbrain_pin: gbrainPin(),
     resolved_config: { uncounted_stage0_smoke: true, model: params.model, repeats: params.repeats, seed: params.seed, arms: INVENTORY_ARMS },
     hashes: { corpus_sha256: params.corpusSha256 }, started_at: params.startedAt, finished_at: new Date().toISOString(),
-    execution: { source_tree: params.sourceTree ?? sourceTreeIdentity(), product: params.product },
+    execution: { source_tree: params.sourceTree ?? (params.claimOutputDir ? readClaimedSourceTree(params.claimOutputDir) : sourceTreeIdentity()), product: params.product },
     accounting: { planned: totalTurns, attempted: Math.min(totalTurns, Math.max(allTurns.length, scoredTurns + errors.length)), scored: scoredTurns, errors: Math.min(totalTurns - scoredTurns, errors.length), misses: Math.max(0, scoredTurns - exactTotal), source: 'runner' },
     cost: { usd: topUsd, input_tokens: topIn, output_tokens: topOut, basis: params.budgetSummary ? 'participant ledger summary (includes preflight)' : 'normalized provider usage via q1/usage.ts' },
     delivered_tokens: { tokens: armUsage.total_input + armUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
@@ -1121,7 +1170,7 @@ export async function runStage0Smoke(opts: {
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
   const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
 
-  claimFreshOutputDir(opts.outputDir);
+  claimFreshOutputDir(opts.outputDir, { sourceTree });
   const receiptPath = join(opts.outputDir, 'receipt.json');
   const rawSessionsPath = join(opts.outputDir, 'raw-sessions.jsonl');
   const turnsCheckpointPath = join(opts.outputDir, 'turns-checkpoint.jsonl');

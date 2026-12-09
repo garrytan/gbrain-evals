@@ -23,7 +23,7 @@ import {
   assertKeylessCiOutputSafe, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
   checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
   INVENTORY_PROACTIVE_DEFAULT_SUBJECT, InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed,
-  parseRegistryToSubmission, probeParticlePreflight, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger,
+  parseRegistryToSubmission, probeParticlePreflight, readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger,
   runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
@@ -666,6 +666,26 @@ describe('inventory-proactive Stage-0 fail-closed guards (zero network)', () => 
     });
     expect(validateStoredReceipt(launchPub)).toEqual([]);
 
+    // Persisted launch source_tree in .run-claim.json survives crash-recovery receipt finalization and refuses claims missing source_tree.
+    const claimTreeDir = mkdtempSync(join(tmpdir(), 'invp-claim-tree-'));
+    const legacyClaimDir = mkdtempSync(join(tmpdir(), 'invp-legacy-claim-'));
+    try {
+      claimFreshOutputDir(claimTreeDir, { sourceTree: launchTree });
+      expect(readClaimedSourceTree(claimTreeDir)).toEqual(launchTree);
+      const recoveredBuilt = buildStage0Receipt({
+        model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeats: 1, seed: DEFAULT_CORPUS_SEED,
+        corpusSha256: corpus.corpus_sha256, startedAt: new Date().toISOString(),
+        product: overlayProduct, claimOutputDir: claimTreeDir,
+        sessionsByArm: { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+      });
+      expect(recoveredBuilt.receipt.execution?.source_tree).toEqual(launchTree);
+      claimFreshOutputDir(legacyClaimDir);
+      expect(() => readClaimedSourceTree(legacyClaimDir)).toThrow(/does not record source_tree/);
+    } finally {
+      rmSync(claimTreeDir, { recursive: true, force: true });
+      rmSync(legacyClaimDir, { recursive: true, force: true });
+    }
+
     // Public receipt scrubs dollar figures AND provider error bodies/credentials in both errors[] and turns[].error,
     // and infra-stop aborts do not double-count errors or attempts.
     const synthAuth = ['Bea', 'rer ', 'testauth', '_secret_987654'].join('');
@@ -1247,6 +1267,28 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         })).rejects.toThrow(/Budget cap reached on step 2/);
         expect(fallbackTurns).toHaveLength(1);
         expect(fallbackTurns[0]!.usage.cache_write).toBe(3000);
+
+        // Zero-usage Step-0 BudgetExceededError still invokes onTurnAbort (keeping sessions and checkpoints aligned) and a throwing hook never masks the original abort error.
+        const step0AbortFetch = (async () => {
+          const err = new Error('Budget cap reached on step 1');
+          err.name = 'BudgetExceededError';
+          throw err;
+        }) as unknown as typeof fetch;
+        const step0Aborts: ScoredTurnRecord[] = [];
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: step0AbortFetch,
+          onTurnAbort: (t) => { step0Aborts.push(t); },
+        })).rejects.toThrow(/Budget cap reached on step 1/);
+        expect(step0Aborts).toHaveLength(1);
+        expect(step0Aborts[0]!.stop).toBe('budget');
+        expect(step0Aborts[0]!.usage.total_input).toBe(0);
+
+        await expect(runInventorySession({
+          handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          fetchImpl: step0AbortFetch,
+          onTurnAbort: () => { throw new Error('secondary checkpoint disk failure'); },
+        })).rejects.toThrow(/Budget cap reached on step 1/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -1286,6 +1328,16 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     expect(preservedReport.arms.arm1_proactive_tail.preserved).toBe(true);
     expect(preservedReport.arms.arm2_proactive_prefix_mutating.list_pages_contained_slug).toBe(true);
     expect(preservedReport.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
+
+    // 2b. Ordinary error thrown during Turn-2 assembly causes runAgent stop='error' and must fail closed instead of authorizing paid runs.
+    let turn2Err: unknown = null;
+    try {
+      await checkListPagesSuppressionSafe(corpus, gut.root, handle!, {
+        assembleOverride: async () => { throw new Error('synthetic Turn-2 assembly failure'); },
+      });
+    } catch (err) { turn2Err = err; }
+    expect(turn2Err).toBeInstanceOf(InventoryHarnessError);
+    expect((turn2Err as InventoryHarnessError).code).toBe('retrieval_not_harness');
 
     // 3. Real pinned gbrain empirical probe (CI-safe before and after GST-5938 lands in gbrain):
     const empirical = await checkListPagesSuppressionSafe(corpus, gut.root, handle!, { failClosed: false });
@@ -1334,6 +1386,7 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       } catch (err) { stage0Err = err; }
       expect(captureCalls).toBe(1);
       expect(deadFetch.count()).toBe(0);
+      expect(readClaimedSourceTree(outDir)).toEqual(launchTree);
       if (!empirical.safe) {
         expect(stage0Err).toBeInstanceOf(InventoryHarnessError);
         expect((stage0Err as InventoryHarnessError).code).toBe('list_pages_slug_suppression');
