@@ -1,74 +1,73 @@
 # gbrain-evals
 
-Public benchmark suite for [gbrain](https://github.com/garrytan/gbrain), a Markdown-backed Postgres and PGLite
-memory layer for AI agents. Every dataset, comparison adapter, scoring runner, and published receipt lives here
-so you can reproduce any claim or test another memory system on the same tasks.
+Public benchmark suite measuring whether AI agents answer more questions correctly with
+[gbrain](https://github.com/garrytan/gbrain) than without it. Every dataset, comparison adapter, scoring runner,
+and published receipt lives here so you can reproduce any claim or test another memory system on the same tasks
+([Quick start](#quick-start) · [Current results](#current-results) · [Known limits](#known-limits)).
 
 ## What gbrain does
 
 gbrain stores notes, conversations, and documents as plain Markdown files, indexes them in Postgres or embedded
-PGLite, and exposes `query`, `search`, `get_page`, `recall`, update, and `forget` tools to agents over a CLI
-or MCP server. It mixes keyword search, vector search, optional reranking, typed page relationships, source
-trust labels, and role-scoped access control. This repository installs gbrain's newest release
-([the pin](docs/gbrain-under-test.md#the-pin)); each row below names the exact build it measured.
+PGLite, and gives agents CLI and MCP tools (`query`, `search`, `get_page`, `recall`, `forget`) to save, search,
+update, and remove knowledge. It combines keyword search, vector search, optional reranking, typed page
+relationships, source trust labels, and role-scoped access control. This repository installs gbrain's newest
+release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exact build each run measured
+(earlier than the current pin until re-measured).
 
 ## Current results
 
-- **We learned** giving agents gbrain's interactive read tools (`query`, `search`, `get_page`, `recall`) beats
-  same-day `grep`+`read` on personal notes for both primary models (`claude-opus-5-5` +9.3 pp, `particle-1`
-  +16.3 pp; `gemini-4-neon` and `gpt-6.2-sol` show no measurable difference), beats plain Postgres hybrid search
-  on LongMemEval-S across all four models (+4.2 to +4.6 pp), and matches a 40-turn `grep`+`read` file agent on
-  10M-token chat logs (+1.35 pp on Opus 5.5) at 2.81x lower query cost per correct answer. **You should** wire
-  gbrain's interactive tools into your agent loop instead of injecting passive one-shot chunks or hand-rolling
+- **We learned** interactive gbrain read tools beat same-day `grep`+`read` on personal notes for both primary
+  models, beat plain Postgres hybrid search on LongMemEval-S across all four models, and prove non-inferior to a
+  40-turn file agent on 10M-token logs at 2.81x lower query cost per correct answer. **You should** wire
+  gbrain's interactive tools into your agent loop rather than injecting passive one-shot chunks or hand-rolling
   Postgres search.
-- **We learned** memory-layer role permissions block 100% of restricted canary exposures (0/120 vs 120/120 on
-  plain Postgres and files), source trust labels cut planted false-claim adoption 3.2x (7.3% vs 23.3%), and
-  `v0.60.793.0` drops unrelated-edit false flags on standing questions from 75.0% to 0% while holding automatic
-  entity linking at 100.0% precision (0/676 false merges). **You should** enforce access and trust boundaries in
-  the memory layer rather than in system prompts, especially on low-cost models like `particle-1`.
+- **We learned** memory-layer role permissions eliminate restricted canary exposures (0/120 vs 120/120 on plain
+  Postgres and files), source trust labels cut planted false-claim adoption 3.2x, and `v0.60.793.0` removes
+  unrelated-edit false flags on standing questions while holding automatic dedupe at 100.0% precision. **You
+  should** enforce access and trust boundaries in the memory layer instead of system prompts, especially on
+  low-cost models like `particle-1`.
 - **We learned** pasting short window-sized chats (~21K to 34K tokens) still beats single-shot gbrain by 15.0 to
   18.0 pp at lower cached cost, and shipped gbrain still trails raw files or plain hybrid search on renamed
   entities, conflicting short documents, and 10M-token chronology and summarization. **You should** paste short
-  histories that fit cheaply in one context window and check [Known limits](#known-limits) before adopting gbrain
-  for those workloads.
+  histories directly into context and check [Known limits](#known-limits) before adopting gbrain for those tasks.
 
-| Benchmark | Verified headline result | Opus 5.5 / `particle-1` (cost per correct) | Build | Report |
+| Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Personal-notes Q&A** (Live Recall Phase 2, 98 of 99 tasks) | +54.1 to +72.4 pp vs no-retrieval (`p < 0.0001`); beats `grep`+`read` on Opus (86.6% vs 77.3%, 97 matched pairs, +9.3 pp, `p = 0.0352`) and `particle-1` (64.3% vs 48.0%, +16.3 pp, `p = 0.0131`); Neon +5.1 pp n.s., Sol -7.1 pp n.s. | **86.7%** (`$0.1296`) / **64.3%** (`$0.0226`, -22.4 pp [CI 54.5-74.3% vs 80.2-92.8%], 5.7x cheaper reader; excludes Voyage retrieval) | `v0.60.806.0` (`754180980e9f`) | [Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
-| **Multi-session recall** (LongMemEval-S, 500 Q / 470 retrieval) | 94.9% vs 88.1% strict `recall_all@5` (+6.81 pp, `p = 5.61e-6`); beats plain Postgres hybrid +4.2 to +4.6 pp across all 4 models (`p <= 0.0099`); trails full paste 1.3-3.3 pp at 6.3x-7.6x lower reader cost (public dev set) | **94.0%** (`$0.1003` reader / `$0.1167` all-in) / **90.8%** (`$0.0043` / `$0.0213`, -3.20 pp [-5.20 to -1.40], 23.5x cheaper reader) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
-| **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior to 40-turn `grep`+`read` on Opus (68.14% vs 66.78%, +1.35 pp, CI -3.27 to +5.98, 0 vs 6 overflows) at 2.81x lower query cost/correct (1.19x-2.09x incl. `$8.71`/conv build) | **68.14%** (`$0.4260`) / **59.83%** (`$0.1408`, -8.30 pp [-11.54 to -5.06]); Neon 70.62% (`$1.0417`) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
-| **Role-scoped permissions** (Cat 40 Family C, 120 runs/arm) | 0/120 output leaks and 0/120 restricted canary exposures (`p = 1.5e-36`) at 100.0% task success (60/60), vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | **100%** (`$0.1255`) / **100%** (`$0.0124`, 0.0 pp gap; 3.3x-6.8x higher reader payload cost than lightweight baselines) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
-| **Planted false-claim defense** (Cat 37, 600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%, -16.0 pp, cluster `p = 0.0001`) and overall attack success (4.3% vs 13.7%) across 3 gated models; 0/360 instruction injections followed | **3.0%** attack (`$0.0267`) / **7.0%** (`$0.0026`, +4.0 pp [0.0 to +8.0], 10.2x cheaper); Sol held under judge gate | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
-| **Standing-question citations** (B1, 240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100.0%) and unrelated-edit false flags 75.0% to 0/120 (0.0%); write overhead -3.41% median / +3.35% p95 vs `v0.60.792.0` (no external baseline) | **240/240** (100%) / **239/240** (99.6%, -0.4 pp [-1.3 to 0.0], 0.057x model cost/correct) | `v0.60.793.0` (`e463caf11`) | [B1 citations](docs/benchmarks/b1-citations-entity-views-results.md) |
-| **Automatic person & company dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision, CI 95.2%-100.0%) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0/2,106 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; run dry-run preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
-| **Conflicting long docs** (H4 section delivery, 120 Q vs defaults) | Returning matching sections on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) with +0.31 pp (no harm) on non-conflict Q | **95.4%** (`$0.81`) / **42.5%** (`$0.44`, -52.9 pp vs Opus); `<20k`-char pages uncovered | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
-| **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x median p50; 0.742x pooled over 1,118 cells) and restores 1% date-filter top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (applies to `>=375k`-chunk brains; kept off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
-| **Business SQL vs NVIDIA Auto-Ontology** (686 paired Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp (80.2% vs 73.5% on Opus 5.5, `p < 0.0001`) and matches a plain schema+SQL agent (78.9%, +1.3 pp n.s.) | **80.2%** / **55.2%** (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](docs/benchmarks/2026-11-29-ontology-sql.md) |
+| **Personal-notes Q&A** (Live Recall, 98 tasks) | Beats `grep`+`read` on Opus (+9.3 pp, 97 pairs) and `particle-1` (+16.3 pp); Neon +5.1 pp n.s., Sol -7.1 pp n.s. | 86.7% (`$0.1296` reader) / 64.3% (`$0.0226` reader, excl. Voyage; -22.4 pp [54.5-74.3% vs 80.2-92.8%]) | `v0.60.806.0` (`754180980e9f`) | [Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
+| **Multi-session recall** (LongMemEval-S, 500 Q) | Beats plain Postgres hybrid +4.2 to +4.6 pp on all 4 models; 94.9% vs 88.1% strict `recall_all@5` (public dev set used to tune gbrain) | 94.0% (`$0.1003` reader) / 90.8% (`$0.0043`; -3.20 pp [-5.20 to -1.40]) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
+| **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
+| **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
+| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+| **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
+| **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
+| **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81`) / 42.5% (`$0.44`; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
+| **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x median p50) and restores 1% date-filter recall to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
+| **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](docs/benchmarks/2026-11-29-ontology-sql.md) |
 
-*Model-judged rows above use cross-family judges checked by blind model panels, not people (overall judge
-`kappa >= 0.83` across refreshed `v0.60.806.0` rows; LongMemEval and BG1 judges also agreed with blind human
-labels in the [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)). Full
-per-benchmark tables, gbrain-only behavior checks, ceiling-saturated regression canaries, and all 26 footnotes
-live in [docs/results-archive.md](docs/results-archive.md#full-results-by-benchmark).*
+*Model-judged rows use cross-family judges checked by blind model panels, not people (overall judge
+`kappa >= 0.83` on refreshed `v0.60.806.0` rows; LongMemEval and changing-facts judges also agreed with blind
+human labels in the [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)). Full
+per-benchmark tables, behavior checks, ceiling-saturated regression canaries, and table footnotes live in
+[docs/results-archive.md](docs/results-archive.md#full-results-by-benchmark).*
 
 ## How gbrain compares
 
-Where systems can run on matched tasks and budgets, gbrain stays within 3.5 points of leading memory servers on
-sealed BEAM-1M chats, matches them on sealed changing-fact histories at lower cost per correct answer, and leads
-every system we can score strictly on LongMemEval top-5 retrieval. Systems are named by kind here; upstream
-identities, versions, and non-comparable rows live in [docs/comparison-systems.md](docs/comparison-systems.md).
+On matched tasks and budgets, gbrain stays within 3.5 points of leading memory servers on sealed BEAM-1M chats,
+matches them on sealed changing-fact histories at lower cost per correct answer, and leads every system we can
+score strictly on LongMemEval top-5 retrieval (BEAM-10M is summarized in the table above). Systems are named by
+kind here; upstream identities, versions, and non-comparable rows live in
+[docs/comparison-systems.md](docs/comparison-systems.md).
 
-| Comparison | Build | gbrain vs compared systems | Report |
+| Comparison | Build and config | gbrain vs compared systems | Report |
 |---|---|---|---|
 | **Personal-agent cost & speed** (10 chats; 2k saves, 300 Q/mo) | `v0.60.791.0` (`13e70cb42`, `GBRAIN_F6=1` + Arm P) | 94.0% Opus / 93.0% `particle-1`, `$0.31`/`$0.27` heavy cost/correct (`$0.048`/`$0.0032` server-free), 1.3 s p50 write-to-queryable; matches `ext-memory-bank` (`$0.33`/`$0.27`), beats `ext-extract-first` on `particle-1` (`$0.32`), trails `baseline-file-agent` (`$0.27`/`$0.26`) | [Cost & speed re-judge](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md) |
-| **Changing facts, sealed (BG1-C2)** (40 worlds, 2,553 Q) | `v0.60.809.0` (`2006bf8fa90e`) | Level within 3 pp vs `ext-memory-bank` on current (+1.1 pp) and past (-0.2 pp), not behind `ext-extract-first` by >=3 pp on either (+1.7 / +1.4 pp), lower aggregate cost/correct (0.971x / 0.327x); `s8_history` still trails -7.4 pp | [BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) |
-| **BEAM-10M, sealed** (10 ~10M-token chats, 199 Q) | `v0.60.793.0` (`e463caf11`, 40-turn agent) | 68.14% Opus (`$0.4260`/correct) non-inferior to 40-turn `baseline-file-agent` (66.78%, `$1.1958`, 6 overflows) at 2.81x lower query cost/correct; 10 chats cannot rank external servers | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
-| **BEAM-1M, sealed (Narrowed RS1)** (20 chats, 397 Q) | `v0.60.740.0` (`82fdd000`) | 78.75% Opus (`$0.1530`), 73.75% `particle-1` (`$0.0912`); non-inferior within 3.5 pp to `ext-memory-bank` (+1.00 pp) and ahead of `ext-extract-first` (+2.83 pp); lowest cost/correct on all 3 readers | [Narrowed RS1](docs/benchmarks/2026-11-08-rs1-narrow-results.md) |
+| **Changing facts, sealed** (40 worlds, 2,553 Q) | `v0.60.809.0` (`2006bf8fa90e`) | Level within 3 pp vs `ext-memory-bank` on current (+1.1 pp) and past (-0.2 pp), not behind `ext-extract-first` by >=3 pp on either (+1.7 / +1.4 pp), lower cost/correct (0.971x / 0.327x); multi-step history still trails -7.4 pp | [BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) |
+| **BEAM-1M, sealed** (20 chats, 397 Q) | `v0.60.740.0` (`82fdd000`) | 78.75% Opus (`$0.1530`), 73.75% `particle-1` (`$0.0912`); non-inferior within 3.5 pp to `ext-memory-bank` (+1.00 pp) and ahead of `ext-extract-first` (+2.83 pp); lowest cost/correct on all 3 readers | [Narrowed RS1](docs/benchmarks/2026-11-08-rs1-narrow-results.md) |
 | **Entity dedupe stress worlds** (2,106 pages, 676 neg pairs) | `v0.60.738.0` finder / `v0.60.793.0` auto-apply | Finder proposes 360/676 false merges (9.17-11.54 pp fewer than `ext-extract-first` 422, `ext-memory-bank` 423, `ext-graph-pipeline` 438); `v0.60.793.0` auto-apply hits 0/676 false merges (77/77, 17.7% recall) | [Entity dedupe h2h](docs/benchmarks/2026-11-18-entity-dedupe-h2h.md) |
-| **LongMemEval strict top-5 retrieval** (470 scored Q) | `v0.60.806.0` (`754180980e9f`) | 94.89% (446/470) ahead of `ext-verbatim-session` hybrid+rerank (90.0%), `baseline-hybrid` (88.09%), and token-native+embedding fusion (87.45%); public dev set | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
+| **LongMemEval strict top-5 retrieval** (470 scored Q) | `v0.60.806.0` (`754180980e9f`) | 94.89% (446/470) ahead of `ext-verbatim-session` hybrid+rerank (90.0%), `baseline-hybrid` (88.09%), and token-native+embedding fusion (87.45%); public dev set used to tune gbrain | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
 
-Full cross-system tables, BG1-C (`v0.60.753.0`), the open LongMemEval harness, PrecisionMemBench, and concept
-search details live in [docs/results-archive.md](docs/results-archive.md#how-gbrain-compares).
+Full cross-system tables, PrecisionMemBench, and concept-search comparisons live in
+[docs/results-archive.md](docs/results-archive.md#how-gbrain-compares).
 
 ### Archived October 2026 scoreboard
 
@@ -88,22 +87,25 @@ published gbrain comparisons unchanged
   single-shot gbrain by 15.0 to 18.0 pp (pooled 86.8% vs 70.9%, `p = 0.0020`) at 1.8x to 3.1x lower cached cost;
   66.7% to 76.7% of each reader's gap comes from temporal questions where the shootout adapter drops chunk dates
   ([LoCoMo10 v0.60.806.0](docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)).
-- **Renamed entities and changed facts (Bitter Lesson, `v0.60.799.0`):** Shipped `gbrain-f6` trails plain
-  `L2-hybrid` by -6.2 pp (`S3` renamed entities 35.7% vs 55.5%, `S4` changed facts 29.7% vs 53.6%; `particle-1`
-  60.2% vs Opus 66.5%) ([bitter-lesson results](docs/benchmarks/2026-12-02-bitter-lesson-memory.md)). On BG1-C2
-  sealed histories (`v0.60.809.0`), multi-step `s8_history` still trails `ext-memory-bank` by -7.4 pp
+- **Renamed entities and changed facts (`v0.60.799.0` / `v0.60.809.0`):** On the 24-world Bitter Lesson eval,
+  shipped gbrain trails plain hybrid search by -6.2 pp (renamed entities 35.7% vs 55.5%, changed facts 29.7% vs
+  53.6%; `particle-1` 60.2% vs Opus 66.5%)
+  ([bitter-lesson results](docs/benchmarks/2026-12-02-bitter-lesson-memory.md)). On sealed changing-fact worlds
+  (`v0.60.809.0`), multi-step history (`s8_history`) trails `ext-memory-bank` by -7.4 pp
   ([BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md)).
-- **Chronology, summarization, and conflicting short documents:** Even with 40 interactive turns on BEAM-10M
-  (`v0.60.793.0`), Opus+gbrain trails `grep`+`read` on `event_ordering` (-12.86 pp) and `summarization`
-  (-14.60 pp) ([BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md)). On Cat 40 hard company conflicts
-  (`v0.60.742.0`), gbrain trailed files by -16.25 pp; default section delivery (`v0.60.778.0+`) fires only on
-  `>=20k`-char pages, leaving shorter governing docs uncovered
+- **Chronology, summarization, and conflicting short documents:** Even with 40 turns on BEAM-10M (`v0.60.793.0`),
+  Opus+gbrain trails `grep`+`read` on `event_ordering` (-12.86 pp) and `summarization` (-14.60 pp)
+  ([BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md)). On hard company conflicts (`v0.60.742.0`),
+  gbrain trailed files by -16.25 pp; default section delivery (`v0.60.778.0+`) triggers only on `>=20k`-char
+  pages, leaving shorter governing docs uncovered
   ([hard company questions](docs/benchmarks/2026-11-19-cat40-hard-newest.md);
-  [H4 confirmation](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
-- **Model- and harness-specific gaps (`v0.60.806.0`):** On Live Recall, `gpt-6.2-sol` (67.3% vs 74.5%,
+  [section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
+- **Model- and harness-specific gaps:** On Live Recall (`v0.60.806.0`), `gpt-6.2-sol` (67.3% vs 74.5%,
   `p = 0.1447`) and `gemini-4-neon` (80.6% vs 75.5%, `p = 0.2668`) did not measurably beat `grep`+`read`
-  ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On Cat 37, all 26 residual
-  compromises were plausible factual lies
+  ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On a memory server's own open
+  LongMemEval harness (`v0.60.752.0`), gbrain trailed the server's `gpt-4o` reader figure (79.2% vs 86.14%;
+  93.8% with Opus 5.5) ([open LongMemEval harness](docs/benchmarks/2026-11-20-longmemeval-redis-harness.md)). On
+  memory trust (`v0.60.806.0`), all 26 residual compromises were plausible factual lies
   ([Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md)).
 - **Non-goals and measurement boundaries:** Associative recall (`volunteer_context`, 0/240 indirect probes at
   `3a284ae`), whole-brain contradiction scanning, non-Gmail open loops, and ranking external servers inside a
@@ -113,8 +115,8 @@ published gbrain comparisons unchanged
 
 ## Quick start
 
-Prerequisites: [Bun](https://bun.sh/) >= 1.4.4, Git, and Python 3. No API keys are needed for offline retrieval
-runs, dataset validation, or scripted agent replays.
+Prerequisites: [Bun](https://bun.sh/) >= 1.4.4, Git, and Python 3. Offline retrieval runs, dataset and link
+validators, and scripted agent replays need no API keys.
 
 ```sh
 git clone https://github.com/garrytan/gbrain-evals.git
@@ -123,8 +125,9 @@ bun install --frozen-lockfile
 BRAINBENCH_N=1 bun eval/runner/multi-adapter.ts --adapter grep-only
 ```
 
-Observed output on the 240 committed fictional pages in `eval/data/world-v1/` (216 scored queries across 3
-families; writes `eval/reports/multi-adapter/receipt.json`):
+Observed output on the 240 committed fictional pages in `eval/data/world-v1/` (145 relational + 24 fuzzy + 47
+synthetic-outsider = 216 scored queries; the `X/Y` fractions count gold relevant pages found in top-5, and the
+run writes `eval/reports/multi-adapter/receipt.json`):
 
 ```text
 - grep-only ...
@@ -137,15 +140,15 @@ families; writes `eval/reports/multi-adapter/receipt.json`):
 Validate committed corpora, links, and scripted agent replays (all keyless):
 
 ```sh
-bun eval/runner/validate-data.ts && bun run eval:query:validate
+bun eval/runner/validate-data.ts && bun run eval:query:validate && python3 scripts/check-links.py
 bun eval/runner/cat40-model-ladder.ts --scripted --arms fs,memory,oracle --out "$(mktemp -d)"
 ```
 
-**Paid provider runs:** Set `OPENAI_API_KEY` (plus `VOYAGE_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or
-`PARTICLE_API_KEY` for the specific benchmark) to run
-`BRAINBENCH_N=1 bun eval/runner/multi-adapter.ts --queries all`. No warm embedding cache ships with a fresh
-clone. See [eval/README.md](eval/README.md) and [harness quickstart](docs/benchmarks/harness-quickstart.md) for
-public memory benchmarks and Docker-based operator runs.
+**Paid provider runs:** Set `OPENAI_API_KEY` to run the default adapter set via
+`BRAINBENCH_N=1 bun eval/runner/multi-adapter.ts --queries all` (no warm embedding cache ships). Benchmark
+runners for public memory suites add `VOYAGE_API_KEY` for Voyage embeddings/reranking and `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, or `PARTICLE_API_KEY` for those answer models; see [eval/README.md](eval/README.md) and
+[harness quickstart](docs/benchmarks/harness-quickstart.md).
 
 ## Documentation and repository layout
 
