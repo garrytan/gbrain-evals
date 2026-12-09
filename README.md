@@ -18,7 +18,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 
 - **We learned** interactive gbrain read tools beat same-day `grep`+`read` on personal notes for both primary
   models, beat plain Postgres hybrid search on LongMemEval-S across all four models, and prove non-inferior to a
-  40-turn file agent on 10M-token logs at 2.81x lower query cost per correct answer. **You should** wire
+  40-turn file agent on 10M-token logs at 2.81x lower query cost per correct answer (excl. `$8.71`/conv build). **You should** wire
   gbrain's interactive tools into your agent loop rather than injecting passive one-shot chunks or hand-rolling
   Postgres search.
 - **We learned** memory-layer role permissions eliminate restricted canary exposures (0/120 vs 120/120 on plain
@@ -41,14 +41,15 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81`) / 42.5% (`$0.44`; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
-| **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x median p50) and restores 1% date-filter recall to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
+| **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](docs/benchmarks/2026-11-29-ontology-sql.md) |
 
 *Model-judged rows use cross-family judges checked by blind model panels, not people (overall judge
-`kappa >= 0.83` on refreshed `v0.60.806.0` rows; LongMemEval and changing-facts judges also agreed with blind
-human labels in the [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)). Full
-per-benchmark tables, behavior checks, ceiling-saturated regression canaries, and table footnotes live in
-[docs/results-archive.md](docs/results-archive.md#full-results-by-benchmark).*
+`kappa >= 0.83` on refreshed `v0.60.806.0` rows; conflicting long docs uses a construction-labelled judge,
+ontology SQL uses deterministic execution match, and LongMemEval and changing-facts judges also agreed with blind
+human labels across 736 items in the [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)).
+Per-arm calibration caveats, full per-benchmark tables, behavior checks, regression canaries, and table footnotes
+live in [docs/results-archive.md](docs/results-archive.md#full-results-by-benchmark).*
 
 ## How gbrain compares
 
@@ -60,7 +61,7 @@ kind here; upstream identities, versions, and non-comparable rows live in
 
 | Comparison | Build and config | gbrain vs compared systems | Report |
 |---|---|---|---|
-| **Personal-agent cost & speed** (10 chats; 2k saves, 300 Q/mo) | `v0.60.791.0` (`13e70cb42`, `GBRAIN_F6=1` + Arm P) | 94.0% Opus / 93.0% `particle-1`, `$0.31`/`$0.27` heavy cost/correct (`$0.048`/`$0.0032` server-free), 1.3 s p50 write-to-queryable; matches `ext-memory-bank` (`$0.33`/`$0.27`), beats `ext-extract-first` on `particle-1` (`$0.32`), trails `baseline-file-agent` (`$0.27`/`$0.26`) | [Cost & speed re-judge](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md) |
+| **Personal-agent cost & speed** (10 chats; 2k saves, 300 Q/mo) | `v0.60.791.0` (`13e70cb42`, opt-in `GBRAIN_F6=1` + Arm P) | 94.0% Opus / 93.0% `particle-1` (shipped defaults 73.5%/70.5%; no same-build no-F6 control), `$0.31`/`$0.27` heavy cost/correct (`$0.048`/`$0.0032` server-free), 1.3 s p50; matches `ext-memory-bank`, beats `ext-extract-first` on `particle-1`, trails `baseline-file-agent` | [Cost & speed re-judge](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md) |
 | **Changing facts, sealed** (40 worlds, 2,553 Q) | `v0.60.809.0` (`2006bf8fa90e`) | Level within 3 pp vs `ext-memory-bank` on current (+1.1 pp) and past (-0.2 pp), not behind `ext-extract-first` by >=3 pp on either (+1.7 / +1.4 pp), lower cost/correct (0.971x / 0.327x); multi-step history still trails -7.4 pp | [BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) |
 | **BEAM-1M, sealed** (20 chats, 397 Q) | `v0.60.740.0` (`82fdd000`) | 78.75% Opus (`$0.1530`), 73.75% `particle-1` (`$0.0912`); non-inferior within 3.5 pp to `ext-memory-bank` (+1.00 pp) and ahead of `ext-extract-first` (+2.83 pp); lowest cost/correct on all 3 readers | [Narrowed RS1](docs/benchmarks/2026-11-08-rs1-narrow-results.md) |
 | **Entity dedupe stress worlds** (2,106 pages, 676 neg pairs) | `v0.60.738.0` finder / `v0.60.793.0` auto-apply | Finder proposes 360/676 false merges (9.17-11.54 pp fewer than `ext-extract-first` 422, `ext-memory-bank` 423, `ext-graph-pipeline` 438); `v0.60.793.0` auto-apply hits 0/676 false merges (77/77, 17.7% recall) | [Entity dedupe h2h](docs/benchmarks/2026-11-18-entity-dedupe-h2h.md) |
@@ -97,7 +98,7 @@ published gbrain comparisons unchanged
   Opus+gbrain trails `grep`+`read` on `event_ordering` (-12.86 pp) and `summarization` (-14.60 pp)
   ([BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md)). On hard company conflicts (`v0.60.742.0`),
   gbrain trailed files by -16.25 pp; default section delivery (`v0.60.778.0+`) triggers only on `>=20k`-char
-  pages, leaving shorter governing docs uncovered
+  pages (Sol still trails files by -4.58 pp even with section delivery on, and shorter governing docs remain uncovered)
   ([hard company questions](docs/benchmarks/2026-11-19-cat40-hard-newest.md);
   [section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
 - **Model- and harness-specific gaps:** On Live Recall (`v0.60.806.0`), `gpt-6.2-sol` (67.3% vs 74.5%,
