@@ -548,12 +548,18 @@ export async function runVms(o: VmRun): Promise<boolean> {
       }
       const p = o.payloadFor(world);
       const vm = { name: devVmName(owner, world, nowMs()), remote: `work/${basename(REPO_ROOT)}/${p.out}`, local: join(o.out, 'worlds') };
-      launched.push(vm);
       const proofArgs = proofFile ? ['--preflight-proof', proofFile] : [];
       const args = [runner, 'run', ...proofArgs, '-s', o.size, '-l', location, '-n', vm.name, '--src', REPO_ROOT, '--only', shipFile, '--setup', setup,
         ...VM_KEYS.flatMap(k => ['--pass', k]), '--pull', `${vm.remote}:${vm.local}`, '--', `bun eval/runner/shootout-cell.ts remote --cell-b64 ${Buffer.from(JSON.stringify(p)).toString('base64')}`];
       const log = openSync(join(o.out, `${world}.log`), 'a');
-      const proc = Bun.spawn(['bash', ...args], { cwd: REPO_ROOT, env: { ...process.env, UBI_GC_HOURS: '0' }, stdin: 'ignore', stdout: log, stderr: log });
+      let proc: ReturnType<typeof Bun.spawn>;
+      try {
+        proc = Bun.spawn(['bash', ...args], { cwd: REPO_ROOT, env: { ...process.env, UBI_GC_HOURS: '0' }, stdin: 'ignore', stdout: log, stderr: log });
+      } catch (err) {
+        closeSync(log);
+        throw err;
+      }
+      launched.push(vm);
       running.push(proc.exited.finally(() => closeSync(log)));
     }
     codes = await Promise.all(running);

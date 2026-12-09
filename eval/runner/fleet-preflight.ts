@@ -1530,6 +1530,10 @@ export function requiredProviderKeysForCampaign(
         cellKeys.add(override);
         if (override !== 'GEMINI_API_KEY' && !explicitDefaultGemini) cellKeys.delete('GEMINI_API_KEY');
       }
+      if (cellKeys.size === 0 && opts.fallbackOpenAI !== false) {
+        const cellHasOnlyNonProbed = requiredNonProbedKeysForCampaign(manifest, [c]).length > 0;
+        if (!cellHasOnlyNonProbed) cellKeys.add('OPENAI_API_KEY');
+      }
       for (const k of cellKeys) keys.add(k);
     }
   }

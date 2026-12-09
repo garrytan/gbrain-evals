@@ -1101,15 +1101,6 @@ export class Campaign {
     return [process.execPath, join(REPO_ROOT, 'eval/runner/shootout-cell.ts'), 'remote', '--cell-b64', Buffer.from(JSON.stringify(payload)).toString('base64'), '--port', String(port)];
   }
 
-  /** Verify or refresh wave preflight proof for a cell before reserving or launching its lease. */
-  async ensurePreflightForCell(
-    cellId: string,
-    runner: Runner,
-    opts: { preflightFetch?: typeof fetch; verifiedWavePreflight?: unknown; maxAgeMs?: number; preflightNowMs?: () => number } = {},
-  ): Promise<unknown> {
-    return this.preflightVmLaunch(this.cell(cellId), runner, opts);
-  }
-
   private async preflightVmLaunch(
     c: CellSpec,
     runner: Runner,

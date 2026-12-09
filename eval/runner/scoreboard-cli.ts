@@ -402,7 +402,7 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
     keys: readonly import('./fleet-preflight.ts').PreflightKeyEnv[],
     nonProbedKeys: readonly import('./fleet-preflight.ts').NonProbedProviderKeyEnv[],
     allowEmpty: boolean,
-    extraState?: Record<string, unknown>,
+    extra?: { partial?: boolean; state?: Record<string, unknown> },
   ) => {
     try {
       return await fp.assertFleetPreflight({
@@ -417,10 +417,11 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
       if (e instanceof fp.FleetPreflightError) {
         throw refuse({
           code: 'PREFLIGHT_FAILED',
+          ...(extra?.partial ? { partial: true } : {}),
           message: e.message,
           why: 'a Ubicloud fleet cannot boot and a paid wave cannot start until both the keyless planted-bug selftest and the one-call provider key/quota preflight pass',
           fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
-          state: { preflight_code: e.code, ...(extraState ?? {}) },
+          state: { preflight_code: e.code, ...(extra?.state ?? {}) },
         });
       }
       throw e;
@@ -440,9 +441,9 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
       if (capStop) break;
       try { c.checkCapHeadroom(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
       // Refresh or verify wave preflight proof BEFORE reserving the next lease when proof age approaches expiry,
-      // so a transient 402/429 fails closed without stranding a reserved lease.
-      if (!local) {
-        const cellKeylessLoopback = !!cell.local && loopbackUpstream;
+      // so a transient 402/429 fails closed without stranding a reserved lease (applies to paid --local waves too).
+      if (!keylessLoopback) {
+        const cellKeylessLoopback = (local || !!cell.local) && loopbackUpstream;
         const cellKeys = cellKeylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, [cell], { fallbackOpenAI: q1Manifest });
         const cellNonProbedKeys = cellKeylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, [cell]);
         const covered = fp.verifiedPreflightCoversKeys(wavePreflight, cellKeys, {
@@ -453,14 +454,14 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
           ...(opts.preflightNowMs ? { nowMs: opts.preflightNowMs() } : {}),
         });
         if (!covered && !cellKeylessLoopback) {
-          const remainingCells = loopbackUpstream ? cells.slice(idx).filter(x => !x.local) : cells.slice(idx);
+          const remainingCells = loopbackUpstream ? (local ? [] : cells.slice(idx).filter(x => !x.local)) : cells.slice(idx);
           const remKeys = fp.requiredProviderKeysForCampaign(c.manifest, remainingCells, { fallbackOpenAI: q1Manifest });
           const remNonProbedKeys = fp.requiredNonProbedKeysForCampaign(c.manifest, remainingCells);
           wavePreflight = await runWavePreflight(
             remKeys,
             remNonProbedKeys,
             (!q1Manifest && remKeys.length === 0) || (remKeys.length === 0 && remNonProbedKeys.length > 0),
-            { cell: cell.id, results },
+            { partial: results.length > 0, state: { cell: cell.id, results } },
           );
         }
       }

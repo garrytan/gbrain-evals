@@ -1,5 +1,5 @@
-- Harden fleet preflight mid-wave refresh, checkpoint salvage, standalone parity, and VM draining (GST-5847):
-  - Refresh aging wave preflight proofs in `eval/runner/scoreboard-cli.ts` and `eval/runner/shootout-cell.ts` before reserving the next lease so transient HTTP 402/429 responses never strand a reserved lease.
-  - Salvage un-pulled checkpoints from leftover `created` VMs in `eval/runner/predictive/scale-latency/ubicloud.ts` before preflight-abort teardown while keeping fail-closed VM refusal and teardown intact.
+- Harden fleet preflight mid-wave refresh, checkpoint recovery copies, standalone parity, and VM draining (GST-5847):
+  - Refresh aging wave preflight proofs in `eval/runner/scoreboard-cli.ts` and `eval/runner/shootout-cell.ts` before reserving the next lease (including paid `--local` waves and per-cell key unions), returning a partial refusal if earlier cells already ran so transient HTTP 402/429 responses never strand a reserved lease.
+  - Copy un-pulled checkpoints and output directories from leftover created VMs in `eval/runner/predictive/scale-latency/ubicloud.ts` into isolated per-VM `preflight-salvage/<vm>` directories with a bounded timeout before preflight-abort teardown (retrying on previously failed teardowns), keeping fail-closed VM refusal and teardown intact.
   - Align zero-dependency nightly standalone invariant checks in `eval/runner/fleet-preflight.ts` with production judge and budget-ledger checks and verify parity in keyless tests without importing `gbrain`.
   - Drain already-running VMs in `finally` inside `eval/runner/bg1/dev-loop.ts` `runVms` before rethrowing on mid-wave preflight refresh failure so no VM is left orphaned.

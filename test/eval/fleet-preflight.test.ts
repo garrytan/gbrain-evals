@@ -1647,7 +1647,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
         }),
         preflightFetch: fetchImpl,
         preflightNowMs: () => now,
-      })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED' } });
+      })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED', partial: true } });
 
       expect(calls).toHaveLength(2);
       expect(launchedCells).toEqual(['cell-a']);
@@ -1696,6 +1696,48 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     expect(resume429Calls).toHaveLength(1);
     expect(cRes.leases().filter(l => l.cell === 'cell-a' && l.status === 'reserved')).toHaveLength(0);
     closeLedgers();
+
+    // Subcase E: Q1 mixed wave (default-provider cell + Gemini cell, no manifest.models) unions per-cell keys (OpenAI + Gemini).
+    const mixedKeys = requiredProviderKeysForCampaign(
+      { kind: 'q1-scoreboard-campaign', cells: [{}, { pass: ['GEMINI_API_KEY'] }] },
+      [{}, { pass: ['GEMINI_API_KEY'] }],
+      { fallbackOpenAI: true },
+    );
+    expect(mixedKeys).toContain('OPENAI_API_KEY');
+    expect(mixedKeys).toContain('GEMINI_API_KEY');
+
+    // Subcase F: --local paid wave (without loopback keyless upstream) also refreshes aging proof before reserving cell-b.
+    const localDir = makeTempDir('preflight-local-midwave-');
+    const localState = join(localDir, 'state');
+    const localManifest = join(localDir, 'local-campaign.json');
+    writeFileSync(localManifest, JSON.stringify({
+      kind: 'oss-shootout-campaign',
+      schema_version: 1,
+      campaign_id: 'oss-local-midwave',
+      cap_usd: 10,
+      ledger: join(localDir, 'local-ledger.sqlite'),
+      models: ['gemini:gemini-4-neon'],
+      cells: [
+        { id: 'cell-a', system: 'fake', benchmark: 'fixture', config: 'common', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'] },
+        { id: 'cell-b', system: 'fake', benchmark: 'fixture', config: 'common', lease_usd: 2, command: 'true', pass: ['GEMINI_API_KEY'] },
+      ],
+    }));
+    let localNow = 1_800_000_000_000;
+    let localProbe = 0;
+    const { fetchImpl: localFetch, calls: localCalls } = makeMockFetch(url => {
+      localProbe++;
+      if (localProbe === 1) return okResponseForUrl(url);
+      return new Response('rate limit', { status: 429 });
+    });
+    await expect(runCells(['--campaign', localManifest, '--state', localState, '--cells', 'cell-a,cell-b', '--local'], {
+      runner: settleRunner(() => { localNow += WAVE_PRE_RESERVE_MAX_AGE_MS + 5_000; }),
+      preflightFetch: localFetch,
+      preflightNowMs: () => localNow,
+    })).rejects.toMatchObject({ op: { code: 'PREFLIGHT_FAILED', partial: true } });
+    expect(localCalls).toHaveLength(2);
+    const localCamp = new Campaign(localManifest, localState);
+    expect(localCamp.leases().filter(l => l.cell === 'cell-b')).toHaveLength(0);
+    closeLedgers();
   });
 
   test('2. predictive/scale-latency salvages checkpoint from leftover created VM before tearing it down on preflight abort', async () => {
@@ -1706,7 +1748,10 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     setEnv({ GEMINI_API_KEY: SYNTH_KEYS.GEMINI_API_KEY });
 
     const createdVm = ['ubirun', 'gbev246', String(1_700_000_001), 'abcd1234', 't6'].join('-');
+    const retryDownVm = ['ubirun', 'gbev246', String(1_700_000_003), '11223344', 't6'].join('-');
     const recordedVm = ['ubirun', 'gbev246', String(1_700_000_002), 'ef567890', 't6'].join('-');
+    const localCkpt = join(dir, 'checkpoint.json');
+    writeFileSync(localCkpt, JSON.stringify({ localBuild: true }));
     const statePath = join(dir, 'state-429.json');
     writeFileSync(statePath, JSON.stringify({
       schema: 'gbrain-evals/scale-latency-ubicloud/v1',
@@ -1714,6 +1759,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       last_error: 'interrupted',
       vms: [
         { name: createdVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:00Z', status: 'created', created: true },
+        { name: retryDownVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:30Z', status: 'down_failed', created: true },
         { name: recordedVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:01:00Z', status: 'recorded', created: false },
       ],
     }));
@@ -1725,7 +1771,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       ssh: async () => {},
       pull: async (name, remote, localDir) => {
         events.push(`pull:${name}:${remote}:${localDir}`);
-        writeFileSync(join(localDir, 'checkpoint.json'), JSON.stringify({ salvaged: true }));
+        writeFileSync(join(localDir, 'checkpoint.json'), JSON.stringify({ vm: name }));
       },
       down: async name => { events.push(`down:${name}`); },
     };
@@ -1744,52 +1790,66 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       preflightFetch: fetch429,
     })).rejects.toBeInstanceOf(FleetPreflightError);
 
+    const salvageA = join(dir, 'preflight-salvage', createdVm);
+    const salvageB = join(dir, 'preflight-salvage', retryDownVm);
     expect(events).toEqual([
-      `pull:${createdVm}:scale-latency/checkpoint.json:${dir}`,
+      `pull:${createdVm}:scale-latency/checkpoint.json:${salvageA}`,
       `down:${createdVm}`,
+      `pull:${retryDownVm}:scale-latency/checkpoint.json:${salvageB}`,
+      `down:${retryDownVm}`,
       `down:${recordedVm}`,
     ]);
-    expect(existsSync(join(dir, 'checkpoint.json'))).toBe(true);
-    const saved = JSON.parse(readFileSync(statePath, 'utf8')) as { vms: Array<{ name: string; status: string; checkpoint_pulled?: boolean }> };
-    expect(saved.vms.map(v => ({ name: v.name, status: v.status, pulled: !!v.checkpoint_pulled }))).toEqual([
-      { name: createdVm, status: 'down', pulled: true },
-      { name: recordedVm, status: 'down', pulled: false },
+    // Local build checkpoint untouched; both VMs isolated in separate per-VM recovery directories.
+    expect(JSON.parse(readFileSync(localCkpt, 'utf8'))).toEqual({ localBuild: true });
+    expect(JSON.parse(readFileSync(join(salvageA, 'checkpoint.json'), 'utf8'))).toEqual({ vm: createdVm });
+    expect(JSON.parse(readFileSync(join(salvageB, 'checkpoint.json'), 'utf8'))).toEqual({ vm: retryDownVm });
+    const saved = JSON.parse(readFileSync(statePath, 'utf8')) as { vms: Array<{ name: string; status: string; checkpoint_pulled?: boolean; checkpoint_salvage_dir?: string }> };
+    expect(saved.vms.map(v => ({ name: v.name, status: v.status, pulled: !!v.checkpoint_pulled, dir: v.checkpoint_salvage_dir ?? null }))).toEqual([
+      { name: createdVm, status: 'down', pulled: true, dir: salvageA },
+      { name: retryDownVm, status: 'down', pulled: true, dir: salvageB },
+      { name: recordedVm, status: 'down', pulled: false, dir: null },
     ]);
 
-    const failPullState = join(dir, 'state-pull-fail.json');
-    writeFileSync(failPullState, JSON.stringify({
+    // Hung pull is bounded by salvageTimeoutMs, aborts its signal, and still tears down the VM.
+    const hangState = join(dir, 'state-pull-hang.json');
+    writeFileSync(hangState, JSON.stringify({
       schema: 'gbrain-evals/scale-latency-ubicloud/v1',
       attempts: 1,
       last_error: 'interrupted',
       vms: [{ name: createdVm, spec: { size: 'standard-4', location: 'eu-central-h1' }, recorded_at: '2026-12-08T00:00:00Z', status: 'created', created: true }],
     }));
-    const failEvents: string[] = [];
-    const failClient: UbicloudClient = {
-      up: async name => { failEvents.push(`up:${name}`); },
+    const hangEvents: string[] = [];
+    let sawAbort = false;
+    const hangClient: UbicloudClient = {
+      up: async name => { hangEvents.push(`up:${name}`); },
       sync: async () => {},
       ssh: async () => {},
-      pull: async name => {
-        failEvents.push(`pull:${name}`);
-        throw new Error('ssh connection refused');
+      pull: async (name, remote, _localDir, signal) => {
+        hangEvents.push(`pull:${name}:${remote}`);
+        await new Promise<void>(() => {
+          signal?.addEventListener('abort', () => { sawAbort = true; }, { once: true });
+        });
       },
-      down: async name => { failEvents.push(`down:${name}`); },
+      down: async name => { hangEvents.push(`down:${name}`); },
     };
     await expect(runOnUbicloud({
       argv: ['--paid', '--budget-run-id', run.runId, '--budget-ledger', ledgerPath],
-      client: failClient,
-      statePath: failPullState,
+      client: hangClient,
+      statePath: hangState,
       ledgerPath,
       owner: 'GBEV-246',
       steps: defaultSteps({ pages: 1, n: 1, syncN: 1 }),
       pull: { remote: 'scale-latency', localDir: dir },
       repoDir: dir,
+      salvageTimeoutMs: 50,
       requiredProviderKeys: ['GEMINI_API_KEY'],
       preflightFetch: fetch429,
     })).rejects.toBeInstanceOf(FleetPreflightError);
-    expect(failEvents).toEqual([`pull:${createdVm}`, `down:${createdVm}`]);
-    const savedFail = JSON.parse(readFileSync(failPullState, 'utf8')) as { vms: Array<{ status: string; checkpoint_pulled?: boolean }> };
-    expect(savedFail.vms[0]?.status).toBe('down');
-    expect(savedFail.vms[0]?.checkpoint_pulled).toBeUndefined();
+    expect(sawAbort).toBe(true);
+    expect(hangEvents).toEqual([`pull:${createdVm}:scale-latency`, `down:${createdVm}`]);
+    const savedHang = JSON.parse(readFileSync(hangState, 'utf8')) as { vms: Array<{ status: string; checkpoint_pulled?: boolean }> };
+    expect(savedHang.vms[0]?.status).toBe('down');
+    expect(savedHang.vms[0]?.checkpoint_pulled).toBeUndefined();
     closeLedgers();
   });
 
