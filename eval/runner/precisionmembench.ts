@@ -335,10 +335,14 @@ function hasCustomOpenAIBaseUrl(rawUrl: string | undefined): boolean {
   }
 }
 
-function requiredEmbedKeyEnv(embeddingModel: string, env: Record<string, string | undefined>): string | null {
+function requiredEmbedKeyEnv(
+  embeddingModel: string,
+  env: Record<string, string | undefined>,
+  allowKeylessBaseUrl: boolean,
+): string | null {
   const provider = embeddingModel.split(':')[0]?.toLowerCase() ?? '';
   if (provider === 'openai') {
-    return hasCustomOpenAIBaseUrl(env.OPENAI_BASE_URL) ? null : 'OPENAI_API_KEY';
+    return allowKeylessBaseUrl && hasCustomOpenAIBaseUrl(env.OPENAI_BASE_URL) ? null : 'OPENAI_API_KEY';
   }
   if (LOCAL_KEYLESS_EMBED_PROVIDERS.has(provider)) return null;
   return PROVIDER_EMBED_KEY_ENV[provider] ?? `${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
@@ -352,7 +356,7 @@ export function missingKeys(
   const resolved = opts ?? parseOpts(['--mode', mode], env);
   const missing: string[] = [];
   if (mode !== 'gbrain-keyword') {
-    const embedKey = requiredEmbedKeyEnv(resolved.embeddingModel, env);
+    const embedKey = requiredEmbedKeyEnv(resolved.embeddingModel, env, resolved.embedderOverridden);
     if (embedKey && !env[embedKey]) missing.push(embedKey);
   }
   if (resolved.reranker === 'on' && !env.VOYAGE_API_KEY && !missing.includes('VOYAGE_API_KEY')) missing.push('VOYAGE_API_KEY');

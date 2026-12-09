@@ -373,6 +373,12 @@ describe('precisionmembench parseOpts, missingKeys, and reportFileName', () => {
     expect(missingKeys('gbrain-hybrid', openaiOpts, { OPENAI_BASE_URL: SYNTHETIC_LOCAL_OPENAI_URL })).toEqual([]);
     expect(missingKeys('gbrain-think', openaiOpts, { OPENAI_BASE_URL: SYNTHETIC_LOCAL_OPENAI_URL })).toEqual(['ANTHROPIC_API_KEY']);
 
+    // Without an embedder override, the default publishable pin still requires OPENAI_API_KEY
+    // even when OPENAI_BASE_URL points to a local server.
+    const defaultOpts = parseOpts([], {});
+    expect(defaultOpts.embedderOverridden).toBe(false);
+    expect(missingKeys('gbrain-hybrid', defaultOpts, { OPENAI_BASE_URL: SYNTHETIC_LOCAL_OPENAI_URL })).toEqual(['OPENAI_API_KEY']);
+
     const llamaOpts = parseOpts([], {
       BRAINBENCH_EMBEDDER: 'llama-server:nomic-embed-text',
       BRAINBENCH_EMBEDDING_DIMENSIONS: '768',
