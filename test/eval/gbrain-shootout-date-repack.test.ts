@@ -28,7 +28,7 @@ import {
   readerTokenizer,
   renderItem,
 } from '../../eval/runner/systems/render-v2.ts';
-import { SystemError, type Item, type RetrievalPolicy } from '../../eval/runner/systems/types.ts';
+import { SystemError, checkItem, type Item, type RetrievalPolicy } from '../../eval/runner/systems/types.ts';
 
 const Q: MemoryQuestion = {
   id: 'conv-42:q001',
@@ -76,11 +76,20 @@ const PROVIDER_ENV_VARS = [
 ] as const;
 
 async function withNoNetworkAndBlankKeys<T>(fn: (seenUrls: string[]) => Promise<T>): Promise<T> {
+  const gut = resolveGbrainUnderTest(null);
+  const gateway = await importGbrain<{
+    __unconfigureGatewayForTests?: () => void;
+    __setEmbedTransportForTests?: (fn: null) => void;
+    __setRerankTransportForTests?: (fn: null) => void;
+  }>(gut, 'src/core/ai/gateway.ts');
   const savedEnv = new Map<string, string | undefined>();
   for (const k of PROVIDER_ENV_VARS) {
     savedEnv.set(k, process.env[k]);
     process.env[k] = '';
   }
+  gateway.__unconfigureGatewayForTests?.();
+  gateway.__setEmbedTransportForTests?.(null);
+  gateway.__setRerankTransportForTests?.(null);
   const origFetch = globalThis.fetch;
   const seenUrls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -92,6 +101,9 @@ async function withNoNetworkAndBlankKeys<T>(fn: (seenUrls: string[]) => Promise<
     return await fn(seenUrls);
   } finally {
     globalThis.fetch = origFetch;
+    gateway.__unconfigureGatewayForTests?.();
+    gateway.__setEmbedTransportForTests?.(null);
+    gateway.__setRerankTransportForTests?.(null);
     for (const [k, v] of savedEnv) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
@@ -440,16 +452,60 @@ describe('GbrainShootoutSystem date-repack end-to-end on real in-memory PGLite (
   }, 60_000);
 });
 
+describe('PGLite keyless isolation after prior configureGateway', () => {
+  test('stays keyless with zero outbound fetch calls even after another test configures the gateway singleton', async () => {
+    const gut = resolveGbrainUnderTest(null);
+    const gateway = await importGbrain<{ configureGateway: (c: Record<string, unknown>) => void }>(gut, 'src/core/ai/gateway.ts');
+    const dummyVal = ['test', 'placeholder', 'value'].join('-');
+    gateway.configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: { OPENAI_API_KEY: dummyVal } });
+
+    await withNoNetworkAndBlankKeys(async seenUrls => {
+      const mods: GbrainModules = {
+        PGLiteEngine: (await importGbrain<{ PGLiteEngine: GbrainModules['PGLiteEngine'] }>(gut, 'src/core/pglite-engine.ts')).PGLiteEngine,
+        importFromContent: (await importGbrain<{ importFromContent: GbrainModules['importFromContent'] }>(gut, 'src/core/import-file.ts')).importFromContent,
+        hybridSearch: (await importGbrain<{ hybridSearch: GbrainModules['hybridSearch'] }>(gut, 'src/core/search/hybrid.ts')).hybridSearch,
+      };
+      const sys = new GbrainShootoutSystem(mods, { 'search.reranker.enabled': 'false' }, { version: gut.version }, { dateRepack: true });
+      try {
+        await sys.reset('ns-prior-gw');
+        await sys.ingestSession('ns-prior-gw', { source_id: SRC_A, turns: [{ role: 'user', speaker: 'Caroline', content: 'Lantern workshop on May 7.' }] }, '2023-05-08T13:56:00');
+        const res = await sys.retrieve('ns-prior-gw', { text: 'Lantern workshop', query_time: '2023-06-01T00:00:00' }, POLICY_FIXED);
+        expect(res.items[0]?.valid_from).toBe('2023-05-08');
+        expect(seenUrls).toEqual([]);
+      } finally {
+        await sys.close();
+      }
+    });
+  }, 60_000);
+});
+
+describe('checkItem optional title validation', () => {
+  const base = { id: 'i1', rank: 1, type: 'chunk', text: 'hello', source_ids: [SRC_A], valid_from: '2023-05-08', valid_to: null, provenance_status: 'exact' };
+
+  test('preserves optional title, omits absent title, and rejects non-string title', () => {
+    expect('title' in checkItem(base, 0)).toBe(false);
+    expect(checkItem({ ...base, title: 'Conversation on 2023-05-08T13:56:00' }, 0).title).toBe('Conversation on 2023-05-08T13:56:00');
+    expect(checkItem({ ...base, title: null }, 0).title).toBeNull();
+    expect(() => checkItem({ ...base, title: 123 }, 0)).toThrow(SystemError);
+  });
+});
+
 describe('e6-locomo-refresh --date-repack flag and mixed-context guard', () => {
-  test('parses --date-repack opt-in flag and rejects malformed values', () => {
+  test('parses --date-repack opt-in flag in bare, equals, and space-separated forms and rejects invalid or conflicting values', () => {
     expect(parseDateRepackFlag(['retrieve', '--out', '/tmp/x'])).toBe(false);
     expect(parseDateRepackFlag(['retrieve', '--date-repack'])).toBe(true);
+    expect(parseDateRepackFlag(['retrieve', '--date-repack', '--pilot'])).toBe(true);
     expect(parseDateRepackFlag(['retrieve', '--date-repack=true'])).toBe(true);
     expect(parseDateRepackFlag(['retrieve', '--date-repack=false'])).toBe(false);
+    expect(parseDateRepackFlag(['retrieve', '--date-repack', 'true'])).toBe(true);
+    expect(parseDateRepackFlag(['retrieve', '--date-repack', 'false'])).toBe(false);
     expect(() => parseDateRepackFlag(['retrieve', '--date-repack=maybe'])).toThrow(/--date-repack must be true or false/);
+    expect(() => parseDateRepackFlag(['retrieve', '--date-repack', 'maybe'])).toThrow(/--date-repack must be true or false/);
+    expect(() => parseDateRepackFlag(['retrieve', '--date-repack=false', '--date-repack'])).toThrow(/conflicting --date-repack/);
+    expect(() => parseDateRepackFlag(['retrieve', '--date-repack', 'true', '--date-repack=false'])).toThrow(/conflicting --date-repack/);
   });
 
-  test('refuses to mix date-repacked and default contexts in the same output directory', () => {
+  test('refuses to mix date-repacked and default contexts or retrieval rows in the same output directory', () => {
     expect(() => assertContextDateRepackMatch([], false)).not.toThrow();
     expect(() => assertContextDateRepackMatch([], true)).not.toThrow();
     expect(() => assertContextDateRepackMatch([{}], false)).not.toThrow();

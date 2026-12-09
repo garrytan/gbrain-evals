@@ -118,6 +118,7 @@ export interface RetrievalRow {
   packed_tokens: number;
   packed_sources: number;
   context_sha256: string;
+  date_repack?: boolean;
 }
 
 export interface ContextRow {
@@ -455,14 +456,34 @@ function hasFlag(argv: readonly string[], name: string): boolean {
 }
 
 export function parseDateRepackFlag(argv: readonly string[]): boolean {
-  const eq = argv.find(a => a.startsWith('--date-repack='));
-  if (eq !== undefined) {
-    const val = eq.slice('--date-repack='.length);
-    if (val === 'true') return true;
-    if (val === 'false') return false;
-    throw new Error(`--date-repack must be true or false, got ${JSON.stringify(val)}`);
+  let seen: boolean | null = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    let parsed: boolean;
+    if (a.startsWith('--date-repack=')) {
+      const val = a.slice('--date-repack='.length);
+      if (val === 'true') parsed = true;
+      else if (val === 'false') parsed = false;
+      else throw new Error(`--date-repack must be true or false, got ${JSON.stringify(val)}`);
+    } else if (a === '--date-repack') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        if (next === 'true') parsed = true;
+        else if (next === 'false') parsed = false;
+        else throw new Error(`--date-repack must be true or false, got ${JSON.stringify(next)}`);
+        i++;
+      } else {
+        parsed = true;
+      }
+    } else {
+      continue;
+    }
+    if (seen !== null && seen !== parsed) {
+      throw new Error('conflicting --date-repack flags');
+    }
+    seen = parsed;
   }
-  return hasFlag(argv, '--date-repack');
+  return seen ?? false;
 }
 
 export function assertContextDateRepackMatch(
@@ -598,7 +619,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
   const existingC = readJsonl<ContextRow>(contextsPath);
-  assertContextDateRepackMatch(existingC, dateRepack);
+  assertContextDateRepackMatch([...existingC, ...existingR], dateRepack);
   const doneQs = new Set(existingR.map(r => r.question_id));
   const doneCtx = new Set(existingC.map(c => c.question_id));
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && (!doneQs.has(q.id) || !doneCtx.has(q.id))));
@@ -691,6 +712,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
             packed_tokens: pack.tokens,
             packed_sources: pack.source_ids.length,
             context_sha256: pack.context_sha256,
+            ...(dateRepack ? { date_repack: true } : {}),
           });
         }
         if (!doneCtx.has(q.id)) {
@@ -1605,6 +1627,7 @@ function cmdAnalyze(argv: readonly string[], out: string) {
   const analysis = {
     schema: 'e6-locomo-analysis/v1',
     partial: !gate.passes,
+    ...(retrieveReceipt?.date_repack ? { date_repack: true } : {}),
     publication_gate: gate,
     gbrain_commit: retrieveReceipt?.gbrain_commit ?? TARGET_GBRAIN_COMMIT,
     gbrain_version: retrieveReceipt?.gbrain_version ?? TARGET_GBRAIN_VERSION,
