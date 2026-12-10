@@ -4,6 +4,7 @@
  */
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,10 +33,15 @@ import {
   assertLivePreflightGate,
   assertPanelCompleteness,
   checkFrozenQuestionSelection,
+  cmdAnalyze,
+  cmdPanelCheck,
+  cmdPanelExport,
   computeJudgmentPoolSha256,
+  computeQuestionsSelectionSha256,
   judgeForReader,
   judgeGroupsForCampaign,
-  loadFrozenLocomoQuestionIds,
+  loadFrozenLocomoSelection,
+  type FrozenLocomoSelectionEntry,
   measurePreflightProbeCost,
   mergeRetrieveRuns,
   panelItemHash,
@@ -762,10 +768,21 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
         retrieve_runs: { [r1.runId]: 0.25, [rOther.runId]: 0.99 },
         budget_run_id: r1.runId,
       };
-      const healed = reconstructRetrieveRuns(pollutedPrior, [r1.runId], ledgerPath, false);
+      const healed = reconstructRetrieveRuns(pollutedPrior, [r1.runId], ledgerPath, false, { paidWindow: 'w-crash' });
       expect(Object.keys(healed.retrieve_runs)).toEqual([r1.runId]);
       expect(healed.retrieve_runs[rOther.runId]).toBeUndefined();
       expect(healed.cumulative_retrieve_usd).toBeCloseTo(0.25, 6);
+
+      // Lost run log on resume: prior receipt holds r1 (same window w-crash), retry logs only r2 -> BOTH r1 and r2 summed!
+      const lostLogPrior = {
+        retrieve_runs: { [r1.runId]: 0.25, [rOther.runId]: 0.99 },
+        budget_run_id: r1.runId,
+      };
+      const resumed = reconstructRetrieveRuns(lostLogPrior, [r2.runId], ledgerPath, false, { paidWindow: 'w-crash' });
+      expect(resumed.retrieve_runs[r1.runId]).toBeCloseTo(0.25, 6);
+      expect(resumed.retrieve_runs[r2.runId]).toBeCloseTo(0.15, 6);
+      expect(resumed.retrieve_runs[rOther.runId]).toBeUndefined();
+      expect(resumed.cumulative_retrieve_usd).toBeCloseTo(0.4, 6);
 
       // Legacy no-op resume with pre-existing retrieval rows and zero attributable run IDs -> MUST FAIL CLOSED
       expect(() => reconstructRetrieveRuns(null, [], ledgerPath, false, { existingRowCount: 10 })).toThrow(
@@ -871,6 +888,36 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       // Direct binding helper check: matching ledger/window succeeds, mismatch throws
       expect(() => assertAndRecordPreflightLedgerBinding(dir, campaign, 'w-bind-test', sharedLedger)).not.toThrow();
       expect(() => assertAndRecordPreflightLedgerBinding(dir, campaign, 'w-bind-test', defaultLedger)).toThrow(/already bound to/i);
+
+      // 5. Removing/moving the bound SQLite ledger MUST make a same-path retry fail closed before any probe or ledger recreation
+      rmSync(sharedLedger, { force: true });
+      const callsBeforeMissing = probeCalls;
+      await expect(
+        runCampaignPreflight({
+          campaign,
+          out: dir,
+          liveKeys: true,
+          paidWindow: 'w-bind-test',
+          budgetAuth: { ledgerPath: sharedLedger, budgetUsd: 5, programCapUsd: 85 },
+          gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION, packageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256 },
+          env: fakeEnv,
+          fetchImpl: okFetch,
+        }),
+      ).rejects.toThrow(/bound budget ledger .* is missing/i);
+      expect(probeCalls).toBe(callsBeforeMissing);
+      expect(existsSync(sharedLedger)).toBe(false);
+
+      // 6. Concurrent/competing first preflight losing atomic wx before winner opens its SQLite run MUST fail closed
+      const raceDir = mkdtempSync(join(tmpdir(), 'locomo-preflight-race-'));
+      const raceLedgerA = join(raceDir, 'a.sqlite');
+      const raceLedgerB = join(raceDir, 'b.sqlite');
+      try {
+        assertAndRecordPreflightLedgerBinding(raceDir, campaign, 'w-race', raceLedgerA);
+        expect(() => assertAndRecordPreflightLedgerBinding(raceDir, campaign, 'w-race', raceLedgerB)).toThrow(/already bound to/i);
+        expect(() => assertAndRecordPreflightLedgerBinding(raceDir, campaign, 'w-race', raceLedgerA)).toThrow(/bound budget ledger .* is missing/i);
+      } finally {
+        rmSync(raceDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1174,24 +1221,37 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
     }
   });
 
-  test('Ex 14 #8: requires complete frozen 200-question judgment pool before panel-export and binds panel report to final judgment pool', () => {
+  test('Ex 14 #8: requires complete frozen 200-question judgment pool offline and binds panel report to final judgment pool', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'locomo-panel-pool-bind-'));
     const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const sha256Hex = (s: string) => createHash('sha256').update(s).digest('hex');
     const judge = 'openai:gpt-6.2-astra';
     const arms = [campaign.gbrainArm, 'whole-conversation-paste'] as const;
-    const frozenIds = loadFrozenLocomoQuestionIds();
-    expect(frozenIds.length).toBe(200);
+    // Offline selection manifest loads directly from eval/data/locomo10-s3-selection.json with zero corpus download
+    const committedSelection = loadFrozenLocomoSelection();
+    expect(committedSelection.length).toBe(200);
+    expect(computeQuestionsSelectionSha256(committedSelection)).toMatch(/^[a-f0-9]{64}$/);
     try {
-      // Build the exact frozen 200-question S3 selection -> 200 x 3 readers x 2 arms = 1200 scored judgments
-      const qs = frozenIds.map((id, i) => ({
-        id,
-        conversation: `conv-${(i % 10) + 1}`,
-        category: i % 2 === 0 ? 'temporal' : 'single-hop',
-        question: `Question ${i + 1}?`,
-        answer: `Answer ${i + 1}`,
-        abstention: false,
-        gold: ['s1'],
+      // Build offline 200-question fixture matching committed metadata + synthetic question/answer digests
+      const qs = committedSelection.map((entry, i) => ({
+        id: entry.id,
+        conversation: entry.conversation,
+        category: entry.category,
+        question: `Synthetic Question ${i + 1}?`,
+        answer: `Synthetic Answer ${i + 1}`,
+        abstention: entry.abstention,
+        gold: [...entry.gold],
       }));
+      const fixtureSelection: FrozenLocomoSelectionEntry[] = qs.map(q => ({
+        id: q.id,
+        conversation: q.conversation,
+        category: q.category,
+        abstention: q.abstention,
+        gold: q.gold,
+        question_sha256: sha256Hex(q.question),
+        answer_sha256: sha256Hex(q.answer),
+      }));
+
       writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ campaign: DATE_REPACK_CAMPAIGN_ID, date_repack: true }, null, 2) + '\n');
       writeFileSync(join(dir, 'questions.json'), JSON.stringify(qs, null, 2) + '\n');
       writeFileSync(join(dir, 'retrieve-receipt.json'), JSON.stringify({
@@ -1205,9 +1265,10 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
       writeFileSync(
         join(dir, 'retrievals.ndjson'),
         qs.map(q => JSON.stringify({
-          question_id: q.id, conversation: q.conversation, category: q.category, abstention: false, gold_count: 1,
+          question_id: q.id, conversation: q.conversation, category: q.category, abstention: q.abstention, gold_count: q.gold.length,
           service_ms: 10, hits: 5, rerank_present: true, embedding_deferred_pages: 0,
-          recall_all_5: 1, recall_any_5: 1, recall_all_10: 1, recall_any_10: 1,
+          recall_all_5: q.abstention ? null : 1, recall_any_5: q.abstention ? null : 1,
+          recall_all_10: q.abstention ? null : 1, recall_any_10: q.abstention ? null : 1,
           packed_tokens: 500, packed_sources: 3, context_sha256: `ctx-${q.id}`, date_repack: true,
         })).join('\n') + '\n',
       );
@@ -1237,18 +1298,27 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
         }
       }
 
-      const cleanEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' };
-      // 1. Incomplete judgment pool (drop 1 judgment out of 180) -> panel-export MUST FAIL CLOSED
+      const offlineEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', GBRAIN_EVAL_DATASETS_DIR: join(dir, 'empty-ds') };
       const jPath = join(dir, 'judgments', `${slug(judge)}.ndjson`);
-      writeFileSync(jPath, allJudgments.slice(0, -1).map(r => JSON.stringify(r)).join('\n') + '\n');
-      const partialExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
-      expect(partialExport.exitCode).not.toBe(0);
-      expect(partialExport.stderr.toString()).toMatch(/incomplete judgment pool/i);
 
-      // 2. Complete judgment pool -> panel-export succeeds and stamps judgment_pool_sha256 in manifest.json
+      // 0. Real CLI refuses synthetic question/answer content against committed selection manifest WITHOUT needing locomo10.json
       writeFileSync(jPath, allJudgments.map(r => JSON.stringify(r)).join('\n') + '\n');
-      const fullExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
-      expect(fullExport.exitCode).toBe(0);
+      const cliTamperedContent = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: offlineEnv });
+      expect(cliTamperedContent.exitCode).not.toBe(0);
+      expect(cliTamperedContent.stderr.toString()).toMatch(/field\/content mismatch/i);
+      expect(cliTamperedContent.stderr.toString()).not.toMatch(/DATASET_MISSING/i);
+
+      const cliTamperedAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: offlineEnv });
+      expect(cliTamperedAnalyze.exitCode).not.toBe(0);
+      expect(cliTamperedAnalyze.stderr.toString()).toMatch(/field\/content mismatch/i);
+
+      // 1. Incomplete judgment pool (drop 1 judgment out of 1200) -> panel-export MUST FAIL CLOSED
+      writeFileSync(jPath, allJudgments.slice(0, -1).map(r => JSON.stringify(r)).join('\n') + '\n');
+      await expect(cmdPanelExport(['panel-export', '--out', dir], dir, fixtureSelection)).rejects.toThrow(/incomplete judgment pool/i);
+
+      // 2. Complete frozen 200-question judgment pool -> panel-export succeeds and stamps judgment_pool_sha256
+      writeFileSync(jPath, allJudgments.map(r => JSON.stringify(r)).join('\n') + '\n');
+      await cmdPanelExport(['panel-export', '--out', dir], dir, fixtureSelection);
       const panelDir = join(dir, 'panel', slug(judge));
       const panelManifest = JSON.parse(readFileSync(join(panelDir, 'manifest.json'), 'utf8')) as {
         judgment_pool_sha256?: string; export_sha256?: string; voters?: string[];
@@ -1256,7 +1326,6 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
       expect(panelManifest.judgment_pool_sha256).toMatch(/^[a-f0-9]{64}$/);
       expect(panelManifest.export_sha256).toMatch(/^[a-f0-9]{64}$/);
 
-      // Write synthetic blind votes matching judge_verdict for all 3 panel voters
       const metas = readFileSync(join(panelDir, 'meta.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; judge_verdict: string; item_sha256: string });
       for (const voter of panelManifest.voters ?? []) {
         writeFileSync(
@@ -1269,40 +1338,34 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
       }
 
       // 3. panel-check passes and binds report.json to judgment_pool_sha256, then analyze passes publication gate
-      const checkOk = Bun.spawnSync(['bun', runnerPath, 'panel-check', '--out', dir, '--judge', judge], { cwd: ROOT, env: cleanEnv });
-      expect(checkOk.exitCode).toBe(0);
+      cmdPanelCheck(['panel-check', '--out', dir, '--judge', judge], dir, fixtureSelection);
       const panelReport = JSON.parse(readFileSync(join(panelDir, 'report.json'), 'utf8')) as { judgment_pool_sha256?: string; check?: { passes?: boolean } };
       expect(panelReport.check?.passes).toBe(true);
       expect(panelReport.judgment_pool_sha256).toBe(panelManifest.judgment_pool_sha256);
 
-      const analyzeOk = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
-      expect(analyzeOk.exitCode).toBe(0);
+      cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection);
       const analysis = JSON.parse(readFileSync(join(dir, 'analysis.json'), 'utf8')) as { publication_gate: { passes: boolean } };
       expect(analysis.publication_gate.passes).toBe(true);
 
       // 4. Mutate one judgment AFTER panel-export/panel-check -> BOTH panel-check and analyze MUST FAIL CLOSED
       const mutatedLast = { ...allJudgments[allJudgments.length - 1]!, score: 1, verdict: 'yes' };
       writeFileSync(jPath, [...allJudgments, mutatedLast].map(r => JSON.stringify(r)).join('\n') + '\n');
+      expect(() => cmdPanelCheck(['panel-check', '--out', dir, '--judge', judge], dir, fixtureSelection)).toThrow(/stale judgment_pool_sha256/i);
+      expect(() => cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection)).toThrow(/judgment_pool_sha256 mismatch/i);
 
-      const staleCheck = Bun.spawnSync(['bun', runnerPath, 'panel-check', '--out', dir, '--judge', judge], { cwd: ROOT, env: cleanEnv });
-      expect(staleCheck.exitCode).not.toBe(0);
-      expect(staleCheck.stderr.toString()).toMatch(/stale judgment_pool_sha256/i);
-
-      const staleAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
-      expect(staleAnalyze.exitCode).not.toBe(0);
-      expect(staleAnalyze.stderr.toString()).toMatch(/judgment_pool_sha256 mismatch/i);
-
-      // 5. Partial 30-question subset, duplicate ID, or substituted ID MUST FAIL CLOSED in panel-export, panel-check, and analyze
-      expect(checkFrozenQuestionSelection(qs.slice(0, 30), frozenIds).valid).toBe(false);
-      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), qs[0]!], frozenIds)).toThrow(/duplicate/i);
-      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), { id: 'substituted-id' }], frozenIds)).toThrow(/substituted/i);
+      // 5. Partial 30-Q subset, duplicate ID, substituted ID, swapped conversation/category, or mutated text MUST FAIL CLOSED
+      expect(checkFrozenQuestionSelection(qs.slice(0, 30), fixtureSelection).valid).toBe(false);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), qs[0]!], fixtureSelection)).toThrow(/duplicate/i);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), { ...qs[199]!, id: 'substituted-id' }], fixtureSelection)).toThrow(/substituted/i);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), { ...qs[199]!, conversation: 'conv-wrong' }], fixtureSelection)).toThrow(/field\/content mismatch/i);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), { ...qs[199]!, category: 'wrong-cat' }], fixtureSelection)).toThrow(/field\/content mismatch/i);
 
       writeFileSync(join(dir, 'questions.json'), JSON.stringify(qs.slice(0, 30), null, 2) + '\n');
-      const subsetExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      const subsetExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: offlineEnv });
       expect(subsetExport.exitCode).not.toBe(0);
       expect(subsetExport.stderr.toString()).toMatch(/frozen LoCoMo10 S3 selection/i);
 
-      const subsetAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      const subsetAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: offlineEnv });
       expect(subsetAnalyze.exitCode).not.toBe(0);
       expect(subsetAnalyze.stderr.toString()).toMatch(/frozen LoCoMo10 S3 selection/i);
 
@@ -1319,7 +1382,7 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
       const h2 = computeJudgmentPoolSha256({ campaignId: DATE_REPACK_CAMPAIGN_ID, judge, readers: campaign.readers, arms, questions: [{ id: 'q-001' }], ansMap, jRows: jMap });
       expect(h1).toBe(h2);
       ansMap.set(`whole-conversation-paste|${campaign.readers[0]}|q-001`, { outcome: 'does_not_fit', safety_stop: false, context_sha256: 'c1', text: '' });
-      expect(() => assertCompleteJudgmentPool({ campaign, judge, readers: campaign.readers, questions: [{ id: 'q-001' }], ansMap, jRows: jMap })).toThrow(/unresolved answer outcome \(does_not_fit\)/i);
+      expect(() => assertCompleteJudgmentPool({ campaign, judge, readers: campaign.readers, questions: [{ id: 'q-001', conversation: 'c1', category: 'temporal', abstention: false, gold: [], question: 'q', answer: 'a' }], ansMap, jRows: jMap })).toThrow(/unresolved answer outcome \(does_not_fit\)/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
