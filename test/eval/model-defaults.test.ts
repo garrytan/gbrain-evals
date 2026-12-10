@@ -25,9 +25,16 @@ import { JUDGE_MODEL as LME_ANSWERS_JUDGE } from '../../eval/runner/longmemeval-
 import { READER_MODEL as A4_READER } from '../../eval/runner/a4-abstention.ts';
 import { DEFAULT_AGENT_MODEL as CHRONICLE_AGENT } from '../../eval/runner/chronicle-lift.ts';
 import { DEFAULT_DEV_MODEL as TEMPORAL_CONTRADICTIONS_DEV } from '../../eval/runner/temporal-contradictions.ts';
-import { PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
+import { SESSION_START_DEFAULT_JUDGES, SESSION_START_DEFAULT_SUBJECTS } from '../../eval/runner/session-start-memory.ts';
+import { FIXED_CARD_DEFAULT_MODELS } from '../../eval/runner/fixed-card-synthesize.ts';
+import { MAX_RRF_AB_DEFAULT_EXPANSION_MODEL } from '../../eval/runner/max-rrf-ab.ts';
+import { HARNESS_LOADING_DEFAULT_SUBJECT } from '../../eval/runner/harness-loading-registry.ts';
+import { INVENTORY_PROACTIVE_DEFAULT_SUBJECT, INVENTORY_PROACTIVE_FRONTIER_ROSTER } from '../../eval/runner/inventory-proactive.ts';
+import { B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
 import { DEFAULT_THINK_MODEL as PRECISIONMEMBENCH_THINK } from '../../eval/precisionmembench/gbrainThinkAdapter.ts';
 import { DEFAULT_JUDGE as QA_JUDGE, DEFAULT_READER as QA_READER } from '../../eval/runner/memory-qa/qa.ts';
+import { CALIBRATED_JUDGE_FOR_GOOGLE, CALIBRATED_JUDGE_PRIMARY } from '../../eval/runner/memory-qa/instruments.ts';
+import { DEFAULT_JUDGE as QA_V2_JUDGE, defaultJudgeFor as qaV2DefaultJudgeFor } from '../../eval/runner/memory-qa/qa-v2.ts';
 import { DEFAULT_QA as LIFECYCLE_QA } from '../../eval/runner/lifecycle-lite/run.ts';
 import { JUDGE_MODEL as N2_JUDGE } from '../../eval/runner/n2-contradiction-surfacing.ts';
 import { EXTRACTOR_MODEL as N7_EXTRACTOR } from '../../eval/runner/n7-open-loops-email.ts';
@@ -60,6 +67,8 @@ import { MODEL as CONDITIONS_PARAPHRASER } from '../../eval/runner/live-recall/p
 import { DEFAULT_PLAIN_MODEL } from '../../eval/runner/plain-baseline.ts';
 import { TIERS as NIGHTLY_TIERS } from '../../eval/runner/nightly/run.ts';
 import { cat40JudgeFor, judgeFor as nightlyQaJudgeFor } from '../../eval/runner/nightly/adapters.ts';
+import { BEAM_CO_JUDGE_FOR as OSQL_CO_JUDGES, BEAM_PROTOCOL_JUDGE as OSQL_PROTOCOL_JUDGE, MODELS_UNDER_TEST as OSQL_MODELS, ONTOLOGY_BUILDER_MODEL as OSQL_BUILDER } from '../../eval/runner/ontology-sql/models.ts';
+import { BLM_PRIMARY_JUDGES, BLM_PRIMARY_READERS } from '../../eval/runner/blm/manifest.ts';
 
 /** `test` holds the models under test: agents, readers, answer, think and extraction models, optimizers and optimization targets. */
 interface Registered { test?: readonly string[]; judge?: readonly string[] }
@@ -70,6 +79,12 @@ const NIGHTLY_READERS = [...new Set(Object.values(NIGHTLY_TIERS).flatMap(t => t.
 const DEFAULTS: Record<string, Registered> = {
   'shared judge (judge.ts)': { judge: [SHARED_JUDGE] },
   'Cat 5 judge': { judge: [CAT5_JUDGE] },
+  'ontology-sql models, ontology builder and BEAM co-judges': { test: [...OSQL_MODELS, OSQL_BUILDER], judge: Object.values(OSQL_CO_JUDGES) },
+  'ontology-sql BEAM protocol judge': { judge: [OSQL_PROTOCOL_JUDGE] },
+  'bitter-lesson-memory primary readers and cross-family judges': {
+    test: [...BLM_PRIMARY_READERS],
+    judge: [...BLM_PRIMARY_JUDGES],
+  },
   'Cat 8/9 agent': { test: [DEFAULT_AGENT_MODEL] },
   'Cat 9 judge': { judge: [CAT9_JUDGE] },
   'Cat 14 think and judge': { test: [CAT14_THINK], judge: [CAT14_JUDGE] },
@@ -85,8 +100,12 @@ const DEFAULTS: Record<string, Registered> = {
   'chronicle-lift agent': { test: [CHRONICLE_AGENT] },
   'temporal-contradictions dev model': { test: [TEMPORAL_CONTRADICTIONS_DEV] },
   'pinned-questions paid arm models and judges': { test: [...PINNED_QUESTIONS_MODELS_UNDER_TEST], judge: [...PINNED_QUESTIONS_JUDGES] },
+  'B1 pinned-questions models under test': { test: [...B1_PINNED_QUESTIONS_MODELS_UNDER_TEST], judge: [...PINNED_QUESTIONS_JUDGES] },
   'PrecisionMemBench think model': { test: [PRECISIONMEMBENCH_THINK] },
   ...Object.fromEntries(Object.keys(QA_READER).map(b => [`memory-qa ${b} reader and judge`, { test: [QA_READER[b]!], judge: [QA_JUDGE[b]!] }])),
+  'memory-qa live judges (qa-v2 and instruments)': {
+    judge: [...new Set([...Object.values(QA_V2_JUDGE), qaV2DefaultJudgeFor('lme-s', 'gemini:gemini-4-neon')!, CALIBRATED_JUDGE_PRIMARY, CALIBRATED_JUDGE_FOR_GOOGLE])],
+  },
   'memory-qa and feedback-replay think model': { test: [MEMORY_QA_THINK] },
   'lifecycle-lite reader and judge': { test: [LIFECYCLE_QA.reader], judge: [LIFECYCLE_QA.judge] },
   'memory-trust flag-rate agent and judge': { test: [FLAG_RATE_AGENT], judge: [FLAG_RATE_JUDGE] },
@@ -117,6 +136,11 @@ const DEFAULTS: Record<string, Registered> = {
   'conditions-recall paraphrase writer (G2)': { test: [CONDITIONS_PARAPHRASER] },
   'chronicle-lift and plain-baseline plain model': { test: [DEFAULT_PLAIN_MODEL] },
   'nightly readers, QA judges and Cat 40 judges': { test: NIGHTLY_READERS, judge: NIGHTLY_READERS.flatMap(r => [nightlyQaJudgeFor(r), cat40JudgeFor(r)]) },
+  'session-start-memory Stage-0 subjects and cross-family judges': { test: [...SESSION_START_DEFAULT_SUBJECTS], judge: [...SESSION_START_DEFAULT_JUDGES] },
+  'fixed-card-synthesize frontier models under test': { test: [...FIXED_CARD_DEFAULT_MODELS] },
+  'max-rrf-ab frozen query expansion generator': { test: [MAX_RRF_AB_DEFAULT_EXPANSION_MODEL] },
+  'harness-loading-registry Stage-0 subject': { test: [HARNESS_LOADING_DEFAULT_SUBJECT] },
+  'inventory-proactive Stage-0 subject and frontier roster': { test: [INVENTORY_PROACTIVE_DEFAULT_SUBJECT, ...INVENTORY_PROACTIVE_FRONTIER_ROSTER] },
 };
 const models = (r: Registered): string[] => [...(r.test ?? []), ...(r.judge ?? [])];
 

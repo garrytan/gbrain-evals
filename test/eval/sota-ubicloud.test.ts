@@ -13,7 +13,7 @@ import { PROVIDER_KEYS } from '../support/no-provider-keys.ts';
 
 const REPO = join(import.meta.dir, '../..');
 const dir = mkdtempSync(join(tmpdir(), 'sota-ubicloud-'));
-const DUMMIES = { ANTHROPIC_API_KEY: 'dummy-anthropic', OPENAI_API_KEY: 'dummy-openai', VOYAGE_API_KEY: 'dummy-voyage', PARTICLE_API_KEY: 'dummy-particle' };
+const DUMMIES = { ANTHROPIC_API_KEY: 'dummy-anthropic', OPENAI_API_KEY: 'dummy-openai', GEMINI_API_KEY: 'dummy-gemini', VOYAGE_API_KEY: 'dummy-voyage', PARTICLE_API_KEY: 'dummy-particle' };
 
 /**
  * A fake ubi-runner: it logs each subcommand to <root>/calls, list prints <root>/vms, run appends its arguments to <root>/launches and exits runExit (leaving its -n VM in <root>/vms
@@ -39,7 +39,7 @@ describe('run.sh, with a fake runner', () => {
     const f = fakeRunner('keys');
     for (const w of ['rehearse', 'oracle-dev', 'dev-agent', 'particle', 'leader-cache']) expect(f.launch([w, '5']).status).toBe(0);
     expect(f.launches().map(passed)).toEqual([
-      [], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'VOYAGE_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'VOYAGE_API_KEY', 'PARTICLE_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']]);
+      [], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'VOYAGE_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'VOYAGE_API_KEY', 'PARTICLE_API_KEY'], ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY']]);
     expect(f.launches()[3]).toContain('--setup eval/runner/sota/ubicloud/setup.sh');
     expect(f.launches()[3]).toContain(`--push ${f.home}/.capy/work/sota-windows/particle:work/particle`);
     expect(f.launches()[3]).toContain('-- bash eval/runner/sota/ubicloud/vm-run.sh particle 5');
@@ -48,7 +48,7 @@ describe('run.sh, with a fake runner', () => {
 
   test('refuses a window missing a key, an unknown window, a live VM of its owner, a failed VM list and a second launch holding the state lock', () => {
     const f = fakeRunner('refusals');
-    const missing = f.launch(['dev-agent', '5'], { ANTHROPIC_API_KEY: 'dummy', OPENAI_API_KEY: 'dummy' });
+    const missing = f.launch(['dev-agent', '5'], { ANTHROPIC_API_KEY: 'dummy', OPENAI_API_KEY: 'dummy', GEMINI_API_KEY: 'dummy' });
     expect([missing.status, missing.stderr]).toEqual([2, expect.stringContaining('run.sh: window dev-agent needs VOYAGE_API_KEY set')]);
     expect(f.launch(['nightly', '5']).status).toBe(2);
     writeFileSync(join(f.root, 'vms'), 'ubirun-gbev78-1-abc-t12 running\n');
@@ -206,19 +206,22 @@ describe('vm-run.sh, on this machine with no keys and no dataset', () => {
     const home = join(dir, 'vm-rehearse');
     const r = vmRun(home, 'rehearse');
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain('lme-s whole-history openai:gpt-6.2-sol: 50 items, 0 fresh, 50 unknown, 0 stale');
+    expect(r.stdout).toContain('lme-s whole-history gemini:gemini-4-neon: 50 items, 0 fresh, 50 unknown, 0 stale');
+    expect(r.stdout).not.toContain('openai:gpt-6.2-sol');
     expect(r.stdout).toContain('sota-leader-lme.baseline-full-context.baseline: baseline-full-context (baseline) on SOTA-leader-lme');
     expect(existsSync(join(home, 'work/rehearse/ledger.sqlite'))).toBe(false);
   }, 60_000);
 
-  test('the oracle and leader windows buy the nightly\'s GPT-6.2 Sol rows on both benchmarks beside Opus, from the plan files plan writes', () => {
+  test('the oracle and leader windows buy Gemini 4 Neon rows on both benchmarks beside Opus, from the plan files plan writes', () => {
     const oracle = vmRun(join(dir, 'vm-oracle'), 'oracle-dev').stdout;
-    for (const [b, r] of [['beam-1m', 'anthropic:claude-opus-5-5'], ['beam-1m', 'openai:gpt-6.2-sol'], ['lme-s', 'anthropic:claude-opus-5-5'], ['lme-s', 'openai:gpt-6.2-sol']])
+    for (const [b, r] of [['beam-1m', 'anthropic:claude-opus-5-5'], ['beam-1m', 'gemini:gemini-4-neon'], ['lme-s', 'anthropic:claude-opus-5-5'], ['lme-s', 'gemini:gemini-4-neon']])
       expect(oracle).toContain(`vm-run: bun eval/runner/sota/oracle.ts run --benchmark ${b} --reader ${r} --items `);
+    expect(oracle).not.toContain('--reader openai:gpt-6.2-sol');
     expect(oracle).not.toContain('--reader openai:gpt-6.1-sol');
     const leader = vmRun(join(dir, 'vm-leader'), 'leader-cache').stdout;
-    for (const [b, s] of [['lme-s', 'whole-history'], ['beam-1m', 'grep-agent']]) for (const r of ['anthropic:claude-opus-5-5', 'openai:gpt-6.2-sol'])
+    for (const [b, s] of [['lme-s', 'whole-history'], ['beam-1m', 'grep-agent']]) for (const r of ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'])
       expect(leader).toContain(`vm-run: bun eval/runner/sota/leader.ts run --benchmark ${b} --system ${s} --reader ${r} --items `);
+    expect(leader).not.toContain('--reader openai:gpt-6.2-sol');
   }, 300_000);
 
   test('a paid window opens one budget run under the window cap, reports each failed step and goes on, and a relaunch reuses the open run', () => {

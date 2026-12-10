@@ -72,8 +72,8 @@
  * writes the only file that may land inside the repository (allowlisted
  * counts, means and timings).
  */
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
@@ -81,14 +81,17 @@ import { cachedOpenAIEmbedder, PG_EMBED_DIMS } from '../cat40/pg-arm.ts';
 import { DecideError, renderOperatorMessage } from '../decisions/errors.ts';
 import { loadSplit } from '../decisions/splits.ts';
 import { ndcgAtK, percentile, recallAllAtK, recallAnyAtK } from '../metrics.ts';
+import { HostingSampler, type HostingSample } from '../memory-qa/hosting-samples.ts';
+import { awaitIdle, finishDrained, probePassage, probeRecord, unlabelledMeterRoutes, type Poll, type ProbeRecord as WriteProbeRecord } from '../memory-qa/cost-speed-probes.ts';
 import { DEFAULT_ROUTE_CAPS, ProxyControl, upstreamTrouble, type Meter, type Phase } from '../metering-proxy.ts';
-import { BG1_SET, BG1C_SET, bg1RunClock, fromHome, bg1SealedSet, bg1UnitConversations, bg1WorldEnd, loadCorpus, readBg1Manifest, readRs1Manifest, rs1UnitConversations, type Bg1Manifest, type Corpus, type MemoryQuestion, type Rs1Manifest, type Session } from '../memory-qa/corpus.ts';
+import { BG1_SET, BG1C_SET, BG1C2_SET, bg1RunClock, fromHome, bg1SealedSet, bg1UnitConversations, bg1WorldEnd, loadCorpus, readBg1Manifest, readRs1Manifest, rs1UnitConversations, type Bg1Manifest, type Corpus, type MemoryQuestion, type Rs1Manifest, type Session } from '../memory-qa/corpus.ts';
 import { ContextStore } from '../memory-qa/arms.ts';
 import { instrumentFor, type Instrument } from '../memory-qa/instruments.ts';
 import { DEFAULT_MAX_ATTEMPTS, OUTCOMES, type Outcome } from '../memory-qa/outcomes.ts';
-import { ChatClient, chatWithReceipts, isCompatModel, judgeAnswer, READER_TEMPLATE, type ChatLike } from '../memory-qa/qa-v2.ts';
+import { ChatClient, chatWithReceipts, isCompatModel, judgeAnswer, READER_TEMPLATE, TRUNCATED_FINISHES, type ChatLike } from '../memory-qa/qa-v2.ts';
+import { qaCacheRoot as sharedQaCacheRoot } from '../memory-qa/qa-cache.ts';
 import { answerId, answerRecord, judgmentKey, readerAttempts, readRecords, RecordLog, sha256, WEEKLY_CELLS_ENV, WEEKLY_CELLS_SHA256_ENV, WEEKLY_RUN_ENV, WEEKLY_RUN_ID, type AnswerPayload, type AnswerRecord, type JudgmentRecord, type Q1Row, type ReaderAttempt, type WeeklyRunStamp } from '../memory-qa/records.ts';
-import { failureRow, hashEmbed, readinessProbe, selectQuestions } from '../memory-qa/run-systems.ts';
+import { failureRow, hashEmbed, landingRead, readinessProbe, selectQuestions } from '../memory-qa/run-systems.ts';
 import { checkSealedDestinations, sealedPaths } from '../memory-qa/sealed-profile.ts';
 import { ledgerCaps, PaidArmRefusal, requirePaidArm, requireRs1Window, WindowRefusal } from '../paid-arm.ts';
 import { COMPAT_PROVIDERS, JUDGE_PROVIDERS, compatMayHaveBilled } from '../providers/openai-compatible.ts';
@@ -98,7 +101,8 @@ import { DEFAULT_ROUTE_CLASSES, EXECUTES, Q1_CAMPAIGN_ID, type CampaignManifest 
 import { AgentRuntimeSystem } from '../systems/agent-runtime.ts';
 import { answerFullContext, FullContextSystem, NoMemorySystem, PlainHybridSystem, type FitTokenizer } from '../systems/baselines.ts';
 import { FILE_AGENT_SYSTEM, FileAgentSystem, type AnsweringSystem } from '../systems/file-agent.ts';
-import { GBRAIN_AGENT_SYSTEM, GbrainAgentSystem } from '../systems/gbrain-agent.ts';
+import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
+import { GBRAIN_AGENT_F6_SYSTEM, GBRAIN_AGENT_SYSTEM, GbrainAgentSystem, sessionsDigest } from '../systems/gbrain-agent.ts';
 import { HttpMemorySystem } from '../systems/http.ts';
 import { encodingCount, NATIVE_READER_TEMPLATE, packContext, readerCounter, readerTokenizer, RENDERER_VERSION, strictSources, validateSources, type PackCounter, type PackedContext } from '../systems/render-v2.ts';
 import { Sanitizer, SanitizerLeakError, type IngestStep } from '../systems/sanitize.ts';
@@ -109,9 +113,11 @@ import { loadRS1Manifest, stage1OverCap, type RS1Manifest } from './cells/rs1.ts
 import { loadBN10Manifest } from './cells/bn10.ts';
 import { bg1Stage1OverCap, listPrice, loadBG1Manifest, type BG1Manifest } from './cells/bg1.ts';
 import { BG1C_MANIFEST_PATH, type BG1CManifest } from './cells/bg1c.ts';
-import { BG1C_BLOCK_IDS, isWindowedBenchmark, WEEKLY_PILOT_BLOCK_IDS } from './cells/definitions.ts';
+import { buildBG1C2Manifest, type BG1C2Manifest } from './cells/bg1c2.ts';
+import { CS1_CAMPAIGN, loadCS1Manifest } from './cells/cs1.ts';
+import { BG1C_BLOCK_IDS, BG1C2_BLOCK_IDS, CS1_BLOCK_IDS, isWindowedBenchmark, OWN_BUNDLE_CONFIGS, WEEKLY_PILOT_BLOCK_IDS } from './cells/definitions.ts';
 import { buildWeeklyPilotManifest, WEEKLY_PILOT_COUNTED, WEEKLY_PILOT_GBRAIN_ENV, WEEKLY_PILOT_LENGTH_ENV, weeklyPilotBuild, weeklyPilotLength, type WeeklyLineRereadPlan, type WeeklyPilotManifest } from './cells/weekly-line.ts';
-import { BG1_DEV_ALIAS_CONVERSATIONS, BG1_DEV_LONG_CONVERSATIONS, BGW_CAMPAIGN } from '../memory-qa/bg1-names.ts';
+import { BG1_DEV_ALIAS_CONVERSATIONS, BG1_DEV_CONVERSATIONS, BG1_DEV_LONG_CONVERSATIONS, BGW_CAMPAIGN } from '../memory-qa/bg1-names.ts';
 import { ledgerCaps as bg1LedgerCaps, requireRs1Window as requireBg1Window, WindowRefusal as Bg1WindowRefusal } from '../paid-arm.ts';
 import { exitCodeOf, refuse, renderMessage, ScoreboardError, type ScoreboardMessage } from './scoreboard-errors.ts';
 import type { UsageReceipt } from '../usage-receipt.ts';
@@ -241,9 +247,9 @@ export function splitConversations(benchmark: string, split: CellDefinition['spl
   return new Set(split === 'dev' ? dev : split === 'sealed' ? s.sealed : [...dev, ...s.sealed]);
 }
 
-/** A dev cell's conversations, so the loader never reads a sealed conversation's file (BEAM) or keeps it (LoCoMo), and a bg1-dev cell naming a long or alias dev world loads that world rather than stage 1's three; null loads everything. */
+/** A dev cell's conversations, so the loader never reads a sealed conversation's file (BEAM) or keeps it (LoCoMo), and a bg1-dev cell naming a world outside stage 1's three (an extra, a long or an alias dev world) loads the worlds it names rather than those three; null loads everything. */
 export function devOnly(def: Pick<CellDefinition, 'benchmark' | 'split' | 'only_conversations'>): Set<string> | null {
-  if (def.benchmark === 'bg1-dev' && def.only_conversations?.some(c => BG1_DEV_WEEKLY_WORLDS.includes(c))) return new Set(def.only_conversations);
+  if (def.benchmark === 'bg1-dev' && def.only_conversations?.some(c => !BG1_DEV_CONVERSATIONS.includes(c))) return new Set(def.only_conversations);
   if (def.split !== 'dev' || !(def.benchmark === 'locomo' || def.benchmark.startsWith('beam-'))) return null;
   const dev = loadSplit(def.benchmark).dev;
   const outside = (def.only_conversations ?? []).filter(c => !dev.includes(c));
@@ -364,6 +370,26 @@ export function needsCustody(def: Pick<CellDefinition, 'benchmark' | 'split'>): 
 }
 
 /**
+ * Where a cell's reader and judge replies are cached. A sealed cell, a cost-and-speed cell (every read is a metered
+ * call it prices, so no reply may come from another cell or run) and any run behind a keyless upstream (whose stand-in
+ * replies must never answer a later paid run on the same machine) keep the cache inside the cell's own --out; other
+ * cells share GBRAIN_EVALS_QA_CACHE or ~/.cache/gbrain-evals/qa-cache, in its keyless/ or paid/ folder by the run's upstream.
+ */
+export function qaCacheRoot(def: Pick<CellDefinition, 'block'>, out: string, env: Record<string, string | undefined>, custody: boolean, keyless: boolean): string {
+  const own = custody || (CS1_BLOCK_IDS as readonly string[]).includes(def.block) || !!env.SHOOTOUT_KEYLESS_UPSTREAM;
+  return own ? join(out, 'cache', 'qa') : sharedQaCacheRoot(env, keyless ? 'keyless' : 'paid');
+}
+
+/**
+ * A cost-and-speed cell runs with the harness's reply and embedding caches off: each measured call goes to the provider
+ * through the lease proxy, because a cache hit would be unmetered spend with a near-zero latency.
+ */
+/** The longest wait for a held-back probe's slot to go quiet (amendment of 2026-11-25, item 17: extract-first's drain passed 10 minutes). */
+export const CS1_IDLE_MAX_MS = 20 * 60_000;
+
+export const uncachedCell = (def: Pick<CellDefinition, 'block'>): boolean => (CS1_BLOCK_IDS as readonly string[]).includes(def.block);
+
+/**
  * Contract 10 for a run that opens a sealed cell's conversations: GBRAIN_EVALS_CUSTODY_LOG set, `out` a custody root
  * outside the repository, and the opening logged (with `purpose`) before the corpus or any sealed staging is read.
  */
@@ -403,11 +429,29 @@ export interface CellOptions {
   frontier?: boolean;
   systemUrl?: string | null;
   providerProxy?: string | null;
-  /** BG1: the run's lease proxy reports a keyless upstream (bg1CellWindow), so a bg1-dev load may read the template fixtures. */
+  /** The mode verified by a window or ledger guard, if the caller already checked it. */
   keyless?: boolean;
+  /** The granted paid window a windowed cell's run spends under (--paid-window, which bg1CellWindow checked), else null. */
+  paidWindow?: string | null;
+  /** Optional resolved gbrain-under-test override for in-process gbrain-defaults cells (defaults to --gbrain / GBRAIN_UNDER_TEST / installed node_modules/gbrain). */
+  gbrain?: ReturnType<typeof resolveGbrainUnderTest>;
+  /** Export verified immutable brain snapshots after clean ingest/F6 build (before Phase-2 answers) into this directory. */
+  exportBrainSnapshot?: string | null;
+  /** Reuse verified read-only brain snapshots from this directory instead of re-ingesting (required when def.brain_snapshot_reuse is set). */
+  brainSnapshotDir?: string | null;
+  /** Optional pinned snapshot_sha256 for single-conversation shard snapshot verification. */
+  brainSnapshotSha256?: string | null;
   finishTimeoutS?: number;
   probeTimeoutMs?: number;
   probeIntervalMs?: number;
+  /** Held-back probes: how long the slot must be quiet before a probe (default 60 s) and the longest wait for it (default 20 minutes; cost and speed's amendment of 2026-11-25, item 17). */
+  idleQuietMs?: number;
+  idleMaxMs?: number;
+  /** Cells with an idle window: its length in place of the definition's (tests), and the hosting sample interval (default 60 s). */
+  idleWindowMs?: number;
+  /** A trigger run's timeout in seconds (default 7200). */
+  triggerTimeoutS?: number;
+  hostingIntervalMs?: number;
   /** Keyless baseline-hybrid: hash vectors instead of OpenAI embeddings. */
   embed?: 'hash' | 'real';
   /** How long questions wait for the launcher's store snapshot after ingest (default 4 hours); the snapshot stops the stack. */
@@ -442,6 +486,8 @@ export interface CellDeps {
   rs1Manifest?: Rs1Manifest;
   /** BG1 kept cells: the filled manifest whose kept list names the unit's worlds (default: corpus.ts readBg1Manifest). */
   bg1Manifest?: Bg1Manifest;
+  /** Hosting samples (cells with hosting_samples): one reading of the stack's containers and volumes (default: the docker CLI). */
+  hostingRead?: () => Promise<Pick<HostingSample, 'containers' | 'volumes'>>;
 }
 
 export interface ArmResult { cell_id: string; dir: string; status: 'complete' | 'partial' | 'invalid'; config_sha256: string; answers: number; judgments: number; rows: number; readers: string[] }
@@ -451,9 +497,25 @@ export interface CellResult { cell: string; out: string; status: 'complete' | 'p
 
 // ─── Staging ─────────────────────────────────────────────────────────
 
+export interface BrainSnapshotProvenance {
+  mode: 'exported' | 'read-only-reuse';
+  source_cell_id: string;
+  snapshot_sha256: string;
+  files_sha256: string;
+  sessions_sha256: string;
+  gbrain_package_sha256: string;
+  pages_sha256: string;
+}
+
 interface RealizationEvent {
   realization_id: string; conversation: string; attempt: number; event: 'started' | 'ingested' | 'invalidated'; at: string;
   reason?: string; restored_from?: string; ingest?: IngestSummary; probes?: ProbeRecord[];
+  /** Verified read-only brain-snapshot export or reuse provenance (in-process gbrain-defaults). */
+  brain_snapshot?: BrainSnapshotProvenance;
+  /** Held-back probe cells (cost and speed): the bulk-import and held-back write-to-queryable probes and the label calibration window. */
+  write_probes?: WriteProbe[]; calibration?: ProbeCalibration;
+  /** Held-back probe cells: the realization's opaque namespace, which names its ingest, calibration and probe meter keys. */
+  ns?: string;
   /** A22: the earlier realization whose answers, judgments and final retrievals this one carries. */
   carried_from?: string; carried?: { answers: number; judgments: number; retrievals: number };
 }
@@ -463,11 +525,22 @@ export interface BackgroundLiabilities { pending_jobs: Record<string, number> | 
 export interface F6BuildSummary { ok: boolean; problems: string[]; recorded?: boolean; last_pass?: { status: string; pages_failed: number; pages_skipped_unparsed: number; failed_reasons: Record<string, number> }; [k: string]: unknown }
 export interface IngestSummary {
   sessions: number; failed_sessions: number; synthetic_times: number; messages: number; ingested_tokens: number;
+  /** Held-back probe cells (cost and speed): the turns' content alone in cl100k tokens, the workload profile's basis, and the bulk import's write-and-drain time, from its first write to /finish returning, without the probes and idle checks after it. */
+  content_tokens?: number; bulk_wall_ms?: number;
   wall_ms: number; write_ms: { p50: number | null; p95: number | null; total: number };
   finish: { ready: boolean; waited_ms: number; completeness: string; background_liabilities?: BackgroundLiabilities; f6_build?: F6BuildSummary };
   readiness_probe: string; degraded: boolean; errors: Array<{ source_id: string; kind: string; message: string }>;
 }
 export interface ProbeRecord { realization_id: string; source_id: string; kind: 'last' | 'sample'; status: 'found' | 'missed' | 'not-measurable'; write_start_to_queryable_ms: number | null; polls: number }
+/**
+ * A held-back probe cell's write-to-queryable probe (eval/runner/memory-qa/cost-speed-probes.ts): `bulk` during the bulk import
+ * (reported apart), `held-back` one at a time on an idle system (counted). A held-back miss is `late` when one search after
+ * the next idle check finds the session and `never` when it doesn't; `miss_idle` says whether that idle check saw the
+ * system idle or gave up at its limit.
+ */
+export interface WriteProbe extends WriteProbeRecord { realization_id: string; kind: 'bulk' | 'held-back'; miss: 'late' | 'never' | null; miss_idle: boolean | null; idle_waited_ms: number | null; poll_errors: string[] }
+/** The probe label's calibration window: searches on a drained system with their passages registered, closed by an idle check; any request not labelled probe names a route the label misses. */
+export interface ProbeCalibration { drained: boolean; started_idle: boolean; searches: number; errored: number; idle: boolean; waited_ms: number; requests: number | null; by_phase: Meter['byPhase'] | null; unlabelled_routes: string[] | null }
 export interface StagedRetrieval {
   key: string; question_id: string; policy: string; attempt: number; outcome: Outcome; error?: string; error_kind?: string;
   items: Item[]; applied_settings: Record<string, unknown>; truncated: boolean; latency_ms: number | null; harness_ms: number; query_time: string | null; at: string;
@@ -485,13 +558,13 @@ class Staging {
   events(): RealizationEvent[] { return readLines<RealizationEvent>(this.eventsPath); }
   event(e: RealizationEvent) { appendFileSync(this.eventsPath, JSON.stringify(e) + '\n'); }
   /** The latest realization of a conversation and its state. */
-  latest(conversation: string): { id: string; attempt: number; state: 'started' | 'ingested' | 'invalidated'; ingest?: IngestSummary; probes?: ProbeRecord[]; restored_from?: string; carried_from?: string } | null {
+  latest(conversation: string): { id: string; attempt: number; state: 'started' | 'ingested' | 'invalidated'; ingest?: IngestSummary; probes?: ProbeRecord[]; restored_from?: string; carried_from?: string; brain_snapshot?: BrainSnapshotProvenance } | null {
     const evs = this.events().filter(e => e.conversation === conversation);
     if (!evs.length) return null;
     const last = evs[evs.length - 1];
     const ingested = evs.find(e => e.realization_id === last.realization_id && e.event === 'ingested');
     const carried = evs.find(e => e.realization_id === last.realization_id && e.carried_from);
-    return { id: last.realization_id, attempt: last.attempt, state: last.event, ingest: ingested?.ingest, probes: ingested?.probes, restored_from: ingested?.restored_from, carried_from: carried?.carried_from };
+    return { id: last.realization_id, attempt: last.attempt, state: last.event, ingest: ingested?.ingest, probes: ingested?.probes, restored_from: ingested?.restored_from, carried_from: carried?.carried_from, brain_snapshot: ingested?.brain_snapshot };
   }
   dir(rid: string) { const d = join(this.root, 'r', rid); mkdirSync(d, { recursive: true }); return d; }
   meters(): MeterLine[] { return readLines<MeterLine>(join(this.root, 'meters.ndjson')); }
@@ -543,6 +616,10 @@ export interface Metering {
    * so far is written as a `background_tail` meter line first.
    */
   tail(slot: string, realization: { id: string; ns: string } | null): Promise<void>;
+  /** Label the slot's search requests whose every text is one of `queries` as probe (null clears). */
+  probe(slot: string, queries: string[] | null): Promise<void>;
+  /** The slot's requests in flight and when one last arrived or finished (epoch ms); null without a proxy or before the slot's first request. */
+  activity(slot: string): Promise<{ inflight: number; last_ms: number } | null>;
 }
 
 /** A run's proxy slots and meters (a no-op without a proxy); each finalized key's spend is written to `sink`. */
@@ -552,6 +629,8 @@ export function metering(proxy: string | null, sink: { meter(m: MeterLine): void
     async around(_slot, _key, _phase, fn) { try { return { value: await fn(), meter: null }; } catch (error) { return { error, meter: null }; } },
     async phase() {},
     async tail() {},
+    async probe() {},
+    async activity() { return null; },
   };
   const ctl = new ProxyControl(proxy);
   const compat = [...Object.entries(COMPAT_PROVIDERS), ...Object.entries(JUDGE_PROVIDERS)];
@@ -587,6 +666,8 @@ export function metering(proxy: string | null, sink: { meter(m: MeterLine): void
       await rebind(slot);
       if (prior) { const m = await ctl.finalize(prior.key); if (m.requests) record('background_tail', prior.key, m); }
     },
+    async probe(slot, queries) { await ctl.probeQueries(slot, queries); },
+    activity: slot => ctl.slotActivity(slot),
   };
 }
 
@@ -608,12 +689,54 @@ export function systemFor(def: CellDefinition, opts: CellOptions, sanitizer: San
     case 'baseline-recency': return new FullContextSystem('recency');
     case 'baseline-none': return new NoMemorySystem();
     case 'baseline-hybrid': return new PlainHybridSystem(opts.embed === 'hash' ? async texts => texts.map(t => hashEmbed(t, PG_EMBED_DIMS))
-      : cachedOpenAIEmbedder(join(process.env.GBRAIN_EVALS_EMBED_CACHE ?? join(homedir(), '.cache', 'gbrain-evals', 'embed-cache'), 'plain-hybrid-te3l-1536.json'), fetch, opts.providerProxy ? `${opts.providerProxy}/${def.system}/openai/v1` : undefined), opts.embed === 'hash' ? `hash@${PG_EMBED_DIMS} (keyless control)` : undefined);
+      : cachedOpenAIEmbedder(uncachedCell(def) ? null : join(process.env.GBRAIN_EVALS_EMBED_CACHE ?? join(homedir(), '.cache', 'gbrain-evals', 'embed-cache'), opts.keyless === true ? 'keyless' : 'paid', 'plain-hybrid-te3l-1536.json'), fetch, opts.providerProxy ? `${opts.providerProxy}/${def.system}/openai/v1` : undefined), opts.embed === 'hash' ? `hash@${PG_EMBED_DIMS} (keyless control)` : undefined);
     case 'baseline-file-agent': return new FileAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'file-agent'), effort: def.effort });
-    case 'gbrain-defaults':
-      if (opts.providerProxy) throw refuse({ code: 'NOT_YET_AVAILABLE', message: `cell ${def.id} runs the gbrain agent in process, and a metering proxy was given`,
-        why: 'gbrain\'s own embedding and reranker calls go to the provider from this process, where the budget ledger reserves them; they would not reach the proxy', fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid', '--budget-run-id', '<id>'], user_message: 'run the cell under a budget ledger run, without --provider-proxy or SHOOTOUT_PROXY' } });
-      return new GbrainAgentSystem({ workDir: join(opts.out, 'runs', def.id, 'gbrain-agent'), effort: def.effort, embed: opts.embed });
+    case 'gbrain-defaults': {
+      const f6 = def.launch?.env.GBRAIN_F6 === '1';
+      const expectedSha = def.launch?.env.GBRAIN_SHA ?? def.gbrain_build?.commit;
+      const expectedPkgSha = def.launch?.env.GBRAIN_PACKAGE_SHA256;
+      const expectedVersion = def.gbrain_build?.release ? def.gbrain_build.release.replace(/^v/, '') : null;
+      let gbrain: ReturnType<typeof resolveGbrainUnderTest> | undefined = opts.gbrain;
+      if (expectedSha || expectedPkgSha || expectedVersion) {
+        gbrain = gbrain ?? resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+        const identity = productIdentityFor(gbrain);
+        const failPin = (detail: string): never => {
+          const shortSha = (expectedSha ?? 'pinned').slice(0, 12);
+          throw refuse({
+            code: 'PREFLIGHT_FAILED',
+            message: `cell ${def.id} gbrain build pin mismatch: ${detail}`,
+            why: 'in-process gbrain-defaults cells execute the installed or overlaid gbrain build directly; running an unverified or mismatched build under the cell label would misattribute results',
+            fix: { next: 'run', argv: ['bun', 'eval/runner/gbrain-pin.ts', 'show'], user_message: `install the pinned gbrain build or pass --gbrain <checkout>@${shortSha} (or GBRAIN_UNDER_TEST=<checkout>@${shortSha})` },
+          });
+        };
+        if (gbrain.overlay) {
+          if (!identity.loaded_git_head) throw failPin(`overlay ${gbrain.overlay} has no readable git HEAD (expected ${expectedSha?.slice(0, 12) ?? 'pinned commit'})`);
+          if (expectedSha && identity.loaded_git_head !== expectedSha) throw failPin(`overlay HEAD is ${identity.loaded_git_head.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}`);
+        } else {
+          if (expectedVersion && identity.version !== expectedVersion) throw failPin(`installed node_modules/gbrain version is ${identity.version ?? 'unreadable'}, expected ${expectedVersion}`);
+          if (identity.loaded_git_head) {
+            if (expectedSha && identity.loaded_git_head !== expectedSha) throw failPin(`installed gbrain git HEAD is ${identity.loaded_git_head.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}`);
+            if (expectedPkgSha && identity.package_sha256 !== expectedPkgSha) throw failPin(`installed node_modules/gbrain package_sha256 is ${identity.package_sha256?.slice(0, 12) ?? 'missing'}, expected ${expectedPkgSha.slice(0, 12)}`);
+          } else {
+            if (!expectedPkgSha) throw failPin(`installed node_modules/gbrain has no git HEAD and cell omits GBRAIN_PACKAGE_SHA256 to verify ${expectedSha?.slice(0, 12) ?? 'the pinned build'}`);
+            if (!identity.package_sha256 || identity.package_sha256 !== expectedPkgSha) throw failPin(`installed node_modules/gbrain package_sha256 is ${identity.package_sha256?.slice(0, 12) ?? 'missing'}, expected ${expectedPkgSha.slice(0, 12)}`);
+            if (expectedSha && identity.declared_sha !== expectedSha) throw failPin(`package.json gbrain pin is ${identity.declared_sha?.slice(0, 12) ?? 'missing'}, expected ${expectedSha.slice(0, 12)}`);
+          }
+        }
+      }
+      const extractCapUsd = f6 ? Number(def.launch?.env.GBRAIN_F6_EXTRACT_CAP_USD) : undefined;
+      const recordF6Problems = def.launch?.env.GBRAIN_F6_BUILD_PROBLEMS === 'record';
+      return new GbrainAgentSystem({
+        workDir: join(opts.out, 'runs', def.id, 'gbrain-agent'),
+        effort: def.effort,
+        embed: opts.embed,
+        gbrain,
+        providerProxy: opts.providerProxy ?? null,
+        f6,
+        extractCapUsd: Number.isFinite(extractCapUsd) && (extractCapUsd ?? 0) > 0 ? extractCapUsd : undefined,
+        recordF6Problems,
+      });
+    }
     case 'ext-agent-runtime': return new AgentRuntimeSystem();
     default: throw refuse({ code: 'NOT_YET_AVAILABLE', message: `no in-process system for ${def.system}`, why: 'only harness controls and answering systems run in process', fix: { next: 'report', user_message: `check ${def.id}'s runner in eval/runner/q1/cells/definitions.ts` } });
   }
@@ -639,7 +762,27 @@ export function armReaders(arm: ArmDefinition, cap: CapabilityRecord): string[] 
 
 // ─── Run config ──────────────────────────────────────────────────────
 
-const PROMPTS: Record<string, string> = { native: NATIVE_READER_TEMPLATE, rehydrated: READER_TEMPLATE, agent: FILE_AGENT_SYSTEM, 'gbrain-agent': GBRAIN_AGENT_SYSTEM };
+const PROMPTS: Record<string, string> = { native: NATIVE_READER_TEMPLATE, rehydrated: READER_TEMPLATE, agent: FILE_AGENT_SYSTEM, 'gbrain-agent': GBRAIN_AGENT_SYSTEM, 'gbrain-agent-f6': GBRAIN_AGENT_F6_SYSTEM };
+
+/** True when any active arm of `def` reads with `particle:` (paid Particle runs share a single crew window). */
+export function cellUsesParticle(def: Pick<CellDefinition, 'arms'>, arms?: readonly string[] | null): boolean {
+  const picked = arms?.length ? def.arms.filter(a => arms.includes(a.id)) : def.arms;
+  return picked.some(a => a.readers.some(r => r.startsWith('particle:')));
+}
+
+const BUDGET_ERROR_RE = /\bBudgetExceeded(?:Error)?\b|\blease exhausted\b|\bover its \$[\d.]+ budget\b|\bHTTP\s*402\b|\bstatus\s*402\b|\bbudget(?:_| )?(?:cap|exceeded|exhausted|refused|not_run)\b/i;
+function isBudgetError(e: unknown): boolean {
+  if (e && typeof e === 'object') {
+    if ((e as { name?: string }).name === 'BudgetExceededError') return true;
+    if ((e as { status?: number }).status === 402) return true;
+    if ((e as { kind?: string }).kind === 'budget') return true;
+  }
+  return BUDGET_ERROR_RE.test(String((e as Error)?.message ?? e));
+}
+function proxyBudgetRefusal(m: Meter | null | undefined, count: number, where: string): string {
+  const detail = m?.last_refusal?.trim() || 'lease exhausted';
+  return `budget: the metering proxy refused ${count} provider call(s) during ${where} (${detail})`;
+}
 
 /**
  * Launch-control fields of a cell definition: how its units are leased, laid out on VMs, snapshotted and sent back to
@@ -653,8 +796,8 @@ export function runConfigText(def: CellDefinition, arm: ArmDefinition, ctx: { in
   const { estimate: _e, arms: _a, ...rest } = def;
   const cell = Object.fromEntries(Object.entries(rest).filter(([k]) => !(LAUNCH_CONTROL_FIELDS as readonly string[]).includes(k)));
   const counter = arm.mode === 'packed' || arm.mode === 'native-default' ? readerCounter(arm.readers).identity : arm.mode === 'full-context' ? arm.readers.map(r => ({ reader: r, ...readerTokenizer(r) })) : null;
-  const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? PROMPTS['gbrain-agent'] : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
-  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : [];
+  const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? (def.launch?.env.GBRAIN_F6 === '1' ? PROMPTS['gbrain-agent-f6'] : PROMPTS['gbrain-agent']) : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
+  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : arm.mode === 'agent' ? arm.readers.filter(r => r === 'gemini:gemini-4-neon') : [];
   return JSON.stringify({
     schema: RUN_CONFIG_SCHEMA, cell_id: arm.cell_id, run_cell: def.id, cell, arm,
     instrument: { id: ctx.instrument.id, sha256: ctx.instrument.sha256, judge: def.descriptive_view === false ? null : ctx.instrument.canonical_judge },
@@ -762,8 +905,67 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
   const week = weekScope(def, env, shard);
   const custody = !deps.corpus && needsCustody(def);
   if (custody) custodyGate(def, out, env, `q1 cell ${def.id}`);
-  mkdirSync(out, { recursive: true });
-  const unitConvs = week ? weeklyShardWorlds(def, shard) : !def.kept_units ? null : def.benchmark === 'bg1' || def.benchmark === 'bg1c' ? bg1KeptUnit(def, shard, deps.bg1Manifest) : keptUnit(def, shard, deps.rs1Manifest);
+  const proxyKeyless = opts.providerProxy ? verifiedProxyMode(await cellProxyStatus(opts.providerProxy)) : null;
+  if (opts.keyless === true && proxyKeyless === false) {
+    throw refuse({
+      code: 'PREFLIGHT_FAILED',
+      message: `cell ${def.id} passed keyless=true against a provider proxy serving paid upstream`,
+      why: 'a keyless rehearsal cannot run against a paid metering proxy, or its receipts would mislabel paid traffic as keyless and skip paid-window checks',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid-window', '<granted unit>', '--window-cap-usd', '<granted cap>'] },
+    });
+  }
+  const keyless = opts.keyless ?? (proxyKeyless !== null ? proxyKeyless : (deps.corpus || (deps.reader && deps.judge) ? true : verifiedProxyMode(null)));
+  const upstream: CellUpstream = { keyless, paid_window: keyless ? null : opts.paidWindow ?? null };
+  if (!upstream.keyless && cellUsesParticle(def, opts.arms) && (!deps.corpus || def.block === 'BN10-agent-particle' || def.block === 'BN10-agent-particle-dry') && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(upstream.paid_window ?? '')) {
+    throw refuse({
+      code: 'PAID_FLAGS_MISSING',
+      message: `paid particle-1 cell ${def.id} requires a crew-granted --paid-window`,
+      why: 'paid particle-1 runs share one crew window at a time and must carry a valid paid window id before ingest or any provider call',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--paid-window', '<granted unit>', '--window-cap-usd', '<granted cap>'] },
+    });
+  }
+  const brainSnapshotDir = opts.brainSnapshotDir?.trim() ? resolve(opts.brainSnapshotDir.trim()) : null;
+  const exportBrainSnapshot = opts.exportBrainSnapshot?.trim() ? resolve(opts.exportBrainSnapshot.trim()) : null;
+  if (custody && exportBrainSnapshot) custodyGate(def, exportBrainSnapshot, env, `q1 cell ${def.id} export-brain-snapshot`);
+  const brainSnapshotSha256 = opts.brainSnapshotSha256?.trim() || null;
+  const isInProcessGbrain = def.runner === 'in-process' && def.system === 'gbrain-defaults';
+  if (brainSnapshotDir && !isInProcessGbrain) {
+    throw refuse({ code: 'USAGE', message: `--brain-snapshot-dir is only supported on in-process gbrain-defaults cells (not ${def.id})`, why: 'verified brain-snapshot reuse loads an in-process PGLite brain snapshot', fix: { next: 'report' } });
+  }
+  if (brainSnapshotDir && def.brain_snapshot_reuse?.read_only !== true) {
+    throw refuse({ code: 'USAGE', message: `--brain-snapshot-dir is only permitted on cells declaring brain_snapshot_reuse (not ${def.id})`, why: 'a producer cell must build or resume its own brain rather than silently reusing another cell\'s snapshot', fix: { next: 'report' } });
+  }
+  if (exportBrainSnapshot && (!isInProcessGbrain || def.brain_snapshot_reuse)) {
+    throw refuse({ code: 'USAGE', message: `--export-brain-snapshot is only supported on non-reusing in-process gbrain-defaults cells (not ${def.id})`, why: 'brain-snapshot export captures an in-process PGLite brain after ingest', fix: { next: 'report' } });
+  }
+  if (brainSnapshotDir && exportBrainSnapshot) {
+    throw refuse({ code: 'USAGE', message: 'pass at most one of --brain-snapshot-dir or --export-brain-snapshot', why: 'a run either exports a fresh brain snapshot or reuses an existing verified read-only snapshot', fix: { next: 'report' } });
+  }
+  if (def.brain_snapshot_reuse?.read_only === true && !brainSnapshotDir) {
+    throw refuse({
+      code: 'PREFLIGHT_FAILED',
+      message: `cell ${def.id} requires a verified read-only brain snapshot from ${def.brain_snapshot_reuse.source_cell} (--brain-snapshot-dir)`,
+      why: 'this cell is configured for read-only brain-snapshot reuse so it never repeats redundant F6 extraction, ingest, and embedding work',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--brain-snapshot-dir', '<verified snapshot dir>'] },
+    });
+  }
+  for (const a of arms) {
+    const path = join(out, 'cells', a.cell_id, 'receipt.json');
+    const prior = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { upstream?: CellUpstream }).upstream : undefined;
+    if (prior && prior.keyless !== upstream.keyless) throw refuse({ code: 'RESUME_REFUSED', message: `${rel(path)} was written by ${prior.keyless ? 'a keyless rehearsal' : 'a paid run'}, and this run is ${upstream.keyless ? 'a keyless rehearsal' : 'paid'} (${a.cell_id})`,
+      why: 'a run carries forward every answer and judgment already in --out, so a paid receipt would count a rehearsal\'s answers, or a rehearsal would write into a paid cell', fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--out', '<a fresh directory>'] } });
+  }
+  const staging = new Staging(out, def.id);
+  const modePath = join(staging.root, 'upstream-mode');
+  const mode = upstream.keyless ? 'keyless\n' : 'paid\n';
+  const priorMode = existsSync(modePath) ? readFileSync(modePath, 'utf8') : null;
+  if (priorMode !== null ? priorMode !== mode : readdirSync(staging.root).length > 0 || !!env.SHOOTOUT_RESTORED_REALIZATION) {
+    throw refuse({ code: 'RESUME_REFUSED', message: `${rel(staging.root)} has staged or restored work with a different or unknown upstream mode (${def.id})`,
+      why: 'answers and judgments may have been staged before the first receipt; a run can only reuse work recorded under its own upstream mode',
+      fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--out', '<a fresh directory>'] } });
+  }
+  if (priorMode === null) writeFileSync(modePath, mode, { flag: 'wx' });
+  const unitConvs = week ? weeklyShardWorlds(def, shard) : !def.kept_units ? null : def.benchmark === 'bg1' || def.benchmark === 'bg1c' || def.benchmark === 'bg1c2' ? bg1KeptUnit(def, shard, deps.bg1Manifest) : keptUnit(def, shard, deps.rs1Manifest);
   const corpus = deps.corpus ?? loadCorpus(def.benchmark, undefined, unitConvs ? new Set(unitConvs) : devOnly(def) ?? undefined, { keyless: opts.keyless });
   const offWeek = weekCorpusProblems(def, corpus, week ? unitConvs! : undefined);
   if (offWeek) throw refuse({ code: 'PREFLIGHT_FAILED', message: offWeek, why: "a weekly cell answers only its own week's worlds", fix: { next: 'report' } });
@@ -786,10 +988,9 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
     configs.set(a.id, { text, sha: sha256(text) });
   }
 
-  const staging = new Staging(out, def.id);
   const meter = metering(opts.providerProxy ?? null, staging, env);
   const sanitizer = new Sanitizer(corpus, `${def.id}|${def.ingest_replicate}`);
-  const system = deps.system ?? systemFor(def, opts, sanitizer);
+  const system = deps.system ?? systemFor(def, { ...opts, keyless: upstream.keyless }, sanitizer);
   const capabilities = await system.capabilities();
   const slot = def.runner === 'shim' ? capabilities.system : def.system;
   /** The sessions a conversation writes, in order; an ingest probe with `ingest_sessions` writes only that prefix. */
@@ -819,7 +1020,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         : runnable.length ? { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--arms', runnable.join(',')], user_message: 'run the other arms now; the blocked arms wait for the system\'s answer route' } : { next: 'report', user_message: 'the cell waits for an answer route in the system\'s shim' } });
   }
   const readersOf = new Map(arms.map(a => [a.id, armReaders(a, capabilities)]));
-  const chat = deps.reader ?? deps.judge ?? new ChatClient(custody ? join(out, 'cache', 'qa') : env.GBRAIN_EVALS_QA_CACHE ?? join(homedir(), '.cache', 'gbrain-evals', 'qa-cache'));
+  const chat = deps.reader ?? deps.judge ?? new ChatClient(qaCacheRoot(def, out, env, custody, upstream.keyless), undefined, undefined, { noCache: uncachedCell(def) });
   const reader = onSlot(deps.reader ?? chat, meter, 'harness');
   const judge = onSlot(deps.judge ?? chat, meter, 'judge');
   const fitTokenizer = deps.fitTokenizer ?? readerFitTokenizer;
@@ -877,6 +1078,8 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
 
   // ─── Phase 1: one realization per conversation ───
   const realizations = new Map<string, string>();
+  const hosting = def.hosting_samples ? new HostingSampler(join(staging.root, 'hosting.ndjson'), opts.hostingIntervalMs, deps.hostingRead,
+    def.system === 'baseline-file-agent' ? [join(opts.out, 'runs', def.id, 'file-agent')] : []) : null;
   try {
     for (const convId of convIds) {
       const prior = staging.latest(convId);
@@ -909,7 +1112,8 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         realizations.set(convId, rid); live.add(rid);
         continue;
       }
-      const ingest = await ingestConversation(rid, convId, attempt);
+      const priorSnapshotSha = !fresh ? (prior?.brain_snapshot?.snapshot_sha256 ?? [...staging.events()].reverse().find(e => e.conversation === convId && e.event === 'ingested' && e.brain_snapshot?.snapshot_sha256)?.brain_snapshot?.snapshot_sha256 ?? null) : null;
+      const ingest = await ingestConversation(rid, convId, attempt, fresh, priorSnapshotSha);
       if (ingest === 'stopped') break;
       carryForward(convId, rid, attempt, redo);
       realizations.set(convId, rid); live.add(rid);
@@ -926,14 +1130,37 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
       const rid = realizations.get(convId);
       if (!rid || stopped) break;
       if (live.has(rid)) await meter.tail(slot, { id: rid, ns: sanitizer.ns(convId) });
+      await hosting?.stage(`questions:${convId}`);
       await runQuestions(rid, convId);
+      if (def.idle_window?.worlds.includes(convId) && live.has(rid)) {
+        await hosting?.stage(`idle:${convId}`);
+        // A job whose cadence is longer than the window runs once through its documented trigger first, metered on its own key.
+        const triggers = [];
+        for (const j of def.idle_window.jobs.filter(j => j.trigger)) {
+          const t1 = Date.now();
+          const run = await meter.around(slot, `tail:trigger:${rid}:${j.trigger}`, 'background_tail', async () => {
+            if (!system.trigger) throw new Error(`${def.system} has no trigger route`);
+            const result = await system.trigger(sanitizer.ns(convId), j.trigger!, opts.triggerTimeoutS ?? 7200);
+            if (typeof result.exit === 'number' && result.exit !== 0) throw new Error(`trigger ${j.trigger} exited ${result.exit}: ${String(result.stderr_tail ?? '').slice(-200)}`);
+            return result;
+          });
+          triggers.push({ job: j.job, trigger: j.trigger, cadence_minutes: j.cadence_minutes, ms: Date.now() - t1, usd: run.meter?.usd ?? null, requests: run.meter?.requests ?? null,
+            unpriced: run.meter?.unpriced ?? null, by_model: run.meter?.byModel ?? null, result: run.value ?? null, error: run.error ? String((run.error as Error).message ?? run.error).slice(0, 300) : null });
+        }
+        const ms = opts.idleWindowMs ?? def.idle_window.ms;
+        const t0 = Date.now();
+        const idle = await meter.around(slot, `tail:idle:${rid}`, 'background_tail', () => Bun.sleep(ms));
+        writeAtomic(join(staging.dir(rid), 'idle.json'), JSON.stringify({ realization_id: rid, conversation: convId, planned_ms: ms, ms: Date.now() - t0, usd: idle.meter?.usd ?? null,
+          requests: idle.meter?.requests ?? null, unpriced: idle.meter?.unpriced ?? null, by_model: idle.meter?.byModel ?? null, jobs: def.idle_window.jobs, ...(triggers.length ? { triggers } : {}) }) + '\n');
+      }
     }
   } finally {
+    await hosting?.stop();
     try { await meter.tail(slot, null); } catch { /* the proxy is gone; its own summary keeps the slot's spend */ }
     try { await system.close?.(); } catch { /* closing is best effort */ }
   }
 
-  const armResults = publishCell(def, arms, [out], out, { instrument, selected, invalidReasons, configs, capabilities, stopped, maxAttempts });
+  const armResults = publishCell(def, arms, [out], out, { instrument, selected, invalidReasons, configs, capabilities, stopped, maxAttempts, upstream });
   let share: ShareResult | undefined;
   if (shard.count > 1) {
     const mineQs = new Set(selected.filter(q => convIds.includes(q.conversation)).map(q => q.id));
@@ -951,17 +1178,225 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
   return { cell: def.id, out, status: invalidReasons.length ? 'invalid' : armResults.every(a => a.status === 'complete') && !stopped ? 'complete' : 'partial', arms: armResults, stopped, invalid_reasons: invalidReasons, ...(share ? { share } : {}) };
 
   // ─── Ingest ───
-  async function ingestConversation(rid: string, convId: string, attempt: number): Promise<'ok' | 'stopped'> {
+  async function ingestConversation(rid: string, convId: string, attempt: number, fresh = false, priorSnapshotSha: string | null = null): Promise<'ok' | 'stopped'> {
     const conv = byConv.get(convId)!;
     const ns = sanitizer.ns(convId);
     staging.event({ realization_id: rid, conversation: convId, attempt, event: 'started', at: new Date().toISOString() });
     const plan = ingestPlan(conv);
-    const sample = probedConversation(convId, [...byConv.keys()], def.probes) ? probeSample(plan, def.probes.sample, `${def.probes.seed}|${convId}`) : new Map<number, 'last' | 'sample'>();
-    const canProbe = probeable(capabilities);
-    const fixed = policyFor(identities.size ? [...identities.keys()][0] : 'fixed-evidence');
+    const sessionsSha = (brainSnapshotDir || exportBrainSnapshot)
+      ? sessionsDigest(plan.map(p => ({ source_id: p.input.source_id, event_time: p.event_time, turns: p.input.turns })))
+      : '';
+
+    const readPinnedChecksum = (rootDir: string, cliSha: string | null, allowMissingEntry = false): string | null => {
+      let expectedSha = cliSha;
+      const perConvPinPath = join(rootDir, 'checksums.d', `${convId}.sha256`);
+      let fromPerConv: string | null = null;
+      if (existsSync(perConvPinPath)) {
+        const raw = readFileSync(perConvPinPath, 'utf8').trim();
+        if (!/^[0-9a-f]{64}$/i.test(raw)) {
+          throw refuse({ code: 'PREFLIGHT_FAILED', message: `invalid sha256 in ${perConvPinPath}`, why: 'per-conversation snapshot checksum files must hold a valid 64-hex sha256', fix: { next: 'report' } });
+        }
+        fromPerConv = raw;
+        if (expectedSha && fromPerConv !== expectedSha) {
+          throw refuse({ code: 'PREFLIGHT_FAILED', message: `snapshot_sha256 checksum mismatch for ${convId}: pinned sha (${expectedSha.slice(0, 12)}) != checksums.d (${fromPerConv.slice(0, 12)})`, why: 'pinned snapshot hashes must agree', fix: { next: 'report' } });
+        }
+        expectedSha = expectedSha ?? fromPerConv;
+      }
+      const checksumsPath = join(rootDir, 'checksums.json');
+      if (!existsSync(checksumsPath)) return expectedSha;
+      let parsed: unknown;
+      try { parsed = JSON.parse(readFileSync(checksumsPath, 'utf8')); }
+      catch (e) { throw refuse({ code: 'PREFLIGHT_FAILED', message: `unreadable checksums.json in ${rootDir}: ${(e as Error).message}`, why: 'snapshot checksums must parse cleanly before reuse', fix: { next: 'report' } }); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `invalid checksums.json in ${rootDir}: expected a JSON object mapping conversation ids to sha256 hashes`, why: 'snapshot checksums must be a valid map before reuse', fix: { next: 'report' } });
+      }
+      const fromFile = (parsed as Record<string, unknown>)[convId];
+      if (fromFile === undefined && allowMissingEntry) return expectedSha;
+      if (typeof fromFile !== 'string' || !/^[0-9a-f]{64}$/i.test(fromFile)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `checksums.json in ${rootDir} is missing a valid 64-hex sha256 entry for ${convId}`, why: 'when checksums.json is present, every reused conversation must match a pinned sha256', fix: { next: 'report' } });
+      }
+      if (expectedSha && fromFile !== expectedSha) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `snapshot_sha256 checksum mismatch for ${convId}: pinned sha (${expectedSha.slice(0, 12)}) != checksums.json (${fromFile.slice(0, 12)})`, why: 'pinned snapshot hashes must agree', fix: { next: 'report' } });
+      }
+      return expectedSha ?? fromFile;
+    };
+
+    const recordPinnedChecksum = (rootDir: string, snapshotSha256: string) => {
+      mkdirSync(join(rootDir, 'checksums.d'), { recursive: true });
+      const perConvPinPath = join(rootDir, 'checksums.d', `${convId}.sha256`);
+      if (existsSync(perConvPinPath)) {
+        const prev = readFileSync(perConvPinPath, 'utf8').trim();
+        if (prev && prev !== snapshotSha256) {
+          throw refuse({ code: 'PREFLIGHT_FAILED', message: `checksums.d/${convId}.sha256 already pins ${prev.slice(0, 12)}, refusing to overwrite with ${snapshotSha256.slice(0, 12)}`, why: 'exported brain snapshots are immutable once recorded', fix: { next: 'report' } });
+        }
+      } else {
+        const tmpPin = `${perConvPinPath}.${process.pid}.${randomUUID()}.tmp`;
+        writeFileSync(tmpPin, `${snapshotSha256}\n`);
+        renameSync(tmpPin, perConvPinPath);
+      }
+      const checksumsPath = join(rootDir, 'checksums.json');
+      const lockPath = join(rootDir, 'checksums.json.lock');
+      let fd: number | null = null;
+      const deadline = Date.now() + 10_000;
+      while (fd === null) {
+        try {
+          fd = openSync(lockPath, 'wx');
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          if (code !== 'EEXIST') throw e;
+          try {
+            if (Date.now() - statSync(lockPath).mtimeMs > 30_000) unlinkSync(lockPath);
+          } catch {}
+          if (Date.now() > deadline) {
+            throw refuse({ code: 'PREFLIGHT_FAILED', message: `timed out waiting for ${lockPath}`, why: 'concurrent checksums.json updates must serialize cleanly', fix: { next: 'report' } });
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+      }
+      try {
+        let existing: Record<string, string> = {};
+        if (existsSync(checksumsPath)) {
+          let parsed: unknown;
+          try { parsed = JSON.parse(readFileSync(checksumsPath, 'utf8')); }
+          catch (e) { throw refuse({ code: 'PREFLIGHT_FAILED', message: `unreadable checksums.json in ${rootDir}: ${(e as Error).message}`, why: 'corrupt checksums.json cannot be overwritten silently', fix: { next: 'report' } }); }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw refuse({ code: 'PREFLIGHT_FAILED', message: `invalid checksums.json in ${rootDir}: expected a JSON object`, why: 'corrupt checksums.json cannot be overwritten silently', fix: { next: 'report' } });
+          }
+          existing = { ...(parsed as Record<string, string>) };
+        }
+        if (existing[convId] && existing[convId] !== snapshotSha256) {
+          throw refuse({ code: 'PREFLIGHT_FAILED', message: `checksums.json already pins ${convId} to ${existing[convId].slice(0, 12)}, refusing to overwrite with ${snapshotSha256.slice(0, 12)}`, why: 'exported brain snapshots are immutable once recorded', fix: { next: 'report' } });
+        }
+        if (existing[convId] !== snapshotSha256) {
+          existing[convId] = snapshotSha256;
+          const sorted = Object.fromEntries(Object.entries(existing).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+          const tmp = `${checksumsPath}.${process.pid}.${randomUUID()}.tmp`;
+          writeFileSync(tmp, JSON.stringify(sorted, null, 2) + '\n');
+          renameSync(tmp, checksumsPath);
+        }
+      } finally {
+        try { closeSync(fd); } catch {}
+        try { unlinkSync(lockPath); } catch {}
+      }
+    };
+
+    const loadSnapshotRealization = async (
+      targetSnapDir: string,
+      expectedSourceCellId: string,
+      expectedSha: string | null,
+      provenanceMode: BrainSnapshotProvenance['mode'],
+    ) => {
+      if (!(system instanceof GbrainAgentSystem)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `cell ${def.id} cannot load a brain snapshot: system is not GbrainAgentSystem`, why: 'verified brain-snapshot reuse requires GbrainAgentSystem', fix: { next: 'report' } });
+      }
+      const t0 = performance.now();
+      let manifest;
+      try {
+        manifest = await system.loadVerifiedBrainSnapshot(ns, {
+          snapshotDir: targetSnapDir,
+          conversationId: convId,
+          sessionsSha256: sessionsSha,
+          upstreamKeyless: upstream.keyless,
+          expectedSourceCellId,
+          expectedSnapshotSha256: expectedSha,
+          expectedSourceIds: plan.map(p => p.input.source_id),
+        });
+      } catch (e) {
+        throw refuse({
+          code: 'PREFLIGHT_FAILED',
+          message: `failed to load verified read-only brain snapshot for ${convId}: ${(e as Error).message}`,
+          why: 'snapshot-backed runs fail closed on any missing, tampered, wrong-build, wrong-conversation, or mismatched-mode snapshot',
+          fix: { next: 'report', user_message: `verify ${targetSnapDir} matches ${def.id} and rerun` },
+        });
+      }
+      const reusedF6 = manifest.f6_build
+        ? { ...(manifest.f6_build as F6BuildSummary), reused_snapshot: true, snapshot_sha256: manifest.snapshot_sha256, source_cell_id: manifest.source_cell_id }
+        : undefined;
+      const snapProvenance: BrainSnapshotProvenance = {
+        mode: provenanceMode,
+        source_cell_id: manifest.source_cell_id,
+        snapshot_sha256: manifest.snapshot_sha256,
+        files_sha256: manifest.files_sha256,
+        sessions_sha256: manifest.sessions_sha256,
+        gbrain_package_sha256: manifest.gbrain_build.package_sha256,
+        pages_sha256: manifest.pages_sha256,
+      };
+      const ingest: IngestSummary = {
+        sessions: plan.length,
+        failed_sessions: 0,
+        synthetic_times: plan.filter(p => p.synthetic_time).length,
+        messages: plan.reduce((s, p) => s + p.input.turns.length, 0),
+        ingested_tokens: 0,
+        wall_ms: Math.round(performance.now() - t0),
+        write_ms: { p50: null, p95: null, total: 0 },
+        finish: { ready: true, waited_ms: 0, completeness: 'known', ...(reusedF6 ? { f6_build: reusedF6 } : {}) },
+        readiness_probe: 'brain-snapshot-verified',
+        degraded: false,
+        errors: [],
+      };
+      staging.event({
+        realization_id: rid,
+        conversation: convId,
+        attempt,
+        event: 'ingested',
+        at: new Date().toISOString(),
+        restored_from: `brain-snapshot:${manifest.snapshot_sha256}`,
+        brain_snapshot: snapProvenance,
+        ingest,
+        probes: [],
+      });
+      return manifest;
+    };
+
+    if (brainSnapshotDir) {
+      if (!convId || convId === '.' || convId === '..' || /[\\/\0]/.test(convId)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `unsafe conversation id for brain snapshot lookup: ${JSON.stringify(convId)}`, why: 'conversation ids must be safe single path segments', fix: { next: 'report' } });
+      }
+      const perConvDir = join(brainSnapshotDir, convId);
+      const targetSnapDir = existsSync(join(perConvDir, 'snapshot.json')) ? perConvDir
+        : existsSync(join(brainSnapshotDir, 'snapshot.json')) ? brainSnapshotDir : perConvDir;
+      if (priorSnapshotSha && brainSnapshotSha256 && priorSnapshotSha !== brainSnapshotSha256) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `resume snapshot mismatch for ${convId}: prior realization used ${priorSnapshotSha.slice(0, 12)}, CLI requested ${brainSnapshotSha256.slice(0, 12)}`, why: 'resuming a shard cannot carry forward answers from a different brain snapshot', fix: { next: 'report' } });
+      }
+      const expectedSha = readPinnedChecksum(brainSnapshotDir, priorSnapshotSha ?? brainSnapshotSha256, false);
+      await loadSnapshotRealization(targetSnapDir, def.brain_snapshot_reuse!.source_cell, expectedSha, 'read-only-reuse');
+      return 'ok';
+    }
+    if (exportBrainSnapshot) {
+      if (!convId || convId === '.' || convId === '..' || /[\\/\0]/.test(convId)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `unsafe conversation id for brain snapshot export: ${JSON.stringify(convId)}`, why: 'conversation ids must be safe single path segments', fix: { next: 'report' } });
+      }
+      const perConvDir = join(exportBrainSnapshot, convId);
+      if (existsSync(join(perConvDir, 'snapshot.json'))) {
+        if (fresh) {
+          throw refuse({
+            code: 'PREFLIGHT_FAILED',
+            message: `--fresh-before cannot overwrite existing immutable brain snapshot at ${perConvDir}`,
+            why: 'exported brain snapshots are immutable once written; point --export-brain-snapshot at a fresh directory for a fresh re-ingest',
+            fix: { next: 'report', user_message: 'pass a fresh --export-brain-snapshot directory for a --fresh-before rerun' },
+          });
+        }
+        // Producer resume: reload this cell's own verified snapshot instead of re-paying F6 ingest and failing on overwrite.
+        const expectedSha = readPinnedChecksum(exportBrainSnapshot, priorSnapshotSha, true);
+        const manifest = await loadSnapshotRealization(perConvDir, def.id, expectedSha, 'exported');
+        recordPinnedChecksum(exportBrainSnapshot, manifest.snapshot_sha256);
+        return 'ok';
+      } else if (priorSnapshotSha && !fresh) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `missing prior brain snapshot ${priorSnapshotSha.slice(0, 12)} at ${perConvDir}`, why: 'resuming a producer shard without its prior snapshot would mix answers across two brains; pass --fresh-before to re-ingest from scratch', fix: { next: 'report' } });
+      }
+    }
+    const heldBack = def.probes.held_back ?? 0;
+    const bulk = heldBack ? plan.slice(0, Math.max(0, plan.length - heldBack)) : plan;
+    const sample = probedConversation(convId, [...byConv.keys()], def.probes) ? probeSample(bulk, def.probes.sample, `${def.probes.seed}|${convId}`) : new Map<number, 'last' | 'sample'>();
+    const grep = heldBack && system instanceof FileAgentSystem ? system : null;
+    const canProbe = probeable(capabilities) || !!grep;
+    const fixed = heldBack ? policyFor('vendor-default') : policyFor(identities.size ? [...identities.keys()][0] : 'fixed-evidence');
     const errors: IngestSummary['errors'] = [];
     const writes: number[] = [];
-    let failed = 0, synthetic = 0, messages = 0, tokens = 0;
+    let failed = 0, synthetic = 0, messages = 0, tokens = 0, contentTokens = 0;
+    let bulkWallMs: number | null = null;
+    /** Held-back probe cells: each bulk write's wall-clock window and content tokens, so history growth can price the first and last quarter. */
+    const bulkWrites: Array<{ i: number; source_id: string; start_at: string; end_at: string; content_tokens: number }> = [];
     const probes: Array<Promise<ProbeRecord>> = [];
     /** Set once /finish has returned: the store is as queryable as it will get, so a probe whose next poll misses is missed. */
     let drained = false;
@@ -975,23 +1410,80 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
         polls++;
         const last = drained;
         try {
-          const res = await system.retrieve(ns, { text: passage, query_time: null }, fixed);
+          const res = await landingRead(system, ns, passage, fixed, capabilities);
           if (res.items.some(i => i.source_ids.includes(step.input.source_id))) return { ...base, status: 'found', write_start_to_queryable_ms: Math.round((performance.now() - t0) * 10) / 10, polls };
         } catch { /* a vendor error is polled again until the deadline */ }
         if (last || performance.now() >= deadline) return { ...base, status: 'missed', write_start_to_queryable_ms: null, polls };
         await Bun.sleep(opts.probeIntervalMs ?? 2000);
       }
     };
+    /** Held-back probe cells: passages being searched, registered with the proxy so their searches are labelled probe. */
+    const labelled = new Map<string, number>();
+    const label = async (passage: string, delta: 1 | -1) => {
+      const n = (labelled.get(passage) ?? 0) + delta;
+      if (n > 0) labelled.set(passage, n); else labelled.delete(passage);
+      await meter.probe(slot, labelled.size ? [...labelled.keys()] : null);
+    };
+    const horizonMs = opts.probeTimeoutMs ?? 600_000;
+    const idleCheck = () => awaitIdle({
+      pending: async () => null,
+      lastRequestAt: async () => { const a = await meter.activity(slot); return a ? (a.inflight > 0 ? Date.now() : a.last_ms) : null; },
+      quietMs: opts.idleQuietMs ?? 60_000, maxMs: opts.idleMaxMs ?? CS1_IDLE_MAX_MS,
+    });
+    const search = async (passage: string, sourceId: string): Promise<{ found: boolean; unattributed: number }> => {
+      if (grep) return { found: (await grep.grepSources(ns, passage)).includes(sourceId), unattributed: 0 };
+      const res = await system.retrieve(ns, { text: passage, query_time: null }, fixed);
+      return { found: res.items.some(i => i.source_ids.includes(sourceId)), unattributed: res.items.filter(i => !i.source_ids.length).length };
+    };
+    /** One write-to-queryable probe: search every second from the write's return until a returned poll names the session or returns at or after the horizon. */
+    const writeProbe = async (input: SessionInput, kind: WriteProbe['kind'], w0: number, startedIdle: boolean, idleWaited: number | null): Promise<WriteProbe> => {
+      const passage = probePassage(input.turns);
+      const polls: Poll[] = [];
+      const errors: string[] = [];
+      if (passage !== null) {
+        await label(passage, 1);
+        try {
+          while (true) {
+            let poll: Poll;
+            try { const r = await search(passage, input.source_id); poll = { at_ms: Math.round((performance.now() - w0) * 10) / 10, ...r }; }
+            catch (e) { poll = { at_ms: Math.round((performance.now() - w0) * 10) / 10, error: (e as Error).message.slice(0, 200) }; errors.push(poll.error); }
+            polls.push(poll);
+            if (('found' in poll && poll.found) || poll.at_ms >= horizonMs) break;
+            await Bun.sleep(opts.probeIntervalMs ?? 1000);
+          }
+        } finally { await label(passage, -1); }
+      }
+      const rec = probeRecord(input.source_id, polls, startedIdle, horizonMs);
+      let miss: WriteProbe['miss'] = null;
+      let missIdle: boolean | null = null;
+      if (rec.status === 'missed' && kind === 'held-back' && passage !== null) {
+        missIdle = (await idleCheck()).idle;
+        await label(passage, 1);
+        try { miss = (await search(passage, input.source_id)).found ? 'late' : 'never'; }
+        catch (e) { errors.push((e as Error).message.slice(0, 200)); }
+        finally { await label(passage, -1); }
+      }
+      return { ...rec, realization_id: rid, kind, miss, miss_idle: missIdle, idle_waited_ms: idleWaited, poll_errors: errors.slice(0, 20) };
+    };
+    /** A probe whose write threw or reported errors: errored, never polled, so a failed write is never a miss. */
+    const writeFailedProbe = (input: SessionInput, kind: WriteProbe['kind'], startedIdle: boolean, idleWaited: number | null): WriteProbe =>
+      ({ ...probeRecord(input.source_id, [], startedIdle, horizonMs), realization_id: rid, kind, miss: null, miss_idle: null, idle_waited_ms: idleWaited, poll_errors: [`write failed: ${errors.at(-1)?.message ?? 'unknown'}`.slice(0, 200)] });
+    const bulkProbes: Array<Promise<WriteProbe>> = [];
     const t0 = performance.now();
     let importError: string | null = null;
+    await hosting?.stage(null);
     await meter.tail(slot, { id: rid, ns });
     const ran = await meter.around(slot, `ingest:${ns}`, 'ingest', async () => {
       await system.reset(ns);
       await meter.phase(slot, 'commit');
-      for (const [i, step] of plan.entries()) {
+      for (const [i, step] of bulk.entries()) {
         if (step.synthetic_time) synthetic++;
         messages += step.input.turns.length;
         tokens += encodingCount('cl100k_base', step.input.turns.map(t => `${t.speaker}: ${t.content}`).join('\n'));
+        const sessionTokens = heldBack ? encodingCount('cl100k_base', step.input.turns.map(t => t.content).join('\n')) : 0;
+        contentTokens += sessionTokens;
+        const failedBefore = failed;
+        const startAt = new Date().toISOString();
         const w0 = performance.now();
         try {
           const res = await system.ingestSession(ns, step.input, step.event_time);
@@ -999,12 +1491,14 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           if (res.errors.length || res.completeness === 'degraded') { failed++; errors.push({ source_id: step.input.source_id, kind: res.errors.length ? 'reported' : 'degraded', message: (res.errors.map(String).join('; ') || `completeness ${res.completeness}`).slice(0, 300) }); }
         } catch (e) {
           if (e instanceof SanitizerLeakError) { importError = e.message; invalidReasons.push(`sanitizer tripwire during ingest: ${e.message}`); break; }
-          if (/budget|BudgetExceeded/i.test(String((e as Error).message))) { importError = `budget: ${(e as Error).message.slice(0, 200)}`; break; }
+          if (isBudgetError(e)) { importError = `budget: ${String((e as Error).message ?? e).slice(0, 200)}`; break; }
           failed++;
           errors.push({ source_id: step.input.source_id, kind: (e as { kind?: string }).kind ?? 'product_error', message: (e as Error).message.slice(0, 300) });
         }
+        if (heldBack) bulkWrites.push({ i, source_id: step.input.source_id, start_at: startAt, end_at: new Date().toISOString(), content_tokens: sessionTokens });
         const kind = sample.get(i);
-        if (kind) probes.push(probe(step, kind, w0));
+        if (kind && heldBack && canProbe) bulkProbes.push(failed > failedBefore ? Promise.resolve(writeFailedProbe(step.input, 'bulk', false, null)) : writeProbe(step.input, 'bulk', w0, false, null));
+        else if (kind) probes.push(probe(step, kind, w0));
       }
       await meter.phase(slot, 'background');
       let finish: IngestSummary['finish'] = { ready: false, waited_ms: 0, completeness: 'not reached' };
@@ -1014,26 +1508,115 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           const liabilities = f.raw?.background_liabilities as BackgroundLiabilities | undefined;
           const build = f.raw?.f6_build as F6BuildSummary | undefined;
           finish = { ready: f.ready, waited_ms: f.waited_ms, completeness: f.completeness, ...(liabilities ? { background_liabilities: liabilities } : {}), ...(build ? { f6_build: build } : {}) };
-        } catch (e) { finish = { ready: false, waited_ms: 0, completeness: `error: ${(e as Error).message.slice(0, 200)}` }; }
+        } catch (e) {
+          const msg = String((e as Error).message ?? e);
+          if (isBudgetError(e)) importError = `budget: ${msg.slice(0, 200)}`;
+          else if (def.runner === 'in-process' && def.system === 'gbrain-defaults' && def.launch?.env.GBRAIN_F6 === '1') importError = `f6_build: ${msg.slice(0, 200)}`;
+          finish = { ready: false, waited_ms: 0, completeness: `error: ${msg.slice(0, 200)}` };
+        }
+      }
+      if (!importError && def.runner === 'in-process' && def.system === 'gbrain-defaults' && def.launch?.env.GBRAIN_F6 === '1' && !finish.ready) {
+        importError = `f6_build: ${finish.completeness.slice(0, 200)}`;
       }
       if (finish.ready) drained = true;
+      bulkWallMs = Math.round(performance.now() - t0);
       const probeRecords = await Promise.all(probes);
+      const bulkRecords = await Promise.all(bulkProbes);
       await meter.phase(slot, null);
-      return { finish, probeRecords };
+      return { finish, probeRecords, bulkRecords };
     });
+    if (ran.value?.finish.ready) await hosting?.stage(`drained:${convId}`);
+    let calibration: ProbeCalibration | undefined;
+    const heldRecords: WriteProbe[] = [];
+    if (heldBack && canProbe && !importError && !ran.error && ran.value?.finish.ready) {
+      const f = ran.value.finish;
+      const finishedDrained = finishDrained({ ready: f.ready, raw: { background_liabilities: f.background_liabilities as { drained?: boolean } | undefined } });
+      await hosting?.stage(`probes:${convId}`);
+      const picks = bulk.map(s => ({ s, k: hashKey(`${def.probes.seed}|${convId}|calibration`, s.input.source_id) })).sort((a, b) => (a.k < b.k ? -1 : 1))
+        .map(x => ({ id: x.s.input.source_id, passage: probePassage(x.s.input.turns) })).filter((x): x is { id: string; passage: string } => x.passage !== null).slice(0, 10);
+      const before = await idleCheck();
+      const cal = await meter.around(slot, `calibration:${ns}`, 'ingest', async () => {
+        await meter.probe(slot, picks.map(p => p.passage));
+        let errored = 0;
+        try {
+          for (const p of picks) { try { await search(p.passage, p.id); } catch { errored++; } }
+          return { errored, started_idle: before.idle && finishedDrained, ...(await idleCheck()) };
+        } finally { await meter.probe(slot, null); }
+      });
+      calibration = { drained: finishedDrained, started_idle: cal.value?.started_idle ?? false, searches: picks.length, errored: cal.value?.errored ?? picks.length, idle: cal.value?.idle ?? false, waited_ms: cal.value?.waited_ms ?? 0,
+        requests: cal.meter?.requests ?? null, by_phase: cal.meter?.byPhase ?? null, unlabelled_routes: cal.meter?.byPhase ? unlabelledMeterRoutes(cal.meter.byPhase) : cal.meter?.requests === 0 ? [] : null };
+      const held = await meter.around(slot, `ingest:${ns}#held-back`, 'ingest', async () => {
+        for (const step of plan.slice(bulk.length)) {
+          const idle = await idleCheck();
+          if (step.synthetic_time) synthetic++;
+          messages += step.input.turns.length;
+          tokens += encodingCount('cl100k_base', step.input.turns.map(t => `${t.speaker}: ${t.content}`).join('\n'));
+          contentTokens += encodingCount('cl100k_base', step.input.turns.map(t => t.content).join('\n'));
+          const failedBefore = failed;
+          await meter.phase(slot, 'commit');
+          const w0 = performance.now();
+          try {
+            const res = await system.ingestSession(ns, step.input, step.event_time);
+            writes.push(res.service_ms ?? performance.now() - w0);
+            if (res.errors.length || res.completeness === 'degraded') { failed++; errors.push({ source_id: step.input.source_id, kind: res.errors.length ? 'reported' : 'degraded', message: (res.errors.map(String).join('; ') || `completeness ${res.completeness}`).slice(0, 300) }); }
+          } catch (e) {
+            if (e instanceof SanitizerLeakError) { importError = e.message; invalidReasons.push(`sanitizer tripwire during ingest: ${e.message}`); break; }
+            if (isBudgetError(e)) { importError = `budget: ${String((e as Error).message ?? e).slice(0, 200)}`; break; }
+            failed++;
+            errors.push({ source_id: step.input.source_id, kind: (e as { kind?: string }).kind ?? 'product_error', message: (e as Error).message.slice(0, 300) });
+          }
+          await meter.phase(slot, 'background');
+          const startedIdle = idle.idle && finishedDrained;
+          heldRecords.push(failed > failedBefore ? writeFailedProbe(step.input, 'held-back', startedIdle, idle.waited_ms) : await writeProbe(step.input, 'held-back', w0, startedIdle, idle.waited_ms));
+        }
+        await meter.phase(slot, null);
+      });
+      const heldLeaseRefusals = held.meter?.refused?.budget ?? 0;
+      if (heldLeaseRefusals) importError = proxyBudgetRefusal(held.meter, heldLeaseRefusals, 'held-back ingest');
+      if (held.error) importError ??= (held.error as Error).message.slice(0, 300);
+    }
+    const ingestLeaseRefusals = ran.meter?.refused?.budget ?? 0;
+    if (ingestLeaseRefusals) importError = proxyBudgetRefusal(ran.meter, ingestLeaseRefusals, 'ingest');
     if (ran.error) importError ??= (ran.error as Error).message.slice(0, 300);
-    if (importError?.startsWith('budget:')) { stopped = importError; return 'stopped'; }
+    if (importError?.startsWith('budget:') || importError?.startsWith('f6_build:')) { stopped = importError; return 'stopped'; }
     const finish = ran.value?.finish ?? { ready: false, waited_ms: 0, completeness: `error: ${importError}` };
     const probeRecords = ran.value?.probeRecords ?? [];
-    const probed = canProbe && !importError && finish.ready ? await meter.around(slot, `probe:${ns}`, 'ingest', () => readinessProbe(system, ns, plan.at(-1)?.input, fixed, capabilities)) : null;
+    const writeProbes = [...(ran.value?.bulkRecords ?? []), ...heldRecords];
+    const probed = canProbe && !grep && !importError && finish.ready ? await meter.around(slot, `probe:${ns}`, 'ingest', () => readinessProbe(system, ns, plan.at(-1)?.input, fixed, capabilities)) : null;
     const barrier = !canProbe ? 'not-measurable' : probed ? probed.value ?? 'missed' : 'skipped';
     const ingest: IngestSummary = {
-      sessions: plan.length, failed_sessions: failed, synthetic_times: synthetic, messages, ingested_tokens: tokens, wall_ms: Math.round(performance.now() - t0),
+      sessions: plan.length, failed_sessions: failed, synthetic_times: synthetic, messages, ingested_tokens: tokens,
+      ...(heldBack ? { content_tokens: contentTokens, ...(bulkWallMs !== null ? { bulk_wall_ms: bulkWallMs } : {}) } : {}), wall_ms: Math.round(performance.now() - t0),
       write_ms: { p50: pct(writes, 50), p95: pct(writes, 95), total: Math.round(writes.reduce((s, x) => s + x, 0)) }, finish, readiness_probe: barrier,
       degraded: !!importError || failed / Math.max(1, plan.length) > 0.01 || !finish.ready || barrier === 'missed', errors: errors.slice(0, 200),
     };
+    let exportedProvenance: BrainSnapshotProvenance | undefined;
+    if (exportBrainSnapshot && !ingest.degraded && finish.ready && system instanceof GbrainAgentSystem) {
+      if (!convId || convId === '.' || convId === '..' || /[\\/\0]/.test(convId)) {
+        throw refuse({ code: 'PREFLIGHT_FAILED', message: `unsafe conversation id for brain snapshot export: ${JSON.stringify(convId)}`, why: 'conversation ids must be safe single path segments', fix: { next: 'report' } });
+      }
+      const exported = await system.exportBrainSnapshot(ns, {
+        outDir: join(exportBrainSnapshot, convId),
+        conversationId: convId,
+        sessionsSha256: sessionsSha,
+        sourceCellId: def.id,
+        upstreamKeyless: upstream.keyless,
+      });
+      recordPinnedChecksum(exportBrainSnapshot, exported.snapshot_sha256);
+      exportedProvenance = {
+        mode: 'exported',
+        source_cell_id: def.id,
+        snapshot_sha256: exported.snapshot_sha256,
+        files_sha256: exported.files_sha256,
+        sessions_sha256: exported.sessions_sha256,
+        gbrain_package_sha256: exported.gbrain_build.package_sha256,
+        pages_sha256: exported.pages_sha256,
+      };
+    }
     writeAtomic(join(staging.dir(rid), 'readiness.ndjson'), probeRecords.map(p => JSON.stringify(p) + '\n').join(''));
-    staging.event({ realization_id: rid, conversation: convId, attempt, event: 'ingested', at: new Date().toISOString(), ingest, probes: probeRecords });
+    if (heldBack) writeAtomic(join(staging.dir(rid), 'write-probes.ndjson'), writeProbes.map(p => JSON.stringify(p) + '\n').join(''));
+    if (heldBack) writeAtomic(join(staging.dir(rid), 'writes.ndjson'), bulkWrites.map(w => JSON.stringify(w) + '\n').join(''));
+    staging.event({ realization_id: rid, conversation: convId, attempt, event: 'ingested', at: new Date().toISOString(), ingest, probes: probeRecords, ...(exportedProvenance ? { brain_snapshot: exportedProvenance } : {}), ...(heldBack ? { ns, write_probes: writeProbes, ...(calibration ? { calibration } : {}) } : {}) });
     return 'ok';
   }
 
@@ -1057,7 +1640,7 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
     const rowBuffer: Q1Row[] = [];
     const flush = () => {
       if (rowBuffer.length) appendFileSync(join(dir, 'attempts.ndjson'), rowBuffer.splice(0).map(r => JSON.stringify(r) + '\n').join(''));
-      publishCell(def, arms, [out], out, { instrument, selected, invalidReasons, configs, capabilities, stopped, maxAttempts });
+      publishCell(def, arms, [out], out, { instrument, selected, invalidReasons, configs, capabilities, stopped, maxAttempts, upstream });
     };
 
     const retrieve = async (q: MemoryQuestion, mode: string): Promise<StagedRetrieval | null> => {
@@ -1187,7 +1770,8 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           if (!a) { appendAnswer(answerRecord(id, { text: '', outcome: 'reader_error', usage: zero, latency_ms: 0, provider_input_tokens: null }), String((res.error as Error)?.message)); continue; }
           extra.fit = { ...(extra.fit ?? {}), [rd]: { fits: a.fit.fits, prompt_tokens: a.fit.prompt_tokens, max_input_tokens: a.fit.max_input_tokens, tokenizer: a.fit.tokenizer } };
           appendAnswer(answerRecord(id, { text: a.text, outcome: a.outcome === 'scored' && degraded ? 'ingest_degraded' : a.outcome, usage: a.usage, latency_ms: Math.round(a.latency_ms), provider_input_tokens: a.provider_input_tokens || null,
-            ...(a.attempts ? { finish: a.finish ?? null, truncated: a.truncated ?? false, attempts: a.attempts } : {}) }), a.error, null, a.timed_out === true);
+            ...(a.finish !== undefined || a.truncated !== undefined || a.attempts ? { finish: a.finish ?? null, truncated: a.truncated ?? isTruncatedFinish(a.finish) } : {}),
+            ...(a.attempts ? { attempts: a.attempts } : {}) }), a.error, null, a.timed_out === true);
           if (a.outcome === 'budget_not_run') stopped = `budget: ${String(a.error).slice(0, 200)}`;
           continue;
         }
@@ -1223,8 +1807,22 @@ export async function runCell(def: CellDefinition, opts: CellOptions, deps: Cell
           continue;
         }
         const pq = sanitizer.question(q, lastEventTime);
+        const t0 = performance.now();
         const res = await meter.around('agent', `answer:${aid.slice(0, 16)}`, 'reader', () => (system as AnsweringSystem).answer(ns, pq, { reader: rd, replicate: rep, answer_id: aid }));
-        if (res.error !== undefined) { appendAnswer(answerRecord(id, { text: '', outcome: 'reader_error', usage: zero, latency_ms: 0, provider_input_tokens: null }), String((res.error as Error).message)); continue; }
+        const leaseRefusals = res.meter?.refused?.budget ?? 0;
+        if (leaseRefusals) {
+          const why = `${proxyBudgetRefusal(res.meter, leaseRefusals, 'the agent answer')}; the answer is not a measurement`;
+          stopped = why;
+          appendAnswer(answerRecord(id, { text: '', outcome: 'budget_not_run', usage: res.value?.usage ?? zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: res.value?.provider_input_tokens ?? null }), why);
+          continue;
+        }
+        if (res.error !== undefined) {
+          const msg = String((res.error as Error).message ?? res.error);
+          const isBudget = isBudgetError(res.error);
+          if (isBudget) stopped = `budget: ${msg.slice(0, 200)}`;
+          appendAnswer(answerRecord(id, { text: '', outcome: isBudget ? 'budget_not_run' : 'reader_error', usage: zero, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null }), msg);
+          continue;
+        }
         const { timed_out, ...a } = res.value!;
         const gold = q.gold.map(g => sanitizer.source(q.conversation, g));
         const opened = a.opened_source_ids.filter(s => gold.includes(s)).length;
@@ -1351,6 +1949,10 @@ export function answerAppender(dir: string, answers: RecordLog<'answer'>, maxAtt
  * `reader_error` that is `final` when the provider may have billed it. A budget stop sets `budget` (the run stops) and
  * keeps a compat reader's `budget_not_run` payload, whose receipts are recorded but which is not a try.
  */
+/** True when a provider finish/stop reason marks output cut off at the token cap (OpenAI `length` / `max_output_tokens`, Anthropic `max_tokens`). */
+export const isTruncatedFinish = (finish: string | null | undefined): boolean =>
+  finish != null && ((TRUNCATED_FINISHES as readonly string[]).includes(finish) || finish === 'max_output_tokens');
+
 export async function readPrompt(reader: ChatLike, meter: Metering, a: { reader: string; prompt: string; question_id: string; replicate: number; effort: string; key: string; outcome: Outcome }): Promise<{ payload: AnswerPayload | null; error?: string; final: boolean; budget?: string }> {
   const t0 = performance.now();
   const chatOpts = { maxTokens: readerMaxTokens(a.reader), replicate: a.replicate, effort: a.effort };
@@ -1361,14 +1963,14 @@ export async function readPrompt(reader: ChatLike, meter: Metering, a: { reader:
   const attempts = receipts ? readerAttempts(receipts) : undefined;
   if (res.error !== undefined) {
     const msg = String((res.error as Error).message);
-    const failed = (outcome: Outcome): AnswerPayload => ({ text: '', outcome, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0 }, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null, ...(attempts ? { finish: null, truncated: false, attempts } : {}) });
+    const failed = (outcome: Outcome): AnswerPayload => ({ text: '', outcome, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0 }, latency_ms: Math.round(performance.now() - t0), provider_input_tokens: null, finish: null, truncated: false, ...(attempts ? { attempts } : {}) });
     if (attempts ? (res.error as Error).name === 'BudgetExceededError' : /budget|BudgetExceeded/i.test(msg)) return { payload: attempts ? failed('budget_not_run') : null, final: false, budget: msg };
     return { payload: failed('reader_error'), error: msg, final: attempts !== undefined && attempts.length > 0 && compatMayHaveBilled(res.error) };
   }
   const c = res.value!;
   const u = normalizeUsage(readerConvention(a.reader), c.usage ?? c);
   return { payload: { text: c.text, outcome: a.outcome, usage: answerUsage(u), latency_ms: Math.round(performance.now() - t0), provider_input_tokens: u.total_input,
-    ...(attempts ? { finish: c.finish, truncated: c.finish === 'length', attempts } : {}) }, final: false };
+    finish: c.finish ?? null, truncated: isTruncatedFinish(c.finish), ...(attempts ? { attempts } : {}) }, final: false };
 }
 
 /**
@@ -1385,21 +1987,27 @@ export function withDerived(a: AnswerRecord, pack: PackedContext | null): Answer
 
 // ─── Publish ─────────────────────────────────────────────────────────
 
+/**
+ * Where a cell's provider calls went, as its receipt records it: a keyless upstream (a rehearsal), or real providers under
+ * the granted paid window named. Receipts written before 2026-11-25 carry neither, so a reader that needs paid answers
+ * refuses them.
+ */
+export interface CellUpstream { keyless: boolean; paid_window: string | null }
 interface PublishCtx {
   instrument: Instrument; selected: MemoryQuestion[]; invalidReasons: string[]; configs: Map<string, { text: string; sha: string }>;
-  capabilities: CapabilityRecord; stopped: string | null; maxAttempts: number;
+  capabilities: CapabilityRecord; stopped: string | null; maxAttempts: number; upstream?: CellUpstream;
 }
 
 /** The valid realization of each conversation across staging roots (shards), and its records. */
 export function gatherStaging(cellId: string, roots: string[]) {
-  const convs = new Map<string, { root: string; rid: string; ingest?: IngestSummary; probes: ProbeRecord[]; restored_from?: string; carried_from?: string; attempts: number }>();
+  const convs = new Map<string, { root: string; rid: string; ingest?: IngestSummary; probes: ProbeRecord[]; restored_from?: string; carried_from?: string; brain_snapshot?: BrainSnapshotProvenance; attempts: number }>();
   for (const root of roots) {
     const st = new Staging(root, cellId);
     const evs = st.events();
     for (const conv of [...new Set(evs.map(e => e.conversation))]) {
       const l = st.latest(conv);
       if (!l || l.state !== 'ingested') continue;
-      convs.set(conv, { root: st.root, rid: l.id, ingest: l.ingest, probes: l.probes ?? [], restored_from: l.restored_from, carried_from: l.carried_from, attempts: l.attempt + 1 });
+      convs.set(conv, { root: st.root, rid: l.id, ingest: l.ingest, probes: l.probes ?? [], restored_from: l.restored_from, carried_from: l.carried_from, brain_snapshot: l.brain_snapshot, attempts: l.attempt + 1 });
     }
   }
   return convs;
@@ -1455,6 +2063,7 @@ export function publishCell(def: CellDefinition, arms: ArmDefinition[], roots: s
     };
     const receipt = {
       schema: CELL_RECEIPT_SCHEMA, cell_id: arm.cell_id, run_cell: def.id, config_sha256: config?.sha ?? null, run_status: status, invalid_reasons: ctx.invalidReasons, stopped: ctx.stopped,
+      ...(ctx.upstream ? { upstream: ctx.upstream } : {}),
       set: arm.set, benchmark: def.benchmark, split: def.split, block: def.block,
       system: { kind: def.system, configuration: def.configuration, runner: def.runner, capability_system: ctx.capabilities.system, versions: ctx.capabilities.versions, capabilities: ctx.capabilities },
       arm: { id: arm.id, arm: arm.arm, mode: arm.mode, policy: arm.policy, budget: arm.budget, variant: arm.variant ?? null, label: arm.label },
@@ -1466,7 +2075,7 @@ export function publishCell(def: CellDefinition, arms: ArmDefinition[], roots: s
         ...(answers.some(a => a.truncated !== undefined) ? { truncated: answers.filter(a => a.truncated).length } : {}) },
       per_reader_mean: Object.fromEntries(readers.map(r => [r, scores(r)])),
       ...(arm.frontier?.per_reader ? { per_reader_frontier_mean: Object.fromEntries(readers.map(r => [r, frontierScores(r)])) } : {}),
-      realizations: staged.map(s => ({ conversation: s.conv, realization_id: s.rid, attempts: s.attempts, restored_from: s.restored_from ?? null, ...(s.carried_from ? { carried_from: s.carried_from } : {}), degraded: s.ingest?.degraded ?? null,
+      realizations: staged.map(s => ({ conversation: s.conv, realization_id: s.rid, attempts: s.attempts, restored_from: s.restored_from ?? null, ...(s.carried_from ? { carried_from: s.carried_from } : {}), ...(s.brain_snapshot ? { brain_snapshot: s.brain_snapshot } : {}), degraded: s.ingest?.degraded ?? null,
         background_liabilities: s.ingest?.finish.background_liabilities ?? null })).sort((a, b) => (a.conversation < b.conversation ? -1 : 1)),
       ingest: {
         conversations: ingests.length, messages: ingests.reduce((s, x) => s + x.messages, 0), ingested_tokens: ingests.reduce((s, x) => s + x.ingested_tokens, 0),
@@ -1501,9 +2110,17 @@ export function mergeCell(def: CellDefinition, from: string[], out: string, o: {
   const offWeek = weekCorpusProblems(def, corpus);
   if (offWeek) throw refuse({ code: 'PREFLIGHT_FAILED', message: offWeek, why: "a weekly cell's shards merge only its own week's worlds", fix: { next: 'report' } });
   const selected = selectCellQuestions(corpus.questions.filter(q => splitConversations(def.benchmark, def.split, corpus).has(q.conversation)), def.selection);
-  const receipt = (f: string, cellId: string) => JSON.parse(readFileSync(join(f, 'cells', cellId, 'receipt.json'), 'utf8')) as { invalid_reasons?: string[]; system: { capabilities: CapabilityRecord } };
-  const capabilities = receipt(from[0], def.arms[0].cell_id).system.capabilities;
-  const invalidReasons = def.week ? [...new Set(def.arms.flatMap(a => from.flatMap(f => receipt(f, a.cell_id).invalid_reasons ?? [])))] : [];
+  const receiptPath = (f: string, cellId: string) => join(f, 'cells', cellId, 'receipt.json');
+  const missing = def.arms.flatMap(a => from.map(f => receiptPath(f, a.cell_id))).filter(p => !existsSync(p));
+  if (missing.length) throw refuse({ code: 'NOT_YET_AVAILABLE', message: `${def.id} can't merge: ${missing.map(rel).join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing`,
+    why: "a merge publishes every unit's upstream mode and system from its receipt, so it reads them all before it writes anything", fix: { next: 'report', user_message: 'finish or resume the units that have no receipt, then merge again' } });
+  const receipts = new Map(def.arms.map(a => [a.cell_id, from.map(f => JSON.parse(readFileSync(receiptPath(f, a.cell_id), 'utf8')) as { invalid_reasons?: string[]; system: { capabilities: CapabilityRecord }; upstream?: CellUpstream })]));
+  const capabilities = receipts.get(def.arms[0].cell_id)![0].system.capabilities;
+  const invalidReasons = def.week ? [...new Set(def.arms.flatMap(a => receipts.get(a.cell_id)!.flatMap(r => r.invalid_reasons ?? [])))] : [];
+  const ups = def.arms.flatMap(a => receipts.get(a.cell_id)!.map(r => r.upstream));
+  const modes = new Set(ups.map(u => (u ? String(u.keyless) : 'unrecorded')));
+  if (modes.size > 1) throw refuse({ code: 'PREFLIGHT_FAILED', message: `${def.id} can't merge units that ran under different upstream modes: ${[...modes].map(k => ({ true: 'keyless rehearsal', false: 'paid', unrecorded: 'no upstream record' })[k]).join(', ')}`,
+    why: 'a merged cell is one score, so it never counts a rehearsal\'s answers beside paid ones', fix: { next: 'report', user_message: 'merge only units that ran under the same upstream mode' } });
   // A weekly cell split across VMs publishes the week's run config: its units' configs, each with its own worlds' part of
   // the week's schedule and dataset, agree in everything else and cover the week exactly, and the merged one freezes all of it.
   const split = !!def.week && def.shards > 1;
@@ -1516,10 +2133,12 @@ export function mergeCell(def: CellDefinition, from: string[], out: string, o: {
       if (problems.length) throw refuse({ code: 'PREFLIGHT_FAILED', message: `${def.id}'s units can't merge: ${problems.join('; ')}`, why: "a split weekly cell merges only its launch units, which together run the week's schedule exactly", fix: { next: 'report' } });
       t = JSON.stringify({ ...JSON.parse(t), dataset: corpus.source, scheduled_sha256: sha256(selected.map(q => q.id).join('\n')) }, null, 2) + '\n';
     }
-    writeAtomic(join(out, 'cells', a.cell_id, 'run-config.json'), t);
     return [a.id, { text: t, sha: sha256(t) }];
   }));
-  return publishCell(def, def.arms, from, out, { instrument: instrumentFor(def.canonical_instrument), selected, invalidReasons, configs, capabilities, stopped: null, maxAttempts: DEFAULT_MAX_ATTEMPTS });
+  for (const a of def.arms) writeAtomic(join(out, 'cells', a.cell_id, 'run-config.json'), configs.get(a.id)!.text);
+  const keyless = modes.has('true'), windows = new Set(ups.map(u => u?.paid_window));
+  const upstream = ups.every(u => u) ? { keyless, paid_window: !keyless && windows.size === 1 ? ups[0]!.paid_window : null } : undefined;
+  return publishCell(def, def.arms, from, out, { instrument: instrumentFor(def.canonical_instrument), selected, invalidReasons, configs, capabilities, stopped: null, maxAttempts: DEFAULT_MAX_ATTEMPTS, upstream });
 }
 
 // ─── Aggregates (the only output a sealed cell may write inside the repository) ───
@@ -1573,18 +2192,25 @@ export { EXECUTES };
 
 const VM_VCPU = 4;
 /** The provider keys a cell's VM receives (ubi-runner --pass): only its metering proxy reads them; the cell sees dummy keys. */
-const PROVIDER_KEYS = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', voyage: 'VOYAGE_API_KEY', particle: COMPAT_PROVIDERS.particle.key_env } as const;
+const PROVIDER_KEYS = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', voyage: 'VOYAGE_API_KEY', particle: COMPAT_PROVIDERS.particle.key_env, gemini: COMPAT_PROVIDERS.gemini.key_env } as const;
 /** Waves: T1 first (S1 shim shards packed under the overnight cap), then each T2 set after T1 settles, in the preregistered scope-reduction order reversed. */
-const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1 };
+const T2_WAVES: Record<string, number> = { 'T2-S2b': 1, 'T2-S3': 2, 'T2-S2a': 3, 'T2-S4-S5': 4, 'F6-T2': 1, 'F6-D8': 2, 'F6-S4': 3, 'F6-dry': 1, 'F6-P1': 1, 'RS1-S1': 1, RS1: 1, 'BG1-S1': 1, BG1: 1, 'BG1C-smoke': 1, BG1C: 1, 'BG1C2-smoke': 1, BG1C2: 1, 'BN10-agent': 1, 'BN10-agent-dry': 1, 'BN10-agent-particle': 1, 'BN10-agent-particle-dry': 1, BGW: 1, 'BGW-pilot': 1, 'BGW-judge': 1, CS1: 1, 'CS1-pilot': 1, 'CS1-capacity': 1 };
 
 /** In-process systems whose adapter drives the bundle's own container: the unit builds it at setup and brings it up around the run like a shim stack (A19). */
 const IN_PROCESS_STACKS = new Set(['ext-agent-runtime']);
 
 /** One launch unit per cell, or per conversation shard for an S1 shim cell, in the shootout campaign's cell format; `addons` adds the manifest's addon_cells (a unit selection's campaign). */
-export type CellManifestId = 'q1' | 'f6' | 'rs1' | 'bg1' | 'bg1c' | 'bn10' | 'weekly' | 'weekly-pilot';
-const CELL_MANIFESTS: readonly CellManifestId[] = ['q1', 'f6', 'rs1', 'bg1', 'bg1c', 'bn10', 'weekly', 'weekly-pilot'];
+export type CellManifestId = 'q1' | 'f6' | 'rs1' | 'bg1' | 'bg1c' | 'bg1c2' | 'bn10' | 'weekly' | 'weekly-pilot' | 'cs1';
+const CELL_MANIFESTS: readonly CellManifestId[] = ['q1', 'f6', 'rs1', 'bg1', 'bg1c', 'bg1c2', 'bn10', 'weekly', 'weekly-pilot', 'cs1'];
 
-export function campaignCells(m: Manifest, opts: { smoke?: boolean; vcpuCapNight?: number; cellManifest?: CellManifestId; addons?: boolean; paidWindow?: { unit: string; cap_usd: number } } = {}): CellSpec[] {
+const SAFE_SNAPSHOT_FLAG_PATH = /^[A-Za-z0-9._/@:+-]+$/;
+
+export function campaignCells(m: Manifest, opts: { smoke?: boolean; vcpuCapNight?: number; cellManifest?: CellManifestId; addons?: boolean; paidWindow?: { unit: string; cap_usd: number }; exportBrainSnapshot?: string; brainSnapshotDir?: string } = {}): CellSpec[] {
+  for (const [flag, val] of [['export_brain_snapshot', opts.exportBrainSnapshot], ['brain_snapshot_dir', opts.brainSnapshotDir]] as const) {
+    if (val !== undefined && !SAFE_SNAPSHOT_FLAG_PATH.test(val)) {
+      throw new Error(`invalid ${flag} path ${JSON.stringify(val)}: only [A-Za-z0-9._/@:+-] are permitted in campaign commands`);
+    }
+  }
   const perWave = Math.floor((opts.vcpuCapNight ?? 200) / VM_VCPU);
   const headline = (c: CellDefinition) => c.block === 'T1' || c.block === 'F6-S1';
   const t1Units = m.cells.filter(headline).flatMap(c => Array.from({ length: c.shards }, (_, i) => ({ c, i }))).sort((a, b) => b.c.estimate.usd / b.c.shards - a.c.estimate.usd / a.c.shards || (a.c.id < b.c.id ? -1 : 1) || a.i - b.i);
@@ -1592,12 +2218,19 @@ export function campaignCells(m: Manifest, opts: { smoke?: boolean; vcpuCapNight
   const waveOf = new Map(t1Units.map((u, k) => [`${u.c.id}|${u.i}`, Math.floor(k / perWave) + 1]));
   const spec = (c: CellDefinition, i: number, smoke: boolean): CellSpec => {
     const id = `${c.id}${c.shards > 1 ? `.c${i}` : ''}`;
-    const run = [...FRONT, 'run', '--cell', c.id, ...(opts.cellManifest ? ['--manifest', opts.cellManifest] : []), ...(c.shards > 1 ? ['--shard', `${i}/${c.shards}`] : []), ...(c.runner === 'shim' ? ['--system-url', 'http://127.0.0.1:8700'] : []), ...(c.reanswer_invalid_before ? ['--reanswer-invalid-before', c.reanswer_invalid_before.at, ...(c.reanswer_invalid_before.outcomes ? ['--reanswer-outcomes', c.reanswer_invalid_before.outcomes.join(',')] : [])] : []), ...(c.fresh_before?.shards.includes(i) ? ['--fresh-before', c.fresh_before.at] : []), ...(opts.paidWindow ? ['--paid-window', opts.paidWindow.unit, '--window-cap-usd', String(opts.paidWindow.cap_usd)] : []), '--out', '"$SHOOTOUT_OUT"'].join(' ');
+    const canExportSnapshot = c.runner === 'in-process' && c.system === 'gbrain-defaults' && !c.brain_snapshot_reuse;
+    const exportFlag = opts.exportBrainSnapshot
+      ? (canExportSnapshot ? ['--export-brain-snapshot', opts.exportBrainSnapshot] : [])
+      : ((c.id === 's1.gbrain-defaults.bn10-agent' || c.id === 's2b-ingest.gbrain-defaults.bn10-agent') ? ['--export-brain-snapshot', '"$SHOOTOUT_OUT/brain-snapshots"'] : []);
+    const reuseFlag = c.brain_snapshot_reuse
+      ? ['--brain-snapshot-dir', opts.brainSnapshotDir ?? '"$SHOOTOUT_BRAIN_SNAPSHOT_DIR"']
+      : [];
+    const run = [...FRONT, 'run', '--cell', c.id, ...(opts.cellManifest ? ['--manifest', opts.cellManifest] : []), ...(c.shards > 1 ? ['--shard', `${i}/${c.shards}`] : []), ...(c.runner === 'shim' ? ['--system-url', 'http://127.0.0.1:8700'] : []), ...(c.reanswer_invalid_before ? ['--reanswer-invalid-before', c.reanswer_invalid_before.at, ...(c.reanswer_invalid_before.outcomes ? ['--reanswer-outcomes', c.reanswer_invalid_before.outcomes.join(',')] : [])] : []), ...(c.fresh_before?.shards.includes(i) ? ['--fresh-before', c.fresh_before.at] : []), ...exportFlag, ...reuseFlag, ...(opts.paidWindow ? ['--paid-window', opts.paidWindow.unit, '--window-cap-usd', String(opts.paidWindow.cap_usd)] : []), '--out', '"$SHOOTOUT_OUT"'].join(' ');
     const launch = c.launch ?? shimLaunch(c.system, c.configuration);
-    const providers: Array<keyof typeof PROVIDER_KEYS> = [...(c.system === 'gbrain-defaults' ? ['openai', 'anthropic', 'voyage'] as const : ['openai', 'anthropic'] as const), ...(c.arms.some(a => a.readers.some(r => r.startsWith('particle:'))) ? ['particle'] as const : [])];
+    const providers: Array<keyof typeof PROVIDER_KEYS> = [...(c.system === 'gbrain-defaults' ? ['openai', 'anthropic', 'voyage'] as const : ['openai', 'anthropic'] as const), ...(c.arms.some(a => a.readers.some(r => r.startsWith('particle:'))) ? ['particle'] as const : []), ...(c.arms.some(a => a.readers.some(r => r.startsWith('gemini:'))) ? ['gemini'] as const : [])];
     const stack = c.runner === 'shim' || IN_PROCESS_STACKS.has(c.system);
-    // A configuration with its own bundle directory (shipped-0.31) names it on down too, or down reaches the pinned stack.
-    const downConfig = launch.config === 'shipped-0.31' ? ` --config ${launch.config}` : '';
+    // A configuration with its own bundle directory (OWN_BUNDLE_CONFIGS) names it on down too, or down reaches the pinned stack.
+    const downConfig = OWN_BUNDLE_CONFIGS.includes(launch.config) ? ` --config ${launch.config}` : '';
     const command = stack ? `${launchPrefix(launch)}bash eval/systems/bootstrap.sh up --system ${c.system} --config ${launch.config} && ${run}; rc=$?; bash eval/systems/bootstrap.sh down --system ${c.system}${downConfig}; exit $rc` : run;
     /** A smoke measures what the estimate assumes, so its lease holds twice the estimate; a counted unit takes its cell's lease override (A20), else the estimate per shard (a Set W unit's share of its week's worlds). */
     const share = c.week && c.shards > 1 ? c.estimate.usd * weeklyUnitWorlds(c, i).length / c.week.worlds.length : c.estimate.usd / c.shards;
@@ -1627,7 +2260,7 @@ export function campaignCells(m: Manifest, opts: { smoke?: boolean; vcpuCapNight
  * paid_window: the granted paid window an RS1 campaign runs in; every RS1 unit's command passes it and cap_usd as
  * --paid-window and --window-cap-usd, and an RS1 campaign needs it.
  */
-export interface UnitSelection { campaign_id: string; cap_usd: number; units: string[]; cell_manifest?: CellManifestId; paid_window?: string }
+export interface UnitSelection { campaign_id: string; cap_usd: number; units: string[]; cell_manifest?: CellManifestId; paid_window?: string; export_brain_snapshot?: string; brain_snapshot_dir?: string }
 
 /** The Q1 scoreboard campaign manifest (shootout-cell.ts `q1-scoreboard-campaign`) for the cell manifest. */
 export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: { cap_usd: number }; smokeOnly?: boolean; units?: UnitSelection } = {}): Q1Campaign {
@@ -1638,11 +2271,19 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
   const cellManifest = opts.units?.cell_manifest ?? ('rs1_assumptions' in m ? 'rs1' : 'bn10_assumptions' in m ? 'bn10' : undefined);
   const u = opts.units;
   let paidWindow: { unit: string; cap_usd: number } | undefined;
-  if (cellManifest === 'rs1') {
-    if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(u.cap_usd > 0)) throw new Error('an RS1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
+  const candidateDefs = [...m.cells, ...(m.smoke_cells ?? []), ...(u ? (m.addon_cells ?? []) : [])];
+  const selectedDefs = u ? candidateDefs.filter(c => u.units.some(id => id === c.id || id.startsWith(`${c.id}.c`))) : candidateDefs;
+  const hasParticleUnit = selectedDefs.some(c => cellUsesParticle(c));
+  const needsParticleWindow = cellManifest === 'bn10' && hasParticleUnit;
+  if (cellManifest === 'rs1' || needsParticleWindow || (hasParticleUnit && u?.paid_window !== undefined)) {
+    if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(u.cap_usd > 0)) {
+      throw new Error(cellManifest === 'rs1'
+        ? 'an RS1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)'
+        : 'a particle-1 campaign needs a unit selection naming its granted paid window (paid_window) and the window cap (cap_usd)');
+    }
     paidWindow = { unit: u.paid_window, cap_usd: u.cap_usd };
   }
-  const all = campaignCells(m, { ...opts, smoke: opts.smoke || opts.smokeOnly, cellManifest, addons: !!opts.units, paidWindow }).filter(c => (!opts.sealed || c.sealed) && (!opts.smokeOnly || c.smoke));
+  const all = campaignCells(m, { ...opts, smoke: opts.smoke || opts.smokeOnly, cellManifest, addons: !!opts.units, paidWindow, exportBrainSnapshot: u?.export_brain_snapshot, brainSnapshotDir: u?.brain_snapshot_dir }).filter(c => (!opts.sealed || c.sealed) && (!opts.smokeOnly || c.smoke));
   if (u) {
     const unknown = u.units.filter(id => !all.some(c => c.id === id));
     if (!Q1_CAMPAIGN_ID.test(u.campaign_id) || !(u.cap_usd > 0) || (u.cell_manifest !== undefined && !CELL_MANIFESTS.includes(u.cell_manifest)) || !u.units.length || new Set(u.units).size !== u.units.length || unknown.length) {
@@ -1662,7 +2303,10 @@ export function campaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: 
     // F6's gbrain pin builds on a newer Bun image, named in its launch environment rather than in the bundle files.
     images: f6 ? Object.fromEntries(Object.entries({ ...pinnedImages(), 'gbrain-defaults/base:1.4.4-slim': F6_ASSUMPTIONS.bun_image.split('@')[1] }).sort(([a], [b]) => (a < b ? -1 : 1))) : pinnedImages(),
     blocks: Object.fromEntries(blocks.filter(b => cells.some(c => c.block === b.id)).map(b => [b.id, { estimate_usd: b.estimate_usd, cap_usd: b.cap_usd }])),
-    output_caps: { ...DEFAULT_ROUTE_CAPS, ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? [])].flatMap(c => c.arms)) }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
+    output_caps: {
+      ...DEFAULT_ROUTE_CAPS,
+      ...pinnedJudgeRouteCaps([...m.cells, ...(m.smoke_cells ?? []), ...(m.addon_cells ?? []).filter(c => cells.some(x => x.id === c.id || x.id.startsWith(`${c.id}.c`)))].flatMap(c => c.arms)),
+    }, route_classes: { ...DEFAULT_ROUTE_CLASSES }, schedule: { vcpu_cap_day: 128, vcpu_cap_night: 200 }, row_pull_every: ROW_FLUSH_EVERY, pull_interval_minutes: 10, models,
   };
 }
 
@@ -1700,14 +2344,18 @@ export const BG1_DATA_PATHS = ['eval/data/changing-facts-v1'];
  * bg1c-cells.json and its sealed units' filled manifest from GBRAIN_EVALS_BG1C_MANIFEST recorded as
  * bg1c_manifest_sha256. A unit whose cell has descriptive_view false (every BG1-C cell) never calls Gemini, so it gets
  * no Gemini provider, key or gemini_key_env.
+ * Cost and speed: a manifest whose campaign_id is CS1_CAMPAIGN (cs1-cells.json) plans the same way, every unit's run
+ * naming cs1-cells.json; its units read public dev worlds only and no model judges them, so none is sealed or given Gemini.
  */
 export function bg1CampaignManifest(m: Manifest, opts: { smoke?: boolean; sealed?: { cap_usd: number }; smokeOnly?: boolean; units?: Partial<Bg1UnitSelection>; worldEnd?: string; bg1Manifest?: string } = {}): Q1Campaign {
-  const bg1c = (m as { campaign_id?: string }).campaign_id === BG1C_SET.campaign;
-  const set = bg1c ? BG1C_SET : BG1_SET;
-  const which: CellManifestId = bg1c ? 'bg1c' : 'bg1';
+  const campaignId = (m as { campaign_id?: string }).campaign_id;
+  const bg1c = campaignId === BG1C_SET.campaign, bg1c2 = campaignId === BG1C2_SET.campaign, cs1 = campaignId === CS1_CAMPAIGN;
+  const set = bg1c2 ? BG1C2_SET : bg1c ? BG1C_SET : BG1_SET;
+  const which: CellManifestId = bg1c2 ? 'bg1c2' : bg1c ? 'bg1c' : cs1 ? 'cs1' : 'bg1';
+  const label = cs1 ? 'cost-and-speed' : set.label;
   const u = opts.units;
-  if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(Number(u.cap_usd) > 0)) throw refuse({ code: 'PAID_FLAGS_MISSING', message: `a ${set.label} campaign needs a unit selection (--units) naming its granted paid window as paid_window, with the window cap as cap_usd`,
-    why: `every ${set.label} unit spends real keys, so its command carries the granted window and the unit refuses outside it`, fix: { next: 'run', argv: [...FRONT, 'plan', '--manifest', which, '--units', '<selection with paid_window and cap_usd>', '--campaign-out', '<file>'] } });
+  if (!u?.paid_window || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(u.paid_window) || !(Number(u.cap_usd) > 0)) throw refuse({ code: 'PAID_FLAGS_MISSING', message: `a ${label} campaign needs a unit selection (--units) naming its granted paid window as paid_window, with the window cap as cap_usd`,
+    why: `every ${label} unit spends real keys, so its command carries the granted window and the unit refuses outside it`, fix: { next: 'run', argv: [...FRONT, 'plan', '--manifest', which, '--units', '<selection with paid_window and cap_usd>', '--campaign-out', '<file>'] } });
   const { paid_window, ...units } = u as Bg1UnitSelection;
   const worldEnd = bg1WorldEnd({ worldEnd: opts.worldEnd });
   const campaign = campaignManifest(m, { ...opts, units: { ...units, cell_manifest: which } });
@@ -1720,9 +2368,9 @@ export function bg1CampaignManifest(m: Manifest, opts: { smoke?: boolean; sealed
   };
   const filled = opts.bg1Manifest ?? process.env[set.env.manifest];
   const held = campaign.cells.some(c => c.sealed) && filled && existsSync(filled) ? sha256File(filled) : null;
-  const recorded = !held ? {} : bg1c ? { bg1c_manifest_sha256: held } : { bg1_manifest_sha256: held };
+  const recorded = !held ? {} : bg1c2 ? { bg1c2_manifest_sha256: held } : bg1c ? { bg1c_manifest_sha256: held } : { bg1_manifest_sha256: held };
   return { ...campaign, executes: [...(campaign.executes ?? []), ...BG1_DATA_PATHS], ...recorded, cells: campaign.cells.map(cell => {
-    if (cell.command.split(out).length !== 2) throw new Error(`${set.label} unit ${cell.id} has no single${out} in its command to put the paid window before`);
+    if (cell.command.split(out).length !== 2) throw new Error(`${label} unit ${cell.id} has no single${out} in its command to put the paid window before`);
     const { def, index } = defOf(cell.id);
     const unit = cell.sealed && def?.kept_units ? { index, size: def.kept_units } : undefined;
     const gemini = def?.descriptive_view !== false ? { providers: [...(cell.providers ?? []), 'gemini' as const], pass: [...(cell.pass ?? []), BG1_GEMINI_KEY_ENV], gemini_key_env: BG1_GEMINI_KEY_ENV } : {};
@@ -1766,16 +2414,21 @@ export function weeklyCampaignManifest(w: WeeklyCellsFile, o: { cellsPath: strin
  * paid window at the campaign's cap, as BG1's campaigns do. Every unit's command exports the world end its bg1-dev load
  * resolves dates from, the gbrain build the manifest was generated at (WEEKLY_PILOT_GBRAIN_ENV) and its world length
  * (WEEKLY_PILOT_LENGTH_ENV), so the VM's run regenerates exactly these cells. The units read public dev worlds only, so none is sealed or pushed from custody, and
- * none is given Gemini. Refused without a granted window before any file is written.
+ * none is given Gemini. Every campaign of one window reserves from that window's ledger, whose program cap is the part of
+ * the window's cap left after the caps of the window's mint, re-read and labelling commands (windowCapUsd), so a fresh
+ * campaign counts what the window's other campaigns hold or have settled. The ledger sits under eval/reports/ in the
+ * checkout, so every campaign of a window starts from one checkout. Refused without a granted window before any file is
+ * written.
  */
-export function weeklyPilotCampaignManifest(m: WeeklyPilotManifest, o: { units: string[]; campaign_id: string; cap_usd: number; window: string; worldEnd: string }): Q1Campaign {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(o.window ?? '') || !(o.cap_usd > 0)) throw refuse({ code: 'PAID_FLAGS_MISSING', message: 'a weekly pilot campaign needs the granted paid window and its cap',
+export function weeklyPilotCampaignManifest(m: WeeklyPilotManifest, o: { units: string[]; campaign_id: string; cap_usd: number; window: string; windowCapUsd: number; worldEnd: string }): Q1Campaign {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(o.window ?? '') || !(o.cap_usd > 0) || !(o.windowCapUsd >= o.cap_usd)) throw refuse({ code: 'PAID_FLAGS_MISSING', message: 'a weekly pilot campaign needs the granted paid window and its cap',
     why: 'every pilot unit spends real keys, so its command carries the granted window and the unit refuses outside it', fix: { next: 'run', argv: ['bun', 'eval/runner/weekly-line/pilot.ts', 'campaigns', '--out', '<dir>', '--window-granted', '<unit>', '--world-end', '<Sunday>'] } });
   const worldEnd = bg1WorldEnd({ worldEnd: o.worldEnd });
   const campaign = campaignManifest(m, { units: { campaign_id: o.campaign_id, cap_usd: o.cap_usd, units: o.units, cell_manifest: 'weekly-pilot' } });
   const out = ' --out "$SHOOTOUT_OUT"';
   const exports = `export GBRAIN_EVALS_BG1_WORLD_END=${worldEnd}; export ${WEEKLY_PILOT_GBRAIN_ENV}=${m.gbrain_build.release}@${m.gbrain_build.commit}; export ${WEEKLY_PILOT_LENGTH_ENV}=${m.length}; `;
-  return { ...campaign, executes: [...(campaign.executes ?? []), ...BG1_DATA_PATHS], cells: campaign.cells.map(cell => {
+  return { ...campaign, ledger: `eval/reports/scoreboard/windows/${o.window}.sqlite`, paid_window: { unit: o.window, cap_usd: o.windowCapUsd },
+    executes: [...(campaign.executes ?? []), ...BG1_DATA_PATHS], cells: campaign.cells.map(cell => {
     if (cell.command.split(out).length !== 2) throw new Error(`weekly pilot unit ${cell.id} has no single${out} in its command to put the paid window before`);
     return { ...cell, command: `${exports}${cell.command.replace(out, () => ` --paid-window ${o.window} --window-cap-usd ${o.cap_usd}${out}`)}` };
   }) };
@@ -1809,14 +2462,17 @@ export function renderPlan(m: Manifest): string {
 
 /** BG1-C's cell manifest (eval/runner/q1/cells/bg1c-cells.json, written by bg1c.ts). */
 export const loadBG1CManifest = (path = BG1C_MANIFEST_PATH) => JSON.parse(readFileSync(path, 'utf8')) as BG1CManifest;
+/** BG1-C2's cell manifest: built dynamically by bg1c2.ts unless an explicit JSON path is given. */
+export const loadBG1C2Manifest = (path?: string): BG1C2Manifest => (path ? JSON.parse(readFileSync(path, 'utf8')) as BG1C2Manifest : buildBG1C2Manifest());
 
 /**
- * The cell manifest `--manifest` names: q1 (default), f6, rs1, bg1, bg1c, bn10, weekly (the running week's cells.json,
- * loadWeeklyCells) or weekly-pilot (the weekly line's pilot and judge check, loadWeeklyPilotManifest).
+ * The cell manifest `--manifest` names: q1 (default), f6, rs1, bg1, bg1c, bg1c2, bn10, weekly (the running week's cells.json,
+ * loadWeeklyCells), weekly-pilot (the weekly line's pilot and judge check, loadWeeklyPilotManifest) or cs1 (cost and
+ * speed's, cs1-cells.json).
  */
 export function loadCellManifest(which?: string, env: Record<string, string | undefined> = process.env): Manifest {
-  if (which !== undefined && !(CELL_MANIFESTS as readonly string[]).includes(which)) throw refuse(usage(`--manifest takes q1 or f6 (or rs1 for RS1's cells, bg1 for BG1's, bg1c for BG1-C's, bn10 for the BEAM-10M re-measure's, weekly for the running week of the weekly line, weekly-pilot for its pilot and judge check), not ${which}`));
-  return which === 'f6' ? loadF6Manifest() : which === 'rs1' ? loadRS1Manifest() : which === 'bg1' ? loadBG1Manifest() : which === 'bg1c' ? loadBG1CManifest() : which === 'bn10' ? loadBN10Manifest() : which === 'weekly' ? weeklyManifest(loadWeeklyCells(env)) : which === 'weekly-pilot' ? loadWeeklyPilotManifest(env) : loadManifest();
+  if (which !== undefined && !(CELL_MANIFESTS as readonly string[]).includes(which)) throw refuse(usage(`--manifest takes q1 or f6 (or rs1 for RS1's cells, bg1 for BG1's, bg1c for BG1-C's, bg1c2 for BG1-C2's, bn10 for the BEAM-10M re-measure's, weekly for the running week of the weekly line, weekly-pilot for its pilot and judge check, cs1 for cost and speed's), not ${which}`));
+  return which === 'cs1' ? loadCS1Manifest() : which === 'f6' ? loadF6Manifest() : which === 'rs1' ? loadRS1Manifest() : which === 'bg1' ? loadBG1Manifest() : which === 'bg1c' ? loadBG1CManifest() : which === 'bg1c2' ? loadBG1C2Manifest() : which === 'bn10' ? loadBN10Manifest() : which === 'weekly' ? weeklyManifest(loadWeeklyCells(env)) : which === 'weekly-pilot' ? loadWeeklyPilotManifest(env) : loadManifest();
 }
 
 /**
@@ -1868,9 +2524,9 @@ function weeklyManifest(w: WeeklyCellsFile, capUsd = 0): Manifest {
     total_usd: usd, plan_total_usd: usd, cap_usd: capUsd, campaign_id: BGW_CAMPAIGN } as unknown as Manifest;
 }
 
-/** The cell manifest a BG1, BG1-C or weekly-line cell is defined in: weekly for the weekly line's block, weekly-pilot for its pilot and judge check, bg1c for BG1-C's blocks, else bg1. */
-export const bg1CellManifest = (def: Pick<CellDefinition, 'block'>): CellManifestId => (def.block === 'BGW' ? 'weekly' : (WEEKLY_PILOT_BLOCK_IDS as readonly string[]).includes(def.block) ? 'weekly-pilot' : (BG1C_BLOCK_IDS as readonly string[]).includes(def.block) ? 'bg1c' : 'bg1');
-const windowedLabel = (def: Pick<CellDefinition, 'block'>) => ({ weekly: 'Set W', 'weekly-pilot': 'weekly pilot', bg1c: 'BG1-C', bg1: 'BG1' } as Record<string, string>)[bg1CellManifest(def)];
+/** The cell manifest a BG1, BG1-C, weekly-line or cost-and-speed cell is defined in: weekly for the weekly line's block, weekly-pilot for its pilot and judge check, bg1c for BG1-C's blocks, cs1 for cost and speed's, else bg1. */
+export const bg1CellManifest = (def: Pick<CellDefinition, 'block'>): CellManifestId => ((CS1_BLOCK_IDS as readonly string[]).includes(def.block) ? 'cs1' : def.block === 'BGW' ? 'weekly' : (WEEKLY_PILOT_BLOCK_IDS as readonly string[]).includes(def.block) ? 'weekly-pilot' : (BG1C2_BLOCK_IDS as readonly string[]).includes(def.block) ? 'bg1c2' : (BG1C_BLOCK_IDS as readonly string[]).includes(def.block) ? 'bg1c' : 'bg1');
+const windowedLabel = (def: Pick<CellDefinition, 'block'>) => ({ weekly: 'Set W', 'weekly-pilot': 'weekly pilot', bg1c: 'BG1-C', bg1c2: 'BG1-C2', bg1: 'BG1', cs1: 'cost-and-speed' } as Record<string, string>)[bg1CellManifest(def)];
 
 export function findCell(id: string, given?: Manifest, manifest?: string, env: Record<string, string | undefined> = process.env): CellDefinition {
   const m = given ?? loadCellManifest(manifest, env);
@@ -1895,6 +2551,19 @@ function reanswerOutcomes(raw: string | undefined): Outcome[] | null {
 
 const usage = (message: string): ScoreboardMessage => ({ code: 'USAGE', message, why: 'the cell runner has four subcommands: plan, show, run, merge', fix: { next: 'run', argv: [...FRONT, 'plan'] } });
 
+type CellProxyStatus = { keyless?: unknown; paid?: unknown; mode?: unknown; lease_usd?: unknown };
+const cellProxyStatus = (proxy: string): Promise<CellProxyStatus | null> =>
+  fetch(`${proxy.replace(/\/$/, '')}/__proxy/status`, { signal: AbortSignal.timeout(5000) })
+    .then(r => r.ok ? r.json() as Promise<CellProxyStatus | null> : null).catch(() => null);
+
+function verifiedProxyMode(status: CellProxyStatus | null): boolean {
+  if (status?.keyless === true) return true;
+  if (status?.keyless === false && status.paid === true) return false;
+  throw refuse({ code: 'PREFLIGHT_FAILED', message: `the upstream mode is unknown (the lease proxy reports keyless ${String(status?.keyless ?? 'nothing')}, paid ${String(status?.paid ?? 'nothing')})`,
+    why: 'a cell labels staged work or its receipt keyless only when the lease proxy reports a keyless upstream, and paid only when it reports that every provider goes to its real host; any other proxy, such as a stand-in with dummy keys, is neither',
+    fix: { next: 'report', user_message: 'start the lease proxy with keylessUpstream and placeholder keys for a rehearsal, or with no --upstream for a paid run, or run through the required paid ledger guard' } });
+}
+
 /**
  * BG1's paid-window guard for `run` on a BG1 cell (eval/runner/paid-arm.ts, the shared window guard): a run needs the
  * granted window (--paid-window <unit> --window-cap-usd <n>) unless its lease proxy itself reports a keyless upstream
@@ -1907,8 +2576,10 @@ const usage = (message: string): ScoreboardMessage => ({ code: 'USAGE', message,
 export async function bg1CellWindow(argv: string[], def: CellDefinition, env: Record<string, string | undefined> = process.env): Promise<boolean> {
   const one = (n: string) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
   const proxy = (one('--provider-proxy') ?? env.SHOOTOUT_PROXY ?? '').replace(/\/$/, '') || null;
-  const status = proxy ? await fetch(`${proxy}/__proxy/status`, { signal: AbortSignal.timeout(5000) }).then(r => r.json() as Promise<{ keyless?: unknown; mode?: unknown; lease_usd?: unknown } | null>).catch(() => null) : null;
+  const status = proxy ? await cellProxyStatus(proxy) : null;
   const held = status?.mode === 'lease' && typeof status.lease_usd === 'number' && status.lease_usd > 0 ? status.lease_usd : null;
+  if (def.block === 'CS1-capacity' && status?.keyless !== true) throw refuse({ code: 'USAGE', message: `${def.id} is a keyless-only capacity unit: it runs by hand against the fake upstream, behind a lease proxy that reports a keyless upstream, and never in a paid window`,
+    why: 'the capacity block has no cap of its own to spend under; it measures the write-to-queryable path before any paid run', fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--manifest', 'cs1', '--provider-proxy', '<keyless lease proxy>'] } });
   const named = env.SHOOTOUT_LEASE_USD;
   const differs = !!named && held !== null && !(Math.abs(Number(named) - held) <= 1e-9);
   try {
@@ -1919,7 +2590,7 @@ export async function bg1CellWindow(argv: string[], def: CellDefinition, env: Re
     throw refuse({ code: 'PAID_FLAGS_MISSING', message: e.message, why: `every ${windowedLabel(def)} cell that can spend real keys runs inside a granted paid window, and no cap it spends under exceeds the window cap`,
       fix: { next: 'run', argv: [...FRONT, 'run', '--cell', def.id, '--manifest', bg1CellManifest(def), '--paid-window', '<granted unit>', '--window-cap-usd', '<granted cap>'] } });
   }
-  return status?.keyless === true;
+  return proxy ? verifiedProxyMode(status) : false;
 }
 
 /**
@@ -1935,6 +2606,22 @@ export async function windowedRunGuard(argv: string[], def: CellDefinition, env:
   bg1RunClock({ env });
   if (!(one('--provider-proxy') ?? env.SHOOTOUT_PROXY)) { if (def.descriptive_view === false) delete env.GEMINI_API_KEY; else env.GEMINI_API_KEY = bg1GeminiKey(env); }
   return keyless;
+}
+
+type UpstreamOptions = Required<Pick<CellOptions, 'keyless' | 'paidWindow'>>;
+/**
+ * The run's verified upstream and any accepted window. A non-windowed run without a proxy gets its mode only after
+ * the caller runs the paid ledger guard.
+ */
+export async function runUpstreamOptions(argv: string[], def: CellDefinition, env: Record<string, string | undefined> = process.env): Promise<UpstreamOptions | null> {
+  const one = (n: string) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
+  const proxy = (one('--provider-proxy') ?? env.SHOOTOUT_PROXY ?? '').replace(/\/$/, '') || null;
+  if (one('--manifest') === 'rs1') return rs1CellWindow(argv, def, proxy, env);
+  const guarded = await windowedRunGuard(argv, def, env);
+  if (guarded !== null) return { keyless: guarded, paidWindow: guarded ? null : one('--paid-window') ?? null };
+  const activeArms = one('--arms')?.split(',').map(s => s.trim()).filter(Boolean) ?? null;
+  if (cellUsesParticle(def, activeArms)) return rs1CellWindow(argv, def, proxy, env);
+  return proxy ? { keyless: verifiedProxyMode(await cellProxyStatus(proxy)), paidWindow: null } : null;
 }
 
 /** The paid-run guard for `run` without a lease proxy: --paid and an open ledger run with room for the estimate. */
@@ -1961,15 +2648,17 @@ export function paidGuard(argv: string[], def: CellDefinition, limit: number | n
  * the lease that status reports in lease mode, and a SHOOTOUT_LEASE_USD that differs from it (or is not a number) refuses;
  * without one it is the ledger's program cap and the run's budget. Refuses with exit 2 before any provider client exists.
  */
-export async function rs1CellWindow(argv: string[], def: CellDefinition, proxy: string | null, env: Record<string, string | undefined> = process.env): Promise<void> {
+export async function rs1CellWindow(argv: string[], def: CellDefinition, proxy: string | null, env: Record<string, string | undefined> = process.env): Promise<UpstreamOptions> {
   const one = (n: string) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
-  const status = proxy ? await fetch(`${proxy}/__proxy/status`, { signal: AbortSignal.timeout(5000) }).then(r => r.json() as Promise<{ keyless?: unknown; mode?: unknown; lease_usd?: unknown } | null>).catch(() => null) : null;
+  const status = proxy ? await cellProxyStatus(proxy) : null;
   const held = status?.mode === 'lease' && typeof status.lease_usd === 'number' && status.lease_usd > 0 ? status.lease_usd : null;
   const named = env.SHOOTOUT_LEASE_USD;
   const differs = !!named && held !== null && !(Math.abs(Number(named) - held) <= 1e-9);
+  const isRs1 = one('--manifest') === 'rs1';
   try {
-    requireRs1Window(argv, { what: `RS1 cell ${def.id}`, keyless: status?.keyless === true,
+    const window = requireRs1Window(argv, { what: isRs1 ? `RS1 cell ${def.id}` : `particle-1 cell ${def.id}`, keyless: status?.keyless === true,
       caps: () => proxy ? [{ label: differs ? `the lease proxy's lease (its status reports ${held}, SHOOTOUT_LEASE_USD names ${named})` : "the lease proxy's lease (GET /__proxy/status in lease mode)", usd: differs ? null : held }] : ledgerCaps(budgetOptionsFrom(argv).ledgerPath, one('--budget-run-id')) });
+    return { keyless: proxy ? verifiedProxyMode(status) : false, paidWindow: window?.unit ?? null };
   } catch (e) {
     if (!(e instanceof WindowRefusal)) throw e;
     throw refuse({ code: 'PAID_FLAGS_MISSING', message: e.message, why: 'every RS1 cell that can spend real keys runs inside a granted paid window, and no cap it spends under exceeds the window cap',
@@ -1986,7 +2675,7 @@ export async function main(argv: string[]): Promise<number> {
     // --manifest f6: F6's manifest (eval/runner/q1/cells/f6-cells.json); --dry-run-only keeps its dry-run cells alone;
     // --manifest rs1: RS1's (rs1-cells.json), refused while its stage 1 estimate is above stage 1's cap;
     // --manifest bg1: BG1's (bg1-cells.json), refused the same way at BG1's stage 1 cap;
-    // --manifest bg1c: BG1-C's (bg1c-cells.json), planned as BG1's are (bg1CampaignManifest);
+    // --manifest bg1c: BG1-C's (bg1c-cells.json), planned as BG1's are (bg1CampaignManifest), and --manifest cs1 cost and speed's (cs1-cells.json);
     // --units <file>: a UnitSelection (JSON), the named units alone under its own campaign id and cap.
     if (one('--manifest') === 'weekly') throw refuse(usage('the weekly cells are planned by the weekly runner (bun eval/runner/weekly-line/runner.ts plan), which writes the week\'s cells.json, and launched by its launch, which writes the campaign'));
     if (one('--manifest') === 'weekly-pilot') throw refuse(usage('the weekly line\'s pilot and judge check are planned by bun eval/runner/weekly-line/pilot.ts plan, and their campaigns written by its campaigns command'));
@@ -2000,7 +2689,7 @@ export async function main(argv: string[]): Promise<number> {
     const unitsFile = one('--units');
     if (unitsFile && !campaignOut) throw refuse(usage('--units needs --campaign-out <file>'));
     const units = unitsFile ? JSON.parse(readFileSync(resolve(unitsFile), 'utf8')) as UnitSelection : undefined;
-    if (campaignOut) { writeAtomic(resolve(campaignOut), JSON.stringify((one('--manifest') === 'bg1' || one('--manifest') === 'bg1c' ? bg1CampaignManifest : campaignManifest)(m, { smoke: smokeOnly || argv.includes('--with-smoke'), smokeOnly, sealed: sealedCap ? { cap_usd: Number(sealedCap) } : undefined, units }), null, 2) + '\n'); console.error(`campaign manifest written to ${campaignOut}; next: bun run eval:scoreboard plan --campaign ${campaignOut}`); }
+    if (campaignOut) { writeAtomic(resolve(campaignOut), JSON.stringify((['bg1', 'bg1c', 'bg1c2', 'cs1'].includes(one('--manifest') ?? '') ? bg1CampaignManifest : campaignManifest)(m, { smoke: smokeOnly || argv.includes('--with-smoke'), smokeOnly, sealed: sealedCap ? { cap_usd: Number(sealedCap) } : undefined, units }), null, 2) + '\n'); console.error(`campaign manifest written to ${campaignOut}; next: bun run eval:scoreboard plan --campaign ${campaignOut}`); }
     console.log(json ? JSON.stringify({ ...m, waves: campaignCells(m).map(c => ({ id: c.id, wave: c.wave, lease_usd: c.lease_usd })) }, null, 2) : renderPlan(m));
     return 0;
   }
@@ -2018,7 +2707,6 @@ export async function main(argv: string[]): Promise<number> {
     const id = one('--cell');
     if (!id) throw refuse(usage(`${sub} needs --cell <id>`));
     const def = findCell(id, undefined, one('--manifest'));
-    const keyless = sub === 'run' ? (await windowedRunGuard(argv, def)) ?? false : false;
     const out = resolve(one('--out') ?? process.env.SHOOTOUT_OUT ?? join(REPO_ROOT, 'eval/reports/q1', def.id));
     if (sub === 'merge') {
       const from = many('--from').map(f => resolve(f));
@@ -2029,18 +2717,20 @@ export async function main(argv: string[]): Promise<number> {
     }
     const limit = one('--limit') ? Number(one('--limit')) : null;
     const proxy = (one('--provider-proxy') ?? process.env.SHOOTOUT_PROXY ?? '').replace(/\/$/, '') || null;
-    if (one('--manifest') === 'rs1') await rs1CellWindow(argv, def, proxy);
+    let upstream = await runUpstreamOptions(argv, def);
     if (!proxy) {
       const estimate = paidGuard(argv, def, limit, one('--arms')?.split(',') ?? null);
       startPaidRun(`q1-cell:${def.id}`, { ...budgetOptionsFrom(argv), estimateUsd: estimate });
+      upstream ??= { keyless: false, paidWindow: null };
     }
     const shardRaw = one('--shard') ?? '0/1';
     const [si, sn] = shardRaw.split('/').map(Number);
     if (!Number.isInteger(si) || !Number.isInteger(sn) || sn < 1 || si < 0 || si >= sn) throw refuse(usage('--shard must look like i/n with 0 <= i < n'));
-    const result = await runCell(def, { out, limit, shard: { index: si, count: sn }, arms: one('--arms')?.split(',') ?? null, systemUrl: one('--system-url') ?? null, providerProxy: proxy, keyless,
+    const result = await runCell(def, { out, limit, shard: { index: si, count: sn }, arms: one('--arms')?.split(',') ?? null, systemUrl: one('--system-url') ?? null, providerProxy: proxy, ...upstream,
       maxAttempts: one('--max-attempts') ? Number(one('--max-attempts')) : undefined, frontier: !argv.includes('--no-frontier'),
       finishTimeoutS: one('--finish-timeout-s') ? Number(one('--finish-timeout-s')) : undefined, probeTimeoutMs: one('--probe-timeout-s') ? Number(one('--probe-timeout-s')) * 1000 : undefined,
-      reanswerInvalidBefore: one('--reanswer-invalid-before') ?? null, reanswerOutcomes: reanswerOutcomes(one('--reanswer-outcomes')), freshBefore: one('--fresh-before') ?? null });
+      reanswerInvalidBefore: one('--reanswer-invalid-before') ?? null, reanswerOutcomes: reanswerOutcomes(one('--reanswer-outcomes')), freshBefore: one('--fresh-before') ?? null,
+      exportBrainSnapshot: one('--export-brain-snapshot') ?? null, brainSnapshotDir: one('--brain-snapshot-dir') ?? null, brainSnapshotSha256: one('--brain-snapshot-sha256') ?? null });
     const agg = one('--aggregates');
     if (agg) writeAtomic(resolve(agg), JSON.stringify(cellAggregates(result.arms), null, 2) + '\n');
     // A22: a shard is judged on its own share; the whole cell's status needs every shard (merge).

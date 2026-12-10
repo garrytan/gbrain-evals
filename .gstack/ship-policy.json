@@ -52,6 +52,8 @@
     "docs/benchmarks/2026-11-17-readme-baselines/**/*.jsonl",
     "docs/benchmarks/*-engine-bench/correctness/work/*/receipt.json",
     "docs/benchmarks/*-engine-bench/speed/*speed-*-10000.json",
+    "docs/benchmarks/*-engine-bench/lme-recall/lme-w*",
+    "docs/benchmarks/*-engine-bench/lme-recall/aggregate.json",
     "docs/benchmarks/2026-11-19-cat40-hard-newest/n[12]/*/**",
     "docs/benchmarks/2026-11-19-cat40-hard-old-build-control/n[12]/*/**",
     "docs/benchmarks/2026-11-18-entity-dedupe-h2h/counted/**/*.json",
@@ -59,6 +61,10 @@
     "docs/benchmarks/2026-11-18-entity-dedupe-h2h/dev/**/*.json",
     "docs/benchmarks/2026-11-18-entity-dedupe-h2h/dev/**/*.jsonl",
     "docs/comparison-systems/*/entity-h2h-smoke-run.json",
-    "docs/benchmarks/2026-11-24-person-isolation/**/*.json"
+    "docs/benchmarks/2026-11-24-person-isolation/**/*.json",
+    "docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/**/answers.ndjson",
+    "docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/**/judgments.ndjson",
+    "docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/**/rows.ndjson",
+    "docs/benchmarks/*/**/records/**"
   ]
 }

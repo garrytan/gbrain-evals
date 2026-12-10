@@ -47,7 +47,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CHAT_PRICE_OVERRIDES } from '../budget-ledger.ts';
 import { cleanPath, FileStore, FsArm, type GrepRequest, type UncappedGrep } from '../cat40/arms.ts';
-import { attemptReceipt, priceUsage, provider, runAgent, type AgentRun, type Arm, type ProviderAttempt, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
+import { attemptReceipt, priceUsage, provider, runAgent, type AgentRun, type Arm, type ProviderAttempt, type ScriptedModel, type ToolCallEvent, type ToolSpec } from '../cat40/loop.ts';
 import { decideError } from '../decisions/errors.ts';
 import { FRONTIER_READERS } from './baselines.ts';
 import type { Outcome } from '../memory-qa/outcomes.ts';
@@ -55,6 +55,30 @@ import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type MemorySystem, type PublicQuestion, type RetrieveResult, type SessionInput } from './types.ts';
 
 export interface AnswerUsage { input: number; output: number; cache_read: number; cache_write: number }
+
+export interface BlmSubmission {
+  canonical_value: string | number | string[] | null;
+  abstained: boolean;
+  answer_prose: string;
+  cited_sessions: string[];
+  cited_events?: string[];
+}
+
+export interface DeliveryEvent {
+  turn: number;
+  batch_index: number;
+  batch_size: number;
+  tool: string;
+  args: Record<string, unknown>;
+  raw_chars: number;
+  payload_tokens: number;
+  cumulative_payload_tokens: number;
+  truncated_at_cap: boolean;
+  delivered_sessions: string[];
+  delivered_events: string[];
+  ms: number;
+  error?: string;
+}
 
 export interface AgentAnswer {
   /** The full answer text, never truncated. */
@@ -76,6 +100,10 @@ export interface AgentAnswer {
   error?: string;
   /** The run ended on a particle turn the provider may have billed (AgentRun.timed_out), so the cell never asks the question again. */
   timed_out?: true;
+  /** Opt-in structured answer payload for bitter-lesson-memory (absent for legacy callers). */
+  blm_submission?: BlmSubmission;
+  /** Opt-in normalized content-payload delivery trace (absent for legacy callers). */
+  delivery_trace?: DeliveryEvent[];
 }
 
 export interface AnswerOptions {
@@ -160,7 +188,7 @@ export function requireRipgrep(): void {
   throw decideError({
     code: 'NOT_YET_AVAILABLE', message: 'ripgrep (`rg`) is not installed on this host, and the file agent\'s grep runs it',
     why: 'the file agent\'s grep needs a linear-time regex engine in a process the harness can cancel; ripgrep is that engine',
-    fix: { next: 'run', argv: ['sudo', 'apt-get', 'install', '-y', 'ripgrep'], verify: ['rg', '--version'] },
+    fix: { next: 'run', argv: ['bash', 'eval/systems/install-ripgrep.sh'], verify: ['rg', '--version'] },
   });
 }
 
@@ -222,14 +250,16 @@ export function ripgrep(root: string, limits: GrepLimits = DEFAULT_GREP_LIMITS, 
 // ─── Readers and provider routing ───────────────────────────────────
 
 /** `provider:model` split, refused unless the loop can reach and price it. */
-export function parseReader(reader: string): { provider: 'anthropic' | 'openai' | 'particle'; model: string } {
+export function parseReader(reader: string): { provider: 'anthropic' | 'openai' | 'particle' | 'gemini'; model: string } {
   const i = reader.indexOf(':');
   const [prov, model] = i > 0 ? [reader.slice(0, i), reader.slice(i + 1)] : ['', reader];
   let routed: string | null = null;
   try { routed = provider(model); } catch { routed = null; }
-  if ((prov !== 'anthropic' && prov !== 'openai' && prov !== 'particle') || routed !== prov) {
-    throw decideError({ code: 'SPEC_INVALID', message: `reader ${JSON.stringify(reader)} is not an anthropic:<claude model>, openai:<gpt model> or particle:<particle model> id`,
-      why: 'the file agent runs the Cat 40 loop, which speaks the Anthropic Messages API, the OpenAI Responses API and Particle\'s Chat Completions only',
+  const validCompat = prov === 'anthropic' || prov === 'openai'
+    || (Object.hasOwn(COMPAT_PROVIDERS, prov) && Object.hasOwn(COMPAT_PROVIDERS[prov].models, model));
+  if ((prov !== 'anthropic' && prov !== 'openai' && prov !== 'particle' && prov !== 'gemini') || routed !== prov || !validCompat) {
+    throw decideError({ code: 'SPEC_INVALID', message: `reader ${JSON.stringify(reader)} is not an anthropic:<claude model>, openai:<gpt model>, gemini:<gemini reader model> or particle:<particle model> id`,
+      why: 'the file agent runs the Cat 40 loop, which speaks the Anthropic Messages API, the OpenAI Responses API and the OpenAI-compatible Chat Completions readers in COMPAT_PROVIDERS only',
       fix: { next: 'report', user_message: `pass one of ${FRONTIER_READERS.join(', ')}, particle:particle-1, or another priced anthropic:/openai: model id`, verify: ['grep', '-n', 'FRONTIER_READERS', 'eval/runner/systems/baselines.ts'] } });
   }
   if (!CHAT_PRICE_OVERRIDES[reader]) {
@@ -237,40 +267,42 @@ export function parseReader(reader: string): { provider: 'anthropic' | 'openai' 
       why: 'every paid call reserves its worst case against the ledger before it is sent',
       fix: { next: 'run', argv: ['$EDITOR', 'eval/runner/budget-ledger.ts'], user_message: `look up ${reader}'s per-million-token rates on the provider's pricing page and add them to CHAT_PRICE_OVERRIDES`, verify: ['grep', '-n', reader, 'eval/runner/budget-ledger.ts'] } });
   }
-  return { provider: prov as 'anthropic' | 'openai' | 'particle', model };
+  return { provider: prov as 'anthropic' | 'openai' | 'particle' | 'gemini', model };
 }
 
 /**
  * Routes the loop's fixed provider URLs to ANTHROPIC_BASE_URL and OPENAI_BASE_URL (the metering proxy) when they are
- * set, and Particle's documented base URLs to PARTICLE_BASE_URL. The Particle branch builds its URL from
- * PARTICLE_BASE_URL itself; this keeps a request built against a default Particle URL on the proxy too.
+ * set, and every COMPAT_PROVIDERS documented base URL (Particle, Gemini OpenAI-compat) to its configured base URL env
+ * variable. The compat branch builds its URL from that variable itself; this keeps requests built against a default URL
+ * on the proxy too.
  */
 export function proxiedFetch(env: Record<string, string | undefined> = process.env, base?: typeof fetch): typeof fetch {
   const anthropic = env.ANTHROPIC_BASE_URL?.replace(/\/$/, '');
   const openai = env.OPENAI_BASE_URL?.replace(/\/$/, '');
-  const particleRow = COMPAT_PROVIDERS.particle;
-  const particle = env[particleRow.base_url_env]?.replace(/\/+$/, '');
-  const particleBases = [particleRow.base_url_default, ...particleRow.base_url_alternates];
+  const compatRoutes = Object.values(COMPAT_PROVIDERS).flatMap(row => {
+    const target = env[row.base_url_env]?.replace(/\/+$/, '');
+    return target ? [row.base_url_default, ...row.base_url_alternates].map(b => ({ base: b, target })) : [];
+  });
   return ((input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
-    const particleBase = particle ? particleBases.find(b => url.startsWith(`${b}/`)) : undefined;
+    const compatHit = compatRoutes.find(r => url.startsWith(`${r.base}/`));
     const routed = anthropic && url.startsWith('https://api.anthropic.com/') ? anthropic + url.slice('https://api.anthropic.com'.length)
       : openai && url.startsWith('https://api.openai.com/v1/') ? openai + url.slice('https://api.openai.com/v1'.length)
-      : particleBase ? particle + url.slice(particleBase.length) : url;
+      : compatHit ? compatHit.target + url.slice(compatHit.base.length) : url;
     return (base ?? globalThis.fetch)(routed, init);
   }) as typeof fetch;
 }
 
 // ─── Outcomes ───────────────────────────────────────────────────────
 
-const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context/i;
+const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i;
 
 /** The canonical outcome of one agent run: a turn cap or context overflow is the product's miss; a provider failure is the harness's. */
 export function classifyRun(run: AgentRun): Pick<AgentAnswer, 'text' | 'stop_reason' | 'outcome' | 'error'> {
   if (run.stop === 'submitted') return { text: String(run.final?.answer ?? ''), stop_reason: 'submitted', outcome: 'scored' };
   if (run.stop === 'no_tool_call') return run.text?.trim() ? { text: run.text, stop_reason: 'no_tool_call', outcome: 'scored' } : { text: '', stop_reason: 'no_tool_call', outcome: 'retrieval_error' };
   if (run.stop === 'turn_cap') return { text: '', stop_reason: 'turn_cap', outcome: 'turn_cap' };
-  if (CONTEXT_OVERFLOW.test(run.error ?? '')) return { text: '', stop_reason: 'context_overflow', outcome: 'context_overflow', error: run.error };
+  if (run.stop === 'context_overflow' || CONTEXT_OVERFLOW.test(run.error ?? '')) return { text: '', stop_reason: 'context_overflow', outcome: 'context_overflow', error: run.error };
   return { text: '', stop_reason: 'provider_error', outcome: 'reader_error', error: run.error };
 }
 
@@ -334,6 +366,22 @@ export interface ArmAnswerConfig {
   receipts: AttemptReceipts;
   /** Evaluator-side: the ingested source ids the run opened, from its tool events. */
   opened: (run: AgentRun) => string[];
+  /** Opt-in replacement submit_answer tool schema (defaults to PROSE_ANSWER_TOOL). */
+  submitTool?: ToolSpec;
+  /** Opt-in extractor for structured submission payload (defaults to undefined for legacy callers). */
+  structuredResult?: (run: AgentRun) => BlmSubmission | undefined;
+  /** Opt-in per-tool-call hook forwarded to runAgent. */
+  onToolEvent?: (ev: ToolCallEvent) => void;
+  /** Opt-in delivery trace builder attached to AgentAnswer.delivery_trace. */
+  deliveryTrace?: (run: AgentRun) => DeliveryEvent[] | undefined;
+  /** Opt-in output token override passed to runAgent. */
+  maxOutputTokens?: number;
+  /** Opt-in shared prefix string for cross-question prompt caching. */
+  promptCachePrefix?: string;
+  /** Opt-in symmetric wrap-up turn after maxTurns. */
+  wrapUpTurn?: boolean;
+  /** Opt-in custom user message (defaults to fileAgentUser(q)). */
+  userText?: string;
 }
 
 /**
@@ -347,8 +395,15 @@ export async function answerWithArm(ns: string, q: PublicQuestion, opts: AnswerO
   const receipts: FileAgentReceipt[] = [];
   let run: AgentRun;
   try {
-    run = await runAgent({ model, system: cfg.system, user: fileAgentUser(q), arm: cfg.arm, maxTurns: cfg.maxTurns, maxToolChars: null,
-      submitTool: PROSE_ANSWER_TOOL, fetchImpl: cfg.fetchImpl, scripted: cfg.scripted, effort: cfg.effort, onAttempt: a => { receipts.push(cfg.receipts.record(model, a, ns, opts)); } });
+    run = await runAgent({
+      model, system: cfg.system, user: cfg.userText ?? fileAgentUser(q), arm: cfg.arm, maxTurns: cfg.maxTurns, maxToolChars: null,
+      submitTool: cfg.submitTool ?? PROSE_ANSWER_TOOL, fetchImpl: cfg.fetchImpl, scripted: cfg.scripted, effort: cfg.effort,
+      ...(cfg.maxOutputTokens !== undefined ? { maxOutputTokens: cfg.maxOutputTokens } : {}),
+      ...(cfg.promptCachePrefix !== undefined ? { promptCachePrefix: cfg.promptCachePrefix } : {}),
+      ...(cfg.wrapUpTurn !== undefined ? { wrapUpTurn: cfg.wrapUpTurn } : {}),
+      ...(cfg.onToolEvent !== undefined ? { onToolEvent: cfg.onToolEvent } : {}),
+      onAttempt: a => { receipts.push(cfg.receipts.record(model, a, ns, opts)); },
+    });
   } catch (e) {
     if ((e as Error).name !== 'BudgetExceededError') throw e;
     const billed = receipts.flatMap(r => r.usage ? [r.usage] : []);
@@ -358,8 +413,17 @@ export async function answerWithArm(ns: string, q: PublicQuestion, opts: AnswerO
       latency_ms: performance.now() - t0, turns: receipts.reduce((n, r) => Math.max(n, r.turn ?? 0), 0), usd: priceUsage(model, { ...usage, requests: receipts.length }), opened_source_ids: [] };
   }
   const { input, output, cache_read, cache_write } = run.usage;
-  return { ...classifyRun(run), usage: { input, output, cache_read, cache_write }, provider_input_tokens: input + cache_read + cache_write,
-    latency_ms: performance.now() - t0, turns: run.turns, usd: run.usd, opened_source_ids: cfg.opened(run), tool_calls: toolCalls(run), ...(run.timed_out ? { timed_out: true as const } : {}) };
+  const base = classifyRun(run);
+  const blmSubmission = cfg.structuredResult?.(run);
+  const deliveryTrace = cfg.deliveryTrace?.(run);
+  const text = run.stop === 'submitted' && blmSubmission ? blmSubmission.answer_prose : base.text;
+  return {
+    ...base, text, usage: { input, output, cache_read, cache_write }, provider_input_tokens: input + cache_read + cache_write,
+    latency_ms: performance.now() - t0, turns: run.turns, usd: run.usd, opened_source_ids: cfg.opened(run), tool_calls: toolCalls(run),
+    ...(run.timed_out ? { timed_out: true as const } : {}),
+    ...(blmSubmission !== undefined ? { blm_submission: blmSubmission } : {}),
+    ...(deliveryTrace !== undefined ? { delivery_trace: deliveryTrace } : {}),
+  };
 }
 
 /** A run's tool calls by tool name: how many, and how many failed (an error, or a grep result that is ripgrep's error). */
@@ -387,12 +451,15 @@ export interface FileAgentOptions {
   effort?: string;
 }
 
+type Tree = { root: string; files: Map<string, TreeFile>; users: number; stale: boolean };
+
 export class FileAgentSystem implements AnsweringSystem {
   readonly name = 'baseline-file-agent';
   /** Limit events of every grep since construction, for the cell's receipt. */
   readonly limitEvents: GrepLimitEvent[] = [];
   private sessions = new Map<string, StoredSession[]>();
-  private trees = new Map<string, { root: string; files: Map<string, TreeFile> }>();
+  private trees = new Map<string, Tree>();
+  private builds = 0;
   private workDir: string;
   /** Every provider attempt's receipt (FileAgentReceipt), one per line. */
   readonly receiptsPath: string;
@@ -420,8 +487,20 @@ export class FileAgentSystem implements AnsweringSystem {
 
   private invalidate(ns: string) {
     const t = this.trees.get(ns);
-    if (t) rmSync(t.root, { recursive: true, force: true });
+    if (!t) return;
     this.trees.delete(ns);
+    t.stale = true;
+    if (!t.users) rmSync(t.root, { recursive: true, force: true });
+  }
+
+  /** Runs fn on the namespace's current tree; a write that lands meanwhile builds a new tree, and this one is removed once no grep holds it. */
+  private async holding<T>(ns: string, fn: (t: Tree) => Promise<T>): Promise<T> {
+    const t = this.tree(ns);
+    t.users++;
+    try { return await fn(t); } finally {
+      t.users--;
+      if (t.stale && !t.users) rmSync(t.root, { recursive: true, force: true });
+    }
   }
 
   async reset(ns: string) { this.sessions.delete(ns); this.invalidate(ns); }
@@ -444,21 +523,36 @@ export class FileAgentSystem implements AnsweringSystem {
     return { status: list.some(x => x.source_id === src) ? 'deleted' : 'partial', receipt: {} };
   }
 
-  /** The namespace's tree on disk, written once until the namespace changes. */
-  tree(ns: string): { root: string; files: Map<string, TreeFile> } {
+  /** The namespace's tree on disk, written once until the namespace changes, each build in its own directory. */
+  tree(ns: string): Tree {
     const hit = this.trees.get(ns);
     if (hit) return hit;
-    const root = join(this.workDir, ns);
-    rmSync(root, { recursive: true, force: true });
+    const root = join(this.workDir, ns, String(++this.builds));
     mkdirSync(root, { recursive: true });
     const files = layoutSessions(ns, this.sessions.get(ns) ?? []);
     for (const [path, f] of files) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), f.content);
     }
-    const t = { root, files };
+    const t: Tree = { root, files, users: 0, stale: false };
     this.trees.set(ns, t);
     return t;
+  }
+
+  /**
+   * The cost-and-speed write-to-queryable poll for the file agent: a deterministic grep for `passage` (a fixed string)
+   * over the namespace's tree through the agent's own grep tool, with no model call; the source ids of the matching files.
+   * Grep matches line by line, so a passage that spans lines is searched by its first line. A grep error or cancellation
+   * throws, so the poll is recorded as errored.
+   */
+  async grepSources(ns: string, passage: string): Promise<string[]> {
+    return this.holding(ns, async ({ root, files }) => {
+      const line = passage.split('\n').find(l => l.trim()) ?? passage;
+      const out = await ripgrep(root, this.opts.grepLimits ?? DEFAULT_GREP_LIMITS, e => { this.limitEvents.push(e); })({ pattern: line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), path: '.', ignore_case: false, max_results: null, files_only: true });
+      if (/^grep (error|cancelled)/.test(out)) throw new Error(out.slice(0, 200));
+      if (out === 'No matches.') return [];
+      return [...new Set(out.split('\n').filter(Boolean).flatMap(p => { const src = files.get(cleanPath(p))?.source_id; return src ? [src] : []; }))];
+    });
   }
 
   async answer(ns: string, q: PublicQuestion, opts: AnswerOptions): Promise<AgentAnswer> {

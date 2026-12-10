@@ -111,9 +111,11 @@ import { gbrainSpecFrom, HELD_GBRAIN_DEFAULTS, importGbrain, overlaySummary, pro
 import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { loadCorpus, occurrenceId, renderSessionPage, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
-import { DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
-import { anthropicMaxTokens, ChatClient, chatWithReceipts, checkEffort, hasChatRoute, isCompatModel, judgeResponse, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
-import { COMPAT_PROVIDERS, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
+import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
+import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
+import { runnerQaCacheRoot } from './qa-cache.ts';
+import { noQaDefault } from '../suspended-models.ts';
+import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import { normalizeUsage, receipt, sumUsage, thinkFinish, USAGE_RECEIPT_SCHEMA, type UsageReceipt } from '../usage-receipt.ts';
 import { devConversations, loadSplit } from '../decisions/splits.ts';
 import * as systems from './run-systems.ts';
@@ -320,17 +322,22 @@ export function parseRunArgs(argv: string[]): RunArgs {
     limit: one('--limit') ? Number(one('--limit')) : null,
     seed: Number(one('--seed') ?? 42), topK: Number(one('--top-k') ?? 10),
     shard: { index: si, count: sn }, output: resolve(output), argv,
-    qa: {
-      mode: (one('--qa') ?? 'none') as 'none' | 'reader' | 'think',
-      reader: one('--reader') ?? DEFAULT_READER[benchmark] ?? 'openai:gpt-4o-2024-08-06',
-      judge: one('--judge') ?? DEFAULT_JUDGE[benchmark] ?? 'openai:gpt-4o-2024-08-06',
-      runs: Number(one('--qa-runs') ?? 1), sessions: Number(one('--qa-sessions') ?? 5),
-      budgetTokens: one('--qa-budget-tokens') ? Number(one('--qa-budget-tokens')) : null,
-      thinkModel: one('--think-model') ?? systems.DEFAULT_THINK_MODEL,
-      context: (one('--qa-context') ?? 'sessions') as RunArgs['qa']['context'],
-      ...(one('--qa-max-tokens') ? { maxTokens: positiveInt(one('--qa-max-tokens'), '--qa-max-tokens')! } : {}),
-      ...(one('--reader-effort') ? { effort: one('--reader-effort')! } : {}),
-    },
+    qa: (() => {
+      const mode = (one('--qa') ?? 'none') as 'none' | 'reader' | 'think';
+      const reader = one('--reader') ?? DEFAULT_READER[benchmark] ?? (mode === 'none' ? '' : noQaDefault(benchmark, '--reader'));
+      const thinkModel = one('--think-model') ?? systems.DEFAULT_THINK_MODEL;
+      const answerModel = mode === 'think' ? thinkModel : reader;
+      const judge = one('--judge') ?? (mode === 'none' ? (LEGACY_QA_DEFAULT_JUDGE[benchmark] ?? '') : (defaultJudgeFor(benchmark, answerModel) ?? noQaDefault(benchmark, '--judge')));
+      return {
+        mode, reader, judge,
+        runs: Number(one('--qa-runs') ?? 1), sessions: Number(one('--qa-sessions') ?? 5),
+        budgetTokens: one('--qa-budget-tokens') ? Number(one('--qa-budget-tokens')) : null,
+        thinkModel,
+        context: (one('--qa-context') ?? 'sessions') as RunArgs['qa']['context'],
+        ...(one('--qa-max-tokens') ? { maxTokens: positiveInt(one('--qa-max-tokens'), '--qa-max-tokens')! } : {}),
+        ...(one('--reader-effort') ? { effort: one('--reader-effort')! } : {}),
+      };
+    })(),
     facts: (one('--facts') ?? 'none') as 'none' | 'conversation',
     retrievedFrom: one('--retrieved-from') ? resolve(one('--retrieved-from')!) : null,
     search: { limit: positiveInt(one('--search-limit'), '--search-limit'), poolDepth: positiveInt(one('--pool-depth'), '--pool-depth'), maxPerSession: positiveInt(one('--max-per-session'), '--max-per-session') },
@@ -382,23 +389,32 @@ const PROVIDER_KEY: Record<string, string> = { openai: 'OPENAI_API_KEY', voyage:
  * its 2,000-token floor (`anthropicMaxTokens`), an OpenAI reasoning model at least 2,000 tokens, and an
  * OpenAI-compatible provider its own floor.
  */
-function sentMaxTokens(model: string, maxTokens: number, effort?: string): number {
-  const at = model.indexOf(':');
-  const provider = at > 0 ? model.slice(0, at) : 'openai';
-  if (isCompatModel(model)) return compatRequest(model, [], { effort, maxOutputTokens: maxTokens }, { [COMPAT_PROVIDERS[provider].key_env]: 'run-config' }).sent.output_limit;
-  if (provider === 'anthropic') return anthropicMaxTokens(model.slice(at + 1), maxTokens);
-  return sendsTemperature(model) ? maxTokens : Math.max(maxTokens, 2000);
+function sentMaxTokens(model: string, maxTokens: number, effort?: string, outputFloor?: number): number {
+  const normalized = normalizeChatModel(model);
+  const at = normalized.indexOf(':');
+  const provider = at > 0 ? normalized.slice(0, at) : 'openai';
+  const compatRow = at > 0 ? compatProviderRow(provider) : undefined;
+  if (compatRow !== undefined) return compatRequest(normalized, [], { effort, maxOutputTokens: maxTokens, outputFloor }, { [compatRow.key_env]: 'run-config' }).sent.output_limit;
+  if (provider === 'anthropic') return anthropicMaxTokens(normalized.slice(at + 1), maxTokens);
+  return sendsTemperature(normalized) ? maxTokens : Math.max(maxTokens, 2000);
 }
 
 /**
  * How the reading lane judges and what each call is sent, beyond its flags: the judging path (qa-v2's
- * `judgeResponse`, a 10-token verdict per prompt), the rule that reads each verdict, and the output limit the judge and
- * the reader are sent. Claude 5 judges moved from a 10-token to a 2,000-token verdict (#228) without changing the run
- * config, so a partial run resumed across that change pooled both kinds of verdict (#248).
+ * `judgeResponse`, a 10-token verdict per prompt or calibrated judge settings), the rule that reads each verdict, and
+ * the output limit the judge and the reader are sent. Claude 5 judges moved from a 10-token to a 2,000-token verdict
+ * (#228) without changing the run config, so a partial run resumed across that change pooled both kinds of verdict (#248).
  */
 function readingIdentity(qa: RunArgs['qa']): Record<string, string | number> {
-  return { judging: 'qa-v2 judgeResponse', verdict: VERDICT_RULE, judge_max_tokens_sent: sentMaxTokens(qa.judge, 10),
-    ...(qa.mode === 'reader' ? { reader_max_tokens_sent: sentMaxTokens(qa.reader, qa.maxTokens ?? 1024, qa.effort) } : {}) };
+  const judge = normalizeChatModel(qa.judge);
+  const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
+  return {
+    judging: 'qa-v2 judgeResponse',
+    verdict: VERDICT_RULE,
+    judge_max_tokens_sent: sentMaxTokens(judge, calibrated?.max_tokens ?? 10, calibrated?.effort, calibrated?.max_tokens),
+    ...(calibrated ? { judge_effort_sent: calibrated.effort, judge_temperature_sent: calibrated.temperature } : {}),
+    ...(qa.mode === 'reader' ? { reader_max_tokens_sent: sentMaxTokens(qa.reader, qa.maxTokens ?? 1024, qa.effort) } : {}),
+  };
 }
 
 /** What the run config hash covers. Only reading-lane runs carry `reading`, so a retrieval-only run keeps its hash. */
@@ -495,7 +511,7 @@ export async function readAndJudge(p: {
   };
 }
 
-export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }> {
+export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean } = {}): Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }> {
   if ('system' in a) return systems.runArm(a as unknown as systems.RunArgs) as unknown as Promise<{ receipt: Record<string, unknown>; rows: MemoryQaRow[] }>;
   const started = new Date().toISOString();
   mkdirSync(a.output, { recursive: true });
@@ -522,9 +538,34 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   if ((a.qa.context === 'none' || a.qa.context === 'oracle') && a.qa.mode !== 'reader') throw new Error(`--qa-context ${a.qa.context} needs --qa reader`);
   if ((a.retrievedFrom || a.qa.context === 'none' || a.qa.context === 'oracle') && (a.qa.mode === 'think' || a.facts !== 'none')) throw new Error('--retrieved-from and --qa-context none|oracle build no brain, so they cannot run think or the facts lane');
   if (a.qa.effort !== undefined && a.qa.mode !== 'reader') throw new Error('--reader-effort sets the reader\'s effort, so it needs --qa reader');
-  if (a.qa.mode === 'reader' && isCompatModel(a.qa.reader)) compatRequest(a.qa.reader, [], { effort: a.qa.effort, maxOutputTokens: a.qa.maxTokens });
-  else if (a.qa.effort !== undefined) checkEffort(a.qa.reader, a.qa.effort);
-  if (a.qa.mode !== 'none' && isCompatModel(a.qa.judge)) compatRequest(a.qa.judge, [], {});
+  if (a.qa.mode === 'reader') {
+    const reader = normalizeChatModel(a.qa.reader);
+    if (!hasChatRoute(reader)) throw new Error(`${a.qa.reader}: no chat route (not a registered Anthropic, OpenAI, or COMPAT_PROVIDERS reader model)`);
+    if (reader !== a.qa.reader) a = { ...a, qa: { ...a.qa, reader } };
+    if (isCompatModel(reader)) compatRequest(reader, [], { effort: a.qa.effort, maxOutputTokens: a.qa.maxTokens });
+    else if (a.qa.effort !== undefined) checkEffort(reader, a.qa.effort);
+  } else if (a.qa.effort !== undefined) {
+    checkEffort(normalizeChatModel(a.qa.reader), a.qa.effort);
+  }
+  if (a.qa.mode !== 'none') {
+    const judge = normalizeChatModel(a.qa.judge);
+    if (!hasJudgeRoute(judge)) {
+      throw new Error(`${a.qa.judge}: no judge route (not a registered Anthropic, OpenAI, COMPAT_PROVIDERS, or JUDGE_PROVIDERS model)`);
+    }
+    if (judge !== a.qa.judge) a = { ...a, qa: { ...a.qa, judge } };
+    const answerModel = a.qa.mode === 'think' ? a.qa.thinkModel : a.qa.reader;
+    const familyProblem = crossFamilyJudgeProblem(answerModel, judge);
+    if (familyProblem) throw new Error(familyProblem);
+    const judgeCompat = judge.includes(':') && compatProviderRow(judge.slice(0, judge.indexOf(':'))) !== undefined;
+    if (judgeCompat) {
+      const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
+      compatRequest(judge, [], calibrated ? { effort: calibrated.effort, maxOutputTokens: calibrated.max_tokens, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {});
+      if (judge.startsWith('particle:')) throw new Error(`${judge}: particle-1 never judges`);
+    } else if (opts.checkNativeJudgeKey) {
+      const keyEnv = judgeKeyEnvFor(judge);
+      if (keyEnv && !process.env[keyEnv]) throw new Error(`${judge}: ${keyEnv} is not set`);
+    }
+  }
   const frozen = a.retrievedFrom ? loadFrozenRetrieval(a.retrievedFrom) : null;
   // No brain is built when the evidence is replayed, empty or the gold sessions themselves.
   const brainless = !!frozen || a.qa.context === 'none' || a.qa.context === 'oracle';
@@ -609,7 +650,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: ThinkFn }>(gut, 'src/core/think/index.ts')).runThink : null;
   const countTokens = a.qa.mode === 'reader' ? await cl100kCounter(gut) : null;
-  const chat = a.qa.mode === 'none' ? null : new ChatClient(process.env.GBRAIN_EVALS_QA_CACHE ?? join(homedir(), '.cache', 'gbrain-evals', 'qa-cache'));
+  const chat = a.qa.mode === 'none' ? null : new ChatClient(runnerQaCacheRoot());
   const openEngine = async () => {
     const e = new PGLiteEngine();
     await e.connect({});
@@ -791,7 +832,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
       unresolved_share: factStats.facts ? factStats.unresolved / factStats.facts : null },
     qa: a.qa.mode === 'none' ? null : { ...a.qa, reader_prompt: a.qa.mode === 'think' ? 'gbrain think, asked for referenceDate = the question date, else the latest session date (YYYY-MM-DD); each row\'s qa_reference_date is the date think reports it used' : a.qa.context === 'facts' ? 'step-by-step reading prompt over the saved facts (text + stored date) of the top sessions'
       : a.qa.context === 'none' ? 'LongMemEval step-by-step reading prompt with an empty history (no memory)' : a.qa.context === 'oracle' ? 'LongMemEval step-by-step reading prompt over every gold session, in date order'
-      : 'LongMemEval step-by-step reading prompt, sessions in date order', temperature_sent: { reader: sendsTemperature(a.qa.reader) ? 0 : 'none (provider default)', judge: sendsTemperature(a.qa.judge) ? 0 : 'none (provider default)' }, session_order: 'chronological (BEAM Month-DD-YYYY dates compared as dates since 2026-10-08; other formats as strings)', judge_prompts: a.benchmark.startsWith('beam') ? 'per-rubric-item yes/no' : 'LongMemEval official per-type prompts' },
+      : 'LongMemEval step-by-step reading prompt, sessions in date order', temperature_sent: { reader: sendsTemperature(a.qa.reader) ? 0 : 'none (provider default)', judge: judgeTemperature(a.qa.judge) ?? 'none (provider default)' }, session_order: 'chronological (BEAM Month-DD-YYYY dates compared as dates since 2026-10-08; other formats as strings)', judge_prompts: a.benchmark.startsWith('beam') ? 'per-rubric-item yes/no' : 'LongMemEval official per-type prompts' },
     usage: a.qa.mode === 'none' ? null : (() => {
       const all = latest.flatMap(r => r.qa_receipts ?? []);
       return { schema: USAGE_RECEIPT_SCHEMA, by_role: Object.fromEntries([...new Set(all.map(r => r.role))].sort().map(role => [role, sumUsage(all.filter(r => r.role === role))])) };
@@ -807,7 +848,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
 if (import.meta.main) {
   try {
     const a = parseRunArgs(process.argv.slice(2));
-    const { receipt } = await runArm(a);
+    const { receipt } = await runArm(a, { checkNativeJudgeKey: true });
     const s = receipt.summary as Record<string, number | null>;
     process.stderr.write(`[memory-qa] ${a.benchmark} ${receipt.run_status}: ${(receipt.counts as Record<string, number>).scored} scored, recall_all@5 ${s.recall_all_at_5?.toFixed(4) ?? 'n/a'}; receipt ${join(a.output, 'receipt.json')}\n`);
     if (receipt.run_status === 'invalid') process.exit(4);

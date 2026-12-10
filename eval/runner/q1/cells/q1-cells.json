@@ -9665,12 +9665,11 @@
           "questions": null,
           "readers": [
             "anthropic:claude-opus-5-5",
-            "openai:gpt-6.2-sol"
+            "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "anthropic:claude-opus-5-5",
               "openai:gpt-6.2-astra"
             ],
             "readers": null,
@@ -9682,7 +9681,7 @@
             },
             "judge_by_reader": {
               "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
-              "openai:gpt-6.2-sol": "anthropic:claude-opus-5-5"
+              "gemini:gemini-4-neon": "openai:gpt-6.2-astra"
             }
           },
           "judge_repeats": null,
@@ -9721,10 +9720,10 @@
         }
       ],
       "estimate": {
-        "usd": 38.01,
+        "usd": 44.43,
         "lines": {
-          "agent": 34.2,
-          "frontier_judges": 3.8
+          "agent": 39.68,
+          "frontier_judges": 4.75
         }
       }
     },
@@ -9839,12 +9838,11 @@
           "questions": null,
           "readers": [
             "anthropic:claude-opus-5-5",
-            "openai:gpt-6.2-sol"
+            "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "anthropic:claude-opus-5-5",
               "openai:gpt-6.2-astra"
             ],
             "readers": null,
@@ -9856,7 +9854,7 @@
             },
             "judge_by_reader": {
               "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
-              "openai:gpt-6.2-sol": "anthropic:claude-opus-5-5"
+              "gemini:gemini-4-neon": "openai:gpt-6.2-astra"
             }
           },
           "judge_repeats": null,
@@ -9895,10 +9893,10 @@
         }
       ],
       "estimate": {
-        "usd": 41.96,
+        "usd": 48.39,
         "lines": {
-          "agent": 34.2,
-          "frontier_judges": 3.8,
+          "agent": 39.68,
+          "frontier_judges": 4.75,
           "ingest": 0.47,
           "system_queries": 3.48
         }
@@ -10027,8 +10025,8 @@
           "label": "file agent, uncapped grep, 40 turns (anthropic:claude-opus-5-5)"
         },
         {
-          "id": "whole-agent-sol",
-          "cell_id": "sota-leader-beam.baseline-file-agent.baseline.whole-agent-sol",
+          "id": "whole-agent-neon",
+          "cell_id": "sota-leader-beam.baseline-file-agent.baseline.whole-agent-neon",
           "set": "SOTA-leader-beam",
           "arm": "whole-system",
           "mode": "agent",
@@ -10036,7 +10034,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "openai:gpt-6.2-sol"
+            "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
           "frontier": {
@@ -10052,13 +10050,13 @@
             }
           },
           "judge_repeats": null,
-          "label": "file agent, uncapped grep, 40 turns (openai:gpt-6.2-sol)"
+          "label": "file agent, uncapped grep, 40 turns (gemini:gemini-4-neon)"
         }
       ],
       "estimate": {
-        "usd": 31.18,
+        "usd": 36.16,
         "lines": {
-          "agent": 29.88,
+          "agent": 34.86,
           "frontier_judges": 1.3
         }
       }
@@ -10170,8 +10168,8 @@
           "label": "whole history (anthropic:claude-opus-5-5)"
         },
         {
-          "id": "whole-full-context-sol",
-          "cell_id": "sota-leader-lme.baseline-full-context.baseline.whole-full-context-sol",
+          "id": "whole-full-context-neon",
+          "cell_id": "sota-leader-lme.baseline-full-context.baseline.whole-full-context-neon",
           "set": "SOTA-leader-lme",
           "arm": "whole-system",
           "mode": "full-context",
@@ -10179,7 +10177,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "openai:gpt-6.2-sol"
+            "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
           "frontier": {
@@ -10195,14 +10193,14 @@
             }
           },
           "judge_repeats": null,
-          "label": "whole history (openai:gpt-6.2-sol)"
+          "label": "whole history (gemini:gemini-4-neon)"
         }
       ],
       "estimate": {
-        "usd": 64.57,
+        "usd": 68.9,
         "lines": {
           "frontier_judges": 0.2,
-          "full_context": 64.37
+          "full_context": 68.7
         }
       }
     }

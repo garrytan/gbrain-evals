@@ -17,11 +17,12 @@ import { scoreHardTask, HARD_SCORER_VERSION } from './score-hard.ts';
 import { judgeHardClaims, type JudgeRequestLog } from './judge-hard.ts';
 import { CELL_SCHEMA_V2, HARD_MAX_RETRIES, type CellRecordV2, type SessionRecord, type StrippedRun } from './records.ts';
 import { CHAT_PRICE_OVERRIDES } from '../budget-ledger.ts';
+import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
 import { renderDoc } from '../../generators/model-ladder-gen.ts';
 import { RECORDED, HARD_SEEDS, isHardWorld, type HardTask, type HardWorld, type HardStopKind } from '../../generators/hard/schema.ts';
 import { hardWorldProblems } from '../../generators/hard/validate.ts';
 import { generateHardWorld, hardWorldDigest } from '../../generators/model-ladder-hard.ts';
-import { generateSealedWorld } from '../../generators/hard-sealed/generate.ts';
+import { generateSealedWorld, LONG_PAGE_MIN_CHARS, MAX_LONG_PAGE_MIN_CHARS } from '../../generators/hard-sealed/generate.ts';
 
 // ─── Stop codes ─────────────────────────────────────────────────────
 
@@ -96,6 +97,22 @@ export function hardRefusals(o: { models: string[]; judge: string | undefined; a
   const excluded = named.filter(m => EXCLUDED_MODELS.includes(m));
   if (excluded.length) throw new HardStop('HARD_MODEL_EXCLUDED', `${excluded.join(', ')} is in --models or --judge`, 'remove it; Hard runs only the newest frontier Opus, GPT, Sonnet and Fable models, and the judge is gpt-6.1-sol');
   if (o.scripted) return;
+  if (o.judge && o.judge !== 'none') {
+    let jp: string | null = null;
+    try { jp = provider(o.judge); } catch { jp = null; }
+    if (jp === 'particle' || jp === 'gemini') {
+      throw new HardStop('HARD_MODEL_EXCLUDED', `--judge ${o.judge} is not supported for Cat 40 claims judging (runAgentText routes OpenAI and Anthropic judges only)`,
+        'pass an OpenAI or Anthropic claims judge such as gpt-6.2-astra or claude-opus-5-5');
+    }
+  }
+  for (const m of o.models) {
+    let mp: string | null = null;
+    try { mp = provider(m); } catch { mp = null; }
+    if ((mp === 'particle' || mp === 'gemini') && !Object.hasOwn(COMPAT_PROVIDERS[mp].models, m)) {
+      throw new HardStop('HARD_MODEL_EXCLUDED', `--models includes ${m}, which is not a registered ${mp} agent model in COMPAT_PROVIDERS`,
+        `pass a registered agent model (${Object.keys(COMPAT_PROVIDERS[mp].models).join(', ')})`);
+    }
+  }
   const unpriced = named.filter(m => { try { return !CHAT_PRICE_OVERRIDES[`${provider(m)}:${m}`]; } catch { return true; } });
   if (unpriced.length) throw new HardStop('HARD_MODEL_UNPRICED', `no registered price for ${unpriced.join(', ')}`,
     `look up the provider's list price and add it to CHAT_PRICE_OVERRIDES at ${priceTableLocation()} (with the source and date), then rerun`);
@@ -108,13 +125,25 @@ export const HARD_WORLD_GENERATORS: Record<string, (seed: number, knobs: HardWor
   'model-ladder-hard-v2': (seed, knobs, scale) => generateHardWorld(seed, knobs, { scale }),
   'hard-sealed': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale),
   'hard-sealed-v2': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale),
+  'hard-sealed-long': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars: LONG_PAGE_MIN_CHARS }),
+  'hard-sealed-v2-long': (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars: LONG_PAGE_MIN_CHARS }),
 };
+
+/** Resolve the regenerator for a Hard world version, including custom long-page thresholds (`hard-sealed[-v2]-long-<n>`). */
+export function hardWorldGenerator(version: string): ((seed: number, knobs: HardWorld['knobs'], scale: 'v1' | 'large') => HardWorld) | undefined {
+  if (HARD_WORLD_GENERATORS[version]) return HARD_WORLD_GENERATORS[version];
+  const m = /^hard-sealed(?:-v2)?-long-([1-9]\d*)$/.exec(version);
+  if (!m) return undefined;
+  const longPageMinChars = Number(m[1]);
+  if (!Number.isSafeInteger(longPageMinChars) || longPageMinChars > MAX_LONG_PAGE_MIN_CHARS) return undefined;
+  return (seed, knobs, scale) => generateSealedWorld(seed, knobs, scale, { longPageMinChars });
+}
 
 /** Validate a Hard world and check it against its generator. */
 export function checkHardWorld(world: HardWorld, worldPath: string): void {
   const problems = hardWorldProblems(world);
   if (problems.length) throw new HardStop('HARD_WORLD_INVALID', `${worldPath}: ${problems.length} problems: ${problems.join('; ')}`, 'regenerate the world with its generator; never edit a world by hand');
-  const regen = HARD_WORLD_GENERATORS[world.version];
+  const regen = hardWorldGenerator(world.version);
   if (!regen) throw new HardStop('HARD_WORLD_MISMATCH', `${worldPath} has version ${world.version}, which no registered generator writes`, 'register its generator in HARD_WORLD_GENERATORS (eval/runner/cat40/hard.ts), as WORLD_SCHEMA.md describes');
   const fresh = regen(world.seed, world.knobs, world.scale ?? 'v1');
   if (hardWorldDigest(fresh) !== hardWorldDigest(world)) {
@@ -280,6 +309,7 @@ export interface HardCtx {
   judge: string | null;
   gbrainLabel: string;
   maxToolChars: number | null;
+  compactContext?: boolean;
   maxTurns: number;
   toolLimits: ToolLimits;
   budgetRunId: string | null;
@@ -326,7 +356,7 @@ export async function runHardCell(ctx: HardCtx, model: string, armName: CellArm,
     for (let k = 0; k < messages.length; k++) {
       if (k > 0 && slot) { const t = Date.now(); await slot.newSession(); timings.session_start_ms += Date.now() - t; }
       const run = await runAgent({
-        model, arm, system: hardSystemPrompt(ctx.world, arm), user: messages[k], maxTurns: ctx.maxTurns, maxToolChars: ctx.maxToolChars, classifyStops: true,
+        model, arm, system: hardSystemPrompt(ctx.world, arm), user: messages[k], maxTurns: ctx.maxTurns, maxToolChars: ctx.maxToolChars, ...(ctx.compactContext ? { compactContext: true } : {}), classifyStops: true,
         scripted: ctx.scripted ? scriptedHardAgent(task, armName, armName === 'oracle' ? 0 : k, messages.length, (task.accounts ?? []).map(id => ctx.world.entities.find(e => e.id === id)?.name).filter((n): n is string => !!n)) : undefined,
       });
       timings.agent_ms += run.ms;

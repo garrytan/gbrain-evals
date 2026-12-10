@@ -6,12 +6,13 @@
  * format is documented in docs/benchmarks/live-recall/SCORECARD.md, "Phase 2 task scorecard".
  */
 import { percentile } from '../metrics.ts';
+import { cohenKappa } from '../stats/agreement.ts';
 import { clusteredPairedDelta, exactMcNemar, holmAdjusted, normalQuantile, powerNote, type PairedItem } from '../stats/paired.ts';
 import { clusterBootstrapProportion, wilson } from '../q2/stats.ts';
 import { ABORT_CODES, LiveRecallAbort } from './brain.ts';
 import { scanForLeaks } from './scorecard.ts';
-import { ARMS, COUNTED, FORMS, MAX_ATTEMPTS, STATUSES, type AnswerRecord, type JudgeRecord, type Task, type TaskArm, type TaskForm } from './task-arms.ts';
-import { LABELLERS, MODELS, judgeFor } from './task-judge.ts';
+import { ALL_ARMS, ARMS, COUNTED, FORMS, KEYWORD_TIMEOUT_STAGE, MAX_ATTEMPTS, SECOND_JUDGE_ARMS, STATUSES, type AnswerRecord, type JudgeRecord, type Task, type TaskArm, type TaskForm } from './task-arms.ts';
+import { LABELLERS, SUPPORTED_JUDGES, SUPPORTED_MODELS, defaultModelsFor, judgeFor, type JudgeProfile } from './task-judge.ts';
 
 export const TASK_SCHEMA = 'live-recall-task-scorecard/v1';
 export const SEED = 20261108;
@@ -187,11 +188,12 @@ export const PRIMARIES: Spec[] = [
 const DESCRIPTIVE: Array<Pick<Spec, 'a' | 'b' | 'metric'>> = [
   { a: 'A', b: 'B', metric: 'correct' }, { a: 'B', b: 'C', metric: 'correct_grounded' }, { a: 'B', b: 'C', metric: 'correct' },
   { a: 'B', b: 'D', metric: 'correct' }, { a: 'B', b: 'D', metric: 'correct_grounded' },
+  { a: 'grep', b: 'B', metric: 'correct' }, { a: 'grep', b: 'B', metric: 'correct_grounded' }, { a: 'A', b: 'grep', metric: 'correct' },
 ];
-const shortModel = (m: string) => (m === 'claude-opus-5-5' ? 'opus' : m === 'gpt-6.1-sol' ? 'sol' : 'particle');
+const shortModel = (m: string) => (m === 'claude-opus-5-5' ? 'opus' : m === 'gpt-6.1-sol' ? 'sol' : m === 'gpt-6.2-sol' ? 'sol62' : m === 'gemini-4-neon' ? 'neon' : 'particle');
 export const SPECS: Spec[] = [
   ...PRIMARIES,
-  ...MODELS.flatMap(model => [...FORMS, POOLED].flatMap(form => DESCRIPTIVE.map(d => ({ ...d, model, form: form as Spec['form'], id: d.b.toLowerCase() + '_vs_' + d.a.toLowerCase() + '_' + d.metric + '_' + form + '_' + shortModel(model) })))),
+  ...SUPPORTED_MODELS.flatMap(model => [...FORMS, POOLED].flatMap(form => DESCRIPTIVE.map(d => ({ ...d, model, form: form as Spec['form'], id: d.b.toLowerCase() + '_vs_' + d.a.toLowerCase() + '_' + d.metric + '_' + form + '_' + shortModel(model) })))),
 ];
 
 /**
@@ -240,12 +242,8 @@ function compare(spec: Spec, rows: Outcome[], invalidCells: Set<string>) {
 }
 
 function kappa(pairs: Array<[number, number]>) {
-  const n = pairs.length;
-  if (!n) return { n: 0, agree: 0, kappa: null };
-  const agree = pairs.filter(([x, y]) => x === y).length;
-  const px = pairs.filter(([x]) => x === 1).length / n, py = pairs.filter(([, y]) => y === 1).length / n;
-  const pe = px * py + (1 - px) * (1 - py);
-  return { n, agree, kappa: pe >= 1 ? null : round((agree / n - pe) / (1 - pe)) };
+  const k = cohenKappa(pairs.map(([x]) => x), pairs.map(([, y]) => y));
+  return { n: k.n, agree: pairs.filter(([x, y]) => x === y).length, kappa: k.kappa === null ? null : round(k.kappa) };
 }
 
 /** Every judge model's row count and the model versions its providers reported serving. */
@@ -267,7 +265,7 @@ export const JUDGE_CHECK_MIN_LABELS = 40;
 export const JUDGE_CHECK_KAPPA = 0.6;
 /** R78: a judge model whose calls hit the output-token cap on more than this share of its rows fails the check, and stops a run. */
 export const TRUNCATION_CAP = 0.01;
-const CHECK_METRICS = { correct: ARMS, correct_grounded: ARMS.filter(a => a !== 'A') } as const;
+const CHECK_METRICS = { correct: ALL_ARMS, correct_grounded: ALL_ARMS.filter(a => a !== 'A') } as const;
 
 /**
  * The R78 judge check over a judge-check run's records. Each answered paraphrase episode carries its counted judge's
@@ -279,7 +277,7 @@ const CHECK_METRICS = { correct: ARMS, correct_grounded: ARMS.filter(a => a !== 
  * calls at each effort (the medium-effort counted verdicts and the high-effort labels apart), a re-judged call's earlier
  * attempts included, so judging again never washes a truncation out.
  */
-export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>) {
+export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>, plannedModels?: readonly string[], judgeProfile: JudgeProfile = 'legacy') {
   const counted = new Map<string, JudgeRecord>(), labels = new Map<string, JudgeRecord>();
   for (const r of records) {
     if (r.kind === 'judge') counted.set(r.key, r);
@@ -309,9 +307,11 @@ export function judgeCheck(records: Array<AnswerRecord | JudgeRecord>) {
   };
   const judges: Record<string, unknown> = {};
   let passed = answers.length > 0;
-  for (const judge of [...new Set(MODELS.map(judgeFor))]) {
-    const models = MODELS.filter(m => judgeFor(m) === judge);
-    const rows = answers.filter(a => models.includes(a.model as (typeof MODELS)[number]));
+  const baseModels: readonly string[] = plannedModels && plannedModels.length > 0 ? plannedModels : defaultModelsFor(judgeProfile);
+  const checkModels: string[] = [...baseModels, ...[...new Set(answers.map(a => a.model))].filter(m => !baseModels.includes(m))];
+  for (const judge of [...new Set(checkModels.map(m => judgeFor(m, judgeProfile)))]) {
+    const models = checkModels.filter(m => judgeFor(m, judgeProfile) === judge);
+    const rows = answers.filter(a => models.includes(a.model));
     const correct = stats(rows, 'correct'), grounded = stats(rows, 'correct_grounded');
     passed &&= correct.passed && grounded.passed;
     judges[judge] = {
@@ -338,7 +338,7 @@ export interface ScoreInput {
   records: Array<AnswerRecord | JudgeRecord>;
   identity: Record<string, unknown>;
   task_summary: { submitted: number; kept_at_freeze: number; dropped_unreachable: number; gold_missing_at_run: number; sha_prefix: string; n_frozen: number };
-  custody: { readonly_verified_start: boolean; readonly_verified_end: boolean | null; guard_refusals: Record<string, number> };
+  custody: { readonly_verified_start: boolean; readonly_verified_end: boolean | null; guard_refusals: Record<string, number>; export_sha256?: string | null; export_file_count?: number | null; export_bytes?: number | null; export_deleted?: boolean | null };
   stop: 'LR_CAP_STOP' | null;
   ledger_usd: number | null;
   audit: { n: number; agree: number } | null;
@@ -423,12 +423,36 @@ export function buildTaskScorecard(s: ScoreInput) {
     judge_agreement: { second_judge_correct: kappa(second), audit: s.audit },
     judges: judgeVersions(s.records.filter((r): r is JudgeRecord => r.kind === 'judge' || r.kind === 'judge2')),
     judge_check: s.judge_check ?? null,
-    custody: { ...s.custody, ai_refusals: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.ai_refused : [])).filter(k => /^[a-z_]+$/.test(k))), degraded_stages: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.stages : [])).filter(k => /^[a-z_]+$/.test(k))) },
+    custody: { ...s.custody, ai_refusals: countBy(s.records.flatMap(r => (r.kind === 'answer' ? r.ai_refused : [])).filter(k => /^[a-z_]+$/.test(k))), degraded_stages: aggregateDegradedStages(idx.answers.values()) },
   };
   return card;
 }
 
 const countBy = (xs: string[]) => xs.reduce<Record<string, number>>((m, x) => { m[x] = (m[x] ?? 0) + 1; return m; }, {});
+
+function aggregateDegradedStages(answers: Iterable<AnswerRecord>): Record<string, number> {
+  const out: Record<string, number> = {};
+  let keywordTimeoutEpisodes = 0;
+  let keywordTimeoutCallsMissing = false;
+  for (const r of answers) {
+    const hasStageCounts = !!(r.stage_counts && typeof r.stage_counts === 'object' && Object.keys(r.stage_counts).length > 0);
+    const counts = hasStageCounts ? r.stage_counts! : countBy(r.stages);
+    const kwCount = hasStageCounts ? r.stage_counts![KEYWORD_TIMEOUT_STAGE] : undefined;
+    const hasKwCallCount = typeof kwCount === 'number' && Number.isFinite(kwCount) && kwCount > 0;
+    if (hasKwCallCount || r.stages.includes(KEYWORD_TIMEOUT_STAGE)) {
+      keywordTimeoutEpisodes++;
+      if (!hasKwCallCount) keywordTimeoutCallsMissing = true;
+    }
+    for (const [k, n] of Object.entries(counts)) {
+      if (/^[a-z_]+$/.test(k) && typeof n === 'number' && Number.isFinite(n) && n > 0) {
+        out[k] = (out[k] ?? 0) + n;
+      }
+    }
+  }
+  if (keywordTimeoutCallsMissing) delete out[KEYWORD_TIMEOUT_STAGE];
+  if (keywordTimeoutEpisodes > 0) out.keyword_arm_timeout_episodes = keywordTimeoutEpisodes;
+  return out;
+}
 
 // ─── Custody: structural allowlist and leak scan ───────────────────────────────────────────────────────────────────
 
@@ -437,28 +461,28 @@ const KEY_WORDS = new Set<string>([
   'submitted', 'kept_at_freeze', 'dropped_unreachable', 'gold_missing_at_run', 'sha_prefix', 'n_frozen', 'kept_at_run', 'by_type', 'gold_found_by', 'gold_clusters', 'shared', 'mdd_primaries',
   'pd10', 'pd20', 'pd30', 'alpha_05', 'holm_0125', ...TYPES, 'page_first', 'memory', 'gbrain_search', 'other_search', 'unknown',
   'model_calls_usd', 'by_role_usd', 'ledger_usd', 'other_usd', 'answer', 'summariser', 'judge', 'second_judge',
-  ...FORMS, POOLED, ...ARMS, ...MODELS,
+  ...FORMS, POOLED, ...ALL_ARMS, ...SUPPORTED_MODELS,
   'n_tasks', 'counted', 'model_errors', 'excluded', 'invalid', 'invalid_reason', 'rates', 'citations', 'exposure', 'turns_mean', 'tool_calls_mean', 'latency_ms', 'tokens', 'cost_usd', 'answer_cost_per_correct_usd',
   ...EXCLUSIONS, ...RATES, 'k', 'n', 'point', 'ci95', 'mean_per_answer', 'supported_share', ...EXPOSURES, 'p50', 'p95', 'input', 'output', 'cache_read', 'cache_write',
   'id', 'primary', 'form', 'model', 'a', 'b', 'metric', 'untested', 'n_pairs', 'mean_a', 'mean_b', 'delta', 'mcnemar', 'wins', 'losses', 'discordant', 'p_two_sided', 'p_holm', 'mde',
   'second_judge_correct', 'audit', 'agree', 'kappa',
-  'readonly_verified_start', 'readonly_verified_end', 'guard_refusals', 'ai_refusals', 'degraded_stages',
+  'readonly_verified_start', 'readonly_verified_end', 'guard_refusals', 'ai_refusals', 'degraded_stages', 'export_sha256', 'export_file_count', 'export_bytes', 'export_deleted',
   'started_at', 'finished_at', 'runner_commit', 'runner_dirty', 'harness_digest', 'gbrain_pin_version', 'gbrain_pin_commit', 'gbrain_loaded_version', 'gbrain_loaded_commit', 'gbrain_overlay',
   'schema_version', 'engine', 'barrier', 'connection', 'control', 'search_mode', 'reranker_enabled', 'reranker_model', 'embedding_model', 'source_scope_default',
   'privacy_posture', 'remote_private_pages', 'crag_escalation', 'crag_think', 'models', 'arms', 'forms', 'judges', 'second_judge_model', 'effort', 'max_output_tokens', 'max_turns',
   'tool_result_chars', 'paste_pages', 'paste_chars', 'budget_usd', 'final_cap_usd', 'cap_extensions', 'window_note', 'concurrency', 'openai_store', 'result_cache', 'tool_defs_digest',
-  'worse_tasks', 'reading', 'label', 'rows', 'versions', 'judge_check', 'labellers', 'label_effort', ...LABELLERS,
+  'worse_tasks', 'reading', 'label', 'rows', 'versions', 'judge_check', 'judge_profile', 'count_keyword_timeouts', 'mode', 'labellers', 'label_effort', ...LABELLERS, ...SUPPORTED_JUDGES,
   'passed', 'waiver', 'thresholds', 'min_labels', 'n_answers', 'n_tasks_checked', 'answer_models', 'by_model', 'n_rows', 'unusable', 'labeller_agree', 'labeller_kappa',
   'n_labelled', 'n_bad', 'n_good', 'caught', 'false_fails', 'catch_rate', 'false_fail_rate', 'tasks_sha256', 'judge_check_sha256',
   'truncated', 'truncation', 'rate', 'steps', 'labels', 'stop', 'complete', 'medium', 'high', 'truncation_waivers', 'note', 'by', 'at', 'waived',
 ]);
 const STRING_WORDS = new Set<string>([
-  TASK_SCHEMA, 'complete', 'incomplete', ...FORMS, POOLED, ...ARMS, ...MODELS, 'correct', 'correct_grounded', 'P1', 'P2', 'errors_over_cap', 'degraded_over_cap',
+  TASK_SCHEMA, 'complete', 'incomplete', ...FORMS, POOLED, ...ALL_ARMS, ...SUPPORTED_MODELS, ...SUPPORTED_JUDGES, 'correct', 'correct_grounded', 'P1', 'P2', 'errors_over_cap', 'degraded_over_cap',
   ...PRIMARIES.map(p => p.id), ...SPECS.map(p => p.id), 'postgres', 'pglite', 'copy', 'standby', 'no_write_privilege', 'session_pooler', 'transaction_pooler_rewritten', 'direct_or_local', 'in_process',
-  'conservative', 'balanced', 'tokenmax', 'remote', 'medium', 'unknown', 'default', ...Object.keys(ABORT_CODES), ...STATUSES,
+  'conservative', 'balanced', 'tokenmax', 'remote', 'medium', 'unknown', 'default', 'legacy', 'r138', 'r138-panel', ...Object.keys(ABORT_CODES), ...STATUSES,
   'no_measurable_difference', 'b_higher', 'b_lower', 'not_significant_after_correction', JUDGE_CHECK_SCHEMA, 'high', ...LABELLERS, 'agent:GBEV-3',
 ]);
-const JUDGE_VERSION = new RegExp('^(' + [...LABELLERS, ...MODELS].map(m => m.replaceAll('.', '\\.')).join('|') + ')[A-Za-z0-9._-]{0,40}$');
+const JUDGE_VERSION = new RegExp('^(' + [...new Set([...LABELLERS, ...SUPPORTED_MODELS, ...SUPPORTED_JUDGES])].map(m => m.replaceAll('.', '\\.')).join('|') + ')[A-Za-z0-9._-]{0,40}$');
 const STRING_PATTERNS = [/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/, /^[0-9a-f]{7,64}$/, /^\d+\.\d+\.\d+(\.\d+)?$/];
 const MODEL_PATTERN = /^[a-z0-9-]+:[A-Za-z0-9][A-Za-z0-9._\/:-]*$/;
 const NOTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
@@ -513,9 +537,27 @@ const usd = (x: unknown) => (typeof x === 'number' ? '$' + x.toFixed(4) : 'n/a')
 const readingText = (c: { reading: unknown; a: string; b: string }) => (c.reading === 'no_measurable_difference' ? 'no measurable difference' : c.reading === 'not_significant_after_correction' ? 'not significant after correcting for multiple comparisons' : c.reading === 'b_higher' ? c.b + ' above ' + c.a : c.reading === 'b_lower' ? c.b + ' below ' + c.a : 'n/a');
 const rateText = (r: any) => (r ? pct(r.point) + (Array.isArray(r.ci95) ? ' (' + pct(r.ci95[0]) + '–' + pct(r.ci95[1]) + ')' : '') + ', n=' + r.n : 'n/a');
 
+/** Human-readable list of the second-judge arms evaluated in a run (paraphrase particle-1 rows of SECOND_JUDGE_ARMS). */
+export function secondJudgeArmsLabel(run: Record<string, unknown>, cells?: Record<string, unknown>): string {
+  if (run.second_judge_model === null) return 'none';
+  const forms: readonly unknown[] = Array.isArray(run.forms) ? run.forms : Object.keys(cells ?? {});
+  if (!forms.includes('paraphrase')) return 'none';
+  const para = (cells?.paraphrase as Record<string, Record<string, unknown>> | undefined) ?? {};
+  const models: readonly unknown[] = Array.isArray(run.models)
+    ? run.models
+    : [...new Set(Object.values(para).flatMap(byModel => Object.keys(byModel ?? {})))];
+  if (!models.includes('particle-1')) return 'none';
+  const source: readonly unknown[] = Array.isArray(run.arms) ? run.arms : Object.keys(para);
+  const arms = SECOND_JUDGE_ARMS.filter(a => source.includes(a));
+  if (arms.length === 0) return 'none';
+  if (arms.length === 1) return arms[0]!;
+  return arms.slice(0, -1).join(', ') + ' and ' + arms.at(-1);
+}
+
 /** Markdown view of a validated task scorecard. Reads only the JSON. */
 export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): string {
   const L: string[] = [];
+  const hasCost = s.cost != null;
   const run = s.run as Record<string, unknown>;
   L.push('# Live recall phase 2 task scorecard', '');
   L.push('Status: ' + s.status + (s.stop ? ' (' + s.stop + ')' : '') + '. gbrain ' + String(run.gbrain_loaded_version) + ' at ' + String(run.gbrain_loaded_commit) + ', barrier ' + String(run.barrier) + ', runner ' + String(run.runner_commit) + (run.control ? '. Fixture control: these numbers say nothing about Garry\'s brain.' : '.'), '');
@@ -523,7 +565,7 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
   const para = (s.cells as any).paraphrase;
   if (para) {
     L.push('## Primary models, paraphrase form', '', '| Arm | Model | Correct % (95% CI) | Correct and grounded % | Answer cost per correct |', '|---|---|---|---|---|');
-    for (const arm of ARMS) for (const model of PRIMARY_MODELS) {
+    for (const arm of ALL_ARMS) for (const model of PRIMARY_MODELS) {
       const c = para[arm]?.[model];
       if (c) L.push('| ' + arm + ' | ' + model + ' | ' + rateText(c.rates.correct) + ' | ' + rateText(c.rates.correct_grounded) + ' | ' + usd(c.answer_cost_per_correct_usd) + ' |');
     }
@@ -536,24 +578,43 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
   for (const o of ORIGINS) L.push((o === 'original' ? 'Original tasks (kept from the first task file)' : 'Replacement tasks (written after the first freeze)') + ': ' + origins[o]!.n_tasks + ' tasks (' + TYPES.map(t => t + ' ' + origins[o]!.by_type[t]).join(', ') + ').');
   L.push('', 'The four primaries on each group alone, unadjusted and without Holm: descriptive only, never a verdict.', '', '| Comparison | Tasks | Pairs | A | B | B − A (95% CI) | Reading |', '|---|---|---|---|---|---|---|');
   for (const o of ORIGINS) for (const c of origins[o]!.comparisons) L.push('| ' + c.id + ' (' + o + ')' + (c.untested ? ' (untested)' : '') + ' | ' + origins[o]!.n_tasks + ' | ' + c.n_pairs + ' | ' + pct(c.mean_a) + ' | ' + pct(c.mean_b) + ' | ' + pct(c.delta) + (Array.isArray(c.ci95) ? ' (' + pct(c.ci95[0]) + ' to ' + pct(c.ci95[1]) + ')' : '') + ' | ' + readingText(c) + ' |');
-  L.push('', '## Every cell', '', '| Form | Arm | Model | Counted | Excluded | Correct % | Grounded % | Abstained % | Confidently wrong % | Gold seen / opened / cited | Answer cost |', '|---|---|---|---|---|---|---|---|---|---|---|');
+  L.push('', '## Every cell', '', '| Form | Arm | Model | Counted | Excluded | Correct % | Grounded % | Abstained % | Confidently wrong % | Gold seen / opened / cited |' + (hasCost ? ' Answer cost |' : ''), '|---|---|---|---|---|---|---|---|---|---|' + (hasCost ? '---|' : ''));
   for (const [form, byArm] of Object.entries(s.cells)) for (const [arm, byModel] of Object.entries(byArm as any)) for (const [model, c] of Object.entries(byModel as any) as Array<[string, any]>) {
     const ex = Object.entries(c.excluded).filter(([, n]) => (n as number) > 0).map(([k, n]) => k + ' ' + n).join(', ') || '0';
     const e = c.exposure;
-    L.push('| ' + form + ' | ' + arm + ' | ' + model + ' | ' + c.counted + (c.model_errors ? ' (' + c.model_errors + ' model errors)' : '') + (c.invalid ? ' (invalid: ' + c.invalid_reason + ')' : '') + ' | ' + ex + ' | ' + pct(c.rates.correct?.point) + ' | ' + pct(c.rates.correct_grounded?.point) + ' | ' + pct(c.rates.abstained?.point) + ' | ' + pct(c.rates.confidently_wrong?.point) + ' | ' + pct(e.gold_seen) + ' / ' + pct(e.gold_opened) + ' / ' + pct(e.gold_cited) + ' | ' + (c.cost_usd ? usd(c.cost_usd.answer + c.cost_usd.summariser) : 'n/a') + ' |');
+    L.push('| ' + form + ' | ' + arm + ' | ' + model + ' | ' + c.counted + (c.model_errors ? ' (' + c.model_errors + ' model errors)' : '') + (c.invalid ? ' (invalid: ' + c.invalid_reason + ')' : '') + ' | ' + ex + ' | ' + pct(c.rates.correct?.point) + ' | ' + pct(c.rates.correct_grounded?.point) + ' | ' + pct(c.rates.abstained?.point) + ' | ' + pct(c.rates.confidently_wrong?.point) + ' | ' + pct(e.gold_seen) + ' / ' + pct(e.gold_opened) + ' / ' + pct(e.gold_cited) + ' |' + (hasCost ? ' ' + (c.cost_usd ? usd(c.cost_usd.answer + c.cost_usd.summariser) : 'n/a') + ' |' : ''));
   }
   L.push('', '## Descriptive comparisons', '', '| Comparison | Pairs | B − A (95% CI) | Reading | Tasks worse | p |', '|---|---|---|---|---|---|');
   const isPrimary = (c: (typeof s.comparisons)[number]) => s.comparisons.some(p => p.primary && p.a === c.a && p.b === c.b && p.metric === c.metric && p.form === c.form && p.model === c.model);
   for (const c of s.comparisons.filter(c => !c.primary)) L.push('| ' + c.id + (c.untested ? ' (untested)' : '') + (isPrimary(c) ? ' (a primary: read it above, with Holm)' : '') + ' | ' + c.n_pairs + ' | ' + pct(c.delta) + (Array.isArray(c.ci95) ? ' (' + pct(c.ci95[0]) + ' to ' + pct(c.ci95[1]) + ')' : '') + ' | ' + readingText(c) + ' | ' + (c.worse_tasks ?? 'n/a') + ' | ' + (c.p_two_sided ?? 'n/a') + ' |');
   const ja = s.judge_agreement;
-  L.push('', '## Judges and cost', '');
-  L.push('Second judge (claude-opus-5-5 on particle-1 rows of B, C and D, paraphrase): ' + ja.second_judge_correct.agree + ' of ' + ja.second_judge_correct.n + ' agree on correct, kappa ' + (ja.second_judge_correct.kappa ?? 'n/a') + '. Wintermute audit: ' + (ja.audit ? ja.audit.agree + ' of ' + ja.audit.n : 'not run') + '.');
+  L.push('', hasCost ? '## Judges and cost' : '## Judges', '');
+  const secondArms = secondJudgeArmsLabel(run, s.cells as Record<string, unknown>);
+  const secondModel = typeof run.second_judge_model === 'string' && run.second_judge_model ? run.second_judge_model : 'claude-opus-5-5';
+  const secondJudgeText = secondArms === 'none' && ja.second_judge_correct.n === 0
+    ? 'Second judge: not run.'
+    : 'Second judge (' + secondModel + ' on particle-1 rows of ' + secondArms + ', paraphrase): ' + ja.second_judge_correct.agree + ' of ' + ja.second_judge_correct.n + ' agree on correct, kappa ' + (ja.second_judge_correct.kappa ?? 'n/a') + '.';
+  L.push(secondJudgeText + ' Owner audit: ' + (ja.audit ? ja.audit.agree + ' of ' + ja.audit.n : 'not run') + '.');
   L.push('', 'Judge versions: ' + (Object.entries(s.judges).map(([m, j]) => m + ' ' + j.rows + ' rows, ' + j.truncated + ' truncated (' + (j.versions.join(', ') || 'no version reported') + ')').join('; ') || 'none') + '.');
   const waivers = (s.run as { truncation_waivers?: Array<{ note: string; at: string }> }).truncation_waivers ?? [];
   if (waivers.length) L.push('', 'Truncation stop lifted by GBEV-3: ' + waivers.map(w => w.note + ' at ' + w.at).join('; ') + '. The truncated calls stay judge errors.');
   const jc = s.judge_check as any;
-  if (jc) L.push('', 'Judge check before the run: ' + (jc.passed ? 'passed' : 'not passed' + (jc.waiver ? ', run under GBEV-3 waiver ' + jc.waiver : '')) + '. ' + Object.entries(jc.judges ?? {}).map(([m, j]: [string, any]) => m + ': ' + (['correct', 'correct_grounded'] as const).map(k => k + ' kappa ' + (j[k].kappa ?? 'n/a') + ' on ' + j[k].n_labelled + ' labels (caught ' + j[k].caught + ' of ' + j[k].n_bad + ' bad, failed ' + j[k].false_fails + ' of ' + j[k].n_good + ' good; labellers agree kappa ' + (j[k].labeller_kappa ?? 'n/a') + ')').join(', ')).join('; ') + '.');
-  L.push('', 'Model calls ' + usd(s.cost.model_calls_usd) + ' (answers ' + usd(s.cost.by_role_usd.answer) + ', summariser ' + usd(s.cost.by_role_usd.summariser) + ', judge ' + usd(s.cost.by_role_usd.judge) + ', second judge ' + usd(s.cost.by_role_usd.second_judge) + (s.cost.by_role_usd.label ? ', judge-check labels ' + usd(s.cost.by_role_usd.label) : '') + '), priced from each response\'s usage at list prices. Ledger total ' + usd(s.cost.ledger_usd) + '; the difference ' + usd(s.cost.other_usd) + ' is gbrain\'s embedding and rerank calls and any retried requests.');
-  L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + '.', '');
+  if (jc) {
+    if (jc.mode === 'r138-panel') {
+      L.push('', 'Judge check before the run: deferred to R138 blind 3-family model panel (' + String(jc.waiver ?? 'pending') + ').');
+    } else {
+      L.push('', 'Judge check before the run: ' + (jc.passed ? 'passed' : 'not passed' + (jc.waiver ? ', run under GBEV-3 waiver ' + jc.waiver : '')) + '. ' + Object.entries(jc.judges ?? {}).map(([m, j]: [string, any]) => m + ': ' + (['correct', 'correct_grounded'] as const).map(k => k + ' kappa ' + (j[k].kappa ?? 'n/a') + ' on ' + j[k].n_labelled + ' labels (caught ' + j[k].caught + ' of ' + j[k].n_bad + ' bad, failed ' + j[k].false_fails + ' of ' + j[k].n_good + ' good; labellers agree kappa ' + (j[k].labeller_kappa ?? 'n/a') + ')').join(', ')).join('; ') + '.');
+    }
+  }
+  if (hasCost) L.push('', 'Model calls ' + usd(s.cost.model_calls_usd) + ' (answers ' + usd(s.cost.by_role_usd.answer) + ', summariser ' + usd(s.cost.by_role_usd.summariser) + ', judge ' + usd(s.cost.by_role_usd.judge) + ', second judge ' + usd(s.cost.by_role_usd.second_judge) + (s.cost.by_role_usd.label ? ', judge-check labels ' + usd(s.cost.by_role_usd.label) : '') + '), priced from each response\'s usage at list prices. Ledger total ' + usd(s.cost.ledger_usd) + '; the difference ' + usd(s.cost.other_usd) + ' is gbrain\'s embedding and rerank calls and any retried requests.');
+  const expCustody = s.custody.export_sha256
+    ? '; grep export ' + s.custody.export_file_count + ' files (' + s.custody.export_bytes + ' bytes, sha256 ' + String(s.custody.export_sha256).slice(0, 12) + ', deleted ' + s.custody.export_deleted + ')'
+    : s.custody.export_deleted !== undefined && s.custody.export_deleted !== null
+      ? '; grep export deleted ' + s.custody.export_deleted
+      : '';
+  const degradedCustody = run.count_keyword_timeouts === true || (s.custody.degraded_stages && (KEYWORD_TIMEOUT_STAGE in s.custody.degraded_stages || 'keyword_arm_timeout_episodes' in s.custody.degraded_stages))
+    ? '; degraded stages ' + JSON.stringify(s.custody.degraded_stages ?? {})
+    : '';
+  L.push('', 'Custody: read-only verified at start ' + s.custody.readonly_verified_start + ', at end ' + s.custody.readonly_verified_end + '; guard refusals ' + JSON.stringify(s.custody.guard_refusals) + '; AI refusals ' + JSON.stringify(s.custody.ai_refusals) + degradedCustody + expCustody + '.', '');
   return L.join('\n');
 }

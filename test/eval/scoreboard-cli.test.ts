@@ -59,7 +59,8 @@ describe('fixture', () => {
     expect(res.proxy.forwarded).toBeGreaterThan(0);
     expect(res.stages.map((s: { stage: string }) => s.stage)).toEqual(expect.arrayContaining([expect.stringContaining('shim'), expect.stringContaining('metering proxy'), expect.stringContaining('packer'), 'cost and speed']));
     const usage = readFileSync(join(out, 'usage.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-    expect(usage.every(u => typeof u.request_id === 'string' && u.output_cap <= 2048 && u.route_class === 'reader')).toBe(true);
+    expect(usage.every(u => typeof u.request_id === 'string' && u.output_cap <= 2048 && (u.route_class === 'reader' || u.route_class === 'judge'))).toBe(true);
+    expect(new Set(usage.map(u => u.route_class))).toEqual(new Set(['reader', 'judge']));
     const answers = readFileSync(join(out, 'answers.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
     expect(answers).toHaveLength(8);
     expect(answers[0].answer_id).toBe(answerId('fixture-cell', answers[0].question_id, answers[0].reader, 0));
@@ -225,6 +226,10 @@ describe('plan', () => {
     const r = cli(['plan', '--campaign', c.manifest]);
     expect(r.code).toBe(0);
     expect(r.out).toContain('| 1 | 2 | 32 | 11 |');
+
+    const def = campaign([cell('c-def', { vm: undefined })]);
+    const dp = plan(def.manifest, def.state);
+    expect(dp.cells[0]).toMatchObject({ id: 'c-def', vm: 'standard-4', vcpu: 4 });
   });
 });
 
@@ -280,10 +285,16 @@ describe('run', () => {
     return exit;
   };
 
+  const okPreflightFetch: typeof fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = url.includes('anthropic.com') ? { content: [{ type: 'text', text: 'ok' }] } : { output_text: 'ok' };
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+
   test('a failed child cell makes the launcher fail (exit 2) after the other cells ran', async () => {
     const c = campaign([cell('a'), cell('b')]);
     let calls = 0;
-    const e = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cells', 'a,b'], { runner: async (argv, ctx) => vm(++calls === 1 ? 7 : 0)(argv, ctx) }));
+    const e = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cells', 'a,b'], { runner: async (argv, ctx) => vm(++calls === 1 ? 7 : 0)(argv, ctx), preflightFetch: okPreflightFetch }));
     expect(e).toBeInstanceOf(ScoreboardError);
     expect([e.op.code, exitCodeOf(e.op)]).toEqual(['CELL_FAILED', 2]);
     expect(e.op.message).toContain('a (settled, exit 7)');
@@ -293,7 +304,7 @@ describe('run', () => {
   test('cap exhaustion is a partial result (exit 4) that states the charged reservation', async () => {
     const c = campaign([cell('a', { lease_usd: 4 }), cell('b', { lease_usd: 4 }), cell('c', { lease_usd: 4 })], { blocks: undefined, cap_usd: 8 });
     const lost = async () => 1;
-    const e = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cells', 'a,b,c'], { runner: async (argv, ctx) => ctx.cell.id === 'a' ? lost() : vm(0, 1)(argv, ctx) }));
+    const e = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cells', 'a,b,c'], { runner: async (argv, ctx) => ctx.cell.id === 'a' ? lost() : vm(0, 1)(argv, ctx), preflightFetch: okPreflightFetch }));
     expect([e.op.code, e.op.partial, exitCodeOf(e.op)]).toEqual(['BUDGET_CAP', true, 4]);
     expect(e.op.message).toContain('2 of 3 cell(s) ran');
     expect(e.op.state).toMatchObject({ charged_reservations_usd: 4 });
@@ -303,10 +314,13 @@ describe('run', () => {
     const runner = join(tmp, 'ok-runner.sh');
     writeFileSync(runner, '#!/usr/bin/env bash\nexit 0\n');
     chmodSync(runner, 0o755);
+    const preload = join(tmp, 'mock-preflight-fetch.ts');
+    writeFileSync(preload, 'globalThis.fetch = (async (u: unknown) => { const s = String(u); const b = s.includes("anthropic.com") ? { content: [{ type: "text", text: "ok" }] } : { output_text: "ok" }; return new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch;\n');
     const c = campaign([cell('a', { smoke: true }), cell('b')]);
-    const notSmoke = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cell', 'b'], { smoke: true }));
+    const notSmoke = await rejected(runCells(['--campaign', c.manifest, '--state', c.state, '--cell', 'b'], { smoke: true, preflightFetch: okPreflightFetch }));
     expect(notSmoke.op.code).toBe('USAGE');
-    const r = cli(['smoke', '--campaign', c.manifest, '--state', c.state, '--json'], { ...set, UBI_RUNNER: runner });
+    const p = Bun.spawnSync([process.execPath, '--preload', preload, 'eval/runner/scoreboard-cli.ts', 'smoke', '--campaign', c.manifest, '--state', c.state, '--json'], { cwd: ROOT, env: { ...process.env, ...set, UBI_RUNNER: runner } });
+    const r = { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
     expect(r.code).toBe(2);
     expect(op(r.err)).toMatchObject({ code: 'CELL_FAILED', state: { results: [{ cell: 'a', status: 'finished', exit_code: 0 }] } });
   });

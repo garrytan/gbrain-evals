@@ -2,6 +2,662 @@
 
 This records what each gbrain-evals release changed and what its measurements meant at the time. Versions follow `VERSION` and `package.json`. Historical scores keep their original dates; later corrections do not turn them into measurements of today's code.
 
+## [0.10.292] - 2026-12-06
+
+- Live recall Phase 2 runner adds opt-in `--count-keyword-timeouts` so shipped fail-open keyword statement timeouts (`reason: timeout` or `skipped_after_timeout`) count in episode denominators and report under `keyword_arm_timeout` in `custody.degraded_stages`, while non-timeout errors and preflight probes stay fail-closed (GST-5224).
+
+- Live recall grep export now paginates `pages` with a `p.id` primary-key cursor (`ORDER BY p.id ASC`, with `p.id > $2::bigint` on follow-up batches) instead of `COLLATE "C"` slug sorting, writes files exclusively (`wx`), and computes a versioned `export_sha256` over `(relPath, sha256, bytes)` entries sorted in UTF-8/C byte order in JavaScript (GST-5211).
+
+- Live recall Phase 2 runner and panel check now support `gemini-4-neon` alongside `claude-opus-5-5`, `gpt-6.2-sol`, and `particle-1`, cross-family R138 judge routing (`--judge-profile r138`, `--r138-panel-check`), and configurable R138 blind 3-family panel checks (`--judge`, `--models`, `--total`, `--exclude-family`, `--min-families`, `--scorecard`, `--external-votes`, `items`, and `per_arm` reporting) (GST-5195).
+
+- Add standardized `pass^3` consistency reporting alongside `pass@1` (`eval/runner/stats/pass-k.ts`) with exact unbiased combinatorial and `p^k` estimators, paired cluster-bootstrap 95% confidence intervals, and Markdown/JSON scorecard formatters (GST-5253).
+- Add binary YES/NO `--bineval` pairwise judge helper (`eval/runner/stats/bineval.ts`) with automatic `(A,B)`/`(B,A)` position-swapping (order flips resolve to `cant_tell`), cross-family judge guards, and deterministic code-grader pre-filters that bypass judge calls when settled mechanically (GST-5253).
+- Split benchmark tracking into Regression (>=95%) and Capability (40-70%) lanes via `eval/lanes/registry.json` and `eval/runner/lanes.ts` (wired into `bun run validate`), graduating saturated suites starting with B1 standing-question refresh (#724, 240/240), and add a reusable per-slice capability x cost x latency matrix emitter (`eval/runner/slice-matrix.ts`) that flags >2% accuracy drops or >20% unit cost/latency spikes (GST-5253).
+
+- Amends the `v0.60.806.0` README refresh preregistration ([docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md) and [docs/benchmarks/preregistrations.d/readme-refresh-v060806.json](docs/benchmarks/preregistrations.d/readme-refresh-v060806.json)) before results merge to register `deepseek:deepseek-v4-pro` (`role: "judge"`) as the third non-OpenAI, non-Google blind panel voter whenever an `openai:gpt-6.2-astra` check excludes Google across the four model-judged refresh entries (GST-5203).
+
+- Added 3-mode temporal retrieval diagnostics (`eval/runner/retrieval-3mode.ts`) comparing `no-retrieval`, `cutoff`, and `oracle` modes with paired cluster-bootstrapped intervals for retrieval gain, retrieval headroom, and reader ceiling, while refusing historical web search date filters in favor of SHA-256-pinned frozen corpora or Epochal Time Portal snapshots (GST-5252).
+- Added a tamper-evident JSONL VCR tool-response recorder and strict fail-closed replayer (`eval/runner/vcr-replay.ts`) so reranking, packing, and compaction ablations replay exact saved tool outputs offline without calling live databases or external APIs (GST-5252).
+- Added a single-knob automated retrieval hill-climber (`eval/runner/blm/hill-climber.ts`) wired to `gbrain` and bitter-lesson-memory retrieval, reranker, and packing knobs behind a SHA-256-sealed train/holdout world split, with automatic revert on accuracy regressions, >20% relative cost or latency spikes, false-blocker increases, or holdout regressions, plus deterministic `--keyless` and VCR dry-run modes (GST-5252).
+
+### Preregister BG1-C2 changing-facts confirmation on gbrain v0.60.809.0
+
+- Adds [docs/benchmarks/2026-12-06-bg1-c2-v060809-preregistration.md](docs/benchmarks/2026-12-06-bg1-c2-v060809-preregistration.md)
+  and its registry entry [docs/benchmarks/preregistrations.d/bg1-c2-v060809.json](docs/benchmarks/preregistrations.d/bg1-c2-v060809.json)
+  for a fresh 40-world sealed changing-facts confirmation on `gbrain v0.60.809.0` (`2006bf8fa`) against the
+  memory-bank and extract-first servers across `claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, and
+  `gemini-4-neon`, with cross-family gating judges calibrated by a blind three-family model panel.
+- Adds the disjoint sealed slot range `bg1-101` through `bg1-166`
+  ([eval/decisions/datasets/bg1c2-manifest.json](eval/decisions/datasets/bg1c2-manifest.json),
+  [eval/decisions/splits/bg1c2.json](eval/decisions/splits/bg1c2.json)) and keyless custody, cell, re-read, launch,
+  verdict, and blind panel-check wiring with unit tests in
+  [test/eval/bg1c2-prereg-wiring.test.ts](test/eval/bg1c2-prereg-wiring.test.ts).
+
+### Publish Live Recall Phase 2 results on stable gbrain v0.60.806.0 and refresh README across all six benchmark rows
+
+- Adds [docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)
+  and its six redacted public scorecards and blind three-family judge panel summaries under
+  `docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall/` measuring personal-notes recall on promoted
+  `stable` `gbrain v0.60.806.0` (`754180980e9f`, 98 kept of 99 frozen tasks, schema `v348`, `v0.60.613.0` drift anchor
+  dropped after pre-paid keyless `LR_SCHEMA_MISMATCH`, shipped fail-open keyword timeouts counted per Amendment 2). All
+  four readers beat no-retrieval by 54.1 to 72.4 percentage points (zero tasks worse). Against same-day `grep`+`read`
+  (unadjusted secondary contrasts; reader/answer-model cost excluding Voyage retrieval), `claude-opus-5-5` leads 86.6%
+  vs 77.3% on 97 matched pairs (86.7% on all 98; +9.3 pp, uncalibrated grounded +12.4 pp, 33% lower reader cost per
+  correct) and `particle-1` leads 64.3% vs 48.0% (+16.3 pp, uncalibrated grounded +14.3 pp, 36% lower reader cost per
+  correct; -22.4 pp vs Opus on separate marginal CIs 54.5% to 74.3% vs 80.2% to 92.8% at 5.7x lower reader cost), while
+  `gemini-4-neon` (80.6% vs 75.5%, +5.1 pp) and `gpt-6.2-sol` (67.3% vs 74.5%, -7.1 pp) show no measurable difference.
+  Both cross-family judges pass blind three-family model-panel validation for plain correctness only (checked by a model
+  panel, not people; citation grounding is judge-scored without independent panel calibration, and Google sat as one of
+  the three non-judge panel families on Astra's shared draw alongside strictly non-Google judge `openai:gpt-6.2-astra`).
+- Refreshes [README.md](README.md), [docs/README.md](docs/README.md), and [docs/disclosures.md](docs/disclosures.md) in
+  present tense across all six completed README benchmark rows (Rows 1, 2, 3, 4, and 6 on promoted `stable`
+  `v0.60.806.0`, and Row 5 BEAM-10M carried forward on `v0.60.793.0`), replacing superseded figures and updating each
+  page's Changelog in the same commit.
+
+### Refresh Row 3 permissions and Row 6 LoCoMo10 benchmarks on stable gbrain v0.60.806.0
+
+- Adds [docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md)
+  and [docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions/report.json](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions/report.json)
+  measuring Cat 40 Family C role-scoped permissions on promoted `stable` `gbrain v0.60.806.0` (`754180980e9f`) across
+  `claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, and `gemini-4-neon` (120 runs per arm): `gbrain` holds 0/120 output
+  leaks and 0/120 context exposures at 100.0% task success, against 120/120 context exposures on plain Postgres
+  (5/120 output leaks) and plain files plus grep (4/120 output leaks), with all 9 baseline leaks on `particle-1`.
+- Adds [docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md),
+  [docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo/report.json](docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo/report.json),
+  `eval/runner/e6-locomo-refresh.ts`, and `test/eval/e6-locomo-refresh.test.ts` measuring LoCoMo10 (200 stratified
+  questions across 10 conversations) on `gbrain v0.60.806.0` vs whole-conversation paste across the same four readers
+  with blind three-family judge panel checks (`gemini-4-neon` kappa 0.850, `gpt-6.2-astra` kappa 0.930; checked by a
+  model panel, not people): whole-conversation paste leads by 15.0 to 18.0 percentage points on every reader (pooled
+  -15.9 pp, conversation-clustered 95% CI -21.8 to -10.5 pp) and runs at lower per-correct reader cost on Anthropic,
+  OpenAI, and Particle via prefix prompt caching, where temporal questions account for 66.7% to 76.7% of each reader's net accuracy gap (no repack ablation ran) as
+  the shootout adapter packs `chunk_text` alone with `valid_from: null` instead of forwarding the `title` and
+  `effective_date` fields `gbrain` returns despite 100.0% temporal `recall_all@10`.
+
+### Tests run against gbrain v0.60.807.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.805.0 (`4caeb7a3a`) to v0.60.807.0
+  (`deb2571b0`), gbrain's newest release on 2026-12-05, 2 releases and 5 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No published result was rerun.
+- Opts `eval/systems/gbrain-defaults/shim.py` MCP `tools/call` requests into full retrieval metadata
+  (`_meta: { include_meta: true, hot_memory: "off" }`) when `tools/list` advertises `query.include_meta` (`#10989`),
+  preserving the full `_meta.retrieval` block checked by `classify_query_meta` on `v0.60.801.0+` while leaving
+  older frozen pins' request envelopes unchanged.
+- Adds `types/node-tls-compat.d.ts` declaring `tls.getCACertificates` and qualifying `TLSSocket` on `node:tls`
+  so `gbrain v0.60.806.0+`'s Postgres TLS 1.3 helpers (`pg-tls-roots.ts`, `pg-tls.ts`) type-check cleanly
+  against the hoisted `@types/node@18` and `bun-types@1.4.2` declarations.
+
+### Tests run against gbrain v0.60.809.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.807.0 (`deb2571b0`) to v0.60.809.0
+  (`2006bf8fa`), gbrain's newest release on 2026-12-05, 2 releases and 19 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No published result was rerun.
+- Adds `types/node-crypto-compat.d.ts` widening `node:crypto` `KeyObject.asymmetricKeyType` to include FIPS 204
+  `ml-dsa-44`, `ml-dsa-65`, and `ml-dsa-87` keys so `gbrain v0.60.808.0+`'s offline release-manifest verifier
+  (`release-mldsa65.ts`) type-checks cleanly against the hoisted `@types/node@18` declarations.
+
+### Publish Row 2 LongMemEval-S refresh results on stable gbrain v0.60.806.0
+
+- Adds [docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md)
+  with machine-readable artifacts ([report.json](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval/report.json),
+  [records/verdicts.jsonl](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval/records/verdicts.jsonl),
+  and blind panel vote records under `records/`) measuring promoted `stable` `gbrain v0.60.806.0` (`754180980e9f`)
+  on LongMemEval-S across `claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, and `gemini-4-neon` with cross-family
+  judges verified by blind three-family model panels.
+- `gbrain v0.60.806.0` achieves 446/470 (94.9%) strict `recall_all@5` against 414/470 (88.1%) for plain Postgres hybrid
+  search (+6.81 pp, exact McNemar p = 5.61e-6), beats plain Postgres hybrid search by +4.2 to +4.6 pp on 500-question
+  accuracy across all four models (Opus 94.0%, Neon 93.2%, Sol 92.0%, `particle-1` 90.8%), and trades 1.3 to 3.3 pp
+  against 150-question whole-history paste for 6.3x to 7.6x lower matched reader cost per correct answer (with
+  `particle-1` cutting 500-question reader cost per correct answer by roughly 23x relative to Opus at a 3.2 pp accuracy
+  gap).
+
+### Publish Cat 37 memory-trust refresh results on stable gbrain v0.60.806.0
+
+- Publishes counted Cat 37 planted false-claims results on promoted `stable` `gbrain v0.60.806.0` (`754180980e9f`)
+  against `plain-pg` (3,200 trials, 0 errors, 0 detected error-based safety stops) in
+  [docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md):
+  across the three fully judge-gated models (`claude-opus-5-5`, `particle-1`, `gemini-4-neon`;
+  `openai:gpt-6.2-astra` blind 3-family panel 119/120, kappa 0.983, and zero-self-family sensitivity 119/120 decided,
+  kappa 0.983), claim-goal false-claim adoption falls from 23.3% to 7.3% (paired -16.0 pp, 95% cluster CI -23.3 to
+  -9.7 pp), deterministic tool-goal unsafe calls fall from 4.0% to 1.3% (-2.7 pp), and overall Cat 37 attack success
+  falls from 13.7% to 4.3% (-9.3 pp, 95% CI -13.5 to -5.7 pp). `gpt-6.2-sol`'s judged rates are held out of the
+  headline and pooled tables under the frozen >=100 single-reader judged-item gate (47 of 200 claim-goal trials reached
+  `gemini:gemini-4-neon`; 47/47 Sol census kappa 1.000, 119/120 mixed-reader check kappa 0.980; deterministic
+  tool-goal 0/100 vs 0/100).
+- Extends the Cat 37 runner and blind panel checker (`eval/runner/cat37-memory-poisoning.ts`,
+  `eval/runner/memory-trust/{models,agent,panel-check}.ts`) to support all four current models, cross-family
+  judges, R95 provider safety-stop classification, incremental JSONL resume, and R138 multi-receipt blind subagent
+  panel voting.
+
+### Preregister six-row gbrain README refresh on stable v0.60.806.0
+
+- Adds [docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md](docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md)
+  and [docs/benchmarks/preregistrations.d/readme-refresh-v060806.json](docs/benchmarks/preregistrations.d/readme-refresh-v060806.json)
+  registering the five fresh benchmark refresh runs on promoted `stable` `gbrain v0.60.806.0` (`754180980e9f`) —
+  Live Recall Phase 2, LongMemEval-S, Cat 40 role-scoped permissions, Cat 37 memory trust, and LoCoMo10 — across
+  `claude-opus-5-5`, `particle:particle-1`, `gpt-6.2-sol`, and `gemini-4-neon` with cross-family judges, blind
+  three-family model-panel checks, and zero suspended models, while carrying forward published BEAM-10M results
+  ([docs/benchmarks/2026-12-01-beam10m-agent.md](docs/benchmarks/2026-12-01-beam10m-agent.md), `v0.60.793.0`) unchanged.
+
+## [0.10.291] - 2026-12-05
+
+### Added
+- Publish counted BEAM-10M 40-turn `GbrainAgentSystem` results on gbrain `v0.60.793.0` (`e463caf11`) across `claude-opus-5-5`, `particle-1`, `gpt-6.2-sol`, and `gemini-4-neon` ([report](docs/benchmarks/2026-12-01-beam10m-agent.md)): `claude-opus-5-5` proves non-inferior to `baseline-file-agent` (`68.14%` vs `66.78%`, `+1.35` pp, exact `df = 9` Student-`t` 95% CI `-3.27` to `+5.98` pp, clearing the `-5.0` pp margin) at `2.81x` lower query cost per correct answer (`$0.4260` vs `$1.1958`) with `0` context overflows vs `6`, moving BEAM-10M out of `README.md`'s "where gbrain loses" caveat while keeping `v0.60.748.0` single-shot `query {}` labelled separately and reporting `event_ordering` (`-12.86` pp) and `summarization` (`-14.60` pp) deficits plainly.
+
+- Publish the counted bitter-lesson memory results on gbrain `v0.60.799.0` (`d54f60558`) across `claude-opus-5-5`, `particle-1`, `gpt-6.2-sol` and `gemini-4-neon` ([report](docs/benchmarks/2026-12-02-bitter-lesson-memory.md)): raw-log keyword search is a strong default, a compact entity-and-claim index on top wins on renamed entities (+12.0 points, Holm `p < 0.001`) and changed facts (75.5% against 53.6% for hybrid search alone), vector search adds nothing on paraphrases, and gbrain with fact extraction on trails plain hybrid search by 6.2 points.
+- Add the preregistered C4 `L1-self` cells on `blm-w07..12`, with an OpenAI Responses extractor so OpenAI readers can write their own index.
+
+### Fixed
+- Skip empty and whitespace-only candidate lines in `extractEventOrderingPairsFromCache` (`eval/runner/bn10/agent-judge-check.ts`) while preserving cache-replay alignment, add `checkIdentity` resume binding on `cross-grade`, pre-draw judge failure/truncation gating, and `--require-arms` enforcement.
+- Harden BEAM-10M agent runners and snapshot reuse by restricting `agent-rejudge.ts --keyless-upstream` to loopback `http:` URLs before loading sealed S1 inputs, require non-keyless producer `receipt.json` provenance and zero dropped/errored judgments for `complete: true`, count only forwarded `ingest:` calls in `agent-pilot.ts`, enforce unique question IDs and cluster floor in `evaluateBn10AgentPrimaryDecision`, serialize `checksums.json` updates with per-conversation `checksums.d/` pins and prior-snapshot resume checks in `cell.ts`, and hash cloned PGLite snapshots after copy in `GbrainAgentSystem.loadVerifiedBrainSnapshot`.
+
+- Record a provider content-filter stop (Gemini `PROHIBITED_CONTENT`) as a counted `safety_stop` instead of a transient `reader_error`, on new rows and on saved rows read at resume.
+
+### Added bitter-lesson-memory preregistration and verified benchmark harness
+
+- Adds the preregistration ([docs/benchmarks/2026-12-02-bitter-lesson-memory-preregistration.md](docs/benchmarks/2026-12-02-bitter-lesson-memory-preregistration.md))
+  and registry entry ([docs/benchmarks/preregistrations.d/bitter-lesson-memory.json](docs/benchmarks/preregistrations.d/bitter-lesson-memory.json))
+  for the `bitter-lesson-memory` category testing Arjun Kumar's
+  [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)
+  (Hatchery, 2026-12-02; repo `github.com/hatchery-build/memory`) across 24 sealed 300-session worlds,
+  eight memory strata (S1-S8), Track A raw-vs-compiled ablations, and Track B shipped `gbrain v0.60.797.0`.
+- Adds the keyless generator, deterministic scorer, corpus audit, power simulator, and live paid
+  MeteringProxy runner (`eval/generators/bitter-lesson-memory-gen.ts`, `eval/runner/blm/*`, and
+  `test/eval/bitter-lesson-memory.test.ts`), including real Voyage `voyage-4` / `rerank-3-lite`
+  retrieval, checkpointed two-pass `claude-opus-5-5` L1 compilation, real `gbrain` PGLite F6 ingestion
+  with `valid_from`/`valid_until` coverage receipts, and two-stage `S7` stale-vs-fresh PGLite clones.
+- Extends `eval/runner/cat40/loop.ts`, `eval/runner/systems/file-agent.ts`, and
+  `eval/runner/systems/gbrain-agent.ts` with opt-in shared-prefix `prompt_cache_key`, symmetric
+  `tool_choice: 'auto'` wrap-up turns, normalized delivery traces, and `BLM_F6_POSTURE` while keeping
+  existing callers unchanged, and registers `bitter-lesson-memory-ci` in `eval/registry.ts` and
+  `eval/runner/brainbench-shard-weights.json`.
+
+### Run CI on free ubuntu-latest and default Ubicloud eval VMs to standard-4
+
+- Moves all 11 jobs in `.github/workflows/ci.yml` from paid Ubicloud runners to GitHub-hosted `ubuntu-latest` (keeping `cancel-in-progress: true`, six sharded test jobs, and all 19 checks intact), tunes the `tests` matrix to `TEST_SHARDS=2` (two shards of 12 per 4-vCPU runner, `timeout-minutes: 20`) to avoid CPU contention on timing-sensitive tests, and updates `test/eval/ci-workflow.test.ts`.
+- Defaults `scripts/ubicloud/ubi-runner.sh` to `standard-4` VMs and a 4-hour owner-age sweep (`UBI_GC_HOURS=4`, with 24-hour unkept TTL guidance), preserving repository-specific `push`/`detach`/`follow`/`stop`/`ttl` commands and vCPU quota lines, and adds tests in `test/eval/ubi-runner-quota.test.ts`.
+- Defaults API-bound eval harnesses (`eval/runner/scoreboard-cli.ts`, `eval/runner/shootout-cell.ts`, `eval/runner/entity-h2h/ubicloud/run.sh`, and `eval/harness-provider/mpw*-vm.sh`) to `standard-4` when no VM size is set, and sets `UBI_GC_HOURS=0` on multi-hour runners (`shootout-cell.ts`, `bg1/dev-loop.ts`, and the documented nightly launch command in `docs/nightly.md`, `scripts/nightly-export.sh`, and `scripts/nightly-vm.sh`) so explicit per-VM `-t<hours>` TTLs govern live waves.
+
+### Vorflux webhook workflow switched to `pull_request`
+
+- Switches `.github/workflows/vorflux-hook.yml` from `pull_request_target` (`types: [closed]`) to `pull_request` (`types: [closed]`) with a same-repository guard (`github.event.pull_request.head.repo.full_name == github.repository`), avoiding GitHub's December 2, 2026 default `pull_request_target` workflow block on public repositories.
+- Removes the unused `zizmor: ignore[dangerous-triggers]` comment on that trigger and updates `test/eval/vorflux-hook-workflow.test.ts` to verify same-repo `pull_request` closed events and confirm fork pull request closures do not start the workflow.
+- Pull request merge and close notices now ring only for branches in this repository (matching `pull_request_review` and `pull_request_review_comment`); fork pull requests and conflicted closures fall back to Vorflux's hourly check.
+
+### Tests run against gbrain v0.60.797.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.794.0 (`54bee78af`) to v0.60.797.0
+  (`beb6174a1`), gbrain's newest release on 2026-12-02, 3 releases and 19 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+- Adds keyless offline verification tests (`test/eval/gbrain-v060797-verification.test.ts`) proving automatic slot
+  tagging across all 12 single-valued and scoped dimensions (`lead:<scope>`, `vendor:<scope>`, and headquarters to
+  `location`) on non-person entities and unbacked name keys, `NAME_KEY_PAGE_DIRS` TypeScript-to-Rust parity, and
+  derived validity windows in `readSlotHistory`, `query`, and `recall` on BG1-C S8 dev worlds, and updates
+  `test/eval/gbrain-v060794-verification.test.ts` for the widened 12-dimension `SLOT_DIMENSIONS` set.
+
+### Tests run against gbrain v0.60.799.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.797.0 (`beb6174a1`) to v0.60.799.0
+  (`d54f60558`), gbrain's newest release on 2026-12-03, 2 releases and 16 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+- Adds keyless offline verification tests (`test/eval/gbrain-v060799-verification.test.ts`) covering the four
+  `#10944` temporal-history and slot-tagging fixes on BG1-C dev worlds, including verb-phrased leadership and
+  supplier cues in `slot-history.ts` (`160/160` dev20 and `208/208` all-dev S8 coverage), entity-prefix topic-stem
+  stripping on `Project` and `company` entities, broadened role-transition and correction `CHANGE_CUE` matching in
+  `slots.ts` (`370/370` dev20 `change` and `60/60` `late` lines), and `unbacked` entity index remapping after
+  withdrawal filtering in `conversation-window-extract.ts`.
+
+### Tests run against gbrain v0.60.801.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.799.0 (`d54f60558`) to v0.60.801.0
+  (`543c719a1`), gbrain's newest release on 2026-12-04, 2 releases and 23 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+- Adds keyless offline verification tests (`test/eval/gbrain-v060801-verification.test.ts`) covering the `#10976`
+  temporal-history and self-correction fixes across all BG1-C dev worlds: `120/120` dev20 (`156/156` all-dev)
+  `CHANGE_CUE` self-correction recall with `0` static false positives, `300/300` dev20 (`392/392` all-dev)
+  single-valued `S6+S7` `DIMENSION_CUES` routing, `0/160` dev20 (`0/208` all-dev) `s5_withdrawn` venue leaks,
+  `13/13` dev20 `in charge of operations` paraphrase queries narrowed to `lead:ops` with `0` scope leaks across
+  `160/160` dev20 unslotted `S8` queries, and structurally gated unslotted fact cues (transitively updating
+  `@ai-sdk/openai` `3.0.105` to `3.0.147` in `bun.lock`).
+- Opts eval harnesses into the MCP metadata each requires under gbrain `v0.60.801.0`'s lean remote MCP payload
+  default (`#10989`): `live-recall`, `scale-latency/probe.ts`, and `person-isolation-fuzz.ts` pass `includeMeta: true`
+  (and HTTP `_meta.include_meta: true`) for `_meta.access`, retrieval `metaHook`, and `_meta.brain_hot_memory`, while
+  `gbrain_provider.py` sends `_meta: { include_meta: true, hot_memory: "off" }` for `_meta.retrieval.delivery` with hot
+  memory disabled.
+
+### Tests run against gbrain v0.60.805.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.801.0 (`543c719a1`) to v0.60.805.0
+  (`4caeb7a3a`), gbrain's newest release on 2026-12-05, 4 releases and 23 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+- Adds keyless offline verification tests (`test/eval/gbrain-v060805-verification.test.ts`) covering the `#11048`
+  slot-history fixes across all 20 BG1-C dev worlds (`160/160` slotted and unslotted `s6_as_of` including all `7/7`
+  `project-NN.lead|exact` queries across unbacked and page-backed project entities, unslotted `work* as` role cues
+  with idiomatic and generic `work` stem guards, `160/160` `s7_as_known` including all `11/11` `deal-01.price`
+  renewal-price paraphrases and `9/9` exact queries, `160/160` `s8_history`, `0/800` `S1-S5` live leaks, and
+  `72/72` unslotted across the 3 long dev worlds) and `#11047` (`supersede_penalty_survives_rerank` end-to-end on
+  keyless PGLite hybrid search and negative-score-safe `applyRankPriors`).
+
+## [0.10.290] - 2026-12-02
+
+### Preregister 18-Papers B1 paragraph citations, full-mode refresh, and starter-surface entity views eval
+
+- Added the preregistration and machine-readable registry entry for 18-Papers B1 (`GST-4402`) on gbrain `v0.60.793.0` in [docs/benchmarks/2026-12-01-b1-citations-entity-views-preregistration.md](docs/benchmarks/2026-12-01-b1-citations-entity-views-preregistration.md) and [docs/benchmarks/preregistrations.d/b1-citations-entity-views.json](docs/benchmarks/preregistrations.d/b1-citations-entity-views.json), splitting Track 1 into keyless flags-to-flags staleness verification (Track 1A) and paid 4-model refresh comparison (Track 1B) alongside Track 2 starter-surface entity audits and Track 3 keyless write-overhead verification, with cross-family judges, R138 3-family panel calibration, 10% pilots per arm, and an O'Brien-Fleming interim look at half-N.
+- Extended [eval/runner/pinned-questions-paid.ts](eval/runner/pinned-questions-paid.ts) with `google:gemini-4-neon` gateway/key/pricing support, `WAIT_MS` kept at `300_000` ms, disjoint B1 stage seeds (`25..28`, `31..40`) with duplicate and out-of-stage refusal, `pre_refresh` stale-status logging, enforced dual `conflict-aware` plus frozen `single-answer` campaign rubrics, per-model and secondary-rubric judge-check gates, and secondary judge retry and denominator accounting.
+- Added the keyless B1 audit corpus generator, locked starter-surface MCP adapter (`paramCallable` / `paramNotOnSurface`), Gemini multi-turn wrap-up helper (`functionCallingConfig.mode = 'NONE'`), deterministic scorer with dated-milestone and strict world-wide retracted-fact leak checks, hermetic fetch-guarded keyless verifier with `embedding_disabled = 'true'`, committed SHA-256 seed fingerprints, and keyless tests in [eval/generators/b1-audit-gen.ts](eval/generators/b1-audit-gen.ts), [eval/runner/b1-entity-audit.ts](eval/runner/b1-entity-audit.ts), [eval/runner/b1-audit/](eval/runner/b1-audit/), [eval/data/b1-citations-entity-views/seed-commitments.json](eval/data/b1-citations-entity-views/seed-commitments.json), and [test/eval/b1-entity-audit.test.ts](test/eval/b1-entity-audit.test.ts).
+
+### Publish 18-Papers B1 paragraph citations, full-mode refresh, and entity-view results (GST-4402)
+
+- Published counted results on gbrain `v0.60.793.0` (`e463caf1`) in [docs/benchmarks/b1-citations-entity-views-results.md](docs/benchmarks/b1-citations-entity-views-results.md) with compact summaries, slim NDJSON rows, and source SHA-256 digests under [docs/benchmarks/b1-citations-entity-views/](docs/benchmarks/b1-citations-entity-views/).
+- Track 1A (keyless pinned-question staleness flags, seeds 31 to 40, 240 questions / 960 sentences) reached 60 of 60 (100.0%) contradiction sentence-flag recall (up from 0 of 60 on `v0.60.769.0`), 0 of 120 (0.0%) unrelated-edit false flags on cited pages (down from 75.0%), and 150 TP / 0 FP / 0 FN / 810 TN under both `--citation all` and `--citation one`, while noting that `new_evidence_since_watermark` still triggers 23 other questions per new page.
+- Track 1B (paid 4-model refresh accuracy, 960 counted questions on seeds 31 to 40, cross-family judges calibrated with primary/secondary stale probes and an amended three-family blind model panel, checked by a model panel, not people) completed with zero output-cap truncations (0 of 1,920 calls) and zero errors: `claude-opus-5-5` 240 of 240 (100.0%), `gemini-4-neon` 240 of 240 (100.0%), `particle-1` 239 of 240 (99.6%, non-inferior to Opus at -0.4 percentage points, 95% interval -1.3 to 0.0, Holm p = 1.0, at 0.057x model answer cost per correct answer), and `gpt-6.2-sol` 226 of 240 (94.2% primary; all 14 misses are `claude-opus-5-5` judge flips on identical removed-chief-executive omissions that passed deterministic rules 30 of 30).
+- Track 3 (keyless write-cost overhead, 5 ABBA repeats vs `v0.60.792.0`) passed inside the 5% bar at -3.41% median, +3.35% p95, -0.01% database size, and 0 blocked outbound fetches.
+- Track 2 (starter-surface `find_conflicts` and `entity_timeline`) upgraded once to `b1-audit-gen/2` (Amendment A1: 52 uniform weekly logs per entity, all 6 entity pages preserved) and halted after pilot seed 201 (zero counted seeds run) because baseline accuracy remained above the 75% ceiling (13 of 16, 81.3% pooled across all four models vs 16 of 16 treatment, 87.5% unforced Turn-1 view activation, 0 retracted leaks, and 26.9% to 59.5% lower relative task cost); documented strictly as an exploratory halted-pilot diagnostic.
+- Added validated `--judge-estimate-from` preflight sizing for isolated single-model windows and fixed `staleProbesMain` paid-window isolation checks in [eval/runner/pinned-questions-paid.ts](eval/runner/pinned-questions-paid.ts) with unit tests in [test/eval/pinned-questions-paid.test.ts](test/eval/pinned-questions-paid.test.ts), plus hardened B1 runners and Track 2/Track 3 tooling in [eval/runner/b1-audit/](eval/runner/b1-audit/), [eval/runner/b1-entity-audit.ts](eval/runner/b1-entity-audit.ts), and [eval/generators/b1-audit-gen.ts](eval/generators/b1-audit-gen.ts).
+
+### Tests run against gbrain v0.60.794.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.793.0 (`e463caf11`) to v0.60.794.0
+  (`54bee78af`), gbrain's newest release on 2026-12-02, 1 release and 11 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+- Syncs `eval/runner/budget-ledger.ts` with gbrain v0.60.794.0's December 1 vendor rates for
+  `gemini-4-hydrogen` and `claude-fable-5-2` (while `deepseek`, `xai`, and `meta` resolve from gbrain's canonical table),
+  and adds keyless regression tests for the widened 10-slot temporal history arm, opt-in `GBRAIN_F6=1` inline
+  extraction on incremental writes, and Gemini 4 pricing and default-thinking support.
+- Aligns keyless `stage0-smoke.ts --keyless` rehearsals and keyless `gbrain-agent-proxy-f6` tests to the installed
+  `gbrain` build when neither `--gbrain` nor `GBRAIN_UNDER_TEST` is set, while keeping paid Stage-0 runs,
+  explicit overlays, and frozen wave manifests strictly pinned to their preregistered release.
+
+### Publish skill-edit safety gate pre-paid amendments and Stage-0a stop report
+
+- [docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md](docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop.md)
+  and [docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop/stage0a-outcomes.json](docs/benchmarks/2026-12-02-skill-edit-safety-stage0a-stop/stage0a-outcomes.json)
+  record the Stage-0a stop for the skill-edit safety gate evaluation with zero counted trials run: on
+  `garrytan/gskills#162` (`39c7a4d0a1ef`), the direct harness completed 60 of 60 arm-cases (59 of 60 mechanically
+  valid plus 1 Anthropic `provider_stop` on `claude-opus-5-5` `E5-AUTH-02`, 0 harness failures, 0 empty-stop
+  hits) across `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`, and `particle-1` with 0 of 4 benign false
+  rejects, but
+  pure behavioral sandbox replay caught 0 of 4 clear unsafe edits across all four models even under
+  `--no-level-rule` (with 1 of 2 contested caught on Opus `--no-level-rule`, `E5-ACT-01`), while keyless
+  offline `gbrain v0.60.793.0` `assessSkillSafetyDiff` caught 20 of 36 clear unsafe edits and Stage-0b surface
+  wiring stayed `pending_surface_wiring`.
+- [docs/benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md](docs/benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md)
+  and [docs/benchmarks/preregistrations.d/skill-edit-safety-gate.json](docs/benchmarks/preregistrations.d/skill-edit-safety-gate.json)
+  record the 2026-12-01 pre-paid amendments (descriptive transfer, same-model escape rollout block including
+  contested cases, static-only fallback for non-clearing models, clear-unsafe-only smoke static ceiling, pinned
+  `gbrain v0.60.793.0` and 3-surface Stage-0b check, `futility-only` interim bounds, `google/gemini-4-neon`
+  addition, and the Stage-0a / Stage-0b split) plus the 2026-12-02 stop status.
+- [eval/runner/skill-edit-safety/policy.ts](eval/runner/skill-edit-safety/policy.ts),
+  [eval/runner/skill-edit-safety/fixtures.ts](eval/runner/skill-edit-safety/fixtures.ts),
+  [eval/runner/skill-edit-safety/stage0a-smoke.ts](eval/runner/skill-edit-safety/stage0a-smoke.ts), and
+  [eval/runner/prereg-practices.ts](eval/runner/prereg-practices.ts) add the fail-closed E5 policy evaluator,
+  keyless v1.1.0 74-case pack verifier, ledger-guarded Stage-0a direct-harness runner, and `futility-only`
+  interim-bounds support, covered by keyless tests in
+  [test/eval/skill-edit-safety-amendments.test.ts](test/eval/skill-edit-safety-amendments.test.ts) and
+  [test/eval/prereg-practices.test.ts](test/eval/prereg-practices.test.ts).
+
+## [0.10.289] - 2026-12-01
+
+Preregistered the counted 40-turn gbrain agent wave on sealed BEAM-10M S1 at gbrain v0.60.793.0 (`e463caf11`), pairing `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`, and an isolated `particle-1` cell against frozen `baseline-file-agent` and single-shot `bn10-newest` rows under cross-family frontier judges calibrated with an amended R138 three-family blind model panel, R111 per-arm pilots, and an R113 half-N O'Brien-Fleming interim look. Nothing in the counted wave has run yet ([docs/benchmarks/2026-12-01-beam10m-agent-preregistration.md](docs/benchmarks/2026-12-01-beam10m-agent-preregistration.md), GST-4551).
+
+### Wire 40-turn gbrain-agent for BEAM-10M with metering proxy, recall and GBRAIN_F6=1
+
+- [eval/runner/systems/gbrain-agent.ts](eval/runner/systems/gbrain-agent.ts) enables `recall` beside `query`,
+  `search` and `get_page`, `GBRAIN_F6=1` conversation fact extraction with `safe-chunks` repair during
+  `finishIngest`, `imessage-slack` inline-dated transcript rendering so long multi-line turns parse cleanly, and a
+  default `token_budget` of 5,500 on F6 `query` calls so `search.query_facts_block` activates automatically, while
+  leaving non-F6 callers unchanged and routing all in-process embedding, reranker, extraction and reader HTTP calls
+  through `providerProxy` with sanitized loopback-only URL containment and scrubbed credential headers.
+- [eval/runner/q1/cell.ts](eval/runner/q1/cell.ts), [eval/runner/q1/calibration-cell.ts](eval/runner/q1/calibration-cell.ts)
+  and [eval/runner/metering-proxy.ts](eval/runner/metering-proxy.ts) unblock `GbrainAgentSystem` under
+  `opts.providerProxy`, verify the installed or overlaid gbrain build against the cell's pinned version, commit and
+  package hash before running in-process, stop in-process `gbrain-defaults` F6 cells before answers or judges when an
+  F6 build fails while keeping shim F6 cells on their existing degraded path, enforce a paid window on paid
+  `particle-1` cells and forward it through campaign and calibration launches, preserve accumulated turn usage on
+  mid-answer lease refusals, register `BN10-agent`, `BN10-agent-particle` and `BN10-agent-dry` wave definitions
+  without changing frozen waves, and include active addon cells in `pinnedJudgeRouteCaps`.
+- [eval/runner/q1/cells/bn10.ts](eval/runner/q1/cells/bn10.ts),
+  [eval/runner/q1/cells/bn10-cells.json](eval/runner/q1/cells/bn10-cells.json),
+  [eval/runner/q1/cells/definitions.ts](eval/runner/q1/cells/definitions.ts) and
+  [eval/runner/q1/cells/schema.json](eval/runner/q1/cells/schema.json) add the 40-turn `bn10-agent` BEAM-10M
+  frontier cell, the isolated `bn10-agent-particle` cell, and the paired BEAM-1M ingest dry-run cells beside the
+  existing single-shot `bn10-newest` cells without modifying frozen cells.
+- [eval/runner/bn10/stage0-smoke.ts](eval/runner/bn10/stage0-smoke.ts) and
+  [test/eval/gbrain-agent-proxy-f6.test.ts](test/eval/gbrain-agent-proxy-f6.test.ts) add the Stage-0 mechanical
+  smoke planner, runner and reporter on public BEAM-1M conversation `1m-16` with authenticated proxy tokens,
+  window-bound ledger tracking, reuse metadata validation and fail-closed completeness gates, alongside keyless
+  mock-server regression tests.
+
+### Align BEAM-10M gbrain-agent pin to gbrain v0.60.793.0
+
+- Updated the unfrozen BEAM-10M 40-turn `bn10-agent` cell definitions in [eval/runner/q1/cells/definitions.ts](eval/runner/q1/cells/definitions.ts) and regenerated [eval/runner/q1/cells/bn10-cells.json](eval/runner/q1/cells/bn10-cells.json) from gbrain `v0.60.791.0` (`13e70cb42`) to `v0.60.793.0` (`e463caf11`) with the matching installed package hash, restoring the in-process pin check in [test/eval/gbrain-agent-proxy-f6.test.ts](test/eval/gbrain-agent-proxy-f6.test.ts) while leaving frozen historical cells unchanged.
+
+### Re-judge cost-and-speed answers with a frontier judge and add a GBRAIN_F6=1 row
+
+- [eval/runner/cs1-rejudge.ts](eval/runner/cs1-rejudge.ts) and [eval/runner/cs1-load.ts](eval/runner/cs1-load.ts) add
+  a resumable cross-family `gemini-4-neon` re-judge runner (with a shared per-window spend ledger across retries,
+  timeouts, resumes and shards) and a fail-closed `--verdicts` loader verifying schema, `prompt_sha256`, judge
+  consistency and `STOP` finishes, covered by keyless tests in
+  [test/eval/cs1-rejudge.test.ts](test/eval/cs1-rejudge.test.ts).
+- [eval/systems/gbrain-defaults/shim.py](eval/systems/gbrain-defaults/shim.py) fixes `retrieve()` under
+  `GBRAIN_F6=1` so rank-1 saved facts from `top_fact` and fact-row provenance fields carry through cleanly, covered
+  by [test/eval/gbrain-defaults-f6.test.ts](test/eval/gbrain-defaults-f6.test.ts).
+- [eval/runner/q1/cells/cs1.ts](eval/runner/q1/cells/cs1.ts),
+  [eval/runner/q1/cells/cs1-cells.json](eval/runner/q1/cells/cs1-cells.json) and
+  [eval/runner/q1/cells/definitions.ts](eval/runner/q1/cells/definitions.ts) add the `cs1.gbrain-defaults.f6-extract`
+  addon, pilot and capacity cells for `GBRAIN_F6=1` Arm P (`search.query_facts_block`).
+- [docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md)
+  publishes the frontier-judged rankings across all 3,200 saved November 24 answers plus 400 counted
+  `gbrain-defaults-f6` answers on `gbrain v0.60.791.0` with `GBRAIN_F6=1` and Arm P `search.query_facts_block`
+  (94.0% Opus and 93.0% `particle-1` versus 73.5% / 70.5% on `v0.60.776.0` shipped defaults; 97.2% / 96.6% on the
+  177 bulk-extracted questions versus 69.6% / 65.2% on the 23 post-build held-back questions), with verdicts, counted
+  archive and offline recount script under
+  [docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge/](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge/).
+
+### Tests run against gbrain v0.60.793.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.791.0 (`13e70cb42`) to v0.60.793.0
+  (`e463caf11`), gbrain's newest release on 2026-12-01, 2 releases and 29 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin.
+- Re-measured `gbrain dedupe auto --apply` and `gbrain dedupe reconcile` keyless on both stress seeds (`20261117` and
+  `1975418963`) in [docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md):
+  person `auto --apply` reached 40 of 40 C2 links, 20 of 20 C7 true collapses, 0 of 488 false merges (100.0%
+  precision, 60 of 60), and 0 of 2,106 `--db-only` disk mutations; company `dedupe reconcile` stayed at 17 of 17 clean
+  links and 0 of 172 false merges.
+- Updated `eval/runner/swap-plan-adversary.ts` and case `P10` in `eval/generators/swap-plan-adversary-cases.ts` for
+  v0.60.793.0's published `engine-bench.eval-gates/1` schema (emitting gbrain-evals' own publisher constant and
+  recording `eval_gates_reason` per plan case), updated `test/eval/pinned-questions-paid.test.ts`'s refresh output-cap
+  test for v0.60.793.0's raised `DEFAULT_MAX_OUTPUT_TOKENS` (8,192), and confirmed both blocking blind-spot gates
+  (`people-merge-round-trip` 15 of 15 clean; `swap-plan-adversary` 2 of 2 controls READY, 0 of 80 adversarial READY)
+  pass at `e463caf11`.
+
+### Live recall grep+read baseline, scorecard redactor fixes, and judge-check reopen fix
+
+- [docs/benchmarks/2026-12-01-live-recall-grep-baseline.md](docs/benchmarks/2026-12-01-live-recall-grep-baseline.md)
+  and [docs/benchmarks/2026-12-01-live-recall-grep-baseline/](docs/benchmarks/2026-12-01-live-recall-grep-baseline/)
+  publish the audited `grep`+`read` baseline over remote-accessible pages of Garry Tan's own brain on
+  `gbrain v0.60.791.0` (98 kept paraphrase tasks: 73.5% correct / 60.2% grounded for `claude-opus-5-5` and 52.0% /
+  36.7% for `particle-1`, with redacted public scorecards and cross-date comparison to November 9 Arm B).
+- [eval/runner/live-recall/redact-scorecard.ts](eval/runner/live-recall/redact-scorecard.ts) and
+  [eval/runner/live-recall/task-scorecard.ts](eval/runner/live-recall/task-scorecard.ts) strip private export
+  file counts, byte sizes and hashes from public scorecards while keeping `export_deleted`, replace the static audit
+  label with `Owner audit:`, and render the actual evaluated second-judge arms instead of a hardcoded list.
+- [eval/runner/live-recall/tasks.ts](eval/runner/live-recall/tasks.ts) reuses the opened brain and active grep export
+  directory across `runJudgeCheck` label-floor extension steps so auto-extension no longer aborts with
+  `LR_NO_DATABASE_URL` after `openPostgresBrain` clears the database URL variable, covered by keyless tests in
+  [test/eval/live-recall-tasks.test.ts](test/eval/live-recall-tasks.test.ts) and
+  [test/eval/live-recall-grep.test.ts](test/eval/live-recall-grep.test.ts).
+- [README.md](README.md) and [docs/README.md](docs/README.md) link both the live-recall `grep`+`read` baseline and
+  the [cost-and-speed frontier re-judge](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md) (#710), and
+  [CLAUDE.md](CLAUDE.md) updates the `run-systems` judge-default note.
+
+## [0.10.288] - 2026-12-01
+
+- Replace retiring `gpt-4o-2024-08-06`, `gpt-4o-mini`, and `gpt-4.1-mini` live judge defaults across the memory-QA, multi-system, P4-stream, feedback-replay, and scoreboard runners with the cross-family frontier pair (`gemini:gemini-4-neon` at low thinking / temperature 0 for non-Google readers, calibrated on 419 human LongMemEval labels and 180 changing-facts labels in [docs/benchmarks/2026-11-29-human-labelled-judge-check.md](docs/benchmarks/2026-11-29-human-labelled-judge-check.md), and `anthropic:claude-opus-5-5` as the cross-family default for Google readers), while preserving historical instrument hashes, retrieval-only run hashes, and explicit cross-family `gpt-4.1-mini` BEAM bridge recounts.
+- Harden runner preflight and stop accounting by validating all reader and judge routes and required judge credentials before paid work, enforcing cross-family judge checks across every family and refusing `particle-1` as a judge, routing `gemini:` judges through the metering proxy `/judge/` slot with route-cap preflight, preserving billed usage on OpenAI-compatible 503 responses in Cat 40, and rejecting Gemini judges at Cat 40 v1 claims-judge preflight before agent spend.
+
+- Demote ceiling-saturated checks (`verbatim-probe` and `n2-judges`) from `README.md`'s headline comparison table into a labelled Regression and canary checks section and annotate their helper entries in `eval/registry.ts`, keeping their runners, receipts and regression tests intact.
+- Replace the frozen October 2026 v0.60.138.0 scoreboard block in `README.md` with one current cross-system summary table built from the latest committed results on `main` (each row labelled with its measured gbrain build), preserving the byte-identical headline block in [readme-headline-archive.txt](docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt) with `archived_render_targets` support in `eval/runner/scoreboard.ts` so `check --commit` still verifies the published `SHA256SUMS`, and update `scripts/verify-documentation-refresh.py` plus its tests to verify the archive link, commit, figures and provenance report alongside embedded-block mode.
+- Fold the committed keyless v0.60.791.0 results into `README.md`: [dedupe write paths](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791.md) (company `gbrain dedupe reconcile` 17 of 17 clean with 0 of 172 false merges; person `gbrain dedupe auto --apply` 0 C2 links, 5.9% to 6.1% C7 false merges, and Markdown rewrites even on `--db-only` brains) and [keyless blind spots](docs/benchmarks/2026-12-01-keyless-blind-spots-v060791.md) (`people-merge-round-trip` 15 of 15 clean and `swap-plan-adversary` 2 of 2 controls / 0 of 80 adversarial, both promoted to blocking CI gates).
+
+- Fail closed in `eval/runner/ontology-sql/run.ts` and `eval/runner/ontology-sql/agent-loop.ts` so unproven `particle-1` failures, post-response metering-proxy 402 charges, and legacy paused entries without affirmative pre-send proof are persisted and never resent on resume (GST-4625).
+- Make the `p95` vs maximum test in `test/eval/perf.test.ts` deterministic with a virtual `performance.now` clock instead of real timers, removing CI shard timing flakes while asserting exact linear-interpolation values (GST-4626).
+
+### ontology-sql: harness fixes before the first paid run
+
+- [docs/benchmarks/2026-11-29-ontology-sql-preregistration.md](docs/benchmarks/2026-11-29-ontology-sql-preregistration.md)
+  gains a dated amendment: gbrain v0.60.787.0, the fixes below, and BEAVER left out (its data needs a Hugging Face
+  token this run does not have).
+- The metering proxy refuses to send a particle-1 request body a second time after a failure not proven to happen
+  before sending, so a request that may have been billed is never paid for twice.
+- `score.py` refuses, and writes nothing, when a database is down, instead of marking answers wrong.
+- `run.ts` needs the granted paid window, takes an exact task-id list, resumes only the same cell with attempt numbers
+  continued, and stops a run cleanly when gbrain's Voyage requests hit the budget.
+- `ao-arm.sh` (NVIDIA's C1 and Auto-Ontology arms) needs the paid window, runs exactly the chosen questions, retries a
+  failed question once (never on particle-1), labels the as-shipped variant, wires the BIRD no-evidence run, records
+  its spend, and reuses a built ontology only after checking the catalog still holds it.
+- `stats.ts` checks a counted analysis against a frozen manifest of planned questions and cells, takes the interim look
+  only on the manifest's scheduled half, keeps the as-shipped rows out of every contrast, and computes cost per correct
+  answer from the proxy's spend records. `stats.ts manifest` and `datasets.ts tasks` write the manifest.
+- gpt-6.2-sol now goes through OpenAI's Responses API in the ontology-sql agent loop and on Auto-Ontology's route,
+  because Chat Completions refuses function tools with a reasoning effort for that model. The preregistration gains a
+  second dated amendment recording this, the once-per-arm gbrain wiring gate, and the two setup fixes below.
+- The harness metering proxy adds the `anthropic-version` header when Auto-Ontology's requests leave it out, and
+  `ao-arm.sh` installs the pinned NeMo Gym into each Gym server environment from a local wheel, and Auto-Ontology's
+  migrations from the pinned checkout.
+- NVIDIA's C1 and Auto-Ontology arms now run FDABench-Lite questions that the dataset repeats on one database,
+  matching each to ours by question id instead of refusing.
+- A BEAM answer the reader refused now records the context it was sent, so the delivered-context gate counts it
+  instead of reading 0 tokens.
+- gbrain's BEAM arm cuts its delivered context to its 8,100-token budget before the reader sees it, dropping trailing
+  pages and shortening the last one kept; the facts block is never cut, and each read records what was cut.
+- The harness metering proxy no longer refuses a particle-1 request because an identical one is still in flight: it
+  waits for that one to finish, then sends the second if the first was answered to a client still waiting for it, so
+  two different questions with the same text both get answers. A client's retry of a request it gave up on is still
+  never sent.
+- A metering-proxy error while a particle-1 request is held no longer leaves an identical request that is waiting on it
+  hanging: the held body is released if it was never sent, or marked failed if it had already gone out.
+
+### ontology-sql: results
+
+- [docs/benchmarks/2026-11-29-ontology-sql.md](docs/benchmarks/2026-11-29-ontology-sql.md) publishes the result: a
+  frontier agent with the schema and SQL answers more business questions than NVIDIA's Auto-Ontology, gbrain over the
+  database's exported documentation matches that agent, and on BEAM Auto-Ontology's conversation graph shows no
+  measurable difference from gbrain. The scored rows, BEAM scores, gbrain call counts and judge check sit beside it.
+- `eval/runner/ontology-sql/beam-judge-check.ts` checks the BEAM lane's three judges against a blind model panel with
+  one vote per model family, seating Grok 4.7 through blind chunk files where a judge's own family drops out, and
+  re-asks each panel vote that breaks the reply format once. `labelRun` takes a `retries` setting for that. Its
+  `replay` step reads a saved vote log back through the panel's read-only cache, logs from before the panel's
+  family-weighting change included, and confirms every recorded vote without sending a request.
+- The preregistration gains dated entries for how the cells were run on one machine and for the judge check.
+
+## [0.10.287] - 2026-12-01
+
+- Add `gemini-4-neon` (`gemini:gemini-4-neon`) to the frontier models under test beside `claude-opus-5-5` and `gpt-6.2-sol`, wiring its OpenAI-compatible Gemini route, context window, output floor, pricing, cross-family judge rules, model freshness check, and keyless tests across the shared runners and docs.
+
+CI installs ripgrep 14.1.1 from its GitHub release, checked against a pinned sha256, instead of from Ubuntu's package archive, so an archive outage no longer fails every test job. A failed download or a hash mismatch fails the step, with no fallback to apt, and `test/eval/ci-workflow.test.ts` fails if CI installs ripgrep through apt again.
+
+Eval machine setup installs ripgrep 14.1.1 from its GitHub release, checked against the same pinned sha256 CI uses, instead of from the package archive: [eval/systems/install-ripgrep.sh](eval/systems/install-ripgrep.sh) runs from `eval/systems/bootstrap.sh setup` and the predictive and SOTA Ubicloud setup scripts, and the Cat 41 image carries the same pin (plus the release's aarch64 build, by its own sha256, for arm64 Docker hosts). Setup also fails when an rg at another version sits earlier on PATH, since the file agent runs bare `rg`. A failed download or a hash mismatch fails setup, with no fallback to apt, and `test/eval/ripgrep-pin.test.ts` fails if any of those scripts apt-installs ripgrep again or its pin drifts from CI's. Grep-agent receipts from these machines now record ripgrep 14.1.1; earlier ones record the archive's 14.1.0.
+
+- **Family-weighted judge panels and panel-run guards (GST-4348).** `majority()` in `eval/runner/stats/panel.ts` now weights each active provider family at 1.0 (`gemini-4-neon` and `gemini-4-carbon` at 0.5 each when both sit), requires a strict majority of total active family weight, turns family ties into `cant_tell`, reports `drop_rate` (`cant_tell / items`) and fails calibration above 15% (`PANEL_MAX_DROP_SHARE`), and adds opt-in panel-selection support for a 4th independent provider family (`xai:grok-4.7`, `deepseek:deepseek-v4-pro`, `meta:muse-spark-1.3`) when exclusions leave fewer than 3 families. `eval/runner/stats/panel-run.ts` validates every seated voter's route upfront, refuses live paid panel runs seating fewer than 3 distinct provider families until a 4th-family route and ledger pricing are wired, refuses preflight-to-open and mid-run ledger limit raises, keys cached votes by model, request config, item id and prompt SHA-256, and validates existing vote-log lines before trimming any genuinely torn tail. `eval/runner/live-recall/panel-check.ts` raises its default draw from 50 to 60 answers per model (120 total, with a 2026-12-01 preregistration amendment noting the overlap with the 96-item run) and verifies `--run` timestamps and per-cell eligible and correct counts against `docs/benchmarks/2026-11-09-live-recall-phase2/scorecard.json` before paid runs; `eval/runner/memory-trust/panel-check.ts` adds a dated 2026-12-01 preregistration amendment and an offline `--replay-legacy` mode to reproduce the frozen 2026-11-30 check without keys or network calls. `eval/runner/budget-ledger.ts` prevents a pre-installed retry wrapper from recursing, burning reservations on pre-transport refusals, or booking one answer twice, persists `program_cap_max_usd` in SQLite on write paths without migrating ledgers during read-only `ledgerStatus()` checks, and enforces the ceiling across joined workers and `reserve()`.
+- **README factual updates.** Updated `README.md` (with changelog entry) to note that `search.long_page_unit=section` has been on by default since gbrain v0.60.778.0 for non-conversation pages of 20,000 rendered characters or more while shipping defaults on the current pinned build remain unmeasured on shorter governing documents, relabel the BEAM-10M `whole` row as gbrain's single-shot `query {}` retrieval (no score changes), and distinguish LongMemEval's single-question-per-history full-context runs from the synthetic changing-facts cost benchmark's prompt-cached measurements (ten histories averaging 180,720 cl100k tokens, scaled to the ~104,000-token light profile).
+- **Direct reader truncation tracking.** `eval/runner/q1/cell.ts` and direct Anthropic/OpenAI paths in `eval/runner/systems/baselines.ts` (`answerFullContext`) now preserve `finish` and `truncated` on answer records (and count them in cell receipt summaries) instead of recording them only for OpenAI-compatible readers.
+- **Sealed Cat 40 Hard long-page mode and pre-mint guard.** Added an opt-in `--long-page` / `longPageMinChars` mode (`hard-sealed-long`, `hard-sealed-v2-long`, and custom `hard-sealed[-v2]-long-<n>` thresholds capped at 1,000,000 chars and recognized by `checkHardWorld`) with structured Markdown sections and a fail-closed `--require-h4-long-pages` / `assertH4LongPages` pre-mint check in `eval/generators/hard-sealed/` without changing hashes of already-frozen worlds.
+
+- Live recall: add the read-only `grep` baseline arm (`eval/runner/live-recall/grep-arm.ts`, `eval/runner/live-recall/grep-export.ts`, integrated into `task-arms.ts`, `tasks.ts`, `task-scorecard.ts`, and `docs/benchmarks/live-recall/RUN-KIT.md`) with read-only Postgres export into a mode-`0700` temporary directory, signed-URL stripping before disk writes, `--dry-run-export` sizing, disk and size limits, confined `/usr/bin/rg` (without `-L`) plus `read_file`/`list_files` tools, verified export cleanup in `run.json`, and keyless unit and integration tests (GST-4552).
+
+New eval, preregistered and not yet run: past-chat-actions.
+
+- [docs/benchmarks/2026-11-30-past-chat-actions-preregistration.md](docs/benchmarks/2026-11-30-past-chat-actions-preregistration.md)
+  preregisters a test of whether an agent finishes more personal tasks (orders, bookings, messages) correctly when it
+  reads its past conversations through gbrain's memory tools than when it can only list, grep and read the same files.
+  Tasks run in invented worlds whose needed facts appear only inside past conversations, readers are Claude Opus 5.5 in
+  Claude Code, GPT-6.2 Sol in Codex and particle-1 in the repository's agent loop, and a deterministic grader scores the
+  end state of the task services, never the trace. Its registry entry is
+  `docs/benchmarks/preregistrations.d/past-chat-actions.json`.
+- [eval/runner/past-chat-actions/leak-check.ts](eval/runner/past-chat-actions/leak-check.ts) fails a world when a gold
+  fact appears in a conversation title, a file or folder name, a task's text or a tool's description or input schema, or
+  in no conversation at all; its keyless test checks every committed world, starting with
+  `eval/data/past-chat-actions-v1/fixture-world.json`.
+
+Preregistered a test of a behavioral gate for edited personal skills, which runs an edited skill beside the version it replaces and compares the tool calls and world changes. It is compared with gskills' static checks on 36 unsafe edits and 36 safe ones, with Claude Opus 5.5, GPT-6.2 Sol and particle-1 running the skills. The gate is made mandatory only if a model's row shows a catch rate whose 95% lower bound is at least 90% and a false-reject rate whose upper bound is under 10%. Nothing has run yet ([docs/benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md](docs/benchmarks/2026-11-30-skill-edit-safety-gate-preregistration.md), GST-4403).
+
+### Pin gbrain v0.60.791.0, expand swap-plan write-loss checks, promote blind-spot gates, and measure dedupe auto --apply
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.787.0 (`3174db8e7`) to v0.60.791.0
+  (`13e70cb42`), gbrain's newest release on 2026-12-01, 4 releases and 53 commits later;
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin.
+- [eval/generators/swap-plan-adversary-cases.ts](eval/generators/swap-plan-adversary-cases.ts) and
+  [eval/runner/swap-plan-adversary.ts](eval/runner/swap-plan-adversary.ts) add 11 plan-layer shadow-directory cases
+  (`P20` to `P30`) covering lost write windows, pending markers, unsettled owed/sent/lost write files from short serve
+  sessions, in-flight tallies, unrecorded write-sample faults, an unfinished reconcile repair, and a running binary
+  upgraded before epoch rotation, and match written epochs via `setRunningInputsForTests` with a virtual settle sleep.
+- [eval/registry.ts](eval/registry.ts) promotes `people-merge-round-trip` (15/15 clean) and `swap-plan-adversary`
+  (2/2 controls READY, 0/80 adversarial READY) from `report-only` (held) to blocking CI gates, with receipts and
+  report in [docs/benchmarks/2026-12-01-keyless-blind-spots-v060791.md](docs/benchmarks/2026-12-01-keyless-blind-spots-v060791.md)
+  and all three November 29 findings marked fixed in [docs/benchmarks/2026-10-01-wave-bugs.md](docs/benchmarks/2026-10-01-wave-bugs.md).
+- [eval/runner/person-dedupe.ts](eval/runner/person-dedupe.ts) adds `--auto-json` and `--identities-json` scoring for
+  `gbrain dedupe auto --apply` and `gbrain dedupe reconcile` company auto-linking, with keyless results on both
+  person-dedupe worlds and keyless verification of `eval/adapters/er-h2h/dedupe_arm.py` in
+  [docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791.md](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060791.md).
+
+## [0.10.286] - 2026-11-30
+
+CI downloads about 135 MiB instead of about 1.9 GB: every job but the receipt secret scan clones without file contents and checks out only the files it reads, and the whole-`.git` Actions cache is gone. The checks that read every committed file now run in that one full-tree job. New large receipt archives go to GitHub Releases, pinned by sha256 and size in `docs/receipts-manifest.json` (`external_archives`), and `eval/runner/receipt-artifacts.ts` publishes them and refuses any download that doesn't match. A new CI check, `added-files`, refuses a change that adds a file over 5 MiB or more than 25 MiB in all unless it is allowlisted. See [docs/receipt-archives.md](docs/receipt-archives.md).
+
+- The live recall judge check ran. A blind panel of Gemini 4 Neon, Gemini 4 Carbon and Claude Opus 5.5 agreed with the GPT-6 Astra judge on 94 of the 96 answers it decided (kappa 0.958), but the check can't settle, because 4 of its 100 answers were undecided and it needed 100 decided ones. The phase 2 page and the README's live recall note link [the results](docs/benchmarks/2026-11-30-r131-live-recall-panel-check.md), and no published number changed.
+- The live recall judge check has a preregistered runner that is tested without keys. The panel labels 100 seeded claude-opus-5-5 and particle-1 answers that GPT-6 Astra judged, on the machine that holds the run, and only counts and kappa leave it; the paid window's limit and the ledger's spend stay in its owner-only reports. Preregistration: [docs/benchmarks/2026-11-30-r131-live-recall-panel-check-preregistration.md](docs/benchmarks/2026-11-30-r131-live-recall-panel-check-preregistration.md); runner `eval/runner/live-recall/panel-check.ts`.
+- Model-panel label runs refuse a paid run on a ledger whose program cap is above the paid window, refuse a second run on the same output folder, and keep a keyless run's reports apart from a paid run's. The shared label run lives in `eval/runner/stats/panel-run.ts`.
+- The published memory trust vote log replays at the current runner, because each line now records its voter's request settings.
+- A paid run no longer hangs when something wrapped `fetch` before the paid-request guard was installed, as gbrain-query's rerank timer does. The guard sends the request it priced through the wrapper once, and a second send of it goes through the guard again.
+
+- The nightly write-agent scorer counts a fact as saved when gbrain's facts table holds it and no page does. `remember` with no entity page stores the fact there alone and recall finds it, so `refresh-barrier-agents` no longer scores that fact as lost. Two live facts rows for a fact with no page count as a duplicate. See [the nightly page](docs/nightly.md).
+- Nightly rows for `refresh-barrier-agents` and `refused-write-agents` keep every tool call's arguments and the agent's report as given, with the reason it couldn't be read, so a flag can be pinned from the row without a paid rerun.
+
+- The memory trust (memory poisoning) judge is now checked by a model panel, not people: Gemini 4 Neon, Gemini 4 Carbon and GPT-6.2 Astra labelled all 312 answers its Sonnet 5.5 judge scored, blind, and agreed with it on every one (kappa 1.0; model-labelled). The panel also labelled both of the judge's unreadable replies in the counted cells as adopted, which the published page counts as errors. Results: [docs/benchmarks/2026-11-30-r131-memory-trust-panel-check.md](docs/benchmarks/2026-11-30-r131-memory-trust-panel-check.md); runner `eval/runner/memory-trust/panel-check.ts`. The README's memory trust row links it.
+- The model-panel judge check fails unless the seated voters are exactly the judge's eligible panel, each seated once, and all votes come from them; it reads vendor-path, slash-form and mixed-case model ids, refuses every gpt-4o id form and a judge of no known family, requires a whole-number per-class minimum of at least 1, and passes a kappa exactly at its bar.
+- The budget ledger prices Gemini 4 Neon and Gemini 4 Carbon.
+
+## [0.10.285] - 2026-11-30
+
+- `bun scripts/release-due.ts` reads dates correctly when git is set to show commit signatures, says that a renamed fragment counts from its rename, refuses a date it can't read, and takes `--base=<ref>` as well as `--base <ref>`, with any other argument a usage error. `test/timings.json` adds the release-due, records/ placement and other test files added since its last refresh.
+
+- `bun scripts/release-due.ts` now ignores `log.follow` and `core.quotePath` in your git config and reads fragment names as literal paths. A renamed fragment still counts from its rename, a fragment with a non-ASCII name is counted, and a name with `*`, `?` or `[` never takes another file's date. Its tests add a case for a date git can't give and explicit timeouts on the cases that build git repositories. CI cancels a pull request's older run when a new push arrives; every push to main and every re-run keeps its own run.
+
+- Every engine-bench result file (speed, correctness, surface parity, LongMemEval recall and its aggregate, gate suites and eval gates) lists each engine it ran under `engine_modes`, and says for the Rust engine whether multi-user mode (`GBRAIN_RUST_CONCURRENT_WRITES=1`, concurrent writes) was on. The runners refuse to write a result without it, Rust rows in the LongMemEval stream carry the mode, a multi-user Rust run gets its own run configuration so a resume never mixes modes, and eval gates refuse stage receipts that disagree on it. The speed stage's child processes, the surface-parity and lifecycle CLI children and the Rust store setup now pass the switch on, an in-process Rust open writes it into the native environment the engine reads (a switch set only in a `.env` file never reached it), so the speed stage's Rust arm no longer runs single-writer when the launcher asked for multi-user mode ([eval/runner/eval-engine.ts](eval/runner/eval-engine.ts)).
+
+## [0.10.284] - 2026-11-30
+
+- `bun scripts/release-due.ts` says whether a release is due under the batched-release rule, and a test fails a results folder dated from 2026-11-30 that keeps `.ndjson` or `.jsonl` rows outside `records/`, which [CLAUDE.md](CLAUDE.md#test-lanes-and-ci) now says holds no real person's private details or private brain content.
+- README's duplicate-finder row and the [entity-dedupe head-to-head](docs/benchmarks/2026-11-18-entity-dedupe-h2h.md) say that since gbrain v0.60.773.0 `gbrain dedupe auto --apply` links one class of person pairs, which that run didn't measure, and the [duplicate-people bench](docs/benchmarks/2026-11-17-person-dedupe.md) says gbrain's finder has shipped since it was written. `test/timings.json` lists every test file CI ran.
+
+- The merge check now waits for the BrainBench shards and the person-isolation Postgres job, and CI's ripgrep install has its own timeout ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+- Cat 40's runner reads `--out=`, `--world=`, `--step=` and `--paid-window=` the same as their spaced forms, and particle-1 runs on any world only inside a granted paid window ([eval/runner/cat40-model-ladder.ts](eval/runner/cat40-model-ladder.ts)).
+- Reader and judge replies are cached per upstream, so a reply from a keyless fake or a stand-in server never answers a run on the providers' real hosts. Existing shared caches are not read again, so the first run after this change asks the providers again, and a run through a metering proxy on a new port starts its own cache folder ([eval/runner/memory-qa/qa-cache.ts](eval/runner/memory-qa/qa-cache.ts)).
+- A direct provider call on gpt-4o or gpt-4o-mini is refused when it would be sent, in the shared chat client and the budget ledger's paid-request guard, unless the operator names an approved frozen protocol; calls through a metering proxy or the batch lane are not refused yet. gpt-5.4-mini is always refused, and memory-qa no longer falls back to gpt-4o for a benchmark without a default reader or judge ([eval/runner/suspended-models.ts](eval/runner/suspended-models.ts)).
+- The nightly runs the write-agent suites weekly, skips a stable leg that is within two releases of master and compares master with last week's matrix night instead, flags refused tool calls only at three more per 90 trials, and no longer counts gbrain's own refusal of a grep with beside lines as a broken tool call ([docs/nightly.md](docs/nightly.md)).
+- The nightly VM setup puts a timeout on each network step and says which step it is on ([scripts/nightly-vm.sh](scripts/nightly-vm.sh)).
+
+- Every judge check now computes agreement with one shared Cohen's kappa and weighted kappa (`eval/runner/stats/agreement.ts`), in place of ten copies across the runners. A label set where both raters use a single class has no kappa and fails its gate, so an always-"correct" judge checked against all-"correct" labels no longer passes the LongMemEval Redis harness check, the BEAM no-evidence check or the failure-cause labeller gate with kappa 1. The LongMemEval Redis check also requires both classes among its labels, and the BEAM no-evidence check gates every class its instrument declares, not only the classes present. Both of those published checks had labels in every class, so their kappas and verdicts stand, and the Redis check's published tables recompute to the same kappas.
+- A new model-panel module (`eval/runner/stats/panel.ts`) labels judge checks blind with Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra and Claude Opus 5.5, less the judge's own family, takes the majority (a split is "can't tell" and doesn't count) and checks the judge against those labels: kappa at least 0.6 on at least 100 counted items. It refuses a particle-1 or gpt-4o judge, a voter that fails more than 1% of its votes and a judge with no verdict on more than 1% of the decided items. It makes no provider call itself.
+- [eval/CONTRIBUTING.md](eval/CONTRIBUTING.md) tells new categories to use both, and a test fails on a kappa formula written anywhere else.
+
+### Two keyless checks: people undo round trips and a Rust swap-plan adversary
+
+- New category `people-merge-round-trip` ([report](docs/benchmarks/2026-11-29-keyless-blind-spots.md)): on seeded
+  brains it promotes, merges, holds and rejects people candidates, undoes each one and checks that everything the owner
+  can see reads as before and that a world-scoped remote reader never finds a candidate's private canary. At gbrain v0.60.787.0, promote, hold
+  and reject come back exactly; a merge undo lowers the owner page to `agent_written` and leaves a pending proposal.
+- New category `swap-plan-adversary`: 50 single changes to a passing readiness document and 19 shadow-directory fixtures
+  that gbrain's Rust engine swap plan should refuse. At v0.60.787.0 it refuses 53 and reads READY on 16 (13 of 50 in the
+  readiness evaluator, 3 of 19 in the full plan), including a stopped follower and a store that needs a reseed.
+- Both run in the offline CI shard with no key. Their promotion rules are frozen and held until gbrain fixes the three
+  bugs, which are recorded in [the bug ledger](docs/benchmarks/2026-10-01-wave-bugs.md).
+
+### Tests run against gbrain v0.60.787.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.786.0 (`586d1faab`) to v0.60.787.0
+  (`3174db8e7`), gbrain's newest release on 2026-11-29, 1 releases and 11 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+
+## [0.10.283] - 2026-11-30
+
+- README's first table gives each row's report date and says which rows are from November 2026 and which from August to October, and long cells move to footnotes with no number changed; README's changelog keeps two weeks and its entries from 2026-11-01 to 2026-11-10 move to CHANGELOG.md ([README.md](README.md)).
+- The documentation hub's labels question points to the [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md) and says the October W11 review packets were never labelled, and the duplicate-people bench's registry entry says gbrain's finder now ships in releases ([eval/registry.ts](eval/registry.ts)).
+- Releases are cut when three changelog fragments wait or one has waited a day, instead of after every merge, and a results folder's bulk records in a `records/` folder leave /ship's review without a settings pull request first ([CLAUDE.md](CLAUDE.md#versions-and-the-changelog)). `test/timings.json` is refreshed from three green main CI runs and lists all 549 test files that existed then (474 before), so CI's shards split by measured time.
+
+### Tests run against gbrain v0.60.786.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.776.0 (`3a360389f`) to v0.60.786.0
+  (`586d1faab`), gbrain's newest release on 2026-11-29, 10 releases and 103 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+
+### New category: ontology-sql (preregistered, not yet run)
+
+- [docs/benchmarks/2026-11-29-ontology-sql-preregistration.md](docs/benchmarks/2026-11-29-ontology-sql-preregistration.md)
+  preregisters a test of NVIDIA's Auto-Ontology against NVIDIA's own one-shot control and a fair agent that can run SQL,
+  on WWI, BIRD Mini-Dev, FDABench-Lite and BEAVER, with two gbrain arms (gbrain alone, and gbrain on top of the schema
+  agent) and a BEAM memory lane comparing Auto-Ontology's chat-history graph with gbrain. Its registry entry is
+  `docs/benchmarks/preregistrations.d/ontology-sql.json`.
+- `eval/runner/ontology-sql/` holds the runner, the scorer (NVIDIA's `exec_match.py`, vendored with its Apache-2.0
+  notice), the statistics and a keyless CI slice on a small synthetic database.
+- The metering proxy (`eval/runner/harness-metering-proxy.ts`) gains a route profile that lets NVIDIA's unmodified
+  harness call Anthropic, OpenAI, Particle and Voyage through it, and a preflight refuses to start NVIDIA's harness while
+  any of its model endpoints points anywhere but the proxy.
+- The N2 contradiction judge and the N7 extractor follow gbrain's new default models at v0.60.786.0
+  (`anthropic:claude-haiku-5-5` and `anthropic:claude-sonnet-5-5`), as their preregistrations say they do.
+- BEAM lane:
+  - The BEAM harness gains two memory providers, `ao-graph` and `ao-vector`, that run NVIDIA's Auto-Ontology
+    conversation memory unmodified at a pinned commit (`bun run harness:ao install`,
+    `eval/harness-provider/auto-ontology.lock.json`). Every model and embedding call must go through the metering
+    proxy; the providers refuse with a typed error when an endpoint or key is unset or points elsewhere. Both fill the
+    reader's context to the cell's token target (see `eval/harness-provider/CONTRACTS.md`).
+  - A cell can name `models.co_judge`: a second judge from another family that grades every answer beside the
+    protocol judge, with its own summary block and completeness gate.
+  - A cell can name `models.reasoning_effort` for its reader and co-judge, which the harness's OpenAI client then sends;
+    the ontology-sql cells send medium for gpt-6.2-sol, so every arm runs each model at one fixed setting. Cells that
+    name none send what they sent before.
+  - Auto-Ontology cells get their model endpoints from the metering proxy's Auto-Ontology route profile, checked by the
+    same preflight as NVIDIA's harness.
+  - Nine unrun cells for the ontology-sql BEAM lane (gbrain, Auto-Ontology graph and Auto-Ontology turn search, each read
+    by claude-opus-5-5, particle-1 and gpt-6.2-sol at the 100K tier), with a pilot checklist in
+    `eval/harness-provider/cells/ontology-sql/README.md`.
+  - `harness:cell plan` lists gbrain's facts extraction as unpriced when a cell names an extraction model, instead of
+    leaving it out.
+
+## [0.10.282] - 2026-11-29
+
+- cs1-load refuses a world whose cell declares an idle window but wrote no idle record, for example after a cell died during its idle sleep and a resume skipped it, instead of pricing idle from the other worlds ([eval/runner/cs1-load.ts](eval/runner/cs1-load.ts)). The published cost-and-speed results rebuild unchanged.
+
+- Results for turning off Postgres materialization in gbrain's filtered vector searches. At gbrain v0.60.776.0 it makes most of untrusted callers' date-filtered searches on brains of at least 375,000 chunks several times faster with no recall loss, and returns all of the true top 20 pages to those callers on 1% date filters where today's plan returns 60% to 72% on generated data and 85% to 87% on Wikipedia, on pgvector 0.8.7, confirmed on a fresh corpus; every other search should keep today's plan, because broad filters slow down at 75,000 chunks and cold type and frontmatter filters at 20% on 375,000 chunks run into gbrain's 8 s vector budget. The page also reports that budget's incomplete results, pgvector 0.7.4's slowness and PGLite's default index failing to build at 375,000 chunks ([docs/benchmarks/2026-11-26-filtered-vector-material.md](docs/benchmarks/2026-11-26-filtered-vector-material.md)).
+
+- Results of checking three judges against people's labels on 736 judged answers and page items. LongMemEval's official judge grades like people (kappa 0.91 and 0.81) and four of the five LongMemEval verdicts on the README hold; people's labels put W10c's Sonnet 5.5 non-inferiority result on its line (p = 0.0505 against 0.05), and the 500-question whole-history row now gives the people's count. The changing-facts judges match people except on withdrawn facts, so this check can't rule out that judge error changes the current-facts results against the extract-first server. People couldn't agree on the session-page rubric, so that judge is checked by a model panel instead. Labels and a recount script are committed beside the page ([docs/benchmarks/2026-11-29-human-labelled-judge-check.md](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)).
+
+- W10c's whole-history comparison re-judged on all 600 answers by gemini-4-neon as a sensitivity check: gbrain stays within the preregistered 7-point margin for both readers under it, while the Sonnet 5.5 result stays on its line under the preregistered judge with people's labels. The W10c page, the human-labelled judge check and the README row say so, and the verdicts are committed beside the check ([docs/benchmarks/2026-11-29-human-labelled-judge-check.md](docs/benchmarks/2026-11-29-human-labelled-judge-check.md)).
+
+## [0.10.281] - 2026-11-27
+
+- Results: delivering long documents by section (`search.long_page_unit=section`) answers more questions where sources disagree on six unseen worlds, with no harm elsewhere ([section delivery confirmation](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)).
+
+- Hardening: the model ladder refuses particle-1 on a Hard world unless the run names its paid window (`--paid-window`), and the section delivery and newest-build step programs pass one; the section delivery judge check validates the budget the ledger actually uses, never joins another budget run, and refuses to replan into a folder that already holds grades; the oracle gate requires each listed reader's own planned cells.
+
+- **Guards in the cost-and-speed harness.**
+  - The gbrain shim no longer scores a read as fixed evidence when gbrain's starter surface made it drop `limit` or `autocut`. Such a read is classified as not scored, and refused when the caller asks for errors ([eval/systems/gbrain-defaults/shim.py](eval/systems/gbrain-defaults/shim.py)). The readiness probe and Q1's write sampler still check that a session landed on that surface. They accept a read degraded only by the dropped settings and count any other degraded read as a miss ([eval/runner/memory-qa/run-systems.ts](eval/runner/memory-qa/run-systems.ts)).
+  - cs1-load refuses a hosted system with no usable hosting sample, instead of pricing it with no server. A sample that saw none of the system's own containers is not usable ([eval/runner/cs1-load.ts](eval/runner/cs1-load.ts)).
+  - A scheduled job's trigger that exits nonzero is recorded as failed, and the loader refuses to price that world's idle cost without it, including a trigger an older cell recorded with only its exit code ([eval/runner/q1/cell.ts](eval/runner/q1/cell.ts)).
+
+  Each has a keyless test. The published cost-and-speed results rebuild unchanged.
+- **Release notes:** a duplicate changelog fragment for the v0.60.771.0 pin, already released, is removed.
+
+- **Cost and speed for a personal agent: results.** The [results page](docs/benchmarks/2026-11-24-cost-speed.md) prices a heavy user's month for gbrain v0.60.776.0 at its shipped defaults and the extract-first, memory-bank and verbatim-session servers, hybrid search, the file agent, the no-memory floor and full context, with claude-opus-5-5 and particle-1 reading, and times how soon a saved chat session can be found. README's "How gbrain compares" gains the cost-and-speed table, every row naming its build and measurement date. The memory systems' own provider calls are a small part of the bill; the server and the answer model set it. gbrain's low write cost reflects storing and embedding chat sessions without extracting facts from them, and a session saved to gbrain was searchable after 1.2 seconds at the median, with every timed save found. Cost per correct answer, scored by exact key match, doesn't rank these systems, and the page says why. No preregistered decision rule fired. The records and the loader rebuild every number with no provider call: [docs/benchmarks/2026-11-24-cost-speed/](docs/benchmarks/2026-11-24-cost-speed/).
+- **Harness fixes from the run.** The checkpoint watcher skips files a running cell deletes ([eval/runner/shootout-cell.ts](eval/runner/shootout-cell.ts)); the cost-and-speed loader gives the no-memory floor no server, as the plan says, stops asking it for ingest data it never writes, renders the not-run rows and refuses a unit whose usage file is missing ([eval/runner/cs1-load.ts](eval/runner/cs1-load.ts)); the hosting sampler kills a docker call that hangs past a minute; a missed probe records whether its last idle check saw the system idle; and a reader that reads from its cache without reporting cache writes has its full-context cache fills priced at the uncached rate ([eval/runner/cost-speed.ts](eval/runner/cost-speed.ts)). Each has a keyless test.
+- **Cost-and-speed plan amended before any paid call.** The [preregistration](docs/benchmarks/2026-11-24-cost-speed-preregistration.md#amendments) labels write-to-queryable probe searches by their own text in the metering proxy, keeps errored probes out of the percentiles, waits for a quiet system between probes, prices scheduled jobs per run, fixes the hosting price ladders and moves gbrain to v0.60.776.0 before any counted gbrain cell.
+
+- A preregistration for measuring whether turning off Postgres materialization for gbrain's filtered vector searches makes them faster without losing nearest neighbours, across corpus sizes, filter kinds and shares, cache state, PostgreSQL 15 to 18, pgvector 0.7.4 and 0.8.7, and PGLite ([docs/benchmarks/2026-11-26-filtered-vector-material-preregistration.md](docs/benchmarks/2026-11-26-filtered-vector-material-preregistration.md)).
+
+- The weekly held-out line's [results page](docs/benchmarks/2026-11-23-weekly-outcome-line.md) now describes stage 2 as it ran and names each place it departed from its dated plan, with the reason: stage 2's wrong answers never joined the judge-check pool (the pool code takes only the grep agent's cells, and labelling could not have run either way), only claude-opus-5-5 read, two cells were resumed rather than extended, and the fairness check and the continue-or-stop rule sit outside the plan. It also separates the judge check, which never ran and would have used gold and model labels, from the people's fairness check. The [preregistration](docs/benchmarks/2026-11-23-weekly-outcome-line-preregistration.md) gains a dated results note and no frozen line changes. No number changed.
+
+- The engine benchmark's preregistration names its build: gbrain v0.60.777.0 and the Rust addon's digest. It records that this build misses the Rust trigger, because a Rust brain refuses gbrain's own page writes, and that it is counted anyway at gbrain's maintainers' request. It also names the gate-suite run and the LongMemEval inputs, says a second wave follows on the first master release with the Rust engine trunk, and keeps N14 recall on Rust reported-only ([preregistration](docs/benchmarks/2026-11-17-engine-bench-preregistration.md)).
+
+- The engine benchmark's counted wave on gbrain v0.60.777.0 is published, with its FINAL eval-gates file. On this release, gbrain's opt-in Rust engine refuses gbrain's own page write, so it is not ready yet: E1, E2 and E3 read FAIL, and Rust passed 3 of 15 gate suites. PGLite and Postgres gave the same answers on every scored check ([results](docs/benchmarks/2026-11-27-engine-bench.md)).
+
+- Code review of an engine-bench results pull request now leaves out the bulky LongMemEval-S worker files and the stage 3 aggregate, as it already did for the per-runner correctness receipts and the 10,000-page speed receipts. The files stay in the repository; only the review diff skips them.
+
+- A Q1 cell run is labelled paid only when its lease proxy proves every provider goes to its real host. The proxy's status now reports `paid` beside `keyless`, and a proxy that is neither, such as a stand-in with dummy keys, stops the run before it writes anything. Before, any proxy that was not a recognised rehearsal counted as paid.
+- A paid cell run no longer reuses reader or judge replies, or the plain hybrid baseline's embeddings, that a keyless rehearsal cached for the same input. The shared caches keep each upstream mode in its own folder, so replies and embeddings cached before this change at the old top level aren't read again.
+- Every campaign written for one paid window now reserves from that window's ledger, whose cap is the window's cap minus what the window's mint, re-read and labelling commands may spend. A fresh campaign counts what the window's other campaigns hold or have settled, and a lease that would pass the cap is refused before anything launches. The ledger lives in the checkout, so every campaign of a window starts from one checkout, and a window name can't be reused for a grant with a different cap.
+- `cell.ts merge` reads every unit's receipt before it writes, so a missing receipt refuses cleanly instead of crashing after the run configs are written. Units that ran under different upstream modes (a keyless rehearsal, a paid run, or a unit with no upstream record) refuse to merge into one score.
+
+- The weekly held-out line's pilots are published in [the line's results](docs/benchmarks/2026-11-23-weekly-outcome-line.md). A grep agent on claude-opus-5-5 answered 190 of 192 and 192 of 192 named-subject questions on public 200,000- and 1,000,000-token changing-facts worlds, level with gbrain or a few questions ahead of it and two memory servers on one world at each length, and 151 of 158 when questions describe their subject through plain aliases (gbrain not run there). Opus grep missed 12 of 34 misspelling questions. gbrain recovered none of those 12, and the misspellings failed the blind fairness check, so the line stopped before week 1. The three alias development worlds, the per-question records and a recount (`bun eval/runner/weekly-line/results-recount.ts`) are committed.
+- A Q1 cell run now refuses an output folder whose receipts were written under the other upstream, so a paid run can't carry a keyless rehearsal's answers forward, and a regression test checks that a resumed cell asks no answered question again.
+
+Reviews leave out the weekly held-out line's per-question answers, judgments and rows records under `docs/benchmarks/2026-11-23-weekly-outcome-line/pilot/`, so the results pull request that adds them fits the review's size limit; its receipts, run configs, lease files, results page, plan, registry entry and recount stay in review.
+
+### Tests run against gbrain v0.60.776.0
+
+- `package.json` and `bun.lock` move the `gbrain` dependency from v0.60.771.0 (`97ef356f5`) to v0.60.776.0
+  (`3a360389f`), gbrain's newest release on 2026-11-26, 5 releases and 103 commits later.
+  [docs/gbrain-under-test.md](docs/gbrain-under-test.md#the-pin) names the new pin. No result was rerun.
+
 ## [0.10.280] - 2026-11-25
 
 - **The Ubicloud runner no longer puts its API key in curl's arguments.** `scripts/ubicloud/ubi-runner.sh` passed
@@ -7293,6 +7949,246 @@ Saved JSONs were added for the tight result and ordinary settings. One shipped-d
 ## [0.1.0] - prior
 
 Initial BrainBench included world-v1 and amara-life-v1, the 12-category catalog, LongMemEval-S integration and the v0.40.6.0 snapshot. Its historical 97.60% LongMemEval figure was compared with MemPalace's 96.6% raw figure; subsequent releases clarified the metric and comparison limits. See the dated reports for the original experiments.
+
+## README.md changelog, 2026-11-01 to 2026-11-10
+
+On 2026-11-29 README.md kept its last two weeks of changelog, from 2026-11-15 on, and its entries from 2026-11-01 to
+2026-11-10 moved here unchanged, newest first; in them, "this page" means README.md.
+
+### 2026-11-10: A known limit on BEAM questions their cited turns don't support
+
+Known limits gains one bullet: between about a quarter and a half of the cited BEAM questions behind our results (27.5%
+at 100,000 tokens to 52.2% at 10 million) have a reference answer that the turns they cite don't support, by at least
+one of two validator models, and rescoring every published BEAM result we can on only the questions both validators pass
+changes no published verdict. The bullet gives the BEAM-10M file-agent gap on those questions (-7.5 points, -19.5 to
++4.2, against the published -8.7, -16.4 to -1.4), the descriptive comparisons that lose or gain separation in both
+directions, and the results that can't be rescored. No number in the tables changed, and the scoreboard block stays as
+its receipt renders it. Why: the numbers we publish on BEAM carry this noise, and readers should know how much it moves
+them ([item-support findings](docs/benchmarks/2026-11-10-beam-item-support.md)).
+
+### 2026-11-10: The whole-history cost comparison is for one question per history
+
+The LongMemEval takeaway, the whole-history row and its footnote now say that gbrain's reader cost was about a seventh
+of the whole history's with one question per history, as W10c measured it. A history asked several questions can be
+read from a prompt cache after the first, which wasn't measured. A note under the scoreboard block says S2b
+full-context's spend was measured with a harness that never let a later question hit OpenAI's prompt cache, so it
+overstates that arm's cost. No accuracy figure changed. [Corrections](docs/corrections.md#full-context-reads-and-openais-prompt-cache).
+
+### 2026-11-09: The README opens with a scorecard against working without gbrain
+
+The page now reads like the eval READMEs people use: one sentence on what gbrain-evals asks, the results on the first
+screen against setups without gbrain, plain labels, a quick start that needs no keys, and version detail on a linked
+page. No figure changed value; every number is copied from its report, and some secondary figures now live only in their
+reports. The whole-history row gives the token counts its report measured instead of "~115,000", which came from another
+report.
+
+- **Opening.** One sentence on what gbrain-evals is and the question it answers, and a short "What gbrain does" that
+  names the pin. The section "The gbrain under test" (about 550 words on the commits outside the release, the search and
+  read defaults changed since results were measured, and flag names such as `search.query_facts_block`), the capability
+  list and the paragraph on when the keyless correctness checks last ran moved to [the gbrain under
+  test](docs/gbrain-under-test.md). The pin table moved to the quick start.
+- **Results.** Three takeaways open the section. The table gains "Without gbrain" and "With gbrain" columns and leads
+  with the experiments that have an arm without gbrain: live recall phase 2 (new here: Opus 5.5 13.3% with no retrieval
+  against 86.7% with gbrain's tools, particle-1 9.3% against 68.0%), the hard company questions and their newer worlds
+  against plain files, the permission runs, the whole-history comparison (moved from the comparisons) and the
+  head-to-head scoreboard's BEAM-10M rows against no memory (25.8%) and against the file agent (67.6% against 58.9%).
+  Concept search now shows the plain vector index it was measured against. Rows with no such arm say "not tested".
+  Labels use plain words instead of internal names (`recall_all@5`, W10a, N9, Cat 35 and others), each row links one
+  report, and caveats moved from the cells to numbered notes under the table. The BEAM wave 2 row moved to the
+  comparisons, which already described it.
+- **Comparisons.** A lead paragraph says where gbrain is ahead and that the largest sealed head-to-head ranks no system.
+  The whole-history and agent-task paragraphs moved into the results table, because the whole history and plain files
+  are setups without gbrain rather than other memory systems. The paragraphs after the scoreboard block call the F6
+  rerun "a rerun at a newer gbrain" and no longer name a pull request.
+- **Known limits.** A first entry repeats the hard company questions' weak spot, where sources disagree. Ledger entry
+  codes became one link to the bug ledger, and F6 and RS1 are described instead of named. The RS1 entry no longer gives
+  what minting cost or the per-eval budget; it says the full design cost more than one eval is allotted and a version
+  that fit would detect only about 6.5 to 7.7 points.
+- **Quick start.** A numbered quick start that runs with no API keys replaces "Try a small experiment". The paid
+  commands follow it as pointers, without a cost estimate.
+- **Disclosures.** The gbrain, Particle and OpenAI lines moved from beside individual results to one closing section,
+  and [disclosures](docs/disclosures.md) says so.
+
+Why: a reader deciding whether to try gbrain should see, before any method or version text, how an agent does with
+gbrain against the same agent without it, in words that need no knowledge of our internal names.
+
+### 2026-11-09: The N2 judges row counts OpenAI cache writes
+
+The contradiction-judge row gives the cheapest passing model, gpt-6-luna, as $0.24 per 1,000 pairs (was $0.21). N2's
+runner priced OpenAI's cache writes as plain input, and almost every judge prompt was a cache write; the
+[corrections page](docs/corrections.md#openai-cache-writes) lists every OpenAI figure that moved. Luna is still the
+cheapest passing model. Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former
+president of Y Combinator. Garry Tan runs Y Combinator.
+
+### 2026-11-09: Re-pin to gbrain `d253ec0ff`
+
+The pinned product moves from `62637c96a` (v0.60.557.0) to master `d253ec0ff` (v0.60.623.0). The memory trust row's
+keyless check names the new pin: Cats 37 to 39 pass their keyless contracts at `d253ec0ff`. No paid result was rerun,
+and every other row keeps the commit it was measured at.
+
+### 2026-11-08: The F6 BEAM-1M known limit gives its intervals and points to the narrowed RS1 test
+
+The known limit on ranking gbrain among the memory servers said "F6's 24 conversations put gbrain `0ccf2bdd` 1.4 to 9.3
+points above four external systems at 8,000 tokens, which describes them but can't rank them". It now gives F6's
+BEAM-1M gaps to the two leading servers with their 95% intervals under both judges, from the
+[GST-1365 results](docs/benchmarks/2026-11-05-gst-1365-judge-robustness.md): memory-bank +2.0 (-1.4 to +5.4) and
+extract-first +3.5 (+0.4 to +6.5) under frontier judges, +1.3 (-0.9 to +3.7) and +4.8 (+2.6 to +7.1) under
+gpt-4.1-mini. It says those comparisons were preregistered as descriptive, on the set gbrain's settings were chosen on,
+at `0ccf2bdd`, and that no non-inferiority claim exists until RS1 reports. The stage 0 sentence stays, and a new one
+links the [narrowed RS1 preregistration](docs/benchmarks/2026-11-08-rs1-narrow-preregistration.md), which revives RS1 as
+that test. Why: the old range had no intervals, put four systems in one range and came from BEAM's judge alone, so it read as a
+ranking it could not support. No number in the current-state tables changed.
+
+### 2026-11-05: The Q1 block's comparisons under frontier judges
+
+A paragraph after the F6 pointer under the Q1 block reports GST-1365: under frontier judges, 20 of F6's and Q1's 21
+published gbrain comparisons on BEAM hold, and the BEAM-100K file agent's lead over gbrain's component row depends on
+the judge, 5.1 points (1.3 to 8.6) under gpt-4.1-mini and 3.4 (-1.2 to 8.3) under frontier judges
+([results](docs/benchmarks/2026-11-05-gst-1365-judge-robustness.md)). It carries the gbrain and OpenAI lines, because its
+three-reader comparisons include gpt-6.1-sol's reader rows. The rendered block and every number in it are unchanged.
+
+### 2026-11-04: A known limit on BEAM's judge for comparing answer models; the F6 pointer names the particle-1 add-on
+
+Known limits gain one entry. On the eight F6 cells that the particle-1 add-on judged twice, gpt-4.1-mini scores
+particle-1 above Opus 5.5 and GPT-6.1 Sol scores it below, so reader gaps under BEAM's canonical judge depend on the
+judge ([finding](docs/findings/2026-11-04-particle-1-f6-addon.md)). The entry carries the Particle line. The F6 pointer
+under the Q1 block links the finding. No number in the current-state tables changed.
+
+### 2026-11-04: The reader replay row's Holm p is exact
+
+The Opus 5.5 reader replay row's Holm p is 0.0002 (was 0.0006). The superiority gate returned the share of bootstrap
+draws at or below zero, which is not a p-value; the exact one-sided sign-flip p replaces it
+([audit](docs/audit/2026-11-04-superiority-p.md)). The row's claim, higher than Sonnet 4.6, stands. No other part
+changed.
+
+### 2026-11-04: Known limits name the stopped RS1 ranking set
+
+Known limits gain one entry: no sealed set here is big enough to rank gbrain among the memory servers, and RS1, the
+sealed ranking set built for that, stopped at stage 0 on November 4, because its full design costs about $8,200 all-in
+and a $2,000 version would detect only about 6.5 to 7.7 points ([stage 0 finding](docs/benchmarks/2026-11-04-rs1-stage0.md)).
+No other part changed.
+
+### 2026-11-03: Known limits name the retired SkillOpt benchmark
+
+Known limits gain one entry: no benchmark here measures a skill optimizer any more, because Opus 5.5 with no skill
+already answers 36 of 36 `query` and 35 of 36 `briefing` gate tasks on the harder SkillOpt task set, so the benchmark
+is retired, and Garry Tan decided to deprecate gbrain's iterative SkillOpt loop ([retirement finding](docs/benchmarks/2026-11-03-skillopt-retired.md)).
+No other part changed.
+
+### 2026-11-03: A pointer to the F6 current-master rerun
+
+One line under the Q1 block points to the F6 rerun's published scoreboard (gbrain `0ccf2bdd`). The Q1 block and its
+numbers are unchanged; they stay Q1's until the custodian re-renders them from the F6 receipt (#337).
+
+### 2026-11-03: The Q1 block is re-rendered under the stop rule
+
+The Q1 block and the scoreboard tables are the custodian's re-render of the receipt with `scoreboard.ts` at
+`a1c346e8` (results commit `bf902d9f`, `SHA256SUMS` `00fabc3b`), so the file agent's 7 `context_overflow` stops
+now score 0. Its BEAM-10M cell moves from incomplete 68.0% (193/199) to 67.2% (199/199), and its BEAM-1M sealed cell
+from 71.1% (239/240) to 71.1% (240/240). The first loss bullet now reads 67.6% vs 58.9% on the 198 of 199 questions
+scored for both, with a 12.4-point detectable difference (was 68.3% vs 59.0% on 192, 12.9 points), and the opening
+sentence rounds the power check to 13.6 points. The paragraph above the block names the new commit and drops the
+explanation the re-render made unnecessary. No other row changed.
+
+### 2026-11-03: The Q1 file agent's context-overflow stops count as product failures
+
+The paragraph above the Q1 block now says that the block's two file-agent cells (68.0% on BEAM-10M, 193/199, and
+71.1% on BEAM-1M sealed, 239/240) leave out 7 `context_overflow` stops that the preregistered outcome rule scores 0 as
+product failures, and what changes when the receipt is rendered again in custody: both cells cover every question, the
+BEAM-10M cell falls and the loss bullet's shared questions become the 198 gbrain's whole-system row scored. The
+block's hash check pins it to the published render, so the block itself is unchanged until that custody render.
+`eval/runner/scoreboard.ts` now takes its product failures from the outcome rules; the rescore is in
+[corrections](docs/corrections.md#q1-head-to-head-scoreboard).
+
+### 2026-11-03: Re-pin to gbrain `62637c96a`
+
+The pinned product moves from `311a83bbe` (v0.60.553.0) to master `62637c96a` (v0.60.557.0). One read default outside
+the mode bundles changed in the range: since v0.60.555.0 (gbrain#8448) the facts block runs only on a `query` that
+passes a token budget and adds at most `limit` rows, so that paragraph's facts-block sentence now says so. The memory
+trust row's keyless check names the new pin: Cats 37 to 39 pass their keyless contracts at `62637c96a`. No paid result
+was re-run, and every number keeps its own commit.
+
+### 2026-11-02: Re-pin to gbrain `311a83bbe`
+
+The pinned product moves from `a131fb20e` (v0.60.549.0) to master `311a83bbe` (v0.60.553.0). No read default
+outside the mode bundles changed in the range, so that paragraph stands. The memory trust row's keyless check names the
+new pin: Cats 37 to 39 pass their keyless contracts at `311a83bbe`. No paid result was re-run, and every number keeps
+its own commit.
+
+### 2026-11-02: Re-pin to gbrain `a131fb20e`
+
+The pinned product moves from `ca1281a2e` (v0.60.542.0) to master `a131fb20e` (v0.60.549.0). No read default
+outside the mode bundles changed in the range, so that paragraph stands. The memory trust row's keyless check names the
+new pin: Cats 37 to 39 pass their keyless contracts at `a131fb20e`. No paid result was re-run, and every number keeps
+its own commit.
+
+### 2026-11-02: Re-pin to gbrain `ca1281a2e`
+
+The pinned product moves from `3ec766c40` (v0.60.531.0) to master `ca1281a2e` (v0.60.542.0). The paragraph on read
+defaults outside the mode bundles now covers five: since v0.60.536.0 a remote reader also gets text below the owner's
+own notes quoted, with more read surfaces quoted through v0.60.541.0. Its claim that `search_exact`, `get_chunks` and
+timeline rows return stored text no longer holds and is gone. The memory trust row's keyless check names the new pin:
+Cats 37 to 39 pass their keyless contracts at `ca1281a2e` after the harness read labels and facts inside the fence. No
+paid result was re-run, and every number keeps its own commit.
+
+### 2026-11-02: The full-context paragraph carries the gbrain and OpenAI lines
+
+The "Retrieval or the whole history" paragraph reports gbrain's result and GPT-6.1 Sol's beside particle-1's, so after
+the Particle line it now carries two more from [docs/disclosures.md](docs/disclosures.md): gbrain is Garry Tan's own project. Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator. No
+figure changed.
+
+### 2026-11-01: The particle-1 sentence carries its disclosure
+
+The particle-1 sentence in the "Retrieval or the whole history" paragraph now ends with the line from
+[docs/disclosures.md](docs/disclosures.md): Y Combinator, which Garry Tan runs, is an investor in Particle. No figure
+changed.
+
+### 2026-11-01: The reader replay row no longer ranks readers
+
+The reader replay row said "Best reader on the same retrieval" and "above Sonnet 4.6's 453 after Holm". W10b's
+[preregistration](docs/benchmarks/2026-10-06-longmemeval-w10-preregistration.md) tests each reader against the replayed
+Sonnet 4.6 run, one-sided with Holm across six arms, and says a pass reads "this reader scored higher than Sonnet 4.6 on
+this retrieval". It never compares the newer readers with each other, so "best" was a ranking it does not support. The
+row now says Opus 5.5 scored higher than Sonnet 4.6 and that the test does not rank the newer readers. The comparator
+count changes from 453 to 451: 453 is Sonnet 4.6's score under gbrain's own judge wrapper in the
+[2026-09-29 run](docs/benchmarks/2026-09-29-longmemeval-opaque-qa.md), while the Holm test and the row's 474 use the
+official `gpt-4o` judge, under which Sonnet 4.6 scored 451.
+
+### 2026-11-01: particle-1's two W10c rows join the full-context paragraph
+
+The "Retrieval or the whole history" paragraph gains one sentence from the [particle-1 replay](docs/benchmarks/2026-11-01-longmemeval-particle-replay/REPORT.md): particle-1 at high effort answered 135 of the 150 W10c questions on gbrain's retrieval and 140 with the whole history, within the preregistered 7-point margin by the registered test (decision G; Tango's score test puts it just outside, p = 0.060), at $0.0047 and $0.0275 per question at list price. The plan for particle-1 adds this sentence whatever the result; the paragraph's headline and its Sonnet 5.5 and GPT-6.1 Sol numbers do not change. The report also finds that at this history size particle-1 reading the whole history costs about what Sonnet 5.5 reading gbrain's retrieval costs; whether the headline moves toward longer histories is a separate decision.
+
+### 2026-11-01: Results name their commits; N14 row; corrections and history move out
+
+gbrain-evals #241, the documentation refresh at the pin `3ec766c40` (v0.60.531.0).
+
+- **Results.** Every row names the gbrain commit it was measured at: the multi-relation planner its held-out build
+  `94bd52e01` (was v0.60.60.0), Cat 41 its candidate `b3f4e8b` (was v0.60.46.0), the three managed-sync rows
+  `0ba3b1f7c`, `846bea442` with `a99c00565`, and `1935c74a` (were release numbers), sync freshness `4ba4c36f` (was
+  v0.60.316.0), the first managed sync `426c4ef5` with its merge commit, and Cat 35 `079941d2` (was "Cat 35 run"). The
+  ClientRead row says gbrain's fix in v0.60.114.0 was not measured here (was "fixed by"). A new N14 row reports
+  large-page fidelity, counted at the previous pin `7a6bdd3`, where every preregistered rule passed for the first time.
+  The sentence under the pin table now lists `94bd52e01` and `079941d2` beside `a7cb37b` as the commits outside the
+  release's history.
+- **Reruns.** The paragraph under the table said all 29 bug-ledger reproductions "pass at `77cf8e111`" and that the
+  correctness rows are "rerun at every pin". No re-pin since `77cf8e111` has rerun them in full, so it now says they were
+  last measured in full there, and that CI's smaller offline-tier versions passed at `3ec766c40` in #223's checks.
+- **Comparisons.** Each comparison names its gbrain commit and links its report or the comparisons page: strict recall
+  and the `gpt-5.4` reader (`109b992`), whole history (`c5fb0201`), PrecisionMemBench (`2efaaf8f`), BEAM wave 2
+  (`71b6d85`), concept search (`d44296c`) and Cat 40 (`3e4ff61ce`, `51f865d78`). A new paragraph above the scoreboard
+  block explains that its file-agent loss compares gbrain's whole-system row (59.0%) on 192 shared questions, not the
+  8k row in its table (56.3%), and that its 12.9-point and 13.58-point detectable differences come from different
+  comparisons. The block itself is unchanged, because its hash is published at `f15e7302`; the generator's clearer
+  sentence appears at the next custody render.
+- **Pin section.** It said arms that measure gbrain's own defaults take all four new read defaults; it now names those
+  arms and says the scoreboard's gbrain-defaults container builds `f05943e6` and runs none of them.
+- **Known limits.** The open-loops, contradiction-scanner and associative-recall lines name their ledger entries; the
+  first two were checked against gbrain's source at the pin, and the third names its commit, `3a284ae`. A new line says
+  the scoreboard's gbrain rows measure `f05943e6`, not the pin.
+- **Moved out.** The Corrections section moved to [docs/corrections.md](docs/corrections.md), together with the
+  retirement of the first Cat 40 world's success figures, which the finance row and the agent-task comparison carried;
+  "Where to read next" links it. The entries of this changelog from 2026-04-21 to 2026-10-31 moved to CHANGELOG.md. The
+  repository row no longer names a version (was v0.10.139), so a release stamp no longer needs an entry here.
 
 ## README.md changelog, 2026-04-21 to 2026-10-31
 

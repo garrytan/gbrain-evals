@@ -16,11 +16,16 @@
  * each item of a skipped or unbuilt suite gets a skipped outcome row with the reason, which a resume replaces once it runs.
  *
  * Tiers:
- *   nightly  tool-contract-replay, concurrent-writers, system-smokes, refresh-barrier-agents and refused-write-agents;
- *            agent suites on gpt-6.2-sol at k = 3
- *   matrix   every suite; claude-opus-5-5 and gpt-6.2-sol; k = 3 on agent suites, 1 on QA, except that a suite whose config
+ *   nightly  tool-contract-replay, concurrent-writers and system-smokes, all keyless. The two write-agent suites
+ *            (refresh-barrier-agents, refused-write-agents) passed every trial night after night, so they run weekly, on
+ *            the matrix tier only
+ *   matrix   every suite; claude-opus-5-5 and gemini-4-neon; k = 3 on agent suites, 1 on QA, except that a suite whose config
  *            names stable_trials runs that many on --ref stable (Cat 40 world M runs one trial on stable and three on
- *            master; report.ts then compares the two at pass^1 and files no strong flip between unequal trial counts)
+ *            master; report.ts then compares the two at pass^1 and files no strong flip between unequal trial counts).
+ *            The stable leg is skipped when stable is within STABLE_SKIP_RELEASES releases of master (stableLegSkip): it
+ *            writes a night with every suite skipped and the reason, exits 0, and master's report compares with last
+ *            week's matrix master night instead. `bun eval/runner/nightly/run.ts --stable-leg-check` prints the decision
+ *            without a VM.
  *   smoke    every item once on master with both readers
  *   bisect   one suite's firing items on one commit (bisect.ts calls it)
  * Keyless suites (replay, trials, smokes) never call a model and run without keys on every tier. Suites that call models
@@ -56,22 +61,22 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { ledgerStatus } from '../budget-ledger.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
-import { ADAPTERS, callsModels, skippedRows, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
+import { ADAPTERS, callsModels, skippedRows, suiteJudges, suiteReaderSettings, type NightContext, type SuiteRun, type Tier, worktreeAt } from './adapters.ts';
 import { DEVSET_PATH, loadDevSet, suiteDigest, type DevSet } from './devset.ts';
 import { NightlyCache } from './judge-cache.ts';
 import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun, reconcileNightRun } from './ledger.ts';
 import { appendOutcome, outcomeKey, qualifiedModel, readOutcomes, resumable, type Outcome } from './outcome.ts';
-import { findPreviousNight, writeReport, type NightManifest, type StableResolution, type SuiteStatus } from './report.ts';
+import { findPreviousMatrixNight, findPreviousNight, writeReport, type NightManifest, type StableLeg, type StableResolution, type SuiteStatus } from './report.ts';
 import { OLD_RELEASE } from './smokes/upgrade-from-old.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
 /** Retries of one night (resumes after the first invocation). */
 export const MAX_RETRIES = 2;
-const FRONTIER = ['claude-opus-5-5', 'gpt-6.2-sol'];
+const FRONTIER = ['claude-opus-5-5', 'gemini-4-neon'];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
-  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'refresh-barrier-agents', 'refused-write-agents'], readers: ['gpt-6.2-sol'], k: null },
+  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes'], readers: ['gemini-4-neon'], k: null },
   matrix: { suites: null, readers: FRONTIER, k: null },
   smoke: { suites: null, readers: FRONTIER, k: 1 },
   bisect: { suites: null, readers: null, k: null },
@@ -110,10 +115,10 @@ export function parseArgs(argv: readonly string[]): NightArgs {
 }
 
 /**
- * Whether a suite's runner can run a reader. Agent suites take Claude and GPT readers only: Part C's worker refuses any
- * other provider, and the Cat 40 Hard runner refuses particle-1 (amendment A6) and would fail the whole cell run with it.
+ * Whether a suite's runner can run a reader. Agent suites take Claude, Gemini and GPT readers only: Part C's worker
+ * refuses any other provider, and the Cat 40 Hard runner refuses particle-1 (amendment A6) and would fail the whole cell run with it.
  */
-export const runsReader = (s: Pick<DevSet['suites'][number], 'kind'>, reader: string) => s.kind !== 'agent' || /^(anthropic|openai):/.test(qualifiedModel(reader));
+export const runsReader = (s: Pick<DevSet['suites'][number], 'kind'>, reader: string) => s.kind !== 'agent' || /^(anthropic|openai|gemini):/.test(qualifiedModel(reader));
 
 /** A suite's trial count on a matrix night's stable leg (its config's stable_trials), or null when it runs the tier's k. */
 export const stableTrials = (s: Pick<DevSet['suites'][number], 'config'>, a: { tier: Tier; ref?: string }): number | null =>
@@ -130,6 +135,18 @@ export function planSuites(devset: DevSet, a: Pick<NightArgs, 'tier' | 'suites' 
     .map(s => ({ suite: s, digest: suiteDigest(s), items: s.items.filter(i => a.items === null || a.items.some(x => x === i.id || x.endsWith(`:${i.id}`))),
       readers: callsModels(s) ? (a.readers ?? tier.readers ?? devset.readers).filter(r => runsReader(s, r)) : [null], k: a.k ?? stableTrials(s, a) ?? tier.k ?? devset.k[s.kind] }))
     .filter(r => r.items.length > 0 && r.readers.length > 0);
+}
+
+/** On --resume, keep each model-calling suite's recorded readers so a default-roster change never swaps readers mid-night. */
+export function resumePlan(plan: SuiteRun[], saved: Pick<NightManifest, 'suites' | 'fake'> | null): SuiteRun[] {
+  if (!saved || saved.fake) return plan;
+  const byId = new Map(saved.suites.map(s => [s.id, s]));
+  return plan.map(r => {
+    const prev = byId.get(r.suite.id);
+    if (!prev || !callsModels(r.suite)) return r;
+    const kept = prev.readers.filter((x): x is string => typeof x === 'string' && x !== 'fake');
+    return kept.length ? { ...r, readers: kept } : r;
+  });
 }
 
 /**
@@ -198,6 +215,42 @@ export function resolveStable(clone: string): { sha: string; stable: StableResol
   return { sha: sha.stdout.trim(), stable: { remote: shown, tag_object: peeled ? tag! : null, resolved_at: new Date().toISOString() } };
 }
 
+/** A matrix night's stable leg runs only when stable is more than this many releases behind master. */
+export const STABLE_SKIP_RELEASES = 2;
+
+const versionOf = (tag: string) => /^v(\d+(?:\.\d+)*)$/.exec(tag)?.[1]?.split('.').map(Number) ?? null;
+const newerVersion = (a: number[], b: number[]) => { for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0); return false; };
+
+/**
+ * Whether to skip tonight's stable leg, from `git ls-remote --tags` output: stable's release is the newest version tag
+ * on stable's commit, and every newer version tag is a release master has that stable lacks (gbrain releases from
+ * master). The leg is skipped when STABLE_SKIP_RELEASES or fewer are newer, and runs when stable carries no version tag.
+ */
+export function stableLegSkip(lsRemote: string): { skip: boolean; leg: StableLeg | null; stable_version: string | null; newer_releases: string[] } {
+  const peeled = new Map<string, string>();
+  for (const line of lsRemote.split('\n')) {
+    const m = /^([0-9a-f]{40})\trefs\/tags\/(.+?)(\^\{\})?$/.exec(line.trim());
+    if (m && (m[3] || !peeled.has(m[2]!))) peeled.set(m[2]!, m[1]!);
+  }
+  const stableCommit = peeled.get('stable');
+  const releases = [...peeled].flatMap(([tag, sha]) => { const v = versionOf(tag); return v ? [{ tag, sha, v }] : []; });
+  const mine = releases.filter(r => r.sha === stableCommit).sort((x, y) => (newerVersion(x.v, y.v) ? -1 : 1))[0];
+  if (!mine) return { skip: false, leg: null, stable_version: null, newer_releases: [] };
+  const newer = releases.filter(r => newerVersion(r.v, mine.v)).sort((x, y) => (newerVersion(x.v, y.v) ? 1 : -1)).map(r => r.tag);
+  const skip = newer.length <= STABLE_SKIP_RELEASES;
+  const stable_version = mine.tag.slice(1);
+  return { skip, stable_version, newer_releases: newer, leg: skip ? { skipped: true, stable_version, newer_releases: newer,
+    reason: `stable ${mine.tag} is ${newer.length} release${newer.length === 1 ? '' : 's'} behind master (${newer.join(', ') || 'none'}), within the ${STABLE_SKIP_RELEASES} that skip it` } : null };
+}
+
+/** The tags on a gbrain remote, as `git ls-remote --tags` prints them; throws when the remote can't be read. */
+export function remoteTags(remote: string): string {
+  const ls = spawnSync('git', ['ls-remote', '--tags', remote], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  const redact = (s: string) => s.replace(/\/\/[^/@\s]*@/g, '//');
+  if (ls.status !== 0) throw new Error(`git ls-remote --tags ${redact(remote)} failed: ${redact((ls.stderr || ls.error?.message || '').split('\n')[0]!)}`);
+  return ls.stdout;
+}
+
 /** A ref's commit in the clone; stable is read from the remote's tag (resolveStable). */
 export function resolveRef(clone: string, ref: string): string {
   return ref === 'stable' ? resolveStable(clone).sha : git(clone, 'rev-parse', `${ref}^{commit}`);
@@ -226,6 +279,12 @@ function fixLine(code: keyof typeof EXIT, what: string, dir: string, partial: st
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
+  if (argv[0] === '--stable-leg-check') {
+    const i = argv.indexOf('--remote');
+    const { leg: _leg, ...decision } = stableLegSkip(remoteTags(i >= 0 ? argv[i + 1]! : 'https://github.com/garrytan/gbrain.git'));
+    console.log(JSON.stringify({ ...decision, rule: `skip when stable is ${STABLE_SKIP_RELEASES} or fewer releases behind master` }));
+    return 0;
+  }
   const resumeAt = argv.indexOf('--resume');
   let saved: NightManifest | null = null;
   let a: NightArgs;
@@ -240,11 +299,49 @@ export async function main(argv: readonly string[]): Promise<number> {
 
   const { sha, stable } = nightCommit(a.clone, a.ref, saved);
   const devset = a.devset ? loadDevSet(dirname(a.devset), basename(a.devset)) : loadDevSet();
-  const plan = planSuites(devset, a);
+  const plan = resumePlan(planSuites(devset, a), saved);
   if (!plan.length) throw new Error('no suite and item matches the tier, --suites and --items');
   const dir = a.nightDir ?? join(a.out!, a.night, refLabel(a.ref, sha));
   if (!saved && existsSync(join(dir, 'night.json'))) throw new Error(`${dir} already holds a night; resume it with \`bun eval/runner/nightly/run.ts --resume ${dir}\`, or pass another --out or --night`);
+  const plannedJudges = new Map<string, Record<string, string> | undefined>();
+  const plannedReaderSettings = new Map<string, Record<string, string> | undefined>();
+  if (!a.fake) {
+    for (const r of plan) {
+      const expected = suiteJudges(r.suite, r.readers);
+      const expectedSettings = suiteReaderSettings(r.suite, r.readers);
+      const before = saved?.suites.find(s => s.id === r.suite.id);
+      if (saved) {
+        if (before?.judges && expected && JSON.stringify(before.judges) !== JSON.stringify(expected)) {
+          throw new Error(`--resume ${dir}: ${r.suite.id} recorded judges ${JSON.stringify(before.judges)}, but current rules select ${JSON.stringify(expected)}; start a fresh night instead of mixing judges`);
+        }
+        if (JSON.stringify(before?.reader_settings ?? null) !== JSON.stringify(expectedSettings ?? null)) {
+          throw new Error(`--resume ${dir}: ${r.suite.id} recorded reader settings ${JSON.stringify(before?.reader_settings ?? null)}, but current rules select ${JSON.stringify(expectedSettings ?? null)}; start a fresh night instead of mixing reader settings`);
+        }
+        plannedJudges.set(r.suite.id, before?.judges);
+        plannedReaderSettings.set(r.suite.id, before?.reader_settings);
+      } else {
+        plannedJudges.set(r.suite.id, expected);
+        plannedReaderSettings.set(r.suite.id, expectedSettings);
+      }
+    }
+  }
   mkdirSync(dir, { recursive: true });
+  if (!saved && a.tier === 'matrix' && a.ref === 'stable') {
+    const remote = spawnSync('git', ['-C', a.clone, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).stdout.trim();
+    const { leg } = stableLegSkip(remoteTags(remote || a.clone));
+    if (leg) {
+      const reason = `stable leg skipped: ${leg.reason}`;
+      const manifest: NightManifest = {
+        schema: 'nightly-night/1', night: a.night, ref: a.ref, sha, version: leg.stable_version, stable, tier: a.tier, fake: a.fake,
+        devset: { path: a.devset ?? DEVSET_PATH, digest: devset.digest }, suites: plan.map(r => ({ id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, items: r.items.length, status: 'skipped', reason })),
+        started_at: new Date().toISOString(), finished_at: new Date().toISOString(), budget: null, argv: [...argv], attempts: 1, exit: null, stable_leg: leg,
+      };
+      writeFileSync(join(dir, 'night.json'), JSON.stringify(manifest, null, 2) + '\n');
+      writeReport({ dir });
+      console.log(JSON.stringify({ night: dir, sha, exit: null, flags: 0, stable_leg: leg, report: join(dir, 'report.md') }));
+      return 0;
+    }
+  }
   const lock = join(dir, 'run.lock');
   if (existsSync(lock)) {
     const pid = Number(readFileSync(lock, 'utf8'));
@@ -266,8 +363,10 @@ export async function main(argv: readonly string[]): Promise<number> {
     const statuses: SuiteStatus[] = plan.map(r => {
       const gap = requirementGap(a.clone, sha, r.suite.requires?.gbrain_commit);
       const before = saved?.suites.find(s => s.id === r.suite.id);
-      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, items: r.items.length, status: 'skipped', reason: gap }
-        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
+      const judges = plannedJudges.get(r.suite.id);
+      const reader_settings = plannedReaderSettings.get(r.suite.id);
+      return gap ? { id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, ...(judges ? { judges } : {}), ...(reader_settings ? { reader_settings } : {}), items: r.items.length, status: 'skipped', reason: gap }
+        : { id: r.suite.id, digest: r.digest, k: r.k, readers: a.fake && callsModels(r.suite) ? ['fake'] : r.readers, ...(judges ? { judges } : {}), ...(reader_settings ? { reader_settings } : {}), items: r.items.length, status: before?.status === 'not_built' ? 'not_built' : 'pending' };
     });
     const manifest: NightManifest = {
       schema: 'nightly-night/1', night: a.night, ref: a.ref, sha, version: gut.version, stable, tier: a.tier, fake: a.fake,
@@ -338,7 +437,10 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (closeOwnedNightRun(manifest.budget, exit !== null)) manifest.budget!.closed_at = new Date().toISOString();
     writeManifest();
     const stableDir = a.tier === 'matrix' && a.ref === 'master' && a.out ? join(a.out, a.night, 'stable') : null;
-    const summary = writeReport({ dir, previous: previousDir, stable: stableDir, gbrainClone: a.clone });
+    const stableNight = stableDir && existsSync(join(stableDir, 'night.json')) ? JSON.parse(readFileSync(join(stableDir, 'night.json'), 'utf8')) as NightManifest : null;
+    const stableLeg: StableLeg | null = !stableDir || (stableNight && !stableNight.stable_leg) ? null
+      : stableNight?.stable_leg ?? { skipped: true, reason: 'no stable night ran before master tonight', stable_version: null, newer_releases: [] };
+    const summary = writeReport({ dir, previous: previousDir, stable: stableLeg ? null : stableDir, lastWeek: stableLeg ? findPreviousMatrixNight(outRoot, a.night) : null, stableLeg, gbrainClone: a.clone });
     console.log(JSON.stringify({ night: dir, sha, exit, flags: (summary.flags as unknown[]).length, report: join(dir, 'report.md') }));
     if (!exit) return 0;
     const what = exit === 'NIGHTLY_VM_LOST' ? `stopped by ${signalled}; running suites were killed`

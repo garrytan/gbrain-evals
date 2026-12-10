@@ -87,8 +87,10 @@ describe('paid flags without a ledger run are refused', () => {
   const ledger = () => { const p = join(tmp(), 'ledger.sqlite'); initLedger({ ledgerPath: p, programCapUsd: 100, reason: 'nightly test' }); return p; };
 
   test('a night with model suites and neither --fake nor --paid', () => {
-    expect(() => gate('--tier', 'nightly')).toThrow(PaidArmRefusal);
-    expect(() => gate('--tier', 'nightly')).toThrow('refresh-barrier-agents, refused-write-agents calls models: pass --fake for a keyless run');
+    const agents = ['--tier', 'matrix', '--suites', 'refresh-barrier-agents,refused-write-agents'];
+    expect(() => gate(...agents)).toThrow(PaidArmRefusal);
+    expect(() => gate(...agents)).toThrow('refresh-barrier-agents, refused-write-agents calls models: pass --fake for a keyless run');
+    expect(() => gate('--tier', 'nightly')).not.toThrow();
   });
 
   test('--paid without a ledger, without a run, or with a run the ledger does not hold; a run id without --paid; --fake with --paid', () => {
@@ -137,9 +139,29 @@ describe('paid flags without a ledger run are refused', () => {
     execFileSync('git', ['-C', clone, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qam', 'fixture', '--allow-empty']);
     execFileSync('git', ['-C', clone, 'add', 'README']);
     execFileSync('git', ['-C', clone, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', 'readme']);
-    const r = spawnSync('bun', ['--no-env-file', join(ROOT, 'eval/runner/nightly/run.ts'), '--ref', 'HEAD', '--tier', 'nightly', '--out', tmp(), '--gbrain-clone', clone],
+    const r = spawnSync('bun', ['--no-env-file', join(ROOT, 'eval/runner/nightly/run.ts'), '--ref', 'HEAD', '--tier', 'matrix', '--suites', 'refresh-barrier-agents,refused-write-agents', '--out', tmp(), '--gbrain-clone', clone],
       { cwd: ROOT, env: keylessEnv(), encoding: 'utf8', timeout: 60_000 });
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('calls models: pass --fake for a keyless run, or --paid --budget-ledger <path>');
+  }, 60_000);
+
+  test('worker.ts refuses a mismatched provider:model prefix before reading any API key', () => {
+    const r = spawnSync('bun', ['--no-env-file', join(ROOT, 'eval/runner/nightly/worker.ts'), 'agents', '--suite', 'refresh-barrier-agents', '--arm', 'off', '--tasks', '1', '--model', 'openai:gemini-4-neon', '--gbrain-root', tmp(), '--out', tmp()],
+      { cwd: ROOT, env: keylessEnv(), encoding: 'utf8', timeout: 30_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('provider prefix openai does not match model route gemini');
+  });
+
+  test('run.ts refuses an unknown reader before opening a budget run or creating a lock', () => {
+    const clone = tmp(), out = tmp(), l = ledger();
+    execFileSync('git', ['-C', clone, 'init', '-q']);
+    writeFileSync(join(clone, 'README'), 'fixture\n');
+    execFileSync('git', ['-C', clone, 'add', 'README']);
+    execFileSync('git', ['-C', clone, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', 'readme']);
+    const r = spawnSync('bun', ['--no-env-file', join(ROOT, 'eval/runner/nightly/run.ts'), '--ref', 'HEAD', '--tier', 'matrix', '--suites', 'lme-s-hard', '--readers', 'typo', '--paid', '--budget-ledger', l, '--night-cap-usd', '3', '--month-cap-usd', '50', '--out', out, '--gbrain-clone', clone],
+      { cwd: ROOT, env: keylessEnv(), encoding: 'utf8', timeout: 60_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('no provider for reader typo');
+    expect(ledgerStatus({ ledgerPath: l }).runs).toBe(0);
   }, 60_000);
 });

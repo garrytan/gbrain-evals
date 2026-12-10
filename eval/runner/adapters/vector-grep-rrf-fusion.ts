@@ -18,6 +18,11 @@ import { importFromContentEmbedded } from '../import-embedded.ts';
 import { configureGateway } from 'gbrain/ai/gateway';
 import type { HybridSearchMeta, SearchResult } from 'gbrain/types';
 import { assertEvalAdapterConfig, type EvalAdapterConfig } from '../eval-adapter-config.ts';
+import {
+  gatewayEnvForRetrieval,
+  isRetrievalEmbedderOverridden,
+  localProviderBaseUrls,
+} from '../retrieval-pins.ts';
 import { gcNow } from './gbrain-inline.ts';
 import { pagesInResultOrder } from './page-results.ts';
 import { recordSearchObservation, searchObservation, type SearchObservedStats } from '../retrieval-pins.ts';
@@ -87,13 +92,16 @@ export class HybridNoGraphAdapter implements Adapter {
     // v0.35.1.0 shootout: validate and apply the per-cell provider config
     // BEFORE spinning up the engine so configureGateway is in effect when
     // importFromContent first calls embed().
+    const baseUrls = localProviderBaseUrls(process.env);
     if (_config.shootout) {
       assertEvalAdapterConfig(_config.shootout);
+      const allowKeyless = isRetrievalEmbedderOverridden(_config.shootout.embedder, _config.shootout.dim, process.env);
       configureGateway({
         embedding_model: _config.shootout.embedder,
         embedding_dimensions: _config.shootout.dim,
         reranker_model: _config.shootout.reranker,
-        env: process.env as Record<string, string | undefined>,
+        ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
+        env: gatewayEnvForRetrieval(process.env, allowKeyless),
       });
     } else {
       // v0.40+ requires the gateway to be explicitly configured before any
@@ -102,6 +110,7 @@ export class HybridNoGraphAdapter implements Adapter {
       configureGateway({
         embedding_model: 'openai:text-embedding-3-large',
         embedding_dimensions: 1536,
+        ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
         env: process.env as Record<string, string | undefined>,
       });
     }

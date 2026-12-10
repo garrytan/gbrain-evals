@@ -71,13 +71,19 @@ in a container with no route to Hugging Face.
 ```bash
 docker build -f docs/comparison-systems/ext-extract-first/Dockerfile -t shootout/mem0:2.2.1 eval/systems
 docker compose -f docs/comparison-systems/ext-extract-first/docker-compose.yml up -d
-python3 eval/systems/basic-memory/protocol_check.py --url http://127.0.0.1:8702
+python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:8702
 ```
 
 Compose puts the shim and Qdrant on an internal network. The only exits are `proxy`, a TCP relay to the metering proxy
 (`PROXY_UPSTREAM`, default `host.docker.internal:8787`, with `OPENAI_BASE_URL=${PROXY_URL}/${PROXY_SLOT:-mem0}/openai/v1`), and `ingress`,
 which publishes the shim on `127.0.0.1:${SHIM_HOST_PORT:-8702}`. The container holds a dummy `OPENAI_API_KEY`. Set
 `SHIM_CONFIG=common` for the common models and `MEM0_CHUNK_TURNS=1` for LoCoMo cells.
+
+The `read-route` stack ([read-route/](read-route/), started with `bootstrap.sh --config read-route`) is the recipe with
+one change for the cost-and-speed experiment: searches run on a second search-only `Memory` over the same Qdrant
+collections, whose embedder calls the metering slot's read route (`<slot>~read`), so the proxy can label a search's
+second embedding (the question's entities) as a probe. The model and the requests are the same, and this bundle's files
+are unchanged.
 
 ### Keyless plumbing test
 
@@ -89,7 +95,7 @@ shim speaks the protocol. Its scores say nothing about Mem0's quality.
 ```bash
 python3 docs/comparison-systems/ext-extract-first/fake_provider.py --port 8787 --log /tmp/fake-provider.jsonl   # in its own terminal
 docker compose -f docs/comparison-systems/ext-extract-first/docker-compose.yml up -d
-python3 eval/systems/basic-memory/protocol_check.py --url http://127.0.0.1:8702
+python3 eval/systems/markdown-notes/protocol_check.py --url http://127.0.0.1:8702
 ```
 
 ## Metered smoke, 2026-10-05
@@ -117,6 +123,14 @@ The extracted memories carried the session dates from the system line, for examp
 trip at Yosemite with her brother around June 20, 2023", although the prompt's Observation Date was 2026-10-05.
 
 ## Changelog
+
+### 2026-12-07: protocol check path
+The build-and-run and keyless plumbing commands call `eval/systems/markdown-notes/protocol_check.py`, where the
+protocol check lives. This bundle's own files are unchanged.
+
+### 2026-11-25: read-route stack
+Adds [read-route/](read-route/), the recipe with searches embedding through the metering slot's read route, for the
+cost-and-speed experiment. This bundle's own files are unchanged.
 
 ### 2026-11-23: security fix in the lock
 `certifi` 2026.7.22 to 2026.10.19, the same change [gbrain-evals#433](https://github.com/garrytan/gbrain-evals/pull/433)

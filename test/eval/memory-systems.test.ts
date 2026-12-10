@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { loadFixture, type Conversation, type MemoryQuestion, type Session } from '../../eval/runner/memory-qa/corpus.ts';
 import { canonicalize, crossSystemExclusion, freezeManifest, outcomeOf, type Manifest } from '../../eval/runner/memory-qa/outcomes.ts';
 import { readerPrompt } from '../../eval/runner/memory-qa/qa.ts';
-import { parseRunArgs, PROBE_WINDOW_CHARS, readinessProbe, runArm } from '../../eval/runner/memory-qa/run-systems.ts';
+import { landingRead, parseRunArgs, PROBE_WINDOW_CHARS, readinessProbe, runArm } from '../../eval/runner/memory-qa/run-systems.ts';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import { pairObservations } from '../../eval/runner/stats/paired.ts';
 import { toObservation } from '../../eval/runner/stats/rows.ts';
@@ -333,6 +333,36 @@ describe('memory-qa with a MemorySystem', () => {
     expect(sent).toEqual([f6, { limit: 40 }]);
   });
 
+  test('readiness probe: on a starter-surface gbrain stack, a read that only dropped fixed-evidence settings still finds the session; any other degraded read is a miss', async () => {
+    const last = { source_id: 'ns-last', time: null, turns: [{ role: 'user', content: 'x'.repeat(200), time: null }] } as unknown as SessionInput;
+    const caps = { ...(await new FakeMemorySystem().capabilities()), retrieval_policies: { 'fixed-evidence': { settings: { limit: 50, autocut: false } }, on_degraded: 'error' } };
+    const starter = (reasons: string[]) => {
+      const s = new FakeMemorySystem();
+      s.retrieve = async (_ns, _q, p) => {
+        if (p.settings.on_degraded !== 'report') throw new SystemError('invalid_request', `degraded read: ${reasons.join(', ')}`);
+        return { items: [{ text: 'x', source_ids: ['ns-last'] } as unknown as Item], applied_settings: {}, truncated: false, raw: { classification: { outcome: 'harness_invalid', reasons } } };
+      };
+      return s;
+    };
+    expect(await readinessProbe(starter(['settings_not_on_surface:autocut,limit']), 'ns', last, { mode: 'vendor-default', settings: {} } as never, caps as never)).toBe('found');
+    expect(await readinessProbe(starter(['settings_not_on_surface:autocut,limit', 'projection_not_ready']), 'ns', last, { mode: 'vendor-default', settings: {} } as never, caps as never)).toBe('missed');
+  });
+
+  test('landingRead (the Q1 write sampler\'s read): a system that declares on_degraded is asked to report, and only a read degraded by dropped settings passes; others keep their policy', async () => {
+    const sent: unknown[] = [];
+    const s = new FakeMemorySystem();
+    let reasons = ['settings_not_on_surface:autocut,limit'];
+    s.retrieve = async (_ns, _q, p) => { sent.push(p.settings); return { items: [], applied_settings: {}, truncated: false, raw: { classification: { outcome: 'harness_invalid', reasons } } }; };
+    const base = await new FakeMemorySystem().capabilities();
+    const gbrain = { ...base, retrieval_policies: { ...base.retrieval_policies, on_degraded: 'error' } };
+    const policy = { name: 'p', mode: 'fixed-evidence', settings: { limit: 50 } } as const;
+    await landingRead(s, 'ns', 'x', policy, gbrain as never);
+    reasons = ['projection_not_ready'];
+    await expect(landingRead(s, 'ns', 'x', policy, gbrain as never)).rejects.toThrow('degraded landing read: projection_not_ready');
+    await landingRead(s, 'ns', 'x', policy, base);
+    expect(sent).toEqual([{ limit: 50, on_degraded: 'report' }, { limit: 50, on_degraded: 'report' }, { limit: 50 }]);
+  });
+
   test('readiness probe: a shim whose quiescence signal lies (indexes late) marks its conversations ingest-degraded; an honest one passes', async () => {
     const late = new FakeMemorySystem();
     const original = late.retrieve.bind(late);
@@ -432,7 +462,7 @@ describe('memory-qa with a MemorySystem', () => {
     const run = BudgetRun.open({ runner: 'test', budgetUsd: 0.01, ledgerPath: ledger, programCapUsd: 1 });
     closeLedgers();
     const proc = Bun.spawnSync([process.execPath, 'eval/runner/memory-qa/run.ts', '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--output', join(tmp, 'ledger-run'),
-      '--paid', '--budget-run-id', run.runId, '--budget-ledger', ledger], { cwd: join(import.meta.dir, '../..'), env: { ...process.env, BRAINBENCH_BUDGET_LEDGER: '' } });
+      '--paid', '--budget-run-id', run.runId, '--budget-ledger', ledger], { cwd: join(import.meta.dir, '../..'), env: { ...process.env, BRAINBENCH_BUDGET_LEDGER: '', GEMINI_API_KEY: 'keyless-test' } });
     const err = proc.stderr.toString();
     expect(proc.exitCode).not.toBe(0);
     expect(err).toContain(`run ${run.runId} has only $0.01 left`);

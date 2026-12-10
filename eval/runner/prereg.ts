@@ -26,10 +26,56 @@
  * eval-loop practice fields and a grandfather list that names a new plan.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { SUSPENDED_SINCE } from './model-defaults.ts';
 import { checkGrandfatheredFrozen, checkModels, checkPractices, loadGrandfathered, type PracticeEntry } from './prereg-practices.ts';
+
+export type JudgeModelMatchKind = 'exact' | 'snapshot' | 'none';
+
+export interface JudgeModelCheck {
+  model_judge: boolean;
+  preregistered_judges: string[];
+  observed_judges: string[];
+  matched: true;
+  checked_at: string;
+  reason?: string;
+  registry_path?: string;
+  registry_sha256?: string;
+  registry_commit?: string;
+}
+
+export interface AssertPreregisteredJudgeModelsOptions {
+  cwd?: string;
+  now?: Date;
+  /** Fail closed when the registry entry declares neither judge_check nor any role: 'judge' model (or has no registry entry). */
+  requireDeclared?: boolean;
+  /** Allow provider-returned dated snapshot suffixes (e.g. -20260901 or -2026-09-01) when matching an un-dated preregistered judge ID. Default: true. */
+  allowSnapshotSuffix?: boolean;
+  /** Disambiguate when multiple manifest entries share one preregistration file. */
+  entryId?: string;
+  /** Verify the registry file supplying the judge allowlist is clean, committed, and on origin. */
+  verifyRegistryOnOrigin?: boolean;
+  /** Declare that this specific stage is deterministic (uses no LLM judge), even inside a mixed wave whose preregistration declares LLM judges for other stages. */
+  stageUsesNoJudge?: boolean;
+  /** Optional default reason recorded when no model judge is used and the registry entry provides no reason. */
+  reason?: string;
+}
+
+export interface AttestPreregistrationOptions {
+  observedJudges?: readonly string[];
+  requireDeclaredJudges?: boolean;
+  allowSnapshotSuffix?: boolean;
+  entryId?: string;
+  stageUsesNoJudge?: boolean;
+  judgeCheckReason?: string;
+}
+
+export interface CountedRunAttestation {
+  preregistration_attestation: Attestation;
+  judge_model_check: JudgeModelCheck;
+}
 
 export interface Attestation {
   preregistration: string;
@@ -38,6 +84,7 @@ export interface Attestation {
   worktree_clean_for_preregistration: true;
   on_origin: true;
   attested_at: string;
+  judge_model_check?: JudgeModelCheck;
 }
 
 export interface ManifestEntry {
@@ -64,7 +111,457 @@ function tryGit(cwd: string, args: string[]): string | null {
   }
 }
 
-export function attestPreregistration(path: string, cwd = process.cwd(), now = new Date()): Attestation {
+const PROVIDER_CANONICAL: Readonly<Record<string, string>> = {
+  openai: 'openai',
+  anthropic: 'anthropic',
+  google: 'google',
+  gemini: 'google',
+  xai: 'xai',
+  particle: 'particle',
+  'particle-ai': 'particle',
+  deepseek: 'deepseek',
+  meta: 'meta',
+  alibaba: 'alibaba',
+  moonshot: 'moonshot',
+  zai: 'zai',
+  voyage: 'voyage',
+  mistral: 'mistral',
+  cohere: 'cohere',
+};
+
+const PROVIDER_PREFIX = /^([a-z0-9-]+)[:/](.+)$/;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function isDatedSnapshotSuffix(suffix: string): boolean {
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(suffix);
+  if (compact) return isValidCalendarDate(Number(compact[1]), Number(compact[2]), Number(compact[3]));
+  const dashed = /^(\d{4})-(\d{2})-(\d{2})$/.exec(suffix);
+  if (dashed) return isValidCalendarDate(Number(dashed[1]), Number(dashed[2]), Number(dashed[3]));
+  return false;
+}
+
+function endsWithDatedSnapshot(bare: string): boolean {
+  const m = /-(\d{8}|\d{4}-\d{2}-\d{2})$/.exec(bare);
+  return m !== null && isDatedSnapshotSuffix(m[1]!);
+}
+
+function parseJudgeModelId(model: string): { provider: string | null; bare: string } {
+  let rest = model.trim().toLowerCase();
+  let provider: string | null = null;
+  if (rest.startsWith('openrouter:') || rest.startsWith('openrouter/')) {
+    rest = rest.slice('openrouter:'.length);
+  }
+  const m = PROVIDER_PREFIX.exec(rest);
+  if (m && Object.hasOwn(PROVIDER_CANONICAL, m[1]!)) {
+    provider = PROVIDER_CANONICAL[m[1]!]!;
+    rest = m[2]!.trim();
+  }
+  return { provider, bare: rest };
+}
+
+/**
+ * Normalize a judge model ID by stripping known provider prefixes (openai:, anthropic:, google:, gemini:, etc.)
+ * and lowercasing, without weakening model family, tier, version, or snapshot identity.
+ */
+export function normalizeJudgeModelId(model: string): string {
+  return parseJudgeModelId(model).bare;
+}
+
+/**
+ * Compare a preregistered judge model ID against an observed model ID.
+ * - 'exact': identical normalized model ID (and compatible provider prefixes if both are present).
+ * - 'snapshot': preregistered is an un-dated base model ID and observed is that exact base model ID plus a
+ *   provider calendar-date snapshot suffix (-YYYYMMDD or -YYYY-MM-DD).
+ * - 'none': different model family, tier, version, snapshot date, or conflicting provider prefix.
+ */
+export function matchJudgeModelId(preregistered: string, observed: string): JudgeModelMatchKind {
+  const p = parseJudgeModelId(preregistered);
+  const o = parseJudgeModelId(observed);
+  if (!p.bare || !o.bare) return 'none';
+  if (p.provider !== null && o.provider !== null && p.provider !== o.provider) return 'none';
+  if (p.bare === o.bare) return 'exact';
+  if (endsWithDatedSnapshot(p.bare)) return 'none';
+  if (o.bare.startsWith(`${p.bare}-`)) {
+    const suffix = o.bare.slice(p.bare.length + 1);
+    if (isDatedSnapshotSuffix(suffix)) return 'snapshot';
+  }
+  return 'none';
+}
+
+export function matchesPreregisteredJudges(
+  preregistered: readonly string[],
+  observed: string,
+  options: { allowSnapshotSuffix?: boolean } = {},
+): { matched: boolean; kind: JudgeModelMatchKind; matchedPreregistered: string | null } {
+  const allowSnapshot = options.allowSnapshotSuffix ?? true;
+  let snapshotMatch: string | null = null;
+  for (const candidate of preregistered) {
+    const kind = matchJudgeModelId(candidate, observed);
+    if (kind === 'exact') return { matched: true, kind: 'exact', matchedPreregistered: candidate };
+    if (kind === 'snapshot' && allowSnapshot && snapshotMatch === null) snapshotMatch = candidate;
+  }
+  if (snapshotMatch !== null) return { matched: true, kind: 'snapshot', matchedPreregistered: snapshotMatch };
+  return { matched: false, kind: 'none', matchedPreregistered: null };
+}
+
+function dedupeStrings(values: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const v of values) {
+    if (!seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+interface ManifestEntryWithSource {
+  entry: PracticeEntry;
+  source: string;
+}
+
+function loadManifestWithSources(root = process.cwd()): ManifestEntryWithSource[] {
+  const mainRel = 'docs/benchmarks/preregistrations.json';
+  const mainAbs = join(root, mainRel);
+  if (!existsSync(mainAbs)) return [];
+  const read = (absPath: string, relPath: string): ManifestEntryWithSource[] =>
+    ((JSON.parse(readFileSync(absPath, 'utf8')) as { experiments: PracticeEntry[] }).experiments ?? []).map(entry => ({
+      entry,
+      source: relPath,
+    }));
+  const dirRel = 'docs/benchmarks/preregistrations.d';
+  const dirAbs = join(root, dirRel);
+  const extra = existsSync(dirAbs)
+    ? readdirSync(dirAbs)
+        .filter(f => f.endsWith('.json'))
+        .sort()
+        .flatMap(f => read(join(dirAbs, f), join(dirRel, f)))
+    : [];
+  return [...read(mainAbs, mainRel), ...extra];
+}
+
+function sha256File(absPath: string): string {
+  return createHash('sha256').update(readFileSync(absPath)).digest('hex');
+}
+
+export function verifyRegistryFileOnOrigin(cwd: string, registryPath: string): string {
+  const abs = join(cwd, registryPath);
+  if (!existsSync(abs)) {
+    throw new Error(`preregistration registry ${registryPath} does not exist; commit and push it before running`);
+  }
+  if (git(cwd, ['status', '--porcelain', '--', registryPath]) !== '') {
+    throw new Error(`preregistration registry ${registryPath} has uncommitted changes; commit and push it before running`);
+  }
+  const commit = tryGit(cwd, ['log', '-n', '1', '--format=%H', '--', registryPath]);
+  if (!commit) {
+    throw new Error(`preregistration registry ${registryPath} is not committed; commit and push it before running`);
+  }
+  const remotes = git(cwd, ['branch', '-r', '--contains', commit]);
+  if (!remotes.split('\n').some(line => line.trim().startsWith('origin/'))) {
+    throw new Error(`preregistration registry commit ${commit.slice(0, 12)} (${registryPath}) is not on origin; run \`git push\` before running`);
+  }
+  return commit;
+}
+
+function resolveRegistryEntries(preregPath: string, cwd: string, entryId?: string): ManifestEntryWithSource[] {
+  const all = loadManifestWithSources(cwd);
+  if (all.length === 0) return [];
+  const repoPath = (p: string) => relative(cwd, resolve(cwd, p));
+  const target = repoPath(preregPath).replace(/-addenda\.md$/i, '.md');
+  const matched = all.filter(({ entry }) => repoPath(entry.preregistration) === target);
+  if (entryId !== undefined) {
+    const exact = matched.filter(({ entry }) => entry.id === entryId);
+    if (exact.length === 0) {
+      const available = matched.map(({ entry }) => entry.id);
+      throw new Error(
+        `preregistration ${preregPath}: registry entry "${entryId}" not found` +
+          (available.length > 0 ? ` (available for this preregistration: [${available.join(', ')}])` : ''),
+      );
+    }
+    return exact;
+  }
+  return matched;
+}
+
+const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+
+export interface ResolvedPreregisteredJudges {
+  declared: boolean;
+  entryId: string | null;
+  model_judge: boolean;
+  preregistered_judges: string[];
+  reason?: string;
+  registry_path?: string;
+  registry_sha256?: string;
+}
+
+function resolveEntryJudges(entry: PracticeEntry, source: string, cwd: string): ResolvedPreregisteredJudges {
+  const registry_path = source;
+  const registry_sha256 = sha256File(join(cwd, source));
+  const hasJudgeCheck = entry.judge_check !== undefined && entry.judge_check !== null;
+  let jcModelJudge: boolean | null = null;
+  let jcJudges: string[] = [];
+  let jcReason: string | undefined;
+
+  if (hasJudgeCheck) {
+    if (!isPlainObj(entry.judge_check)) {
+      throw new Error(`registry entry ${entry.id}: judge_check must be an object`);
+    }
+    if (entry.judge_check.model_judge === false) {
+      jcModelJudge = false;
+      jcJudges = [];
+      if (isNonEmptyStr(entry.judge_check.reason)) jcReason = entry.judge_check.reason.trim();
+    } else {
+      jcModelJudge = true;
+      if (!Array.isArray(entry.judge_check.judges) || entry.judge_check.judges.length === 0) {
+        throw new Error(`registry entry ${entry.id}: judge_check must set model_judge: false or declare a non-empty judges list`);
+      }
+      for (let i = 0; i < entry.judge_check.judges.length; i++) {
+        const j = entry.judge_check.judges[i];
+        if (!isPlainObj(j) || !isNonEmptyStr(j.model)) {
+          throw new Error(`registry entry ${entry.id}: judge_check.judges[${i}].model must be a non-empty string`);
+        }
+        jcJudges.push(j.model.trim());
+      }
+      jcJudges = dedupeStrings(jcJudges);
+    }
+  }
+
+  let modelsJudges: string[] = [];
+  if (entry.models !== undefined && entry.models !== null) {
+    if (!Array.isArray(entry.models)) {
+      throw new Error(`registry entry ${entry.id}: models must be an array`);
+    }
+    for (let i = 0; i < entry.models.length; i++) {
+      const m = entry.models[i];
+      if (!isPlainObj(m)) continue;
+      if (m.role === 'judge') {
+        if (!isNonEmptyStr(m.model)) {
+          throw new Error(`registry entry ${entry.id}: models[${i}] has role "judge" without a non-empty model string`);
+        }
+        modelsJudges.push(m.model.trim());
+      }
+    }
+    modelsJudges = dedupeStrings(modelsJudges);
+  }
+
+  const hasExplicitModels = Array.isArray(entry.models) && entry.models.length > 0;
+  const hasModelsJudges = modelsJudges.length > 0;
+
+  if (hasJudgeCheck && hasExplicitModels) {
+    if (jcModelJudge === false && hasModelsJudges) {
+      throw new Error(
+        `registry entry ${entry.id}: judge_check declares model_judge=false, but models declares role="judge" [${modelsJudges.join(', ')}]; failing closed`,
+      );
+    }
+    if (jcModelJudge === true) {
+      // Every scoring judge named in judge_check.judges must be declared in models(role=judge),
+      // even when models[] currently contains only non-judge roles (so judge_check can never bypass checkModels).
+      // models(role=judge) may additionally register calibration-panel voters that do not score counted arms.
+      const onlyInJudgeCheck = jcJudges.filter(j => !modelsJudges.some(m => matchJudgeModelId(j, m) === 'exact'));
+      if (onlyInJudgeCheck.length > 0) {
+        throw new Error(
+          `registry entry ${entry.id}: judge_check.judges and models(role=judge) disagree (only in judge_check: [${onlyInJudgeCheck.join(', ')}]); failing closed`,
+        );
+      }
+      return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: jcJudges, registry_path, registry_sha256 };
+    }
+  }
+
+  if (hasJudgeCheck) {
+    return {
+      declared: true,
+      entryId: entry.id,
+      model_judge: jcModelJudge === true,
+      preregistered_judges: jcJudges,
+      ...(jcReason ? { reason: jcReason } : {}),
+      registry_path,
+      registry_sha256,
+    };
+  }
+
+  if (hasModelsJudges) {
+    return { declared: true, entryId: entry.id, model_judge: true, preregistered_judges: modelsJudges, registry_path, registry_sha256 };
+  }
+
+  return { declared: false, entryId: entry.id, model_judge: false, preregistered_judges: [], registry_path, registry_sha256 };
+}
+
+function sameJudgeSet(a: readonly string[], b: readonly string[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every(x => b.some(y => matchJudgeModelId(x, y) === 'exact')) &&
+    b.every(y => a.some(x => matchJudgeModelId(y, x) === 'exact'))
+  );
+}
+
+/**
+ * Resolve the preregistered judge model IDs for a preregistration file from its registry entry's
+ * `judge_check` and `models` (where `role === 'judge'`). Fails closed if scoring judges are not registered
+ * in `models(role=judge)` or if multiple entries share one preregistration with conflicting judges without `entryId`.
+ */
+export function resolvePreregisteredJudges(
+  preregPath: string,
+  options: { cwd?: string; entryId?: string } = {},
+): ResolvedPreregisteredJudges {
+  const cwd = options.cwd ?? process.cwd();
+  const matched = resolveRegistryEntries(preregPath, cwd, options.entryId);
+  if (matched.length === 0) {
+    return { declared: false, entryId: null, model_judge: false, preregistered_judges: [] };
+  }
+  const resolved = matched.map(({ entry, source }) => resolveEntryJudges(entry, source, cwd));
+  if (resolved.length === 1) return resolved[0]!;
+  const first = resolved[0]!;
+  for (const other of resolved.slice(1)) {
+    const agrees =
+      other.declared === first.declared &&
+      other.model_judge === first.model_judge &&
+      sameJudgeSet(other.preregistered_judges, first.preregistered_judges) &&
+      other.registry_path === first.registry_path;
+    if (!agrees) {
+      const ids = matched.map(({ entry }) => entry.id);
+      throw new Error(
+        `preregistration ${preregPath} matches multiple registry entries with differing judge declarations [${ids.join(', ')}]; pass entryId to disambiguate`,
+      );
+    }
+  }
+  return first;
+}
+
+/**
+ * Fail-closed check that every observed judge model ID matches the preregistered judge list in the experiment's
+ * registry entry. Returns a structured JudgeModelCheck record for counted receipts.
+ */
+export function assertPreregisteredJudgeModels(
+  preregPath: string,
+  observedJudges: readonly string[],
+  options: AssertPreregisteredJudgeModelsOptions = {},
+): JudgeModelCheck {
+  const cwd = options.cwd ?? process.cwd();
+  const now = options.now ?? new Date();
+  const allowSnapshotSuffix = options.allowSnapshotSuffix ?? true;
+
+  const cleanedObserved: string[] = [];
+  for (const raw of observedJudges) {
+    if (!isNonEmptyStr(raw)) {
+      throw new Error(`preregistration ${preregPath}: observed judge model ID must be a non-empty string`);
+    }
+    cleanedObserved.push(raw.trim());
+  }
+  const observed = dedupeStrings(cleanedObserved);
+
+  const hasManifest = existsSync(join(cwd, 'docs/benchmarks/preregistrations.json'));
+  const resolved: ResolvedPreregisteredJudges = hasManifest
+    ? resolvePreregisteredJudges(preregPath, { cwd, entryId: options.entryId })
+    : { declared: false, entryId: null, model_judge: false, preregistered_judges: [] };
+
+  const registryCommit =
+    options.verifyRegistryOnOrigin && resolved.registry_path
+      ? verifyRegistryFileOnOrigin(cwd, resolved.registry_path)
+      : undefined;
+  const registryMeta = resolved.registry_path
+    ? {
+        registry_path: resolved.registry_path,
+        registry_sha256: resolved.registry_sha256,
+        ...(registryCommit ? { registry_commit: registryCommit } : {}),
+      }
+    : {};
+
+  if (options.stageUsesNoJudge) {
+    if (observed.length > 0) {
+      const label = resolved.entryId ? `registry entry ${resolved.entryId}` : `preregistration ${preregPath}`;
+      throw new Error(`${label}: stageUsesNoJudge=true, but observed judge model(s) [${observed.join(', ')}] were supplied; failing closed`);
+    }
+    return {
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      checked_at: now.toISOString(),
+      reason: options.reason ?? 'deterministic stage; no LLM judge',
+      ...registryMeta,
+    };
+  }
+
+  if (!resolved.declared) {
+    if (options.requireDeclared) {
+      if (!hasManifest) {
+        throw new Error(`preregistration ${preregPath}: cannot verify preregistered judges because docs/benchmarks/preregistrations.json is missing`);
+      }
+      if (resolved.entryId === null) {
+        throw new Error(`preregistration ${preregPath}: no registry entry found in docs/benchmarks/preregistrations.json or preregistrations.d/`);
+      }
+      throw new Error(`registry entry ${resolved.entryId}: declares neither judge_check nor any role="judge" model`);
+    }
+    if (observed.length > 0) {
+      const target = resolved.entryId ? `registry entry ${resolved.entryId}` : `preregistration ${preregPath}`;
+      throw new Error(`${target}: observed judge model(s) [${observed.join(', ')}], but no preregistered judge models are declared; failing closed`);
+    }
+    const reason = options.reason ?? 'no model judge declared in preregistration registry entry';
+    return {
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      checked_at: now.toISOString(),
+      reason,
+      ...registryMeta,
+    };
+  }
+
+  const label = resolved.entryId ? `registry entry ${resolved.entryId}` : `preregistration ${preregPath}`;
+
+  if (!resolved.model_judge) {
+    if (observed.length > 0) {
+      throw new Error(`${label}: preregistered with model_judge=false, but observed judge model(s) [${observed.join(', ')}]; failing closed`);
+    }
+    const reason = resolved.reason ?? options.reason;
+    return {
+      model_judge: false,
+      preregistered_judges: [],
+      observed_judges: [],
+      matched: true,
+      checked_at: now.toISOString(),
+      ...(reason ? { reason } : {}),
+      ...registryMeta,
+    };
+  }
+
+  if (resolved.preregistered_judges.length > 0 && observed.length === 0) {
+    throw new Error(`${label}: preregistered judge model(s) [${resolved.preregistered_judges.join(', ')}], but observed_judges is empty; failing closed`);
+  }
+
+  const mismatched = observed.filter(obs => !matchesPreregisteredJudges(resolved.preregistered_judges, obs, { allowSnapshotSuffix }).matched);
+  if (mismatched.length > 0) {
+    throw new Error(
+      `${label}: observed judge model(s) [${mismatched.join(', ')}] do not match preregistered judge(s) [${resolved.preregistered_judges.join(', ')}]; failing closed`,
+    );
+  }
+
+  return {
+    model_judge: true,
+    preregistered_judges: resolved.preregistered_judges,
+    observed_judges: observed,
+    matched: true,
+    checked_at: now.toISOString(),
+    ...(options.reason ? { reason: options.reason } : {}),
+    ...registryMeta,
+  };
+}
+
+export function attestPreregistration(
+  path: string,
+  cwd = process.cwd(),
+  now = new Date(),
+  options?: AttestPreregistrationOptions,
+): Attestation {
   if (!existsSync(join(cwd, path))) throw new Error(`preregistration ${path} does not exist; write and commit it before running`);
   if (git(cwd, ['status', '--porcelain', '--', path]) !== '') {
     throw new Error(`preregistration ${path} has uncommitted changes; commit and push it before running`);
@@ -78,17 +575,31 @@ export function attestPreregistration(path: string, cwd = process.cwd(), now = n
   if (existsSync(join(cwd, 'docs/benchmarks/preregistrations.json'))) {
     const repoPath = (p: string) => relative(cwd, resolve(cwd, p));
     const target = repoPath(path).replace(/-addenda\.md$/i, '.md');
-    const entry = loadManifest(cwd).find(e => repoPath(e.preregistration) === target) as PracticeEntry | undefined;
-    if (!entry) {
+    const matched = resolveRegistryEntries(path, cwd, options?.entryId);
+    if (matched.length === 0) {
       const added = firstAddCommit(cwd, existsSync(join(cwd, target)) ? target : path);
       const date = added ? git(cwd, ['log', '-n', '1', '--format=%cs', added]) : null;
       if (date && date >= SUSPENDED_SINCE) {
         throw new Error(`preregistration ${path}, first committed ${date}, has no registry entry; a campaign dated on or after ${SUSPENDED_SINCE} lists its models in docs/benchmarks/preregistrations.d/ before it runs (CLAUDE.md "Choose models")`);
       }
     }
-    const problems = entry ? checkModels(entry) : [];
-    if (problems.length > 0) throw new Error(`registry entry ${entry!.id} refuses this run: ${problems.join('; ')}`);
+    for (const { entry } of matched) {
+      const problems = checkModels(entry);
+      if (problems.length > 0) throw new Error(`registry entry ${entry.id} refuses this run: ${problems.join('; ')}`);
+    }
   }
+  const judge_model_check = options?.observedJudges !== undefined
+    ? assertPreregisteredJudgeModels(path, options.observedJudges, {
+        cwd,
+        now,
+        requireDeclared: options.requireDeclaredJudges,
+        allowSnapshotSuffix: options.allowSnapshotSuffix,
+        entryId: options.entryId,
+        verifyRegistryOnOrigin: true,
+        stageUsesNoJudge: options.stageUsesNoJudge,
+        reason: options.judgeCheckReason,
+      })
+    : undefined;
   return {
     preregistration: path,
     preregistration_commit: commit,
@@ -96,6 +607,29 @@ export function attestPreregistration(path: string, cwd = process.cwd(), now = n
     worktree_clean_for_preregistration: true,
     on_origin: true,
     attested_at: now.toISOString(),
+    ...(judge_model_check ? { judge_model_check } : {}),
+  };
+}
+
+/** Attest a pushed preregistration together with fail-closed preregistered judge-model-ID checking. */
+export function attestCountedRunWithJudges(
+  preregPath: string,
+  observedJudges: readonly string[],
+  options: AssertPreregisteredJudgeModelsOptions = {},
+): CountedRunAttestation {
+  const cwd = options.cwd ?? process.cwd();
+  const now = options.now ?? new Date();
+  const preregistration_attestation = attestPreregistration(preregPath, cwd, now, {
+    observedJudges,
+    requireDeclaredJudges: options.requireDeclared,
+    allowSnapshotSuffix: options.allowSnapshotSuffix,
+    entryId: options.entryId,
+    stageUsesNoJudge: options.stageUsesNoJudge,
+    judgeCheckReason: options.reason,
+  });
+  return {
+    preregistration_attestation,
+    judge_model_check: preregistration_attestation.judge_model_check!,
   };
 }
 

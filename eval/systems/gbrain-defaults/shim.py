@@ -91,6 +91,7 @@ BUN_IMAGE = os.environ.get("GBRAIN_BUN_IMAGE", "")
 CALL_TIMEOUT_S = float(os.environ.get("GBRAIN_CALL_TIMEOUT_S", "900"))
 WRITE_POLL_LIMIT_S = float(os.environ.get("GBRAIN_WRITE_POLL_S", "600"))
 REQUEST_NS = uuid.UUID("6f1c3d4e-5a2b-4c8d-9e0f-1a2b3c4d5e6f")
+MCP_REQUEST_META: dict[str, Any] = {"include_meta": True, "hot_memory": "off"}
 
 # The ops this shim calls. Every one must appear in the starter surface's tools/list (checked at every install and
 # at every serve start); `think` is called only on the labeled full surface.
@@ -129,6 +130,8 @@ OUTBOX_WAIT_S = 10.0
 # Write-receipt effect states that still need serve's consumer (src/core/persistence/effect-model.ts; `dispatched`
 # means a facts effect queued its job, which the job queue then shows).
 PENDING_EFFECT_STATES = ("queued", "running")
+# POST /trigger: each scheduled job's documented trigger, by job name (GbrainDefaultsAdapter.trigger).
+TRIGGERS = {"maintain": ("maintain", "--unattended", "--json")}
 FORBIDDEN_QUERY_KEYS = {"token_budget", "return_unit"}
 QUERY_KNOBS = {"limit", "autocut", "expand"}
 # Evidence-delivery fallbacks that are gbrain's shipped, content-driven behavior (preregistered): `redaction_unmapped`
@@ -547,6 +550,7 @@ class GbrainDefaultsAdapter(Adapter):
         self.lock = threading.RLock()
         self.active: str | None = self.read_active_mark()
         self.mcp: McpStdio | None = None
+        self.mcp_lean_meta: bool = False
         self.serve_session: dict[str, Any] | None = None
         self.reference: dict[str, Any] | None = None
         self.reference_error: str | None = None
@@ -612,11 +616,12 @@ class GbrainDefaultsAdapter(Adapter):
     def outbox_pending(self) -> dict[str, int]:
         """Write effects still in gbrain's outbox, by kind, through starter `list_write_requests` on the live serve.
         Receipts come newest first and the consumer claims effects in request order, so paging stops at the first page
-        with none pending."""
+        with none pending. Pages are gbrain's default size: `limit` is full-surface only, and since v0.60.740.0 a starter
+        caller that passes it is refused with param_not_on_surface."""
         by_kind: dict[str, int] = {}
         before = None
         while True:
-            body, _m, _n, _ms = self.call("list_write_requests", {"limit": 100, **({"before": before} if before else {})})
+            body, _m, _n, _ms = self.call("list_write_requests", {"before": before} if before else {})
             body = body if isinstance(body, dict) else {}
             pending = [e for r in body.get("requests") or [] for e in r.get("effects") or [] if e.get("state") in PENDING_EFFECT_STATES]
             for e in pending:
@@ -798,19 +803,32 @@ class GbrainDefaultsAdapter(Adapter):
         return mcp
 
     @staticmethod
-    def list_tools(mcp: McpStdio) -> list[str]:
-        names, cursor = [], None
+    def list_tool_defs(mcp: McpStdio) -> list[dict[str, Any]]:
+        defs: list[dict[str, Any]] = []
+        cursor = None
         while True:
             page = mcp.request("tools/list", {"cursor": cursor} if cursor else {})
-            names += [t["name"] for t in page.get("tools") or []]
+            defs += [t for t in page.get("tools") or [] if isinstance(t, dict) and "name" in t]
             cursor = page.get("nextCursor")
             if not cursor:
-                return names
+                return defs
+
+    @classmethod
+    def list_tools(cls, mcp: McpStdio) -> list[str]:
+        return [t["name"] for t in cls.list_tool_defs(mcp)]
+
+    @staticmethod
+    def supports_lean_meta(tool_defs: list[dict[str, Any]]) -> bool:
+        return any(
+            t.get("name") == "query" and "include_meta" in ((t.get("inputSchema") or {}).get("properties") or {})
+            for t in tool_defs
+        )
 
     def stop_serve(self) -> None:
         if self.mcp is not None:
             self.mcp.close()
             self.mcp = None
+            self.mcp_lean_meta = False
             self.serve_session = None
 
     def start_serve(self) -> None:
@@ -822,13 +840,15 @@ class GbrainDefaultsAdapter(Adapter):
         surface = ["--surface", "full" if FULL_SURFACE or F6 else "starter"]
         t0 = time.perf_counter()
         mcp = self.start_mcp(surface)
-        tools = self.list_tools(mcp)
+        tool_defs = self.list_tool_defs(mcp)
+        tools = [t["name"] for t in tool_defs]
         needed = STARTER_CALLS + (FULL_SURFACE_CALLS if FULL_SURFACE else ()) + (F6_CALLS if F6 else ())
         missing = [op for op in needed if op not in tools]
         if missing:
             mcp.close(5)
             raise ShimError("product_error", f"gbrain serve {' '.join(surface)} does not list {missing}")
         self.mcp = mcp
+        self.mcp_lean_meta = self.supports_lean_meta(tool_defs)
         self.serve_session = {"id": uuid.uuid4().hex[:12], "surface": surface[1], "started_at": now_iso(), "start_ms": round((time.perf_counter() - t0) * 1000, 1),
                               "tools_sha256": sha256_text(canonical(sorted(tools))), "resolved_sha256": ref["resolved_sha256"]}
 
@@ -881,8 +901,11 @@ class GbrainDefaultsAdapter(Adapter):
             raise ShimError("invalid_request", "the shim never sends token_budget: it switches gbrain's query to chunk delivery", 400)
         assert self.mcp is not None
         self.called_ops.add(name)
+        params: dict[str, Any] = {"name": name, "arguments": args}
+        if getattr(self, "mcp_lean_meta", False):
+            params["_meta"] = dict(MCP_REQUEST_META)
         t0 = time.perf_counter()
-        result = self.mcp.request("tools/call", {"name": name, "arguments": args}, timeout_s=timeout_s)
+        result = self.mcp.request("tools/call", params, timeout_s=timeout_s)
         ms = round((time.perf_counter() - t0) * 1000, 3)
         body, meta, notices = tool_payload(result)
         return body, meta, notices, ms
@@ -1289,6 +1312,22 @@ class GbrainDefaultsAdapter(Adapter):
             raise ShimError("invalid_request", f"unknown policy settings {unknown}; allowed: {sorted(QUERY_KNOBS)} and on_degraded", 400)
         return {"query": question, **{k: settings[k] for k in sorted(QUERY_KNOBS) if k in settings}}
 
+    def query_on_surface(self, args: dict[str, Any]) -> tuple[Any, dict[str, Any], list[Any], float, dict[str, Any], list[str]]:
+        """A query on the starter surface, without each knob gbrain refuses there (since v0.60.740.0 `limit` and `autocut`
+        are full-surface only, refused with param_not_on_surface before anything is read), so a fixed-evidence read
+        still runs, at gbrain's defaults for those knobs; the dropped knobs are returned and recorded, and retrieve
+        classifies such a read as not scored, so it can't count as fixed evidence. A full-surface stack sends every knob."""
+        dropped: list[str] = []
+        while True:
+            try:
+                return (*self.call("query", args), args, dropped)
+            except GbrainError as e:
+                m = re.search(r"parameter (\w+) is not on this connection's starter tool surface", str(e))
+                if FULL_SURFACE or F6 or not m or m.group(1) == "query" or m.group(1) not in args:
+                    raise
+                dropped.append(m.group(1))
+                args = {k: v for k, v in args.items() if k != m.group(1)}
+
     def retrieve(self, ns: str, question: str, query_time: str | None, policy: dict[str, Any]) -> dict[str, Any]:
         if "op" in (policy.get("settings") or {}):
             return self.f6_retrieve(ns, question, policy)
@@ -1296,15 +1335,38 @@ class GbrainDefaultsAdapter(Adapter):
         on_degraded = (policy.get("settings") or {}).get("on_degraded", self.record["retrieval_policies"]["on_degraded"])
         with self.lock:
             self.activate(ns)
-            sources = {v["slug"]: sid for sid, v in self.state()["sessions"].items()}
-            rows, meta, notices, ms = self.call("query", args)
+            st = self.state()
+            sources = {v["slug"]: sid for sid, v in st["sessions"].items()}
+            index = st.get("fact_index") or {}
+            known = len(index)
+            rows, meta, notices, ms, args, dropped = self.query_on_surface(args)
             retrieval = meta.get("retrieval") or {}
-            verdict = classify_query_meta(retrieval, self.require_reference()["resolved"]["search"])
+            row_list = rows if isinstance(rows, list) else []
+            top_fact = bool(F6 and row_list and isinstance(row_list[0], dict) and row_list[0].get("result_type") == "fact")
+            verdict = classify_query_meta(retrieval, self.require_reference()["resolved"]["search"], top_fact=top_fact)
+            if dropped:
+                verdict = {**verdict, "outcome": "harness_invalid", "reasons": [*verdict["reasons"], f"settings_not_on_surface:{','.join(sorted(dropped))}"]}
             for r in verdict["recorded"]:
                 if r.startswith("delivery_fallback:"):
                     self.shipped_counts[r] = self.shipped_counts.get(r, 0) + 1
             items = []
-            for rank, row in enumerate(rows if isinstance(rows, list) else [], start=1):
+            for rank, row in enumerate(row_list, start=1):
+                if F6 and isinstance(row, dict) and row.get("result_type") == "fact":
+                    raw_fid = row.get("fact_id") if row.get("fact_id") is not None else row.get("id")
+                    fid = str(raw_fid) if raw_fid not in (None, "") else f"rank-{rank}"
+                    entry = self.fact_source(fid, row, index)
+                    sid = sources.get((entry or {}).get("slug") or "")
+                    items.append({
+                        "id": f"fact:{fid}",
+                        "rank": rank,
+                        "type": "fact",
+                        "text": str(row.get("chunk_text") or ""),
+                        "source_ids": [sid] if sid else [],
+                        "valid_from": (entry or {}).get("valid_from"),
+                        "valid_to": (entry or {}).get("valid_until"),
+                        "provenance_status": "exact" if sid else "unavailable",
+                    })
+                    continue
                 slug = str(row.get("slug") or "")
                 sid = sources.get(slug)
                 items.append({
@@ -1316,9 +1378,14 @@ class GbrainDefaultsAdapter(Adapter):
                     "valid_from": None, "valid_to": None,
                     "provenance_status": "exact" if sid else "unavailable",
                 })
+            if F6 and len(index) != known:
+                st = self.state()
+                st["fact_index"] = index
+                self.save_state(st)
             raw = {"tool": "query", "args": args, "gbrain_ms": ms, "meta": retrieval, "notices": notices, "classification": verdict,
-                   "serve_session": self.serve_session, "query_time": "not sent: query takes no as-of date", "rows": len(items)}
-            self.receipt("retrieve", args=args, gbrain_ms=ms, classification=verdict, notices=len(notices), rows=len(items))
+                   "serve_session": self.serve_session, "query_time": "not sent: query takes no as-of date", "rows": len(items),
+                   **({"not_on_surface": dropped} if dropped else {})}
+            self.receipt("retrieve", args=args, gbrain_ms=ms, classification=verdict, notices=len(notices), rows=len(items), **({"not_on_surface": dropped} if dropped else {}))
             if verdict["outcome"] != "scored" and on_degraded == "error":
                 raise ShimError("invalid_request", f"degraded read (harness failure; retry after quiesce): {', '.join(verdict['reasons'])}", 503)
             return {"items": items, "applied_settings": args, "truncated": False, "raw": raw}
@@ -1361,11 +1428,38 @@ class GbrainDefaultsAdapter(Adapter):
     def delete_source(self, ns: str, source_id: str) -> dict[str, Any]:
         return {"status": "unsupported", "receipt": {"why": "the starter surface has no page delete (delete_page is a full-surface op); the scoreboard reads only starter ops"}}
 
+    def trigger(self, ns: str, job: str, timeout_s: float) -> dict[str, Any]:
+        """A scheduled job's documented trigger, run once on the namespace's brain with serve stopped, so the
+        cost-and-speed experiment can price a job whose cadence is longer than its idle window per run. `maintain` is
+        `gbrain maintain --unattended`, the command gbrain's upkeep schedule runs; it records the round, so the restarted
+        serve's idle tick finds upkeep not due. `gbrain maintain --status` is read after, with serve stopped."""
+        args = TRIGGERS.get(job)
+        if args is None:
+            raise ShimError("invalid_request", f"no trigger {job!r}; this shim runs {sorted(TRIGGERS)}", 400)
+        with self.lock:
+            self.place(ns)
+            t0 = time.perf_counter()
+            try:
+                r = self.cli(*args, timeout_s=timeout_s, check=False)
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                status = self.cli_json("maintain", "--status", "--json", timeout_s=300)
+            finally:
+                self.start_serve()
+            text = r.stdout.strip()
+            try:
+                report: Any = json.loads(text[text.index("{"):]) if "{" in text else None
+            except (ValueError, json.JSONDecodeError):
+                report = None
+            self.receipt("trigger", job=job, exit=r.returncode, ms=ms)
+            return {"job": job, "command": f"gbrain {' '.join(args)}", "exit": r.returncode, "ms": ms, "report": report, "status": status,
+                    **({"stderr_tail": (r.stderr or text)[-400:]} if r.returncode else {})}
+
 
 def extended_dispatch(adapter: GbrainDefaultsAdapter, method: str, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Protocol v1 with its optional POST /answer {ns, question, query_time, mode, model} (gbrain's own answer), plus two
-    gbrain-defaults routes: GET /stats (serve memory and brain size) and POST /restart {ns} (serve restart time)."""
-    routes = {("POST", "/answer"), ("GET", "/stats"), ("POST", "/restart")}
+    """Protocol v1 with its optional POST /answer {ns, question, query_time, mode, model} (gbrain's own answer), plus three
+    gbrain-defaults routes: GET /stats (serve memory and brain size), POST /restart {ns} (serve restart time) and
+    POST /trigger {ns, job, timeout_s} (one run of a scheduled job's documented trigger)."""
+    routes = {("POST", "/answer"), ("GET", "/stats"), ("POST", "/restart"), ("POST", "/trigger")}
     if (method, path) not in routes:
         return dispatch(adapter, method, path, body)
     start = time.perf_counter()
@@ -1373,10 +1467,11 @@ def extended_dispatch(adapter: GbrainDefaultsAdapter, method: str, path: str, bo
         if path == "/stats":
             out = adapter.stats()
         else:
-            missing = [k for k in (("ns", "question") if path == "/answer" else ("ns",)) if k not in body]
+            missing = [k for k in (("ns", "question") if path == "/answer" else ("ns", "job") if path == "/trigger" else ("ns",)) if k not in body]
             if missing:
                 raise ShimError("invalid_request", f"missing fields: {', '.join(missing)}", 400)
             out = adapter.restart(body["ns"]) if path == "/restart" else \
+                adapter.trigger(body["ns"], str(body["job"]), float(body.get("timeout_s", 7200))) if path == "/trigger" else \
                 adapter.answer(body["ns"], body["question"], body.get("query_time"), body.get("mode", "synthesize"), body.get("model"))
         status = 200
     except ShimError as e:

@@ -10,12 +10,15 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { loadCorpus } from '../../eval/runner/memory-qa/corpus.ts';
 import { ChatClient, VERDICT_RULE } from '../../eval/runner/memory-qa/qa-v2.ts';
 import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
+import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
+
+allowSuspendedExceptions('memory-qa lme-s reader and judge', 'memory-qa fixture reader and judge');
 
 const ROOT = join(import.meta.dir, '../..');
 const dirs: string[] = [];
@@ -97,11 +100,11 @@ describe('a paid run the budget ledger stopped (#216)', () => {
   // Value: protects=a caller (decide.ts, a shootout cell, an operator) learns that a paid run stopped at the ledger and why; fails_when=a guard stop leaves run_status partial with exit 0 and no reason in the receipt; why_new=the stop was reported only as summary.stopped with the process exiting 0 (#216); seam=the run.ts CLI in a child process, refused before any request is sent; no_claim=run-systems.ts's own entry point, which run.ts dispatches memory-system cells to
   test('the cap or an unpriceable host stops the run with the refusal as stop_reason and exit 3, and a rerun that can pay resumes the stopped question', async () => {
     const cases = [
-      { name: 'unpriced host', args: ['--reader', 'openai:gpt-4o-mini'], budget: 1, env: { OPENAI_BASE_URL: 'https://unpriced.invalid/v1' }, reason: 'https://unpriced.invalid is not a host the ledger can price' },
-      { name: 'cap', args: ['--reader', 'anthropic:claude-opus-5-5', '--qa-max-tokens', '4096'], budget: 0.06, env: {} as Record<string, string>, reason: 'over its $0.06 budget' },
+      { name: 'unpriced host', args: ['--reader', 'openai:gpt-4o-mini', '--judge', 'gemini:gemini-4-neon'], budget: 1, env: { OPENAI_BASE_URL: 'https://unpriced.invalid/v1', GEMINI_API_KEY: 'keyless-test' }, reason: 'https://unpriced.invalid is not a host the ledger can price' },
+      { name: 'cap', args: ['--reader', 'anthropic:claude-opus-5-5', '--judge', 'openai:gpt-4o-mini', '--qa-max-tokens', '4096'], budget: 0.06, env: {} as Record<string, string>, reason: 'over its $0.06 budget' },
     ];
     const runs = cases.map(c => ({ ...c, out: join(tmp(), 'out'), cache: join(tmp(), 'qa-cache') })).map(c => ({ ...c,
-      argv: ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--judge', 'openai:gpt-4o-mini', '--limit', '1', ...c.args, ...paidArgs(c.budget), '--output', c.out] }));
+      argv: ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--limit', '1', ...c.args, ...paidArgs(c.budget), '--output', c.out] }));
     for (const c of runs) {
       const run = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, ...c.env });
       expect([c.name, run.code]).toEqual([c.name, 3]);
@@ -116,7 +119,7 @@ describe('a paid run the budget ledger stopped (#216)', () => {
     const server = Bun.serve({ port: 0, fetch: () => Response.json(OPENAI_YES) });
     try {
       const c = runs[0];
-      const rerun = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1` });
+      const rerun = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1beta/openai`, GEMINI_API_KEY: 'keyless-test' });
       expect(rerun.code).toBe(0);
       const r = receipt(c.out);
       expect([r.run_status, 'stopped' in r.summary, r.summary.qa_rows]).toEqual(['complete', false, 1]);
@@ -161,16 +164,19 @@ describe('the run config hash covers how the reading lane judges (#248)', () => 
 });
 
 describe('usage by role after a resumed budget stop (#251)', () => {
-  // Value: protects=a resumed run's reading-lane usage counts each answer's tokens once; fails_when=usage.by_role sums every row in rows.ndjson, so a budget-stopped row's paid reader and the rerun's cached replay of it both count; why_new=by_role summed all rows while counts and summary read each question's latest row (#251); seam=runArm with a mocked fetch, the judge's host unpriceable on the first attempt; no_claim=the ledger's dollar cost, which attempts[].usd carries per attempt
+  // Value: protects=a resumed run's reading-lane usage counts each answer's tokens once; fails_when=usage.by_role sums every row in rows.ndjson, so a budget-stopped row's paid reader and the rerun's cached replay of it both count; why_new=by_role summed all rows while counts and summary read each question's latest row (#251); seam=runArm with a mocked fetch, the judge's request refused by a ledger stop on the first attempt (the reader's upstream stays the same, so its reply replays from the cache); no_claim=the ledger's dollar cost, which attempts[].usd carries per attempt
   test('the stopped row\'s reader and its cached replay count once, and the receipt records what the lane sends', async () => {
     const out = join(tmp(), 'run');
     const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4o-mini', '--limit', '1', ...paidArgs(), '--output', out];
-    process.env.OPENAI_BASE_URL = 'https://unpriced.invalid/v1';
     serve();
+    const served = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(input instanceof Request ? input.url : String(input)).hostname === 'api.openai.com') throw new BudgetExceededError('the judge request is over the run budget');
+      return served(input, init);
+    }) as typeof fetch;
     const first = await memoryQa.runArm(memoryQa.parseRunArgs(argv));
     expect(first.receipt.summary).toMatchObject({ stopped: 'budget' });
     expect(byRole(first.receipt).reader).toMatchObject({ records: 1, provider_calls: 1, input_total: 330 });
-    delete process.env.OPENAI_BASE_URL;
     const mock = serve();
     const second = await memoryQa.runArm(memoryQa.parseRunArgs(argv));
     expect(mock.particle()).toHaveLength(0);

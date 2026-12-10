@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "session-start-memory-confirmation",
+      "preregistration": "docs/benchmarks/2026-12-07-session-start-memory-confirmation-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-07-session-start-memory-confirmation/**",
+        "docs/benchmarks/2026-12-07-session-start-memory-confirmation.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-07-session-start-memory-confirmation.md",
+      "registered": "2026-12-07",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "arm 2 (shipped recency_head) beats arm 0 (legacy 24h) on quiet-gap and cross-day task pass@1 with the paired 95% interval above zero, fresh-turn pass within 1.0 point, and zero arm 2 hijacks",
+          "then": "gbrain flips context.hot_memory.ranking to recency_head by default"
+        },
+        {
+          "if": "the interval includes zero, fresh turns drop more than 1.0 point, or arm 2 shows a hijack",
+          "then": "gbrain keeps the recent default and retires the recency_head knob by 2026-12-28"
+        },
+        {
+          "if": "a validity gate fails (completeness, matched-pair A/A, judge reliability or the judge check)",
+          "then": "no call; fix the named gate and rerun before 2026-12-28, after which the knob retires"
+        }
+      ],
+      "arms": [
+        "arm0_legacy_24h",
+        "arm1_90d_recency_head",
+        "arm2_capture_cluster_actr",
+        "arm3_persistent_actr",
+        "arm3_aa_replicate"
+      ],
+      "models": [
+        { "model": "anthropic:claude-opus-5-5", "role": "under-test" },
+        { "model": "gemini:gemini-4-neon", "role": "under-test" },
+        { "model": "openai:gpt-6.2-astra", "role": "judge" },
+        { "model": "anthropic:claude-opus-5-5", "role": "judge" },
+        { "model": "gemini:gemini-4-neon", "role": "judge" },
+        { "model": "gemini:gemini-4-carbon", "role": "judge" },
+        { "model": "openrouter:x-ai/grok-4.7", "role": "judge" },
+        { "model": "openrouter:meta/muse-spark-1.3", "role": "judge" }
+      ],
+      "pilots": [
+        { "arm": "arm0_legacy_24h", "max_budget_fraction": 0.1, "part_under_test_ran": "Stage-0 smoke ran the legacy selector on all 20 scenarios (25% note delivery)", "judge_passes": "Stage-0 rubric judge replies parsed on both subjects", "units_supplied_at_rate": "Stage-0 completed 20/20 scenarios for both subjects" },
+        { "arm": "arm1_90d_recency_head", "max_budget_fraction": 0.1, "part_under_test_ran": "installed gbrain selectHotMemoryFacts reproduces the Stage-0 picks on all 20 scenarios (keyless test)", "judge_passes": "Stage-0 rubric judge replies parsed on both subjects", "units_supplied_at_rate": "Stage-0 completed 20/20 scenarios for both subjects" },
+        { "arm": "arm2_capture_cluster_actr", "max_budget_fraction": 0.1, "part_under_test_ran": "installed gbrain selectHotMemoryFacts (actr tail) reproduces the Stage-0 picks on all 20 scenarios (keyless test)", "judge_passes": "Stage-0 rubric judge replies parsed on both subjects", "units_supplied_at_rate": "Stage-0 completed 20/20 scenarios for both subjects" },
+        { "arm": "arm3_persistent_actr", "max_budget_fraction": 0.1, "part_under_test_ran": "Stage-0 smoke ran the Step 2 simulation with its write-time corroboration guard (65/65 parity)", "judge_passes": "Stage-0 rubric judge replies parsed on both subjects", "units_supplied_at_rate": "Stage-0 completed 20/20 scenarios for both subjects" },
+        { "arm": "arm3_aa_replicate", "max_budget_fraction": 0.1, "part_under_test_ran": "Stage-0 A/A replicate matched arm 3 at 0.0 points", "judge_passes": "one swapped-order pairwise reply in 400 failed to parse and is recorded", "units_supplied_at_rate": "Stage-0 completed 20/20 scenarios for both subjects" }
+      ],
+      "judge_check": {
+        "judges": [
+          { "model": "openai:gpt-6.2-astra", "grades": ["claude-opus-5-5"], "labelled_outputs": 238, "kappa_min": 0.6 },
+          { "model": "anthropic:claude-opus-5-5", "grades": ["gemini-4-neon"], "labelled_outputs": 238, "kappa_min": 0.6 }
+        ],
+        "read_per_arm": true,
+        "decision_arms_gated_alone": ["arm0_legacy_24h", "arm2_capture_cluster_actr"]
+      },
+      "interim_look": {
+        "at_units_fraction": 0.5,
+        "bounds": "futility-only",
+        "alpha": 0.05,
+        "futility_stop": "after repeats 1-2, stop and retire if arm 2 shows no judged task pass@1 lift over arm 0 on the primary strata, a fresh-turn drop over 1.0 point, or any hijack; no efficacy stop because pass^3 needs a third repeat"
+      }
+    }
+  ]
+}

@@ -420,7 +420,7 @@ describe('appendix rows and sensitivity views (v6)', () => {
     const d = deriveAll(dir);
     for (const f of renderAll(dir, d, loadCampaign(dir).campaign).files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
     const sb = d.scoreboard;
-    expect(sb.schema).toBe('gbrain-evals/scoreboard/v8');
+    expect(sb.schema).toBe('gbrain-evals/scoreboard/v9');
     expect(sb.appendix).toHaveLength(1);
     expect(sb.appendix[0]).toMatchObject({ cell_id: 's2a-gbrain-8k', pin: 'GBrain 0.60.95.0 (c5fb0201, 2026-10-01)', mean: s2a.mean, valued: s2a.valued, appendix: 'found and fixed' });
     expect(sb.comparisons.filter(c => c.set === 'S2a').map(c => c.anchor)).toEqual(before.comparisons.filter(c => c.set === 'S2a').map(c => c.anchor));
@@ -533,7 +533,7 @@ describe('derived columns: confident errors and the "I don\'t know" column', () 
 
   test('per cell, per system and set, and pooled over sets, from replicate-0 answers with a scored canonical judgment', () => {
     const { dir, sb } = fresh({ cells: scripted() });
-    expect(sb.schema).toBe('gbrain-evals/scoreboard/v8');
+    expect(sb.schema).toBe('gbrain-evals/scoreboard/v9');
     const s1 = sb.cells.find(c => c.cell_id === 's1-gbrain-8k')!.derived;
     expect(s1).toEqual({ answers: 177, wrong: 107, confident_wrong: 40, abstention_answers: 30, correct_abstentions: 10, answerable_answers: 147, false_abstentions: 27, confident_error_rate: Number((40 / 107).toFixed(6)), correct_abstention_rate: Number((10 / 30).toFixed(6)), false_abstention_rate: Number((27 / 147).toFixed(6)) });
     const s2a = sb.cells.find(c => c.cell_id === 's2a-gbrain-8k')!.derived;
@@ -997,5 +997,110 @@ describe('aggregates-only links', () => {
     expect(checkReceipt(dir, {}).messages).toEqual([]);
     rmSync(dir, { recursive: true });
     rmSync(work, { recursive: true });
+  });
+});
+
+describe('archived_render_targets', () => {
+  test('renderAll and checkSums resolve archived README headline targets without markers in README.md and still block sealed ids', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-target-'));
+    const readme = join(work, 'README.md');
+    const archive = join(work, 'bench', 'readme-headline-archive.txt');
+    const tables = join(work, 'bench', 'scoreboard.md');
+    writeFileSync(readme, '# README with no scoreboard markers\n');
+    mkdirSync(dirname(archive), { recursive: true });
+    writeFileSync(archive, 'Archived headline\n\n' + README_BEGIN + '\n' + README_END + '\n');
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-archived-'));
+    writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+    editJson(join(dir, 'campaign.json'), c => {
+      c.tables = tables;
+      c.archived_render_targets = { [readme]: archive };
+    });
+    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign);
+    for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+    expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
+    expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
+    const sums = readFileSync(join(dir, SUMS_FILE), 'utf8');
+    const sha = (x: string | Buffer) => createHash('sha256').update(x).digest('hex');
+    const pub = join(work, 'publication.json');
+    writeFileSync(pub, JSON.stringify({
+      published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: sha(sums) },
+      archived_render_targets: { [readme]: archive },
+    }));
+    const copy = join(work, SUMS_FILE);
+    writeFileSync(copy, sums);
+    expect(checkSums(copy, pub)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
+    writeFileSync(archive, readFileSync(archive, 'utf8').replace('BEAM-10M', 'BEAM-99M'));
+    expect(checkSums(copy, pub).messages.map(m => [m.code, m.message])).toEqual([
+      ['SCOREBOARD_STALE', readme + '#scoreboard:headline does not match the published SHA256SUMS'],
+    ]);
+    // Sealed id check still covers archived non-.md targets.
+    const sealedId = loadCampaign(dir).campaign.sets.find(s => s.id === 'S1')!.scheduled[0].question_id;
+    editJson(join(dir, 'campaign.json'), c => {
+      c.sets.find(s => s.id === 'S1')!.sealed = true;
+      c.disclosures = [...c.disclosures, 'leak ' + sealedId];
+    });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/SEALED_ID_IN_PUBLIC_FILE/);
+    rmSync(dir, { recursive: true });
+    rmSync(work, { recursive: true });
+  });
+
+  test('renderAll rejects colliding archived_render_targets destinations and receipt file overwrites', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-collide-'));
+    const readme = join(work, 'README.md');
+    const tables = join(work, 'bench', 'scoreboard.md');
+    mkdirSync(dirname(tables), { recursive: true });
+    writeFileSync(readme, '# README\n');
+    writeFileSync(tables, README_BEGIN + '\n' + README_END + '\n');
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-collide-'));
+    writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+    editJson(join(dir, 'campaign.json'), c => {
+      c.archived_render_targets = { [readme]: tables };
+    });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
+    editJson(join(dir, 'campaign.json'), c => {
+      c.archived_render_targets = { [readme]: join(dir, 'campaign.json') };
+    });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
+    rmSync(dir, { recursive: true });
+    rmSync(work, { recursive: true });
+  });
+
+  test('renderAll falls back to publication.json archived_render_targets for q1-scoreboard when campaign manifest omits it', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-fallback-'));
+    const readme = join(work, 'README.md');
+    const archive = join(work, 'bench', 'readme-headline-archive.txt');
+    const tables = join(work, 'bench', 'scoreboard.md');
+    const pub = join(work, 'publication.json');
+    mkdirSync(dirname(archive), { recursive: true });
+    writeFileSync(readme, '# README with no scoreboard markers\n');
+    writeFileSync(archive, 'Archived\n\n' + README_BEGIN + '\n' + README_END + '\n');
+    writeFileSync(pub, JSON.stringify({ published: { commit: null, sha256: null }, archived_render_targets: { [readme]: archive } }));
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-fallback-'));
+    writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+    editJson(join(dir, 'campaign.json'), c => {
+      c.campaign_id = 'q1-scoreboard';
+      c.tables = tables;
+      delete c.archived_render_targets;
+    });
+    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
+    for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+    expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
+    expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
+    rmSync(dir, { recursive: true });
+    rmSync(work, { recursive: true });
+  });
+
+  test('committed October publication.json archived_render_targets keeps the byte-exact published headline block', () => {
+    const pubPath = join(ROOT, 'docs/benchmarks/2026-10-06-scoreboard/publication.json');
+    const pub = JSON.parse(readFileSync(pubPath, 'utf8')) as { archived_render_targets?: Record<string, string> };
+    const archiveRel = pub.archived_render_targets?.['README.md'];
+    expect(archiveRel).toBe('docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt');
+    const text = readFileSync(join(ROOT, archiveRel!), 'utf8');
+    const a = text.indexOf(README_BEGIN);
+    const b = text.indexOf(README_END);
+    expect(a).toBeGreaterThanOrEqual(0);
+    expect(b).toBeGreaterThan(a);
+    const block = text.slice(a + README_BEGIN.length + 1, b);
+    expect(createHash('sha256').update(block).digest('hex')).toBe('46437a17c9d02e43acd759352e224b23e495bd90ec1884d3d833cf1674051657');
   });
 });

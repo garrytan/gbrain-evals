@@ -5,6 +5,142 @@ export const RETRIEVAL_EMBEDDER = 'openai:text-embedding-3-large';
 export const RETRIEVAL_DIMENSIONS = 1536;
 export const RETRIEVAL_RERANKER = 'voyage:rerank-2.5';
 
+/**
+ * Optional environment-variable override for local retrieval benchmarks (for
+ * example, llama-server:<alias> with LLAMA_SERVER_BASE_URL, or openai:<model>
+ * with OPENAI_BASE_URL for OpenAI-compatible servers that accept OpenAI batch sizes):
+ *
+ *   BRAINBENCH_EMBEDDER              provider:model id with non-empty provider
+ *                                    and model and no whitespace
+ *                                    (e.g. llama-server:nomic-embed-text)
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS  positive integer vector width in 1..16000
+ *
+ * Both or neither must be set (blank or whitespace-only values count as unset).
+ * Resolved lazily by runners so importing this module never throws on env state.
+ * Any active override marks the run's receipt publishable: false.
+ */
+export const BRAINBENCH_EMBEDDER_ENV = 'BRAINBENCH_EMBEDDER';
+export const BRAINBENCH_EMBEDDING_DIMENSIONS_ENV = 'BRAINBENCH_EMBEDDING_DIMENSIONS';
+/** pgvector vector(N) column upper bound (VECTOR_MAX_DIM). */
+export const MAX_RETRIEVAL_EMBEDDING_DIMENSIONS = 16000;
+
+export interface ResolvedRetrievalEmbedder {
+  model: string;
+  dimensions: number;
+  overridden: boolean;
+}
+
+const EMBEDDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*:[^:\s]\S*$/;
+
+export function isValidRetrievalEmbedderId(value: string): boolean {
+  return EMBEDDER_ID_RE.test(value) && !value.includes('://');
+}
+
+export function resolveRetrievalEmbedder(
+  env: Record<string, string | undefined> = process.env,
+): ResolvedRetrievalEmbedder {
+  const rawModel = env[BRAINBENCH_EMBEDDER_ENV]?.trim() ?? '';
+  const rawDims = env[BRAINBENCH_EMBEDDING_DIMENSIONS_ENV]?.trim() ?? '';
+  const hasModel = rawModel.length > 0;
+  const hasDims = rawDims.length > 0;
+
+  if (!hasModel && !hasDims) {
+    return {
+      model: RETRIEVAL_EMBEDDER,
+      dimensions: RETRIEVAL_DIMENSIONS,
+      overridden: false,
+    };
+  }
+
+  if (hasModel !== hasDims) {
+    const setVar = hasModel ? BRAINBENCH_EMBEDDER_ENV : BRAINBENCH_EMBEDDING_DIMENSIONS_ENV;
+    const missingVar = hasModel ? BRAINBENCH_EMBEDDING_DIMENSIONS_ENV : BRAINBENCH_EMBEDDER_ENV;
+    throw new Error(
+      `${BRAINBENCH_EMBEDDER_ENV} and ${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must either both be set or both be unset (${setVar} is set without ${missingVar}).`,
+    );
+  }
+
+  if (!isValidRetrievalEmbedderId(rawModel)) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDER_ENV} must use provider:model format with non-empty provider and model and no whitespace (e.g. llama-server:nomic-embed-text or openai:nomic-embed-text).`,
+    );
+  }
+
+  if (!/^\d+$/.test(rawDims)) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}.`,
+    );
+  }
+  const dimensions = Number(rawDims);
+  if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > MAX_RETRIEVAL_EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `${BRAINBENCH_EMBEDDING_DIMENSIONS_ENV} must be a positive integer in 1..${MAX_RETRIEVAL_EMBEDDING_DIMENSIONS}.`,
+    );
+  }
+
+  return {
+    model: rawModel,
+    dimensions,
+    overridden: true,
+  };
+}
+
+export function hasCustomOpenAIBaseUrl(rawUrl: string | undefined): boolean {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && parsed.hostname.toLowerCase() !== 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
+export function isRetrievalEmbedderOverridden(
+  embeddingModel: string,
+  embeddingDimensions: number,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return Boolean(
+    env[BRAINBENCH_EMBEDDER_ENV]?.trim()
+    || env[BRAINBENCH_EMBEDDING_DIMENSIONS_ENV]?.trim()
+    || embeddingModel !== RETRIEVAL_EMBEDDER
+    || embeddingDimensions !== RETRIEVAL_DIMENSIONS,
+  );
+}
+
+export function localProviderBaseUrls(
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (env.LLAMA_SERVER_BASE_URL?.trim()) out['llama-server'] = env.LLAMA_SERVER_BASE_URL.trim();
+  if (env.OLLAMA_BASE_URL?.trim()) out.ollama = env.OLLAMA_BASE_URL.trim();
+  if (env.LMSTUDIO_BASE_URL?.trim()) out.lmstudio = env.LMSTUDIO_BASE_URL.trim();
+  if (env.LITELLM_BASE_URL?.trim()) out.litellm = env.LITELLM_BASE_URL.trim();
+  if (env.OPENROUTER_BASE_URL?.trim()) out.openrouter = env.OPENROUTER_BASE_URL.trim();
+  return out;
+}
+
+export function gatewayEnvForRetrieval(
+  env: Record<string, string | undefined> = process.env,
+  allowKeylessOpenAI = false,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env };
+  if (!out.GOOGLE_GENERATIVE_AI_API_KEY?.trim() && out.GEMINI_API_KEY?.trim()) {
+    out.GOOGLE_GENERATIVE_AI_API_KEY = out.GEMINI_API_KEY.trim();
+  }
+  if (
+    allowKeylessOpenAI
+    && hasCustomOpenAIBaseUrl(out.OPENAI_BASE_URL)
+    && out.OPENAI_API_KEY !== undefined
+    && out.OPENAI_API_KEY.trim() === ''
+  ) {
+    delete out.OPENAI_API_KEY;
+  }
+  return out;
+}
+
 export function retrievalPins(reranker = false, autocut = false): Record<string, string> {
   return {
     'search.mode': 'balanced',

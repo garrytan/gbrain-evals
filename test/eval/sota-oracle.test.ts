@@ -17,6 +17,9 @@ import { judgeFor } from '../../eval/runner/nightly/adapters.ts';
 import { CACHE_SCHEMA, freshness, OutcomeCache, staleMessage } from '../../eval/runner/sota/cache.ts';
 import { a4Rows, a4Spec, EXPORT_READER, main, ORACLE_READERS, oracleJudge, oraclePrompt, oracleSpec, poolItems, runOracle } from '../../eval/runner/sota/oracle.ts';
 import { FRONTIER_READERS } from '../../eval/runner/systems/baselines.ts';
+import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
+
+allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const roots: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'sota-oracle-')); roots.push(d); return d; };
@@ -100,8 +103,8 @@ describe('the oracle work directory', () => {
 
 describe('oracle specs', () => {
   test('judges with the nightly\'s QA judge for the reader\'s family: GPT-6.2 Astra grades Claude and particle-1 answers, Opus grades GPT answers', () => {
-    const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'particle:particle-1'];
-    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5', 'openai:gpt-6.2-astra']);
+    const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'gemini:gemini-4-neon', 'particle:particle-1'];
+    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5', 'openai:gpt-6.2-astra', 'openai:gpt-6.2-astra']);
     expect(readers.map(oracleJudge)).toEqual(readers.map(judgeFor));
   });
 
@@ -116,13 +119,14 @@ describe('oracle specs', () => {
     expect(staleMessage(f, 'items.txt', 'cache')).toContain('changed judge: openai:gpt-6-astra -> openai:gpt-6.2-astra (1 rows)');
   });
 
-  test('the three nightly readers take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, and the pool is the nightly suites\' items', () => {
+  test('Opus and OpenAI take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, gemini-4-neon its 32,768-token floor, and the pool is the nightly suites\' items', () => {
     expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.2-astra', system: 'oracle' });
     expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
     expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5' });
+    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.2-astra' });
     expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.2-astra' });
     expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
-    expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-5', 'openai:gpt-6.2-sol', 'particle:particle-1']);
+    expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1']);
     expect(EXPORT_READER).toBe('openai:gpt-6.1-sol');
     expect([poolItems('beam-1m').length, poolItems('lme-s').length]).toEqual([126, 50]);
   });
@@ -138,12 +142,14 @@ describe('oracle specs', () => {
     expect(loadSplit('beam-1m').dev).toContain(`1m-${missing}`);
   });
 
-  test('plan lists the nightly\'s gpt-6.2-sol beside Opus and particle-1 on both benchmarks, and lists gpt-6.1-sol for the answerability files without a buy file no window reads', async () => {
+  test('plan lists gemini-4-neon beside Opus and particle-1 on both benchmarks, and lists gpt-6.1-sol for the answerability files without a buy file no window reads', async () => {
     const cache = scratch(), lines: string[] = [];
     expect(await main(['plan', '--cache', cache], s => lines.push(s))).toBe(0);
     expect(lines.map(l => l.split(':').slice(0, 2).join(':'))).toEqual(['beam-1m', 'lme-s'].flatMap(b => [...ORACLE_READERS, EXPORT_READER].map(r => `${b} ${r}`)));
-    expect(lines).toContain(`beam-1m openai:gpt-6.2-sol: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-beam-1m-openai_gpt-6.2-sol.txt')}`);
-    expect(lines).toContain(`lme-s openai:gpt-6.2-sol: 50 items, 0 fresh, 50 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-lme-s-openai_gpt-6.2-sol.txt')}`);
+    expect(lines).toContain(`beam-1m gemini:gemini-4-neon: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-beam-1m-gemini_gemini-4-neon.txt')}`);
+    expect(lines).toContain(`lme-s gemini:gemini-4-neon: 50 items, 0 fresh, 50 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-lme-s-gemini_gemini-4-neon.txt')}`);
+    expect(lines.some(l => l.includes('openai:gpt-6.2-sol'))).toBe(false);
+    expect(existsSync(join(cache, 'plan', 'oracle-lme-s-openai_gpt-6.2-sol.txt'))).toBe(false);
     expect(lines).toContain('lme-s openai:gpt-6.1-sol: 50 items, 0 fresh, 50 unknown, 0 stale');
     expect(existsSync(join(cache, 'plan', 'oracle-lme-s-openai_gpt-6.1-sol.txt'))).toBe(false);
     expect(lines).toContain('beam-1m openai:gpt-6.1-sol: 126 items, 0 fresh, 126 unknown, 0 stale');

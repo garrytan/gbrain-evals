@@ -31,7 +31,7 @@ async function ladder(name: string, replies: Array<{ status: number; body: unkno
   if (!existsSync(ledger)) expect(Bun.spawnSync(['bun', 'eval/runner/budget-ledger.ts', 'init', '--budget-ledger', ledger, '--program-cap-usd', '1', '--reason', 'keyless test'], { cwd: ROOT }).exitCode).toBe(0);
   try {
     const proc = Bun.spawn(['bun', 'eval/runner/cat40-model-ladder.ts', '--models', 'particle-1', '--arms', 'oracle', '--tasks', 'A01', ...extra,
-      '--budget-usd', '1', '--budget-ledger', ledger, '--out', out], {
+      '--paid-window', 'keyless-fake', '--budget-usd', '1', '--budget-ledger', ledger, '--out', out], {
       cwd: ROOT, stdout: 'pipe', stderr: 'pipe',
       env: { ...process.env, PARTICLE_API_KEY: 'test-key', PARTICLE_BASE_URL: `http://127.0.0.1:${server.port}/particle/v1`, BRAINBENCH_BUDGET_USD: '' },
     });
@@ -84,9 +84,16 @@ describe('model ladder with particle-1 (fake Particle on loopback)', () => {
     expect(JSON.parse(raw[2])).toMatchObject({ question_id: 'particle-1|oracle|A01|0|s2', attempt: 1, status: 'ok' });
   }, 60_000);
 
-  test('particle-1 never judges, and a run with it names its judge (v1 has no default judge, and gpt-5.4-mini never judges)', async () => {
-    for (const [extra, says] of [[['--judge', 'particle-1'], 'particle-1 never judges a cell'], [[], 'needs its claims judge passed explicitly'], [['--judge', 'gpt-5.4-mini'], 'needs its claims judge passed explicitly']] as const) {
-      const { code, stderr, seen } = await ladder(`refuse-${extra.join('-') || 'default'}`, [{ status: 200, body: submit }], [...extra]);
+  test('particle-1 never judges, Gemini is refused for Cat 40 v1 claims judging before any agent turn, and v1 has no default judge', async () => {
+    for (const [extra, says] of [
+      [['--judge', 'particle-1'], 'particle-1 never judges a cell'],
+      [['--judge', 'gemini-4-neon'], 'Gemini is not supported for Cat 40 claims judging'],
+      [['--judge', 'gemini-4-neon', '--preflight'], 'Gemini is not supported for Cat 40 claims judging'],
+      [['--judge', 'gemini:gemini-4-neon', '--preflight'], 'Gemini is not supported for Cat 40 claims judging'],
+      [[], 'needs its claims judge passed explicitly'],
+      [['--judge', 'gpt-5.4-mini'], 'needs its claims judge passed explicitly'],
+    ] as const) {
+      const { code, stderr, seen } = await ladder(`refuse-${extra.join('-').replace(/[^a-z0-9-]/gi, '_') || 'default'}`, [{ status: 200, body: submit }], [...extra]);
       expect(code).toBe(2);
       expect(stderr).toContain(says);
       expect(seen).toEqual([]);

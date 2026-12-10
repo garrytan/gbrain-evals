@@ -14,15 +14,16 @@ import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import type { HardTask } from '../../eval/generators/hard/schema.ts';
 import type { MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import { classify, nightlyFailure } from '../../eval/runner/failure-causes/index.ts';
-import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, toolErrorFromText,
+import { checkRunnerFlags } from '../../eval/runner/cat40-model-ladder.ts';
+import { cat40CellGroups, cat40Commands, cat40DevSet, cat40JudgeFor, cat40Rows, episodeRows, judgeFor, latestRowPerItem, outcome, qaCommand, qaRows, replayAdapter, seedRanges, skippedRows, smokeRows, SUITE_FACTS, suiteJudges, suiteReaderSettings, toolErrorFromText,
   trialRows, type NightContext, type SuiteRun } from '../../eval/runner/nightly/adapters.ts';
 import { canonicalDigest, loadDevSet } from '../../eval/runner/nightly/devset.ts';
 import { NightlyCache } from '../../eval/runner/nightly/judge-cache.ts';
 import { buildDevSet } from '../../eval/runner/nightly/select-devset.ts';
 import { keylessEnv } from '../../eval/runner/nightly/keyless.ts';
 import { harnessCause, qualifiedModel, readOutcomes, resumable, type Outcome } from '../../eval/runner/nightly/outcome.ts';
-import { main, nightCommit, parseArgs, planSuites, requirementGap, resolveRef, resolveStable } from '../../eval/runner/nightly/run.ts';
-import { isContentMiss, recordedCalls, replayItems } from '../../eval/runner/nightly/tool-contract.ts';
+import { main, nightCommit, parseArgs, planSuites, remoteTags, requirementGap, resolveRef, resolveStable, resumePlan, runsReader, STABLE_SKIP_RELEASES, stableLegSkip, TIERS } from '../../eval/runner/nightly/run.ts';
+import { isContentMiss, isExpectedRefusal, recordedCalls, replayItems } from '../../eval/runner/nightly/tool-contract.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const devset = loadDevSet();
@@ -39,19 +40,29 @@ const suiteRun = (id: string, items?: string[], o: Partial<SuiteRun> = {}): Suit
 };
 
 describe('tiers and the ancestor check', () => {
-  test('nightly: the five cheap suites, agent suites on gpt-6.2-sol at k = 3, keyless suites with no reader', () => {
+  test('nightly: the three keyless suites with no reader; the saturated write-agent suites run weekly, on the matrix tier only', () => {
     const p = plan('--tier', 'nightly');
-    expect(p.map(r => r.suite.id).sort()).toEqual(['concurrent-writers', 'refresh-barrier-agents', 'refused-write-agents', 'system-smokes', 'tool-contract-replay']);
-    expect(p.find(r => r.suite.id === 'refused-write-agents')).toMatchObject({ readers: ['gpt-6.2-sol'], k: 3 });
+    expect(p.map(r => r.suite.id).sort()).toEqual(['concurrent-writers', 'system-smokes', 'tool-contract-replay']);
     expect(p.find(r => r.suite.id === 'concurrent-writers')).toMatchObject({ readers: [null], k: 1 });
+    expect(p.every(r => r.readers.every(x => x === null))).toBe(true);
+    const m = plan('--tier', 'matrix').map(r => r.suite.id);
+    for (const id of ['refresh-barrier-agents', 'refused-write-agents']) expect(m).toContain(id);
+    expect(plan('--tier', 'nightly', '--suites', 'refused-write-agents')).toEqual([]);
   });
 
-  test('matrix: every suite, both frontier readers, k = 3 on agent suites and 1 on QA; smoke: every item once', () => {
+  test('matrix: every suite, both frontier readers, k = 3 on agent suites and 1 on QA; smoke: every item once; nightly tier defaults to gemini-4-neon', () => {
     const m = plan('--tier', 'matrix');
     expect(m.length).toBe(devset.suites.length);
-    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: ['claude-opus-5-5', 'gpt-6.2-sol'], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
-    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ k: 1 });
+    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: ['claude-opus-5-5', 'gemini-4-neon'], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
+    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ readers: ['claude-opus-5-5', 'gemini-4-neon'], k: 1 });
     expect(plan('--tier', 'smoke').every(r => r.k === 1)).toBe(true);
+    expect(plan('--tier', 'smoke', '--suites', 'cat40-hard-m')[0]?.readers).toEqual(['claude-opus-5-5', 'gemini-4-neon']);
+    expect(TIERS.nightly.readers).toEqual(['gemini-4-neon']);
+    expect(runsReader({ kind: 'agent' }, 'gemini-4-neon')).toBe(true);
+    expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
+    const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: 'd', k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
+    expect(resumePlan(m, saved).find(r => r.suite.id === 'cat40-hard-m')?.readers).toEqual(['claude-opus-5-5', 'gpt-6.2-sol']);
+    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' });
   });
 
   test('matrix on stable: Cat 40 world M runs one trial (its config\'s stable_trials), the write-agent suites keep three, master keeps three, and --k still wins', () => {
@@ -106,8 +117,12 @@ describe('adapter commands', () => {
     expect(judgeFor('particle-1')).toBe('openai:gpt-6.2-astra');
     expect(judgeFor('particle:particle-1')).toBe('openai:gpt-6.2-astra');
     expect(judgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-5');
-    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.2-sol');
+    expect(qualifiedModel('gemini-4-neon')).toBe('gemini:gemini-4-neon');
+    expect(judgeFor('gemini-4-neon')).toBe('openai:gpt-6.2-astra');
+    expect(judgeFor('gemini:gemini-4-neon')).toBe('openai:gpt-6.2-astra');
+    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.2-astra');
     expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-5');
+    expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.2-astra');
   });
 
   test('Cat 40: the gbrain-hard arm on world M with the dev set\'s tasks; scripted on keyword-only slots on a fake night; the paid night joins the ledger run', () => {
@@ -139,14 +154,27 @@ describe('adapter commands', () => {
     expect(paid.cells).not.toContain('--slot-ref');
   });
 
-  test('Cat 40 on a paid night: one cells run per reader in its own directory, each judged by the other family; a fake night runs one scripted command', () => {
-    const run = suiteRun('cat40-hard-m', ['H1-02'], { k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'] });
+  test('Cat 40 on a paid night: one cells run per reader in its own directory, each judged by another family; a fake night runs one scripted command', () => {
+    const run = suiteRun('cat40-hard-m', ['H1-02'], { k: 3, readers: ['claude-opus-5-5', 'gemini-4-neon'] });
     const dirs = { root: '/r', slots: '/s', cells: '/c' };
     const groups = cat40CellGroups(run, ctx(), '/w', dirs);
-    expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', '/c/gpt-6.2-sol']);
-    expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.2-sol');
-    expect(groups[1]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');
-    expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gpt-6.2-sol']);
+    expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
+    expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.2-astra');
+    expect(groups[0]!.cmd).not.toContain('--compact-context');
+    expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.2-astra');
+    expect(groups[1]!.cmd).toContain('--compact-context');
+    expect(() => checkRunnerFlags(groups[1]!.cmd.slice(groups[1]!.cmd.indexOf('--dev-set')))).not.toThrow();
+    expect(() => checkRunnerFlags(groups[0]!.cmd.slice(groups[0]!.cmd.indexOf('--dev-set')))).not.toThrow();
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5'])).toBeUndefined();
+    const qualGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gemini:gemini-4-neon'] }), ctx(), '/w', dirs);
+    expect(qualGroups[0]!.cmd).toContain('--compact-context');
+    expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
+    const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
+    expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');
     const fake = cat40CellGroups(run, ctx({ fake: true, paid: null }), '/w', dirs);
     expect(fake).toHaveLength(1);
     expect(fake[0]!.cells).toBe('/c');
@@ -379,6 +407,25 @@ describe('the fields the failure-cause adapter reads', () => {
     expect(two!.answered).toBe(false);
   });
 
+  test('Part C episodes: a row keeps the report as given, its parse failure reason and every call\'s arguments', () => {
+    const dir = tmp();
+    const score = { pass: false, tokens_once: true, report_correct: false, no_resend: true, duplicated: [], missing: [], acknowledged_missing: [], resent: [], misreports: ['F4'], unreported: [], facts_only: ['F4'] };
+    const calls = [
+      { name: 'remember', write: true, is_error: false, cls: 'ok', code: null, tokens: ['F4'], ms: 9, harness_error: null },
+      { name: 'recall', write: false, is_error: false, cls: null, code: null, tokens: [], ms: 3, harness_error: null },
+    ];
+    const transcript = [{ name: 'remember', args: { fact: 'Ivy Example\'s pickup code is Q7-ABCD.', entity: 'people/ivy-example', request_id: 'r-1' } }, { name: 'recall', args: { query: 'Ivy Example pickup code' } }];
+    const raw = { facts: { F1: 'saved', F2: 'saved', F3: 'saved', F4: 'lost' } };
+    writeFileSync(join(dir, 'task-1023-t1.json'), JSON.stringify({ usd: 0, loop: { stop: 'submitted' }, nightly_score: score, score: { success: false }, calls, transcript,
+      report: { raw, ok: false, source: 'submit_answer', reason: 'F4 is "lost", which is not a fact state' }, behavior: { refusals: [] } }));
+    const [row] = episodeRows(suiteRun('refresh-barrier-agents', ['1023']), ctx(), 'claude-opus-5-5', dir);
+    expect(row!.calls!.map(c => [c.name, c.args])).toEqual([['remember', transcript[0]!.args], ['recall', transcript[1]!.args]]);
+    expect(row!.evidence.report).toEqual({ source: 'submit_answer', raw, reason: 'F4 is "lost", which is not a fact state', states: null });
+    expect(row!.evidence.facts_only).toEqual(['F4']);
+    const failure = nightlyFailure(JSON.parse(JSON.stringify(row)), 'nightly.jsonl', []);
+    expect(failure.tool_calls!.every(c => !('args' in c))).toBe(true);
+  });
+
   test('concurrency trials: write ids by class from Part A\'s per-op flags', () => {
     const dir = tmp();
     const base = { flags: { converge: { ok: true }, quiesce: { ok: true } }, switches: [{ refresh_barrier: true }], arm: 'on', faults: {}, upstream: { missing_head: 0 } };
@@ -488,7 +535,22 @@ describe('tool-contract replay', () => {
     expect(isContentMiss({ known_as_of: '2026-10-14T23:59:59Z' }, { code: 'coverage_gap', message: 'history has a gap' })).toBe(true);
     expect(isContentMiss({ section: '' }, { code: 'invalid_params', message: 'has no heading ""' })).toBe(false);
     expect(isContentMiss({ known_as_of: '' }, { code: 'invalid_params', message: 'get_page: known_as_of does not combine with include_content, lines, bytes.' })).toBe(false);
+    expect(isContentMiss({ known_as_of: '2027-01-01T23:59:59.000Z' }, { code: 'invalid_params', message: 'known_as_of 2027-01-01T23:59:59.000Z is in the future.' })).toBe(true);
   });
+
+  test('grep beside a lines window is an expected refusal on get_page only; other argument refusals are not', () => {
+    const grep = { code: 'invalid_params', message: 'get_page: grep returns part of the read view; it does not combine with lines.' };
+    expect(isExpectedRefusal('get_page', { grep: 'discount', lines: { from: 1, count: 200 } }, grep)).toBe(true);
+    expect(isExpectedRefusal('get_page', { grep: 'discount' }, grep)).toBe(false);
+    expect(isExpectedRefusal('traverse_graph', { grep: 'discount', lines: { from: 1, count: 200 } }, grep)).toBe(false);
+    expect(isExpectedRefusal('get_page', { grep: 'x', lines: { from: 1 } }, { code: 'invalid_params', message: 'get_page: pass one window selector, not 2 (got lines bytes)' })).toBe(false);
+  });
+
+  test('Sol\'s briefing replays clean on the pinned build: its future-instant reads are content misses and its grep-plus-lines call is expected', async () => {
+    const [r] = await replayItems(resolveGbrainUnderTest(null).root, [{ family: 'sol', skill: 'briefing' }]);
+    expect(r!.refusals).toBe(0);
+    for (const path of ['rollout', 'write-capture', 'mcp'] as const) expect(r!.paths[path].expected).toEqual({ get_page: 1 });
+  }, 120_000);
 
   test('a named section the replay page has no heading for is a content miss, not a refusal: Opus\'s briefing calls all answer on the pinned build', async () => {
     const [r] = await replayItems(resolveGbrainUnderTest(null).root, [{ family: 'opus', skill: 'briefing' }]);
@@ -639,3 +701,61 @@ describe('run.ts --fake end to end (needs NIGHTLY_GBRAIN_CLONE)', () => {
     expect(readOutcomes(join(dir, 'outcomes.jsonl')).map(r => [r.item, r.sha])).toEqual([['2001', sha]]);
   }, 900_000);
 });
+
+
+describe('a matrix night skips its stable leg when stable is within two releases of master', () => {
+  const S = '1'.repeat(40), T = '9'.repeat(40);
+  const ls = (...lines: string[]) => [`${T}\trefs/tags/stable`, `${S}\trefs/tags/stable^{}`, ...lines].join('\n');
+  const tag = (sha: string, name: string) => `${sha}\trefs/tags/${name}`;
+
+  test('a failed tag read names the remote without the credential an HTTPS origin carries', () => {
+    let message = '';
+    const secret = ['sekret', 'token', '123'].join('-');
+    try { remoteTags(`https://nightly:${secret}@127.0.0.1:9/gbrain.git`); } catch (e) { message = (e as Error).message; }
+    expect(message).toContain('git ls-remote --tags https://127.0.0.1:9/gbrain.git failed');
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain('nightly:');
+  });
+
+  test('stableLegSkip counts the release tags newer than stable\'s: two or fewer skip, three run, and an untagged stable runs', () => {
+    expect(STABLE_SKIP_RELEASES).toBe(2);
+    expect(stableLegSkip(ls(tag(S, 'v0.60.785.0')))).toMatchObject({ skip: true, stable_version: '0.60.785.0', newer_releases: [] });
+    const two = ls(tag(S, 'v0.60.785.0'), tag('2'.repeat(40), 'v0.60.787.0'), tag('3'.repeat(40), 'v0.60.786.0'), tag('4'.repeat(40), 'latest-stable'));
+    expect(stableLegSkip(two)).toMatchObject({ skip: true, newer_releases: ['v0.60.786.0', 'v0.60.787.0'] });
+    expect(stableLegSkip(two).leg!.reason).toBe('stable v0.60.785.0 is 2 releases behind master (v0.60.786.0, v0.60.787.0), within the 2 that skip it');
+    const three = ls(tag(S, 'v0.60.785.0'), tag('2'.repeat(40), 'v0.60.786.0'), tag('3'.repeat(40), 'v0.60.787.0'), tag('5'.repeat(40), 'v0.60.785.10'));
+    expect(stableLegSkip(three)).toMatchObject({ skip: false, leg: null, newer_releases: ['v0.60.785.10', 'v0.60.786.0', 'v0.60.787.0'] });
+    expect(stableLegSkip(ls(tag('2'.repeat(40), 'v0.60.786.0')))).toMatchObject({ skip: false, leg: null, stable_version: null });
+    expect(stableLegSkip(ls(tag('6'.repeat(40), 'v0.60.785.0'), tag(S, 'v0.60.785.0^{}')))).toMatchObject({ skip: true, stable_version: '0.60.785.0' });
+  });
+
+  test('--ref stable --tier matrix writes a night with every suite skipped and the reason, and exits 0 before building gbrain; --stable-leg-check prints the decision', async () => {
+    const root = tmp();
+    const remote = join(root, 'gbrain.git'), work = join(root, 'work'), clone = join(root, 'clone'), url = `file://${remote}`;
+    const g = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', ...args], { encoding: 'utf8' }).trim();
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'master', remote]);
+    execFileSync('git', ['init', '-q', '-b', 'master', work]);
+    g(work, 'commit', '-q', '--allow-empty', '-m', 'v0.1.0');
+    g(work, 'tag', '-a', 'v0.1.0', '-m', 'v0.1.0');
+    g(work, 'tag', '-a', 'stable', '-m', 'stable');
+    g(work, 'commit', '-q', '--allow-empty', '-m', 'v0.2.0');
+    g(work, 'tag', 'v0.2.0');
+    g(work, 'push', '-q', url, 'master', '--tags');
+    execFileSync('git', ['clone', '-q', url, clone]);
+    const out = join(root, 'out');
+    expect(await main(['--ref', 'stable', '--tier', 'matrix', '--fake', '--night', '2026-11-30', '--out', out, '--gbrain-clone', clone])).toBe(0);
+    const dir = join(out, '2026-11-30', 'stable');
+    const night = JSON.parse(readFileSync(join(dir, 'night.json'), 'utf8'));
+    expect(night.stable_leg).toMatchObject({ skipped: true, stable_version: '0.1.0', newer_releases: ['v0.2.0'] });
+    expect(night.suites.length).toBeGreaterThan(0);
+    expect(night.suites.every((s: { status: string; reason: string }) => s.status === 'skipped' && s.reason.startsWith('stable leg skipped: stable v0.1.0 is 1 release behind master'))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')).stable_leg).toEqual(night.stable_leg);
+    expect(readFileSync(join(dir, 'report.md'), 'utf8')).toContain('Stable leg skipped: stable v0.1.0 is 1 release behind master (v0.2.0)');
+    const logged: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => { logged.push(a.join(' ')); };
+    try { expect(await main(['--stable-leg-check', '--remote', url])).toBe(0); } finally { console.log = log; }
+    expect(JSON.parse(logged[0]!)).toMatchObject({ skip: true, stable_version: '0.1.0', newer_releases: ['v0.2.0'] });
+  }, 60_000);
+});
+

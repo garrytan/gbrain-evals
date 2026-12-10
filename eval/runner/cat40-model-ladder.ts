@@ -18,7 +18,7 @@
  * Protocol: docs/benchmarks/2026-10-02-model-ladder-protocol.md.
  *
  * Usage:
- *   bun eval/runner/cat40-model-ladder.ts --models claude-opus-5-5 --judge gpt-6.2-sol \
+ *   bun eval/runner/cat40-model-ladder.ts --models claude-opus-5-5,gemini-4-neon --judge gpt-6.2-astra \
  *     --arms oracle,fs,pg,memory,gbrain --budget-usd 100 [--families A,B] [--tasks A01,B02] \
  *     [--repeat 1] [--concurrency 6] [--slots 3] [--gbrain-repo ../gbrain --gbrain-ref <sha>] \
  *     [--world eval/data/model-ladder-v1-large/world.json] [--out eval/reports/cat40/<name>] \
@@ -76,6 +76,7 @@ import { scoreTask, judgePrompt, parseClaims, JUDGE_PROMPT_VERSION, type TaskSco
 import { budgetOptionsFrom, startPaidRun, receiptCost, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
 import { HARD_FAMILIES, HARD_SEEDS, isHardWorld, type HardWorld, type HardTask } from '../generators/hard/schema.ts';
 import { hardWorldDigest } from '../generators/model-ladder-hard.ts';
+import { H4FIX_WORLD_DIGESTS } from './cat40/h4fix-confirm.ts';
 import {
   HardStop, hardRefusals, checkHardWorld, identityOf, identityRefusal, requiresFreeze, oracleOversize, runHardCell, runWithRetries, hardTranscripts, codeHashes, settingsDigest,
   type HardCtx,
@@ -295,7 +296,10 @@ async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
   if (failure) throw failure.error;
 }
 
-function flag(argv: string[], name: string): string | undefined {
+/** A value flag as `--name value` or `--name=value`, the forms checkRunnerFlags and budgetOptionsFrom accept. */
+export function flag(argv: readonly string[], name: string): string | undefined {
+  const eq = argv.find(a => a.startsWith(`${name}=`));
+  if (eq !== undefined) return eq.slice(name.length + 1);
   const i = argv.indexOf(name);
   return i >= 0 ? argv[i + 1] : undefined;
 }
@@ -335,7 +339,8 @@ export function scheduleCells(o: { tasks: LadderTask[]; models: string[]; arms: 
 // ─── Experiment identity of an output directory ─────────────────────
 
 /** Flags that set money, not the experiment: a resume may change them. */
-const BUDGET_FLAGS = new Set(['--budget-usd', '--estimate-usd', '--budget-run-id', '--new-budget-run', '--retire-models']);
+const BUDGET_FLAGS = new Set(['--budget-usd', '--estimate-usd', '--budget-run-id', '--new-budget-run', '--retire-models', '--paid-window']);
+const withoutBudgetFlags = (flags: Record<string, string | true>) => Object.fromEntries(Object.entries(flags).filter(([k]) => !BUDGET_FLAGS.has(k)));
 
 export interface ExperimentManifest {
   schema: 'cat40-experiment-v1';
@@ -397,6 +402,7 @@ export function bindExperiment<T extends { run: BudgetRun; guard: PaidRequestGua
   // An experiment.json written before the runner scrubbed its files still binds: both sides compare scrubbed.
   const scrub = opts.scrub ?? (<V>(value: V) => value);
   const recorded = existsSync(path) ? scrub(JSON.parse(readFileSync(path, 'utf8')) as ExperimentManifest) : null;
+  if (recorded) recorded.flags = withoutBudgetFlags(recorded.flags);
   if (recorded) {
     const fresh: Record<string, unknown> = { schema: 'cat40-experiment-v1', ...manifest };
     // The runner commit is provenance, not identity: a resume from a later commit is the same experiment when
@@ -426,6 +432,11 @@ export function bindExperiment<T extends { run: BudgetRun; guard: PaidRequestGua
  * (a nightly night, whose other slot builds and suites still spend from it), so only that process closes it.
  */
 export const closesBudgetRun = (complete: boolean, options: { runId?: string | null }) => complete && !options.runId;
+
+/** particle-1 runs on a Hard world only when a preregistration lists that world: the newest-build re-measure's two seeds, or a world whose digest the H4 section-delivery confirmation recorded before generation. */
+export function particleRunsOnHardWorld(w: HardWorld, digests: readonly string[] = Object.values(H4FIX_WORLD_DIGESTS)): boolean {
+  return (HARD_SEEDS.newest as readonly number[]).includes(w.seed) || digests.includes(hardWorldDigest(w));
+}
 
 /** What a --dev-set receipt says about itself (GBEV-3, 2026-11-10): its numbers are never published or compared as a Hard-freeze result. */
 export const DEV_SET_LABEL = 'dev-set run on the current harness, not a Hard-freeze result: never publish or compare it as one';
@@ -495,8 +506,8 @@ export function incompleteSlotCoverage(dir: string, n: number): { problems: stri
 export const VALUE_FLAGS = ['--arms', '--models', '--families', '--tasks', '--repeat', '--concurrency', '--slots', '--gbrain-repo', '--gbrain-ref', '--gbrain-root', '--gbrain-label', '--judge', '--world', '--out',
   '--max-tool-chars', '--order', '--slot-ref', '--surface', '--gbrain-instructions-file', '--gbrain-tool-descriptions-file', '--gbrain-drop-tools', '--gbrain-config', '--gbrain-build-config', '--build-slot-ids', '--slot-build-allowance-usd',
   '--budget-usd', '--estimate-usd', '--budget-run-id', '--budget-ledger', '--program-cap-usd', '--max-turns', '--per-family', '--hard-tool-limits', '--accept-freeze-drift', '--step',
-  '--gbrain', '--advertised', '--world-templates-file', '--decision-id', '--purpose', '--retire-models'];
-export const BOOLEAN_FLAGS = ['--scripted', '--keyless-slots', '--build-slots', '--rebuild', '--no-pglite-analyze', '--transcripts', '--preflight', '--help', '--new-budget-run', '--dev-set'];
+  '--gbrain', '--advertised', '--world-templates-file', '--decision-id', '--purpose', '--retire-models', '--paid-window'];
+export const BOOLEAN_FLAGS = ['--scripted', '--keyless-slots', '--build-slots', '--rebuild', '--no-pglite-analyze', '--transcripts', '--preflight', '--help', '--new-budget-run', '--dev-set', '--compact-context'];
 const NUMERIC_FLAGS = new Set(['--repeat', '--concurrency', '--slots', '--slot-build-allowance-usd', '--budget-usd', '--estimate-usd', '--program-cap-usd', '--max-turns', '--per-family']);
 
 export const RUNNER_USAGE = `Usage: bun eval/runner/cat40-model-ladder.ts [flags]
@@ -560,10 +571,13 @@ export async function main(argv = process.argv.slice(2)) {
   if (hard && !buildSlots) hardRefusals({ models: scripted ? [] : models, judge: flag(argv, '--judge'), arms, scripted, seed: raw.seed, step: flag(argv, '--step') });
   // particle-1 never judges, and a paid v1 run names its claims judge: v1 has no default.
   const isParticle = (m: string) => { try { return provider(m) === 'particle'; } catch { return false; } };
+  const isGemini = (m: string) => { if (/^gemini:/i.test(m)) return true; try { return provider(m) === 'gemini'; } catch { return false; } };
   if (!scripted && !buildSlots) {
     const judgeFlag = flag(argv, '--judge');
-    if (judgeFlag && isParticle(judgeFlag)) throw new UsageError(`--judge ${judgeFlag}: particle-1 never judges a cell; pass --judge gpt-6.2-sol`);
-    if (hard && models.some(isParticle) && !(HARD_SEEDS.newest as readonly number[]).includes(raw.seed)) throw new UsageError('particle-1 does not run on Hard worlds: the Hard campaign keeps its model list (amendment A6), and its freeze does not cover the particle transport (eval/runner/providers); only the newest-build re-measure lists it (docs/benchmarks/2026-11-19-cat40-hard-newest-preregistration.md), on its two worlds (HARD_SEEDS.newest)');
+    if (judgeFlag && isParticle(judgeFlag)) throw new UsageError(`--judge ${judgeFlag}: particle-1 never judges a cell; pass --judge gpt-6.2-astra`);
+    if (judgeFlag && judgeFlag !== 'none' && isGemini(judgeFlag)) throw new UsageError(`--judge ${judgeFlag}: Gemini is not supported for Cat 40 claims judging (runAgentText routes OpenAI and Anthropic judges only); pass an OpenAI or Anthropic judge such as --judge gpt-6.2-astra or --judge claude-opus-5-5`);
+    if (hard && models.some(isParticle) && !particleRunsOnHardWorld(raw as HardWorld)) throw new UsageError('particle-1 does not run on Hard worlds: the Hard campaign keeps its model list (amendment A6), and its freeze does not cover the particle transport (eval/runner/providers); only the newest-build re-measure (docs/benchmarks/2026-11-19-cat40-hard-newest-preregistration.md, its two worlds HARD_SEEDS.newest) and the H4 section-delivery confirmation (docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation-preregistration.md, its six recorded world digests H4FIX_WORLD_DIGESTS) list it');
+    if (models.some(isParticle) && !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(flag(argv, '--paid-window') ?? '')) throw new UsageError('particle-1 runs only inside a granted paid window: pass --paid-window <unit>, the unit the Captain granted (letters, digits, dot, colon, underscore or dash; an unexpanded $PAID_WINDOW is refused)');
     if (!hard && judgeFlag && /(^|[:/])gpt-5\.4-mini$/.test(judgeFlag)) throw new UsageError(`--judge ${judgeFlag}: gpt-5.4-mini is never run, so a paid v1 run needs its claims judge passed explicitly as another model (--judge <model>, or --judge none)`);
     if (!hard && !judgeFlag) throw new UsageError('a paid v1 run needs its claims judge passed explicitly (--judge <model>, from another family than every --models entry, or --judge none): v1 has no default judge');
   }
@@ -610,7 +624,7 @@ export async function main(argv = process.argv.slice(2)) {
     const recordedPath = join(out, 'experiment.json');
     const recorded = existsSync(recordedPath) ? JSON.parse(readFileSync(recordedPath, 'utf8')) as ExperimentManifest : null;
     identityRefusal(recorded?.hard?.identity, identityOf(hw), relative(process.cwd(), out));
-    if (recorded && JSON.stringify(record(recorded.flags)) !== JSON.stringify(record(Object.fromEntries(Object.entries(experimentFlags(argv)).filter(([k]) => k !== '--preflight'))))) {
+    if (recorded && JSON.stringify(record(withoutBudgetFlags(recorded.flags))) !== JSON.stringify(record(Object.fromEntries(Object.entries(experimentFlags(argv)).filter(([k]) => k !== '--preflight'))))) {
       throw new Error(`${out} already holds a different experiment (flags: recorded ${JSON.stringify(recorded.flags)}, now ${JSON.stringify(experimentFlags(argv))}). A resume must repeat the original command except for budget flags; a changed flag set needs a new --out.`);
     }
   }
@@ -791,7 +805,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (hw) {
       const hctx: HardCtx = {
         world: hw, worldDigest: hardWorldDigest(hw), files: ctx.files, pg: ctx.pg, pool: ctx.pool, proxy: ctx.proxy, scripted, judge, gbrainLabel: ctx.gbrainLabel,
-        maxToolChars: ctx.maxToolChars, maxTurns: maxTurns!, toolLimits, budgetRunId: ctx.budgetRunId, logJudge: e => appendFileSync(join(out, 'judge-requests.jsonl'), JSON.stringify(record(e)) + '\n'),
+        maxToolChars: ctx.maxToolChars, ...(argv.includes('--compact-context') ? { compactContext: true } : {}), maxTurns: maxTurns!, toolLimits, budgetRunId: ctx.budgetRunId, logJudge: e => appendFileSync(join(out, 'judge-requests.jsonl'), JSON.stringify(record(e)) + '\n'),
       };
       await pool(cells, concurrency, async c => {
         const key = cellKey(c.model, cellLabel(c.arm, ctx.gbrainLabel), c.task.id, c.repeat);
@@ -884,7 +898,7 @@ export async function main(argv = process.argv.slice(2)) {
 
 /** --preflight: everything a paid step needs, with no paid call (DX-F13). */
 function printPreflight(o: { hw: HardWorld | null; world: LadderWorld; models: string[]; arms: string[]; cells: number; judge: string | null; maxTurns?: number; toolLimits: string; needsGbrain: boolean; slotDir: string | null; nSlots: number; step?: string; ledger?: string; scripted: boolean; families: string[]; tasksPerFamily: number; repeats: number; done: Array<Record<string, unknown>> }) {
-  const keyOf = (m: string) => { try { return ({ anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', particle: 'PARTICLE_API_KEY' } as const)[provider(m)]; } catch { return '(unknown provider)'; } };
+  const keyOf = (m: string) => { try { return ({ anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', particle: 'PARTICLE_API_KEY', gemini: 'GEMINI_API_KEY' } as const)[provider(m)]; } catch { return '(unknown provider)'; } };
   const env: Record<string, string[]> = {};
   for (const a of o.arms) env[a] = [...new Set([...(o.scripted ? [] : o.models.map(keyOf)), ...(a === 'pg' || a === 'gbrain' || a === 'gbrain-fs' ? ['OPENAI_API_KEY (embeddings)'] : [])])];
   if (o.judge) env.judge = [keyOf(o.judge)];

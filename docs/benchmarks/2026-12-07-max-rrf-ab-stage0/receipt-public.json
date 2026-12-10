@@ -1,0 +1,156 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "max-rrf-ab",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 66,
+  "n_scored": 66,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": false,
+  "gbrain_version": "0.60.814.0",
+  "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+  "resolved_config": {
+    "mode": "stage0-smoke",
+    "uncounted_stage0_smoke": true,
+    "fetch_limit": 30,
+    "arms": {
+      "arm1_shipped_baseline": {
+        "id": "arm1_shipped_baseline",
+        "label": "Arm 1: Controlled no-expansion baseline (legacy_sum, rerank-3-lite ON; limit=30, top_n_in=30, tokenBudget=0)",
+        "expansion": false,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm2_max_rrf_rerank": {
+        "id": "arm2_max_rrf_rerank",
+        "label": "Arm 2: Expansion + MAX-RRF + rerank-3-lite ON",
+        "expansion": true,
+        "subquery_fusion": "max_rrf",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm3_max_rrf_no_rerank": {
+        "id": "arm3_max_rrf_no_rerank",
+        "label": "Arm 3: Expansion + MAX-RRF + reranker OFF (EverOS anti-reranker test)",
+        "expansion": true,
+        "subquery_fusion": "max_rrf",
+        "rerank": false,
+        "reranker_model": null,
+        "is_aa_replicate": false
+      },
+      "arm4_legacy_sum_rerank": {
+        "id": "arm4_legacy_sum_rerank",
+        "label": "Arm 4: Expansion + legacy_sum + rerank-3-lite ON (expansion control)",
+        "expansion": true,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": false
+      },
+      "arm1_aa_replicate": {
+        "id": "arm1_aa_replicate",
+        "label": "Arm 1 A/A replicate (R152 determinism / noise floor)",
+        "expansion": false,
+        "subquery_fusion": "legacy_sum",
+        "rerank": true,
+        "reranker_model": "voyage:rerank-3-lite",
+        "is_aa_replicate": true
+      }
+    },
+    "knobs_hash_cache_on": {
+      "arm1_shipped_baseline": "2668c54d4ffd03ce",
+      "arm2_max_rrf_rerank": "60f4c0b9550f134f",
+      "arm3_max_rrf_no_rerank": "ec47a78072cc99ba",
+      "arm4_legacy_sum_rerank": "85b6582ac05484d4",
+      "arm1_aa_replicate": "2668c54d4ffd03ce"
+    },
+    "knobs_hash_cache_off": {
+      "arm1_shipped_baseline": "dd655b2d038697ab",
+      "arm2_max_rrf_rerank": "ce9795ef84885d10",
+      "arm3_max_rrf_no_rerank": "050c8dc8fd769677",
+      "arm4_legacy_sum_rerank": "3c1485c4d5164552",
+      "arm1_aa_replicate": "dd655b2d038697ab"
+    },
+    "models": {
+      "embedding": "voyage:voyage-4",
+      "embedding_dimensions": 1024,
+      "reranker": "voyage:rerank-3-lite",
+      "expansion_frozen": "gemini:gemini-4-neon",
+      "llm_readers": [],
+      "llm_judges": []
+    }
+  },
+  "hashes": {
+    "report_sha256": "e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2",
+    "expansions_sha256": "b8e9217fc845198809ee217f0a63ab44dcbd96e544865795b1e81fe7ebbfe033",
+    "dataset_digests_sha256": "ab31cb3d48758c0f40a2c7489f665787841c8f48b12cfd332ff251a67d9d89aa",
+    "raw_receipt_sha256": "dafaf94d302e9a42eee01b60dc63fff3f1657c9042e31395a82b0335d81d68db"
+  },
+  "delivered_tokens": {
+    "tokens": 7980374,
+    "basis": "budget ledger total tokens (input + output) across embeddings, rerank-3-lite, and frozen expansions"
+  },
+  "latency_ms": {
+    "p50": 569.5,
+    "p95": 679,
+    "n": 66,
+    "basis": "arm2_max_rrf_rerank per-query hybridSearch wall latency"
+  },
+  "started_at": "2026-12-07T04:20:27.045Z",
+  "finished_at": "2026-12-07T04:41:53.829Z",
+  "data": {
+    "mode": "stage0-smoke",
+    "uncounted_stage0_smoke": true,
+    "stage0_verdict": "GO_WITH_HEADROOM_NOTE",
+    "r152_selftest_passed": true,
+    "r152_selftest_faults_caught": 4,
+    "reranker_calls_succeeded": 264,
+    "reranker_fallbacks_observed": 0,
+    "knobs_hash_isolation_verified": true,
+    "frozen_expansion_parity_verified": true,
+    "aa_noise_floor_zero": false,
+    "aa_abs_delta_recall_all_at_5": 0,
+    "activation_top10_rate": 1,
+    "arm1_recall_all_at_5": 0.742424,
+    "arm2_recall_all_at_5": 0.757576,
+    "arm3_recall_all_at_5": 0.666667,
+    "arm4_recall_all_at_5": 0.742424,
+    "report_sha256": "e6a81b54dccdd67a279fe098591a0532a36e891d1a1ccc6371ed712d10dcfae2"
+  },
+  "accounting": {
+    "planned": 66,
+    "attempted": 66,
+    "scored": 66,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "execution": {
+    "source_tree": {
+      "sha256": "6de7b6f114c2cf9b4816b39f036b18793a850a11fd21d57efcaab3ec8c68cedd",
+      "scheme": "git-index-blob-v1",
+      "files": 18406,
+      "git_head": "70cbba6bfdca097d68a44f19536f4e540e669ae7",
+      "dirty": true
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "declared_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "version": "0.60.814.0",
+      "package_sha256": "29d1d4fd40c0913c3a6e3ff96f870cd11ea5840821c8422a4de04ede952c42e2",
+      "loaded_git_head": null
+    }
+  },
+  "usage_tokens": {
+    "input_tokens": 7952841,
+    "output_tokens": 27533
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256.",
+  "reaggregation_note": "Deterministically re-aggregated from the immutable 330 live Stage-0 rows (zero added API calls) to fix Bitter Lesson single-world clustering (n_clusters=1, ci95=null) and per-corpus ceiling gating."
+}

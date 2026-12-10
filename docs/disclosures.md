@@ -78,8 +78,59 @@ first.
   Particle lines up front. The [corrections page](corrections.md#openai-cache-writes)'s cache-write entries carry the
   OpenAI line, and its F6 add-on entry the Particle line too. Each report they correct carries the OpenAI line beside
   its first corrected figure; the F6 add-on finding already carries it in its closing Disclosures section.
+- The [December 4 BEAM-10M 40-turn gbrain agent results](benchmarks/2026-12-01-beam10m-agent.md) carries the gbrain,
+  Particle and OpenAI lines in its closing Disclosures section, and its [docs index](README.md) row carries all three,
+  because it reports gbrain, `particle-1` and `gpt-6.2-sol` results.
+- The [bitter-lesson memory results](benchmarks/2026-12-02-bitter-lesson-memory.md) carry the Particle, gbrain and
+  OpenAI lines in their closing Disclosures section, and their docs index row carries all three, because they report
+  gbrain, `particle-1` and OpenAI model results. README's bullet relies on README's closing Disclosures section.
+- The [December 5 role-scoped permissions results (Row 3)](benchmarks/2026-12-05-readme-refresh-v060806-permissions.md)
+  and [December 5 LoCoMo10 window-sized chats results (Row 6)](benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)
+  carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections, and their [docs index](README.md)
+  rows carry all three, because both report gbrain, `particle-1` and `gpt-6.2-sol` results.
+- The [December 5 live recall phase 2 results (Row 1)](benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md),
+  [December 5 LongMemEval-S refresh results (Row 2)](benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md), and
+  [December 5 memory-trust Cat 37 refresh results (Row 4)](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md)
+  carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections, and their [docs index](README.md)
+  rows carry all three, because all three report gbrain, `particle-1` and `gpt-6.2-sol` results. README's refreshed
+  six-row results rely on README's closing Disclosures section.
+- The [December 6 BG1-C2 changing-facts confirmation results](benchmarks/2026-12-06-bg1-c2-v060809-results.md) carry
+  the gbrain, Particle and OpenAI lines in their closing Disclosures section, and their [docs index](README.md) row
+  carries all three, because they report gbrain, `particle-1` and `gpt-6.2-sol` results. README's changing-facts
+  section relies on README's closing Disclosures section.
 
 ## Changelog
+
+### 2026-12-08: BG1-C2 changing-facts confirmation results
+
+"In this repository" lists the [BG1-C2 changing-facts confirmation results](benchmarks/2026-12-06-bg1-c2-v060809-results.md)
+and their docs index row, which carry the gbrain, Particle and OpenAI lines because they report gbrain, `particle-1`
+and `gpt-6.2-sol` results.
+
+### 2026-12-05: Stable v0.60.806.0 live recall (Row 1), LongMemEval-S (Row 2), and memory trust (Row 4) results
+
+"In this repository" lists the [December 5 live recall phase 2 results](benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md),
+[December 5 LongMemEval-S refresh results](benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md), and
+[December 5 memory-trust Cat 37 refresh results](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md), and their
+docs index rows, which carry the gbrain, Particle and OpenAI lines because all three report gbrain, `particle-1` and
+`gpt-6.2-sol` results.
+
+### 2026-12-05: Stable v0.60.806.0 permissions (Row 3) and LoCoMo10 (Row 6) results
+
+"In this repository" lists the [December 5 role-scoped permissions results](benchmarks/2026-12-05-readme-refresh-v060806-permissions.md),
+the [December 5 LoCoMo10 window-sized chats results](benchmarks/2026-12-05-readme-refresh-v060806-locomo.md), and their
+docs index rows, which carry the gbrain, Particle and OpenAI lines because both report gbrain, `particle-1` and
+`gpt-6.2-sol` results.
+
+### 2026-12-05: Bitter-lesson memory results
+
+"In this repository" lists the [bitter-lesson memory results](benchmarks/2026-12-02-bitter-lesson-memory.md) and its
+docs index row, which carry the Particle, gbrain and OpenAI lines because they report gbrain, `particle-1` and OpenAI
+model results.
+
+### 2026-12-04: BEAM-10M 40-turn gbrain agent results
+
+"In this repository" lists the [December 4 BEAM-10M 40-turn gbrain agent results](benchmarks/2026-12-01-beam10m-agent.md) and its docs index row, which carry the gbrain, Particle and OpenAI lines because they report gbrain, `particle-1` and `gpt-6.2-sol` results.
 
 ### 2026-11-09: README's lines move to one closing section
 

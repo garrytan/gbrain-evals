@@ -2,13 +2,13 @@
 # Container stack for the graph-backend benchmark (GBRA-123).
 #
 #   stack.sh pg-up          Postgres 17 (pgvector image), tuned by PG_SHARED_BUFFERS / PG_CACHE
-#   stack.sh hydra-up       MinIO + HydraDB graph-node + graph-indexer (fresh store with HYDRA_FRESH=1)
-#   stack.sh hydra-stop     stop HydraDB and MinIO (while a Postgres-only arm is timed)
-#   stack.sh cold <pg|hydra> restart the server(s), empty HydraDB's local caches, drop the OS page cache
+#   stack.sh hydra-up       MinIO + ext-graph-db graph-node + graph-indexer (fresh store with HYDRA_FRESH=1)
+#   stack.sh hydra-stop     stop ext-graph-db and MinIO (while a Postgres-only arm is timed)
+#   stack.sh cold <pg|hydra> restart the server(s), empty ext-graph-db's local caches, drop the OS page cache
 #   stack.sh stats          container memory, MinIO and cache directory sizes as JSON
 #
-# State lives under $GB_RUN (default ~/.capy/work/g123/run). HydraDB is used only
-# through its own image built from hydra-db/hydradb; nothing is vendored.
+# State lives under $GB_RUN (default ~/.capy/work/g123/run). ext-graph-db is
+# copyleft, run unmodified over HTTP, no vendor code copied.
 set -euo pipefail
 RUN=${GB_RUN:-$HOME/.capy/work/g123/run}
 NET=gb

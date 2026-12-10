@@ -51,13 +51,13 @@ export interface UbicloudClient {
   sync(name: string, localDir: string): Promise<void>;
   /** Run a command on the VM; rejects on a non-zero exit. */
   ssh(name: string, command: string): Promise<void>;
-  pull(name: string, remotePath: string, localDir: string): Promise<void>;
+  pull(name: string, remotePath: string, localDir: string, signal?: AbortSignal): Promise<void>;
   /** Destroy the VM; resolves once it is gone or provably never existed. */
   down(name: string): Promise<void>;
 }
 
 export type VmStatus = 'recorded' | 'created' | 'down' | 'down_failed';
-export interface VmRecord { name: string; spec: VmSpec; recorded_at: string; status: VmStatus; created: boolean; error?: string }
+export interface VmRecord { name: string; spec: VmSpec; recorded_at: string; status: VmStatus; created: boolean; error?: string; checkpoint_pulled?: boolean; checkpoint_salvage_dir?: string }
 export interface LifecycleState { schema: typeof LIFECYCLE_SCHEMA; vms: VmRecord[]; attempts: number; last_error: string | null }
 export interface SideEffect { vm: string; created: boolean | 'unknown'; torn_down: boolean; error?: string }
 export interface LifecycleReport {
@@ -153,6 +153,52 @@ export interface LifecycleOptions {
   now?: () => Date;
   hex?: () => string;
   log?: (line: string) => void;
+  /** Optional remote path to copy into a per-VM salvage directory before tearing down a leftover created VM on preflight abort. */
+  checkpointRemote?: string;
+  /** Deadline (ms) for each best-effort preflight-abort salvage pull so teardown always runs (default 30_000). */
+  salvageTimeoutMs?: number;
+  /** Optional provider keys required on the VM; probed before the first VM create. */
+  requiredProviderKeys?: readonly ('GEMINI_API_KEY' | 'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'OPENROUTER_API_KEY')[];
+  /** Optional HTTP transport override for unit tests. */
+  preflightFetch?: typeof fetch;
+}
+
+const DEFAULT_SALVAGE_TIMEOUT_MS = 30_000;
+
+function defaultCheckpointRemote(pullRemote: string): string {
+  const trimmed = pullRemote.replace(/\/+$/, '');
+  if (!trimmed) return 'scale-latency/checkpoint.json';
+  if (trimmed === 'checkpoint.json' || trimmed.endsWith('/checkpoint.json')) return trimmed;
+  if (/\.[a-z0-9]+$/i.test(basename(trimmed))) {
+    const dir = dirname(trimmed);
+    return dir === '.' ? 'checkpoint.json' : `${dir}/checkpoint.json`;
+  }
+  // When pull.remote names a directory (e.g. pinned runs' scale-latency/), pull the whole directory so both checkpoint.json and any finished scorecards are copied.
+  return trimmed;
+}
+
+async function pullWithDeadline(
+  client: UbicloudClient,
+  vmName: string,
+  remotePath: string,
+  localDir: string,
+  timeoutMs: number,
+): Promise<void> {
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.pull(vmName, remotePath, localDir, ac.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          ac.abort();
+          reject(new Error(`salvage pull timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleReport> {
@@ -165,6 +211,46 @@ export async function runOnUbicloud(o: LifecycleOptions): Promise<LifecycleRepor
   const state = loadState(o.statePath);
   const touched = new Set<string>();
   const save = () => saveState(o.statePath, state);
+  const { assertFleetPreflight } = await import('../../fleet-preflight.ts');
+  const requiredKeys = o.requiredProviderKeys ?? [];
+  try {
+    await assertFleetPreflight({
+      requiredKeys,
+      allowEmptyKeys: requiredKeys.length === 0,
+      fetchImpl: o.preflightFetch,
+    });
+  } catch (err) {
+    let cleanedAny = false;
+    const checkpointRemote = o.checkpointRemote ?? defaultCheckpointRemote(o.pull.remote);
+    const salvageTimeoutMs = o.salvageTimeoutMs ?? DEFAULT_SALVAGE_TIMEOUT_MS;
+    for (const vm of state.vms) {
+      if (vm.status === 'down') continue;
+      cleanedAny = true;
+      const canSalvage = vm.status === 'created' || (vm.status === 'down_failed' && vm.created);
+      if (canSalvage) {
+        const salvageDir = join(o.pull.localDir, 'preflight-salvage', vm.name);
+        try {
+          mkdirSync(salvageDir, { recursive: true });
+          await pullWithDeadline(o.client, vm.name, checkpointRemote, salvageDir, salvageTimeoutMs);
+          vm.checkpoint_pulled = true;
+          vm.checkpoint_salvage_dir = salvageDir;
+          log(`copied ${checkpointRemote} from leftover ${vm.name} into ${salvageDir} before preflight-abort teardown`);
+        } catch (e) {
+          log(`could not pull ${checkpointRemote} from leftover ${vm.name} before teardown (${message(e)}); tearing down anyway`);
+        }
+      }
+      try {
+        await o.client.down(vm.name);
+        vm.status = 'down';
+        delete vm.error;
+      } catch (e) {
+        vm.status = 'down_failed';
+        vm.error = message(e);
+      }
+    }
+    if (cleanedAny) save();
+    throw err;
+  }
   const record = (name: string) => state.vms.find(v => v.name === name)!;
 
   let live: string | null = null;
@@ -254,22 +340,49 @@ const UBI_RUNNER_ENV = new Set(['PATH', 'HOME', 'TMPDIR', 'XDG_STATE_HOME', 'UBI
 
 /** The real client: ubi-runner.sh subcommands. UBICLOUD_API_KEY is passed through by name, never read or printed here. */
 export function ubiRunnerClient(script: string, o: { owner: string; ttlHours: number }): UbicloudClient {
-  const run = (args: string[], cwd?: string) => new Promise<void>((resolveRun, reject) => {
+  const run = (args: string[], cwd?: string, signal?: AbortSignal) => new Promise<void>((resolveRun, reject) => {
+    if (signal?.aborted) { reject(new Error(`ubi-runner ${args[0]} aborted`)); return; }
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => UBI_RUNNER_ENV.has(name) || name.startsWith('UBI_')));
-    const child = spawn('bash', [script, ...args], { cwd, env: { ...env, UBI_OWNER: o.owner, UBI_TTL_HOURS: String(o.ttlHours) }, stdio: ['ignore', 'inherit', 'pipe'] });
+    const useGroup = Boolean(signal) && process.platform !== 'win32';
+    const child = spawn('bash', [script, ...args], { cwd, detached: useGroup, env: { ...env, UBI_OWNER: o.owner, UBI_TTL_HOURS: String(o.ttlHours) }, stdio: ['ignore', 'inherit', 'pipe'] });
     let tail = '';
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const killTree = (sig: NodeJS.Signals) => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+          child.kill(sig);
+        }
+      }
+    };
+    const onAbort = () => {
+      killTree('SIGTERM');
+      killTimer = setTimeout(() => killTree('SIGKILL'), 2000);
+    };
+    const cleanup = () => {
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stderr?.on('data', (chunk: Buffer) => {
       process.stderr.write(chunk);
       tail = (tail + chunk.toString()).slice(-2000);
     });
-    child.on('error', reject);
-    child.on('close', code => (code === 0 ? resolveRun() : reject(new Error(`ubi-runner ${args[0]} exited ${code}: ${tail.trim().split('\n').slice(-3).join(' | ')}`))));
+    child.on('error', err => { cleanup(); reject(err); });
+    child.on('close', code => {
+      cleanup();
+      if (signal?.aborted) reject(new Error(`ubi-runner ${args[0]} aborted`));
+      else if (code === 0) resolveRun();
+      else reject(new Error(`ubi-runner ${args[0]} exited ${code}: ${tail.trim().split('\n').slice(-3).join(' | ')}`));
+    });
   });
   return {
     up: (name, spec) => run(['up', '-n', name, '-s', spec.size, '-l', spec.location]),
     sync: (name, localDir) => run(['sync', name, '.'], localDir),
     ssh: (name, command) => run(['ssh', name, command]),
-    pull: (name, remotePath, localDir) => run(['pull', name, remotePath, localDir]),
+    pull: (name, remotePath, localDir, signal) => run(['pull', name, remotePath, localDir], undefined, signal),
     down: name => run(['down', name]),
   };
 }

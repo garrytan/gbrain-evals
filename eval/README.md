@@ -63,7 +63,7 @@ An adapter gives one search method the same pages and asks it to return ranked r
 
 The long hybrid adapter name is a stable identifier in commands and saved results. In prose we call it **hybrid without graph traversal**.
 
-The vector and hybrid adapters need `OPENAI_API_KEY`. Each run builds its own state. Do not assume LongMemEval's persistent embedding cache also exists in this runner.
+The vector and hybrid adapters need `OPENAI_API_KEY` by default. To benchmark a local embedding server with a different vector width, set both `BRAINBENCH_EMBEDDER` (`provider:model`) and `BRAINBENCH_EMBEDDING_DIMENSIONS` (positive integer in `1..16000`, for example `768`). For `llama-server`, use `llama-server:<alias>` (with `LLAMA_SERVER_BASE_URL` if not on port 8080) so gbrain applies its 32-input batch cap; for OpenAI-compatible servers that accept OpenAI batch sizes (such as vLLM, LiteLLM, or `llama-server` started with a larger `--batch-size`), use `openai:<model>` with `OPENAI_BASE_URL`. Both or neither variable must be set, and overridden runs mark their receipt `publishable: false`. Each run builds its own state. Do not assume LongMemEval's persistent embedding cache also exists in this runner.
 
 ```sh
 # One complete comparison of the relational question family.
@@ -114,6 +114,10 @@ To reproduce an old result, match both the gbrain-evals revision and the gbrain 
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-09: Document local retrieval embedder overrides
+
+"The retrieval adapters" documents `BRAINBENCH_EMBEDDER` and `BRAINBENCH_EMBEDDING_DIMENSIONS` for local OpenAI-compatible embedding runs (marks receipts `publishable: false`), following the request in garrytan/gbrain-evals#786 by @DanCanadian.
 
 ### 2026-11-16: The introduction links the pin
 

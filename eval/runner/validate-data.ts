@@ -34,6 +34,12 @@ import { canonicalJson, renderCalendarIcs } from '../generators/amara-life-gen.t
 import { buildSkeleton } from '../generators/amara-life.ts';
 import { checkManifest } from '../generators/messy-company/manifest.ts';
 import { checkManifest as checkSkilloptMethodManifest } from '../generators/skillopt-method/gen.ts';
+import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationError, loadNegationPairsDataset } from '../benchmarks/negation-pairs/loader.ts';
+import { DEFAULT_DATASET_PATH as IDF_VETO_DATASET_PATH, IdfVetoDatasetValidationError, loadIdfVetoDataset } from '../benchmarks/idf-veto-dedup/loader.ts';
+import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
+import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValidationError, loadFixedCardDataset } from '../benchmarks/fixed-card-synthesize/loader.ts';
+import { DEFAULT_FIXTURE_DIR as HARNESS_LOADING_FIXTURE_DIR, FixtureValidationError as HarnessLoadingFixtureValidationError, loadFixture as loadHarnessLoadingFixture } from './harness-loading-registry.ts';
+import { STAGE0B_FIXTURE_DIR as HARNESS_LOADING_V2_FIXTURE_DIR } from './harness-loading-v2.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -282,10 +288,94 @@ export function checkSkilloptMethod(version: 'v1' | 'v2' | 'v3', root = join(REP
   return { check: `skillopt-method-${version}`, failures: checkSkilloptMethodManifest(root, version), warnings: [] };
 }
 
+// ─── 8. negation-pairs ──────────────────────────────────────────────
+
+export function checkNegationPairs(path = NEGATION_PAIRS_DATASET_PATH): CheckResult {
+  try {
+    loadNegationPairsDataset(path);
+    return { check: 'negation-pairs', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof DatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'negation-pairs', failures, warnings: [] };
+  }
+}
+
+// ─── 9. idf-veto-dedup ──────────────────────────────────────────────
+
+export function checkIdfVetoDedup(path = IDF_VETO_DATASET_PATH): CheckResult {
+  try {
+    loadIdfVetoDataset(path);
+    return { check: 'idf-veto-dedup', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof IdfVetoDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'idf-veto-dedup', failures, warnings: [] };
+  }
+}
+
+// ─── 10. session-start-memory ───────────────────────────────────────
+
+export function checkSessionStartMemory(path = SESSION_START_DATASET_PATH): CheckResult {
+  try {
+    loadSessionStartDataset(path);
+    return { check: 'session-start-memory', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof SessionStartDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'session-start-memory', failures, warnings: [] };
+  }
+}
+
+// ─── 11. fixed-card-synthesize ──────────────────────────────────────
+
+export function checkFixedCardSynthesize(path = FIXED_CARD_DATASET_PATH): CheckResult {
+  try {
+    loadFixedCardDataset(path, { verifyCommittedHash: true });
+    return { check: 'fixed-card-synthesize', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof FixedCardDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'fixed-card-synthesize', failures, warnings: [] };
+  }
+}
+
+// ─── 12. harness-loading-registry-v1 ───────────────────────────────
+
+export function checkHarnessLoadingRegistry(dir = join(REPO_ROOT, HARNESS_LOADING_FIXTURE_DIR)): CheckResult {
+  try {
+    loadHarnessLoadingFixture(dir);
+    return { check: 'harness-loading-registry-v1', failures: [], warnings: [] };
+  } catch (err) {
+    const msg = err instanceof HarnessLoadingFixtureValidationError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { check: 'harness-loading-registry-v1', failures: [msg], warnings: [] };
+  }
+}
+
+// ─── 13. harness-loading-registry-v2 ───────────────────────────────
+
+export function checkHarnessLoadingRegistryV2(dir = join(REPO_ROOT, HARNESS_LOADING_V2_FIXTURE_DIR)): CheckResult {
+  try {
+    loadHarnessLoadingFixture(dir);
+    return { check: 'harness-loading-registry-v2', failures: [], warnings: [] };
+  } catch (err) {
+    const msg = err instanceof HarnessLoadingFixtureValidationError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { check: 'harness-loading-registry-v2', failures: [msg], warnings: [] };
+  }
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────
 
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3')];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2()];
 }
 
 if (import.meta.main) {

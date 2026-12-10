@@ -65,17 +65,78 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MemoryQuestion } from './corpus.ts';
-import { retiringJudgeProblem, type Instrument, type JudgeCall } from './instruments.ts';
+import {
+  CALIBRATED_JUDGE_CALIBRATION_DOC,
+  CALIBRATED_JUDGE_FOR_GOOGLE,
+  CALIBRATED_JUDGE_PRIMARY,
+  CALIBRATED_JUDGE_SETTINGS,
+  crossFamilyJudgeProblem,
+  defaultJudgeForReader,
+  modelFamilyOf,
+  retiringJudgeProblem,
+  type Instrument,
+  type JudgeCall,
+} from './instruments.ts';
 import { rawSha256, type JudgmentRecord } from './records.ts';
 import { normalizeUsage, responseMeta, usageSourceOf, type ReceiptRequest, type ResponseMeta, type UsageReceipt } from '../usage-receipt.ts';
-import { COMPAT_PROVIDERS, compatMayHaveBilled, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
+import { COMPAT_PROVIDERS, compatMayHaveBilled, compatModelRow, compatProviderRow, compatRequest, compatSend, type CompatRequest } from '../providers/openai-compatible.ts';
 import { compatDeadlineMs } from '../metering-proxy.ts';
+import { chatPrice, paidProvider } from '../budget-ledger.ts';
+import { suspendedCallProblem } from '../suspended-models.ts';
 import { ChatClient as BaseChatClient, sendsTemperature as baseSendsTemperature, chatReceipts, judgePromptsFor, judgeYes, type ChatResult } from './qa.ts';
 
 type ProviderReply = Omit<ChatResultV2, 'cached' | 'attempt_errors' | 'compat_attempts'>;
 interface ReceiptContext { role: UsageReceipt['role']; question_id: string; replicate: number; model: string; delivered: UsageReceipt['delivered'] }
 
 export * from './qa.ts';
+export {
+  CALIBRATED_JUDGE_CALIBRATION_DOC,
+  CALIBRATED_JUDGE_FOR_GOOGLE,
+  CALIBRATED_JUDGE_PRIMARY,
+  CALIBRATED_JUDGE_SETTINGS,
+  crossFamilyJudgeProblem,
+  defaultJudgeForReader,
+  modelFamilyOf,
+} from './instruments.ts';
+
+/**
+ * Live benchmark judge defaults for non-Google readers, calibrated against 419 human LongMemEval labels and
+ * 180 human changing-facts labels (docs/benchmarks/2026-11-29-human-labelled-judge-check.md). Shadows frozen
+ * qa.ts's retiring gpt-4o / gpt-4.1-mini defaults ahead of OpenAI's 2027-01-14 retirement without changing
+ * qa.ts's pinned bytes. Callers with a known reader use `defaultJudgeFor(benchmark, reader)` so Google/Gemini
+ * readers get `anthropic:claude-opus-5-5`. Explicit `--judge openai:gpt-4.1-mini` stays supported for BEAM bridge
+ * recounts.
+ */
+export const DEFAULT_JUDGE: Record<string, string> = {
+  'lme-s': CALIBRATED_JUDGE_PRIMARY,
+  custody: CALIBRATED_JUDGE_PRIMARY,
+  locomo: CALIBRATED_JUDGE_PRIMARY,
+  'beam-100k': CALIBRATED_JUDGE_PRIMARY,
+  'beam-500k': CALIBRATED_JUDGE_PRIMARY,
+  'beam-1m': CALIBRATED_JUDGE_PRIMARY,
+  fixture: CALIBRATED_JUDGE_PRIMARY,
+};
+
+/**
+ * Live default judge for a benchmark and optional reader: undefined for benchmarks without a default (so callers
+ * still require --judge), `anthropic:claude-opus-5-5` for Google/Gemini readers, and `gemini:gemini-4-neon`
+ * otherwise.
+ */
+export function defaultJudgeFor(benchmark: string, reader?: string): string | undefined {
+  if (!Object.hasOwn(DEFAULT_JUDGE, benchmark)) return undefined;
+  return reader ? defaultJudgeForReader(reader) : DEFAULT_JUDGE[benchmark];
+}
+
+/**
+ * Normalize a bare OpenAI model id (`gpt-6.2-sol`, `o3-mini`) to `openai:<id>` to match ChatClient and
+ * chatCacheKey's default-OpenAI rule, while leaving mistyped or bare non-OpenAI ids (`particle-1`,
+ * `gemini-4-neon`, `claude-opus-5-5`, `particle:typo`) unprefixed so preflight rejects them.
+ */
+export function normalizeChatModel(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.includes(':')) return trimmed;
+  return modelFamilyOf(trimmed) === 'openai' ? `openai:${trimmed}` : trimmed;
+}
 
 
 /** Chat options. `effort`, `system` and `attempt` enter the cache key only when set, so earlier caches stay valid. */
@@ -90,6 +151,8 @@ export interface ChatOptions {
   system?: string;
   /** Retry of a malformed judgment: a fresh call, never the cached malformed reply. */
   attempt?: number;
+  /** Calibrated judge override for an OpenAI-compatible model's output floor; readers leave unset. */
+  outputFloor?: number;
   /** Finish reasons whose reply is returned but never written to the cache (outside the key; a pinned judge's truncations and refusals). */
   uncachedFinishes?: readonly string[];
   /** A reply is written to the cache only when this holds (outside the key; a yes-or-no judge reply that holds no verdict is not). */
@@ -116,14 +179,40 @@ export interface ChatResultV2 extends ChatResult {
 
 export interface ChatLike { chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> }
 
-/** True for a `provider:model` whose provider is in COMPAT_PROVIDERS. */
-export const isCompatModel = (model: string) => model.includes(':') && Object.hasOwn(COMPAT_PROVIDERS, model.slice(0, model.indexOf(':')));
+/** True for a `provider:model` whose model is registered as a reader in COMPAT_PROVIDERS (not a judge-only model in JUDGE_PROVIDERS). */
+export const isCompatModel = (model: string) => {
+  const at = model.indexOf(':');
+  if (at <= 0) return false;
+  const prov = model.slice(0, at);
+  return Object.hasOwn(COMPAT_PROVIDERS, prov) && Object.hasOwn(COMPAT_PROVIDERS[prov].models, model.slice(at + 1));
+};
 
 /** True for a `provider:model` sent through the provider module: a reader provider (COMPAT_PROVIDERS) or a judge-only one (JUDGE_PROVIDERS, today Gemini). */
 const sentCompat = (model: string) => model.includes(':') && compatProviderRow(model.slice(0, model.indexOf(':'))) !== undefined;
 
-/** Whether ChatClient has a transport for `provider:model`: Anthropic, OpenAI, or a provider in COMPAT_PROVIDERS. */
-export const hasChatRoute = (model: string) => model.startsWith('anthropic:') || model.startsWith('openai:') || isCompatModel(model);
+const hasNativeModel = (model: string) =>
+  (model.startsWith('anthropic:') || model.startsWith('openai:')) && chatPrice(model) !== undefined;
+
+/** Whether ChatClient has a transport for `provider:model`: priced Anthropic or OpenAI model, or a provider in COMPAT_PROVIDERS. */
+export const hasChatRoute = (model: string) => hasNativeModel(model) || isCompatModel(model);
+
+/** Whether ChatClient can route `provider:model` as a judge (priced Anthropic or OpenAI model, or a COMPAT_PROVIDERS / JUDGE_PROVIDERS model). */
+export const hasJudgeRoute = (model: string) => {
+  if (hasNativeModel(model)) return true;
+  const at = model.indexOf(':');
+  return at > 0 && compatModelRow(model.slice(0, at), model.slice(at + 1)) !== undefined;
+};
+
+/** Environment variable holding the API key for a chat/judge model, or null when the provider has no known route. */
+export function judgeKeyEnvFor(model: string): string | null {
+  const norm = normalizeChatModel(model);
+  if (norm.startsWith('anthropic:')) return 'ANTHROPIC_API_KEY';
+  if (norm.startsWith('openai:')) return 'OPENAI_API_KEY';
+  const at = norm.indexOf(':');
+  if (at <= 0) return null;
+  const found = compatModelRow(norm.slice(0, at), norm.slice(at + 1));
+  return found ? found.provider.key_env : null;
+}
 
 /** qa.ts's rule, except that an OpenAI-compatible provider is never sent a temperature (it samples at its own default). */
 export const sendsTemperature = (model: string) => !sentCompat(model) && baseSendsTemperature(model);
@@ -145,7 +234,7 @@ export function checkEffort(model: string, effort: string): void {
 
 /** The request a compat provider gets for one call; refuses a missing key, an unknown model or an unlisted effort before anything is sent. */
 const compatCall = (model: string, prompt: string, opts: ChatOptions, env: Record<string, string | undefined> = process.env): CompatRequest =>
-  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens }, env);
+  compatRequest(model, [...(opts.system !== undefined ? [{ role: 'system' as const, content: opts.system }] : []), { role: 'user' as const, content: prompt }], { effort: opts.effort, maxOutputTokens: opts.maxTokens, outputFloor: opts.outputFloor, temperature: opts.temperature }, env);
 
 /**
  * Anthropic `max_tokens` as sent. Claude models that take only their default temperature think adaptively and cannot
@@ -164,7 +253,7 @@ export function chatCacheKey(model: string, prompt: string, opts: ChatOptions): 
   const sent = sentCompat(model) ? compatCall(model, prompt, opts, { [compatProviderRow(provider)!.key_env]: 'cache-key' }).sent : null;
   return createHash('sha256').update(JSON.stringify({ provider, name, prompt, maxTokens: opts.maxTokens, temperature: opts.temperature === null ? 'default' : opts.temperature ?? 0, replicate: opts.replicate,
     ...(provider === 'anthropic' && anthropicMaxTokens(name, opts.maxTokens) !== opts.maxTokens ? { sent_max_tokens: anthropicMaxTokens(name, opts.maxTokens) } : {}),
-    ...(sent ? { sent_effort: sent.effort_sent, sent_output_limit: sent.output_limit } : {}),
+    ...(sent ? { sent_effort: sent.effort_sent, sent_output_limit: sent.output_limit, ...(sent.temperature_sent !== null ? { sent_temperature: sent.temperature_sent } : {}) } : {}),
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}), ...(opts.system !== undefined ? { system: opts.system } : {}), ...(opts.attempt ? { attempt: opts.attempt } : {}) })).digest('hex');
 }
 
@@ -174,9 +263,11 @@ export class ChatClient extends BaseChatClient implements ChatLike {
    * `holdMayHaveBilled`: an OpenAI or Anthropic request whose error says it may have reached the provider
    * (`compatMayHaveBilled`: a 504, a timeout or a connection lost after sending) is not sent again, as an OpenAI-compatible
    * provider's never is. A lease proxy's own transport retries, and the 502 it answers after them, are outside this rule.
+   * `noCache`: every chat goes to the provider, and no reply is read from or written to `cacheRoot` (a cost-and-speed
+   * cell, where a cached reply would be an unmetered read with no real latency).
    */
   constructor(private cacheRoot: string, private retryDelayMs: (attempt: number) => number = attempt => 2000 * 2 ** attempt, private compatTimeoutMs?: number,
-    private options: { holdMayHaveBilled?: boolean } = {}) { super(cacheRoot, retryDelayMs); }
+    private options: { holdMayHaveBilled?: boolean; noCache?: boolean } = {}) { super(cacheRoot, retryDelayMs); }
 
   /**
    * A failure after retries throws the last error with `attempt_errors` (one message per attempt) attached, and for an
@@ -185,15 +276,18 @@ export class ChatClient extends BaseChatClient implements ChatLike {
   async chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> {
     const [provider, name] = model.includes(':') ? [model.slice(0, model.indexOf(':')), model.slice(model.indexOf(':') + 1)] : ['openai', model];
     const path = join(this.cacheRoot, `${chatCacheKey(model, prompt, opts)}.json`);
-    if (existsSync(path)) return { finish: null, usage: null, response_model: null, ...JSON.parse(readFileSync(path, 'utf8')), cached: true, attempt_errors: [] };
+    if (!this.options.noCache && existsSync(path)) return { finish: null, usage: null, response_model: null, ...JSON.parse(readFileSync(path, 'utf8')), cached: true, attempt_errors: [] };
     const compat = sentCompat(model) ? compatCall(model, prompt, opts) : null;
+    const url = compat?.url ?? (provider === 'anthropic' ? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com' : process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1');
+    const suspended = paidProvider(new URL(url).hostname) ? suspendedCallProblem(model) : null;
+    if (suspended) throw Object.assign(new Error(`${model} refused before sending: ${suspended}`), { attempt_errors: [] });
     let lastError: unknown = null;
     const attemptErrors: string[] = [];
     const compatAttempts: CompatAttempt[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         const r = compat ? await compatChat(compat, this.compatTimeoutMs) : provider === 'anthropic' ? await anthropicChat(name, prompt, opts) : await openaiChat(name, prompt, opts);
-        if (!opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeFileSync(path, JSON.stringify(r));
+        if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeFileSync(path, JSON.stringify(r));
         return { ...r, cached: false, attempt_errors: attemptErrors, ...(compat ? { compat_attempts: compatAttempts } : {}) };
       } catch (e) {
         lastError = e;
@@ -289,10 +383,16 @@ function compatReceipts(receipts: UsageReceipt[], out: Omit<ChatResultV2, keyof 
  */
 export async function judgeResponse(client: ChatLike, benchmark: string, judgeModel: string, q: MemoryQuestion, response: string, replicate: number, receipts?: UsageReceipt[], paths?: VerdictPath[]): Promise<number> {
   const prompts = judgePromptsFor(benchmark, q, response);
+  const calibrated = CALIBRATED_JUDGE_SETTINGS[judgeModel];
   let yes = 0;
   for (const p of prompts) {
     const ctx = { role: 'judge' as const, question_id: q.id, replicate, model: judgeModel, delivered: null };
-    const opts: ChatOptions = { maxTokens: 10, replicate, cacheIf: r => judgeVerdict(r).path !== 'none' };
+    const opts: ChatOptions = {
+      maxTokens: calibrated?.max_tokens ?? 10,
+      replicate,
+      ...(calibrated ? { effort: calibrated.effort, outputFloor: calibrated.max_tokens, temperature: calibrated.temperature } : {}),
+      cacheIf: r => judgeVerdict(r).path !== 'none',
+    };
     const out = receipts ? await chatWithReceipts(client, ctx, p, opts, receipts) : await client.chat(judgeModel, p, opts);
     const verdict = judgeVerdict(out);
     if (receipts) receipts[receipts.length - 1]!.verdict_path = verdict.path;
@@ -352,8 +452,9 @@ export function tailVerdicts(paths: readonly VerdictPath[]): { qa_tail_verdicts?
   return n ? { qa_tail_verdicts: n } : {};
 }
 
-/** The temperature a judge is sent: the instrument's, or null for a judge that accepts only its default. */
-export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'>): number | null => sendsTemperature(judge) ? instrument.temperature : null;
+/** The temperature a judge is sent: the instrument's (including calibrated Gemini 4 Neon at temperature 0), or null for a judge that accepts only its default. */
+export const judgeTemperature = (judge: string, instrument: Pick<Instrument, 'temperature'> = { temperature: CALIBRATED_JUDGE_SETTINGS[judge]?.temperature ?? 0 }): number | null =>
+  sendsTemperature(judge) || Object.hasOwn(CALIBRATED_JUDGE_SETTINGS, judge) ? instrument.temperature : null;
 
 /**
  * Judge one fixed answer with a registered instrument, by `opts.judge` or the instrument's canonical judge; a
@@ -386,7 +487,10 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     const tries: string[] = [];
     let reason = '';
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, uncachedFinishes: UNCACHED_JUDGE_FINISHES } : { maxTokens: call.max_tokens };
+      const calibrated = CALIBRATED_JUDGE_SETTINGS[judge];
+      const sent = pinned ? { maxTokens: pinned.max_tokens, effort: pinned.effort, outputFloor: pinned.max_tokens, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
+        : calibrated ? { maxTokens: Math.max(call.max_tokens, calibrated.max_tokens), effort: calibrated.effort, outputFloor: calibrated.max_tokens, uncachedFinishes: UNCACHED_JUDGE_FINISHES }
+        : { maxTokens: call.max_tokens };
       const res = await client.chat(judge, call.prompt, { ...sent, replicate: opts.judgeReplicate, temperature, ...(call.system !== undefined ? { system: call.system } : {}), ...(attempt ? { attempt } : {}) });
       calls++;
       if (res.cached) hits++;
@@ -400,8 +504,10 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
     raw.push(...tries);
     throw new MalformedJudgment(tries, reason);
   };
+  const calibratedDefault = CALIBRATED_JUDGE_SETTINGS[judge];
+  const effectiveSettings = pinned ?? (calibratedDefault ? { effort: calibratedDefault.effort, max_tokens: calibratedDefault.max_tokens } : undefined);
   const base = { instrument_id: instrument.id, instrument_sha256: instrument.sha256, judge, judge_replicate: opts.judgeReplicate, temperature };
-  const sent = () => ({ ...(pinned ? { settings: { ...pinned }, calls, cache_hits: hits } : {}), ...(opts.view ? { view: opts.view, judge_versions: [...versions] } : {}) });
+  const sent = () => ({ ...(effectiveSettings ? { settings: { ...effectiveSettings }, calls, cache_hits: hits } : {}), ...(opts.view ? { view: opts.view, judge_versions: [...versions] } : {}) });
   try {
     const r = await instrument.score(q, response, ask);
     return { ...base, score: r.score, parse_ok: true, raw_sha256: rawSha256(raw), outcome: 'scored', raw, ...(r.detail ? { detail: r.detail } : {}), ...sent() };

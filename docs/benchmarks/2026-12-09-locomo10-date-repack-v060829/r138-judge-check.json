@@ -1,0 +1,120 @@
+{
+  "schema": "gbrain-evals/locomo10-date-repack-v060829-r138-judge-check/v1",
+  "experiment_id": "2026-12-09-locomo10-date-repack-v060829",
+  "preregistration": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md",
+    "preregistration_registry": "docs/benchmarks/preregistrations.d/locomo10-date-repack-v060829.json",
+    "preregistration_commit": "e06cc93e1beef0ca08c8b04fafd31718110eb0e2",
+    "runner_commit": "ec0c29f6349bdb6c8309ea29c1dd636fabfa30ee",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "live_preflight_checked_at": "2026-12-10T00:11:17.061Z"
+  },
+  "disclosure": "checked by a model panel, not people",
+  "panel_seed": 20261209,
+  "external_family_routes": {
+    "anthropic:claude-opus-5-5": "direct Anthropic API via eval/runner/e6-locomo-refresh.ts panel-label (120 shuffled blinded items)",
+    "xai:grok-4.7": "blind Capy subagent labelling 4 shuffled 30-item chunks in an isolated blind folder (120 items)",
+    "meta:muse-spark-1.3": "blind Capy subagent labelling 4 shuffled 30-item chunks in an isolated blind folder (120 items)"
+  },
+  "judges": {
+    "openai:gpt-6.2-astra": {
+      "grades": [
+        "anthropic:claude-opus-5-5",
+        "gemini:gemini-4-neon",
+        "particle:particle-1"
+      ],
+      "schema": "e6-locomo-panel-report/v1",
+      "judge": "openai:gpt-6.2-astra",
+      "panel_options": {
+        "minFamilies": 3,
+        "excludeFamilies": [
+          "google"
+        ],
+        "backupVoters": [
+          {
+            "model": "xai:grok-4.7",
+            "family": "xai"
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "family": "meta"
+          }
+        ]
+      },
+      "export_sha256": "7c01ba9a3ac15f62efc9bd89b210fc485e1dc6f3ae607325658e4c17d8960807",
+      "judgment_pool_sha256": "1a21ba4c3ea17a3fa23495a741745c87573eee1d682edd84e1ee0b73908400a9",
+      "disclosure": "checked by a model panel, not people",
+      "check": {
+        "judge": "openai:gpt-6.2-astra",
+        "voters": [
+          "anthropic:claude-opus-5-5",
+          "xai:grok-4.7",
+          "meta:muse-spark-1.3"
+        ],
+        "items": 120,
+        "counted": 120,
+        "cant_tell": 0,
+        "drop_rate": 0,
+        "no_verdict": 0,
+        "failed_votes": {
+          "anthropic:claude-opus-5-5": 0,
+          "xai:grok-4.7": 0,
+          "meta:muse-spark-1.3": 0
+        },
+        "kappa": {
+          "n": 120,
+          "kappa": 0.9333333333333333,
+          "po": 0.9666666666666667,
+          "pe": 0.5,
+          "ci95": [
+            0.8690992972541516,
+            0.9975673694125151
+          ],
+          "counts": [
+            {
+              "label": "yes",
+              "a": 62,
+              "b": 60
+            },
+            {
+              "label": "no",
+              "a": 58,
+              "b": 60
+            }
+          ],
+          "refusal": null,
+          "reason": null
+        },
+        "passes": true,
+        "failures": [],
+        "disclosure": "checked by a model panel, not people"
+      },
+      "per_arm": {
+        "gbrain-v060829-date-repack": {
+          "drawn": 60,
+          "decided": 60,
+          "cant_tell": 0,
+          "agree": 58,
+          "judge_fp": 1,
+          "judge_fn": 1,
+          "agreement_rate": 0.9666666666666667,
+          "fp_rate": 0.03333333333333333,
+          "fn_rate": 0.03333333333333333
+        },
+        "whole-conversation-paste": {
+          "drawn": 60,
+          "decided": 60,
+          "cant_tell": 0,
+          "agree": 58,
+          "judge_fp": 0,
+          "judge_fn": 2,
+          "agreement_rate": 0.9666666666666667,
+          "fp_rate": 0,
+          "fn_rate": 0.0625
+        }
+      }
+    }
+  }
+}

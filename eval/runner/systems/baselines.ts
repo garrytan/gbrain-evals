@@ -227,13 +227,15 @@ export class PlainHybridSystem implements MemorySystem {
 // ─── True full context: reader windows, fit check, cached reading ───
 
 /**
- * The newest frontier readers, Opus and GPT (CLAUDE.md "Choose models"). gbrain and gstack are built for frontier
+ * The newest active frontier readers for new and upcoming evals: Opus and Gemini Neon (CLAUDE.md "Choose models";
+ * gemini-4-neon replaces gpt-6.2-sol per Garry's 2026-12-06 direction). gbrain and gstack are built for frontier
  * models, so Sonnet and Haiku are never readers under test (Garry, 2026-11-01); Q1's sealed campaign keeps its
- * preregistered three-reader list (COUNTED_READERS in q1/cells/definitions.ts). Fable is smoke-test only (Garry,
- * 2026-10-07): it never reads a counted cell, practice round or held-out run, so it is not in this list. Its window
- * stays in READER_WINDOWS for labeled smoke cells.
+ * preregistered three-reader list (COUNTED_READERS in q1/cells/definitions.ts), and openai:gpt-6.2-sol stays in
+ * READER_WINDOWS for frozen/in-flight campaigns, historical recounts, and explicit OpenAI runs. Fable is smoke-test
+ * only (Garry, 2026-10-07): it never reads a counted cell, practice round or held-out run, so it is not in this list.
+ * Its window stays in READER_WINDOWS for labeled smoke cells.
  */
-export const FRONTIER_READERS = ['anthropic:claude-opus-5-5', 'openai:gpt-6.2-sol'] as const;
+export const FRONTIER_READERS = ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'] as const;
 /** Readers allowed only in a labeled smoke cell, never in a counted one. */
 export const SMOKE_ONLY_READERS = ['anthropic:claude-fable-5-1'] as const;
 
@@ -247,14 +249,16 @@ export interface ReaderWindow {
 }
 
 const PARTICLE_1 = COMPAT_PROVIDERS.particle.models['particle-1'];
+const GEMINI_4_NEON = COMPAT_PROVIDERS.gemini.models['gemini-4-neon'];
 
-/** Every reader's context window, in one place. Checked 2026-10-06 on the providers' model pages; particle-1 from its row in COMPAT_PROVIDERS. */
+/** Every reader's context window, in one place. Checked on the providers' model pages; particle-1 and gemini-4-neon from their rows in COMPAT_PROVIDERS. */
 export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = {
   'anthropic:claude-opus-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-sonnet-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-fable-5-1': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'openai:gpt-6.2-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.2-sol, 2026-11-21' },
   'openai:gpt-6.1-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.1-sol, 2026-10-06' },
+  'gemini:gemini-4-neon': { context_window: GEMINI_4_NEON.context_tokens, max_input_tokens: GEMINI_4_NEON.context_tokens, max_output_tokens: GEMINI_4_NEON.output_ceiling, source: COMPAT_PROVIDERS.gemini.source },
   'particle:particle-1': { context_window: PARTICLE_1.context_tokens, max_input_tokens: PARTICLE_1.context_tokens, max_output_tokens: PARTICLE_1.output_ceiling, source: COMPAT_PROVIDERS.particle.source },
 };
 
@@ -308,7 +312,7 @@ export interface FullContextAnswer {
   timed_out?: boolean;
 }
 
-const TOO_LONG = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context/i;
+const TOO_LONG = /prompt is too long|context[_ ]length|context window|maximum context|too many (input )?tokens|input is too long|exceeds the context|input token count(?:\s*\(\d+\))?\s+exceeds/i;
 const RETRYABLE = new Set([429, 500, 502, 503, 504, 529]);
 /** The preregistration's reader effort, sent on every whole-history reading unless the caller names another. */
 export const FULL_CONTEXT_EFFORT = 'medium';
@@ -335,7 +339,7 @@ export async function answerFullContext(opts: { reader: string; prompt: string; 
   const effort = opts.effort ?? FULL_CONTEXT_EFFORT;
   const [prov, model] = [opts.reader.slice(0, opts.reader.indexOf(':')), opts.reader.slice(opts.reader.indexOf(':') + 1)];
   const cache_key = createHash('sha256').update(`full-context\u0000${opts.conversation}\u0000${effort}`).digest('hex').slice(0, 32);
-  const compat = Object.hasOwn(COMPAT_PROVIDERS, prov) ? compatRequest(opts.reader, [{ role: 'user', content: opts.prompt }], { effort, maxOutputTokens: opts.maxOutputTokens, promptCacheKey: cache_key }) : null;
+  const compat = Object.hasOwn(COMPAT_PROVIDERS, prov) && Object.hasOwn(COMPAT_PROVIDERS[prov].models, model) ? compatRequest(opts.reader, [{ role: 'user', content: opts.prompt }], { effort, maxOutputTokens: opts.maxOutputTokens, promptCacheKey: cache_key }) : null;
   const outputTokens = compat ? compat.sent.output_limit : opts.maxOutputTokens ?? 1024;
   const fit = checkFit(opts.reader, opts.prompt, outputTokens, opts.tokenizer);
   const empty = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
@@ -358,7 +362,13 @@ export async function answerFullContext(opts: { reader: string; prompt: string; 
     if (res.ok) {
       const u = normalizeUsage(prov === 'anthropic' ? 'anthropic' : 'openai', json.usage);
       const text = prov === 'anthropic' ? (json.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('') : String(json.choices?.[0]?.message?.content ?? '');
-      return { text, outcome: 'scored', fit, usage: answerUsage(u), provider_input_tokens: u.total_input, latency_ms: performance.now() - t0, cache_key };
+      const finish = prov === 'anthropic'
+        ? (typeof json.stop_reason === 'string' ? json.stop_reason : null)
+        : (typeof json.choices?.[0]?.finish_reason === 'string' ? json.choices[0].finish_reason : null);
+      return {
+        text, outcome: 'scored', fit, usage: answerUsage(u), provider_input_tokens: u.total_input, latency_ms: performance.now() - t0, cache_key,
+        ...(finish !== null ? { finish, truncated: finish === 'length' || finish === 'max_tokens' || finish === 'max_output_tokens' } : {}),
+      };
     }
     last = `${prov} ${res.status}: ${JSON.stringify(json?.error ?? json).slice(0, 300)}`;
     if (res.status === 400 && TOO_LONG.test(last)) return { text: '', outcome: 'does_not_fit', fit: { ...fit, fits: false }, usage: empty, provider_input_tokens: 0, latency_ms: performance.now() - t0, cache_key, error: last };

@@ -1,7 +1,7 @@
 {
  "name": "default",
- "doc": "https://github.com/zinggAI/zingg/blob/v0.7.0/examples/febrl/FebrlExample.py",
- "based_on": "Zingg's person example, examples/febrl (FebrlExample.py and config.json in the 0.7.0 release): every field FUZZY, labelDataSampleSize 0.5, numPartitions 4; the findTrainingData and label loop from https://docs.zingg.ai/zingg/running-zingg/create-training-data.md, labelling until there are 40 matching pairs, the top of the '30 to 40 matching pairs is a strong starting point' guidance at https://docs.zingg.ai/zingg/running-zingg/create-training-data/label-training-pairs.md",
+ "doc": "ext-er-spark 0.7.0 Febrl person example (copyleft, run unmodified as a separate process, no vendor code copied)",
+ "based_on": "ext-er-spark's Febrl person example (0.7.0 release): every field FUZZY, labelDataSampleSize 0.5, numPartitions 4; standard findTrainingData and label loop, labelling until there are 40 matching pairs",
  "changes_from_doc": [
   "the Febrl fields (fname, lname, stNo, add1, add2, city, areacode, state, dob, ssn) become this world's fields: first_name and surname (first and last words of the page title), emails (space-joined), company, city, linkedin and github, all FUZZY as in FebrlExample.py",
   "an id column is added as DONT_USE so output rows map back to pages",
@@ -59,9 +59,9 @@
   "min_distinct": 0,
   "max_rounds": 30
  },
- "proposed_note": "none: Zingg Community exposes no match threshold and no review band",
+ "proposed_note": "none: ext-er-spark exposes no match threshold and no review band",
  "companies": {
-  "doc": "https://github.com/zinggAI/zingg/blob/v0.7.0/examples/febrl/FebrlExample.py",
+  "doc": "ext-er-spark 0.7.0 Febrl person example adapted to company fields",
   "based_on": "These company mappings are ours: the tool's documentation has no company example, so each person field is mapped to the company field that plays the same part. This section keeps FebrlExample.py's setup (every field FUZZY, the same sample size, partitions and labelling loop) and lists company fields instead of person fields",
   "changes_from_doc": [
    "ours: first_name and surname become one name field (the page title), FUZZY",

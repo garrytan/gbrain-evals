@@ -22,7 +22,7 @@ the operator, so each message names the next action instead of only describing t
 
 | Goal | Command | Cost | Target time |
 |---|---|---:|---:|
-| Read the current verdict | README, "How gbrain compares" | $0 | under 2 minutes |
+| Read the current verdict | README, "How gbrain compares" (current summary) and [archived October 2026 Q1 tables](benchmarks/2026-10-06-scoreboard/scoreboard.md) | $0 | under 2 minutes |
 | Verify the published tables, or regenerate every table and aggregate from a receipt's rows | `bun run eval:scoreboard check` | $0 | under 2 minutes after `bun install` |
 | Run the whole pipeline on the fake system | `bun run eval:scoreboard fixture` | $0 | under 5 minutes |
 | See the chain behind one number | `bun run eval:scoreboard explain <row> <column>` | $0 | seconds |
@@ -35,8 +35,10 @@ The time targets are measured by a fresh agent on a fresh machine before publica
 byte differs. It also scans receipts for provider keys and keeps the receipt tree under its size budget. The Q1
 publication releases aggregates only (preregistration amendment A25): the README headline block, `scoreboard.md` and a
 `SHA256SUMS` file on the results branch, with the full receipt sealed in custody until the current-master rerun (F6).
-Without the receipt, `check --sums <SHA256SUMS>` (or `check --commit <results-branch commit>`) checks the published
-README block and `scoreboard.md` against the committed hashes; the full recompute from rows is `check --receipt <dir>`.
+Without the receipt, `check --sums <SHA256SUMS>` (or `check --commit <results-branch commit>`) checks the archived
+README headline block ([readme-headline-archive.txt](benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt),
+declared in `publication.json`'s `archived_render_targets`) and `scoreboard.md` against the committed hashes; the full
+recompute from rows is `check --receipt <dir>`.
 [The report](benchmarks/2026-10-06-scoreboard-report.md#provenance) records the commit and hash.
 
 **`fixture`** runs the protocol's reference fake system end to end with no provider key and no Docker: the Python
@@ -109,7 +111,10 @@ cells launch only with `--sealed` from the custodian's host, where dataset cache
   whole conversation when the cell has no `restore_command`. A conversation is never partly re-ingested. The lost VM's
   lease is closed with `abandon`, which charges its full reservation against the cap and says so.
 - **Spend.** The campaign cap and each block's cap (1.5 times its estimate) stop new leases. Hitting either is a partial
-  result (exit 4) that states the dollars held in leases still charged at their full reservation.
+  result (exit 4) that states the dollars held in leases still charged at their full reservation. A campaign that names
+  a granted `paid_window` reserves from that window's shared ledger, whose cap is the window's cap, so a lease also stops
+  when it would take every campaign in the window past that cap. A window's unit name serves one grant: a campaign whose
+  window cap differs from the one its ledger already holds refuses.
 
 ### Cost and speed columns
 
@@ -205,6 +210,18 @@ preregistration.
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-01: Archived October headline block
+
+The October 2026 Q1 headline block moved out of `README.md` into
+`docs/benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt` (declared in `publication.json`'s
+`archived_render_targets`). `check --sums` and `check --commit` resolve archived targets from that map so the
+published `SHA256SUMS` still verifies byte for byte.
+
+### 2026-11-26: one ledger per paid window
+
+The Spend guarantee adds that every campaign naming one granted `paid_window` reserves from that window's shared
+ledger and stops at the window's cap, and that a window name serves one grant only.
 
 ### 2026-11-10: what a Q1 VM receives
 

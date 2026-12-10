@@ -51,6 +51,7 @@ import { costSpeed, loadCell, renderCostSpeed, renderProgress } from './cost-spe
 import { exitCodeOf, refuse, renderMessage, ScoreboardError, type ScoreboardCode, type ScoreboardMessage } from './q1/scoreboard-errors.ts';
 import { insideRepository } from './sealed-confirmation-lib.ts';
 import { DATASET_ROOT, filesFor, sha256 } from './memory-qa/corpus.ts';
+import { CALIBRATED_JUDGE_PRIMARY } from './memory-qa/instruments.ts';
 import { answerId, type AnswerRecord, type JudgmentRecord } from './scoreboard.ts';
 import type { Outcome } from './memory-qa/outcomes.ts';
 import { writeSyntheticReceipt } from '../../test/eval/fixtures/scoreboard/synthetic.ts';
@@ -311,7 +312,7 @@ export function plan(manifestPath: string, stateDir?: string) {
   const waves = planWaves(m);
   const state = stateDir ?? `eval/reports/scoreboard/${m.campaign_id}/state`;
   const cmd = (sub: string, ...x: string[]) => [...FRONT, sub, '--campaign', manifestPath, '--state', state, ...x].join(' ');
-  const cells = m.cells.map(c => ({ id: c.id, system: c.system, benchmark: c.benchmark, config: c.config, block: c.block ?? null, lease_usd: c.lease_usd, vm: c.vm?.size ?? 'standard-8', vcpu: vcpuOf(c),
+  const cells = m.cells.map(c => ({ id: c.id, system: c.system, benchmark: c.benchmark, config: c.config, block: c.block ?? null, lease_usd: c.lease_usd, vm: c.vm?.size ?? 'standard-4', vcpu: vcpuOf(c),
     wave: waves.find(w => w.cells.includes(c.id))!.wave, timeout_hours: c.timeout_hours ?? null, expected_hours: c.expected_hours ?? null, sealed: !!c.sealed, smoke: !!c.smoke,
     command: cmd('run', '--cell', c.id, ...(c.sealed ? ['--sealed'] : [])) }));
   const blocks = Object.entries(m.blocks ?? {}).map(([b, v]) => ({ block: b, estimate_usd: v.estimate_usd, cap_usd: v.cap_usd, leases_usd: Math.round(m.cells.filter(c => c.block === b).reduce((n, c) => n + c.lease_usd, 0) * 100) / 100 }));
@@ -352,7 +353,7 @@ async function freePort(): Promise<number> {
 
 const cellFailed = (l: LeaseState) => l.timed_out || (l.exit_code !== undefined && l.exit_code !== 0) || (l.cell_exit_code !== undefined && l.cell_exit_code !== null && l.cell_exit_code !== 0) || l.status !== 'settled';
 
-export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner } = {}): Promise<Result> {
+export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner; preflightFetch?: typeof fetch; preflightNowMs?: () => number; doctorImpl?: typeof doctor } = {}): Promise<Result> {
   const manifest = one(a, '--campaign'), state = one(a, '--state');
   if (!manifest || !state) throw refuse({ code: 'USAGE', message: `${opts.smoke ? 'smoke' : 'run'} needs --campaign <manifest.json> and --state <dir>`, why: 'every cell belongs to one campaign and its lease state',
     fix: { next: 'run', argv: [...FRONT, 'plan', '--campaign', '<manifest.json>'] } });
@@ -378,7 +379,7 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
     why: 'a sealed launch is never implicit: the custodian host keeps dataset caches, rows and snapshots, and only aggregates leave it',
     fix: { next: 'tell_user_to_run', argv: [...FRONT, 'run', '--campaign', manifest, '--state', state, ...ids.flatMap(i => ['--cell', i]).slice(0, 2), '--sealed'], user_message: 'ask the custodian to run this on their host' } });
   const forWhat: DoctorFor = local ? 'local' : sealedCells.length ? 'sealed' : 'run';
-  const pre = await doctor(['--campaign', manifest, '--state', state, '--for', forWhat, ...ids.flatMap(id => ['--cell', id])]);
+  const pre = await (opts.doctorImpl ?? doctor)(['--campaign', manifest, '--state', state, '--for', forWhat, ...ids.flatMap(id => ['--cell', id])]);
   if (dry) {
     return { data: { dry_run: true, preflight: pre, launcher_host: hostname(), executor: local ? 'this machine (shootout-cell.ts remote)' : (() => { try { return resolveRunner(); } catch { return null; } })(),
       cells: cells.map(x => ({ cell: x.id, rows_to: join(resolve(state), 'results', x.id, '<lease>'), checkpoints_every_rows: isQ1(c.manifest) ? c.manifest.row_pull_every ?? 20 : null,
@@ -387,23 +388,96 @@ export async function runCells(a: Args, opts: { smoke?: boolean; runner?: Runner
       text: `dry run from ${hostname()}: ${cells.length} cell(s); rows land under ${join(resolve(state), 'results')}; preflight ${pre.ok ? 'passes' : 'FAILS'}` };
   }
   failPreflight(pre);
+  // Enforce block/campaign/window budget caps read-only before sending any live preflight request.
+  c.checkCapHeadroom(cells[0].id);
+  const fp = await import('./fleet-preflight.ts');
+  const loopbackUpstream = fp.isLoopbackKeylessUpstream(process.env.SHOOTOUT_KEYLESS_UPSTREAM);
+  const probeCells = loopbackUpstream ? (local ? [] : cells.filter(x => !x.local)) : cells;
+  const keylessLoopback = loopbackUpstream && probeCells.length === 0;
+  const q1Manifest = isQ1(c.manifest);
+  const preregistration = fp.campaignPreregistrationCheck(c.manifest, REPO_ROOT);
+  const requiredKeys = keylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, probeCells, { fallbackOpenAI: q1Manifest });
+  const requiredNonProbedKeys = keylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, probeCells);
+  const runWavePreflight = async (
+    keys: readonly import('./fleet-preflight.ts').PreflightKeyEnv[],
+    nonProbedKeys: readonly import('./fleet-preflight.ts').NonProbedProviderKeyEnv[],
+    allowEmpty: boolean,
+    extra?: { partial?: boolean; state?: Record<string, unknown> },
+  ) => {
+    try {
+      return await fp.assertFleetPreflight({
+        requiredKeys: keys,
+        requiredNonProbedKeys: nonProbedKeys,
+        allowEmptyKeys: allowEmpty,
+        preregistration,
+        fetchImpl: opts.preflightFetch,
+        nowMs: opts.preflightNowMs,
+      });
+    } catch (e) {
+      if (e instanceof fp.FleetPreflightError) {
+        throw refuse({
+          code: 'PREFLIGHT_FAILED',
+          ...(extra?.partial ? { partial: true } : {}),
+          message: e.message,
+          why: 'a Ubicloud fleet cannot boot and a paid wave cannot start until both the keyless planted-bug selftest and the one-call provider key/quota preflight pass',
+          fix: { next: 'run', argv: ['bun', 'eval/runner/fleet-preflight.ts', 'check'] },
+          state: { preflight_code: e.code, ...(extra?.state ?? {}) },
+        });
+      }
+      throw e;
+    }
+  };
+  let wavePreflight = await runWavePreflight(
+    requiredKeys,
+    requiredNonProbedKeys,
+    keylessLoopback || (!q1Manifest && requiredKeys.length === 0) || (requiredKeys.length === 0 && requiredNonProbedKeys.length > 0),
+  );
   c.init();
-  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c));
+  const runner = opts.runner ?? (local ? localRunner : ubiRunner(c, { preflightFetch: opts.preflightFetch, verifiedWavePreflight: wavePreflight, preflightNowMs: opts.preflightNowMs }));
   const results: Array<{ cell: string; lease: string | null; status: string; ok: boolean; exit_code: number | null; cell_exit_code: number | null; timed_out: boolean; note?: string }> = [];
   let capStop: ScoreboardError | null = null;
-  for (const cell of cells) {
-    if (capStop) break;
-    let l: LeaseState;
-    try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
-    try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : {}); }
-    catch (e) {
-      const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
-      results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });
-      continue;
+  try {
+    for (const [idx, cell] of cells.entries()) {
+      if (capStop) break;
+      try { c.checkCapHeadroom(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
+      // Refresh or verify wave preflight proof BEFORE reserving the next lease when proof age approaches expiry,
+      // so a transient 402/429 fails closed without stranding a reserved lease (applies to paid --local waves too).
+      if (!keylessLoopback) {
+        const cellKeylessLoopback = (local || !!cell.local) && loopbackUpstream;
+        const cellKeys = cellKeylessLoopback ? [] : fp.requiredProviderKeysForCampaign(c.manifest, [cell], { fallbackOpenAI: q1Manifest });
+        const cellNonProbedKeys = cellKeylessLoopback ? [] : fp.requiredNonProbedKeysForCampaign(c.manifest, [cell]);
+        const covered = fp.verifiedPreflightCoversKeys(wavePreflight, cellKeys, {
+          env: process.env,
+          preregistration,
+          requiredNonProbedKeys: cellNonProbedKeys,
+          maxAgeMs: fp.WAVE_PRE_RESERVE_MAX_AGE_MS,
+          ...(opts.preflightNowMs ? { nowMs: opts.preflightNowMs() } : {}),
+        });
+        if (!covered && !cellKeylessLoopback) {
+          const remainingCells = loopbackUpstream ? (local ? [] : cells.slice(idx).filter(x => !x.local)) : cells.slice(idx);
+          const remKeys = fp.requiredProviderKeysForCampaign(c.manifest, remainingCells, { fallbackOpenAI: q1Manifest });
+          const remNonProbedKeys = fp.requiredNonProbedKeysForCampaign(c.manifest, remainingCells);
+          wavePreflight = await runWavePreflight(
+            remKeys,
+            remNonProbedKeys,
+            (!q1Manifest && remKeys.length === 0) || (remKeys.length === 0 && remNonProbedKeys.length > 0),
+            { partial: results.length > 0, state: { cell: cell.id, results } },
+          );
+        }
+      }
+      let l: LeaseState;
+      try { c.reserve(cell.id); } catch (e) { if (e instanceof ScoreboardError && e.op.code === 'BUDGET_CAP') { capStop = e; break; } throw e; }
+      try { l = await c.launch(cell.id, runner, local ? { local: { port: await freePort() } } : { verifiedWavePreflight: wavePreflight, preflightFetch: opts.preflightFetch, preflightNowMs: opts.preflightNowMs }); }
+      catch (e) {
+        const open = c.leases().filter(x => x.cell === cell.id).at(-1)!;
+        results.push({ cell: cell.id, lease: open.lease_id, status: open.status, ok: false, exit_code: null, cell_exit_code: null, timed_out: false, note: (e as Error).message });
+        continue;
+      }
+      results.push({ cell: cell.id, lease: l.lease_id, status: l.status, ok: !cellFailed(l), exit_code: l.exit_code ?? null, cell_exit_code: l.cell_exit_code ?? null, timed_out: !!l.timed_out });
     }
-    results.push({ cell: cell.id, lease: l.lease_id, status: l.status, ok: !cellFailed(l), exit_code: l.exit_code ?? null, cell_exit_code: l.cell_exit_code ?? null, timed_out: !!l.timed_out });
+  } finally {
+    closeLedgers();
   }
-  closeLedgers();
   const failed = results.filter(r => !r.ok);
   const data = { campaign_id: c.manifest.campaign_id, executor: local ? 'local' : 'ubicloud', results, status: c.status() };
   if (capStop) throw refuse({ ...capStop.op, partial: true, message: `${capStop.op.message}; ${results.length} of ${cells.length} cell(s) ran (${failed.length} failed)`, state: { ...(capStop.op.state ?? {}), results } });
@@ -459,8 +533,8 @@ export async function fixture(a: Args): Promise<Result> {
     await stage('metering proxy (lease mode, cell token, route caps, admission)', async () => {
       const lease = BudgetRun.openLease({ runId: 'fixture-lease', leaseUsd: 1, ledgerPath, runner: 'scoreboard-fixture' });
       const upstream = `http://127.0.0.1:${providerPort}`;
-      proxy = new MeteringProxy({ upstream: { openai: upstream, anthropic: upstream, voyage: upstream }, controlToken, cellToken, trustLocal: true,
-        policy: { lease, env: { OPENAI_API_KEY: 'fixture-not-a-provider-key', ANTHROPIC_API_KEY: 'fixture-not-a-provider-key', VOYAGE_API_KEY: 'fixture-not-a-provider-key' }, usageLog,
+      proxy = new MeteringProxy({ upstream: { openai: upstream, anthropic: upstream, voyage: upstream, gemini: upstream }, controlToken, cellToken, trustLocal: true,
+        policy: { lease, env: { OPENAI_API_KEY: 'fixture-not-a-provider-key', ANTHROPIC_API_KEY: 'fixture-not-a-provider-key', VOYAGE_API_KEY: 'fixture-not-a-provider-key', GEMINI_API_KEY: 'fixture-not-a-provider-key' }, usageLog,
           routeCaps: { caps: { ...DEFAULT_ROUTE_CAPS }, slots: { ...DEFAULT_ROUTE_CLASSES }, defaultClass: 'extraction' },
           admission: new AdmissionController({ openai: { rpm: 6000, tpm: 5_000_000, concurrency: 8 } }) } });
       proxy.start();
@@ -478,7 +552,7 @@ export async function fixture(a: Args): Promise<Result> {
     });
     const rows = readFileSync(join(cellDir, 'rows.ndjson'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, any>);
     const receipt = JSON.parse(readFileSync(join(cellDir, 'receipt.json'), 'utf8')) as Record<string, any>;
-    const reader = String(receipt.qa?.reader ?? 'openai:gpt-4o-mini'), judge = String(receipt.qa?.judge ?? 'openai:gpt-4o-mini');
+    const reader = String(receipt.qa?.reader ?? 'openai:gpt-4o-mini'), judge = String(receipt.qa?.judge ?? CALIBRATED_JUDGE_PRIMARY);
     await stage('answers and judgments (shared records)', async () => {
       const answers: AnswerRecord[] = rows.map(r => ({ answer_id: answerId('fixture-cell', r.id, reader, 0), cell_id: 'fixture-cell', realization_id: 'real-fixture-cell', question_id: r.id, conversation: r.conversation ?? '', system: r.system ?? 'fake',
         arm: r.policy ?? 'vendor-default', reader, replicate: 0, context_sha256: r.qa_context?.prompt_sha256 ?? sha256(String(r.qa_prompt ?? '')), text: String(r.qa_answer ?? ''), usage: { input: r.qa_input_tokens ?? 0, output: r.qa_output_tokens ?? 0, cache_read: 0, cache_write: 0 },

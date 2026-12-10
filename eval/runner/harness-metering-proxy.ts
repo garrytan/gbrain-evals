@@ -36,6 +36,20 @@
  * certificate) is a 502 `mpw_proxy_upstream_unreachable` that a client may
  * send again (issues #282, #288). Other providers keep the 502.
  *
+ * Clients the proxy does not control (NeMo Gym's model client, Auto-Ontology's
+ * LangChain helpers) retry 429, 5xx and dropped connections on their own, and
+ * their retry counts are not settable from outside. So the proxy holds every
+ * particle body it sends, keyed by the sha256 of the client's own bytes, until
+ * it succeeds: an identical body that arrives after the first failed in any way
+ * not proven to happen before sending (an upstream 4xx or 5xx,
+ * `mpw_proxy_upstream_lost`, a stream that broke) is answered 409
+ * `mpw_particle_resend_refused` and nothing is sent (a 200 the client had already given up on counts as such a
+ * failure, since the client's own retry would otherwise go out once the first request finished) (ruling A on #674; #287,
+ * #293). An identical body that arrives while the first is in flight waits for it to settle and then meets the same
+ * rule, so a different question with the same text (FDABench repeats some) goes out once the first was answered to a
+ * client still waiting for it (ruling A1, 2026-11-30). A body whose send was proven never to leave (`mpw_proxy_upstream_unreachable`)
+ * is released, so that one may go again.
+ *
  * Refusal messages never contain the substrings 429, 500, 502, 503, 504,
  * 529 or "rate": the harness's Gemini, OpenAI and Groq clients retry any
  * error whose text contains them. Where a value (a cap, a path, an id) would
@@ -51,12 +65,29 @@
  * `body_sha256`, so every particle request can be checked against bar 2 of
  * plan GST-605.
  *
+ * Auto-Ontology route profile (`aoProfile`, CLI `--ao-profile`): NVIDIA's own
+ * harness speaks OpenAI-compatible HTTP, so the proxy also serves
+ * `/ao/v1/chat/completions`, `/embeddings` and `/rerank`. Each request is
+ * translated by eval/runner/ontology-sql/ao-route-profile.ts into a request
+ * on one of the provider routes above (its model must be a known alias, or
+ * it is refused before anything is sent), and from there it takes exactly
+ * the path every other request takes: token check, body storage (the
+ * translated body under `body_sha256`, the client's under
+ * `ao_inbound_sha256`), pricing, reservation, forwarding, settlement on the
+ * provider's own usage, the request log and the refusal text. The answer is
+ * translated back for the client after settlement. A per-provider queue
+ * caps the requests in flight (`--ao-concurrency anthropic=4,...`), and a
+ * bounded per-proxy cache puts Claude's thinking blocks back in front of the
+ * tool calls a later request replays (`ao_notes` records a miss); the
+ * proxy never retries, and an upstream Retry-After reaches the client
+ * unchanged.
+ *
  * CLI (a standalone proxy joined to an open budget run; prints nothing
  * secret, writes the child environments to the ready file with mode 0600):
  *
- *   bun eval/runner/metering-proxy.ts --budget-ledger <path> --budget-run-id <id> --cell-id <id> \
+ *   bun eval/runner/harness-metering-proxy.ts --budget-ledger <path> --budget-run-id <id> --cell-id <id> \
  *     --labels harness,gbrain --ready-file <json> [--request-log <jsonl>] [--bodies-dir <dir>] [--port <n>] \
- *     [--upstream <provider>=<url> ...]
+ *     [--upstream <provider>=<url> ...] [--ao-profile [--ao-concurrency <provider>=<n>,...]]
  *
  * `--upstream` points a provider at a stub (tests); without it requests go
  * to the real provider with the key from this process's environment. An
@@ -70,8 +101,11 @@ import {
   BudgetExceededError, BudgetRun, closeRun, ledgerStatus, priceRequest, reservationUsd, streamUsageCost, unguardedFetch, usageCost,
 } from './budget-ledger.ts';
 import { UPSTREAM_DEADLINE_MS } from './metering-proxy.ts';
-import { carriesKeyInCleartext, COMPAT_PROVIDERS, compatMayHaveBilled } from './providers/openai-compatible.ts';
+import { carriesKeyInCleartext, COMPAT_PROVIDERS, compatMayHaveBilled, compatModelRow } from './providers/openai-compatible.ts';
 import { normalizeUsage, responseMeta, type ResponseMeta } from './usage-receipt.ts';
+import {
+  AO_ROUTE_PREFIX, AoProfileError, createProviderGate, createThinkingCache, parseAoConcurrency, translateAoRequest, type AoProvider, type AoTranslation,
+} from './ontology-sql/ao-route-profile.ts';
 
 export type MeteredProvider = 'openai' | 'anthropic' | 'gemini' | 'groq' | 'voyage' | 'particle';
 type RequestPrice = NonNullable<ReturnType<typeof priceRequest>>;
@@ -104,6 +138,8 @@ export interface MeteringProxyOptions {
   upstreams?: Partial<Record<MeteredProvider, string>>;
   realKeys?: Record<string, string | undefined>;
   port?: number;
+  /** Serve the Auto-Ontology route profile under /ao/v1, with at most `concurrency[provider]` requests in flight per provider. */
+  aoProfile?: { concurrency?: Partial<Record<AoProvider, number>>; thinkingCache?: { maxEntries?: number; maxBytes?: number } };
 }
 
 export interface RequestLogLine {
@@ -111,7 +147,8 @@ export interface RequestLogLine {
   cell_id: string;
   label: string | null;
   tag: string | null;
-  provider: MeteredProvider;
+  /** `ao` only for an Auto-Ontology request refused before it was routed to a provider. */
+  provider: MeteredProvider | 'ao';
   model: string | null;
   kind: string | null;
   method: string;
@@ -134,6 +171,11 @@ export interface RequestLogLine {
   reasoning_tokens: number | null;
   /** The response's raw metadata, weight version, service tier and system fingerprint; every field null when the attempt failed. */
   response_meta: ResponseMeta;
+  /** Auto-Ontology route profile only: the client's model alias and the sha256 of the client's own body. */
+  ao_alias?: string | null;
+  ao_inbound_sha256?: string;
+  /** Auto-Ontology route profile only: typed notes about the translation, for example AO_THINKING_MISSING. */
+  ao_notes?: string[];
 }
 
 /** What a logged request sent that changes the answer, read from its stored body. */
@@ -163,6 +205,8 @@ export interface MeteringProxy {
   tokens: Record<string, string>;
   /** Proxy base URL per provider, for config files (gbrain `provider_base_urls.voyage`). */
   baseUrls: Record<MeteredProvider, string>;
+  /** The Auto-Ontology route's OpenAI-compatible base URL, or null when the profile is off. */
+  aoBaseUrl: string | null;
   /** Child environment variables for `label`: base URLs and that label's token, for providers with a key or an upstream override. */
   envFor(label: string): Record<string, string>;
   stats(): ProxyStats;
@@ -206,7 +250,8 @@ function responseFields(provider: MeteredProvider, decoded: unknown): Pick<Reque
   const response = Array.isArray(decoded) ? Object.assign({}, ...decoded.map(obj)) : decoded;
   const r = obj(response);
   const model = typeof r.model === 'string' ? r.model : typeof r.modelVersion === 'string' ? r.modelVersion : null;
-  const reasoning = provider === 'gemini' ? num(obj(r.usageMetadata).thoughtsTokenCount)
+  const reasoning = provider === 'gemini'
+    ? (r.usageMetadata ? num(obj(r.usageMetadata).thoughtsTokenCount) : normalizeUsage('openai', r.usage)?.reasoning ?? null)
     : provider === 'voyage' ? null
     : normalizeUsage(provider === 'anthropic' ? 'anthropic' : 'openai', r.usage)?.reasoning ?? null;
   return { response_model: model, reasoning_tokens: reasoning, response_meta: responseMeta(response ?? null) };
@@ -233,16 +278,17 @@ function streamResponse(sse: string): Record<string, unknown> {
   return out;
 }
 
-function loggedRequest(provider: MeteredProvider, body: unknown): LoggedRequest {
+function loggedRequest(provider: MeteredProvider | 'ao', body: unknown): LoggedRequest {
   const b = obj(body);
   const effort = typeof b.reasoning_effort === 'string' ? b.reasoning_effort : typeof obj(b.reasoning).effort === 'string' ? obj(b.reasoning).effort as string : null;
   const field = ['max_completion_tokens', 'max_tokens', 'max_output_tokens'].find(k => typeof b[k] === 'number') ?? null;
-  const row = Object.hasOwn(COMPAT_PROVIDERS, provider) && Object.hasOwn(COMPAT_PROVIDERS[provider].models, String(b.model)) ? COMPAT_PROVIDERS[provider].models[String(b.model)] : null;
+  const found = compatModelRow(provider, String(b.model));
+  const row = found?.row ?? null;
   const effective = effort !== null && row && Object.hasOwn(row.efforts, effort) ? row.efforts[effort] : null;
   return {
     effort_sent: effort,
     effort_effective: effective,
-    effort_effective_source: effective === null ? null : COMPAT_PROVIDERS[provider].source,
+    effort_effective_source: effective === null ? null : found!.provider.source,
     output_limit_field: field,
     output_limit: field ? b[field] as number : null,
   };
@@ -293,6 +339,8 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
   let lastRefusal: string | null = null;
   /** Set by the first response whose usage the ledger cannot price: it is charged at its reservation, every later priced request is refused and the run is closed. */
   let unpriced: string | null = null;
+  const aoGate = options.aoProfile ? createProviderGate(options.aoProfile.concurrency) : null;
+  const aoThinking = options.aoProfile ? createThinkingCache(options.aoProfile.thinkingCache) : undefined;
 
   function record(line: RequestLogLine): void {
     appendFileSync(options.requestLogPath, JSON.stringify(line) + '\n');
@@ -335,37 +383,102 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     return { response: errorResponse(402, REFUSAL_TYPE, message), message };
   }
 
-  async function handle(req: Request): Promise<Response> {
+  /** `slot.release` frees an Auto-Ontology provider slot; it runs when the request is logged, and again (a no-op) if handling throws. */
+  /** Particle bodies by the sha256 of the client's bytes: in flight, or failed without proof that nothing was sent. */
+  const particleHeld = new Map<string, 'in-flight' | 'failed'>();
+  /** Resolved when a particle body leaves 'in-flight', so an identical body that waits on it can go on. */
+  const particleSettled = new Map<string, PromiseWithResolvers<void>>();
+  const leaveInFlight = (key: string) => { particleSettled.get(key)?.resolve(); particleSettled.delete(key); };
+
+  async function handle(req: Request, slot: { release: () => void; abandon?: () => void }): Promise<Response> {
     const url = new URL(req.url);
-    const provider = PROVIDER_IDS.find(p => url.pathname === METERED_PROVIDERS[p].prefix || url.pathname.startsWith(`${METERED_PROVIDERS[p].prefix}/`));
-    if (!provider) return errorResponse(404, 'mpw_proxy_no_route', `metering proxy: no provider is mounted at ${url.pathname}; use one of ${PROVIDER_IDS.map(p => METERED_PROVIDERS[p].prefix).join(', ')}`);
-    const rest = url.pathname.slice(METERED_PROVIDERS[provider].prefix.length) || '/';
+    const aoRoute = aoGate !== null && (url.pathname === AO_ROUTE_PREFIX || url.pathname.startsWith(`${AO_ROUTE_PREFIX}/`));
+    const routed = aoRoute ? undefined : PROVIDER_IDS.find(p => url.pathname === METERED_PROVIDERS[p].prefix || url.pathname.startsWith(`${METERED_PROVIDERS[p].prefix}/`));
+    if (!aoRoute && !routed) return errorResponse(404, 'mpw_proxy_no_route', `metering proxy: no provider is mounted at ${url.pathname}; use one of ${[...PROVIDER_IDS.map(p => METERED_PROVIDERS[p].prefix), ...(aoGate ? [AO_ROUTE_PREFIX] : [])].join(', ')}`);
     const presented = bearer(req.headers.get('authorization')) ?? req.headers.get('x-api-key') ?? req.headers.get('x-goog-api-key') ?? url.searchParams.get('key');
     const label = presented ? labelOf.get(presented) ?? null : null;
     const tag = req.headers.get('x-mpw-tag');
-    const raw: Uint8Array<ArrayBuffer> = req.method === 'GET' || req.method === 'HEAD' ? new Uint8Array() : new Uint8Array(await req.arrayBuffer());
+    const inbound: Uint8Array<ArrayBuffer> = req.method === 'GET' || req.method === 'HEAD' ? new Uint8Array() : new Uint8Array(await req.arrayBuffer());
+    let ao: AoTranslation | null = null;
+    let aoError: AoProfileError | null = null;
+    if (aoRoute) {
+      let parsedInbound: unknown = null;
+      try { parsedInbound = JSON.parse(new TextDecoder().decode(inbound)); } catch {}
+      try { ao = translateAoRequest(url.pathname.slice(AO_ROUTE_PREFIX.length) || '/', parsedInbound, { thinking: aoThinking }); } catch (error) {
+        if (!(error instanceof AoProfileError)) throw error;
+        aoError = error;
+      }
+    }
+    const routedProvider: MeteredProvider | null = ao ? ao.provider : routed ?? null;
+    const rest = ao ? ao.path : routed ? url.pathname.slice(METERED_PROVIDERS[routed].prefix.length) || '/' : url.pathname;
+    const raw: Uint8Array<ArrayBuffer> = ao ? new TextEncoder().encode(JSON.stringify(ao.body)) as Uint8Array<ArrayBuffer> : inbound;
     const bodySha = sha256(raw);
     const query = new URLSearchParams(url.searchParams);
     query.delete('key');
     const search = query.size ? `?${query}` : '';
     const line: RequestLogLine = {
-      ts: new Date().toISOString(), cell_id: cellId, label, tag, provider, model: null, kind: null, method: req.method, path: rest, body_sha256: bodySha,
+      ts: new Date().toISOString(), cell_id: cellId, label, tag, provider: routedProvider ?? 'ao', model: null, kind: null, method: req.method, path: rest, body_sha256: bodySha,
       stream: false, reserved_usd: 0, actual_usd: null, input_tokens: null, output_tokens: null, status: 0, refused: false, settlement: null, error: null,
       response_model: null, reasoning_tokens: null, response_meta: responseMeta(null),
+      ...(aoRoute ? { ao_alias: ao?.alias ?? null, ao_inbound_sha256: sha256(inbound), ...(ao?.notes.length ? { ao_notes: ao.notes } : {}) } : {}),
     };
-    const finish = (response: Response, patch: Partial<RequestLogLine> = {}) => { record({ ...line, ...patch, status: response.status }); return response; };
+    let resendKey: string | null = null, sent = false;
+    const finish = (response: Response, patch: Partial<RequestLogLine> = {}) => {
+      if (resendKey && !sent && particleHeld.get(resendKey) === 'in-flight') { particleHeld.delete(resendKey); leaveInFlight(resendKey); }
+      record({ ...line, ...patch, status: response.status }); slot.release(); return response;
+    };
 
     if (!label) {
-      return finish(errorResponse(401, 'mpw_proxy_unknown_token', `metering proxy: the request to ${provider} carries no proxy token this cell issued. Use the credentials the launcher put in this process's environment; nothing was sent upstream.`),
+      return finish(errorResponse(401, 'mpw_proxy_unknown_token', `metering proxy: the request to ${routedProvider ?? 'the Auto-Ontology route'} carries no proxy token this cell issued. Use the credentials the launcher put in this process's environment; nothing was sent upstream.`),
         { error: 'unknown or missing proxy token' });
     }
-    if (raw.length) {
-      const bodyPath = join(options.bodiesDir, `${bodySha}.json`);
-      if (!existsSync(bodyPath)) writeFileSync(bodyPath, raw);
+    for (const bytes of aoRoute ? [raw, inbound] : [raw]) {
+      if (!bytes.length) continue;
+      const bodyPath = join(options.bodiesDir, `${sha256(bytes)}.json`);
+      if (!existsSync(bodyPath)) writeFileSync(bodyPath, bytes);
     }
+    if (aoError) return finish(errorResponse(aoError.status, aoError.code, aoError.message), { error: aoError.message });
+    const provider: MeteredProvider = routedProvider!;
     if (!served(provider)) {
       return finish(errorResponse(401, 'mpw_proxy_no_key', `metering proxy: the launcher has no ${METERED_PROVIDERS[provider].keyEnv[0]} for ${provider}, so this cell cannot call it. Declare the key for the cell or use another provider.`),
         { error: 'no launcher key for provider' });
+    }
+    const particleKey = provider === 'particle' ? sha256(inbound) : null;
+    for (let first; particleKey && (first = particleSettled.get(particleKey));) {
+      const gone = await new Promise<boolean>(resolve => {
+        if (req.signal.aborted) return resolve(true);
+        const onAbort = () => resolve(true);
+        req.signal.addEventListener('abort', onAbort, { once: true });
+        void first.promise.then(() => { req.signal.removeEventListener('abort', onAbort); resolve(false); });
+      });
+      if (gone) {
+        const message = 'metering proxy: the client went away while an identical particle body was in flight; nothing was sent upstream';
+        return finish(errorResponse(499, 'mpw_proxy_client_gone', message), { error: message });
+      }
+    }
+    const held = particleKey ? particleHeld.get(particleKey) : undefined;
+    if (held) {
+      const message = `metering proxy refused a particle request whose exact body (${bodySha.slice(0, 12)}) was already sent and failed in a way not proven to happen before sending, or was answered after its client had gone, because Particle may have billed it. Nothing was sent upstream. A particle body goes out again only after a failure proven to happen before sending (mpw_proxy_upstream_unreachable)`;
+      return finish(errorResponse(409, 'mpw_particle_resend_refused', message), { refused: true, error: message });
+    }
+    if (particleKey) {
+      resendKey = particleKey; particleHeld.set(particleKey, 'in-flight'); particleSettled.set(particleKey, Promise.withResolvers<void>());
+      slot.abandon = () => {
+        if (sent) particleHeld.set(particleKey, 'failed');
+        else if (particleHeld.get(particleKey) === 'in-flight') particleHeld.delete(particleKey);
+        leaveInFlight(particleKey);
+      };
+    }
+    const settleHeld = (outcome: 'ok' | 'failed' | 'never-sent') => {
+      if (!resendKey) return;
+      if (outcome === 'failed') particleHeld.set(resendKey, 'failed'); else particleHeld.delete(resendKey);
+      leaveInFlight(resendKey);
+    };
+    if (ao && aoGate) {
+      try { slot.release = await aoGate.acquire(ao.provider, req.signal); } catch (error) {
+        const message = `metering proxy: ${(error as Error).message}; nothing was sent upstream`;
+        return finish(errorResponse(499, 'mpw_proxy_client_gone', message), { error: message });
+      }
     }
     let body: unknown;
     if (raw.length) { try { body = JSON.parse(new TextDecoder().decode(raw)); } catch { body = null; } }
@@ -402,8 +515,9 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     const headers = new Headers(req.headers);
     for (const h of ['host', 'content-length', 'connection', 'accept-encoding', 'x-mpw-tag', 'authorization', 'x-api-key', 'x-goog-api-key']) headers.delete(h);
     const credential = keyFor(provider) ?? STUB_CREDENTIAL;
-    if (provider === 'anthropic') headers.set('x-api-key', credential);
-    else if (provider === 'gemini') headers.set('x-goog-api-key', credential);
+    const geminiOpenAi = provider === 'gemini' && rest.startsWith('/v1beta/openai/');
+    if (provider === 'anthropic') { headers.set('x-api-key', credential); if (!headers.has('anthropic-version')) headers.set('anthropic-version', '2023-06-01'); }
+    else if (provider === 'gemini' && !geminiOpenAi) headers.set('x-goog-api-key', credential);
     else headers.set('authorization', `Bearer ${credential}`);
     const target = `${upstreams[provider] ?? METERED_PROVIDERS[provider].upstream}${rest}${search}`;
 
@@ -416,10 +530,12 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     };
 
     let upstream: Response;
+    sent = true;
     try {
       upstream = await unguardedFetch(target, { method: req.method, headers, body: raw.length ? raw : undefined, redirect: 'manual', timeout: false, signal: AbortSignal.timeout(UPSTREAM_DEADLINE_MS) } as RequestInit);
     } catch (error) {
-      const lost = provider === 'particle' && compatMayHaveBilled(error);
+      const lost = (provider === 'particle' || geminiOpenAi) && compatMayHaveBilled(error);
+      settleHeld(lost ? 'failed' : 'never-sent');
       const message = `metering proxy ${lost ? 'lost the request it sent to' : 'could not reach'} ${provider}: ${(error as Error).message}`;
       return finish(lost ? errorResponse(504, 'mpw_proxy_upstream_lost', message) : errorResponse(502, 'mpw_proxy_upstream_unreachable', message), { ...settle(null, 0, message), error: message });
     }
@@ -430,9 +546,11 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     if (!isStream || !upstream.body) {
       let bytes: Uint8Array<ArrayBuffer>;
       try { bytes = new Uint8Array(await upstream.arrayBuffer()); } catch (error) {
+        settleHeld('failed');
         const message = `metering proxy lost the ${provider} response: ${(error as Error).message}`;
-        return finish(provider === 'particle' ? errorResponse(504, 'mpw_proxy_upstream_lost', message) : errorResponse(502, 'mpw_proxy_upstream_unreachable', message), { ...settle(null, upstream.status, message), error: message });
+        return finish(provider === 'particle' || geminiOpenAi ? errorResponse(504, 'mpw_proxy_upstream_lost', message) : errorResponse(502, 'mpw_proxy_upstream_unreachable', message), { ...settle(null, upstream.status, message), error: message });
       }
+      settleHeld(upstream.ok && !req.signal.aborted ? 'ok' : 'failed');
       let parsed: unknown = null;
       try { parsed = JSON.parse(new TextDecoder().decode(bytes)); } catch {}
       const { cost, error } = priced(() => (price && parsed !== null ? usageCost(price, parsed) : null));
@@ -440,7 +558,10 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
         const message = `metering proxy charged ${price!.provider}:${price!.model} for cell ${cellId} (process ${label}) at its reservation and stops this cell's paid requests: ${error}`;
         return finish(errorResponse(402, REFUSAL_TYPE, message), { ...settle(null, upstream.status, error), error, ...responseFields(provider, parsed) });
       }
-      return finish(new Response(bytes, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders }), { ...settle(cost, upstream.status, null), ...responseFields(provider, parsed) });
+      const translate = ao && parsed !== null ? (upstream.ok ? ao.respond : ao.error) : undefined;
+      if (translate) outHeaders.set('content-type', 'application/json');
+      const clientBytes = translate ? new TextEncoder().encode(JSON.stringify(translate(parsed))) : bytes;
+      return finish(new Response(clientBytes, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders }), { ...settle(cost, upstream.status, null), ...responseFields(provider, parsed) });
     }
 
     const [toClient, toMeter] = upstream.body.tee();
@@ -451,11 +572,14 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
         const text = await new Response(toMeter).text();
         const { cost, error } = priced(() => (price ? streamUsageCost(price, text) : null));
         patch = { ...settle(cost, status, error), ...responseFields(provider, streamResponse(text)), ...(error ? { error } : {}) };
+        settleHeld(status >= 200 && status < 300 && !req.signal.aborted ? 'ok' : 'failed');
       } catch (error) {
+        settleHeld('failed');
         const message = `stream from ${provider} ended early: ${(error as Error).message}`;
         patch = { ...settle(null, status, message), error: message };
       }
       record({ ...line, ...patch, stream: true, status });
+      slot.release();
     })();
     pending.add(metering);
     void metering.finally(() => pending.delete(metering));
@@ -467,7 +591,10 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     port: options.port ?? 0,
     idleTimeout: 0,
     async fetch(req) {
-      try { return await handle(req); } catch (error) {
+      const slot: { release: () => void; abandon?: () => void } = { release: () => {} };
+      try { return await handle(req, slot); } catch (error) {
+        slot.abandon?.();
+        slot.release();
         return Response.json({ type: 'error', error: { type: 'mpw_proxy_error', message: retrySafe(`metering proxy error: ${(error as Error).message}`) } }, { status: 400 });
       }
     },
@@ -481,13 +608,14 @@ export async function startMeteringProxy(options: MeteringProxyOptions): Promise
     port: server.port as number,
     tokens,
     baseUrls,
+    aoBaseUrl: aoGate ? `${url}${AO_ROUTE_PREFIX}` : null,
     envFor(label) {
       const token = tokens[label];
       if (!token) throw new Error(`metering proxy has no token for label ${label}; labels: ${options.labels.join(', ')}`);
       const env: Record<string, string> = {};
       if (served('openai')) Object.assign(env, { OPENAI_BASE_URL: baseUrls.openai, OPENAI_API_KEY: token });
       if (served('anthropic')) Object.assign(env, { ANTHROPIC_BASE_URL: baseUrls.anthropic, ANTHROPIC_API_KEY: token });
-      if (served('gemini')) Object.assign(env, { GOOGLE_GEMINI_BASE_URL: baseUrls.gemini, GEMINI_API_KEY: token, GOOGLE_GENERATIVE_AI_API_KEY: token });
+      if (served('gemini')) Object.assign(env, { GOOGLE_GEMINI_BASE_URL: baseUrls.gemini, [COMPAT_PROVIDERS.gemini.base_url_env]: `${baseUrls.gemini}/v1beta/openai`, GEMINI_API_KEY: token, GOOGLE_GENERATIVE_AI_API_KEY: token });
       if (served('groq')) Object.assign(env, { GROQ_BASE_URL: baseUrls.groq, GROQ_API_KEY: token });
       if (served('voyage')) Object.assign(env, { VOYAGE_API_KEY: token });
       if (served('particle')) Object.assign(env, { [PARTICLE.base_url_env]: baseUrls.particle, [PARTICLE.key_env]: token });
@@ -525,9 +653,13 @@ if (import.meta.main) {
     bodiesDir: resolve(flag('--bodies-dir') ?? join(dirname(readyFile), 'proxy-bodies')),
     port: flag('--port') ? Number(flag('--port')) : 0,
     upstreams: Object.fromEntries(argv.flatMap((a, i) => (a === '--upstream' ? [argv[i + 1].split(/=(.*)/s).slice(0, 2)] : []))),
+    ...(argv.includes('--ao-profile') ? { aoProfile: { concurrency: parseAoConcurrency(flag('--ao-concurrency')) } } : {}),
   });
   mkdirSync(dirname(readyFile), { recursive: true });
-  const ready = { url: proxy.url, port: proxy.port, pid: process.pid, base_urls: proxy.baseUrls, env: Object.fromEntries(Object.keys(proxy.tokens).map(l => [l, proxy.envFor(l)])) };
+  const ready = {
+    url: proxy.url, port: proxy.port, pid: process.pid, base_urls: proxy.baseUrls, env: Object.fromEntries(Object.keys(proxy.tokens).map(l => [l, proxy.envFor(l)])),
+    ...(proxy.aoBaseUrl ? { ao: { base_url: proxy.aoBaseUrl, tokens: proxy.tokens } } : {}),
+  };
   writeFileSync(`${readyFile}.tmp`, JSON.stringify(ready, null, 2), { mode: 0o600 });
   chmodSync(`${readyFile}.tmp`, 0o600);
   renameSync(`${readyFile}.tmp`, readyFile);

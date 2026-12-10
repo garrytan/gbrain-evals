@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetRun, closeLedgers, ledgerStatus } from '../../eval/runner/budget-ledger.ts';
-import { Campaign, runRemote, type CampaignManifest } from '../../eval/runner/shootout-cell.ts';
+import { Campaign, runRemote, ubiRunner, vcpuOf, type CampaignManifest } from '../../eval/runner/shootout-cell.ts';
 import { freePort } from '../../eval/runner/lifecycle/slice.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -152,6 +152,31 @@ describe('campaign leases', () => {
     const argv = c.launchArgv(c.reserve('xf-sealed'));
     expect(JSON.parse(Buffer.from(argv.at(-1)!.split('--cell-b64 ')[1], 'base64').toString('utf8')).sealed).toBe(true);
   });
+
+  test('cells omitting vm.size default to standard-4 (4 vCPUs), and ubiRunner forces UBI_GC_HOURS=0 so long waves keep their TTL', async () => {
+    const cell = { id: 'default-vm', system: 'ext-extract-first', benchmark: 'locomo', config: 'common', lease_usd: 2, command: 'echo hi' };
+    const { manifestPath, state } = campaign({ cells: [cell] });
+    const c = new Campaign(manifestPath, state);
+    c.init();
+    const l = c.reserve('default-vm');
+    const argv = c.launchArgv(l);
+    expect(argv.slice(0, 5)).toEqual(['bash', expect.stringContaining('ubi-runner.sh'), 'run', '-s', 'standard-4']);
+    expect(vcpuOf(cell)).toBe(4);
+    const out = join(tmp, 'ubi-gc-env.txt');
+    const saved = process.env.UBI_GC_HOURS;
+    delete process.env.UBI_GC_HOURS;
+    try {
+      const ctx = { cell, lease: l, resultsDir: c.resultsDir(l), remoteOut: '', runner: '', vm: null, timeoutMs: null, pullEveryMs: null };
+      const cmd = 'printf "%s" "${UBI_GC_HOURS:-unset}" > "$1"';
+      const code = await ubiRunner()(['bash', '-c', cmd, '_', out], ctx);
+      expect([code, readFileSync(out, 'utf8')]).toEqual([0, '0']);
+      process.env.UBI_GC_HOURS = '6';
+      const code2 = await ubiRunner()(['bash', '-c', cmd, '_', out], ctx);
+      expect([code2, readFileSync(out, 'utf8')]).toEqual([0, '0']);
+    } finally {
+      if (saved === undefined) delete process.env.UBI_GC_HOURS; else process.env.UBI_GC_HOURS = saved;
+    }
+  });
 });
 
 describe('cell files and parameters', () => {
@@ -191,4 +216,77 @@ describe('remote cell', () => {
     closeLedgers();
     expect(ledgerStatus({ ledgerPath: join(out, 'lease.sqlite'), runId: 'remote-lease-1' }).run!.budget_usd).toBe(0.5);
   }, 30_000);
+
+  test('scrubs all Gemini credential aliases and deletes BG1_GEMINI_API_KEY for standard cells, and deletes all four when gemini_key_env is set', async () => {
+    const saved = {
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+      GOOGLE_GENERATIVE_AI_API_KEY: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+      BG1_GEMINI_API_KEY: process.env.BG1_GEMINI_API_KEY,
+    };
+    process.env.GEMINI_API_KEY = 'placeholder-real-gemini-key';
+    process.env.GOOGLE_API_KEY = 'placeholder-real-google-key';
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'placeholder-real-genai-key';
+    process.env.BG1_GEMINI_API_KEY = 'placeholder-real-bg1-key';
+    try {
+      const outA = join(tmp, 'remote-gemini-std');
+      const portA = await freePort(0);
+      const codeA = await runRemote({
+        lease_id: 'remote-gemini-std', lease_usd: 0.5, max_output_tokens: 64000, out: outA,
+        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} goog=${GOOGLE_API_KEY:-UNSET} genai=${GOOGLE_GENERATIVE_AI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET} url=${GEMINI_OPENAI_BASE_URL:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
+      }, { port: portA });
+      expect(codeA).toBe(0);
+      expect(readFileSync(join(outA, 'seen.txt'), 'utf8').trim()).toBe(
+        `gem=dummy-key-the-proxy-replaces goog=dummy-key-the-proxy-replaces genai=dummy-key-the-proxy-replaces bg1=UNSET url=http://127.0.0.1:${portA}/cell/gemini/v1beta/openai`,
+      );
+
+      const outB = join(tmp, 'remote-gemini-bg1');
+      const portB = await freePort(0);
+      const codeB = await runRemote({
+        lease_id: 'remote-gemini-bg1', lease_usd: 0.5, max_output_tokens: 64000, out: outB, gemini_key_env: 'BG1_GEMINI_API_KEY',
+        command: 'echo "gem=${GEMINI_API_KEY:-UNSET} goog=${GOOGLE_API_KEY:-UNSET} genai=${GOOGLE_GENERATIVE_AI_API_KEY:-UNSET} bg1=${BG1_GEMINI_API_KEY:-UNSET}" > "$SHOOTOUT_OUT/seen.txt"',
+      }, { port: portB });
+      expect(codeB).toBe(0);
+      expect(readFileSync(join(outB, 'seen.txt'), 'utf8').trim()).toBe('gem=UNSET goog=UNSET genai=UNSET bg1=UNSET');
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    closeLedgers();
+  }, 30_000);
+});
+
+describe('campaigns in one paid window', () => {
+  beforeEach(() => closeLedgers());
+
+  // Value: protects=a paid window's cap holds across every campaign written for it, so a fresh campaign can't reserve the window's money again; fails_when=each campaign reserves against a ledger of its own at its own cap, blind to what the window's other campaigns hold or settled; why_new=#652 round-1 note on pilot.ts:226 and shootout-cell.ts:1138; seam=shootout-cell.ts Campaign init, run and reserve with paid_window; no_claim=the re-read, labelling and mint commands, which keep ledgers of their own
+  test('settled spend in another campaign of the window plus a new lease over the window cap refuses before the launcher runs', async () => {
+    const ledger = join(tmp, 'window-test.sqlite');
+    const paid_window = { unit: 'test-window', cap_usd: 10 };
+    const first = campaign({ cap_usd: 8, ledger, paid_window }, [8]);
+    const queued = campaign({ cap_usd: 5, ledger, paid_window }, [5]);
+    const a = new Campaign(first.manifestPath, first.state), b = new Campaign(queued.manifestPath, queued.state);
+    a.init(); b.init();
+    a.reserve('cell-0');
+    expect(await a.launch('cell-0', vmSpends(a, 7))).toMatchObject({ status: 'settled', actual_usd: 7 });
+    let launched = 0;
+    expect(() => b.reserve('cell-0')).toThrow(/would take the program to \$12\.0000, over its \$10\.00 cap/);
+    await expect(b.launch('cell-0', async () => { launched++; return 0; })).rejects.toThrow(/has no reserved lease/);
+    const fresh = campaign({ cap_usd: 5, ledger, paid_window }, [5]);
+    expect(() => new Campaign(fresh.manifestPath, fresh.state).init()).toThrow(/exceeds the \$3\.00 left of the \$10\.00 program cap/);
+    expect(launched).toBe(0);
+    expect(b.status().committed_usd).toBe(0);
+  });
+
+  test('a paid window must name its unit and cover the campaign cap', () => {
+    const { manifestPath, state } = campaign({ cap_usd: 10, paid_window: { unit: 'test-window', cap_usd: 5 } });
+    expect(() => new Campaign(manifestPath, state)).toThrow(/paid_window must name the granted unit/);
+  });
+
+  test('a window name already used for another grant refuses at init', () => {
+    const ledger = join(tmp, 'window-reused.sqlite');
+    const first = campaign({ cap_usd: 5, ledger, paid_window: { unit: 'reused-window', cap_usd: 10 } }, [5]);
+    const later = campaign({ cap_usd: 5, ledger, paid_window: { unit: 'reused-window', cap_usd: 20 } }, [5]);
+    new Campaign(first.manifestPath, first.state).init();
+    expect(() => new Campaign(later.manifestPath, later.state).init()).toThrow(/already holds a \$10\.00 cap.*used for one grant only/);
+  });
 });

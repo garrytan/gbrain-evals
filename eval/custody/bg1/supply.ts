@@ -23,7 +23,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { BG1C_FIRST_SLOT, bg1WorldId, bgwBatchSlots, bgwSeedSetOf, bgwWorldId } from '../../runner/memory-qa/bg1-names.ts';
+import { BG1C_FIRST_SLOT, BG1C2_FIRST_SLOT, bg1WorldId, bgwBatchSlots, bgwSeedSetOf, bgwWorldId } from '../../runner/memory-qa/bg1-names.ts';
 import { RenderRefusal } from './render.ts';
 
 /** The dev mint's Gemini requests per world (5,714 for 17 worlds), and the R111 limit, 1.5 times it. */
@@ -38,34 +38,66 @@ export const SUPPLY_BASELINES: Readonly<Record<string, number | null>> = { 'BG1-
 
 /** A set's supply limit: 1.5 times its recorded baseline, or null while none is recorded. Refuses a set with no entry. */
 export function supplyLimitOf(set: string): number | null {
-  if (!Object.hasOwn(SUPPLY_BASELINES, set)) throw new RenderRefusal(`set ${set} has no supply baseline entry (supply.ts SUPPLY_BASELINES), so its mint has no supply check`);
-  const baseline = SUPPLY_BASELINES[set];
+  const key = set === 'BG1-C2' ? 'BG1-C' : set;
+  if (!Object.hasOwn(SUPPLY_BASELINES, key)) throw new RenderRefusal(`set ${set} has no supply baseline entry (supply.ts SUPPLY_BASELINES), so its mint has no supply check`);
+  const baseline = SUPPLY_BASELINES[key];
   return baseline === null ? null : SUPPLY_MULTIPLE * baseline;
 }
 
 export function supplyCheck(argv: string[]): { pass: boolean; line: string } {
   const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
-  const out = flag('--out'), bgw = argv.includes('--bgw'), batch = flag('--batch');
-  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bgw --batch <first slot>] --out <mint.sh --bg1c or --bgw --out>');
-  let first = BG1C_FIRST_SLOT;
+  const out = flag('--out'), bgw = argv.includes('--bgw'), bg1c2 = argv.includes('--bg1c2'), batch = flag('--batch'), fake = argv.includes('--fake');
+  if (bgw && bg1c2) throw new RenderRefusal('--bgw and --bg1c2 name two different sealed sets; give one');
+  if (!out || (bgw && !/^\d{4}$/.test(batch ?? ''))) throw new RenderRefusal('usage: [--bgw --batch <first slot>] [--bg1c2] [--fake] --out <mint.sh --bg1c, --bg1c2 or --bgw --out>');
+  let first = bg1c2 ? BG1C2_FIRST_SLOT : BG1C_FIRST_SLOT;
   if (bgw) { try { first = bgwBatchSlots(Number(batch))[0]; } catch (e) { throw new RenderRefusal((e as Error).message); } }
-  const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : 'BG1-C');
+  const limit = supplyLimitOf(bgw ? bgwSeedSetOf(first)!.id : bg1c2 ? 'BG1-C2' : 'BG1-C');
   const checked = Array.from({ length: 5 }, (_, i) => first + i), worldId = bgw ? bgwWorldId : bg1WorldId, span = `${checked[0]} to ${checked[4]}`;
-  const status = (path: string) => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { status?: string }).status : undefined);
-  const slots = checked.map(slot => {
+  const readRec = (path: string, label: string): { status?: string; mode?: unknown } | undefined => {
+    if (!existsSync(path)) return undefined;
+    let parsed: unknown;
+    try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new RenderRefusal(`${label} is not valid JSON`); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new RenderRefusal(`${label} must be a JSON object with mode real or drill`);
+    }
+    return parsed as { status?: string; mode?: unknown };
+  };
+  const parseSlotMode = (rec: { mode?: unknown }, label: string): 'real' | 'drill' => {
+    if (rec.mode === 'real' || rec.mode === 'drill') return rec.mode;
+    throw new RenderRefusal(`${label} has missing or unrecognized mode (${String(rec.mode ?? 'missing')}); expected real or drill`);
+  };
+  const resolved = checked.map(slot => {
     const id = worldId(slot), render = join(resolve(out), 'render');
-    const validation = status(join(render, `${id}.validation.json`)), dropped = status(join(render, `${id}.json`)) === 'dropped';
+    const valRec = readRec(join(render, `${id}.validation.json`), `${id}.validation.json`), renderRec = readRec(join(render, `${id}.json`), `${id}.json`);
+    const validation = valRec?.status, dropped = renderRec?.status === 'dropped';
     if (!validation && !dropped) throw new RenderRefusal(`slots ${span} are not all resolved: ${id} has neither a validation record nor a dropped render record`);
+    const valMode = valRec ? parseSlotMode(valRec, `${id}.validation.json`) : null;
+    const renderMode = renderRec ? parseSlotMode(renderRec, `${id}.json`) : null;
+    if (valMode && renderMode && valMode !== renderMode) {
+      throw new RenderRefusal(`${id} has conflicting modes between validation (${valMode}) and render (${renderMode}) records`);
+    }
+    const slotMode = (valMode ?? renderMode)!;
+    return { id, kept: validation === 'pass', slotMode };
+  });
+  if (fake && resolved.some(s => s.slotMode === 'real')) {
+    throw new RenderRefusal(`slots ${span} contain real-mode records while --fake was passed`);
+  }
+  const modes = new Set(resolved.map(s => s.slotMode));
+  if (modes.size > 1) throw new RenderRefusal(`slots ${span} mix real and drill modes across checked slots`);
+  const mode: 'real' | 'drill' = resolved[0]!.slotMode;
+  const slots = resolved.map(({ id, kept }) => {
     const log = join(resolve(out), 'proxy', 'requests', `${id}-gemini.jsonl`);
+    if (mode === 'real' && !existsSync(log)) throw new RenderRefusal(`${id}'s Gemini request log is missing (${id}-gemini.jsonl); real mint requires proxy request logs for every checked slot`);
     const lines = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
     const requests = lines.filter(l => { try { return (JSON.parse(l) as { refused?: boolean }).refused !== true; } catch { throw new RenderRefusal(`${id}'s Gemini request log has a line that is not JSON`); } }).length;
-    return { world: id, kept: validation === 'pass', requests };
+    if (mode === 'real' && kept && requests === 0) throw new RenderRefusal(`${id} is kept in real mode but its Gemini request log recorded 0 upstream requests`);
+    return { world: id, kept, requests };
   });
   const requests = slots.reduce((n, s) => n + s.requests, 0), kept = slots.filter(s => s.kept).length;
   const perKept = kept ? requests / kept : null;
   const pass = perKept !== null && limit !== null && perKept <= limit;
   const verdict = limit === null ? 'unmeasured' : pass ? 'pass' : 'fail';
-  writeFileSync(join(resolve(out), 'render', 'supply.json'), JSON.stringify({ slots, gemini_requests: requests, kept, per_kept_world: perKept, limit, status: verdict }, null, 1) + '\n', { mode: 0o600 });
+  writeFileSync(join(resolve(out), 'render', 'supply.json'), JSON.stringify({ mode, slots, gemini_requests: requests, kept, per_kept_world: perKept, limit, status: verdict }, null, 1) + '\n', { mode: 0o600 });
   return { pass, line: `bg1-supply slots=${checked[0]}-${checked[4]} gemini_requests=${requests} kept=${kept} per_kept_world=${perKept === null ? 'none' : perKept.toFixed(1)} limit=${limit ?? 'none'} status=${verdict}` };
 }
 

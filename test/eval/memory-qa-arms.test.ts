@@ -9,6 +9,9 @@ import { ChatClient, chatCacheKey, latestDate, renderHistory, sendsTemperature, 
 import { ledgerRerankRequests, loadFrozenRetrieval, parseRunArgs, resolveReranker, runArm, scoreRetrieval } from '../../eval/runner/memory-qa/run.ts';
 import { DecideError } from '../../eval/runner/decisions/errors.ts';
 import { loadFixture } from '../../eval/runner/memory-qa/corpus.ts';
+import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
+
+allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const tmp = mkdtempSync(join(tmpdir(), 'memory-qa-arms-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -125,7 +128,9 @@ describe('reading arms without retrieval', () => {
     const prompts: string[] = [];
     const real = globalThis.fetch;
     const prevCache = process.env.GBRAIN_EVALS_QA_CACHE;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
     process.env.GBRAIN_EVALS_QA_CACHE = join(tmp, `${label}-qa-cache`);
+    process.env.GEMINI_API_KEY = 'keyless-test';
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
       const prompt = body.messages[0].content;
@@ -135,12 +140,13 @@ describe('reading arms without retrieval', () => {
     }) as never;
     try {
       const out = join(tmp, `${label}-out`);
-      const res = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', context, '--reader', 'openai:gpt-4o-mini', '--judge', 'openai:gpt-4o-mini',
+      const res = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', context, '--reader', 'openai:gpt-4o-mini', '--judge', 'gemini:gemini-4-neon',
         '--paid', '--budget-run-id', BudgetRun.open({ runner: 'test', budgetUsd: 1, estimateUsd: 0.1, ledgerPath: ledger }).runId, '--budget-ledger', ledger, '--output', out]));
       return { ...res, readerPrompts: prompts.filter(p => p.startsWith('I will give you several history chats')) };
     } finally {
       globalThis.fetch = real;
       if (prevCache === undefined) delete process.env.GBRAIN_EVALS_QA_CACHE; else process.env.GBRAIN_EVALS_QA_CACHE = prevCache;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGeminiKey;
     }
   };
 

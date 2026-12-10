@@ -7,13 +7,16 @@
  *   bun eval/runner/live-recall/tasks.ts freeze (--fixture | --tasks <private.jsonl> --gbrain <checkout>@<commit>
  *     [--database-url-env LIVE_RECALL_DATABASE_URL]) --out <freeze.json>
  *   bun eval/runner/live-recall/tasks.ts estimate --tasks <private.jsonl> --freeze <freeze.json> --smoke <smoke run dir>
- *     --smoke-check <smoke judge-check dir> --gbrain <checkout>@<commit> [--database-url-env ...] [--out <estimate.json>]
+ *     --smoke-check <smoke judge-check dir> --gbrain <checkout>@<commit> [--arms A,B,C,D,grep] [--models <ids>] [--database-url-env ...] [--out <estimate.json>]
  *   bun eval/runner/live-recall/tasks.ts judge-check (--fixture | --tasks <private.jsonl> --freeze <freeze.json> --gbrain ...)
- *     --budget-usd <dollars> --budget-ledger <ledger> [--limit 20] [--out <judge-check dir>] [--resume [--window-note <id>]]
- *     [--truncation-waiver <GBEV-3 note>]
+ *     --budget-usd <dollars> --budget-ledger <ledger> [--limit 20] [--out <judge-check dir>] [--count-keyword-timeouts]
+ *     [--resume [--window-note <id>]] [--truncation-waiver <GBEV-3 note>]
+ *   bun eval/runner/live-recall/tasks.ts export-dry-run (--fixture | --gbrain <checkout>@<commit> [--database-url-env ...])
+ *     [--export-root /data/tmp] [--max-export-bytes 20GiB] [--max-disk-usage-pct 80] [--out <dry-run.json>]
  *   bun eval/runner/live-recall/tasks.ts run (--fixture | --tasks <private.jsonl> --freeze <freeze.json> --gbrain ...
  *     --judge-check <judge-check.json> [--judge-check-waiver <GBEV-3 note>]) --budget-usd <dollars> --budget-ledger <ledger>
- *     [--forms paraphrase,exact] [--arms A,B,C,D] [--models <ids>] [--limit <tasks>] [--concurrency 4] [--out <run dir>]
+ *     [--forms paraphrase,exact] [--arms A,B,C,D,grep] [--models <ids>] [--limit <tasks>] [--concurrency 4] [--out <run dir>]
+ *     [--count-keyword-timeouts] [--export-root /data/tmp] [--max-export-bytes 20GiB] [--max-disk-usage-pct 80] [--dry-run-export]
  *     [--resume [--window-note <id>] [--truncation-waiver <GBEV-3 note>]]
  *   bun eval/runner/live-recall/tasks.ts judge <run dir> [--window-note <extension id> --budget-usd <new cap>]
  *     [--truncation-waiver <GBEV-3 note>]
@@ -32,23 +35,25 @@
  * the steps, abort codes and recovery are in RUN-KIT.md, "Phase 2". Exit status: 0 complete, 1 incomplete, 2 usage error,
  * 3 abort, 4 unexpected error, 5 a freeze under 60 kept tasks, 6 cap stop, 7 a judge check that did not pass (R78).
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { budgetOptionsFrom, closeRun, readLedger, setRunBudget, type BudgetRun, type PaidRequestGuard } from '../budget-ledger.ts';
 import { priceUsage, provider, type Usage } from '../cat40/loop.ts';
 import { gbrainSpecFrom, importGbrain, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
 import { gbrainPin } from '../gbrain-version.ts';
 import { isCapStop, openBudgetItem } from '../refresh-barrier/ledger.ts';
 import { ABORT_CODES, LiveRecallAbort, checkSchema, installGuards, openPostgresBrain, verifyReadOnly, type GuardCounters } from './brain.ts';
+import { GREP_TOOLS, indexConfinedFiles, resolveRipgrepBin } from './grep-arm.ts';
+import { DEFAULT_MAX_DISK_USAGE_PCT, DEFAULT_MAX_EXPORT_BYTES, EXPORT_DIR_PREFIX, defaultExportRoot, deleteAndVerifyExportDir, exportRemoteAccessiblePages, openExportedBrain, parseByteLimit, type DiskSpaceInfo, type ExportHandle } from './grep-export.ts';
 import { FAILURE_STAGES, FIXTURE_DIR, GOLD_MISSING_CAP, PREFLIGHT_PROBE, buildFixtureBrain, captureOutput } from './run.ts';
 import { GOLD_FOUND_BY } from './scorecard.ts';
 import {
-  ARMS, EFFORT, FORMS, MAX_ATTEMPTS, MAX_OUTPUT_TOKENS, MAX_TURNS, PASTE_CHARS, PASTE_PAGES, TOOL_RESULT_CHARS, episodeKey, judgeEpisode, openReader, runEpisode,
+  ALL_ARMS, ARMS, EFFORT, FORMS, KEYWORD_TIMEOUT_STAGE, MAX_ATTEMPTS, MAX_OUTPUT_TOKENS, MAX_TURNS, PASTE_CHARS, PASTE_PAGES, SECOND_JUDGE_ARMS, TOOL_RESULT_CHARS, episodeKey, judgeEpisode, openReader, runEpisode,
   type AnswerRecord, type EpisodeContext, type GbrainReader, type JudgeRecord, type Task, type TaskArm, type TaskForm,
 } from './task-arms.ts';
-import { JUDGE_PAGE_CHARS, LABELLERS, LABEL_EFFORT, MODELS, judgeFor, secondJudgeFor } from './task-judge.ts';
+import { JUDGE_PAGE_CHARS, JUDGE_PROFILES, LABELLERS, LABEL_EFFORT, MODELS, SUPPORTED_MODELS, defaultModelsFor, judgeFor, normalizeModelId, secondJudgeFor, type JudgeProfile } from './task-judge.ts';
 import { JUDGE_CHECK_KAPPA, JUDGE_CHECK_MIN_LABELS, JUDGE_CHECK_SCHEMA, SEED, TRUNCATION_CAP, TYPES, buildTaskScorecard, checkOutbound, goldClusterSummary, judgeCheck, primaryMdd, renderTaskMarkdown, taskNeedles } from './task-scorecard.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
@@ -74,9 +79,9 @@ export const JUDGE_CHECK_CAP_USD = 200;
 /** The cost gate: the projected paraphrase pass may use at most this share of the cap, and the total at most the cap. */
 export const COST_GATE_SHARE = 0.75;
 export const TASK_CONCURRENCY = 4;
+export const MAX_CONCURRENCY = 8;
 export const PROVIDER_CONCURRENCY = 4;
-/** The descriptive second judge reads particle-1's paraphrase rows of these arms. */
-export const SECOND_JUDGE_ARMS: readonly TaskArm[] = ['B', 'C', 'D'];
+export { SECOND_JUDGE_ARMS };
 /**
  * Run identity a --resume must share with the session that started the run directory: the harness, gbrain, the barrier
  * kind, the reader's source (run.json's local source_id, which the scorecard never carries), the brain's configured
@@ -84,15 +89,17 @@ export const SECOND_JUDGE_ARMS: readonly TaskArm[] = ['B', 'C', 'D'];
  */
 const RESUME_IDENTITY = [
   'harness_digest', 'gbrain_loaded_version', 'gbrain_loaded_commit', 'schema_version', 'barrier', 'source_id', 'search_mode', 'reranker_enabled', 'reranker_model', 'embedding_model',
-  'crag_escalation', 'crag_think', 'result_cache', 'tool_defs_digest', 'models', 'arms', 'forms', 'kept_ids', 'judges', 'labellers', 'label_effort',
+  'crag_escalation', 'crag_think', 'result_cache', 'tool_defs_digest', 'export_sha256', 'models', 'arms', 'forms', 'kept_ids', 'judges', 'labellers', 'label_effort', 'count_keyword_timeouts',
 ] as const;
 const AUDIT_ROWS = 30;
-const KEY_ENV = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', particle: 'PARTICLE_API_KEY' } as const;
+const KEY_ENV = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', particle: 'PARTICLE_API_KEY', gemini: 'GEMINI_API_KEY' } as const;
 export const HARNESS_FILES = [
   'eval/runner/live-recall/tasks.ts', 'eval/runner/live-recall/task-arms.ts', 'eval/runner/live-recall/task-judge.ts', 'eval/runner/live-recall/task-scorecard.ts',
+  'eval/runner/live-recall/grep-export.ts', 'eval/runner/live-recall/grep-arm.ts',
   'eval/runner/live-recall/brain.ts', 'eval/runner/live-recall/run.ts', 'eval/runner/live-recall/scorecard.ts', 'eval/runner/cat40/loop.ts',
   'eval/runner/budget-ledger.ts', 'eval/runner/refresh-barrier/ledger.ts', 'eval/runner/providers/openai-compatible.ts', 'eval/runner/stats/paired.ts', 'eval/runner/q2/stats.ts',
   'eval/runner/q1/usage.ts', 'eval/runner/usage-receipt.ts', 'eval/runner/metering-proxy.ts', 'eval/runner/metrics.ts',
+  'eval/runner/suspended-models.ts', 'eval/runner/model-defaults.ts',
   'node_modules/gbrain/src/core/embedding-pricing.ts', 'node_modules/gbrain/src/core/model-pricing.ts', 'node_modules/gbrain/src/core/model-id.ts',
 ];
 
@@ -247,7 +254,7 @@ export async function assertPrivate(gut: GbrainUnderTest, engine: any, reader?: 
  * private-page visibility. The env escape hatch is deleted from this process first, so only the brain's config could
  * relax it; runTaskSet checks again before every task and after every episode.
  */
-async function openBrain(o: { fixture: boolean; gut: GbrainUnderTest; databaseUrlEnv: string }, capped: () => boolean): Promise<Brain> {
+async function openBrain(o: { fixture: boolean; gut: GbrainUnderTest; databaseUrlEnv: string; countKeywordTimeouts?: boolean; openPostgres?: typeof openPostgresBrain }, capped: () => boolean): Promise<Brain> {
   delete process.env.GBRAIN_REMOTE_PRIVATE_PAGES;
   const counters: GuardCounters = { refusals: {} };
   let engine: any, barrier: string, connection: string, schemaVersion: number, close: () => Promise<void>;
@@ -261,7 +268,7 @@ async function openBrain(o: { fixture: boolean; gut: GbrainUnderTest; databaseUr
     await verifyReadOnly(engine);
     schemaVersion = (await checkSchema(engine, o.gut)).schema_version;
   } else {
-    const brain = await openPostgresBrain(o.gut, o.databaseUrlEnv, counters);
+    const brain = await (o.openPostgres ?? openPostgresBrain)(o.gut, o.databaseUrlEnv, counters);
     ({ engine, barrier, connection, close } = brain);
     schemaVersion = brain.schema_version;
   }
@@ -275,7 +282,7 @@ async function openBrain(o: { fixture: boolean; gut: GbrainUnderTest; databaseUr
     if (!embeddingModel) throw new LiveRecallAbort('LR_EMBEDDING_UNVERIFIED', 'no explicit embedding_model in the loaded gbrain config');
     const config = async (key: string) => (await engine.getConfig(key).catch(() => null)) === 'true';
     const cache = await importGbrain<any>(o.gut, 'src/core/search/query-cache.ts').catch(() => null);
-    const reader = await openReader(o.gut, engine, Boolean(knobs.reranker_enabled), capped);
+    const reader = await openReader(o.gut, engine, Boolean(knobs.reranker_enabled), capped, { countKeywordTimeouts: o.countKeywordTimeouts === true });
     await assertPrivate(o.gut, engine, reader);
     return {
       engine, barrier, connection, schemaVersion, counters, reader, knobs, embeddingModel,
@@ -293,12 +300,14 @@ async function openBrain(o: { fixture: boolean; gut: GbrainUnderTest; databaseUr
  * any task. runTaskSet sends it again after an episode degrades, so a failure that persists stops the run with that
  * episode unwritten, and only a failure the probe no longer sees leaves the episode degraded.
  */
-async function preflight(reader: GbrainReader): Promise<void> {
-  const top = await reader.top(PREFLIGHT_PROBE);
-  const failed = top.degraded.filter(s => FAILURE_STAGES.has(s));
-  if (failed.length) throw new LiveRecallAbort(failed.some(s => s.startsWith('embed')) ? 'LR_EMBEDDING_UNAVAILABLE' : 'LR_ARM_PREFLIGHT', 'phase 2 search on the public probe query reported ' + failed.join(','));
-  const q = await reader.call('query', { query: PREFLIGHT_PROBE });
-  const qFailed = q.degraded.filter(s => FAILURE_STAGES.has(s));
+const isPreflightFailure = (s: string) => FAILURE_STAGES.has(s) || s === KEYWORD_TIMEOUT_STAGE;
+
+export async function preflight(reader: GbrainReader): Promise<void> {
+  const top = await reader.top(PREFLIGHT_PROBE, { countKeywordTimeouts: false });
+  const failed = top.degraded.filter(isPreflightFailure);
+  if (top.metaMissing || failed.length) throw new LiveRecallAbort(failed.some(s => s.startsWith('embed')) ? 'LR_EMBEDDING_UNAVAILABLE' : 'LR_ARM_PREFLIGHT', 'phase 2 search on the public probe query reported ' + (top.metaMissing ? 'missing or malformed retrieval meta' : failed.join(',')));
+  const q = await reader.call('query', { query: PREFLIGHT_PROBE }, { countKeywordTimeouts: false });
+  const qFailed = q.degraded.filter(isPreflightFailure);
   if (q.isError || q.metaMissing || qFailed.length) throw new LiveRecallAbort('LR_ARM_PREFLIGHT', 'the query tool on the public probe query: ' + (q.isError ? 'error' : q.metaMissing ? 'no retrieval meta' : qFailed.join(',')));
 }
 
@@ -438,9 +447,22 @@ function limiter() {
 }
 
 const judgedAfter = (a: AnswerRecord, j: JudgeRecord | undefined) => j !== undefined && j.at >= a.at;
-const needsSecondJudge = (a: AnswerRecord) => a.form === 'paraphrase' && SECOND_JUDGE_ARMS.includes(a.arm) && secondJudgeFor(a.model) !== null;
+const profileOf = (run: RunFile): JudgeProfile => (run.identity.judge_profile === 'r138' ? 'r138' : 'legacy');
+const judgeForRun = (run: RunFile, model: string): string => {
+  const map = run.identity.judges as Record<string, string> | undefined;
+  if (map && typeof map[model] === 'string') return map[model]!;
+  return judgeFor(model, profileOf(run));
+};
+const secondJudgeForRun = (run: RunFile, model: string): string | null => {
+  if (run.identity.second_judge_model === null) return null;
+  return secondJudgeFor(model, profileOf(run));
+};
+const needsSecondJudge = (a: AnswerRecord, profile: JudgeProfile = 'legacy') => a.form === 'paraphrase' && SECOND_JUDGE_ARMS.includes(a.arm) && secondJudgeFor(a.model, profile) !== null;
 /** The labellers for a model's answer, its counted judge first, so that judge's prompt is still in the provider's cache. */
-const labelOrder = (model: string) => [judgeFor(model), ...LABELLERS.filter(l => l !== judgeFor(model))];
+const labelOrder = (model: string, profile: JudgeProfile = 'legacy') => {
+  const j = judgeFor(model, profile);
+  return (LABELLERS as readonly string[]).includes(j) ? [j, ...LABELLERS.filter(l => l !== j)] : [...LABELLERS];
+};
 
 /**
  * The judge calls `tasks.ts judge` still owes one answered episode, in order: its judge, then every labeller on a judge
@@ -449,9 +471,10 @@ const labelOrder = (model: string) => [judgeFor(model), ...LABELLERS.filter(l =>
  */
 function judgeCallsDue(run: RunFile, store: RecordStore, a: AnswerRecord): Array<{ judge: string; kind: JudgeRecord['kind'] }> {
   const due = (x: JudgeRecord | undefined) => !judgedAfter(a, x) || (x!.status === 'judge_error' && !x!.truncated);
-  const calls = due(store.judges.get(a.key)) ? [{ judge: judgeFor(a.model), kind: 'judge' as const }] : [];
-  if (run.identity.labellers) return [...calls, ...labelOrder(a.model).filter(l => due(store.labels.get(a.key + '|' + l))).map(l => ({ judge: l, kind: 'label' as const }))];
-  return needsSecondJudge(a) && due(store.judges2.get(a.key)) ? [...calls, { judge: secondJudgeFor(a.model)!, kind: 'judge2' as const }] : calls;
+  const calls = due(store.judges.get(a.key)) ? [{ judge: judgeForRun(run, a.model), kind: 'judge' as const }] : [];
+  if (run.identity.labellers) return [...calls, ...labelOrder(a.model, profileOf(run)).filter(l => due(store.labels.get(a.key + '|' + l))).map(l => ({ judge: l, kind: 'label' as const }))];
+  const j2 = secondJudgeForRun(run, a.model);
+  return a.form === 'paraphrase' && SECOND_JUDGE_ARMS.includes(a.arm) && j2 !== null && due(store.judges2.get(a.key)) ? [...calls, { judge: j2, kind: 'judge2' as const }] : calls;
 }
 
 /**
@@ -534,10 +557,32 @@ export interface RunOptions {
   judgeCheck?: boolean;
   /** The judge check's own label-floor extension, inside the session that started it, so it needs no new window note. */
   continuing?: boolean;
+  /** Judge routing profile: 'legacy' (default, Nov 9 / Dec 1) or 'r138' (gpt-6.2-astra + gemini-4-neon). */
+  judgeProfile?: JudgeProfile;
   /** A counted run's judge-check.json, and GBEV-3's waiver note when that check did not pass. */
   judgeCheckPath?: string | null; judgeCheckWaiver?: string | null;
+  /** Explicit preregistration/window note deferring judge certification to the post-run R138 blind 3-family panel check. */
+  r138PanelCheck?: string | null;
   /** GBEV-3's note lifting an LR_JUDGE_TRUNCATED stop for the truncations recorded so far. */
   truncationWaiver?: string | null;
+  /** Opt-in: count shipped fail-open keyword statement timeouts (reason: timeout | skipped_after_timeout) as keyword_arm_timeout instead of degraded. */
+  countKeywordTimeouts?: boolean;
+  /** Root directory for the confined grep baseline export (defaults to /data/tmp when present, else os.tmpdir()). */
+  exportRoot?: string;
+  /** Maximum bytes permitted for the grep baseline Markdown export (default 20 GiB). */
+  maxExportBytes?: number;
+  /** Maximum filesystem usage percentage permitted on exportRoot (default 80%). */
+  maxDiskUsagePct?: number;
+  /** Optional ripgrep binary override (defaults to /usr/bin/rg, falling back to rg on PATH). */
+  rgBin?: string;
+  /** Test hook for deterministic disk usage cap checks. */
+  diskUsagePct?: (dir: string) => number;
+  /** Test hook for deterministic projected disk space checks. */
+  diskSpace?: (dir: string) => DiskSpaceInfo;
+  /** Test hook overriding deleteAndVerifyExportDir for cleanup-failure tests. */
+  deleteExportDir?: (dir: string) => boolean;
+  /** Test hook overriding openPostgresBrain for keyless same-process reopen tests. */
+  openPostgres?: typeof openPostgresBrain;
 }
 
 interface RunFile {
@@ -545,7 +590,10 @@ interface RunFile {
   tasks_path: string; tasks_sha256: string; kept_ids: string[]; source_id: string;
   task_summary: { submitted: number; kept_at_freeze: number; dropped_unreachable: number; gold_missing_at_run: number; sha_prefix: string; n_frozen: number };
   gold_page_chars_mean: number;
-  custody: { readonly_verified_start: boolean; readonly_verified_end: boolean | null; guard_refusals: Record<string, number> };
+  custody: { readonly_verified_start: boolean; readonly_verified_end: boolean | null; guard_refusals: Record<string, number>; export_sha256?: string | null; export_file_count?: number | null; export_bytes?: number | null; export_deleted?: boolean | null };
+  export_sha256?: string | null; export_file_count?: number | null; export_bytes?: number | null; export_deleted?: boolean | null;
+  /** Local paths of all grep export directories ever created for this run (stays on box in run.json). */
+  export_dirs?: string[];
   budget: { runner: string; run_id: string; ledger_path: string; cap_usd: number; extensions?: CapExtension[] };
   forms: TaskForm[]; arms: TaskArm[]; models: string[];
   /** The judge check a counted run started from: its file hash, verdicts and any waiver. */
@@ -559,8 +607,151 @@ interface RunFile {
 /** One extension past a cap stop: the cap it lifted, the new cap, GBEV-3's extension id and the cap stop it supersedes. */
 interface CapExtension { from_usd: number; to_usd: number; window_note: string; at: string; cap_stop: Record<string, unknown> }
 
-const paths = (dir: string) => ({ run: join(dir, 'run.json'), records: join(dir, 'records.local.jsonl'), capStop: join(dir, 'cap-stop.json'), auditKey: join(dir, 'audit-key.local.json'), auditRows: join(dir, 'audit-rows.local.jsonl'), judgeCheck: join(dir, 'judge-check.json') });
-const readRun = (dir: string): RunFile => JSON.parse(readFileSync(paths(dir).run, 'utf8'));
+export const paths = (dir: string) => ({
+  run: join(dir, 'run.json'),
+  records: join(dir, 'records.local.jsonl'),
+  capStop: join(dir, 'cap-stop.json'),
+  auditKey: join(dir, 'audit-key.local.json'),
+  auditRows: join(dir, 'audit-rows.local.jsonl'),
+  judgeCheck: join(dir, 'judge-check.json'),
+  grepExports: join(dir, 'grep-exports.local.json'),
+  runLock: join(dir, '.run.lock'),
+});
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+const RUN_LOCK_CORRUPT_GRACE_MS = 5_000;
+
+/**
+ * Acquire an exclusive per-run-directory lock held across stale-export
+ * reconciliation, export creation, episode execution, scoring and cleanup.
+ * Reclaims locks left behind by dead PIDs; refuses overlapping live invocations
+ * with LR_RUN_LOCKED so two runs on the same --out can never delete each
+ * other's active export directory.
+ */
+export function acquireRunDirLock(dir: string): () => void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockPath = paths(dir).runLock;
+  const token = randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, token, started_at: new Date().toISOString() }) + '\n';
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(fd, payload, 'utf8');
+      closeSync(fd);
+      fd = null;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        process.off('exit', release);
+        try {
+          const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (cur?.token === token) unlinkSync(lockPath);
+        } catch {
+          // Lock already removed or no longer owned by this invocation.
+        }
+      };
+      process.on('exit', release);
+      return release;
+    } catch (err) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      let raw: string;
+      let mtimeMs: number;
+      try {
+        mtimeMs = statSync(lockPath).mtimeMs;
+        raw = readFileSync(lockPath, 'utf8');
+      } catch (readErr) {
+        if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' lock is unreadable');
+      }
+      let holderPid: number | null = null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) holderPid = parsed.pid;
+      } catch {
+        holderPid = null;
+      }
+      if (holderPid !== null && isPidAlive(holderPid)) {
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is locked by active process pid ' + holderPid);
+      }
+      if (holderPid === null && Date.now() - mtimeMs < RUN_LOCK_CORRUPT_GRACE_MS) {
+        throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is currently being locked by another process');
+      }
+      const stalePath = lockPath + '.stale.' + process.pid + '.' + token;
+      try {
+        renameSync(lockPath, stalePath);
+        rmSync(stalePath, { force: true });
+      } catch (reclaimErr) {
+        if ((reclaimErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw new LiveRecallAbort('LR_RUN_LOCKED', 'could not reclaim stale run lock in ' + dir);
+        }
+      }
+    }
+  }
+  throw new LiveRecallAbort('LR_RUN_LOCKED', 'run directory ' + dir + ' is locked by another invocation');
+}
+
+/** Read all run-owned export directories persisted across sessions/crashes for this run directory. */
+export function readTrackedExportDirs(dir: string, previous?: Pick<RunFile, 'export_dirs'> | null): string[] {
+  const seen = new Set<string>();
+  const add = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) if (typeof item === 'string' && item.length > 0) seen.add(item);
+  };
+  add(previous?.export_dirs);
+  const tracker = paths(dir).grepExports;
+  if (existsSync(tracker)) {
+    try {
+      add(JSON.parse(readFileSync(tracker, 'utf8'))?.dirs);
+    } catch {
+      // Ignore torn tracker; run.json export_dirs still carries prior paths.
+    }
+  }
+  return [...seen];
+}
+
+function writeTrackedExportDirs(dir: string, dirs: readonly string[]): void {
+  writeJson(paths(dir).grepExports, { dirs: [...new Set(dirs)] });
+}
+
+/** Delete and verify removal of every tracked run-owned grep export directory. */
+export function reconcileTrackedExportDirs(dir: string, previous?: Pick<RunFile, 'export_dirs'> | null, strict = true): { dirs: string[]; allDeleted: boolean } {
+  const dirs = readTrackedExportDirs(dir, previous);
+  let allDeleted = true;
+  for (const d of dirs) {
+    if (!basename(d).startsWith(EXPORT_DIR_PREFIX)) {
+      allDeleted = false;
+      if (strict) throw new LiveRecallAbort('LR_EXPORT_CLEANUP', 'tracked export path does not carry expected prefix');
+      continue;
+    }
+    try {
+      if (strict) {
+        if (!deleteAndVerifyExportDir(d)) allDeleted = false;
+      } else {
+        rmSync(d, { recursive: true, force: true });
+        if (existsSync(d)) allDeleted = false;
+      }
+    } catch (e) {
+      allDeleted = false;
+      if (strict) throw e;
+    }
+  }
+  return { dirs, allDeleted };
+}
+export const readRun = (dir: string): RunFile => JSON.parse(readFileSync(paths(dir).run, 'utf8'));
 const writeJson = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 
 function git(args: string[]): string {
@@ -583,7 +774,7 @@ const NOTE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
  * A counted run's judge check (R78): the judge-check.json `tasks.ts judge-check` wrote for this task file and harness.
  * A check that did not pass stops the run unless GBEV-3 waives it with a note, which the scorecard reports.
  */
-export function readJudgeCheck(path: string | null | undefined, source: string, waiver: string | null | undefined, need: { models: string[]; arms: string[] }) {
+export function readJudgeCheck(path: string | null | undefined, source: string, waiver: string | null | undefined, need: { models: string[]; arms: string[]; judgeProfile?: JudgeProfile }) {
   if (!path) throw new LiveRecallAbort('LR_JUDGE_CHECK', 'a counted run needs --judge-check <judge-check.json>');
   const text = readFileSync(path, 'utf8');
   const c = JSON.parse(text);
@@ -592,6 +783,15 @@ export function readJudgeCheck(path: string | null | undefined, source: string, 
   const covers = (have: unknown, want: string[]) => Array.isArray(have) && want.every(x => have.includes(x));
   if (c.stop !== null || c.complete !== true || !(c.n_tasks_checked >= JUDGE_CHECK_TASKS) || !covers(c.run?.models, need.models) || !covers(c.run?.arms, need.arms)) {
     throw new LiveRecallAbort('LR_JUDGE_CHECK', 'judge-check.json is unfinished or paused at its cap, or does not cover ' + JUDGE_CHECK_TASKS + ' finished tasks and this run\'s models and arms');
+  }
+  const profile: JudgeProfile = need.judgeProfile ?? 'legacy';
+  if (c.run?.judge_profile !== undefined && c.run.judge_profile !== profile) {
+    throw new LiveRecallAbort('LR_JUDGE_CHECK', 'judge-check.json certified profile ' + String(c.run.judge_profile) + ', expected ' + profile);
+  }
+  const wantJudges = [...new Set(need.models.map(m => judgeFor(m, profile)))];
+  const checkedJudges = c.judges && typeof c.judges === 'object' ? Object.keys(c.judges) : [];
+  if ((profile !== 'legacy' || checkedJudges.length > 0) && !wantJudges.every(j => checkedJudges.includes(j))) {
+    throw new LiveRecallAbort('LR_JUDGE_CHECK', 'judge-check.json certified judges [' + checkedJudges.join(', ') + '], missing counted judge(s) for profile ' + profile + ': ' + wantJudges.filter(j => !checkedJudges.includes(j)).join(', '));
   }
   if (waiver !== null && waiver !== undefined && !NOTE.test(waiver)) throw new LiveRecallAbort('LR_JUDGE_CHECK', '--judge-check-waiver takes GBEV-3\'s note id');
   if (c.passed !== true && !waiver) throw new LiveRecallAbort('LR_JUDGE_CHECK', 'the judge check did not pass; send judge-check.json to GBEV-3 before any counted call');
@@ -640,65 +840,162 @@ function extendCap(dir: string, paid: Paid, windowNote: string | null, say: (lin
 
 export type RunResult = 'complete' | 'incomplete' | 'cap_stop';
 
+interface RunSession {
+  releaseRunLock: (() => void) | null;
+  refusals: ReturnType<typeof watchRefusals> | null;
+  brain: Brain | null;
+  exported: ExportHandle | null;
+  grepFileIndex: ReturnType<typeof indexConfinedFiles> | undefined;
+  trackedExportDirs: string[];
+  runWritten: boolean;
+  previousForCleanup: Pick<RunFile, 'export_dirs'> | null;
+}
+
+function emptyRunSession(): RunSession {
+  return {
+    releaseRunLock: null,
+    refusals: null,
+    brain: null,
+    exported: null,
+    grepFileIndex: undefined,
+    trackedExportDirs: [],
+    runWritten: false,
+    previousForCleanup: null,
+  };
+}
+
+async function closeRunSessionResources(dir: string, session: RunSession, runErr: unknown): Promise<void> {
+  const p = paths(dir);
+  let cleanupErr: unknown = null;
+  try {
+    if (session.exported) {
+      let currentDeleted = false;
+      try {
+        currentDeleted = session.exported.cleanup();
+      } catch (ce) {
+        cleanupErr = ce;
+      }
+      const { allDeleted } = reconcileTrackedExportDirs(dir, session.previousForCleanup, false);
+      const deleted = currentDeleted && allDeleted;
+      if (session.runWritten && existsSync(p.run)) {
+        const latest = readRun(dir);
+        latest.export_deleted = deleted;
+        latest.custody.export_deleted = deleted;
+        latest.export_dirs = readTrackedExportDirs(dir, session.previousForCleanup);
+        writeJson(p.run, latest);
+      }
+      session.exported = null;
+      session.grepFileIndex = undefined;
+    }
+  } finally {
+    try {
+      session.refusals?.restore();
+      session.refusals = null;
+    } finally {
+      const brain = session.brain;
+      session.brain = null;
+      if (brain) await brain.close();
+    }
+  }
+  if (cleanupErr) {
+    if (runErr !== null) {
+      const origMsg = runErr instanceof Error ? runErr.message : String(runErr);
+      const cleanMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      const combined = new LiveRecallAbort(
+        'LR_EXPORT_CLEANUP',
+        'failed to clean up export directory (' + cleanMsg + ') after run error: ' + origMsg,
+      );
+      (combined as Error & { cause?: unknown }).cause = runErr;
+      throw combined;
+    }
+    throw cleanupErr;
+  }
+}
+
 /** One counted run or fixture smoke: answers, judges and the scorecard. The caller owns the paid-request guard. */
-export async function runTaskSet(o: RunOptions, say: (line: string) => void): Promise<{ result: RunResult; scorecard: string; markdown: string }> {
+export async function runTaskSet(o: RunOptions, say: (line: string) => void, sharedSession?: RunSession): Promise<{ result: RunResult; scorecard: string; markdown: string }> {
   const p = paths(o.out);
   mkdirSync(o.out, { recursive: true, mode: 0o700 });
-  const store = new RecordStore(p.records);
-  const waivers = truncationWaivers(existsSync(p.run) ? readRun(o.out).truncation_waivers : null, o.truncationWaiver, store.calls), waived = waivedOf(waivers);
-  checkTruncation(store.calls, TRUNCATION_FLOOR, waived);
-  if (existsSync(p.capStop)) extendCap(o.out, o.paid, o.resume ? o.windowNote : null, say);
-  if (o.resume && !o.fixture && !o.windowNote && !o.continuing) throw new LiveRecallAbort('LR_RESUME_NEEDS_WINDOW', 'a counted --resume needs --window-note');
-  if (store.size > 0 && !o.resume) throw new Error('the run directory already holds records; pass --resume to continue it');
-  const source = readFileSync(o.tasksPath, 'utf8');
-  const parsed = parseTasks(source);
-  let frozen: ReturnType<typeof freezeSummary> | null = null;
-  if (!o.fixture) {
-    if (!o.freezePath) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'a counted run needs --freeze');
-    frozen = JSON.parse(readFileSync(o.freezePath, 'utf8'));
-    if (frozen?.schema !== FREEZE_SCHEMA || frozen.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'task file hash differs from the freeze');
-  }
-  const previous = o.resume && existsSync(p.run) ? readRun(o.out) : null;
-  if (previous && previous.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resumed run was made on another task file');
-  const judgeCheckRef = o.fixture || o.judgeCheck ? null : previous?.judge_check ?? readJudgeCheck(o.judgeCheckPath, source, o.judgeCheckWaiver, { models: o.models, arms: o.arms });
-  const startedAt = new Date().toISOString();
-  const refusals = watchRefusals();
-  const brain = await openBrain(o, refusals.capped).catch(e => { refusals.restore(); throw e; });
-  say('gbrain ' + o.gut.version + ', schema ' + brain.schemaVersion + ', barrier ' + brain.barrier + ', connection ' + brain.connection + '; read-only verified; private pages hidden from remote callers');
+  const ownsSession = sharedSession === undefined;
+  const session = sharedSession ?? emptyRunSession();
+  if (!session.releaseRunLock) session.releaseRunLock = acquireRunDirLock(o.out);
   try {
-    let candidates: Array<{ line: number; task: Task }>, summary: RunFile['task_summary'];
-    if (o.fixture) {
-      const { kept, dropped, reachable, gold } = await goldCheck(brain.reader, parsed);
-      say('gold pages reachable from the reader\'s source: ' + reachable + ' of ' + gold);
-      candidates = kept;
-      summary = { submitted: parsed.length, kept_at_freeze: kept.length, dropped_unreachable: dropped, gold_missing_at_run: 0, sha_prefix: sha256(source).slice(0, 12), n_frozen: kept.length };
-    } else {
-      const lines = new Set(frozen!.kept_lines);
-      const atFreeze = parsed.filter(t => lines.has(t.line));
-      if (atFreeze.length !== frozen!.n_kept) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'kept line count differs from the freeze');
-      const { kept, dropped, reachable, gold } = await goldCheck(brain.reader, atFreeze);
-      say('gold pages reachable from the reader\'s source: ' + reachable + ' of ' + gold);
-      if (dropped / Math.max(1, atFreeze.length) > GOLD_MISSING_CAP) throw new LiveRecallAbort('LR_GOLD_MISSING_CAP', dropped + ' of ' + atFreeze.length + ' kept tasks lost a gold page since the freeze');
-      candidates = kept;
-      summary = { submitted: frozen!.n_submitted, kept_at_freeze: frozen!.n_kept, dropped_unreachable: frozen!.dropped_unreachable, gold_missing_at_run: dropped, sha_prefix: sha256(source).slice(0, 12), n_frozen: frozen!.n_kept };
+    const store = new RecordStore(p.records);
+    const waivers = truncationWaivers(existsSync(p.run) ? readRun(o.out).truncation_waivers : null, o.truncationWaiver, store.calls), waived = waivedOf(waivers);
+    checkTruncation(store.calls, TRUNCATION_FLOOR, waived);
+    if (existsSync(p.capStop)) extendCap(o.out, o.paid, o.resume ? o.windowNote : null, say);
+    if (o.resume && !o.fixture && !o.windowNote && !o.continuing) throw new LiveRecallAbort('LR_RESUME_NEEDS_WINDOW', 'a counted --resume needs --window-note');
+    if (store.size > 0 && !o.resume) throw new Error('the run directory already holds records; pass --resume to continue it');
+    const source = readFileSync(o.tasksPath, 'utf8');
+    const parsed = parseTasks(source);
+    let frozen: ReturnType<typeof freezeSummary> | null = null;
+    if (!o.fixture) {
+      if (!o.freezePath) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'a counted run needs --freeze');
+      frozen = JSON.parse(readFileSync(o.freezePath, 'utf8'));
+      if (frozen?.schema !== FREEZE_SCHEMA || frozen.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'task file hash differs from the freeze');
     }
-    let tasks = candidates.map(c => c.task);
-    if (o.limit !== null) tasks = spread(tasks, o.limit);
-    if (previous && o.judgeCheck) {
-      const ids = new Set(tasks.map(t => t.id));
-      if (!previous.kept_ids.every(id => ids.has(id))) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the judge check\'s tasks are not a superset of its first session\'s');
-    } else if (previous) {
-      const ids = new Set(previous.kept_ids);
-      tasks = tasks.filter(t => ids.has(t.id));
+    const profile: JudgeProfile = o.judgeProfile ?? 'legacy';
+    const previous = o.resume && existsSync(p.run) ? readRun(o.out) : null;
+    if (previous && previous.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resumed run was made on another task file');
+    if (o.r138PanelCheck && o.judgeCheckPath) throw new LiveRecallAbort('LR_JUDGE_CHECK', 'pass either --judge-check or --r138-panel-check, not both');
+    if (o.r138PanelCheck && profile !== 'r138') throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check requires --judge-profile r138');
+    if (profile === 'r138' && (o.judgeCheck || (!o.fixture && !previous && !o.r138PanelCheck))) {
+      throw new LiveRecallAbort('LR_JUDGE_CHECK', '--judge-profile r138 cannot use legacy 2-family judge-check; pass --r138-panel-check <note> and run eval/runner/live-recall/panel-check.ts post-run');
     }
-    say(summary.submitted + ' tasks submitted, ' + summary.kept_at_freeze + ' kept at the freeze, ' + summary.dropped_unreachable + ' dropped as unreachable to a remote caller, ' + summary.gold_missing_at_run + ' lost since; running ' + tasks.length);
-    await preflight(brain.reader);
-    refusals.check();
-    say('preflight passed: the public probe query ran clean through D\'s search and B\'s query tool');
-    const pinCommit = (gbrainPin().split('#')[1] ?? 'unknown').toLowerCase();
-    const hex = (v: string) => (/^[0-9a-f]{7,64}$/.test(v) ? v : 'unknown');
-    const run: RunFile = {
-      identity: {
+    if (o.r138PanelCheck && !NOTE.test(o.r138PanelCheck)) throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check takes a preregistration or window note id');
+    const judgeCheckRef = o.fixture || o.judgeCheck
+      ? null
+      : previous?.judge_check ?? (o.r138PanelCheck
+        ? { mode: 'r138-panel', passed: false, waiver: o.r138PanelCheck }
+        : readJudgeCheck(o.judgeCheckPath, source, o.judgeCheckWaiver, { models: o.models, arms: o.arms, judgeProfile: profile }));
+    if (!Number.isInteger(o.concurrency) || o.concurrency < 1 || o.concurrency > MAX_CONCURRENCY) throw new Error('concurrency must be an integer between 1 and ' + MAX_CONCURRENCY);
+    const usesGrep = o.arms.includes('grep');
+    const usesGbrainRetrieval = o.arms.some(a => a === 'B' || a === 'C' || a === 'D');
+    if (usesGrep) resolveRipgrepBin(o.rgBin);
+    const startedAt = new Date().toISOString();
+    session.previousForCleanup = previous;
+    let runErr: unknown = null;
+    try {
+      const brainOpenedNow = session.brain === null;
+      if (brainOpenedNow) {
+        session.refusals = watchRefusals();
+        session.brain = await openBrain(o, session.refusals.capped);
+        say('gbrain ' + o.gut.version + ', schema ' + session.brain.schemaVersion + ', barrier ' + session.brain.barrier + ', connection ' + session.brain.connection + '; read-only verified; private pages hidden from remote callers');
+      }
+      const brain = session.brain!;
+      const refusals = session.refusals!;
+      if (usesGrep && brain.reader.sourceId !== 'default') {
+        throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep arm requires source default, got ' + brain.reader.sourceId);
+      }
+      let candidates: Array<{ line: number; task: Task }>, summary: RunFile['task_summary'];
+      if (o.fixture) {
+        const { kept, dropped, reachable, gold } = await goldCheck(brain.reader, parsed);
+        say('gold pages reachable from the reader\'s source: ' + reachable + ' of ' + gold);
+        candidates = kept;
+        summary = { submitted: parsed.length, kept_at_freeze: kept.length, dropped_unreachable: dropped, gold_missing_at_run: 0, sha_prefix: sha256(source).slice(0, 12), n_frozen: kept.length };
+      } else {
+        const lines = new Set(frozen!.kept_lines);
+        const atFreeze = parsed.filter(t => lines.has(t.line));
+        if (atFreeze.length !== frozen!.n_kept) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'kept line count differs from the freeze');
+        const { kept, dropped, reachable, gold } = await goldCheck(brain.reader, atFreeze);
+        say('gold pages reachable from the reader\'s source: ' + reachable + ' of ' + gold);
+        if (dropped / Math.max(1, atFreeze.length) > GOLD_MISSING_CAP) throw new LiveRecallAbort('LR_GOLD_MISSING_CAP', dropped + ' of ' + atFreeze.length + ' kept tasks lost a gold page since the freeze');
+        candidates = kept;
+        summary = { submitted: frozen!.n_submitted, kept_at_freeze: frozen!.n_kept, dropped_unreachable: frozen!.dropped_unreachable, gold_missing_at_run: dropped, sha_prefix: sha256(source).slice(0, 12), n_frozen: frozen!.n_kept };
+      }
+      let tasks = candidates.map(c => c.task);
+      if (o.limit !== null) tasks = spread(tasks, o.limit);
+      if (previous && o.judgeCheck) {
+        const ids = new Set(tasks.map(t => t.id));
+        if (!previous.kept_ids.every(id => ids.has(id))) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the judge check\'s tasks are not a superset of its first session\'s');
+      } else if (previous) {
+        const ids = new Set(previous.kept_ids);
+        tasks = tasks.filter(t => ids.has(t.id));
+      }
+      say(summary.submitted + ' tasks submitted, ' + summary.kept_at_freeze + ' kept at the freeze, ' + summary.dropped_unreachable + ' dropped as unreachable to a remote caller, ' + summary.gold_missing_at_run + ' lost since; running ' + tasks.length);
+      const pinCommit = (gbrainPin().split('#')[1] ?? 'unknown').toLowerCase();
+      const hex = (v: string) => (/^[0-9a-f]{7,64}$/.test(v) ? v : 'unknown');
+      const baseIdentity: Record<string, unknown> = {
         started_at: previous?.identity.started_at ?? startedAt, finished_at: null,
         runner_commit: git(['rev-parse', 'HEAD']) || 'unknown', runner_dirty: git(['status', '--porcelain', '--untracked-files=no']) !== '', harness_digest: harnessDigest(),
         gbrain_pin_version: JSON.parse(readFileSync(join(REPO_ROOT, 'node_modules/gbrain/package.json'), 'utf8')).version, gbrain_pin_commit: hex(pinCommit),
@@ -706,90 +1003,148 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void): Pr
         schema_version: brain.schemaVersion, engine: o.fixture ? 'pglite' : 'postgres', barrier: brain.barrier, connection: brain.connection, control: o.fixture,
         search_mode: String(brain.knobs.resolved_mode), reranker_enabled: Boolean(brain.knobs.reranker_enabled), reranker_model: String(brain.knobs.reranker_model), embedding_model: brain.embeddingModel,
         source_scope_default: brain.reader.sourceId === 'default', privacy_posture: 'remote', remote_private_pages: false,
-        crag_escalation: brain.crag.escalation, crag_think: brain.crag.think, result_cache: brain.resultCache, tool_defs_digest: sha256(JSON.stringify(brain.reader.tools)),
-        models: o.models, arms: o.arms, forms: o.forms, judges: Object.fromEntries(o.models.map(m => [m, judgeFor(m)])), second_judge_model: o.judgeCheck ? null : 'claude-opus-5-5',
+        crag_escalation: brain.crag.escalation, crag_think: brain.crag.think, result_cache: brain.resultCache, tool_defs_digest: sha256(JSON.stringify(usesGrep ? [...brain.reader.tools, ...GREP_TOOLS] : brain.reader.tools)),
+        models: o.models, arms: o.arms, forms: o.forms, judges: Object.fromEntries(o.models.map(m => [m, judgeFor(m, profile)])), second_judge_model: o.judgeCheck || profile === 'r138' ? null : 'claude-opus-5-5',
+        ...(profile !== 'legacy' ? { judge_profile: profile } : {}),
+        ...(o.countKeywordTimeouts ? { count_keyword_timeouts: true } : {}),
         labellers: o.judgeCheck ? [...LABELLERS] : null, label_effort: o.judgeCheck ? LABEL_EFFORT : null,
         effort: EFFORT, max_output_tokens: MAX_OUTPUT_TOKENS, max_turns: MAX_TURNS, tool_result_chars: TOOL_RESULT_CHARS, paste_pages: PASTE_PAGES, paste_chars: PASTE_CHARS,
         budget_usd: previous?.identity.budget_usd ?? o.paid.capUsd, window_note: o.windowNote, concurrency: o.concurrency, openai_store: false,
-      },
-      tasks_path: resolve(o.tasksPath), tasks_sha256: sha256(source), kept_ids: tasks.map(t => t.id), source_id: brain.reader.sourceId, task_summary: summary,
-      gold_page_chars_mean: await goldPageChars(brain.reader, tasks),
-      custody: { readonly_verified_start: true, readonly_verified_end: null, guard_refusals: brain.counters.refusals },
-      budget: { runner: o.paid.runner, run_id: o.paid.run.runId, ledger_path: o.paid.ledgerPath, cap_usd: ledgerSpend(o.paid.ledgerPath, o.paid.run.runId).cap_usd, extensions: previous?.budget.extensions ?? [] },
-      forms: o.forms, arms: o.arms, models: o.models, judge_check: judgeCheckRef,
-      judge_check_steps: o.judgeCheck ? [...new Set([...(previous?.judge_check_steps ?? []), tasks.length])] : null,
-      truncation_waivers: waivers,
-    };
-    if (previous) {
-      const was: Record<string, unknown> = { ...previous.identity, kept_ids: previous.kept_ids, source_id: previous.source_id }, now: Record<string, unknown> = { ...run.identity, kept_ids: run.kept_ids, source_id: run.source_id };
+      };
       const norm = (v: unknown) => JSON.stringify(Array.isArray(v) ? [...v].sort() : v);
-      const changed = RESUME_IDENTITY.filter(k => !(o.judgeCheck && k === 'kept_ids') && norm(was[k]) !== norm(now[k]));
-      if (changed.length) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resume differs from the first session in ' + changed.join(', '));
-    }
-    writeJson(p.run, run);
-    if (store.torn) say(store.torn + ' torn record line(s) from an interrupted write were skipped');
-
-    const ctx: EpisodeContext = { reader: brain.reader, limit: limiter(), capCheck: refusals.check };
-    const halt: { cap: Error | null; fatal: unknown } = { cap: null, fatal: null };
-    const stopped = () => halt.cap !== null || halt.fatal !== null;
-    const cell = async (form: TaskForm, task: Task, arm: TaskArm, model: string) => {
-      let a = store.answers.get(episodeKey(form, task.id, arm, model));
-      while (!a || (a.status === 'harness_error' && a.attempt < MAX_ATTEMPTS)) {
-        if (stopped()) return;
-        a = await runEpisode(ctx, task, form, arm, model, (a?.attempt ?? 0) + 1);
-        await assertPrivate(o.gut, brain.engine, brain.reader);
-        if (a.status === 'degraded') await preflight(brain.reader).catch(e => { ctx.capCheck(); throw e; });
-        store.write(a);
+      if (previous) {
+        const was: Record<string, unknown> = { ...previous.identity, kept_ids: previous.kept_ids, source_id: previous.source_id };
+        const now: Record<string, unknown> = { ...baseIdentity, kept_ids: tasks.map(t => t.id), source_id: brain.reader.sourceId };
+        const changed = RESUME_IDENTITY.filter(k => k !== 'export_sha256' && !(o.judgeCheck && k === 'kept_ids') && norm(was[k]) !== norm(now[k]));
+        if (changed.length) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resume differs from the first session in ' + changed.join(', '));
       }
-      if (a.status !== 'answered') return;
-      const judged = (r: JudgeRecord) => { store.write(r); checkTruncation(store.calls, TRUNCATION_FLOOR, waived); };
-      if (!judgedAfter(a, store.judges.get(a.key))) judged(await judgeEpisode(ctx, task, a, judgeFor(model), 'judge'));
-      if (o.judgeCheck) {
-        for (const l of labelOrder(model)) if (!stopped() && !judgedAfter(a, store.labels.get(a.key + '|' + l))) judged(await judgeEpisode(ctx, task, a, l, 'label', LABEL_EFFORT));
-      } else if (needsSecondJudge(a) && !judgedAfter(a, store.judges2.get(a.key))) judged(await judgeEpisode(ctx, task, a, secondJudgeFor(model)!, 'judge2'));
-    };
-    for (const form of FORMS.filter(f => o.forms.includes(f))) {
-      let done = 0;
-      await pool(tasks, o.concurrency, async task => {
-        try {
+      if (usesGbrainRetrieval && brainOpenedNow) {
+        await preflight(brain.reader);
+        refusals.check();
+        say('preflight passed: the public probe query ran clean through D\'s search and B\'s query tool');
+      }
+      if (usesGrep && !session.exported) {
+        session.trackedExportDirs = readTrackedExportDirs(o.out, previous);
+        // Clean up any stale run-owned export dirs left behind by a prior crashed session before creating a new one.
+        if (session.trackedExportDirs.length > 0) reconcileTrackedExportDirs(o.out, previous, true);
+        session.exported = await openExportedBrain({
+          gut: o.gut, engine: brain.engine, sourceId: brain.reader.sourceId,
+          exportRoot: o.exportRoot, maxExportBytes: o.maxExportBytes, maxDiskUsagePct: o.maxDiskUsagePct, diskUsagePct: o.diskUsagePct, diskSpace: o.diskSpace,
+          deleteDir: o.deleteExportDir,
+          onBeforeExport: dir => {
+            session.trackedExportDirs = [...new Set([...session.trackedExportDirs, dir])];
+            writeTrackedExportDirs(o.out, session.trackedExportDirs);
+          },
+          onSignalCleanup: () => {
+            const { allDeleted } = reconcileTrackedExportDirs(o.out, session.previousForCleanup, false);
+            if (session.runWritten && existsSync(p.run)) {
+              const latest = readRun(o.out);
+              latest.export_deleted = allDeleted;
+              latest.custody.export_deleted = allDeleted;
+              writeJson(p.run, latest);
+            }
+            session.releaseRunLock?.();
+          },
+        });
+        session.grepFileIndex = indexConfinedFiles(session.exported.rootReal);
+        say('grep export ready: ' + session.exported.stats.export_file_count + ' files, ' + session.exported.stats.export_bytes + ' bytes, sha256 ' + session.exported.stats.export_sha256.slice(0, 12) + ' (' + session.exported.stats.redacted_url_count + ' signed URL(s) redacted)');
+      }
+      const exported = session.exported;
+      const exportFields = exported ? { export_sha256: exported.stats.export_sha256, export_file_count: exported.stats.export_file_count, export_bytes: exported.stats.export_bytes, export_deleted: false } : {};
+      const run: RunFile = {
+        identity: baseIdentity,
+        tasks_path: resolve(o.tasksPath), tasks_sha256: sha256(source), kept_ids: tasks.map(t => t.id), source_id: brain.reader.sourceId, task_summary: summary,
+        gold_page_chars_mean: await goldPageChars(brain.reader, tasks),
+        custody: { readonly_verified_start: true, readonly_verified_end: null, guard_refusals: brain.counters.refusals, ...exportFields },
+        ...exportFields,
+        ...(session.trackedExportDirs.length > 0 ? { export_dirs: session.trackedExportDirs } : {}),
+        budget: { runner: o.paid.runner, run_id: o.paid.run.runId, ledger_path: o.paid.ledgerPath, cap_usd: ledgerSpend(o.paid.ledgerPath, o.paid.run.runId).cap_usd, extensions: previous?.budget.extensions ?? [] },
+        forms: o.forms, arms: o.arms, models: o.models, judge_check: judgeCheckRef,
+        judge_check_steps: o.judgeCheck ? [...new Set([...(previous?.judge_check_steps ?? []), tasks.length])] : null,
+        truncation_waivers: waivers,
+      };
+      if (previous) {
+        const was: Record<string, unknown> = { ...previous.identity, kept_ids: previous.kept_ids, source_id: previous.source_id, export_sha256: previous.export_sha256 }, now: Record<string, unknown> = { ...run.identity, kept_ids: run.kept_ids, source_id: run.source_id, export_sha256: run.export_sha256 };
+        const changed = RESUME_IDENTITY.filter(k => !(o.judgeCheck && k === 'kept_ids') && norm(was[k]) !== norm(now[k]));
+        if (changed.length) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resume differs from the first session in ' + changed.join(', '));
+      }
+      writeJson(p.run, run);
+      session.runWritten = true;
+      if (store.torn) say(store.torn + ' torn record line(s) from an interrupted write were skipped');
+
+      const grepOptions = exported || o.rgBin
+        ? { ...(o.rgBin ? { rgBin: o.rgBin } : {}), ...(session.grepFileIndex ? { cachedFiles: session.grepFileIndex } : {}) }
+        : undefined;
+      const ctx: EpisodeContext = { reader: brain.reader, grepRoot: exported?.dir ?? null, grepOptions, limit: limiter(), capCheck: refusals.check };
+      const halt: { cap: Error | null; fatal: unknown } = { cap: null, fatal: null };
+      const stopped = () => halt.cap !== null || halt.fatal !== null;
+      const cell = async (form: TaskForm, task: Task, arm: TaskArm, model: string) => {
+        let a = store.answers.get(episodeKey(form, task.id, arm, model));
+        while (!a || (a.status === 'harness_error' && a.attempt < MAX_ATTEMPTS)) {
           if (stopped()) return;
+          a = await runEpisode(ctx, task, form, arm, model, (a?.attempt ?? 0) + 1);
           await assertPrivate(o.gut, brain.engine, brain.reader);
-          for (const [arm, model] of cellOrder(task.id, o.arms, o.models)) {
-            if (stopped()) return;
-            await cell(form, task, arm, model);
-          }
-        } catch (e) {
-          if (isCapStop(e)) halt.cap ??= e as Error;
-          else halt.fatal ??= e;
-          return;
+          if (a.status === 'timed_out') store.write(a);
+          if (a.status === 'degraded' || a.stages.includes(KEYWORD_TIMEOUT_STAGE)) await preflight(brain.reader).catch(e => { ctx.capCheck(); throw e; });
+          if (a.status !== 'timed_out') store.write(a);
         }
-        done++;
-        if (done % 10 === 0 || done === tasks.length) say(form + ' pass: ' + done + '/' + tasks.length + ' tasks');
-      });
-      if (stopped()) break;
+        if (a.status !== 'answered') return;
+        const judged = (r: JudgeRecord) => { store.write(r); checkTruncation(store.calls, TRUNCATION_FLOOR, waived); };
+        if (!judgedAfter(a, store.judges.get(a.key))) judged(await judgeEpisode(ctx, task, a, judgeFor(model, profile), 'judge'));
+        if (o.judgeCheck) {
+          for (const l of labelOrder(model, profile)) if (!stopped() && !judgedAfter(a, store.labels.get(a.key + '|' + l))) judged(await judgeEpisode(ctx, task, a, l, 'label', LABEL_EFFORT));
+        } else if (needsSecondJudge(a, profile) && !judgedAfter(a, store.judges2.get(a.key))) judged(await judgeEpisode(ctx, task, a, secondJudgeFor(model, profile)!, 'judge2'));
+      };
+      for (const form of FORMS.filter(f => o.forms.includes(f))) {
+        let done = 0;
+        await pool(tasks, o.concurrency, async task => {
+          try {
+            if (stopped()) return;
+            await assertPrivate(o.gut, brain.engine, brain.reader);
+            for (const [arm, model] of cellOrder(task.id, o.arms, o.models)) {
+              if (stopped()) return;
+              await cell(form, task, arm, model);
+            }
+          } catch (e) {
+            if (isCapStop(e)) halt.cap ??= e as Error;
+            else halt.fatal ??= e;
+            return;
+          }
+          done++;
+          if (done % 10 === 0 || done === tasks.length) say(form + ' pass: ' + done + '/' + tasks.length + ' tasks');
+        });
+        if (stopped()) break;
+      }
+      if (halt.cap) {
+        const s = writeCapStop(o.out, o.paid, halt.cap);
+        say('LR_CAP_STOP: the ledger refused a reservation; this run directory has spent $' + s.actual_usd.toFixed(2) + ' of its $' + s.cap_usd.toFixed(2) + ' cap (' + s.charged_reservations + ' requests charged at their reservation). The run is paused at its cap until GBEV-3 extends it; then continue with --resume --window-note <extension id> --budget-usd <new cap>.');
+      }
+      if (halt.fatal) throw halt.fatal;
+      await verifyReadOnly(brain.engine);
+      run.custody.readonly_verified_end = true;
+      run.identity.finished_at = new Date().toISOString();
+      writeJson(p.run, run);
+      if (!o.judgeCheck && !halt.cap) checkTruncation(store.calls, 1, waived);
+    } catch (e) {
+      runErr = e;
+      throw e;
+    } finally {
+      if (ownsSession) await closeRunSessionResources(o.out, session, runErr);
     }
-    if (halt.cap) {
-      const s = writeCapStop(o.out, o.paid, halt.cap);
-      say('LR_CAP_STOP: the ledger refused a reservation; this run directory has spent $' + s.actual_usd.toFixed(2) + ' of its $' + s.cap_usd.toFixed(2) + ' cap (' + s.charged_reservations + ' requests charged at their reservation). The run is paused at its cap until GBEV-3 extends it; then continue with --resume --window-note <extension id> --budget-usd <new cap>.');
-    }
-    if (halt.fatal) throw halt.fatal;
-    await verifyReadOnly(brain.engine);
-    run.custody.readonly_verified_end = true;
-    run.identity.finished_at = new Date().toISOString();
-    writeJson(p.run, run);
-    if (!o.judgeCheck && !halt.cap) checkTruncation(store.calls, 1, waived);
+    const scored = scoreRunDir(o.out);
+    const result: RunResult = existsSync(p.capStop) ? 'cap_stop' : scored.complete ? 'complete' : 'incomplete';
+    return { result, scorecard: scored.scorecard, markdown: scored.markdown };
   } finally {
-    refusals.restore();
-    await brain.close();
+    if (ownsSession) {
+      session.releaseRunLock?.();
+      session.releaseRunLock = null;
+    }
   }
-  const scored = scoreRunDir(o.out);
-  const result: RunResult = existsSync(p.capStop) ? 'cap_stop' : scored.complete ? 'complete' : 'incomplete';
-  return { result, scorecard: scored.scorecard, markdown: scored.markdown };
 }
 
 // ─── judge, audit, score ───────────────────────────────────────────────────────────────────────────────────────────
 
-function runTasksOf(run: RunFile): Task[] {
+export function runTasksOf(run: RunFile): Task[] {
   const source = readFileSync(run.tasks_path, 'utf8');
   if (sha256(source) !== run.tasks_sha256) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the task file changed since the run');
   const byId = new Map(parseTasks(source).map(t => [t.task.id, t.task]));
@@ -907,7 +1262,7 @@ export function scoreRunDir(dir: string, opts: { auditGrades?: string } = {}): {
  * n_tasks_checked counts the tasks whose every cell has its final answer and, when answered, its counted verdict and
  * both labels; a check is complete, and can pass, only when that is every planned task and no cap stop is outstanding.
  */
-export function writeJudgeCheck(dir: string) {
+function buildJudgeCheck(dir: string) {
   const run = readRun(dir);
   if (!run.identity.labellers) throw new Error(dir + ' is not a judge-check run');
   const { records } = loadRecords(paths(dir).records);
@@ -920,7 +1275,7 @@ export function writeJudgeCheck(dir: string) {
   const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
   const steps = (run.judge_check_steps ?? [run.kept_ids.length]).map(n => {
     const ids = new Set(run.kept_ids.slice(0, n));
-    const c = judgeCheck(records.filter(r => ids.has(r.key.split('|')[1]!)));
+    const c = judgeCheck(records.filter(r => ids.has(r.key.split('|')[1]!)), run.models, profileOf(run));
     return { n_tasks: n, labels: Object.fromEntries(Object.entries(c.judges).map(([j, x]: [string, any]) => [j, { correct: x.correct.n_labelled, correct_grounded: x.correct_grounded.n_labelled }])) };
   });
   const store = new RecordStore(paths(dir).records);
@@ -930,18 +1285,23 @@ export function writeJudgeCheck(dir: string) {
     return a.status !== 'answered' || [store.judges.get(key), ...LABELLERS.map(l => store.labels.get(key + '|' + l))].every(j => judgedAfter(a, j));
   }))));
   const stop = existsSync(paths(dir).capStop) ? 'LR_CAP_STOP' : null, complete = stop === null && finished.length === run.kept_ids.length;
-  const measured = judgeCheck(records);
+  const measured = judgeCheck(records, run.models, profileOf(run));
   const check = {
     ...measured, passed: measured.passed && complete, tasks_sha256: run.tasks_sha256, n_tasks_checked: finished.length, complete, steps, stop,
     run: {
       started_at: id.started_at, finished_at: id.finished_at, runner_commit: id.runner_commit, runner_dirty: id.runner_dirty, harness_digest: id.harness_digest,
       gbrain_loaded_version: id.gbrain_loaded_version, gbrain_loaded_commit: id.gbrain_loaded_commit, schema_version: id.schema_version, control: id.control,
-      effort: id.effort, labellers: id.labellers, label_effort: id.label_effort, models: id.models, arms: id.arms, truncation_waivers: run.truncation_waivers ?? [],
+      effort: id.effort, judge_profile: profileOf(run), ...(id.count_keyword_timeouts ? { count_keyword_timeouts: true } : {}), labellers: id.labellers, label_effort: id.label_effort, models: id.models, arms: id.arms, truncation_waivers: run.truncation_waivers ?? [],
     },
     cost: { model_calls_usd: r4(roles.answer + roles.summariser + roles.judge + roles.label), by_role_usd: { answer: r4(roles.answer), summariser: r4(roles.summariser), judge: r4(roles.judge), label: r4(roles.label) }, ledger_usd: (u => (u === null ? null : r4(u)))(ledgerUsd(run.budget)) },
   };
   const json = JSON.stringify(check, null, 2) + '\n';
   checkOutbound(json, '', taskNeedles(runTasksOf(run), records));
+  return { check, json };
+}
+
+export function writeJudgeCheck(dir: string) {
+  const { check, json } = buildJudgeCheck(dir);
   writeFileSync(paths(dir).judgeCheck, json);
   return check;
 }
@@ -957,14 +1317,45 @@ export const labelsShort = (c: ReturnType<typeof judgeCheck>) => Object.values(c
  * check runs its tasks once, so the paid smoke stays inside its cap.
  */
 export async function runJudgeCheck(o: RunOptions, say: (line: string) => void, floor = !o.fixture): Promise<{ result: RunResult; check: ReturnType<typeof writeJudgeCheck> }> {
-  let n = Math.max(o.limit ?? JUDGE_CHECK_TASKS, existsSync(paths(o.out).run) ? readRun(o.out).kept_ids.length : 0);
-  for (let first = true; ; first = false) {
+  mkdirSync(o.out, { recursive: true, mode: 0o700 });
+  const session = emptyRunSession();
+  session.releaseRunLock = acquireRunDirLock(o.out);
+  let runErr: unknown = null;
+  let resourcesClosed = false;
+  try {
+    let n = Math.max(o.limit ?? JUDGE_CHECK_TASKS, existsSync(paths(o.out).run) ? readRun(o.out).kept_ids.length : 0);
     rmSync(paths(o.out).judgeCheck, { force: true });
-    const r = await runTaskSet({ ...o, forms: ['paraphrase'], judgeCheck: true, limit: n, resume: o.resume || !first, continuing: o.continuing || !first, truncationWaiver: first ? o.truncationWaiver : null }, say);
-    const c = writeJudgeCheck(o.out);
-    if (r.result !== 'complete' || !c.complete || !floor || !labelsShort(c) || n >= JUDGE_CHECK_MAX_TASKS || readRun(o.out).kept_ids.length < n) return { result: r.result, check: c };
-    n = Math.min(n + JUDGE_CHECK_STEP, JUDGE_CHECK_MAX_TASKS);
-    say('judge check: a judge has fewer than ' + JUDGE_CHECK_MIN_LABELS + ' labels on a primary metric; adding frozen tasks up to ' + n);
+    let finalResult: RunResult;
+    let finalBuilt: ReturnType<typeof buildJudgeCheck>;
+    for (let first = true; ; first = false) {
+      const r = await runTaskSet(
+        { ...o, forms: ['paraphrase'], judgeCheck: true, limit: n, resume: o.resume || !first, continuing: o.continuing || !first, truncationWaiver: first ? o.truncationWaiver : null },
+        say,
+        session,
+      );
+      const built = buildJudgeCheck(o.out);
+      if (r.result !== 'complete' || !built.check.complete || !floor || !labelsShort(built.check) || n >= JUDGE_CHECK_MAX_TASKS || readRun(o.out).kept_ids.length < n) {
+        finalResult = r.result;
+        finalBuilt = built;
+        break;
+      }
+      n = Math.min(n + JUDGE_CHECK_STEP, JUDGE_CHECK_MAX_TASKS);
+      say('judge check: a judge has fewer than ' + JUDGE_CHECK_MIN_LABELS + ' labels on a primary metric; adding frozen tasks up to ' + n);
+    }
+    resourcesClosed = true;
+    await closeRunSessionResources(o.out, session, null);
+    writeFileSync(paths(o.out).judgeCheck, finalBuilt.json);
+    return { result: finalResult, check: finalBuilt.check };
+  } catch (e) {
+    runErr = e;
+    throw e;
+  } finally {
+    try {
+      if (!resourcesClosed) await closeRunSessionResources(o.out, session, runErr);
+    } finally {
+      session.releaseRunLock?.();
+      session.releaseRunLock = null;
+    }
   }
 }
 
@@ -998,7 +1389,10 @@ export interface Estimate {
  * page; the judge and the labellers: a cited page); A, C's answerer and every output stay as measured. Each judge's cost
  * is shown on its own line. The smoke must have been judged by today's judges.
  */
-export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageChars: number, n: number, forms: number, capUsd: number, models: readonly string[] = MODELS, arms: readonly TaskArm[] = ARMS, check: RunRecord[] | null = null): Estimate {
+export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageChars: number, n: number, forms: number | readonly TaskForm[], capUsd: number, models: readonly string[] = MODELS, arms: readonly TaskArm[] = ARMS, check: RunRecord[] | null = null, judgeProfile: JudgeProfile = 'legacy'): Estimate {
+  const formsCount = typeof forms === 'number' ? forms : forms.length;
+  const hasParaphrase = typeof forms === 'number' ? forms > 0 : forms.includes('paraphrase');
+  const nonParaphraseCount = typeof forms === 'number' ? Math.max(0, forms - 1) : forms.filter(f => f !== 'paraphrase').length;
   const factor = (cap: number) => Math.max(1, Math.min(pageChars, cap) / Math.max(1, Math.min(smokePageChars, cap)));
   const f = { tool: factor(TOOL_RESULT_CHARS), paste: factor(PASTE_CHARS), judge: factor(JUDGE_PAGE_CHARS) };
   const scale = (u: Usage, k: number): Usage => ({ input: u.input * k, cache_read: u.cache_read * k, cache_write: u.cache_write * k, output: u.output, requests: u.requests });
@@ -1016,18 +1410,19 @@ export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageCha
     const rows = answers.filter(a => a.arm === arm && a.model === model);
     const keys = new Set(rows.map(a => a.key));
     const answer = mean(rows.flatMap(a => (a.roles.answer ? [a.roles.answer.usage] : [])));
-    const judge = judgesOf(smoke, 'judge', keys, judgeFor(model));
+    const jModel = judgeFor(model, judgeProfile);
+    const judge = judgesOf(smoke, 'judge', keys, jModel);
     if (!answer || !judge) throw new Error('the smoke has no ' + (answer ? 'judged ' : '') + 'episode for arm ' + arm + ' and ' + model);
-    perTaskForm += priceUsage(model, scale(answer, arm === 'B' ? f.tool : arm === 'D' ? f.paste : 1));
+    perTaskForm += priceUsage(model, scale(answer, arm === 'B' || arm === 'grep' ? f.tool : arm === 'D' ? f.paste : 1));
     if (arm === 'C') {
       const summariser = mean(rows.flatMap(a => (a.roles.summariser ? [a.roles.summariser.usage] : [])));
       if (!summariser) throw new Error('the smoke has no summariser call for ' + model);
       perTaskForm += priceUsage(model, scale(summariser, f.tool));
     }
-    const judged = priceUsage(judgeFor(model), scale(judge, arm === 'A' ? 1 : f.judge));
+    const judged = priceUsage(jModel, scale(judge, arm === 'A' ? 1 : f.judge));
     perTaskForm += judged;
-    byJudge[judgeFor(model)] = (byJudge[judgeFor(model)] ?? 0) + judged;
-    const second = secondJudgeFor(model);
+    byJudge[jModel] = (byJudge[jModel] ?? 0) + judged;
+    const second = hasParaphrase ? secondJudgeFor(model, judgeProfile) : null;
     if (second && SECOND_JUDGE_ARMS.includes(arm)) {
       const j2 = judgesOf(smoke, 'judge2', keys, second);
       if (!j2) throw new Error('the smoke has no second-judge call for arm ' + arm);
@@ -1047,8 +1442,10 @@ export function estimateCost(smoke: RunRecord[], smokePageChars: number, pageCha
   }
   const checkTasks = Math.min(JUDGE_CHECK_TASKS, n);
   const judgeCheckUsd = labels === null ? null : checkTasks * (perTaskForm + labels);
-  const paraphrase = n * (perTaskForm + secondJudge);
-  const total = paraphrase + (forms > 1 ? n * perTaskForm * (forms - 1) : 0);
+  const paraphrase = hasParaphrase ? n * (perTaskForm + secondJudge) : 0;
+  const total = hasParaphrase
+    ? paraphrase + (nonParaphraseCount > 0 ? n * perTaskForm * nonParaphraseCount : 0)
+    : n * perTaskForm * formsCount;
   const r2 = (x: number) => Math.round(x * 100) / 100;
   return {
     per_task_form_usd: r2(perTaskForm), judge_per_task_form_usd: Object.fromEntries(Object.entries(byJudge).map(([j, x]) => [j, r2(x)])), second_judge_per_task_usd: r2(secondJudge),
@@ -1067,12 +1464,18 @@ function flag(argv: string[], name: string): string | undefined {
   return at >= 0 ? argv[at + 1] : undefined;
 }
 
-function list<T extends string>(raw: string | undefined, all: readonly T[], name: string): T[] {
-  if (raw === undefined) return [...all];
-  const xs = raw.split(',').map(s => s.trim()).filter(Boolean);
+function list<T extends string>(raw: string | undefined, all: readonly T[], name: string, defaults: readonly T[] = all, normalize?: (s: string) => string): T[] {
+  if (raw === undefined) return [...defaults];
+  const xs = raw.split(',').map(s => (normalize ? normalize(s.trim()) : s.trim())).filter(Boolean);
   const bad = xs.filter(x => !(all as readonly string[]).includes(x));
   if (bad.length || !xs.length) throw new Error(name + ' takes a comma list of ' + all.join(', '));
   return all.filter(a => xs.includes(a));
+}
+
+function parseJudgeProfile(raw: string | undefined): JudgeProfile {
+  if (raw === undefined) return 'legacy';
+  if ((JUDGE_PROFILES as readonly string[]).includes(raw)) return raw as JudgeProfile;
+  throw new Error('--judge-profile takes one of ' + JUDGE_PROFILES.join(', '));
 }
 
 /** Run one command with the terminal kept to say() lines; everything else goes to the run's local log. */
@@ -1132,8 +1535,16 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === 'freeze' || command === 'estimate') {
     const out = flag(argv, '--out');
-    if (!tasksPath || (command === 'freeze' && !out) || (command === 'estimate' && (!flag(argv, '--freeze') || !flag(argv, '--smoke') || !flag(argv, '--smoke-check')))) {
-      console.error('usage: tasks.ts freeze (--fixture | --tasks <file> --gbrain <checkout>@<commit>) --out <freeze.json>\n       tasks.ts estimate --tasks <file> --freeze <freeze.json> --smoke <smoke run dir> --smoke-check <smoke judge-check dir> --gbrain <checkout>@<commit> [--out <estimate.json>]');
+    let estJudgeProfilePre: JudgeProfile = 'legacy';
+    if (command === 'estimate') {
+      try { estJudgeProfilePre = parseJudgeProfile(flag(argv, '--judge-profile')); } catch (err) {
+        console.error('live-recall: ' + (err as Error).message);
+        return 2;
+      }
+    }
+    const needsSmokeCheck = estJudgeProfilePre === 'legacy';
+    if (!tasksPath || (command === 'freeze' && !out) || (command === 'estimate' && (!flag(argv, '--freeze') || !flag(argv, '--smoke') || (needsSmokeCheck && !flag(argv, '--smoke-check'))))) {
+      console.error('usage: tasks.ts freeze (--fixture | --tasks <file> --gbrain <checkout>@<commit>) --out <freeze.json>\n       tasks.ts estimate --tasks <file> --freeze <freeze.json> --smoke <smoke run dir> [--smoke-check <smoke judge-check dir>] [--judge-profile legacy|r138] --gbrain <checkout>@<commit> [--out <estimate.json>]');
       return 2;
     }
     return withLog(join(dirname(resolve(out ?? flag(argv, '--freeze')!)), command + '-log'), async say => {
@@ -1152,9 +1563,20 @@ export async function main(argv: string[]): Promise<number> {
         if (frozen?.schema !== FREEZE_SCHEMA || frozen.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'task file hash differs from the freeze');
         const lines = new Set<number>(frozen.kept_lines);
         const kept = parsed.filter(t => lines.has(t.line)).map(t => t.task);
-        const smokeDir = flag(argv, '--smoke')!, checkDir = flag(argv, '--smoke-check')!;
+        let estModels: string[], estArms: TaskArm[], estForms: TaskForm[], estJudgeProfile: JudgeProfile;
+        try {
+          estJudgeProfile = estJudgeProfilePre;
+          estModels = list(flag(argv, '--models'), SUPPORTED_MODELS, '--models', defaultModelsFor(estJudgeProfile), normalizeModelId);
+          estArms = list(flag(argv, '--arms'), ALL_ARMS, '--arms', ARMS);
+          estForms = list(flag(argv, '--forms'), FORMS, '--forms');
+        } catch (err) {
+          console.error('live-recall: ' + (err as Error).message);
+          return 2;
+        }
+        const smokeDir = flag(argv, '--smoke')!, checkDir = flag(argv, '--smoke-check') ?? null;
         const smokeRun = readRun(smokeDir);
-        const e = estimateCost(loadRecords(paths(smokeDir).records).records, smokeRun.gold_page_chars_mean, await goldPageChars(brain.reader, kept), kept.length, FORMS.length, COUNTED_CAP_USD, MODELS, ARMS, loadRecords(paths(checkDir).records).records);
+        const checkRecords = checkDir ? loadRecords(paths(checkDir).records).records : null;
+        const e = estimateCost(loadRecords(paths(smokeDir).records).records, smokeRun.gold_page_chars_mean, await goldPageChars(brain.reader, kept), kept.length, estForms, COUNTED_CAP_USD, estModels, estArms, checkRecords, estJudgeProfile);
         if (out) writeJson(out, e);
         say('estimate: $' + e.per_task_form_usd.toFixed(2) + ' per task form, of which judges ' + Object.entries(e.judge_per_task_form_usd).map(([j, x]) => j + ' $' + x.toFixed(2)).join(', ') + ' (+$' + e.second_judge_per_task_usd.toFixed(2) + ' second judge per paraphrase task), page factors ' + JSON.stringify(e.page_factor) + '; projected paraphrase pass $' + e.paraphrase_usd.toFixed(2) + ', total $' + e.total_usd.toFixed(2) + ' against the $' + e.cap_usd + ' cap');
         say('judge check: ' + e.judge_check_tasks + ' tasks at $' + (e.judge_check_labels_per_task_usd ?? 0).toFixed(2) + ' of labels per task, projected $' + (e.judge_check_usd ?? 0).toFixed(2) + ' ($' + (e.judge_check_max_usd ?? 0).toFixed(2) + ' if the label floor adds tasks up to ' + JUDGE_CHECK_MAX_TASKS + ') against its $' + e.judge_check_cap_usd + ' cap');
@@ -1203,17 +1625,45 @@ export async function main(argv: string[]): Promise<number> {
       return command === 'judge' && existsSync(paths(dir).capStop) ? 6 : 0;
     });
   }
-  if (command !== 'run' && command !== 'judge-check') { console.error('usage: tasks.ts check|freeze|estimate|judge-check|run|judge|audit|score (see the header of this file)'); return 2; }
+  const exportRoot = flag(argv, '--export-root') ?? defaultExportRoot();
+  const maxExportBytes = flag(argv, '--max-export-bytes') !== undefined ? parseByteLimit(flag(argv, '--max-export-bytes')!) : DEFAULT_MAX_EXPORT_BYTES;
+  const maxDiskUsagePct = flag(argv, '--max-disk-usage-pct') !== undefined ? Number(flag(argv, '--max-disk-usage-pct')) : DEFAULT_MAX_DISK_USAGE_PCT;
+  if (!Number.isFinite(maxExportBytes) || maxExportBytes <= 0) { console.error('live-recall: --max-export-bytes must be a positive number of bytes'); return 2; }
+  if (!Number.isFinite(maxDiskUsagePct) || maxDiskUsagePct <= 0 || maxDiskUsagePct > 100) { console.error('live-recall: --max-disk-usage-pct must be between 1 and 100'); return 2; }
+  if (command === 'export-dry-run' || (command === 'run' && argv.includes('--dry-run-export'))) {
+    const out = flag(argv, '--out');
+    const logDir = out ? (out.endsWith('.json') ? dirname(resolve(out)) : resolve(out)) : join(REPO_ROOT, 'eval/reports/live-recall-tasks', new Date().toISOString().replace(/[:.]/g, '-') + '-export-dry-run');
+    return withLog(logDir, async say => {
+      const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
+      const brain = await openBrain({ fixture, gut, databaseUrlEnv }, () => false);
+      try {
+        if (brain.reader.sourceId !== 'default') {
+          throw new LiveRecallAbort('LR_NON_DEFAULT_SOURCE', 'grep export requires source default, got ' + brain.reader.sourceId);
+        }
+        const stats = await exportRemoteAccessiblePages({ gut, engine: brain.engine, sourceId: brain.reader.sourceId, exportRoot, dryRun: true, maxExportBytes, maxDiskUsagePct });
+        const summary = { ...stats, barrier: brain.barrier, connection: brain.connection, source_scope_default: brain.reader.sourceId === 'default', guard_refusals: brain.counters.refusals };
+        if (out) writeJson(out.endsWith('.json') ? resolve(out) : join(resolve(out), 'export-dry-run.json'), summary);
+        say('export dry-run: ' + stats.export_file_count + ' files, ' + stats.export_bytes + ' bytes (' + (stats.export_bytes / (1024 ** 3)).toFixed(3) + ' GiB), sha256 ' + stats.export_sha256 + ', redacted_urls ' + stats.redacted_url_count + ', disk ' + stats.disk_usage_pct.toFixed(1) + '% (projected ' + stats.projected_disk_usage_pct.toFixed(1) + '%), within_export_cap ' + stats.within_export_cap + ', within_disk_cap ' + stats.within_disk_cap);
+        return stats.within_export_cap && stats.within_disk_cap ? 0 : 3;
+      } finally {
+        await brain.close();
+      }
+    });
+  }
+  if (command !== 'run' && command !== 'judge-check') { console.error('usage: tasks.ts check|freeze|estimate|export-dry-run|judge-check|run|judge|audit|score (see the header of this file)'); return 2; }
   const checking = command === 'judge-check';
   if (!tasksPath) { console.error('usage: tasks.ts ' + command + ' (--fixture | --tasks <file> --freeze <freeze.json> --gbrain <checkout>@<commit>' + (checking ? '' : ' --judge-check <judge-check.json>') + ') --budget-usd <dollars> --budget-ledger <ledger>'); return 2; }
   const out = resolve(flag(argv, '--out') ?? join(REPO_ROOT, 'eval/reports/live-recall-tasks', new Date().toISOString().replace(/[:.]/g, '-') + (checking ? '-judge-check' : '') + (fixture ? '-fixture' : '')));
-  let models: string[], forms: TaskForm[], arms: TaskArm[];
+  let models: string[], forms: TaskForm[], arms: TaskArm[], judgeProfile: JudgeProfile;
   try {
-    models = list(flag(argv, '--models'), MODELS, '--models');
+    judgeProfile = parseJudgeProfile(flag(argv, '--judge-profile'));
+    models = list(flag(argv, '--models'), SUPPORTED_MODELS, '--models', defaultModelsFor(judgeProfile), normalizeModelId);
     forms = checking ? ['paraphrase'] : list(flag(argv, '--forms'), FORMS, '--forms');
-    arms = list(flag(argv, '--arms'), ARMS, '--arms');
+    arms = list(flag(argv, '--arms'), ALL_ARMS, '--arms', ARMS);
   } catch (e) { console.error('live-recall: ' + (e as Error).message); return 2; }
-  const missing = [...new Set([...models, ...models.map(judgeFor), ...(checking ? LABELLERS : [])].map(m => KEY_ENV[provider(m)]))].filter(k => !process.env[k]);
+  const concurrency = flag(argv, '--concurrency') !== undefined ? Number(flag(argv, '--concurrency')) : TASK_CONCURRENCY;
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) { console.error('live-recall: --concurrency must be an integer between 1 and ' + MAX_CONCURRENCY); return 2; }
+  const missing = [...new Set([...models, ...models.map(m => judgeFor(m, judgeProfile)), ...(checking ? LABELLERS : [])].map(m => KEY_ENV[provider(m)]))].filter(k => !process.env[k]);
   if (missing.length) { console.error('live-recall: set ' + missing.join(', ') + ' (test -n only; never print them)'); return 2; }
   const capUsd = fixture ? SMOKE_CAP_USD : checking ? JUDGE_CHECK_CAP_USD : COUNTED_CAP_USD;
   const budgetUsd = budgetOptionsFrom(argv).budgetUsd;
@@ -1228,9 +1678,13 @@ export async function main(argv: string[]): Promise<number> {
     try {
       const opts: RunOptions = {
         out, gut, fixture, tasksPath, freezePath: flag(argv, '--freeze') ?? null, databaseUrlEnv, forms, arms, models,
-        limit: flag(argv, '--limit') ? Number(flag(argv, '--limit')) : checking ? JUDGE_CHECK_TASKS : null, concurrency: Number(flag(argv, '--concurrency') ?? TASK_CONCURRENCY),
+        limit: flag(argv, '--limit') ? Number(flag(argv, '--limit')) : checking ? JUDGE_CHECK_TASKS : null, concurrency,
         resume: argv.includes('--resume'), windowNote: flag(argv, '--window-note') ?? null, paid,
-        judgeCheckPath: flag(argv, '--judge-check') ?? null, judgeCheckWaiver: flag(argv, '--judge-check-waiver') ?? null, truncationWaiver: flag(argv, '--truncation-waiver') ?? null,
+        judgeProfile,
+        judgeCheckPath: flag(argv, '--judge-check') ?? null, judgeCheckWaiver: flag(argv, '--judge-check-waiver') ?? null,
+        r138PanelCheck: flag(argv, '--r138-panel-check') ?? null, truncationWaiver: flag(argv, '--truncation-waiver') ?? null,
+        countKeywordTimeouts: argv.includes('--count-keyword-timeouts'),
+        exportRoot, maxExportBytes, maxDiskUsagePct,
       };
       if (checking) {
         const { result, check } = await runJudgeCheck(opts, say);

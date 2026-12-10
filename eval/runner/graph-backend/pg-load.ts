@@ -1,7 +1,7 @@
 /**
  * Loads one tier's fictional graph into a Postgres database with gbrain's own
  * schema (initSchema from the gbrain worktree in GB_ENGINE_DIR), then ANALYZE.
- * Pages get explicit ids 1..N so HydraDB vertex ids equal page ids.
+ * Pages get explicit ids 1..N so ext-graph-db vertex ids equal page ids.
  *
  * Usage: bun eval/runner/graph-backend/pg-load.ts <tier> <database_url | pglite:<dir>>
  * Prints one JSON line with load timings.

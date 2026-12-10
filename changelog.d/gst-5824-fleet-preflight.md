@@ -1,0 +1,1 @@
+- Add shared fail-closed fleet preflight (keyless planted-bug selftest and one-call provider key/quota check) before Ubicloud VM creation and paid wave launches (GST-5824).

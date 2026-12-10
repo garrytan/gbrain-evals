@@ -78,6 +78,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { canonicalLookup } from 'gbrain/core/model-pricing';
 import { lookupEmbeddingPrice } from '../../node_modules/gbrain/src/core/embedding-pricing.ts';
+import { suspendedCallProblem } from './suspended-models.ts';
 
 export const DEFAULT_PROGRAM_CAP_USD = 500;
 export const DEFAULT_LEDGER_PATH = resolve(import.meta.dir, '../../.budget/ledger.sqlite');
@@ -168,6 +169,7 @@ export const ledgerTestHooks: {
   beforeCommit?: () => void;
   afterCapCheck?: () => void;
   migrationStep?: (step: 'ledger-written' | 'ledger-renamed' | 'legacy-copied' | 'tombstoned') => void;
+  baseFetch?: typeof fetch;
 } = {};
 
 // ─── Paths, files and locks ─────────────────────────────────────────
@@ -289,7 +291,7 @@ const SCHEMA = `
 CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE caps (seq INTEGER PRIMARY KEY AUTOINCREMENT, program_cap_usd REAL NOT NULL, kind TEXT NOT NULL, reason TEXT, by TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, runner TEXT NOT NULL, budget_usd REAL NOT NULL, estimate_usd REAL, started_at TEXT NOT NULL, finished_at TEXT,
-  committed_usd REAL NOT NULL DEFAULT 0, overshoot_usd REAL NOT NULL DEFAULT 0);
+  committed_usd REAL NOT NULL DEFAULT 0, overshoot_usd REAL NOT NULL DEFAULT 0, program_cap_max_usd REAL);
 CREATE TABLE entries (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL, description TEXT NOT NULL,
   reserved_usd REAL NOT NULL, actual_usd REAL, status TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
   created_at TEXT NOT NULL, settled_at TEXT, participant TEXT, legacy INTEGER NOT NULL DEFAULT 0);
@@ -344,6 +346,26 @@ function connect(ledger: string): Conn {
   return conn;
 }
 
+const hasRunColumn = (db: Database, column: string): boolean =>
+  (db.query('PRAGMA table_info(runs)').all() as Array<{ name: string }>).some(c => c.name === column);
+
+function ensureProgramCapMaxColumn(db: Database): void {
+  if (hasRunColumn(db, 'program_cap_max_usd')) return;
+  try { db.exec('ALTER TABLE runs ADD COLUMN program_cap_max_usd REAL'); }
+  catch (error) { if (!/duplicate column name/i.test((error as Error).message)) throw error; }
+}
+
+/** Close one ledger connection without affecting other open ledgers in this process. */
+export function closeLedger(ledgerPath: string): void {
+  const key = ledgerPaths(ledgerPath).ledger;
+  const cached = conns.get(key);
+  if (cached) {
+    cached.db.close();
+    conns.delete(key);
+  }
+  failedWrites.delete(key);
+}
+
 /** Close this process's ledger connections (tests, and before a file is moved). */
 export function closeLedgers(): void {
   for (const c of conns.values()) c.db.close();
@@ -357,7 +379,7 @@ function write<T>(ledger: string, what: string, fn: (db: Database) => T): T {
   if (failed) throw new BudgetExceededError(`${what}: an earlier write to the budget ledger ${ledger} failed in this process (${failed}), so it refuses further spending. Restart the run after checking the ledger with: ${CLI} verify --budget-ledger ${ledger}`);
   const { db } = connect(ledger);
   try {
-    return db.transaction(() => { const result = fn(db); ledgerTestHooks.beforeCommit?.(); return result; }).immediate();
+    return db.transaction(() => { ensureProgramCapMaxColumn(db); const result = fn(db); ledgerTestHooks.beforeCommit?.(); return result; }).immediate();
   } catch (error) {
     if (error instanceof BudgetExceededError || error instanceof LedgerUsageError) throw error;
     const code = (error as { code?: string }).code;
@@ -562,7 +584,8 @@ export function setRunBudget(options: { ledgerPath: string; runId: string; budge
     if (!run) throw new BudgetExceededError(`no run ${options.runId} in ${paths.ledger}`);
     if (options.budgetUsd < run.budget_usd) throw new BudgetExceededError(`refusing to lower run ${options.runId} from $${run.budget_usd.toFixed(2)} to $${options.budgetUsd.toFixed(2)}`);
     if (options.budgetUsd > currentCap(db) + 1e-9) throw new BudgetExceededError(`run budget $${options.budgetUsd.toFixed(2)} is above the program cap $${currentCap(db).toFixed(2)}; raise the cap first`);
-    db.query('UPDATE runs SET budget_usd = ? WHERE run_id = ?').run(options.budgetUsd, options.runId);
+    db.query('UPDATE runs SET budget_usd = ?, program_cap_max_usd = CASE WHEN program_cap_max_usd IS NOT NULL AND program_cap_max_usd < ? THEN ? ELSE program_cap_max_usd END WHERE run_id = ?')
+      .run(options.budgetUsd, options.budgetUsd, options.budgetUsd, options.runId);
     return { run_id: options.runId, budget_usd: options.budgetUsd, previous_budget_usd: run.budget_usd };
   });
 }
@@ -834,6 +857,8 @@ export class BudgetRun {
     readonly ledgerPath: string,
     /** Set when this process joined a run another process opened. */
     readonly participant: string | null = null,
+    /** Optional ceiling on the ledger's program cap: refuses mid-run cap raises past it. */
+    private readonly programCapMaxUsd: number | null = null,
   ) {}
 
   /** The program cap recorded in the ledger now. */
@@ -844,11 +869,15 @@ export class BudgetRun {
     const paths = ledgerPaths(options.ledgerPath ?? DEFAULT_LEDGER_PATH);
     ensureLedger(paths, { migrateCapUsd: options.programCapUsd ?? options.programCapMaxUsd ?? DEFAULT_PROGRAM_CAP_USD, create: null, log: options.log });
     const { db } = connect(paths.ledger);
-    checkCap(db, paths.ledger, options);
-    const run = db.query(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`).get(options.runId) as LedgerRun | null;
+    const capCol = hasRunColumn(db, 'program_cap_max_usd') ? 'program_cap_max_usd' : 'NULL AS program_cap_max_usd';
+    const run = db.query(`SELECT ${RUN_COLUMNS}, ${capCol} FROM runs WHERE run_id = ?`).get(options.runId) as (LedgerRun & { program_cap_max_usd: number | null }) | null;
     if (!run) throw new BudgetExceededError(`no budget run ${options.runId} in ${paths.ledger}`);
     if (run.finished_at !== null) throw new BudgetExceededError(`budget run ${options.runId} already finished`);
-    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`);
+    const capMax = run.program_cap_max_usd !== null && options.programCapMaxUsd != null
+      ? Math.min(run.program_cap_max_usd, options.programCapMaxUsd)
+      : (run.program_cap_max_usd ?? options.programCapMaxUsd ?? null);
+    checkCap(db, paths.ledger, { ...options, programCapMaxUsd: capMax });
+    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, capMax);
   }
 
   /**
@@ -877,9 +906,9 @@ export class BudgetRun {
       if (options.budgetUsd > remaining + 1e-9) {
         throw new BudgetExceededError(`run budget $${options.budgetUsd.toFixed(2)} exceeds the $${remaining.toFixed(2)} left of the $${cap.toFixed(2)} program cap (${paths.ledger})`);
       }
-      db.query(`INSERT INTO runs (${RUN_COLUMNS}) VALUES (?, ?, ?, ?, ?, NULL)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now());
+      db.query(`INSERT INTO runs (${RUN_COLUMNS}, program_cap_max_usd) VALUES (?, ?, ?, ?, ?, NULL, ?)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now(), options.programCapMaxUsd ?? null);
     });
-    return new BudgetRun(runId, options.budgetUsd, paths.ledger);
+    return new BudgetRun(runId, options.budgetUsd, paths.ledger, null, options.programCapMaxUsd ?? null);
   }
 
   /**
@@ -952,10 +981,16 @@ export class BudgetRun {
     if (!Number.isFinite(usd) || usd < 0) throw new BudgetExceededError(`cannot reserve a non-finite or negative cost for ${description}`);
     const id = randomUUID();
     write(this.ledgerPath, description, db => {
-      const run = db.query('SELECT budget_usd, committed_usd, finished_at FROM runs WHERE run_id = ?').get(this.runId) as { budget_usd: number; committed_usd: number; finished_at: string | null } | null;
+      const run = db.query('SELECT budget_usd, committed_usd, finished_at, program_cap_max_usd FROM runs WHERE run_id = ?').get(this.runId) as { budget_usd: number; committed_usd: number; finished_at: string | null; program_cap_max_usd: number | null } | null;
       if (!run) throw new BudgetExceededError(`${description}: budget run ${this.runId} is not in ${this.ledgerPath}`);
       if (run.finished_at !== null) throw new BudgetExceededError(`${description}: budget run ${this.runId} already finished`);
       const cap = currentCap(db);
+      const capLimit = this.programCapMaxUsd !== null && run.program_cap_max_usd !== null
+        ? Math.min(this.programCapMaxUsd, run.program_cap_max_usd)
+        : (this.programCapMaxUsd ?? run.program_cap_max_usd);
+      if (capLimit !== null && cap > capLimit + 1e-9) {
+        throw new BudgetExceededError(`${description}: the ledger ${this.ledgerPath} program cap rose to $${cap.toFixed(2)}, above this run's limit of $${capLimit.toFixed(2)}`);
+      }
       const programCommitted = programRow(db).committed_usd;
       ledgerTestHooks.afterCapCheck?.();
       if (run.committed_usd + usd > run.budget_usd + 1e-9) {
@@ -1091,7 +1126,7 @@ const PAID_HOSTS: Record<string, 'openai' | 'anthropic' | 'voyage' | 'openrouter
 };
 
 /** A request host's provider; a host named like an Object.prototype member is not one. */
-const paidProvider = (hostname: string) => Object.hasOwn(PAID_HOSTS, hostname) ? PAID_HOSTS[hostname] : undefined;
+export const paidProvider = (hostname: string) => Object.hasOwn(PAID_HOSTS, hostname) ? PAID_HOSTS[hostname] : undefined;
 
 /** The metering proxies, local fakes and shims listen here; they bill nothing themselves. IPv4-mapped 127/8 reaches URL as [::ffff:7fXX:XXXX]. */
 const isLoopback = (hostname: string) => hostname === 'localhost' || hostname === '[::1]' || hostname === '0.0.0.0'
@@ -1146,6 +1181,7 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'anthropic:claude-opus-5': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5-5': { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
   'anthropic:claude-fable-5-1': { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 },
+  'anthropic:claude-fable-5-2': { input: 8, output: 40, cache_read: 0.2, cache_write: 10 },
   // OpenAI standard rates from developers.openai.com/api/docs/pricing.md ("Standard pricing data"), checked 2026-11-09
   // (gpt-4.1-nano and o4-mini from their developers.openai.com/api/docs/models/<model> pages). Cache writes: models before
   // GPT-5.6 bill them as ordinary input ("No additional cache-write charge"), so cache_write equals input; GPT-5.6 and later
@@ -1170,6 +1206,8 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   // gpt-6.2-sol: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-11-17.
   'openai:gpt-6.2-sol': { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5, long: { above_input_tokens: 272_000, input: 4, output: 15, cache_read: 0.2, cache_write: 5, cache_write_12h: 10 } },
   'openai:gpt-6-luna': { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, cache_write_12h: 0.25, long: { above_input_tokens: 272_000, input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, cache_write_12h: 0.5 } },
+  // gpt-6.1-terra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-12-02.
+  'openai:gpt-6.1-terra': { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25, cache_write_12h: 2.5, long: { above_input_tokens: 272_000, input: 2, output: 7.5, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5 } },
   // gpt-6.2-astra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-11-19.
   'openai:gpt-6.2-astra': { input: 8, output: 40, cache_read: 0.4, cache_write: 10, cache_write_12h: 20, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20, cache_write_12h: 40 } },
   'openai:gpt-6-astra': { input: 10, output: 50, cache_read: 1, cache_write: 12.5, cache_write_12h: 25, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25, cache_write_12h: 50 } },
@@ -1181,6 +1219,12 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   // 2026-12-01, thinking billed as output. GST-1365 registers the 2026-12-01 rate so a reservation is never short; until
   // then the ledger books twice the list spend, and the run reports list spend from usage beside it.
   'gemini:gemini-4-argon': { input: 4, output: 20, cache_read: 0.2, max_output: 65_536 },
+  // Gemini 4 Carbon lists the same two rates as Argon on the same page (read 2026-11-30), registered at the 2026-12-01 rate
+  // for the same reason. Gemini 4 Neon lists one rate, $3/$15 with $0.15 cached input, thinking billed as output. Both default
+  // to 64K output (ai.google.dev/gemini-api/docs/models, read 2026-11-30); long-decode up to 1M is opt-in and not reserved here.
+  'gemini:gemini-4-carbon': { input: 4, output: 20, cache_read: 0.2, max_output: 65_536 },
+  'gemini:gemini-4-neon': { input: 3, output: 15, cache_read: 0.15, max_output: 65_536 },
+  'gemini:gemini-4-hydrogen': { input: 1.5, output: 7.5, cache_read: 0.075, max_output: 65_536 },
 };
 
 /**
@@ -1422,7 +1466,10 @@ export function usageCost(price: RequestPrice, responseBody: unknown): { usd: nu
     + (usage.input_tokens === undefined && usage.prompt_tokens === undefined ? n('total_tokens') : 0);
   // Gemini's OpenAI-compatible usage may leave thinking out of completion_tokens while total_tokens counts it, so its
   // output is whichever of the two accounts is larger.
-  const outputTokens = price.provider === 'gemini' ? Math.max(n('completion_tokens'), n('total_tokens') - n('prompt_tokens'))
+  const outputTokens = price.provider === 'gemini'
+    ? (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens) && typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)
+      ? Math.max(n('completion_tokens'), n('total_tokens') - n('prompt_tokens'))
+      : n('completion_tokens'))
     : n('output_tokens') + n('completion_tokens');
   if (inputTokens === 0 && outputTokens === 0) return null;
   const reported = price.provider === 'openrouter' && typeof usage.cost === 'number' ? usage.cost as number : null;
@@ -1466,8 +1513,10 @@ const reportsTokens = (value: unknown): boolean => typeof value === 'number' ? v
 export function responseUsd(provider: string, model: string, response: unknown): number | null {
   const price = chatPrice(`${provider}:${model}`);
   if (!price) throw new BudgetExceededError(`no chat price for ${provider}:${model}; register it in CHAT_PRICE_OVERRIDES in eval/runner/budget-ledger.ts`);
+  const openaiGemini = provider === 'gemini' && !!response && typeof response === 'object' && !Array.isArray(response)
+    && !('usageMetadata' in response) && typeof (response as { usage?: unknown }).usage === 'object' && (response as { usage?: unknown }).usage !== null;
   return usageCost({ provider, model, kind: 'chat', input: price.input, output: price.output, cache_read: price.cache_read, cache_write: price.cache_write, cache_write_12h: price.cache_write_12h,
-    inputTokens: 0, maxOutputTokens: 0, ...(price.long ? { long: price.long } : {}) }, response)?.usd ?? null;
+    inputTokens: 0, maxOutputTokens: 0, ...(openaiGemini ? { usage: 'openai' as const } : {}), ...(price.long ? { long: price.long } : {}) }, response)?.usd ?? null;
 }
 
 /**
@@ -1509,14 +1558,14 @@ export function streamUsageCost(price: RequestPrice, sse: string): { usd: number
     let event: Record<string, any>;
     try { event = JSON.parse(data); } catch { continue; }
     if (!event || typeof event !== 'object') continue;
-    if (price.provider === 'gemini') { if (event.usageMetadata) gemini = event; continue; }
+    if (price.provider === 'gemini' && price.usage !== 'openai') { if (event.usageMetadata) gemini = event; continue; }
     if (event.type === 'message_start' && event.message?.usage) usage = { ...event.message.usage };
     else if (event.type === 'message_delta' && event.usage) usage = { ...(usage ?? {}), ...event.usage };
     else if (typeof event.type === 'string' && event.type.startsWith('response.') && event.response?.usage) usage = event.response.usage;
     else if (event.x_groq?.usage) usage = event.x_groq.usage;
     else if (event.usage && typeof event.usage === 'object') usage = event.usage;
   }
-  if (price.provider === 'gemini') return gemini ? usageCost(price, gemini) : null;
+  if (price.provider === 'gemini' && price.usage !== 'openai') return gemini ? usageCost(price, gemini) : null;
   return usage ? usageCost(price, { usage }) : null;
 }
 
@@ -1579,9 +1628,47 @@ export interface PaidRequestGuard {
  * gbrain or SDK module so every captured reference is the delegate.
  */
 const baseFetch = globalThis.fetch;
-let active: { handle: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } | null = null;
+const rawFetch = (input: RequestInfo | URL, init?: RequestInit) => (ledgerTestHooks.baseFetch ?? baseFetch)(input, init);
+let active: { handle: (input: RequestInfo | URL, init?: RequestInit, nested?: boolean) => Promise<Response> } | null = null;
+interface ForwardContext {
+  init: RequestInit;
+  url: string;
+  method: string;
+  body: string | undefined;
+  sent: boolean;
+  firstResponse: Response | null;
+  nestedPaid: boolean;
+  preSendRefusal: boolean;
+}
+const settledByGuard = new WeakSet<Response>();
+/**
+ * The request a guard is sending right now. A fetch wrapper installed after this module (a timing clock, say) wraps
+ * the delegate, so a guard installed later sends through that wrapper and the wrapper calls the delegate again; the
+ * request the guard priced goes straight out once (even when the wrapper copies RequestInit with the same URL, method
+ * and string body) instead of looping back into the guard, and any second send of it (a wrapper's retry) goes through
+ * the guard directly onto baseFetch (never re-entering the wrapper, and marking its response settled so the outer
+ * reservation settles Attempt 1 rather than booking the retry's answer a second time).
+ * Such a wrapper sits inside the guard: it sees a request only after the guard priced and reserved it, and never sees
+ * a refusal, so refusal watchers and host filters are installed after the guard.
+ */
+const forwarding = new AsyncLocalStorage<ForwardContext>();
 const delegatingFetch = Object.assign(
-  (input: RequestInfo | URL, init?: RequestInit) => (active ? active.handle(input, init) : baseFetch(input, init)),
+  (input: RequestInfo | URL, init?: RequestInit) => {
+    const sending = forwarding.getStore();
+    const url = input instanceof Request ? input.url : String(input);
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const sameFirstSend = sending !== undefined && !sending.sent && !sending.nestedPaid && (
+      (init !== undefined && sending.init === init)
+      || (sending.url === url && sending.method === method && sending.body !== undefined && init?.body === sending.body)
+    );
+    if (active && !sameFirstSend) return active.handle(input, init, sending !== undefined);
+    if (sending) {
+      sending.sent = true;
+      const forwarded = init === sending.init ? init : { ...init, redirect: 'error' as const };
+      return rawFetch(input, forwarded).then(res => { sending.firstResponse = res; return res; });
+    }
+    return rawFetch(input, init);
+  },
   { preconnect: baseFetch.preconnect?.bind(baseFetch) },
 ) as typeof fetch;
 globalThis.fetch = delegatingFetch;
@@ -1621,7 +1708,26 @@ export function sseUsage(text: string): Record<string, unknown> | null {
 export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: typeof fetch } = {}): PaidRequestGuard {
   if (active) throw new Error('a paid-request guard is already installed in this process');
   const previous = globalThis.fetch;
-  const send = options.fetchImpl ?? (previous === delegatingFetch ? baseFetch : previous);
+  const send = options.fetchImpl ?? (previous === delegatingFetch ? rawFetch : previous);
+  const nestedSend = options.fetchImpl ?? rawFetch;
+  const makeCtx = (input: RequestInfo | URL, init: RequestInit): ForwardContext => ({
+    init,
+    url: input instanceof Request ? input.url : String(input),
+    method: (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase(),
+    body: typeof init.body === 'string' ? init.body : undefined,
+    sent: false,
+    firstResponse: null,
+    nestedPaid: false,
+    preSendRefusal: false,
+  });
+  const runDispatch = (input: RequestInfo | URL, init: RequestInit, ctx: ForwardContext | null): Promise<Response> =>
+    (ctx === null ? nestedSend(input, init) : forwarding.run(ctx, () => send(input, init)));
+  const alreadySettled = (ctx: ForwardContext | null, res: Response) => settledByGuard.has(res) || (ctx !== null && ctx.nestedPaid && res !== ctx.firstResponse);
+  const markNestedSettled = (res: Response) => {
+    settledByGuard.add(res);
+    const outer = forwarding.getStore();
+    if (outer) outer.nestedPaid = true;
+  };
   const state: { exhausted: boolean; unpriced: string | null } = { exhausted: false, unpriced: null };
   const refuseAfterUnpriced = () => { if (state.unpriced) throw new BudgetExceededError(`refused before sending: an earlier response in this run reported usage the ledger cannot price (${state.unpriced})`); };
   /** Usage the ledger cannot price: every later paid request here is refused, and the run is closed so no process reserves against it again. */
@@ -1649,20 +1755,50 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
     }
     return cost;
   };
-  const handle = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const handle = async (input: RequestInfo | URL, init?: RequestInit, nested = false): Promise<Response> => {
+    const markOuter = (kind: 'paid' | 'preSendRefusal') => {
+      if (!nested) return;
+      const outer = forwarding.getStore();
+      if (!outer) return;
+      if (kind === 'paid') outer.nestedPaid = true;
+      else outer.preSendRefusal = true;
+    };
+    const settleOuterCatch = (ctx: ForwardContext | null, settle: (cost: { usd: number; input_tokens: number; output_tokens: number } | null) => void) => {
+      if (nested) {
+        settle(null);
+        markOuter('paid');
+        return;
+      }
+      if (ctx && !ctx.sent && (ctx.preSendRefusal || ctx.nestedPaid)) {
+        settle({ usd: 0, input_tokens: 0, output_tokens: 0 });
+        return;
+      }
+      settle(null);
+    };
     const url = input instanceof Request ? input.url : String(input);
     const batchKind = batchRequestKind(url, init?.method ?? (input instanceof Request ? input.method : 'GET'));
-    if (batchKind === 'free') return send(input, init);
+    if (batchKind === 'free') {
+      const freeInit = { ...init };
+      return runDispatch(input, freeInit, nested ? null : makeCtx(input, freeInit));
+    }
     const direct: RequestInit = { ...init, redirect: 'error' };
     if (batchKind === 'submission') {
-      refuseAfterUnpriced();
-      if (batchLaneScope.getStore()) return send(input, direct);
+      try { refuseAfterUnpriced(); } catch (error) { markOuter('preSendRefusal'); throw error; }
+      if (batchLaneScope.getStore()) return runDispatch(input, direct, nested ? null : makeCtx(input, direct));
+      markOuter('preSendRefusal');
       state.exhausted = true;
       throw new BudgetExceededError(`batch submission to ${url} did not come through the batch lane; submit batches with eval/runner/batch/ so the ledger reserves their worst case first`);
     }
     const body = await requestBody(input, init);
     let price: RequestPrice | null;
     let id: string;
+    const priced = (() => { try { return priceRequest(url, body, pricing); } catch { return null; } })();
+    const suspended = priced?.kind === 'chat' ? suspendedCallProblem(priced.model) : null;
+    if (suspended) {
+      markOuter('preSendRefusal');
+      throw new BudgetExceededError(`paid request to ${url} refused: ${suspended}`);
+    }
+    let transportStarted = false;
     try {
       price = priceRequest(url, body, pricing);
       if (!price) {
@@ -1672,7 +1808,7 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
           throw new BudgetExceededError(`${protocol}//${hostname} is not a host the ledger can price, so a request to it during a paid run could spend outside the cap and leave no record; `
             + 'register its provider in PAID_HOSTS and its list prices in CHAT_PRICE_OVERRIDES in eval/runner/budget-ledger.ts, or reach it through loopback: a metering proxy for a provider, a port forward for a memory-system shim');
         }
-        return send(input, direct);
+        return runDispatch(input, direct, nested ? null : makeCtx(input, direct));
       }
       refuseAfterUnpriced();
       const allowance = allowanceScope.getStore();
@@ -1680,27 +1816,55 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
         if (allowance.budget !== run) throw new BudgetExceededError(`allowance ${allowance.description} belongs to another budget run`);
         const held = reservationUsd(price);
         allowance.hold(held, `${price.provider}:${price.model} ${price.kind}`);
+        transportStarted = true;
+        const ctx = nested ? null : makeCtx(input, direct);
         let res: Response;
-        try { res = await send(input, direct); }
-        catch (error) { allowance.charge(held, null); throw error; }
+        try {
+          res = await runDispatch(input, direct, ctx);
+        } catch (error) { settleOuterCatch(ctx, cost => allowance.charge(held, cost)); throw error; }
+        if (alreadySettled(ctx, res)) {
+          if (!ctx?.sent && (settledByGuard.has(res) || ctx?.nestedPaid)) { allowance.charge(held, { usd: 0, input_tokens: 0, output_tokens: 0 }); return res; }
+          let firstCost: Awaited<ReturnType<typeof measure>> = null;
+          if (ctx?.firstResponse) {
+            try { firstCost = await measure(price, ctx.firstResponse); }
+            catch (error) { allowance.charge(held, null); stopUnpriced(error); throw error; }
+          }
+          allowance.charge(held, firstCost);
+          return res;
+        }
         let cost: Awaited<ReturnType<typeof measure>>;
         try { cost = await measure(price, res); }
         catch (error) { allowance.charge(held, null); stopUnpriced(error); throw error; }
         allowance.charge(held, cost);
+        if (nested) markNestedSettled(res);
         return res;
       }
       id = run.reserve(reservationUsd(price), `${price.provider}:${price.model} ${price.kind}`);
     } catch (error) {
+      if (!transportStarted) markOuter('preSendRefusal');
       if (error instanceof BudgetExceededError) state.exhausted = true;
       throw error;
     }
+    const ctx = nested ? null : makeCtx(input, direct);
     let response: Response;
-    try { response = await send(input, direct); }
-    catch (error) { run.settle(id, null); throw error; }
+    try {
+      response = await runDispatch(input, direct, ctx);
+    } catch (error) { settleOuterCatch(ctx, cost => run.settle(id, cost)); throw error; }
+    if (alreadySettled(ctx, response)) {
+      if (!ctx?.sent && (settledByGuard.has(response) || ctx?.nestedPaid)) { run.settle(id, { usd: 0, input_tokens: 0, output_tokens: 0 }); return response; }
+      let firstCost: Awaited<ReturnType<typeof measure>> = null;
+      if (ctx?.firstResponse) {
+        try { firstCost = await measure(price, ctx.firstResponse); }
+        catch (error) { run.settle(id, null); stopUnpriced(error); throw error; }
+      }
+      run.settle(id, firstCost);
+      return response;
+    }
     let cost: Awaited<ReturnType<typeof measure>>;
     try { cost = await measure(price, response); }
     catch (error) { run.settle(id, null); stopUnpriced(error); throw error; }
     run.settle(id, cost);
+    if (nested) markNestedSettled(response);
     return response;
   };
   const guard = { handle };

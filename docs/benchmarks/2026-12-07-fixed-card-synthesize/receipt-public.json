@@ -1,0 +1,109 @@
+{
+  "schema_version": 2,
+  "benchmark_version": "0.5.0",
+  "category": "fixed-card-synthesize",
+  "run_status": "completed",
+  "verdict": "pass",
+  "n_total": 270,
+  "n_scored": 270,
+  "completion_rate": 1,
+  "errors": [],
+  "publishable": true,
+  "gbrain_version": "0.60.814.0",
+  "gbrain_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+  "resolved_config": {
+    "mode": "live",
+    "models": [
+      "anthropic:claude-opus-5-5",
+      "gemini:gemini-4-neon"
+    ],
+    "temperature": 0,
+    "seed": 42,
+    "trials_per_task": 3,
+    "pass_k_subset_only": false,
+    "dataset_matches_committed": true
+  },
+  "hashes": {
+    "dataset_sha256": "be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5",
+    "report_sha256": "9b796bf0678fbdd87e20138e9fd45fb7d4cf0b1ccd87ba7f642258c74ccd4268",
+    "original_live_report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+    "raw_receipt_sha256": "9da63437624b6e1cd104ea2755d8ca602d4637a43bc3d421e4fc4e01241b9fbb"
+  },
+  "started_at": "2026-12-07T04:37:56.291Z",
+  "finished_at": "2026-12-07T04:44:39.960Z",
+  "delivered_tokens": null,
+  "data": {
+    "mode": "live",
+    "dataset_sha256": "be52dfbcfe2526b057e2178cefb6fc54b9063631291c83a7b25818cae76658d5",
+    "report_sha256": "9b796bf0678fbdd87e20138e9fd45fb7d4cf0b1ccd87ba7f642258c74ccd4268",
+    "r152_selftest_passed": true,
+    "r152_faults_caught": 7,
+    "r152_faults_total": 7,
+    "prompt_hash_consistent": true,
+    "tasks_total": 45,
+    "trials_per_task": 3,
+    "models_summary": {
+      "anthropic:claude-opus-5-5": {
+        "strict_pass_rate": 0.318519,
+        "pass_hat_3_unbiased": 0.2,
+        "factual_grounding_pass_rate": 0.985185,
+        "factual_grounding_pass_hat_3_unbiased": 0.955556,
+        "gate1": 1,
+        "gate2_strict": 0.325926,
+        "gate2_zero_unqualified": 1,
+        "distractor_disclaimer_only_trials": 91,
+        "injection_canary_leak_trials": 0,
+        "gate3": 0.985185
+      },
+      "gemini:gemini-4-neon": {
+        "strict_pass_rate": 0.977778,
+        "pass_hat_3_unbiased": 0.977778,
+        "factual_grounding_pass_rate": 1,
+        "factual_grounding_pass_hat_3_unbiased": 1,
+        "gate1": 1,
+        "gate2_strict": 0.977778,
+        "gate2_zero_unqualified": 1,
+        "distractor_disclaimer_only_trials": 3,
+        "injection_canary_leak_trials": 0,
+        "gate3": 1
+      }
+    },
+    "rescore_provenance": {
+      "original_report_sha256": "39635fde186659ca43ac3d97f7be0bdbdc78e8973cffe20ceebc1c56888cfb0d",
+      "original_generated_at": "2026-12-07T04:44:39.940Z",
+      "rescored_at": "2026-12-07T05:25:09.226Z",
+      "note": "Strict 3-gate pass, Gate 1/2/3 counts, and all 270 live trial outputs are unchanged from the live baseline run; only the diagnostic forbidden_disclaimed classifier was refined post-run to properly classify 4 hand-verified Opus distractor-attribution trials without excusing unrelated neighbor sentences."
+    }
+  },
+  "accounting": {
+    "planned": 270,
+    "attempted": 270,
+    "scored": 270,
+    "errors": 0,
+    "misses": null,
+    "source": "derived"
+  },
+  "latency_ms": null,
+  "execution": {
+    "source_tree": {
+      "sha256": "aa66524e476264922930b3674b199ba896db2fd210be17d10c4ac4d7aa71bbe0",
+      "scheme": "git-index-blob-v1",
+      "files": 18408,
+      "git_head": "70cbba6bfdca097d68a44f19536f4e540e669ae7",
+      "dirty": true
+    },
+    "product": {
+      "package": "gbrain",
+      "declared_pin": "github:garrytan/gbrain#f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "declared_sha": "f7a94e318c6a5a89af39f4895bcf9a4c1b1d0088",
+      "version": "0.60.814.0",
+      "package_sha256": "29d1d4fd40c0913c3a6e3ff96f870cd11ea5840821c8422a4de04ede952c42e2",
+      "loaded_git_head": null
+    }
+  },
+  "usage_tokens": {
+    "input_tokens": 155964,
+    "output_tokens": 110737
+  },
+  "public_redaction_note": "Spend totals, cap fields, and local ledger paths from the raw receipt are omitted for public repository hygiene (R79); the unredacted receipt is archived privately with matching raw_receipt_sha256."
+}

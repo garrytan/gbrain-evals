@@ -99,25 +99,30 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DecideError } from '../decisions/errors.ts';
-import { BG1C_SET, bg1Source, loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
+import { BG1C_SET, BG1C2_SET, bg1Source, loadCorpus, type MemoryQuestion } from '../memory-qa/corpus.ts';
 import { instrumentFor } from '../memory-qa/instruments.ts';
 import { HARNESS_FAILURES, PRODUCT_FAILURES, type Outcome } from '../memory-qa/outcomes.ts';
 import { readRecords, type AnswerRecord, type JudgmentRecord } from '../memory-qa/records.ts';
 import { frontierInstrumentId, runConfigIdentity, runConfigText } from '../q1/cell.ts';
 import { loadBG1Manifest, OPUS, PARTICLE, SOL } from '../q1/cells/bg1.ts';
 import { bg1cRereadPlans } from '../q1/cells/bg1c.ts';
-import { bg1JudgeOf, PER_READER_JUDGE_SETTINGS, type CellDefinition } from '../q1/cells/definitions.ts';
+import { BG1C2_ALL_READERS, BG1C2_PREREGISTRATION, bg1c2RereadPlans, buildBG1C2Manifest } from '../q1/cells/bg1c2.ts';
+import { bg1JudgeOf, bg1c2JudgeOf, PER_READER_JUDGE_SETTINGS, type CellDefinition } from '../q1/cells/definitions.ts';
 import { rereadCellId } from '../q1/reread-cell.ts';
+import { cohenKappa } from '../stats/agreement.ts';
 import { holmAdjusted, seededRandom } from '../stats/paired.ts';
+import { PANEL_KAPPA_MIN, PANEL_MAX_DROP_SHARE, PANEL_MAX_FAILED_SHARE, PANEL_MIN_LABELS, panelFor } from '../stats/panel.ts';
 import { wildTest } from '../stats/wild-cluster.ts';
 import {
   CONFIRM_BG1_VERDICT_PATH, CONFIRM_BG1_VERDICT_SHA256, CONFIRM_BOUND_ALPHA, CONFIRM_CELLS_PATH, CONFIRM_CLASSES, CONFIRM_COMPARISONS, CONFIRM_CONVERSATIONS, CONFIRM_DEV_MINT_REQUESTS, CONFIRM_JUDGE_CHECKS, CONFIRM_LIVE_READERS, CONFIRM_LOOK_N, CONFIRM_MANIFEST_PATH,
   CONFIRM_MANIFEST_REL, CONFIRM_MINT_FACTOR, CONFIRM_MINT_LINE, CONFIRM_MINT_SLOTS, CONFIRM_N, CONFIRM_PILOT_QUESTIONS, CONFIRM_PILOT_WORLD, CONFIRM_READERS, CONFIRM_ROWS, CONFIRM_TABLE_READERS,
-  confirmFinal, confirmKeptProblems, confirmLook, confirmOutcome, confirmPilotSpendLine, confirmRow, holmAlphas, leftOutProblems, obfBounds,
+  CONFIRM2_CONVERSATIONS, CONFIRM2_GATING_JUDGES, CONFIRM2_LIVE_READERS, CONFIRM2_MANIFEST_PATH, CONFIRM2_MANIFEST_REL, CONFIRM2_PANEL_EXCLUDE_FAMILIES, CONFIRM2_PANEL_MIN_DRAWN, CONFIRM2_PANEL_SCHEMA, CONFIRM2_PLANNED_EFFECTS, CONFIRM2_READERS, CONFIRM2_REREAD_READERS, CONFIRM2_SYSTEM_ARMS, CONFIRM2_TABLE_READERS,
+  confirm2PilotSpendLine, confirmFinal, confirmKeptProblems, confirmLook, confirmOutcome, confirmPilotSpendLine, confirmRow, holmAlphas, leftOutProblems, obfBounds,
   type ConfirmClass, type ConfirmComparison, type ConfirmReading, type ConfirmWord, type LookStatus,
 } from './confirm.ts';
 import { evidenceOf, exposure, isRawTextRow, summarizeExposure, type Exposure, type ExposureSummary } from './exposure.ts';
 import { matchAnswer, MATCH_CLASSES, type MatchClass } from './match.ts';
+import { fingerprintReceiptDirs } from './panel-check.ts';
 import { sizeFromPilot, type Bg1Pilot } from './power.ts';
 import { BG1_ALPHA, decideFamily, pairedT, type ComparisonVerdict, type VerdictWord } from './rule.ts';
 import { scopedExposure, slotEntity } from './scoped-exposure.ts';
@@ -141,7 +146,7 @@ export const SYSTEM_ROWS: readonly Bg1Row[] = ['gbrain', ...COMPARATOR_ROWS, 'hy
 export type View = 'gating' | 'canonical';
 
 export class VerdictError extends Error {}
-const refuse = (m: string): never => { throw new VerdictError(m); };
+const refuse: (m: string) => never = (m) => { throw new VerdictError(m); };
 const sha256 = (b: string | Uint8Array) => createHash('sha256').update(b).digest('hex');
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 const meanOf = (xs: readonly number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
@@ -159,7 +164,7 @@ export interface QuestionInput {
 /** One row's spend for one reader on one world, null when a meter is missing. */
 export interface CostCell { row: Bg1Row; reader: string; conversation: string; usd: number | null }
 export interface Bg1Input {
-  set: 'BG1' | 'BG1-dev3' | 'BG1-C';
+  set: 'BG1' | 'BG1-dev3' | 'BG1-C' | 'BG1-C2';
   questions: QuestionInput[];
   fill: Partial<Record<Bg1Row, number | null>>;
   costs: CostCell[];
@@ -167,6 +172,10 @@ export interface Bg1Input {
   /** The readers and system rows the analysis reads, BG1's (READERS, SYSTEM_ROWS) when absent. */
   readers?: readonly string[];
   systemRows?: readonly Bg1Row[];
+  /** SHA-256 of the filled manifest loaded for this input, when a manifest was checked. */
+  manifest_sha256?: string | null;
+  /** SHA-256 fingerprint of the receipt directories loaded for this input (panel-check.ts fingerprintReceiptDirs). */
+  source_fingerprint?: string | null;
 }
 
 const isDrop = (v: ReaderValue | undefined): v is { drop: string } | undefined => !v || 'drop' in v;
@@ -264,16 +273,6 @@ function subgroup(ds: readonly WorldDifference[]) {
   return { worlds: ds.length, mean: r4(t.mean), ci95: [r4(t.ci95[0]), r4(t.ci95[1])] as [number, number], note: 'unadjusted' };
 }
 
-/** Cohen's kappa of two binary raters; null when either rater is constant and they disagree on nothing to compare. */
-export function cohenKappa(pairs: ReadonlyArray<readonly [boolean, boolean]>): number | null {
-  const n = pairs.length;
-  if (!n) return null;
-  const po = pairs.filter(([a, b]) => a === b).length / n;
-  const pa = pairs.filter(([a]) => a).length / n, pb = pairs.filter(([, b]) => b).length / n;
-  const pe = pa * pb + (1 - pa) * (1 - pb);
-  return pe === 1 ? null : (po - pe) / (1 - pe);
-}
-
 /** The deterministic matcher against one judge view: every answer both scored, by matcher class, and agreement and kappa where the matcher is decisive (not unclear). */
 export function matcherAgreement(input: Pick<Bg1Input, 'questions'>, view: View) {
   const table = Object.fromEntries(MATCH_CLASSES.map(c => [c, { judged_correct: 0, judged_wrong: 0 }])) as Record<MatchClass, { judged_correct: number; judged_wrong: number }>;
@@ -285,7 +284,7 @@ export function matcherAgreement(input: Pick<Bg1Input, 'questions'>, view: View)
     if (v.match !== 'unclear') pairs.push([v.match === 'correct', judged]);
   }
   const answers = Object.values(table).reduce((s, x) => s + x.judged_correct + x.judged_wrong, 0);
-  const k = cohenKappa(pairs);
+  const k = cohenKappa(pairs.map(([a]) => a), pairs.map(([, b]) => b)).kappa;
   return { view, answers, decisive: pairs.length, agreement: pairs.length ? r4(pairs.filter(([a, b]) => a === b).length / pairs.length) : null, kappa: k === null ? null : r4(k), table };
 }
 
@@ -395,18 +394,20 @@ export function confirmBrainCounts(x: unknown): BrainCounts {
   return Object.fromEntries(BRAIN_COUNTS.map(k => [k, c![k] as number])) as BrainCounts;
 }
 
-/** What confirm reads beside the receipts: the gbrain release under test, the server rows left out after a failed pilot with each one's reason (R111), the judge check's summary, and the counts from gbrain's kept brains. */
-export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; brainCounts?: BrainCounts }
+/** What confirm reads beside the receipts: the gbrain release under test, the server rows left out after a failed pilot with each one's reason (R111), the judge check's summary (or BG1-C2's R138 panel checks), and the counts from gbrain's kept brains. */
+export interface ConfirmOptions { release: string; leftOut?: Readonly<Record<string, string>>; judgeCheck?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; brainCounts?: BrainCounts; sourceFingerprint?: string }
 
 const leftOutList = (leftOut: Readonly<Record<string, string>>) => CONFIRM_ROWS.filter(r => r in leftOut).map(row => ({ row, reason: leftOut[row] }));
 
-/** The comparisons that run on a BG1-C input that must hold the given number of worlds: their world differences, paired t's and why each is descriptive (the drop cap and fill gate per comparison, a class's drops counting against both of its comparisons). */
+/** The comparisons that run on a BG1-C or BG1-C2 input that must hold the given number of worlds: their world differences, paired t's and why each is descriptive (the drop cap and fill gate per comparison, plus R138 judge panel checks on BG1-C2). */
 function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
-  if (raw.set !== 'BG1-C') refuse(`the confirm mode reads set BG1-C only, not ${raw.set}`);
+  if (raw.set !== 'BG1-C' && raw.set !== 'BG1-C2') refuse(`the confirm mode reads set BG1-C only, not ${raw.set}`);
+  const isBg1c2 = raw.set === 'BG1-C2';
   const leftOut = o.leftOut ?? {};
   const bad = leftOutProblems(leftOut);
   if (bad.length) refuse(bad.join('; '));
-  const input: Bg1Input = { ...raw, readers: CONFIRM_READERS, systemRows: CONFIRM_ROWS.filter(r => !(r in leftOut)) };
+  const confirmReaders = isBg1c2 ? CONFIRM2_READERS : CONFIRM_READERS;
+  const input: Bg1Input = { ...raw, readers: confirmReaders, systemRows: CONFIRM_ROWS.filter(r => !(r in leftOut)) };
   const held = new Set(input.questions.map(q => q.conversation)).size;
   if (held !== worlds) refuse(worlds === CONFIRM_LOOK_N ? `the look reads the first ${CONFIRM_LOOK_N} kept worlds, and the input holds ${held}` : `the final analysis reads all ${CONFIRM_N} kept worlds, and the input holds ${held}`);
   const keep = commonSet(input, 'gating');
@@ -418,17 +419,21 @@ function confirmPrep(raw: Bg1Input, o: ConfirmOptions, worlds: number) {
   const diffs = run.map(c => worldDifferences(input, c.server, strataOf(c.cls), { keep }));
   const tests = testsOf(diffs);
   const fillOf = (row: Bg1Row) => (input.fill[row] === undefined || input.fill[row] === null ? null : r4(input.fill[row]!));
+  const expectedFp = o.sourceFingerprint ?? raw.source_fingerprint ?? undefined;
+  const expectedArms = input.systemRows!.map(r => ROW_SYSTEM[r]);
+  const panelIssues = isBg1c2 ? bg1c2PanelProblems(o.judgeChecks, 'bg1c2', expectedFp, expectedArms) : [];
   const descriptive = run.map(c => {
     const d = classDrops[c.cls]!;
     return [
       ...(d.share > DROP_CAP ? [`${d.dropped} of ${d.planned} planned questions on ${CONFIRM_CLASSES[c.cls].name} dropped (${(d.share * 100).toFixed(1)}%, above the 5% cap)`] : []),
       ...(['gbrain', c.server] as Bg1Row[]).filter(row => !((input.fill[row] ?? 0) >= FILL_GATE)).map(row => `${row} failed the delivered-context gate (mean fill rate ${fillOf(row) ?? 'unknown'}, below ${FILL_GATE})`),
+      ...(panelIssues.length ? [`R138 judge panel check failed (${panelIssues.join('; ')})`] : []),
       ...(tests ? [] : ['too few worlds for a test']),
     ].join('; ') || null;
   });
   const confirmTests = tests ? run.map((c, i) => ({ key: c.key, test: tests[i], descriptive: descriptive[i] })) : null;
   const worst = () => { const t = testsOf(run.map(c => worldDifferences(input, c.server, strataOf(c.cls), { worstCase: true }))); return t ? run.map((c, i) => ({ key: c.key, test: t[i] })) : null; };
-  return { input, keep, leftOut, run, strataOf, classDrops, diffs, tests, descriptive, fillOf, confirmTests, worst };
+  return { input, isBg1c2, confirmReaders, keep, leftOut, run, strataOf, classDrops, diffs, tests, panelIssues, descriptive, fillOf, confirmTests, worst };
 }
 type ConfirmPrep = ReturnType<typeof confirmPrep>;
 type StageReading = { word: ConfirmWord; z: number; lower: number; upper: number; cp?: number; status?: LookStatus };
@@ -453,9 +458,11 @@ function confirmReport(p: ConfirmPrep, o: ConfirmOptions, stage: 'look' | 'final
   const worst = worstWords ? CONFIRM_COMPARISONS.map(c => reading(c, i => worstWords[i])) : null;
   const alphas = holmAlphas(run.length);
   const vsServers = (strata: readonly Bg1Stratum[], readers?: readonly string[]) => Object.fromEntries(servers.map(s => [s, subgroup(worldDifferences(input, s, strata, { keep, readers }))]));
+  const setName = (p.isBg1c2 ? 'BG1-C2' : 'BG1-C') as 'BG1-C' | 'BG1-C2';
+  const tableReaders = p.isBg1c2 ? CONFIRM2_TABLE_READERS : CONFIRM_TABLE_READERS;
   return {
-    schema: 'gbrain-evals/bg1c-verdict/v1', set: input.set, release: o.release, stage, worlds: new Set(input.questions.map(q => q.conversation)).size, planned: input.questions.length, common: keep.size,
-    outcome: confirmOutcome(words, { release: o.release, worstCase: worst ?? undefined, stopped: stage === 'look' }),
+    schema: p.isBg1c2 ? 'gbrain-evals/bg1c2-verdict/v1' : 'gbrain-evals/bg1c-verdict/v1', set: input.set, release: o.release, stage, worlds: new Set(input.questions.map(q => q.conversation)).size, planned: input.questions.length, common: keep.size,
+    outcome: confirmOutcome(words, { release: o.release, set: setName, worstCase: worst ?? undefined, stopped: stage === 'look' }),
     left_out: leftOutList(p.leftOut),
     holm_over: run.map(c => c.key),
     bounds: { stage, holm_alphas: alphas, z: alphas.map(a => r4(obfBounds(a)[stage])), three_point_alpha: CONFIRM_BOUND_ALPHA },
@@ -465,9 +472,9 @@ function confirmReport(p: ConfirmPrep, o: ConfirmOptions, stage: 'look' | 'final
     drops: { all: dropsOf(input, 'gating'), by_class: classDrops },
     fill: Object.fromEntries(rows.map(r => [r, { mean_fill: fillOf(r), pass: (input.fill[r] ?? 0) >= FILL_GATE }])),
     per_kind: BG1_STRATA.map(stratum => ({ stratum, rows: vsServers([stratum]) })),
-    per_reader: CONFIRM_READERS.map(reader => ({ reader, classes: Object.fromEntries(classes.map(cls => [cls, vsServers(strataOf(cls), [reader])])) })),
+    per_reader: p.confirmReaders.map(reader => ({ reader, classes: Object.fromEntries(classes.map(cls => [cls, vsServers(strataOf(cls), [reader])])) })),
     pooled: { strata: BG1_STRATA, rows: vsServers(BG1_STRATA) },
-    row_means: Object.fromEntries(rows.map(row => [row, Object.fromEntries(CONFIRM_READERS.map(r => {
+    row_means: Object.fromEntries(rows.map(row => [row, Object.fromEntries(p.confirmReaders.map(r => {
       const m = meanOf(input.questions.filter(q => keep.has(q.id)).flatMap(q => { const s = scoreOf(q.rows[row]?.[r], 'gating'); return s === null ? [] : [s * 100]; }));
       return [r, m === null ? null : r4(m)];
     }))])),
@@ -475,9 +482,9 @@ function confirmReport(p: ConfirmPrep, o: ConfirmOptions, stage: 'look' | 'final
     exposure: exposureSummaries(input),
     scoped_exposure: input.questions.some(q => q.scoped_exposure) ? exposureSummaries(input, q => q.scoped_exposure) : null,
     brain_counts: o.brainCounts ?? null,
-    cost_per_correct: costPerCorrect(input, keep, { rows, comparators: servers, tableReaders: CONFIRM_TABLE_READERS }),
+    cost_per_correct: costPerCorrect(input, keep, { rows, comparators: servers, tableReaders }),
     judges: { versions: input.snapshots, mixed_snapshot: Object.entries(input.snapshots).filter(([, vs]) => vs.length > 1).map(([j]) => j) },
-    judge_check: o.judgeCheck ?? null,
+    judge_check: o.judgeChecks?.length ? o.judgeChecks.map(c => publicPanelSummary(c.report)) : (o.judgeCheck ?? null),
   };
 }
 export type ConfirmAnalysis = ReturnType<typeof confirmReport>;
@@ -502,16 +509,20 @@ export function analyzeConfirm(raw: Bg1Input, o: ConfirmOptions): ConfirmAnalysi
  */
 export function lookConfirm(raw: Bg1Input, o: ConfirmOptions) {
   const p = confirmPrep(raw, o, CONFIRM_LOOK_N);
-  const look = p.confirmTests ? confirmLook(p.confirmTests) : null;
+  if (p.isBg1c2 && p.panelIssues.length > 0) {
+    refuse(`BG1-C2 interim look refuses before writing look.json (pass valid R138 --judge-check reports): ${p.panelIssues.join('; ')}`);
+  }
+  const plannedEffects = p.isBg1c2 ? CONFIRM2_PLANNED_EFFECTS : undefined;
+  const look = p.confirmTests ? confirmLook(p.confirmTests, plannedEffects) : null;
   const comparisons = CONFIRM_COMPARISONS.map(c => {
     const i = p.run.indexOf(c), l = look?.comparisons[i];
     if (i < 0) return { key: c.key, z: null, cp: null, status: 'not run', reason: `pilot failed: ${p.leftOut[c.server]}` };
     return { key: c.key, z: l ? r4(l.z) : null, cp: l ? r4(l.cp) : null, status: l?.status ?? 'descriptive', reason: p.descriptive[i] };
   });
-  const record = { schema: 'gbrain-evals/bg1c-look/v1', release: o.release, worlds: CONFIRM_LOOK_N, left_out: leftOutList(p.leftOut), comparisons };
+  const record = { schema: p.isBg1c2 ? 'gbrain-evals/bg1c2-look/v1' : 'gbrain-evals/bg1c-look/v1', release: o.release, ...(p.input.manifest_sha256 ? { manifest_sha256: p.input.manifest_sha256 } : {}), worlds: CONFIRM_LOOK_N, left_out: leftOutList(p.leftOut), comparisons };
   if (!look?.stop) return { ...record, decision: 'continue' as const, verdict: null };
   const worst = p.worst();
-  return { ...record, decision: 'stop' as const, verdict: confirmReport(p, o, 'look', look.comparisons, worst ? confirmLook(worst).comparisons.map(w => w.word) : null) };
+  return { ...record, decision: 'stop' as const, verdict: confirmReport(p, o, 'look', look.comparisons, worst ? confirmLook(worst, plannedEffects).comparisons.map(w => w.word) : null) };
 }
 export type ConfirmLook = ReturnType<typeof lookConfirm>;
 
@@ -543,6 +554,7 @@ export const BG1_MANIFEST_REL = 'eval/decisions/datasets/bg1-manifest.json';
 export interface ManifestRef { rel: string; name: string }
 export const BG1_MANIFEST_REF: ManifestRef = { rel: BG1_MANIFEST_REL, name: 'BG1' };
 export const CONFIRM_MANIFEST_REF: ManifestRef = { rel: CONFIRM_MANIFEST_REL, name: 'BG1-C' };
+export const CONFIRM2_MANIFEST_REF: ManifestRef = { rel: CONFIRM2_MANIFEST_REL, name: 'BG1-C2' };
 
 interface CellFiles { dir: string; root: string; receipt: Record<string, any>; config: Record<string, any> | null }
 const readLoose = (path: string): Array<Record<string, any>> => (existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(l => l.trim()).map(l => JSON.parse(l)) : []);
@@ -593,11 +605,11 @@ export function receiptManifestProblems(dataset: Record<string, any> | undefined
  * mapped judge (bg1JudgeOf), it does not record the gating view, it was not sent at the pinned settings, or a scored
  * judgment records no model version. Other judgments pass.
  */
-export function gatingProblems(j: Pick<JudgmentRecord, 'answer_id' | 'instrument_id' | 'judge' | 'outcome' | 'view' | 'settings' | 'judge_versions'>, reader: string | undefined, instrument: string): string[] {
+export function gatingProblems(j: Pick<JudgmentRecord, 'answer_id' | 'instrument_id' | 'judge' | 'outcome' | 'view' | 'settings' | 'judge_versions'>, reader: string | undefined, instrument: string, judgeOf: (reader: string) => string = bg1JudgeOf): string[] {
   if (!reader || !j.instrument_id.startsWith(`${instrument}@`)) return [];
   const who = `answer ${j.answer_id.slice(0, 12)} (${reader})`;
   let mapped: string;
-  try { mapped = bg1JudgeOf(reader); } catch (e) { return [`${who}: ${(e as Error).message}`]; }
+  try { mapped = judgeOf(reader); } catch (e) { return [`${who}: ${(e as Error).message}`]; }
   const p: string[] = [];
   if (j.judge.split(':')[0] === reader.split(':')[0]) p.push(`${who} has a gating judgment by ${j.judge}, a judge of its own family (GST-767)`);
   if (j.judge !== mapped || j.instrument_id !== frontierInstrumentId(instrument, mapped)) p.push(`${who} has a gating judgment by ${j.judge} under ${j.instrument_id}, not its mapped judge ${mapped}`);
@@ -608,14 +620,14 @@ export function gatingProblems(j: Pick<JudgmentRecord, 'answer_id' | 'instrument
 }
 
 /** One answer's value: product failures 0, harness failures and a missing judgment dropped by reason; the floor has the canonical view only. */
-export function readerValue(a: Pick<AnswerRecord, 'answer_id' | 'reader' | 'outcome' | 'text'>, score: ReadonlyMap<string, number | null>, instrument: string, q: Pick<MemoryQuestion, 'id' | 'bg1'>, floor = false): ReaderValue {
+export function readerValue(a: Pick<AnswerRecord, 'answer_id' | 'reader' | 'outcome' | 'text'>, score: ReadonlyMap<string, number | null>, instrument: string, q: Pick<MemoryQuestion, 'id' | 'bg1'>, floor = false, judgeOf: (reader: string) => string = bg1JudgeOf): ReaderValue {
   const outcome = a.outcome as Outcome;
   if (PRODUCT_FAILURES.has(outcome)) return { gating: floor ? null : 0, canonical: 0, match: null };
   if (HARNESS_FAILURES.has(outcome) || (outcome !== 'scored' && outcome !== 'ingest_degraded')) return { drop: outcome };
   const canonical = score.get(`${a.answer_id}|${instrument}`);
   const match = matchAnswer(q, a.text);
   if (floor) return typeof canonical === 'number' ? { gating: null, canonical, match } : { drop: 'judgment_missing:canonical' };
-  const gating = score.get(`${a.answer_id}|${frontierInstrumentId(instrument, bg1JudgeOf(a.reader))}`);
+  const gating = score.get(`${a.answer_id}|${frontierInstrumentId(instrument, judgeOf(a.reader))}`);
   if (typeof gating !== 'number') return { drop: 'judgment_missing:gating' };
   return { gating, canonical: typeof canonical === 'number' ? canonical : null, match };
 }
@@ -626,36 +638,36 @@ const differing = (a: Record<string, any>, b: Record<string, any>, at = ''): str
   JSON.stringify(a[k]) === JSON.stringify(b[k]) ? [] : a[k] && b[k] && typeof a[k] === 'object' && typeof b[k] === 'object' && !Array.isArray(a[k]) ? differing(a[k], b[k], `${at}${k}.`) : [`${at}${k}`]);
 const more = (xs: readonly string[]) => xs.slice(0, 3).join('; ') + (xs.length > 3 ? ` (and ${xs.length - 3} more)` : '');
 
-/** The BG1-C cell set's counted rows: exactly one cell each for gbrain and the two servers, on one set, read live by claude-opus-5-5 and gpt-6.2-sol. */
-export function confirmCells(cells: readonly CellDefinition[]): CellDefinition[] {
+/** The BG1-C or BG1-C2 cell set's counted rows: exactly one cell each for gbrain and the two servers, on one set, read live by the set's live readers. */
+export function confirmCells(cells: readonly CellDefinition[], liveReaders: readonly string[] = CONFIRM_LIVE_READERS, label = 'BG1-C'): CellDefinition[] {
   const rows = cells.filter(c => CONFIRM_ROWS.includes(ROLES[c.system]));
   const counts = CONFIRM_ROWS.flatMap(r => { const n = rows.filter(c => ROLES[c.system] === r).length; return n === 1 ? [] : [`${ROW_SYSTEM[r]} has ${n}`]; });
-  if (counts.length) refuse(`the BG1-C cell set needs exactly one counted cell each for gbrain and the two servers; ${counts.join(', ')}`);
+  if (counts.length) refuse(`the ${label} cell set needs exactly one counted cell each for gbrain and the two servers; ${counts.join(', ')}`);
   const sets = [...new Set(rows.map(c => c.arms[0].set))];
-  if (sets.length !== 1) refuse(`the BG1-C cell set's rows run on more than one set (${sets.join(', ')})`);
-  const off = rows.filter(c => JSON.stringify(c.arms[0].readers) !== JSON.stringify(CONFIRM_LIVE_READERS)).map(c => `${c.id} reads with ${(c.arms[0].readers ?? []).join(', ')}`);
-  if (off.length) refuse(`every BG1-C row is read live by ${CONFIRM_LIVE_READERS.join(' and ')}; ${off.join('; ')}`);
+  if (sets.length !== 1) refuse(`the ${label} cell set's rows run on more than one set (${sets.join(', ')})`);
+  const off = rows.filter(c => JSON.stringify(c.arms[0].readers) !== JSON.stringify(liveReaders)).map(c => `${c.id} reads with ${(c.arms[0].readers ?? []).join(', ')}`);
+  if (off.length) refuse(`every ${label} row is read live by ${liveReaders.join(' and ')}; ${off.join('; ')}`);
   return CONFIRM_ROWS.map(r => rows.find(c => ROLES[c.system] === r)!);
 }
-const readCellSet = (path: string, key: 'cells' | 'smoke_cells' = 'cells'): CellDefinition[] => (existsSync(path)
+const readCellSet = (path: string, key: 'cells' | 'smoke_cells' = 'cells', label = 'BG1-C'): CellDefinition[] => (existsSync(path)
   ? (JSON.parse(readFileSync(path, 'utf8')) as Record<string, CellDefinition[] | undefined>)[key] ?? refuse(`${path} lists no ${key === 'cells' ? 'cells' : 'smoke cells'}`)
-  : refuse(`the BG1-C cell set ${path} does not exist; pass --cells <file>`));
-const readConfirmManifest = (path: string) => (existsSync(path) ? readFileSync(path) : refuse(`the BG1-C manifest ${path} does not exist; verdict.ts reads receipts only against the filled manifest`));
+  : refuse(`the ${label} cell set ${path} does not exist; pass --cells <file>`));
+const readConfirmManifest = (path: string, label = 'BG1-C') => (existsSync(path) ? readFileSync(path) : refuse(`the ${label} manifest ${path} does not exist; verdict.ts reads receipts only against the filled manifest`));
 const bg1Cells = (set: LoadOptions['set']) => { const cells = loadBG1Manifest(); return (set === 'BG1' ? cells.cells : cells.smoke_cells).filter(c => c.arms[0].set === set && ROLES[c.system]); };
 
-/** How loadInput reads receipts. On set BG1-C, look reads exactly the first 20 kept worlds, and leftOut names server rows left out after a failed pilot, which need no receipts. */
-export interface LoadOptions { set: 'BG1' | 'BG1-dev3' | 'BG1-C'; manifestPath?: string; waveA?: boolean; cellsPath?: string; look?: boolean; leftOut?: readonly Bg1Row[] }
+/** How loadInput reads receipts. On set BG1-C or BG1-C2, look reads exactly the first 20 kept worlds, and leftOut names server rows left out after a failed pilot, which need no receipts. */
+export interface LoadOptions { set: 'BG1' | 'BG1-dev3' | 'BG1-C' | 'BG1-C2'; manifestPath?: string; waveA?: boolean; cellsPath?: string; look?: boolean; leftOut?: readonly Bg1Row[] }
 /** A world's plan, as far as scoped exposure reads it: the entities its slots belong to. */
 export interface WorldPlan { entities: ReadonlyArray<{ id: string; name: string }> }
 export interface LoadDeps { questions?: readonly MemoryQuestion[]; manifestBytes?: Uint8Array; cells?: readonly CellDefinition[]; plans?: ReadonlyMap<string, WorldPlan> }
 
 /**
- * Each planned BG1-C question's entity, named from its world's plan (scoped-exposure.ts slotEntity), for S5's scoped
- * exposure. The plans are `plans` when given, else <GBRAIN_EVALS_BG1C_SOURCE>/worlds/<world>/plan.json, beside the
- * worlds the bg1c loader reads in custody. A missing plan, or a slot whose entity the plan does not list, refuses.
+ * Each planned BG1-C or BG1-C2 question's entity, named from its world's plan (scoped-exposure.ts slotEntity), for S5's scoped
+ * exposure. The plans are `plans` when given, else <source>/worlds/<world>/plan.json, beside the
+ * worlds the loader reads in custody. A missing plan, or a slot whose entity the plan does not list, refuses.
  */
-function confirmEntities(qs: readonly MemoryQuestion[], plans?: ReadonlyMap<string, WorldPlan>): Map<string, string> {
-  const root = plans ? '' : join(bg1Source(process.env, BG1C_SET), 'worlds');
+function confirmEntities(qs: readonly MemoryQuestion[], plans?: ReadonlyMap<string, WorldPlan>, set = BG1C_SET): Map<string, string> {
+  const root = plans ? '' : join(bg1Source(process.env, set), 'worlds');
   const why = 'S5\'s scoped exposure names each question\'s entity from its world\'s plan';
   const planOf = new Map([...new Set(qs.map(q => q.conversation))].map(w => {
     const path = join(root, w, 'plan.json');
@@ -667,23 +679,33 @@ function confirmEntities(qs: readonly MemoryQuestion[], plans?: ReadonlyMap<stri
   }));
 }
 
-/** Read and check every receipt, then build the analysis input. Set BG1-C reads the BG1-C cell set, its readers, its filled manifest and its kept list. */
+/** Read and check every receipt, then build the analysis input. Set BG1-C/BG1-C2 reads its cell set, readers, filled manifest and kept list. */
 export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDeps = {}): Bg1Input {
-  const confirm = o.set === 'BG1-C';
+  const isBg1c2 = o.set === 'BG1-C2';
+  const confirm = o.set === 'BG1-C' || isBg1c2;
   if (!confirm && (o.look || o.leftOut?.length)) refuse('the look and rows left out are BG1-C\'s only');
-  const defs = confirm ? confirmCells(deps.cells ?? readCellSet(o.cellsPath ?? CONFIRM_CELLS_PATH)).filter(d => !o.leftOut?.includes(ROLES[d.system])) : bg1Cells(o.set);
-  const readers = confirm ? CONFIRM_READERS : READERS, ref = confirm ? CONFIRM_MANIFEST_REF : BG1_MANIFEST_REF;
+  const confirmLabel = isBg1c2 ? 'BG1-C2' : 'BG1-C';
+  const liveReaders = isBg1c2 ? CONFIRM2_LIVE_READERS : CONFIRM_LIVE_READERS;
+  const rereadReaders: readonly string[] = isBg1c2 ? CONFIRM2_REREAD_READERS : [PARTICLE];
+  const rereadSet = new Set(rereadReaders);
+  const judgeOf = isBg1c2 ? bg1c2JudgeOf : bg1JudgeOf;
+  const defs = confirm
+    ? confirmCells(deps.cells ?? (o.cellsPath ? readCellSet(o.cellsPath, 'cells', confirmLabel) : isBg1c2 ? buildBG1C2Manifest().cells : readCellSet(CONFIRM_CELLS_PATH)), liveReaders, confirmLabel).filter(d => !o.leftOut?.includes(ROLES[d.system]))
+    : bg1Cells(o.set);
+  const readers = isBg1c2 ? CONFIRM2_READERS : confirm ? CONFIRM_READERS : READERS;
+  const ref = isBg1c2 ? CONFIRM2_MANIFEST_REF : confirm ? CONFIRM_MANIFEST_REF : BG1_MANIFEST_REF;
   let manifest: FilledManifest | null = null, manifestSha = '', wave: Set<string> | null = null, finalSet: string[] | null = null;
   if (o.set === 'BG1' || confirm) {
-    const bytes = deps.manifestBytes ?? (confirm ? readConfirmManifest(o.manifestPath ?? CONFIRM_MANIFEST_PATH) : readFileSync(o.manifestPath ?? refuse('set BG1 needs --manifest <filled bg1-manifest.json>')));
+    const defaultManifestPath = isBg1c2 ? CONFIRM2_MANIFEST_PATH : CONFIRM_MANIFEST_PATH;
+    const bytes = deps.manifestBytes ?? (confirm ? readConfirmManifest(o.manifestPath ?? defaultManifestPath, confirmLabel) : readFileSync(o.manifestPath ?? refuse('set BG1 needs --manifest <filled bg1-manifest.json>')));
     manifest = JSON.parse(Buffer.from(bytes).toString('utf8')) as FilledManifest;
     if (manifest.status !== 'filled' || !manifest.kept?.length) refuse(`the ${ref.name} manifest is unfilled; verdict.ts reads receipts only against the filled manifest`);
     manifestSha = sha256(bytes);
     const kept = manifest.kept!, nFinal = manifest.n_final ?? null;
     if (confirm) {
       if (o.waveA) refuse('the pilot reads set BG1 only');
-      const p = confirmKeptProblems(manifest);
-      if (p.length) refuse(`the filled BG1-C manifest cannot be read: ${p.join('; ')}`);
+      const p = confirmKeptProblems(manifest, isBg1c2 ? CONFIRM2_CONVERSATIONS : CONFIRM_CONVERSATIONS, confirmLabel);
+      if (p.length) refuse(`the filled ${confirmLabel} manifest cannot be read: ${p.join('; ')}`);
       finalSet = o.look ? kept.slice(0, CONFIRM_LOOK_N) : [...kept];
     } else if (o.waveA) {
       if (kept.length < BG1_WAVE_A) refuse(`the pilot needs the first ${BG1_WAVE_A} kept worlds (wave A), and the kept list holds ${kept.length}`);
@@ -703,7 +725,7 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
   const worlds = wave ?? new Set(finalSet ?? defs[0].only_conversations ?? qs.map(q => q.conversation));
   const planned = qs.filter(q => worlds.has(q.conversation)).sort((a, b) => (a.id < b.id ? -1 : 1));
   const plannedIds = new Set(planned.map(q => q.id));
-  const entities = confirm ? confirmEntities(planned, deps.plans) : null;
+  const entities = confirm ? confirmEntities(planned, deps.plans, isBg1c2 ? BG1C2_SET : BG1C_SET) : null;
   const rowWorlds = new Set<string>();
   const values = new Map<Bg1Row, Map<string, Record<string, ReaderValue>>>();
   const exposures = new Map<Bg1Row, Map<string, Exposure>>();
@@ -730,33 +752,56 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     const take = (dir: string, ans: AnswerRecord[]) => {
       const records = readRecords(join(dir, 'judgments.ndjson'), 'judgment').filter(j => j.judge_replicate === 0);
       const readerOf = new Map(ans.map(a => [a.answer_id, a.reader]));
-      const problems = records.flatMap(j => gatingProblems(j, readerOf.get(j.answer_id), instrument.id));
+      const problems = records.flatMap(j => gatingProblems(j, readerOf.get(j.answer_id), instrument.id, judgeOf));
       if (problems.length) refuse(`${dir}: ${more(problems)}`);
       for (const j of records.filter(r => r.view === 'gating')) for (const v of j.judge_versions ?? []) snapshots.set(j.judge, new Set([...(snapshots.get(j.judge) ?? []), v]));
       const score = new Map(records.map(j => [`${j.answer_id}|${j.instrument_id}`, j.score]));
       for (const a of ans.filter(x => x.replicate === 0 && readers.includes(x.reader) && inScope(x.conversation))) {
-        byQuestion.set(a.question_id, { ...(byQuestion.get(a.question_id) ?? {}), [a.reader]: readerValue(a, score, instrument.id, question(a.question_id), role === 'floor') });
+        byQuestion.set(a.question_id, { ...(byQuestion.get(a.question_id) ?? {}), [a.reader]: readerValue(a, score, instrument.id, question(a.question_id), role === 'floor', judgeOf) });
       }
     };
     const fills: number[] = [];
+    const liveContextByQ = new Map<string, string>();
+    interface LiveUnitContext { dir: string; configSha: string; ctxFileSha: string | null; contextShas: Set<string> }
+    const liveUnits: LiveUnitContext[] = [];
+    const unitByConv = new Map<string, LiveUnitContext>();
+    const unitByQ = new Map<string, LiveUnitContext>();
     for (const u of units) {
       if (u.receipt.run_status === 'invalid') refuse(`${u.dir} is invalid: ${(u.receipt.invalid_reasons ?? []).join('; ')}`);
+      if (isBg1c2 ? u.receipt.upstream?.keyless !== false : u.receipt.upstream?.keyless === true) {
+        refuse(`${u.dir} is not a paid cell run (upstream.keyless ${String(u.receipt.upstream?.keyless ?? 'unrecorded')}); a verdict reads only paid live cells`);
+      }
       const config = u.config ?? refuse(`${u.dir} has no run-config.json`);
       if (manifest) { const p = receiptManifestProblems(config.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${u.dir}: ${p.join('; ')}`); }
       if ((config.limit ?? null) !== null) refuse(`${u.dir} ran with --limit ${config.limit}; a verdict reads whole launch units, every scheduled question`);
       const diff = differing(unitIdentity(config), expected);
-      if (diff.length) refuse(`${u.dir}: its run config differs from ${def.id} in ${confirm ? 'the BG1-C cell set' : 'the committed bg1-cells.json'} at ${diff.join(', ')}`);
+      if (diff.length) refuse(`${u.dir}: its run config differs from ${def.id} in ${confirm ? `the ${confirmLabel} cell set` : 'the committed bg1-cells.json'} at ${diff.join(', ')}`);
       if (wrongInstrument(u)) refuse(`${u.dir} was judged under instrument ${u.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
       const allRows = readLoose(join(u.dir, 'rows.ndjson'));
       const rows = allRows.filter(r => inScope(String(r.conversation)));
       const convs = new Set([...allRows.map(r => String(r.conversation)), ...((u.receipt.realizations ?? []) as Array<{ conversation: string }>).map(r => String(r.conversation))]);
-      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); }
+      const unitCtx: LiveUnitContext = { dir: u.dir, configSha: String(u.receipt.config_sha256), ctxFileSha: null, contextShas: new Set() };
+      liveUnits.push(unitCtx);
+      for (const conv of convs) { if (!unitByConv.has(conv)) unitByConv.set(conv, unitCtx); }
+      for (const conv of [...convs].filter(inScope)) { if (held.has(conv)) refuse(`${armCell}: world ${conv} is in both ${held.get(conv)} and ${u.dir}`); held.set(conv, u.dir); unitByConv.set(conv, unitCtx); }
       for (const r of rows) { ids.add(String(r.id)); if (role !== 'floor') rowWorlds.add(String(r.conversation)); fills.push(typeof r.fill_rate === 'number' ? r.fill_rate : 0); }
       const ans = readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => inScope(a.conversation));
+      for (const a of ans.filter(x => x.replicate === 0)) {
+        const prev = liveContextByQ.get(a.question_id);
+        if (prev !== undefined && prev !== a.context_sha256) {
+          refuse(`${u.dir}: live answers for ${a.question_id} disagree on context_sha256 (${prev.slice(0, 12)} vs ${a.context_sha256.slice(0, 12)})`);
+        }
+        liveContextByQ.set(a.question_id, a.context_sha256);
+        unitByQ.set(a.question_id, unitCtx);
+      }
       take(u.dir, ans);
       const runDir = join(u.root, 'runs', String(u.receipt.run_cell ?? def.id));
       if (role !== 'floor') {
-        const contexts = new Map(readLoose(join(runDir, 'contexts.ndjson')).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
+        const ctxPath = join(runDir, 'contexts.ndjson');
+        if (isBg1c2 && !existsSync(ctxPath)) refuse(`${u.dir}: missing frozen contexts file ${ctxPath}`);
+        if (existsSync(ctxPath)) unitCtx.ctxFileSha = sha256(readFileSync(ctxPath));
+        const contexts = new Map(readLoose(ctxPath).map(c => [String(c.meta?.context_sha256), String(c.prompt)]));
+        for (const k of contexts.keys()) unitCtx.contextShas.add(k);
         for (const a of ans) {
           const prompt = contexts.get(a.context_sha256);
           if (prompt === undefined || exposed.has(a.question_id)) continue;
@@ -772,7 +817,7 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
       const byKey = new Map(ans.map(a => [`read:${a.answer_id.slice(0, 16)}`, a]));
       for (const m of readLoose(join(runDir, 'meters.ndjson'))) { const a = m.phase === 'reader' ? byKey.get(String(m.key)) : undefined; if (a) metered.set(a.answer_id, (metered.get(a.answer_id) ?? 0) + Number(m.usd)); }
       for (const r of rows) for (const reader of readers) addUsd(reader, String(r.conversation), perQuestion);
-      for (const a of ans.filter(x => x.replicate === 0 && x.reader !== PARTICLE)) addUsd(a.reader, a.conversation, metered.has(a.answer_id) ? metered.get(a.answer_id)! : a.context_sha256 === sha256(`no-context|${a.outcome}`) ? 0 : null);
+      for (const a of ans.filter(x => x.replicate === 0 && !rereadSet.has(x.reader))) addUsd(a.reader, a.conversation, metered.has(a.answer_id) ? metered.get(a.answer_id)! : a.context_sha256 === sha256(`no-context|${a.outcome}`) ? 0 : null);
     }
     if (finalSet) {
       const absent = finalSet.filter(c => !held.has(c)), extra = [...held.keys()].filter(c => !finalSet!.includes(c)).sort();
@@ -780,41 +825,99 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     }
     const unplanned = [...ids].filter(id => !plannedIds.has(id)).sort();
     if (unplanned.length) refuse(`${armCell}: rows ${more(unplanned)} are not planned questions of the loaded ${benchmark} corpus`);
-    const rereadId = rereadCellId(armCell, PARTICLE);
-    const plans = confirm && def.kept_units ? bg1cRereadPlans([def]).filter(p => p.arm_cell_id === armCell && p.reader === PARTICLE) : null;
-    const halves = plans ? plans.filter(p => !o.look || p.half === 1) : null;
-    if (plans) {
-      const plain = found.find(f => f.receipt.cell_id === rereadId);
-      if (plain) refuse(`${plain.dir}: ${def.id} is a counted BG1-C cell, so its particle-1 re-reads go under its half plans (${plans.map(p => p.id).join(', ')}), not ${rereadId}`);
-      const later = found.find(f => plans.some(p => p.id === f.receipt.cell_id && !halves!.includes(p)));
-      if (later) refuse(`${later.dir}: the look reads only half 1's particle-1 re-reads, and this one is ${later.receipt.cell_id}`);
-    }
-    const rereadIds = halves ? halves.map(p => p.id) : [rereadId];
-    const rereads = found.filter(f => rereadIds.includes(f.receipt.cell_id));
     const configs = new Set(units.map(u => String(u.receipt.config_sha256)));
-    const covered = new Set(rereads.flatMap(r => (r.receipt.source?.config_sha256s ?? []) as string[]));
-    const uncovered = [...configs].filter(c => !covered.has(c));
-    if (!rereads.length || uncovered.length) refuse(`missing particle-1 re-read: ${armCell} has ${uncovered.length || configs.size} receipt(s) no ${rereadIds.join(' or ')} covers`);
-    const reheld = new Map<string, string>();
-    const reread = new Map<string, Set<string>>();
-    for (const r of rereads) {
-      if (r.receipt.keyless !== false) refuse(`${r.dir} is not a paid re-read (keyless ${r.receipt.keyless ?? 'unrecorded'}); a verdict reads only re-reads whose receipt says keyless: false`);
-      const plan = halves?.find(p => p.id === r.receipt.cell_id), h = r.receipt.half;
-      if (plan && (h?.plan !== plan.id || h?.half !== plan.half || JSON.stringify(h?.units) !== JSON.stringify(plan.units))) refuse(`${r.dir}: its receipt names re-read plan ${JSON.stringify(h ?? null)}, not ${plan.id} (half ${plan.half}, units ${plan.units.join(', ')})`);
-      if (r.receipt.run_status === 'invalid') refuse(`${r.dir} is invalid: ${(r.receipt.invalid_reasons ?? []).join('; ')}`);
-      if (manifest) { const p = receiptManifestProblems(r.receipt.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${r.dir}: ${p.join('; ')}`); }
-      if (wrongInstrument(r)) refuse(`${r.dir} was judged under instrument ${r.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
-      const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
-      for (const conv of new Set(ans.map(a => a.conversation))) { if (reheld.has(conv)) refuse(`${r.receipt.cell_id}: world ${conv} is re-read in both ${reheld.get(conv)} and ${r.dir}`); reheld.set(conv, r.dir); }
-      if (plan) reread.set(plan.id, new Set([...(reread.get(plan.id) ?? []), ...ans.map(a => a.conversation)]));
-      take(r.dir, ans);
-      const readerUsd = typeof r.receipt.spend?.reader_usd === 'number' && ans.length ? r.receipt.spend.reader_usd / ans.length : null;
-      for (const a of ans.filter(x => inScope(x.conversation))) addUsd(PARTICLE, a.conversation, readerUsd);
-    }
-    for (const p of halves ?? []) {
-      const want = p.units.flatMap(u => manifest!.kept!.slice(u * def.kept_units!, (u + 1) * def.kept_units!)), got = [...(reread.get(p.id) ?? [])];
-      const absent = want.filter(w => !got.includes(w)), extra = got.filter(w => !want.includes(w)).sort();
-      if (absent.length || extra.length) refuse(`${p.id}: half ${p.half}'s re-reads must hold exactly the kept worlds of launch units ${p.units.join(', ')}; missing ${absent.join(', ') || 'none'}; outside that half ${extra.join(', ') || 'none'}`);
+    for (const rereadReader of rereadReaders) {
+      const shortReader = rereadReader.split(':')[1] ?? rereadReader;
+      const rereadId = rereadCellId(armCell, rereadReader);
+      const plans = confirm && def.kept_units
+        ? (isBg1c2 ? bg1c2RereadPlans([def]) : bg1cRereadPlans([def])).filter(p => p.arm_cell_id === armCell && p.reader === rereadReader)
+        : null;
+      const halves = plans ? plans.filter(p => !o.look || p.half === 1) : null;
+      if (plans) {
+        const plain = found.find(f => f.receipt.cell_id === rereadId);
+        if (plain) refuse(`${plain.dir}: ${def.id} is a counted ${confirmLabel} cell, so its ${shortReader} re-reads go under its half plans (${plans.map(p => p.id).join(', ')}), not ${rereadId}`);
+        const later = found.find(f => plans.some(p => p.id === f.receipt.cell_id && !halves!.includes(p)));
+        if (later) refuse(`${later.dir}: the look reads only half 1's ${shortReader} re-reads, and this one is ${later.receipt.cell_id}`);
+      }
+      const rereadIds = halves ? halves.map(p => p.id) : [rereadId];
+      const rereads = found.filter(f => rereadIds.includes(f.receipt.cell_id));
+      const covered = new Set(rereads.flatMap(r => (r.receipt.source?.config_sha256s ?? []) as string[]));
+      const uncovered = [...configs].filter(c => !covered.has(c));
+      if (!rereads.length || uncovered.length) refuse(`missing ${shortReader} re-read: ${armCell} has ${uncovered.length || configs.size} receipt(s) no ${rereadIds.join(' or ')} covers`);
+      const reheld = new Map<string, string>();
+      const reread = new Map<string, Set<string>>();
+      for (const r of rereads) {
+        if (r.receipt.keyless !== false) refuse(`${r.dir} is not a paid re-read (keyless ${r.receipt.keyless ?? 'unrecorded'}); a verdict reads only re-reads whose receipt says keyless: false`);
+        const plan = halves?.find(p => p.id === r.receipt.cell_id), h = r.receipt.half;
+        if (plan && (h?.plan !== plan.id || h?.half !== plan.half || JSON.stringify(h?.units) !== JSON.stringify(plan.units))) refuse(`${r.dir}: its receipt names re-read plan ${JSON.stringify(h ?? null)}, not ${plan.id} (half ${plan.half}, units ${plan.units.join(', ')})`);
+        if (r.receipt.run_status === 'invalid') refuse(`${r.dir} is invalid: ${(r.receipt.invalid_reasons ?? []).join('; ')}`);
+        if (manifest) { const p = receiptManifestProblems(r.receipt.dataset, manifest, manifestSha, ref); if (p.length) refuse(`${r.dir}: ${p.join('; ')}`); }
+        if (wrongInstrument(r)) refuse(`${r.dir} was judged under instrument ${r.receipt.instrument?.id}, not ${instrument.id} (${instrument.sha256.slice(0, 12)})`);
+        const ans = readRecords(join(r.dir, 'answers.ndjson'), 'answer');
+        const rConfigs = new Set((r.receipt.source?.config_sha256s ?? []) as string[]);
+        if (role !== 'floor') {
+          const rUnits = new Set<LiveUnitContext>();
+          for (const a of ans.filter(x => x.replicate === 0)) {
+            const convUnit = unitByConv.get(a.conversation);
+            if (convUnit) rUnits.add(convUnit);
+            if (!inScope(a.conversation)) continue;
+            const wantCtx = liveContextByQ.get(a.question_id);
+            const ownerUnit = unitByQ.get(a.question_id) ?? convUnit;
+            if (wantCtx === undefined || !ownerUnit) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} has no matching live answer in ${armCell}`);
+            }
+            if (a.context_sha256 !== wantCtx) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} differs from live unit's ${wantCtx.slice(0, 12)}`);
+            }
+            rUnits.add(ownerUnit);
+            if (!rConfigs.has(ownerUnit.configSha)) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} belongs to live unit ${ownerUnit.dir} (${ownerUnit.configSha.slice(0, 12)}), which is not listed in source.config_sha256s`);
+            }
+            if (ownerUnit.contextShas.size > 0 && a.outcome === 'scored' && !ownerUnit.contextShas.has(a.context_sha256)) {
+              throw new VerdictError(`${r.dir}: re-read answer for ${a.question_id} context_sha256 ${a.context_sha256.slice(0, 12)} is not in live unit ${ownerUnit.dir}'s frozen contexts.ndjson`);
+            }
+          }
+          const boundUnits = rUnits.size > 0 ? [...rUnits] : liveUnits.filter(u => rConfigs.has(u.configSha));
+          const expectedUnitFileShas = boundUnits.map(u => u.ctxFileSha);
+          const hasAnyExpectedFile = expectedUnitFileShas.some(s => s !== null);
+          if (hasAnyExpectedFile) {
+            const rawSrcContexts = r.receipt.source?.contexts;
+            if (isBg1c2 && !Array.isArray(rawSrcContexts)) {
+              throw new VerdictError(`${r.dir}: missing source contexts.ndjson sha256 list for live unit(s) of ${armCell}`);
+            }
+            if (Array.isArray(rawSrcContexts)) {
+              const entries = rawSrcContexts as Array<{ sha256?: unknown }>;
+              const gotKeys: string[] = [];
+              for (const srcCtx of entries) {
+                const shaVal = srcCtx?.sha256;
+                if (typeof shaVal === 'string' && shaVal.length > 0) {
+                  gotKeys.push(shaVal);
+                } else if (!isBg1c2 && shaVal === null) {
+                  gotKeys.push('');
+                } else {
+                  throw new VerdictError(`${r.dir}: source contexts.ndjson sha256 entry is missing or non-string`);
+                }
+              }
+              const expectedKeys = expectedUnitFileShas.map(s => s ?? '').sort();
+              gotKeys.sort();
+              if (gotKeys.length !== expectedKeys.length || gotKeys.some((s, i) => s !== expectedKeys[i])) {
+                const fmt = (xs: string[]) => xs.map(s => (s ? s.slice(0, 12) : 'null')).join(', ');
+                throw new VerdictError(`${r.dir}: source contexts.ndjson sha256 list [${fmt(gotKeys)}] does not match the live unit(s) covered by this re-read of ${armCell} (expected [${fmt(expectedKeys)}])`);
+              }
+            }
+          }
+        }
+        for (const conv of new Set(ans.map(a => a.conversation))) { if (reheld.has(conv)) refuse(`${r.receipt.cell_id}: world ${conv} is re-read in both ${reheld.get(conv)} and ${r.dir}`); reheld.set(conv, r.dir); }
+        if (plan) reread.set(plan.id, new Set([...(reread.get(plan.id) ?? []), ...ans.map(a => a.conversation)]));
+        take(r.dir, ans);
+        const readerUsd = typeof r.receipt.spend?.reader_usd === 'number' && ans.length ? r.receipt.spend.reader_usd / ans.length : null;
+        for (const a of ans.filter(x => inScope(x.conversation))) addUsd(rereadReader, a.conversation, readerUsd);
+      }
+      for (const p of halves ?? []) {
+        const want = p.units.flatMap(u => manifest!.kept!.slice(u * def.kept_units!, (u + 1) * def.kept_units!)), got = [...(reread.get(p.id) ?? [])];
+        const absent = want.filter(w => !got.includes(w)), extra = got.filter(w => !want.includes(w)).sort();
+        if (absent.length || extra.length) refuse(`${p.id}: half ${p.half}'s re-reads must hold exactly the kept worlds of launch units ${p.units.join(', ')}; missing ${absent.join(', ') || 'none'}; outside that half ${extra.join(', ') || 'none'}`);
+      }
     }
     values.set(role, byQuestion);
     exposures.set(role, exposed);
@@ -823,7 +926,7 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     if (role !== 'floor') fill[role] = meanOf(fills);
     for (const [k, x] of usd) { const [reader, conversation] = k.split('|'); costs.push({ row: role, reader, conversation, usd: x === null ? null : r4(x) }); }
   }
-  const value = (row: Bg1Row, id: string, reader: string): ReaderValue => values.get(row)?.get(id)?.[reader] ?? { drop: reader === PARTICLE ? 'reread_answer_missing' : 'answer_missing' };
+  const value = (row: Bg1Row, id: string, reader: string): ReaderValue => values.get(row)?.get(id)?.[reader] ?? { drop: rereadSet.has(reader) ? 'reread_answer_missing' : 'answer_missing' };
   const questions: QuestionInput[] = planned.map(({ id, conversation, bg1 }) => {
     const rows: QuestionInput['rows'] = {};
     for (const row of [...SYSTEM_ROWS, 'floor' as Bg1Row]) if (rowIds.get(row)?.has(id)) rows[row] = Object.fromEntries(readers.map(r => [r, value(row, id, r)]));
@@ -831,7 +934,13 @@ export function loadInput(dirs: readonly string[], o: LoadOptions, deps: LoadDep
     return { id, conversation, stratum: bg1!.stratum, rows, exposure: of(exposures), ...(entities ? { scoped_exposure: of(scopedExposures) } : {}) };
   });
   if (wave) { const absent = [...wave].filter(c => !rowWorlds.has(c)); if (absent.length) refuse(`the pilot needs every wave A world; ${absent.join(', ')} has no rows`); }
-  return { set: o.set, questions, fill, costs, snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])) };
+  const sourceFp = dirs.length > 0 && dirs.every(d => existsSync(join(d, 'cells'))) ? fingerprintReceiptDirs(dirs) : null;
+  return {
+    set: o.set, questions, fill, costs,
+    snapshots: Object.fromEntries([...snapshots].sort(([a], [b]) => (a < b ? -1 : 1)).map(([j, vs]) => [j, [...vs].sort()])),
+    ...(manifestSha ? { manifest_sha256: manifestSha } : {}),
+    ...(sourceFp ? { source_fingerprint: sourceFp } : {}),
+  };
 }
 
 // ─── BG1-C pilot ─────────────────────────────────────────────────────
@@ -848,32 +957,426 @@ const judgeCheckPasses = (c: PilotJudgeCheck) => {
     && r.stop === false && Array.isArray(r.gates) && r.gates.length > 0 && r.gates.every(g => (g as { pass?: unknown } | null)?.pass === true);
 };
 
-/** What the BG1-C pilot reads beside the smoke's receipts: gbrain's brain counts and each server's stored memories (condition 1), the judge checks (condition 2), the mint's supply check (condition 3), and the cell set's smoke cells (by default the committed BG1-C cell set's). */
-export interface PilotInputs { brainCounts?: unknown; memoryCounts?: unknown; mintRate?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; cells?: readonly CellDefinition[] }
+const PANEL_COUNT_LABELS = new Set(['correct', 'not_correct']);
+const PANEL_KAPPA_REFUSALS = new Set(['empty', 'length_mismatch', 'unknown_label', 'single_class', 'class_below_minimum']);
+const PANEL_USAGE_KEYS = new Set([
+  'votes', 'input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens',
+  'prompt_tokens', 'completion_tokens', 'total_tokens', 'reasoning_tokens', 'cached_tokens',
+  'prompt_token_count', 'candidates_token_count', 'thoughts_token_count', 'total_token_count',
+]);
+const PANEL_MODEL_ID_RE = /^[a-z0-9._-]+:[a-z0-9._-]+$/i;
+const PANEL_ARM_ALLOWLIST = new Set<string>(CONFIRM2_SYSTEM_ARMS);
+const PANEL_READER_ALLOWLIST = new Set<string>(BG1C2_ALL_READERS);
+const PANEL_STRATUM_ALLOWLIST = new Set<string>(BG1_STRATA);
+
+const asFiniteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const asNullableNum = (v: unknown): number | null | undefined => (v === null ? null : asFiniteNum(v));
+const asString = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+const asBool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined);
+const asStringList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? [...(v as string[])] : undefined);
+const asModelId = (v: unknown): string | undefined => (typeof v === 'string' && PANEL_MODEL_ID_RE.test(v) ? v : undefined);
+const asModelIdList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(x => typeof x === 'string') ? (v as string[]).filter(x => PANEL_MODEL_ID_RE.test(x)) : undefined);
+const asKappaRefusal = (v: unknown): string | null | undefined => (v === null ? null : typeof v === 'string' && PANEL_KAPPA_REFUSALS.has(v) ? v : undefined);
+
+function projectAllowedNumberMap(src: unknown, allowKey: (k: string) => boolean): Record<string, number> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    if (allowKey(k) && typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
+
+function projectUsage(src: unknown, allowVoter: (k: string) => boolean): Record<string, Record<string, number>> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, Record<string, number>> = {};
+  for (const [voter, stats] of Object.entries(src as Record<string, unknown>)) {
+    if (!allowVoter(voter)) continue;
+    const nums = projectAllowedNumberMap(stats, k => PANEL_USAGE_KEYS.has(k));
+    if (nums) out[voter] = nums;
+  }
+  return out;
+}
+
+function projectCounts(src: unknown): Array<{ label: string; a: number; b: number }> | Record<string, number> | undefined {
+  if (Array.isArray(src)) {
+    const rows: Array<{ label: string; a: number; b: number }> = [];
+    for (const item of src) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      if (
+        typeof r.label === 'string' && PANEL_COUNT_LABELS.has(r.label)
+        && typeof r.a === 'number' && Number.isFinite(r.a)
+        && typeof r.b === 'number' && Number.isFinite(r.b)
+      ) {
+        rows.push({ label: r.label, a: r.a, b: r.b });
+      }
+    }
+    return rows;
+  }
+  return projectAllowedNumberMap(src, k => PANEL_COUNT_LABELS.has(k));
+}
+
+function projectCi95(src: unknown): [number, number] | null | undefined {
+  if (src === null) return null;
+  if (Array.isArray(src) && src.length === 2 && typeof src[0] === 'number' && Number.isFinite(src[0]) && typeof src[1] === 'number' && Number.isFinite(src[1])) {
+    return [src[0], src[1]];
+  }
+  return undefined;
+}
+
+const assignIf = (out: Record<string, unknown>, key: string, val: unknown) => { if (val !== undefined) out[key] = val; };
+
+function projectKappa(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'n', asFiniteNum(o.n));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'po', asNullableNum(o.po));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function projectGroupMetrics(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'n', asFiniteNum(o.n));
+  assignIf(out, 'agree', asFiniteNum(o.agree));
+  assignIf(out, 'judge_false_pos', asFiniteNum(o.judge_false_pos));
+  assignIf(out, 'judge_false_neg', asFiniteNum(o.judge_false_neg));
+  assignIf(out, 'error_rate', asNullableNum(o.error_rate));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function projectOpusSens(src: unknown): Record<string, unknown> | null {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const o = src as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'excluded_voter', asString(o.excluded_voter));
+  assignIf(out, 'active_voters', asStringList(o.active_voters));
+  assignIf(out, 'total', asFiniteNum(o.total));
+  assignIf(out, 'decided', asFiniteNum(o.decided));
+  assignIf(out, 'dropped', asFiniteNum(o.dropped));
+  assignIf(out, 'drop_rate', asNullableNum(o.drop_rate));
+  assignIf(out, 'agree', asFiniteNum(o.agree));
+  assignIf(out, 'judge_false_pos', asFiniteNum(o.judge_false_pos));
+  assignIf(out, 'judge_false_neg', asFiniteNum(o.judge_false_neg));
+  assignIf(out, 'error_rate', asNullableNum(o.error_rate));
+  assignIf(out, 'kappa', asNullableNum(o.kappa));
+  assignIf(out, 'ci95', projectCi95(o.ci95));
+  assignIf(out, 'counts', projectCounts(o.counts));
+  assignIf(out, 'refusal', asKappaRefusal(o.refusal));
+  return out;
+}
+
+function pickGroupMap(src: unknown, allowKey: ReadonlySet<string>): Record<string, Record<string, unknown>> | undefined {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    if (!allowKey.has(k)) continue;
+    const picked = projectGroupMetrics(v);
+    if (picked) out[k] = picked;
+  }
+  return out;
+}
+
+/** Whitelist ONLY typed public summary leaves of a BG1-C2 panel-check summary so local sealed records or private keys can never echo into confirm.json. */
+export function publicPanelSummary(report: unknown): Record<string, unknown> | null {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+  const r = report as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  assignIf(out, 'schema', asString(r.schema));
+  assignIf(out, 'preregistration', asString(r.preregistration));
+  assignIf(out, 'benchmark', asString(r.benchmark));
+  if (r.attestation && typeof r.attestation === 'object' && !Array.isArray(r.attestation)) {
+    const a = r.attestation as Record<string, unknown>;
+    const att: Record<string, unknown> = {};
+    assignIf(att, 'preregistration', asString(a.preregistration));
+    assignIf(att, 'preregistration_commit', asString(a.preregistration_commit));
+    assignIf(att, 'runner_commit', asString(a.runner_commit));
+    assignIf(att, 'worktree_clean_for_preregistration', asBool(a.worktree_clean_for_preregistration));
+    assignIf(att, 'on_origin', asBool(a.on_origin));
+    assignIf(att, 'attested_at', asString(a.attested_at));
+    out.attestation = att;
+  }
+  if (r.window && typeof r.window === 'object' && !Array.isArray(r.window)) {
+    const w = r.window as Record<string, unknown>;
+    const win: Record<string, unknown> = {};
+    assignIf(win, 'unit', asString(w.unit));
+    out.window = win;
+  }
+  assignIf(out, 'keyless', asBool(r.keyless));
+  assignIf(out, 'source_fingerprint', asString(r.source_fingerprint));
+  assignIf(out, 'judge', asModelId(r.judge));
+  const readers = asStringList(r.readers)?.filter(x => PANEL_READER_ALLOWLIST.has(x));
+  assignIf(out, 'readers', readers);
+  const topVoters = asModelIdList(r.voters);
+  assignIf(out, 'voters', topVoters);
+  const allowTopVoter = (k: string) => PANEL_MODEL_ID_RE.test(k) && (!topVoters || topVoters.includes(k));
+  if (r.voter_sources && typeof r.voter_sources === 'object' && !Array.isArray(r.voter_sources)) {
+    const vs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.voter_sources as Record<string, unknown>)) {
+      if (allowTopVoter(k) && (v === 'api' || v === 'external')) vs[k] = v;
+    }
+    out.voter_sources = vs;
+  }
+  if (r.external_votes && typeof r.external_votes === 'object' && !Array.isArray(r.external_votes)) {
+    const e = r.external_votes as Record<string, unknown>;
+    const ext: Record<string, unknown> = {};
+    assignIf(ext, 'sha256', asString(e.sha256));
+    assignIf(ext, 'models', asStringList(e.models));
+    out.external_votes = ext;
+  }
+  assignIf(out, 'exclude_families', asStringList(r.exclude_families));
+  assignIf(out, 'min_families', asFiniteNum(r.min_families));
+  assignIf(out, 'seed', asFiniteNum(r.seed));
+  assignIf(out, 'eligible', asFiniteNum(r.eligible));
+  assignIf(out, 'items', asFiniteNum(r.items));
+  assignIf(out, 'failed_votes', projectAllowedNumberMap(r.failed_votes, allowTopVoter));
+  assignIf(out, 'votes_sent_this_run', asFiniteNum(r.votes_sent_this_run));
+  assignIf(out, 'usage', projectUsage(r.usage, allowTopVoter));
+  assignIf(out, 'disclosure', asString(r.disclosure));
+  if (r.check && typeof r.check === 'object' && !Array.isArray(r.check)) {
+    const rawCk = r.check as Record<string, unknown>;
+    const ck: Record<string, unknown> = {};
+    const ckVoters = asModelIdList(rawCk.voters)?.filter(allowTopVoter);
+    assignIf(ck, 'judge', asModelId(rawCk.judge));
+    assignIf(ck, 'voters', ckVoters);
+    assignIf(ck, 'items', asFiniteNum(rawCk.items));
+    assignIf(ck, 'counted', asFiniteNum(rawCk.counted));
+    assignIf(ck, 'cant_tell', asFiniteNum(rawCk.cant_tell));
+    assignIf(ck, 'drop_rate', asNullableNum(rawCk.drop_rate));
+    assignIf(ck, 'no_verdict', asFiniteNum(rawCk.no_verdict));
+    assignIf(ck, 'failed_votes', projectAllowedNumberMap(rawCk.failed_votes, allowTopVoter));
+    const kappa = projectKappa(rawCk.kappa);
+    if (kappa) ck.kappa = kappa;
+    assignIf(ck, 'passes', asBool(rawCk.passes));
+    assignIf(ck, 'failures', Array.isArray(rawCk.failures) ? (rawCk.failures.length ? [`${rawCk.failures.length} panel failure(s)`] : []) : undefined);
+    assignIf(ck, 'disclosure', asString(rawCk.disclosure));
+    out.check = ck;
+  }
+  assignIf(out, 'per_arm', pickGroupMap(r.per_arm, PANEL_ARM_ALLOWLIST));
+  assignIf(out, 'per_reader', pickGroupMap(r.per_reader, PANEL_READER_ALLOWLIST));
+  assignIf(out, 'per_stratum', pickGroupMap(r.per_stratum, PANEL_STRATUM_ALLOWLIST));
+  const opusSens = projectOpusSens(r.opus_self_vote_excluded);
+  if (opusSens) out.opus_self_vote_excluded = opusSens;
+  return out;
+}
+
+/** Strict BG1-C2 R138 panel-check validation: returns human-readable refusal reasons (empty when passing). */
+export function panelCheckProblems(
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
+  const r = c.report as {
+    schema?: unknown; preregistration?: unknown; benchmark?: unknown; source_fingerprint?: unknown;
+    keyless?: unknown; judge?: unknown; voters?: unknown; readers?: unknown;
+    exclude_families?: unknown; items?: unknown; failed_votes?: unknown; per_arm?: unknown;
+    check?: { passes?: unknown; counted?: unknown; drop_rate?: unknown; voters?: unknown; failures?: unknown; kappa?: { kappa?: unknown } };
+  } | null;
+  if (!r || typeof r !== 'object') return ['panel check report is missing'];
+  const problems: string[] = [];
+  if (r.schema !== CONFIRM2_PANEL_SCHEMA) problems.push(`schema is ${String(r.schema ?? 'none')}, expected ${CONFIRM2_PANEL_SCHEMA}`);
+  if (r.preregistration !== BG1C2_PREREGISTRATION) problems.push(`preregistration is ${String(r.preregistration ?? 'none')}, expected ${BG1C2_PREREGISTRATION}`);
+  const allowedBench = expectedBenchmark ? [expectedBenchmark] : ['bg1-dev', 'bg1c2'];
+  if (typeof r.benchmark !== 'string' || !allowedBench.includes(r.benchmark)) {
+    problems.push(`benchmark is ${String(r.benchmark ?? 'none')}, expected ${allowedBench.join(' or ')}`);
+  }
+  if (typeof r.source_fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(r.source_fingerprint)) {
+    problems.push('panel check missing 64-hex source_fingerprint');
+  } else if (expectedSourceFingerprint !== undefined && r.source_fingerprint !== expectedSourceFingerprint) {
+    problems.push(`source_fingerprint ${r.source_fingerprint.slice(0, 12)} does not match receipt directories (${expectedSourceFingerprint.slice(0, 12)})`);
+  }
+  if (r.keyless !== false) problems.push('panel check is not a paid run (keyless !== false)');
+  if ((c.upstream as { keyless?: unknown } | null | undefined)?.keyless === true) problems.push('adjacent upstream.json marks run keyless');
+  if (typeof r.judge !== 'string' || !CONFIRM2_GATING_JUDGES.includes(r.judge)) {
+    problems.push(`judge ${String(r.judge ?? 'none')} is not a BG1-C2 gating judge`);
+    return problems;
+  }
+  const reqExcl = CONFIRM2_PANEL_EXCLUDE_FAMILIES[r.judge] ?? [];
+  const gotExcl = Array.isArray(r.exclude_families) ? r.exclude_families.filter((x): x is string => typeof x === 'string') : [];
+  const missingExcl = reqExcl.filter(f => !gotExcl.includes(f));
+  if (missingExcl.length) problems.push(`${r.judge} panel did not exclude required family ${missingExcl.join(', ')}`);
+  const wantVoters = panelFor(r.judge, 'family', { excludeFamilies: [...reqExcl], minFamilies: 3 }).map(m => m.model).sort();
+  const gotVoters = Array.isArray(r.voters) && r.voters.every(v => typeof v === 'string') ? [...(r.voters as string[])].sort() : null;
+  if (!gotVoters || JSON.stringify(gotVoters) !== JSON.stringify(wantVoters)) {
+    problems.push(`${r.judge} panel voters do not match preregistered [${wantVoters.join(', ')}]`);
+  }
+  const wantReaders = BG1C2_ALL_READERS.filter(rd => bg1c2JudgeOf(rd) === r.judge).sort();
+  const gotReaders = Array.isArray(r.readers) && r.readers.every(v => typeof v === 'string') ? [...(r.readers as string[])].sort() : null;
+  if (!gotReaders || JSON.stringify(gotReaders) !== JSON.stringify(wantReaders)) {
+    problems.push(`${r.judge} panel readers do not match [${wantReaders.join(', ')}]`);
+  }
+  if (typeof r.items !== 'number' || !Number.isFinite(r.items) || r.items < CONFIRM2_PANEL_MIN_DRAWN) {
+    problems.push(`${r.judge} panel drew ${String(r.items ?? 'unknown')} items, below ${CONFIRM2_PANEL_MIN_DRAWN}`);
+  }
+  const ck = r.check;
+  if (!ck || ck.passes !== true) problems.push(`${r.judge} panel check.passes is not true`);
+  const gotCkVoters = Array.isArray(ck?.voters) && ck.voters.every(v => typeof v === 'string') ? [...(ck.voters as string[])].sort() : null;
+  if (ck?.voters !== undefined && (!gotCkVoters || JSON.stringify(gotCkVoters) !== JSON.stringify(wantVoters))) problems.push(`${r.judge} panel check.voters do not match preregistered voters`);
+  if (Array.isArray(ck?.failures) && ck.failures.length > 0) problems.push(`${r.judge} panel check.failures is non-empty (${ck.failures.length})`);
+  if (typeof ck?.counted !== 'number' || ck.counted < PANEL_MIN_LABELS) problems.push(`${r.judge} panel counted ${String(ck?.counted ?? 'unknown')} < ${PANEL_MIN_LABELS}`);
+  if (typeof ck?.drop_rate !== 'number' || ck.drop_rate > PANEL_MAX_DROP_SHARE) problems.push(`${r.judge} panel drop_rate ${String(ck?.drop_rate ?? 'unknown')} > ${PANEL_MAX_DROP_SHARE}`);
+  if (typeof ck?.kappa?.kappa !== 'number' || ck.kappa.kappa < PANEL_KAPPA_MIN) problems.push(`${r.judge} panel kappa ${String(ck?.kappa?.kappa ?? 'unknown')} < ${PANEL_KAPPA_MIN}`);
+  const fv = r.failed_votes as Record<string, unknown> | null | undefined;
+  if (!fv || typeof fv !== 'object' || Array.isArray(fv)) {
+    problems.push(`${r.judge} panel missing failed_votes per voter`);
+  } else if (typeof r.items === 'number' && r.items > 0) {
+    for (const v of wantVoters) {
+      const n = fv[v];
+      if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n / r.items > PANEL_MAX_FAILED_SHARE) {
+        problems.push(`${r.judge} panel voter ${v} failed share exceeds ${PANEL_MAX_FAILED_SHARE * 100}%`);
+      }
+    }
+  }
+  const perArm = r.per_arm as Record<string, { n?: unknown } | undefined> | null | undefined;
+  if (!perArm || typeof perArm !== 'object' || Array.isArray(perArm)) {
+    problems.push(`${r.judge} panel missing per_arm breakdown`);
+  } else {
+    const missingArms = expectedArms.filter(a => !(typeof perArm[a]?.n === 'number' && (perArm[a]!.n as number) > 0));
+    if (missingArms.length) problems.push(`${r.judge} panel per_arm missing ${missingArms.join(', ')}`);
+    const unexpectedArms = Object.keys(perArm).filter(a => !expectedArms.includes(a));
+    if (unexpectedArms.length) {
+      const known = unexpectedArms.filter(a => CONFIRM2_SYSTEM_ARMS.includes(a));
+      const unknown = unexpectedArms.length - known.length;
+      problems.push(`${r.judge} panel per_arm includes ${[...(known.length ? [`omitted arm(s) ${known.join(', ')}`] : []), ...(unknown ? [`${unknown} unknown arm key(s)`] : [])].join(' and ')}`);
+    }
+  }
+  return problems;
+}
+
+const panelCheckPasses = (
+  c: PilotJudgeCheck,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string | null => {
+  const problems = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
+  return problems.length === 0 ? (c.report as { judge: string }).judge : null;
+};
+
+/** Why BG1-C2's pair of R138 judge panel checks is incomplete or failing; empty when both gating judges pass. */
+export function bg1c2PanelProblems(
+  checks: readonly PilotJudgeCheck[] | undefined,
+  expectedBenchmark?: 'bg1-dev' | 'bg1c2',
+  expectedSourceFingerprint?: string,
+  expectedArms: readonly string[] = CONFIRM2_SYSTEM_ARMS,
+): string[] {
+  const list = checks ?? [];
+  if (list.length === 0) return [`missing passing R138 panel checks for ${CONFIRM2_GATING_JUDGES.join(' and ')}`];
+  const problems: string[] = [];
+  const passed = new Set<string>();
+  for (const c of list) {
+    const ps = panelCheckProblems(c, expectedBenchmark, expectedSourceFingerprint, expectedArms);
+    if (ps.length) problems.push(...ps);
+    else passed.add((c.report as { judge: string }).judge);
+  }
+  const missing = CONFIRM2_GATING_JUDGES.filter(j => !passed.has(j));
+  if (missing.length) problems.push(`missing passing panel check for ${missing.join(', ')}`);
+  return problems;
+}
+
+export interface PilotInputs { set?: 'BG1-C' | 'BG1-C2'; leftOut?: Readonly<Record<string, string>>; brainCounts?: unknown; memoryCounts?: unknown; mintRate?: unknown; judgeChecks?: readonly PilotJudgeCheck[]; cells?: readonly CellDefinition[] }
 
 /**
- * BG1-C's pilot (Amendment 1, R111): each row's smoke cell in the cell set, on bg1-dev-01, read from that cell's receipt
- * and its particle-1 re-read, against conditions 1 and 3 of the pilot list, with gbrain's brain counts, each server's
- * stored memories for the world and each reader's answered and graded questions for condition 1, the paid judge checks,
- * BG1's and BG1-C's, for condition 2, and the mint's Gemini requests per kept world over BG1-C's first five slots
- * (supply.ts's per_kept_world) for condition 3.
+ * BG1-C / BG1-C2 pilot (Amendment 1, R111): each row's smoke cell in the cell set, on bg1-dev-01, read from that cell's
+ * receipt and its re-read receipt(s), against conditions 1, 2 and 3 of the pilot list.
  */
 export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
+  const isBg1c2 = o.set === 'BG1-C2';
+  const label = isBg1c2 ? 'BG1-C2' : 'BG1-C';
+  const leftOut = o.leftOut ?? {};
+  const badLeftOut = leftOutProblems(leftOut);
+  if (badLeftOut.length) refuse(badLeftOut.join('; '));
+  const liveReaders = isBg1c2 ? CONFIRM2_LIVE_READERS : CONFIRM_LIVE_READERS;
+  const rereadReaders: readonly string[] = isBg1c2 ? CONFIRM2_REREAD_READERS : [PARTICLE];
+  const rereadSet = new Set(rereadReaders);
+  const allReaders = isBg1c2 ? CONFIRM2_READERS : CONFIRM_READERS;
+  const judgeOf = isBg1c2 ? bg1c2JudgeOf : bg1JudgeOf;
+  const convs = isBg1c2 ? CONFIRM2_CONVERSATIONS : CONFIRM_CONVERSATIONS;
   const found = findReceipts(dirs);
-  const smoke = confirmCells(o.cells ?? readCellSet(CONFIRM_CELLS_PATH, 'smoke_cells'));
+  const smoke = confirmCells(o.cells ?? (isBg1c2 ? buildBG1C2Manifest().smoke_cells : readCellSet(CONFIRM_CELLS_PATH, 'smoke_cells')), liveReaders, label)
+    .filter(c => !(ROLES[c.system] in leftOut));
+  const expectedPilotArms = smoke.map(c => c.system);
   const reports = o.judgeChecks ?? [];
-  const passing = reports.filter(judgeCheckPasses);
-  const unchecked = Object.entries(CONFIRM_JUDGE_CHECKS).filter(([schema]) => !passing.some(c => schemaOf(c) === schema)).map(([, name]) => name);
-  const judges: PilotCheck = { condition: 2, check: 'judge checks', value: reports.length ? `${passing.length} of ${reports.length} pass${unchecked.length ? `, none of them ${unchecked.join(' or ')}'s` : ''}` : null,
-    line: `a paid ${Object.values(CONFIRM_JUDGE_CHECKS).join(' and a paid ')} judge check, every one passing`, pass: reports.length > 0 && passing.length === reports.length && !unchecked.length };
+  const expectedPilotFp = isBg1c2 && found.length > 0 && dirs.every(d => existsSync(join(d, 'cells'))) ? fingerprintReceiptDirs(dirs) : undefined;
+  let judges: PilotCheck;
+  if (isBg1c2) {
+    const passingJudges = new Set(reports.map(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp, expectedPilotArms)).filter((j): j is string => j !== null));
+    const passingCount = reports.filter(c => panelCheckPasses(c, 'bg1-dev', expectedPilotFp, expectedPilotArms) !== null).length;
+    const missing = CONFIRM2_GATING_JUDGES.filter(j => !passingJudges.has(j));
+    judges = {
+      condition: 2,
+      check: 'R138 blind 3-family judge panel checks',
+      value: reports.length ? `${passingCount} of ${reports.length} pass${missing.length ? `, missing ${missing.join(', ')}` : ''}` : null,
+      line: `paid passing ${CONFIRM2_PANEL_SCHEMA} reports (>=3 families, >=100 decided, kappa >=0.6, <=15% cant_tell) for ${CONFIRM2_GATING_JUDGES.join(' and ')}`,
+      pass: reports.length > 0 && passingCount === reports.length && missing.length === 0,
+    };
+  } else {
+    const passing = reports.filter(judgeCheckPasses);
+    const unchecked = Object.entries(CONFIRM_JUDGE_CHECKS).filter(([schema]) => !passing.some(c => schemaOf(c) === schema)).map(([, name]) => name);
+    judges = { condition: 2, check: 'judge checks', value: reports.length ? `${passing.length} of ${reports.length} pass${unchecked.length ? `, none of them ${unchecked.join(' or ')}'s` : ''}` : null,
+      line: `a paid ${Object.values(CONFIRM_JUDGE_CHECKS).join(' and a paid ')} judge check, every one passing`, pass: reports.length > 0 && passing.length === reports.length && !unchecked.length };
+  }
   const counts = (o.brainCounts ?? {}) as Record<string, unknown>;
   const brain: PilotCheck = { condition: 1, check: 'brain counts (tagged facts, slotted facts, changing slots)', value: o.brainCounts === undefined ? null : BRAIN_COUNTS.map(k => String(counts[k] ?? 'missing')).join(', '),
     line: 'each above 0', pass: BRAIN_COUNTS.every(k => typeof counts[k] === 'number' && (counts[k] as number) > 0) };
   const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
   const memories = (o.memoryCounts ?? {}) as Record<string, unknown>;
-  const supplied = (o.mintRate as { per_kept_world?: unknown } | null | undefined)?.per_kept_world, requests = num(supplied);
-  const mint: PilotCheck = { condition: 3, check: 'Gemini requests per kept world', value: o.mintRate === undefined ? null : requests ?? (supplied === null ? 'no kept world' : 'missing'),
-    line: `at most ${CONFIRM_MINT_LINE}, ${CONFIRM_MINT_FACTOR} times the dev mint's ${CONFIRM_DEV_MINT_REQUESTS}, over ${CONFIRM_CONVERSATIONS[0]} to ${CONFIRM_CONVERSATIONS[CONFIRM_MINT_SLOTS - 1]}`, pass: requests !== null && requests <= CONFIRM_MINT_LINE };
+  const wantMintSlots = convs.slice(0, CONFIRM_MINT_SLOTS);
+  let mintValue: number | string | null;
+  let mintPass: boolean;
+  if (isBg1c2) {
+    const mr = o.mintRate as { mode?: unknown; status?: unknown; slots?: unknown; per_kept_world?: unknown } | null | undefined;
+    const rawSlots = Array.isArray(mr?.slots) ? mr!.slots as Array<{ world?: unknown; kept?: unknown; requests?: unknown }> : null;
+    const validShape = !!rawSlots && rawSlots.length === CONFIRM_MINT_SLOTS
+      && rawSlots.every((s, i) => s?.world === wantMintSlots[i] && typeof s?.kept === 'boolean' && typeof s?.requests === 'number' && Number.isInteger(s.requests) && s.requests >= 0);
+    if (o.mintRate === undefined) {
+      mintValue = null;
+      mintPass = false;
+    } else if (mr?.mode !== 'real') {
+      mintValue = mr?.mode ? `not a real mint (mode ${String(mr.mode)})` : 'missing mint mode (must be real)';
+      mintPass = false;
+    } else if (mr?.status !== 'pass') {
+      mintValue = `supply status ${String(mr?.status ?? 'missing')}`;
+      mintPass = false;
+    } else if (!validShape) {
+      const gotWorlds = rawSlots ? rawSlots.map(s => String(s?.world ?? '?')).join(', ') : 'missing slots';
+      mintValue = `wrong slots (${gotWorlds})`;
+      mintPass = false;
+    } else {
+      const keptSlots = rawSlots!.filter(s => s.kept === true);
+      const kept = keptSlots.length;
+      const totalReqs = rawSlots!.reduce((n, s) => n + (s.requests as number), 0);
+      if (kept === 0) {
+        mintValue = 'no kept world';
+        mintPass = false;
+      } else if (keptSlots.some(s => (s.requests as number) <= 0) || totalReqs <= 0) {
+        mintValue = 'zero Gemini requests on kept slot';
+        mintPass = false;
+      } else {
+        const recomputed = totalReqs / kept;
+        mintValue = Math.round(recomputed * 10) / 10;
+        mintPass = recomputed <= CONFIRM_MINT_LINE;
+      }
+    }
+  } else {
+    const supplied = (o.mintRate as { per_kept_world?: unknown } | null | undefined)?.per_kept_world, requests = num(supplied);
+    mintValue = o.mintRate === undefined ? null : requests ?? (supplied === null ? 'no kept world' : 'missing');
+    mintPass = requests !== null && requests <= CONFIRM_MINT_LINE;
+  }
+  const mint: PilotCheck = { condition: 3, check: 'Gemini requests per kept world', value: mintValue,
+    line: `at most ${CONFIRM_MINT_LINE}, ${CONFIRM_MINT_FACTOR} times the dev mint's ${CONFIRM_DEV_MINT_REQUESTS}, over ${convs[0]} to ${convs[CONFIRM_MINT_SLOTS - 1]}`, pass: mintPass };
   const rows = smoke.map(c => {
     const row = ROLES[c.system], cell = c.arms[0].cell_id;
     const live = found.filter(f => f.receipt.cell_id === cell);
@@ -882,32 +1385,58 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     const qRows = u ? readLoose(join(u.dir, 'rows.ndjson')) : [];
     const worlds = [...new Set(qRows.map(r => String(r.conversation)))];
     if (u && (worlds.length !== 1 || worlds[0] !== CONFIRM_PILOT_WORLD)) refuse(`${u.dir}: the pilot reads the smoke on ${CONFIRM_PILOT_WORLD}, and this receipt holds ${worlds.join(', ') || 'no rows'}`);
-    const frozen = new Set(u ? readLoose(join(u.root, 'runs', String(u.receipt.run_cell ?? u.receipt.cell_id), 'contexts.ndjson')).map(c => String(c.meta?.context_sha256)) : []);
-    const withContext = new Set((u ? readRecords(join(u.dir, 'answers.ndjson'), 'answer') : []).filter(a => a.replicate === 0 && frozen.has(a.context_sha256)).map(a => a.question_id));
+    const ctxPath = u ? join(u.root, 'runs', String(u.receipt.run_cell ?? u.receipt.cell_id), 'contexts.ndjson') : '';
+    const ctxFileSha = u && existsSync(ctxPath) ? sha256(readFileSync(ctxPath)) : null;
+    const frozen = new Set(u ? readLoose(ctxPath).map(c => String(c.meta?.context_sha256)) : []);
+    const liveAnswers = u ? readRecords(join(u.dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0) : [];
+    const liveCtxByQ = new Map(liveAnswers.map(a => [a.question_id, a.context_sha256] as const));
+    const withContext = new Set(liveAnswers.filter(a => frozen.has(a.context_sha256)).map(a => a.question_id));
     const ids = new Set(qRows.map(r => String(r.id)));
     const nFrozen = [...ids].filter(id => withContext.has(id)).length;
     const fill = meanOf(qRows.map(r => (typeof r.fill_rate === 'number' ? r.fill_rate : 0)));
-    const reread = u ? found.find(f => f.receipt.cell_id === rereadCellId(cell, PARTICLE)) : undefined;
+    const rereadsByReader = new Map(rereadReaders.map(r => [r, u ? found.find(f => f.receipt.cell_id === rereadCellId(cell, r)) : undefined] as const));
     const instrument = instrumentFor(c.canonical_instrument).id;
     const tally = (dir: string | undefined, reader: string) => {
-      const ans = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
-      const judge = bg1JudgeOf(reader);
+      const rr = rereadSet.has(reader) ? rereadsByReader.get(reader) : undefined;
+      if (rr && ctxFileSha) {
+        const srcContexts = rr.receipt.source?.contexts;
+        if (isBg1c2 && (!Array.isArray(srcContexts) || srcContexts.length !== 1)) return { answered: 0, graded: 0 };
+        if (Array.isArray(srcContexts)) {
+          const badFile = srcContexts.length === 0 || (srcContexts as Array<{ sha256?: unknown }>).some(x => typeof x?.sha256 !== 'string' || x.sha256 !== ctxFileSha);
+          if (badFile) return { answered: 0, graded: 0 };
+        }
+      }
+      const rawAns = dir ? readRecords(join(dir, 'answers.ndjson'), 'answer').filter(a => a.replicate === 0 && a.reader === reader && ids.has(a.question_id)) : [];
+      const ans = rereadSet.has(reader) ? rawAns.filter(a => liveCtxByQ.get(a.question_id) === a.context_sha256) : rawAns;
+      const judge = judgeOf(reader);
       const graded = new Set((dir ? readRecords(join(dir, 'judgments.ndjson'), 'judgment') : [])
         .filter(j => j.judge_replicate === 0 && j.view === 'gating' && j.judge === judge && j.instrument_id === frontierInstrumentId(instrument, judge) && typeof j.score === 'number').map(j => j.answer_id));
       return { answered: new Set(ans.map(a => a.question_id)).size, graded: new Set(ans.filter(a => graded.has(a.answer_id)).map(a => a.question_id)).size };
     };
-    const tallies = CONFIRM_READERS.map(reader => tally(reader === PARTICLE ? reread?.dir : u?.dir, reader));
-    const cellUsd = num(u?.receipt.spend?.total_usd), readerUsd = num(reread?.receipt.spend?.reader_usd), judgeUsd = num(reread?.receipt.spend?.judge_usd);
-    const unspent = !u ? 'no smoke receipt' : cellUsd === null ? 'no metered spend on the smoke receipt' : !reread ? 'no particle-1 re-read' : reread.receipt.keyless !== false ? 'the particle-1 re-read is not paid'
-      : readerUsd === null || judgeUsd === null ? 'no metered spend on the re-read' : null;
-    const perWorld = unspent ? null : (cellUsd! + readerUsd! + judgeUsd!) / worlds.length;
-    const spendLine = confirmPilotSpendLine(c), ingest = num(u?.receipt.ingest?.wall_ms?.total);
+    const tallies = allReaders.map(reader => tally(rereadSet.has(reader) ? rereadsByReader.get(reader)?.dir : u?.dir, reader));
+    const cellUsd = num(u?.receipt.spend?.total_usd);
+    const liveUnpaid = isBg1c2 && !!u && u.receipt.upstream?.keyless !== false;
+    let unspent: string | null = !u ? 'no smoke receipt' : liveUnpaid ? 'the smoke cell is not paid' : cellUsd === null ? 'no metered spend on the smoke receipt' : null;
+    let rereadUsdTotal = 0;
+    if (!unspent) {
+      for (const r of rereadReaders) {
+        const shortR = r.split(':')[1] ?? r;
+        const rr = rereadsByReader.get(r);
+        const ru = num(rr?.receipt.spend?.reader_usd), ju = num(rr?.receipt.spend?.judge_usd);
+        if (!rr) { unspent = `no ${shortR} re-read`; break; }
+        if (rr.receipt.keyless !== false) { unspent = `the ${shortR} re-read is not paid`; break; }
+        if (ru === null || ju === null) { unspent = `no metered spend on the ${shortR} re-read`; break; }
+        rereadUsdTotal += ru + ju;
+      }
+    }
+    const perWorld = unspent ? null : (cellUsd! + rereadUsdTotal) / worlds.length;
+    const spendLine = isBg1c2 ? confirm2PilotSpendLine(c) : confirmPilotSpendLine(c), ingest = num(u?.receipt.ingest?.wall_ms?.total);
     const stored = num(memories[row]);
     const storedCheck: PilotCheck = { condition: 1, check: 'stored memories', value: o.memoryCounts === undefined ? null : stored ?? 'missing', line: `above 0 for ${CONFIRM_PILOT_WORLD}`, pass: stored !== null && stored > 0 };
     const checks: PilotCheck[] = [
       { condition: 1, check: 'frozen contexts', value: u ? nFrozen : 'no smoke receipt', line: `all ${CONFIRM_PILOT_QUESTIONS} questions`, pass: ids.size === CONFIRM_PILOT_QUESTIONS && nFrozen === CONFIRM_PILOT_QUESTIONS },
       { condition: 1, check: 'mean fill rate', value: fill === null ? (u ? 'no rows' : 'no smoke receipt') : r4(fill), line: `at least ${FILL_GATE}`, pass: fill !== null && fill >= FILL_GATE },
-      { condition: 1, check: `answered and graded (${CONFIRM_READERS.map(r => r.split(':')[1]).join(', ')})`, value: u ? `${tallies.map(t => t.answered).join(', ')} answered, ${tallies.map(t => t.graded).join(', ')} graded` : 'no smoke receipt',
+      { condition: 1, check: `answered and graded (${allReaders.map(r => r.split(':')[1]).join(', ')})`, value: u ? `${tallies.map(t => t.answered).join(', ')} answered, ${tallies.map(t => t.graded).join(', ')} graded` : 'no smoke receipt',
         line: `all ${CONFIRM_PILOT_QUESTIONS} questions by each reader, each graded by its mapped judge`, pass: tallies.every(t => t.answered === CONFIRM_PILOT_QUESTIONS && t.graded === CONFIRM_PILOT_QUESTIONS) },
       row === 'gbrain' ? brain : storedCheck,
       judges,
@@ -915,35 +1444,41 @@ export function confirmPilot(dirs: readonly string[], o: PilotInputs = {}) {
     ];
     return { row, cell, checks, wall_ms_per_world: ingest === null || !worlds.length ? null : Math.round(ingest / worlds.length), pass: checks.every(x => x.pass) };
   });
-  return { schema: 'gbrain-evals/bg1c-pilot/v1', world: CONFIRM_PILOT_WORLD, rows, mint, pass: rows.every(r => r.pass) && mint.pass };
+  return { schema: isBg1c2 ? 'gbrain-evals/bg1c2-pilot/v1' : 'gbrain-evals/bg1c-pilot/v1', world: CONFIRM_PILOT_WORLD, ...(Object.keys(leftOut).length ? { left_out: leftOutList(leftOut) } : {}), rows, mint, pass: rows.every(r => r.pass) && mint.pass };
 }
 export type ConfirmPilot = ReturnType<typeof confirmPilot>;
 
-function confirmPilotMain(argv: readonly string[], dirs: readonly string[], out: string): number {
+function confirmPilotMain(argv: readonly string[], dirs: readonly string[], out: string, set: 'BG1-C' | 'BG1-C2' = 'BG1-C'): number {
   const many = (n: string) => argv.flatMap((a, i) => (a === n && argv[i + 1] ? [argv[i + 1]] : []));
   const read = (path: string): unknown => (existsSync(resolve(path)) ? JSON.parse(readFileSync(resolve(path), 'utf8')) : refuse(`${path} does not exist`));
   const input = (n: string) => { const path = many(n)[0]; return path ? read(path) : undefined; };
   try {
     const cells = many('--cells')[0];
     const judgeChecks = many('--judge-check').map(path => {
-      const published = existsSync(resolve(path)) && existsSync(CONFIRM_BG1_VERDICT_PATH)
+      const published = set === 'BG1-C' && existsSync(resolve(path)) && existsSync(CONFIRM_BG1_VERDICT_PATH)
         && realpathSync(resolve(path)) === realpathSync(CONFIRM_BG1_VERDICT_PATH)
         && createHash('sha256').update(readFileSync(resolve(path))).digest('hex') === CONFIRM_BG1_VERDICT_SHA256;
       if (published) return { report: (read(path) as { judge_check?: unknown }).judge_check, upstream: { keyless: false } };
       const marker = join(dirname(resolve(path)), 'upstream.json');
       return { report: read(path), upstream: existsSync(marker) ? read(marker) : undefined };
     });
-    const p = confirmPilot(dirs, { brainCounts: input('--brain-counts'), memoryCounts: input('--memory-counts'), mintRate: input('--mint-rate'), judgeChecks,
+    const leftOut: Record<string, string> = {};
+    for (const spec of many('--left-out')) {
+      const eq = spec.indexOf('='), row = eq < 0 ? spec : spec.slice(0, eq);
+      if (row in leftOut) refuse(`--left-out names ${row} twice`);
+      leftOut[row] = eq < 0 ? '' : spec.slice(eq + 1);
+    }
+    const p = confirmPilot(dirs, { set, ...(Object.keys(leftOut).length ? { leftOut } : {}), brainCounts: input('--brain-counts'), memoryCounts: input('--memory-counts'), mintRate: input('--mint-rate'), judgeChecks,
       ...(cells ? { cells: readCellSet(resolve(cells), 'smoke_cells') } : {}) });
     mkdirSync(resolve(out), { recursive: true });
     writeFileSync(join(resolve(out), 'pilot.json'), JSON.stringify(p, null, 2) + '\n');
     const hours = (ms: number | null) => (ms === null ? 'unknown' : `${(ms / 3_600_000).toFixed(2)} h`);
     const said = (c: PilotCheck) => `condition ${c.condition} ${c.check} ${c.value ?? 'none given'} (${c.line}) ${c.pass ? 'pass' : 'FAIL'}`;
-    process.stdout.write([`BG1-C pilot on ${p.world}: ${p.pass ? 'pass' : 'FAIL'}`, ...p.rows.map(r => `  ${r.row}: ${r.pass ? 'pass' : 'FAIL'}; ${r.checks.map(said).join('; ')}; ingest wall time per world ${hours(r.wall_ms_per_world)}`),
+    process.stdout.write([`${set} pilot on ${p.world}: ${p.pass ? 'pass' : 'FAIL'}`, ...p.rows.map(r => `  ${r.row}: ${r.pass ? 'pass' : 'FAIL'}; ${r.checks.map(said).join('; ')}; ingest wall time per world ${hours(r.wall_ms_per_world)}`),
       `  mint: ${p.mint.pass ? 'pass' : 'FAIL'}; ${said(p.mint)}`].join('\n') + '\n');
     if (p.pass) return 0;
     const failed = [...p.rows.flatMap(r => r.checks.filter(c => !c.pass).map(c => `${r.row} condition ${c.condition} (${c.check})`)), ...(p.mint.pass ? [] : [`mint condition ${p.mint.condition} (${p.mint.check})`])];
-    process.stderr.write(`BG1-C pilot failed: ${failed.join('; ')}\n`);
+    process.stderr.write(`${set} pilot failed: ${failed.join('; ')}\n`);
     return 3;
   } catch (e) {
     if (!(e instanceof VerdictError)) throw e;
@@ -954,12 +1489,15 @@ function confirmPilotMain(argv: readonly string[], dirs: readonly string[], out:
 
 // ─── CLI ─────────────────────────────────────────────────────────────
 
-/** The gbrain release a BG1-C run measures: the cell set's gbrain_build.release. A cell set without one, or a --release that differs from it, refuses. */
-function confirmRelease(cellsPath: string, given: string | undefined): string {
-  const set = existsSync(cellsPath) ? JSON.parse(readFileSync(cellsPath, 'utf8')) as { gbrain_build?: { release?: unknown } } : refuse(`the BG1-C cell set ${cellsPath} does not exist; pass --cells <file>`);
-  const pinned = set.gbrain_build?.release;
-  const release = typeof pinned === 'string' && /^v\d+(\.\d+)+$/.test(pinned) ? pinned : refuse(`the BG1-C cell set ${cellsPath} names no gbrain release in gbrain_build.release, so confirm cannot say which release it measures`);
-  return given === undefined || given === release ? release : refuse(`--release ${given} is not the gbrain release the BG1-C cell set pins, ${release} (${cellsPath}); confirm measures the cell set's release`);
+/** The gbrain release a BG1-C or BG1-C2 run measures: the cell set's gbrain_build.release. A cell set without one, or a --release that differs from it, refuses. */
+function confirmRelease(cellsPath: string | undefined, given: string | undefined, setName: 'BG1-C' | 'BG1-C2' = 'BG1-C'): string {
+  const src = cellsPath ?? (setName === 'BG1-C2' ? 'bg1c2.ts' : CONFIRM_CELLS_PATH);
+  const loaded = setName === 'BG1-C2' && !cellsPath
+    ? buildBG1C2Manifest() as { gbrain_build?: { release?: unknown } }
+    : existsSync(src) ? JSON.parse(readFileSync(src, 'utf8')) as { gbrain_build?: { release?: unknown } } : refuse(`the ${setName} cell set ${src} does not exist; pass --cells <file>`);
+  const pinned = loaded.gbrain_build?.release;
+  const release = typeof pinned === 'string' && /^v\d+(\.\d+)+$/.test(pinned) ? pinned : refuse(`the ${setName} cell set ${src} names no gbrain release in gbrain_build.release, so confirm cannot say which release it measures`);
+  return given === undefined || given === release ? release : refuse(`--release ${given} is not the gbrain release the ${setName} cell set pins, ${release} (${src}); confirm measures the cell set's release`);
 }
 
 export function main(argv: string[], deps: LoadDeps = {}): number {
@@ -975,8 +1513,8 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
   }
   const confirm = mode === 'confirm';
   const set = (one('--set') ?? (confirm ? 'BG1-C' : 'BG1')) as LoadOptions['set'];
-  if (mode === 'pilot' && set === 'BG1-C') return confirmPilotMain(argv, dirs, out);
-  if (confirm && set !== 'BG1-C') { process.stderr.write(`confirm reads set BG1-C only, not ${set}\n`); return 2; }
+  if (mode === 'pilot' && (set === 'BG1-C' || set === 'BG1-C2')) return confirmPilotMain(argv, dirs, out, set);
+  if (confirm && set !== 'BG1-C' && set !== 'BG1-C2') { process.stderr.write(`confirm reads set BG1-C only, not ${set}\n`); return 2; }
   if (!confirm && set !== 'BG1' && set !== 'BG1-dev3') { process.stderr.write(`--set takes BG1 or BG1-dev3, not ${set}\n`); return 2; }
   const look = confirm && argv.includes('--look');
   const leftOut: Record<string, string> = {};
@@ -986,7 +1524,8 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
     leftOut[row] = eq < 0 ? '' : spec.slice(eq + 1);
   }
   try {
-    const release = confirm ? confirmRelease(resolve(one('--cells') ?? CONFIRM_CELLS_PATH), one('--release')) : undefined;
+    const cellsFlag = one('--cells');
+    const release = confirm ? confirmRelease(cellsFlag ? resolve(cellsFlag) : undefined, one('--release'), set as 'BG1-C' | 'BG1-C2') : undefined;
     const bad = leftOutProblems(leftOut);
     if (bad.length) refuse(bad.join('; '));
     const countsPath = confirm ? one('--brain-counts') : undefined;
@@ -997,7 +1536,17 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
     if (look && existsSync(marker)) refuse(`this run already took its look (${marker}); Amendment 1 allows one look, and no second look counts`);
     if (confirm && !look) {
       if (!existsSync(marker)) refuse(`the final analysis comes after the look, and ${marker} does not exist; run confirm --look on the first ${CONFIRM_LOOK_N} kept worlds into the same --out first`);
-      const record = JSON.parse(readFileSync(marker, 'utf8')) as { decision?: string; left_out?: Array<{ row: string; reason: string }> };
+      const record = JSON.parse(readFileSync(marker, 'utf8')) as { schema?: string; release?: string; manifest_sha256?: string | null; decision?: string; left_out?: Array<{ row: string; reason: string }> };
+      const wantSchema = set === 'BG1-C2' ? 'gbrain-evals/bg1c2-look/v1' : 'gbrain-evals/bg1c-look/v1';
+      if ((set === 'BG1-C2' && record.schema !== wantSchema) || (record.schema !== undefined && record.schema !== wantSchema)) {
+        refuse(`the look record (${marker}) is ${record.schema ?? 'untagged'}, not ${wantSchema}; each confirmation runs its own look`);
+      }
+      if ((set === 'BG1-C2' && record.release !== release) || (record.release !== undefined && record.release !== release)) {
+        refuse(`the look record (${marker}) is for ${record.release ?? 'unknown'}, not ${release}`);
+      }
+      if (input.manifest_sha256 && ((set === 'BG1-C2' && record.manifest_sha256 !== input.manifest_sha256) || (record.manifest_sha256 && record.manifest_sha256 !== input.manifest_sha256))) {
+        refuse(`the look record (${marker}) pinned manifest ${record.manifest_sha256 ?? 'none'}, not ${input.manifest_sha256}`);
+      }
       if (record.decision !== 'continue') refuse(`the run stopped at its look (${marker}), so the look's verdict stands and no final analysis counts`);
       if (JSON.stringify(record.left_out ?? []) !== JSON.stringify(leftOutList(leftOut))) refuse(`the final analysis leaves out ${rowsOut(leftOutList(leftOut))}, but the look left out ${rowsOut(record.left_out ?? [])}; both read the same rows, with the same reasons`);
     }
@@ -1008,24 +1557,33 @@ export function main(argv: string[], deps: LoadDeps = {}): number {
       process.stdout.write(`pilot: ${pilot.worlds} worlds; N_required ${sizing.n_required_max}, N_final ${sizing.n_final}${sizing.pause ? ' (above the cap: pause for GBEV-3)' : ''}\n`);
       return sizing.pause ? 3 : 0;
     }
-    const judgeCheck = one('--judge-check') ? JSON.parse(readFileSync(one('--judge-check')!, 'utf8')) : undefined;
+    const judgeCheckPaths = argv.flatMap((a, i) => (a === '--judge-check' && argv[i + 1] ? [argv[i + 1]] : []));
+    const judgeCheck = judgeCheckPaths[0] ? JSON.parse(readFileSync(judgeCheckPaths[0], 'utf8')) : undefined;
+    const judgeChecks: PilotJudgeCheck[] | undefined = confirm && set === 'BG1-C2'
+      ? judgeCheckPaths.map(p => {
+        const abs = resolve(p);
+        if (!existsSync(abs)) refuse(`${p} does not exist`);
+        const upstreamPath = join(dirname(abs), 'upstream.json');
+        return { report: JSON.parse(readFileSync(abs, 'utf8')), upstream: existsSync(upstreamPath) ? JSON.parse(readFileSync(upstreamPath, 'utf8')) : undefined };
+      })
+      : undefined;
     if (confirm) {
       const wordsOf = (c: ConfirmAnalysis) => CONFIRM_COMPARISONS.map(k => {
         const x = c.comparisons.find(y => y.key === k.key);
         return x ? `${x.key} ${x.word ?? 'no test'}${x.descriptive ? ' (descriptive)' : ''}` : `${k.key} ${c.not_run.find(y => y.key === k.key)!.status}`;
       }).join('; ');
       if (look) {
-        const l = lookConfirm(input, { release: release!, leftOut, judgeCheck, brainCounts });
+        const l = lookConfirm(input, { release: release!, leftOut, judgeCheck, judgeChecks, brainCounts });
         writeFileSync(marker, JSON.stringify(l, null, 2) + '\n', { flag: 'wx' });
         if (l.verdict) writeFileSync(join(dir, 'confirm.json'), JSON.stringify(l.verdict, null, 2) + '\n');
         const stats = l.comparisons.map(x => `${x.key} ${x.status}${x.z === null ? '' : `, z ${x.z.toFixed(2)}, CP ${x.cp!.toFixed(2)}`}`).join('; ');
-        process.stdout.write(l.verdict ? `BG1-C look: stop at ${CONFIRM_LOOK_N} worlds; row ${l.verdict.outcome.row} (${l.verdict.outcome.result}); ${wordsOf(l.verdict)}${l.verdict.worst_case.disagrees ? '; the worst case disagrees' : ''}\n`
-          : `BG1-C look: continue to ${CONFIRM_N} worlds; ${stats}\n`);
+        process.stdout.write(l.verdict ? `${set} look: stop at ${CONFIRM_LOOK_N} worlds; row ${l.verdict.outcome.row} (${l.verdict.outcome.result}); ${wordsOf(l.verdict)}${l.verdict.worst_case.disagrees ? '; the worst case disagrees' : ''}\n`
+          : `${set} look: continue to ${CONFIRM_N} worlds; ${stats}\n`);
         return 0;
       }
-      const c = analyzeConfirm(input, { release: release!, leftOut, judgeCheck, brainCounts });
+      const c = analyzeConfirm(input, { release: release!, leftOut, judgeCheck, judgeChecks, brainCounts });
       writeFileSync(join(dir, 'confirm.json'), JSON.stringify(c, null, 2) + '\n');
-      process.stdout.write(`BG1-C: row ${c.outcome.row} (${c.outcome.result}); ${wordsOf(c)}; ${c.worlds} worlds, ${c.common} of ${c.planned} questions in the common set${c.worst_case.disagrees ? '; the worst case disagrees' : ''}\n`);
+      process.stdout.write(`${set}: row ${c.outcome.row} (${c.outcome.result}); ${wordsOf(c)}; ${c.worlds} worlds, ${c.common} of ${c.planned} questions in the common set${c.worst_case.disagrees ? '; the worst case disagrees' : ''}\n`);
       return 0;
     }
     const a = analyze(input, { judgeCheck });
