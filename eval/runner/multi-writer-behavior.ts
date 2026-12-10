@@ -52,7 +52,7 @@ import { evalEngineKind, rustAddonIdentity, type EvalEngineKind } from './eval-e
 import { gbrainSpecFrom, overlaySummary, resolveGbrainUnderTest, OVERLAY_ROOT, type GbrainUnderTest } from './gbrain-under-test.ts';
 import { createBrain, operatorCalls, runWriters, type SwitchSetting } from './multi-writer/brain.ts';
 import { judgeSwitch, normalizeForParity, type Status, type SwitchProof } from './multi-writer/classify.ts';
-import { checkAccess, checkDeletion, checkDuplicates, checkFailover, checkFacts, checkLinks, checkLostUpdates, checkTimeline, measureLatency, SERIAL_SCRIPT, type CheckResult, type Ctx } from './multi-writer/scenarios.ts';
+import { checkAccess, checkExtractionPrivacy, checkMemberRemoval, checkTimelineLimit, checkN22Owner, checkN22Surfaces, checkN22OwnerPages, N22_CHECKS, checkDeletion, checkDuplicates, checkFailover, checkFacts, checkLinks, checkLostUpdates, checkTimeline, measureLatency, SERIAL_SCRIPT, type CheckResult, type Ctx } from './multi-writer/scenarios.ts';
 
 const REPO = resolve(import.meta.dir, '../..');
 export const SCHEMA = 'gbrain-evals.multi-writer-behavior.v1';
@@ -61,7 +61,7 @@ const CHECKS: Record<string, (ctx: Ctx) => Promise<CheckResult>> = {
   c1: checkLostUpdates, c2: checkDuplicates, c3: checkLinks, c4: checkTimeline, c5: checkDeletion, c6: checkFacts, c7: checkAccess,
 };
 /** Draft checks run only when named in --checks; the default run stays c1 to c7. */
-const DRAFT_CHECKS: Record<string, (ctx: Ctx) => Promise<CheckResult>> = { c8: checkFailover };
+const DRAFT_CHECKS: Record<string, (ctx: Ctx) => Promise<CheckResult>> = { c8: checkFailover, c10: checkMemberRemoval, c11: checkExtractionPrivacy, c12: checkTimelineLimit, ...N22_CHECKS, c12own: checkN22Owner, c12s: checkN22Surfaces, c12ownp: checkN22OwnerPages };
 const DEFAULT_CHECKS = Object.keys(CHECKS).join(',');
 
 function flag(argv: readonly string[], name: string): string | undefined {

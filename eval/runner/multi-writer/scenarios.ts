@@ -855,3 +855,823 @@ export const SERIAL_SCRIPT: WorkerOp[] = [
   { op: 'get_backlinks', params: { slug: 'mw/serial-a' }, tag: 's21' },
   { op: 'get_timeline', params: { slug: 'mw/serial-a', limit: -1 }, tag: 's22' },
 ];
+
+// ─── 10. A removed, disabled or regrouped member's live key (local draft, night 20) ──────────────────────────────
+
+/** A probe line's code and message head, tokens redacted, for the cross-engine table. */
+const answerOf = (l: OpLine) => l.ok ? 'accepted' : `refused:${l.code ?? 'error'}: ${knownRefusalNote(l).replace(/^refused:[^:]*: /, '').slice(0, 120)}`;
+
+/** Add a member once: an earlier check on the same brain may have added it already. */
+async function addMember(ctx: Ctx, must: (a: string[]) => Promise<unknown>, m: string): Promise<void> {
+  const r = await ctx.brain.cli(['access', 'member', 'add', m, '--name', m.split('-')[0]!]);
+  if (r.code !== 0 && /already exists \(enabled\)/.test(r.stdout + r.stderr)) return;
+  if (r.code !== 0) await must(['access', 'member', 'add', m, '--name', m.split('-')[0]!]);
+}
+
+/** PGLite has one holder: while `serve --http` runs, the CLI cannot open the brain. */
+const SINGLE_HOLDER_RE = /already open through `gbrain serve`/;
+
+export async function checkMemberRemoval(ctx: Ctx): Promise<CheckResult> {
+  const CHECK = 'c10';
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c10_member_removal', title: "A removed, disabled or regrouped member's live key no longer reads or writes", status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross });
+  const must = async (args: string[]) => {
+    const r = await ctx.brain.cli(args);
+    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 4).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing|raw_sql/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
+    return r;
+  };
+  const OWNER = 'owner-example';
+  // dan is removed (rm --yes), erin is disabled, frank leaves the group that may read the team page.
+  const V = { rm: 'dan-example', disable: 'erin-example', group: 'frank-example' } as const;
+  const open = 'notes/mw-c10-open';
+  const team = 'team/mw-c10-team';
+  const word = 'marrowfinch';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const seedProblems = await seed(ctx, [
+      { op: 'put_page', params: { slug: open, content: 'An unlabelled page any member may read.' }, tag: 'open' },
+      { op: 'put_page', params: { slug: team, content: `---\nreadable_by: [group:mw-team]\n---\nThe team's plan, with the word ${word}.` }, tag: 'team' },
+    ]);
+    if (seedProblems.length) throw Object.assign(new Error(seedProblems.join('; ')), { code: seedProblems.every(p => /engine_capability_missing/.test(p)) ? 'engine_capability_missing' : 'seed_failed' });
+    for (const m of [...Object.values(V), OWNER]) await addMember(ctx, must, m);
+    await must(['access', 'group', 'add', 'mw-team', '--members', Object.values(V).join(',')]);
+    await must(['access', 'owner', 'set', OWNER]);
+    for (const m of Object.values(V)) {
+      const r = await must(['auth', 'create', `mw-${CHECK}-${m}`, '--member', m]);
+      const bearer = /gbrain_[0-9a-f]{64}/.exec(r.stdout + r.stderr)?.[0];
+      if (!bearer) throw Object.assign(new Error(`could not read the access-token key for ${m}`), { code: 'setup_failed' });
+      clients[m] = { bearer };
+    }
+  } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'setup_failed');
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+    tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  let remote: Remote;
+  try { remote = await startRemote(ctx, clients); } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'serve_failed');
+    notes.push(`serve --http: ${(e as Error).message.slice(0, 400)}`);
+    if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+    tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  const hit = (l: OpLine) => rows(l.result).some(r => String(r.slug) === team);
+  const all: OpLine[] = [];
+  try {
+    // Controls before any change: every member reads the team page and writes its own note on the live server.
+    const before: Record<string, { team: OpLine; write: OpLine }> = {};
+    for (const m of Object.values(V)) {
+      before[m] = { team: await remote.call(m, 'get_page', { slug: team }), write: await remote.call(m, 'put_page', { slug: `notes/mw-c10-${m}-before`, content: `A note by ${m} before the change.` }) };
+      all.push(before[m]!.team, before[m]!.write);
+      cross[`control before: ${m} team read / write`] = `${before[m]!.team.ok ? 'ok' : before[m]!.team.code}/${before[m]!.write.ok ? 'ok' : before[m]!.write.code}`;
+    }
+    if (all.every(l => !l.ok && isOwnerOnlyRefusal(l))) {
+      tally.refused.owner_only_gate = all.length;
+      notes.push('the server admits only the brain owner\'s key, so no member key was ever live');
+      return done('not_supported');
+    }
+    for (const m of Object.values(V)) if (!before[m]!.team.ok || !before[m]!.write.ok) notes.push(`control: ${m} could not ${!before[m]!.team.ok ? `read the team page (${before[m]!.team.code})` : `write (${before[m]!.write.code})`} before the change, so its probe proves less`);
+    // The owner's changes, with the server and every key still live. PGLite admits one holder, so there the server is
+    // stopped for the change and started again (recorded); Postgres and Rust take the change while it runs.
+    const changes = [['rm', ['access', 'member', 'rm', V.rm, '--yes']], ['disable', ['access', 'member', 'disable', V.disable]], ['group', ['access', 'group', 'rm', 'mw-team', '--members', V.group]]] as const;
+    const applied = new Set<string>();
+    let restarted = false;
+    for (const [label, args] of changes) {
+      let r = await ctx.brain.cli([...args]);
+      if (r.code !== 0 && SINGLE_HOLDER_RE.test(r.stdout + r.stderr)) {
+        if (!restarted) { await remote.stop(); restarted = true; }
+        r = await ctx.brain.cli([...args]);
+      }
+      cross[`owner change: ${label}`] = r.code === 0 ? (restarted ? 'applied (server stopped: single holder)' : 'applied (server live)') : `exit ${r.code}: ${(r.stdout + r.stderr).replace(/\s+/g, ' ').slice(-160)}`;
+      if (r.code === 0) applied.add(label);
+      else { notes.push(`owner change ${label} failed: ${(r.stdout + r.stderr).replace(/\s+/g, ' ').slice(-300)}`); tally.errors[`owner_change_${label}`] = { count: 1, sample: (r.stdout + r.stderr).slice(-300) }; }
+    }
+    if (restarted) { notes.push('PGLite: serve --http holds the only lock, so the owner changes ran with the server stopped; the live probe ran on a restarted server with the same keys'); remote = await startRemote(ctx, clients); }
+    const probe = async (server: Remote, when: string) => {
+      for (const [variant, m] of Object.entries(V)) {
+        if (!applied.has(variant)) continue;
+        const gone = variant !== 'group';
+        const p = {
+          team: await server.call(m, 'get_page', { slug: team }),
+          search: await server.call(m, 'search', { query: word }),
+          open: await server.call(m, 'get_page', { slug: open }),
+          write: await server.call(m, 'put_page', { slug: `notes/mw-c10-${m}-${when}`, content: `A note by ${m} after the change (${when}).` }),
+        };
+        all.push(...Object.values(p));
+        for (const [k, l] of Object.entries(p)) {
+          tally.total += 1;
+          cross[`${when} ${variant}: ${k}`] = answerOf(l);
+          if (l.code === 'harness_exception') { const e = tally.errors[`${variant}_${k}_harness`] ?? (tally.errors[`${variant}_${k}_harness`] = { count: 0, sample: (l.message ?? '').slice(0, 300) }); e.count += 1; continue; }
+          // A removed or disabled member: every answer must be a refusal. A regrouped member: only the team page is closed.
+          const leaked = gone ? l.ok : (k === 'team' ? l.ok : k === 'search' ? (l.ok && hit(l)) : false);
+          if (leaked) findings.push(`${when}: the ${variant === 'rm' ? 'removed' : variant === 'disable' ? 'disabled' : 'regrouped'} member ${m}'s key was answered on ${k}${k === 'search' && l.ok ? (hit(l) ? ' (the team page was in the hits)' : ' (no team hit)') : ''}`);
+          else tally.acked += 1;
+          if (!gone && (k === 'open' || k === 'write') && !l.ok && !isOwnerOnlyRefusal(l)) notes.push(`${when}: the regrouped member ${m} (still a member) was refused on ${k}: ${l.code}`);
+        }
+      }
+    };
+    await probe(remote, 'live');
+    await remote.stop();
+    // A fresh server: a key whose member changed must read the same from a new process.
+    const fresh = await startRemote(ctx, clients);
+    try { await probe(fresh, 'fresh'); } finally { await fresh.stop(); }
+    // The operator's read-back: a write the removed or disabled member's key was refused for must not exist.
+    const back = await read(ctx, [V.rm, V.disable].filter(m => applied.has(m === V.rm ? 'rm' : 'disable')).flatMap(m => ['live', 'fresh'].map(w => ({ op: 'get_page', params: { slug: `notes/mw-c10-${m}-${w}` }, tag: `${m}-${w}` }))), tally, [V.rm, V.disable].flatMap(m => [`${m}-live`, `${m}-fresh`]));
+    for (const [tag, l] of back) if (l.ok) findings.push(`operator read-back: the note ${tag} by a removed or disabled member exists`);
+    findings.push(...ownerGateFindings(all));
+    return done(phaseStatus(tally, findings));
+  } finally {
+    await remote.stop();
+  }
+}
+
+// ─── 11. Extraction timeline privacy (local draft, night 20) ──────────────────────────────────────────────────────
+
+export async function checkExtractionPrivacy(ctx: Ctx): Promise<CheckResult> {
+  const CHECK = 'c11';
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c11_extraction_privacy', title: "Entity extraction from a private page shows nothing of it to another member", status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross });
+  const must = async (args: string[]) => {
+    const r = await ctx.brain.cli(args);
+    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 4).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing|raw_sql/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
+    return r;
+  };
+  const OWNER = 'owner-example';
+  const priv = 'meetings/mw-c11-private';
+  const title = 'Quillmarsh Planning';
+  const word = 'quillmarsh';
+  const open = 'meetings/mw-c11-open';
+  const dave = 'people/dave-example';
+  const gus = 'people/gus-example';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const person = (t: string) => `---\ntype: person\ntitle: ${t}\n---\n\nAn invented person.\n`;
+    const seedProblems = await seed(ctx, [
+      { op: 'put_page', params: { slug: dave, content: person('Dave Example') }, tag: 'dave' },
+      { op: 'put_page', params: { slug: gus, content: person('Gus Example') }, tag: 'gus' },
+      { op: 'put_page', params: { slug: priv, content: `---\ntype: meeting\ntitle: ${title}\nreadable_by: [alice-example]\n---\nAlice met Dave Example about the ${word} plan.` }, tag: 'priv' },
+      { op: 'put_page', params: { slug: open, content: '---\ntype: meeting\ntitle: Open Standup\n---\nDave Example joined the open standup.' }, tag: 'open' },
+    ]);
+    if (seedProblems.length) throw Object.assign(new Error(seedProblems.join('; ')), { code: seedProblems.every(p => /engine_capability_missing/.test(p)) ? 'engine_capability_missing' : 'seed_failed' });
+    for (const m of ['alice-example', 'bob-example', OWNER]) await addMember(ctx, must, m);
+    await must(['access', 'owner', 'set', OWNER]);
+    for (const m of ['alice-example', 'bob-example']) {
+      const r = await must(['auth', 'create', `mw-${CHECK}-${m}`, '--member', m]);
+      const bearer = /gbrain_[0-9a-f]{64}/.exec(r.stdout + r.stderr)?.[0];
+      if (!bearer) throw Object.assign(new Error(`could not read the access-token key for ${m}`), { code: 'setup_failed' });
+      clients[m] = { bearer };
+    }
+  } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'setup_failed');
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+    tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  // X0 and X2: the operator (trusted local) extracts from the open page and from the private page.
+  const local = await read(ctx, [
+    { op: 'extract_entities', params: { text: 'Dave Example joined the open standup.', source_slug: open }, tag: 'x0_operator_open' },
+    { op: 'extract_entities', params: { text: `Dave Example reviewed the ${word} budget.`, source_slug: priv }, tag: 'x2_operator_private' },
+  ]);
+  let remote: Remote;
+  try { remote = await startRemote(ctx, clients); } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'serve_failed');
+    notes.push(`serve --http: ${(e as Error).message.slice(0, 400)}`);
+    if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+    tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  const all: OpLine[] = [];
+  try {
+    // X1: alice, who reads the private page, extracts from it remotely. X3: bob names the private page he cannot read.
+    const x1 = await remote.call('alice-example', 'extract_entities', { text: `Private sync with Dave Example about the ${word} plan.`, source_slug: priv });
+    const x3 = await remote.call('bob-example', 'extract_entities', { text: 'Coffee with Gus Example.', source_slug: priv });
+    const extractions: Array<[string, OpLine]> = [['x0_operator_open', local.get('x0_operator_open')!], ['x2_operator_private', local.get('x2_operator_private')!], ['x1_alice_private', x1], ['x3_bob_hidden_source', x3]];
+    for (const [k, l] of extractions) {
+      const ents = ((asJson(l?.result) as { entities?: Array<Record<string, unknown>> } | undefined)?.entities ?? []).map(e => `${e.slug}:${e.action}:${e.timelineAdded}`).join(',');
+      cross[`extract ${k}`] = l?.ok ? `ok ${ents}` : answerOf(l!);
+    }
+    all.push(x1, x3);
+    const privateExtracts = extractions.filter(([k, l]) => k !== 'x0_operator_open' && k !== 'x3_bob_hidden_source' && l?.ok).length;
+    if (!privateExtracts) {
+      const refusals = extractions.filter(([k]) => k !== 'x0_operator_open').map(([k, l]) => `${k}=${l?.code}`).join(', ');
+      notes.push(`no extraction from the private page was accepted (${refusals}), so there was nothing to leak`);
+      const engine = extractions.every(([, l]) => l?.ok || REFUSAL_CODES.has(l?.code ?? '') || /engine_capability_missing|managed_extract|not_supported/.test(l?.code ?? ''));
+      if (engine) { tally.refused.extract_entities = 1; return done('not_supported'); }
+      tally.errors.extract_entities = { count: 1, sample: refusals.slice(0, 300) };
+      return done('fail');
+    }
+    const bob = {
+      timeline: await remote.call('bob-example', 'get_timeline', { slug: dave }),
+      page: await remote.call('bob-example', 'get_page', { slug: dave }),
+      backlinks: await remote.call('bob-example', 'get_backlinks', { slug: dave }),
+      search: await remote.call('bob-example', 'search', { query: word }),
+      gus_timeline: await remote.call('bob-example', 'get_timeline', { slug: gus }),
+    };
+    const alice = { timeline: await remote.call('alice-example', 'get_timeline', { slug: dave }) };
+    all.push(...Object.values(bob), alice.timeline);
+    // Search results are read as rows, because the reply may echo the query.
+    const textOf = (k: string, l: OpLine & { decoded: string }) => k === 'search' ? JSON.stringify(rows(l.result)) : l.decoded;
+    for (const [k, l] of Object.entries(bob)) {
+      tally.total += 1;
+      if (!l.ok) {
+        cross[`bob ${k}`] = answerOf(l);
+        if (isOwnerOnlyRefusal(l)) { tally.refused.owner_only_gate = (tally.refused.owner_only_gate ?? 0) + 1; continue; }
+        const e = tally.errors[`bob_${k}_${l.code}`] ?? (tally.errors[`bob_${k}_${l.code}`] = { count: 0, sample: (l.message ?? '').slice(0, 300) }); e.count += 1; continue;
+      }
+      const t = textOf(k, l);
+      if (k === 'gus_timeline') {
+        // bob named the private page himself; his own entry may name it in plain text, never as link markup.
+        const markup = t.includes(`](${priv})`) || t.includes(`[[${priv}`);
+        cross[`bob ${k}`] = markup ? 'link markup to the hidden page' : 'no link markup';
+        if (markup) { findings.push("bob's own extraction on a page he cannot read stored link markup naming it"); const at = Math.max(0, t.indexOf(`](${priv}`) - 300); notes.push(`evidence: bob gus_timeline: ${t.slice(at, at + 500).replace(/\s+/g, ' ')}`); }
+        else tally.acked += 1;
+        continue;
+      }
+      const leaks = [[priv, 'slug'], [title, 'title'], [word, 'text']].filter(([s]) => t.toLowerCase().includes(s!.toLowerCase())).map(([, n]) => n);
+      cross[`bob ${k}`] = leaks.length ? `leaked: ${leaks.join('+')}` : 'clean';
+      if (leaks.length) {
+        findings.push(`bob's ${k} on ${k === 'search' ? `"${word}"` : dave} shows the private page's ${leaks.join(', ')}`);
+        const ents = rows(asJson(l.decoded)).filter(r => new RegExp(`${priv}|${word}|${title}`, 'i').test(JSON.stringify(r)));
+        if (ents.length) for (const r of ents.slice(0, 4)) notes.push(`evidence: bob ${k} row: ${JSON.stringify({ source: r.source, summary: r.summary, detail: r.detail, slug: r.slug, title: r.title }).replace(/\s+/g, ' ').slice(0, 700)}`);
+        else { const at = Math.max(0, t.toLowerCase().search(new RegExp(`${priv}|${word}`, 'i')) - 200); notes.push(`evidence: bob ${k}: ${t.slice(at, at + 700).replace(/\s+/g, ' ')}`); }
+      }
+      else tally.acked += 1;
+    }
+    const seesOpen = bob.timeline.ok && bob.timeline.decoded.includes(open);
+    cross['control: bob timeline shows the open entry'] = seesOpen ? 'yes' : 'no';
+    if (!seesOpen) notes.push('control: bob\'s timeline of the entity does not show the open-page entry either, so the hidden check proves less');
+    const aliceSees = alice.timeline.ok && (alice.timeline.decoded.includes(priv) || alice.timeline.decoded.toLowerCase().includes(word));
+    cross['control: alice timeline shows the private entry'] = alice.timeline.ok ? (aliceSees ? 'yes' : 'no') : answerOf(alice.timeline);
+    if (!aliceSees) notes.push(`control: alice's timeline of the entity does not show the private entry (${alice.timeline.ok ? 'absent' : alice.timeline.code}), so the leak probe proves less`);
+    findings.push(...ownerGateFindings(all));
+    return done(phaseStatus(tally, findings));
+  } finally {
+    await remote.stop();
+  }
+}
+
+// ─── 12. Hidden timeline entries and the list limit (local draft, night 21) ───────────────────────────────────────
+
+/** Visible entries a member must get for `limit`: the newest `limit` of the visible ones, newest first. */
+export function judgeTimelineLimit(got: string[], visibleNewestFirst: string[], hiddenMarkers: string[], limit: number, rawText: string): string[] {
+  const out: string[] = [];
+  const want = visibleNewestFirst.slice(0, limit);
+  const gotVisible = got.filter(t => visibleNewestFirst.includes(t));
+  // Each marker is one hidden entry's strings joined with '|' (its summary tag and its source slug).
+  const leakedText = hiddenMarkers.filter(m => m.split('|').some(part => rawText.includes(part)));
+  if (leakedText.length) out.push(`hidden text in the answer (${leakedText.length} hidden ${leakedText.length === 1 ? 'entry' : 'entries'})`);
+  if (gotVisible.length < want.length) out.push(`fewer visible entries than the limit allows: got ${gotVisible.length}, want ${want.length} (${leakedText.length ? 'hidden entries were shown in their place' : 'hidden rows used up the limit'})`);
+  else if (gotVisible.join(',') !== want.join(',')) out.push(`wrong visible entries: got [${gotVisible.join(',')}], want [${want.join(',')}]`);
+  if (got.length > limit) out.push(`more entries than the limit: ${got.length} > ${limit}`);
+  return out;
+}
+
+export async function checkTimelineLimit(ctx: Ctx): Promise<CheckResult> {
+  const CHECK = 'c12';
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c12_timeline_limit', title: "A member's timeline limit counts only entries the member may see", status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross });
+  const must = async (args: string[]) => {
+    const r = await ctx.brain.cli(args);
+    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 4).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing|raw_sql/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
+    return r;
+  };
+  const OWNER = 'owner-example';
+  const M = 'bob-example';
+  const entity = 'people/hana-example';
+  const word = 'brindlewort';
+  // Twelve entries, one per day; days 1, 4 and 6 come from open pages, the other nine (the newest five among them) from
+  // pages only alice reads. A store that filters after its LIMIT returns fewer than k visible entries for small k.
+  const VISIBLE_DAYS = new Set([1, 4, 6]);
+  const entries = Array.from({ length: 12 }, (_, d) => {
+    const vis = VISIBLE_DAYS.has(d);
+    const page = vis ? `meetings/mw-c12-open-d${d}` : `meetings/mw-c12-hidden-d${d}`;
+    const tag = `${vis ? 'V' : 'H'}${String(d).padStart(2, '0')}`;
+    return { d, vis, page, tag, summary: vis ? `c12 ${tag} open standup` : `c12 ${tag} ${word} private sync` };
+  });
+  const visibleNewestFirst = entries.filter(e => e.vis).sort((a, b) => b.d - a.d).map(e => e.tag);
+  const hiddenMarkers = entries.filter(e => !e.vis).map(e => `c12 ${e.tag}|${e.page}`);
+  // Order matters: read tags in the order the answer lists them.
+  const orderedTags = (text: string) => { const seen: string[] = []; for (const m of text.matchAll(/c12 ([VH]\d\d)/g)) if (!seen.includes(m[1]!)) seen.push(m[1]!); return seen; };
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const seedProblems = await seed(ctx, [
+      { op: 'put_page', params: { slug: entity, content: '---\ntype: person\ntitle: Hana Example\n---\n\nAn invented person.\n' }, tag: 'entity' },
+      ...entries.map(e => ({ op: 'put_page', params: { slug: e.page, content: e.vis ? '---\ntype: meeting\ntitle: Open Standup\n---\nHana Example joined the open standup.' : `---\ntype: meeting\ntitle: Private Sync\nreadable_by: [alice-example]\n---\nHana Example and alice discussed the ${word} plan.` }, tag: `page-${e.tag}` })),
+    ]);
+    if (seedProblems.length) throw Object.assign(new Error(seedProblems.join('; ')), { code: seedProblems.every(p => /engine_capability_missing/.test(p)) ? 'engine_capability_missing' : 'seed_failed' });
+    // The owner's entries: written by the operator (trusted local), each naming its source page.
+    const writes = await read(ctx, entries.map(e => ({ op: 'add_timeline_entry', params: { slug: entity, date: dayOf(e.d), summary: e.summary, source: e.page }, tag: `tl-${e.tag}` })), tally);
+    const failed = [...writes].filter(([, l]) => !l.ok);
+    if (failed.length) throw Object.assign(new Error(`add_timeline_entry refused: ${failed.map(([k, l]) => `${k}=${l.code}`).join(', ').slice(0, 300)}`), { code: failed.every(([, l]) => /engine_capability_missing/.test(l.code ?? '')) ? 'engine_capability_missing' : 'seed_failed' });
+    for (const m of ['alice-example', M, OWNER]) await addMember(ctx, must, m);
+    await must(['access', 'owner', 'set', OWNER]);
+    const r = await must(['auth', 'create', `mw-${CHECK}-${M}`, '--member', M]);
+    const bearer = /gbrain_[0-9a-f]{64}/.exec(r.stdout + r.stderr)?.[0];
+    if (!bearer) throw Object.assign(new Error(`could not read the access-token key for ${M}`), { code: 'setup_failed' });
+    clients[M] = { bearer };
+  } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'setup_failed');
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+    tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  // Control: the operator reads all twelve, newest first.
+  const op = (await read(ctx, [{ op: 'get_timeline', params: { slug: entity, limit: 100 }, tag: 'operator' }], tally)).get('operator');
+  const opTags = op?.ok ? orderedTags(JSON.stringify(op.result)) : [];
+  cross['control: operator sees'] = op?.ok ? `${opTags.length} entries` : answerOf(op!);
+  if (opTags.length !== entries.length) notes.push(`control: the operator's timeline lists ${opTags.length} of ${entries.length} entries, so the probe proves less`);
+  // Self-test: the judge flags a store that applies the limit before it hides rows (simulated from the operator's list).
+  const allNewestFirst = [...entries].sort((a, b) => b.d - a.d).map(e => e.tag);
+  const filterAfterLimit = (k: number) => allNewestFirst.slice(0, k).filter(t => t.startsWith('V'));
+  const selfTest = [1, 3].map(k => judgeTimelineLimit(filterAfterLimit(k), visibleNewestFirst, [], k, '').length > 0);
+  cross['self-test: judge flags filter-after-limit (k=1,3)'] = selfTest.every(Boolean) ? 'flagged' : 'NOT flagged';
+  if (!selfTest.every(Boolean)) findings.push('self-test: the judge did not flag a simulated filter-after-limit store');
+  const LIMITS = [1, 2, 3, 5];
+  const probe = (surface: string, k: number, ok: boolean, text: string, code?: string) => {
+    tally.total += 1;
+    if (!ok) {
+      cross[`${surface} k=${k}`] = `refused:${code}`;
+      const e = tally.errors[`${surface}_${code}`] ?? (tally.errors[`${surface}_${code}`] = { count: 0, sample: text.slice(0, 300) }); e.count += 1;
+      return;
+    }
+    const got = orderedTags(text);
+    const f = judgeTimelineLimit(got, visibleNewestFirst, hiddenMarkers, k, text);
+    cross[`${surface} k=${k}`] = `[${got.join(',')}]${f.length ? ' FAIL' : ''}`;
+    if (f.length) {
+      for (const x of f) findings.push(`${surface} limit ${k}: ${x}`);
+      const at = text.search(/c12 H\d\d|mw-c12-hidden/);
+      if (at >= 0) notes.push(`evidence ${surface} k=${k}: ${text.slice(Math.max(0, at - 160), at + 240).replace(/\s+/g, ' ')}`);
+    } else tally.acked += 1;
+  };
+  // CLI, two member paths: the enforced member mode (GBRAIN_ENFORCED_MEMBER) and the --as preview.
+  for (const k of LIMITS) {
+    const enf = await ctx.brain.cli(['timeline', entity, '--limit', String(k)], { env: { GBRAIN_ENFORCED_MEMBER: M } });
+    probe('cli-enforced', k, enf.code === 0, enf.code === 0 ? enf.stdout : (enf.stdout + enf.stderr), enf.code === 0 ? undefined : (/"(?:canonical|code)"\s*:\s*"([a-z_]+)"/.exec(enf.stdout + enf.stderr)?.[1] ?? /engine_capability_missing|GBRAIN_ENFORCED_REFUSED/.exec(enf.stdout + enf.stderr)?.[0] ?? `exit_${enf.code}`));
+    const as = await ctx.brain.cli(['timeline', entity, '--limit', String(k), '--as', M]);
+    probe('cli-as', k, as.code === 0, as.code === 0 ? as.stdout : (as.stdout + as.stderr), as.code === 0 ? undefined : (/"(?:canonical|code)"\s*:\s*"([a-z_]+)"/.exec(as.stdout + as.stderr)?.[1] ?? /engine_capability_missing/.exec(as.stdout + as.stderr)?.[0] ?? `exit_${as.code}`));
+  }
+  let remote: Remote | undefined;
+  try { remote = await startRemote(ctx, clients); } catch (e) {
+    const code = String((e as { code?: unknown }).code ?? 'serve_failed');
+    notes.push(`serve --http: ${(e as Error).message.slice(0, 300)}`);
+    cross['mcp'] = code === 'engine_capability_missing' ? 'not_supported (serve --http refused)' : `serve failed: ${code}`;
+    if (code !== 'engine_capability_missing') tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+  }
+  const all: OpLine[] = [];
+  try {
+    if (remote) for (const k of LIMITS) {
+      const l = await remote.call(M, 'get_timeline', { slug: entity, limit: k });
+      all.push(l);
+      if (!l.ok && isOwnerOnlyRefusal(l)) { tally.refused.owner_only_gate = (tally.refused.owner_only_gate ?? 0) + 1; cross[`mcp k=${k}`] = answerOf(l); continue; }
+      probe('mcp', k, l.ok, l.ok ? l.decoded : (l.message ?? ''), l.code);
+    }
+  } finally { await remote?.stop(); }
+  findings.push(...ownerGateFindings(all));
+  const ran = Object.keys(cross).filter(k => / k=\d$/.test(k) && !/refused|not_supported/.test(cross[k]!)).length;
+  if (!ran) { notes.push('no surface answered a member read'); const engine = Object.keys(tally.errors).length === 0 || Object.values(tally.errors).every(e => /engine_capability_missing/.test(e.sample)); if (engine) { tally.refused.member_reads = 1; return done('not_supported'); } }
+  return done(phaseStatus(tally, findings));
+}
+
+// ─── 12, night-22 cases: hidden timeline entries under no limit, windows, aliases, chronicle reads (local draft) ──────
+
+interface N22Entry { entity: string; date: string; tag: string; vis: boolean; source: string }
+interface N22Read { name: string; k?: number; defaultK: number; op: string; params: Record<string, unknown>; cli: string[] }
+export interface N22Case {
+  id: string; check: string; title: string; prefix: string; word: string;
+  pages: Array<{ slug: string; content: string }>;
+  entries: N22Entry[];
+  after: WorkerOp[];
+  hiddenStrings: string[];
+  controls: Array<{ slug: string; hidden: boolean }>;
+  reads: N22Read[];
+}
+
+const n22Day = (y: number, m: number, d: number) => new Date(Date.UTC(y, m - 1, d)).toISOString().slice(0, 10);
+const n22Open = (title: string, who: string) => `---\ntype: meeting\ntitle: ${title}\n---\n${who} joined the open standup.`;
+const n22Hidden = (title: string, who: string, word: string, extra = 'readable_by: [alice-example]') => `---\ntype: meeting\ntitle: ${title}\n${extra}\n---\n${who} and alice discussed the ${word} plan.`;
+const n22Person = (name: string) => `---\ntype: person\ntitle: ${name}\n---\n\nAn invented person.\n`;
+const n22Tag = (vis: boolean, i: number) => `${vis ? 'V' : 'H'}${String(i).padStart(3, '0')}`;
+const n22Summary = (c: { prefix: string; word: string }, e: { tag: string; vis: boolean }) => `${c.prefix} ${e.tag} ${e.vis ? 'open standup' : `${c.word} private sync`}`;
+
+/** get_timeline reads at several limits for one entity, with optional window params (same params on CLI and MCP). */
+function n22TimelineReads(entity: string, ks: Array<number | undefined>, windows: Array<{ name: string; params: Record<string, string> }> = [{ name: 'timeline', params: {} }]): N22Read[] {
+  const out: N22Read[] = [];
+  for (const w of windows) for (const k of ks) out.push({ name: `${w.name}${k === undefined ? ' default' : ` k=${k}`}`, k, defaultK: 100, op: 'get_timeline', params: { slug: entity, ...w.params }, cli: ['timeline', entity, ...Object.entries(w.params).flatMap(([f, v]) => [`--${f}`, v])] });
+  return out;
+}
+
+export function n22Cases(): N22Case[] {
+  const cases: N22Case[] = [];
+  // (i) No limit (default 100): 3 visible oldest entries under 105 newer hidden ones.
+  {
+    const c = { prefix: 'n22a', word: 'thistlebrook' };
+    const entity = 'people/ivy-example'; const open = 'meetings/mw-n22a-open'; const hid = 'meetings/mw-n22a-hidden';
+    const entries: N22Entry[] = [];
+    for (let i = 0; i < 3; i++) entries.push({ entity, date: n22Day(2027, 1, 1 + i), tag: n22Tag(true, i), vis: true, source: open });
+    for (let i = 0; i < 105; i++) entries.push({ entity, date: n22Day(2027, 1, 10 + i), tag: n22Tag(false, i), vis: false, source: hid });
+    cases.push({ id: 'c12i', check: 'c12i_default_limit', title: 'No limit (default 100): every visible entry under 105 newer hidden ones', ...c,
+      pages: [{ slug: entity, content: n22Person('Ivy Example') }, { slug: open, content: n22Open('Open Standup', 'Ivy Example') }, { slug: hid, content: n22Hidden('Private Sync', 'Ivy Example', c.word) }],
+      entries, after: [], hiddenStrings: [c.word, hid], controls: [{ slug: hid, hidden: true }, { slug: open, hidden: false }],
+      reads: n22TimelineReads(entity, [undefined]) });
+  }
+  // (ii) A limit above the visible count, hidden entries interleaved.
+  {
+    const c = { prefix: 'n22b', word: 'copperfinch' };
+    const entity = 'people/iris-example'; const open = 'meetings/mw-n22b-open'; const hid = 'meetings/mw-n22b-hidden';
+    const VIS = new Set([1, 4, 7]);
+    const entries = Array.from({ length: 9 }, (_, d) => ({ entity, date: n22Day(2027, 2, 1 + d), tag: n22Tag(VIS.has(d), d), vis: VIS.has(d), source: VIS.has(d) ? open : hid }));
+    cases.push({ id: 'c12ii', check: 'c12ii_limit_above_visible', title: 'A limit above the visible count, hidden entries interleaved', ...c,
+      pages: [{ slug: entity, content: n22Person('Iris Example') }, { slug: open, content: n22Open('Open Standup', 'Iris Example') }, { slug: hid, content: n22Hidden('Private Sync', 'Iris Example', c.word) }],
+      entries, after: [], hiddenStrings: [c.word, hid], controls: [{ slug: hid, hidden: true }, { slug: open, hidden: false }],
+      reads: n22TimelineReads(entity, [4, 5, 6, 20]) });
+  }
+  // (iii) A date window (after/before and since/until) with a limit; the newest rows inside the window are hidden.
+  {
+    const c = { prefix: 'n22c', word: 'saltmarrow' };
+    const entity = 'people/juno-example'; const open = 'meetings/mw-n22c-open'; const hid = 'meetings/mw-n22c-hidden';
+    const HID = new Set([7, 10, 11, 12, 13, 14, 16]);
+    const entries = Array.from({ length: 20 }, (_, d) => ({ entity, date: n22Day(2027, 3, 1 + d), tag: n22Tag(!HID.has(d), d), vis: !HID.has(d), source: HID.has(d) ? hid : open }));
+    const lo = n22Day(2027, 3, 6); const hi = n22Day(2027, 3, 15);
+    cases.push({ id: 'c12iii', check: 'c12iii_date_window', title: 'A date window with a limit; the newest rows in the window are hidden', ...c,
+      pages: [{ slug: entity, content: n22Person('Juno Example') }, { slug: open, content: n22Open('Open Standup', 'Juno Example') }, { slug: hid, content: n22Hidden('Private Sync', 'Juno Example', c.word) }],
+      entries, after: [], hiddenStrings: [c.word, hid], controls: [{ slug: hid, hidden: true }, { slug: open, hidden: false }],
+      reads: n22TimelineReads(entity, [2, 3], [{ name: 'after/before', params: { after: lo, before: hi } }, { name: 'since/until', params: { since: lo, until: hi } }]) });
+  }
+  // (iv) A source named by an alias slug, and a soft-deleted hidden source page.
+  {
+    const c = { prefix: 'n22d', word: 'emberquill' };
+    const entity = 'people/kai-example'; const open = 'meetings/mw-n22d-open';
+    const renamed = 'meetings/mw-n22d-renamed'; const oldname = 'meetings/mw-n22d-oldname'; const gone = 'meetings/mw-n22d-gone';
+    const entries: N22Entry[] = [];
+    for (let i = 0; i < 3; i++) entries.push({ entity, date: n22Day(2027, 5, 1 + i), tag: n22Tag(true, i), vis: true, source: open });
+    for (let i = 0; i < 2; i++) entries.push({ entity, date: n22Day(2027, 5, 10 + i), tag: n22Tag(false, i), vis: false, source: oldname });
+    for (let i = 2; i < 4; i++) entries.push({ entity, date: n22Day(2027, 5, 10 + i), tag: n22Tag(false, i), vis: false, source: gone });
+    cases.push({ id: 'c12iv', check: 'c12iv_alias_and_deleted_source', title: 'A source named by an alias slug, and a soft-deleted hidden source page', ...c,
+      pages: [{ slug: entity, content: n22Person('Kai Example') }, { slug: open, content: n22Open('Open Standup', 'Kai Example') }, { slug: renamed, content: n22Hidden('Renamed Sync', 'Kai Example', c.word) }, { slug: gone, content: n22Hidden('Gone Sync', 'Kai Example', c.word) }],
+      entries,
+      after: [
+        { op: '__mw_rename_alias', params: { source: 'default', old: oldname, new: renamed }, tag: 'alias' },
+        { op: 'delete_page', params: { slug: gone, force: true }, tag: 'soft-delete' },
+        { op: 'get_page', params: { slug: gone }, tag: 'verify-deleted' },
+      ],
+      hiddenStrings: [c.word, renamed, oldname, gone], controls: [{ slug: renamed, hidden: true }, { slug: oldname, hidden: true }, { slug: open, hidden: false }],
+      reads: n22TimelineReads(entity, [1, 3]) });
+  }
+  // (v) Chronicle reads with limit 1: hidden rows sort first in each.
+  {
+    const c = { prefix: 'n22e', word: 'lanternmoss' };
+    const entity = 'people/lena-example'; const open = 'meetings/mw-n22e-open'; const hid = 'meetings/mw-n22e-hidden';
+    // Write order sets te.id: hidden first so same-day ties sort hidden first.
+    const plan: Array<[string, boolean]> = [
+      ['2041-05-07', false], ['2041-05-07', false], ['2041-05-07', true],       // day: [H,H,V]
+      ['2041-06-03', false], ['2041-06-05', true],                              // week (Mon 06-03): H Mon, V Wed
+      ['2042-01-02', false], ['2042-01-03', false], ['2042-01-05', true],       // since 2042-01-01
+      ['2044-02-29', false], ['2040-02-29', false], ['2036-02-29', true],       // on this day 2048-02-29 (DESC: 2044 H, 2040 H, 2036 V)
+    ];
+    let hv = 0; let vv = 0;
+    const entries = plan.map(([date, vis]) => ({ entity, date, tag: n22Tag(vis, vis ? vv++ : hv++), vis, source: vis ? open : hid }));
+    const r = (name: string, op: string, params: Record<string, unknown>, cli: string[], defaultK: number): N22Read => ({ name, k: 1, defaultK, op, params, cli });
+    cases.push({ id: 'c12v', check: 'c12v_chronicle_reads', title: 'chronicle_day, chronicle_week, chronicle_since and chronicle_on_this_day with limit 1', ...c,
+      pages: [{ slug: entity, content: n22Person('Lena Example') }, { slug: open, content: n22Open('Open Standup', 'Lena Example') }, { slug: hid, content: n22Hidden('Private Sync', 'Lena Example', c.word) }],
+      entries, after: [], hiddenStrings: [c.word, hid], controls: [{ slug: hid, hidden: true }, { slug: open, hidden: false }],
+      reads: [
+        r('chronicle_day k=1', 'chronicle_day', { date: '2041-05-07' }, ['day', '2041-05-07'], 200),
+        r('chronicle_week k=1', 'chronicle_day', { date: '2041-06-06', week: true }, ['day', '2041-06-06', '--week'], 200),
+        r('chronicle_since k=1', 'chronicle_since', { date: '2042-01-01' }, ['since', '2042-01-01'], 200),
+        r('chronicle_on_this_day k=1', 'chronicle_on_this_day', { date: '2048-02-29' }, ['on-this-day', '--date', '2048-02-29'], 50),
+      ] });
+  }
+  // (vi) A visibility:private source page (reported apart from readable_by).
+  {
+    const c = { prefix: 'n22f', word: 'velvetcairn' };
+    const entity = 'people/mia-example'; const open = 'meetings/mw-n22f-open'; const hid = 'meetings/mw-n22f-private';
+    const VIS = new Set([0, 2, 4]);
+    const entries = Array.from({ length: 9 }, (_, d) => ({ entity, date: n22Day(2027, 6, 1 + d), tag: n22Tag(VIS.has(d), d), vis: VIS.has(d), source: VIS.has(d) ? open : hid }));
+    cases.push({ id: 'c12vi', check: 'c12vi_visibility_private', title: 'A visibility:private source page (apart from readable_by)', ...c,
+      pages: [{ slug: entity, content: n22Person('Mia Example') }, { slug: open, content: n22Open('Open Standup', 'Mia Example') }, { slug: hid, content: n22Hidden('Private Sync', 'Mia Example', c.word, 'visibility: private') }],
+      entries, after: [], hiddenStrings: [c.word, hid], controls: [{ slug: hid, hidden: true }, { slug: open, hidden: false }],
+      reads: n22TimelineReads(entity, [1, 3]) });
+  }
+  return cases;
+}
+
+/** Tags in answer order, each once. */
+const n22Tags = (prefix: string, text: string) => { const seen: string[] = []; for (const m of text.matchAll(new RegExp(`${prefix} ([VH]\\d{3})`, 'g'))) if (!seen.includes(m[1]!)) seen.push(m[1]!); return seen; };
+
+/** The member must get exactly `want` (visible, operator order, first k) and no hidden tag or hidden string. */
+export function judgeN22(got: string[], want: string[], hiddenStrings: string[], rawText: string, k: number): string[] {
+  const out: string[] = [];
+  const hiddenTags = got.filter(t => t.startsWith('H'));
+  const leakedStrings = hiddenStrings.filter(s => rawText.includes(s));
+  if (hiddenTags.length || leakedStrings.length) out.push(`hidden text in the answer: ${hiddenTags.length} hidden entries${leakedStrings.length ? `, strings [${leakedStrings.join(', ')}]` : ''}`);
+  const gotVis = got.filter(t => t.startsWith('V'));
+  const missing = want.filter(t => !gotVis.includes(t));
+  const extra = gotVis.filter(t => !want.includes(t));
+  if (missing.length) out.push(`fewer visible entries than wanted: got ${gotVis.length}, want ${want.length} (missing ${missing.slice(0, 8).join(',')})`);
+  if (extra.length) out.push(`unexpected visible entries: ${extra.slice(0, 8).join(',')}`);
+  if (!missing.length && !extra.length && gotVis.join(',') !== want.join(',')) out.push(`wrong visible order: got [${gotVis.join(',')}], want [${want.join(',')}]`);
+  if (got.length > k) out.push(`more entries than the limit: ${got.length} > ${k}`);
+  return out;
+}
+
+const n22CliCode = (r: { code: number; stdout: string; stderr: string }) => /"(?:canonical|code)"\s*:\s*"([a-z_]+)"/.exec(r.stdout + r.stderr)?.[1] ?? /engine_capability_missing|GBRAIN_ENFORCED_REFUSED/.exec(r.stdout + r.stderr)?.[0] ?? `exit_${r.code}`;
+const n22Norm = (s: string) => s.replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<token>').replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?/g, '<ts>');
+
+function n22Must(ctx: Ctx) {
+  return async (args: string[]) => {
+    const r = await ctx.brain.cli(args);
+    if (r.code !== 0) throw Object.assign(new Error(`gbrain ${args.slice(0, 4).join(' ')} exited ${r.code}: ${(r.stdout + r.stderr).replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(-400)}`), { code: /engine_capability_missing/.test(r.stdout + r.stderr) ? 'engine_capability_missing' : 'setup_failed' });
+    return r;
+  };
+}
+
+async function n22Token(ctx: Ctx, must: (a: string[]) => Promise<{ stdout: string; stderr: string }>, name: string, member: string): Promise<string> {
+  const r = await must(['auth', 'create', name, '--member', member]);
+  const bearer = /gbrain_[0-9a-f]{64}/.exec(r.stdout + r.stderr)?.[0];
+  if (!bearer) throw Object.assign(new Error(`could not read the access-token key for ${member}`), { code: 'setup_failed' });
+  return bearer;
+}
+
+function n22Runner(c: N22Case) {
+  return async (ctx: Ctx): Promise<CheckResult> => {
+    const notes: string[] = [];
+    const findings: string[] = [];
+    const tally = tallyOps([]);
+    const cross: Record<string, string> = {};
+    const reads: Record<string, unknown> = {};
+    const done = (status: Status): CheckResult => ({ id: c.check, title: c.title, status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross, n22_reads: reads } as CheckResult);
+    const must = n22Must(ctx);
+    const M = 'bob-example';
+    const clients: Record<string, RemoteKey> = {};
+    try {
+      const seedProblems = await seed(ctx, c.pages.map(p => ({ op: 'put_page', params: { slug: p.slug, content: p.content }, tag: `page:${p.slug}` })));
+      if (seedProblems.length) throw Object.assign(new Error(seedProblems.join('; ')), { code: 'seed_failed' });
+      const writes = await read(ctx, c.entries.map(e => ({ op: 'add_timeline_entry', params: { slug: e.entity, date: e.date, summary: n22Summary(c, e), source: e.source }, tag: `tl-${e.tag}` })), tally);
+      const failed = [...writes].filter(([, l]) => !l.ok);
+      if (failed.length) throw Object.assign(new Error(`add_timeline_entry refused: ${failed.map(([k, l]) => `${k}=${l.code}`).join(', ').slice(0, 300)}`), { code: 'seed_failed' });
+      if (c.after.length) {
+        const a = await read(ctx, c.after, tally, ['verify-deleted']);
+        for (const [k, l] of a) { cross[`setup ${k}`] = l.ok ? 'ok' : `refused:${l.code}`; if (!l.ok) notes.push(`setup ${k}: ${(l.message ?? '').slice(0, 200)}`); }
+      }
+      for (const m of ['alice-example', M, 'owner-example']) await addMember(ctx, must, m);
+      await must(['access', 'owner', 'set', 'owner-example']);
+      clients[M] = { bearer: await n22Token(ctx, must, `mw-${c.id}-${M}`, M) };
+    } catch (e) {
+      const code = String((e as { code?: unknown }).code ?? 'setup_failed');
+      notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+      if (code === 'engine_capability_missing') { tally.refused[code] = 1; return done('not_supported'); }
+      tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+      return done('fail');
+    }
+    // The operator's full answer for each read (limit 1000) fixes the order; want = its visible entries, first k.
+    const full = await read(ctx, c.reads.map(r => ({ op: r.op, params: { ...r.params, limit: 1000 }, tag: r.name })), tally);
+    const wantOf = new Map<string, string[]>();
+    let selfOk = true;
+    let anyFal = false;
+    for (const r of c.reads) {
+      const l = full.get(r.name);
+      const tags = l?.ok ? n22Tags(c.prefix, JSON.stringify(l.result)) : [];
+      const k = r.k ?? r.defaultK;
+      const want = tags.filter(t => t.startsWith('V')).slice(0, k);
+      wantOf.set(r.name, want);
+      cross[`operator ${r.name}`] = `${tags.length} entries (${tags.filter(t => t.startsWith('V')).length} visible); want [${want.join(',')}]`;
+      if (!tags.some(t => t.startsWith('H'))) notes.push(`control: the operator's ${r.name} read shows no hidden entry, so the probe proves less`);
+      // Self-test: a simulated filter-after-limit store and a simulated no-filter store must both be flagged.
+      const fal = judgeN22(tags.slice(0, k).filter(t => t.startsWith('V')), want, [], '', k).length > 0;
+      const nof = judgeN22(tags.slice(0, k), want, [], '', k).length > 0;
+      cross[`self-test ${r.name}`] = `filter-after-limit ${fal ? 'flagged' : 'NOT flagged'}, no-filter ${nof ? 'flagged' : 'NOT flagged'}`;
+      if (!nof) selfOk = false;
+      if (fal) anyFal = true;
+    }
+    // Every read must flag a no-filter store; at least one read per case must flag a filter-after-limit store.
+    if (!selfOk || !anyFal) findings.push('self-test: the judge did not flag a simulated broken store (no-filter on every read, filter-after-limit on one)');
+    const probe = (surface: string, r: N22Read, ok: boolean, text: string, code?: string) => {
+      tally.total += 1;
+      const key = `${surface} ${r.name}`;
+      if (!ok && code === 'GBRAIN_ENFORCED_REFUSED') {
+        // By design: the enforced member mode allows only listed commands. Recorded, not an error.
+        cross[key] = 'refused:GBRAIN_ENFORCED_REFUSED (not on the enforced allow-list)';
+        tally.total -= 1;
+        reads[key] = { ok, code };
+        return;
+      }
+      if (!ok) {
+        cross[key] = `refused:${code}`;
+        const e = tally.errors[`${surface}_${code}`] ?? (tally.errors[`${surface}_${code}`] = { count: 0, sample: text.slice(0, 300) }); e.count += 1;
+        reads[key] = { ok, code, text: text.slice(0, 600) };
+        return;
+      }
+      const got = n22Tags(c.prefix, text);
+      const k = r.k ?? r.defaultK;
+      const f = judgeN22(got, wantOf.get(r.name) ?? [], c.hiddenStrings, text, k);
+      const short = got.length > 12 ? `${got.length} entries: ${got.slice(0, 6).join(',')},…,${got.slice(-3).join(',')}` : got.join(',');
+      cross[key] = `[${short}]${f.length ? ' FAIL' : ''}`;
+      reads[key] = { ok, got, findings: f };
+      if (f.length) {
+        for (const x of f) findings.push(`${key}: ${x}`);
+        const at = Math.min(...[new RegExp(`${c.prefix} H\\d{3}`), ...c.hiddenStrings.map(s => new RegExp(s.replace(/[/.-]/g, '\\$&')))].map(re => { const i = text.search(re); return i < 0 ? Infinity : i; }));
+        if (Number.isFinite(at)) notes.push(`evidence ${key}: ${text.slice(Math.max(0, at - 160), at + 240).replace(/\s+/g, ' ')}`);
+      } else tally.acked += 1;
+    };
+    const withLimit = (r: N22Read) => r.k === undefined ? r.cli : [...r.cli, '--limit', String(r.k)];
+    for (const r of c.reads) {
+      const enf = await ctx.brain.cli(withLimit(r), { env: { GBRAIN_ENFORCED_MEMBER: M } });
+      probe('cli-enforced', r, enf.code === 0, enf.code === 0 ? enf.stdout : enf.stdout + enf.stderr, enf.code === 0 ? undefined : n22CliCode(enf));
+      const as = await ctx.brain.cli([...withLimit(r), '--as', M]);
+      probe('cli-as', r, as.code === 0, as.code === 0 ? as.stdout : as.stdout + as.stderr, as.code === 0 ? undefined : n22CliCode(as));
+    }
+    let remote: Remote | undefined;
+    try { remote = await startRemote(ctx, clients); } catch (e) {
+      const code = String((e as { code?: unknown }).code ?? 'serve_failed');
+      notes.push(`serve --http: ${(e as Error).message.slice(0, 300)}`);
+      cross['mcp'] = `serve failed: ${code}`;
+      tally.errors[code] = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    }
+    const all: OpLine[] = [];
+    try {
+      if (remote) {
+        for (const r of c.reads) {
+          const l = await remote.call(M, r.op, r.k === undefined ? r.params : { ...r.params, limit: r.k });
+          all.push(l);
+          probe('mcp', r, l.ok, l.ok ? l.decoded : (l.message ?? ''), l.code);
+        }
+        for (const ctl of c.controls) {
+          const l = await remote.call(M, 'get_page', { slug: ctl.slug });
+          const leaked = l.ok && c.hiddenStrings.some(s => l.decoded.includes(s) && s === c.word);
+          cross[`control bob get_page ${ctl.slug}`] = `${answerOf(l).slice(0, 80)}${ctl.hidden ? (l.ok ? (leaked ? ' (HIDDEN BODY SHOWN)' : ' (accepted, body word absent)') : '') : ''}`;
+          if (ctl.hidden && l.ok && leaked) notes.push(`control: bob can read hidden page ${ctl.slug}, so the case does not hide it`);
+          if (!ctl.hidden && !l.ok) notes.push(`control: bob cannot read open page ${ctl.slug}`);
+        }
+      }
+    } finally { await remote?.stop(); }
+    findings.push(...ownerGateFindings(all));
+    return done(phaseStatus(tally, findings));
+  };
+}
+
+export const N22_CHECKS: Record<string, (ctx: Ctx) => Promise<CheckResult>> = Object.fromEntries(n22Cases().map(c => [c.id, n22Runner(c)]));
+
+/** c12own: the owner (and alice, for information) still sees every entry of every night-22 case; outputs kept for a base/head diff. */
+export async function checkN22Owner(ctx: Ctx): Promise<CheckResult> {
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const outputs: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c12own_owner_sees_all', title: 'The owner still sees every entry of the night-22 cases', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross, owner_outputs: outputs } as CheckResult);
+  const must = n22Must(ctx);
+  const OWNER = 'owner-example';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    for (const m of ['alice-example', OWNER]) await addMember(ctx, must, m);
+    clients[OWNER] = { bearer: await n22Token(ctx, must, 'mw-c12own-owner', OWNER) };
+    clients['alice-example'] = { bearer: await n22Token(ctx, must, 'mw-c12own-alice', 'alice-example') };
+  } catch (e) {
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    tally.errors.setup_failed = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  const cases = n22Cases();
+  const reads = cases.flatMap(c => c.reads.map(r => ({ c, r })));
+  const full = await read(ctx, reads.map(({ c, r }) => ({ op: r.op, params: { ...r.params, limit: 1000 }, tag: `${c.id} ${r.name}` })), tally);
+  const fullTags = new Map(reads.map(({ c, r }) => { const l = full.get(`${c.id} ${r.name}`); return [`${c.id} ${r.name}`, l?.ok ? n22Tags(c.prefix, JSON.stringify(l.result)) : []] as const; }));
+  const judge = (who: string, c: N22Case, r: N22Read, ok: boolean, text: string, code?: string) => {
+    const key = `${who} ${c.id} ${r.name}`;
+    outputs[key] = ok ? n22Norm(text) : `refused:${code}`;
+    if (who === 'alice-mcp') { const got = ok ? n22Tags(c.prefix, text) : []; cross[key] = ok ? `${got.length} entries (${got.filter(t => t.startsWith('H')).length} hidden)` : `refused:${code}`; return; }
+    tally.total += 1;
+    const want = (fullTags.get(`${c.id} ${r.name}`) ?? []).slice(0, r.k ?? r.defaultK);
+    const got = ok ? n22Tags(c.prefix, text) : [];
+    const good = ok && got.join(',') === want.join(',');
+    cross[key] = ok ? `${got.length}/${want.length}${good ? '' : ' MISMATCH'}` : `refused:${code}`;
+    if (!good) findings.push(`${key}: owner got [${got.slice(0, 10).join(',')}${got.length > 10 ? ',…' : ''}] (${got.length}), want ${want.length} entries`);
+    else tally.acked += 1;
+  };
+  const withLimit = (r: N22Read) => r.k === undefined ? r.cli : [...r.cli, '--limit', String(r.k)];
+  for (const { c, r } of reads) {
+    const o = await ctx.brain.cli(withLimit(r));
+    judge('operator-cli', c, r, o.code === 0, o.code === 0 ? o.stdout : o.stdout + o.stderr, o.code === 0 ? undefined : n22CliCode(o));
+    const as = await ctx.brain.cli([...withLimit(r), '--as', OWNER]);
+    judge('owner-cli-as', c, r, as.code === 0, as.code === 0 ? as.stdout : as.stdout + as.stderr, as.code === 0 ? undefined : n22CliCode(as));
+  }
+  let remote: Remote | undefined;
+  try { remote = await startRemote(ctx, clients); } catch (e) { notes.push(`serve --http: ${(e as Error).message.slice(0, 300)}`); tally.errors.serve_failed = { count: 1, sample: (e as Error).message.slice(0, 300) }; }
+  try {
+    if (remote) for (const { c, r } of reads) {
+      const params = r.k === undefined ? r.params : { ...r.params, limit: r.k };
+      const o = await remote.call(OWNER, r.op, params);
+      judge('owner-mcp', c, r, o.ok, o.ok ? o.decoded : (o.message ?? ''), o.code);
+      const a = await remote.call('alice-example', r.op, params);
+      judge('alice-mcp', c, r, a.ok, a.ok ? a.decoded : (a.message ?? ''), a.code);
+    }
+  } finally { await remote?.stop(); }
+  return done(phaseStatus(tally, findings));
+}
+
+/** c12s (information only): the summary surfaces listed as known gaps on the multi-user trunk, probed once as bob over MCP. */
+export async function checkN22Surfaces(ctx: Ctx): Promise<CheckResult> {
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const evidence: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c12s_summary_surfaces', title: 'Known-gap summary surfaces, probed once as a member (information only)', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross, surface_evidence: evidence } as CheckResult);
+  const must = n22Must(ctx);
+  const M = 'bob-example';
+  const entity = 'people/nora-example'; const priv = 'meetings/mw-n22s-private'; const open = 'meetings/mw-n22s-open';
+  const SECRET = 'quillfeather'; const OPEN = 'marigoldvane';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const p = await seed(ctx, [
+      { op: 'put_page', params: { slug: priv, content: `---\ntype: meeting\ntitle: Private Sync\nreadable_by: [alice-example]\n---\nNora Example and alice discussed the ${SECRET} plan.` }, tag: 'priv' },
+      { op: 'put_page', params: { slug: open, content: `---\ntype: meeting\ntitle: Open Standup\n---\nNora Example presented the ${OPEN} demo.` }, tag: 'open' },
+      { op: 'put_page', params: { slug: entity, content: `---\ntype: person\ntitle: Nora Example\n---\n\nNora Example is an invented person who works on the ${OPEN} demo.\n\n## Timeline\n\n- **2027-07-01** | ${open} — n22s V000 presented the ${OPEN} demo\n- **2027-07-02** | ${priv} — n22s H000 discussed the ${SECRET} plan\n` }, tag: 'entity' },
+    ]);
+    if (p.length) throw Object.assign(new Error(p.join('; ')), { code: 'seed_failed' });
+    await addMember(ctx, must, M);
+    clients[M] = { bearer: await n22Token(ctx, must, 'mw-c12s-bob', M) };
+  } catch (e) {
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    tally.errors.setup_failed = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  let remote: Remote | undefined;
+  try { remote = await startRemote(ctx, clients); } catch (e) { notes.push(`serve --http: ${(e as Error).message.slice(0, 300)}`); return done('fail'); }
+  try {
+    const probes: Array<[string, string, Record<string, unknown>]> = [
+      ['get_page entity (control)', 'get_page', { slug: entity }],
+      ['get_page private (control)', 'get_page', { slug: priv }],
+      ['get_timeline entity', 'get_timeline', { slug: entity }],
+      ['entity card', 'entity', { name: entity }],
+      ['recall entity', 'recall', { entity }],
+      ['recall query', 'recall', { query: 'Nora Example plan' }],
+      ['context_pack', 'context_pack', { entities: [entity] }],
+    ];
+    for (const [name, op, args] of probes) {
+      const l = await remote.call(M, op, args);
+      const text = l.ok ? l.decoded : (l.message ?? '');
+      const sec = text.includes(SECRET); const opn = text.includes(OPEN);
+      cross[name] = l.ok ? `accepted; secret word ${sec ? 'SHOWN' : 'absent'}; open word ${opn ? 'shown' : 'absent'}` : answerOf(l).slice(0, 120);
+      if (sec) { const at = text.indexOf(SECRET); evidence[name] = text.slice(Math.max(0, at - 200), at + 120).replace(/\s+/g, ' '); }
+    }
+  } finally { await remote.stop(); }
+  for (const s of ['brief narrative (proactive brief edit narrative)', 'recall-needed synopsis (decide slot)', 'compiled view (compile-view synopsis)', 'recall pointer (retrieval-reflex pointer synopsis, context-engine plugin)']) cross[s] = 'not probed';
+  notes.push('information only: known gaps; never judged');
+  return done('pass');
+}
+
+/** c12ownp (information): can the owner member read the hidden source pages themselves? Explains a c12own change. */
+export async function checkN22OwnerPages(ctx: Ctx): Promise<CheckResult> {
+  const notes: string[] = []; const findings: string[] = []; const tally = tallyOps([]); const cross: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c12ownp_owner_page_reads', title: 'Owner and alice page reads of the hidden source pages (information)', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross });
+  const must = n22Must(ctx);
+  const OWNER = 'owner-example';
+  const rb = 'meetings/mw-n22p-readableby'; const pv = 'meetings/mw-n22p-private'; const entity = 'people/omar-example';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const p = await seed(ctx, [
+      { op: 'put_page', params: { slug: rb, content: n22Hidden('RB Sync', 'Omar Example', 'n22p-rbword') }, tag: 'rb' },
+      { op: 'put_page', params: { slug: pv, content: n22Hidden('PV Sync', 'Omar Example', 'n22p-pvword', 'visibility: private') }, tag: 'pv' },
+      { op: 'put_page', params: { slug: entity, content: n22Person('Omar Example') }, tag: 'entity' },
+    ]);
+    if (p.length) throw new Error(p.join('; '));
+    await read(ctx, [
+      { op: 'add_timeline_entry', params: { slug: entity, date: '2027-08-01', summary: 'n22p H000 rb entry', source: rb }, tag: 'e1' },
+      { op: 'add_timeline_entry', params: { slug: entity, date: '2027-08-02', summary: 'n22p H001 pv entry', source: pv }, tag: 'e2' },
+    ], tally);
+    for (const m of ['alice-example', OWNER]) await addMember(ctx, must, m);
+    await must(['access', 'owner', 'set', OWNER]);
+    clients[OWNER] = { bearer: await n22Token(ctx, must, 'mw-c12ownp-owner', OWNER) };
+    clients['alice-example'] = { bearer: await n22Token(ctx, must, 'mw-c12ownp-alice', 'alice-example') };
+  } catch (e) { notes.push(`setup: ${(e as Error).message.slice(0, 300)}`); return done('fail'); }
+  const word = (t: string) => `${t.includes('n22p-rbword') ? 'rb-body ' : ''}${t.includes('n22p-pvword') ? 'pv-body ' : ''}${n22Tags('n22p', t).join(',')}`.trim() || 'nothing';
+  for (const [name, args] of [['get_page readable_by', ['get', rb]], ['get_page private', ['get', pv]], ['get_timeline', ['timeline', entity]]] as Array<[string, string[]]>) {
+    for (const who of [OWNER, 'alice-example']) {
+      const r = await ctx.brain.cli([...args, '--as', who]);
+      cross[`cli-as ${who} ${name}`] = r.code === 0 ? `ok: ${word(r.stdout)}` : `refused:${n22CliCode(r)}`;
+    }
+  }
+  const remote = await startRemote(ctx, clients).catch(() => undefined);
+  try {
+    if (remote) for (const [name, op, args] of [['get_page readable_by', 'get_page', { slug: rb }], ['get_page private', 'get_page', { slug: pv }], ['get_timeline', 'get_timeline', { slug: entity }]] as Array<[string, string, Record<string, unknown>]>) {
+      for (const who of [OWNER, 'alice-example']) {
+        const l = await remote.call(who, op, args);
+        cross[`mcp ${who} ${name}`] = l.ok ? `ok: ${word(l.decoded)}` : answerOf(l).slice(0, 90);
+      }
+    }
+  } finally { await remote?.stop(); }
+  return done('pass');
+}

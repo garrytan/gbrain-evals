@@ -155,6 +155,10 @@ async function main(): Promise<void> {
     const { dispatchToolCall } = await import(join(plan.root, 'src/mcp/dispatch.ts')) as { dispatchToolCall: (e: unknown, n: string, p: unknown, o: unknown) => Promise<{ content?: Array<{ text?: string }>; isError?: boolean }> };
     call = async (op, params) => {
       try {
+        // Test setup only (local draft): a raw statement the operator runs, for fixtures no operation can write.
+        // Test setup only (local draft): the typed rename-alias member the sync rename path uses, served by every engine.
+        if (op === '__mw_rename_alias') { await (opened.engine as unknown as { transaction: <T>(f: (tx: { recordRenameAlias: (s: string, o: string, n: string) => Promise<void> }) => Promise<T>) => Promise<T> }).transaction(tx => tx.recordRenameAlias(String(params.source ?? 'default'), String(params.old), String(params.new))); return { ok: true, text: '{"ok":true}' }; }
+        if (op === '__mw_raw_sql') return { ok: true, text: JSON.stringify(await (opened.engine as unknown as { executeRaw: (q: string, p: unknown[]) => Promise<unknown> }).executeRaw(String(params.sql), (params.params as unknown[]) ?? [])) };
         const r = await dispatchToolCall(opened.engine, op, params, { remote: false });
         const text = (r.content ?? []).map(c => c.text ?? '').join('\n');
         return r.isError ? { ok: false, text, code: errorCodeOf(text) ?? 'error' } : { ok: true, text };

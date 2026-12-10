@@ -45,7 +45,7 @@ export interface Brain {
   config: Record<string, unknown>;
   /** What each finished worker process wrote to stderr (tokens redacted), in the order the processes ended. */
   stderrLog: string[];
-  cli(args: string[], o?: { input?: string; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string }>;
+  cli(args: string[], o?: { input?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ code: number; stdout: string; stderr: string }>;
   close(): Promise<void>;
 }
 
@@ -83,8 +83,8 @@ export async function createBrain(o: { gut: GbrainUnderTest; kind: EvalEngineKin
   }
   const config = brainConfig(o.kind, { databasePath, databaseUrl });
   writeFileSync(join(home, '.gbrain', 'config.json'), `${JSON.stringify(config, null, 2)}\n`);
-  const cli = (args: string[], co: { input?: string; timeoutMs?: number } = {}) => new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
-    const child = spawn(process.execPath, [join(o.gut.root, 'src/cli.ts'), ...args], { env, cwd: home, stdio: ['pipe', 'pipe', 'pipe'] });
+  const cli = (args: string[], co: { input?: string; timeoutMs?: number; env?: Record<string, string> } = {}) => new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+    const child = spawn(process.execPath, [join(o.gut.root, 'src/cli.ts'), ...args], { env: co.env ? { ...env, ...co.env } : env, cwd: home, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', d => { stdout += d; });
     child.stderr.setEncoding('utf8').on('data', d => { stderr += d; });

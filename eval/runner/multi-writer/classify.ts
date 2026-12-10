@@ -42,6 +42,8 @@ export interface OpTally {
    * these count with the refusals (not_supported), are kept apart here, and the write may or may not have landed.
    */
   handoff: Record<string, number>;
+  /** NIGHT18 LOCAL-ONLY (not committed): handoff answers keyed by code, reason and a normalized message head. */
+  handoff_detail?: Record<string, number>;
 }
 
 /** An owner hand-off or second-process refusal: the caller is told it failed or that the outcome is unknown. */
@@ -95,7 +97,7 @@ export function isConflict(code: string | undefined, message = ''): boolean {
 }
 
 export function emptyTally(): OpTally {
-  return { total: 0, acked: 0, refused: {}, errors: {}, pending_never_applied: 0, write_lock_bug: 0, conflicts: {}, handoff: {} };
+  return { total: 0, acked: 0, refused: {}, errors: {}, pending_never_applied: 0, write_lock_bug: 0, conflicts: {}, handoff: {}, handoff_detail: {} };
 }
 
 /**
@@ -112,7 +114,7 @@ export function tallyOps(lines: readonly OpLine[], o: { expectedError?: (l: OpLi
     if (o.expectedError?.(l)) continue;
     const code = l.code ?? 'error';
     if (REFUSAL_CODES.has(code)) { t.refused[code] = (t.refused[code] ?? 0) + 1; continue; }
-    if (isHandoff(code, l.message)) { t.handoff[code] = (t.handoff[code] ?? 0) + 1; continue; }
+    if (isHandoff(code, l.message)) { t.handoff[code] = (t.handoff[code] ?? 0) + 1; const k = handoffDetailKey(code, l.message ?? ''); const d = (t.handoff_detail ??= {}); d[k] = (d[k] ?? 0) + 1; continue; }
     if (isConflict(code, l.message) && !o.conflictIsError) { t.conflicts[code] = (t.conflicts[code] ?? 0) + 1; continue; }
     if (code === 'write_pending') t.pending_never_applied += 1;
     if (l.lease_fence || (code === 'write_pending' && o.leaseLog) || code === 'lease_lost') t.write_lock_bug += 1;
@@ -125,6 +127,7 @@ export function tallyOps(lines: readonly OpLine[], o: { expectedError?: (l: OpLi
 /** Add `b` into `a`, every field. */
 export function mergeTally(a: OpTally, b: OpTally): OpTally {
   a.total += b.total; a.acked += b.acked; a.pending_never_applied += b.pending_never_applied; a.write_lock_bug += b.write_lock_bug;
+  for (const [c, n] of Object.entries(b.handoff_detail ?? {})) { const d = (a.handoff_detail ??= {}); d[c] = (d[c] ?? 0) + n; }
   for (const k of ['refused', 'conflicts', 'handoff'] as const) for (const [c, n] of Object.entries(b[k])) a[k][c] = (a[k][c] ?? 0) + n;
   for (const [c, e] of Object.entries(b.errors)) { const x = a.errors[c]; if (x) x.count += e.count; else a.errors[c] = { ...e }; }
   return a;
@@ -233,4 +236,12 @@ export function outcomeClass(l: Pick<OpLine, 'ok' | 'code' | 'result'>): string 
   const r = l.result as unknown;
   const rows = Array.isArray(r) ? r : Array.isArray((r as { results?: unknown })?.results) ? (r as { results: unknown[] }).results : Array.isArray((r as { pages?: unknown })?.pages) ? (r as { pages: unknown[] }).pages : null;
   return rows ? `ok:${rows.length}` : 'ok';
+}
+
+/** NIGHT18 LOCAL-ONLY: `code | reason=<x> | <message head>`, with ids, numbers and keys normalized. */
+export function handoffDetailKey(code: string, message: string): string {
+  const reason = /"reason"\s*:\s*"([^"]+)"/.exec(message)?.[1] ?? /\b(not_sent|outcome_unknown|earlier_call_running)\b/.exec(message)?.[1] ?? 'none';
+  const head = (/"message"\s*:\s*"([^"]*)"/.exec(message)?.[1] ?? message)
+    .replace(/gbrain_[a-z0-9_]+/g, '<key>').replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, '<id>').replace(/\d+/g, 'N').slice(0, 140);
+  return `${code} | reason=${reason} | ${head}`;
 }
