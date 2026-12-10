@@ -585,8 +585,12 @@ export function validatePublicationGate(input: {
   requiredJudges: readonly string[];
   retrievalCheck?: RetrievalGateCheck;
   expectedJudgmentPoolSha?: Readonly<Record<string, string>>;
+  questionSelectionCheck?: { valid: boolean; reason?: string };
 }): { passes: boolean; reasons: string[] } {
   const reasons: string[] = [];
+  if (input.questionSelectionCheck && !input.questionSelectionCheck.valid) {
+    reasons.push(input.questionSelectionCheck.reason ?? 'questions.json does not match frozen 200-question LoCoMo10 S3 selection');
+  }
   if (input.retrievalCheck) {
     const rc = input.retrievalCheck;
     if (!rc.receiptPresent) reasons.push('missing retrieve-receipt.json');
@@ -806,10 +810,15 @@ export function reconstructRetrieveRuns(
   loggedRunIds: readonly string[],
   ledgerPath: string | null,
   pilot: boolean,
+  options?: { existingRowCount?: number },
 ): { retrieve_runs: Record<string, number>; cumulative_retrieve_usd: number } {
-  const { retrieve_runs: runs } = mergeRetrieveRuns(priorReceipt, null);
   const loggedSet = new Set<string>(loggedRunIds.filter(id => typeof id === 'string' && id.trim().length > 0));
-  const runIds = new Set<string>([...Object.keys(runs), ...loggedSet]);
+  const runs: Record<string, number> = loggedSet.size > 0
+    ? {}
+    : mergeRetrieveRuns(priorReceipt, null).retrieve_runs;
+  const runIds = loggedSet.size > 0
+    ? loggedSet
+    : new Set<string>(Object.keys(runs));
   const expectedPrefix = `e6-locomo-retrieve${pilot ? '-pilot' : ''}:`;
   const resolvedLedger = ledgerPath ? ledgerPaths(ledgerPath).ledger : null;
   const hasLedger = Boolean(resolvedLedger && existsSync(resolvedLedger));
@@ -824,7 +833,7 @@ export function reconstructRetrieveRuns(
       for (const id of runIds) {
         const row = db.query('SELECT runner, committed_usd FROM runs WHERE run_id = ?').get(id) as { runner?: string; committed_usd?: number } | null;
         if (row) {
-          if (typeof row.runner === 'string' && row.runner.startsWith('e6-locomo-retrieve') && !row.runner.startsWith(expectedPrefix)) {
+          if (typeof row.runner !== 'string' || !row.runner.startsWith(expectedPrefix)) {
             throw new Error(
               `retrieve run ${id} has mismatched runner ${JSON.stringify(row.runner)} (expected prefix ${JSON.stringify(expectedPrefix)})`,
             );
@@ -846,8 +855,63 @@ export function reconstructRetrieveRuns(
   if (missingLogged.length > 0) {
     throw new Error(`cannot recover logged retrieve run(s) [${missingLogged.join(', ')}] from budget ledger ${resolvedLedger ?? '(none)'}`);
   }
+  if ((options?.existingRowCount ?? 0) > 0 && Object.keys(runs).length === 0) {
+    throw new Error(
+      `cannot publish retrieve receipt with zero attributable budget runs for ${options!.existingRowCount} pre-existing retrieval row(s); missing retrieve-runs log and prior receipt run IDs`,
+    );
+  }
   const total = Object.values(runs).reduce((s, v) => s + v, 0);
   return { retrieve_runs: runs, cumulative_retrieve_usd: total };
+}
+
+export function assertAndRecordPreflightLedgerBinding(
+  out: string,
+  campaign: CampaignConfig,
+  paidWindow: string,
+  ledgerPath: string,
+): void {
+  const canonicalLedger = ledgerPaths(ledgerPath).ledger;
+  const bindingPath = join(out, 'preflight-ledger-binding.json');
+  const receiptPath = join(out, 'preflight-receipt.json');
+  let prior: { paid_window?: string; budget_ledger_path?: string; campaign?: string } | null = null;
+  if (existsSync(bindingPath)) {
+    prior = JSON.parse(readFileSync(bindingPath, 'utf8')) as { paid_window?: string; budget_ledger_path?: string; campaign?: string };
+  } else if (existsSync(receiptPath)) {
+    prior = JSON.parse(readFileSync(receiptPath, 'utf8')) as { paid_window?: string; budget_ledger_path?: string; campaign?: string };
+  }
+  if (prior) {
+    if (prior.campaign && prior.campaign !== campaign.id) {
+      throw new Error(
+        `refusing live preflight for campaign ${campaign.id}: ${out} is already bound to campaign ${prior.campaign}; use a fresh --out directory`,
+      );
+    }
+    if (prior.paid_window && prior.paid_window !== paidWindow) {
+      throw new Error(
+        `refusing live preflight for paid_window ${paidWindow}: ${out} is already bound to paid_window ${prior.paid_window}; use a fresh --out directory`,
+      );
+    }
+    if (prior.budget_ledger_path) {
+      const priorCanonical = ledgerPaths(prior.budget_ledger_path).ledger;
+      if (priorCanonical !== canonicalLedger) {
+        throw new Error(
+          `refusing live preflight with budget ledger ${canonicalLedger}: ${out} is already bound to ${priorCanonical}; pass --budget-ledger ${priorCanonical}`,
+        );
+      }
+    }
+  }
+  if (!existsSync(bindingPath)) {
+    mkdirSync(out, { recursive: true });
+    writeFileSync(
+      bindingPath,
+      JSON.stringify({
+        schema: 'e6-locomo-preflight-ledger-binding/v1',
+        campaign: campaign.id,
+        paid_window: paidWindow,
+        budget_ledger_path: canonicalLedger,
+        bound_at: new Date().toISOString(),
+      }, null, 2) + '\n',
+    );
+  }
 }
 
 export function assertLivePreflightGate(
@@ -1028,6 +1092,55 @@ export function resolvePilotCountForCampaign(pilotCount: number, campaign: Campa
   return pilotCount;
 }
 
+let cachedFrozenLocomoQuestionIds: readonly string[] | null = null;
+
+export function loadFrozenLocomoQuestionIds(): readonly string[] {
+  if (cachedFrozenLocomoQuestionIds) return cachedFrozenLocomoQuestionIds;
+  const corpus = loadCorpus('locomo');
+  const actualSha = corpus.source.files[0]?.sha256;
+  if (actualSha !== EXPECTED_LOCOMO_SHA256) {
+    throw new Error(`locomo10.json sha256 mismatch: ${actualSha} !== ${EXPECTED_LOCOMO_SHA256}`);
+  }
+  const selected = selectCellQuestions(corpus.questions, ALL_SETS.S3.selection);
+  if (selected.length !== 200) {
+    throw new Error(`unexpected frozen LoCoMo10 S3 selection length: ${selected.length} !== 200`);
+  }
+  cachedFrozenLocomoQuestionIds = selected.map(q => q.id);
+  return cachedFrozenLocomoQuestionIds;
+}
+
+export function checkFrozenQuestionSelection(
+  questions: readonly Pick<MemoryQuestion, 'id'>[],
+  expectedIds: readonly string[] = loadFrozenLocomoQuestionIds(),
+): { valid: boolean; reason?: string } {
+  const expectedSet = new Set(expectedIds);
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  const unexpected: string[] = [];
+  for (const q of questions) {
+    if (seen.has(q.id)) duplicates.push(q.id);
+    seen.add(q.id);
+    if (!expectedSet.has(q.id)) unexpected.push(q.id);
+  }
+  const missing = expectedIds.filter(id => !seen.has(id));
+  if (duplicates.length > 0 || unexpected.length > 0 || missing.length > 0 || questions.length !== expectedIds.length) {
+    const parts: string[] = [`got ${questions.length} row(s) (${seen.size} unique) vs ${expectedIds.length} frozen S3 question(s)`];
+    if (duplicates.length > 0) parts.push(`${duplicates.length} duplicate(s) (e.g. ${duplicates.slice(0, 3).join(', ')})`);
+    if (unexpected.length > 0) parts.push(`${unexpected.length} substituted/unexpected (e.g. ${unexpected.slice(0, 3).join(', ')})`);
+    if (missing.length > 0) parts.push(`${missing.length} missing (e.g. ${missing.slice(0, 3).join(', ')})`);
+    return { valid: false, reason: `questions.json does not match frozen LoCoMo10 S3 selection: ${parts.join('; ')}` };
+  }
+  return { valid: true };
+}
+
+export function assertFrozenQuestionSelection(
+  questions: readonly Pick<MemoryQuestion, 'id'>[],
+  expectedIds: readonly string[] = loadFrozenLocomoQuestionIds(),
+): void {
+  const res = checkFrozenQuestionSelection(questions, expectedIds);
+  if (!res.valid) throw new Error(res.reason!);
+}
+
 export function assertCompleteJudgmentPool(input: {
   campaign: CampaignConfig;
   judge: string;
@@ -1035,10 +1148,22 @@ export function assertCompleteJudgmentPool(input: {
   questions: readonly Pick<MemoryQuestion, 'id'>[];
   ansMap: ReadonlyMap<string, Pick<AnswerRow, 'outcome' | 'safety_stop'>>;
   jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'>>;
+  expectedQuestionIds?: readonly string[];
 }): void {
   const arms: ArmName[] = [input.campaign.gbrainArm, 'whole-conversation-paste'];
   if (!input.questions.length) {
     throw new Error(`cannot export/verify panel for ${input.judge}: empty question set`);
+  }
+  if (input.expectedQuestionIds) {
+    assertFrozenQuestionSelection(input.questions, input.expectedQuestionIds);
+  } else {
+    const seen = new Set<string>();
+    for (const q of input.questions) {
+      if (seen.has(q.id)) {
+        throw new Error(`cannot export/verify panel for ${input.judge}: duplicate question id ${q.id}`);
+      }
+      seen.add(q.id);
+    }
   }
   for (const reader of input.readers) {
     for (const arm of arms) {
@@ -1395,6 +1520,9 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
   if (options.liveKeys) {
     const bAuth = options.budgetAuth!;
     const canonicalLedger = ledgerPaths(bAuth.ledgerPath).ledger;
+    if (options.out && options.paidWindow) {
+      assertAndRecordPreflightLedgerBinding(options.out, campaign, options.paidWindow, canonicalLedger);
+    }
     const baseFetch = options.fetchImpl ?? globalThis.fetch;
     const run = BudgetRun.open({
       runner: `e6-locomo-preflight:${options.paidWindow}`,
@@ -1763,9 +1891,11 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     runId = loggedRunIds[loggedRunIds.length - 1]!;
     if (existsSync(ledgerPath)) latestLedgerStatus = ledgerStatus({ ledgerPath, runId });
   }
-  const { retrieve_runs, cumulative_retrieve_usd } = reconstructRetrieveRuns(priorReceipt, loggedRunIds, ledgerPath, pilot);
   const allR = latestBy(readJsonl<RetrievalRow>(retrievalsPath), r => r.question_id);
   const scopedR = questions.map(q => allR.get(q.id)).filter((r): r is RetrievalRow => Boolean(r));
+  const { retrieve_runs, cumulative_retrieve_usd } = reconstructRetrieveRuns(priorReceipt, loggedRunIds, ledgerPath, pilot, {
+    existingRowCount: scopedR.length,
+  });
   const persistedDeferred = scopedR.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0);
   const persistedRerankMissing = scopedR.filter(r => !r.rerank_present).length;
   if (scopedR.length !== questions.length || persistedDeferred > 0 || persistedRerankMissing > 0) {
@@ -2198,6 +2328,7 @@ async function cmdPanelExport(argv: readonly string[], out: string) {
       questions,
       ansMap,
       jRows,
+      expectedQuestionIds: loadFrozenLocomoQuestionIds(),
     });
     const judgmentPoolSha = computeJudgmentPoolSha256({
       campaignId: campaign.id,
@@ -2535,6 +2666,7 @@ function cmdPanelCheck(argv: readonly string[], out: string) {
       questions,
       ansMap,
       jRows,
+      expectedQuestionIds: loadFrozenLocomoQuestionIds(),
     });
     const currentPoolSha = computeJudgmentPoolSha256({
       campaignId: campaign.id,
@@ -2824,8 +2956,11 @@ function cmdAnalyze(argv: readonly string[], out: string) {
       jRows: judgmentsByKey,
     });
   }
+  const frozenQuestionIds = loadFrozenLocomoQuestionIds();
+  const questionSelectionCheck = checkFrozenQuestionSelection(questions, frozenQuestionIds);
   const gate = validatePublicationGate({
-    expectedQuestions: questions.length,
+    expectedQuestions: frozenQuestionIds.length,
+    questionSelectionCheck,
     armCoverage,
     panelReports,
     requiredJudges,
@@ -2916,6 +3051,9 @@ async function cmdPreflight(argv: readonly string[], outRaw: string | null) {
     }
   }
   const receiptPath = resolvedOut ? join(resolvedOut, 'preflight-receipt.json') : null;
+  if (liveKeys && resolvedOut && auth?.paidWindow && ledgerPath) {
+    assertAndRecordPreflightLedgerBinding(resolvedOut, campaign, auth.paidWindow, ledgerPath);
+  }
   if (liveKeys && receiptPath && existsSync(receiptPath)) {
     rmSync(receiptPath, { force: true });
   }

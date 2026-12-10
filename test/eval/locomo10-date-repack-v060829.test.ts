@@ -22,16 +22,20 @@ import {
   LEGACY_CAMPAIGN_ID,
   TARGET_GBRAIN_COMMIT,
   TARGET_GBRAIN_VERSION,
+  assertAndRecordPreflightLedgerBinding,
   assertCampaignManifestMatch,
   assertCompleteJudgmentPool,
   assertCountedLaunchGates,
   assertFreshOutDir,
+  assertFrozenQuestionSelection,
   assertGbrainTarget,
   assertLivePreflightGate,
   assertPanelCompleteness,
+  checkFrozenQuestionSelection,
   computeJudgmentPoolSha256,
   judgeForReader,
   judgeGroupsForCampaign,
+  loadFrozenLocomoQuestionIds,
   measurePreflightProbeCost,
   mergeRetrieveRuns,
   panelItemHash,
@@ -520,9 +524,9 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       expect(jdgRes.exitCode).not.toBe(0);
       expect(jdgRes.stderr.toString()).toMatch(/preflight receipt/i);
 
-      // Seed a prior passing preflight receipt, then trigger a failing live recheck (missing keys in cleanEnv) -> prior receipt MUST be invalidated
+      // Seed a prior passing preflight receipt for the same window, then trigger a failing live recheck (missing keys in cleanEnv) -> prior receipt MUST be invalidated
       const pfReceipt = join(dir, 'preflight-receipt.json');
-      writeFileSync(pfReceipt, JSON.stringify({ ok: true, mode: 'live', campaign: DATE_REPACK_CAMPAIGN_ID, paid_window: 'w-old', checked_at: '2026-12-09T00:00:00Z' }));
+      writeFileSync(pfReceipt, JSON.stringify({ ok: true, mode: 'live', campaign: DATE_REPACK_CAMPAIGN_ID, paid_window: 'w-gate-test', checked_at: '2026-12-09T00:00:00Z' }));
       const recheck = Bun.spawnSync(
         ['bun', runnerPath, 'preflight', '--out', dir, '--live-keys', '--paid-window', 'w-gate-test', '--budget-usd', '1', '--program-cap-usd', '5'],
         { cwd: ROOT, env: cleanEnv },
@@ -745,6 +749,128 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
 
       // Pilot run ID accidentally passed in counted mode -> MUST FAIL CLOSED
       expect(() => reconstructRetrieveRuns(null, [rp.runId], ledgerPath, false)).toThrow(/mismatched runner/i);
+
+      // Answer/judge stage run ID accidentally passed -> MUST FAIL CLOSED
+      const rAns = BudgetRun.open({ runner: 'e6-locomo-answer:w-crash', budgetUsd: 5, estimateUsd: 0.4, ledgerPath, programCapUsd: 20 });
+      const eAns = rAns.reserve(0.5, 'ans-1');
+      rAns.settle(eAns, { usd: 0.42, input_tokens: 200, output_tokens: 20 });
+      closeRun(ledgerPath, rAns.runId);
+      expect(() => reconstructRetrieveRuns(null, [rAns.runId], ledgerPath, false)).toThrow(/mismatched runner/i);
+
+      // Prior base-version receipt carrying both local + foreign runs -> authoritative local log drops foreign run
+      const pollutedPrior = {
+        retrieve_runs: { [r1.runId]: 0.25, [rOther.runId]: 0.99 },
+        budget_run_id: r1.runId,
+      };
+      const healed = reconstructRetrieveRuns(pollutedPrior, [r1.runId], ledgerPath, false);
+      expect(Object.keys(healed.retrieve_runs)).toEqual([r1.runId]);
+      expect(healed.retrieve_runs[rOther.runId]).toBeUndefined();
+      expect(healed.cumulative_retrieve_usd).toBeCloseTo(0.25, 6);
+
+      // Legacy no-op resume with pre-existing retrieval rows and zero attributable run IDs -> MUST FAIL CLOSED
+      expect(() => reconstructRetrieveRuns(null, [], ledgerPath, false, { existingRowCount: 10 })).toThrow(
+        /zero attributable budget runs/i,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('repeating live preflight for the same out-dir with a different ledger or window fails closed before first probe and preserves binding', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-preflight-bind-'));
+    const sharedLedger = join(dir, 'shared-ledger.sqlite');
+    const defaultLedger = join(dir, 'ledger.sqlite');
+    try {
+      initLedger({ ledgerPath: sharedLedger, programCapUsd: 85, reason: 'shared' });
+      let probeCalls = 0;
+      const okFetch = (async () => {
+        probeCalls++;
+        return new Response(JSON.stringify({
+          content: [{ type: 'text', text: 'ok' }],
+          candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, input_tokens: 1, output_tokens: 1 },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+
+      // 1. First preflight fails mid-probe (HTTP 401) -> binding STILL persists on disk
+      let failedCalls = 0;
+      const failFetch = (async () => {
+        failedCalls++;
+        return new Response(JSON.stringify({ error: { message: 'bad key' } }), { status: 401 });
+      }) as unknown as typeof fetch;
+      const fakeEnv = {
+        ANTHROPIC_API_KEY: ['sk', 'ant', 'test'].join('-'),
+        GEMINI_API_KEY: ['AIza', 'test', 'key'].join(''),
+        OPENAI_API_KEY: ['sk', 'openai', 'test'].join('-'),
+        PARTICLE_API_KEY: ['pt', 'test', 'key'].join('-'),
+        VOYAGE_API_KEY: ['pa', 'test', 'key'].join('-'),
+      };
+      await expect(
+        runCampaignPreflight({
+          campaign,
+          out: dir,
+          liveKeys: true,
+          paidWindow: 'w-bind-test',
+          budgetAuth: { ledgerPath: sharedLedger, budgetUsd: 5, programCapUsd: 85 },
+          gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION, packageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256 },
+          env: fakeEnv,
+          fetchImpl: failFetch,
+        }),
+      ).rejects.toThrow();
+      expect(failedCalls).toBeGreaterThan(0);
+
+      // 2. Retry omitting --budget-ledger (defaultLedger) MUST FAIL CLOSED before calling any probe
+      await expect(
+        runCampaignPreflight({
+          campaign,
+          out: dir,
+          liveKeys: true,
+          paidWindow: 'w-bind-test',
+          budgetAuth: { ledgerPath: defaultLedger, budgetUsd: 5, programCapUsd: 85 },
+          gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION, packageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256 },
+          env: fakeEnv,
+          fetchImpl: okFetch,
+        }),
+      ).rejects.toThrow(/already bound to/i);
+      expect(probeCalls).toBe(0);
+      expect(existsSync(defaultLedger)).toBe(false);
+
+      // 3. Retry with a different paid_window MUST ALSO FAIL CLOSED before calling any probe
+      await expect(
+        runCampaignPreflight({
+          campaign,
+          out: dir,
+          liveKeys: true,
+          paidWindow: 'w-other-window',
+          budgetAuth: { ledgerPath: sharedLedger, budgetUsd: 5, programCapUsd: 85 },
+          gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION, packageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256 },
+          env: fakeEnv,
+          fetchImpl: okFetch,
+        }),
+      ).rejects.toThrow(/already bound to paid_window/i);
+      expect(probeCalls).toBe(0);
+
+      // 4. Retry with the original sharedLedger and paidWindow succeeds and preserves receipt across mismatch CLI check
+      const okRep = await runCampaignPreflight({
+        campaign,
+        out: dir,
+        liveKeys: true,
+        paidWindow: 'w-bind-test',
+        budgetAuth: { ledgerPath: sharedLedger, budgetUsd: 5, programCapUsd: 85 },
+        gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION, packageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256 },
+        env: fakeEnv,
+        fetchImpl: okFetch,
+      });
+      expect(okRep.ok).toBe(true);
+      expect(probeCalls).toBe(3);
+
+      // Direct binding helper check: matching ledger/window succeeds, mismatch throws
+      expect(() => assertAndRecordPreflightLedgerBinding(dir, campaign, 'w-bind-test', sharedLedger)).not.toThrow();
+      expect(() => assertAndRecordPreflightLedgerBinding(dir, campaign, 'w-bind-test', defaultLedger)).toThrow(/already bound to/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1048,15 +1174,17 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
     }
   });
 
-  test('Ex 14 #8: requires complete judgment pool before panel-export and binds panel report to final judgment pool', () => {
+  test('Ex 14 #8: requires complete frozen 200-question judgment pool before panel-export and binds panel report to final judgment pool', () => {
     const dir = mkdtempSync(join(tmpdir(), 'locomo-panel-pool-bind-'));
     const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
     const judge = 'openai:gpt-6.2-astra';
     const arms = [campaign.gbrainArm, 'whole-conversation-paste'] as const;
+    const frozenIds = loadFrozenLocomoQuestionIds();
+    expect(frozenIds.length).toBe(200);
     try {
-      // Build 30 questions -> 30 x 3 readers x 2 arms = 180 scored judgments (>= 120 panel draws)
-      const qs = Array.from({ length: 30 }, (_, i) => ({
-        id: `q-${String(i + 1).padStart(3, '0')}`,
+      // Build the exact frozen 200-question S3 selection -> 200 x 3 readers x 2 arms = 1200 scored judgments
+      const qs = frozenIds.map((id, i) => ({
+        id,
         conversation: `conv-${(i % 10) + 1}`,
         category: i % 2 === 0 ? 'temporal' : 'single-hop',
         question: `Question ${i + 1}?`,
@@ -1163,6 +1291,20 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
       const staleAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
       expect(staleAnalyze.exitCode).not.toBe(0);
       expect(staleAnalyze.stderr.toString()).toMatch(/judgment_pool_sha256 mismatch/i);
+
+      // 5. Partial 30-question subset, duplicate ID, or substituted ID MUST FAIL CLOSED in panel-export, panel-check, and analyze
+      expect(checkFrozenQuestionSelection(qs.slice(0, 30), frozenIds).valid).toBe(false);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), qs[0]!], frozenIds)).toThrow(/duplicate/i);
+      expect(() => assertFrozenQuestionSelection([...qs.slice(0, 199), { id: 'substituted-id' }], frozenIds)).toThrow(/substituted/i);
+
+      writeFileSync(join(dir, 'questions.json'), JSON.stringify(qs.slice(0, 30), null, 2) + '\n');
+      const subsetExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(subsetExport.exitCode).not.toBe(0);
+      expect(subsetExport.stderr.toString()).toMatch(/frozen LoCoMo10 S3 selection/i);
+
+      const subsetAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(subsetAnalyze.exitCode).not.toBe(0);
+      expect(subsetAnalyze.stderr.toString()).toMatch(/frozen LoCoMo10 S3 selection/i);
 
       // Direct helper unit check: assertCompleteJudgmentPool rejects unresolved reader_error/does_not_fit and computeJudgmentPoolSha256 is deterministic
       const ansMap = new Map<string, { outcome: 'scored' | 'does_not_fit'; safety_stop: boolean; context_sha256: string; text: string }>();
