@@ -2,6 +2,7 @@
  * Keyless tests for PR 1 of the counted 200-Q LoCoMo10 --date-repack refresh
  * on pinned gbrain v0.60.829.0 (GST-6063). Zero live API calls, zero VMs.
  */
+import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,13 +23,18 @@ import {
   TARGET_GBRAIN_COMMIT,
   TARGET_GBRAIN_VERSION,
   assertCampaignManifestMatch,
+  assertCompleteJudgmentPool,
   assertCountedLaunchGates,
   assertFreshOutDir,
   assertGbrainTarget,
+  assertLivePreflightGate,
   assertPanelCompleteness,
+  computeJudgmentPoolSha256,
   judgeForReader,
   judgeGroupsForCampaign,
+  measurePreflightProbeCost,
   mergeRetrieveRuns,
+  panelItemHash,
   panelOptionsFor,
   reconstructRetrieveRuns,
   parseCampaignFlag,
@@ -37,6 +43,7 @@ import {
   resolveCampaign,
   resolveCampaignForOutDir,
   resolveDateRepackForCampaign,
+  resolvePilotCountForCampaign,
   runCampaignPreflight,
   runPool,
   validatePublicationGate,
@@ -545,28 +552,52 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
     }
   });
 
-  test('assertCountedLaunchGates requires matching paid_window and all registered pilot question IDs across all 3 readers x 2 arms', () => {
+  test('assertCountedLaunchGates binds canonical budget_ledger_path, exact 10 pilot questions, and rejects does_not_fit rows', () => {
     const dir = mkdtempSync(join(tmpdir(), 'locomo-launch-gates-'));
     const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    const otherLedgerPath = join(dir, 'other-ledger.sqlite');
     const pilotQs = Array.from({ length: 10 }, (_, i) => ({ id: `pq-${i + 1}`, conversation: 'c1', category: 'temporal' }));
     try {
       // 1. Missing preflight-receipt.json
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).toThrow(/preflight receipt/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/preflight receipt/i);
 
       // 2. Mismatched paid_window or missing checked_at fails closed
       writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
         ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-old', checked_at: '2026-12-09T00:00:00Z',
-        gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+        budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
       }));
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).toThrow(/passing live preflight/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/passing live preflight/i);
 
-      // 3. Matching live preflight receipt + pilot-questions.json, but missing pilot-retrieve-receipt.json
+      // 2b. Missing budget_ledger_path in receipt fails closed (Ex 14 #1)
       writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
         ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-1', checked_at: '2026-12-09T00:00:00Z',
         gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
       }));
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/budget_ledger_path/i);
+
+      // 2c. Receipt points to non-existent ledger file -> fails closed (Ex 14 #1)
+      writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
+        ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-1', checked_at: '2026-12-09T00:00:00Z',
+        budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+      }));
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/does not exist/i);
+
+      // Initialize real canonical ledger, then verify a different --budget-ledger is rejected (Ex 14 #1)
+      initLedger({ ledgerPath, programCapUsd: 85, reason: 'test-canonical' });
+      initLedger({ ledgerPath: otherLedgerPath, programCapUsd: 85, reason: 'test-other' });
+      expect(() => assertLivePreflightGate(dir, campaign, 'w-1', otherLedgerPath)).toThrow(/does not match live preflight receipt/i);
+      expect(() => assertLivePreflightGate(dir, campaign, 'w-1', '')).toThrow(/missing --budget-ledger/i);
+      // .json alias resolves canonically via ledgerPaths to the same .sqlite ledger
+      expect(() => assertLivePreflightGate(dir, campaign, 'w-1', join(dir, 'ledger.json'))).not.toThrow();
+
+      // 3. Pilot question count pinned strictly to 10 on date-repack campaign (Ex 14 #6)
+      writeFileSync(join(dir, 'pilot-questions.json'), JSON.stringify(pilotQs.slice(0, 5)));
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/requires exactly 10 pilot questions/i);
+
+      // Valid 10-Q pilot-questions.json, missing pilot-retrieve-receipt.json
       writeFileSync(join(dir, 'pilot-questions.json'), JSON.stringify(pilotQs));
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).toThrow(/pilot retrieve receipt/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/pilot retrieve receipt/i);
 
       // 4. Valid 10-Q pilot retrieve receipt, but only 1/10 answers present -> MUST FAIL
       writeFileSync(join(dir, 'pilot-retrieve-receipt.json'), JSON.stringify({
@@ -585,7 +616,7 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
         }
       }
       writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), partialJudgments.join('\n') + '\n');
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).toThrow(/missing pilot answer.*pq-2/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/missing pilot answer.*pq-2/i);
 
       // 5. Write all 10 scored pilot answers for all 3 readers x 2 arms, plus all 60 scored judgments -> PASSES
       const judgmentLines: string[] = [];
@@ -601,10 +632,24 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
           }
         }
       }
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).toThrow(/missing or failed pilot judgment/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/missing or failed pilot judgment/i);
       mkdirSync(join(dir, 'pilot', 'judgments'), { recursive: true });
       writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), judgmentLines.join('\n') + '\n');
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1')).not.toThrow();
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).not.toThrow();
+
+      // 6. Explicit rejection of does_not_fit row in pilot gate (Ex 14 #7)
+      const pasteOpusPath = join(dir, 'pilot', 'answers', 'whole-conversation-paste', `${slug('anthropic:claude-opus-5-5')}.ndjson`);
+      writeFileSync(
+        pasteOpusPath,
+        pilotQs.map((q, idx) => JSON.stringify({
+          question_id: q.id,
+          arm: 'whole-conversation-paste',
+          reader: 'anthropic:claude-opus-5-5',
+          outcome: idx === 0 ? 'does_not_fit' : 'scored',
+          answer: idx === 0 ? '' : 'ok',
+        })).join('\n') + '\n',
+      );
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/failed pilot answer \(does_not_fit\)/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -654,34 +699,52 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
     expect(legacy.cumulative_retrieve_usd).toBeCloseTo(0.3, 6);
   });
 
-  test('reconstructRetrieveRuns recovers committed spend of crashed/unreceipted runs from SQLite ledger', () => {
+  test('reconstructRetrieveRuns scopes strictly to loggedRunIds, resolves .json via ledgerPaths, and fails closed on unrecoverable runs (Ex 14 #4 & #5)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'locomo-ledger-reconstruct-'));
     const ledgerPath = join(dir, 'ledger.sqlite');
+    const jsonAliasPath = join(dir, 'ledger.json');
     try {
       initLedger({ ledgerPath, programCapUsd: 20, reason: 'test' });
-      // Simulated crash: run-1 billed $0.25 and closed without writing a retrieve receipt
+      // Simulated crash in this out-dir: r1 logged to retrieve-runs.ndjson before crashing
       const r1 = BudgetRun.open({ runner: 'e6-locomo-retrieve:w-crash', budgetUsd: 5, estimateUsd: 0.4, ledgerPath, programCapUsd: 20 });
       const e1 = r1.reserve(0.3, 'conv-1');
       r1.settle(e1, { usd: 0.25, input_tokens: 100, output_tokens: 10 });
       closeRun(ledgerPath, r1.runId);
 
-      // Resume run-2 billed $0.15
+      // Resume r2 in this out-dir
       const r2 = BudgetRun.open({ runner: 'e6-locomo-retrieve:w-crash', budgetUsd: 5, estimateUsd: 0.4, ledgerPath, programCapUsd: 20 });
       const e2 = r2.reserve(0.2, 'conv-2');
       r2.settle(e2, { usd: 0.15, input_tokens: 100, output_tokens: 10 });
       closeRun(ledgerPath, r2.runId);
 
-      // Pilot run must NOT contaminate counted retrieve spend
+      // Unrelated campaign/out-dir retrieve run in the same shared ledger MUST NOT leak in
+      const rOther = BudgetRun.open({ runner: 'e6-locomo-retrieve:w-unrelated-campaign', budgetUsd: 5, estimateUsd: 0.4, ledgerPath, programCapUsd: 20 });
+      const eOther = rOther.reserve(1.0, 'other-conv');
+      rOther.settle(eOther, { usd: 0.99, input_tokens: 500, output_tokens: 50 });
+      closeRun(ledgerPath, rOther.runId);
+
+      // Pilot run in the same ledger MUST NOT leak in
       const rp = BudgetRun.open({ runner: 'e6-locomo-retrieve-pilot:w-crash', budgetUsd: 1, estimateUsd: 0.1, ledgerPath, programCapUsd: 20 });
       const ep = rp.reserve(0.1, 'pilot-1');
       rp.settle(ep, { usd: 0.05, input_tokens: 10, output_tokens: 1 });
       closeRun(ledgerPath, rp.runId);
 
-      const res = reconstructRetrieveRuns(null, [r2.runId], ledgerPath, false);
+      // Pass .json alias path -> resolved via ledgerPaths to .sqlite; strictly scopes to [r1, r2]
+      const res = reconstructRetrieveRuns(null, [r1.runId, r2.runId], jsonAliasPath, false);
       expect(res.retrieve_runs[r1.runId]).toBeCloseTo(0.25, 6);
       expect(res.retrieve_runs[r2.runId]).toBeCloseTo(0.15, 6);
+      expect(res.retrieve_runs[rOther.runId]).toBeUndefined();
       expect(res.retrieve_runs[rp.runId]).toBeUndefined();
       expect(res.cumulative_retrieve_usd).toBeCloseTo(0.4, 6);
+
+      // Missing logged run ID in SQLite -> MUST FAIL CLOSED
+      expect(() => reconstructRetrieveRuns(null, [r1.runId, 'missing-run-id'], ledgerPath, false)).toThrow(/cannot recover logged retrieve run/i);
+
+      // Missing ledger file with logged run IDs -> MUST FAIL CLOSED
+      expect(() => reconstructRetrieveRuns(null, [r1.runId], join(dir, 'nonexistent.sqlite'), false)).toThrow(/does not exist/i);
+
+      // Pilot run ID accidentally passed in counted mode -> MUST FAIL CLOSED
+      expect(() => reconstructRetrieveRuns(null, [rp.runId], ledgerPath, false)).toThrow(/mismatched runner/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -717,6 +780,404 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       expect(analysis.retrieval.questions).toBe(2);
       expect(analysis.retrieval.recall_all_5).toBeCloseTo(0.5, 6);
       expect(analysis.retrieval.avg_packed_tokens).toBeCloseTo(200, 6);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
+  const campaign = CAMPAIGNS[DATE_REPACK_CAMPAIGN_ID];
+  const legacyCampaign = CAMPAIGNS[LEGACY_CAMPAIGN_ID];
+  const runnerPath = join(ROOT, 'eval/runner/e6-locomo-refresh.ts');
+
+  test('Ex 14 #2: paid panel-label enforces counted launch gates while keyless panel-label stays independent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-panel-label-gate-'));
+    const cleanEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' };
+    const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    try {
+      writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ campaign: DATE_REPACK_CAMPAIGN_ID, date_repack: true }));
+      const panelDir = join(dir, 'panel', slug('openai:gpt-6.2-astra'));
+      mkdirSync(panelDir, { recursive: true });
+      const item = { id: 'item-001', question: '[temporal] When?', reference: 'May 2023', answer: 'May 2023' };
+      writeFileSync(join(panelDir, 'items.jsonl'), JSON.stringify(item) + '\n');
+
+      // Paid panel-label MUST fail closed before contacting providers when launch gates are unsatisfied
+      const paidBlocked = Bun.spawnSync(
+        [
+          'bun', runnerPath, 'panel-label',
+          '--out', dir,
+          '--judge', 'openai:gpt-6.2-astra',
+          '--paid-window', 'w-panel-gate',
+          '--budget-usd', '1',
+          '--program-cap-usd', '5',
+        ],
+        { cwd: ROOT, env: cleanEnv },
+      );
+      expect(paidBlocked.exitCode).not.toBe(0);
+      expect(paidBlocked.stderr.toString()).toMatch(/preflight receipt/i);
+
+      // Keyless panel-label MUST stay independent of preflight/pilot launch gates
+      let hits = 0;
+      const server = Bun.serve({
+        port: 0,
+        fetch() {
+          hits++;
+          return new Response(
+            JSON.stringify({
+              id: 'msg_keyless',
+              content: [{ type: 'text', text: JSON.stringify({ label: 'yes', reason: 'matches' }) }],
+              usage: { input_tokens: 10, output_tokens: 5 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      try {
+        const proc = Bun.spawn(
+          [
+            'bun', runnerPath, 'panel-label',
+            '--out', dir,
+            '--judge', 'openai:gpt-6.2-astra',
+            '--keyless-upstream', `http://127.0.0.1:${server.port}`,
+          ],
+          { cwd: ROOT, env: cleanEnv, stdout: 'pipe', stderr: 'pipe' },
+        );
+        const exitCode = await proc.exited;
+        const stderrText = await new Response(proc.stderr).text();
+        expect(exitCode, stderrText).toBe(0);
+        expect(hits).toBe(1);
+        const voteFile = join(panelDir, `votes-${slug('anthropic:claude-opus-5-5')}.keyless.jsonl`);
+        expect(existsSync(voteFile)).toBe(true);
+        const rows = readFileSync(voteFile, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; item_sha256: string; error?: string });
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.id).toBe('item-001');
+        expect(rows[0]?.item_sha256).toBe(panelItemHash(item));
+        expect(rows[0]?.error).toBeUndefined();
+      } finally {
+        server.stop(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Ex 14 #3: preflight probes price from provider response usage and retain reservation on unknown billing or HTTP 5xx', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-preflight-pricing-'));
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    const mockEnv: Record<string, string> = Object.fromEntries(
+      [...campaign.requiredProbeKeys, ...campaign.requiredNonProbedKeys].map(k => [k, 'fixture-value']),
+    );
+    try {
+      // Direct unit checks on measurePreflightProbeCost
+      const anthRes = new Response(
+        JSON.stringify({ id: 'msg_1', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 200, output_tokens: 50 } }),
+        { status: 200 },
+      );
+      const anthCost = await measurePreflightProbeCost(
+        'https://api.anthropic.com/v1/messages',
+        { method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5' }) },
+        anthRes,
+      );
+      expect(anthCost).not.toBeNull();
+      // claude-haiku-5-5: $0.1/1M in + $0.5/1M out => (200*0.1 + 50*0.5)/1e6 = 0.000045
+      expect(anthCost!.usd).toBeCloseTo(0.000045, 9);
+      expect(anthCost!.input_tokens).toBe(200);
+      expect(anthCost!.output_tokens).toBe(50);
+
+      const oaiRes = new Response(
+        JSON.stringify({ id: 'resp_1', model: 'gpt-6-luna', output_text: 'ok', usage: { input_tokens: 100, output_tokens: 20 } }),
+        { status: 200 },
+      );
+      const oaiCost = await measurePreflightProbeCost(
+        'https://api.openai.com/v1/responses',
+        { method: 'POST', body: JSON.stringify({ model: 'gpt-6-luna' }) },
+        oaiRes,
+      );
+      expect(oaiCost).not.toBeNull();
+      // gpt-6-luna: $0.1/1M in + $0.5/1M out => (100*0.1 + 20*0.5)/1e6 = 0.000020
+      expect(oaiCost!.usd).toBeCloseTo(0.00002, 9);
+      expect(oaiCost!.input_tokens).toBe(100);
+      expect(oaiCost!.output_tokens).toBe(20);
+
+      // Gemini probe with priced modelVersion settles from usageMetadata
+      const gemPricedRes = new Response(
+        JSON.stringify({ modelVersion: 'gemini-2.5-flash', candidates: [{ content: { parts: [{ text: 'ok' }] } }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 40 } }),
+        { status: 200 },
+      );
+      const gemPricedCost = await measurePreflightProbeCost(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+        { method: 'POST', body: '{}' },
+        gemPricedRes,
+      );
+      expect(gemPricedCost).not.toBeNull();
+      // gemini-2.5-flash: $0.3/1M in + $2.5/1M out => (100*0.3 + 40*2.5)/1e6 = 0.000130
+      expect(gemPricedCost!.usd).toBeCloseTo(0.00013, 9);
+
+      // Unknown billing (unpriced alias without modelVersion, missing usage, or HTTP 5xx) MUST return null (retain reservation)
+      const gemUnknownRes = new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 1 } }),
+        { status: 200 },
+      );
+      expect(await measurePreflightProbeCost(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+        { method: 'POST', body: '{}' },
+        gemUnknownRes,
+      )).toBeNull();
+
+      const missingUsage200 = new Response(JSON.stringify({ output_text: 'ok' }), { status: 200 });
+      expect(await measurePreflightProbeCost(
+        'https://api.openai.com/v1/responses',
+        { method: 'POST', body: JSON.stringify({ model: 'gpt-6-luna' }) },
+        missingUsage200,
+      )).toBeNull();
+
+      const http503 = new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+      expect(await measurePreflightProbeCost(
+        'https://api.anthropic.com/v1/messages',
+        { method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5' }) },
+        http503,
+      )).toBeNull();
+
+      const http401 = new Response(JSON.stringify({ error: { message: 'unauthorized' } }), { status: 401 });
+      expect(await measurePreflightProbeCost(
+        'https://api.anthropic.com/v1/messages',
+        { method: 'POST', body: JSON.stringify({ model: 'claude-haiku-5-5' }) },
+        http401,
+      )).toEqual({ usd: 0, input_tokens: 0, output_tokens: 0 });
+
+      // End-to-end live preflight ledger entries: Anthropic+OpenAI reconciled from usage, Gemini unpriced alias retains reservation
+      const mixedFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('anthropic.com')) {
+          return new Response(JSON.stringify({ id: 'msg_live', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 200, output_tokens: 50 } }), { status: 200 });
+        }
+        if (url.includes('openai.com')) {
+          return new Response(JSON.stringify({ id: 'resp_live', model: 'gpt-6-luna', output_text: 'ok', usage: { input_tokens: 100, output_tokens: 20 } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 1 } }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      await runCampaignPreflight({
+        campaign,
+        liveKeys: true,
+        paidWindow: 'w-price-check',
+        budgetAuth: { ledgerPath, budgetUsd: 5, programCapUsd: 50 },
+        gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
+        env: mockEnv,
+        fetchImpl: mixedFetch,
+        cwd: ROOT,
+      });
+
+      const db = new Database(ledgerPath, { readonly: true });
+      try {
+        const rows = db.query('SELECT description, status, actual_usd, input_tokens, output_tokens FROM entries ORDER BY description').all() as Array<{
+          description: string; status: string; actual_usd: number; input_tokens: number | null; output_tokens: number | null;
+        }>;
+        expect(rows).toHaveLength(3);
+        const anthRow = rows.find(r => r.description.includes('anthropic.com'))!;
+        const oaiRow = rows.find(r => r.description.includes('openai.com'))!;
+        const gemRow = rows.find(r => r.description.includes('googleapis.com'))!;
+        expect(anthRow.status).toBe('reconciled');
+        expect(anthRow.actual_usd).toBeCloseTo(0.000045, 9);
+        expect(anthRow.input_tokens).toBe(200);
+        expect(anthRow.output_tokens).toBe(50);
+        expect(oaiRow.status).toBe('reconciled');
+        expect(oaiRow.actual_usd).toBeCloseTo(0.00002, 9);
+        expect(oaiRow.input_tokens).toBe(100);
+        expect(oaiRow.output_tokens).toBe(20);
+        // Unpriced gemini-flash-latest with no modelVersion retains conservative $0.01 reservation
+        expect(gemRow.status).toBe('charged-reservation');
+        expect(gemRow.actual_usd).toBeCloseTo(0.01, 6);
+      } finally {
+        db.close();
+      }
+
+      // HTTP 500 during live preflight MUST retain the conservative reservation (not settle $0)
+      const ledger500 = join(dir, 'ledger-500.sqlite');
+      const fetch500 = (async () => new Response(JSON.stringify({ error: { message: 'internal' } }), { status: 500 })) as unknown as typeof fetch;
+      await expect(
+        runCampaignPreflight({
+          campaign,
+          liveKeys: true,
+          paidWindow: 'w-500-check',
+          budgetAuth: { ledgerPath: ledger500, budgetUsd: 5, programCapUsd: 50 },
+          gbrainTargetOverride: { commit: DATE_REPACK_GBRAIN_COMMIT, version: DATE_REPACK_GBRAIN_VERSION },
+          env: mockEnv,
+          fetchImpl: fetch500,
+          cwd: ROOT,
+        }),
+      ).rejects.toThrow(/preflight aborted/i);
+      const db500 = new Database(ledger500, { readonly: true });
+      try {
+        const rows500 = db500.query('SELECT status, actual_usd FROM entries').all() as Array<{ status: string; actual_usd: number }>;
+        expect(rows500.length).toBeGreaterThan(0);
+        for (const r of rows500) {
+          expect(r.status).toBe('charged-reservation');
+          expect(r.actual_usd).toBeCloseTo(0.01, 6);
+        }
+      } finally {
+        db500.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Ex 14 #6: pins --pilot-count strictly to 10 on date-repack campaign while preserving legacy override', () => {
+    expect(resolvePilotCountForCampaign(10, campaign)).toBe(10);
+    expect(() => resolvePilotCountForCampaign(5, campaign)).toThrow(/pins --pilot-count strictly to 10/i);
+    expect(() => resolvePilotCountForCampaign(20, campaign)).toThrow(/pins --pilot-count strictly to 10/i);
+    // Legacy campaign preserves custom --pilot-count override
+    expect(resolvePilotCountForCampaign(5, legacyCampaign)).toBe(5);
+    expect(resolvePilotCountForCampaign(20, legacyCampaign)).toBe(20);
+
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-pilot-pin-'));
+    try {
+      const targetOut = join(dir, 'fresh-out');
+      const cleanEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' };
+      const res = Bun.spawnSync(
+        ['bun', runnerPath, 'prepare', '--campaign', DATE_REPACK_CAMPAIGN_ID, '--out', targetOut, '--pilot-count', '5'],
+        { cwd: ROOT, env: cleanEnv },
+      );
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr.toString()).toMatch(/pins --pilot-count strictly to 10/i);
+      expect(existsSync(join(targetOut, 'manifest.json'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Ex 14 #8: requires complete judgment pool before panel-export and binds panel report to final judgment pool', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'locomo-panel-pool-bind-'));
+    const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const judge = 'openai:gpt-6.2-astra';
+    const arms = [campaign.gbrainArm, 'whole-conversation-paste'] as const;
+    try {
+      // Build 30 questions -> 30 x 3 readers x 2 arms = 180 scored judgments (>= 120 panel draws)
+      const qs = Array.from({ length: 30 }, (_, i) => ({
+        id: `q-${String(i + 1).padStart(3, '0')}`,
+        conversation: `conv-${(i % 10) + 1}`,
+        category: i % 2 === 0 ? 'temporal' : 'single-hop',
+        question: `Question ${i + 1}?`,
+        answer: `Answer ${i + 1}`,
+        abstention: false,
+        gold: ['s1'],
+      }));
+      writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ campaign: DATE_REPACK_CAMPAIGN_ID, date_repack: true }, null, 2) + '\n');
+      writeFileSync(join(dir, 'questions.json'), JSON.stringify(qs, null, 2) + '\n');
+      writeFileSync(join(dir, 'retrieve-receipt.json'), JSON.stringify({
+        schema: 'e6-locomo-retrieve-receipt/v1',
+        campaign: DATE_REPACK_CAMPAIGN_ID,
+        date_repack: true,
+        gbrain_commit: DATE_REPACK_GBRAIN_COMMIT,
+        gbrain_version: DATE_REPACK_GBRAIN_VERSION,
+        cumulative_retrieve_usd: 0.12,
+      }, null, 2) + '\n');
+      writeFileSync(
+        join(dir, 'retrievals.ndjson'),
+        qs.map(q => JSON.stringify({
+          question_id: q.id, conversation: q.conversation, category: q.category, abstention: false, gold_count: 1,
+          service_ms: 10, hits: 5, rerank_present: true, embedding_deferred_pages: 0,
+          recall_all_5: 1, recall_any_5: 1, recall_all_10: 1, recall_any_10: 1,
+          packed_tokens: 500, packed_sources: 3, context_sha256: `ctx-${q.id}`, date_repack: true,
+        })).join('\n') + '\n',
+      );
+
+      mkdirSync(join(dir, 'judgments'), { recursive: true });
+      const allJudgments: Array<Record<string, unknown>> = [];
+      for (const arm of arms) {
+        const armDir = join(dir, 'answers', arm);
+        mkdirSync(armDir, { recursive: true });
+        for (const reader of campaign.readers) {
+          const aRows = qs.map((q, idx) => ({
+            question_id: q.id, conversation: q.conversation, category: q.category, arm, reader,
+            outcome: 'scored', safety_stop: false, text: idx % 2 === 0 ? q.answer : 'wrong',
+            finish: 'stop', response_model: reader,
+            usage: { input: 100, output: 10, cache_read: 0, cache_write: 0 }, usd: 0.001, latency_ms: 50,
+            context_sha256: `ctx-${q.id}`,
+          }));
+          writeFileSync(join(armDir, `${slug(reader)}.ndjson`), aRows.map(r => JSON.stringify(r)).join('\n') + '\n');
+          for (let idx = 0; idx < qs.length; idx++) {
+            const q = qs[idx]!;
+            const ok = idx % 2 === 0;
+            allJudgments.push({
+              question_id: q.id, conversation: q.conversation, category: q.category, arm, reader, judge,
+              outcome: 'scored', score: ok ? 1 : 0, verdict: ok ? 'yes' : 'no', qa_trap: false, template: null, raw: [], calls: 1,
+            });
+          }
+        }
+      }
+
+      const cleanEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' };
+      // 1. Incomplete judgment pool (drop 1 judgment out of 180) -> panel-export MUST FAIL CLOSED
+      const jPath = join(dir, 'judgments', `${slug(judge)}.ndjson`);
+      writeFileSync(jPath, allJudgments.slice(0, -1).map(r => JSON.stringify(r)).join('\n') + '\n');
+      const partialExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(partialExport.exitCode).not.toBe(0);
+      expect(partialExport.stderr.toString()).toMatch(/incomplete judgment pool/i);
+
+      // 2. Complete judgment pool -> panel-export succeeds and stamps judgment_pool_sha256 in manifest.json
+      writeFileSync(jPath, allJudgments.map(r => JSON.stringify(r)).join('\n') + '\n');
+      const fullExport = Bun.spawnSync(['bun', runnerPath, 'panel-export', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(fullExport.exitCode).toBe(0);
+      const panelDir = join(dir, 'panel', slug(judge));
+      const panelManifest = JSON.parse(readFileSync(join(panelDir, 'manifest.json'), 'utf8')) as {
+        judgment_pool_sha256?: string; export_sha256?: string; voters?: string[];
+      };
+      expect(panelManifest.judgment_pool_sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(panelManifest.export_sha256).toMatch(/^[a-f0-9]{64}$/);
+
+      // Write synthetic blind votes matching judge_verdict for all 3 panel voters
+      const metas = readFileSync(join(panelDir, 'meta.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; judge_verdict: string; item_sha256: string });
+      for (const voter of panelManifest.voters ?? []) {
+        writeFileSync(
+          join(panelDir, `votes-${slug(voter)}.jsonl`),
+          metas.map(m => JSON.stringify({
+            id: m.id, model: voter, item_sha256: m.item_sha256,
+            text: JSON.stringify({ label: m.judge_verdict, reason: 'matches' }),
+          })).join('\n') + '\n',
+        );
+      }
+
+      // 3. panel-check passes and binds report.json to judgment_pool_sha256, then analyze passes publication gate
+      const checkOk = Bun.spawnSync(['bun', runnerPath, 'panel-check', '--out', dir, '--judge', judge], { cwd: ROOT, env: cleanEnv });
+      expect(checkOk.exitCode).toBe(0);
+      const panelReport = JSON.parse(readFileSync(join(panelDir, 'report.json'), 'utf8')) as { judgment_pool_sha256?: string; check?: { passes?: boolean } };
+      expect(panelReport.check?.passes).toBe(true);
+      expect(panelReport.judgment_pool_sha256).toBe(panelManifest.judgment_pool_sha256);
+
+      const analyzeOk = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(analyzeOk.exitCode).toBe(0);
+      const analysis = JSON.parse(readFileSync(join(dir, 'analysis.json'), 'utf8')) as { publication_gate: { passes: boolean } };
+      expect(analysis.publication_gate.passes).toBe(true);
+
+      // 4. Mutate one judgment AFTER panel-export/panel-check -> BOTH panel-check and analyze MUST FAIL CLOSED
+      const mutatedLast = { ...allJudgments[allJudgments.length - 1]!, score: 1, verdict: 'yes' };
+      writeFileSync(jPath, [...allJudgments, mutatedLast].map(r => JSON.stringify(r)).join('\n') + '\n');
+
+      const staleCheck = Bun.spawnSync(['bun', runnerPath, 'panel-check', '--out', dir, '--judge', judge], { cwd: ROOT, env: cleanEnv });
+      expect(staleCheck.exitCode).not.toBe(0);
+      expect(staleCheck.stderr.toString()).toMatch(/stale judgment_pool_sha256/i);
+
+      const staleAnalyze = Bun.spawnSync(['bun', runnerPath, 'analyze', '--out', dir], { cwd: ROOT, env: cleanEnv });
+      expect(staleAnalyze.exitCode).not.toBe(0);
+      expect(staleAnalyze.stderr.toString()).toMatch(/judgment_pool_sha256 mismatch/i);
+
+      // Direct helper unit check: assertCompleteJudgmentPool rejects unresolved reader_error/does_not_fit and computeJudgmentPoolSha256 is deterministic
+      const ansMap = new Map<string, { outcome: 'scored' | 'does_not_fit'; safety_stop: boolean; context_sha256: string; text: string }>();
+      const jMap = new Map<string, { judge: string; outcome: 'scored'; verdict: 'yes'; score: number }>();
+      for (const arm of arms) {
+        for (const r of campaign.readers) {
+          ansMap.set(`${arm}|${r}|q-001`, { outcome: 'scored', safety_stop: false, context_sha256: 'c1', text: 'ok' });
+          jMap.set(`${arm}|${r}|q-001`, { judge, outcome: 'scored', verdict: 'yes', score: 1 });
+        }
+      }
+      const h1 = computeJudgmentPoolSha256({ campaignId: DATE_REPACK_CAMPAIGN_ID, judge, readers: campaign.readers, arms, questions: [{ id: 'q-001' }], ansMap, jRows: jMap });
+      const h2 = computeJudgmentPoolSha256({ campaignId: DATE_REPACK_CAMPAIGN_ID, judge, readers: campaign.readers, arms, questions: [{ id: 'q-001' }], ansMap, jRows: jMap });
+      expect(h1).toBe(h2);
+      ansMap.set(`whole-conversation-paste|${campaign.readers[0]}|q-001`, { outcome: 'does_not_fit', safety_stop: false, context_sha256: 'c1', text: '' });
+      expect(() => assertCompleteJudgmentPool({ campaign, judge, readers: campaign.readers, questions: [{ id: 'q-001' }], ansMap, jRows: jMap })).toThrow(/unresolved answer outcome \(does_not_fit\)/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
