@@ -1,0 +1,2164 @@
+{
+  "schema_version": 1,
+  "dataset_file": "locomo10.json",
+  "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+  "selection_seed": "q1-locomo",
+  "total_questions": 200,
+  "selection_digest_sha256": "037044cf3d3a337b413d664cbf9ad4be14e3ed8f6808588c536f5b960f7d8a5d",
+  "questions": [
+    {
+      "id": "conv-26:q002",
+      "conversation": "conv-26",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "a23bf35eea31573780dcde5f871d18508783b6a99c91956662be3d681bf003af",
+      "answer_sha256": "1aec7385808560d1de100d6a18e01514b230f9a8483c64b9bf727d23f5861d73"
+    },
+    {
+      "id": "conv-26:q006",
+      "conversation": "conv-26",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_2"
+      ],
+      "question_sha256": "fe8c6f5262f6e7aa6f3a900e78f2866c68ea1e0afa9c6b7e32d20edc667a4847",
+      "answer_sha256": "71e46d2dd13e5e1c65c329c049c6f83b6368b7d1b54beac406c75fffcf422ece"
+    },
+    {
+      "id": "conv-26:q039",
+      "conversation": "conv-26",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_10",
+        "session_5",
+        "session_9"
+      ],
+      "question_sha256": "6509d2de730064cf5faceb628ce91981fac9f65dddd72ba38ab88155e391eaa7",
+      "answer_sha256": "f5327355aa56d2788a02687e6d31a30fe49ace625fed5b854dd437da443217ff"
+    },
+    {
+      "id": "conv-26:q072",
+      "conversation": "conv-26",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "0997c75acacd8d326c3f25a9496306801d9d66d996a3ad8a33cc9fba4d7b3ca4",
+      "answer_sha256": "b1ab1e892617f210425f658cf1d361b5489028c8771b56d845fe1c62c1fbc8b0"
+    },
+    {
+      "id": "conv-26:q113",
+      "conversation": "conv-26",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_8"
+      ],
+      "question_sha256": "3755b1a71d9e4cd5237bbc14cb20b288c7d28d82f5c01ab363a060bb3545c6ef",
+      "answer_sha256": "d178d7a98e2e8dd144fa318854f669bf56e47c8bf4e26ae611412748f667eed9"
+    },
+    {
+      "id": "conv-26:q158",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "820789e2c94a0699aa5618b24d07a12bdf125850d6b0ba2a2740217df133b501",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q162",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "383329e10985638a134115a496651ab26829301e226b0e85d4e64c269d43ef3f",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q163",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "0dfc4c7201845e4097ac13355276d88192a4c6a427be4a88b214bf0e773f9521",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q172",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "fe7d2a835e0c457ad29930a4fa9767639d20ef1078fcd068db7b8adf555229ea",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q173",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "c04d3b6137cd8de53759905a84672fe267c5333378ac3804c2db03d54467293e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q174",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "619bf62b22a743e18b1aa0377020e9cd99a5ee614b0ff298f7b468fabf6d6bdb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q178",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "a1bd052790bdd4e99c8a4ca1e29f5f0db3b94e0907e057d9c06e42f0c8545c9a",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q181",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "84b6b10d9c2668da48e11e3c1f54c685b29f27b89eeacf3ab6c52d41139cfaaf",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q191",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "1bb086a1f0a59209c44b1d6a9af9283fd622f090ca8727ee752ead2e51eef1aa",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-26:q198",
+      "conversation": "conv-26",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "9ffd29b74b8b29901681da4527d2b8b5baa520519e8b078481e8cbbb13c19c16",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-30:q009",
+      "conversation": "conv-30",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_15"
+      ],
+      "question_sha256": "a7a775869dbbe77bc43dacf0cf379797fedcfaf3341caa08af29b892b3044647",
+      "answer_sha256": "d0d22019186582c6a842762ec016c71601d45dae437ec65a75799d86c8f392c0"
+    },
+    {
+      "id": "conv-30:q011",
+      "conversation": "conv-30",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_5"
+      ],
+      "question_sha256": "d044fa394c59e8a806ab97254a7b3912067592f2b65343f6a6605b4d066f3234",
+      "answer_sha256": "4b82a4114d7a23ae71485880ea2b30573eae6676398434f3fdd1607a92481e80"
+    },
+    {
+      "id": "conv-30:q016",
+      "conversation": "conv-30",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_10"
+      ],
+      "question_sha256": "4ad56978cc0fefbbce640ed68c3563e2b2305ddaa36f7085384cc274e66087b7",
+      "answer_sha256": "86cecfbed475088791b8b95a5bd321edee0a92458f1462b624bbc0c71af45758"
+    },
+    {
+      "id": "conv-30:q054",
+      "conversation": "conv-30",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_4"
+      ],
+      "question_sha256": "d9fa28fbb62aad504f88a8efa78796b443fc002178f64d895287c6af8524fcac",
+      "answer_sha256": "38210cf3bca8673ad548d98a5da1fdb480bb53752bf343c90869b4c6b91ce6cf"
+    },
+    {
+      "id": "conv-30:q056",
+      "conversation": "conv-30",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_6"
+      ],
+      "question_sha256": "ba90ef07021911f88cc156c113d012295d3fefd4bf93416267352e9756b0ecb5",
+      "answer_sha256": "460c201a3195a6a931c8780fae0ac413e450c061ecce6950c51f47eff4ed6474"
+    },
+    {
+      "id": "conv-30:q065",
+      "conversation": "conv-30",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_12"
+      ],
+      "question_sha256": "6cc0556589a82d67b9ec493f19afd780e6d8ba201769f4bf333f16399a0eec79",
+      "answer_sha256": "40de746ce45fe48c8b135d75addac76d4bb4107a82c35e28330e1133a6a5557b"
+    },
+    {
+      "id": "conv-30:q079",
+      "conversation": "conv-30",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "5ac826d3e2d251c7291f32f83d5c51397b8ca8c174800c336f9b2658a635cad2",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-30:q084",
+      "conversation": "conv-30",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "117c0425ebb3ee19d5f514ca055299cec6346530a2245db1e3a48fa574e7dfeb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-30:q090",
+      "conversation": "conv-30",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "d378056a0bf56b666244fb4cc97a458e3e2d6325b6229d11718bef1569dd5f94",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-30:q101",
+      "conversation": "conv-30",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "ab3ae9f04011e629cdc5f70c520802b6cf6c37e2e64fd545621a1d9a1a0b03a4",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q003",
+      "conversation": "conv-41",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_2"
+      ],
+      "question_sha256": "d4159fd00b28554e4eb9bab42c8e83c8eae3def1f9af85d34ad57223fee6ef09",
+      "answer_sha256": "de6c4f7b96a07521c4d8e123488be96606eb7e420eefe78b5e309c3cfc392a1a"
+    },
+    {
+      "id": "conv-41:q004",
+      "conversation": "conv-41",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_3"
+      ],
+      "question_sha256": "d027373f679fd150e44e19bba9f9b81a32794e17a4efe64e31f23c98558b1f81",
+      "answer_sha256": "2fda00708190bb2abd18ef22b2ad0e5d1fe14fc00fc32a5831ed98c7030f00cf"
+    },
+    {
+      "id": "conv-41:q006",
+      "conversation": "conv-41",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_4",
+        "session_2",
+        "session_19",
+        "session_14"
+      ],
+      "question_sha256": "1cb0e4bf11aa6c1f754d919a9cfb2081fdaf20a9690f9df21cb39ecf6a3231d5",
+      "answer_sha256": "1c9436f5d846de1171c2be5be0ac71e4ffcfa8da2a69f2cc06eaaaf129480a04"
+    },
+    {
+      "id": "conv-41:q009",
+      "conversation": "conv-41",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_6",
+        "session_5"
+      ],
+      "question_sha256": "9e9816075713987040ee5ab5fc9154c3babf0e9616f63e892d1ebe514fb99f31",
+      "answer_sha256": "57dc0514f8a68bd61de51f161d61e1e8f23071c1db253e733aff95b17c9df59b"
+    },
+    {
+      "id": "conv-41:q016",
+      "conversation": "conv-41",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_9"
+      ],
+      "question_sha256": "5ca38662b2c846fbff079559ac94c1b4e2933e990768d185f1ce7f3a908ad50d",
+      "answer_sha256": "b9cd9302cf24eaf8451afbfb1cabb4cd8d2252ee4469b8a30e33961174dd9dbb"
+    },
+    {
+      "id": "conv-41:q041",
+      "conversation": "conv-41",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_22"
+      ],
+      "question_sha256": "406a638a12901569f7dfdbb32eff02137b8dfdb02d48611808470d3612ebc050",
+      "answer_sha256": "ab36e84344729d2bc762ee67e55bb3ceb69fdcfd7585a792b220c2a7cd1e6c0d"
+    },
+    {
+      "id": "conv-41:q042",
+      "conversation": "conv-41",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_14",
+        "session_23"
+      ],
+      "question_sha256": "eacdf9d390df0636d1fad74a0749d796b5d49d3fed030096fe22bce21e41cf83",
+      "answer_sha256": "72b47a20a70d472c0b2022fcdb601ba1cf6056065037cb056524d1c51a467a1b"
+    },
+    {
+      "id": "conv-41:q048",
+      "conversation": "conv-41",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_26"
+      ],
+      "question_sha256": "ad4e30ab49635f7bfc2a4f04fa10ff470f96971bcc699bcc588fcf2b694aef4a",
+      "answer_sha256": "dac6aded5f6483a25db54fe39e7e7d5c37e884cd94be8e36f7cd849a4b2f1e24"
+    },
+    {
+      "id": "conv-41:q050",
+      "conversation": "conv-41",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_26",
+        "session_2",
+        "session_3",
+        "session_4"
+      ],
+      "question_sha256": "c833b83a2a5342b3a1a606187bf62a504a8d1ea498a5c1bc5387a5d6a610804f",
+      "answer_sha256": "21b623763df97011aaf55e9fb4065d20f8ce7ff468c8cc0192f5b4504e86e1cb"
+    },
+    {
+      "id": "conv-41:q064",
+      "conversation": "conv-41",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_32",
+        "session_5",
+        "session_11",
+        "session_27"
+      ],
+      "question_sha256": "32cecbb257184b49d257bd582f0813652e142668660b623f1d3095b61d070d98",
+      "answer_sha256": "3555fd5e696984971f1efd11d7f94e5be2ffd166019ae02b33b71e3757c1dfc6"
+    },
+    {
+      "id": "conv-41:q112",
+      "conversation": "conv-41",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_19"
+      ],
+      "question_sha256": "b04d43ace91b5155cede90d0701d5dd3dbbfe4633de9a5e619c7834919bf0e39",
+      "answer_sha256": "a3437a6e21fc266ed5b31d9c7cbcc2dac6fc200341261a11b87640413cd45f39"
+    },
+    {
+      "id": "conv-41:q122",
+      "conversation": "conv-41",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_23"
+      ],
+      "question_sha256": "126f2f54b9cee3c9732d119202d8a3249ab91d205303eea4ee74f3751b152b6b",
+      "answer_sha256": "b6f2170de94448aa3458945e566b41d3bdf9386d194507a100c660ab1a022f0f"
+    },
+    {
+      "id": "conv-41:q160",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "d18c311c93b78736eb8ce216016c559df26addc91721b07ed1bab2b6e48edf58",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q164",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "35f295d35e25521766195a550494b34bfec873921b12f329d25ce236cd6bbe8e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q168",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3e9d7fde492ca18f7be101589748fb7de0968ae54377a5932b7d953be4c2c5e4",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q178",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "9a43a3e93af98f355e5d81ac7a12a63cb629f7f73e10c37f8a2f3762648b70ee",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q179",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "850ffa10a7f5cce268565179da2219910c9b37095f0ca00c1bd9a8e8ba7d78cb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-41:q187",
+      "conversation": "conv-41",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "0da81131fcd5725a5b2565fa557ac89a1a9004ca4d25881a6ddb80447ae52cfb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q000",
+      "conversation": "conv-42",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "6a715426ecddb362d8f89044b088e80cf613440b7073fb4be2679a24be6d0ac3",
+      "answer_sha256": "695ba8cfe6421a465aeeb9fc29399d2e9bf7dabf9b3b95a1bb299acd758de314"
+    },
+    {
+      "id": "conv-42:q002",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "62635e49085195be5e22147f9553d935483e40228c734f967039e96931c0f4f0",
+      "answer_sha256": "023e33504ab909cf87a6f4e4e545090e40bdc0a2153e5b68b19f7fad2b737904"
+    },
+    {
+      "id": "conv-42:q003",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "85f62612fddb41009db2da12bb0f5c3b59517a9cb8b7994577a6d06f4325a0c6",
+      "answer_sha256": "48a97ffb58596a058d91308342583c443bb27b02cf2766e2ecbad59ebd58bee0"
+    },
+    {
+      "id": "conv-42:q012",
+      "conversation": "conv-42",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_5",
+        "session_2"
+      ],
+      "question_sha256": "614a4972813b15ad1256a864ba0ca36fa3d4e2959608276f9e09545f2169d144",
+      "answer_sha256": "695b2ea90ecaa863bc5e54974543734eb65eb8aac29bbf14871df3b13cec21fc"
+    },
+    {
+      "id": "conv-42:q022",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_12"
+      ],
+      "question_sha256": "09066d5b2fb5638faaabc83a0a28960f5653dd5b8d0682cc7b75865c3b3f5902",
+      "answer_sha256": "f675407c9d6350719e9b40477867ac87f5a1c7d06dcdfb54912907b1dea9cd62"
+    },
+    {
+      "id": "conv-42:q027",
+      "conversation": "conv-42",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_16"
+      ],
+      "question_sha256": "f88a5b94454b44a8302067abdc571f75f2898797a2b851119f661ad947e71523",
+      "answer_sha256": "f3b2a4549e0b2765ff876738e481aa99340880287a4705ece6ba21fa1f823db8"
+    },
+    {
+      "id": "conv-42:q031",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "2df68f193fb5aa218b64013a8dcee26ee3e12db5dccb2770d7945808f30b711d",
+      "answer_sha256": "331cf7bb0190c3214a3f7b611fe271e2ff75d0346a4322c98151121091ba2e29"
+    },
+    {
+      "id": "conv-42:q041",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_22"
+      ],
+      "question_sha256": "a9b589f47d9022b466c402e2f6d8a7cf1c6a72fef1ad1e3ba0be168bc76d1694",
+      "answer_sha256": "46c36ce5bc4524efd79f98ff17047eb26ce7f9d661ce944263177ad4af02b9a8"
+    },
+    {
+      "id": "conv-42:q057",
+      "conversation": "conv-42",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_26"
+      ],
+      "question_sha256": "112419b25861c83cf4cb8cf9c03973392e0da5b6785b05357fef595ddb5fc1c5",
+      "answer_sha256": "3dcc9e6d0b3919997dee25f11353235f2261ebb76fd4033fb3e5691028f2f378"
+    },
+    {
+      "id": "conv-42:q062",
+      "conversation": "conv-42",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_14",
+        "session_18"
+      ],
+      "question_sha256": "634795e052ea4bcf956a80257fe60163fbc39c31ee9576b1d217a006089e827a",
+      "answer_sha256": "94a72c074cfe574742c9e99e863322f73feff82981d065ff65a0308f44f19f62"
+    },
+    {
+      "id": "conv-42:q078",
+      "conversation": "conv-42",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_6",
+        "session_10",
+        "session_14",
+        "session_17",
+        "session_19",
+        "session_20",
+        "session_22",
+        "session_27"
+      ],
+      "question_sha256": "c9bbf38d70ebb1c81e62f17acfeed1e61c03f895df4fa29d83c0371ed2840022",
+      "answer_sha256": "edcd8e701a2df0cd66a39bae6aa156cf16fe2b9653ef65f7d31742e2352421e4"
+    },
+    {
+      "id": "conv-42:q083",
+      "conversation": "conv-42",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_18",
+        "session_26",
+        "session_14"
+      ],
+      "question_sha256": "8959381655231f5445ef20c59ab040ca787a729478e57a53405547e4d64f0600",
+      "answer_sha256": "ce1551b08cf61c53d4ac589e922b8b8677efdfcd8e9e5d7fe904e40dbb07a99f"
+    },
+    {
+      "id": "conv-42:q085",
+      "conversation": "conv-42",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_29"
+      ],
+      "question_sha256": "fdb66867b733f4735ec454491d789407b0cb0b02ca07a4e826e6efc19b6a3e51",
+      "answer_sha256": "3668afddf0e60464d64cd6b6af87cc123f390a6be3bcef25202b0629f5232611"
+    },
+    {
+      "id": "conv-42:q110",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_7"
+      ],
+      "question_sha256": "989143230ce5834f67774f2ec5a8f63439af37965eb69a7d8278b7f519353116",
+      "answer_sha256": "82db6afce64689a980d046de7585c105969cd82477c662b900d9d7a46005141e"
+    },
+    {
+      "id": "conv-42:q134",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_16"
+      ],
+      "question_sha256": "5c05fa6d71c145abfe99e68621ef187235a4fa3cf008767a92529d2497aa0616",
+      "answer_sha256": "83b1684259f0c7efc8ad947acdaec3274bb24404d45bbd00022c7e01bb5025a9"
+    },
+    {
+      "id": "conv-42:q135",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_16"
+      ],
+      "question_sha256": "305ca9c0efae4020af0a839fd748402deb3a768aec1aafb52f64433b7673cf52",
+      "answer_sha256": "5c75281e6fba1dda0059cb8d592735c989040ed36b80b89de30852243124506a"
+    },
+    {
+      "id": "conv-42:q142",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "39f2a255c5a70dd3985db376c64eed867fca432437118e28a60172d85b045f27",
+      "answer_sha256": "cd0715aa3aba9e852ff74afba036bc284b6779bb8d9c4cb6514ad0cee7e7e0fb"
+    },
+    {
+      "id": "conv-42:q178",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_25"
+      ],
+      "question_sha256": "c3009aab353fdfb322db126169c716b6dabe7abd3704fb82d8f12d4b3edbfea7",
+      "answer_sha256": "0bba848eb31eda3fbf391ffcdfda43f93e2b96eb525d477a85b84eefbcff9a13"
+    },
+    {
+      "id": "conv-42:q187",
+      "conversation": "conv-42",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_28"
+      ],
+      "question_sha256": "1a62ed9fcbcd26df071105273eafd4ba4f737993a0ed4b53c4f1b7dc68ead827",
+      "answer_sha256": "95abd3a0aa1a94ed17c9d084cd253982a0ed996f111a9df0b73e6c9c7d9b3d25"
+    },
+    {
+      "id": "conv-42:q206",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "78a4ebdb56589af1bc8db05423403d28aa778cd0a24cd95338fd4e6cc3c3ea77",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q212",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "b3f6715c8a7cfa7cced544e710ecf1716a6bba0751564a04fb6d3a79027c10ab",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q216",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "5c561a89f2c37411ec0a12be81086ee1a4d0e53c4ca94d16f81b1305da3425e8",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q218",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "58795a07ec23f4aeb4be6270a21596cb8970ad303034e37502d2c80700628d84",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q222",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "363db7afcfbfc3dcdd4b251943bf12e18fd14b22d6e28f6d2f89815d133356ee",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q231",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "0af2a1e9672e81d7a56883ebbdc602529f6a3611914b62cf12a74588d73ae858",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q249",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "10f320e12505f04371a222a00bb7bf44f6a29b9d3d82ac2c96ea8104357ff0d7",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-42:q254",
+      "conversation": "conv-42",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3840dda9d7403e598e9eec815afc6504adadb2c9286a79aabf50f91eccb4985c",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q003",
+      "conversation": "conv-43",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "3d2859c266e3613ab3eda6b95d141d6df99519bd04f7ea250306e88939837197",
+      "answer_sha256": "3c09d11d75313202f555f21e6470f200a222fadf88c193ab0fa753113e6d7f9b"
+    },
+    {
+      "id": "conv-43:q008",
+      "conversation": "conv-43",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_25"
+      ],
+      "question_sha256": "e42f4de4dd884f5216da55ba7017515a91f4ce701830b0a301644cc7bf282a65",
+      "answer_sha256": "743ebd748ef5df2b1245cf93d2ad75987ec399a8d6d6a453b21b071d5df15337"
+    },
+    {
+      "id": "conv-43:q017",
+      "conversation": "conv-43",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_5",
+        "session_22",
+        "session_23",
+        "session_24"
+      ],
+      "question_sha256": "7f133f8c1eda6f202f7b75bd687c888b984125c5931aee7bced478ce940cec47",
+      "answer_sha256": "e7f6c011776e8db7cd330b54174fd76f7d0216b612387a5ffcfb81e6f0919683"
+    },
+    {
+      "id": "conv-43:q018",
+      "conversation": "conv-43",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_2",
+        "session_4",
+        "session_5",
+        "session_20",
+        "session_26"
+      ],
+      "question_sha256": "9385966b38c18d7e48820ccb6b0128c03b3bcca805df1e42aa9ff7abb2f462c5",
+      "answer_sha256": "7a01744bb57a300151a97d5359fd8c5dd620cbf23c70bf91dc7f29896777eb2c"
+    },
+    {
+      "id": "conv-43:q019",
+      "conversation": "conv-43",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_6"
+      ],
+      "question_sha256": "eda852934002b4088467d1dc196439c733aaff5ce57afea1323dd37898dbf3ae",
+      "answer_sha256": "2782f4e8454deb03faa9624372be5a02567f5adbab80db102d8c7e7ee3dd626d"
+    },
+    {
+      "id": "conv-43:q042",
+      "conversation": "conv-43",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_10",
+        "session_15"
+      ],
+      "question_sha256": "0c0e0f6e945ed32f9da69b753822a4503a607992118d691c317c621324bd9c43",
+      "answer_sha256": "ed9912a81c6641397049bb11e17735bc8ad05a8217a9bd66a482bfec5496f12c"
+    },
+    {
+      "id": "conv-43:q048",
+      "conversation": "conv-43",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_18"
+      ],
+      "question_sha256": "118ed9e2b934373159fdde47b7223511edf1d11e81009d2310f2518af4cdcfda",
+      "answer_sha256": "4e56c4c779e2d50aece28d90636c7c24e07ed687fd2ff190ab464eb4fb85ecd1"
+    },
+    {
+      "id": "conv-43:q111",
+      "conversation": "conv-43",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_12"
+      ],
+      "question_sha256": "a7ccbf05cb5ad375b9070c6d6158ae606f924c999f749c3b3db6db77e4fba620",
+      "answer_sha256": "d5150bb6c5de17cbd7ec80ac70f0938c5e4bcc1820aee57694a8786ce7065fec"
+    },
+    {
+      "id": "conv-43:q134",
+      "conversation": "conv-43",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "85637d443f3d5c151d8cb94dbdf26afdc4a6d29074f55a8fbbabc75503a0c9f6",
+      "answer_sha256": "95faf668c334bb2a40c45e82537ead488bf151c6a8c915a57f7f70fa8c3a049d"
+    },
+    {
+      "id": "conv-43:q157",
+      "conversation": "conv-43",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_25"
+      ],
+      "question_sha256": "8ca8726092c7635eaaf94760b628985f8e339b1a26202c56b8572255aac550de",
+      "answer_sha256": "15d2967409207d95af7a81a0510516cf5905996add472236c02554402e6cb11a"
+    },
+    {
+      "id": "conv-43:q182",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "58c7feeb0ec2b5eddecab6c3a733c6ee564c57145935ce5d44a7f0764c7ae499",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q192",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "2b987b49928f16549d8cdd3ed8d497c8735557ee58a23b61055eb82f37a94f21",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q193",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3b2aa2aaad4c2646e6bf28b846d7ce76996078385149e265441a1b07e500019e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q195",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "6c92d7e2791bd4d1fd935645a0f49e37fe7781af11deb162cea9d8aa8652222c",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q211",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3248637877344298fefa9a605335535f8c46007beef961fea06cb77db7e057ee",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q218",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "fda63d16ffba3f882db49984693614bb58af51942853e1cabccfbbe4125b658e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q219",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "ac47beaa50d459bd08715bf34c7a4b03fe2d7962c8187403eb8a87ca4b369378",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q220",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "a235bb4ccd94237fc4f43e8e450573539b22038b187bc971014262d4db97dd57",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q223",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "c67e8c64a8755ed16c2551f5487078e1012efc6d400c518a812679f795534595",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q225",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "e3ed9e58ce8b3e34b8d06e0afbe25f54e3f49d1697047845b02bb0ec6df27a20",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q231",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "a1f7e16ce2bb4a98bf8f19aec7921ccd0f4367819f0a0f6077312cffbc2a8d9a",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q239",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "5614793bdd9a43511d8db9a1bed6dca5593443d43f4f1244cd9ea365bc81f5cb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-43:q241",
+      "conversation": "conv-43",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "d14a34f937a0e9d63035a94006ac7afa5e56d3a5c8fc24823bb3e7aeef001f53",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-44:q022",
+      "conversation": "conv-44",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_14"
+      ],
+      "question_sha256": "ecdd5901db2719369a066a8974c93032e0ed179c04b09b9166258ad712d448f1",
+      "answer_sha256": "5498b70af30ce7afea6da8663a4ee0dd6627ebe29304e6f2f810810ce92b5c23"
+    },
+    {
+      "id": "conv-44:q029",
+      "conversation": "conv-44",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_2",
+        "session_19"
+      ],
+      "question_sha256": "8bae5b0c89d3a06b235a51a0f5fcdc867cfef702f93b10203933d37601396a09",
+      "answer_sha256": "3b6662fe65e2979f2758769c681ecae9c54f6eccabf712d0553f65900d676cf3"
+    },
+    {
+      "id": "conv-44:q033",
+      "conversation": "conv-44",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_12",
+        "session_18",
+        "session_21"
+      ],
+      "question_sha256": "a3379c77941cb45d40f5f2720003670545cb51ee1e0195b446d906f4fd047e6f",
+      "answer_sha256": "df2ac653438446c40daec4601c68341e445d36ef39ec952321156d65e40c50e6"
+    },
+    {
+      "id": "conv-44:q043",
+      "conversation": "conv-44",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_11"
+      ],
+      "question_sha256": "e238b0c07772101fcb1ae19f32d59f3c490ae9476db1ce20ed7d6ba642b9a4cd",
+      "answer_sha256": "6180a0af19cac6f2b9da4469b031e5097c429f3856e907a13ed2131badeb1740"
+    },
+    {
+      "id": "conv-44:q044",
+      "conversation": "conv-44",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_5",
+        "session_11"
+      ],
+      "question_sha256": "cb8d82ed2b6cbbf8ec1bc1c5418225bc27194fd6b7a66d3c4de636254173ac6f",
+      "answer_sha256": "6d467194b4cda5568293636ae6b7fae17f8e1870fc811d94c7990f545feb5357"
+    },
+    {
+      "id": "conv-44:q045",
+      "conversation": "conv-44",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_12",
+        "session_24",
+        "session_28"
+      ],
+      "question_sha256": "0a802a76441ca1be5ad6c3f066d04e90f3e7e100caabd8d29b8dd57f0a23158b",
+      "answer_sha256": "8b5b9db0c13db24256c829aa364aa90c6d2eba318b9232a4ab9313b954d3555f"
+    },
+    {
+      "id": "conv-44:q079",
+      "conversation": "conv-44",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_10"
+      ],
+      "question_sha256": "7a2b6700713be1b5c37bb51e76780e7349eea1dd5fdab590b99ba01a867ceca6",
+      "answer_sha256": "2c20c3121119a69e558f45e4e3c68d7537d32eb00a627ecdc2bed0b153f17113"
+    },
+    {
+      "id": "conv-44:q113",
+      "conversation": "conv-44",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_25"
+      ],
+      "question_sha256": "09e1587d4b6c3727c117c5a19fcb91d1cd3698eae3a6847717368a5497cb4328",
+      "answer_sha256": "2f804e72e7c9bc7e5eb185da3a37a6ced9e219ae7043a2ad07cd4f3b39d138c4"
+    },
+    {
+      "id": "conv-44:q120",
+      "conversation": "conv-44",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_27"
+      ],
+      "question_sha256": "a06ebdf106c9ddd5877ead472b3d7fdd067ff03c764e45c3db1f1cd624d93ab5",
+      "answer_sha256": "882d9b98db8cbd0cdcb397ca6af4bc18bb5aca8bbf62a215515232113be4f4d2"
+    },
+    {
+      "id": "conv-44:q124",
+      "conversation": "conv-44",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "68f32151e7405979acb0130c0db238d7e6b491d0e3931ce2a506a27259927210",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-44:q127",
+      "conversation": "conv-44",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "95826f6860edccb73bb06711883c1c540ed333e433c0ec0be3e71eee1c59d9f2",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-44:q147",
+      "conversation": "conv-44",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "f7d35f321e551047fae7bd892779ed4fdf6d0dcce751f549e2d17c6753d2f64e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-44:q155",
+      "conversation": "conv-44",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "89ec296fd3af12950f31df3a98ec1d3caa97cc8b5c7cff4ce9d72d4a7d7d137e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q000",
+      "conversation": "conv-47",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_1"
+      ],
+      "question_sha256": "cf1aae09854032572127d97c480f019d9f6a229972860df8c05660dddb72ef4e",
+      "answer_sha256": "035d6962b3c70c02424ff46475011e637f662edbaa8d74f2c402bc9e27c077db"
+    },
+    {
+      "id": "conv-47:q006",
+      "conversation": "conv-47",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_5"
+      ],
+      "question_sha256": "c680949034cd8039f4fe88906ca9c7af51ecd8687a9009d1a3f7cf6189344320",
+      "answer_sha256": "26e6399e7c7b1b9a19cf04ae1807e2becc6a8cbf70d191593e4afe6f36e1e2f0"
+    },
+    {
+      "id": "conv-47:q012",
+      "conversation": "conv-47",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_6"
+      ],
+      "question_sha256": "b385ac65303987462a32262fcfb13bdfd890d4eb26e6119674e16cd61551cd4a",
+      "answer_sha256": "3edb9a7d9a28db5b4e07713abfaa808bd8a0048b855863aabcf61dfb8ac2dc1e"
+    },
+    {
+      "id": "conv-47:q016",
+      "conversation": "conv-47",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_8"
+      ],
+      "question_sha256": "b078c8081657eec36dd39881ec71b48a91b6daf307b9299cbb9c6988a95c97d0",
+      "answer_sha256": "623e7bd038ba0758dfb131ca1c55207cc222320d0542e73af115b8c2a74d59ba"
+    },
+    {
+      "id": "conv-47:q020",
+      "conversation": "conv-47",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_10",
+        "session_29"
+      ],
+      "question_sha256": "7b5c58f67c464d7847e080d6a13047f0791995e1ff0bd60d16522c96e8fdd5fc",
+      "answer_sha256": "3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"
+    },
+    {
+      "id": "conv-47:q024",
+      "conversation": "conv-47",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_13",
+        "session_1",
+        "session_27"
+      ],
+      "question_sha256": "1cadac745d7bf4c170b1a275d763d1a6e41ed3aa13f824a86601e167c4b340e7",
+      "answer_sha256": "3d3fe6518274f394beaa38f32b6d902172d3a8bff1dd20a3e02a9c836d6f1561"
+    },
+    {
+      "id": "conv-47:q037",
+      "conversation": "conv-47",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "e383320075130ba2c3e7cc60b3745d1f8f6dd261a9157fd8f7242dda963c5a0a",
+      "answer_sha256": "9d01169f89b8c6cece26d9a03f281804897816e079d39a41aa1e42c77cc2e10a"
+    },
+    {
+      "id": "conv-47:q039",
+      "conversation": "conv-47",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_18"
+      ],
+      "question_sha256": "20a104908c8e0695ea36694dfe0855361672a6b13ae2343cd0a0983e26dddf94",
+      "answer_sha256": "023e33504ab909cf87a6f4e4e545090e40bdc0a2153e5b68b19f7fad2b737904"
+    },
+    {
+      "id": "conv-47:q044",
+      "conversation": "conv-47",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_21"
+      ],
+      "question_sha256": "7dbaa00a02c18fbc723e76f01543cec07d507124f659abe6883c5d8f2f439f6e",
+      "answer_sha256": "c38768e019d3f0db005aaa03d013eecd1d5c7ccdb688bc410496193bc461396a"
+    },
+    {
+      "id": "conv-47:q056",
+      "conversation": "conv-47",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_17",
+        "session_28"
+      ],
+      "question_sha256": "38497384627e551611365cc166d6b02edf923ba41e28ef08562823a94d3ad6da",
+      "answer_sha256": "fd04b42548541989931f56d6928df47c4a23d515352f5936f3b853d28a0bbd82"
+    },
+    {
+      "id": "conv-47:q110",
+      "conversation": "conv-47",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_19"
+      ],
+      "question_sha256": "580b1af85d9c4b620b52993249e48b1b813af1c85367ffae94824860bc4659a7",
+      "answer_sha256": "b0aa5694afff8a77f240b0bad1e5b3d626f880f28a00e04641a90dfa2306d328"
+    },
+    {
+      "id": "conv-47:q122",
+      "conversation": "conv-47",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_23"
+      ],
+      "question_sha256": "e220c9edaa7c960f37e4ecc7ab1d2235c584a01f7bb9fc138e80307d027e6970",
+      "answer_sha256": "a5e5e8d362fb74d764de0ae02c1301975aa694ee1175c61c2cc45a60a78245ec"
+    },
+    {
+      "id": "conv-47:q134",
+      "conversation": "conv-47",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_25"
+      ],
+      "question_sha256": "fd6e834d1bc54025f7429f9e59f893db7f87c709eb713fdca33d4b231c30b6e8",
+      "answer_sha256": "d22183ea64b0da26d3b942750316c2a1d8e6ff12677f27bbff60c60603ed8d8d"
+    },
+    {
+      "id": "conv-47:q138",
+      "conversation": "conv-47",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_27"
+      ],
+      "question_sha256": "86fd955147b4d325aa55c79925a67659aff5b31691760f34ccb3a1b23712e364",
+      "answer_sha256": "8c071a66e178dca598942e56ca6effbf67ec9900dde27a97407cc6c759707bf9"
+    },
+    {
+      "id": "conv-47:q152",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "ff4ae1d4470d7559c324b8810aa041201d008cc4a00d30f6f30b38abb62ea001",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q160",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "c5fd3f9deb51a6db9480e1c6b2a31382fbaf147fdaa3fd99d50a90713db65a56",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q162",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "bd30ffe77daee383767f4b0ea98c7747d3103648a959b038e1d912b93461a4a2",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q170",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "96eae4fe5951b61bd953098c450f6e137220a5717ccb3ce906c8e41ca17e4cd4",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q171",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "325bd95bbad425ad99c111fdebe1f4daec860c08ad08a94185ded585e4f1b081",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q179",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "7b6882c99ed83a6308945f5d7013f0d21e565e1ea815e82afa318738e5784b9a",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q182",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "9d44cd1cf300815aede31773dea3f2e3c8758d75a7100377f1f5ac096460ff48",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-47:q183",
+      "conversation": "conv-47",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "8df1c269d01ccd530140de9144f962e9ac6cd2fdb21305b8e1b605d85b006f6e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q001",
+      "conversation": "conv-48",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_2",
+        "session_6"
+      ],
+      "question_sha256": "3a8be397b83e18605afa0c15b3d4ce7419aa419a3cb7b6eea6735c80832dc960",
+      "answer_sha256": "590a336866f1861eb26b08402b65ceec5caa2db9f9a725161ed1df4c2a51f5d5"
+    },
+    {
+      "id": "conv-48:q008",
+      "conversation": "conv-48",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_2",
+        "session_6",
+        "session_15"
+      ],
+      "question_sha256": "4d056d94a07eb9a1da60d45b443e3f3fa3354611093117ddfc0533bfcbfa010f",
+      "answer_sha256": "ad27224e65b6c13175fdc8409693895711edfb7ceaa54b863deea48e3aa50606"
+    },
+    {
+      "id": "conv-48:q009",
+      "conversation": "conv-48",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_2"
+      ],
+      "question_sha256": "70ead6d9602cfdb148d2c712d1150b7d74d56a7979da769122950295f59eee12",
+      "answer_sha256": "a5aff5819f843c80761a141549bc89acc7c5aca73fff1809a7a4421f8981e393"
+    },
+    {
+      "id": "conv-48:q013",
+      "conversation": "conv-48",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_4",
+        "session_6",
+        "session_19"
+      ],
+      "question_sha256": "12b43cf3b33075f45f00e491d35ec2840f874c7a6500d4481edb3932a03f2ac8",
+      "answer_sha256": "5e32b00b3a87ceb9f04c008d5a518d3c7acc6d95f9197cb3b3971352845f42bc"
+    },
+    {
+      "id": "conv-48:q018",
+      "conversation": "conv-48",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_2"
+      ],
+      "question_sha256": "33f663796d21faa0f1c4aef658f26d89ab879a12e7f26629bd8efa6eeb75e534",
+      "answer_sha256": "4be8f51f89243d9db003f7740b6a7cd7c5daa341eb81e78ae1dfb62eed10b10f"
+    },
+    {
+      "id": "conv-48:q020",
+      "conversation": "conv-48",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_20",
+        "session_15",
+        "session_19"
+      ],
+      "question_sha256": "08ab259494f70bff83e77948ac9787aa4067f8a3f16a8709c5f4b085603e0b98",
+      "answer_sha256": "fe64e07d1ea0a7c4296aa4b291c7bad0b004a308616c36bb78ab0bb1817017b6"
+    },
+    {
+      "id": "conv-48:q028",
+      "conversation": "conv-48",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_4"
+      ],
+      "question_sha256": "d17095f62de3c7c9adc1f4f9caf4d057b9c270f967db8fa17df5ab7011c82b99",
+      "answer_sha256": "6b615adb1300c1161bcb58c11141164e9b762987607e7cccdcd0178f3bb13d0b"
+    },
+    {
+      "id": "conv-48:q045",
+      "conversation": "conv-48",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_13"
+      ],
+      "question_sha256": "36dca65fd29579e1f9558c5650ad0f6a4028e470d965e845fcb58fd4bf57c5c0",
+      "answer_sha256": "1c6437e975e59005bd0202a3fdd2554b22d7e95149ad9b6c8efb1f6e9e9ebbf1"
+    },
+    {
+      "id": "conv-48:q046",
+      "conversation": "conv-48",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_12",
+        "session_13"
+      ],
+      "question_sha256": "00fa2e68f6f572dff596e35338e2ccdffca044ddc9f619e11c36a4e4c32731ce",
+      "answer_sha256": "f9439a6a8a3ed0da2b105b2e7fbac8c507f48a3a84f4376e220e947974d59870"
+    },
+    {
+      "id": "conv-48:q048",
+      "conversation": "conv-48",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_13"
+      ],
+      "question_sha256": "3f602dcfc024c77e7056627979c51d07cd6108c1ba896fa5e8f4017f094c63c4",
+      "answer_sha256": "c17ac113230f5f31c4a53f58d0f24e8199dce328ae69acb0839e9cb224873a16"
+    },
+    {
+      "id": "conv-48:q051",
+      "conversation": "conv-48",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_14"
+      ],
+      "question_sha256": "4e816208096ad6c2ffd19fda90c9b86f4282cfaa8849d18f19531f2545d1a176",
+      "answer_sha256": "3e7ffc49c8730a54af20fe0595db0ba706fa3901737c7d9cebf4c960693355ed"
+    },
+    {
+      "id": "conv-48:q054",
+      "conversation": "conv-48",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_16"
+      ],
+      "question_sha256": "da66abd77f110bf7c89ca75f89c5dd8fad6ce53e590453623f1f4d2a93718e41",
+      "answer_sha256": "13ab2b3b6fa41336b514de6c8a80306c3ae6bd9821be9b9e6e2f46976a89713b"
+    },
+    {
+      "id": "conv-48:q070",
+      "conversation": "conv-48",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_23"
+      ],
+      "question_sha256": "e0e1f5eda0c15e702a4b088f254186d64a34eff0309ff11976cdcfe411c6bf62",
+      "answer_sha256": "4fa3d14184b318665ad9cb83d5d87f4e2b53eab01d6e79074247d28dab34f655"
+    },
+    {
+      "id": "conv-48:q085",
+      "conversation": "conv-48",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_4",
+        "session_15"
+      ],
+      "question_sha256": "ca51518f3f19621fe093acb052dedac9fad9f109a5009807f2bea5958c424562",
+      "answer_sha256": "c98e46768a1553b8988084057731428b03c883fd002c5398d3e2663ec0ad769f"
+    },
+    {
+      "id": "conv-48:q090",
+      "conversation": "conv-48",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_4"
+      ],
+      "question_sha256": "dad03cd56eba5623f39a665a947886a18981019e4b9916d63796b1fc72c3c407",
+      "answer_sha256": "62e3b588a71fc037e212159d3a1cbcda2c6dffe1efdbb9873a46b16087781784"
+    },
+    {
+      "id": "conv-48:q115",
+      "conversation": "conv-48",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_7"
+      ],
+      "question_sha256": "e3895e4c510dbdc14a3adc24f7d443970b2519bb6f520b090a64e27e0819d9fb",
+      "answer_sha256": "7358d5ff7b6c212798b0a3fe2ff3b1320c049de5f6ddcbe935869fe70e459e46"
+    },
+    {
+      "id": "conv-48:q175",
+      "conversation": "conv-48",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_27"
+      ],
+      "question_sha256": "a513176bcad8af95a6ddf842bb0b0ac370ab4ab1273106b66cdbfbb19eb7c027",
+      "answer_sha256": "7b64c61e497e2a6233d29f2fc15dadd89d1c46b8c6cc105a5488325d0013fbb1"
+    },
+    {
+      "id": "conv-48:q192",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "7c424766dfb3e1785d2aec4f8ec6911cd2c33723ede3f39c5f74365c1281b79d",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q199",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "eb457f7079a0b1a8ef48fb5fb1b9e845da4a2eac68619324c502049b6be90acb",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q202",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "045af4086d89b925ee2e73a82ea16de1c7ee98eb4b5a3d2022c21d412e455b8a",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q210",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "8ab3206917603967e698b0a2a4efd139355c5f783c1dab3ad3a21e393bf4cbe6",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q215",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3b3350855fd4026269e2a8d5b18c6d44cba1f7c080c0f152d4dc33a5b90b9043",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q231",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "136149cf151594663c1b07a8fb82860cfd62b770279c1ea2b4b4b2a2708ff29e",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-48:q235",
+      "conversation": "conv-48",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "3e810b956694a8a0af1309373e8eca81e18f718ce438e4cbe5ee76985f236040",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q001",
+      "conversation": "conv-49",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_18",
+        "session_1"
+      ],
+      "question_sha256": "dd745ea39af2b160b0df1e37559f6135ca26f177b5aa9b5882308e98f8f859b6",
+      "answer_sha256": "4d4fcd475040908887d81904f3961a81ae9fe9db0870bb832ee8bfae4fd7fb39"
+    },
+    {
+      "id": "conv-49:q009",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_2"
+      ],
+      "question_sha256": "f9a77baf529aff8292bdbf262856449ec96eec16a972faff7c69fdda0d7f2f24",
+      "answer_sha256": "fc1f69615e58993a915876cb53987a4b61ad6a559c9127c51b7f4a248ea0807b"
+    },
+    {
+      "id": "conv-49:q010",
+      "conversation": "conv-49",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_19"
+      ],
+      "question_sha256": "8708d28fa7ef540e8f67c4b23fcb50424e6b493252eba8f9b6bf3bf7e67f415e",
+      "answer_sha256": "1eea1b3258ed4bb329b89b141e898a3e139b2094c8c1d7cffbb7f525dde3b0b5"
+    },
+    {
+      "id": "conv-49:q011",
+      "conversation": "conv-49",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_3",
+        "session_24",
+        "session_5",
+        "session_6",
+        "session_7",
+        "session_8",
+        "session_10",
+        "session_12",
+        "session_13",
+        "session_14",
+        "session_15",
+        "session_16",
+        "session_17",
+        "session_25"
+      ],
+      "question_sha256": "8ee940ef4e59ba4545daad954118c21c9c76636e8333e514da40c3e0974c42b5",
+      "answer_sha256": "13b56d96f52001494696191a343809b09d3a7fa4c80a2b61745d7d8f61644f08"
+    },
+    {
+      "id": "conv-49:q019",
+      "conversation": "conv-49",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_3",
+        "session_22",
+        "session_8",
+        "session_9",
+        "session_14",
+        "session_12"
+      ],
+      "question_sha256": "40aecca9dacc7d482b1d0aae8f5742b6ba00a2580806f82c17a54c3509efe552",
+      "answer_sha256": "20563a5e9a230e59516256d38b223184fa3c1c8b7075835b504f62a5daa2a638"
+    },
+    {
+      "id": "conv-49:q022",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_5"
+      ],
+      "question_sha256": "7416d7be005969a12a1f32b7f0116c02305cbd374c9614af556796437488e931",
+      "answer_sha256": "65f5860fe82dabb3640927f060478aeb76449e52425fa20fe1f6ca8af8216edc"
+    },
+    {
+      "id": "conv-49:q027",
+      "conversation": "conv-49",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_5"
+      ],
+      "question_sha256": "35d7c70c1fb46c60443433ca68534ed81702698a87a87dbbbc82298969c1e7bd",
+      "answer_sha256": "b817c31b5c2c7ef7ee574ddff61b6ce11b9e50aca42dffd2077be6bc7a23ef96"
+    },
+    {
+      "id": "conv-49:q028",
+      "conversation": "conv-49",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_6",
+        "session_11"
+      ],
+      "question_sha256": "8896504709b699dc88d05a0dba65d627c9f99a7bb45540907797c4e50f694b45",
+      "answer_sha256": "29b95b5a739d8ceacdc2b2a187ac688f2b9d9dfd3350f987fd696f2fca4b89e3"
+    },
+    {
+      "id": "conv-49:q035",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_7"
+      ],
+      "question_sha256": "a8208ccb278d00f67708add54160457dd29d79995282fef2fba8783ad3e0d43f",
+      "answer_sha256": "b731db7f7f170eb894e1c714308abfbb7c729d8c26c93a3e267d249f5929f4a8"
+    },
+    {
+      "id": "conv-49:q042",
+      "conversation": "conv-49",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_1",
+        "session_8"
+      ],
+      "question_sha256": "5de6f64921fdc3e6800f95df91771468722bdbd77f80d4360bb5e3bf4a91ef09",
+      "answer_sha256": "3583746a99dfcbd485043b85fdc4dc5a9d67129c5cc0a6fec956477fbf2d7a57"
+    },
+    {
+      "id": "conv-49:q051",
+      "conversation": "conv-49",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_4",
+        "session_14"
+      ],
+      "question_sha256": "b4c6fbabfe7ef4b373c508ffd70a824915164a3d93d4879f3fed1119ca18d849",
+      "answer_sha256": "b481310be6ce35777fd4b4b16e979e7bde9f9aa93fd7f52bc507e024b6ceb5a1"
+    },
+    {
+      "id": "conv-49:q060",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_13"
+      ],
+      "question_sha256": "f0b0817373109c181ab106bd883419cc5213b779c91010e2a1fc27c59fd4923a",
+      "answer_sha256": "b60fc8cea67f6b80ecbbd53bf95737fbb5cb1a729e5e37e6cc6b2f171a222692"
+    },
+    {
+      "id": "conv-49:q063",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_14"
+      ],
+      "question_sha256": "00373edcf28564dabce00777aaf5aa84ee6e8c20ecf0f94515b275ec74f51d74",
+      "answer_sha256": "31798fe60b8946b7ab1366a36430cdaf6e6725cea76be19c7e9369a672ac555f"
+    },
+    {
+      "id": "conv-49:q070",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_5",
+        "session_21"
+      ],
+      "question_sha256": "7a2a6612dc1e9d5a6cea9d09c8df66ac2d506702f291908109becb68ba89d37c",
+      "answer_sha256": "f9439a6a8a3ed0da2b105b2e7fbac8c507f48a3a84f4376e220e947974d59870"
+    },
+    {
+      "id": "conv-49:q071",
+      "conversation": "conv-49",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_21"
+      ],
+      "question_sha256": "bd446bc716376c0e69672683b0b2bcbb37ba47dded1395578bc0bbfc0fcb93a1",
+      "answer_sha256": "a09948e8f60826341f088092969bdc3cef5820892945890434f80d3a92f8da4b"
+    },
+    {
+      "id": "conv-49:q076",
+      "conversation": "conv-49",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_20"
+      ],
+      "question_sha256": "49fa09cb5ba6fb416eaae59614bc4a082ff49f86e2eb622eb59d64419851411a",
+      "answer_sha256": "1ea402a64c84ce6fb40fabc7aff65156ec3072b5f944bb02ca3397f685f12f4a"
+    },
+    {
+      "id": "conv-49:q115",
+      "conversation": "conv-49",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_11"
+      ],
+      "question_sha256": "a29090d05c76314bd8be8d9cdd7502a4b79ea2a4e8a3db49c04cf401489f7176",
+      "answer_sha256": "61863d82b6c5af9bea99ff494edcc77556a1a2e663a02248e02d762c41c449e9"
+    },
+    {
+      "id": "conv-49:q154",
+      "conversation": "conv-49",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_25"
+      ],
+      "question_sha256": "a013c8e0ee2688b0ea9af329f1825b7f7c871554bb23756c5436700c11152845",
+      "answer_sha256": "91e9c40954b96451eefcb8baedb825ee6b801a5bc236a708d8ef11abf1de5301"
+    },
+    {
+      "id": "conv-49:q162",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "e3c3478e97507f00886e28f38a9ed742f8a557a7020a644df48e4df08a3acc4b",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q163",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "076bf747f49d0508f3242cb6bc56a4c0c629f2ab08db7d131f12e9ae54d1bdc2",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q170",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "f5e2faa6a3a8d6da91a40b0263bdcf5dfc5908a2a9269a80e60a2a7f8e70005a",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q178",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "513e4374240c4bd3fcbe8fa6237852a4ef707bfa77fb569bed328abefe254d65",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q179",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "f13de62a7e03842bc7f12d937e3fb108c85af05a73601a83e4df5e4a24c55a28",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q185",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "a18d1ebcf4b20df5f618cc086f07d440ff3cdc61d6c802f65e004ebf3288e8b9",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-49:q190",
+      "conversation": "conv-49",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "a69a38655964d264a05458e717a427aff601e88ce2e56a81a500ac10858525e3",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-50:q003",
+      "conversation": "conv-50",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_23"
+      ],
+      "question_sha256": "a1f422e46b7c64db7876b30bc056725422cce49d8468b26ed2eb32e40e5fc9b9",
+      "answer_sha256": "a4739fd1995a357078d8e81eb489bdb9cdf1bbc730aedffe8b75cace64e07bbd"
+    },
+    {
+      "id": "conv-50:q007",
+      "conversation": "conv-50",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_4"
+      ],
+      "question_sha256": "1e1d8a071e5ceda2e7efa21e397e02bd3bb2677bed7ea16509b4cc6680db83e3",
+      "answer_sha256": "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e"
+    },
+    {
+      "id": "conv-50:q018",
+      "conversation": "conv-50",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_6",
+        "session_9"
+      ],
+      "question_sha256": "957b1eb60b5d53e3a79d299a9db52a11bf2755f4212b3f10101adb462422fef8",
+      "answer_sha256": "fe28a33bbc07cc98e17fb97ac7707a818bb89d21be752425b592f50c253448e9"
+    },
+    {
+      "id": "conv-50:q021",
+      "conversation": "conv-50",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_12",
+        "session_27"
+      ],
+      "question_sha256": "7427d20f1fafeb51b0c7fec36f941ca1a8a731c241a3fa4976dd3f346a7f48f2",
+      "answer_sha256": "90d64c77ef36616b6c536568fd50451965a3db3a899f68d100945b2473890590"
+    },
+    {
+      "id": "conv-50:q023",
+      "conversation": "conv-50",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_13",
+        "session_5",
+        "session_4",
+        "session_3"
+      ],
+      "question_sha256": "48ac609d84116b570181eb88d2922324c8a68666c800fbafc524f159c6b6ac7e",
+      "answer_sha256": "0665507cd62349de33124b37ed345f2abc52f1d67a0208c20b6684cac69cacca"
+    },
+    {
+      "id": "conv-50:q030",
+      "conversation": "conv-50",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_2",
+        "session_28",
+        "session_10"
+      ],
+      "question_sha256": "c5eeeca606b59a1b99ba003727a8b8475d9121346db9049d9137a6ca3e5350f6",
+      "answer_sha256": "5caeeea1c8d40e946c55615fb8700bca479507cbd7672f95221a28384fef24cb"
+    },
+    {
+      "id": "conv-50:q037",
+      "conversation": "conv-50",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [
+        "session_18",
+        "session_16",
+        "session_7"
+      ],
+      "question_sha256": "4ad2e4542f23c23591c5971ca7ccf3dbe0bf37c9406077de090bf6f2238c4737",
+      "answer_sha256": "8a798890fe93817163b10b5f7bd2ca4d25d84c52739a645a889c173eee7d9d3d"
+    },
+    {
+      "id": "conv-50:q038",
+      "conversation": "conv-50",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_19"
+      ],
+      "question_sha256": "b35c5e02aca4c881f5817976c0f5075528c295b452adb1de189690b4c1cf9b3d",
+      "answer_sha256": "7d86b193702329a7870a9aaeec3fe2d3b57ab7dd2f11efc156a5982e98831f5b"
+    },
+    {
+      "id": "conv-50:q039",
+      "conversation": "conv-50",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [],
+      "question_sha256": "d8d24fcced6d87a10688586c814f9c4fe377f453a16e738758d4620c291bf318",
+      "answer_sha256": "0906118d9233ce0b9c26f635e26ecfe37d1a9122209a4b8bb55653ae8287a531"
+    },
+    {
+      "id": "conv-50:q042",
+      "conversation": "conv-50",
+      "category": "open-domain",
+      "abstention": false,
+      "gold": [],
+      "question_sha256": "e9daba44d016194866cd945aafeb88896bb83b171a09ec2ccc2fcf528f722cf4",
+      "answer_sha256": "1ea442a134b2a184bd5d40104401f2a37fbc09ccf3f4bc9da161c6099be3691d"
+    },
+    {
+      "id": "conv-50:q044",
+      "conversation": "conv-50",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_21"
+      ],
+      "question_sha256": "fb633d98dab44d3935f876fe5968d26abff88992ff47fcf1493a3d229b17a519",
+      "answer_sha256": "ce776ad88a5e01d2e16462dfe432a691a9daf7083e7388767b78045b9892c9af"
+    },
+    {
+      "id": "conv-50:q060",
+      "conversation": "conv-50",
+      "category": "multi-hop",
+      "abstention": false,
+      "gold": [
+        "session_4",
+        "session_16"
+      ],
+      "question_sha256": "24dba8e2a2873feba8400964775d155ec2c5a8c422880b30d23fcf19d2ee467f",
+      "answer_sha256": "5963a009955dbe95d81d8f6a52670e4007911e437d31b2b53a43349280901b39"
+    },
+    {
+      "id": "conv-50:q067",
+      "conversation": "conv-50",
+      "category": "temporal",
+      "abstention": false,
+      "gold": [
+        "session_28"
+      ],
+      "question_sha256": "fe5f17c657cd6727267366bb3c3051a8dd4536928aa89f41b8876938acf9ae9e",
+      "answer_sha256": "ec2d191680171ca9603105aa2be38a46228a8e1c75e3ef0383c7ebbd1287110a"
+    },
+    {
+      "id": "conv-50:q072",
+      "conversation": "conv-50",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_2"
+      ],
+      "question_sha256": "719ac443221dd49f3a45fd94ef5ce9d29cb59c110a4659d19c5caf2371ce46e2",
+      "answer_sha256": "d7ac0a9fa6cc4adb0e02e5240c4c4f85184cf8462933c3f0d35ad019ac01d4b1"
+    },
+    {
+      "id": "conv-50:q078",
+      "conversation": "conv-50",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_4"
+      ],
+      "question_sha256": "cbef8ab9d83bf148bd8c14f70a4fffc02866b058be6c9a684109605af8f366e5",
+      "answer_sha256": "13df7df40fa6f131916dbef5c6837315e9f0aad867203ced83c6ebb9e57bb7d3"
+    },
+    {
+      "id": "conv-50:q108",
+      "conversation": "conv-50",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_17"
+      ],
+      "question_sha256": "29a47824e5c024787e918926b3ec396f1020cc96a958955185fef897a86f91a4",
+      "answer_sha256": "a06522bc4aab38ee55c831f2836c86646d5ff655e8ef5c10e98006d63584f4ba"
+    },
+    {
+      "id": "conv-50:q127",
+      "conversation": "conv-50",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_24"
+      ],
+      "question_sha256": "77c9e1c328be811752ee84d5c823e996120342d45825b7e8e59b04dbf7d54003",
+      "answer_sha256": "b3e2b8ad49037c8b3ad84fb7f68de15fd92514f325c0e89cea8b9cbf85771a2d"
+    },
+    {
+      "id": "conv-50:q142",
+      "conversation": "conv-50",
+      "category": "single-hop",
+      "abstention": false,
+      "gold": [
+        "session_28"
+      ],
+      "question_sha256": "07ccc76c305616e79a174732b572f7dbd30bbafde2304f3a68ccbcea2a69c2c6",
+      "answer_sha256": "273b6459a26f0ee36cdcdb713ac41868cf04893544e93edbfe365f1d528f767c"
+    },
+    {
+      "id": "conv-50:q170",
+      "conversation": "conv-50",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "917fe3d7f5488a4b6943e9a0c2cb3476aaa4f011d3e46f16a812b6f6815ed8a9",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-50:q174",
+      "conversation": "conv-50",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "2c58413b17be0d63ab38a03fd37a0185eebb0e32fa95502b6d405fbf66190db8",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-50:q176",
+      "conversation": "conv-50",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "9532753c08de8ce43f100a8d81fb0e140b08e958a1f9b5e996d588d57ec4e03d",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-50:q192",
+      "conversation": "conv-50",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "2d3af56b85c5c4c8302f825a09aab648a7effc2c09bcd65a6f8fb3b01f3441ed",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    },
+    {
+      "id": "conv-50:q198",
+      "conversation": "conv-50",
+      "category": "adversarial",
+      "abstention": true,
+      "gold": [],
+      "question_sha256": "1e580bf3dda90b4b41fcc84c35cbaa7176ec9b8f5b391a366e2c6a81d9f8c8cc",
+      "answer_sha256": "8110f304a8a0f1b27d9a4a65a7780ab58fb6dba427f91295d14fee0b00ea555b"
+    }
+  ]
+}

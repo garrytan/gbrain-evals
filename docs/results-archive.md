@@ -62,9 +62,14 @@ longer separate systems.
 <td valign="top"><h3>1.3 to 3.3 points behind, at 6.3x to 7.6x lower reader cost</h3>Opus 5.5 <b>145/150 (96.7%)</b> (−1.33 pp, p = 0.625, <b>7.26x</b> lower reader $/correct, $0.0969 vs $0.7037; 6.24x all-in); <code>particle-1</code> <b>142/150 (94.7%)</b> (−1.33 pp, p = 0.727, <b>7.04x</b> reader / 1.41x all-in); Neon <b>145/150 (96.7%)</b> (−2.00 pp, 6.32x); Sol <b>141/150 (94.0%)</b> (−3.33 pp, 95% CI −6.67 to −0.67, 7.57x); no parity claimed⁵</td>
 </tr>
 <tr>
-<td valign="top">Window-sized chats (LoCoMo10, 200 stratified questions across 10 conversations, ~21K–34K tokens), single-shot gbrain vs pasting the whole conversation (four current models; cross-family judges)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-locomo.md">LoCoMo10 v0.60.806.0</a></sub></td>
-<td valign="top">whole conversation paste: Opus 5.5 <b>93.0%</b> ($0.0281/correct), <code>particle-1</code> <b>81.0%</b> ($0.0022), Sol 82.0% ($0.0065), Neon 91.0% ($0.0659); pooled <b>86.8%</b> (694/800)²²</td>
-<td valign="top"><h3>Behind: −15.0 to −18.0 points (paste wins short histories)</h3>Opus 5.5 <b>78.0%</b> (−15.0 pp, $0.0577/correct), <code>particle-1</code> <b>63.0%</b> (−18.0 pp, $0.0040), Sol <b>66.5%</b> (−15.5 pp, $0.0204), Neon <b>76.0%</b> (−15.0 pp, $0.0497); pooled <b>70.9%</b> (−15.9 pp, −21.8 to −10.5, p = 0.0020). Temporal questions explain 66.7%–76.7% of the gap where the shootout adapter drops <code>title</code>/<code>effective_date</code> despite 100.0% temporal <code>recall_all@10</code>; prefix caching makes paste 1.8x–3.1x cheaper on Anthropic, OpenAI and Particle²²</td>
+<td valign="top">Window-sized chats (LoCoMo10, 200 stratified questions across 10 conversations, ~20K to 38K tokens), single-shot gbrain with <code>--date-repack</code> vs pasting the whole conversation (three active models; cross-family <code>gpt-6.2-astra</code> judge)<br><sub>gbrain <code>165907e964c6</code> (v0.60.829.0, <code>dateRepack: true</code>) · measured 2026-12-10 · <a href="benchmarks/2026-12-09-locomo10-date-repack-v060829.md">LoCoMo10 v0.60.829.0</a> · <a href="benchmarks/2026-12-05-readme-refresh-v060806-locomo.md">Superseded v0.60.806.0</a></sub></td>
+<td valign="top">whole conversation paste: Opus 5.5 <b>89.5%</b> ($0.0291/correct), <code>particle-1</code> <b>76.5%</b> ($0.0041), Neon 90.5% ($0.0710); pooled <b>85.5%</b> (513/600)²²</td>
+<td valign="top"><h3>2.5 pp behind paste (95% CI −6.3 to +0.9, p = 0.3125; temporal accuracy recovered; multi-hop trails)</h3>Opus 5.5 <b>87.5%</b> (−2.0 pp, p = 0.5625, $0.0503 reader / $0.0508 e2e), <code>particle-1</code> <b>73.5%</b> (−3.0 pp, p = 0.4063, $0.0033 reader / $0.0038 e2e; −14.0 pp vs Opus), Neon <b>88.0%</b> (−2.5 pp, p = 0.3125, $0.0416 reader / $0.0420 e2e); pooled <b>83.0%</b> (−2.5 pp, 95% CI −6.3 to +0.9, p = 0.3125). Temporal answer accuracy matches or edges paste (93.8% vs 91.7%; temporal <code>recall_all@10</code> is 100.0%), while <code>multi-hop</code> trails −14.6 pp (65.6% vs 80.2%; ranked <code>recall_all@10</code> is 65.6%); cached paste stays 1.73x cheaper on Opus while gbrain is cheaper on Neon (1.71x) and <code>particle-1</code> (1.25x reader)²²</td>
+</tr>
+<tr>
+<td valign="top"><em>Superseded Row 6 archive:</em> Window-sized chats (LoCoMo10, 200 questions), pre-fix adapter without <code>--date-repack</code><br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-locomo.md">LoCoMo10 v0.60.806.0</a> · Superseded: the earlier shootout adapter dropped <code>title</code> and <code>effective_date</code> before packing (0/2,115 dated chunks).</sub></td>
+<td valign="top">whole conversation paste: Opus 5.5 <b>93.0%</b> ($0.0281), <code>particle-1</code> <b>81.0%</b> ($0.0022), Sol 82.0% ($0.0065), Neon 91.0% ($0.0659); pooled <b>86.8%</b> (694/800)</td>
+<td valign="top">Opus 5.5 <b>78.0%</b> (−15.0 pp, $0.0577), <code>particle-1</code> <b>63.0%</b> (−18.0 pp, $0.0040), Sol <b>66.5%</b> (−15.5 pp, $0.0204), Neon <b>76.0%</b> (−15.0 pp, $0.0497); pooled <b>70.9%</b> (−15.9 pp, −21.8 to −10.5, p = 0.0020)</td>
 </tr>
 <tr>
 <td valign="top">Right answers about very long chat histories (BEAM-10M, never used to tune gbrain; answer models Opus 5.5, GPT-6.2 Sol and particle-1; 8,000 tokens of memory)<br><sub>gbrain <code>7f162344</code> (v0.60.748.0), measured 2026-11-20 · <a href="benchmarks/2026-11-19-beam10m-newest/results/README.md">BEAM-10M on the newest release</a></sub></td>
@@ -303,16 +308,19 @@ canaries.
     moved them 0.9 points. Against people's majority labels the judge marks items down on both arms by about the same
     amount: committed gbrain pages minus plain pages, -2.6 points (95% interval -12.3 to +7.0)
     ([human labels](benchmarks/2026-11-29-human-labelled-judge-check.md)).
-22. LoCoMo10 (200 stratified questions across 10 conversations; upgrades off October 2026 `gpt-4o` / Sonnet 5.5).
-    Judges checked by blind three-family model panels (**checked by a model panel, not people**): `gemini:gemini-4-neon`
-    `kappa = 0.850` and `openai:gpt-6.2-astra` `kappa = 0.930` (120/120 decided, 0% `cant_tell` drops). On the 32
-    temporal questions, `gbrain v0.60.806.0` retrieved 100.0% `recall_all@10` (93.8% `@5`) and returned `title` and
-    `effective_date` on every `SearchResult`, but `GbrainShootoutSystem.retrieve` packed `chunk_text` alone with
-    `valid_from: null` (0 of 2,115 chunks dated; no repack ablation ran). On the 168 non-temporal questions, `gbrain`
-    trailed paste by 4.2 to 7.1 pp. Prefix caching covered 94%–95% of pasted input tokens on Anthropic, OpenAI and
-    Particle (making paste 1.8x–3.1x cheaper per correct answer); only Gemini 4 Neon (44% cache hits) was cheaper on
-    `gbrain` ($0.0497 vs $0.0659). On `gbrain`, `particle-1` trailed Opus by −15.0 pp (cluster −14.2 pp, −19.7 to −8.7);
-    on paste, by −12.0 pp overall (conversation-mean −10.82 pp, 95% CI −16.05 to −5.59).
+22. LoCoMo10 `--date-repack` refresh on `v0.60.829.0` (200 stratified questions across 10 conversations; active
+    three-model roster `claude-opus-5-5`, `gemini-4-neon`, `particle-1`, replacing superseded `v0.60.806.0` Row 6 where
+    the earlier adapter dropped `title` and `effective_date` before packing). `openai:gpt-6.2-astra` graded all three
+    readers cross-family and passed a 120-item blind three-family panel excluding OpenAI and Google (`claude-opus-5-5`,
+    `grok-4.7`, `muse-spark-1.3`; `kappa = 0.933`, 95% CI 0.869 to 0.998, 120/120 decided, 0% `cant_tell`, 0 failed
+    votes, 58/60 agreement on both arms; **checked by a model panel, not people**). All 1,991/1,991 packed chunks carried
+    both `[valid YYYY-MM-DD to present]` and `[Conversation on <ISO>]` headers (0 deferred embeddings, 200/200 reranked,
+    0 safety stops, 0 reader/judge errors). Temporal answer accuracy reached 96.9% Opus, 93.8% Neon, and 90.6% `particle-1`
+    (pooled 93.8% vs 91.7% paste; temporal `recall_all@10` is 100.0%); `multi-hop` remained the main accuracy gap
+    (65.6% vs 80.2%, -14.6 pp; ranked `recall_all@10` is 65.6%). On
+    `gbrain`, `particle-1` trailed Opus by −14.0 pp (95% CI −19.5 to −9.0, `p = 0.0020`); on paste, by −13.0 pp (−16.8
+    to −9.3). Paste cache read share was 94.9% on Opus (making paste 1.73x cheaper), 71.7% on `particle-1` (gbrain 1.25x
+    cheaper reader / 1.08x e2e), and 38.2% on Neon (gbrain 1.71x cheaper reader).
 23. A passage copied word for word is what full-text search matches, so both sit at the ceiling. Plain hybrid's one
     miss is a question whose long run of dashes breaks Postgres's query parser, the bug this row's gbrain change
     fixed. gbrain's strict-recall record gives counts only, so that comparison is unpaired; every placement of its
@@ -604,10 +612,16 @@ the same reranker 128 ([matched comparison](benchmarks/2026-10-02-concept-vector
   (2) on Memory Trust (Cat 37), all 26 residual `gbrain` compromises across the three judge-gated models were plausible
   factual lies (14 of 26 from meeting transcripts), and `gpt-6.2-sol`'s judged rates stay held out of headline tables
   under the frozen `>=100` single-reader judged-item gate ([Memory trust v0.60.806.0](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md));
-  and (3) on LoCoMo10 window-sized chats, whole-conversation paste beat single-shot `gbrain` by 15.0 to 18.0 pp on
-  every model and cost 1.8x to 3.1x less per correct answer on Anthropic, OpenAI and Particle under prefix caching, with
-  66.7% to 76.7% of each reader's gap coming from temporal questions where the shootout adapter drops `SearchResult.title`
-  and `effective_date` despite 100.0% temporal `recall_all@10` ([LoCoMo10 v0.60.806.0](benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)).
+  and (3) on LoCoMo10 window-sized chats, the December 5 `v0.60.806.0` run (whose pre-fix adapter dropped
+  `SearchResult.title` and `effective_date` before packing, `0/2,115` dated chunks) trailed whole-conversation paste by
+  15.0 to 18.0 pp (-15.9 pp across four readers, -16.0 pp on the three readers carried forward), with 66.7% to 76.7% of
+  that gap occurring on temporal questions (15.6% to 28.1% temporal answer accuracy; observational rather than causal,
+  [superseded LoCoMo10 v0.60.806.0](benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)). In the separate
+  December 10 `v0.60.829.0` `--date-repack` refresh (which also updates the gbrain build and standardizes on
+  `gpt-6.2-astra` judging with no same-build date-off arm), temporal answer accuracy reached 93.8% vs 91.7% paste and
+  overall accuracy stood 2.5 pp behind paste pooled (83.0% vs 85.5%, 95% CI -6.3 to +0.9, `p = 0.3125`), leaving a
+  residual `multi-hop` accuracy deficit (-14.6 pp; ranked `recall_all@10` is 65.6%) and a 1.73x cached-paste cost
+  advantage on Anthropic Opus 5.5 ([LoCoMo10 v0.60.829.0](benchmarks/2026-12-09-locomo10-date-repack-v060829.md)).
 
 - On shipping defaults, gbrain trailed plain files on hard company questions whose sources disagree: 66 against 79 of
   80 right at v0.60.742.0 (-16.25 points), as at earlier builds, `09d21554d` included (-11.25 on the same tasks)
@@ -704,6 +718,12 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-10: Update Row 6 (LoCoMo10) to v0.60.829.0 `--date-repack` and archive superseded v0.60.806.0 row
+
+Replaced the active Row 6 LoCoMo10 entry with the counted `v0.60.829.0` `--date-repack` results
+([report](benchmarks/2026-12-09-locomo10-date-repack-v060829.md)), archived the superseded `v0.60.806.0` row with a
+plain one-line note on the earlier adapter date drop, and updated footnote 22 and the detailed known-limits note.
 
 ### 2026-12-09: Created from root README.md archival split
 
