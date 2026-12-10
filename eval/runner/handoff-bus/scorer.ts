@@ -234,25 +234,28 @@ export function scoreTaskSubmission(
 
 export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): ArmSummary {
   const rows = scores.filter(s => s.arm === arm);
+  const completed = rows.filter(r => !r.error);
+  const erroredTotal = rows.length - completed.length;
   const tasksTotal = rows.length;
-  const tasksPassed = rows.filter(r => r.passed).length;
+  const completedTotal = completed.length;
+  const tasksPassed = completed.filter(r => r.passed).length;
 
-  const seqRows = rows.filter(r => r.taskKind !== 'parallel_conflict');
-  const parRows = rows.filter(r => r.taskKind === 'parallel_conflict');
+  const seqRows = completed.filter(r => r.taskKind !== 'parallel_conflict');
+  const parRows = completed.filter(r => r.taskKind === 'parallel_conflict');
 
   const sequentialTotal = seqRows.length;
   const sequentialPassed = seqRows.filter(r => r.passed).length;
   const parallelTotal = parRows.length;
   const parallelPassed = parRows.filter(r => r.passed).length;
 
-  const totalConstraints = rows.reduce((s, r) => s + r.constraintsTotal, 0);
-  const satisfiedConstraints = rows.reduce((s, r) => s + r.constraintsSatisfied, 0);
+  const totalConstraints = completed.reduce((s, r) => s + r.constraintsTotal, 0);
+  const satisfiedConstraints = completed.reduce((s, r) => s + r.constraintsSatisfied, 0);
 
   const conflictPreservedCount = parRows.filter(r => r.conflictPreserved === true).length;
   const nonClobberCount = parRows.filter(r => r.silentClobber === false).length;
-  const activatedCount = rows.filter(r => r.gbrainActivated).length;
+  const activatedCount = completed.filter(r => r.gbrainActivated).length;
 
-  const totalHandoffInputTokens = rows.reduce((s, r) => s + r.handoffInputTokens, 0);
+  const totalHandoffInputTokens = completed.reduce((s, r) => s + r.handoffInputTokens, 0);
   const totalInputTokens = rows.reduce((s, r) => s + r.totalInputTokens, 0);
   const totalOutputTokens = rows.reduce((s, r) => s + r.totalOutputTokens, 0);
   const totalCostUsd = rows.reduce((s, r) => s + r.costUsd, 0);
@@ -260,8 +263,10 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
   return {
     arm,
     tasksTotal,
+    completedTotal,
+    erroredTotal,
     tasksPassed,
-    passRate: tasksTotal > 0 ? tasksPassed / tasksTotal : 0,
+    passRate: completedTotal > 0 ? tasksPassed / completedTotal : 0,
     sequentialPassed,
     sequentialTotal,
     sequentialPassRate: sequentialTotal > 0 ? sequentialPassed / sequentialTotal : 0,
@@ -271,8 +276,8 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
     constraintSatisfactionRate: totalConstraints > 0 ? satisfiedConstraints / totalConstraints : 0,
     conflictPreservationRate: parallelTotal > 0 ? conflictPreservedCount / parallelTotal : null,
     nonClobberRate: parallelTotal > 0 ? nonClobberCount / parallelTotal : null,
-    gbrainToolActivationRate: tasksTotal > 0 ? activatedCount / tasksTotal : 0,
-    meanHandoffInputTokens: tasksTotal > 0 ? Math.round(totalHandoffInputTokens / tasksTotal) : 0,
+    gbrainToolActivationRate: completedTotal > 0 ? activatedCount / completedTotal : 0,
+    meanHandoffInputTokens: completedTotal > 0 ? Math.round(totalHandoffInputTokens / completedTotal) : 0,
     totalHandoffInputTokens,
     totalInputTokens,
     totalOutputTokens,
@@ -287,18 +292,25 @@ export function evaluateStage0Gates(
   const gbrain = armSummaries.gbrain_bus;
   const cold = armSummaries.cold_no_memory;
   const activationRate = gbrain?.gbrainToolActivationRate ?? 0;
-  const coldBaselinePassRate = cold?.passRate ?? 1;
+  const coldBaselinePassRate = cold && cold.completedTotal > 0 ? cold.passRate : 1;
 
-  const activationPassed = Boolean(gbrain && gbrain.tasksTotal > 0 && activationRate >= R139_MIN_ACTIVATION_RATE);
-  const ceilingPassed = Boolean(cold && cold.tasksTotal > 0 && coldBaselinePassRate < R139_MAX_COLD_BASELINE_PASS_RATE);
+  const erroredArms = Object.values(armSummaries).filter((s): s is ArmSummary => Boolean(s && s.erroredTotal > 0));
+  const hasErrors = erroredArms.length > 0;
+  const activationPassed = Boolean(gbrain && gbrain.completedTotal > 0 && gbrain.erroredTotal === 0 && activationRate >= R139_MIN_ACTIVATION_RATE);
+  const ceilingPassed = Boolean(cold && cold.completedTotal > 0 && cold.erroredTotal === 0 && coldBaselinePassRate < R139_MAX_COLD_BASELINE_PASS_RATE);
 
   const notes: string[] = [];
-  if (!gbrain || gbrain.tasksTotal === 0) notes.push('gbrain_bus arm has no scored tasks');
-  else if (!activationPassed) notes.push('gbrain tool activation ' + (activationRate * 100).toFixed(1) + '% < 50.0% floor');
+  if (hasErrors) {
+    for (const s of erroredArms) {
+      notes.push(s.arm + ' had ' + s.erroredTotal + '/' + s.tasksTotal + ' errored task(s); Stage-0 gate fails closed');
+    }
+  }
+  if (!gbrain || gbrain.completedTotal === 0) notes.push('gbrain_bus arm has no completed non-errored tasks');
+  else if (!activationPassed) notes.push('gbrain tool activation ' + (activationRate * 100).toFixed(1) + '% < 50.0% floor or errored');
   else notes.push('gbrain tool activation ' + (activationRate * 100).toFixed(1) + '% >= 50.0% floor');
 
-  if (!cold || cold.tasksTotal === 0) notes.push('cold_no_memory arm has no scored tasks');
-  else if (!ceilingPassed) notes.push('cold_no_memory pass rate ' + (coldBaselinePassRate * 100).toFixed(1) + '% >= 75.0% ceiling (possible prompt leakage)');
+  if (!cold || cold.completedTotal === 0) notes.push('cold_no_memory arm has no completed non-errored tasks');
+  else if (!ceilingPassed) notes.push('cold_no_memory pass rate ' + (coldBaselinePassRate * 100).toFixed(1) + '% >= 75.0% ceiling or errored (fail closed)');
   else notes.push('cold_no_memory pass rate ' + (coldBaselinePassRate * 100).toFixed(1) + '% < 75.0% ceiling');
 
   return {
@@ -306,7 +318,7 @@ export function evaluateStage0Gates(
     activationPassed,
     coldBaselinePassRate,
     ceilingPassed,
-    readyForPaidOrPrereg: activationPassed && ceilingPassed,
+    readyForPaidOrPrereg: !hasErrors && activationPassed && ceilingPassed,
     notes,
   };
 }

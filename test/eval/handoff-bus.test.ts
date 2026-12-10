@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { BudgetExceededError, closeLedgers } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
 import {
   ALLOWED_STAGE0_MODELS,
   GbrainBusPool,
@@ -20,8 +20,10 @@ import {
   mapWithBoundedConcurrency,
   parseCliArgs,
   probeStage0ProviderKeys,
+  runCli,
   runKeylessSelftest,
   runStage0Paid,
+  runTaskArmLive,
   scoreTaskSubmission,
   selectTasks,
   summarizeArm,
@@ -213,6 +215,18 @@ describe('deterministic zero-LLM scorer', () => {
     });
     expect(leakedGate.ceilingPassed).toBe(false);
     expect(leakedGate.readyForPaidOrPrereg).toBe(false);
+
+    // Errored cold rows must NOT artificially lower cold pass rate to pass ceiling gate
+    const coldErrored = scoreTaskSubmission(task, null, { ...baseTelemetry(task.id, task.kind, 'cold_no_memory'), error: 'provider 429' });
+    const coldSummaryErr = summarizeArm('cold_no_memory', [coldErrored]);
+    expect(coldSummaryErr.erroredTotal).toBe(1);
+    expect(coldSummaryErr.completedTotal).toBe(0);
+    const errGate = evaluateStage0Gates({
+      gbrain_bus: summarizeArm('gbrain_bus', [passRow]),
+      cold_no_memory: coldSummaryErr,
+    });
+    expect(errGate.ceilingPassed).toBe(false);
+    expect(errGate.readyForPaidOrPrereg).toBe(false);
   });
 });
 
@@ -331,6 +345,32 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     const badJson = (async () => Response.json({ id: 'cmpl_bad', choices: [] }, { status: 200 })) as unknown as typeof fetch;
     await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: badJson }))
       .rejects.toThrow(/without choices\[0\]\.message/);
+
+    // Non-JSON 200, empty Anthropic content, network errors, and mismatched ANTHROPIC_BASE_URL fail closed
+    const nonJson = (async () => new Response('<html>gateway</html>', { status: 200 })) as unknown as typeof fetch;
+    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: nonJson }))
+      .rejects.toThrow(/non-JSON/);
+    const emptyAnth = (async () => Response.json({ id: 'msg_empty', content: [] }, { status: 200 })) as unknown as typeof fetch;
+    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: emptyAnth }))
+      .rejects.toThrow(/without content blocks/);
+    const netFail = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
+    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: netFail }))
+      .rejects.toThrow(/preflight network failure/);
+    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], {
+      env: { ...env, ANTHROPIC_BASE_URL: 'https://proxy.example.invalid' },
+      fetchImpl: okFetch,
+    })).rejects.toThrow(/ANTHROPIC_BASE_URL/);
+  });
+
+  test('parseCliArgs rejects conflicting modes, unknown arms, disallowed models, and NaN flags; runCli --plan succeeds', async () => {
+    expect(() => parseCliArgs(['--selftest', '--plan'])).toThrow(/exactly one mode/);
+    expect(() => parseCliArgs(['--plan', '--arms', 'bogus'])).toThrow(/unknown arm/);
+    expect(() => parseCliArgs(['--plan', '--models', 'openai:gpt-6.2-sol'])).toThrow(HandoffGuardError);
+    expect(() => parseCliArgs(['--plan', '--reader-model', 'anthropic:claude-haiku-5-5'])).toThrow(HandoffGuardError);
+    expect(() => parseCliArgs(['--plan', '--concurrency', 'not-a-number'])).toThrow(/finite number/);
+    expect(() => parseCliArgs(['--plan', '--budget-usd', 'abc'])).toThrow(/finite number/);
+    const code = await runCli(['--plan', '--models', 'anthropic:claude-opus-5-5,gemini:gemini-4-neon', '--tasks', 'seq-01']);
+    expect(code).toBe(0);
   });
 
   test('withBudgetGuard wires real SQLite BudgetRun + installPaidRequestGuard and stops over-budget requests fail-closed', async () => {
@@ -381,6 +421,14 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
       },
     )).rejects.toThrow(BudgetExceededError);
     expect(overSent).toBe(0);
+
+    // Existing ledger with recorded program cap exceeding windowCapUsd must fail closed
+    const higherCapLedger = join(tmpRoot, 'higher-cap.sqlite');
+    initLedger({ ledgerPath: higherCapLedger, programCapUsd: 100 });
+    await expect(withBudgetGuard(
+      { ledgerPath: higherCapLedger, windowCapUsd: 10, budgetUsd: 5, runnerName: 'test-cap-mismatch', fetchImpl: stubFetch },
+      async () => 'should-not-run',
+    )).rejects.toThrow(BudgetExceededError);
   });
 
   test('mapWithBoundedConcurrency respects concurrency bound and isolates rejections via Promise.allSettled', async () => {
@@ -485,12 +533,12 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       const url = String(input);
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
 
-      // Preflight probes (no tools array)
+      // Preflight probes (no tools array) run inside withBudgetGuard and return usage
       if (!body.tools) {
         if (url.includes('/v1/messages')) {
-          return Response.json({ id: 'pf_anth', content: [{ type: 'text', text: 'ok' }] }, { status: 200 });
+          return Response.json({ id: 'pf_anth', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 12, output_tokens: 2 } }, { status: 200 });
         }
-        return Response.json({ id: 'pf_gem', choices: [{ message: { role: 'assistant', content: 'ok' } }] }, { status: 200 });
+        return Response.json({ id: 'pf_gem', model: 'gemini-4-neon', choices: [{ message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 12, completion_tokens: 2 } }, { status: 200 });
       }
 
       if (url.includes('/v1/messages')) {
@@ -616,4 +664,76 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       else process.env.GEMINI_API_KEY = savedGem;
     }
   }, 20_000);
+
+  test('runStage0Paid bounds peak concurrent provider calls <= MAX_NEON_PARTICLE_CONCURRENCY across parallel_conflict tasks and propagates writer errors', async () => {
+    const ledgerPath = join(tmpRoot, 'stage0-par-conc.sqlite');
+    const env = { GEMINI_API_KEY: fakeKey('gem-par') };
+    const savedGem = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = env.GEMINI_API_KEY;
+    let inflight = 0;
+    let peak = 0;
+    const trackingFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      inflight++;
+      peak = Math.max(peak, inflight);
+      try {
+        await new Promise(r => setTimeout(r, 15));
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (!body.tools) {
+          return Response.json({ id: 'pf', model: 'gemini-4-neon', choices: [{ message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+        }
+        return Response.json({
+          id: 'gem_par',
+          model: 'gemini-4-neon',
+          choices: [{
+            index: 0,
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'tc_1',
+                type: 'function',
+                function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'ok', decisions: {}, conflict_detected: false, rationale: 'mock' }) },
+              }],
+            },
+          }],
+          usage: { prompt_tokens: 40, completion_tokens: 15 },
+        });
+      } finally {
+        inflight--;
+      }
+    }) as unknown as typeof fetch;
+
+    try {
+      const parsed = parseCliArgs([
+        '--stage0', '--paid',
+        '--paid-window', 'stage0-par-conc',
+        '--paid-window-token', 'tok-par-01',
+        '--window-cap-usd', '15',
+        '--budget-usd', '10',
+        '--models', 'gemini:gemini-4-neon',
+        '--arms', 'gbrain_bus,cold_no_memory,raw_transcript_handoff',
+        '--tasks', 'par-01,par-02,par-03,par-04',
+        '--concurrency', '4',
+        '--ledger', ledgerPath,
+      ]);
+      const res = await runStage0Paid(parsed, { env, fetchImpl: trackingFetch, pool: sharedPool });
+      expect(res.scores).toHaveLength(12);
+      expect(peak).toBeLessThanOrEqual(MAX_NEON_PARTICLE_CONCURRENCY);
+
+      // Verify writer-stage error propagation in runTaskArmLive
+      const errFetch = (async () => new Response('rate limited', { status: 400 })) as unknown as typeof fetch;
+      const errRes = await runTaskArmLive(selectTasks(['seq-01'])[0]!, 'raw_transcript_handoff', {
+        writerModel: 'gemini:gemini-4-neon',
+        readerModel: 'gemini:gemini-4-neon',
+        pool: sharedPool,
+        fetchImpl: errFetch,
+      });
+      expect(errRes.score.error).toBeTruthy();
+      expect(errRes.score.passed).toBe(false);
+    } finally {
+      if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGem;
+    }
+  }, 30_000);
 });

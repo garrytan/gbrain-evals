@@ -225,9 +225,15 @@ function buildPreflightRequest(
 ): { url: string; init: RequestInit } {
   const provider = providerOfModel(model);
   if (provider === 'anthropic') {
-    const base = (env.ANTHROPIC_BASE_URL?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
+    const customBase = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, '');
+    if (customBase && customBase !== 'https://api.anthropic.com') {
+      throw new HandoffGuardError(
+        'PREFLIGHT_HTTP_ABORT',
+        'ANTHROPIC_BASE_URL override is not supported by cat40 anthropicLoop (which always posts to https://api.anthropic.com/v1/messages); unset ANTHROPIC_BASE_URL before running paid Stage-0',
+      );
+    }
     return {
-      url: base + '/v1/messages',
+      url: 'https://api.anthropic.com/v1/messages',
       init: {
         method: 'POST',
         headers: {
@@ -385,6 +391,7 @@ export async function withBudgetGuard<T>(
     runner: opts.runnerName,
     budgetUsd: opts.budgetUsd,
     ledgerPath: opts.ledgerPath,
+    programCapMaxUsd: opts.windowCapUsd,
   });
   const guard: PaidRequestGuard = installPaidRequestGuard(run, {
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
@@ -403,6 +410,34 @@ export async function withBudgetGuard<T>(
  * Bounded concurrency executor backed by Promise.allSettled so one task failure never cancels
  * sibling tasks and Neon/Particle concurrency never exceeds MAX_NEON_PARTICLE_CONCURRENCY.
  */
+/** Shared async semaphore bounding total concurrent provider calls (including parallel_conflict fan-out). */
+export function createConcurrencySemaphore(maxConcurrent: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  const limit = Math.max(1, Math.floor(maxConcurrent));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const acquire = async (): Promise<void> => {
+    if (active < limit) {
+      active++;
+      return;
+    }
+    await new Promise<void>(resolve => queue.push(resolve));
+    active++;
+  };
+  const release = (): void => {
+    active--;
+    const next = queue.shift();
+    if (next) next();
+  };
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
 export async function mapWithBoundedConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,

@@ -995,6 +995,8 @@ export interface LiveTaskArmOptions {
   pool: GbrainBusPool;
   maxTurns?: number;
   fetchImpl?: typeof fetch;
+  /** Shared concurrency slot limiter across all stages (including parallel_conflict writers). */
+  acquireSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 const LIVE_WRITER_SYSTEM = [
@@ -1042,7 +1044,13 @@ function traceFromRun(
     outputTokens: run.usage.output,
     costUsd: run.usd,
     stopReason: run.stop,
+    ...(run.error ? { error: run.error } : {}),
   };
+}
+
+function combinedStageError(stageTraces: readonly StageExecutionTrace[]): string | undefined {
+  const errs = stageTraces.filter(t => Boolean(t.error)).map(t => t.stageId + ': ' + t.error);
+  return errs.length > 0 ? errs.join('; ') : undefined;
 }
 
 export async function runTaskArmLive(
@@ -1052,9 +1060,10 @@ export async function runTaskArmLive(
 ): Promise<{ score: TaskScore; submission: HandoffSubmission | null }> {
   const maxTurns = opts.maxTurns ?? 14;
   const stageTraces: StageExecutionTrace[] = [];
+  const withSlot = opts.acquireSlot ?? (<T>(fn: () => Promise<T>) => fn());
 
   if (arm === 'cold_no_memory') {
-    const run = await runAgent({
+    const run = await withSlot(() => runAgent({
       model: bareModelId(opts.readerModel),
       arm: EMPTY_ARM,
       system: LIVE_COLD_SYSTEM,
@@ -1065,7 +1074,7 @@ export async function runTaskArmLive(
       effort: modelReasoningEffort(opts.readerModel),
       wrapUpTurn: true,
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    });
+    }));
     const submission = coerceSubmission(run.final);
     stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent', opts.readerModel, run, {
       writeCalls: 0,
@@ -1093,7 +1102,7 @@ export async function runTaskArmLive(
   if (arm === 'raw_transcript_handoff') {
     const transcripts: string[] = [];
     for (const stage of task.upstreamStages) {
-      const upstreamRun = await runAgent({
+      const upstreamRun = await withSlot(() => runAgent({
         model: bareModelId(opts.writerModel),
         arm: EMPTY_ARM,
         system: 'Inspect the dossier carefully and call submit_answer with a complete operational handoff summary covering every constraint, provenance, and warning.',
@@ -1104,7 +1113,7 @@ export async function runTaskArmLive(
         effort: modelReasoningEffort(opts.writerModel),
         wrapUpTurn: true,
         ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-      });
+      }));
       stageTraces.push(traceFromRun(stage.stageId, stage.agentLabel, opts.writerModel, upstreamRun, {
         writeCalls: 0,
         readCalls: 0,
@@ -1123,7 +1132,7 @@ export async function runTaskArmLive(
 
     const fullTranscript = transcripts.join('\n\n');
     const handoffTokens = estimateTextTokens(fullTranscript);
-    const readerRun = await runAgent({
+    const readerRun = await withSlot(() => runAgent({
       model: bareModelId(opts.readerModel),
       arm: EMPTY_ARM,
       system: LIVE_RAW_TRANSCRIPT_SYSTEM,
@@ -1134,7 +1143,7 @@ export async function runTaskArmLive(
       effort: modelReasoningEffort(opts.readerModel),
       wrapUpTurn: true,
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    });
+    }));
     const submission = coerceSubmission(readerRun.final);
     stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent (Inline Transcript)', opts.readerModel, readerRun, {
       writeCalls: 0,
@@ -1142,6 +1151,7 @@ export async function runTaskArmLive(
       revisionConflicts: 0,
       handoffInputTokens: handoffTokens,
     }));
+    const rawErr = combinedStageError(stageTraces);
     const telemetry: TaskTelemetry = {
       arm,
       taskId: task.id,
@@ -1154,7 +1164,7 @@ export async function runTaskArmLive(
       totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
       totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
       costUsd: stageTraces.reduce((s, r) => s + r.costUsd, 0),
-      ...(readerRun.error ? { error: readerRun.error } : {}),
+      ...(rawErr ? { error: rawErr } : {}),
     };
     return { score: scoreTaskSubmission(task, submission, telemetry), submission };
   }
@@ -1165,7 +1175,7 @@ export async function runTaskArmLive(
     const runUpstreamStage = async (stage: StageDossier): Promise<StageExecutionTrace> => {
       const writerArm = await bus.writerArm(stage.agentLabel);
       const before = bus.stats();
-      const run = await runAgent({
+      const run = await withSlot(() => runAgent({
         model: bareModelId(opts.writerModel),
         arm: writerArm,
         system: LIVE_WRITER_SYSTEM,
@@ -1176,7 +1186,7 @@ export async function runTaskArmLive(
         effort: modelReasoningEffort(opts.writerModel),
         wrapUpTurn: true,
         ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-      });
+      }));
       const after = bus.stats();
       return traceFromRun(stage.stageId, stage.agentLabel, opts.writerModel, run, {
         writeCalls: after.writeCalls - before.writeCalls,
@@ -1200,7 +1210,7 @@ export async function runTaskArmLive(
 
     const readerArm = await bus.readerArm('Cold Final Agent');
     const beforeReader = bus.stats();
-    const readerRun = await runAgent({
+    const readerRun = await withSlot(() => runAgent({
       model: bareModelId(opts.readerModel),
       arm: readerArm,
       system: LIVE_READER_GBRAIN_SYSTEM,
@@ -1211,7 +1221,7 @@ export async function runTaskArmLive(
       effort: modelReasoningEffort(opts.readerModel),
       wrapUpTurn: true,
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    });
+    }));
     const afterReader = bus.stats();
     const submission = coerceSubmission(readerRun.final);
     stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent (gbrain_bus)', opts.readerModel, readerRun, {
@@ -1221,6 +1231,7 @@ export async function runTaskArmLive(
       handoffInputTokens: afterReader.readerResultTokens,
     }));
 
+    const busErr = combinedStageError(stageTraces);
     const telemetry: TaskTelemetry = {
       arm,
       taskId: task.id,
@@ -1233,7 +1244,7 @@ export async function runTaskArmLive(
       totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
       totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
       costUsd: stageTraces.reduce((s, r) => s + r.costUsd, 0),
-      ...(readerRun.error ? { error: readerRun.error } : {}),
+      ...(busErr ? { error: busErr } : {}),
     };
     return { score: scoreTaskSubmission(task, submission, telemetry), submission };
   } finally {

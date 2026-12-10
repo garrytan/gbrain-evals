@@ -128,6 +128,7 @@ export interface StageExecutionTrace {
   outputTokens: number;
   costUsd: number;
   stopReason: string;
+  error?: string;
 }
 
 export interface TaskTelemetry {
@@ -187,6 +188,8 @@ export interface Stage0GateEvaluation {
 export interface ArmSummary {
   arm: HandoffArm;
   tasksTotal: number;
+  completedTotal: number;
+  erroredTotal: number;
   tasksPassed: number;
   passRate: number;
   sequentialPassed: number;

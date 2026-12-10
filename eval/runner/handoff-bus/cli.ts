@@ -25,6 +25,7 @@ import { GbrainBusPool } from './gbrain-bus.ts';
 import {
   DEFAULT_OPUS_CONCURRENCY,
   MAX_NEON_PARTICLE_CONCURRENCY,
+  createConcurrencySemaphore,
   mapWithBoundedConcurrency,
   probeStage0ProviderKeys,
   validateAllowedModel,
@@ -119,12 +120,22 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const readerModel = values['reader-model'] ? validateAllowedModel(values['reader-model']) : undefined;
   const arms = parseArms(values.arms);
   const taskIds = parseCsv(values.tasks);
-  const concurrency = values.concurrency !== undefined
-    ? Number(values.concurrency)
+  const parseFiniteFlag = (flagName: string, raw?: string): number | undefined => {
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new Error('--' + flagName + ' must be a finite number (got ' + JSON.stringify(raw) + ')');
+    return n;
+  };
+  const parsedConcurrency = parseFiniteFlag('concurrency', values.concurrency);
+  const concurrency = parsedConcurrency !== undefined
+    ? parsedConcurrency
     : Math.min(DEFAULT_OPUS_CONCURRENCY, MAX_NEON_PARTICLE_CONCURRENCY);
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new Error('--concurrency must be a positive integer');
+  }
 
-  const windowCapUsd = values['window-cap-usd'] !== undefined ? Number(values['window-cap-usd']) : undefined;
-  const budgetUsd = values['budget-usd'] !== undefined ? Number(values['budget-usd']) : undefined;
+  const windowCapUsd = parseFiniteFlag('window-cap-usd', values['window-cap-usd']);
+  const budgetUsd = parseFiniteFlag('budget-usd', values['budget-usd']);
 
   return {
     mode,
@@ -184,12 +195,6 @@ export async function runStage0Paid(
     concurrency: parsed.concurrency,
   });
 
-  // 1-call live API key preflight BEFORE opening paid work
-  await probeStage0ProviderKeys(gate.models, {
-    env: deps.env,
-    fetchImpl: deps.fetchImpl,
-  });
-
   const tasks = selectTasks(parsed.taskIds);
   const ledgerPath = parsed.ledgerPath ?? resolve('.budget', 'handoff-bus-' + gate.paidWindow + '.sqlite');
   const ownsPool = !deps.pool;
@@ -206,6 +211,10 @@ export async function runStage0Paid(
         fetchImpl: deps.fetchImpl,
       },
       async () => {
+        // 1-call live API key preflight INSIDE withBudgetGuard so preflight calls are ledgered too
+        await probeStage0ProviderKeys(gate.models, { env: deps.env });
+
+        const acquireSlot = createConcurrencySemaphore(gate.concurrency);
         const jobs: Array<{ writerModel: AllowedStage0Model; readerModel: AllowedStage0Model; arm: HandoffArm; task: (typeof tasks)[number] }> = [];
         for (const writerModel of parsed.models) {
           const readerModel = parsed.readerModel ?? writerModel;
@@ -221,6 +230,7 @@ export async function runStage0Paid(
             writerModel: job.writerModel,
             readerModel: job.readerModel,
             pool,
+            acquireSlot,
           });
           return score;
         });
@@ -367,12 +377,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   // --stage0 paid execution
   const result = await runStage0Paid(parsed);
+  const erroredCount = result.scores.filter(s => Boolean(s.error)).length;
   if (parsed.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log('Stage-0 complete: window=' + result.paidWindow + ' tasks=' + result.tasksCount + ' ready=' + result.stage0Gates.readyForPaidOrPrereg);
+    console.log('Stage-0 complete: window=' + result.paidWindow + ' tasks=' + result.tasksCount + ' errored=' + erroredCount + ' ready=' + result.stage0Gates.readyForPaidOrPrereg);
   }
-  return 0;
+  return erroredCount === 0 && result.stage0Gates.readyForPaidOrPrereg ? 0 : 1;
 }
 
 if (import.meta.main) {
