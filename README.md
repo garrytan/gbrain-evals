@@ -28,12 +28,13 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
   standing questions while holding automatic dedupe at 100.0% precision. **You should** enforce access boundaries
   in the memory layer instead of system prompts, especially on low-cost models like `particle-1`, and evaluate
   the full trust-labelled configuration rather than labels alone.
-- **We learned** pasting short window-sized chats (~21K to 34K tokens) still beats single-shot gbrain by 15.0 to
-  18.0 pp (at lower cached cost on Opus, Sol, and `particle-1`), and shipped gbrain still trails raw files or
-  plain hybrid search on renamed entities, conflicting company documents (default section delivery does not cover
-  `<20k`-char pages), and 10M-token chronology and summarization. **You should** paste short histories directly
-  into context where caching favors paste and check [Known limits](#known-limits) before adopting gbrain for those
-  tasks.
+- **We learned** preserving session titles and dates (`--date-repack`) on `v0.60.829.0` brings single-shot
+  gbrain within a non-significant -2.5 pp of whole-conversation paste on window-sized chats (83.0% vs 85.5%,
+  `p = 0.3125`, temporal 93.8% vs 91.7%) and makes gbrain cheaper per correct answer on Neon and `particle-1`,
+  while cached paste remains cheaper on Opus (1.73x) and shipped gbrain still trails on multi-hop single-shot
+  recall, renamed entities, conflicting short documents (`<20k`-char pages), and 10M-token chronology and
+  summarization. **You should** preserve session dates in retrieved chunks, paste short histories when warm
+  caching favors paste (as on Opus), and check [Known limits](#known-limits) before adopting gbrain for those tasks.
 
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
@@ -42,6 +43,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
 | **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
 | **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+| **Window-sized chats** (LoCoMo10, 200 Q, `--date-repack`) | 2.5 pp behind whole-conversation paste (83.0% vs 85.5%, 95% CI -6.3 to +0.9, `p = 0.3125`; temporal accuracy 93.8% vs 91.7%; Neon 88.0% at `$0.0416` vs `$0.0710`); multi-hop trails -14.6 pp | 87.5% (`$0.0503` reader / `$0.0508` e2e vs `$0.0291` paste) / 73.5% (`$0.0033` / `$0.0038` vs `$0.0041`; -14.0 pp [-19.5 to -9.0]) | `v0.60.829.0` (`165907e964c6`) | [LoCoMo10 `--date-repack`](docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md) |
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
@@ -49,7 +51,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](docs/benchmarks/2026-11-29-ontology-sql.md) |
 
 *Model-judged rows use cross-family judges checked by blind model panels, not people (overall judge
-`kappa >= 0.83` on refreshed `v0.60.806.0` rows; conflicting long docs uses a construction-labelled judge, and
+`kappa >= 0.83` on refreshed `v0.60.806.0` rows and `kappa = 0.933` on `v0.60.829.0` LoCoMo10; conflicting long docs uses a construction-labelled judge, and
 ontology SQL uses deterministic execution match). Earlier LongMemEval (419 items) and changing-facts (180 items,
 outside withdrawn facts) judges also agreed with blind human labels in the
 [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md) (736 items total,
@@ -90,11 +92,14 @@ published gbrain comparisons unchanged
 
 ## Known limits
 
-- **Window-sized chats (LoCoMo10, `v0.60.806.0`):** Whole-conversation paste (~21K to 34K tokens) beats
-  single-shot gbrain by 15.0 to 18.0 pp (pooled 86.8% vs 70.9%, `p = 0.0020`) at 1.8x to 3.1x lower cached cost
-  on Opus, Sol, and `particle-1` (on Gemini Neon, paste cost `$0.0659` vs `$0.0497` retrieval at 44% cache hit);
-  66.7% to 76.7% of each reader's gap comes from temporal questions where the shootout adapter drops chunk dates
-  ([LoCoMo10 v0.60.806.0](docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)).
+- **Window-sized chats (LoCoMo10, `v0.60.829.0` `--date-repack`):** Restoring session titles and dates closes
+  the temporal gap (93.8% vs 91.7% paste), leaving a non-significant -2.5 pp pooled gap (83.0% vs 85.5%,
+  `p = 0.3125`) driven by `multi-hop` single-shot recall (65.6% `recall_all@10`, -14.6 pp vs paste); on Opus 5.5,
+  94.9% paste prefix caching still makes whole-conversation paste (~20K to 38K tokens) 1.73x cheaper per correct
+  answer (`$0.0291` vs `$0.0503` reader / `$0.0508` e2e), while gbrain is cheaper on Neon (`$0.0416` vs `$0.0710`)
+  and `particle-1` (`$0.0033` reader / `$0.0038` e2e vs `$0.0041`)
+  ([LoCoMo10 v0.60.829.0](docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md); superseded pre-fix
+  `v0.60.806.0` row archived in [docs/results-archive.md](docs/results-archive.md)).
 - **Renamed entities and changed facts (`v0.60.799.0` / `v0.60.809.0`):** On the 24-world Bitter Lesson eval,
   shipped `gbrain-f6` trails plain hybrid search by -6.2 pp (renamed entities 35.7% vs 55.5%, changed facts 29.7%
   vs 53.6%; `gbrain-f6` arm 68.9% `particle-1` vs 74.3% Opus; all-arm averages 60.2% vs 66.5%)
@@ -188,6 +193,13 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-10: Refresh Row 6 (LoCoMo10) with counted v0.60.829.0 `--date-repack` results
+
+Updated the top results table, takeaways, and Known limits with the counted 200-question LoCoMo10 `--date-repack`
+results on `gbrain v0.60.829.0` ([report](docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md)), replacing
+the superseded `v0.60.806.0` Row 6 where the earlier adapter dropped `title` and `effective_date` (moved to
+[docs/results-archive.md](docs/results-archive.md)).
 
 ### 2026-12-09: Condense README and relocate full tables, comparisons, and history to docs/
 

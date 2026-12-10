@@ -1,0 +1,99 @@
+{
+  "schema": "gbrain-evals/locomo10-date-repack-v060829-pilots/v1",
+  "experiment_id": "2026-12-09-locomo10-date-repack-v060829",
+  "preregistration": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-09-locomo10-date-repack-v060829-preregistration.md",
+    "preregistration_registry": "docs/benchmarks/preregistrations.d/locomo10-date-repack-v060829.json",
+    "preregistration_commit": "e06cc93e1beef0ca08c8b04fafd31718110eb0e2",
+    "runner_commit": "ec0c29f6349bdb6c8309ea29c1dd636fabfa30ee",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "live_preflight_checked_at": "2026-12-10T00:11:17.061Z"
+  },
+  "gbrain_build": {
+    "version": "v0.60.829.0",
+    "commit": "165907e964c651b8693c64ce50a370f2cc0b7d4b",
+    "package_sha256": "e37b024c67a1481ed55f6fc77030cf72cdcf7c960fc433d83d92a43ea64fc4ed",
+    "commit_source": "verified_package_sha256",
+    "embedder": "openai:text-embedding-3-large",
+    "reranker": "voyage:rerank-3-lite",
+    "date_repack": true,
+    "native_pack_budget_tokens": 8000,
+    "retrieval_policy": "fixed-evidence (limit=40)"
+  },
+  "pilot_questions": 10,
+  "pilot_conversation": "conv-42",
+  "retrieve_pilot": {
+    "questions": 10,
+    "answerable": 8,
+    "recall_all_5": 0.625,
+    "recall_any_5": 0.875,
+    "recall_all_10": 0.75,
+    "recall_any_10": 1,
+    "fidelity": {
+      "embedding_deferred_pages": 0,
+      "rerank_missing_queries": 0,
+      "reranked_queries": 10
+    },
+    "prompts_with_title": 10,
+    "prompts_with_valid_date": 10,
+    "passes": true
+  },
+  "reader_and_judge_pilots": {
+    "anthropic:claude-opus-5-5": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain-v060829-date-repack": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    },
+    "gemini:gemini-4-neon": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain-v060829-date-repack": {
+        "n": 10,
+        "scored": 10,
+        "correct": 7,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    },
+    "particle:particle-1": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain-v060829-date-repack": {
+        "n": 10,
+        "scored": 10,
+        "correct": 6,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 6,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    }
+  }
+}
