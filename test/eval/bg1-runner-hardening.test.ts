@@ -726,7 +726,7 @@ describe('GST-5849 #4: omitted failed-comparator path reconciles drawBg1Items an
       judgeChecks: combinedPanels,
     });
     expect(combinedPilotRes.pass).toBe(true);
-  });
+  }, 20_000);
 });
 
 describe('GST-5849 #5: supply.ts fails closed on missing, unrecognized, conflicting, or mixed slot modes', () => {

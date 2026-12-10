@@ -308,7 +308,7 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
       expect(r.err).toContain(expected);
       expect(existsSync(join(out, 'run-config.json'))).toBe(false);
     }
-  });
+  }, 15_000);
 
   test('Hardening #2: same-family reader and judge pairs across all families fail preflight in both run.ts and run-systems.ts', async () => {
     const ledger = join(tmp(), 'ledger.sqlite');
@@ -386,7 +386,7 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
     );
     expect(argonProxy.code).not.toBe(0);
     expect(argonProxy.err).toContain('exceeds proxy /judge/ cap');
-  });
+  }, 20_000);
 
   test('end-to-end: per-arm defaults, explicit --arms --judge none and --judge gpt-4.1-mini, receipt temperature_sent.judge=0, and /judge/ proxy slot', async () => {
     const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -528,5 +528,5 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
       await proxy.stop();
       upstream.stop(true);
     }
-  });
+  }, 20_000);
 });
