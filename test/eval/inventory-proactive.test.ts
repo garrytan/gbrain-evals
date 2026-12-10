@@ -20,7 +20,7 @@ import {
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
+  assertCountedBuildMatchesRegistry, assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
   checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
   INVENTORY_PROACTIVE_CATEGORY_COUNTED, INVENTORY_PROACTIVE_COUNTED_PREREG, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
   INVENTORY_PROACTIVE_FRONTIER_ROSTER, InventoryHarnessError, maxOutputFor, parseBoundedConcurrency, parseBoundedRepeats,
@@ -1573,6 +1573,74 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
           expect(built.receipt.publishable).toBe(false);
           expect(validateReceipt(built.receipt)).toEqual([]);
           expect(built.byModel['particle:particle-1']!.provider_metadata.weight_versions).toEqual(['w-2026-12-test']);
+
+          // Non-pilot run with fewer repeats or a model subset must NEVER emit publishable: true (p1/specialist-batched#1):
+          const partialNonPilot = buildCountedConfirmationReceipt({
+            models: ['particle:particle-1'],
+            repeats: 1,
+            seed: DEFAULT_CORPUS_SEED,
+            corpusSha256: corpus.corpus_sha256,
+            startedAt: new Date().toISOString(),
+            pilot: false,
+            concurrency: 2,
+            preregistration: {
+              preregistration: INVENTORY_PROACTIVE_COUNTED_PREREG,
+              preregistration_commit: 'a'.repeat(40),
+              runner_commit: 'b'.repeat(40),
+              worktree_clean_for_preregistration: true,
+              on_origin: true,
+              attested_at: new Date().toISOString(),
+            },
+            product: productIdentityFor(resolveGbrainUnderTest(null)),
+            sessionsByModel: {
+              'particle:particle-1': {
+                arm0_cold_start: [pSettled.value.summary],
+                arm1_proactive_tail: [pSettled.value.summary],
+                arm2_proactive_prefix_mutating: [pSettled.value.summary],
+              },
+            },
+            attemptsByModel: { 'particle:particle-1': pSettled.value.provider_attempts },
+          });
+          expect(partialNonPilot.receipt.publishable).toBe(false);
+
+          // Duplicate infra-stop probe_id in workerErrors + session turn scan must appear once in receipt.errors (p1/specialist-batched#2):
+          const errSession: SessionScoreSummary = {
+            ...pSettled.value.summary,
+            session_id: 'particle-1--arm0_cold_start-r1',
+            turns: [{ ...pSettled.value.summary.turns[0]!, stop: 'error', error: 'provider 503' }],
+          };
+          const dedupErrBuilt = buildCountedConfirmationReceipt({
+            models: ['particle:particle-1'],
+            repeats: 1,
+            seed: DEFAULT_CORPUS_SEED,
+            corpusSha256: corpus.corpus_sha256,
+            startedAt: new Date().toISOString(),
+            pilot: true,
+            concurrency: 1,
+            preregistration: {
+              preregistration: INVENTORY_PROACTIVE_COUNTED_PREREG,
+              preregistration_commit: 'a'.repeat(40),
+              runner_commit: 'b'.repeat(40),
+              worktree_clean_for_preregistration: true,
+              on_origin: true,
+              attested_at: new Date().toISOString(),
+            },
+            product: productIdentityFor(resolveGbrainUnderTest(null)),
+            sessionsByModel: {
+              'particle:particle-1': { arm0_cold_start: [errSession], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] },
+            },
+            attemptsByModel: { 'particle:particle-1': [] },
+            workerErrors: [{ probe_id: 'particle-1--arm0_cold_start-r1/turn-1', origin: 'dependency', message: 'stop=error (provider 503)' }],
+          });
+          expect(dedupErrBuilt.receipt.errors.filter(e => e.probe_id === 'particle-1--arm0_cold_start-r1/turn-1').length).toBe(1);
+
+          // Frozen build identity verification against registry entry fails closed on pin, version, head, or package_sha256 drift (p1/red-team#1):
+          const realProduct = productIdentityFor(resolveGbrainUnderTest(null));
+          expect(assertCountedBuildMatchesRegistry(realProduct).gbrain_version).toBe('0.60.833.0');
+          expect(() => assertCountedBuildMatchesRegistry({ ...realProduct, package_sha256: '0'.repeat(64) })).toThrow(/package_sha256 mismatch/);
+          expect(() => assertCountedBuildMatchesRegistry({ ...realProduct, declared_sha: '1'.repeat(40) })).toThrow(/declared_sha mismatch/);
+          expect(() => assertCountedBuildMatchesRegistry({ ...realProduct, loaded_git_head: '2'.repeat(40) })).toThrow(/loaded_git_head mismatch/);
+          expect(() => assertCountedBuildMatchesRegistry({ ...realProduct, version: '0.60.999.0' })).toThrow(/version mismatch/);
         }
       });
       expect(process.env.GBRAIN_HOME).toBe(prevHomeBefore);

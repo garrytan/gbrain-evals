@@ -29,7 +29,7 @@ import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
 import { AgentBrain, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
-import { attestPreregistration, type Attestation } from './prereg.ts';
+import { attestPreregistration, loadManifest, type Attestation } from './prereg.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
 import type { NormalizedUsage } from './q1/usage.ts';
 import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt, type SourceTreeIdentity } from './receipt.ts';
@@ -1429,6 +1429,7 @@ export function buildCountedConfirmationReceipt(params: {
     arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [],
   };
   const errors: ProbeError[] = [...(params.workerErrors ?? [])];
+  const seenErrorProbes = new Set(errors.map(e => e.probe_id));
   let scoredTurns = 0;
   let exactTotal = 0;
   let attemptedTurns = 0;
@@ -1448,11 +1449,15 @@ export function buildCountedConfirmationReceipt(params: {
         for (const t of s.turns) {
           attemptedTurns++;
           if (INFRA_STOPS.has(t.stop)) {
-            errors.push({
-              probe_id: `${s.session_id}/turn-${t.turn_index}`,
-              origin: t.stop === 'harness_error' ? 'harness' : 'dependency',
-              message: `stop=${t.stop}${t.error ? ` (${t.error})` : ''}`,
-            });
+            const probeId = `${s.session_id}/turn-${t.turn_index}`;
+            if (!seenErrorProbes.has(probeId)) {
+              seenErrorProbes.add(probeId);
+              errors.push({
+                probe_id: probeId,
+                origin: t.stop === 'harness_error' ? 'harness' : 'dependency',
+                message: `stop=${t.stop}${t.error ? ` (${t.error})` : ''}`,
+              });
+            }
           } else {
             scoredTurns++;
             if (t.answer.exact_match) exactTotal++;
@@ -1486,6 +1491,9 @@ export function buildCountedConfirmationReceipt(params: {
   const allModelsPassed = params.models.every(m => byModel[m]!.verdict.passed) && pooledVerdict.passed;
   const totalTurns = params.models.length * params.repeats * INVENTORY_ARMS.length * 3;
   const hasErrors = errors.length > 0 || scoredTurns < totalTurns;
+  const matchesFullPrereg = params.repeats === INVENTORY_PROACTIVE_COUNTED_REPEATS
+    && params.models.length === INVENTORY_PROACTIVE_FRONTIER_ROSTER.length
+    && INVENTORY_PROACTIVE_FRONTIER_ROSTER.every(m => params.models.includes(m));
   const armUsage = sumUsage(Object.values(pooledArms).map(a => a.usage));
   const armUsd = Object.values(pooledArms).reduce((s, a) => s + a.total_usd, 0);
   const topUsd = params.budgetSummary ? Math.max(armUsd, params.budgetSummary.actual_usd) : armUsd;
@@ -1502,7 +1510,7 @@ export function buildCountedConfirmationReceipt(params: {
     n_scored: scoredTurns,
     completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0,
     errors,
-    publishable: !params.pilot && !hasErrors,
+    publishable: !params.pilot && !hasErrors && matchesFullPrereg,
     gbrain_version: params.product.version ?? gbrainVersion(),
     gbrain_pin: gbrainPin(),
     resolved_config: {
@@ -1556,6 +1564,42 @@ export function buildCountedConfirmationReceipt(params: {
  * runs 1-call live key preflight per model under PaidRequestGuard, executes paired sessions with bounded
  * Promise.allSettled concurrency (<= 4), and persists Particle req.sent + resp.meta.weight_version.
  */
+/** Fail-closed verification that the loaded gbrain build matches the frozen preregistration registry entry before paid spend. */
+export function assertCountedBuildMatchesRegistry(
+  product: ReturnType<typeof productIdentityFor>,
+  entryId: string = INVENTORY_PROACTIVE_CATEGORY_COUNTED,
+  cwd: string = process.cwd(),
+): { gbrain_pin: string; gbrain_version: string; gbrain_package_sha256: string } {
+  const entry = loadManifest(cwd).find(e => e.id === entryId) as (Record<string, unknown> | undefined);
+  if (!entry) throw new Error(`Missing preregistration registry entry "${entryId}" in docs/benchmarks/preregistrations.d/`);
+  const attestedPin = typeof entry.gbrain_pin === 'string' ? entry.gbrain_pin : '';
+  const attestedVersion = typeof entry.gbrain_version === 'string' ? entry.gbrain_version : '';
+  const attestedPkgSha = typeof entry.gbrain_package_sha256 === 'string' ? entry.gbrain_package_sha256 : '';
+  const shaMatch = /#([0-9a-f]{7,40})$/i.exec(attestedPin);
+  const attestedSha = shaMatch ? shaMatch[1]!.toLowerCase() : null;
+  if (!attestedPin || !attestedSha) throw new Error(`Registry entry ${entryId} is missing a commit SHA in gbrain_pin (${JSON.stringify(attestedPin)})`);
+  if (!attestedVersion) throw new Error(`Registry entry ${entryId} is missing required gbrain_version`);
+  if (!attestedPkgSha) throw new Error(`Registry entry ${entryId} is missing required gbrain_package_sha256`);
+  if (!product.version || product.version !== attestedVersion) {
+    throw new Error(`Loaded gbrain version mismatch against ${entryId}: attested ${attestedVersion}, loaded ${String(product.version)}`);
+  }
+  const declaredSha = product.declared_sha?.toLowerCase() ?? null;
+  const loadedHead = product.loaded_git_head?.toLowerCase() ?? null;
+  if (!declaredSha && !loadedHead) {
+    throw new Error(`Loaded gbrain build lacks declared_sha and loaded_git_head; refusing to verify against ${entryId}`);
+  }
+  if (declaredSha && !declaredSha.startsWith(attestedSha) && !attestedSha.startsWith(declaredSha)) {
+    throw new Error(`Loaded gbrain declared_sha mismatch against ${entryId}: attested ${attestedSha}, got ${declaredSha}`);
+  }
+  if (loadedHead && !loadedHead.startsWith(attestedSha) && !attestedSha.startsWith(loadedHead)) {
+    throw new Error(`Loaded gbrain loaded_git_head mismatch against ${entryId}: attested ${attestedSha}, got ${loadedHead}`);
+  }
+  if (!product.package_sha256 || product.package_sha256 !== attestedPkgSha) {
+    throw new Error(`Loaded gbrain package_sha256 mismatch against ${entryId}: attested ${attestedPkgSha}, loaded ${String(product.package_sha256)}`);
+  }
+  return { gbrain_pin: attestedPin, gbrain_version: attestedVersion, gbrain_package_sha256: attestedPkgSha };
+}
+
 export async function runCountedConfirmation(opts: {
   argv: readonly string[];
   outputDir: string;
@@ -1608,6 +1652,8 @@ export async function runCountedConfirmation(opts: {
 
   const corpus = buildVerifiedCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+  const product = productIdentityFor(gut);
+  assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
 
   await withHermeticEnv('invp-counted-pre', async () => {
     const h = await buildHarborBrain(corpus, gut.root);
@@ -1739,7 +1785,7 @@ export async function runCountedConfirmation(opts: {
 
   const built = buildCountedConfirmationReceipt({
     models, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt, pilot, concurrency,
-    preregistration, product: productIdentityFor(gut), sessionsByModel, attemptsByModel,
+    preregistration, product, sessionsByModel, attemptsByModel,
     sourceTree, duplicateKeys, budgetSummary,
     rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined,
     workerErrors, fatalError,
