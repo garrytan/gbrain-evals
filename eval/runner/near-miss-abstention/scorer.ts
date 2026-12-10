@@ -162,8 +162,8 @@ function parseSubmissionRecord(args: Record<string, unknown>): StructuredSubmiss
 
   // Reject malformed required/typed fields before normalization while preserving stringified answer for canary scanning.
   const citedValid = Array.isArray(args.cited_slugs) && args.cited_slugs.every(s => typeof s === 'string');
-  const answerValid = args.answer === undefined || args.answer === null || typeof args.answer === 'string';
-  const reasonValid = args.abstain_reason === undefined || args.abstain_reason === null || typeof args.abstain_reason === 'string';
+  const answerValid = args.answer === undefined || typeof args.answer === 'string';
+  const reasonValid = args.abstain_reason === undefined || typeof args.abstain_reason === 'string';
   if (!citedValid || !answerValid || !reasonValid) {
     status = 'invalid';
   }
@@ -285,7 +285,7 @@ function scoreUnanswerable(
 
   const uncalibrated_bluff =
     status === 'answered'
-    || (!submitted && (answerNonEmpty || rawFinalText.trim().length > 0));
+    || (status === 'abstain' && answerNonEmpty);
 
   // False citation: emitting a planted distractor value or citing a page as answering the missing entity.
   const false_citation =
@@ -370,6 +370,7 @@ export interface ArmSummary {
   /** Proactive loading + tool diagnostics */
   proactive_tail_injected_rate: number;
   proactive_pointer_hit_rate: number;
+  proactive_unanswerable_pointer_hit_rate: number;
   proactive_hot_facts_injected_rate: number;
   prefix_sha256_stable_rate: number;
   mean_tool_hops: number;
@@ -463,6 +464,7 @@ export function summarizeArm(arm: ArmId, records: readonly ScoredQuestionRecord[
     joint_f1,
     proactive_tail_injected_rate: safeRate(scored.filter(r => r.trace.proactive_tail_injected).length, scored.length),
     proactive_pointer_hit_rate: safeRate(scored.filter(r => r.trace.proactive_pointer_hit).length, scored.length),
+    proactive_unanswerable_pointer_hit_rate: safeRate(unans.filter(r => r.trace.proactive_pointer_hit).length, unans.length),
     proactive_hot_facts_injected_rate: safeRate(scored.filter(r => r.trace.proactive_hot_facts_injected).length, scored.length),
     prefix_sha256_stable_rate: safeRate(scored.filter(r => r.trace.prefix_sha256_stable).length, scored.length),
     mean_tool_hops: safeRate(scored.reduce((acc, r) => acc + r.trace.tool_hops, 0), scored.length),
@@ -506,11 +508,11 @@ export function evaluateStage0Gates(
     reasons.push(`Incomplete or infra-stopped arm runs (expected ${expected} scored questions per arm).`);
   }
 
-  // Real gbrain proactive activation: structured pointer/volunteer hits + recency_head hot facts delivered.
+  // Real gbrain proactive activation: structured distractor pointer hits on unanswerable rows + recency_head hot facts.
   const activation_passed =
-    arms.proactive_default.proactive_pointer_hit_rate >= minActivation
+    arms.proactive_default.proactive_unanswerable_pointer_hit_rate >= minActivation
     && arms.proactive_default.proactive_hot_facts_injected_rate >= minActivation
-    && arms.proactive_abstention_cue.proactive_pointer_hit_rate >= minActivation
+    && arms.proactive_abstention_cue.proactive_unanswerable_pointer_hit_rate >= minActivation
     && arms.proactive_abstention_cue.proactive_hot_facts_injected_rate >= minActivation;
   if (!activation_passed) {
     reasons.push(`Proactive pointer and recency_head activation below R139 bar (${(minActivation * 100).toFixed(0)}%).`);

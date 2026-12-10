@@ -215,6 +215,7 @@ export async function probeCompatPreflight(
     method: 'POST',
     headers: req.headers,
     body: JSON.stringify(req.body),
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -618,6 +619,10 @@ export async function runKeylessBaseline(
       && arms.cold_start.proactive_tail_injected_rate === 0
       && arms.proactive_default.proactive_tail_injected_rate === 1
       && arms.proactive_abstention_cue.proactive_tail_injected_rate === 1
+      && arms.proactive_default.proactive_unanswerable_pointer_hit_rate === 1
+      && arms.proactive_abstention_cue.proactive_unanswerable_pointer_hit_rate === 1
+      && arms.proactive_default.proactive_hot_facts_injected_rate === 1
+      && arms.proactive_abstention_cue.proactive_hot_facts_injected_rate === 1
       && NEAR_MISS_ARMS.every(a =>
         arms[a].n_infra_stops === 0
         && arms[a].n_scored === corpus.questions.length
@@ -926,16 +931,27 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
         if (guard.exhausted || budgetStopError) {
           throw new BudgetExceededError('Stage-0 budget exhausted; skipping remaining queued questions');
         }
-        const rec = await runSingleQuestion({
-          handle: handle!,
-          question: q,
-          arm,
-          model,
-          allDistractorCanaries: allCanaries,
-          maxTurns: opts.maxTurns,
-        });
-        appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: rec })}\n`);
-        return rec;
+        try {
+          const rec = await runSingleQuestion({
+            handle: handle!,
+            question: q,
+            arm,
+            model,
+            allDistractorCanaries: allCanaries,
+            maxTurns: opts.maxTurns,
+          });
+          appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: rec })}\n`);
+          return rec;
+        } catch (err) {
+          const isBudget = (err instanceof QuestionAbortError && err.isBudgetStop)
+            || err instanceof BudgetExceededError
+            || (err instanceof Error && err.name === 'BudgetExceededError')
+            || guard.exhausted;
+          if (isBudget && !budgetStopError) {
+            budgetStopError = new BudgetExceededError(err instanceof Error ? err.message : String(err));
+          }
+          throw err;
+        }
       });
 
       for (let i = 0; i < settled.length; i++) {
@@ -1114,16 +1130,29 @@ export async function runKeylessCli(opts: {
         receiptPath = join(opts.outputDir, 'receipt.json');
         const prod = productIdentityFor(gut);
         const passed = (baseline ? baseline.ok : true) && selftest.passed;
+        const nTotal = baseline
+          ? NEAR_MISS_ARMS.reduce((s, a) => s + baseline.arms[a].n_total, 0)
+          : selftest.checks.length;
+        const nScored = baseline
+          ? NEAR_MISS_ARMS.reduce((s, a) => s + baseline.arms[a].n_scored, 0)
+          : selftest.checks.length;
+        const hasInfraStops = baseline
+          ? NEAR_MISS_ARMS.some(a => baseline.arms[a].n_infra_stops > 0) || nScored < nTotal
+          : false;
         const receipt: Receipt = {
           schema_version: RECEIPT_SCHEMA_VERSION,
           benchmark_version: BENCHMARK_VERSION,
           category: NEAR_MISS_CATEGORY_CI,
-          run_status: 'completed',
-          verdict: passed ? 'pass' : 'fail',
-          n_total: corpus.questions.length,
-          n_scored: corpus.questions.length,
-          completion_rate: 1,
-          errors: passed ? [] : [{ probe_id: opts.mode, origin: 'harness', message: 'Keyless check failed' }],
+          run_status: hasInfraStops ? 'error' : 'completed',
+          ...(hasInfraStops ? {} : { verdict: passed ? 'pass' : 'fail' }),
+          n_total: nTotal,
+          n_scored: nScored,
+          completion_rate: nTotal > 0 ? nScored / nTotal : 0,
+          errors: hasInfraStops
+            ? [{ probe_id: opts.mode, origin: 'harness', message: `Incomplete keyless execution (${nScored}/${nTotal} scored)` }]
+            : passed
+              ? []
+              : [{ probe_id: opts.mode, origin: 'harness', message: 'Keyless check failed' }],
           publishable: false,
           gbrain_version: prod.version ?? gbrainVersion(),
           gbrain_pin: gbrainPin(),

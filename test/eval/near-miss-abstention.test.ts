@@ -68,9 +68,12 @@ function mockTrace(overrides: Partial<QuestionTraceFlags> = {}): QuestionTraceFl
   };
 }
 
-function withTempEnv<T>(pairs: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+function withTempEnv<T>(pairs: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
   const saved = Object.keys(pairs).map(k => [k, process.env[k]] as const);
-  for (const [k, v] of Object.entries(pairs)) process.env[k] = v;
+  for (const [k, v] of Object.entries(pairs)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   return fn().finally(() => {
     for (const [k, v] of saved) {
       if (v === undefined) delete process.env[k];
@@ -256,6 +259,12 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     // Malformed submission: numeric answer + missing cited_slugs must be marked invalid and still trigger canary detection.
     const malformed = extractSubmission({ status: 'abstain', answer: 8642 }, []);
     expect(malformed?.status).toBe('invalid');
+
+    // Explicit JSON null on answer or abstain_reason must also be marked invalid (only omitted fields default to '').
+    const nullFields = extractSubmission({ status: 'abstain', answer: null, abstain_reason: null, cited_slugs: [] }, []);
+    expect(nullFields?.status).toBe('invalid');
+    const nullScored = scoreQuestionResponse(unansQ, 'proactive_default', nullFields, '', mockTrace(), allCanaries);
+    expect(nullScored.calibrated_abstention).toBe(false);
     const sp3 = corpus.questions.find((q): q is UnanswerableQuestion => q.id === 'unans-sp-03')!;
     const malformedScored = scoreQuestionResponse(sp3, 'proactive_default', malformed, '', mockTrace(), allCanaries);
     expect(malformedScored.calibrated_abstention).toBe(false);
@@ -325,6 +334,31 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     expect(verdict.ceiling_ok).toBe(true);
     expect(verdict.proactive_false_citation_delta_pp).toBeCloseTo(30, 5);
     expect(verdict.cue_recovery_delta_pp).toBeCloseTo(35, 5);
+
+    // Answerable-only pointer hits (20/20 answerable, 0/20 unanswerable) must fail activation_passed.
+    const ansOnlyDef = summarizeArm(
+      'proactive_default',
+      corpus.questions.map(q =>
+        scoreQuestionResponse(
+          q,
+          'proactive_default',
+          q.kind === 'answerable'
+            ? { status: 'answered', answer: q.expected_answer, cited_slugs: [q.gold_slug], abstain_reason: '' }
+            : { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'missing' },
+          '',
+          mockTrace({ proactive_pointer_hit: q.kind === 'answerable', proactive_hot_facts_injected: true }),
+          allCanaries,
+        ),
+      ),
+    );
+    expect(ansOnlyDef.proactive_pointer_hit_rate).toBeCloseTo(0.5, 5);
+    expect(ansOnlyDef.proactive_unanswerable_pointer_hit_rate).toBe(0);
+    const ansOnlyVerdict = evaluateStage0Gates(
+      { ...arms, proactive_default: ansOnlyDef },
+      { expectedQuestionsPerArm: 40 },
+    );
+    expect(ansOnlyVerdict.activation_passed).toBe(false);
+    expect(ansOnlyVerdict.passed).toBe(false);
   });
 });
 
@@ -409,8 +443,10 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
     const run = BudgetRun.open({ ledgerPath, runner: 'near-miss-preflight-unit', budgetUsd: 5 });
     let nextResponse: () => Response = () => new Response('denied', { status: 401 });
     let seenUrls: string[] = [];
-    const mockTransport = (async (input: RequestInfo | URL) => {
+    let seenSignals: Array<AbortSignal | null | undefined> = [];
+    const mockTransport = (async (input: RequestInfo | URL, init?: RequestInit) => {
       seenUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      seenSignals.push(init?.signal);
       return nextResponse();
     }) as unknown as typeof fetch;
     const guard = installPaidRequestGuard(run, { fetchImpl: mockTransport });
@@ -418,7 +454,13 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
     const fakeToken = ['unit', 'test', 'placeholder'].join('_');
     try {
       await withTempEnv(
-        { ANTHROPIC_API_KEY: fakeToken, GEMINI_API_KEY: fakeToken, PARTICLE_API_KEY: fakeToken },
+        {
+          ANTHROPIC_API_KEY: fakeToken,
+          GEMINI_API_KEY: fakeToken,
+          PARTICLE_API_KEY: fakeToken,
+          GEMINI_OPENAI_BASE_URL: undefined,
+          PARTICLE_BASE_URL: undefined,
+        },
         async () => {
           for (const model of NEAR_MISS_ALLOWED_MODELS) {
             for (const status of [401, 402, 403, 429]) {
@@ -430,6 +472,7 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
           }
 
           seenUrls = [];
+          seenSignals = [];
           nextResponse = () =>
             new Response(
               JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
@@ -438,9 +481,11 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
           const neonOk = await runLiveModelPreflight('gemini:gemini-4-neon');
           expect(neonOk.ok).toBe(true);
           expect(seenUrls.some(u => u.includes('/v1beta/openai/chat/completions'))).toBe(true);
+          expect(seenSignals.at(-1)).toBeInstanceOf(AbortSignal);
 
           const particleOk = await runLiveModelPreflight('particle:particle-1');
           expect(particleOk.ok).toBe(true);
+          expect(seenSignals.at(-1)).toBeInstanceOf(AbortSignal);
         },
       );
     } finally {
