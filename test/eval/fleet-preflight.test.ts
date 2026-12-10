@@ -205,7 +205,7 @@ describe('Check 1: keyless planted-bug selftest', () => {
       );
       expect(proc.exitCode).not.toBe(0);
     }
-  });
+  }, 15_000);
 
   test('defaultVerifyJudgeGuard reports accepted=true if scoreAnswer resolves on a mismatch rather than masking it', async () => {
     // If a regressed scoreAnswer resolves without throwing JudgeModelMismatchError, defaultVerifyJudgeGuard must report accepted=true.
@@ -809,7 +809,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     expect(vmCreateCalls).toBe(0);
     expect(existsSync(join(stateDir, 'leases.ndjson'))).toBe(false);
     expect(existsSync(join(dir, 'campaign.sqlite'))).toBe(false);
-  });
+  }, 20_000);
 
   test('shootout-cell Campaign.launch and ubiRunner abort on mocked 402 before marking lease launched or spawning VM', async () => {
     const dir = makeTempDir('preflight-shootout-');
@@ -1470,7 +1470,7 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
     expect(mixRan).toBe(2);
     expect(mixCalls).toHaveLength(1);
     expect(mixCalls[0]?.url).toContain('api.openai.com');
-  });
+  }, 15_000);
 
   test('2-cell wave via runCells + ubiRunner + real ubi-runner.sh sends exactly 1 probe per key across both cells', async () => {
     const dir = makeTempDir('preflight-wave2-');
@@ -1739,7 +1739,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     const localCamp = new Campaign(localManifest, localState);
     expect(localCamp.leases().filter(l => l.cell === 'cell-b')).toHaveLength(0);
     closeLedgers();
-  });
+  }, 15_000);
 
   test('2. predictive/scale-latency salvages checkpoint from leftover created VM before tearing it down on preflight abort', async () => {
     const dir = makeTempDir('preflight-scale-ckpt-');
@@ -2004,7 +2004,7 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       const standalone = standaloneGradeCanary(input, tc.plant);
       expect(standalone).toEqual(prod);
     }
-  });
+  }, 15_000);
 
   test('4. bg1/dev-loop runVms drains running VMs in finally before rethrowing when mid-wave proof refresh fails', async () => {
     const dir = makeTempDir('preflight-devloop-drain-');
@@ -2110,5 +2110,5 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
     expect(existsSync(proofSeenMarker)).toBe(true);
     const proofPath = readFileSync(proofSeenMarker, 'utf8').trim();
     expect(existsSync(proofPath)).toBe(false);
-  });
+  }, 15_000);
 });

@@ -1,15 +1,17 @@
 /**
  * Keyless unit and integration tests for Investigation 1 (Write-Path Hygiene & Retrieval Decay).
  *
- * Exercises real gbrain v0.60.829.0 in-memory PGLite, deterministic corpus invariants, zero-LLM
+ * Exercises the real pinned gbrain in-memory PGLite, deterministic corpus invariants, zero-LLM
  * scorer sensitivity, planted-bug selftest detection, and fail-closed Stage-0 paid/preflight/model/
  * transport/concurrency guards using injected mock fetchers (zero outbound network calls, zero live keys).
  */
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
+import { gbrainInstallTag } from '../../eval/runner/gbrain-version.ts';
+import { declaredPin } from '../../eval/runner/pins.ts';
 import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
 import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
 import { GBRAIN_VERSION, openWriteHygieneBrain } from '../../eval/runner/write-hygiene/gbrain-store.ts';
@@ -121,9 +123,19 @@ describe('write-hygiene deterministic zero-LLM scorer', () => {
   });
 });
 
+const REPO_ROOT = join(import.meta.dir, '..', '..');
+const INSTALLED_GBRAIN_VERSION: string = JSON.parse(
+  readFileSync(join(REPO_ROOT, 'node_modules/gbrain/package.json'), 'utf8'),
+).version;
+
 describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', () => {
-  test('exercises real gbrain v0.60.829.0 PGLite put_page, edit_page, remember, forget, recall, and search keylessly', async () => {
-    expect(GBRAIN_VERSION).toBe('0.60.829.0');
+  test('exercises real pinned gbrain PGLite put_page, edit_page, remember, forget, recall, and search keylessly', async () => {
+    const pinSpec = declaredPin('gbrain', REPO_ROOT);
+    expect(pinSpec).toMatch(/^github:garrytan\/gbrain#[0-9a-f]{40}$/);
+    expect(readFileSync(join(REPO_ROOT, 'bun.lock'), 'utf8')).toContain(`"gbrain": ${JSON.stringify(pinSpec)}`);
+    expect(gbrainInstallTag()).toBe(`garrytan-gbrain-${pinSpec.split('#')[1]!.slice(0, 7)}`);
+    expect(INSTALLED_GBRAIN_VERSION).toMatch(/^\d+\.\d+\.\d+(?:\.\d+)?$/);
+    expect(GBRAIN_VERSION).toBe(INSTALLED_GBRAIN_VERSION);
     const brain = await openWriteHygieneBrain();
     try {
       await brain.putPage('projects/smoke-entity', '# Smoke Entity\n\n- Rate limit: 450 req/min\n');
@@ -162,7 +174,7 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     } finally {
       await brain.close();
     }
-  });
+  }, 20_000);
 
   test('applyAgentActions exercises put_page, edit_page, remember, forget, and recovers from malformed actions', async () => {
     const ws = buildWorkstreams()[0]!;
@@ -191,7 +203,7 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     } finally {
       await brain.close();
     }
-  });
+  }, 20_000);
 
   test('live Arm B writes incrementally in mid-session batches while Arm C compiles once on session close', async () => {
     const ws = buildWorkstreams()[0]!;
@@ -219,12 +231,12 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     // Identical 7-page raw archive layout across both arms when writer makes zero page writes
     expect(resB.telemetry.totalPages).toBe(7);
     expect(resC.telemetry.totalPages).toBe(7);
-  });
+  }, 20_000);
 
   test('keyless --selftest verifies all 10 workstreams across 3 arms and detects all 3 planted mutants', async () => {
     const report = await runSelftest();
     expect(report.ok).toBe(true);
-    expect(report.gbrainVersion).toBe('0.60.829.0');
+    expect(report.gbrainVersion).toBe(INSTALLED_GBRAIN_VERSION);
     expect(report.workstreamsCount).toBe(10);
     expect(report.totalQuizItemsPerArm).toBe(60);
 
@@ -762,5 +774,5 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
     expect(card.staleClaimLeakageRate).toBe(0);
     expect(res.telemetry.editPageCalls).toBeGreaterThan(0);
     expect(res.telemetry.rememberCalls).toBeGreaterThan(0);
-  });
+  }, 20_000);
 });

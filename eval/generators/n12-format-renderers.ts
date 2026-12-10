@@ -349,6 +349,47 @@ const claudeExport: AdapterRenderer = (c, dir) => {
   return { format: 'claude-export', path, expected: adapterExpected(c), allowed_instants: allowed, noise_markers: [], malformed_lines: 0, stamp_style: styleOf(c) };
 };
 
+const geminiCli: AdapterRenderer = (c, dir) => {
+  const start = ms(c.turns[0]) - 2000;
+  const allowed = [start, start + 500, start + 600];
+  const noise = [`${NOISE}i`, `${NOISE}w`];
+  const rows: unknown[] = [
+    { sessionId: `${c.id}-gemini`, startTime: stamp(c, start), cwd: '/home/alice-example/work' },
+    { id: 'info-0', type: 'info', timestamp: stamp(c, start + 500), content: `${NOISE}i session info` },
+    { id: 'warn-0', type: 'warning', timestamp: stamp(c, start + 600), content: `${NOISE}w warning notice` },
+  ];
+  c.turns.forEach((t, i) => {
+    const at = ms(t);
+    allowed.push(at);
+    const role = c.participants[t.speaker].role;
+    if (role === 'user') {
+      rows.push({ id: `u-${i}`, type: 'user', timestamp: stamp(c, at), content: i % 2 ? [{ text: text(t) }] : text(t) });
+    } else {
+      rows.push({
+        id: `g-${i}`,
+        type: 'gemini',
+        timestamp: stamp(c, at),
+        content: [
+          { thought: true, text: `${NOISE}${i}r hidden thinking` },
+          { text: text(t) },
+          { functionCall: { name: 'search_brain', args: { q: `${NOISE}${i}f` } } },
+        ],
+      });
+      allowed.push(at + 500);
+      rows.push({
+        id: `g-tool-${i}`,
+        type: 'gemini',
+        timestamp: stamp(c, at + 500),
+        content: [{ functionCall: { name: 'search_brain', args: { q: `${NOISE}${i}t` } } }],
+      });
+      noise.push(`${NOISE}${i}r`, `${NOISE}${i}f`, `${NOISE}${i}t`);
+    }
+  });
+  const path = join(dir, `session-${c.id}.jsonl`);
+  writeFileSync(path, jsonl(rows, '{malformed gemini-cli line'));
+  return { format: 'gemini-cli', path, expected: adapterExpected(c), allowed_instants: allowed, noise_markers: noise, malformed_lines: 1, stamp_style: styleOf(c) };
+};
+
 export const ADAPTER_RENDERERS: Readonly<Record<string, AdapterRenderer>> = {
   'claude-code': claudeCode,
   codex,
@@ -357,6 +398,7 @@ export const ADAPTER_RENDERERS: Readonly<Record<string, AdapterRenderer>> = {
   grok,
   chatgpt,
   'claude-export': claudeExport,
+  'gemini-cli': geminiCli,
 };
 
 /**
@@ -441,6 +483,16 @@ export function renderAdapterNegatives(format: string, dir: string): AdapterNega
       break;
     case 'claude-export':
       write('noise-only', 'neg-claude/conversations.json', JSON.stringify([{ uuid: 'neg-claude', name: 'neg', created_at: t, chat_messages: [{ uuid: 'x', sender: 'assistant', created_at: t, text: '', attachments: [{ file_name: 'a.pdf' }] }] }]));
+      break;
+    case 'gemini-cli':
+      write('noise-only', 'session-neg-noise.jsonl', [
+        { sessionId: 'neg-gemini', startTime: t, cwd: '/tmp' },
+        { id: 'n-info', type: 'info', timestamp: t, content: `${NOISE}n1 info` },
+        { id: 'n-err', type: 'error', timestamp: t, content: `${NOISE}n2 error` },
+        { id: 'n-thought', type: 'gemini', timestamp: t, content: [{ thought: true, text: `${NOISE}n3 thinking` }] },
+        { id: 'n-tool', type: 'gemini', timestamp: t, content: [{ functionCall: { name: 'search_brain', args: {} } }] },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n');
+      write('garbage', 'session-neg-garbage.jsonl', garbage);
       break;
   }
   return out;
