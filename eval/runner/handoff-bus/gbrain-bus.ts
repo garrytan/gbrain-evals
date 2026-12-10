@@ -1,0 +1,343 @@
+/**
+ * Real gbrain v0.60.829.0 in-process multi-agent handoff bus backed by cloned PGLite databases.
+ *
+ * Uses gbrain's real PGLiteEngine, schema initialization, OPERATION_MANIFEST tool definitions,
+ * and MCP dispatchToolCall (including real optimistic revision checks: revision_required and
+ * revision_conflict on put_page / edit_page, plus remember / recall facts and hybrid/FTS search).
+ *
+ * Keyless mode uses deterministic hash embeddings and disables the reranker so zero external
+ * network requests can ever occur.
+ */
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Arm } from '../cat40/loop.ts';
+import { gbrainSpecFrom, importGbrain, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
+import { hashEmbed } from '../memory-qa/run-systems.ts';
+import { mcpToolArm, type McpTool, type McpToolResult } from '../systems/mcp-tools.ts';
+import { estimateTextTokens } from './scorer.ts';
+import type { SeedPage } from './types.ts';
+
+export const WRITER_GBRAIN_TOOLS = [
+  'put_page',
+  'edit_page',
+  'remember',
+  'add_timeline_entry',
+  'get_page',
+  'list_pages',
+  'search',
+  'query',
+  'recall',
+] as const;
+
+export const READER_GBRAIN_TOOLS = [
+  'get_page',
+  'list_pages',
+  'search',
+  'query',
+  'recall',
+  'context_pack',
+  'delta',
+] as const;
+
+const WRITE_TOOL_SET = new Set<string>(['put_page', 'edit_page', 'remember', 'add_timeline_entry']);
+const READ_TOOL_SET = new Set<string>(['get_page', 'list_pages', 'search', 'query', 'recall', 'context_pack', 'delta']);
+const ALL_BUS_TOOLS = [...new Set<string>([...WRITER_GBRAIN_TOOLS, ...READER_GBRAIN_TOOLS])];
+const SILENT_LOGGER = { info() {}, warn() {}, error() {}, debug() {} };
+
+interface LoadedGbrainModules {
+  PGLiteEngine: new () => {
+    connect(opts: { database_path: string }): Promise<void>;
+    initSchema(): Promise<void>;
+    setConfig(key: string, value: string): Promise<void>;
+    disconnect(): Promise<void>;
+  };
+  configureGateway: (c: Record<string, unknown>) => void;
+  setEmbedTransport: (fn: unknown) => void;
+  dispatchToolCall: (
+    engine: unknown,
+    name: string,
+    params: Record<string, unknown>,
+    opts: Record<string, unknown>,
+  ) => Promise<McpToolResult>;
+  toolsByName: Map<string, McpTool>;
+  frameBytes: number;
+  embedding: { model: string; dimensions: number };
+  identity: { version: string; commit: string };
+}
+
+export interface BusCallLogEntry {
+  agentLabel: string;
+  tool: string;
+  args: Record<string, unknown>;
+  isError: boolean;
+  revisionConflict: boolean;
+  resultTokens: number;
+  errorText?: string;
+}
+
+export interface TaskGbrainBus {
+  readonly taskId: string;
+  readonly dbPath: string;
+  readonly gbrainVersion: string;
+  readonly gbrainCommit: string;
+  writerArm(agentLabel: string): Promise<Arm>;
+  readerArm(agentLabel: string): Promise<Arm>;
+  callRaw(agentLabel: string, toolName: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  stats(): {
+    writeCalls: number;
+    readCalls: number;
+    revisionConflicts: number;
+    readerResultTokens: number;
+    callLog: BusCallLogEntry[];
+  };
+  close(): Promise<void>;
+}
+
+/**
+ * Manages a single lazily-initialized template PGLite database on real gbrain v0.60.829.0
+ * and clones it cleanly for each isolated task bus.
+ */
+export class GbrainBusPool {
+  private readonly embedMode: 'hash' | 'real';
+  private readonly gbrainSpec?: GbrainUnderTest;
+  private modulesPromise: Promise<LoadedGbrainModules> | null = null;
+  private templateRoot: string | null = null;
+  private templateDbPath: string | null = null;
+  private templateInitPromise: Promise<string> | null = null;
+  private activeDirs = new Set<string>();
+
+  constructor(opts: { embed?: 'hash' | 'real'; gbrain?: GbrainUnderTest } = {}) {
+    this.embedMode = opts.embed ?? 'hash';
+    this.gbrainSpec = opts.gbrain;
+  }
+
+  private async loadModules(): Promise<LoadedGbrainModules> {
+    if (this.modulesPromise) return this.modulesPromise;
+    this.modulesPromise = (async () => {
+      const gut = this.gbrainSpec ?? resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+      const load = <T>(rel: string) => importGbrain<T>(gut, rel);
+      const [defaults, gateway, pg, disp, defs, manifest, srv] = await Promise.all([
+        load<{ DEFAULT_EMBEDDING_MODEL: string; DEFAULT_EMBEDDING_DIMENSIONS: number }>('src/core/ai/defaults.ts'),
+        load<{ configureGateway: (c: Record<string, unknown>) => void; __setEmbedTransportForTests: (fn: unknown) => void }>('src/core/ai/gateway.ts'),
+        load<{ PGLiteEngine: LoadedGbrainModules['PGLiteEngine'] }>('src/core/pglite-engine.ts'),
+        load<{ dispatchToolCall: LoadedGbrainModules['dispatchToolCall'] }>('src/mcp/dispatch.ts'),
+        load<{ buildToolDefs: (ops: unknown[], o?: { strictParams?: boolean }) => McpTool[] }>('src/mcp/tool-defs.ts'),
+        load<{ OPERATION_MANIFEST: Array<{ name: string }> }>('src/core/operation-manifest.generated.ts'),
+        load<{ MCP_STDIO_MAX_MESSAGE_BYTES: number }>('src/mcp/server.ts'),
+      ]);
+
+      const embedding = {
+        model: defaults.DEFAULT_EMBEDDING_MODEL,
+        dimensions: defaults.DEFAULT_EMBEDDING_DIMENSIONS,
+      };
+      if (this.embedMode === 'hash') {
+        gateway.__setEmbedTransportForTests(async (p: { values: string[] }) => ({
+          embeddings: p.values.map(v => hashEmbed(v, embedding.dimensions)),
+          values: p.values,
+          warnings: [],
+          usage: { tokens: 0 },
+        }));
+        const keyEnv = embedding.model.split(':')[0]!.toUpperCase() + '_API_KEY';
+        gateway.configureGateway({
+          embedding_model: embedding.model,
+          embedding_dimensions: embedding.dimensions,
+          env: {
+            [keyEnv]: 'hash-embed-transport-no-provider-call',
+            VOYAGE_API_KEY: 'hash-embed-transport-no-provider-call',
+            OPENAI_API_KEY: 'hash-embed-transport-no-provider-call',
+          },
+        });
+      } else {
+        gateway.__setEmbedTransportForTests(null);
+        gateway.configureGateway({
+          embedding_model: embedding.model,
+          embedding_dimensions: embedding.dimensions,
+          env: process.env,
+        });
+      }
+
+      const built = defs.buildToolDefs(
+        manifest.OPERATION_MANIFEST.filter(o => ALL_BUS_TOOLS.includes(o.name)),
+        { strictParams: false },
+      );
+      const toolsByName = new Map(built.map(t => [t.name, t]));
+      const id = productIdentityFor(gut);
+      return {
+        PGLiteEngine: pg.PGLiteEngine,
+        configureGateway: gateway.configureGateway,
+        setEmbedTransport: gateway.__setEmbedTransportForTests,
+        dispatchToolCall: disp.dispatchToolCall,
+        toolsByName,
+        frameBytes: srv.MCP_STDIO_MAX_MESSAGE_BYTES,
+        embedding,
+        identity: {
+          version: id.version ?? 'unknown',
+          commit: id.loaded_git_head ?? id.declared_sha ?? 'unknown',
+        },
+      };
+    })();
+    return this.modulesPromise;
+  }
+
+  private async ensureTemplateDb(): Promise<string> {
+    if (this.templateInitPromise) return this.templateInitPromise;
+    this.templateInitPromise = (async () => {
+      const m = await this.loadModules();
+      this.templateRoot = mkdtempSync(join(tmpdir(), 'gbrain-handoff-tpl-'));
+      this.templateDbPath = join(this.templateRoot, 'template.pglite');
+      const engine = new m.PGLiteEngine();
+      try {
+        await engine.connect({ database_path: this.templateDbPath });
+        await engine.initSchema();
+        await engine.setConfig('facts.default_visibility', 'world');
+        if (this.embedMode === 'hash') {
+          await engine.setConfig('search.reranker.enabled', 'false');
+        }
+      } finally {
+        await engine.disconnect().catch(() => {});
+      }
+      return this.templateDbPath;
+    })();
+    return this.templateInitPromise;
+  }
+
+  async gbrainIdentity(): Promise<{ version: string; commit: string }> {
+    const m = await this.loadModules();
+    return m.identity;
+  }
+
+  async openTaskBus(taskId: string, seedPages: readonly SeedPage[] = []): Promise<TaskGbrainBus> {
+    const [m, templatePath] = await Promise.all([this.loadModules(), this.ensureTemplateDb()]);
+    const taskDir = mkdtempSync(join(tmpdir(), 'gbrain-handoff-' + taskId + '-'));
+    this.activeDirs.add(taskDir);
+    const dbPath = join(taskDir, 'brain.pglite');
+    cpSync(templatePath, dbPath, { recursive: true });
+
+    const engine = new m.PGLiteEngine();
+    await engine.connect({ database_path: dbPath });
+
+    let writeCalls = 0;
+    let readCalls = 0;
+    let revisionConflicts = 0;
+    let readerResultTokens = 0;
+    const callLog: BusCallLogEntry[] = [];
+
+    const makeDispatchOpts = (allowed: readonly string[]) => ({
+      remote: false,
+      admissionOrigin: 'interactive',
+      transport: 'stdio',
+      inboundFrameBytes: m.frameBytes,
+      takesHoldersAllowList: ['world'],
+      sourceId: 'default',
+      surface: 'full',
+      allowedOps: new Set<string>(allowed),
+      config: { engine: 'pglite', database_path: dbPath },
+      logger: SILENT_LOGGER,
+    });
+
+    const invoke = async (
+      agentLabel: string,
+      role: 'seed' | 'writer' | 'reader',
+      allowed: readonly string[],
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<McpToolResult> => {
+      const res = await m.dispatchToolCall(engine, toolName, args, makeDispatchOpts(allowed));
+      const text = res.content
+        .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
+        .join('\n');
+      const isErr = Boolean(res.isError);
+      const isConflict = isErr && /revision_conflict|revision_required/i.test(text);
+      const tokens = estimateTextTokens(text);
+
+      if (role !== 'seed') {
+        if (isConflict) revisionConflicts++;
+        if (!isErr && WRITE_TOOL_SET.has(toolName)) writeCalls++;
+        if (!isErr && READ_TOOL_SET.has(toolName)) {
+          readCalls++;
+          if (role === 'reader') readerResultTokens += tokens;
+        }
+        callLog.push({
+          agentLabel,
+          tool: toolName,
+          args,
+          isError: isErr,
+          revisionConflict: isConflict,
+          resultTokens: tokens,
+          ...(isErr ? { errorText: text.slice(0, 300) } : {}),
+        });
+      }
+      return res;
+    };
+
+    for (const page of seedPages) {
+      const seedRes = await invoke('seed', 'seed', WRITER_GBRAIN_TOOLS, 'put_page', {
+        slug: page.slug,
+        content: page.content,
+      });
+      if (seedRes.isError) {
+        await engine.disconnect().catch(() => {});
+        rmSync(taskDir, { recursive: true, force: true });
+        this.activeDirs.delete(taskDir);
+        throw new Error('failed seeding page "' + page.slug + '": ' + JSON.stringify(seedRes.content));
+      }
+    }
+
+    const buildArm = async (
+      agentLabel: string,
+      role: 'writer' | 'reader',
+      allowed: readonly string[],
+    ): Promise<Arm> => {
+      const toolsList = allowed.map(n => {
+        const t = m.toolsByName.get(n);
+        if (!t) throw new Error('gbrain tool missing from OPERATION_MANIFEST: ' + n);
+        return t;
+      });
+      const baseArm = await mcpToolArm('gbrain-bus-' + role, {
+        listTools: async () => toolsList,
+        callTool: (toolName, args) => invoke(agentLabel, role, allowed, toolName, args),
+      }, allowed);
+      return {
+        ...baseArm,
+        writeTools: () => (role === 'writer' ? [...WRITE_TOOL_SET] : []),
+      };
+    };
+
+    return {
+      taskId,
+      dbPath,
+      gbrainVersion: m.identity.version,
+      gbrainCommit: m.identity.commit,
+      writerArm: (agentLabel: string) => buildArm(agentLabel, 'writer', WRITER_GBRAIN_TOOLS),
+      readerArm: (agentLabel: string) => buildArm(agentLabel, 'reader', READER_GBRAIN_TOOLS),
+      callRaw: (agentLabel: string, toolName: string, args: Record<string, unknown>) =>
+        invoke(agentLabel, 'writer', ALL_BUS_TOOLS, toolName, args),
+      stats: () => ({
+        writeCalls,
+        readCalls,
+        revisionConflicts,
+        readerResultTokens,
+        callLog: [...callLog],
+      }),
+      close: async () => {
+        await engine.disconnect().catch(() => {});
+        rmSync(taskDir, { recursive: true, force: true });
+        this.activeDirs.delete(taskDir);
+      },
+    };
+  }
+
+  async close(): Promise<void> {
+    for (const dir of [...this.activeDirs]) {
+      rmSync(dir, { recursive: true, force: true });
+      this.activeDirs.delete(dir);
+    }
+    if (this.templateRoot) {
+      rmSync(this.templateRoot, { recursive: true, force: true });
+      this.templateRoot = null;
+      this.templateDbPath = null;
+      this.templateInitPromise = null;
+    }
+  }
+}

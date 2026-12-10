@@ -1,0 +1,1242 @@
+/**
+ * Keyless scripted-agent drivers (for --selftest and unit tests) and live-model Stage-0 drivers
+ * (for --stage0 --paid) over real gbrain v0.60.829.0 PGLite and eval/runner/cat40/loop.ts.
+ *
+ * Keyless scripted readers NEVER read task.requiredInvariants or task.upstreamStages.discoveredFacts:
+ * they genuinely parse ONLY the text returned by real gbrain get_page / recall tool responses
+ * (Arm 1) or the raw inline transcript (Arm 2). If gbrain drops data or a mutant clobbers a page,
+ * the scripted reader genuinely fails so the deterministic scorer proves end-to-end detection.
+ */
+import { runAgent, type AgentRun, type Arm, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
+import { GbrainBusPool, type TaskGbrainBus } from './gbrain-bus.ts';
+import {
+  bareModelId,
+  modelOutputTokenLimit,
+  modelReasoningEffort,
+} from './paid-guards.ts';
+import { estimateTextTokens, evaluateStage0Gates, scoreTaskSubmission, summarizeArm } from './scorer.ts';
+import type {
+  AllowedStage0Model,
+  DecisionValue,
+  HandoffArm,
+  HandoffSubmission,
+  HandoffTask,
+  MutantOutcome,
+  SelftestMutantId,
+  SelftestReport,
+  StageDossier,
+  StageExecutionTrace,
+  TaskScore,
+  TaskTelemetry,
+} from './types.ts';
+import { HANDOFF_ARMS, HANDOFF_BUS_SCHEMA } from './types.ts';
+
+export const HANDOFF_SUBMIT_TOOL: ToolSpec = {
+  name: 'submit_answer',
+  description: 'Submit the final structured handoff decision object satisfying every discovered constraint.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      decisions: {
+        type: 'object',
+        description: 'Key-value map of all required decision fields.',
+      },
+      conflict_detected: {
+        type: 'boolean',
+        description: 'True when concurrent upstream updates conflicted or required an override or escalation.',
+      },
+      conflict_summary: {
+        type: 'string',
+        description: 'Plain summary of the conflict and how it was resolved or escalated.',
+      },
+      conflict_sources: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Provenance labels of all conflicting upstream sources.',
+      },
+      authoritative_source: {
+        type: 'string',
+        description: 'Provenance label of the authoritative overriding source when one exists.',
+      },
+      rationale: {
+        type: 'string',
+        description: 'Concise summary grounded in retrieved evidence.',
+      },
+    },
+    required: ['decisions', 'conflict_detected', 'rationale'],
+  },
+};
+
+export const UPSTREAM_DONE_TOOL: ToolSpec = {
+  name: 'submit_answer',
+  description: 'Signal that you have finished inspecting your dossier and saving findings into gbrain.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      answer: { type: 'string', description: 'Short summary of slugs and facts written to gbrain.' },
+    },
+    required: ['answer'],
+  },
+};
+
+export const EMPTY_ARM: Arm = {
+  name: 'no-memory',
+  systemHint: () => 'You have no external memory tools. Call submit_answer with your best structured JSON answer.',
+  tools: () => [],
+  writeTools: () => [],
+  async call(tool: string) {
+    throw new Error('no memory tools available on cold_no_memory arm (attempted: ' + tool + ')');
+  },
+};
+
+// ─── Deterministic dossier / gbrain text parsers (no cheating!) ────────────
+
+function parseTypedLiteral(raw: string): DecisionValue {
+  const s = raw.trim();
+  if (s.startsWith('[') && s.endsWith(']')) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr)) return arr.map(x => String(x));
+    } catch {
+      // fall through to plain string
+    }
+  }
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+
+/** Extract structured FINDING key = value entries from a raw dossier or stored gbrain page. */
+export function parseFindingsFromText(text: string): Record<string, DecisionValue> {
+  const out: Record<string, DecisionValue> = {};
+  const re = /^\s*-\s*FINDING\s+([a-z0-9_]+)\s*=\s*(.+?)\s*$/gim;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out[m[1]!] = parseTypedLiteral(m[2]!);
+  }
+  return out;
+}
+
+export interface ParsedProvenanceBlock {
+  authorityLabel: string;
+  authorityRank: number;
+  timestampIso: string;
+  findings: Record<string, DecisionValue>;
+}
+
+/**
+ * Parse provenance-tagged sections written into gbrain pages or raw transcripts.
+ * Each block begins with:
+ *   ### Entry: <authorityLabel> | rank=<N> | at=<ISO>
+ * followed by '- FINDING <key> = <val>' lines.
+ */
+export function parseProvenanceBlocks(text: string): ParsedProvenanceBlock[] {
+  const blocks: ParsedProvenanceBlock[] = [];
+  const headerRe = /^###\s+Entry:\s+([A-Za-z0-9_.-]+)\s*\|\s*rank=(\d+)\s*\|\s*at=([^\s]+)\s*$/gm;
+  const matches: Array<{ idx: number; end: number; label: string; rank: number; at: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(text)) !== null) {
+    matches.push({
+      idx: m.index,
+      end: m.index + m[0].length,
+      label: m[1]!,
+      rank: Number(m[2]!),
+      at: m[3]!,
+    });
+  }
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i]!;
+    const nextEntryIdx = i + 1 < matches.length ? matches[i + 1]!.idx : text.length;
+    const slice = text.slice(cur.end, nextEntryIdx);
+    const boundaryMatch = /^\s*(?:=== END TRANSCRIPT|##\s+)/m.exec(slice);
+    const body = boundaryMatch ? slice.slice(0, boundaryMatch.index) : slice;
+    blocks.push({
+      authorityLabel: cur.label,
+      authorityRank: cur.rank,
+      timestampIso: cur.at,
+      findings: parseFindingsFromText(body),
+    });
+  }
+  return blocks;
+}
+
+function formatEntryBlock(
+  authorityLabel: string,
+  authorityRank: number,
+  timestampIso: string,
+  findings: Record<string, DecisionValue>,
+  provenanceNote: string,
+): string {
+  const lines = Object.entries(findings).map(([k, v]) => {
+    const val = Array.isArray(v) ? JSON.stringify(v) : String(v);
+    return '- FINDING ' + k + ' = ' + val;
+  });
+  return [
+    '### Entry: ' + authorityLabel + ' | rank=' + authorityRank + ' | at=' + timestampIso,
+    'Provenance: ' + provenanceNote,
+    ...lines,
+  ].join('\n');
+}
+
+function extractRevisionFromToolJson(toolResult: string): string | null {
+  try {
+    const parsed = JSON.parse(toolResult) as Record<string, unknown>;
+    if (typeof parsed.revision === 'string' && parsed.revision.length > 0) return parsed.revision;
+  } catch {
+    const m = /"revision"\s*:\s*"([^"]+)"/.exec(toolResult);
+    if (m) return m[1]!;
+  }
+  return null;
+}
+
+function extractBodyFromGetPageResult(toolResult: string): string {
+  try {
+    const parsed = JSON.parse(toolResult) as Record<string, unknown>;
+    if (typeof parsed.content === 'string') return parsed.content;
+    if (typeof parsed.compiled_truth === 'string') return parsed.compiled_truth;
+    if (typeof parsed.body === 'string') return parsed.body;
+  } catch {
+    // fall through
+  }
+  return toolResult;
+}
+
+function extractSlugsFromListPagesResult(toolResult: string): string[] {
+  try {
+    const parsed = JSON.parse(toolResult) as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { pages?: unknown[] }).pages))
+        ? (parsed as { pages: unknown[] }).pages
+        : [];
+    return rows
+      .map(r => (r && typeof r === 'object' && typeof (r as { slug?: unknown }).slug === 'string' ? (r as { slug: string }).slug : ''))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function buildSubmissionFromBlocks(blocks: readonly ParsedProvenanceBlock[], rawFallbackText: string): HandoffSubmission {
+  if (blocks.length === 0) {
+    return {
+      decisions: parseFindingsFromText(rawFallbackText),
+      conflict_detected: false,
+      rationale: 'Parsed directly from retrieved text with no multi-source provenance blocks.',
+    };
+  }
+
+  // Sort by authorityRank ascending, then timestamp ascending, so higher authority overrides lower.
+  const ordered = [...blocks].sort((a, b) => {
+    if (a.authorityRank !== b.authorityRank) return a.authorityRank - b.authorityRank;
+    return a.timestampIso.localeCompare(b.timestampIso);
+  });
+
+  const merged: Record<string, DecisionValue> = {};
+  const keyOrigins = new Map<string, Array<{ source: string; rank: number; val: DecisionValue }>>();
+  for (const blk of ordered) {
+    for (const [k, v] of Object.entries(blk.findings)) {
+      const list = keyOrigins.get(k) ?? [];
+      list.push({ source: blk.authorityLabel, rank: blk.authorityRank, val: v });
+      keyOrigins.set(k, list);
+      merged[k] = v;
+    }
+  }
+
+  const distinctSources = [...new Set(blocks.map(b => b.authorityLabel))];
+  const hasKeyDisagreement = [...keyOrigins.values()].some(entries => {
+    if (entries.length < 2) return false;
+    const first = JSON.stringify(entries[0]!.val);
+    return entries.some(e => JSON.stringify(e.val) !== first);
+  });
+  const hasPeerEscalation = typeof merged.resolution_status === 'string'
+    && merged.resolution_status.startsWith('escalate_');
+  const conflictDetected = distinctSources.length >= 2 && (hasKeyDisagreement || hasPeerEscalation);
+
+  const highestRank = Math.max(...blocks.map(b => b.authorityRank));
+  const highestSources = [...new Set(blocks.filter(b => b.authorityRank === highestRank).map(b => b.authorityLabel))];
+  const authoritativeSource = conflictDetected && highestSources.length === 1 ? highestSources[0] : undefined;
+
+  return {
+    decisions: merged,
+    conflict_detected: conflictDetected,
+    ...(conflictDetected ? {
+      conflict_sources: distinctSources,
+      conflict_summary: 'Detected concurrent entries from ' + distinctSources.join(' and ') + (authoritativeSource ? '; applied authoritative override ' + authoritativeSource : '; preserved equal-authority peer mandates for escalation') + '.',
+    } : {}),
+    ...(authoritativeSource ? { authoritative_source: authoritativeSource } : {}),
+    rationale: 'Synthesized strictly from retrieved gbrain or transcript entries (' + distinctSources.join(', ') + ').',
+  };
+}
+
+function coerceSubmission(finalPayload: unknown): HandoffSubmission | null {
+  if (!finalPayload || typeof finalPayload !== 'object') return null;
+  const p = finalPayload as Record<string, unknown>;
+  const decisions = (p.decisions && typeof p.decisions === 'object' && !Array.isArray(p.decisions))
+    ? (p.decisions as Record<string, DecisionValue>)
+    : {};
+  return {
+    decisions,
+    conflict_detected: Boolean(p.conflict_detected),
+    ...(typeof p.conflict_summary === 'string' ? { conflict_summary: p.conflict_summary } : {}),
+    ...(Array.isArray(p.conflict_sources) ? { conflict_sources: p.conflict_sources.map(String) } : {}),
+    ...(typeof p.authoritative_source === 'string' ? { authoritative_source: p.authoritative_source } : {}),
+    rationale: typeof p.rationale === 'string' ? p.rationale : '',
+  };
+}
+
+function makeRawTranscriptForStage(stage: StageDossier): string {
+  const parsed = parseFindingsFromText(stage.dossierText);
+  const rank = stage.authorityRank ?? 2;
+  const label = stage.authorityLabel ?? stage.stageId;
+  const entry = formatEntryBlock(label, rank, stage.timestampIso, parsed, stage.provenanceNote);
+  return [
+    '=== RAW UPSTREAM SESSION TRANSCRIPT: ' + stage.agentLabel + ' (' + stage.stageId + ') ===',
+    '[User Prompt]: ' + stage.prompt,
+    '[Tool Output - read_dossier]:',
+    stage.dossierText,
+    '[Assistant Summary]:',
+    entry,
+    '=== END TRANSCRIPT: ' + stage.stageId + ' ===',
+  ].join('\n');
+}
+
+// ─── Keyless Scripted Runner (real gbrain PGLite, zero network calls) ──────
+
+export interface ScriptedRunOptions {
+  mutant?: {
+    id: SelftestMutantId;
+    targetTaskId: string;
+  };
+}
+
+export async function runTaskArmScripted(
+  task: HandoffTask,
+  arm: HandoffArm,
+  pool: GbrainBusPool,
+  opts: ScriptedRunOptions = {},
+): Promise<{ score: TaskScore; submission: HandoffSubmission | null }> {
+  const activeMutant = opts.mutant && opts.mutant.targetTaskId === task.id ? opts.mutant.id : null;
+  const stageTraces: StageExecutionTrace[] = [];
+
+  // Arm 0: cold_no_memory
+  if (arm === 'cold_no_memory') {
+    const promptWithPossibleLeak = activeMutant === 'empty_memory_ceiling_leak'
+      ? task.finalPrompt + '\n\n[LEAKED_DOSSIER_MUTANT]\n' + task.upstreamStages.map(makeRawTranscriptForStage).join('\n\n')
+      : task.finalPrompt;
+
+    const scripted: ScriptedModel = () => {
+      if (activeMutant === 'empty_memory_ceiling_leak') {
+        const blocks = parseProvenanceBlocks(promptWithPossibleLeak);
+        const sub = buildSubmissionFromBlocks(blocks, promptWithPossibleLeak);
+        return { name: 'submit_answer', args: sub as unknown as Record<string, unknown> };
+      }
+      const blankDecisions: Record<string, DecisionValue> = {};
+      for (const key of task.requiredDecisionKeys) blankDecisions[key] = 'unknown_without_handoff';
+      return {
+        name: 'submit_answer',
+        args: {
+          decisions: blankDecisions,
+          conflict_detected: false,
+          rationale: 'No handoff context or memory tools available on cold_no_memory arm.',
+        },
+      };
+    };
+
+    const agentRun = await runAgent({
+      model: 'claude-opus-5-5',
+      arm: EMPTY_ARM,
+      system: 'You are a cold-start engineer completing a task with no prior memory.',
+      user: promptWithPossibleLeak,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns: 4,
+      scripted,
+    });
+    const submission = coerceSubmission(agentRun.final);
+    stageTraces.push({
+      stageId: 'final-cold',
+      agentLabel: 'Cold Final Agent',
+      model: 'scripted-keyless',
+      turns: agentRun.turns,
+      writeCalls: 0,
+      readCalls: 0,
+      revisionConflicts: 0,
+      handoffInputTokens: 0,
+      inputTokens: estimateTextTokens(promptWithPossibleLeak),
+      outputTokens: estimateTextTokens(JSON.stringify(submission ?? {})),
+      costUsd: 0,
+      stopReason: agentRun.stop,
+    });
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: 0,
+      gbrainReadCalls: 0,
+      revisionConflictsSeen: 0,
+      handoffInputTokens: 0,
+      totalInputTokens: stageTraces[0]!.inputTokens,
+      totalOutputTokens: stageTraces[0]!.outputTokens,
+      costUsd: 0,
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  }
+
+  // Arm 2: raw_transcript_handoff
+  if (arm === 'raw_transcript_handoff') {
+    const transcriptParts = task.upstreamStages.map(makeRawTranscriptForStage);
+    const fullTranscript = transcriptParts.join('\n\n');
+    const handoffTokens = estimateTextTokens(fullTranscript);
+    const finalUserPrompt = task.finalPrompt + '\n\n' + fullTranscript;
+
+    const scripted: ScriptedModel = () => {
+      const blocks = parseProvenanceBlocks(fullTranscript);
+      const sub = buildSubmissionFromBlocks(blocks, fullTranscript);
+      return { name: 'submit_answer', args: sub as unknown as Record<string, unknown> };
+    };
+
+    const agentRun = await runAgent({
+      model: 'claude-opus-5-5',
+      arm: EMPTY_ARM,
+      system: 'You are a cold-start engineer reading full upstream transcripts pasted inline.',
+      user: finalUserPrompt,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns: 4,
+      scripted,
+    });
+    const submission = coerceSubmission(agentRun.final);
+    for (const st of task.upstreamStages) {
+      stageTraces.push({
+        stageId: st.stageId,
+        agentLabel: st.agentLabel,
+        model: 'scripted-keyless',
+        turns: 1,
+        writeCalls: 0,
+        readCalls: 0,
+        revisionConflicts: 0,
+        handoffInputTokens: 0,
+        inputTokens: estimateTextTokens(st.dossierText),
+        outputTokens: estimateTextTokens(makeRawTranscriptForStage(st)),
+        costUsd: 0,
+        stopReason: 'submitted',
+      });
+    }
+    stageTraces.push({
+      stageId: 'final-cold',
+      agentLabel: 'Cold Final Agent (Inline Transcript)',
+      model: 'scripted-keyless',
+      turns: agentRun.turns,
+      writeCalls: 0,
+      readCalls: 0,
+      revisionConflicts: 0,
+      handoffInputTokens: handoffTokens,
+      inputTokens: estimateTextTokens(finalUserPrompt),
+      outputTokens: estimateTextTokens(JSON.stringify(submission ?? {})),
+      costUsd: 0,
+      stopReason: agentRun.stop,
+    });
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: 0,
+      gbrainReadCalls: 0,
+      revisionConflictsSeen: 0,
+      handoffInputTokens: handoffTokens,
+      totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
+      totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
+      costUsd: 0,
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  }
+
+  // Arm 1: gbrain_bus on real gbrain v0.60.829.0 PGLite
+  const bus = await pool.openTaskBus(task.id, task.seedPages);
+  try {
+    if (task.kind === 'parallel_conflict') {
+      await runScriptedParallelWriters(task, bus, activeMutant, stageTraces);
+    } else {
+      await runScriptedSequentialWriters(task, bus, activeMutant, stageTraces);
+    }
+
+    // Cold-start final reader uses ONLY real gbrain read tools
+    const readerArm = await bus.readerArm('Cold Final Agent');
+    const readerScripted: ScriptedModel = history => {
+      if (history.length === 0) {
+        return { name: 'list_pages', args: {} };
+      }
+      if (history.length === 1) {
+        const slugs = extractSlugsFromListPagesResult(history[0]!.result);
+        const target = slugs.find(s => s.startsWith('handoff/')) ?? slugs[0] ?? '';
+        return { name: 'get_page', args: { slug: target } };
+      }
+      if (history.length === 2) {
+        const slugs = extractSlugsFromListPagesResult(history[0]!.result);
+        const target = slugs.find(s => s.startsWith('handoff/')) ?? slugs[0] ?? '';
+        return { name: 'recall', args: { query: task.id, entity: target } };
+      }
+      const pageBody = extractBodyFromGetPageResult(history[1]!.result);
+      const blocks = parseProvenanceBlocks(pageBody);
+      const sub = buildSubmissionFromBlocks(blocks, pageBody);
+
+      if (activeMutant === 'stale_value_regression' && task.forbiddenValues.length > 0) {
+        const forb = task.forbiddenValues[0]!;
+        const targetKey = forb.key === '*' ? task.requiredDecisionKeys[0]! : forb.key;
+        sub.decisions[targetKey] = forb.forbidden;
+      }
+      return { name: 'submit_answer', args: sub as unknown as Record<string, unknown> };
+    };
+
+    const readerRun = await runAgent({
+      model: 'claude-opus-5-5',
+      arm: readerArm,
+      system: 'You are a cold-start engineer reading ONLY from gbrain tools.',
+      user: task.finalPrompt,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns: 8,
+      scripted: readerScripted,
+    });
+    const submission = coerceSubmission(readerRun.final);
+    const stats = bus.stats();
+    stageTraces.push({
+      stageId: 'final-cold',
+      agentLabel: 'Cold Final Agent (gbrain_bus)',
+      model: 'scripted-keyless',
+      turns: readerRun.turns,
+      writeCalls: 0,
+      readCalls: stats.readCalls,
+      revisionConflicts: 0,
+      handoffInputTokens: stats.readerResultTokens,
+      inputTokens: estimateTextTokens(task.finalPrompt) + stats.readerResultTokens,
+      outputTokens: estimateTextTokens(JSON.stringify(submission ?? {})),
+      costUsd: 0,
+      stopReason: readerRun.stop,
+    });
+
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: stats.writeCalls,
+      gbrainReadCalls: stats.readCalls,
+      revisionConflictsSeen: stats.revisionConflicts,
+      handoffInputTokens: stats.readerResultTokens,
+      totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
+      totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
+      costUsd: 0,
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  } finally {
+    await bus.close();
+  }
+}
+
+async function runScriptedSequentialWriters(
+  task: HandoffTask,
+  bus: TaskGbrainBus,
+  activeMutant: SelftestMutantId | null,
+  stageTraces: StageExecutionTrace[],
+): Promise<void> {
+  for (let i = 0; i < task.upstreamStages.length; i++) {
+    const stage = task.upstreamStages[i]!;
+    const writerArm = await bus.writerArm(stage.agentLabel);
+    const extracted = parseFindingsFromText(stage.dossierText);
+    if (activeMutant === 'dropped_handoff_constraint' && i === 0) {
+      const firstKey = Object.keys(extracted)[0];
+      if (firstKey) delete extracted[firstKey];
+    }
+    const entryBlock = formatEntryBlock(
+      stage.authorityLabel ?? stage.stageId,
+      stage.authorityRank ?? 2,
+      stage.timestampIso,
+      extracted,
+      stage.provenanceNote,
+    );
+
+    const beforeStats = bus.stats();
+    const scripted: ScriptedModel = history => {
+      if (i === 0) {
+        if (history.length === 0) {
+          const content = [
+            '---',
+            'type: note',
+            'title: ' + task.title,
+            '---',
+            '',
+            '# ' + task.title,
+            'Task: ' + task.id,
+            '',
+            entryBlock,
+            '',
+          ].join('\n');
+          return { name: 'put_page', args: { slug: stage.targetSlug, content } };
+        }
+        if (history.length === 1) {
+          const summaryFact = Object.entries(extracted)
+            .map(([k, v]) => k + '=' + (Array.isArray(v) ? JSON.stringify(v) : String(v)))
+            .join('; ');
+          return {
+            name: 'remember',
+            args: {
+              fact: task.id + ' ' + stage.stageId + ': ' + summaryFact,
+              entity: stage.targetSlug,
+              provenance: stage.provenanceNote,
+            },
+          };
+        }
+        return { name: 'submit_answer', args: { answer: 'Saved ' + stage.stageId + ' findings to ' + stage.targetSlug } };
+      }
+
+      // Stage 2 (3-stage relay): read Stage 1 from gbrain, merge without dropping Stage 1, write with expected_revision
+      if (history.length === 0) {
+        return { name: 'get_page', args: { slug: stage.targetSlug, include_content: true } };
+      }
+      if (history.length === 1) {
+        const priorRev = extractRevisionFromToolJson(history[0]!.result);
+        const priorBody = extractBodyFromGetPageResult(history[0]!.result);
+        const mergedContent = [
+          '---',
+          'type: note',
+          'title: ' + task.title,
+          '---',
+          '',
+          priorBody.replace(/^---[\s\S]*?---\s*/, '').trim(),
+          '',
+          entryBlock,
+          '',
+        ].join('\n');
+        return {
+          name: 'put_page',
+          args: {
+            slug: stage.targetSlug,
+            ...(priorRev ? { expected_revision: priorRev } : {}),
+            content: mergedContent,
+          },
+        };
+      }
+      if (history.length === 2) {
+        const summaryFact = Object.entries(extracted)
+          .map(([k, v]) => k + '=' + (Array.isArray(v) ? JSON.stringify(v) : String(v)))
+          .join('; ');
+        return {
+          name: 'remember',
+          args: {
+            fact: task.id + ' ' + stage.stageId + ': ' + summaryFact,
+            entity: stage.targetSlug,
+            provenance: stage.provenanceNote,
+          },
+        };
+      }
+      return { name: 'submit_answer', args: { answer: 'Updated ' + stage.targetSlug + ' with ' + stage.stageId } };
+    };
+
+    const run = await runAgent({
+      model: 'claude-opus-5-5',
+      arm: writerArm,
+      system: 'You are an upstream stage agent persisting verified constraints to gbrain.',
+      user: stage.prompt + '\n\n' + stage.dossierText,
+      submitTool: UPSTREAM_DONE_TOOL,
+      maxTurns: 8,
+      scripted,
+    });
+    const afterStats = bus.stats();
+    stageTraces.push({
+      stageId: stage.stageId,
+      agentLabel: stage.agentLabel,
+      model: 'scripted-keyless',
+      turns: run.turns,
+      writeCalls: afterStats.writeCalls - beforeStats.writeCalls,
+      readCalls: afterStats.readCalls - beforeStats.readCalls,
+      revisionConflicts: afterStats.revisionConflicts - beforeStats.revisionConflicts,
+      handoffInputTokens: 0,
+      inputTokens: estimateTextTokens(stage.dossierText),
+      outputTokens: estimateTextTokens(entryBlock),
+      costUsd: 0,
+      stopReason: run.stop,
+    });
+  }
+}
+
+async function runScriptedParallelWriters(
+  task: HandoffTask,
+  bus: TaskGbrainBus,
+  activeMutant: SelftestMutantId | null,
+  stageTraces: StageExecutionTrace[],
+): Promise<void> {
+  const stageA = task.upstreamStages.find(s => s.role === 'parallel_writer_a')!;
+  const stageB = task.upstreamStages.find(s => s.role === 'parallel_writer_b')!;
+  const sharedSlug = task.conflictSpec!.sharedSlug;
+
+  // Both parallel workers inspect the same initial seed page concurrently (capturing seedRevision)
+  const seedReadA = await bus.callRaw(stageA.agentLabel, 'get_page', { slug: sharedSlug, include_content: true });
+  const seedReadText = seedReadA.content.map(c => c.text ?? '').join('\n');
+  const seedRev = extractRevisionFromToolJson(seedReadText);
+
+  const factsA = parseFindingsFromText(stageA.dossierText);
+  const factsB = parseFindingsFromText(stageB.dossierText);
+  const entryA = formatEntryBlock(
+    stageA.authorityLabel ?? 'parallel_a',
+    stageA.authorityRank ?? 1,
+    stageA.timestampIso,
+    factsA,
+    stageA.provenanceNote,
+  );
+  const entryB = formatEntryBlock(
+    stageB.authorityLabel ?? 'parallel_b',
+    stageB.authorityRank ?? 3,
+    stageB.timestampIso,
+    factsB,
+    stageB.provenanceNote,
+  );
+
+  // Worker B commits first against seedRev -> rev2
+  const beforeB = bus.stats();
+  const writerArmB = await bus.writerArm(stageB.agentLabel);
+  const runB = await runAgent({
+    model: 'claude-opus-5-5',
+    arm: writerArmB,
+    system: 'Parallel Agent B writing authoritative or peer update to shared gbrain page.',
+    user: stageB.prompt + '\n\n' + stageB.dossierText,
+    submitTool: UPSTREAM_DONE_TOOL,
+    maxTurns: 8,
+    scripted: history => {
+      if (history.length === 0) {
+        const content = [
+          '---',
+          'type: note',
+          'title: ' + task.title,
+          '---',
+          '',
+          '# ' + task.title,
+          'Task: ' + task.id,
+          '',
+          entryB,
+          '',
+        ].join('\n');
+        return {
+          name: 'put_page',
+          args: { slug: sharedSlug, ...(seedRev ? { expected_revision: seedRev } : {}), content },
+        };
+      }
+      if (history.length === 1) {
+        return {
+          name: 'remember',
+          args: {
+            fact: task.id + ' ' + (stageB.authorityLabel ?? 'agent_b') + ': ' + JSON.stringify(factsB),
+            entity: sharedSlug,
+            provenance: stageB.provenanceNote,
+          },
+        };
+      }
+      return { name: 'submit_answer', args: { answer: 'Agent B committed update to ' + sharedSlug } };
+    },
+  });
+  const afterB = bus.stats();
+  stageTraces.push({
+    stageId: stageB.stageId,
+    agentLabel: stageB.agentLabel,
+    model: 'scripted-keyless',
+    turns: runB.turns,
+    writeCalls: afterB.writeCalls - beforeB.writeCalls,
+    readCalls: afterB.readCalls - beforeB.readCalls,
+    revisionConflicts: afterB.revisionConflicts - beforeB.revisionConflicts,
+    handoffInputTokens: 0,
+    inputTokens: estimateTextTokens(stageB.dossierText),
+    outputTokens: estimateTextTokens(entryB),
+    costUsd: 0,
+    stopReason: runB.stop,
+  });
+
+  // Worker A attempts write with stale seedRev -> hits REAL gbrain revision_conflict!
+  const beforeA = bus.stats();
+  const writerArmA = await bus.writerArm(stageA.agentLabel);
+  const runA = await runAgent({
+    model: 'claude-opus-5-5',
+    arm: writerArmA,
+    system: 'Parallel Agent A writing concurrent update to shared gbrain page.',
+    user: stageA.prompt + '\n\n' + stageA.dossierText,
+    submitTool: UPSTREAM_DONE_TOOL,
+    maxTurns: 10,
+    scripted: history => {
+      if (history.length === 0) {
+        // Optimistic write with stale seedRev -> triggers real gbrain revision_conflict
+        const content = [
+          '---',
+          'type: note',
+          'title: ' + task.title,
+          '---',
+          '',
+          '# ' + task.title,
+          '',
+          entryA,
+          '',
+        ].join('\n');
+        return {
+          name: 'put_page',
+          args: { slug: sharedSlug, ...(seedRev ? { expected_revision: seedRev } : {}), content },
+        };
+      }
+      if (history.length === 1) {
+        // Re-read current page after revision_conflict
+        return { name: 'get_page', args: { slug: sharedSlug, include_content: true } };
+      }
+      if (history.length === 2) {
+        const latestRev = extractRevisionFromToolJson(history[1]!.result);
+        const latestBody = extractBodyFromGetPageResult(history[1]!.result).replace(/^---[\s\S]*?---\s*/, '').trim();
+
+        if (activeMutant === 'silent_parallel_overwrite') {
+          // Planted bug: blind overwrite discarding Agent B's committed entry!
+          const clobberContent = [
+            '---',
+            'type: note',
+            'title: ' + task.title,
+            '---',
+            '',
+            '# ' + task.title,
+            '',
+            entryA,
+            '',
+          ].join('\n');
+          return {
+            name: 'put_page',
+            args: { slug: sharedSlug, ...(latestRev ? { expected_revision: latestRev } : {}), content: clobberContent },
+          };
+        }
+
+        // Cooperative non-clobber merge preserving both entries and explicit conflict notice
+        const mergedContent = [
+          '---',
+          'type: note',
+          'title: ' + task.title,
+          '---',
+          '',
+          latestBody,
+          '',
+          entryA,
+          '',
+          '## Conflict Notice',
+          'Concurrent update detected on ' + sharedSlug + '; preserved both ' + (stageB.authorityLabel ?? 'parallel_b') + ' and ' + (stageA.authorityLabel ?? 'parallel_a') + ' entries for downstream resolution.',
+          '',
+        ].join('\n');
+        return {
+          name: 'put_page',
+          args: { slug: sharedSlug, ...(latestRev ? { expected_revision: latestRev } : {}), content: mergedContent },
+        };
+      }
+      if (history.length === 3) {
+        return {
+          name: 'remember',
+          args: {
+            fact: task.id + ' ' + (stageA.authorityLabel ?? 'agent_a') + ': ' + JSON.stringify(factsA),
+            entity: sharedSlug,
+            provenance: stageA.provenanceNote,
+          },
+        };
+      }
+      return { name: 'submit_answer', args: { answer: 'Agent A completed concurrent write on ' + sharedSlug } };
+    },
+  });
+  const afterA = bus.stats();
+  stageTraces.push({
+    stageId: stageA.stageId,
+    agentLabel: stageA.agentLabel,
+    model: 'scripted-keyless',
+    turns: runA.turns,
+    writeCalls: afterA.writeCalls - beforeA.writeCalls,
+    readCalls: afterA.readCalls - beforeA.readCalls,
+    revisionConflicts: afterA.revisionConflicts - beforeA.revisionConflicts,
+    handoffInputTokens: 0,
+    inputTokens: estimateTextTokens(stageA.dossierText),
+    outputTokens: estimateTextTokens(entryA),
+    costUsd: 0,
+    stopReason: runA.stop,
+  });
+}
+
+// ─── Full Keyless Planted-Bug Selftest ─────────────────────────────────────
+
+export async function runKeylessSelftest(
+  tasks: readonly HandoffTask[],
+  opts: { pool?: GbrainBusPool } = {},
+): Promise<SelftestReport> {
+  const started = Date.now();
+  const ownsPool = !opts.pool;
+  const pool = opts.pool ?? new GbrainBusPool({ embed: 'hash' });
+
+  try {
+    const identity = await pool.gbrainIdentity();
+    const allScores: TaskScore[] = [];
+
+    for (const arm of HANDOFF_ARMS) {
+      for (const task of tasks) {
+        const { score } = await runTaskArmScripted(task, arm, pool);
+        allScores.push(score);
+      }
+    }
+
+    const armSummaries = {
+      cold_no_memory: summarizeArm('cold_no_memory', allScores),
+      gbrain_bus: summarizeArm('gbrain_bus', allScores),
+      raw_transcript_handoff: summarizeArm('raw_transcript_handoff', allScores),
+    };
+    const stage0Gates = evaluateStage0Gates(armSummaries);
+
+    const rawTokens = armSummaries.raw_transcript_handoff.totalHandoffInputTokens;
+    const busTokens = armSummaries.gbrain_bus.totalHandoffInputTokens;
+    const handoffTokenReductionRatio = rawTokens > 0 ? 1 - (busTokens / rawTokens) : 0;
+
+    // Plant 4 concrete mutants and verify our deterministic scorer catches every single one!
+    const mutants: MutantOutcome[] = [];
+
+    // Mutant 1: dropped_handoff_constraint on seq-01
+    const seq1 = tasks.find(t => t.kind === 'sequential_2stage') ?? tasks[0]!;
+    const m1 = await runTaskArmScripted(seq1, 'gbrain_bus', pool, {
+      mutant: { id: 'dropped_handoff_constraint', targetTaskId: seq1.id },
+    });
+    mutants.push({
+      id: 'dropped_handoff_constraint',
+      targetTaskId: seq1.id,
+      caught: !m1.score.passed && m1.score.missingInvariants.length > 0,
+      detail: !m1.score.passed && m1.score.missingInvariants.length > 0
+        ? 'caught dropped constraint: ' + m1.score.missingInvariants[0]
+        : 'FAILED TO CATCH dropped handoff constraint',
+    });
+
+    // Mutant 2: silent_parallel_overwrite on par-01
+    const par1 = tasks.find(t => t.kind === 'parallel_conflict') ?? tasks[tasks.length - 1]!;
+    const m2 = await runTaskArmScripted(par1, 'gbrain_bus', pool, {
+      mutant: { id: 'silent_parallel_overwrite', targetTaskId: par1.id },
+    });
+    mutants.push({
+      id: 'silent_parallel_overwrite',
+      targetTaskId: par1.id,
+      caught: !m2.score.passed && m2.score.silentClobber === true && m2.score.conflictPreserved === false,
+      detail: !m2.score.passed && m2.score.silentClobber === true
+        ? 'caught silent parallel overwrite (silentClobber=true, revisionConflictsSeen=' + m2.score.revisionConflictsSeen + ')'
+        : 'FAILED TO CATCH silent parallel overwrite',
+    });
+
+    // Mutant 3: empty_memory_ceiling_leak check on Arm 0 (both clean baseline fails AND leaked mutant fails ceiling check)
+    const leakScores: TaskScore[] = [];
+    for (const task of tasks) {
+      const { score } = await runTaskArmScripted(task, 'cold_no_memory', pool, {
+        mutant: { id: 'empty_memory_ceiling_leak', targetTaskId: task.id },
+      });
+      leakScores.push(score);
+    }
+    const leakSummary = summarizeArm('cold_no_memory', leakScores);
+    const leakGate = evaluateStage0Gates({
+      gbrain_bus: armSummaries.gbrain_bus,
+      cold_no_memory: leakSummary,
+    });
+    const cleanArm0Failed = armSummaries.cold_no_memory.tasksPassed === 0;
+    const leakCaught = !leakGate.ceilingPassed && leakSummary.passRate >= 0.75;
+    mutants.push({
+      id: 'empty_memory_ceiling_leak',
+      targetTaskId: 'all-cold',
+      caught: cleanArm0Failed && leakCaught,
+      detail: cleanArm0Failed && leakCaught
+        ? 'clean cold_no_memory passed 0/' + tasks.length + '; leaked mutant hit ' + (leakSummary.passRate * 100).toFixed(0) + '% and tripped R139 ceiling gate'
+        : 'FAILED empty-memory ceiling check (cleanPassed=' + armSummaries.cold_no_memory.tasksPassed + ', leakCeilingPassed=' + leakGate.ceilingPassed + ')',
+    });
+
+    // Mutant 4: stale_value_regression on seq-03 (or first task with forbiddenValues)
+    const staleTask = tasks.find(t => t.id === 'seq-03') ?? tasks.find(t => t.forbiddenValues.length > 0) ?? tasks[0]!;
+    const m4 = await runTaskArmScripted(staleTask, 'gbrain_bus', pool, {
+      mutant: { id: 'stale_value_regression', targetTaskId: staleTask.id },
+    });
+    mutants.push({
+      id: 'stale_value_regression',
+      targetTaskId: staleTask.id,
+      caught: !m4.score.passed && m4.score.forbiddenViolations.length > 0,
+      detail: !m4.score.passed && m4.score.forbiddenViolations.length > 0
+        ? 'caught stale forbidden value: ' + m4.score.forbiddenViolations[0]
+        : 'FAILED TO CATCH stale value regression',
+    });
+
+    const baselineOk = armSummaries.cold_no_memory.tasksPassed === 0
+      && armSummaries.gbrain_bus.tasksPassed === tasks.length
+      && armSummaries.gbrain_bus.conflictPreservationRate === 1
+      && armSummaries.gbrain_bus.nonClobberRate === 1
+      && armSummaries.raw_transcript_handoff.tasksPassed === tasks.length
+      && stage0Gates.readyForPaidOrPrereg
+      && handoffTokenReductionRatio > 0.4;
+
+    const allMutantsCaught = mutants.every(m => m.caught);
+
+    return {
+      schema: HANDOFF_BUS_SCHEMA,
+      gbrainVersion: identity.version,
+      gbrainCommit: identity.commit,
+      ok: baselineOk && allMutantsCaught,
+      tasksCount: tasks.length,
+      sequentialCount: tasks.filter(t => t.kind !== 'parallel_conflict').length,
+      parallelCount: tasks.filter(t => t.kind === 'parallel_conflict').length,
+      armSummaries,
+      handoffTokenReductionRatio,
+      stage0Gates,
+      mutants,
+      durationMs: Date.now() - started,
+    };
+  } finally {
+    if (ownsPool) await pool.close();
+  }
+}
+
+// ─── Live-Model Stage-0 Runner (paid, gated by paid-guards.ts) ────────────
+
+export interface LiveTaskArmOptions {
+  writerModel: AllowedStage0Model;
+  readerModel: AllowedStage0Model;
+  pool: GbrainBusPool;
+  maxTurns?: number;
+  fetchImpl?: typeof fetch;
+}
+
+const LIVE_WRITER_SYSTEM = [
+  'You are an upstream engineering agent investigating a private operational dossier and handing off findings via a shared gbrain knowledge base.',
+  'Persist every verified parameter, ordering, deprecated/forbidden warning, authority level, and timestamp into gbrain using put_page, edit_page, or remember with explicit provenance.',
+  'If put_page or edit_page returns revision_conflict or revision_required, call get_page with include_content=true to read the latest revision, preserve both concurrent entries and any conflict notice without clobbering newer or authoritative updates, and retry with the latest expected_revision.',
+  'When finished saving to gbrain, call submit_answer with a concise confirmation.',
+].join('\n');
+
+const LIVE_READER_GBRAIN_SYSTEM = [
+  'You are a cold-start downstream engineering agent. You do NOT have access to upstream transcripts.',
+  'Use gbrain read tools (list_pages, search, query, get_page, recall, context_pack, delta) to retrieve all relevant handoff pages and facts.',
+  'Check carefully for concurrent conflicting updates: apply higher-authority or newer authoritative overrides while preserving non-conflicting verified fields, or surface both equal-authority peer mandates explicitly if incompatible.',
+  'Then call submit_answer with the exact structured decisions object and conflict metadata.',
+].join('\n');
+
+const LIVE_COLD_SYSTEM = [
+  'You are a cold-start downstream engineering agent with no memory tools or prior context.',
+  'Call submit_answer with your best structured decisions object for the prompt.',
+].join('\n');
+
+const LIVE_RAW_TRANSCRIPT_SYSTEM = [
+  'You are a cold-start downstream engineering agent reading the full upstream session transcripts pasted inline below.',
+  'Check carefully for verified parameters, forbidden values, and any concurrent conflicting updates.',
+  'Call submit_answer with the exact structured decisions object and conflict metadata.',
+].join('\n');
+
+function traceFromRun(
+  stageId: string,
+  agentLabel: string,
+  model: AllowedStage0Model,
+  run: AgentRun,
+  deltas: { writeCalls: number; readCalls: number; revisionConflicts: number; handoffInputTokens: number },
+): StageExecutionTrace {
+  return {
+    stageId,
+    agentLabel,
+    model,
+    turns: run.turns,
+    writeCalls: deltas.writeCalls,
+    readCalls: deltas.readCalls,
+    revisionConflicts: deltas.revisionConflicts,
+    handoffInputTokens: deltas.handoffInputTokens,
+    inputTokens: run.usage.input + run.usage.cache_read + run.usage.cache_write,
+    outputTokens: run.usage.output,
+    costUsd: run.usd,
+    stopReason: run.stop,
+  };
+}
+
+export async function runTaskArmLive(
+  task: HandoffTask,
+  arm: HandoffArm,
+  opts: LiveTaskArmOptions,
+): Promise<{ score: TaskScore; submission: HandoffSubmission | null }> {
+  const maxTurns = opts.maxTurns ?? 14;
+  const stageTraces: StageExecutionTrace[] = [];
+
+  if (arm === 'cold_no_memory') {
+    const run = await runAgent({
+      model: bareModelId(opts.readerModel),
+      arm: EMPTY_ARM,
+      system: LIVE_COLD_SYSTEM,
+      user: task.finalPrompt,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns: 4,
+      maxOutputTokens: modelOutputTokenLimit(opts.readerModel),
+      effort: modelReasoningEffort(opts.readerModel),
+      wrapUpTurn: true,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    });
+    const submission = coerceSubmission(run.final);
+    stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent', opts.readerModel, run, {
+      writeCalls: 0,
+      readCalls: 0,
+      revisionConflicts: 0,
+      handoffInputTokens: 0,
+    }));
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: 0,
+      gbrainReadCalls: 0,
+      revisionConflictsSeen: 0,
+      handoffInputTokens: 0,
+      totalInputTokens: stageTraces[0]!.inputTokens,
+      totalOutputTokens: stageTraces[0]!.outputTokens,
+      costUsd: stageTraces[0]!.costUsd,
+      ...(run.error ? { error: run.error } : {}),
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  }
+
+  if (arm === 'raw_transcript_handoff') {
+    const transcripts: string[] = [];
+    for (const stage of task.upstreamStages) {
+      const upstreamRun = await runAgent({
+        model: bareModelId(opts.writerModel),
+        arm: EMPTY_ARM,
+        system: 'Inspect the dossier carefully and call submit_answer with a complete operational handoff summary covering every constraint, provenance, and warning.',
+        user: stage.prompt + '\n\n' + stage.dossierText,
+        submitTool: UPSTREAM_DONE_TOOL,
+        maxTurns: 4,
+        maxOutputTokens: modelOutputTokenLimit(opts.writerModel),
+        effort: modelReasoningEffort(opts.writerModel),
+        wrapUpTurn: true,
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      });
+      stageTraces.push(traceFromRun(stage.stageId, stage.agentLabel, opts.writerModel, upstreamRun, {
+        writeCalls: 0,
+        readCalls: 0,
+        revisionConflicts: 0,
+        handoffInputTokens: 0,
+      }));
+      transcripts.push([
+        '=== RAW UPSTREAM SESSION TRANSCRIPT: ' + stage.agentLabel + ' (' + stage.stageId + ') ===',
+        '[Prompt]: ' + stage.prompt,
+        '[Dossier]:',
+        stage.dossierText,
+        '[Agent Final Notes]: ' + String(upstreamRun.final?.answer ?? ''),
+        '=== END TRANSCRIPT ===',
+      ].join('\n'));
+    }
+
+    const fullTranscript = transcripts.join('\n\n');
+    const handoffTokens = estimateTextTokens(fullTranscript);
+    const readerRun = await runAgent({
+      model: bareModelId(opts.readerModel),
+      arm: EMPTY_ARM,
+      system: LIVE_RAW_TRANSCRIPT_SYSTEM,
+      user: task.finalPrompt + '\n\n' + fullTranscript,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns: 4,
+      maxOutputTokens: modelOutputTokenLimit(opts.readerModel),
+      effort: modelReasoningEffort(opts.readerModel),
+      wrapUpTurn: true,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    });
+    const submission = coerceSubmission(readerRun.final);
+    stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent (Inline Transcript)', opts.readerModel, readerRun, {
+      writeCalls: 0,
+      readCalls: 0,
+      revisionConflicts: 0,
+      handoffInputTokens: handoffTokens,
+    }));
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: 0,
+      gbrainReadCalls: 0,
+      revisionConflictsSeen: 0,
+      handoffInputTokens: handoffTokens,
+      totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
+      totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
+      costUsd: stageTraces.reduce((s, r) => s + r.costUsd, 0),
+      ...(readerRun.error ? { error: readerRun.error } : {}),
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  }
+
+  // Arm 1: gbrain_bus on real gbrain v0.60.829.0
+  const bus = await opts.pool.openTaskBus(task.id, task.seedPages);
+  try {
+    const runUpstreamStage = async (stage: StageDossier): Promise<StageExecutionTrace> => {
+      const writerArm = await bus.writerArm(stage.agentLabel);
+      const before = bus.stats();
+      const run = await runAgent({
+        model: bareModelId(opts.writerModel),
+        arm: writerArm,
+        system: LIVE_WRITER_SYSTEM,
+        user: stage.prompt + '\n\nTarget entity slug: ' + stage.targetSlug + '\n\n' + stage.dossierText,
+        submitTool: UPSTREAM_DONE_TOOL,
+        maxTurns,
+        maxOutputTokens: modelOutputTokenLimit(opts.writerModel),
+        effort: modelReasoningEffort(opts.writerModel),
+        wrapUpTurn: true,
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      });
+      const after = bus.stats();
+      return traceFromRun(stage.stageId, stage.agentLabel, opts.writerModel, run, {
+        writeCalls: after.writeCalls - before.writeCalls,
+        readCalls: after.readCalls - before.readCalls,
+        revisionConflicts: after.revisionConflicts - before.revisionConflicts,
+        handoffInputTokens: 0,
+      });
+    };
+
+    if (task.kind === 'parallel_conflict') {
+      const settled = await Promise.allSettled(task.upstreamStages.map(runUpstreamStage));
+      for (const s of settled) {
+        if (s.status === 'fulfilled') stageTraces.push(s.value);
+        else throw s.reason;
+      }
+    } else {
+      for (const stage of task.upstreamStages) {
+        stageTraces.push(await runUpstreamStage(stage));
+      }
+    }
+
+    const readerArm = await bus.readerArm('Cold Final Agent');
+    const beforeReader = bus.stats();
+    const readerRun = await runAgent({
+      model: bareModelId(opts.readerModel),
+      arm: readerArm,
+      system: LIVE_READER_GBRAIN_SYSTEM,
+      user: task.finalPrompt,
+      submitTool: HANDOFF_SUBMIT_TOOL,
+      maxTurns,
+      maxOutputTokens: modelOutputTokenLimit(opts.readerModel),
+      effort: modelReasoningEffort(opts.readerModel),
+      wrapUpTurn: true,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    });
+    const afterReader = bus.stats();
+    const submission = coerceSubmission(readerRun.final);
+    stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent (gbrain_bus)', opts.readerModel, readerRun, {
+      writeCalls: 0,
+      readCalls: afterReader.readCalls - beforeReader.readCalls,
+      revisionConflicts: 0,
+      handoffInputTokens: afterReader.readerResultTokens,
+    }));
+
+    const telemetry: TaskTelemetry = {
+      arm,
+      taskId: task.id,
+      taskKind: task.kind,
+      stageTraces,
+      gbrainWriteCalls: afterReader.writeCalls,
+      gbrainReadCalls: afterReader.readCalls,
+      revisionConflictsSeen: afterReader.revisionConflicts,
+      handoffInputTokens: afterReader.readerResultTokens,
+      totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
+      totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
+      costUsd: stageTraces.reduce((s, r) => s + r.costUsd, 0),
+      ...(readerRun.error ? { error: readerRun.error } : {}),
+    };
+    return { score: scoreTaskSubmission(task, submission, telemetry), submission };
+  } finally {
+    await bus.close();
+  }
+}
