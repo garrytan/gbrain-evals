@@ -39,7 +39,7 @@ export interface LiveSessionWriter {
     batchIndex: number;
     totalBatches: number;
     brain: WriteHygieneBrain;
-  }): Promise<{ hadAgentWrite: boolean; inputTokens: number; outputTokens: number; costUsd: number }>;
+  }): Promise<{ hadAgentWrite: boolean; inputTokens: number; outputTokens: number; costUsd: number | null }>;
 }
 
 export interface LiveQuizReader {
@@ -49,7 +49,7 @@ export interface LiveQuizReader {
     item: QuizItem;
     evidence: RetrievalEvidence;
     brain: WriteHygieneBrain;
-  }): Promise<{ answerText: string; inputTokens: number; outputTokens: number; costUsd: number }>;
+  }): Promise<{ answerText: string; inputTokens: number; outputTokens: number; costUsd: number | null }>;
 }
 
 export interface RunWorkstreamArmOptions {
@@ -292,7 +292,20 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
+  let liveCallCount = 0;
+  let allCallsCostMeasured = true;
   const hasLiveMetering = Boolean(sessionWriter || quizReader);
+
+  const recordUsage = (res: { inputTokens: number; outputTokens: number; costUsd: number | null }) => {
+    liveCallCount += 1;
+    totalInputTokens += res.inputTokens;
+    totalOutputTokens += res.outputTokens;
+    if (res.costUsd === null || !Number.isFinite(res.costUsd)) {
+      allCallsCostMeasured = false;
+    } else {
+      totalCostUsd += res.costUsd;
+    }
+  };
 
   try {
     if (arm === 'raw_archive_only') {
@@ -326,9 +339,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
               totalBatches: batches.length,
               brain,
             });
-            totalInputTokens += res.inputTokens;
-            totalOutputTokens += res.outputTokens;
-            totalCostUsd += res.costUsd;
+            recordUsage(res);
             if (res.hadAgentWrite) wroteAny = true;
           }
           await brain.putPage(`logs/${workstream.id}/session-${nn}`, formatSessionTranscript(workstream, session), {
@@ -352,9 +363,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
             totalBatches: 1,
             brain,
           });
-          totalInputTokens += res.inputTokens;
-          totalOutputTokens += res.outputTokens;
-          totalCostUsd += res.costUsd;
+          recordUsage(res);
           brain.markSessionBoundary(res.hadAgentWrite);
         }
       }
@@ -375,9 +384,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       if (quizReader) {
         const readRes = await quizReader.answerQuiz({ workstream, item, evidence, brain });
         answerText = readRes.answerText;
-        totalInputTokens += readRes.inputTokens;
-        totalOutputTokens += readRes.outputTokens;
-        totalCostUsd += readRes.costUsd;
+        recordUsage(readRes);
       } else {
         answerText = extractDeterministicAnswer(item, evidence);
       }
@@ -396,7 +403,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       canonicalFactCount: workstream.quiz.length,
       canonicalTruthBytes: workstream.canonicalTruthBytes,
       itemScores,
-      costUsd: hasLiveMetering ? Number(totalCostUsd.toFixed(6)) : null,
+      costUsd: hasLiveMetering && liveCallCount > 0 && allCallsCostMeasured ? Number(totalCostUsd.toFixed(6)) : null,
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       error: null,
@@ -428,7 +435,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       canonicalFactCount: workstream.quiz.length,
       canonicalTruthBytes: workstream.canonicalTruthBytes,
       itemScores: [],
-      costUsd: Number(totalCostUsd.toFixed(6)),
+      costUsd: liveCallCount > 0 && allCallsCostMeasured ? Number(totalCostUsd.toFixed(6)) : null,
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       error: err instanceof Error ? err.message : String(err),

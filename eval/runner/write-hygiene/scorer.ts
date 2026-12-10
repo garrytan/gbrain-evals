@@ -199,8 +199,8 @@ export function aggregateArmScore(
   const totalSessions = succeeded.reduce((acc, w) => acc + w.telemetry.totalSessions, 0);
   const sessionsWithWrites = succeeded.reduce((acc, w) => acc + w.telemetry.sessionsWithWriteCalls, 0);
 
-  const hasCost = workstreams.some(w => w.costUsd !== null);
-  const costUsd = hasCost
+  const allCostMeasured = workstreams.length > 0 && workstreams.every(w => w.costUsd !== null);
+  const costUsd = allCostMeasured
     ? Number(workstreams.reduce((acc, w) => acc + (w.costUsd ?? 0), 0).toFixed(6))
     : null;
   const costPerCorrectAnswer =

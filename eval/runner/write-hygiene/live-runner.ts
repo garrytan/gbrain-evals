@@ -8,12 +8,13 @@
  * Promise.allSettled bounded concurrency (capped at <= 4 for Neon and Particle).
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
 import {
   BudgetRun,
   budgetOptionsFrom,
   chatPrice,
+  DEFAULT_LEDGER_PATH,
   installPaidRequestGuard,
   paidRequestGuardActive,
   receiptCost,
@@ -125,10 +126,10 @@ export function validatePaidGate(gate: PaidGateConfig): PaidWindow {
     );
   }
   const unit = gate.paidWindow.unit.trim();
-  if (!PAID_WINDOW_UNIT_RE.test(unit)) {
+  if (!PAID_WINDOW_UNIT_RE.test(unit) || unit.includes('..')) {
     throw new Stage0GuardError(
       'PAID_WINDOW_REQUIRED',
-      `Paid Stage-0 execution refused: invalid --paid-window unit ${JSON.stringify(gate.paidWindow.unit)} (expected 3-64 alphanumeric/dot/dash/underscore characters, never starting with '-').`,
+      `Paid Stage-0 execution refused: invalid --paid-window unit ${JSON.stringify(gate.paidWindow.unit)} (expected 3-64 alphanumeric/dot/dash/underscore characters, no '..' and never starting with '-').`,
     );
   }
   const cap = gate.paidWindow.cap_usd;
@@ -178,12 +179,31 @@ export function validateConcurrency(models: readonly Stage0ModelId[], concurrenc
   return concurrency;
 }
 
-/** Refuse sending provider credentials in cleartext over non-loopback HTTP URLs. */
+/** Derive the durable per-window SQLite ledger path for a granted paid window unit. */
+export function defaultWindowLedgerPath(unit: string, baseLedgerPath: string = DEFAULT_LEDGER_PATH): string {
+  const trimmed = unit.trim();
+  if (!PAID_WINDOW_UNIT_RE.test(trimmed) || trimmed.includes('..')) {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Invalid paid window unit ${JSON.stringify(unit)} for window ledger binding.`,
+    );
+  }
+  return resolve(dirname(baseLedgerPath), 'windows', `${trimmed}.sqlite`);
+}
+
+/** Refuse sending provider credentials in cleartext over non-loopback HTTP URLs without leaking raw URL credentials. */
 export function assertSecureCredentialTransport(url: string, provider: string): void {
   if (carriesKeyInCleartext(url)) {
+    let endpoint = '<invalid URL>';
+    try {
+      const parsed = new URL(url);
+      endpoint = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`;
+    } catch {
+      endpoint = '<invalid URL>';
+    }
     throw new Stage0GuardError(
       'INSECURE_TRANSPORT',
-      `Refusing to send ${provider} credentials in cleartext to non-loopback URL ${url}; use https:// or a loopback metering proxy.`,
+      `Refusing to send ${provider} credentials in cleartext to non-loopback endpoint ${endpoint}; use https:// or a loopback metering proxy.`,
     );
   }
 }
@@ -390,15 +410,16 @@ interface ModelCallResult {
   text: string;
   inputTokens: number;
   outputTokens: number;
-  costUsd: number;
+  /** Measured USD cost from response usage, or null when provider response lacked usage metadata. */
+  costUsd: number | null;
 }
 
-function estimateCallUsd(model: Stage0ModelId, inputTokens: number, outputTokens: number, rawResponse: unknown): number {
+function estimateCallUsd(model: Stage0ModelId, inputTokens: number, outputTokens: number, rawResponse: unknown): number | null {
   const provider = providerMetaFor(model).provider;
   const fromResp = responseUsd(provider, model.slice(model.indexOf(':') + 1), rawResponse);
   if (typeof fromResp === 'number' && Number.isFinite(fromResp)) return fromResp;
   const price = chatPrice(model);
-  if (!price) return 0;
+  if (!price) return null;
   return (inputTokens * price.input + outputTokens * price.output) / 1_000_000;
 }
 
@@ -440,20 +461,25 @@ async function callStage0Model(
     }
     const json = JSON.parse(raw) as {
       content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
+      usage?: { input_tokens?: unknown; output_tokens?: unknown };
     };
     const text = (json.content ?? [])
       .filter(b => b.type === 'text' && typeof b.text === 'string')
       .map(b => b.text!)
       .join('\n')
       .trim();
-    const inputTokens = Number(json.usage?.input_tokens ?? 0);
-    const outputTokens = Number(json.usage?.output_tokens ?? 0);
+    const rawIn = json.usage?.input_tokens;
+    const rawOut = json.usage?.output_tokens;
+    const hasUsage =
+      typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn >= 0 &&
+      typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0;
+    const inputTokens = hasUsage ? rawIn : 0;
+    const outputTokens = hasUsage ? rawOut : 0;
     return {
       text,
       inputTokens,
       outputTokens,
-      costUsd: estimateCallUsd(model, inputTokens, outputTokens, json),
+      costUsd: hasUsage ? estimateCallUsd(model, inputTokens, outputTokens, json) : null,
     };
   }
 
@@ -468,14 +494,19 @@ async function callStage0Model(
   );
   assertSecureCredentialTransport(req.url, req.provider);
   const resp = await compatSend(req, { fetchImpl: fetchImpl as typeof fetch });
-  const usage = (resp.usage ?? {}) as { prompt_tokens?: number; completion_tokens?: number };
-  const inputTokens = Number(usage.prompt_tokens ?? 0);
-  const outputTokens = Number(usage.completion_tokens ?? 0);
+  const usage = resp.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
+  const rawIn = usage?.prompt_tokens;
+  const rawOut = usage?.completion_tokens;
+  const hasUsage =
+    typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn >= 0 &&
+    typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0;
+  const inputTokens = hasUsage ? rawIn : 0;
+  const outputTokens = hasUsage ? rawOut : 0;
   return {
     text: (resp.text ?? '').trim(),
     inputTokens,
     outputTokens,
-    costUsd: estimateCallUsd(model, inputTokens, outputTokens, { usage: resp.usage }),
+    costUsd: hasUsage ? estimateCallUsd(model, inputTokens, outputTokens, { usage: resp.usage }) : null,
   };
 }
 
@@ -707,6 +738,13 @@ export function renderStage0SummaryTable(scorecards: readonly ArmScorecard[]): s
  * Refuses execution before any network call unless all paid/model/concurrency/window/preflight guards pass.
  */
 export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Receipt> {
+  if (options.fetchImpl && !options.env) {
+    throw new Stage0GuardError(
+      'PAID_OPT_IN_REQUIRED',
+      'Stage-0 test seam with injected fetchImpl requires an explicit env object (never reads process credentials implicitly).',
+    );
+  }
+
   const startedAt = new Date().toISOString();
   const models = validateStage0Models(options.models);
   const arms: WritePolicyArm[] = options.arms && options.arms.length > 0 ? [...options.arms] : [...WRITE_POLICY_ARMS];
@@ -718,6 +756,25 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     budgetUsd: options.budgetOptions.budgetUsd,
     runId: options.budgetOptions.runId ?? null,
   });
+
+  if (options.budgetOptions.programCapUsd != null && options.budgetOptions.programCapUsd > paidWindow.cap_usd + 1e-9) {
+    throw new Stage0GuardError(
+      'BUDGET_REQUIRED',
+      `Requested ledger program cap (${options.budgetOptions.programCapUsd}) exceeds granted paid window ${paidWindow.unit} cap (${paidWindow.cap_usd}).`,
+    );
+  }
+
+  const effectiveProgramCapMax =
+    options.budgetOptions.programCapMaxUsd != null
+      ? Math.min(paidWindow.cap_usd, options.budgetOptions.programCapMaxUsd)
+      : paidWindow.cap_usd;
+
+  // Bind each granted paid window without a custom ledger path to one durable window-capped SQLite ledger
+  // so retries and concurrent invocations share a single remaining balance capped at paidWindow.cap_usd.
+  const boundLedgerPath =
+    !options.budgetOptions.runId && options.budgetOptions.ledgerPath === DEFAULT_LEDGER_PATH
+      ? defaultWindowLedgerPath(paidWindow.unit)
+      : options.budgetOptions.ledgerPath;
 
   const workstreams =
     options.workstreamIds && options.workstreamIds.length > 0
@@ -733,22 +790,28 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     run = options.budgetOptions.runId
       ? BudgetRun.join({
           runId: options.budgetOptions.runId,
-          ledgerPath: options.budgetOptions.ledgerPath,
+          ledgerPath: boundLedgerPath,
           programCapUsd: options.budgetOptions.programCapUsd,
+          programCapSource: options.budgetOptions.programCapSource,
+          programCapMaxUsd: effectiveProgramCapMax,
           log: () => {},
         })
       : BudgetRun.open({
           runner: 'write-hygiene-stage0',
           budgetUsd: options.budgetOptions.budgetUsd!,
           estimateUsd: null,
-          ledgerPath: options.budgetOptions.ledgerPath,
+          ledgerPath: boundLedgerPath,
           programCapUsd: options.budgetOptions.programCapUsd,
+          programCapSource: options.budgetOptions.programCapSource,
+          programCapMaxUsd: effectiveProgramCapMax,
           log: () => {},
         });
     guard = installPaidRequestGuard(run, { fetchImpl: options.fetchImpl as typeof fetch });
   } else {
     ({ run, guard } = startPaidRun('write-hygiene-stage0', {
       ...options.budgetOptions,
+      ledgerPath: boundLedgerPath,
+      programCapMaxUsd: effectiveProgramCapMax,
       estimateUsd: null,
     }));
   }
@@ -829,7 +892,7 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
           canonicalFactCount: task.workstream.quiz.length,
           canonicalTruthBytes: task.workstream.canonicalTruthBytes,
           itemScores: [],
-          costUsd: 0,
+          costUsd: null,
           inputTokens: 0,
           outputTokens: 0,
           error: res.reason instanceof Error ? res.reason.message : String(res.reason),

@@ -16,6 +16,7 @@ import { GBRAIN_VERSION, openWriteHygieneBrain } from '../../eval/runner/write-h
 import {
   applyAgentActions,
   assertSecureCredentialTransport,
+  defaultWindowLedgerPath,
   parseAgentActions,
   renderStage0SummaryTable,
   runProviderPreflight,
@@ -291,20 +292,49 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
     expect(cliFlagSwap.exitCode).toBe(1);
     expect(cliFlagSwap.stderr).toContain('PAID_WINDOW_REQUIRED');
 
-    // Invalid CLI flags exit 2 with descriptive stderr
+    // Invalid, missing, or empty CLI selector flags exit 2 before opening any ledger or provider
     expect((await runCli(['--selftest', '--workstreams', '0'], {})).exitCode).toBe(2);
     expect((await runCli(['--selftest', '--workstreams', '11'], {})).exitCode).toBe(2);
     expect((await runCli(['--selftest', '--workstreams', '--json'], {})).exitCode).toBe(2);
     expect((await runCli(['--stage0', '--arms', 'bogus'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--models', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--models=', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--models', ' , ', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--arms', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--arms', ' , ', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--concurrency', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--output', '--allow-paid'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--budget-ledger', '--allow-paid'], {})).exitCode).toBe(2);
   });
 
-  test('refuses joined --budget-run-id whose actual ledger cap exceeds --window-cap-usd before preflight', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-join-cap-'));
-    const ledgerPath = join(tmpDir, 'ledger.sqlite');
-    initLedger({ ledgerPath, programCapUsd: 100, reason: 'join cap guard test', log: () => {} });
-    const preOpened = BudgetRun.open({ runner: 'pre-opened', budgetUsd: 50, estimateUsd: null, ledgerPath, log: () => {} });
+  test('enforces window-level ledger cap across retries, joins, and explicit fetchImpl isolation', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-window-cap-'));
+    const oversizedLedger = join(tmpDir, 'oversized.sqlite');
+    const windowLedger = join(tmpDir, 'window.sqlite');
+    initLedger({ ledgerPath: oversizedLedger, programCapUsd: 100, reason: 'oversized ledger test', log: () => {} });
+    const preOpened = BudgetRun.open({ runner: 'pre-opened', budgetUsd: 50, estimateUsd: null, ledgerPath: oversizedLedger, log: () => {} });
     let fetchCalled = false;
     try {
+      // 1) Injected fetchImpl without explicit isolated env refuses at runStage0Paid boundary before guard/preflight.
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [buildWorkstreams()[0]!.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-env-check', cap_usd: 15 },
+          budgetOptions: { budgetUsd: 5, ledgerPath: windowLedger, programCapUsd: null },
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('{}', { status: 200 });
+          },
+        }),
+      ).rejects.toThrow('requires an explicit env object');
+      expect(fetchCalled).toBe(false);
+      expect(paidRequestGuardActive()).toBe(false);
+
+      // 2) Joined run on a ledger whose program cap exceeds --window-cap-usd refuses before preflight.
       await expect(
         runStage0Paid({
           models: ['particle:particle-1'],
@@ -315,7 +345,7 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
           paidWindow: { unit: 'wh-small-window', cap_usd: 15 },
           budgetOptions: {
             budgetUsd: null,
-            ledgerPath,
+            ledgerPath: oversizedLedger,
             programCapUsd: null,
             runId: preOpened.runId,
           },
@@ -325,9 +355,59 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
             return new Response('{}', { status: 200 });
           },
         }),
-      ).rejects.toThrow('exceeds granted paid window');
+      ).rejects.toThrow('above this campaign');
       expect(fetchCalled).toBe(false);
       expect(paidRequestGuardActive()).toBe(false);
+
+      // 3) New run (no runId) on an existing ledger whose program cap exceeds --window-cap-usd refuses before preflight.
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [buildWorkstreams()[0]!.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-small-window', cap_usd: 15 },
+          budgetOptions: { budgetUsd: 10, ledgerPath: oversizedLedger, programCapUsd: null },
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'over') },
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('{}', { status: 200 });
+          },
+        }),
+      ).rejects.toThrow('above this campaign');
+      expect(fetchCalled).toBe(false);
+
+      // 4) Cumulative spend across retries without --budget-run-id shares the window ledger balance.
+      initLedger({ ledgerPath: windowLedger, programCapUsd: 1, reason: 'window retry cap test', log: () => {} });
+      const firstRun = BudgetRun.open({ runner: 'prior-attempt', budgetUsd: 0.7, estimateUsd: null, ledgerPath: windowLedger, log: () => {} });
+      const resId = firstRun.reserve(0.65, 'prior attempt spend');
+      firstRun.settle(resId, { usd: 0.65, input_tokens: 100, output_tokens: 50 });
+      firstRun.close();
+
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [buildWorkstreams()[0]!.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-retry-window', cap_usd: 1 },
+          budgetOptions: { budgetUsd: 0.5, ledgerPath: windowLedger, programCapUsd: null },
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'retry') },
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('{}', { status: 200 });
+          },
+        }),
+      ).rejects.toThrow('exceeds the');
+      expect(fetchCalled).toBe(false);
+
+      // 5) Deterministic window ledger binding rejects path traversal / invalid unit names.
+      expect(defaultWindowLedgerPath('wh-stage0-1', join(tmpDir, 'ledger.sqlite'))).toBe(
+        join(tmpDir, 'windows', 'wh-stage0-1.sqlite'),
+      );
+      expect(() => defaultWindowLedgerPath('bad..unit')).toThrow(Stage0GuardError);
     } finally {
       preOpened.close();
       closeLedgers();
@@ -369,9 +449,25 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
       }),
     ).rejects.toThrow('requires an explicit env object');
 
-    // Non-loopback HTTP refuses; loopback proxy HTTP allowed.
-    expect(() => assertSecureCredentialTransport('http://api.anthropic.com/v1/messages', 'anthropic')).toThrow(Stage0GuardError);
-    expect(() => assertSecureCredentialTransport('http://127.0.0.1:8787/v1/messages', 'anthropic')).not.toThrow();
+    // Non-loopback HTTP refuses without leaking raw URL credentials; loopback proxy HTTP allowed.
+    const secretProxyPath = '/tok-secret-seg/v1/messages';
+    const secretProxyQuery = '?token=hidden99';
+    const credUrl = ['http://', 'acct', ':', 'pass99', '@proxy.example.com:8080', secretProxyPath, secretProxyQuery].join('');
+    try {
+      assertSecureCredentialTransport(credUrl, 'anthropic');
+      expect.unreachable('expected INSECURE_TRANSPORT');
+    } catch (err) {
+      expect(err).toBeInstanceOf(Stage0GuardError);
+      expect((err as Stage0GuardError).code).toBe('INSECURE_TRANSPORT');
+      const msg = (err as Error).message;
+      expect(msg).toContain('anthropic');
+      expect(msg).toContain('http://proxy.example.com:8080');
+      expect(msg).not.toContain('pass99');
+      expect(msg).not.toContain('tok-secret-seg');
+      expect(msg).not.toContain('hidden99');
+    }
+    const loopbackProxy = ['http://127.0.0.1', ':8787', '/v1/messages'].join('');
+    expect(() => assertSecureCredentialTransport(loopbackProxy, 'anthropic')).not.toThrow();
 
     let leakedFetch = false;
     await expect(
@@ -445,7 +541,7 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
     let fetchCalls = 0;
 
     const ledgerPath = join(tmpDir, 'ledger.sqlite');
-    initLedger({ ledgerPath, programCapUsd: 100, reason: 'write-hygiene keyless mock test', log: () => {} });
+    initLedger({ ledgerPath, programCapUsd: 15, reason: 'write-hygiene keyless mock test', log: () => {} });
     try {
       // 1) Clean run across Opus 5.5 and particle-1
       const receipt = await runStage0Paid({
@@ -608,6 +704,44 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
       ).rejects.toThrow('HTTP 401');
       expect(paidRequestGuardActive()).toBe(false);
       expect(globalThis.fetch).toBe(fetchBefore);
+
+      // 4) Usable paid responses lacking usage metadata suppress numeric costPerCorrectAnswer instead of reporting 0.0000
+      const noUsageReceipt = await runStage0Paid({
+        models: ['anthropic:claude-opus-5-5'],
+        arms: ['raw_archive_only'],
+        workstreamIds: [ws0.id],
+        concurrency: 1,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-no-usage', cap_usd: 15 },
+        budgetOptions: { budgetUsd: 2, ledgerPath, programCapUsd: null },
+        env: { ANTHROPIC_API_KEY: fakeCredential('ant', 'nousage') },
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            messages?: Array<{ role: string; content: string }>;
+          };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          const replyText = userMsg.startsWith('Question:')
+            ? (answersByAttr.get(userMsg.split('\n')[0]!.replace(/^Question:\s*/, '').trim()) ?? 'OK')
+            : 'OK';
+          return new Response(
+            JSON.stringify({
+              id: 'msg_no_usage',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-opus-5-5',
+              content: [{ type: 'text', text: replyText }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      expect(noUsageReceipt.complete).toBe(true);
+      const noUsageCard = noUsageReceipt.scorecards[0]!;
+      expect(noUsageCard.currentFactAccuracy).toBe(1);
+      expect(noUsageCard.costUsd).toBeNull();
+      expect(noUsageCard.costPerCorrectAnswer).toBeNull();
+      expect(renderStage0SummaryTable(noUsageReceipt.scorecards)).toContain('| n/a |');
+      expect(noUsageReceipt.cost.usd).toBeGreaterThan(0);
     } finally {
       closeLedgers();
       rmSync(tmpDir, { recursive: true, force: true });

@@ -36,6 +36,10 @@ function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
 }
 
+function isFlagPresent(argv: readonly string[], name: string): boolean {
+  return argv.some(a => a === name || a.startsWith(`${name}=`));
+}
+
 const USAGE = [
   'Usage:',
   '  bun eval/runner/write-hygiene/cli.ts --selftest [--workstreams <1..10>] [--json]',
@@ -50,7 +54,7 @@ export async function runCli(
   env: Record<string, string | undefined> = process.env,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const jsonOut = hasFlag(argv, '--json');
-  const wsFlagPresent = argv.some(a => a === '--workstreams' || a.startsWith('--workstreams='));
+  const wsFlagPresent = isFlagPresent(argv, '--workstreams');
   const wsRaw = readFlag(argv, '--workstreams');
   if (wsFlagPresent && wsRaw === undefined) {
     return { exitCode: 2, stdout: '', stderr: 'Missing value for --workstreams (expected integer 1..10)\n' };
@@ -130,28 +134,71 @@ export async function runCli(
 
   if (hasFlag(argv, '--stage0')) {
     try {
+      const modelsFlagPresent = isFlagPresent(argv, '--models');
       const modelsRaw = readFlag(argv, '--models');
-      const models = modelsRaw ? modelsRaw.split(',').map(s => s.trim()).filter(Boolean) : [...STAGE0_ALLOWED_MODELS];
-
-      const armsFlagPresent = argv.some(a => a === '--arms' || a.startsWith('--arms='));
-      const armsRaw = readFlag(argv, '--arms');
-      if (armsFlagPresent && !armsRaw) {
-        return { exitCode: 2, stdout: '', stderr: `Missing value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n` };
+      if (modelsFlagPresent && modelsRaw === undefined) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `Missing value for --models. Expected one or more of: ${STAGE0_ALLOWED_MODELS.join(', ')}\n`,
+        };
       }
-      const arms = armsRaw
-        ? (armsRaw.split(',').map(s => s.trim()).filter(Boolean) as WritePolicyArm[])
+      const models = modelsFlagPresent
+        ? modelsRaw!.split(',').map(s => s.trim()).filter(Boolean)
+        : [...STAGE0_ALLOWED_MODELS];
+      if (models.length === 0) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `Empty value for --models. Expected one or more of: ${STAGE0_ALLOWED_MODELS.join(', ')}\n`,
+        };
+      }
+
+      const armsFlagPresent = isFlagPresent(argv, '--arms');
+      const armsRaw = readFlag(argv, '--arms');
+      if (armsFlagPresent && armsRaw === undefined) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `Missing value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n`,
+        };
+      }
+      const arms = armsFlagPresent
+        ? (armsRaw!.split(',').map(s => s.trim()).filter(Boolean) as WritePolicyArm[])
         : [...WRITE_POLICY_ARMS];
+      if (arms.length === 0) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `Empty value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n`,
+        };
+      }
       for (const a of arms) {
         if (!WRITE_POLICY_ARMS.includes(a)) {
           return { exitCode: 2, stdout: '', stderr: `Unknown arm ${JSON.stringify(a)}. Expected one of: ${WRITE_POLICY_ARMS.join(', ')}\n` };
         }
       }
 
+      const concFlagPresent = isFlagPresent(argv, '--concurrency');
       const concRaw = readFlag(argv, '--concurrency');
+      if (concFlagPresent && concRaw === undefined) {
+        return { exitCode: 2, stdout: '', stderr: 'Missing value for --concurrency (expected positive integer)\n' };
+      }
       const concurrency = concRaw !== undefined ? Number(concRaw) : 2;
+
+      const outputFlagPresent = isFlagPresent(argv, '--output');
+      const outputDir = readFlag(argv, '--output');
+      if (outputFlagPresent && outputDir === undefined) {
+        return { exitCode: 2, stdout: '', stderr: 'Missing value for --output (expected directory path)\n' };
+      }
+
+      const ledgerFlagPresent = isFlagPresent(argv, '--budget-ledger');
+      if (ledgerFlagPresent && readFlag(argv, '--budget-ledger') === undefined) {
+        return { exitCode: 2, stdout: '', stderr: 'Missing value for --budget-ledger (expected ledger path)\n' };
+      }
+
       const allowPaid = hasFlag(argv, '--allow-paid');
       const paidWindow = paidWindowArgs(argv);
-      const outputDir = readFlag(argv, '--output');
       const budgetOptions = budgetOptionsFrom(argv, env);
 
       const receipt = await runStage0Paid({
