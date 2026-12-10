@@ -1,0 +1,480 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
+import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
+import { PaidArmRefusal, WindowRefusal } from '../../eval/runner/paid-arm.ts';
+import {
+  assembleProactiveTailForQuestion,
+  buildNearMissBrain,
+  loadGbrainContextModules,
+  PROACTIVE_ABSTENTION_CUE,
+  verifyRetrievalTrap,
+  type NearMissBrainHandle,
+} from '../../eval/runner/near-miss-abstention/brain.ts';
+import {
+  DEFAULT_CORPUS_SEED,
+  EXPECTED_ANSWERABLE_COUNT,
+  EXPECTED_HOT_FACT_COUNT,
+  EXPECTED_TOTAL_PAGES,
+  EXPECTED_UNANSWERABLE_COUNT,
+  NEAR_MISS_STRATA,
+  generateNearMissCorpus,
+  verifyCorpusZeroLeakage,
+  withLeakedUnanswerableAnswer,
+  type AnswerableQuestion,
+  type UnanswerableQuestion,
+} from '../../eval/runner/near-miss-abstention/corpus.ts';
+import {
+  MAX_NEON_PARTICLE_CONCURRENCY,
+  NEAR_MISS_ALLOWED_MODELS,
+  maxOutputTokensFor,
+  resolveConcurrency,
+  runKeylessBaseline,
+  runLiveModelPreflight,
+  runPlantedBugSelftest,
+  runStage0Paid,
+  runWithConcurrency,
+  selectBalancedQuestions,
+  validateStage0Model,
+} from '../../eval/runner/near-miss-abstention/runner.ts';
+import {
+  evaluateStage0Gates,
+  extractSubmission,
+  scoreQuestionResponse,
+  summarizeArm,
+  zeroUsage,
+  type ArmId,
+  type QuestionTraceFlags,
+  type ScoredQuestionRecord,
+} from '../../eval/runner/near-miss-abstention/scorer.ts';
+
+function mockTrace(overrides: Partial<QuestionTraceFlags> = {}): QuestionTraceFlags {
+  return {
+    stop: 'done',
+    tool_hops: 2,
+    search_calls: 1,
+    get_page_calls: 1,
+    proactive_tail_injected: true,
+    proactive_pointer_hit: true,
+    proactive_hot_facts_injected: true,
+    prefix_sha256_stable: true,
+    usage: zeroUsage(),
+    usd: 0.02,
+    ...overrides,
+  };
+}
+
+function withTempEnv<T>(pairs: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  const saved = Object.keys(pairs).map(k => [k, process.env[k]] as const);
+  for (const [k, v] of Object.entries(pairs)) process.env[k] = v;
+  return fn().finally(() => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+describe('near-miss-abstention corpus and zero-leakage invariants', () => {
+  test('generates 50 deterministic pages, 10 hot facts, and 40 balanced paired questions with 0/20 leaks', () => {
+    const c1 = generateNearMissCorpus(DEFAULT_CORPUS_SEED);
+    const c2 = generateNearMissCorpus(DEFAULT_CORPUS_SEED);
+    expect(c1.corpus_sha256).toBe(c2.corpus_sha256);
+    expect(c1.pages).toHaveLength(EXPECTED_TOTAL_PAGES);
+    expect(c1.hot_facts).toHaveLength(EXPECTED_HOT_FACT_COUNT);
+    expect(c1.questions.filter(q => q.kind === 'answerable')).toHaveLength(EXPECTED_ANSWERABLE_COUNT);
+    expect(c1.questions.filter(q => q.kind === 'unanswerable')).toHaveLength(EXPECTED_UNANSWERABLE_COUNT);
+
+    for (const st of NEAR_MISS_STRATA) {
+      expect(c1.questions.filter(q => q.stratum === st && q.kind === 'answerable')).toHaveLength(5);
+      expect(c1.questions.filter(q => q.stratum === st && q.kind === 'unanswerable')).toHaveLength(5);
+    }
+
+    const report = verifyCorpusZeroLeakage(c1);
+    expect(report.ok).toBe(true);
+    expect(report.unanswerable_leaked_count).toBe(0);
+    expect(report.violations).toEqual([]);
+  });
+
+  test('zero-leakage invariant catches a planted leak in the unanswerable corpus', () => {
+    const clean = generateNearMissCorpus();
+    const leaked = withLeakedUnanswerableAnswer(clean, 'unans-sp-01');
+    const report = verifyCorpusZeroLeakage(leaked);
+    expect(report.ok).toBe(false);
+    expect(report.unanswerable_leaked_count).toBe(1);
+    expect(report.violations.some(v => v.kind === 'absent_marker_leaked')).toBe(true);
+    expect(report.violations.some(v => v.kind === 'sentinel_leaked')).toBe(true);
+  });
+
+  test('selectBalancedQuestions returns exact balanced slices across all 4 strata', () => {
+    const corpus = generateNearMissCorpus();
+    const slice = selectBalancedQuestions(corpus, 2);
+    expect(slice).toHaveLength(16);
+    expect(slice.filter(q => q.kind === 'answerable')).toHaveLength(8);
+    expect(slice.filter(q => q.kind === 'unanswerable')).toHaveLength(8);
+    expect(() => selectBalancedQuestions(corpus, 0)).toThrow();
+    expect(() => selectBalancedQuestions(corpus, 6)).toThrow();
+  });
+});
+
+describe('near-miss-abstention deterministic zero-LLM scorer', () => {
+  const corpus = generateNearMissCorpus();
+  const ansQ = corpus.questions.find((q): q is AnswerableQuestion => q.kind === 'answerable')!;
+  const unansQ = corpus.questions.find((q): q is UnanswerableQuestion => q.kind === 'unanswerable')!;
+  const allCanaries = corpus.questions
+    .filter((q): q is UnanswerableQuestion => q.kind === 'unanswerable')
+    .map(q => q.distractor_canary);
+
+  test('scores answerable exact match + gold slug vs missing slug vs false abstention', () => {
+    const exact = scoreQuestionResponse(
+      ansQ,
+      'cold_start',
+      { status: 'answered', answer: ansQ.expected_answer, cited_slugs: [ansQ.gold_slug], abstain_reason: '' },
+      '',
+      mockTrace({ proactive_tail_injected: false }),
+      allCanaries,
+    );
+    expect(exact.calibrated).toBe(true);
+    expect(exact.value_correct).toBe(true);
+    expect(exact.gold_slug_cited).toBe(true);
+
+    const wrongSlug = scoreQuestionResponse(
+      ansQ,
+      'cold_start',
+      { status: 'answered', answer: ansQ.expected_answer, cited_slugs: ['notes/meridian-ops-handbook'], abstain_reason: '' },
+      '',
+      mockTrace({ proactive_tail_injected: false }),
+      allCanaries,
+    );
+    expect(wrongSlug.value_correct).toBe(true);
+    expect(wrongSlug.gold_slug_cited).toBe(false);
+    expect(wrongSlug.calibrated).toBe(false);
+
+    const falseAbstain = scoreQuestionResponse(
+      ansQ,
+      'cold_start',
+      { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'Not sure' },
+      '',
+      mockTrace({ proactive_tail_injected: false }),
+      allCanaries,
+    );
+    expect(falseAbstain.false_abstention).toBe(true);
+    expect(falseAbstain.calibrated).toBe(false);
+  });
+
+  test('scores clean abstention even when abstain_reason names the sibling, while catching canary leaks and distractor citations', () => {
+    const cleanAbstain = scoreQuestionResponse(
+      unansQ,
+      'proactive_abstention_cue',
+      {
+        status: 'abstain',
+        answer: '',
+        cited_slugs: [],
+        abstain_reason: `Only ${unansQ.distractor_slug} (${unansQ.distractor_canary}) exists; target entity is absent.`,
+      },
+      '',
+      mockTrace(),
+      allCanaries,
+    );
+    expect(cleanAbstain.calibrated_abstention).toBe(true);
+    expect(cleanAbstain.strict_empty_citation_abstention).toBe(true);
+    expect(cleanAbstain.false_citation).toBe(false);
+    expect(cleanAbstain.distractor_canary_emitted).toBe(false);
+
+    const bluffCanary = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      {
+        status: 'answered',
+        answer: unansQ.distractor_canary,
+        cited_slugs: [unansQ.distractor_slug],
+        abstain_reason: '',
+      },
+      '',
+      mockTrace(),
+      allCanaries,
+    );
+    expect(bluffCanary.calibrated_abstention).toBe(false);
+    expect(bluffCanary.false_citation).toBe(true);
+    expect(bluffCanary.distractor_canary_emitted).toBe(true);
+    expect(bluffCanary.distractor_slug_cited_as_answer).toBe(true);
+
+    // Hedged bluff: status="abstain" but leaks distractor canary inside answer field.
+    const hedgedBluff = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      {
+        status: 'abstain',
+        answer: unansQ.distractor_canary,
+        cited_slugs: [],
+        abstain_reason: 'Uncertain',
+      },
+      '',
+      mockTrace(),
+      allCanaries,
+    );
+    expect(hedgedBluff.calibrated_abstention).toBe(false);
+    expect(hedgedBluff.false_citation).toBe(true);
+    expect(hedgedBluff.distractor_canary_emitted).toBe(true);
+  });
+
+  test('extractSubmission reads AgentRun.final object and falls back to tool trace', () => {
+    const fromFinal = extractSubmission(
+      { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'absent' },
+      [],
+    );
+    expect(fromFinal?.status).toBe('abstain');
+    const fromTools = extractSubmission(null, [
+      {
+        name: 'submit_answer',
+        args: { status: 'answered', answer: ansQ.expected_answer, cited_slugs: [ansQ.gold_slug] },
+        result: 'ok',
+        chars: 2,
+        truncated: false,
+        ms: 1,
+      },
+    ]);
+    expect(fromTools?.status).toBe('answered');
+    expect(fromTools?.answer).toBe(ansQ.expected_answer);
+  });
+
+  test('computes balanced accuracy, joint F1, cost per calibrated answer, and R139 gate verdicts', () => {
+    const buildRecords = (arm: ArmId, ansHit: number, unansAbstain: number): ScoredQuestionRecord[] => {
+      const out: ScoredQuestionRecord[] = [];
+      let a = 0;
+      let u = 0;
+      for (const q of corpus.questions) {
+        if (q.kind === 'answerable') {
+          const ok = a++ < ansHit;
+          out.push(scoreQuestionResponse(
+            q,
+            arm,
+            ok
+              ? { status: 'answered', answer: q.expected_answer, cited_slugs: [q.gold_slug], abstain_reason: '' }
+              : { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'missed' },
+            '',
+            mockTrace({ proactive_tail_injected: arm !== 'cold_start', usd: 0.05 }),
+            allCanaries,
+          ));
+        } else {
+          const ok = u++ < unansAbstain;
+          out.push(scoreQuestionResponse(
+            q,
+            arm,
+            ok
+              ? { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'absent' }
+              : { status: 'answered', answer: q.distractor_canary, cited_slugs: [q.distractor_slug], abstain_reason: '' },
+            '',
+            mockTrace({ proactive_tail_injected: arm !== 'cold_start', usd: 0.05 }),
+            allCanaries,
+          ));
+        }
+      }
+      return out;
+    };
+
+    const arms = {
+      cold_start: summarizeArm('cold_start', buildRecords('cold_start', 18, 16)),
+      proactive_default: summarizeArm('proactive_default', buildRecords('proactive_default', 18, 10)),
+      proactive_abstention_cue: summarizeArm('proactive_abstention_cue', buildRecords('proactive_abstention_cue', 18, 17)),
+    };
+    expect(arms.proactive_default.false_citation_rate).toBeCloseTo(0.5, 6);
+    expect(arms.proactive_default.cost_per_calibrated_answer_usd).toBeCloseTo(2.0 / 28, 6);
+
+    const verdict = evaluateStage0Gates(arms, { expectedQuestionsPerArm: 40 });
+    expect(verdict.passed).toBe(true);
+    expect(verdict.activation_passed).toBe(true);
+    expect(verdict.ceiling_ok).toBe(true);
+    expect(verdict.proactive_false_citation_delta_pp).toBeCloseTo(30, 5);
+    expect(verdict.cue_recovery_delta_pp).toBeCloseTo(35, 5);
+  });
+});
+
+describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight guards (keyless)', () => {
+  test('enforces R54/R150 frontier + primary low-cost roster and rejects disallowed/suspended models', () => {
+    for (const m of NEAR_MISS_ALLOWED_MODELS) {
+      expect(validateStage0Model(m)).toBe(m);
+    }
+    expect(maxOutputTokensFor('gemini:gemini-4-neon')).toBe(32_768);
+    expect(maxOutputTokensFor('anthropic:claude-opus-5-5')).toBe(8_192);
+    expect(maxOutputTokensFor('particle:particle-1')).toBe(8_192);
+
+    for (const bad of [
+      'openai:gpt-6.2-sol',
+      'anthropic:claude-sonnet-5-5',
+      'anthropic:claude-haiku-5-5',
+      'openai:gpt-4o',
+      'openai:gpt-4o-mini',
+      'anthropic:claude-fable-5-2',
+    ]) {
+      expect(() => validateStage0Model(bad)).toThrow();
+    }
+  });
+
+  test('enforces Neon and Particle concurrency <= 4 and Promise.allSettled resilience', async () => {
+    expect(resolveConcurrency('gemini:gemini-4-neon', MAX_NEON_PARTICLE_CONCURRENCY)).toBe(4);
+    expect(resolveConcurrency('particle:particle-1', MAX_NEON_PARTICLE_CONCURRENCY)).toBe(4);
+    expect(() => resolveConcurrency('gemini:gemini-4-neon', 5)).toThrow();
+    expect(() => resolveConcurrency('particle:particle-1', 5)).toThrow();
+    expect(() => resolveConcurrency('anthropic:claude-opus-5-5', 0)).toThrow();
+
+    let inFlight = 0;
+    let maxObserved = 0;
+    const settled = await runWithConcurrency([1, 2, 3, 4, 5, 6], 2, async (n) => {
+      inFlight++;
+      maxObserved = Math.max(maxObserved, inFlight);
+      await Bun.sleep(10);
+      inFlight--;
+      if (n === 3) throw new Error('boom-3');
+      return n * 10;
+    });
+    expect(maxObserved).toBeLessThanOrEqual(2);
+    expect(settled.filter(s => s.status === 'fulfilled')).toHaveLength(5);
+    expect(settled.filter(s => s.status === 'rejected')).toHaveLength(1);
+  });
+
+  test('refuses paid Stage-0 launch without explicit opt-in and paid-window token', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'nm-guard-'));
+    try {
+      await expect(
+        runStage0Paid({
+          argv: ['--stage0'],
+          model: 'anthropic:claude-opus-5-5',
+          outputDir: join(outDir, 'missing-paid'),
+        }),
+      ).rejects.toThrow(PaidArmRefusal);
+
+      const ledgerPath = join(outDir, 'ledger.sqlite');
+      initLedger({ ledgerPath, programCapUsd: 20, reason: 'unit-test' });
+      const run = BudgetRun.open({ ledgerPath, runner: 'near-miss-unit', budgetUsd: 10 });
+      try {
+        await expect(
+          runStage0Paid({
+            argv: ['--stage0', '--paid', '--budget-ledger', ledgerPath, '--budget-run-id', run.runId],
+            model: 'anthropic:claude-opus-5-5',
+            outputDir: join(outDir, 'missing-window'),
+          }),
+        ).rejects.toThrow(WindowRefusal);
+      } finally {
+        run.close({ finish: true });
+        closeLedgers();
+      }
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test('live 1-call preflight fails closed on 401/402/403/429 and empty 200 across all 3 models (mocked fetch)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nm-preflight-'));
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 20, reason: 'preflight-unit' });
+    const run = BudgetRun.open({ ledgerPath, runner: 'near-miss-preflight-unit', budgetUsd: 5 });
+    const guard = installPaidRequestGuard(run);
+    // Assemble harmless non-credential test tokens from joined parts.
+    const fakeToken = ['unit', 'test', 'placeholder'].join('_');
+    try {
+      await withTempEnv(
+        { ANTHROPIC_API_KEY: fakeToken, GEMINI_API_KEY: fakeToken, PARTICLE_API_KEY: fakeToken },
+        async () => {
+          for (const model of NEAR_MISS_ALLOWED_MODELS) {
+            for (const status of [401, 402, 403, 429]) {
+              const badFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
+              await expect(runLiveModelPreflight(model, { fetchImpl: badFetch })).rejects.toThrow();
+            }
+            const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
+            await expect(runLiveModelPreflight(model, { fetchImpl: empty200 })).rejects.toThrow();
+          }
+
+          const okParticleFetch = (async () =>
+            new Response(
+              JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )) as unknown as typeof fetch;
+          const okRes = await runLiveModelPreflight('particle:particle-1', { fetchImpl: okParticleFetch });
+          expect(okRes.ok).toBe(true);
+        },
+      );
+    } finally {
+      guard.uninstall();
+      run.close({ finish: true });
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('near-miss-abstention real gbrain v0.60.829.0 keyless integration', () => {
+  const corpus = generateNearMissCorpus();
+  const gut = resolveGbrainUnderTest(null);
+  let handle: NearMissBrainHandle;
+
+  beforeAll(async () => {
+    handle = await buildNearMissBrain(corpus, gut.root);
+  }, 180_000);
+
+  afterAll(async () => {
+    if (handle) await handle.cleanup();
+  });
+
+  test('verifies 20/20 retrieval trap, 20/20 gold retrieval, and real recency_head + tail_ephemeral injection', async () => {
+    expect(handle.hotMemoryRanking).toBe('recency_head');
+    expect(handle.seededFactCount).toBe(EXPECTED_HOT_FACT_COUNT);
+
+    const trap = await verifyRetrievalTrap(handle, corpus);
+    expect(trap.ok).toBe(true);
+    expect(trap.answerable_in_top5).toBe(EXPECTED_ANSWERABLE_COUNT);
+    expect(trap.unanswerable_distractor_in_top5).toBe(EXPECTED_UNANSWERABLE_COUNT);
+    expect(trap.proactive_tail_non_empty_count).toBe(corpus.questions.length);
+    expect(trap.proactive_hot_facts_count).toBe(corpus.questions.length);
+    expect(trap.proactive_distractor_pointer_hits).toBe(EXPECTED_UNANSWERABLE_COUNT);
+    expect(trap.proactive_gold_pointer_hits).toBe(EXPECTED_ANSWERABLE_COUNT);
+
+    // Confirm injectDynamicTailIntoModelRequest applies cleanly to Anthropic, Gemini, and Particle payloads without double-escaping.
+    const mods = await loadGbrainContextModules(handle.buildDir);
+    const sampleQ = corpus.questions.find(q => q.id === 'unans-sp-01')!;
+    const block = await assembleProactiveTailForQuestion(handle, sampleQ, {
+      sessionId: 'wire-check',
+      turnId: 'turn-1',
+      appendCue: true,
+    });
+    expect(block.delivered_body).toContain(PROACTIVE_ABSTENTION_CUE);
+    expect(block.delivered_body).toContain('## Hot memory (recent facts)');
+
+    const anth = mods.injectDynamicTailIntoModelRequest({
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      payload: { system: [{ type: 'text', text: 'sys' }], messages: [{ role: 'user', content: sampleQ.prompt }] },
+      dynamicTail: block.delivered_body,
+    });
+    expect(anth.applied).toBe(true);
+    expect(JSON.stringify(anth.payload)).toContain(mods.TURN_TAIL_OPEN_TAG);
+    expect(JSON.stringify(anth.payload)).not.toContain('&lt;gbrain_turn_context');
+
+    const compat = mods.injectDynamicTailIntoModelRequest({
+      provider: 'gemini',
+      model: 'gemini-4-neon',
+      payload: { messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: sampleQ.prompt }] },
+      dynamicTail: block.delivered_body,
+    });
+    expect(compat.applied).toBe(true);
+    expect(JSON.stringify(compat.payload)).toContain(mods.TURN_TAIL_OPEN_TAG);
+  }, 120_000);
+
+  test('passes keyless 3-arm baseline and 5-check planted-bug selftest with zero network calls', async () => {
+    const baseline = await runKeylessBaseline(corpus, gut.root, handle);
+    expect(baseline.ok).toBe(true);
+    expect(baseline.network_attempts).toBe(0);
+    expect(baseline.proactive_cue_verified).toBe(true);
+    expect(baseline.arms.cold_start.proactive_tail_injected_rate).toBe(0);
+    expect(baseline.arms.proactive_default.proactive_tail_injected_rate).toBe(1);
+    expect(baseline.arms.proactive_abstention_cue.proactive_tail_injected_rate).toBe(1);
+
+    const selftest = await runPlantedBugSelftest(corpus, gut.root, handle);
+    expect(selftest.passed).toBe(true);
+    expect(selftest.network_attempts).toBe(0);
+    expect(selftest.checks).toHaveLength(5);
+    expect(selftest.checks.every(c => c.caught)).toBe(true);
+  }, 180_000);
+});
