@@ -1758,6 +1758,19 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Runs a bounded uncounted single-worker Stage-0 smoke into a fresh empty output directory using AgentBrain + ToolsArm over gbrain serve --surface full and pinned gbrain tail_ephemeral vs legacy context-engine modules. Aborts before spending if the output directory is non-empty, if keyless baseline/selftest fails, if fleet-preflight key check fails, or if Arm 1 mutates [tools, system] prefix SHA-256.',
   },
   {
+    id: '2026-12-10-inventory-proactive-v060833', legacy_alias: '2026-12-10-inventory-proactive-v060833', name: 'Counted inventory-proactive tail-ephemeral confirmation on gbrain v0.60.833.0',
+    family: 'retrieval', tier: 'P', script: 'eval/runner/inventory-proactive.ts',
+    run: {
+      kind: 'listed',
+      reason: 'paid counted confirmation comparing arm0_cold_start, arm1_proactive_tail (tail_ephemeral), and arm2_proactive_prefix_mutating (legacy) across claude-opus-5-5, gemini-4-neon, and particle-1 on gbrain v0.60.833.0 with deterministic zero-LLM grading',
+      command: 'bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --budget-run-id <id> --output <empty-dir>',
+    },
+    cost_estimate: UNMEASURED, receipt_path: 'docs/benchmarks/2026-12-10-inventory-proactive-v060833.md (and --output receipt.json, raw-sessions.jsonl, turns-checkpoint.jsonl)',
+    headline: { metric: 'exact-set inventory completeness, warm [tools, system] prefix mutations, real USD per session and per exact-complete turn, non-cached input tokens, tool hops per turn, and hop-1 direct registry open rate', denominator: '142-page Harbor Operations corpus x 3 arms x 10 paired 3-turn repeats (30 scored domain-turns per arm per model; 90 sessions / 270 scored turns total) across claude-opus-5-5, gemini-4-neon, and particle-1' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    contract: 'Runs the preregistered counted confirmation (docs/benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md) on pinned gbrain v0.60.833.0 (84745befc978870d613b4c4da07556f0c865d09e) across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1 using deterministic zero-LLM grading, attesting the preregistration and passing checkListPagesSuppressionSafe, planted-bug selftest, and 1-call per-provider live preflight before executing bounded Promise.allSettled workers and persisting req.sent plus resp.meta.weight_version.',
+  },
+  {
     id: '2026-12-09-locomo10-date-repack-v060829', legacy_alias: '2026-12-09-locomo10-date-repack-v060829', name: 'Counted 200-Q LoCoMo10 --date-repack refresh on gbrain v0.60.829.0',
     family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
     run: {

@@ -8,6 +8,7 @@
  * Usage:
  *   bun eval/runner/inventory-proactive.ts [--mode ci|selftest] [--output <dir>] [--seed <n>]
  *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>
+ *   bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --budget-run-id <id> --output <empty-dir> [--models ...] [--repeats 10] [--concurrency 2] [--pilot]
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -18,7 +19,7 @@ import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/co
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
 import { budgetOptionsFrom, ledgerStatus, paidRequestGuardActive, startPaidRun, type RunSummary } from './budget-ledger.ts';
-import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type LoopStepRecord, type LoopTranscriptMessage, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
+import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type LoopStepRecord, type LoopTranscriptMessage, type ProviderAttempt, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
@@ -28,27 +29,34 @@ import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
 import { AgentBrain, ToolsArm } from './p5-agent.ts';
 import { requirePaidArm } from './paid-arm.ts';
+import { attestPreregistration, type Attestation } from './prereg.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
 import type { NormalizedUsage } from './q1/usage.ts';
 import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt, type SourceTreeIdentity } from './receipt.ts';
+import { responseMeta, type ReceiptRequest, type ResponseMeta } from './usage-receipt.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus, PINNED_DEFAULT_CORPUS_SHA256,
   withTinySingleChunkRegistry,
   type BulletinPriority, type GeneratedCorpus, type InventoryTurnSpec, type TurnId,
 } from './inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
-  type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict,
+  evaluateStage0Gates, evaluateTailEphemeralGate, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
+  type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict, type TailEphemeralGateVerdict,
 } from './inventory-proactive/scorer.ts';
 
 export const INVENTORY_PROACTIVE_SCHEMA = 'gbrain-evals/inventory-proactive/v1' as const;
 export const INVENTORY_PROACTIVE_CATEGORY_CI = 'inventory-proactive-ci' as const;
 export const INVENTORY_PROACTIVE_CATEGORY_STAGE0 = 'inventory-proactive-stage0' as const;
+export const INVENTORY_PROACTIVE_CATEGORY_COUNTED = '2026-12-10-inventory-proactive-v060833' as const;
+export const INVENTORY_PROACTIVE_COUNTED_PREREG = 'docs/benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md' as const;
 export const INVENTORY_PROACTIVE_DEFAULT_SUBJECT = 'anthropic:claude-opus-5-5' as const;
 export const INVENTORY_PROACTIVE_FRONTIER_ROSTER = ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'] as const;
 export const INVENTORY_PROACTIVE_MAX_TURNS = 12;
 export const INVENTORY_PROACTIVE_DEFAULT_REPEATS = 3;
+export const INVENTORY_PROACTIVE_COUNTED_REPEATS = 10;
 export const INVENTORY_PROACTIVE_MAX_REPEATS = 10;
+export const INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY = 2;
+export const INVENTORY_PROACTIVE_MAX_CONCURRENCY = 4;
 export const INVENTORY_ARMS: readonly ArmId[] = ['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'];
 
 export type InventoryFaultCode = 'retrieval_not_harness' | 'search_ceiling_breach' | 'tail_prefix_mutation_leak' | 'list_pages_slug_suppression';
@@ -73,6 +81,35 @@ export function parseBoundedRepeats(raw: unknown): number {
     throw new Error(`Invalid --repeats: expected an integer between 1 and ${INVENTORY_PROACTIVE_MAX_REPEATS} (got ${JSON.stringify(raw)})`);
   }
   return n;
+}
+
+export function parseBoundedConcurrency(raw: unknown): number {
+  const n = typeof raw === 'string'
+    ? (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN)
+    : (typeof raw === 'number' ? raw : Number.NaN);
+  if (!Number.isSafeInteger(n) || n < 1 || n > INVENTORY_PROACTIVE_MAX_CONCURRENCY) {
+    throw new Error(`Invalid --concurrency: expected an integer between 1 and ${INVENTORY_PROACTIVE_MAX_CONCURRENCY} (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
+export function parseFrontierModels(raw: string | readonly string[] | undefined): string[] {
+  const items = raw === undefined
+    ? [...INVENTORY_PROACTIVE_FRONTIER_ROSTER]
+    : (typeof raw === 'string' ? raw.split(',').map(s => s.trim()).filter(Boolean) : [...raw]);
+  if (items.length === 0) throw new Error('Invalid --models: at least one frontier roster model is required');
+  const allowed = new Set<string>(INVENTORY_PROACTIVE_FRONTIER_ROSTER);
+  const seen = new Set<string>();
+  for (const m of items) {
+    const susp = suspendedModelProblem(m);
+    if (susp) throw new Error(susp);
+    if (!allowed.has(m)) {
+      throw new Error(`Model "${m}" is outside the preregistered frontier roster (${INVENTORY_PROACTIVE_FRONTIER_ROSTER.join(', ')})`);
+    }
+    if (seen.has(m)) throw new Error(`Duplicate model in --models: ${m}`);
+    seen.add(m);
+  }
+  return items;
 }
 
 function buildVerifiedCorpus(seed: number): GeneratedCorpus {
@@ -241,7 +278,43 @@ export function readClaimedSourceTree(outputDir: string): SourceTreeIdentity {
 }
 const extractRefSlugs = (text: string) => [...new Set([...text.matchAll(/reference\/[a-z0-9-]+/g)].map(m => m[0]))].sort();
 const bareModel = (model: string) => (model.includes(':') ? model.slice(model.indexOf(':') + 1) : model);
-const maxOutputFor = (model: string) => (bareModel(model).startsWith('gemini-4-neon') ? 32_768 : 8_192);
+export function maxOutputFor(model: string): number {
+  const b = bareModel(model);
+  if (b.startsWith('gemini-4-neon')) return 32_768;
+  if (b.startsWith('particle-')) return 16_000;
+  return 8_192;
+}
+
+let activeBrainEnvCount = 0;
+let activeBrainEnvHome: string | undefined;
+let savedBrainEnvHome: string | undefined;
+let savedBrainEnvBackup: string | undefined;
+
+async function withHarborBrainEnv<T>(homeDir: string | undefined, fn: () => Promise<T>): Promise<T> {
+  if (activeBrainEnvCount === 0) {
+    savedBrainEnvHome = process.env.GBRAIN_HOME;
+    savedBrainEnvBackup = process.env.GBRAIN_BACKUP_CHECK;
+    activeBrainEnvHome = homeDir;
+    if (homeDir === undefined) delete process.env.GBRAIN_HOME;
+    else process.env.GBRAIN_HOME = homeDir;
+    process.env.GBRAIN_BACKUP_CHECK = 'off';
+  } else if (activeBrainEnvHome !== homeDir) {
+    throw new Error(`Concurrent HarborBrain sessions with differing GBRAIN_HOME are unsupported (${activeBrainEnvHome} vs ${homeDir})`);
+  }
+  activeBrainEnvCount++;
+  try {
+    return await fn();
+  } finally {
+    activeBrainEnvCount--;
+    if (activeBrainEnvCount === 0) {
+      if (savedBrainEnvHome === undefined) delete process.env.GBRAIN_HOME;
+      else process.env.GBRAIN_HOME = savedBrainEnvHome;
+      if (savedBrainEnvBackup === undefined) delete process.env.GBRAIN_BACKUP_CHECK;
+      else process.env.GBRAIN_BACKUP_CHECK = savedBrainEnvBackup;
+      activeBrainEnvHome = undefined;
+    }
+  }
+}
 
 function appendSystemAddition(prov: 'anthropic' | 'openai' | 'particle' | 'gemini', payload: Record<string, unknown>, addition: string): Record<string, unknown> {
   if (!addition.trim()) return payload;
@@ -403,11 +476,29 @@ export function parseRegistryToSubmission(turn: InventoryTurnSpec, pageText: str
   return { bulletins, sources: [turn.registry_slug] };
 }
 
+export interface ProviderAttemptSummary {
+  status: 'ok' | 'error';
+  turn?: number;
+  ms: number;
+  request: ReceiptRequest | null;
+  response_model: string | null;
+  meta: ResponseMeta;
+  error?: string;
+  retry_after_ms?: number | null;
+}
+export interface ProviderMetadataSummary {
+  attempt_count: number;
+  response_models: string[];
+  weight_versions: string[];
+  service_tiers: string[];
+  request_sent: ReceiptRequest[];
+}
 export interface RawTurnOutputRecord {
   recorded_at: string; session_id: string; arm: ArmId; repeat: number; model: string;
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; prompt: string;
   stop: string; error?: string; final: unknown; tools: ToolEvent[]; conversation: LoopConversationState | null;
   usage?: NormalizedUsage; usd?: number; steps?: LoopStepRecord[];
+  provider_attempts?: ProviderAttemptSummary[];
 }
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
@@ -415,6 +506,7 @@ export interface RunSessionOptions {
   rawOutputPath?: string; abortOnInfraStop?: boolean;
   onTurnComplete?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   onTurnAbort?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
+  onProviderAttempt?: (attempt: ProviderAttemptSummary) => void;
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
 }
 
@@ -434,6 +526,27 @@ export interface SessionRunResult {
   summary: SessionScoreSummary;
   proactive_turn_pointers: Array<{ turn_index: 1 | 2 | 3; expected: string; emitted: string[]; precision: number; recall: number }>;
   arm1_cache_control_checks: Array<{ turn_index: 1 | 2 | 3; step: number; has_tail: boolean; cache_control_before_tail: boolean; tail_count_in_messages: number }>;
+  provider_attempts: ProviderAttemptSummary[];
+}
+
+export function summarizeProviderMetadata(attempts: readonly ProviderAttemptSummary[]): ProviderMetadataSummary {
+  const responseModels = new Set<string>();
+  const weightVersions = new Set<string>();
+  const serviceTiers = new Set<string>();
+  const requestByKey = new Map<string, ReceiptRequest>();
+  for (const a of attempts) {
+    if (a.response_model) responseModels.add(a.response_model);
+    if (a.meta.weight_version) weightVersions.add(a.meta.weight_version);
+    if (a.meta.service_tier) serviceTiers.add(a.meta.service_tier);
+    if (a.request) requestByKey.set(JSON.stringify(a.request), a.request);
+  }
+  return {
+    attempt_count: attempts.length,
+    response_models: [...responseModels].sort(),
+    weight_versions: [...weightVersions].sort(),
+    service_tiers: [...serviceTiers].sort(),
+    request_sent: [...requestByKey.values()],
+  };
 }
 
 export async function runInventorySession(opts: RunSessionOptions): Promise<SessionRunResult> {
@@ -446,10 +559,6 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
     ...INVENTORY_SUBMIT_TOOL,
     description: `${INVENTORY_SUBMIT_TOOL.description} [session:${cacheScope}]`,
   };
-  const prevHome = process.env.GBRAIN_HOME;
-  const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
-  process.env.GBRAIN_HOME = opts.handle.brain.run.env.GBRAIN_HOME;
-  process.env.GBRAIN_BACKUP_CHECK = 'off';
 
   const tailCoordinator = opts.armId === 'arm1_proactive_tail' ? new mods.TurnTailCoordinator({ initialMode: 'model_request' }) : undefined;
   const contextEngine = opts.armId === 'arm0_cold_start' ? null : mods.createGBrainContextEngine({
@@ -461,16 +570,18 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   const turns: ScoredTurnRecord[] = [];
   const proactive_turn_pointers: SessionRunResult['proactive_turn_pointers'] = [];
   const arm1_cache_control_checks: SessionRunResult['arm1_cache_control_checks'] = [];
+  const provider_attempts: ProviderAttemptSummary[] = [];
   let conversation: LoopConversationState = {};
   let globalStep = 0;
   let arm1PinnedPrefixSha: string | null = null;
 
-  try {
+  await withHarborBrainEnv(opts.handle.brain.run.env.GBRAIN_HOME, async () => {
     for (const turn of opts.corpus.turns) {
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
       let turnStep = 0;
+      const turnAttempts: ProviderAttemptSummary[] = [];
       const persistRawTurn = (run: AgentRun, stopOverride?: string, usage?: NormalizedUsage, usd?: number) => {
         if (!opts.rawOutputPath) return;
         const steps = run.steps ?? [];
@@ -480,6 +591,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           stop: stopOverride ?? run.stop, ...(run.error ? { error: run.error } : {}),
           final: run.final, tools: run.tools, conversation: run.conversation ?? null,
           ...(usage ? { usage } : {}), ...(usd !== undefined ? { usd } : {}), ...(steps.length > 0 ? { steps } : {}),
+          ...(turnAttempts.length > 0 ? { provider_attempts: [...turnAttempts] } : {}),
         };
         mkdirSync(dirname(opts.rawOutputPath), { recursive: true });
         appendFileSync(opts.rawOutputPath, `${JSON.stringify(rawTurn)}\n`);
@@ -489,6 +601,21 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         submitTool: sessionSubmitTool, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
+        onAttempt: (a: ProviderAttempt) => {
+          const entry: ProviderAttemptSummary = {
+            status: a.status,
+            ...(a.turn !== undefined ? { turn: a.turn } : {}),
+            ms: a.ms,
+            request: a.request ?? null,
+            response_model: typeof a.response?.model === 'string' ? a.response.model : null,
+            meta: responseMeta(a.response),
+            ...(a.error ? { error: a.error } : {}),
+            ...(a.retry_after_ms !== undefined ? { retry_after_ms: a.retry_after_ms } : {}),
+          };
+          turnAttempts.push(entry);
+          provider_attempts.push(entry);
+          opts.onProviderAttempt?.(entry);
+        },
         onAbort: (partialRun, err) => {
           const isBudget = (err as Error).name === 'BudgetExceededError';
           const { usage, usd } = extractRunUsage(partialRun);
@@ -570,16 +697,13 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       opts.onTurnComplete?.(turnRecord, summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns] }));
       if (opts.abortOnInfraStop && INFRA_STOPS.has(agentRun.stop)) break;
     }
-  } finally {
-    if (prevHome === undefined) delete process.env.GBRAIN_HOME; else process.env.GBRAIN_HOME = prevHome;
-    if (prevBackup === undefined) delete process.env.GBRAIN_BACKUP_CHECK; else process.env.GBRAIN_BACKUP_CHECK = prevBackup;
-  }
+  });
 
   const summary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns });
   if (opts.armId === 'arm1_proactive_tail' && summary.prefix_sha256_mutated_steps > 0) {
     throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) mutated [tools, system] prefix SHA-256 on ${summary.prefix_sha256_mutated_steps}/${summary.warm_steps} warm step(s)`);
   }
-  return { summary, proactive_turn_pointers, arm1_cache_control_checks };
+  return { summary, proactive_turn_pointers, arm1_cache_control_checks, provider_attempts };
 }
 
 const scriptedOracle = (turn: InventoryTurnSpec): ScriptedModel => (history) =>
@@ -674,14 +798,10 @@ export async function checkListPagesSuppressionSafe(
 ): Promise<ListPagesSuppressionReport> {
   const deadFetch = installDeadFetch('inventory-proactive list-pages suppression probe');
   let handle: HarborBrainHandle | null = existingHandle ?? null;
-  const prevHome = process.env.GBRAIN_HOME;
-  const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
   try {
     const h = (handle ??= await buildHarborBrain(corpus, buildDir));
     const mods = await loadGbrainContextModules(h.buildDir);
-    process.env.GBRAIN_HOME = h.brain.run.env.GBRAIN_HOME;
-    process.env.GBRAIN_BACKUP_CHECK = 'off';
-
+    return await withHarborBrainEnv(h.brain.run.env.GBRAIN_HOME, async () => {
     const turn1 = corpus.turns[0];
     const turn2 = corpus.turns[1];
     const baseSystem = `${FROZEN_BASE_SYSTEM}\n\n${h.arm.systemHint()}`;
@@ -799,9 +919,8 @@ export async function checkListPagesSuppressionSafe(
       );
     }
     return { safe, network_attempts, arms };
+    });
   } finally {
-    if (prevHome === undefined) delete process.env.GBRAIN_HOME; else process.env.GBRAIN_HOME = prevHome;
-    if (prevBackup === undefined) delete process.env.GBRAIN_BACKUP_CHECK; else process.env.GBRAIN_BACKUP_CHECK = prevBackup;
     if (handle && !existingHandle) await handle.cleanup();
     deadFetch.restore();
   }
@@ -869,7 +988,7 @@ export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbr
   const corpus = buildVerifiedCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
 
-  const { baseline, selftest, networkAttempts } = await withHermeticEnv('invp', async () => {
+  const { baseline, listPagesSafe, selftest, networkAttempts } = await withHermeticEnv('invp', async () => {
     const buildGuard = installDeadFetch('inventory-proactive ci-build');
     let cleanHandle: HarborBrainHandle;
     let buildAttempts = 0;
@@ -881,8 +1000,9 @@ export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbr
     }
     try {
       const b = await runKeylessBaseline(corpus, gut.root, cleanHandle);
+      const lps = await checkListPagesSuppressionSafe(corpus, gut.root, cleanHandle);
       const s = await runPlantedBugSelftest(corpus, gut.root, cleanHandle);
-      return { baseline: b, selftest: s, networkAttempts: buildAttempts + b.network_attempts + s.network_attempts };
+      return { baseline: b, listPagesSafe: lps, selftest: s, networkAttempts: buildAttempts + b.network_attempts + lps.network_attempts + s.network_attempts };
     } finally { await cleanHandle.cleanup(); }
   });
   if (networkAttempts !== 0) throw new Error(`Keyless CI observed ${networkAttempts} network attempt(s)`);
@@ -916,13 +1036,14 @@ export async function runKeylessCi(opts: { outputDir: string; seed?: number; gbr
         arm1_zero_tail_persisted: baseline.arm1_zero_tail_persisted_in_history,
         arm2_prefix_sha256_mutated_steps: baseline.arm2_prefix_mutations,
         arm2_post_get_page_suppression_mutated: baseline.arm2_post_get_page_suppression_mutated,
+        list_pages_suppression_safe: listPagesSafe.safe,
         selftest_passed: selftest.passed, selftest, search_ceiling: baseline.search_ceiling,
       },
     });
   } finally {
     rmSync(ciClaimPath, { force: true });
   }
-  return { receiptPath: outPath, baseline, selftest };
+  return { receiptPath: outPath, baseline, listPagesSafe, selftest };
 }
 
 function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; presence: NonProbedProviderKeyEnv[] } {
@@ -933,40 +1054,54 @@ function requiredPreflightKeysFor(model: string): { probed: PreflightKeyEnv[]; p
   return { probed: ['OPENAI_API_KEY'], presence: [] };
 }
 
-/** 1-call live Particle preflight bound to an actively installed PaidRequestGuard; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
-export async function probeParticlePreflight(
+/** 1-call live OpenAI-compatible preflight (Particle or Gemini) bound to an actively installed PaidRequestGuard; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
+export async function probeCompatPreflight(
   model: string,
   env: Record<string, string | undefined> = process.env,
-): Promise<{ ok: true; status: number; model: string }> {
+): Promise<{ ok: true; status: number; model: string; request: ReceiptRequest; meta: ResponseMeta }> {
+  const isGemini = bareModel(model).startsWith('gemini-');
+  const label = isGemini ? 'Gemini' : 'Particle';
   if (!paidRequestGuardActive()) {
-    throw new Error('Refusing live Particle preflight without an actively installed PaidRequestGuard; open a budget-ledger run and install its guard first.');
+    throw new Error(`Refusing live ${label} preflight without an actively installed PaidRequestGuard; open a budget-ledger run and install its guard first.`);
   }
-  const canonical = model.includes(':') ? model : `particle:${model}`;
-  const req = compatRequest(canonical, [{ role: 'user', content: 'Reply with ok.' }], { effort: 'none', maxOutputTokens: 16, outputFloor: 16 }, env);
+  const canonical = model.includes(':') ? model : `${isGemini ? 'gemini' : 'particle'}:${model}`;
+  const reqOpts = isGemini
+    ? { effort: 'low', maxOutputTokens: 512, outputFloor: 512 }
+    : { effort: 'none', maxOutputTokens: 16, outputFloor: 16 };
+  const req = compatRequest(canonical, [{ role: 'user', content: 'Reply with ok.' }], reqOpts, env);
   assertMetered(req);
   const res = await globalThis.fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body) });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Live Particle key/quota preflight failed for ${canonical} (HTTP ${res.status})`);
+    throw new Error(`Live ${label} key/quota preflight failed for ${canonical} (HTTP ${res.status})`);
   }
   const trimmed = text.trim();
-  if (!trimmed) throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty body`);
+  if (!trimmed) throw new Error(`Live ${label} key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty body`);
   let parsed: Record<string, unknown>;
   try {
     const j = JSON.parse(trimmed);
     if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('non-object');
     parsed = j as Record<string, unknown>;
   } catch {
-    throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with non-JSON body`);
+    throw new Error(`Live ${label} key/quota preflight failed for ${canonical}: HTTP ${res.status} with non-JSON body`);
   }
   const choices = parsed.choices as Array<{ finish_reason?: unknown; message?: { content?: unknown } }> | undefined;
   const hasContent = Array.isArray(choices) && choices.some(c => typeof c?.message?.content === 'string' && c.message.content.trim().length > 0);
   const usage = parsed.usage as { completion_tokens?: unknown } | undefined;
   const hitLenWithTokens = Array.isArray(choices) && choices.some(c => c?.finish_reason === 'length') && typeof usage?.completion_tokens === 'number' && usage.completion_tokens > 0;
   if (!hasContent && !hitLenWithTokens) {
-    throw new Error(`Live Particle key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty completion choices`);
+    throw new Error(`Live ${label} key/quota preflight failed for ${canonical}: HTTP ${res.status} with empty completion choices`);
   }
-  return { ok: true, status: res.status, model: canonical };
+  return { ok: true, status: res.status, model: canonical, request: req.sent, meta: responseMeta(parsed) };
+}
+
+/** 1-call live Particle preflight bound to an actively installed PaidRequestGuard; aborts on 401/402/403/429, non-2xx, or empty 200 without logging keys/headers. */
+export async function probeParticlePreflight(
+  model: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ ok: true; status: number; model: string }> {
+  const r = await probeCompatPreflight(model, env);
+  return { ok: r.ok, status: r.status, model: r.model };
 }
 
 export function buildStage0Receipt(params: {
@@ -1264,6 +1399,363 @@ export async function runStage0Smoke(opts: {
   return { receiptPath, arms: built.arms, verdict: built.verdict };
 }
 
+export interface CountedModelReport {
+  model: string;
+  arms: Record<ArmId, ArmAggregateSummary>;
+  verdict: TailEphemeralGateVerdict;
+  provider_metadata: ProviderMetadataSummary;
+  sessions: Record<ArmId, SessionScoreSummary[]>;
+}
+
+export function buildCountedConfirmationReceipt(params: {
+  models: readonly string[]; repeats: number; seed: number; corpusSha256: string; startedAt: string;
+  pilot: boolean; concurrency: number;
+  preregistration: Attestation;
+  product: ReturnType<typeof productIdentityFor>;
+  sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>>;
+  attemptsByModel: Record<string, ProviderAttemptSummary[]>;
+  sourceTree?: SourceTreeIdentity; claimOutputDir?: string;
+  duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
+  rawSessionsFile?: string; workerErrors?: ProbeError[]; fatalError?: unknown;
+}): {
+  receipt: Receipt;
+  byModel: Record<string, CountedModelReport>;
+  pooledArms: Record<ArmId, ArmAggregateSummary>;
+  pooledVerdict: TailEphemeralGateVerdict;
+  allModelsPassed: boolean;
+} {
+  const byModel: Record<string, CountedModelReport> = {};
+  const pooledSessions: Record<ArmId, SessionScoreSummary[]> = {
+    arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [],
+  };
+  const errors: ProbeError[] = [...(params.workerErrors ?? [])];
+  let scoredTurns = 0;
+  let exactTotal = 0;
+  let attemptedTurns = 0;
+
+  for (const model of params.models) {
+    const modelSessions = params.sessionsByModel[model] ?? {
+      arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [],
+    };
+    const arms: Record<ArmId, ArmAggregateSummary> = {
+      arm0_cold_start: summarizeArm('arm0_cold_start', modelSessions.arm0_cold_start),
+      arm1_proactive_tail: summarizeArm('arm1_proactive_tail', modelSessions.arm1_proactive_tail),
+      arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', modelSessions.arm2_proactive_prefix_mutating),
+    };
+    for (const armId of INVENTORY_ARMS) {
+      pooledSessions[armId].push(...modelSessions[armId]);
+      for (const s of modelSessions[armId]) {
+        for (const t of s.turns) {
+          attemptedTurns++;
+          if (INFRA_STOPS.has(t.stop)) {
+            errors.push({
+              probe_id: `${s.session_id}/turn-${t.turn_index}`,
+              origin: t.stop === 'harness_error' ? 'harness' : 'dependency',
+              message: `stop=${t.stop}${t.error ? ` (${t.error})` : ''}`,
+            });
+          } else {
+            scoredTurns++;
+            if (t.answer.exact_match) exactTotal++;
+          }
+        }
+      }
+    }
+    const verdict = evaluateTailEphemeralGate(arms, params.duplicateKeys ?? 0, { expectedRepeats: params.repeats });
+    byModel[model] = {
+      model, arms, verdict,
+      provider_metadata: summarizeProviderMetadata(params.attemptsByModel[model] ?? []),
+      sessions: modelSessions,
+    };
+  }
+  if (params.fatalError && errors.length === 0) {
+    errors.push({
+      probe_id: 'counted-confirmation-loop',
+      origin: 'harness',
+      message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError),
+    });
+  }
+
+  const pooledArms: Record<ArmId, ArmAggregateSummary> = {
+    arm0_cold_start: summarizeArm('arm0_cold_start', pooledSessions.arm0_cold_start),
+    arm1_proactive_tail: summarizeArm('arm1_proactive_tail', pooledSessions.arm1_proactive_tail),
+    arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', pooledSessions.arm2_proactive_prefix_mutating),
+  };
+  const pooledVerdict = evaluateTailEphemeralGate(pooledArms, params.duplicateKeys ?? 0, {
+    expectedRepeats: params.repeats * params.models.length,
+  });
+  const allModelsPassed = params.models.every(m => byModel[m]!.verdict.passed) && pooledVerdict.passed;
+  const totalTurns = params.models.length * params.repeats * INVENTORY_ARMS.length * 3;
+  const hasErrors = errors.length > 0 || scoredTurns < totalTurns;
+  const armUsage = sumUsage(Object.values(pooledArms).map(a => a.usage));
+  const armUsd = Object.values(pooledArms).reduce((s, a) => s + a.total_usd, 0);
+  const topUsd = params.budgetSummary ? Math.max(armUsd, params.budgetSummary.actual_usd) : armUsd;
+  const topIn = params.budgetSummary ? Math.max(armUsage.total_input, params.budgetSummary.input_tokens) : armUsage.total_input;
+  const topOut = params.budgetSummary ? Math.max(armUsage.output, params.budgetSummary.output_tokens) : armUsage.output;
+
+  const receipt: Receipt = {
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    benchmark_version: BENCHMARK_VERSION,
+    category: INVENTORY_PROACTIVE_CATEGORY_COUNTED,
+    run_status: hasErrors ? 'error' : 'completed',
+    ...(hasErrors ? {} : { verdict: allModelsPassed ? 'pass' : 'fail' }),
+    n_total: totalTurns,
+    n_scored: scoredTurns,
+    completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0,
+    errors,
+    publishable: !params.pilot && !hasErrors,
+    gbrain_version: params.product.version ?? gbrainVersion(),
+    gbrain_pin: gbrainPin(),
+    resolved_config: {
+      pilot: params.pilot,
+      models: [...params.models],
+      repeats: params.repeats,
+      concurrency: params.concurrency,
+      seed: params.seed,
+      arms: INVENTORY_ARMS,
+      preregistration: params.preregistration,
+    },
+    hashes: { corpus_sha256: params.corpusSha256 },
+    started_at: params.startedAt,
+    finished_at: new Date().toISOString(),
+    execution: {
+      source_tree: params.sourceTree ?? (params.claimOutputDir ? readClaimedSourceTree(params.claimOutputDir) : sourceTreeIdentity()),
+      product: params.product,
+    },
+    accounting: {
+      planned: totalTurns,
+      attempted: Math.min(totalTurns, Math.max(attemptedTurns, scoredTurns + errors.length)),
+      scored: scoredTurns,
+      errors: Math.min(totalTurns - scoredTurns, errors.length),
+      misses: Math.max(0, scoredTurns - exactTotal),
+      source: 'runner',
+    },
+    cost: {
+      usd: topUsd,
+      input_tokens: topIn,
+      output_tokens: topOut,
+      basis: params.budgetSummary ? 'participant ledger summary (includes preflight)' : 'normalized provider usage via q1/usage.ts',
+    },
+    delivered_tokens: { tokens: armUsage.total_input + armUsage.output, basis: 'normalized provider usage via q1/usage.ts' },
+    data: {
+      schema: INVENTORY_PROACTIVE_SCHEMA,
+      pilot: params.pilot,
+      preregistration: params.preregistration,
+      ...(params.rawSessionsFile ? { raw_sessions_file: params.rawSessionsFile } : {}),
+      by_model: byModel,
+      pooled_arms: pooledArms,
+      pooled_verdict: pooledVerdict,
+      all_models_passed: allModelsPassed,
+    },
+  };
+  return { receipt, byModel, pooledArms, pooledVerdict, allModelsPassed };
+}
+
+/**
+ * Counted multi-model confirmation runner for 2026-12-10-inventory-proactive-v060833 (GST-5809).
+ * Attests the preregistration, runs keyless baseline + checkListPagesSuppressionSafe + planted-bug selftest,
+ * runs 1-call live key preflight per model under PaidRequestGuard, executes paired sessions with bounded
+ * Promise.allSettled concurrency (<= 4), and persists Particle req.sent + resp.meta.weight_version.
+ */
+export async function runCountedConfirmation(opts: {
+  argv: readonly string[];
+  outputDir: string;
+  models?: readonly string[];
+  repeats?: number;
+  concurrency?: number;
+  pilot?: boolean;
+  seed?: number;
+  gbrainSpec?: string;
+  preregPath?: string;
+  captureSourceTree?: () => SourceTreeIdentity;
+  attestFn?: (path: string) => Attestation;
+}) {
+  if (!opts.outputDir || !opts.outputDir.trim()) throw new Error('counted-confirmation requires an explicit fresh --output <empty-dir>');
+  if (existsSync(opts.outputDir) && readdirSync(opts.outputDir).length > 0) {
+    throw new Error(`Refusing to run counted-confirmation into non-empty output directory: ${opts.outputDir}`);
+  }
+  if (opts.argv.some(a => a === '--budget-usd' || a.startsWith('--budget-usd='))) {
+    throw new Error('Refusing --budget-usd alongside --budget-run-id: open a ledger run with budget-ledger.ts open and join it with --paid --budget-run-id <id>.');
+  }
+  const seed = parseFiniteSeed(opts.seed ?? DEFAULT_CORPUS_SEED);
+  const pilot = opts.pilot === true;
+  const repeats = parseBoundedRepeats(opts.repeats ?? (pilot ? 1 : INVENTORY_PROACTIVE_COUNTED_REPEATS));
+  const concurrency = parseBoundedConcurrency(opts.concurrency ?? INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY);
+  const models = parseFrontierModels(opts.models);
+  const preregPath = opts.preregPath ?? INVENTORY_PROACTIVE_COUNTED_PREREG;
+  requirePaidArm(opts.argv, { arm: INVENTORY_PROACTIVE_CATEGORY_COUNTED, estimateUsd: null });
+  const budgetOpts = budgetOptionsFrom(opts.argv);
+  if (!budgetOpts.runId) throw new Error('counted-confirmation requires --budget-run-id <id> from an opened budget-ledger.ts run');
+  if (!existsSync(budgetOpts.ledgerPath)) {
+    throw new Error(`Missing budget ledger at ${budgetOpts.ledgerPath}; open a ledger run before starting counted-confirmation.`);
+  }
+  const existingRun = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: budgetOpts.runId }).run;
+  if (!existingRun) throw new Error(`Unknown --budget-run-id "${budgetOpts.runId}" in ledger; open the ledger run before starting counted-confirmation.`);
+
+  const preregistration = opts.attestFn
+    ? opts.attestFn(preregPath)
+    : attestPreregistration(preregPath, process.cwd(), new Date(), {
+        entryId: INVENTORY_PROACTIVE_CATEGORY_COUNTED,
+        observedJudges: [],
+        stageUsesNoJudge: true,
+        judgeCheckReason: 'deterministic zero-LLM inventory completeness, trace, and prefix-hash scorer',
+      });
+
+  const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
+  claimFreshOutputDir(opts.outputDir, { sourceTree });
+  const rawSessionsPath = join(opts.outputDir, 'raw-sessions.jsonl');
+  const turnsCheckpointPath = join(opts.outputDir, 'turns-checkpoint.jsonl');
+  const receiptPath = join(opts.outputDir, 'receipt.json');
+
+  const corpus = buildVerifiedCorpus(seed);
+  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+
+  await withHermeticEnv('invp-counted-pre', async () => {
+    const h = await buildHarborBrain(corpus, gut.root);
+    try {
+      await runKeylessBaseline(corpus, gut.root, h);
+      await checkListPagesSuppressionSafe(corpus, gut.root, h);
+      await runPlantedBugSelftest(corpus, gut.root, h);
+    } finally { await h.cleanup(); }
+  });
+
+  const startedAt = new Date().toISOString();
+  const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_COUNTED, { ...budgetOpts, estimateUsd: null });
+  const sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>> = {};
+  const attemptsByModel: Record<string, ProviderAttemptSummary[]> = {};
+  for (const m of models) {
+    sessionsByModel[m] = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
+    attemptsByModel[m] = [];
+  }
+  const seenKeys = new Set<string>();
+  let duplicateKeys = 0;
+  let complete = false;
+  let fatalError: unknown = null;
+  const workerErrors: ProbeError[] = [];
+  let budgetSummary: RunSummary | null = null;
+  let handle: HarborBrainHandle | null = null;
+
+  try {
+    for (const model of models) {
+      const b = bareModel(model);
+      if (b.startsWith('particle-') || b.startsWith('gemini-')) {
+        await probeCompatPreflight(model);
+      } else {
+        const keys = requiredPreflightKeysFor(model);
+        const ledgerPreflightFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === 'string' ? rewritePreflightUrlForLedger(input) : input instanceof URL ? new URL(rewritePreflightUrlForLedger(input.toString())) : input;
+          const nextInit = rewriteAnthropicPreflightBody(url, init, model);
+          return globalThis.fetch(url, nextInit);
+        }) as unknown as typeof fetch;
+        const preflight = await runProviderKeyPreflight({
+          requiredKeys: keys.probed, requiredNonProbedKeys: keys.presence, allowEmptyKeys: keys.probed.length === 0, fetchImpl: ledgerPreflightFetch,
+        });
+        if (!preflight.ok) throw new Error(`Live provider key preflight failed for ${model}`);
+      }
+    }
+
+    handle = await buildHarborBrain(corpus, gut.root);
+    const sharedHandle = handle;
+    interface WorkItem { model: string; repeat: number; armId: ArmId; sessionId: string }
+    const queue: WorkItem[] = [];
+    for (const model of models) {
+      for (let r = 1; r <= repeats; r++) {
+        for (const armId of INVENTORY_ARMS) {
+          const sessionId = `${bareModel(model)}--${armId}-r${r}`;
+          if (seenKeys.has(sessionId)) duplicateKeys++;
+          seenKeys.add(sessionId);
+          queue.push({ model, repeat: r, armId, sessionId });
+        }
+      }
+    }
+
+    let nextIdx = 0;
+    const workerCount = Math.min(concurrency, queue.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= queue.length) return;
+        const item = queue[idx]!;
+        let slotIndex: number | null = null;
+        const recordTurn = (turnRec: ScoredTurnRecord, partialSummary: SessionScoreSummary) => {
+          const list = sessionsByModel[item.model]![item.armId];
+          if (slotIndex === null) { slotIndex = list.length; list.push(partialSummary); }
+          else list[slotIndex] = partialSummary;
+          appendFileSync(turnsCheckpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), session_id: item.sessionId, model: item.model, arm: item.armId, repeat: item.repeat, turn: turnRec })}\n`);
+        };
+        try {
+          const result = await runInventorySession({
+            handle: sharedHandle,
+            corpus,
+            armId: item.armId,
+            model: item.model,
+            repeat: item.repeat,
+            sessionId: item.sessionId,
+            rawOutputPath: rawSessionsPath,
+            abortOnInfraStop: true,
+            onTurnComplete: recordTurn,
+            onTurnAbort: recordTurn,
+            onProviderAttempt: (att) => { attemptsByModel[item.model]!.push(att); },
+          });
+          const list = sessionsByModel[item.model]![item.armId];
+          if (slotIndex === null) list.push(result.summary);
+          else list[slotIndex] = result.summary;
+          const infraTurn = result.summary.turns.find(t => INFRA_STOPS.has(t.stop));
+          if (infraTurn) {
+            workerErrors.push({
+              probe_id: `${item.sessionId}/turn-${infraTurn.turn_index}`,
+              origin: infraTurn.stop === 'harness_error' ? 'harness' : 'dependency',
+              message: `stop=${infraTurn.stop}${infraTurn.error ? ` (${infraTurn.error})` : ''}`,
+            });
+          }
+        } catch (err) {
+          workerErrors.push({
+            probe_id: item.sessionId,
+            origin: err instanceof InventoryHarnessError ? 'harness' : 'dependency',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    });
+
+    const settled = await Promise.allSettled(workers);
+    for (const s of settled) {
+      if (s.status === 'rejected') {
+        workerErrors.push({
+          probe_id: 'counted-confirmation-worker',
+          origin: 'harness',
+          message: s.reason instanceof Error ? s.reason.message : String(s.reason),
+        });
+      }
+    }
+    if (workerErrors.length === 0) complete = true;
+    else fatalError = new Error(`counted-confirmation recorded ${workerErrors.length} session error(s): ${workerErrors[0]!.message}`);
+  } catch (err) {
+    fatalError = err;
+  } finally {
+    if (handle) await handle.cleanup();
+    budgetSummary = budgetRun.close({ finish: complete && budgetRun.participant === null });
+    guard.uninstall();
+  }
+
+  const built = buildCountedConfirmationReceipt({
+    models, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt, pilot, concurrency,
+    preregistration, product: productIdentityFor(gut), sessionsByModel, attemptsByModel,
+    sourceTree, duplicateKeys, budgetSummary,
+    rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined,
+    workerErrors, fatalError,
+  });
+  if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
+  writeReceipt(receiptPath, built.receipt);
+  if (fatalError) throw fatalError;
+  return {
+    receiptPath,
+    byModel: built.byModel,
+    pooledArms: built.pooledArms,
+    pooledVerdict: built.pooledVerdict,
+    allModelsPassed: built.allModelsPassed,
+  };
+}
+
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const mode = strictFlagValue(argv, '--mode') ?? 'ci';
@@ -1276,9 +1768,10 @@ if (import.meta.main) {
     const res = await runKeylessCi({ outputDir, seed, gbrainSpec });
     console.log(JSON.stringify({
       mode, receipt: res.receiptPath, corpus_sha256: res.baseline.corpus_sha256,
-      network_attempts: res.baseline.network_attempts + res.selftest.network_attempts,
+      network_attempts: res.baseline.network_attempts + res.listPagesSafe.network_attempts + res.selftest.network_attempts,
       proactive_precision: res.baseline.proactive_precision, proactive_recall: res.baseline.proactive_recall,
       arm1_prefix_mutations: res.baseline.arm1_prefix_mutations, arm2_prefix_mutations: res.baseline.arm2_prefix_mutations,
+      list_pages_suppression_safe: res.listPagesSafe.safe,
       selftest_passed: res.selftest.passed,
     }, null, 2));
   } else if (mode === 'stage0-smoke') {
@@ -1290,7 +1783,25 @@ if (import.meta.main) {
     const model = strictFlagValue(argv, '--model') ?? INVENTORY_PROACTIVE_DEFAULT_SUBJECT;
     const res = await runStage0Smoke({ argv, outputDir: resolve(rawOutput), model, repeats, seed, gbrainSpec });
     console.log(JSON.stringify({ mode, receipt: res.receiptPath, verdict: res.verdict }, null, 2));
+  } else if (mode === 'counted-confirmation') {
+    if (!rawOutput || !rawOutput.trim()) {
+      throw new Error('counted-confirmation requires an explicit fresh --output <empty-dir>');
+    }
+    const rawRepeats = strictFlagValue(argv, '--repeats');
+    const rawConcurrency = strictFlagValue(argv, '--concurrency');
+    const rawModels = strictFlagValue(argv, '--models');
+    const preregPath = strictFlagValue(argv, '--prereg');
+    const pilot = argv.includes('--pilot');
+    const repeats = rawRepeats !== undefined ? parseBoundedRepeats(rawRepeats) : (pilot ? 1 : INVENTORY_PROACTIVE_COUNTED_REPEATS);
+    const concurrency = rawConcurrency !== undefined ? parseBoundedConcurrency(rawConcurrency) : INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY;
+    const models = rawModels !== undefined ? parseFrontierModels(rawModels) : [...INVENTORY_PROACTIVE_FRONTIER_ROSTER];
+    const res = await runCountedConfirmation({
+      argv, outputDir: resolve(rawOutput), models, repeats, concurrency, pilot, seed, gbrainSpec, preregPath,
+    });
+    console.log(JSON.stringify({
+      mode, receipt: res.receiptPath, all_models_passed: res.allModelsPassed, pooled_verdict: res.pooledVerdict,
+    }, null, 2));
   } else {
-    throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, or stage0-smoke.`);
+    throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, stage0-smoke, or counted-confirmation.`);
   }
 }

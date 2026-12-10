@@ -16,15 +16,17 @@ import {
   type InventoryTurnSpec,
 } from '../../eval/runner/inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
+  evaluateStage0Gates, evaluateTailEphemeralGate, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  assertKeylessCiOutputSafe, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
+  assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
   checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
-  INVENTORY_PROACTIVE_DEFAULT_SUBJECT, InventoryHarnessError, parseBoundedRepeats, parseFiniteSeed,
-  parseRegistryToSubmission, probeParticlePreflight, readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger,
-  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, strictFlagValue,
+  INVENTORY_PROACTIVE_CATEGORY_COUNTED, INVENTORY_PROACTIVE_COUNTED_PREREG, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
+  INVENTORY_PROACTIVE_FRONTIER_ROSTER, InventoryHarnessError, maxOutputFor, parseBoundedConcurrency, parseBoundedRepeats,
+  parseFiniteSeed, parseFrontierModels, parseRegistryToSubmission, probeCompatPreflight, probeParticlePreflight,
+  readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runCountedConfirmation,
+  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, strictFlagValue, summarizeProviderMetadata,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -1339,24 +1341,18 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     expect(turn2Err).toBeInstanceOf(InventoryHarnessError);
     expect((turn2Err as InventoryHarnessError).code).toBe('retrieval_not_harness');
 
-    // 3. Real pinned gbrain empirical probe (CI-safe before and after GST-5938 lands in gbrain):
+    // 3. Real pinned gbrain v0.60.833.0+ probe (GST-5938 fixed): must return safe=true with 0 network attempts on both proactive arms.
     const empirical = await checkListPagesSuppressionSafe(corpus, gut.root, handle!, { failClosed: false });
     expect(empirical.network_attempts).toBe(0);
+    expect(empirical.safe).toBe(true);
     expect(empirical.arms.arm1_proactive_tail.list_pages_contained_slug).toBe(true);
+    expect(empirical.arms.arm1_proactive_tail.preserved).toBe(true);
     expect(empirical.arms.arm2_proactive_prefix_mutating.list_pages_contained_slug).toBe(true);
-    if (!empirical.safe) {
-      let realErr: unknown = null;
-      try {
-        await checkListPagesSuppressionSafe(corpus, gut.root, handle!);
-      } catch (err) { realErr = err; }
-      expect(realErr).toBeInstanceOf(InventoryHarnessError);
-      expect((realErr as InventoryHarnessError).code).toBe('list_pages_slug_suppression');
-    } else {
-      const passed = await checkListPagesSuppressionSafe(corpus, gut.root, handle!);
-      expect(passed.safe).toBe(true);
-      expect(passed.arms.arm1_proactive_tail.preserved).toBe(true);
-      expect(passed.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
-    }
+    expect(empirical.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
+    const passed = await checkListPagesSuppressionSafe(corpus, gut.root, handle!);
+    expect(passed.safe).toBe(true);
+    expect(passed.arms.arm1_proactive_tail.preserved).toBe(true);
+    expect(passed.arms.arm2_proactive_prefix_mutating.preserved).toBe(true);
 
     // 4. Paid runner pre-paid wiring + launch-time sourceTreeIdentity() capture before preflight (zero network calls):
     const outDir = mkdtempSync(join(tmpdir(), 'invp-stage0-gate-'));
@@ -1404,6 +1400,202 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       rmSync(ledgerDir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test('counted confirmation gate, Particle req.sent/weight_version, Gemini cache/preflight, and concurrent Promise.allSettled readiness', async () => {
+    // 1. Roster, concurrency, and output floor bounds:
+    expect(parseFrontierModels(undefined)).toEqual([...INVENTORY_PROACTIVE_FRONTIER_ROSTER]);
+    expect(parseFrontierModels('anthropic:claude-opus-5-5,particle:particle-1')).toEqual(['anthropic:claude-opus-5-5', 'particle:particle-1']);
+    expect(() => parseFrontierModels('openai:gpt-6.2-sol')).toThrow(/outside the preregistered frontier roster/);
+    expect(() => parseFrontierModels('anthropic:claude-sonnet-5-5')).toThrow(/outside the preregistered frontier roster/);
+    expect(() => parseFrontierModels('openai:gpt-4o')).toThrow();
+    expect(parseBoundedConcurrency('4')).toBe(4);
+    expect(() => parseBoundedConcurrency('5')).toThrow(/Invalid --concurrency/);
+    expect(() => parseBoundedConcurrency('0')).toThrow(/Invalid --concurrency/);
+    expect(maxOutputFor('gemini:gemini-4-neon')).toBe(32_768);
+    expect(maxOutputFor('particle:particle-1')).toBe(16_000);
+    expect(maxOutputFor('anthropic:claude-opus-5-5')).toBe(8_192);
+
+    // 2. evaluateTailEphemeralGate pass and every failing clause:
+    const mkArm = (arm: ArmId, overrides: Partial<ArmAggregateSummary> = {}): ArmAggregateSummary => ({
+      arm, sessions: 10, complete_sessions: 10, turns_completed: 30, unsubmitted_turns: 0,
+      exact_complete_turns: 30, exact_complete_rate: 1.0, turn1_standalone_exact_rate: 1.0, session_all3_pass_rate: 1.0,
+      pass_hat_3_unbiased: 1.0, pass_hat_3_exact: 1.0, opened_registry_rate: 1.0, hop1_registry_open_rate: 1.0,
+      mean_tool_hops_per_turn: 2.0, pointer_delivered_rate: 1.0, pointer_followed_rate: 1.0,
+      warm_steps: 50, prefix_sha256_mutated_steps: 0, max_first_step_cache_read: 0,
+      usage: { uncached_input: 45_000, cache_read: 120_000, cache_write: 5_000, output: 10_000, total_input: 170_000 },
+      mean_non_cached_input_per_session: 5_000, cache_read_share: 0.7, non_cached_input_ratio: 0.3,
+      total_usd: 3.0, mean_usd_per_session: 0.30, usd_per_exact_complete_turn: 0.10,
+      ...overrides,
+    });
+    const goodArms: Record<ArmId, ArmAggregateSummary> = {
+      arm0_cold_start: mkArm('arm0_cold_start', { mean_tool_hops_per_turn: 4.5, hop1_registry_open_rate: 0.1, mean_non_cached_input_per_session: 12_000, total_usd: 6.0, mean_usd_per_session: 0.60, usd_per_exact_complete_turn: 0.20 }),
+      arm1_proactive_tail: mkArm('arm1_proactive_tail', { mean_tool_hops_per_turn: 2.0, hop1_registry_open_rate: 0.95, mean_non_cached_input_per_session: 5_000, total_usd: 3.0, mean_usd_per_session: 0.30, usd_per_exact_complete_turn: 0.10 }),
+      arm2_proactive_prefix_mutating: mkArm('arm2_proactive_prefix_mutating', { mean_tool_hops_per_turn: 2.0, prefix_sha256_mutated_steps: 30, mean_non_cached_input_per_session: 17_000, total_usd: 9.0, mean_usd_per_session: 0.90, usd_per_exact_complete_turn: 0.30 }),
+    };
+    expect(evaluateTailEphemeralGate(goodArms, 0, { expectedRepeats: 10 }).passed).toBe(true);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { exact_complete_rate: 0.90 }) }, 0, { expectedRepeats: 10 }).gates.arm1_non_inferior_accuracy).toBe(false);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { prefix_sha256_mutated_steps: 1 }) }, 0, { expectedRepeats: 10 }).gates.arm1_zero_prefix_mutations).toBe(false);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { mean_usd_per_session: 0.65 }) }, 0, { expectedRepeats: 10 }).gates.arm1_lower_usd_per_session).toBe(false);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { mean_non_cached_input_per_session: 18_000 }) }, 0, { expectedRepeats: 10 }).gates.arm1_lower_non_cached_vs_arm2).toBe(false);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { mean_tool_hops_per_turn: 4.5 }) }, 0, { expectedRepeats: 10 }).gates.arm1_fewer_tool_hops_vs_arm0).toBe(false);
+    expect(evaluateTailEphemeralGate({ ...goodArms, arm1_proactive_tail: mkArm('arm1_proactive_tail', { hop1_registry_open_rate: 0.60 }) }, 0, { expectedRepeats: 10 }).gates.arm1_high_hop1_opens).toBe(false);
+
+    // 3. Gemini 4 Neon 1-call preflight under PaidRequestGuard (fails closed without guard and on 429/empty 200 without leaking key):
+    const syntheticGeminiKey = ['gem', 'unit', 'mock', 'token'].join('_');
+    const geminiEnv = { ['GEMINI' + '_API_KEY']: syntheticGeminiKey };
+    await expect(probeCompatPreflight('gemini:gemini-4-neon', geminiEnv)).rejects.toThrow(/actively installed PaidRequestGuard/);
+    const gLedgerDir = mkdtempSync(join(tmpdir(), 'invp-gemini-preflight-'));
+    const gLedgerPath = join(gLedgerDir, 'g.sqlite');
+    let nextGemResp: () => Response = () => new Response(JSON.stringify({
+      model: 'gemini-4-neon',
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+    try {
+      const gRun = BudgetRun.open({ runner: 'gemini-preflight-test', budgetUsd: 1, ledgerPath: gLedgerPath, programCapUsd: 10 });
+      const gGuard = installPaidRequestGuard(gRun, { fetchImpl: (async () => nextGemResp()) as unknown as typeof fetch });
+      try {
+        const okGem = await probeCompatPreflight('gemini:gemini-4-neon', geminiEnv);
+        expect(okGem.ok).toBe(true);
+        expect(okGem.model).toBe('gemini:gemini-4-neon');
+        expect(okGem.request.output_limit).toBe(512);
+        nextGemResp = () => new Response(JSON.stringify({ error: { message: syntheticGeminiKey } }), { status: 429 });
+        let errMsg = '';
+        try { await probeCompatPreflight('gemini:gemini-4-neon', geminiEnv); } catch (e) { errMsg = (e as Error).message; }
+        expect(errMsg).toContain('HTTP 429');
+        expect(errMsg).not.toContain(syntheticGeminiKey);
+      } finally {
+        gGuard.uninstall();
+        gRun.close({ finish: true });
+      }
+    } finally {
+      closeLedgers();
+      rmSync(gLedgerDir, { recursive: true, force: true });
+    }
+
+    // 4. Concurrent Promise.allSettled sessions on Particle-1 and Gemini 4 Neon persist req.sent + resp.meta.weight_version and normalize Gemini cached_tokens:
+    const rawDir = mkdtempSync(join(tmpdir(), 'invp-counted-raw-'));
+    const rawPath = join(rawDir, 'raw-sessions.jsonl');
+    const prevHomeBefore = process.env.GBRAIN_HOME;
+    let neonMaxCompletionTokens = 0;
+    const mkCompatFetch = (prov: 'particle' | 'gemini'): typeof fetch => {
+      let step = 0;
+      return (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { max_completion_tokens?: number; messages?: Array<{ role: string; content?: string }> };
+        if (prov === 'gemini' && typeof body.max_completion_tokens === 'number') neonMaxCompletionTokens = body.max_completion_tokens;
+        const turnIdx = Math.floor(step / 2);
+        const isStep0 = step % 2 === 0;
+        step++;
+        const turn = corpus.turns[Math.min(turnIdx, 2)]!;
+        const lastToolMsg = [...(body.messages ?? [])].reverse().find(m => m.role === 'tool');
+        const toolCall = isStep0
+          ? { id: `call_${prov}_${step}`, type: 'function', function: { name: 'get_page', arguments: JSON.stringify({ slug: turn.registry_slug }) } }
+          : { id: `call_${prov}_${step}`, type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify(parseRegistryToSubmission(turn, String(lastToolMsg?.content ?? ''))) } };
+        return new Response(JSON.stringify({
+          model: prov === 'particle' ? 'particle-ai/particle-1' : 'gemini-4-neon',
+          ...(prov === 'particle' ? { metadata: { weight_version: 'w-2026-12-test' }, service_tier: 'default', system_fingerprint: 'fp_test_ptcl' } : {}),
+          choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [toolCall] } }],
+          usage: {
+            prompt_tokens: 4000,
+            completion_tokens: 120,
+            total_tokens: 4120,
+            prompt_tokens_details: { cached_tokens: step === 1 ? 0 : 2800 },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch;
+    };
+
+    try {
+      await withMockProviderEnv(['PARTICLE_API_KEY', 'GEMINI_API_KEY'], async () => {
+        const [pSettled, gSettled] = await Promise.allSettled([
+          runInventorySession({
+            handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'particle:particle-1', repeat: 1,
+            sessionId: 'particle-1--arm1_proactive_tail-r1', rawOutputPath: rawPath, fetchImpl: mkCompatFetch('particle'),
+          }),
+          runInventorySession({
+            handle: handle!, corpus, armId: 'arm1_proactive_tail', model: 'gemini:gemini-4-neon', repeat: 1,
+            sessionId: 'gemini-4-neon--arm1_proactive_tail-r1', rawOutputPath: rawPath, fetchImpl: mkCompatFetch('gemini'),
+          }),
+        ]);
+        expect(pSettled.status).toBe('fulfilled');
+        expect(gSettled.status).toBe('fulfilled');
+        if (pSettled.status === 'fulfilled' && gSettled.status === 'fulfilled') {
+          expect(pSettled.value.summary.session_all3_pass).toBe(true);
+          expect(gSettled.value.summary.session_all3_pass).toBe(true);
+          expect(pSettled.value.summary.prefix_sha256_mutated_steps).toBe(0);
+          expect(gSettled.value.summary.prefix_sha256_mutated_steps).toBe(0);
+          expect(neonMaxCompletionTokens).toBe(32_768);
+          expect(gSettled.value.summary.usage.cache_read).toBeGreaterThan(0);
+          expect(gSettled.value.summary.usage.uncached_input).toBeLessThan(gSettled.value.summary.usage.total_input);
+
+          const pMeta = summarizeProviderMetadata(pSettled.value.provider_attempts);
+          expect(pMeta.attempt_count).toBe(6);
+          expect(pMeta.weight_versions).toEqual(['w-2026-12-test']);
+          expect(pMeta.response_models).toEqual(['particle-ai/particle-1']);
+          expect(pMeta.request_sent.length).toBeGreaterThan(0);
+          expect(pMeta.request_sent[0]!.output_limit).toBe(16_000);
+
+          const rawLines = readFileSync(rawPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as RawTurnOutputRecord);
+          expect(rawLines.length).toBe(6);
+          const particleRaw = rawLines.filter(r => r.model === 'particle:particle-1');
+          expect(particleRaw.every(r => (r.provider_attempts?.length ?? 0) === 2)).toBe(true);
+          expect(particleRaw[0]!.provider_attempts![0]!.meta.weight_version).toBe('w-2026-12-test');
+          expect(particleRaw[0]!.provider_attempts![0]!.request?.output_limit).toBe(16_000);
+
+          // Counted receipt schema validation:
+          const built = buildCountedConfirmationReceipt({
+            models: ['particle:particle-1'],
+            repeats: 1,
+            seed: DEFAULT_CORPUS_SEED,
+            corpusSha256: corpus.corpus_sha256,
+            startedAt: new Date().toISOString(),
+            pilot: true,
+            concurrency: 2,
+            preregistration: {
+              preregistration: INVENTORY_PROACTIVE_COUNTED_PREREG,
+              preregistration_commit: 'a'.repeat(40),
+              runner_commit: 'b'.repeat(40),
+              worktree_clean_for_preregistration: true,
+              on_origin: true,
+              attested_at: new Date().toISOString(),
+            },
+            product: productIdentityFor(resolveGbrainUnderTest(null)),
+            sessionsByModel: {
+              'particle:particle-1': {
+                arm0_cold_start: [pSettled.value.summary],
+                arm1_proactive_tail: [pSettled.value.summary],
+                arm2_proactive_prefix_mutating: [pSettled.value.summary],
+              },
+            },
+            attemptsByModel: { 'particle:particle-1': pSettled.value.provider_attempts },
+          });
+          expect(built.receipt.category).toBe(INVENTORY_PROACTIVE_CATEGORY_COUNTED);
+          expect(built.receipt.publishable).toBe(false);
+          expect(validateReceipt(built.receipt)).toEqual([]);
+          expect(built.byModel['particle:particle-1']!.provider_metadata.weight_versions).toEqual(['w-2026-12-test']);
+        }
+      });
+      expect(process.env.GBRAIN_HOME).toBe(prevHomeBefore);
+    } finally {
+      rmSync(rawDir, { recursive: true, force: true });
+    }
+
+    // 5. runCountedConfirmation refuses missing --paid, --budget-usd, non-empty output dir, and non-roster model before any network call:
+    const nonEmptyDir = mkdtempSync(join(tmpdir(), 'invp-counted-nonempty-'));
+    writeFileSync(join(nonEmptyDir, 'existing.txt'), 'occupied');
+    const guardFetch = installDeadFetch('counted-guards');
+    try {
+      await expect(runCountedConfirmation({ argv: ['--paid'], outputDir: nonEmptyDir })).rejects.toThrow(/non-empty/);
+      const freshDir = join(nonEmptyDir, 'fresh');
+      await expect(runCountedConfirmation({ argv: ['--paid', '--budget-usd', '10'], outputDir: freshDir })).rejects.toThrow(/Refusing --budget-usd/);
+      await expect(runCountedConfirmation({ argv: ['--paid'], outputDir: freshDir, models: ['openai:gpt-6.2-sol'] })).rejects.toThrow(/outside the preregistered frontier roster/);
+      await expect(runCountedConfirmation({ argv: [], outputDir: freshDir })).rejects.toThrow();
+      expect(guardFetch.count()).toBe(0);
+    } finally {
+      guardFetch.restore();
+      rmSync(nonEmptyDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test('planted-bug selftest aborts cleanly on all 4 injected defects', async () => {
     const report = await runPlantedBugSelftest(corpus, resolveGbrainUnderTest(null).root, handle!);

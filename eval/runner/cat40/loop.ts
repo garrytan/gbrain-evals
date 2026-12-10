@@ -131,6 +131,7 @@ export interface AgentRun {
 export interface LoopTranscriptMessage {
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  name?: string;
   [key: string]: unknown;
 }
 
@@ -627,7 +628,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
           anthMsgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: callId, name: next.name, input: next.args }] });
           anthMsgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: r.text }] });
           transcript.push({ role: 'assistant', content: `[tool_use ${next.name}] ${JSON.stringify(next.args)}` });
-          transcript.push({ role: 'tool', content: r.text });
+          transcript.push({ role: 'tool', name: next.name, content: r.text });
           if (r.submitted) {
             anthMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'Answer recorded.' }] });
             transcript.push({ role: 'assistant', content: 'Answer recorded.' });
@@ -852,7 +853,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     if (submitted) {
@@ -891,7 +892,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     if (submitted) {
@@ -962,7 +963,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     input = [...input, ...output, ...outputs];
@@ -989,7 +990,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     input = [...input, ...output, ...outputs];
@@ -1133,7 +1134,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: c.function.name, content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
@@ -1183,7 +1184,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: c.function.name, content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
