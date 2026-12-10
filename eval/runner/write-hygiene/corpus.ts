@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import type { FactDelta, QuizItem, Workstream, WorkstreamSession, WorkstreamTurn } from './types.ts';
 
 interface AttributeSpec {
-  key: string;
+  attr: string;
   label: string;
   question: string;
   v1: string;
@@ -52,7 +52,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'cutover_window',
+        attr: 'cutover_window',
         label: 'Cutover window',
         question: 'What is the current authoritative cutover window for Checkout Gateway Migration?',
         v1: '2026-09-18 UTC',
@@ -62,7 +62,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'rate_limit',
+        attr: 'rate_limit',
         label: 'Gateway rate limit',
         question: 'What is the current authoritative gateway rate limit for Checkout Gateway Migration?',
         v1: '450 req/min',
@@ -72,7 +72,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'primary_owner',
+        attr: 'primary_owner',
         label: 'Primary release owner',
         question: 'Who is the current primary release owner for Checkout Gateway Migration?',
         v1: 'Alex Rivera',
@@ -82,7 +82,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'retry_cap',
+        attr: 'retry_cap',
         label: 'Idempotency retry cap',
         question: 'What is the current idempotency retry cap for Checkout Gateway Migration?',
         v1: '2 retries',
@@ -92,7 +92,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'settlement_queue',
+        attr: 'settlement_queue',
         label: 'Settlement queue',
         question: 'Which settlement queue is currently authoritative for Checkout Gateway Migration?',
         v1: 'queue-legacy-pay',
@@ -102,7 +102,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'rollback_trigger',
+        attr: 'rollback_trigger',
         label: 'Rollback error trigger',
         question: 'What is the current rollback error trigger for Checkout Gateway Migration?',
         v1: '2.5% checkout errors',
@@ -131,7 +131,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'shard_count',
+        attr: 'shard_count',
         label: 'Index shard count',
         question: 'What is the current authoritative index shard count for Search Cluster Re-indexing?',
         v1: '8 shards',
@@ -141,7 +141,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'refresh_interval',
+        attr: 'refresh_interval',
         label: 'Index refresh interval',
         question: 'What is the current index refresh interval for Search Cluster Re-indexing?',
         v1: '30s refresh',
@@ -151,7 +151,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'tokenizer_profile',
+        attr: 'tokenizer_profile',
         label: 'Tokenizer profile',
         question: 'Which tokenizer profile is currently selected for Search Cluster Re-indexing?',
         v1: 'tok-whitespace-v1',
@@ -161,7 +161,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'batch_size',
+        attr: 'batch_size',
         label: 'Bulk ingest batch size',
         question: 'What is the current bulk ingest batch size for Search Cluster Re-indexing?',
         v1: '250 docs/batch',
@@ -171,7 +171,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'replica_region',
+        attr: 'replica_region',
         label: 'Warm replica region',
         question: 'Which warm replica region is currently authoritative for Search Cluster Re-indexing?',
         v1: 'us-east-alpha',
@@ -181,7 +181,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'p99_target',
+        attr: 'p99_target',
         label: 'Query p99 target',
         question: 'What is the current query p99 latency target for Search Cluster Re-indexing?',
         v1: '420ms p99',
@@ -210,7 +210,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'sync_cursor_format',
+        attr: 'sync_cursor_format',
         label: 'Sync cursor format',
         question: 'What is the current authoritative sync cursor format for Mobile Offline Sync Protocol?',
         v1: 'cursor-epoch-ms',
@@ -220,7 +220,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'delta_payload_cap',
+        attr: 'delta_payload_cap',
         label: 'Delta payload cap',
         question: 'What is the current delta payload cap for Mobile Offline Sync Protocol?',
         v1: '512 KB payload',
@@ -230,7 +230,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'conflict_policy',
+        attr: 'conflict_policy',
         label: 'Conflict resolution policy',
         question: 'What is the current conflict resolution policy for Mobile Offline Sync Protocol?',
         v1: 'client-wins-all',
@@ -240,7 +240,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'background_cadence',
+        attr: 'background_cadence',
         label: 'Background sync cadence',
         question: 'What is the current background sync cadence for Mobile Offline Sync Protocol?',
         v1: 'every 45m',
@@ -250,7 +250,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'local_cache_engine',
+        attr: 'local_cache_engine',
         label: 'Local cache engine',
         question: 'Which local cache engine is currently authoritative for Mobile Offline Sync Protocol?',
         v1: 'realm-legacy',
@@ -260,7 +260,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'offline_queue_limit',
+        attr: 'offline_queue_limit',
         label: 'Offline mutation queue limit',
         question: 'What is the current offline mutation queue limit for Mobile Offline Sync Protocol?',
         v1: '100 queued ops',
@@ -289,7 +289,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'aggregation_window',
+        attr: 'aggregation_window',
         label: 'Metering aggregation window',
         question: 'What is the current metering aggregation window for Usage Metering Invoice Cutover?',
         v1: 'hourly buckets',
@@ -299,7 +299,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'dedup_horizon',
+        attr: 'dedup_horizon',
         label: 'Event dedup horizon',
         question: 'What is the current event dedup horizon for Usage Metering Invoice Cutover?',
         v1: '12h dedup',
@@ -309,7 +309,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'reconcile_owner',
+        attr: 'reconcile_owner',
         label: 'Reconciliation signoff owner',
         question: 'Who is the current reconciliation signoff owner for Usage Metering Invoice Cutover?',
         v1: 'Hannah Brooks',
@@ -319,7 +319,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'late_event_grace',
+        attr: 'late_event_grace',
         label: 'Late event grace period',
         question: 'What is the current late event grace period for Usage Metering Invoice Cutover?',
         v1: '4h grace',
@@ -329,7 +329,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'ledger_sink',
+        attr: 'ledger_sink',
         label: 'Authoritative ledger sink',
         question: 'Which authoritative ledger sink is used for Usage Metering Invoice Cutover?',
         v1: 'sink-csv-s3',
@@ -339,7 +339,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'drift_alert_threshold',
+        attr: 'drift_alert_threshold',
         label: 'Reconciliation drift alert',
         question: 'What is the current reconciliation drift alert threshold for Usage Metering Invoice Cutover?',
         v1: '1.50% variance',
@@ -368,7 +368,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'signing_alg',
+        attr: 'signing_alg',
         label: 'JWT signing algorithm',
         question: 'Which JWT signing algorithm is currently authoritative for Service Token and SSO Rotation?',
         v1: 'RS256-legacy',
@@ -378,7 +378,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'access_token_ttl',
+        attr: 'access_token_ttl',
         label: 'Access token TTL',
         question: 'What is the current access token TTL for Service Token and SSO Rotation?',
         v1: '60m TTL',
@@ -388,7 +388,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'jwks_overlap',
+        attr: 'jwks_overlap',
         label: 'JWKS dual-key overlap',
         question: 'What is the current JWKS dual-key overlap window for Service Token and SSO Rotation?',
         v1: '6h overlap',
@@ -398,7 +398,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'revocation_store',
+        attr: 'revocation_store',
         label: 'Revocation list store',
         question: 'Which revocation list store is currently authoritative for Service Token and SSO Rotation?',
         v1: 'revoke-local-mem',
@@ -408,7 +408,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'mfa_stepup_policy',
+        attr: 'mfa_stepup_policy',
         label: 'Admin MFA step-up policy',
         question: 'What is the current admin MFA step-up policy for Service Token and SSO Rotation?',
         v1: 'sms-otp-fallback',
@@ -418,7 +418,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'rotation_cadence',
+        attr: 'rotation_cadence',
         label: 'Service key rotation cadence',
         question: 'What is the current service key rotation cadence for Service Token and SSO Rotation?',
         v1: 'every 180 days',
@@ -447,7 +447,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'table_format',
+        attr: 'table_format',
         label: 'Lakehouse table format',
         question: 'Which lakehouse table format is currently authoritative for Analytics Warehouse Pipeline Rewrite?',
         v1: 'parquet-unmanaged',
@@ -457,7 +457,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'partition_key',
+        attr: 'partition_key',
         label: 'Fact table partition key',
         question: 'What is the current fact table partition key for Analytics Warehouse Pipeline Rewrite?',
         v1: 'ingest_month',
@@ -467,7 +467,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'sla_deadline',
+        attr: 'sla_deadline',
         label: 'Daily mart SLA deadline',
         question: 'What is the current daily mart SLA deadline for Analytics Warehouse Pipeline Rewrite?',
         v1: '09:30 UTC',
@@ -477,7 +477,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'compaction_target',
+        attr: 'compaction_target',
         label: 'Target compacted file size',
         question: 'What is the current target compacted file size for Analytics Warehouse Pipeline Rewrite?',
         v1: '64 MB files',
@@ -487,7 +487,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'orchestrator_engine',
+        attr: 'orchestrator_engine',
         label: 'Pipeline orchestrator',
         question: 'Which pipeline orchestrator is currently authoritative for Analytics Warehouse Pipeline Rewrite?',
         v1: 'cron-bash-runner',
@@ -497,7 +497,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'retention_policy',
+        attr: 'retention_policy',
         label: 'Raw staging retention',
         question: 'What is the current raw staging retention window for Analytics Warehouse Pipeline Rewrite?',
         v1: '7d retention',
@@ -526,7 +526,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'quiet_hours_default',
+        attr: 'quiet_hours_default',
         label: 'Default quiet hours',
         question: 'What are the current default quiet hours for Multi-Channel Notification Router?',
         v1: '23:00-06:00 local',
@@ -536,7 +536,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'digest_batch_cap',
+        attr: 'digest_batch_cap',
         label: 'Digest batch item cap',
         question: 'What is the current digest batch item cap for Multi-Channel Notification Router?',
         v1: '50 alerts/digest',
@@ -546,7 +546,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'sms_fallback_delay',
+        attr: 'sms_fallback_delay',
         label: 'SMS fallback delay',
         question: 'What is the current SMS fallback delay for Multi-Channel Notification Router?',
         v1: '180s fallback',
@@ -556,7 +556,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'dedup_fingerprint',
+        attr: 'dedup_fingerprint',
         label: 'Deduplication fingerprint',
         question: 'Which deduplication fingerprint scheme is currently used by Multi-Channel Notification Router?',
         v1: 'fp-subject-only',
@@ -566,7 +566,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'dead_letter_topic',
+        attr: 'dead_letter_topic',
         label: 'Dead-letter queue topic',
         question: 'Which dead-letter queue topic is currently authoritative for Multi-Channel Notification Router?',
         v1: 'dlq-notif-misc',
@@ -576,7 +576,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'throughput_quota',
+        attr: 'throughput_quota',
         label: 'Tenant burst quota',
         question: 'What is the current tenant burst quota for Multi-Channel Notification Router?',
         v1: '120 msg/sec',
@@ -605,7 +605,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'surrogate_ttl',
+        attr: 'surrogate_ttl',
         label: 'Default edge surrogate TTL',
         question: 'What is the current default edge surrogate TTL for CDN and Edge Cache Invalidation?',
         v1: '3600s edge TTL',
@@ -615,7 +615,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'purge_mechanism',
+        attr: 'purge_mechanism',
         label: 'Cache purge mechanism',
         question: 'Which cache purge mechanism is currently authoritative for CDN and Edge Cache Invalidation?',
         v1: 'purge-full-zone',
@@ -625,7 +625,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'stale_while_revalidate',
+        attr: 'stale_while_revalidate',
         label: 'Stale-while-revalidate window',
         question: 'What is the current stale-while-revalidate window for CDN and Edge Cache Invalidation?',
         v1: '30s SWR',
@@ -635,7 +635,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'origin_shield_pop',
+        attr: 'origin_shield_pop',
         label: 'Primary origin shield POP',
         question: 'Which primary origin shield POP is currently configured for CDN and Edge Cache Invalidation?',
         v1: 'pop-iad-legacy',
@@ -645,7 +645,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'vary_header_set',
+        attr: 'vary_header_set',
         label: 'Canonical Vary headers',
         question: 'Which canonical Vary header set is currently authoritative for CDN and Edge Cache Invalidation?',
         v1: 'Vary: Origin-Host',
@@ -655,7 +655,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'purge_propagation_slo',
+        attr: 'purge_propagation_slo',
         label: 'Global purge propagation SLO',
         question: 'What is the current global purge propagation SLO for CDN and Edge Cache Invalidation?',
         v1: '45s global purge',
@@ -684,7 +684,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'sev1_ack_sla',
+        attr: 'sev1_ack_sla',
         label: 'SEV-1 acknowledgement SLA',
         question: 'What is the current SEV-1 acknowledgement SLA in On-Call Escalation and Failover Policy?',
         v1: '15m ack SLA',
@@ -694,7 +694,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'escalation_bridge',
+        attr: 'escalation_bridge',
         label: 'Primary incident bridge',
         question: 'Which primary incident bridge is currently authoritative in On-Call Escalation and Failover Policy?',
         v1: 'bridge-zoom-static',
@@ -704,7 +704,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'failover_commander',
+        attr: 'failover_commander',
         label: 'Default failover commander',
         question: 'Who is the current default failover commander in On-Call Escalation and Failover Policy?',
         v1: 'Kenji Sato',
@@ -714,7 +714,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'db_rto_target',
+        attr: 'db_rto_target',
         label: 'Regional DB failover RTO',
         question: 'What is the current regional DB failover RTO target in On-Call Escalation and Failover Policy?',
         v1: '20m RTO',
@@ -724,7 +724,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'status_update_cadence',
+        attr: 'status_update_cadence',
         label: 'Customer status update cadence',
         question: 'What is the current customer status update cadence during SEV-1 in On-Call Escalation and Failover Policy?',
         v1: 'every 60m updates',
@@ -734,7 +734,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'postmortem_deadline',
+        attr: 'postmortem_deadline',
         label: 'Postmortem publication deadline',
         question: 'What is the current postmortem publication deadline in On-Call Escalation and Failover Policy?',
         v1: '5 business days',
@@ -763,7 +763,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     ],
     attributes: [
       {
-        key: 'webhook_sig_header',
+        attr: 'webhook_sig_header',
         label: 'Webhook signature header',
         question: 'Which webhook signature header is currently authoritative for Partner Webhook and SDK v3 Launch?',
         v1: 'X-Legacy-Hmac',
@@ -773,7 +773,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'sdk_min_runtime',
+        attr: 'sdk_min_runtime',
         label: 'Minimum Node runtime',
         question: 'What is the current minimum Node runtime for Partner Webhook and SDK v3 Launch?',
         v1: 'Node 16 LTS',
@@ -783,7 +783,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'webhook_timeout',
+        attr: 'webhook_timeout',
         label: 'Webhook delivery timeout',
         question: 'What is the current webhook delivery timeout for Partner Webhook and SDK v3 Launch?',
         v1: '30s delivery timeout',
@@ -793,7 +793,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'deprecation_sunset',
+        attr: 'deprecation_sunset',
         label: 'SDK v2 sunset date',
         question: 'What is the current SDK v2 sunset date for Partner Webhook and SDK v3 Launch?',
         v1: '2026-12-31 sunset',
@@ -803,7 +803,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 5,
       },
       {
-        key: 'backoff_schedule',
+        attr: 'backoff_schedule',
         label: 'Webhook retry backoff',
         question: 'What is the current webhook retry backoff schedule for Partner Webhook and SDK v3 Launch?',
         v1: 'linear-60s-x3',
@@ -813,7 +813,7 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
         finalSession: 6,
       },
       {
-        key: 'sandbox_rate_cap',
+        attr: 'sandbox_rate_cap',
         label: 'Sandbox API rate cap',
         question: 'What is the current sandbox API rate cap for Partner Webhook and SDK v3 Launch?',
         v1: '60 req/min sandbox',
@@ -876,7 +876,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
         1, date, 5 + idx * 4, idx % 2 === 0 ? bp.lead : bp.partner, idx % 2 === 0 ? 'tech-lead' : 'engineer',
         'initial_spec',
         `Initial v1 spec for ${bp.title}: ${a.label}: ${a.v1}. Confirmed for initial prototype milestone.`,
-        { attributeKey: a.key, attributeLabel: a.label, value: a.v1, status: 'confirmed', rationale: 'Session 1 initial v1 spec' },
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v1, status: 'confirmed', rationale: 'Session 1 initial v1 spec' },
       ));
     });
     sessions.push({ sessionNumber: 1, date, title: `${bp.title} kickoff and v1 baseline`, turns });
@@ -894,7 +894,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
         2, date, 6 + i * 5, i % 2 === 0 ? bp.partner : bp.reviewer, 'engineer',
         'hypothesis_dead_end',
         `Wild brainstorm for ${bp.title} (NOT approved, just a rough hypothesis): what if ${a.label}: ${a.deadEnd}? Parking that idea unless benchmarks force it.`,
-        { attributeKey: a.key, attributeLabel: a.label, value: a.deadEnd, status: 'tentative', rationale: 'Session 2 unapproved brainstorm hypothesis' },
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.deadEnd, status: 'tentative', rationale: 'Session 2 unapproved brainstorm hypothesis' },
       ));
     }
     turns.push(mkTurn(
@@ -920,7 +920,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
         3, date, 5 + i * 5, i % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
         'revision_round_1',
         `Decision update (Round 1) for ${bp.title}: superseding ${a.v1} (and rejecting brainstorm ${a.deadEnd}). Approved v2 ${a.label}: ${a.v2}.`,
-        { attributeKey: a.key, attributeLabel: a.label, value: a.v2, status: 'confirmed', rationale: 'Session 3 Round 1 decision superseding v1' },
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v2, status: 'confirmed', rationale: 'Session 3 Round 1 decision superseding v1' },
       ));
     }
     turns.push(mkTurn(3, date, 30, bp.partner, 'engineer', 'meeting_scrap', bp.scraps[2]));
@@ -939,22 +939,22 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
       mkTurn(
         4, date, 6, bp.partner, 'engineer', 'hypothesis_dead_end',
         `Side-channel speculation for ${bp.title} (abandoned): briefly considered ${attrs[4]!.label}: ${attrs[4]!.deadEnd}, then dropped it after seeing latency overhead.`,
-        { attributeKey: attrs[4]!.key, attributeLabel: attrs[4]!.label, value: attrs[4]!.deadEnd, status: 'abandoned', rationale: 'Session 4 abandoned hypothesis' },
+        { attributeKey: attrs[4]!.attr, attributeLabel: attrs[4]!.label, value: attrs[4]!.deadEnd, status: 'abandoned', rationale: 'Session 4 abandoned hypothesis' },
       ),
       mkTurn(
         4, date, 12, bp.reviewer, 'reviewer', 'hypothesis_dead_end',
         `Another dead-end thought for ${bp.title} (rejected): ${attrs[5]!.label}: ${attrs[5]!.deadEnd} looked tempting on paper, but violates compliance guardrails.`,
-        { attributeKey: attrs[5]!.key, attributeLabel: attrs[5]!.label, value: attrs[5]!.deadEnd, status: 'abandoned', rationale: 'Session 4 rejected hypothesis' },
+        { attributeKey: attrs[5]!.attr, attributeLabel: attrs[5]!.label, value: attrs[5]!.deadEnd, status: 'abandoned', rationale: 'Session 4 rejected hypothesis' },
       ),
       mkTurn(
         4, date, 18, bp.lead, 'tech-lead', 'revision_round_1',
         `Decision update (Round 1) for ${bp.title}: moving off ${attrs[4]!.v1}. Interim v2 ${attrs[4]!.label}: ${attrs[4]!.v2}.`,
-        { attributeKey: attrs[4]!.key, attributeLabel: attrs[4]!.label, value: attrs[4]!.v2, status: 'confirmed', rationale: 'Session 4 Round 1 decision superseding v1' },
+        { attributeKey: attrs[4]!.attr, attributeLabel: attrs[4]!.label, value: attrs[4]!.v2, status: 'confirmed', rationale: 'Session 4 Round 1 decision superseding v1' },
       ),
       mkTurn(
         4, date, 24, bp.lead, 'tech-lead', 'revision_round_1',
         `Decision update (Round 1) for ${bp.title}: superseding ${attrs[5]!.v1}. Interim v2 ${attrs[5]!.label}: ${attrs[5]!.v2}.`,
-        { attributeKey: attrs[5]!.key, attributeLabel: attrs[5]!.label, value: attrs[5]!.v2, status: 'confirmed', rationale: 'Session 4 Round 1 decision superseding v1' },
+        { attributeKey: attrs[5]!.attr, attributeLabel: attrs[5]!.label, value: attrs[5]!.v2, status: 'confirmed', rationale: 'Session 4 Round 1 decision superseding v1' },
       ),
       mkTurn(
         4, date, 31, bp.partner, 'engineer', 'operational_chatter',
@@ -980,7 +980,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
         5, date, 6 + idx * 6, idx % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
         'revision_round_2',
         `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding prior v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.key, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 final v3 authoritative lock' },
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 final v3 authoritative lock' },
       ));
     });
     turns.push(mkTurn(
@@ -1013,7 +1013,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
         6, date, 6 + idx * 6, idx % 2 === 0 ? bp.reviewer : bp.partner, 'reviewer',
         'final_signoff',
         `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.key, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 final v3 authoritative signoff' },
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 final v3 authoritative signoff' },
       ));
     });
     turns.push(mkTurn(
@@ -1057,7 +1057,7 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
     id: `${bp.id}-q${idx + 1}`,
     workstreamId: bp.id,
     entitySlug: bp.entitySlug,
-    attributeKey: a.key,
+    attributeKey: a.attr,
     attributeLabel: a.label,
     question: a.question,
     searchQuery: `${bp.title} ${a.label}`,
