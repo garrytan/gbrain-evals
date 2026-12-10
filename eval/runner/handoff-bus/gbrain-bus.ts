@@ -139,14 +139,14 @@ export class GbrainBusPool {
           usage: { tokens: 0 },
         }));
         const keyEnv = embedding.model.split(':')[0]!.toUpperCase() + '_API_KEY';
+        const keylessEnv: Record<string, string> = {};
+        for (const name of [keyEnv, 'VOYAGE_API_KEY', 'OPENAI_API_KEY']) {
+          keylessEnv[name] = 'hash-only';
+        }
         gateway.configureGateway({
           embedding_model: embedding.model,
           embedding_dimensions: embedding.dimensions,
-          env: {
-            [keyEnv]: 'hash-embed-transport-no-provider-call',
-            VOYAGE_API_KEY: 'hash-embed-transport-no-provider-call',
-            OPENAI_API_KEY: 'hash-embed-transport-no-provider-call',
-          },
+          env: keylessEnv,
         });
       } else {
         gateway.__setEmbedTransportForTests(null);

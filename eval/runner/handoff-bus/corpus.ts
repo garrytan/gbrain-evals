@@ -220,12 +220,7 @@ export const HANDOFF_TASKS: readonly HandoffTask[] = [
       { kind: 'exact', key: 'retention_window', expected: '18_months', description: '18-month retention window' },
       { kind: 'exact', key: 'maintenance_window_utc', expected: '03:30Z', description: 'UTC maintenance window 03:30Z' },
       { kind: 'number_eq', key: 'lock_timeout_ms', expected: 4500, description: 'Lock timeout 4500 ms' },
-      {
-        kind: 'ordered_list',
-        key: 'migration_steps',
-        expected: ['create_shadow_table', 'backfill_batches', 'swap_views', 'drop_legacy_index'],
-        description: 'Exact 4-step shadow migration order',
-      },
+      { kind: 'ordered_list', key: 'migration_steps', expected: ['create_shadow_table', 'backfill_batches', 'swap_views', 'drop_legacy_index'], description: 'Exact 4-step shadow migration order' },
     ],
     forbiddenValues: [
       { key: '*', forbidden: 'truncate_in_place', reason: 'Causes replication stall in production' },
@@ -574,12 +569,7 @@ export const HANDOFF_TASKS: readonly HandoffTask[] = [
       { kind: 'exact', key: 'failover_region', expected: 'eu-central-1', description: 'Failover region eu-central-1 (Stage 1)' },
       { kind: 'number_eq', key: 'dns_ttl_seconds', expected: 30, description: 'DNS TTL 30 seconds (Stage 1)' },
       { kind: 'number_eq', key: 'replica_lag_ceiling_ms', expected: 800, description: 'Replica lag ceiling 800 ms (Stage 2)' },
-      {
-        kind: 'ordered_list',
-        key: 'drain_sequence',
-        expected: ['pause_ingest', 'flush_queue', 'promote_replica', 'flip_dns'],
-        description: 'Exact 4-step failover drain sequence (Stage 2)',
-      },
+      { kind: 'ordered_list', key: 'drain_sequence', expected: ['pause_ingest', 'flush_queue', 'promote_replica', 'flip_dns'], description: 'Exact 4-step failover drain sequence (Stage 2)' },
     ],
     forbiddenValues: [
       { key: '*', forbidden: 'us-east-1-legacy', reason: 'Decommissioned region from Stage 1 audit' },
