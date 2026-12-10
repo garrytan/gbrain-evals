@@ -15,6 +15,7 @@ import {
   HANDOFF_TASKS,
   HandoffGuardError,
   MAX_NEON_PARTICLE_CONCURRENCY,
+  createConcurrencySemaphore,
   evaluateStage0Gates,
   isParticleWindowUnit,
   mapWithBoundedConcurrency,
@@ -446,6 +447,30 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     expect(peak).toBeLessThanOrEqual(3);
     expect(settled[3]!.status).toBe('rejected');
     expect(settled.filter(s => s.status === 'fulfilled')).toHaveLength(7);
+
+    // Verify createConcurrencySemaphore transfers slots atomically across microtask wakeups
+    const sem = createConcurrencySemaphore(1);
+    let semActive = 0;
+    let semPeak = 0;
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(r => { releaseFirst = r; });
+    const runOne = () => sem(async () => {
+      semActive++;
+      semPeak = Math.max(semPeak, semActive);
+      await new Promise(r => setTimeout(r, 10));
+      semActive--;
+    });
+    const t1 = sem(async () => {
+      semActive++;
+      semPeak = Math.max(semPeak, semActive);
+      await gate;
+      semActive--;
+    });
+    const t2 = runOne();
+    releaseFirst();
+    const t3 = Promise.resolve().then(() => {}).then(() => {}).then(() => runOne());
+    await Promise.all([t1, t2, t3]);
+    expect(semPeak).toBe(1);
   });
 });
 

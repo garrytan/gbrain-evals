@@ -421,12 +421,11 @@ export function createConcurrencySemaphore(maxConcurrent: number): <T>(fn: () =>
       return;
     }
     await new Promise<void>(resolve => queue.push(resolve));
-    active++;
   };
   const release = (): void => {
-    active--;
     const next = queue.shift();
     if (next) next();
+    else active--;
   };
   return async <T>(fn: () => Promise<T>): Promise<T> => {
     await acquire();
