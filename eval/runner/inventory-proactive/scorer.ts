@@ -54,10 +54,32 @@ export interface ArmAggregateSummary {
   arm: ArmId; sessions: number; complete_sessions: number; turns_completed: number; unsubmitted_turns: number; exact_complete_turns: number;
   exact_complete_rate: number; turn1_standalone_exact_rate: number; session_all3_pass_rate: number;
   pass_hat_3_unbiased: number | null; pass_hat_3_exact: number | null;
-  opened_registry_rate: number; hop1_registry_open_rate: number; pointer_delivered_rate: number; pointer_followed_rate: number;
+  opened_registry_rate: number; hop1_registry_open_rate: number; mean_tool_hops_per_turn: number;
+  pointer_delivered_rate: number; pointer_followed_rate: number;
   warm_steps: number; prefix_sha256_mutated_steps: number; max_first_step_cache_read: number; usage: NormalizedUsage;
   mean_non_cached_input_per_session: number; cache_read_share: number; non_cached_input_ratio: number;
-  total_usd: number; usd_per_exact_complete_turn: number | null;
+  total_usd: number; mean_usd_per_session: number; usd_per_exact_complete_turn: number | null;
+}
+export interface TailEphemeralGateVerdict {
+  passed: boolean;
+  gates: {
+    all_sessions_complete: boolean;
+    no_duplicate_keys: boolean;
+    all_billed_turns_have_usage: boolean;
+    arm1_non_inferior_accuracy: boolean;
+    arm1_zero_prefix_mutations: boolean;
+    arm1_lower_usd_per_session: boolean;
+    arm1_lower_usd_per_exact: boolean;
+    arm1_lower_non_cached_vs_arm2: boolean;
+    arm1_non_cached_le_arm0: boolean;
+    arm1_fewer_tool_hops_vs_arm0: boolean;
+    arm1_high_hop1_opens: boolean;
+  };
+  non_cached_reduction_vs_arm2: number | null;
+  usd_reduction_vs_arm0: number | null;
+  usd_reduction_vs_arm2: number | null;
+  tool_hop_delta_vs_arm0: number;
+  reasons: string[];
 }
 export interface Stage0GateVerdict {
   passed: boolean;
@@ -234,7 +256,9 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
   const nonCached = usage.uncached_input + usage.cache_write;
   const completeSessions = sessions.filter(isCompleteSession);
   const completeNonCached = completeSessions.reduce((s, x) => s + x.non_cached_input, 0);
+  const completeUsd = completeSessions.reduce((s, x) => s + x.usd, 0);
   const totalUsd = sessions.reduce((s, x) => s + x.usd, 0);
+  const totalToolHops = scoredTurns.reduce((s, t) => s + t.trace.tool_hops, 0);
   const turn1ScoredSessions = sessions.filter(s => s.turns[0] !== undefined && !INFRA_STOP_REASONS.has(s.turns[0].stop));
   const byTask = (['active_inventory', 'audit_and_supersession', 'recent_arrivals'] as const)
     .map(id => ({ task_id: id, outcomes: scoredTurns.filter(t => t.turn_id === id).map(t => t.answer.exact_match) }));
@@ -248,6 +272,7 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
     pass_hat_3_exact: hasThreeTrials ? passHatKExact(byTask, 3) : null,
     opened_registry_rate: n > 0 ? scoredTurns.filter(t => t.trace.opened_canonical_registry).length / n : 0,
     hop1_registry_open_rate: n > 0 ? scoredTurns.filter(t => t.trace.hop1_registry_open).length / n : 0,
+    mean_tool_hops_per_turn: n > 0 ? totalToolHops / n : 0,
     pointer_delivered_rate: n > 0 ? scoredTurns.filter(t => t.trace.pointer_delivered).length / n : 0,
     pointer_followed_rate: n > 0 ? scoredTurns.filter(t => t.trace.pointer_followed).length / n : 0,
     warm_steps: sessions.reduce((s, x) => s + x.warm_steps, 0),
@@ -256,7 +281,9 @@ export function summarizeArm(arm: ArmId, sessions: readonly SessionScoreSummary[
     usage, mean_non_cached_input_per_session: completeSessions.length > 0 ? completeNonCached / completeSessions.length : 0,
     cache_read_share: usage.total_input > 0 ? usage.cache_read / usage.total_input : 0,
     non_cached_input_ratio: usage.total_input > 0 ? nonCached / usage.total_input : 0,
-    total_usd: totalUsd, usd_per_exact_complete_turn: exact > 0 ? totalUsd / exact : null,
+    total_usd: totalUsd,
+    mean_usd_per_session: completeSessions.length > 0 ? completeUsd / completeSessions.length : 0,
+    usd_per_exact_complete_turn: exact > 0 ? totalUsd / exact : null,
   };
 }
 
@@ -308,4 +335,92 @@ export function evaluateStage0Gates(
   if (!gates.arm1_higher_cache_read_share) reasons.push(`Arm 1 cache_read_share ${(a1.cache_read_share * 100).toFixed(1)}% <= Arm 2 ${(a2.cache_read_share * 100).toFixed(1)}%`);
   if (!gates.arm1_completeness_ge_arm2) reasons.push(`Arm 1 completeness ${(a1.exact_complete_rate * 100).toFixed(1)}% < Arm 2 ${(a2.exact_complete_rate * 100).toFixed(1)}%`);
   return { passed: Object.values(gates).every(Boolean), gates, non_cached_reduction_vs_arm2: reduction, reasons };
+}
+
+/**
+ * Counted confirmation GO gate (tail-ephemeral-gate, GST-5809):
+ * arm1_proactive_tail passes iff it achieves non-inferior exact inventory completeness vs arm0 and arm2
+ * with 0 warm wire prefix mutations, lower real USD cost per session and per exact answer vs both arm0 and arm2,
+ * lower non-cached input vs arm2 (and <= arm0), and fewer tool hops vs arm0 with high hop-1 registry opens.
+ */
+export function evaluateTailEphemeralGate(
+  arms: Record<ArmId, ArmAggregateSummary>,
+  duplicateKeys = 0,
+  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
+): TailEphemeralGateVerdict {
+  const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
+  const margin = opts?.nonInferiorityMargin ?? 0.05;
+  const hop1Min = opts?.hop1MinRate ?? 0.70;
+  const allComplete = [a0, a1, a2].every(a =>
+    a.sessions > 0
+    && a.complete_sessions === a.sessions
+    && (opts?.expectedRepeats === undefined || a.complete_sessions === opts.expectedRepeats),
+  );
+  const armsHaveBilling = [a0, a1, a2].every(a =>
+    a.total_usd > 0 && a.mean_usd_per_session > 0 && a.usage.total_input > 0 && a.usage.output > 0,
+  );
+  const turnsHaveBilling = !opts?.sessionsByArm || (['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'] as const).every(armId =>
+    opts.sessionsByArm![armId].every(s =>
+      s.turns.filter(t => !INFRA_STOP_REASONS.has(t.stop)).every(t =>
+        t.usd > 0
+        && t.usage.total_input > 0
+        && t.usage.output > 0
+        && t.steps.every(st => st.usage !== null && st.usd > 0),
+      ),
+    ),
+  );
+  const allBilledTurnsHaveUsage = armsHaveBilling && turnsHaveBilling;
+  const bestBaselineAcc = Math.max(a0.exact_complete_rate, a2.exact_complete_rate);
+  const nonCachedRedVsArm2 = a2.mean_non_cached_input_per_session > 0
+    ? (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session
+    : null;
+  const usdRedVsArm0 = a0.mean_usd_per_session > 0
+    ? (a0.mean_usd_per_session - a1.mean_usd_per_session) / a0.mean_usd_per_session
+    : null;
+  const usdRedVsArm2 = a2.mean_usd_per_session > 0
+    ? (a2.mean_usd_per_session - a1.mean_usd_per_session) / a2.mean_usd_per_session
+    : null;
+  const hopDelta = a1.mean_tool_hops_per_turn - a0.mean_tool_hops_per_turn;
+
+  const gates = {
+    all_sessions_complete: allComplete,
+    no_duplicate_keys: duplicateKeys === 0,
+    all_billed_turns_have_usage: allBilledTurnsHaveUsage,
+    arm1_non_inferior_accuracy: a1.exact_complete_rate + 1e-9 >= bestBaselineAcc - margin,
+    arm1_zero_prefix_mutations: a1.prefix_sha256_mutated_steps === 0,
+    arm1_lower_usd_per_session: allBilledTurnsHaveUsage && a1.mean_usd_per_session < a0.mean_usd_per_session && a1.mean_usd_per_session < a2.mean_usd_per_session,
+    arm1_lower_usd_per_exact: allBilledTurnsHaveUsage && a1.usd_per_exact_complete_turn !== null
+      && (a0.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a0.usd_per_exact_complete_turn)
+      && (a2.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a2.usd_per_exact_complete_turn),
+    arm1_lower_non_cached_vs_arm2: allBilledTurnsHaveUsage && a1.mean_non_cached_input_per_session < a2.mean_non_cached_input_per_session,
+    arm1_non_cached_le_arm0: allBilledTurnsHaveUsage && a1.mean_non_cached_input_per_session <= a0.mean_non_cached_input_per_session,
+    arm1_fewer_tool_hops_vs_arm0: a1.mean_tool_hops_per_turn < a0.mean_tool_hops_per_turn,
+    arm1_high_hop1_opens: a1.hop1_registry_open_rate + 1e-9 >= hop1Min,
+  };
+  const reasons: string[] = [];
+  if (!gates.all_sessions_complete) {
+    const denom = opts?.expectedRepeats !== undefined ? `/${opts.expectedRepeats}` : '';
+    reasons.push(`incomplete sessions: arm0=${a0.complete_sessions}${denom}, arm1=${a1.complete_sessions}${denom}, arm2=${a2.complete_sessions}${denom}`);
+  }
+  if (!gates.no_duplicate_keys) reasons.push(`duplicate_keys=${duplicateKeys}`);
+  if (!gates.all_billed_turns_have_usage) reasons.push('missing measured billing usage (zero USD or missing step usage on at least one billed turn/arm)');
+  if (!gates.arm1_non_inferior_accuracy) {
+    reasons.push(`Arm 1 accuracy ${(a1.exact_complete_rate * 100).toFixed(1)}% trailed best baseline ${(bestBaselineAcc * 100).toFixed(1)}% by more than ${(margin * 100).toFixed(1)} pp`);
+  }
+  if (!gates.arm1_zero_prefix_mutations) reasons.push(`Arm 1 prefix_sha256_mutated_steps=${a1.prefix_sha256_mutated_steps} > 0`);
+  if (!gates.arm1_lower_usd_per_session) reasons.push('Arm 1 mean USD/session was not strictly lower than both Arm 0 and Arm 2');
+  if (!gates.arm1_lower_usd_per_exact) reasons.push('Arm 1 USD per exact-complete turn was not strictly lower than both Arm 0 and Arm 2');
+  if (!gates.arm1_lower_non_cached_vs_arm2) reasons.push(`Arm 1 non-cached input/session (${a1.mean_non_cached_input_per_session.toFixed(0)}) >= Arm 2 (${a2.mean_non_cached_input_per_session.toFixed(0)})`);
+  if (!gates.arm1_non_cached_le_arm0) reasons.push(`Arm 1 non-cached input/session (${a1.mean_non_cached_input_per_session.toFixed(0)}) > Arm 0 (${a0.mean_non_cached_input_per_session.toFixed(0)})`);
+  if (!gates.arm1_fewer_tool_hops_vs_arm0) reasons.push(`Arm 1 mean tool hops/turn (${a1.mean_tool_hops_per_turn.toFixed(2)}) >= Arm 0 (${a0.mean_tool_hops_per_turn.toFixed(2)})`);
+  if (!gates.arm1_high_hop1_opens) reasons.push(`Arm 1 hop-1 registry open rate ${(a1.hop1_registry_open_rate * 100).toFixed(1)}% < ${(hop1Min * 100).toFixed(0)}%`);
+  return {
+    passed: Object.values(gates).every(Boolean),
+    gates,
+    non_cached_reduction_vs_arm2: nonCachedRedVsArm2,
+    usd_reduction_vs_arm0: usdRedVsArm0,
+    usd_reduction_vs_arm2: usdRedVsArm2,
+    tool_hop_delta_vs_arm0: hopDelta,
+    reasons,
+  };
 }

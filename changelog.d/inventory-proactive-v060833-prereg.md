@@ -1,0 +1,5 @@
+### Counted inventory-proactive confirmation preregistration on gbrain v0.60.833.0
+
+- Preregistered the counted multi-model `tail_ephemeral` proactive-loading confirmation on `gbrain v0.60.833.0` (`84745befc`) across `anthropic:claude-opus-5-5`, `gemini:gemini-4-neon`, and `particle:particle-1` with deterministic zero-LLM grading ([preregistration](docs/benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md), [registry entry](docs/benchmarks/preregistrations.d/inventory-proactive-v060833.json), and `eval/registry.ts` campaign `2026-12-10-inventory-proactive-v060833`).
+- Preserved tool names on `eval/runner/cat40/loop.ts` `LoopTranscriptMessage` tool results so `gbrain v0.60.833.0`'s GST-5938 catalog-listing suppression filter passes `checkListPagesSuppressionSafe` keylessly while preserving `get_page` suppression.
+- Added `evaluateTailEphemeralGate`, `--mode counted-confirmation` with preregistration attestation, ref-counted read-only brain env handling for bounded `Promise.allSettled` concurrency, Gemini and Particle preflight, and `req.sent` plus `resp.meta.weight_version` attempt metadata persistence in `eval/runner/inventory-proactive.ts`.
