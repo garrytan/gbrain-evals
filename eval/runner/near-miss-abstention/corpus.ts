@@ -1096,7 +1096,7 @@ export function generateNearMissCorpus(seed: number = DEFAULT_CORPUS_SEED): Near
   ];
 
   const hot_facts = HOT_MEMORY_SEED_FACTS.map(f => ({ ...f }));
-  const payload = JSON.stringify({ seed, pages, hot_facts, questions });
+  const payload = JSON.stringify({ pages, hot_facts, questions });
   const corpus_sha256 = createHash('sha256').update(payload).digest('hex');
 
   return {

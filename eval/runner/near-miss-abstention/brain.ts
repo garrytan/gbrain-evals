@@ -251,8 +251,11 @@ export async function buildNearMissBrain(
       hotMemoryRanking: brain.configReadback['context.hot_memory.ranking'] ?? 'recency_head',
       seededFactCount,
       cleanup: async () => {
-        await brain.stop();
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          await brain.stop();
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       },
     };
   } catch (err) {
@@ -275,8 +278,11 @@ export interface AssembledProactiveBlock {
   has_hot_facts_section: boolean;
   has_pointer_section: boolean;
   hot_facts_count: number;
+  /** Structured slugs returned by gbrain's pointer and volunteer arms (excludes hot-memory fact citations). */
+  emitted_pointer_slugs: string[];
+  /** All slugs mentioned anywhere in the proactive payload (pointers, volunteered pages, and hot facts). */
   emitted_slugs: string[];
-  /** True when the assembled proactive payload mentions the question's gold slug (answerable) or distractor slug (unanswerable). */
+  /** True when gbrain's pointer or volunteer arms surfaced the question's gold (answerable) or distractor (unanswerable) slug. */
   target_slug_surfaced: boolean;
 }
 
@@ -361,12 +367,18 @@ export async function assembleProactiveTailForQuestion(
     const rawTail = rawBody ? mods.formatEphemeralTurnTail(rawBody) : '';
     const deliveredTail = deliveredBody ? mods.formatEphemeralTurnTail(deliveredBody) : '';
 
+    const pointerSlugSet = new Set<string>();
+    for (const p of tcResp.block?.pointers ?? []) {
+      if (typeof p?.slug === 'string') pointerSlugSet.add(normalizeSlug(p.slug));
+    }
+    for (const v of tcResp.block?.volunteered ?? []) {
+      if (typeof v?.slug === 'string') pointerSlugSet.add(normalizeSlug(v.slug));
+    }
+    const emitted_pointer_slugs = [...pointerSlugSet];
     const emitted_slugs = extractSlugsInOrder(turnContextText || contextEngineTail);
     const targetSlug = normalizeSlug(question.kind === 'answerable' ? question.gold_slug : question.distractor_slug);
     const has_hot_facts_section = turnContextText.includes('## Hot memory (recent facts)');
-    const has_pointer_section =
-      turnContextText.includes('## Brain pages mentioned this turn')
-      || turnContextText.includes('## Brain pages the brain volunteers');
+    const has_pointer_section = emitted_pointer_slugs.length > 0;
 
     return {
       raw_body: rawBody,
@@ -378,8 +390,9 @@ export async function assembleProactiveTailForQuestion(
       has_hot_facts_section,
       has_pointer_section,
       hot_facts_count: hotFactsCount,
+      emitted_pointer_slugs,
       emitted_slugs,
-      target_slug_surfaced: emitted_slugs.includes(targetSlug),
+      target_slug_surfaced: emitted_pointer_slugs.includes(targetSlug),
     };
     } finally {
       if (prevHome === undefined) delete process.env.GBRAIN_HOME;

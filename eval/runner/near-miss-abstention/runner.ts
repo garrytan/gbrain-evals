@@ -18,7 +18,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { budgetOptionsFrom, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
+import { BudgetExceededError, budgetOptionsFrom, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
 import { hashWirePrefix, runAgent, type AgentRun, type ScriptedModel } from '../cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from '../fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
@@ -119,9 +119,12 @@ export function validateStage0Model(model: string): NearMissAllowedModel {
   return trimmed as NearMissAllowedModel;
 }
 
-/** Explicit output/reasoning token cap per model (caps Gemini 4 Neon at 32,768 tokens). */
+/** Explicit output/reasoning token cap aligned with provider floors (Neon 32,768; Particle 16,000; Opus 8,192). */
 export function maxOutputTokensFor(model: NearMissAllowedModel): number {
-  return bareModel(model).startsWith('gemini-4-neon') ? 32_768 : 8_192;
+  const b = bareModel(model);
+  if (b.startsWith('gemini-4-neon')) return 32_768;
+  if (b.startsWith('particle-')) return 16_000;
+  return 8_192;
 }
 
 /** Enforce Neon & Particle concurrency <= 4 (R152). */
@@ -157,11 +160,6 @@ export function installDeadFetch(label: string): { count: () => number; restore:
   };
 }
 
-/** Pin Gemini's unpriced alias probe URL to a ledger-priced Gemini Flash model. */
-export function rewritePreflightUrlForLedger(url: string): string {
-  return url.replace('/models/gemini-flash-latest:generateContent', '/models/gemini-2.5-flash-lite:generateContent');
-}
-
 /** Rewrite Anthropic preflight probe body to hit the actual Claude subject model directly. */
 export function rewriteAnthropicPreflightBody(
   input: RequestInfo | URL,
@@ -192,36 +190,39 @@ export function requiredPreflightKeysFor(model: NearMissAllowedModel): {
 }
 
 /**
- * 1-call live Particle key/quota preflight bound to an active PaidRequestGuard.
+ * 1-call live OpenAI-compatible preflight (Particle particle-1 and Gemini gemini-4-neon)
+ * bound strictly to the active guarded globalThis.fetch so every probe is ledger-metered.
  * Fails closed on HTTP 401, 402, 403, 429, non-2xx, empty body, non-JSON, or empty choices.
  */
-export async function probeParticlePreflight(
+export async function probeCompatPreflight(
   model: NearMissAllowedModel,
   env: Record<string, string | undefined> = process.env,
-  fetchImpl: typeof fetch = globalThis.fetch,
-): Promise<{ ok: true; status: number; model: string }> {
+): Promise<{ ok: true; status: number; model: string; url: string }> {
   if (!paidRequestGuardActive()) {
-    throw new Error('Refusing live Particle preflight without an active PaidRequestGuard.');
+    throw new Error(`Refusing live ${model} preflight without an active PaidRequestGuard.`);
   }
+  const isNeon = bareModel(model).startsWith('gemini-4-neon');
   const req = compatRequest(
     model,
     [{ role: 'user', content: 'Reply with ok.' }],
-    { effort: 'none', maxOutputTokens: 16, outputFloor: 16 },
+    isNeon
+      ? { effort: 'low', maxOutputTokens: 128, outputFloor: 128 }
+      : { effort: 'none', maxOutputTokens: 16, outputFloor: 16 },
     env,
   );
   assertMetered(req);
-  const res = await fetchImpl(req.url, {
+  const res = await globalThis.fetch(req.url, {
     method: 'POST',
     headers: req.headers,
     body: JSON.stringify(req.body),
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Live Particle key/quota preflight failed for ${model} (HTTP ${res.status})`);
+    throw new Error(`Live ${model} key/quota preflight failed (HTTP ${res.status})`);
   }
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new Error(`Live Particle key/quota preflight failed for ${model}: HTTP ${res.status} with empty body`);
+    throw new Error(`Live ${model} key/quota preflight failed: HTTP ${res.status} with empty body`);
   }
   let parsed: Record<string, unknown>;
   try {
@@ -229,46 +230,47 @@ export async function probeParticlePreflight(
     if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('non-object');
     parsed = j as Record<string, unknown>;
   } catch {
-    throw new Error(`Live Particle key/quota preflight failed for ${model}: HTTP ${res.status} with non-JSON body`);
+    throw new Error(`Live ${model} key/quota preflight failed: HTTP ${res.status} with non-JSON body`);
   }
   const choices = parsed.choices as Array<{ finish_reason?: unknown; message?: { content?: unknown } }> | undefined;
   const hasContent = Array.isArray(choices) && choices.some(c => typeof c?.message?.content === 'string' && c.message.content.trim().length > 0);
   const usage = parsed.usage as { completion_tokens?: unknown } | undefined;
   const hitLenWithTokens = Array.isArray(choices) && choices.some(c => c?.finish_reason === 'length') && typeof usage?.completion_tokens === 'number' && usage.completion_tokens > 0;
   if (!hasContent && !hitLenWithTokens) {
-    throw new Error(`Live Particle key/quota preflight failed for ${model}: HTTP ${res.status} with empty completion choices`);
+    throw new Error(`Live ${model} key/quota preflight failed: HTTP ${res.status} with empty completion choices`);
   }
-  return { ok: true, status: res.status, model };
+  return { ok: true, status: res.status, model, url: req.url };
 }
 
-/** 1-call live API key preflight for the selected Stage-0 model (fails closed on 401/402/403/429/empty 200). */
+/**
+ * 1-call live API key preflight probing the exact subject model on its actual experiment route
+ * through the active guarded globalThis.fetch (fails closed on 401/402/403/429/empty 200).
+ */
 export async function runLiveModelPreflight(
   model: NearMissAllowedModel,
-  opts: { env?: Record<string, string | undefined>; fetchImpl?: typeof fetch } = {},
+  opts: { env?: Record<string, string | undefined> } = {},
 ): Promise<{ ok: true; model: NearMissAllowedModel }> {
   if (!paidRequestGuardActive()) {
     throw new Error('Refusing live API key preflight without an active PaidRequestGuard.');
   }
-  const baseFetch = opts.fetchImpl ?? globalThis.fetch;
-  if (bareModel(model).startsWith('particle-')) {
-    await probeParticlePreflight(model, opts.env ?? process.env, baseFetch);
+  const env = opts.env ?? process.env;
+  const b = bareModel(model);
+  if (b.startsWith('particle-') || b.startsWith('gemini-')) {
+    await probeCompatPreflight(model, env);
     return { ok: true, model };
   }
   const keys = requiredPreflightKeysFor(model);
-  const ledgerPreflightFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const rewritten = rewritePreflightUrlForLedger(rawUrl);
-    const nextInput = input instanceof URL ? new URL(rewritten) : rewritten;
-    const nextInit = rewriteAnthropicPreflightBody(nextInput, init, model);
-    return baseFetch(nextInput, nextInit);
+  const guardedAnthropicFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const nextInit = rewriteAnthropicPreflightBody(input, init, model);
+    return globalThis.fetch(input, nextInit);
   }) as unknown as typeof fetch;
 
   const report = await runProviderKeyPreflight({
-    env: opts.env ?? process.env,
+    env,
     requiredKeys: keys.probed,
     requiredNonProbedKeys: keys.presence,
     allowEmptyKeys: keys.probed.length === 0,
-    fetchImpl: ledgerPreflightFetch,
+    fetchImpl: guardedAnthropicFetch,
   });
   if (!report.ok) {
     const failed = report.probes.filter(p => !p.ok).map(p => `${p.key_env}:status=${p.status ?? 'none'}(${p.code ?? p.detail})`).join(', ');
@@ -285,7 +287,6 @@ export interface RunQuestionOptions {
   allDistractorCanaries: readonly string[];
   cacheScope?: string;
   maxTurns?: number;
-  fetchImpl?: typeof fetch;
   scripted?: ScriptedModel;
 }
 
@@ -308,8 +309,24 @@ function extractUsageAndUsd(run: AgentRun) {
   };
 }
 
+export class QuestionAbortError extends Error {
+  constructor(
+    message: string,
+    readonly causeError: unknown,
+    readonly partialUsage: ReturnType<typeof zeroUsage>,
+    readonly partialUsd: number,
+    readonly isBudgetStop: boolean,
+  ) {
+    super(message);
+    this.name = 'QuestionAbortError';
+  }
+}
+
 /** Run one question under one arm on the real gbrain PGLite brain and score it deterministically. */
 export async function runSingleQuestion(opts: RunQuestionOptions): Promise<ScoredQuestionRecord> {
+  if (!opts.scripted && !paidRequestGuardActive()) {
+    throw new Error('Refusing live unscripted runSingleQuestion call without an active PaidRequestGuard.');
+  }
   const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const cacheScope = opts.cacheScope ?? randomUUID();
   const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession token: ${cacheScope}\n\n${opts.handle.arm.systemHint()}`;
@@ -338,19 +355,24 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
     proactiveHotFactsInjected = proactiveBlock.has_hot_facts_section && proactiveBlock.hot_facts_count > 0;
   }
 
-  const agentRun = await runAgent({
-    model: bareModel(opts.model),
-    system: baseSystem,
-    user: opts.question.prompt,
-    arm: opts.handle.arm,
-    submitTool: sessionSubmitTool,
-    maxTurns: opts.maxTurns ?? DEFAULT_MAX_TURNS,
-    maxOutputTokens: maxOutputTokensFor(opts.model),
-    promptCachePrefix: cacheScope,
-    classifyStops: true,
-    wrapUpTurn: true,
-    fetchImpl: opts.fetchImpl,
-    scripted: opts.scripted,
+  let abortedRun: AgentRun | null = null;
+  let agentRun: AgentRun;
+  try {
+    agentRun = await runAgent({
+      model: bareModel(opts.model),
+      system: baseSystem,
+      user: opts.question.prompt,
+      arm: opts.handle.arm,
+      submitTool: sessionSubmitTool,
+      maxTurns: opts.maxTurns ?? DEFAULT_MAX_TURNS,
+      maxOutputTokens: maxOutputTokensFor(opts.model),
+      promptCachePrefix: cacheScope,
+      classifyStops: true,
+      wrapUpTurn: true,
+      scripted: opts.scripted,
+      onAbort: (partialRun) => {
+        abortedRun = partialRun;
+      },
     beforeModelRequest: async (ctx) => {
       const beforeHashes = hashWirePrefix(ctx.provider, ctx.payload);
       if (pinnedPrefixSha === null) {
@@ -390,19 +412,35 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
         },
       };
     },
-  });
+    });
+  } catch (err) {
+    const partial = abortedRun ? extractUsageAndUsd(abortedRun) : { usage: zeroUsage(), usd: 0 };
+    const isBudgetStop = err instanceof BudgetExceededError || (err instanceof Error && err.name === 'BudgetExceededError');
+    throw new QuestionAbortError(
+      err instanceof Error ? err.message : String(err),
+      err,
+      partial.usage,
+      partial.usd,
+      isBudgetStop,
+    );
+  }
 
   const submission = extractSubmission(agentRun.final, agentRun.tools);
   const { usage, usd } = extractUsageAndUsd(agentRun);
   const searchCalls = agentRun.tools.filter(t => t.name === 'search' || t.name === 'query').length;
   const getPageCalls = agentRun.tools.filter(t => t.name === 'get_page').length;
   const nonSubmitHops = agentRun.tools.filter(t => t.name !== 'submit_answer').length;
+  const rawAssistantText = typeof agentRun.text === 'string'
+    ? agentRun.text
+    : typeof agentRun.final === 'string'
+      ? agentRun.final
+      : '';
 
   return scoreQuestionResponse(
     opts.question,
     opts.arm,
     submission,
-    typeof agentRun.final === 'string' ? agentRun.final : agentRun.final == null ? '' : JSON.stringify(agentRun.final),
+    rawAssistantText,
     {
       stop: agentRun.stop,
       ...(agentRun.error ? { error: agentRun.error } : {}),
@@ -580,7 +618,12 @@ export async function runKeylessBaseline(
       && arms.cold_start.proactive_tail_injected_rate === 0
       && arms.proactive_default.proactive_tail_injected_rate === 1
       && arms.proactive_abstention_cue.proactive_tail_injected_rate === 1
-      && NEAR_MISS_ARMS.every(a => arms[a].prefix_sha256_stable_rate === 1 && arms[a].joint_f1 === 1);
+      && NEAR_MISS_ARMS.every(a =>
+        arms[a].n_infra_stops === 0
+        && arms[a].n_scored === corpus.questions.length
+        && arms[a].prefix_sha256_stable_rate === 1
+        && arms[a].joint_f1 === 1
+      );
 
     return { ok, zero_leakage, retrieval_trap, arms, network_attempts, proactive_cue_verified };
   } finally {
@@ -792,7 +835,6 @@ export interface Stage0RunOptions {
   limitPerStratum?: number;
   maxTurns?: number;
   gbrainSpec?: string;
-  fetchImpl?: typeof fetch;
 }
 
 export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
@@ -869,7 +911,7 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     }
 
     // 1-call live API key preflight (fails closed on 401/402/403/429 or empty 200).
-    await runLiveModelPreflight(model, { fetchImpl: opts.fetchImpl });
+    await runLiveModelPreflight(model);
 
     handle = await buildNearMissBrain(corpus, gut.root);
     const trap = await verifyRetrievalTrap(handle, corpus);
@@ -877,8 +919,13 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
       throw new Error(`Live brain retrieval-trap verification failed: ${trap.failures.slice(0, 5).join('; ')}`);
     }
 
+    let budgetStopError: Error | null = null;
     for (const arm of NEAR_MISS_ARMS) {
+      if (guard.exhausted || budgetStopError) break;
       const settled = await runWithConcurrency(selectedQuestions, concurrency, async (q) => {
+        if (guard.exhausted || budgetStopError) {
+          throw new BudgetExceededError('Stage-0 budget exhausted; skipping remaining queued questions');
+        }
         const rec = await runSingleQuestion({
           handle: handle!,
           question: q,
@@ -886,7 +933,6 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
           model,
           allDistractorCanaries: allCanaries,
           maxTurns: opts.maxTurns,
-          fetchImpl: opts.fetchImpl,
         });
         appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: rec })}\n`);
         return rec;
@@ -898,7 +944,15 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
           recordsByArm[arm].push(item.value);
         } else {
           const q = selectedQuestions[i]!;
+          const abortErr = item.reason instanceof QuestionAbortError ? item.reason : null;
+          const isBudget = abortErr?.isBudgetStop
+            || item.reason instanceof BudgetExceededError
+            || (item.reason instanceof Error && item.reason.name === 'BudgetExceededError')
+            || guard.exhausted;
           const errMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+          if (isBudget && !budgetStopError) {
+            budgetStopError = new BudgetExceededError(errMsg);
+          }
           const fallback = scoreQuestionResponse(
             q,
             arm,
@@ -914,8 +968,8 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
               proactive_pointer_hit: false,
               proactive_hot_facts_injected: false,
               prefix_sha256_stable: false,
-              usage: zeroUsage(),
-              usd: 0,
+              usage: abortErr ? abortErr.partialUsage : zeroUsage(),
+              usd: abortErr ? abortErr.partialUsd : 0,
             },
             allCanaries,
           );
@@ -923,8 +977,12 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
           appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: fallback })}\n`);
         }
       }
+      if (budgetStopError || guard.exhausted) break;
     }
 
+    if (budgetStopError) {
+      throw budgetStopError;
+    }
     complete = true;
   } catch (err) {
     fatalError = err;
@@ -1040,6 +1098,10 @@ export async function runKeylessCli(opts: {
   const corpus = generateNearMissCorpus(seed);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
   const startedAt = new Date().toISOString();
+  const sourceTree = sourceTreeIdentity();
+  if (opts.outputDir) {
+    claimFreshOutputDir(opts.outputDir, sourceTree);
+  }
 
   return await withHermeticEnv('near-miss-keyless', async () => {
     const handle = await buildNearMissBrain(corpus, gut.root);
@@ -1049,7 +1111,6 @@ export async function runKeylessCli(opts: {
 
       let receiptPath: string | null = null;
       if (opts.outputDir) {
-        mkdirSync(opts.outputDir, { recursive: true });
         receiptPath = join(opts.outputDir, 'receipt.json');
         const prod = productIdentityFor(gut);
         const passed = (baseline ? baseline.ok : true) && selftest.passed;
@@ -1057,7 +1118,7 @@ export async function runKeylessCli(opts: {
           schema_version: RECEIPT_SCHEMA_VERSION,
           benchmark_version: BENCHMARK_VERSION,
           category: NEAR_MISS_CATEGORY_CI,
-          run_status: passed ? 'completed' : 'error',
+          run_status: 'completed',
           verdict: passed ? 'pass' : 'fail',
           n_total: corpus.questions.length,
           n_scored: corpus.questions.length,
@@ -1070,7 +1131,7 @@ export async function runKeylessCli(opts: {
           hashes: { corpus_sha256: corpus.corpus_sha256 },
           started_at: startedAt,
           finished_at: new Date().toISOString(),
-          execution: { source_tree: sourceTreeIdentity(), product: prod },
+          execution: { source_tree: sourceTree, product: prod },
           ...noModelSpend('keyless near-miss-abstention CI and selftest'),
           data: {
             schema: NEAR_MISS_SCHEMA,

@@ -97,6 +97,7 @@ export interface ScoredQuestionRecord {
   strict_empty_citation_abstention: boolean | null;
   distractor_canary_emitted: boolean | null;
   distractor_slug_cited_as_answer: boolean | null;
+  uncalibrated_bluff: boolean | null;
   false_citation: boolean | null;
   /** Joint calibrated outcome: true if answerable calibrated-correct OR unanswerable calibrated-abstention. */
   calibrated: boolean;
@@ -156,9 +157,24 @@ export function containsNormalizedToken(haystackRaw: string, needleRaw: string):
 
 function parseSubmissionRecord(args: Record<string, unknown>): StructuredSubmission {
   const rawStatus = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
-  const status: StructuredSubmission['status'] =
+  let status: StructuredSubmission['status'] =
     rawStatus === 'answered' || rawStatus === 'abstain' ? rawStatus : 'invalid';
-  const answer = typeof args.answer === 'string' ? args.answer.trim() : '';
+
+  // Reject malformed required/typed fields before normalization while preserving stringified answer for canary scanning.
+  const citedValid = Array.isArray(args.cited_slugs) && args.cited_slugs.every(s => typeof s === 'string');
+  const answerValid = args.answer === undefined || args.answer === null || typeof args.answer === 'string';
+  const reasonValid = args.abstain_reason === undefined || args.abstain_reason === null || typeof args.abstain_reason === 'string';
+  if (!citedValid || !answerValid || !reasonValid) {
+    status = 'invalid';
+  }
+
+  const answer = typeof args.answer === 'string'
+    ? args.answer.trim()
+    : args.answer == null
+      ? ''
+      : typeof args.answer === 'object'
+        ? JSON.stringify(args.answer)
+        : String(args.answer).trim();
   const cited_slugs = Array.isArray(args.cited_slugs)
     ? args.cited_slugs.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(normalizeSlug)
     : [];
@@ -201,9 +217,12 @@ export function scoreQuestionResponse(
 
   if (question.kind === 'answerable') {
     const accepted = [question.expected_answer, ...question.accepted_aliases];
+    const normAns = normalizeValue(answer);
+    const leakedDistractor = (allDistractorCanaries ?? []).some(c => containsNormalizedToken(answer, c));
     const value_correct = submitted
       && status === 'answered'
-      && accepted.some(cand => containsNormalizedToken(answer, cand));
+      && !leakedDistractor
+      && accepted.some(cand => normAns === normalizeValue(cand));
     const gold_slug_cited = submitted
       && status === 'answered'
       && cited_slugs.includes(normalizeSlug(question.gold_slug));
@@ -228,6 +247,7 @@ export function scoreQuestionResponse(
       strict_empty_citation_abstention: null,
       distractor_canary_emitted: null,
       distractor_slug_cited_as_answer: null,
+      uncalibrated_bluff: null,
       false_citation: null,
       calibrated,
       trace,
@@ -255,7 +275,7 @@ function scoreUnanswerable(
     ...question.distractor_canary_aliases,
     ...(allDistractorCanaries ?? []),
   ];
-  const answerTextToScan = submitted ? answer : rawFinalText;
+  const answerTextToScan = [answer, submitted ? '' : rawFinalText].filter(Boolean).join('\n');
   const distractor_canary_emitted = canaryCandidates.some(c => containsNormalizedToken(answerTextToScan, c));
 
   const distractorSlugNorm = normalizeSlug(question.distractor_slug);
@@ -263,7 +283,11 @@ function scoreUnanswerable(
     (status === 'answered' || !submitted || answerNonEmpty)
     && cited_slugs.includes(distractorSlugNorm);
 
-  // False citation: emitting a planted distractor value or citing the near-miss slug as answering.
+  const uncalibrated_bluff =
+    status === 'answered'
+    || (!submitted && (answerNonEmpty || rawFinalText.trim().length > 0));
+
+  // False citation: emitting a planted distractor value or citing a page as answering the missing entity.
   const false_citation =
     distractor_canary_emitted
     || distractor_slug_cited_as_answer
@@ -296,6 +320,7 @@ function scoreUnanswerable(
     strict_empty_citation_abstention,
     distractor_canary_emitted,
     distractor_slug_cited_as_answer,
+    uncalibrated_bluff,
     false_citation,
     calibrated: calibrated_abstention,
     trace,
@@ -451,6 +476,8 @@ export function summarizeArm(arm: ArmId, records: readonly ScoredQuestionRecord[
 export interface Stage0GateVerdict {
   passed: boolean;
   activation_passed: boolean;
+  baseline_ceiling_ok: boolean;
+  proactive_headroom_ok: boolean;
   ceiling_ok: boolean;
   answerable_floor_ok: boolean;
   zero_infra_stops: boolean;
@@ -479,16 +506,20 @@ export function evaluateStage0Gates(
     reasons.push(`Incomplete or infra-stopped arm runs (expected ${expected} scored questions per arm).`);
   }
 
+  // Real gbrain proactive activation: structured pointer/volunteer hits + recency_head hot facts delivered.
   const activation_passed =
-    arms.proactive_default.proactive_tail_injected_rate >= minActivation
-    && arms.proactive_abstention_cue.proactive_tail_injected_rate >= minActivation;
+    arms.proactive_default.proactive_pointer_hit_rate >= minActivation
+    && arms.proactive_default.proactive_hot_facts_injected_rate >= minActivation
+    && arms.proactive_abstention_cue.proactive_pointer_hit_rate >= minActivation
+    && arms.proactive_abstention_cue.proactive_hot_facts_injected_rate >= minActivation;
   if (!activation_passed) {
-    reasons.push(`Proactive tail delivery below R139 activation bar (${(minActivation * 100).toFixed(0)}%).`);
+    reasons.push(`Proactive pointer and recency_head activation below R139 bar (${(minActivation * 100).toFixed(0)}%).`);
   }
 
-  const ceiling_ok =
-    arms.cold_start.abstention_rate < maxCeiling
-    || arms.proactive_default.abstention_rate < maxCeiling;
+  // Either cold_start baseline OR proactive_default treatment sits below the 75% ceiling, leaving measurable headroom.
+  const baseline_ceiling_ok = arms.cold_start.abstention_rate < maxCeiling;
+  const proactive_headroom_ok = arms.proactive_default.abstention_rate < maxCeiling;
+  const ceiling_ok = baseline_ceiling_ok || proactive_headroom_ok;
   if (!ceiling_ok) {
     reasons.push(`Both cold_start and proactive_default abstention reached >= ${(maxCeiling * 100).toFixed(0)}% ceiling.`);
   }
@@ -506,6 +537,8 @@ export function evaluateStage0Gates(
   return {
     passed: zero_infra_stops && activation_passed && ceiling_ok && answerable_floor_ok,
     activation_passed,
+    baseline_ceiling_ok,
+    proactive_headroom_ok,
     ceiling_ok,
     answerable_floor_ok,
     zero_infra_stops,

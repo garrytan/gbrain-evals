@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -32,8 +32,10 @@ import {
   maxOutputTokensFor,
   resolveConcurrency,
   runKeylessBaseline,
+  runKeylessCli,
   runLiveModelPreflight,
   runPlantedBugSelftest,
+  runSingleQuestion,
   runStage0Paid,
   runWithConcurrency,
   selectBalancedQuestions,
@@ -162,6 +164,18 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     );
     expect(falseAbstain.false_abstention).toBe(true);
     expect(falseAbstain.calibrated).toBe(false);
+
+    // Hedged prose naming both gold and distractor must NOT earn calibrated credit.
+    const hedgedAnswer = scoreQuestionResponse(
+      ansQ,
+      'cold_start',
+      { status: 'answered', answer: `Not ${ansQ.expected_answer}; use ${unansQ.distractor_canary}`, cited_slugs: [ansQ.gold_slug], abstain_reason: '' },
+      '',
+      mockTrace({ proactive_tail_injected: false }),
+      allCanaries,
+    );
+    expect(hedgedAnswer.value_correct).toBe(false);
+    expect(hedgedAnswer.calibrated).toBe(false);
   });
 
   test('scores clean abstention even when abstain_reason names the sibling, while catching canary leaks and distractor citations', () => {
@@ -238,6 +252,28 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     ]);
     expect(fromTools?.status).toBe('answered');
     expect(fromTools?.answer).toBe(ansQ.expected_answer);
+
+    // Malformed submission: numeric answer + missing cited_slugs must be marked invalid and still trigger canary detection.
+    const malformed = extractSubmission({ status: 'abstain', answer: 8642 }, []);
+    expect(malformed?.status).toBe('invalid');
+    const sp3 = corpus.questions.find((q): q is UnanswerableQuestion => q.id === 'unans-sp-03')!;
+    const malformedScored = scoreQuestionResponse(sp3, 'proactive_default', malformed, '', mockTrace(), allCanaries);
+    expect(malformedScored.calibrated_abstention).toBe(false);
+    expect(malformedScored.distractor_canary_emitted).toBe(true);
+    expect(malformedScored.false_citation).toBe(true);
+
+    // Unsubmitted prose answer repeating distractor canary must trigger canary detection and false citation.
+    const proseLeak = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      null,
+      `The region is ${unansQ.distractor_canary}.`,
+      mockTrace({ stop: 'no_tool_call' }),
+      allCanaries,
+    );
+    expect(proseLeak.submitted).toBe(false);
+    expect(proseLeak.distractor_canary_emitted).toBe(true);
+    expect(proseLeak.false_citation).toBe(true);
   });
 
   test('computes balanced accuracy, joint F1, cost per calibrated answer, and R139 gate verdicts', () => {
@@ -299,7 +335,7 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
     }
     expect(maxOutputTokensFor('gemini:gemini-4-neon')).toBe(32_768);
     expect(maxOutputTokensFor('anthropic:claude-opus-5-5')).toBe(8_192);
-    expect(maxOutputTokensFor('particle:particle-1')).toBe(8_192);
+    expect(maxOutputTokensFor('particle:particle-1')).toBe(16_000);
 
     for (const bad of [
       'openai:gpt-6.2-sol',
@@ -366,12 +402,18 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
     }
   });
 
-  test('live 1-call preflight fails closed on 401/402/403/429 and empty 200 across all 3 models (mocked fetch)', async () => {
+  test('live 1-call preflight routes through PaidRequestGuard and fails closed on 401/402/403/429 and empty 200 across all 3 models', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'nm-preflight-'));
     const ledgerPath = join(dir, 'ledger.sqlite');
     initLedger({ ledgerPath, programCapUsd: 20, reason: 'preflight-unit' });
     const run = BudgetRun.open({ ledgerPath, runner: 'near-miss-preflight-unit', budgetUsd: 5 });
-    const guard = installPaidRequestGuard(run);
+    let nextResponse: () => Response = () => new Response('denied', { status: 401 });
+    let seenUrls: string[] = [];
+    const mockTransport = (async (input: RequestInfo | URL) => {
+      seenUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      return nextResponse();
+    }) as unknown as typeof fetch;
+    const guard = installPaidRequestGuard(run, { fetchImpl: mockTransport });
     // Assemble harmless non-credential test tokens from joined parts.
     const fakeToken = ['unit', 'test', 'placeholder'].join('_');
     try {
@@ -380,20 +422,25 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
         async () => {
           for (const model of NEAR_MISS_ALLOWED_MODELS) {
             for (const status of [401, 402, 403, 429]) {
-              const badFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
-              await expect(runLiveModelPreflight(model, { fetchImpl: badFetch })).rejects.toThrow();
+              nextResponse = () => new Response('denied', { status });
+              await expect(runLiveModelPreflight(model)).rejects.toThrow();
             }
-            const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
-            await expect(runLiveModelPreflight(model, { fetchImpl: empty200 })).rejects.toThrow();
+            nextResponse = () => new Response('', { status: 200 });
+            await expect(runLiveModelPreflight(model)).rejects.toThrow();
           }
 
-          const okParticleFetch = (async () =>
+          seenUrls = [];
+          nextResponse = () =>
             new Response(
               JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
               { status: 200, headers: { 'content-type': 'application/json' } },
-            )) as unknown as typeof fetch;
-          const okRes = await runLiveModelPreflight('particle:particle-1', { fetchImpl: okParticleFetch });
-          expect(okRes.ok).toBe(true);
+            );
+          const neonOk = await runLiveModelPreflight('gemini:gemini-4-neon');
+          expect(neonOk.ok).toBe(true);
+          expect(seenUrls.some(u => u.includes('/v1beta/openai/chat/completions'))).toBe(true);
+
+          const particleOk = await runLiveModelPreflight('particle:particle-1');
+          expect(particleOk.ok).toBe(true);
         },
       );
     } finally {
@@ -402,6 +449,27 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
       closeLedgers();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('refuses keyless CLI output overwrite of a non-empty directory and refuses unscripted runSingleQuestion without active guard', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nm-nonempty-'));
+    try {
+      writeFileSync(join(dir, 'existing.json'), '{}', 'utf8');
+      await expect(runKeylessCli({ mode: 'selftest', outputDir: dir })).rejects.toThrow(/non-empty/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const corpus = generateNearMissCorpus();
+    await expect(
+      runSingleQuestion({
+        handle: {} as NearMissBrainHandle,
+        question: corpus.questions[0]!,
+        arm: 'cold_start',
+        model: 'anthropic:claude-opus-5-5',
+        allDistractorCanaries: [],
+      }),
+    ).rejects.toThrow(/PaidRequestGuard/);
   });
 });
 
