@@ -10,6 +10,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
+import { gbrainInstallTag } from '../../eval/runner/gbrain-version.ts';
 import { declaredPin } from '../../eval/runner/pins.ts';
 import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
 import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
@@ -132,6 +133,7 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     const pinSpec = declaredPin('gbrain', REPO_ROOT);
     expect(pinSpec).toMatch(/^github:garrytan\/gbrain#[0-9a-f]{40}$/);
     expect(readFileSync(join(REPO_ROOT, 'bun.lock'), 'utf8')).toContain(`"gbrain": ${JSON.stringify(pinSpec)}`);
+    expect(gbrainInstallTag()).toBe(`garrytan-gbrain-${pinSpec.split('#')[1]!.slice(0, 7)}`);
     expect(INSTALLED_GBRAIN_VERSION).toMatch(/^\d+\.\d+\.\d+(?:\.\d+)?$/);
     expect(GBRAIN_VERSION).toBe(INSTALLED_GBRAIN_VERSION);
     const brain = await openWriteHygieneBrain();
