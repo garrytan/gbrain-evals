@@ -65,6 +65,7 @@ export interface TailEphemeralGateVerdict {
   gates: {
     all_sessions_complete: boolean;
     no_duplicate_keys: boolean;
+    all_billed_turns_have_usage: boolean;
     arm1_non_inferior_accuracy: boolean;
     arm1_zero_prefix_mutations: boolean;
     arm1_lower_usd_per_session: boolean;
@@ -345,7 +346,7 @@ export function evaluateStage0Gates(
 export function evaluateTailEphemeralGate(
   arms: Record<ArmId, ArmAggregateSummary>,
   duplicateKeys = 0,
-  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number },
+  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
 ): TailEphemeralGateVerdict {
   const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
   const margin = opts?.nonInferiorityMargin ?? 0.05;
@@ -355,6 +356,20 @@ export function evaluateTailEphemeralGate(
     && a.complete_sessions === a.sessions
     && (opts?.expectedRepeats === undefined || a.complete_sessions === opts.expectedRepeats),
   );
+  const armsHaveBilling = [a0, a1, a2].every(a =>
+    a.total_usd > 0 && a.mean_usd_per_session > 0 && a.usage.total_input > 0 && a.usage.output > 0,
+  );
+  const turnsHaveBilling = !opts?.sessionsByArm || (['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'] as const).every(armId =>
+    opts.sessionsByArm![armId].every(s =>
+      s.turns.filter(t => !INFRA_STOP_REASONS.has(t.stop)).every(t =>
+        t.usd > 0
+        && t.usage.total_input > 0
+        && t.usage.output > 0
+        && t.steps.every(st => st.usage !== null && st.usd > 0),
+      ),
+    ),
+  );
+  const allBilledTurnsHaveUsage = armsHaveBilling && turnsHaveBilling;
   const bestBaselineAcc = Math.max(a0.exact_complete_rate, a2.exact_complete_rate);
   const nonCachedRedVsArm2 = a2.mean_non_cached_input_per_session > 0
     ? (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session
@@ -370,14 +385,15 @@ export function evaluateTailEphemeralGate(
   const gates = {
     all_sessions_complete: allComplete,
     no_duplicate_keys: duplicateKeys === 0,
+    all_billed_turns_have_usage: allBilledTurnsHaveUsage,
     arm1_non_inferior_accuracy: a1.exact_complete_rate + 1e-9 >= bestBaselineAcc - margin,
     arm1_zero_prefix_mutations: a1.prefix_sha256_mutated_steps === 0,
-    arm1_lower_usd_per_session: a1.mean_usd_per_session < a0.mean_usd_per_session && a1.mean_usd_per_session < a2.mean_usd_per_session,
-    arm1_lower_usd_per_exact: a1.usd_per_exact_complete_turn !== null
+    arm1_lower_usd_per_session: allBilledTurnsHaveUsage && a1.mean_usd_per_session < a0.mean_usd_per_session && a1.mean_usd_per_session < a2.mean_usd_per_session,
+    arm1_lower_usd_per_exact: allBilledTurnsHaveUsage && a1.usd_per_exact_complete_turn !== null
       && (a0.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a0.usd_per_exact_complete_turn)
       && (a2.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a2.usd_per_exact_complete_turn),
-    arm1_lower_non_cached_vs_arm2: a1.mean_non_cached_input_per_session < a2.mean_non_cached_input_per_session,
-    arm1_non_cached_le_arm0: a1.mean_non_cached_input_per_session <= a0.mean_non_cached_input_per_session,
+    arm1_lower_non_cached_vs_arm2: allBilledTurnsHaveUsage && a1.mean_non_cached_input_per_session < a2.mean_non_cached_input_per_session,
+    arm1_non_cached_le_arm0: allBilledTurnsHaveUsage && a1.mean_non_cached_input_per_session <= a0.mean_non_cached_input_per_session,
     arm1_fewer_tool_hops_vs_arm0: a1.mean_tool_hops_per_turn < a0.mean_tool_hops_per_turn,
     arm1_high_hop1_opens: a1.hop1_registry_open_rate + 1e-9 >= hop1Min,
   };
@@ -387,6 +403,7 @@ export function evaluateTailEphemeralGate(
     reasons.push(`incomplete sessions: arm0=${a0.complete_sessions}${denom}, arm1=${a1.complete_sessions}${denom}, arm2=${a2.complete_sessions}${denom}`);
   }
   if (!gates.no_duplicate_keys) reasons.push(`duplicate_keys=${duplicateKeys}`);
+  if (!gates.all_billed_turns_have_usage) reasons.push('missing measured billing usage (zero USD or missing step usage on at least one billed turn/arm)');
   if (!gates.arm1_non_inferior_accuracy) {
     reasons.push(`Arm 1 accuracy ${(a1.exact_complete_rate * 100).toFixed(1)}% trailed best baseline ${(bestBaselineAcc * 100).toFixed(1)}% by more than ${(margin * 100).toFixed(1)} pp`);
   }

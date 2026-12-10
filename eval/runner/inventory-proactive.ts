@@ -32,7 +32,7 @@ import { requirePaidArm } from './paid-arm.ts';
 import { attestPreregistration, loadManifest, type Attestation } from './prereg.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
 import type { NormalizedUsage } from './q1/usage.ts';
-import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt, type SourceTreeIdentity } from './receipt.ts';
+import { BENCHMARK_VERSION, MACHINE_LOCAL_PATH, noModelSpend, RECEIPT_SCHEMA_VERSION, scrubMachinePaths, sourceTreeIdentity, validateReceipt, validateStoredReceipt, writeReceipt, type ProbeError, type Receipt, type ReceiptVerdict, type SourceTreeIdentity } from './receipt.ts';
 import { responseMeta, type ReceiptRequest, type ResponseMeta } from './usage-receipt.ts';
 import {
   DEFAULT_CORPUS_SEED, EXPECTED_REGISTRY_COUNT, EXPECTED_TOTAL_PAGES, generateHarborCorpus, PINNED_DEFAULT_CORPUS_SHA256,
@@ -508,6 +508,8 @@ export interface RunSessionOptions {
   onTurnAbort?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   onProviderAttempt?: (attempt: ProviderAttemptSummary) => void;
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
+  /** When false (counted mode), record an Arm 1 warm prefix mutation into step hashes instead of aborting as harness_error so the preregistered NO-GO verdict can publish. */
+  throwOnArm1PrefixMutation?: boolean;
 }
 
 function extractRunUsage(run: AgentRun): { usage: NormalizedUsage; usd: number } {
@@ -664,7 +666,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             const outPayload = injected.payload as Record<string, unknown>;
             const { prefix_sha256 } = hashWirePrefix(ctx.provider, outPayload);
             if (arm1PinnedPrefixSha === null) arm1PinnedPrefixSha = prefix_sha256;
-            else if (prefix_sha256 !== arm1PinnedPrefixSha) {
+            else if (prefix_sha256 !== arm1PinnedPrefixSha && opts.throwOnArm1PrefixMutation !== false) {
               throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) mutated [tools, system] prefix SHA-256 before step ${stepIndex + 1}`);
             }
             if (ctx.provider === 'anthropic') arm1_cache_control_checks.push({ turn_index: turn.index, step: ctx.step, ...checkAnthropicCacheBeforeTail(outPayload, mods.TURN_TAIL_OPEN_TAG) });
@@ -700,7 +702,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   });
 
   const summary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns });
-  if (opts.armId === 'arm1_proactive_tail' && summary.prefix_sha256_mutated_steps > 0) {
+  if (opts.throwOnArm1PrefixMutation !== false && opts.armId === 'arm1_proactive_tail' && summary.prefix_sha256_mutated_steps > 0) {
     throw new InventoryHarnessError('tail_prefix_mutation_leak', `Arm 1 (${sessionId}) mutated [tools, system] prefix SHA-256 on ${summary.prefix_sha256_mutated_steps}/${summary.warm_steps} warm step(s)`);
   }
   return { summary, proactive_turn_pointers, arm1_cache_control_checks, provider_attempts };
@@ -1160,7 +1162,7 @@ export function buildStage0Receipt(params: {
 }
 
 const PUBLIC_REDACT_KEYS = new Set([
-  'usd', 'total_usd', 'usd_per_exact_complete_turn', 'actual_usd', 'budget_usd',
+  'usd', 'total_usd', 'mean_usd_per_session', 'usd_per_exact_complete_turn', 'actual_usd', 'budget_usd',
   'program_cap_usd', 'overshoot_usd', 'ledger', 'raw_sessions_file',
 ]);
 const CAPY_LOCAL_PATH_RE = /(?:^|[\s"'=(:,\[])(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)/;
@@ -1430,6 +1432,8 @@ export function buildCountedConfirmationReceipt(params: {
   };
   const errors: ProbeError[] = [...(params.workerErrors ?? [])];
   const seenErrorProbes = new Set(errors.map(e => e.probe_id));
+  const seenRecordedSessions = new Set<string>();
+  let recordedDuplicates = 0;
   let scoredTurns = 0;
   let exactTotal = 0;
   let attemptedTurns = 0;
@@ -1438,6 +1442,8 @@ export function buildCountedConfirmationReceipt(params: {
     const modelSessions = params.sessionsByModel[model] ?? {
       arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [],
     };
+    let modelDuplicates = 0;
+    const seenModelSessions = new Set<string>();
     const arms: Record<ArmId, ArmAggregateSummary> = {
       arm0_cold_start: summarizeArm('arm0_cold_start', modelSessions.arm0_cold_start),
       arm1_proactive_tail: summarizeArm('arm1_proactive_tail', modelSessions.arm1_proactive_tail),
@@ -1446,6 +1452,10 @@ export function buildCountedConfirmationReceipt(params: {
     for (const armId of INVENTORY_ARMS) {
       pooledSessions[armId].push(...modelSessions[armId]);
       for (const s of modelSessions[armId]) {
+        if (seenModelSessions.has(s.session_id)) modelDuplicates++;
+        seenModelSessions.add(s.session_id);
+        if (seenRecordedSessions.has(s.session_id)) recordedDuplicates++;
+        seenRecordedSessions.add(s.session_id);
         for (const t of s.turns) {
           attemptedTurns++;
           if (INFRA_STOPS.has(t.stop)) {
@@ -1459,13 +1469,32 @@ export function buildCountedConfirmationReceipt(params: {
               });
             }
           } else {
-            scoredTurns++;
-            if (t.answer.exact_match) exactTotal++;
+            const missingUsage = t.usd <= 0
+              || t.usage.total_input <= 0
+              || t.usage.output <= 0
+              || t.steps.some(st => st.usage === null || st.usd <= 0);
+            if (missingUsage) {
+              const probeId = `${s.session_id}/turn-${t.turn_index}`;
+              if (!seenErrorProbes.has(probeId)) {
+                seenErrorProbes.add(probeId);
+                errors.push({
+                  probe_id: probeId,
+                  origin: 'dependency',
+                  message: 'missing_billing_usage (provider response omitted usage or billed zero USD)',
+                });
+              }
+            } else {
+              scoredTurns++;
+              if (t.answer.exact_match) exactTotal++;
+            }
           }
         }
       }
     }
-    const verdict = evaluateTailEphemeralGate(arms, params.duplicateKeys ?? 0, { expectedRepeats: params.repeats });
+    const verdict = evaluateTailEphemeralGate(arms, (params.duplicateKeys ?? 0) + modelDuplicates, {
+      expectedRepeats: params.repeats,
+      sessionsByArm: modelSessions,
+    });
     byModel[model] = {
       model, arms, verdict,
       provider_metadata: summarizeProviderMetadata(params.attemptsByModel[model] ?? []),
@@ -1485,13 +1514,19 @@ export function buildCountedConfirmationReceipt(params: {
     arm1_proactive_tail: summarizeArm('arm1_proactive_tail', pooledSessions.arm1_proactive_tail),
     arm2_proactive_prefix_mutating: summarizeArm('arm2_proactive_prefix_mutating', pooledSessions.arm2_proactive_prefix_mutating),
   };
-  const pooledVerdict = evaluateTailEphemeralGate(pooledArms, params.duplicateKeys ?? 0, {
+  const totalDuplicates = (params.duplicateKeys ?? 0) + recordedDuplicates;
+  const pooledVerdict = evaluateTailEphemeralGate(pooledArms, totalDuplicates, {
     expectedRepeats: params.repeats * params.models.length,
+    sessionsByArm: pooledSessions,
   });
-  const allModelsPassed = params.models.every(m => byModel[m]!.verdict.passed) && pooledVerdict.passed;
+  const passedModels = params.models.filter(m => byModel[m]!.verdict.passed);
+  const allModelsPassed = params.models.length > 0 && passedModels.length === params.models.length && pooledVerdict.passed;
+  const countedVerdict: ReceiptVerdict = allModelsPassed ? 'pass' : passedModels.length > 0 ? 'partial' : 'fail';
   const totalTurns = params.models.length * params.repeats * INVENTORY_ARMS.length * 3;
-  const hasErrors = errors.length > 0 || scoredTurns < totalTurns;
+  const hasErrors = errors.length > 0 || scoredTurns < totalTurns || totalDuplicates > 0;
   const matchesFullPrereg = params.repeats === INVENTORY_PROACTIVE_COUNTED_REPEATS
+    && params.seed === DEFAULT_CORPUS_SEED
+    && params.corpusSha256 === PINNED_DEFAULT_CORPUS_SHA256
     && params.models.length === INVENTORY_PROACTIVE_FRONTIER_ROSTER.length
     && INVENTORY_PROACTIVE_FRONTIER_ROSTER.every(m => params.models.includes(m));
   const armUsage = sumUsage(Object.values(pooledArms).map(a => a.usage));
@@ -1505,7 +1540,7 @@ export function buildCountedConfirmationReceipt(params: {
     benchmark_version: BENCHMARK_VERSION,
     category: INVENTORY_PROACTIVE_CATEGORY_COUNTED,
     run_status: hasErrors ? 'error' : 'completed',
-    ...(hasErrors ? {} : { verdict: allModelsPassed ? 'pass' : 'fail' }),
+    ...(hasErrors ? {} : { verdict: countedVerdict }),
     n_total: totalTurns,
     n_scored: scoredTurns,
     completion_rate: totalTurns > 0 ? scoredTurns / totalTurns : 0,
@@ -1552,6 +1587,7 @@ export function buildCountedConfirmationReceipt(params: {
       by_model: byModel,
       pooled_arms: pooledArms,
       pooled_verdict: pooledVerdict,
+      passed_models: passedModels,
       all_models_passed: allModelsPassed,
     },
   };
@@ -1585,8 +1621,15 @@ export function assertCountedBuildMatchesRegistry(
   }
   const declaredSha = product.declared_sha?.toLowerCase() ?? null;
   const loadedHead = product.loaded_git_head?.toLowerCase() ?? null;
+  const validHexSha = /^[0-9a-f]{7,40}$/;
   if (!declaredSha && !loadedHead) {
     throw new Error(`Loaded gbrain build lacks declared_sha and loaded_git_head; refusing to verify against ${entryId}`);
+  }
+  if (declaredSha && !validHexSha.test(declaredSha)) {
+    throw new Error(`Loaded gbrain declared_sha is malformed or too short against ${entryId}: got ${JSON.stringify(declaredSha)}`);
+  }
+  if (loadedHead && !validHexSha.test(loadedHead)) {
+    throw new Error(`Loaded gbrain loaded_git_head is malformed or too short against ${entryId}: got ${JSON.stringify(loadedHead)}`);
   }
   if (declaredSha && !declaredSha.startsWith(attestedSha) && !attestedSha.startsWith(declaredSha)) {
     throw new Error(`Loaded gbrain declared_sha mismatch against ${entryId}: attested ${attestedSha}, got ${declaredSha}`);
@@ -1600,6 +1643,94 @@ export function assertCountedBuildMatchesRegistry(
   return { gbrain_pin: attestedPin, gbrain_version: attestedVersion, gbrain_package_sha256: attestedPkgSha };
 }
 
+const DIRECT_PROVIDER_BASE_URL_ENVS: Readonly<Record<string, string>> = {
+  anthropic: 'ANTHROPIC_BASE_URL',
+  gemini: 'GEMINI_OPENAI_BASE_URL',
+  particle: 'PARTICLE_BASE_URL',
+  openai: 'OPENAI_BASE_URL',
+};
+
+/** Refuse loopback or non-HTTPS provider base-URL overrides so an inherited local forwarding relay cannot bypass the in-process PaidRequestGuard. */
+export function assertDirectMeteredEndpoints(
+  models: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+): void {
+  const checked = new Set<string>();
+  for (const model of models) {
+    const b = bareModel(model);
+    const providerKey = b.startsWith('claude') ? 'anthropic'
+      : b.startsWith('gemini-') ? 'gemini'
+      : b.startsWith('particle-') ? 'particle'
+      : 'openai';
+    const envName = DIRECT_PROVIDER_BASE_URL_ENVS[providerKey]!;
+    if (checked.has(envName)) continue;
+    checked.add(envName);
+    const raw = env[envName]?.trim();
+    if (!raw) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(`Refusing invalid ${envName} URL for counted-confirmation: ${JSON.stringify(raw)}`);
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    const isLoopback = host === 'localhost'
+      || host === '0.0.0.0'
+      || host === '::1'
+      || host === '[::1]'
+      || /^127\./.test(host)
+      || host.endsWith('.local');
+    if (isLoopback || parsed.protocol !== 'https:') {
+      throw new Error(`Refusing unmetered/loopback ${envName} override (${parsed.origin}) in counted-confirmation; clear ${envName} so PaidRequestGuard meters the direct HTTPS provider endpoint.`);
+    }
+  }
+}
+
+/** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, and model roster before launching a full counted run. */
+export function verifyPilotReceiptForCounted(
+  pilotReceiptPath: string,
+  expected: { models: readonly string[]; gbrainVersion: string; corpusSha256: string },
+): void {
+  if (!pilotReceiptPath || !pilotReceiptPath.trim()) {
+    throw new Error('counted-confirmation requires --pilot-receipt <path> proving the mandatory 1-repeat pilot completed cleanly before scaling.');
+  }
+  if (!existsSync(pilotReceiptPath)) {
+    throw new Error(`Missing mandatory pilot receipt at ${pilotReceiptPath}; run --mode counted-confirmation --pilot first.`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(pilotReceiptPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`Unreadable pilot receipt at ${pilotReceiptPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const violations = validateReceipt(raw);
+  if (violations.length > 0) {
+    throw new Error(`Invalid pilot receipt at ${pilotReceiptPath}: ${violations.join('; ')}`);
+  }
+  const r = raw as Receipt;
+  if (r.category !== INVENTORY_PROACTIVE_CATEGORY_COUNTED) {
+    throw new Error(`Pilot receipt category mismatch: expected ${INVENTORY_PROACTIVE_CATEGORY_COUNTED}, got ${r.category}`);
+  }
+  if (r.run_status !== 'completed') {
+    throw new Error(`Pilot receipt did not complete cleanly (run_status=${r.run_status}); repair before scaling to counted repeats.`);
+  }
+  const cfg = (r.resolved_config ?? {}) as { pilot?: unknown; repeats?: unknown; models?: unknown };
+  if (cfg.pilot !== true || cfg.repeats !== 1) {
+    throw new Error(`Pilot receipt must record pilot=true and repeats=1 (got pilot=${String(cfg.pilot)}, repeats=${String(cfg.repeats)}).`);
+  }
+  if (r.gbrain_version !== expected.gbrainVersion) {
+    throw new Error(`Pilot receipt gbrain_version mismatch: expected ${expected.gbrainVersion}, got ${r.gbrain_version}`);
+  }
+  if (r.hashes?.corpus_sha256 !== expected.corpusSha256) {
+    throw new Error(`Pilot receipt corpus_sha256 mismatch: expected ${expected.corpusSha256}, got ${String(r.hashes?.corpus_sha256)}`);
+  }
+  const pilotModels = Array.isArray(cfg.models) ? cfg.models.map(String) : [];
+  const missingModels = expected.models.filter(m => !pilotModels.includes(m));
+  if (missingModels.length > 0) {
+    throw new Error(`Pilot receipt does not cover requested model(s): ${missingModels.join(', ')}`);
+  }
+}
+
 export async function runCountedConfirmation(opts: {
   argv: readonly string[];
   outputDir: string;
@@ -1607,6 +1738,7 @@ export async function runCountedConfirmation(opts: {
   repeats?: number;
   concurrency?: number;
   pilot?: boolean;
+  pilotReceiptPath?: string;
   seed?: number;
   gbrainSpec?: string;
   preregPath?: string;
@@ -1621,8 +1753,17 @@ export async function runCountedConfirmation(opts: {
     throw new Error('Refusing --budget-usd alongside --budget-run-id: open a ledger run with budget-ledger.ts open and join it with --paid --budget-run-id <id>.');
   }
   const seed = parseFiniteSeed(opts.seed ?? DEFAULT_CORPUS_SEED);
+  if (seed !== DEFAULT_CORPUS_SEED) {
+    throw new Error(`Refusing non-preregistered seed ${seed} for counted-confirmation; preregistration binds seed ${DEFAULT_CORPUS_SEED}.`);
+  }
   const pilot = opts.pilot === true;
   const repeats = parseBoundedRepeats(opts.repeats ?? (pilot ? 1 : INVENTORY_PROACTIVE_COUNTED_REPEATS));
+  if (pilot && repeats !== 1) {
+    throw new Error(`Refusing --pilot with --repeats ${repeats}; pilot must run exactly 1 repeat per arm (<=10% of the counted wave).`);
+  }
+  if (!pilot && repeats !== INVENTORY_PROACTIVE_COUNTED_REPEATS) {
+    throw new Error(`Refusing counted-confirmation with --repeats ${repeats}; preregistration requires ${INVENTORY_PROACTIVE_COUNTED_REPEATS} repeats (or pass --pilot for the 1-repeat pilot).`);
+  }
   const concurrency = parseBoundedConcurrency(opts.concurrency ?? INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY);
   const models = parseFrontierModels(opts.models);
   const preregPath = opts.preregPath ?? INVENTORY_PROACTIVE_COUNTED_PREREG;
@@ -1635,6 +1776,8 @@ export async function runCountedConfirmation(opts: {
   const existingRun = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: budgetOpts.runId }).run;
   if (!existingRun) throw new Error(`Unknown --budget-run-id "${budgetOpts.runId}" in ledger; open the ledger run before starting counted-confirmation.`);
 
+  assertDirectMeteredEndpoints(models);
+
   const preregistration = opts.attestFn
     ? opts.attestFn(preregPath)
     : attestPreregistration(preregPath, process.cwd(), new Date(), {
@@ -1644,16 +1787,26 @@ export async function runCountedConfirmation(opts: {
         judgeCheckReason: 'deterministic zero-LLM inventory completeness, trace, and prefix-hash scorer',
       });
 
+  const corpus = buildVerifiedCorpus(seed);
+  if (corpus.corpus_sha256 !== PINNED_DEFAULT_CORPUS_SHA256) {
+    throw new Error(`Corpus digest drift: expected ${PINNED_DEFAULT_CORPUS_SHA256}, got ${corpus.corpus_sha256}`);
+  }
+  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
+  const product = productIdentityFor(gut);
+  const attestedBuild = assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
+  if (!pilot) {
+    verifyPilotReceiptForCounted(opts.pilotReceiptPath ?? '', {
+      models,
+      gbrainVersion: attestedBuild.gbrain_version,
+      corpusSha256: corpus.corpus_sha256,
+    });
+  }
+
   const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
   claimFreshOutputDir(opts.outputDir, { sourceTree });
   const rawSessionsPath = join(opts.outputDir, 'raw-sessions.jsonl');
   const turnsCheckpointPath = join(opts.outputDir, 'turns-checkpoint.jsonl');
   const receiptPath = join(opts.outputDir, 'receipt.json');
-
-  const corpus = buildVerifiedCorpus(seed);
-  const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
-  const product = productIdentityFor(gut);
-  assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
 
   await withHermeticEnv('invp-counted-pre', async () => {
     const h = await buildHarborBrain(corpus, gut.root);
@@ -1715,14 +1868,20 @@ export async function runCountedConfirmation(opts: {
     }
 
     let nextIdx = 0;
+    let stopScheduling = false;
     const workerCount = Math.min(concurrency, queue.length);
     const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
+      while (!stopScheduling) {
         const idx = nextIdx++;
         if (idx >= queue.length) return;
         const item = queue[idx]!;
         let slotIndex: number | null = null;
+        let recordedInfraTurn = false;
         const recordTurn = (turnRec: ScoredTurnRecord, partialSummary: SessionScoreSummary) => {
+          if (INFRA_STOPS.has(turnRec.stop)) {
+            recordedInfraTurn = true;
+            stopScheduling = true;
+          }
           const list = sessionsByModel[item.model]![item.armId];
           if (slotIndex === null) { slotIndex = list.length; list.push(partialSummary); }
           else list[slotIndex] = partialSummary;
@@ -1738,6 +1897,7 @@ export async function runCountedConfirmation(opts: {
             sessionId: item.sessionId,
             rawOutputPath: rawSessionsPath,
             abortOnInfraStop: true,
+            throwOnArm1PrefixMutation: false,
             onTurnComplete: recordTurn,
             onTurnAbort: recordTurn,
             onProviderAttempt: (att) => { attemptsByModel[item.model]!.push(att); },
@@ -1747,6 +1907,7 @@ export async function runCountedConfirmation(opts: {
           else list[slotIndex] = result.summary;
           const infraTurn = result.summary.turns.find(t => INFRA_STOPS.has(t.stop));
           if (infraTurn) {
+            stopScheduling = true;
             workerErrors.push({
               probe_id: `${item.sessionId}/turn-${infraTurn.turn_index}`,
               origin: infraTurn.stop === 'harness_error' ? 'harness' : 'dependency',
@@ -1754,11 +1915,14 @@ export async function runCountedConfirmation(opts: {
             });
           }
         } catch (err) {
-          workerErrors.push({
-            probe_id: item.sessionId,
-            origin: err instanceof InventoryHarnessError ? 'harness' : 'dependency',
-            message: err instanceof Error ? err.message : String(err),
-          });
+          stopScheduling = true;
+          if (!recordedInfraTurn) {
+            workerErrors.push({
+              probe_id: item.sessionId,
+              origin: err instanceof InventoryHarnessError ? 'harness' : 'dependency',
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
     });
@@ -1766,6 +1930,7 @@ export async function runCountedConfirmation(opts: {
     const settled = await Promise.allSettled(workers);
     for (const s of settled) {
       if (s.status === 'rejected') {
+        stopScheduling = true;
         workerErrors.push({
           probe_id: 'counted-confirmation-worker',
           origin: 'harness',
@@ -1773,14 +1938,36 @@ export async function runCountedConfirmation(opts: {
         });
       }
     }
-    if (workerErrors.length === 0) complete = true;
-    else fatalError = new Error(`counted-confirmation recorded ${workerErrors.length} session error(s): ${workerErrors[0]!.message}`);
+    if (workerErrors.length === 0 && !stopScheduling) complete = true;
+    else {
+      const firstErr = workerErrors[0]?.message ?? 'stopped after an aborted turn recorded in checkpoints';
+      fatalError = new Error(`counted-confirmation stopped after session error(s): ${firstErr}`);
+    }
   } catch (err) {
     fatalError = err;
   } finally {
-    if (handle) await handle.cleanup();
-    budgetSummary = budgetRun.close({ finish: complete && budgetRun.participant === null });
-    guard.uninstall();
+    let cleanupError: unknown = null;
+    try {
+      if (handle) await handle.cleanup();
+    } catch (err) {
+      cleanupError = err;
+    } finally {
+      try {
+        budgetSummary = budgetRun.close({ finish: complete && cleanupError === null && budgetRun.participant === null });
+      } catch (err) {
+        cleanupError ??= err;
+      } finally {
+        guard.uninstall();
+      }
+    }
+    if (cleanupError) {
+      workerErrors.push({
+        probe_id: 'counted-confirmation-cleanup',
+        origin: 'harness',
+        message: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      });
+      fatalError ??= cleanupError;
+    }
   }
 
   const built = buildCountedConfirmationReceipt({
@@ -1837,12 +2024,15 @@ if (import.meta.main) {
     const rawConcurrency = strictFlagValue(argv, '--concurrency');
     const rawModels = strictFlagValue(argv, '--models');
     const preregPath = strictFlagValue(argv, '--prereg');
+    const rawPilotReceipt = strictFlagValue(argv, '--pilot-receipt');
     const pilot = argv.includes('--pilot');
     const repeats = rawRepeats !== undefined ? parseBoundedRepeats(rawRepeats) : (pilot ? 1 : INVENTORY_PROACTIVE_COUNTED_REPEATS);
     const concurrency = rawConcurrency !== undefined ? parseBoundedConcurrency(rawConcurrency) : INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY;
     const models = rawModels !== undefined ? parseFrontierModels(rawModels) : [...INVENTORY_PROACTIVE_FRONTIER_ROSTER];
     const res = await runCountedConfirmation({
-      argv, outputDir: resolve(rawOutput), models, repeats, concurrency, pilot, seed, gbrainSpec, preregPath,
+      argv, outputDir: resolve(rawOutput), models, repeats, concurrency, pilot,
+      pilotReceiptPath: rawPilotReceipt ? resolve(rawPilotReceipt) : undefined,
+      seed, gbrainSpec, preregPath,
     });
     console.log(JSON.stringify({
       mode, receipt: res.receiptPath, all_models_passed: res.allModelsPassed, pooled_verdict: res.pooledVerdict,
