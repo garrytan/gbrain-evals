@@ -1,0 +1,3 @@
+### Added
+
+- Keyless Stage-0 evaluation harness for Investigation 2: Multi-Agent Handoff Bus and Concurrent Conflict Preservation (`eval/runner/handoff-bus/`), with 15 deterministic synthetic relay tasks (6 two-stage sequential, 4 three-stage sequential, and 5 parallel conflicting-update pairs), three comparable arms (`cold_no_memory`, `gbrain_bus` on pinned `gbrain v0.60.829.0` PGLite, and `raw_transcript_handoff`), a zero-LLM programmatic scorer measuring exact constraint satisfaction and conflict non-clobber rate, a 4-mutant keyless `--selftest`, and a fail-closed `--stage0` CLI wired for `anthropic:claude-opus-5-5`, `gemini:gemini-4-neon`, and `particle:particle-1` (GST-6097).
