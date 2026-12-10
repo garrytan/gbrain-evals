@@ -8,9 +8,10 @@
  *   --keyless-baseline   Keyless scripted run over N workstreams (default 10) for all 3 arms.
  *   --stage0             Paid Stage-0 run on anthropic:claude-opus-5-5, gemini:gemini-4-neon,
  *                        and particle:particle-1 (refuses without --allow-paid, --paid-window,
- *                        and --budget-usd).
+ *                        --window-cap-usd, and --budget-usd or --budget-run-id).
  */
 import { budgetOptionsFrom } from '../budget-ledger.ts';
+import { paidWindowArgs, WindowRefusal } from '../paid-arm.ts';
 import { selectWorkstreams } from './corpus.ts';
 import { createSharedPgliteEngine, GBRAIN_VERSION } from './gbrain-store.ts';
 import { renderStage0SummaryTable, runStage0Paid, Stage0GuardError } from './live-runner.ts';
@@ -21,9 +22,14 @@ import { STAGE0_ALLOWED_MODELS, WRITE_POLICY_ARMS, type WritePolicyArm } from '.
 
 function readFlag(argv: readonly string[], name: string): string | undefined {
   const eq = argv.find(a => a.startsWith(`${name}=`));
-  if (eq) return eq.slice(name.length + 1);
+  if (eq) {
+    const val = eq.slice(name.length + 1);
+    return val.length > 0 && !val.startsWith('--') ? val : undefined;
+  }
   const idx = argv.indexOf(name);
-  return idx >= 0 ? argv[idx + 1] : undefined;
+  if (idx < 0) return undefined;
+  const next = argv[idx + 1];
+  return next !== undefined && !next.startsWith('--') ? next : undefined;
 }
 
 function hasFlag(argv: readonly string[], name: string): boolean {
@@ -34,7 +40,7 @@ const USAGE = [
   'Usage:',
   '  bun eval/runner/write-hygiene/cli.ts --selftest [--workstreams <1..10>] [--json]',
   '  bun eval/runner/write-hygiene/cli.ts --keyless-baseline [--workstreams <1..10>] [--json]',
-  '  bun eval/runner/write-hygiene/cli.ts --stage0 --allow-paid --paid-window <token> --budget-usd <amount> \\',
+  '  bun eval/runner/write-hygiene/cli.ts --stage0 --allow-paid --paid-window <unit> --window-cap-usd <amount> --budget-usd <amount> \\',
   `      [--models ${STAGE0_ALLOWED_MODELS.join(',')}] [--arms ${WRITE_POLICY_ARMS.join(',')}] \\`,
   '      [--workstreams <1..10>] [--concurrency <1..4>] [--output <dir>] [--json]',
 ].join('\n');
@@ -44,7 +50,11 @@ export async function runCli(
   env: Record<string, string | undefined> = process.env,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const jsonOut = hasFlag(argv, '--json');
+  const wsFlagPresent = argv.some(a => a === '--workstreams' || a.startsWith('--workstreams='));
   const wsRaw = readFlag(argv, '--workstreams');
+  if (wsFlagPresent && wsRaw === undefined) {
+    return { exitCode: 2, stdout: '', stderr: 'Missing value for --workstreams (expected integer 1..10)\n' };
+  }
   const wsLimit = wsRaw !== undefined ? Number(wsRaw) : undefined;
   if (wsLimit !== undefined && (!Number.isInteger(wsLimit) || wsLimit < 1 || wsLimit > 10)) {
     return { exitCode: 2, stdout: '', stderr: `Invalid --workstreams value: ${wsRaw} (expected integer 1..10)\n` };
@@ -123,7 +133,11 @@ export async function runCli(
       const modelsRaw = readFlag(argv, '--models');
       const models = modelsRaw ? modelsRaw.split(',').map(s => s.trim()).filter(Boolean) : [...STAGE0_ALLOWED_MODELS];
 
+      const armsFlagPresent = argv.some(a => a === '--arms' || a.startsWith('--arms='));
       const armsRaw = readFlag(argv, '--arms');
+      if (armsFlagPresent && !armsRaw) {
+        return { exitCode: 2, stdout: '', stderr: `Missing value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n` };
+      }
       const arms = armsRaw
         ? (armsRaw.split(',').map(s => s.trim()).filter(Boolean) as WritePolicyArm[])
         : [...WRITE_POLICY_ARMS];
@@ -136,7 +150,7 @@ export async function runCli(
       const concRaw = readFlag(argv, '--concurrency');
       const concurrency = concRaw !== undefined ? Number(concRaw) : 2;
       const allowPaid = hasFlag(argv, '--allow-paid');
-      const paidWindowToken = readFlag(argv, '--paid-window') ?? env.GBRAIN_PAID_WINDOW_TOKEN ?? null;
+      const paidWindow = paidWindowArgs(argv);
       const outputDir = readFlag(argv, '--output');
       const budgetOptions = budgetOptionsFrom(argv, env);
 
@@ -146,17 +160,26 @@ export async function runCli(
         workstreamLimit: wsLimit,
         concurrency,
         allowPaid,
-        paidWindowToken,
+        paidWindow,
         budgetOptions,
         outputDir,
         env,
       });
 
-      const out = jsonOut
-        ? JSON.stringify(receipt, null, 2) + '\n'
-        : `write-hygiene stage0 complete (gbrain ${receipt.gbrainVersion})\n\n${renderStage0SummaryTable(receipt.scorecards)}`;
-      return { exitCode: 0, stdout: out, stderr: '' };
+      const table = renderStage0SummaryTable(receipt.scorecards);
+      const header = receipt.complete
+        ? `write-hygiene stage0 complete (gbrain ${receipt.gbrainVersion})`
+        : `write-hygiene stage0 INCOMPLETE (${receipt.failedCells} workstream cell(s) failed; gbrain ${receipt.gbrainVersion})`;
+      const out = jsonOut ? JSON.stringify(receipt, null, 2) + '\n' : `${header}\n\n${table}`;
+      return {
+        exitCode: receipt.complete ? 0 : 1,
+        stdout: out,
+        stderr: receipt.complete ? '' : `${header}\n`,
+      };
     } catch (err) {
+      if (err instanceof WindowRefusal) {
+        return { exitCode: 1, stdout: '', stderr: `[PAID_WINDOW_REQUIRED] ${err.message}\n` };
+      }
       const msg = err instanceof Stage0GuardError ? `[${err.code}] ${err.message}` : err instanceof Error ? err.message : String(err);
       return { exitCode: 1, stdout: '', stderr: `${msg}\n` };
     }

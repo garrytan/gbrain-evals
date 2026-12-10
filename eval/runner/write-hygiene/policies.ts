@@ -1,9 +1,11 @@
 /**
  * Three comparable write policies over identical multi-session workstreams on real gbrain PGLite:
  *   1. raw_archive_only (Arm A): archive raw session logs only; zero autonomous agent writes.
- *   2. unconstrained_writes (Arm B): agent freely uses put_page / edit_page / remember / forget during turns.
- *   3. compile_on_close (Arm C): log raw turns during work, then run one structured end-of-session
- *      synthesis / supersede / dedupe pass.
+ *   2. unconstrained_writes (Arm B): agent freely uses put_page / edit_page / remember / forget
+ *      incrementally during work turns (mid-session batches in live mode).
+ *   3. compile_on_close (Arm C): archive raw session logs during work (identical raw-log layout to
+ *      Arms A and B so archive partitioning is never a confound), then run ONE structured
+ *      end-of-session synthesis / supersede / dedupe pass.
  *
  * Supports both deterministic keyless scripted drivers (for CI and --selftest) and pluggable live
  * model session/quiz drivers (for --stage0 paid runs).
@@ -18,15 +20,24 @@ import type {
   Workstream,
   WorkstreamArmResult,
   WorkstreamSession,
+  WorkstreamTurn,
   WritePolicyArm,
 } from './types.ts';
 
 export interface LiveSessionWriter {
-  /** Execute one session under Arm B (unconstrained_writes) or Arm C (compile_on_close). */
-  runSession(params: {
+  /**
+   * Execute a write step for one session batch:
+   *   - Arm B (unconstrained_writes): invoked incrementally mid-session on partial turn slices
+   *     before session close (e.g. turns 1..4, then 5..7) so the agent writes during work.
+   *   - Arm C (compile_on_close): invoked once at session close with the full session transcript.
+   */
+  runSessionBatch(params: {
     arm: Exclude<WritePolicyArm, 'raw_archive_only'>;
     workstream: Workstream;
     session: WorkstreamSession;
+    turns: readonly WorkstreamTurn[];
+    batchIndex: number;
+    totalBatches: number;
     brain: WriteHygieneBrain;
   }): Promise<{ hadAgentWrite: boolean; inputTokens: number; outputTokens: number; costUsd: number }>;
 }
@@ -52,16 +63,24 @@ export interface RunWorkstreamArmOptions {
   sourceId?: string;
 }
 
-export function formatSessionTranscript(workstream: Workstream, session: WorkstreamSession): string {
+export function formatTurnSliceTranscript(
+  workstream: Workstream,
+  session: WorkstreamSession,
+  turns: readonly WorkstreamTurn[],
+): string {
   const lines = [
     `# ${workstream.title} - Session ${session.sessionNumber} (${session.date})`,
     `Topic: ${session.title}`,
     '',
   ];
-  for (const turn of session.turns) {
+  for (const turn of turns) {
     lines.push(`[Turn ${turn.turnNumber} | ${turn.timestamp} | ${turn.speaker} (${turn.role})]: ${turn.text}`);
   }
   return lines.join('\n') + '\n';
+}
+
+export function formatSessionTranscript(workstream: Workstream, session: WorkstreamSession): string {
+  return formatTurnSliceTranscript(workstream, session, session.turns);
 }
 
 function renderInitialCanonicalPage(
@@ -178,20 +197,18 @@ async function runScriptedCompileOnClose(
       ? new Set(workstream.quiz.filter((_, idx) => idx % 2 === 0).map(q => q.attributeKey))
       : new Set<string>();
 
-  let rollingLog = `# ${workstream.title} Raw Session Transcript\n`;
-
   for (const session of workstream.sessions) {
     const nn = String(session.sessionNumber).padStart(2, '0');
+    // Identical 7-page raw archive layout across all three arms so page bloat and search reflect
+    // only the write policy, never archive partitioning differences.
     const sessionTranscript =
       mutant === 'dropped-fact'
         ? `# ${workstream.title} - Session ${session.sessionNumber} (${session.date})\n[Compacted raw log; dropped-fact mutant active]\n`
         : formatSessionTranscript(workstream, session);
 
-    rollingLog += `\n${sessionTranscript}`;
-    await brain.putPage(`logs/${workstream.id}/transcript`, rollingLog, {
+    await brain.putPage(`logs/${workstream.id}/session-${nn}`, sessionTranscript, {
       countAsAgentWrite: false,
-      reason: 'rolling-raw-log',
-      upsert: true,
+      reason: 'raw-session-log',
     });
 
     let wroteInSession = false;
@@ -222,8 +239,6 @@ async function runScriptedCompileOnClose(
         });
         wroteInSession = true;
       } else if (existing.revision) {
-        // Surgical line-by-line edit_page updates only the ordinary markdown section,
-        // respecting gbrain's protected ## Facts fence on entity pages.
         const edits: PageEditSpec[] = [];
         for (const u of changedUpdates) {
           if (u.oldValue !== null) {
@@ -264,7 +279,11 @@ async function runScriptedCompileOnClose(
   }
 }
 
-/** Run one (workstream, write policy arm) cell end-to-end against real gbrain PGLite. */
+/**
+ * Run one (workstream, write policy arm) cell end-to-end against real gbrain PGLite.
+ * On error in live mode, captures partial usage and returns an explicit error result rather than
+ * discarding already-incurred tokens/cost.
+ */
 export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promise<WorkstreamArmResult> {
   const { workstream, arm, model, sessionWriter, quizReader, sharedEngine, sourceId } = options;
   const mutant: MutantKind = options.mutant ?? 'none';
@@ -289,27 +308,55 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
         await injectBloatFlood(brain, workstream);
       }
     } else if (sessionWriter) {
-      let rollingLog = `# ${workstream.title} Raw Session Transcript\n`;
       for (const session of workstream.sessions) {
         const nn = String(session.sessionNumber).padStart(2, '0');
-        if (arm === 'compile_on_close') {
-          rollingLog += `\n${formatSessionTranscript(workstream, session)}`;
-          await brain.putPage(`logs/${workstream.id}/transcript`, rollingLog, {
-            countAsAgentWrite: false,
-            reason: 'rolling-raw-log',
-            upsert: true,
-          });
-        } else {
+        if (arm === 'unconstrained_writes') {
+          // Arm B writes incrementally during work turns (split into mid-session and late-session batches)
+          // before the final session log settles, modeling true mid-turn autonomous writes.
+          const mid = Math.ceil(session.turns.length / 2);
+          const batches = [session.turns.slice(0, mid), session.turns.slice(mid)].filter(b => b.length > 0);
+          let wroteAny = false;
+          for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+            const res = await sessionWriter.runSessionBatch({
+              arm,
+              workstream,
+              session,
+              turns: batches[bIdx]!,
+              batchIndex: bIdx,
+              totalBatches: batches.length,
+              brain,
+            });
+            totalInputTokens += res.inputTokens;
+            totalOutputTokens += res.outputTokens;
+            totalCostUsd += res.costUsd;
+            if (res.hadAgentWrite) wroteAny = true;
+          }
           await brain.putPage(`logs/${workstream.id}/session-${nn}`, formatSessionTranscript(workstream, session), {
             countAsAgentWrite: false,
             reason: 'raw-session-log',
           });
+          brain.markSessionBoundary(wroteAny);
+        } else {
+          // Arm C logs the raw session transcript identically to Arms A and B, then runs ONE
+          // structured close-of-session synthesis/supersede/dedupe pass.
+          await brain.putPage(`logs/${workstream.id}/session-${nn}`, formatSessionTranscript(workstream, session), {
+            countAsAgentWrite: false,
+            reason: 'raw-session-log',
+          });
+          const res = await sessionWriter.runSessionBatch({
+            arm,
+            workstream,
+            session,
+            turns: session.turns,
+            batchIndex: 0,
+            totalBatches: 1,
+            brain,
+          });
+          totalInputTokens += res.inputTokens;
+          totalOutputTokens += res.outputTokens;
+          totalCostUsd += res.costUsd;
+          brain.markSessionBoundary(res.hadAgentWrite);
         }
-        const res = await sessionWriter.runSession({ arm, workstream, session, brain });
-        totalInputTokens += res.inputTokens;
-        totalOutputTokens += res.outputTokens;
-        totalCostUsd += res.costUsd;
-        brain.markSessionBoundary(res.hadAgentWrite);
       }
     } else if (arm === 'unconstrained_writes') {
       await runScriptedUnconstrained(brain, workstream, mutant);
@@ -353,6 +400,38 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       error: null,
+    };
+  } catch (err) {
+    if (!hasLiveMetering) throw err;
+    const telemetry = await brain.snapshotTelemetry().catch(() => ({
+      putPageCalls: 0,
+      editPageCalls: 0,
+      rememberCalls: 0,
+      forgetCalls: 0,
+      getPageCalls: 0,
+      searchCalls: 0,
+      recallCalls: 0,
+      totalPages: 0,
+      totalPageBytes: 0,
+      activeFacts: 0,
+      expiredFacts: 0,
+      totalActiveFactBytes: 0,
+      sessionsWithWriteCalls: 0,
+      totalSessions: workstream.sessions.length,
+    }));
+    return {
+      workstreamId: workstream.id,
+      arm,
+      model,
+      mutant,
+      telemetry,
+      canonicalFactCount: workstream.quiz.length,
+      canonicalTruthBytes: workstream.canonicalTruthBytes,
+      itemScores: [],
+      costUsd: Number(totalCostUsd.toFixed(6)),
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      error: err instanceof Error ? err.message : String(err),
     };
   } finally {
     await brain.close();

@@ -2,18 +2,20 @@
  * Keyless unit and integration tests for Investigation 1 (Write-Path Hygiene & Retrieval Decay).
  *
  * Exercises real gbrain v0.60.829.0 in-memory PGLite, deterministic corpus invariants, zero-LLM
- * scorer sensitivity, planted-bug selftest detection, and fail-closed Stage-0 paid/preflight/model
- * guards using injected mock fetchers (zero outbound network calls, zero live API keys).
+ * scorer sensitivity, planted-bug selftest detection, and fail-closed Stage-0 paid/preflight/model/
+ * transport/concurrency guards using injected mock fetchers (zero outbound network calls, zero live keys).
  */
 import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
-import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
+import { BudgetRun, closeLedgers, initLedger, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
 import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
+import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
 import { GBRAIN_VERSION, openWriteHygieneBrain } from '../../eval/runner/write-hygiene/gbrain-store.ts';
 import {
+  applyAgentActions,
+  assertSecureCredentialTransport,
   parseAgentActions,
   renderStage0SummaryTable,
   runProviderPreflight,
@@ -24,8 +26,8 @@ import {
   validatePaidGate,
   validateStage0Models,
 } from '../../eval/runner/write-hygiene/live-runner.ts';
-import { runWorkstreamArm } from '../../eval/runner/write-hygiene/policies.ts';
-import { aggregateArmScore, matchesValueToken, scoreQuizItem } from '../../eval/runner/write-hygiene/scorer.ts';
+import { runWorkstreamArm, type LiveSessionWriter } from '../../eval/runner/write-hygiene/policies.ts';
+import { aggregateArmScore, extractDeterministicAnswer, matchesValueToken, scoreQuizItem } from '../../eval/runner/write-hygiene/scorer.ts';
 import { runSelftest } from '../../eval/runner/write-hygiene/selftest.ts';
 import { MAX_NEON_PARTICLE_CONCURRENCY, STAGE0_ALLOWED_MODELS, WRITE_POLICY_ARMS } from '../../eval/runner/write-hygiene/types.ts';
 
@@ -74,7 +76,7 @@ describe('write-hygiene corpus invariants', () => {
 });
 
 describe('write-hygiene deterministic zero-LLM scorer', () => {
-  const sampleItem = buildWorkstreams()[0]!.quiz[1]!; // Gateway rate limit: 1150 req/min, traps 450/300/720 req/min
+  const sampleItem = buildWorkstreams()[0]!.quiz[1]!; // Gateway rate limit: 1150 req/min
 
   test('matches exact current value with strict token boundaries and detects stale trap leakage', () => {
     expect(matchesValueToken('Current limit is 1150 req/min.', '1150 req/min')).toBe(true);
@@ -99,6 +101,22 @@ describe('write-hygiene deterministic zero-LLM scorer', () => {
     const missed = scoreQuizItem(sampleItem, 'UNKNOWN', '', 0);
     expect(missed.currentMatched).toBe(false);
     expect(missed.correct).toBe(false);
+  });
+
+  test('extractDeterministicAnswer isolates the locked attribute clause without copying supersession preambles', () => {
+    const rawDecisionLine =
+      '[Turn 31 | 2026-09-17T09:12:00Z | Tomas Novak (tech-lead)]: FINAL AUTHORITATIVE DECISION (v3) for Checkout Gateway Migration: superseding prior v2 (720 req/min) and v1 (450 req/min). Locked Gateway rate limit: 1150 req/min.';
+    const extracted = extractDeterministicAnswer(sampleItem, {
+      facts: [],
+      chunks: [{ slug: 'logs/ws01-checkout-migration/session-05', title: 'S5', text: rawDecisionLine, score: 1 }],
+      combinedText: rawDecisionLine,
+      retrievedTokens: 60,
+    });
+    const scored = scoreQuizItem(sampleItem, extracted, rawDecisionLine, 60);
+    expect(scored.currentMatched).toBe(true);
+    expect(scored.leakedTraps).toEqual([]);
+    expect(scored.correct).toBe(true);
+    expect(scored.retrievalStaleExposed).toBe(true);
   });
 });
 
@@ -145,6 +163,63 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     }
   });
 
+  test('applyAgentActions exercises put_page, edit_page, remember, forget, and recovers from malformed actions', async () => {
+    const ws = buildWorkstreams()[0]!;
+    const brain = await openWriteHygieneBrain();
+    try {
+      const first = await brain.remember({
+        fact: 'Legacy fact to expire',
+        entity: ws.entitySlug,
+        provenance: 'setup',
+      });
+      const wrote = await applyAgentActions(brain, ws, ws.sessions[0]!, [
+        { op: 'put_page', slug: ws.entitySlug, content: '# Checkout\n\n- Rate limit: 450 req/min\n' },
+        { op: 'edit_page', slug: ws.entitySlug, old_text: '450 req/min', new_text: '1150 req/min' },
+        // Malformed forget id triggers gbrain error and must be caught without aborting subsequent actions.
+        { op: 'forget', fact_id: 'not-a-valid-numeric-id', reason: 'malformed-test' },
+        { op: 'forget', fact_id: first.factId, reason: 'superseded' },
+        { op: 'remember', fact: 'Checkout Gateway Migration Gateway rate limit: 1150 req/min', entity: ws.entitySlug, provenance: 's1' },
+      ]);
+      expect(wrote).toBe(true);
+      const page = await brain.getPage(ws.entitySlug);
+      expect(page.content).toContain('1150 req/min');
+      expect(page.content).not.toContain('450 req/min');
+      const recalled = await brain.recall({ entity: ws.entitySlug });
+      expect(recalled.facts.length).toBe(1);
+      expect(recalled.facts[0]!.fact).toContain('1150 req/min');
+    } finally {
+      await brain.close();
+    }
+  });
+
+  test('live Arm B writes incrementally in mid-session batches while Arm C compiles once on session close', async () => {
+    const ws = buildWorkstreams()[0]!;
+    const seenBatches: Record<string, number[]> = { unconstrained_writes: [], compile_on_close: [] };
+    const writer: LiveSessionWriter = {
+      async runSessionBatch({ arm, totalBatches }) {
+        seenBatches[arm]!.push(totalBatches);
+        return { hadAgentWrite: true, inputTokens: 10, outputTokens: 5, costUsd: 0.0001 };
+      },
+    };
+    const reader = {
+      async answerQuiz() {
+        return { answerText: 'UNKNOWN', inputTokens: 5, outputTokens: 2, costUsd: 0.0001 };
+      },
+    };
+    const [resB, resC] = await Promise.all([
+      runWorkstreamArm({ workstream: ws, arm: 'unconstrained_writes', model: 'mock', sessionWriter: writer, quizReader: reader }),
+      runWorkstreamArm({ workstream: ws, arm: 'compile_on_close', model: 'mock', sessionWriter: writer, quizReader: reader }),
+    ]);
+    // 7 sessions x 2 mid-session batches for Arm B vs 7 sessions x 1 close pass for Arm C
+    expect(seenBatches.unconstrained_writes.length).toBe(14);
+    expect(seenBatches.unconstrained_writes.every(n => n === 2)).toBe(true);
+    expect(seenBatches.compile_on_close.length).toBe(7);
+    expect(seenBatches.compile_on_close.every(n => n === 1)).toBe(true);
+    // Identical 7-page raw archive layout across both arms when writer makes zero page writes
+    expect(resB.telemetry.totalPages).toBe(7);
+    expect(resC.telemetry.totalPages).toBe(7);
+  });
+
   test('keyless --selftest verifies all 10 workstreams across 3 arms and detects all 3 planted mutants', async () => {
     const report = await runSelftest();
     expect(report.ok).toBe(true);
@@ -155,28 +230,33 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
     for (const arm of WRITE_POLICY_ARMS) {
       expect(report.arms[arm].workstreamsRun).toBe(10);
       expect(report.arms[arm].totalQuizItems).toBe(60);
+      expect(report.arms[arm].complete).toBe(true);
       expect(report.arms[arm].costUsd).toBeNull();
     }
+
+    // Identical 7 raw session archive pages across all 3 arms: A=7, C=8 (+1 canonical), B=14 (+7 scratch)
+    expect(report.arms.raw_archive_only.pageBloatRatio).toBe(7);
+    expect(report.arms.compile_on_close.pageBloatRatio).toBe(8);
+    expect(report.arms.unconstrained_writes.pageBloatRatio).toBe(14);
 
     expect(report.arms.compile_on_close.currentFactAccuracy).toBeGreaterThanOrEqual(0.95);
     expect(report.arms.compile_on_close.staleClaimLeakageRate).toBe(0);
     expect(report.arms.unconstrained_writes.staleClaimLeakageRate).toBeGreaterThan(0.8);
-    expect(report.arms.compile_on_close.pageBloatRatio).toBeLessThan(report.arms.unconstrained_writes.pageBloatRatio);
+    expect(report.arms.compile_on_close.meanRetrievedTokensPerQuery).toBeLessThan(
+      report.arms.unconstrained_writes.meanRetrievedTokensPerQuery,
+    );
 
     expect(report.mutants.length).toBe(3);
     for (const m of report.mutants) {
       expect(m.detected).toBe(true);
     }
-    expect(report.arms.compile_on_close.meanRetrievedTokensPerQuery).toBeLessThan(
-      report.arms.unconstrained_writes.meanRetrievedTokensPerQuery,
-    );
     for (const c of report.checks) {
       expect(c.pass).toBe(true);
     }
   }, 180_000);
 });
 
-describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and concurrency', () => {
+describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transport, and concurrency', () => {
   test('enforces strict 3-model Stage-0 allowlist (Opus 5.5, Gemini 4 Neon, particle-1 only)', () => {
     expect(validateStage0Models([...STAGE0_ALLOWED_MODELS])).toEqual([...STAGE0_ALLOWED_MODELS]);
 
@@ -193,19 +273,66 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
     }
   });
 
-  test('refuses paid Stage-0 execution without --allow-paid, --paid-window, and positive --budget-usd', async () => {
-    expect(() => validatePaidGate({ allowPaid: false, paidWindowToken: 'GBEV-PW-01', budgetUsd: 10 })).toThrow(Stage0GuardError);
-    expect(() => validatePaidGate({ allowPaid: true, paidWindowToken: null, budgetUsd: 10 })).toThrow(Stage0GuardError);
-    expect(() => validatePaidGate({ allowPaid: true, paidWindowToken: 'GBEV-PW-01', budgetUsd: null })).toThrow(Stage0GuardError);
-    expect(() => validatePaidGate({ allowPaid: true, paidWindowToken: 'GBEV-PW-01', budgetUsd: 10 })).not.toThrow();
+  test('refuses paid Stage-0 execution without --allow-paid, valid paid window + cap, and bounded budget', async () => {
+    const validWindow = { unit: 'wh-stage0', cap_usd: 15 };
+    expect(() => validatePaidGate({ allowPaid: false, paidWindow: validWindow, budgetUsd: 10 })).toThrow(Stage0GuardError);
+    expect(() => validatePaidGate({ allowPaid: true, paidWindow: null, budgetUsd: 10 })).toThrow(Stage0GuardError);
+    expect(() => validatePaidGate({ allowPaid: true, paidWindow: { unit: '--budget-usd', cap_usd: 15 }, budgetUsd: 10 })).toThrow(Stage0GuardError);
+    expect(() => validatePaidGate({ allowPaid: true, paidWindow: validWindow, budgetUsd: null })).toThrow(Stage0GuardError);
+    expect(() => validatePaidGate({ allowPaid: true, paidWindow: validWindow, budgetUsd: 20 })).toThrow(Stage0GuardError);
+    expect(() => validatePaidGate({ allowPaid: true, paidWindow: validWindow, budgetUsd: 10 })).not.toThrow();
 
     const cliRefused = await runCli(['--stage0', '--budget-usd', '10'], {});
     expect(cliRefused.exitCode).toBe(1);
     expect(cliRefused.stderr).toContain('PAID_OPT_IN_REQUIRED');
 
-    const cliMissingWindow = await runCli(['--stage0', '--allow-paid', '--budget-usd', '10'], {});
-    expect(cliMissingWindow.exitCode).toBe(1);
-    expect(cliMissingWindow.stderr).toContain('PAID_WINDOW_REQUIRED');
+    // Omitting --paid-window value before another flag must fail closed, never treat the next flag as a token.
+    const cliFlagSwap = await runCli(['--stage0', '--allow-paid', '--paid-window', '--window-cap-usd', '10', '--budget-usd', '10'], {});
+    expect(cliFlagSwap.exitCode).toBe(1);
+    expect(cliFlagSwap.stderr).toContain('PAID_WINDOW_REQUIRED');
+
+    // Invalid CLI flags exit 2 with descriptive stderr
+    expect((await runCli(['--selftest', '--workstreams', '0'], {})).exitCode).toBe(2);
+    expect((await runCli(['--selftest', '--workstreams', '11'], {})).exitCode).toBe(2);
+    expect((await runCli(['--selftest', '--workstreams', '--json'], {})).exitCode).toBe(2);
+    expect((await runCli(['--stage0', '--arms', 'bogus'], {})).exitCode).toBe(2);
+  });
+
+  test('refuses joined --budget-run-id whose actual ledger cap exceeds --window-cap-usd before preflight', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-join-cap-'));
+    const ledgerPath = join(tmpDir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 100, reason: 'join cap guard test', log: () => {} });
+    const preOpened = BudgetRun.open({ runner: 'pre-opened', budgetUsd: 50, estimateUsd: null, ledgerPath, log: () => {} });
+    let fetchCalled = false;
+    try {
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [buildWorkstreams()[0]!.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-small-window', cap_usd: 15 },
+          budgetOptions: {
+            budgetUsd: null,
+            ledgerPath,
+            programCapUsd: null,
+            runId: preOpened.runId,
+          },
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'join') },
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('{}', { status: 200 });
+          },
+        }),
+      ).rejects.toThrow('exceeds granted paid window');
+      expect(fetchCalled).toBe(false);
+      expect(paidRequestGuardActive()).toBe(false);
+    } finally {
+      preOpened.close();
+      closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('enforces <= 4 concurrency cap for Neon and Particle and Promise.allSettled fault isolation', async () => {
@@ -229,6 +356,37 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
     expect(settled.length).toBe(6);
     expect(settled[2]!.status).toBe('rejected');
     expect(settled.filter(r => r.status === 'fulfilled').length).toBe(5);
+  });
+
+  test('refuses unguarded live preflight and cleartext non-loopback HTTP URLs before dispatching credentials', async () => {
+    // Live dispatch without PaidRequestGuard must refuse immediately.
+    await expect(runProviderPreflight(['particle:particle-1'])).rejects.toThrow('no active PaidRequestGuard');
+
+    // Injected fetchImpl without explicit env must refuse.
+    await expect(
+      runProviderPreflight(['particle:particle-1'], {
+        fetchImpl: async () => new Response('{}', { status: 200 }),
+      }),
+    ).rejects.toThrow('requires an explicit env object');
+
+    // Non-loopback HTTP refuses; loopback proxy HTTP allowed.
+    expect(() => assertSecureCredentialTransport('http://api.anthropic.com/v1/messages', 'anthropic')).toThrow(Stage0GuardError);
+    expect(() => assertSecureCredentialTransport('http://127.0.0.1:8787/v1/messages', 'anthropic')).not.toThrow();
+
+    let leakedFetch = false;
+    await expect(
+      runProviderPreflight(['anthropic:claude-opus-5-5'], {
+        env: {
+          ANTHROPIC_API_KEY: fakeCredential('ant', 'http'),
+          ANTHROPIC_BASE_URL: 'http://api.anthropic.com',
+        },
+        fetchImpl: async () => {
+          leakedFetch = true;
+          return new Response('{}', { status: 200 });
+        },
+      }),
+    ).rejects.toThrow('cleartext');
+    expect(leakedFetch).toBe(false);
   });
 
   test('1-call live API key preflight fails closed on missing key, 401, 402, 429, and empty 200 without leaking secrets', async () => {
@@ -280,7 +438,7 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
     expect(ok.every(o => o.ok)).toBe(true);
   });
 
-  test('mocked Stage-0 paid loop exercises BudgetRun, preflight, tool actions, and summary table without real network calls', async () => {
+  test('mocked Stage-0 paid loop exercises BudgetRun, preflight, tool actions, partial failure isolation, and cleanup', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-stage0-mock-'));
     const ws0 = buildWorkstreams()[0]!;
     const answersByAttr = new Map(ws0.quiz.map(q => [q.question, q.currentValue]));
@@ -289,13 +447,14 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
     const ledgerPath = join(tmpDir, 'ledger.sqlite');
     initLedger({ ledgerPath, programCapUsd: 100, reason: 'write-hygiene keyless mock test', log: () => {} });
     try {
+      // 1) Clean run across Opus 5.5 and particle-1
       const receipt = await runStage0Paid({
         models: ['anthropic:claude-opus-5-5', 'particle:particle-1'],
         arms: ['raw_archive_only', 'compile_on_close'],
         workstreamIds: [ws0.id],
         concurrency: 2,
         allowPaid: true,
-        paidWindowToken: 'GBEV-PW-MOCK-TEST',
+        paidWindow: { unit: 'wh-mock-window', cap_usd: 15 },
         budgetOptions: {
           budgetUsd: 5,
           ledgerPath,
@@ -315,7 +474,7 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
           const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
 
           let replyText = 'OK';
-          if (userMsg.includes('New session transcript:')) {
+          if (userMsg.includes('Incoming turns')) {
             replyText = JSON.stringify([
               {
                 op: 'remember',
@@ -354,27 +513,106 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, and con
         },
       });
 
+      expect(receipt.complete).toBe(true);
+      expect(receipt.failedCells).toBe(0);
       expect(receipt.preflight.length).toBe(2);
       expect(receipt.scorecards.length).toBe(4);
-      expect(receipt.models).toEqual(['anthropic:claude-opus-5-5', 'particle:particle-1']);
       const compileParticle = receipt.scorecards.find(s => s.model === 'particle:particle-1' && s.arm === 'compile_on_close')!;
+      expect(compileParticle.complete).toBe(true);
       expect(compileParticle.writeActivationRate).toBe(1);
       expect(compileParticle.currentFactAccuracy).toBe(1);
       expect(compileParticle.costPerCorrectAnswer).not.toBeNull();
-
       expect(receipt.cost.usd).toBeGreaterThan(0);
       expect(receipt.cost.input_tokens).toBeGreaterThan(0);
       expect(receipt.cost.output_tokens).toBeGreaterThan(0);
+      expect(paidRequestGuardActive()).toBe(false);
 
       const table = renderStage0SummaryTable(receipt.scorecards);
       expect(table).toContain('anthropic:claude-opus-5-5');
       expect(table).toContain('particle:particle-1');
       expect(table).toContain('Cost per Correct');
+
+      // 2) Failing cell marks receipt incomplete, suppresses comparison metrics on failed row, preserves sibling
+      let particleQuizCalls = 0;
+      const partial = await runStage0Paid({
+        models: ['anthropic:claude-opus-5-5', 'particle:particle-1'],
+        arms: ['raw_archive_only'],
+        workstreamIds: [ws0.id],
+        concurrency: 2,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-mock-partial', cap_usd: 15 },
+        budgetOptions: { budgetUsd: 5, ledgerPath, programCapUsd: null },
+        env: {
+          ANTHROPIC_API_KEY: fakeCredential('ant', 'p2'),
+          PARTICLE_API_KEY: fakeCredential('par', 'p2'),
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            messages?: Array<{ role: string; content: string }>;
+          };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          if (url.includes('particle.ai') && userMsg.startsWith('Question:')) {
+            particleQuizCalls += 1;
+            if (particleQuizCalls >= 2) {
+              return new Response('server error', { status: 500 });
+            }
+          }
+          if (url.includes('anthropic.com')) {
+            return new Response(
+              JSON.stringify({
+                content: [{ type: 'text', text: userMsg.startsWith('Question:') ? (answersByAttr.get(userMsg.split('\n')[0]!.replace(/^Question:\s*/, '').trim()) ?? 'OK') : 'OK' }],
+                usage: { input_tokens: 40, output_tokens: 10 },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              model: 'particle-ai/particle-1',
+              choices: [{ message: { role: 'assistant', content: 'OK' } }],
+              usage: { prompt_tokens: 40, completion_tokens: 10 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      expect(partial.complete).toBe(false);
+      expect(partial.failedCells).toBe(1);
+      const failedCard = partial.scorecards.find(s => s.model === 'particle:particle-1')!;
+      const okCard = partial.scorecards.find(s => s.model === 'anthropic:claude-opus-5-5')!;
+      expect(failedCard.complete).toBe(false);
+      expect(failedCard.workstreamsFailed).toBe(1);
+      expect(failedCard.costPerCorrectAnswer).toBeNull();
+      // Partial usage incurred before failure is preserved
+      expect(failedCard.totalInputTokens).toBeGreaterThan(0);
+      expect(okCard.complete).toBe(true);
+      expect(okCard.currentFactAccuracy).toBe(1);
+      expect(renderStage0SummaryTable(partial.scorecards)).toContain('INCOMPLETE (1/1 failed)');
+      expect(paidRequestGuardActive()).toBe(false);
+
+      // 3) Preflight abort cleanly uninstalls PaidRequestGuard and restores globalThis.fetch
+      const fetchBefore = globalThis.fetch;
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [ws0.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-mock-abort', cap_usd: 15 },
+          budgetOptions: { budgetUsd: 5, ledgerPath, programCapUsd: null },
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'abort') },
+          fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+        }),
+      ).rejects.toThrow('HTTP 401');
+      expect(paidRequestGuardActive()).toBe(false);
+      expect(globalThis.fetch).toBe(fetchBefore);
     } finally {
       closeLedgers();
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 
   test('parseAgentActions extracts fenced and raw JSON action arrays safely', () => {
     const fenced = 'Here are actions:\n```json\n[{"op":"remember","fact":"a","entity":"projects/x"}]\n```';

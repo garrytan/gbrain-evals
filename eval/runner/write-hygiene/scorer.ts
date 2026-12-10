@@ -77,6 +77,20 @@ export function scoreQuizItem(
 }
 
 /**
+ * Extract the concise `<attributeLabel>: <value>` clause from a line without copying surrounding
+ * historical preambles (such as "superseding prior v2 (...). Locked <label>: <value>.").
+ */
+function extractAttributeClause(line: string, attributeLabel: string): string {
+  const re = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*([^\\n;?.]+(?:\\.\\d+[^\\n;?.]*)?)`, 'i');
+  const m = re.exec(line);
+  if (m && m[1]) {
+    const val = m[1].trim().replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied)[^)]*\)\s*$/i, '').trim();
+    if (val) return `${attributeLabel}: ${val}`;
+  }
+  return line.trim();
+}
+
+/**
  * Deterministic zero-LLM evidence reader used in keyless baseline and --selftest runs.
  *
  * Operates strictly on gbrain's returned recall facts and search chunks (never reads gold labels):
@@ -85,7 +99,8 @@ export function scoreQuizItem(
  *      surface as competing active claims, exposing stale-claim leakage honestly).
  *   2. Otherwise (when recall has no active facts for the attribute, as in raw_archive_only or
  *      when a fact was dropped), inspects the top-ranked search chunks in gbrain's exact rank order
- *      and extracts lines mentioning the attribute label from the top 3 matching chunks.
+ *      and extracts the concise `<attributeLabel>: <value>` clause from up to the top 3 matching
+ *      chunks, without copying unrelated preamble clauses.
  */
 export function extractDeterministicAnswer(item: QuizItem, evidence: RetrievalEvidence): string {
   const labelNorm = normalizeText(item.attributeLabel);
@@ -104,14 +119,15 @@ export function extractDeterministicAnswer(item: QuizItem, evidence: RetrievalEv
   // Priority 1: active hot-memory facts from gbrain recall()
   const matchingFacts = evidence.facts
     .map(f => f.fact.trim())
-    .filter(f => f.length > 0 && mentionsAttribute(f));
+    .filter(f => f.length > 0 && mentionsAttribute(f))
+    .map(f => extractAttributeClause(f, item.attributeLabel));
 
   if (matchingFacts.length > 0) {
     return matchingFacts.join(' | ');
   }
 
   // Priority 2: top-ranked page chunks from gbrain search() in exact returned order
-  const extractedLines: string[] = [];
+  const extractedClauses: string[] = [];
   let matchingChunksUsed = 0;
   for (const chunk of evidence.chunks) {
     const lines = chunk.text
@@ -121,14 +137,15 @@ export function extractDeterministicAnswer(item: QuizItem, evidence: RetrievalEv
     if (lines.length === 0) continue;
     matchingChunksUsed += 1;
     for (const line of lines) {
-      if (!extractedLines.includes(line)) extractedLines.push(line);
-      if (extractedLines.length >= 4) break;
+      const clause = extractAttributeClause(line, item.attributeLabel);
+      if (!extractedClauses.includes(clause)) extractedClauses.push(clause);
+      if (extractedClauses.length >= 4) break;
     }
-    if (matchingChunksUsed >= 3 || extractedLines.length >= 4) break;
+    if (matchingChunksUsed >= 3 || extractedClauses.length >= 4) break;
   }
 
-  if (extractedLines.length > 0) {
-    return extractedLines.join(' | ');
+  if (extractedClauses.length > 0) {
+    return extractedClauses.join(' | ');
   }
 
   return 'UNKNOWN';
@@ -138,14 +155,24 @@ function round4(n: number): number {
   return Math.round(n * 10_000) / 10_000;
 }
 
-/** Aggregate per-workstream scored runs into one arm scorecard. */
+/**
+ * Aggregate per-workstream scored runs into one arm scorecard.
+ *
+ * When any workstream cell failed, marks `complete = false`, excludes failed cells from bloat and
+ * activation denominators so missing stores cannot artificially shrink bloat, suppresses
+ * `costPerCorrectAnswer` (null), and still preserves total incurred `costUsd` and token counts.
+ */
 export function aggregateArmScore(
   arm: WritePolicyArm,
   model: string,
   mutant: MutantKind,
   workstreams: WorkstreamArmResult[],
 ): ArmScorecard {
-  const allItems = workstreams.flatMap(w => w.itemScores);
+  const succeeded = workstreams.filter(w => w.error === null);
+  const workstreamsFailed = workstreams.length - succeeded.length;
+  const complete = workstreamsFailed === 0 && workstreams.length > 0;
+
+  const allItems = succeeded.flatMap(w => w.itemScores);
   const totalQuizItems = allItems.length;
   const correctCount = allItems.filter(s => s.correct).length;
   const rawMatchCount = allItems.filter(s => s.currentMatched).length;
@@ -153,47 +180,48 @@ export function aggregateArmScore(
   const retrievalExposedCount = allItems.filter(s => s.retrievalStaleExposed).length;
   const totalRetrievedTokens = allItems.reduce((acc, s) => acc + s.retrievedTokens, 0);
 
-  const totalPages = workstreams.reduce((acc, w) => acc + w.telemetry.totalPages, 0);
-  const canonicalPages = Math.max(1, workstreams.length);
-  const totalStoredBytes = workstreams.reduce(
+  const totalPages = succeeded.reduce((acc, w) => acc + w.telemetry.totalPages, 0);
+  const canonicalPages = Math.max(1, succeeded.length);
+  const totalStoredBytes = succeeded.reduce(
     (acc, w) => acc + w.telemetry.totalPageBytes + w.telemetry.totalActiveFactBytes,
     0,
   );
   const totalCanonicalTruthBytes = Math.max(
     1,
-    workstreams.reduce((acc, w) => acc + w.canonicalTruthBytes, 0),
+    succeeded.reduce((acc, w) => acc + w.canonicalTruthBytes, 0),
   );
-  const totalActiveFacts = workstreams.reduce((acc, w) => acc + w.telemetry.activeFacts, 0);
+  const totalActiveFacts = succeeded.reduce((acc, w) => acc + w.telemetry.activeFacts, 0);
   const totalCanonicalFacts = Math.max(
     1,
-    workstreams.reduce((acc, w) => acc + w.canonicalFactCount, 0),
+    succeeded.reduce((acc, w) => acc + w.canonicalFactCount, 0),
   );
 
-  const totalSessions = workstreams.reduce((acc, w) => acc + w.telemetry.totalSessions, 0);
-  const sessionsWithWrites = workstreams.reduce((acc, w) => acc + w.telemetry.sessionsWithWriteCalls, 0);
+  const totalSessions = succeeded.reduce((acc, w) => acc + w.telemetry.totalSessions, 0);
+  const sessionsWithWrites = succeeded.reduce((acc, w) => acc + w.telemetry.sessionsWithWriteCalls, 0);
 
   const hasCost = workstreams.some(w => w.costUsd !== null);
   const costUsd = hasCost
     ? Number(workstreams.reduce((acc, w) => acc + (w.costUsd ?? 0), 0).toFixed(6))
     : null;
   const costPerCorrectAnswer =
-    costUsd !== null && correctCount > 0 ? Number((costUsd / correctCount).toFixed(6)) : null;
+    complete && costUsd !== null && correctCount > 0 ? Number((costUsd / correctCount).toFixed(6)) : null;
 
   return {
     arm,
     model,
     mutant,
+    complete,
     workstreamsRun: workstreams.length,
-    workstreamsFailed: workstreams.filter(w => w.error !== null).length,
+    workstreamsFailed,
     totalQuizItems,
     correctCount,
     currentFactAccuracy: totalQuizItems > 0 ? round4(correctCount / totalQuizItems) : 0,
     rawCurrentMatchRate: totalQuizItems > 0 ? round4(rawMatchCount / totalQuizItems) : 0,
     staleClaimLeakageRate: totalQuizItems > 0 ? round4(leakedCount / totalQuizItems) : 0,
     retrievalStaleExposureRate: totalQuizItems > 0 ? round4(retrievalExposedCount / totalQuizItems) : 0,
-    pageBloatRatio: round4(totalPages / canonicalPages),
-    byteBloatRatio: round4(totalStoredBytes / totalCanonicalTruthBytes),
-    activeFactBloatRatio: round4(totalActiveFacts / totalCanonicalFacts),
+    pageBloatRatio: succeeded.length > 0 ? round4(totalPages / canonicalPages) : 0,
+    byteBloatRatio: succeeded.length > 0 ? round4(totalStoredBytes / totalCanonicalTruthBytes) : 0,
+    activeFactBloatRatio: succeeded.length > 0 ? round4(totalActiveFacts / totalCanonicalFacts) : 0,
     writeActivationRate: totalSessions > 0 ? round4(sessionsWithWrites / totalSessions) : 0,
     meanRetrievedTokensPerQuery: totalQuizItems > 0 ? round4(totalRetrievedTokens / totalQuizItems) : 0,
     totalRetrievedTokens,

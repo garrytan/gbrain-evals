@@ -181,6 +181,8 @@ export interface ArmScorecard {
   arm: WritePolicyArm;
   model: string;
   mutant: MutantKind;
+  /** True iff every scheduled workstream in this scorecard succeeded with zero errors. */
+  complete: boolean;
   workstreamsRun: number;
   workstreamsFailed: number;
   totalQuizItems: number;
@@ -193,17 +195,18 @@ export interface ArmScorecard {
   staleClaimLeakageRate: number;
   /** Fraction of quiz items whose retrieved context exposed at least one superseded trap value. */
   retrievalStaleExposureRate: number;
-  /** Total stored pages divided by canonical workstream entity pages (1 per workstream). */
+  /** Total stored pages divided by canonical workstream entity pages (1 per succeeded workstream). */
   pageBloatRatio: number;
-  /** Total stored page + active fact bytes divided by canonical truth bytes. */
+  /** Total stored page + active fact bytes divided by canonical truth bytes across succeeded workstreams. */
   byteBloatRatio: number;
-  /** Active stored facts divided by canonical fact count. */
+  /** Active stored facts divided by canonical fact count across succeeded workstreams. */
   activeFactBloatRatio: number;
   /** Share of sessions that triggered at least one write operation (for R139 activation gate). */
   writeActivationRate: number;
   meanRetrievedTokensPerQuery: number;
   totalRetrievedTokens: number;
   costUsd: number | null;
+  /** Null when keyless, when correctCount === 0, or when any workstream cell failed (incomplete). */
   costPerCorrectAnswer: number | null;
   totalInputTokens: number;
   totalOutputTokens: number;

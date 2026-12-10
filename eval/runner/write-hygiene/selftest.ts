@@ -223,9 +223,9 @@ export async function runSelftest(opts: { workstreamLimit?: number } = {}): Prom
         detail: `compile acc=${arms.compile_on_close.currentFactAccuracy} vs raw_archive_only acc=${arms.raw_archive_only.currentFactAccuracy}`,
       },
       {
-        name: 'retrieved-token-ordering-clean',
+        name: 'compile-lower-retrieved-tokens-than-unconstrained',
         pass:
-          arms.compile_on_close.meanRetrievedTokensPerQuery < arms.raw_archive_only.meanRetrievedTokensPerQuery &&
+          arms.compile_on_close.meanRetrievedTokensPerQuery < arms.unconstrained_writes.meanRetrievedTokensPerQuery &&
           arms.raw_archive_only.meanRetrievedTokensPerQuery < arms.unconstrained_writes.meanRetrievedTokensPerQuery,
         detail: `mean retrieved tokens: compile=${arms.compile_on_close.meanRetrievedTokensPerQuery}, raw=${arms.raw_archive_only.meanRetrievedTokensPerQuery}, unconstrained=${arms.unconstrained_writes.meanRetrievedTokensPerQuery}`,
       },

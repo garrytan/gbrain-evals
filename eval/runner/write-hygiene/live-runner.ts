@@ -2,10 +2,10 @@
  * Paid Stage-0 runner for Investigation 1 (Write-Path Hygiene & Retrieval Decay).
  *
  * Wired strictly to the three active models (anthropic:claude-opus-5-5, gemini:gemini-4-neon,
- * particle:particle-1). Enforces explicit paid opt-in + paid-window token + BudgetRun /
- * installPaidRequestGuard + 1-call live API key preflight (fail closed on missing key, 401,
- * 402, 403, 429, non-2xx, network error, or empty 200) + Promise.allSettled bounded concurrency
- * (capped at <= 4 for Neon and Particle).
+ * particle:particle-1). Enforces explicit paid opt-in + shared paid-window guard + BudgetRun /
+ * installPaidRequestGuard + HTTPS non-loopback credential guard + 1-call live API key preflight
+ * (fail closed on missing key, 401, 402, 403, 429, non-2xx, network error, or empty 200) +
+ * Promise.allSettled bounded concurrency (capped at <= 4 for Neon and Particle).
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import {
   budgetOptionsFrom,
   chatPrice,
   installPaidRequestGuard,
+  paidRequestGuardActive,
   receiptCost,
   responseUsd,
   startPaidRun,
@@ -22,10 +23,11 @@ import {
   type PaidRequestGuard,
 } from '../budget-ledger.ts';
 import { suspendedModelProblem } from '../model-defaults.ts';
-import { compatRequest, compatSend } from '../providers/openai-compatible.ts';
+import { paidWindowArgs, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
+import { carriesKeyInCleartext, compatRequest, compatSend } from '../providers/openai-compatible.ts';
 import { corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from './corpus.ts';
 import { GBRAIN_VERSION, type WriteHygieneBrain } from './gbrain-store.ts';
-import { formatSessionTranscript, runWorkstreamArm, type LiveQuizReader, type LiveSessionWriter } from './policies.ts';
+import { formatTurnSliceTranscript, runWorkstreamArm, type LiveQuizReader, type LiveSessionWriter } from './policies.ts';
 import { aggregateArmScore } from './scorer.ts';
 import {
   MAX_NEON_PARTICLE_CONCURRENCY,
@@ -33,8 +35,6 @@ import {
   WRITE_HYGIENE_SCHEMA,
   WRITE_POLICY_ARMS,
   type ArmScorecard,
-  type QuizItem,
-  type RetrievalEvidence,
   type Stage0ModelId,
   type Workstream,
   type WorkstreamArmResult,
@@ -47,6 +47,7 @@ export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promis
 const ALLOWED_MODEL_SET = new Set<string>(STAGE0_ALLOWED_MODELS);
 const CONCURRENCY_CAPPED_MODELS = new Set<Stage0ModelId>(['gemini:gemini-4-neon', 'particle:particle-1']);
 const PREFLIGHT_ABORT_STATUSES = new Set([401, 402, 403, 429]);
+const PAID_WINDOW_UNIT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 
 export class Stage0GuardError extends Error {
   constructor(
@@ -56,6 +57,7 @@ export class Stage0GuardError extends Error {
       | 'PAID_WINDOW_REQUIRED'
       | 'BUDGET_REQUIRED'
       | 'CONCURRENCY_LIMIT_EXCEEDED'
+      | 'INSECURE_TRANSPORT'
       | 'PREFLIGHT_KEY_MISSING'
       | 'PREFLIGHT_HTTP_ERROR'
       | 'PREFLIGHT_EMPTY_BODY'
@@ -100,31 +102,62 @@ export function validateStage0Models(models: readonly string[]): Stage0ModelId[]
 
 export interface PaidGateConfig {
   allowPaid: boolean;
-  paidWindowToken: string | null;
+  paidWindow: PaidWindow | null;
   budgetUsd: number | null;
+  runId?: string | null;
 }
 
-/** Fail closed unless explicit paid opt-in, a paid-window token, and a positive budget cap are all supplied. */
-export function validatePaidGate(gate: PaidGateConfig): void {
+/**
+ * Fail closed unless explicit paid opt-in (--allow-paid), a valid granted paid window
+ * (--paid-window <unit> --window-cap-usd <amount>), and a bounded run cap are supplied.
+ */
+export function validatePaidGate(gate: PaidGateConfig): PaidWindow {
   if (!gate.allowPaid) {
     throw new Stage0GuardError(
       'PAID_OPT_IN_REQUIRED',
       'Paid Stage-0 execution refused: pass --allow-paid explicitly to authorize live provider requests.',
     );
   }
-  const token = (gate.paidWindowToken ?? '').trim();
-  if (token.length < 4) {
+  if (!gate.paidWindow) {
     throw new Stage0GuardError(
       'PAID_WINDOW_REQUIRED',
-      'Paid Stage-0 execution refused: pass --paid-window <token> (or set GBRAIN_PAID_WINDOW_TOKEN) from a granted paid window.',
+      'Paid Stage-0 execution refused: pass --paid-window <unit> --window-cap-usd <amount> from a granted paid window.',
     );
   }
-  if (gate.budgetUsd === null || !Number.isFinite(gate.budgetUsd) || gate.budgetUsd <= 0) {
+  const unit = gate.paidWindow.unit.trim();
+  if (!PAID_WINDOW_UNIT_RE.test(unit)) {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Paid Stage-0 execution refused: invalid --paid-window unit ${JSON.stringify(gate.paidWindow.unit)} (expected 3-64 alphanumeric/dot/dash/underscore characters, never starting with '-').`,
+    );
+  }
+  const cap = gate.paidWindow.cap_usd;
+  if (!Number.isFinite(cap) || cap <= 0) {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Paid Stage-0 execution refused: --window-cap-usd must be a positive finite amount (got ${cap}).`,
+    );
+  }
+  if (!gate.runId) {
+    if (gate.budgetUsd === null || !Number.isFinite(gate.budgetUsd) || gate.budgetUsd <= 0) {
+      throw new Stage0GuardError(
+        'BUDGET_REQUIRED',
+        'Paid Stage-0 execution refused: pass a positive --budget-usd <amount> (or join an open run with --budget-run-id <id>).',
+      );
+    }
+    if (gate.budgetUsd > cap + 1e-9) {
+      throw new Stage0GuardError(
+        'BUDGET_REQUIRED',
+        `Paid Stage-0 execution refused: requested --budget-usd (${gate.budgetUsd}) exceeds granted paid window ${unit} cap (${cap}).`,
+      );
+    }
+  } else if (gate.budgetUsd !== null && (!Number.isFinite(gate.budgetUsd) || gate.budgetUsd <= 0 || gate.budgetUsd > cap + 1e-9)) {
     throw new Stage0GuardError(
       'BUDGET_REQUIRED',
-      'Paid Stage-0 execution refused: pass a positive --budget-usd <amount> (or BRAINBENCH_BUDGET_USD).',
+      `Paid Stage-0 execution refused: --budget-usd (${gate.budgetUsd}) is invalid or exceeds paid window ${unit} cap (${cap}).`,
     );
   }
+  return { unit, cap_usd: cap };
 }
 
 /** Fail closed if concurrency is invalid or exceeds the <= 4 cap for Neon and Particle. */
@@ -143,6 +176,16 @@ export function validateConcurrency(models: readonly Stage0ModelId[], concurrenc
     );
   }
   return concurrency;
+}
+
+/** Refuse sending provider credentials in cleartext over non-loopback HTTP URLs. */
+export function assertSecureCredentialTransport(url: string, provider: string): void {
+  if (carriesKeyInCleartext(url)) {
+    throw new Stage0GuardError(
+      'INSECURE_TRANSPORT',
+      `Refusing to send ${provider} credentials in cleartext to non-loopback URL ${url}; use https:// or a loopback metering proxy.`,
+    );
+  }
 }
 
 function scrubSecret(text: string, secret: string): string {
@@ -168,9 +211,16 @@ function providerMetaFor(model: Stage0ModelId): {
 }
 
 /**
- * 1-call live API key preflight per selected provider. Fails closed on missing key,
- * HTTP 401/402/403/429, any non-2xx status, network failure, or empty 200 body.
- * Never prints or logs keys or authorization headers.
+ * 1-call live API key preflight per selected provider.
+ *
+ * Fails closed:
+ *   - On live dispatch (when no explicit fake `fetchImpl` is injected), refuses unless
+ *     `paidRequestGuardActive()` is already installed by `runStage0Paid`.
+ *   - On test dispatch (`fetchImpl` injected), requires an explicit `env` map so tests never read
+ *     process credentials implicitly.
+ *   - Refuses non-loopback cleartext HTTP base URLs before dispatching any credentials.
+ *   - Aborts on missing key, HTTP 401/402/403/429, any non-2xx status, network failure, or empty 200 body.
+ *   - Never prints or logs keys or authorization headers.
  */
 export async function runProviderPreflight(
   models: readonly Stage0ModelId[],
@@ -180,8 +230,22 @@ export async function runProviderPreflight(
     timeoutMs?: number;
   } = {},
 ): Promise<PreflightProbeOutcome[]> {
+  if (opts.fetchImpl) {
+    if (!opts.env) {
+      throw new Stage0GuardError(
+        'PAID_OPT_IN_REQUIRED',
+        'Preflight test seam with injected fetchImpl requires an explicit env object (never reads process credentials implicitly).',
+      );
+    }
+  } else if (!paidRequestGuardActive()) {
+    throw new Stage0GuardError(
+      'PAID_OPT_IN_REQUIRED',
+      'Live provider preflight refused: no active PaidRequestGuard is installed (invoke via runStage0Paid with --allow-paid, --paid-window, --window-cap-usd, and --budget-usd).',
+    );
+  }
+
   const env = opts.env ?? process.env;
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const fetchImpl: FetchLike = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const outcomes: PreflightProbeOutcome[] = [];
 
@@ -224,6 +288,8 @@ export async function runProviderPreflight(
       headers = req.headers;
       body = req.body;
     }
+
+    assertSecureCredentialTransport(url, provider);
 
     let res: Response;
     try {
@@ -348,6 +414,9 @@ async function callStage0Model(
   if (model === 'anthropic:claude-opus-5-5') {
     const key = (env.ANTHROPIC_API_KEY ?? '').trim();
     const base = (env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/+$/, '');
+    const url = `${base}/v1/messages`;
+    assertSecureCredentialTransport(url, 'anthropic');
+
     const maxTokens = withThinkingRoom('claude-opus-5-5', opts.maxTokens ?? 4096);
     const body = fitAnthropicRequest({
       model: 'claude-opus-5-5',
@@ -355,7 +424,7 @@ async function callStage0Model(
       system: systemPrompt,
       messages: [{ role: 'user', content: userPrompt }],
     });
-    const res = await fetchImpl(`${base}/v1/messages`, {
+    const res = await fetchImpl(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -397,6 +466,7 @@ async function callStage0Model(
     opts.maxTokens ? { maxOutputTokens: opts.maxTokens } : {},
     env,
   );
+  assertSecureCredentialTransport(req.url, req.provider);
   const resp = await compatSend(req, { fetchImpl: fetchImpl as typeof fetch });
   const usage = (resp.usage ?? {}) as { prompt_tokens?: number; completion_tokens?: number };
   const inputTokens = Number(usage.prompt_tokens ?? 0);
@@ -409,7 +479,7 @@ async function callStage0Model(
   };
 }
 
-interface AgentAction {
+export interface AgentAction {
   op: 'put_page' | 'edit_page' | 'remember' | 'forget';
   slug?: string;
   content?: string;
@@ -445,7 +515,7 @@ export function parseAgentActions(rawText: string): AgentAction[] {
   }
 }
 
-async function applyAgentActions(
+export async function applyAgentActions(
   brain: WriteHygieneBrain,
   workstream: Workstream,
   session: WorkstreamSession,
@@ -484,7 +554,7 @@ async function applyAgentActions(
         wrote = true;
       }
     } catch {
-      // Individual malformed agent tool arguments should not crash the cell; continue executing remaining actions.
+      // Individual malformed agent tool arguments must not abort remaining actions in the batch.
     }
   }
   return wrote;
@@ -495,17 +565,17 @@ function createLiveDrivers(
   opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike } = {},
 ): { sessionWriter: LiveSessionWriter; quizReader: LiveQuizReader } {
   const sessionWriter: LiveSessionWriter = {
-    async runSession({ arm, workstream, session, brain }) {
+    async runSessionBatch({ arm, workstream, session, turns, batchIndex, totalBatches, brain }) {
       const existingPages = await brain.listPages(50);
       const recalled = await brain.recall({ entity: workstream.entitySlug, limit: 30 });
       const canonical = await brain.getPage(workstream.entitySlug);
-      const transcript = formatSessionTranscript(workstream, session);
+      const transcript = formatTurnSliceTranscript(workstream, session, turns);
 
       const systemPrompt =
         arm === 'unconstrained_writes'
           ? [
-              'You are an engineering assistant managing a gbrain knowledge store during ongoing messy project work.',
-              'You may freely call put_page, edit_page, remember, or forget as you see fit to record specs, notes, hypotheses, or updates.',
+              `You are an engineering assistant managing a gbrain knowledge store live during ongoing messy work (turn batch ${batchIndex + 1} of ${totalBatches} in session ${session.sessionNumber}).`,
+              'You may freely call put_page, edit_page, remember, or forget right now to record specs, working notes, hypotheses, or updates as they arrive.',
               'Return ONLY a JSON array of tool actions (or [] if nothing to write). Valid objects:',
               '  {"op":"put_page","slug":"...","content":"..."}',
               '  {"op":"edit_page","slug":"...","old_text":"...","new_text":"..."}',
@@ -529,7 +599,7 @@ function createLiveDrivers(
         `Canonical entity page (${workstream.entitySlug}):\n${canonical.exists ? canonical.content : '(not created yet)'}`,
         `Active facts for ${workstream.entitySlug}:\n${recalled.facts.map(f => `- [${f.factId}] ${f.fact}`).join('\n') || '(none)'}`,
         '',
-        `New session transcript:\n${transcript}`,
+        `Incoming turns (${arm === 'unconstrained_writes' ? `mid-session batch ${batchIndex + 1}/${totalBatches}` : 'full session close'}):\n${transcript}`,
       ].join('\n');
 
       const res = await callStage0Model(model, systemPrompt, userPrompt, opts);
@@ -573,7 +643,7 @@ export interface Stage0RunOptions {
   workstreamLimit?: number;
   concurrency?: number;
   allowPaid: boolean;
-  paidWindowToken: string | null;
+  paidWindow: PaidWindow | null;
   budgetOptions: BudgetOptions;
   outputDir?: string;
   env?: Record<string, string | undefined>;
@@ -583,11 +653,13 @@ export interface Stage0RunOptions {
 export interface Stage0Receipt {
   schema: typeof WRITE_HYGIENE_SCHEMA;
   mode: 'stage0-paid';
+  complete: boolean;
+  failedCells: number;
   startedAt: string;
   finishedAt: string;
   gbrainVersion: string;
   corpusDigest: string;
-  paidWindowToken: string;
+  paidWindow: PaidWindow;
   models: Stage0ModelId[];
   arms: WritePolicyArm[];
   workstreamIds: string[];
@@ -612,13 +684,19 @@ export function renderStage0SummaryTable(scorecards: readonly ArmScorecard[]): s
   });
 
   const lines = [
-    '| Model | Arm | Clean Accuracy | Stale Leakage | Page Bloat | Mean Retrieved Tokens | Cost per Correct |',
-    '|---|---|---:|---:|---:|---:|---:|',
+    '| Model | Arm | Status | Clean Accuracy | Stale Leakage | Page Bloat | Mean Retrieved Tokens | Cost per Correct |',
+    '|---|---|---|---:|---:|---:|---:|---:|',
   ];
   for (const s of sorted) {
+    if (!s.complete) {
+      lines.push(
+        `| ${s.model} | ${s.arm} | INCOMPLETE (${s.workstreamsFailed}/${s.workstreamsRun} failed) | n/a | n/a | n/a | n/a | n/a |`,
+      );
+      continue;
+    }
     const costCell = s.costPerCorrectAnswer === null ? 'n/a' : s.costPerCorrectAnswer.toFixed(4);
     lines.push(
-      `| ${s.model} | ${s.arm} | ${(s.currentFactAccuracy * 100).toFixed(1)}% | ${(s.staleClaimLeakageRate * 100).toFixed(1)}% | ${s.pageBloatRatio.toFixed(2)}x | ${s.meanRetrievedTokensPerQuery.toFixed(0)} | ${costCell} |`,
+      `| ${s.model} | ${s.arm} | ok | ${(s.currentFactAccuracy * 100).toFixed(1)}% | ${(s.staleClaimLeakageRate * 100).toFixed(1)}% | ${s.pageBloatRatio.toFixed(2)}x | ${s.meanRetrievedTokensPerQuery.toFixed(0)} | ${costCell} |`,
     );
   }
   return lines.join('\n') + '\n';
@@ -626,7 +704,7 @@ export function renderStage0SummaryTable(scorecards: readonly ArmScorecard[]): s
 
 /**
  * Execute a guarded paid Stage-0 run across (models x arms x workstreams).
- * Refuses execution before any network call unless all paid/model/concurrency/preflight guards pass.
+ * Refuses execution before any network call unless all paid/model/concurrency/window/preflight guards pass.
  */
 export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Receipt> {
   const startedAt = new Date().toISOString();
@@ -634,10 +712,11 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
   const arms: WritePolicyArm[] = options.arms && options.arms.length > 0 ? [...options.arms] : [...WRITE_POLICY_ARMS];
   const concurrency = validateConcurrency(models, options.concurrency ?? 2);
 
-  validatePaidGate({
+  const paidWindow = validatePaidGate({
     allowPaid: options.allowPaid,
-    paidWindowToken: options.paidWindowToken,
+    paidWindow: options.paidWindow,
     budgetUsd: options.budgetOptions.budgetUsd,
+    runId: options.budgetOptions.runId ?? null,
   });
 
   const workstreams =
@@ -651,14 +730,21 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
   let guard: PaidRequestGuard;
   let runClosed = false;
   if (options.fetchImpl) {
-    run = BudgetRun.open({
-      runner: 'write-hygiene-stage0',
-      budgetUsd: options.budgetOptions.budgetUsd!,
-      estimateUsd: null,
-      ledgerPath: options.budgetOptions.ledgerPath,
-      programCapUsd: options.budgetOptions.programCapUsd,
-      log: () => {},
-    });
+    run = options.budgetOptions.runId
+      ? BudgetRun.join({
+          runId: options.budgetOptions.runId,
+          ledgerPath: options.budgetOptions.ledgerPath,
+          programCapUsd: options.budgetOptions.programCapUsd,
+          log: () => {},
+        })
+      : BudgetRun.open({
+          runner: 'write-hygiene-stage0',
+          budgetUsd: options.budgetOptions.budgetUsd!,
+          estimateUsd: null,
+          ledgerPath: options.budgetOptions.ledgerPath,
+          programCapUsd: options.budgetOptions.programCapUsd,
+          log: () => {},
+        });
     guard = installPaidRequestGuard(run, { fetchImpl: options.fetchImpl as typeof fetch });
   } else {
     ({ run, guard } = startPaidRun('write-hygiene-stage0', {
@@ -668,6 +754,14 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
   }
 
   try {
+    // Verify the actual opened or joined ledger run's budget never exceeds the granted paid window cap.
+    if (!Number.isFinite(run.budgetUsd) || run.budgetUsd <= 0 || run.budgetUsd > paidWindow.cap_usd + 1e-9) {
+      throw new Stage0GuardError(
+        'BUDGET_REQUIRED',
+        `Ledger run ${run.runId} budget (${run.budgetUsd}) exceeds granted paid window ${paidWindow.unit} cap (${paidWindow.cap_usd}).`,
+      );
+    }
+
     // Route all live and mocked HTTP calls through the installed PaidRequestGuard on globalThis.fetch.
     const preflight = await runProviderPreflight(models, {
       env: options.env,
@@ -752,16 +846,21 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       }
     }
 
+    const failedCells = scorecards.reduce((acc, s) => acc + s.workstreamsFailed, 0);
+    const complete = failedCells === 0;
+
     const summary = run.close();
     runClosed = true;
     const receipt: Stage0Receipt = {
       schema: WRITE_HYGIENE_SCHEMA,
       mode: 'stage0-paid',
+      complete,
+      failedCells,
       startedAt,
       finishedAt: new Date().toISOString(),
       gbrainVersion: GBRAIN_VERSION,
       corpusDigest: corpusDigest(),
-      paidWindowToken: options.paidWindowToken!.trim(),
+      paidWindow,
       models,
       arms,
       workstreamIds: workstreams.map(w => w.id),
@@ -784,4 +883,4 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
   }
 }
 
-export { budgetOptionsFrom };
+export { budgetOptionsFrom, paidWindowArgs, WindowRefusal };
