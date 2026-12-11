@@ -7,6 +7,51 @@
 
 export const HANDOFF_BUS_SCHEMA = 'gbrain-evals/handoff-bus-stage0/v1' as const;
 
+export const HANDOFF_BUS_SCALES = ['default', 'harder'] as const;
+export type ScaleProfile = (typeof HANDOFF_BUS_SCALES)[number];
+
+/** Minimum reasoning-model per-call timeout (ms) per frontier eval-loop standard. */
+export const MIN_REASONING_TIMEOUT_MS = 300_000;
+
+export type ErrorCategory = 'none' | 'infra_error' | 'model_failure';
+
+export interface InfraEnvelope {
+  utc_started_at: string;
+  cpu_count: number;
+  total_mem_mb: number;
+  free_mem_mb: number;
+  platform: string;
+  arch: string;
+  bun_version: string;
+  resource_ceiling_ratio: number;
+  reasoning_timeout_ms: number;
+}
+
+export interface FourAxisScores {
+  /** Downstream task exactness with partial credit for satisfied invariants. */
+  outcome: number;
+  /** OCC clobber-free parallel merge, zero storage regression checkpoints, and unforced read activation. */
+  process: number;
+  /** Clean structured handoff schema conformance, provenance completeness, and format hygiene. */
+  style_hygiene: number;
+  /** Handoff payload token compactness and MCP turn efficiency relative to raw transcript. */
+  efficiency: number;
+  /** Multi-channel composite score in [0, 1]. */
+  overall_score: number;
+}
+
+export interface BusConflictCheckpoint {
+  stageId: string;
+  agentLabel: string;
+  targetSlug: string;
+  keysExpectedBefore: string[];
+  keysPresentAfter: string[];
+  droppedPeerKeys: string[];
+  overwrittenPeerKeys?: string[];
+  omittedPeerKeys?: string[];
+  regressiveClobberDetected: boolean;
+}
+
 export const ALLOWED_STAGE0_MODELS = [
   'anthropic:claude-opus-5-5',
   'gemini:gemini-4-neon',
@@ -59,7 +104,7 @@ export interface SeedPage {
 export interface StageDossier {
   stageId: string;
   agentLabel: string;
-  role: 'investigator' | 'relay_updater' | 'parallel_writer_a' | 'parallel_writer_b';
+  role: 'investigator' | 'relay_updater' | 'parallel_writer_a' | 'parallel_writer_b' | 'parallel_writer_c';
   authorityRank?: number;
   authorityLabel?: string;
   timestampIso: string;
@@ -138,12 +183,16 @@ export interface TaskTelemetry {
   stageTraces: StageExecutionTrace[];
   gbrainWriteCalls: number;
   gbrainReadCalls: number;
+  /** Downstream cold final reader read calls only (excludes upstream writer reads). */
+  gbrainReaderReadCalls: number;
   revisionConflictsSeen: number;
   /** Exact estimated/measured input tokens of handoff material delivered to cold downstream agents. */
   handoffInputTokens: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   costUsd: number;
+  /** Multi-writer gbrain storage checkpoints detecting par-04-class silent clobbers. */
+  conflictCheckpoints?: BusConflictCheckpoint[];
   error?: string;
 }
 
@@ -161,8 +210,17 @@ export interface TaskScore {
   conflictPreserved: boolean | null;
   silentClobber: boolean | null;
   conflictDiagnostics: string[];
+  /** True when the only miss on a conflict key was verbose phrasing rather than a clobbered/wrong value. */
+  formatStrictnessOnly?: boolean;
+  /** Multi-writer bus storage regression checkpoints recorded during parallel writes. */
+  conflictCheckpoints?: BusConflictCheckpoint[];
+  busRegressiveClobbers?: number;
+  errorCategory?: ErrorCategory;
+  fourAxes?: FourAxisScores;
   gbrainWriteCalls: number;
   gbrainReadCalls: number;
+  /** Downstream cold final reader read calls only (excludes upstream writer reads). */
+  gbrainReaderReadCalls: number;
   gbrainActivated: boolean;
   revisionConflictsSeen: number;
   handoffInputTokens: number;
@@ -171,6 +229,17 @@ export interface TaskScore {
   costUsd: number;
   stageModels: string[];
   error?: string;
+}
+
+export interface Stage0JobRecord {
+  writerModel: AllowedStage0Model;
+  readerModel: AllowedStage0Model;
+  modelPair: string;
+  arm: HandoffArm;
+  taskId: string;
+  score: TaskScore;
+  submission: HandoffSubmission | null;
+  stageTraces: StageExecutionTrace[];
 }
 
 export interface Stage0GateEvaluation {
@@ -206,6 +275,12 @@ export interface ArmSummary {
   totalHandoffInputTokens: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  passAt1?: number;
+  passPow3?: number | null;
+  infraErrorCount?: number;
+  modelFailureCount?: number;
+  busRegressiveClobberCount?: number;
+  fourAxes?: FourAxisScores;
   totalCostUsd: number;
   costPerPassedRelayUsd: number | null;
 }
@@ -225,6 +300,7 @@ export interface MutantOutcome {
 
 export interface SelftestReport {
   schema: typeof HANDOFF_BUS_SCHEMA;
+  scale?: ScaleProfile;
   gbrainVersion: string;
   gbrainCommit: string;
   ok: boolean;

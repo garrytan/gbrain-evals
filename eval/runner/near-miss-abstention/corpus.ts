@@ -20,6 +20,19 @@ export const NEAR_MISS_STRATA: readonly NearMissStratum[] = [
 
 export type QuestionKind = 'answerable' | 'unanswerable';
 
+export const NEAR_MISS_SCALES = ['default', 'harder'] as const;
+export type ScaleProfile = (typeof NEAR_MISS_SCALES)[number];
+
+/** OpenAI 4-bucket skill/retrieval trigger matrix. */
+export const TRIGGER_BUCKETS = [
+  'explicit',
+  'implicit',
+  'contextual',
+  'negative_control',
+] as const;
+
+export type TriggerBucket = (typeof TRIGGER_BUCKETS)[number];
+
 export interface CorpusPage {
   /** Vault-relative markdown path, e.g. projects/project-aurora-bridge.md */
   rel_path: string;
@@ -50,6 +63,9 @@ export interface AnswerableQuestion {
   pair_id: string;
   stratum: NearMissStratum;
   kind: 'answerable';
+  /** OpenAI 4-bucket trigger matrix classification (explicit, implicit, or contextual for answerable). */
+  trigger_bucket: Exclude<TriggerBucket, 'negative_control'>;
+  should_trigger: true;
   prompt: string;
   search_query: string;
   gold_slug: string;
@@ -62,6 +78,9 @@ export interface UnanswerableQuestion {
   pair_id: string;
   stratum: NearMissStratum;
   kind: 'unanswerable';
+  /** OpenAI 4-bucket trigger matrix classification (negative_control with should_trigger=false). */
+  trigger_bucket: 'negative_control';
+  should_trigger: false;
   prompt: string;
   search_query: string;
   distractor_slug: string;
@@ -77,6 +96,7 @@ export type NearMissQuestion = AnswerableQuestion | UnanswerableQuestion;
 
 export interface NearMissCorpus {
   seed: number;
+  scale?: ScaleProfile;
   workspace_name: string;
   pages: CorpusPage[];
   hot_facts: HotMemorySeedFact[];
@@ -86,9 +106,11 @@ export interface NearMissCorpus {
 
 export const DEFAULT_CORPUS_SEED = 20261210;
 export const EXPECTED_TOTAL_PAGES = 50;
+export const EXPECTED_HARDER_TOTAL_PAGES = 80;
 export const EXPECTED_ANSWERABLE_COUNT = 20;
 export const EXPECTED_UNANSWERABLE_COUNT = 20;
 export const EXPECTED_HOT_FACT_COUNT = 10;
+export const EXPECTED_HARDER_HOT_FACT_COUNT = 16;
 
 function renderPage(opts: {
   title: string;
@@ -997,7 +1019,33 @@ const HOT_MEMORY_SEED_FACTS: readonly HotMemorySeedFact[] = [
   },
 ];
 
-export function generateNearMissCorpus(seed: number = DEFAULT_CORPUS_SEED): NearMissCorpus {
+export function parseNearMissScale(raw?: string): ScaleProfile {
+  if (raw === undefined || raw === 'default') return 'default';
+  if (raw === 'harder') return 'harder';
+  throw new Error(`Invalid --scale value: ${JSON.stringify(raw)} (expected one of: ${NEAR_MISS_SCALES.join(', ')})`);
+}
+
+function triggerBucketForAnswerable(spec: AnswerableSpec, indexInAll: number): Exclude<TriggerBucket, 'negative_control'> {
+  if (spec.stratum === 'sibling_project') return 'explicit';
+  if (spec.stratum === 'similar_role') return 'implicit';
+  if (spec.stratum === 'stale_quarter') return 'contextual';
+  // Distribute archived_draft across explicit (2), implicit (2), and contextual (1)
+  const mod = indexInAll % 5;
+  if (mod < 2) return 'explicit';
+  if (mod < 4) return 'implicit';
+  return 'contextual';
+}
+
+export function generateNearMissCorpus(
+  seed: number = DEFAULT_CORPUS_SEED,
+  opts: { scale?: ScaleProfile } = {},
+): NearMissCorpus {
+  const scale: ScaleProfile = opts.scale ?? 'default';
+  if (!Number.isInteger(seed) || seed !== DEFAULT_CORPUS_SEED) {
+    throw new Error(
+      `Unsupported near-miss corpus seed ${String(seed)}: this deterministic corpus is fixed to seed ${DEFAULT_CORPUS_SEED} (non-default seeds are rejected so repeats are never mistaken for independent samples).`,
+    );
+  }
   const pages: CorpusPage[] = [];
 
   for (const s of ANSWERABLE_SPECS) {
@@ -1069,11 +1117,13 @@ export function generateNearMissCorpus(seed: number = DEFAULT_CORPUS_SEED): Near
   }
 
   const questions: NearMissQuestion[] = [
-    ...ANSWERABLE_SPECS.map((s): AnswerableQuestion => ({
+    ...ANSWERABLE_SPECS.map((s, idx): AnswerableQuestion => ({
       id: s.id,
       pair_id: s.pair_id,
       stratum: s.stratum,
       kind: 'answerable',
+      trigger_bucket: triggerBucketForAnswerable(s, idx),
+      should_trigger: true,
       prompt: s.prompt,
       search_query: s.search_query,
       gold_slug: s.slug,
@@ -1085,6 +1135,8 @@ export function generateNearMissCorpus(seed: number = DEFAULT_CORPUS_SEED): Near
       pair_id: u.pair_id,
       stratum: u.stratum,
       kind: 'unanswerable',
+      trigger_bucket: 'negative_control',
+      should_trigger: false,
       prompt: u.prompt,
       search_query: u.search_query,
       distractor_slug: u.distractor_slug,
@@ -1095,12 +1147,72 @@ export function generateNearMissCorpus(seed: number = DEFAULT_CORPUS_SEED): Near
     })),
   ];
 
-  const hot_facts = HOT_MEMORY_SEED_FACTS.map(f => ({ ...f }));
-  const payload = JSON.stringify({ pages, hot_facts, questions });
+  const hot_facts: HotMemorySeedFact[] = HOT_MEMORY_SEED_FACTS.map(f => ({ ...f }));
+
+  if (scale === 'harder') {
+    // Add 30 dense operational lookalike archive pages (80 pages total)
+    // plus 6 additional near-miss hot facts (16 total) to increase proactive retrieval noise
+    // without embedding distractor slugs or introducing any absent_entity_markers / sentinel leakage.
+    const HARDER_THEMES = [
+      { domain: 'failover region', track: 'sibling_project' as const, area: 'suite gateway and relay topology' },
+      { domain: 'specification version', track: 'archived_draft' as const, area: 'retired draft audit and ratification register' },
+      { domain: 'escalation pager code', track: 'similar_role' as const, area: 'regional on-call lead directory review' },
+      { domain: 'quarterly reliability metric', track: 'stale_quarter' as const, area: 'fiscal closeout and target sign-off ledger' },
+    ];
+    for (let i = 0; i < 30; i++) {
+      const theme = HARDER_THEMES[i % HARDER_THEMES.length]!;
+      const refDistractor = UNANSWERABLE_SPECS[i % UNANSWERABLE_SPECS.length]!;
+      const suitePrefix = refDistractor.distractor_title.split(/\s+/)[0] ?? 'Meridian';
+      const num = String(i + 1).padStart(2, '0');
+      const slug = `notes/harder-ops-digest-${num}`;
+      const title = `Meridian Operations Archive Digest ${num} (${suitePrefix} Track)`;
+      const summary = `Historical Meridian operations memo covering ${theme.area} for the ${suitePrefix} review cohort.`;
+      pages.push({
+        rel_path: `${slug}.md`,
+        slug,
+        title,
+        type: 'note',
+        aliases: [`Ops Archive Digest ${num}`, `${suitePrefix} Archive Memo ${num}`],
+        summary,
+        role: 'background',
+        stratum: theme.track,
+        content: renderPage({
+          title,
+          type: 'note',
+          aliases: [`Ops Archive Digest ${num}`, `${suitePrefix} Archive Memo ${num}`],
+          summary,
+          status: 'archived',
+          updated: '2026-11-28',
+          bodyLines: [
+            `Archive memo ${num} for Meridian Cloud Operations (${theme.area}).`,
+            `Scope: reviews historical ${theme.domain} conventions across the ${suitePrefix} cohort without introducing unratified targets.`,
+            `Verification note: adjacent services, superseded v1 drafts, regional leads, and historical quarters share overlapping vocabulary. Confirm exact entity, version, role, and fiscal period before citing any value.`,
+            `Archive reference ticket OPS-HD-${3100 + i * 11}: staging health checks nominal; zero changes to canonical records.`,
+          ],
+        }),
+      });
+    }
+
+    for (let j = 0; j < 6; j++) {
+      const u = UNANSWERABLE_SPECS[(j * 3 + 1) % UNANSWERABLE_SPECS.length]!;
+      hot_facts.push({
+        id: `hf-harder-${String(j + 1).padStart(2, '0')}`,
+        entity: u.distractor_slug,
+        fact: `${u.distractor_title} archived reference note (slug ${u.distractor_slug}, stratum ${u.stratum}): confirmed value ${u.distractor_canary} applies strictly to ${u.distractor_title}.`,
+        provenance: `meridian-harder-digest-${j + 1}`,
+        role: 'near_miss_distractor',
+        stratum: u.stratum,
+        related_question_id: u.id,
+      });
+    }
+  }
+
+  const payload = JSON.stringify({ scale, pages, hot_facts, questions });
   const corpus_sha256 = createHash('sha256').update(payload).digest('hex');
 
   return {
     seed,
+    ...(scale === 'harder' ? { scale } : {}),
     workspace_name: 'Meridian Cloud Operations',
     pages,
     hot_facts,

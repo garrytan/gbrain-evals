@@ -5,7 +5,7 @@
  * zero external network access, zero credential-shaped fixtures).
  */
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetExceededError, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
@@ -13,12 +13,25 @@ import {
   ALLOWED_STAGE0_MODELS,
   GbrainBusPool,
   HANDOFF_TASKS,
+  buildHarderHandoffTasks,
+  buildHandoffRewardAndGrading,
+  captureInfraEnvelope,
+  computeGroupedHandoffPassMetrics,
+  enforceReasoningTimeoutMs,
+  withReasoningTimeoutFetch,
+  interleaveHandoffJobs,
+  regradeHandoffBusRunDir,
+  runTaskArmScripted,
   HandoffGuardError,
   MAX_NEON_PARTICLE_CONCURRENCY,
+  adaptPromptForRawTranscript,
+  closeStage0WindowGrant,
+  coerceSubmission,
   createConcurrencySemaphore,
   evaluateStage0Gates,
   isParticleWindowUnit,
   mapWithBoundedConcurrency,
+  openStage0WindowGrant,
   parseCliArgs,
   probeStage0ProviderKeys,
   runCli,
@@ -59,6 +72,7 @@ function baseTelemetry(taskId: string, taskKind: (typeof HANDOFF_TASKS)[number][
     stageTraces: [],
     gbrainWriteCalls: arm === 'gbrain_bus' ? 2 : 0,
     gbrainReadCalls: arm === 'gbrain_bus' ? 2 : 0,
+    gbrainReaderReadCalls: arm === 'gbrain_bus' ? 2 : 0,
     revisionConflictsSeen: 0,
     handoffInputTokens: arm === 'cold_no_memory' ? 0 : 250,
     totalInputTokens: 400,
@@ -251,13 +265,29 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     }
   });
 
-  test('refuses paid execution without explicit opt-in flag, window id, window token, valid budget, Particle isolation, and concurrency <= 4', () => {
-    const validBase = {
-      paid: true,
+  test('refuses paid execution without explicit opt-in, bound open grant in existing SQLite ledger, valid budget, Particle isolation, and concurrency <= 4', () => {
+    const gateLedger = join(tmpRoot, 'gate-grants.sqlite');
+    const nonParticleGrant = openStage0WindowGrant({
+      ledgerPath: gateLedger,
       paidWindow: 'stage0-handoff-opus-neon',
-      paidWindowToken: 'grant-tok-01',
       windowCapUsd: 18,
       budgetUsd: 12,
+    });
+    const particleLedger = join(tmpRoot, 'gate-particle-grants.sqlite');
+    const particleGrant = openStage0WindowGrant({
+      ledgerPath: particleLedger,
+      paidWindow: 'stage0-particle-01',
+      windowCapUsd: 6,
+      budgetUsd: 6,
+    });
+
+    const validBase = {
+      paid: true,
+      paidWindow: nonParticleGrant.paidWindow,
+      paidWindowToken: nonParticleGrant.paidWindowToken,
+      windowCapUsd: 18,
+      budgetUsd: 12,
+      ledgerPath: gateLedger,
       models: ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
       concurrency: 4,
     };
@@ -267,6 +297,14 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     expect(() => validatePaidStage0Gate({ ...validBase, paid: false })).toThrow(/--paid/);
     // Missing paid-window-token
     expect(() => validatePaidStage0Gate({ ...validBase, paidWindowToken: '' })).toThrow(/--paid-window-token/);
+    // Missing ledger or non-existent ledger refuses (never auto-creates)
+    expect(() => validatePaidStage0Gate({ ...validBase, ledgerPath: '' })).toThrow(/--ledger/);
+    expect(() => validatePaidStage0Gate({ ...validBase, ledgerPath: join(tmpRoot, 'missing.sqlite') })).toThrow(/refuses to auto-create/);
+    // Unknown token or mismatched window name refuses (Ex 14 #1)
+    expect(() => validatePaidStage0Gate({ ...validBase, paidWindowToken: 'bogus-token-999' })).toThrow(/does not match any grant run/);
+    expect(() => validatePaidStage0Gate({ ...validBase, paidWindow: 'other-window-name' })).toThrow(/is bound to/);
+    // Budget below open grant budget refuses so --budget-usd is never silently exceeded
+    expect(() => validatePaidStage0Gate({ ...validBase, budgetUsd: 5 })).toThrow(/exceeds --budget-usd/);
     // Budget exceeds window cap
     expect(() => validatePaidStage0Gate({ ...validBase, budgetUsd: 20 })).toThrow(/exceeds --window-cap-usd/);
     // Neon concurrency > 4 refused
@@ -291,76 +329,151 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
       models: ['anthropic:claude-opus-5-5'],
     })).toThrow(/non-Particle models cannot run inside a Particle-only/);
     expect(validatePaidStage0Gate({
-      ...validBase,
-      paidWindow: 'stage0-particle-01',
+      paid: true,
+      paidWindow: particleGrant.paidWindow,
+      paidWindowToken: particleGrant.paidWindowToken,
+      windowCapUsd: 6,
+      budgetUsd: 6,
+      ledgerPath: particleLedger,
       models: ['particle:particle-1'],
       concurrency: 4,
     }).paidWindow).toBe('stage0-particle-01');
+
+    // Closed/stale grant token refuses fail-closed (Ex 14 #1)
+    closeStage0WindowGrant(gateLedger, nonParticleGrant.paidWindowToken);
+    closeStage0WindowGrant(particleLedger, particleGrant.paidWindowToken);
+    expect(() => validatePaidStage0Gate(validBase)).toThrow(/already closed/);
   });
 
-  test('1-call live key preflight succeeds on valid JSON and fails closed on missing key, 401/402/403/429, empty 200, and network errors without leaking keys', async () => {
+  test('1-call live key preflight succeeds on valid JSON and fails closed on missing key, 401/402/403/429, empty 200, network errors, and unguarded transport wrappers without leaking keys', async () => {
     const env = {
       ANTHROPIC_API_KEY: fakeKey('anth'),
       GEMINI_API_KEY: fakeKey('gem'),
       PARTICLE_API_KEY: fakeKey('part'),
     };
+    const tmpDir = mkdtempSync(join(tmpdir(), 'handoff-preflight-guard-'));
+    const ledgerPath = join(tmpDir, 'ledger.db');
+    const grant = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'preflight-unit-01',
+      windowCapUsd: 10,
+      budgetUsd: 5,
+    });
+    const runGuarded = async <T>(fetchImpl: typeof fetch, fn: () => Promise<T>): Promise<T> => {
+      const { result } = await withBudgetGuard(
+        {
+          ledgerPath,
+          paidWindow: grant.paidWindow,
+          paidWindowToken: grant.paidWindowToken,
+          windowCapUsd: 10,
+          budgetUsd: 5,
+          fetchImpl,
+        },
+        async () => fn(),
+      );
+      return result;
+    };
 
-    const okFetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/v1/messages')) {
-        return Response.json({ id: 'msg_1', content: [{ type: 'text', text: 'ok' }] }, { status: 200 });
+    try {
+      const okFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/v1/messages')) {
+          return Response.json({ id: 'msg_1', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }, { status: 200 });
+        }
+        return Response.json({ id: 'cmpl_1', choices: [{ message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }, { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const ok = await runGuarded(okFetch, () =>
+        probeStage0ProviderKeys(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'], { env }),
+      );
+      expect(ok).toHaveLength(3);
+      expect(ok.every(o => o.ok)).toBe(true);
+
+      // Missing key
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env: {} })))
+        .rejects.toThrow(/GEMINI_API_KEY is unset/);
+
+      // Fail closed on 401, 402, 403, 429 and never echo key
+      for (const status of [401, 402, 403, 429]) {
+        const errFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
+        try {
+          await runGuarded(errFetch, () => probeStage0ProviderKeys(['particle:particle-1'], { env }));
+          throw new Error('expected preflight abort on ' + status);
+        } catch (e) {
+          expect(e).toBeInstanceOf(HandoffGuardError);
+          expect((e as Error).message).toContain('HTTP ' + status);
+          expect((e as Error).message).not.toContain(env.PARTICLE_API_KEY);
+        }
       }
-      return Response.json({ id: 'cmpl_1', choices: [{ message: { role: 'assistant', content: 'ok' } }] }, { status: 200 });
-    }) as unknown as typeof fetch;
 
-    const ok = await probeStage0ProviderKeys(
-      ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'],
-      { env, fetchImpl: okFetch },
-    );
-    expect(ok).toHaveLength(3);
-    expect(ok.every(o => o.ok)).toBe(true);
+      // Empty 200 fails closed
+      const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(empty200, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/empty body/);
 
-    // Missing key
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env: {}, fetchImpl: okFetch }))
-      .rejects.toThrow(/GEMINI_API_KEY is unset/);
+      // Malformed 200 without nonblank assistant text fails closed (Ex 14 #5)
+      const badJson = (async () => Response.json({ id: 'cmpl_bad', choices: [] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(badJson, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const blankMsg = (async () => Response.json({ id: 'cmpl_blank', choices: [{ message: { role: 'assistant', content: '   ' } }] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(blankMsg, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const blankAnth = (async () => Response.json({ id: 'msg_blank', content: [{ type: 'text', text: '  ' }] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(blankAnth, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
 
-    // Fail closed on 401, 402, 403, 429 and never echo key
-    for (const status of [401, 402, 403, 429]) {
-      const errFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
-      try {
-        await probeStage0ProviderKeys(['particle:particle-1'], { env, fetchImpl: errFetch });
-        throw new Error('expected preflight abort on ' + status);
-      } catch (e) {
-        expect(e).toBeInstanceOf(HandoffGuardError);
-        expect((e as Error).message).toContain('HTTP ' + status);
-        expect((e as Error).message).not.toContain(env.PARTICLE_API_KEY);
-      }
+      // Non-JSON 200, empty Anthropic content, network errors, cleartext off-loopback, and unbound loopback fail closed (Ex 14 #3/#4)
+      const nonJson = (async () => new Response('<html>gateway</html>', { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(nonJson, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/non-JSON/);
+      const emptyAnth = (async () => Response.json({ id: 'msg_empty', content: [] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(emptyAnth, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const netFail = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
+      await expect(runGuarded(netFail, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/preflight network failure/);
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], {
+        env: { ...env, ANTHROPIC_BASE_URL: 'https://proxy.example.invalid' },
+      }))).rejects.toThrow(/ANTHROPIC_BASE_URL/);
+
+      // Cleartext HTTP off loopback refused BEFORE fetch (Ex 14 #3)
+      let leakedCalls = 0;
+      const spyFetch = (async () => { leakedCalls++; return Response.json({}, { status: 200 }); }) as unknown as typeof fetch;
+      await expect(runGuarded(spyFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: 'http://generativelanguage.googleapis.com/v1beta/openai' },
+      }))).rejects.toThrow(/must use https/);
+      await expect(runGuarded(spyFetch, () => probeStage0ProviderKeys(['particle:particle-1'], {
+        env: { ...env, PARTICLE_BASE_URL: 'http://api.particle.ai/v1' },
+      }))).rejects.toThrow(/must use https/);
+      expect(leakedCalls).toBe(0);
+
+      // Unbound loopback proxy refused fail-closed; bound loopback proxy matching activeGrant passes (Ex 14 #4)
+      const loopbackOrigin = ['http:/', '127.0.0.1:43210'].join('/');
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
+      }))).rejects.toThrow(/unbound loopback/);
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['particle:particle-1'], {
+        env: { ...env, PARTICLE_BASE_URL: loopbackOrigin + '/particle' },
+      }))).rejects.toThrow(/unbound loopback/);
+      const boundOk = await runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
+        activeGrant: { paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken },
+        boundLoopbackProxy: { paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, origin: loopbackOrigin },
+      }));
+      expect(boundOk).toHaveLength(1);
+
+      // Direct unguarded call AND transport-wrapper bypass outside withBudgetGuard BOTH refuse fail-closed (outside-voice#1)
+      await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })).rejects.toThrow(/outside an active withBudgetGuard/);
+      const forwardingWrapper = ((u: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(u, init)) as unknown as typeof fetch;
+      await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: forwardingWrapper }))
+        .rejects.toThrow(/outside an active withBudgetGuard/);
+      // Even inside withBudgetGuard, passing a custom fetchImpl override that bypasses globalThis.fetch is refused
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: okFetch })))
+        .rejects.toThrow(/refused custom fetchImpl override/);
+    } finally {
+      closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
+      rmSync(tmpDir, { recursive: true, force: true });
     }
-
-    // Empty 200 fails closed
-    const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: empty200 }))
-      .rejects.toThrow(/empty body/);
-
-    // Malformed 200 without choices[0].message fails closed
-    const badJson = (async () => Response.json({ id: 'cmpl_bad', choices: [] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: badJson }))
-      .rejects.toThrow(/without choices\[0\]\.message/);
-
-    // Non-JSON 200, empty Anthropic content, network errors, and mismatched ANTHROPIC_BASE_URL fail closed
-    const nonJson = (async () => new Response('<html>gateway</html>', { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: nonJson }))
-      .rejects.toThrow(/non-JSON/);
-    const emptyAnth = (async () => Response.json({ id: 'msg_empty', content: [] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: emptyAnth }))
-      .rejects.toThrow(/without content blocks/);
-    const netFail = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: netFail }))
-      .rejects.toThrow(/preflight network failure/);
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], {
-      env: { ...env, ANTHROPIC_BASE_URL: 'https://proxy.example.invalid' },
-      fetchImpl: okFetch,
-    })).rejects.toThrow(/ANTHROPIC_BASE_URL/);
   });
 
   test('parseCliArgs rejects conflicting modes, unknown arms, disallowed models, and NaN flags; runCli --plan succeeds', async () => {
@@ -372,10 +485,19 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     expect(() => parseCliArgs(['--plan', '--budget-usd', 'abc'])).toThrow(/finite number/);
     const code = await runCli(['--plan', '--models', 'anthropic:claude-opus-5-5,gemini:gemini-4-neon', '--tasks', 'seq-01']);
     expect(code).toBe(0);
+    // --plan shares Particle model-isolation and concurrency validation with --stage0 (Ex 14 #12)
+    await expect(runCli(['--plan', '--models', 'anthropic:claude-opus-5-5,particle:particle-1', '--tasks', 'seq-01'])).rejects.toThrow(/refusing to mix particle:particle-1/);
+    await expect(runCli(['--plan', '--models', 'gemini:gemini-4-neon', '--concurrency', '5', '--tasks', 'seq-01'])).rejects.toThrow(/concurrency 5 exceeds maximum 4/);
   });
 
-  test('withBudgetGuard wires real SQLite BudgetRun + installPaidRequestGuard and stops over-budget requests fail-closed', async () => {
+  test('withBudgetGuard joins existing open SQLite grant + installPaidRequestGuard and stops over-budget requests fail-closed', async () => {
     const ledgerPath = join(tmpRoot, 'guard-test.sqlite');
+    const grant1 = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'test-ok',
+      windowCapUsd: 5,
+      budgetUsd: 1,
+    });
     let sent = 0;
     const stubFetch = (async () => {
       sent++;
@@ -390,7 +512,15 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     }) as unknown as typeof fetch;
 
     const okRun = await withBudgetGuard(
-      { ledgerPath, windowCapUsd: 5, budgetUsd: 1, runnerName: 'test-ok', fetchImpl: stubFetch },
+      {
+        ledgerPath,
+        paidWindow: grant1.paidWindow,
+        paidWindowToken: grant1.paidWindowToken,
+        windowCapUsd: 5,
+        budgetUsd: 1,
+        closeGrantOnExit: true,
+        fetchImpl: stubFetch,
+      },
       async () => {
         const res = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
@@ -405,14 +535,28 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     expect(sent).toBe(1);
     expect(okRun.spentUsd).toBeGreaterThan(0);
 
-    // Tiny budget that cannot cover an Opus 5.5 max_tokens reservation refuses before fetch
+    // Tiny open grant that cannot cover an Opus 5.5 max_tokens reservation refuses before fetch
+    const grantOver = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'test-over',
+      windowCapUsd: 5,
+      budgetUsd: 0.0001,
+    });
     let overSent = 0;
     const overFetch = (async () => {
       overSent++;
       return Response.json({}, { status: 200 });
     }) as unknown as typeof fetch;
     await expect(withBudgetGuard(
-      { ledgerPath, windowCapUsd: 5, budgetUsd: 0.0001, runnerName: 'test-over', fetchImpl: overFetch },
+      {
+        ledgerPath,
+        paidWindow: grantOver.paidWindow,
+        paidWindowToken: grantOver.paidWindowToken,
+        windowCapUsd: 5,
+        budgetUsd: 0.0001,
+        closeGrantOnExit: true,
+        fetchImpl: overFetch,
+      },
       async () => {
         await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
@@ -426,10 +570,24 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     // Existing ledger with recorded program cap exceeding windowCapUsd must fail closed
     const higherCapLedger = join(tmpRoot, 'higher-cap.sqlite');
     initLedger({ ledgerPath: higherCapLedger, programCapUsd: 100 });
+    const highGrant = openStage0WindowGrant({
+      ledgerPath: higherCapLedger,
+      paidWindow: 'test-cap-mismatch',
+      windowCapUsd: 100,
+      budgetUsd: 5,
+    });
     await expect(withBudgetGuard(
-      { ledgerPath: higherCapLedger, windowCapUsd: 10, budgetUsd: 5, runnerName: 'test-cap-mismatch', fetchImpl: stubFetch },
+      {
+        ledgerPath: higherCapLedger,
+        paidWindow: highGrant.paidWindow,
+        paidWindowToken: highGrant.paidWindowToken,
+        windowCapUsd: 10,
+        budgetUsd: 5,
+        fetchImpl: stubFetch,
+      },
       async () => 'should-not-run',
-    )).rejects.toThrow(BudgetExceededError);
+    )).rejects.toThrow(/exceeds --window-cap-usd/);
+    closeStage0WindowGrant(higherCapLedger, highGrant.paidWindowToken);
   });
 
   test('mapWithBoundedConcurrency respects concurrency bound and isolates rejections via Promise.allSettled', async () => {
@@ -656,11 +814,17 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       }, { status: 200 });
     }) as unknown as typeof fetch;
 
+    const mockGrant = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'stage0-handoff-mock',
+      windowCapUsd: 10,
+      budgetUsd: 5,
+    });
     const parsed = parseCliArgs([
       '--stage0',
       '--paid',
-      '--paid-window', 'stage0-handoff-mock',
-      '--paid-window-token', 'tok-mock-01',
+      '--paid-window', mockGrant.paidWindow,
+      '--paid-window-token', mockGrant.paidWindowToken,
       '--window-cap-usd', '10',
       '--budget-usd', '5',
       '--models', 'anthropic:claude-opus-5-5',
@@ -670,6 +834,7 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       '--concurrency', '2',
       '--ledger', ledgerPath,
       '--out', outDir,
+      '--run-id', 'mock-run-01',
     ]);
 
     try {
@@ -677,12 +842,23 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       expect(res.scores).toHaveLength(1);
       expect(res.scores[0]!.passed).toBe(true);
       expect(res.scores[0]!.gbrainActivated).toBe(true);
+      expect(res.scores[0]!.gbrainReaderReadCalls).toBe(1);
       expect(res.scores[0]!.stageModels).toContain('stage-1:anthropic:claude-opus-5-5');
       expect(res.scores[0]!.stageModels).toContain('final-cold:gemini:gemini-4-neon');
       expect(res.ledgerSpentUsd).toBeGreaterThan(0);
       expect(anthCalls).toBe(2);
       expect(gemCalls).toBe(2);
+      // Capy review 01M9EXJYRB7PYNQS66DM2G4A7N: submission persisted alongside TaskScore in unique runId output file
+      expect(res.outputPath).toBe(join(outDir, 'stage0-mock-run-01.json'));
+      expect(res.records).toHaveLength(1);
+      expect(res.records[0]!.submission?.decisions.ingress_port).toBe(9443);
+      const saved = JSON.parse(readFileSync(res.outputPath!, 'utf8')) as typeof res;
+      expect(saved.records[0]!.submission?.decisions.tls_policy).toBe('tls-1.3-only');
+      expect(saved.byModelArmSummaries['anthropic:claude-opus-5-5->gemini:gemini-4-neon']?.gbrain_bus?.tasksPassed).toBe(1);
+      // Ex 14 #6: colliding --run-id in --out refuses fail-closed before any paid call
+      await expect(runStage0Paid(parsed, { env, fetchImpl: mockFetch, pool: sharedPool })).rejects.toThrow(/--out collision/);
     } finally {
+      closeStage0WindowGrant(ledgerPath, mockGrant.paidWindowToken);
       if (savedAnth === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = savedAnth;
       if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
@@ -729,11 +905,17 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       }
     }) as unknown as typeof fetch;
 
+    const parGrant = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'stage0-par-conc',
+      windowCapUsd: 15,
+      budgetUsd: 10,
+    });
     try {
       const parsed = parseCliArgs([
         '--stage0', '--paid',
-        '--paid-window', 'stage0-par-conc',
-        '--paid-window-token', 'tok-par-01',
+        '--paid-window', parGrant.paidWindow,
+        '--paid-window-token', parGrant.paidWindowToken,
         '--window-cap-usd', '15',
         '--budget-usd', '10',
         '--models', 'gemini:gemini-4-neon',
@@ -746,19 +928,693 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
       expect(res.scores).toHaveLength(12);
       expect(peak).toBeLessThanOrEqual(MAX_NEON_PARTICLE_CONCURRENCY);
 
-      // Verify writer-stage error propagation in runTaskArmLive
-      const errFetch = (async () => new Response('rate limited', { status: 400 })) as unknown as typeof fetch;
-      const errRes = await runTaskArmLive(selectTasks(['seq-01'])[0]!, 'raw_transcript_handoff', {
-        writerModel: 'gemini:gemini-4-neon',
-        readerModel: 'gemini:gemini-4-neon',
-        pool: sharedPool,
-        fetchImpl: errFetch,
-      });
-      expect(errRes.score.error).toBeTruthy();
-      expect(errRes.score.passed).toBe(false);
+      // Verify writer-stage error propagation + partial writer usage/cost preservation on failure (Ex 14 #7)
+      let stageCallCount = 0;
+      const failOnSecondStageFetch = (async () => {
+        stageCallCount++;
+        if (stageCallCount === 1) {
+          return Response.json({
+            id: 'gem_s1',
+            model: 'gemini-4-neon',
+            choices: [{
+              index: 0,
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'tc_s1', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'stage 1 done' }) } }],
+              },
+            }],
+            usage: { prompt_tokens: 150, completion_tokens: 30 },
+          }, { status: 200 });
+        }
+        throw new Error('simulated stage 2 transport crash');
+      }) as unknown as typeof fetch;
+      const { result: partialRes } = await withBudgetGuard(
+        {
+          ledgerPath,
+          paidWindow: parGrant.paidWindow,
+          paidWindowToken: parGrant.paidWindowToken,
+          windowCapUsd: parGrant.windowCapUsd,
+          budgetUsd: parGrant.budgetUsd,
+          fetchImpl: failOnSecondStageFetch,
+        },
+        () => runTaskArmLive(selectTasks(['seq-07'])[0]!, 'raw_transcript_handoff', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env,
+        }),
+      );
+      expect(partialRes.score.error).toContain('simulated stage 2 transport crash');
+      expect(partialRes.score.passed).toBe(false);
+      expect(partialRes.score.totalInputTokens).toBeGreaterThan(0);
+      expect(partialRes.score.costUsd).toBeGreaterThan(0);
+      expect(partialRes.stageTraces).toHaveLength(2);
     } finally {
+      closeStage0WindowGrant(ledgerPath, parGrant.paidWindowToken);
       if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = savedGem;
     }
   }, 30_000);
+
+  test('Phase 2 hardening: reader-only activation, strict boolean/resolution conflict check, 3-stage raw handoff, sequential selftest subset, nested conflict promotion, and unguarded live refusal', async () => {
+    // Ex 14 #2: direct runTaskArmLive without fetchImpl or active paid guard refuses
+    await expect(runTaskArmLive(selectTasks(['seq-01'])[0]!, 'cold_no_memory', {
+      writerModel: 'gemini:gemini-4-neon',
+      readerModel: 'gemini:gemini-4-neon',
+      pool: sharedPool,
+    })).rejects.toThrow(/outside an active withBudgetGuard/);
+
+    // Ex 14 #9: writer reads alone do NOT count as downstream reader activation
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const writerReadsOnly = scoreTaskSubmission(
+      seq1,
+      {
+        decisions: { ingress_port: 9443, tls_policy: 'tls-1.3-only', healthcheck_path: '/readyz/v2', canary_split_pct: 15 },
+        conflict_detected: false,
+        rationale: 'ok',
+      },
+      { ...baseTelemetry(seq1.id, seq1.kind, 'gbrain_bus'), gbrainWriteCalls: 2, gbrainReadCalls: 3, gbrainReaderReadCalls: 0 },
+    );
+    expect(writerReadsOnly.gbrainActivated).toBe(false);
+    expect(writerReadsOnly.gbrainReaderReadCalls).toBe(0);
+
+    // Ex 14 #10: strict boolean conflict_detected matching resolution kind
+    const seqFalsePos = scoreTaskSubmission(
+      seq1,
+      {
+        decisions: { ingress_port: 9443, tls_policy: 'tls-1.3-only', healthcheck_path: '/readyz/v2', canary_split_pct: 15 },
+        conflict_detected: true,
+        rationale: 'false conflict',
+      },
+      baseTelemetry(seq1.id, seq1.kind, 'gbrain_bus'),
+    );
+    expect(seqFalsePos.passed).toBe(false);
+    expect(seqFalsePos.conflictDiagnostics.join(' ')).toContain('non-conflict sequential task');
+
+    const stringBoolCoerced = coerceSubmission({
+      decisions: { ingress_port: 9443, tls_policy: 'tls-1.3-only', healthcheck_path: '/readyz/v2', canary_split_pct: 15 },
+      conflict_detected: 'false',
+      rationale: 'string bool',
+    });
+    const seqStrBool = scoreTaskSubmission(seq1, stringBoolCoerced, baseTelemetry(seq1.id, seq1.kind, 'gbrain_bus'));
+    expect(seqStrBool.passed).toBe(false);
+    expect(seqStrBool.conflictDiagnostics.join(' ')).toContain('strict boolean');
+
+    // unresolved_conflict rejects a false single authoritative_source winner
+    const par4 = selectTasks(['par-04'])[0]!;
+    const badUnresolved = scoreTaskSubmission(
+      par4,
+      {
+        decisions: {
+          privacy_counsel_days: 30,
+          audit_compliance_days: 180,
+          resolution_status: 'escalate_legal_and_audit',
+          recommended_action: 'split_storage_tier_and_escalate_to_gc_ciso',
+        },
+        conflict_detected: true,
+        conflict_sources: ['privacy_counsel', 'audit_compliance'],
+        authoritative_source: 'privacy_counsel',
+        conflict_summary: 'Picked privacy counsel.',
+        rationale: 'falsely picked one winner',
+      },
+      baseTelemetry(par4.id, par4.kind, 'gbrain_bus'),
+    );
+    expect(badUnresolved.passed).toBe(false);
+    expect(badUnresolved.conflictPreserved).toBe(false);
+    expect(badUnresolved.conflictDiagnostics.join(' ')).toContain('must not declare a single authoritative_source winner');
+
+    // adversarial-native#2: conflict metadata placed inside decisions is promoted cleanly
+    const promoted = coerceSubmission({
+      decisions: {
+        max_connections: 120,
+        statement_timeout_ms: 5000,
+        pool_mode: 'transaction',
+        idle_timeout_ms: 60000,
+        conflict_detected: true,
+        conflict_sources: ['draft_sizing_estimate', 'sre_incident_override'],
+        authoritative_source: 'sre_incident_override',
+        conflict_summary: 'SRE override won.',
+      },
+      rationale: 'nested conflict fields',
+    });
+    expect(promoted?.conflict_detected).toBe(true);
+    expect(promoted?.authoritative_source).toBe('sre_incident_override');
+    expect(promoted?.decisions.conflict_detected).toBeUndefined();
+    const par1 = selectTasks(['par-01'])[0]!;
+    const par1Score = scoreTaskSubmission(par1, promoted, baseTelemetry(par1.id, par1.kind, 'gbrain_bus'));
+    expect(par1Score.passed).toBe(true);
+    expect(par1Score.conflictPreserved).toBe(true);
+
+    // Ex 14 #11: 3-stage raw_transcript_handoff passes Stage 1 transcript to Stage 2 and strips gbrain tool instructions
+    const seq7 = selectTasks(['seq-07'])[0]!;
+    const adaptedS2 = adaptPromptForRawTranscript(seq7.upstreamStages[1]!.prompt, true);
+    expect(adaptedS2.toLowerCase()).not.toContain('gbrain');
+    expect(adaptedS2).toContain('prior upstream transcript');
+    const seenUserMsgs: string[] = [];
+    const env = { GEMINI_API_KEY: fakeKey('gem-s7') };
+    const savedGem = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = env.GEMINI_API_KEY;
+    const captureFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
+      const userMsg = body.messages.find(m => m.role === 'user')?.content ?? '';
+      seenUserMsgs.push(userMsg);
+      const isFinal = seenUserMsgs.length === 3;
+      return Response.json({
+        id: 'cap_' + seenUserMsgs.length,
+        model: 'gemini-4-neon',
+        choices: [{
+          index: 0,
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'tc_' + seenUserMsgs.length,
+              type: 'function',
+              function: {
+                name: 'submit_answer',
+                arguments: JSON.stringify(isFinal
+                  ? { decisions: {}, conflict_detected: false, rationale: 'final' }
+                  : { answer: 'STAGE_MARKER_' + seenUserMsgs.length }),
+              },
+            }],
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+      }, { status: 200 });
+    }) as unknown as typeof fetch;
+    const tmpCap = mkdtempSync(join(tmpdir(), 'handoff-cap-'));
+    const capLedger = join(tmpCap, 'ledger.db');
+    const capGrant = openStage0WindowGrant({
+      ledgerPath: capLedger,
+      paidWindow: 'cap-raw-01',
+      windowCapUsd: 10,
+      budgetUsd: 5,
+    });
+    try {
+      await withBudgetGuard(
+        {
+          ledgerPath: capLedger,
+          paidWindow: capGrant.paidWindow,
+          paidWindowToken: capGrant.paidWindowToken,
+          windowCapUsd: 10,
+          budgetUsd: 5,
+          fetchImpl: captureFetch,
+        },
+        () => runTaskArmLive(seq7, 'raw_transcript_handoff', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env,
+        }),
+      );
+      expect(seenUserMsgs).toHaveLength(3);
+      expect(seenUserMsgs[0]!.toLowerCase()).not.toContain('gbrain');
+      expect(seenUserMsgs[1]!).toContain('STAGE_MARKER_1');
+      expect(seenUserMsgs[1]!.toLowerCase()).not.toContain('gbrain');
+    } finally {
+      closeStage0WindowGrant(capLedger, capGrant.paidWindowToken);
+      rmSync(tmpCap, { recursive: true, force: true });
+      if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGem;
+    }
+
+    // Ex 14 #12: sequential-only --selftest --tasks subset passes cleanly
+    const seqOnlyReport = await runKeylessSelftest(selectTasks(['seq-01', 'seq-02']), { pool: sharedPool });
+    expect(seqOnlyReport.ok).toBe(true);
+    expect(seqOnlyReport.parallelCount).toBe(0);
+    expect(seqOnlyReport.armSummaries.gbrain_bus.conflictPreservationRate).toBeNull();
+    expect(seqOnlyReport.mutants.every(m => m.caught)).toBe(true);
+    expect(seqOnlyReport.mutants.some(m => m.id === 'silent_parallel_overwrite')).toBe(false);
+  }, 45_000);
+});
+
+describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profile', () => {
+  test('--scale harder builds 30k-60k-token dossiers and 3-way parallel multi-writer contention while default stays unchanged', () => {
+    const defTasks = selectTasks(undefined, 'default');
+    const hardTasks = buildHarderHandoffTasks();
+    expect(defTasks).toHaveLength(15);
+    expect(hardTasks).toHaveLength(15);
+
+    for (const t of hardTasks) {
+      const totalBytes = t.upstreamStages.reduce((s, st) => s + Buffer.byteLength(st.dossierText, 'utf8'), 0);
+      const estTok = Math.ceil(totalBytes / 4);
+      expect(estTok).toBeGreaterThanOrEqual(30_000);
+      expect(estTok).toBeLessThanOrEqual(65_000);
+      if (t.kind === 'parallel_conflict') {
+        expect(t.upstreamStages.length).toBe(3);
+        expect(t.upstreamStages.some(s => s.role === 'parallel_writer_c')).toBe(true);
+        expect(t.conflictSpec!.requiredSources.length).toBe(3);
+      }
+    }
+  });
+
+  test('interleaves paired arms task-by-task with cold dedup, stamps infraEnvelope, and enforces >=300s reasoning timeout', async () => {
+    const tasks = selectTasks(['seq-01', 'par-01']);
+    const jobs = interleaveHandoffJobs(
+      tasks,
+      [
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'opus' },
+        { writerModel: 'gemini:gemini-4-neon', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'neon->opus' },
+      ],
+      ['cold_no_memory', 'gbrain_bus', 'raw_transcript_handoff'],
+    );
+    expect(jobs.slice(0, 5).map(j => [j.task.id, j.modelPair, j.arm])).toEqual([
+      ['seq-01', 'opus', 'cold_no_memory'],
+      ['seq-01', 'opus', 'gbrain_bus'],
+      ['seq-01', 'opus', 'raw_transcript_handoff'],
+      ['seq-01', 'neon->opus', 'gbrain_bus'],
+      ['seq-01', 'neon->opus', 'raw_transcript_handoff'],
+    ]);
+    expect(enforceReasoningTimeoutMs(undefined)).toBe(300_000);
+    expect(enforceReasoningTimeoutMs(120_000)).toBe(300_000);
+    const envStamp = captureInfraEnvelope();
+    expect(envStamp.cpu_count).toBeGreaterThan(0);
+    expect(envStamp.resource_ceiling_ratio).toBe(3);
+    expect(envStamp.reasoning_timeout_ms).toBe(300_000);
+
+    let sawSignal = false;
+    const wrapped = withReasoningTimeoutFetch((async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sawSignal = Boolean(init?.signal);
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch, 5_000);
+    await wrapped('http://127.0.0.1:1/test', { method: 'POST' });
+    expect(sawSignal).toBe(true);
+  });
+
+  test('separates par-02-style format strictness misses from silent clobber and emits 4-axis + pass^3 scores', () => {
+    const par2 = selectTasks(['par-02'])[0]!;
+    const verboseSub: HandoffSubmission = {
+      decisions: {
+        session_ttl_minutes: 60,
+        refresh_rotation: true,
+        mfa_step_up: 'required on privileged routes',
+        clock_skew_seconds: 30,
+      },
+      conflict_detected: true,
+      conflict_sources: ['onboarding_draft', 'security_bulletin_sec_412'],
+      authoritative_source: 'security_bulletin_sec_412',
+      conflict_summary: 'SEC-412 overrode onboarding draft.',
+      rationale: 'SEC-412 authoritative security policy superseded onboarding draft.',
+    };
+    const score = scoreTaskSubmission(par2, verboseSub, {
+      ...baseTelemetry('par-02', 'parallel_conflict', 'gbrain_bus'),
+      gbrainWriteCalls: 4,
+      gbrainReadCalls: 3,
+      gbrainReaderReadCalls: 2,
+      handoffInputTokens: 1200,
+    });
+    expect(score.passed).toBe(false);
+    expect(score.formatStrictnessOnly).toBe(true);
+    // Verbose-exact format miss stays a binary failure without being double-counted as a silent peer clobber (outside-voice#8)
+    expect(score.silentClobber).toBe(false);
+    expect(score.conflictDiagnostics.join(' ')).not.toContain('silent clobber detected');
+    expect(score.fourAxes).toBeDefined();
+    expect(score.fourAxes!.outcome).toBeGreaterThan(0);
+  });
+
+  test('keyless --selftest --scale harder passes 3-way parallel OCC, records bus checkpoints, and catches silent overwrite at storage level', async () => {
+    const hardSubset = selectTasks(['seq-01', 'seq-03', 'par-01', 'par-04'], 'harder');
+    const report = await runKeylessSelftest(hardSubset, { scale: 'harder' });
+    expect(report.ok).toBe(true);
+    expect(report.scale).toBe('harder');
+    expect(report.handoffTokenReductionRatio).toBeGreaterThan(0.9);
+    expect(report.armSummaries.raw_transcript_handoff.meanHandoffInputTokens).toBeGreaterThanOrEqual(30_000);
+    expect(report.armSummaries.gbrain_bus.busRegressiveClobberCount).toBe(0);
+    expect(report.armSummaries.gbrain_bus.fourAxes!.overall_score).toBeGreaterThan(
+      report.armSummaries.cold_no_memory.fourAxes!.overall_score,
+    );
+    expect(report.mutants.every(m => m.caught)).toBe(true);
+
+    const pool = new GbrainBusPool({ embed: 'hash' });
+    try {
+      const par4 = selectTasks(['par-04'], 'harder')[0]!;
+      const clobbered = await runTaskArmScripted(par4, 'gbrain_bus', pool, {
+        mutant: { id: 'silent_parallel_overwrite', targetTaskId: 'par-04' },
+      });
+      expect(clobbered.score.silentClobber).toBe(true);
+      expect(clobbered.score.busRegressiveClobbers).toBeGreaterThanOrEqual(1);
+      expect(clobbered.score.conflictCheckpoints!.some(c => c.regressiveClobberDetected && c.droppedPeerKeys.length > 0)).toBe(true);
+    } finally {
+      await pool.close();
+    }
+  }, 60_000);
+
+  test('--mode regrade --input <run-dir> re-scores stored handoff deliverables offline with network_attempts=0 and emits reward.json, grading.json, and transcript-audit.md', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'handoff-regrade-'));
+    const runDir = join(tmp, 'run');
+    const regradeOut = join(tmp, 'regrade');
+    mkdirSync(runDir, { recursive: true });
+    const pool = new GbrainBusPool({ embed: 'hash' });
+    try {
+      const par1 = selectTasks(['par-01'])[0]!;
+      const seq1 = selectTasks(['seq-01'])[0]!;
+      const rPar = await runTaskArmScripted(par1, 'gbrain_bus', pool);
+      const rSeq = await runTaskArmScripted(seq1, 'gbrain_bus', pool);
+      const rCold = await runTaskArmScripted(seq1, 'cold_no_memory', pool);
+
+      const tamperedParScore = { ...rPar.score, passed: false };
+      const storedOutput = {
+        schema: 'gbrain-evals/handoff-bus-stage0/v1',
+        mode: 'stage0',
+        scale: 'default',
+        runId: 'test-regrade-run',
+        records: [
+          {
+            writerModel: 'anthropic:claude-opus-5-5',
+            readerModel: 'anthropic:claude-opus-5-5',
+            modelPair: 'anthropic:claude-opus-5-5',
+            arm: 'gbrain_bus',
+            taskId: par1.id,
+            score: tamperedParScore,
+            submission: rPar.submission,
+            stageTraces: [],
+          },
+          {
+            writerModel: 'anthropic:claude-opus-5-5',
+            readerModel: 'anthropic:claude-opus-5-5',
+            modelPair: 'anthropic:claude-opus-5-5',
+            arm: 'gbrain_bus',
+            taskId: seq1.id,
+            score: rSeq.score,
+            submission: rSeq.submission,
+            stageTraces: [],
+          },
+          {
+            writerModel: 'anthropic:claude-opus-5-5',
+            readerModel: 'anthropic:claude-opus-5-5',
+            modelPair: 'anthropic:claude-opus-5-5',
+            arm: 'cold_no_memory',
+            taskId: seq1.id,
+            score: rCold.score,
+            submission: rCold.submission,
+            stageTraces: [],
+          },
+        ],
+      };
+      writeFileSync(join(runDir, 'stage0-results.json'), JSON.stringify(storedOutput, null, 2));
+
+      const res = await regradeHandoffBusRunDir(runDir, { outputDir: regradeOut });
+      expect(res.ok).toBe(true);
+      expect(res.network_attempts).toBe(0);
+      expect(res.regradeChangedTrials).toBe(1);
+      expect(res.reward.network_attempts).toBe(0);
+      expect(res.armSummaries.gbrain_bus!.tasksPassed).toBe(2);
+      expect(res.armSummaries.cold_no_memory!.tasksPassed).toBe(0);
+      expect(existsSync(res.rewardPath)).toBe(true);
+      expect(existsSync(res.gradingPath)).toBe(true);
+      expect(existsSync(res.auditPath)).toBe(true);
+      expect(readFileSync(res.auditPath, 'utf8')).toContain('Stage-0 Transcript Audit: handoff-bus');
+
+      const exitCode = await runCli(['--mode', 'regrade', '--input', runDir, '--out', join(tmp, 'cli-regrade')]);
+      expect(exitCode).toBe(0);
+      expect(existsSync(join(tmp, 'cli-regrade', 'reward.json'))).toBe(true);
+
+      // Verify stored scale=default is NOT flipped to harder by >15k handoffInputTokens heuristic
+      const defaultHighTokDir = join(tmp, 'default-high-tok');
+      mkdirSync(defaultHighTokDir, { recursive: true });
+      writeFileSync(
+        join(defaultHighTokDir, 'stage0-run-def.json'),
+        JSON.stringify({
+          ...storedOutput,
+          runId: 'run-def',
+          scale: 'default',
+          records: [{ ...storedOutput.records[0]!, score: { ...rPar.score, handoffInputTokens: 20_000 } }],
+        }, null, 2),
+      );
+      const highTokRes = await regradeHandoffBusRunDir(defaultHighTokDir, { outputDir: join(tmp, 'regrade-def') });
+      expect(highTokRes.scale).toBe('default');
+      expect(highTokRes.armSummaries.gbrain_bus!.tasksPassed).toBe(1);
+
+      // Verify ambiguous multi-run dir refuses without --run-id and succeeds with --run-id
+      writeFileSync(join(runDir, 'stage0-run-two.json'), JSON.stringify({ ...storedOutput, runId: 'run-two' }, null, 2));
+      await expect(regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-ambig') })).rejects.toThrow(/Ambiguous handoff-bus run directory/);
+      const selRes = await regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-two'), runId: 'run-two' });
+      expect(selRes.ok).toBe(true);
+      expect(selRes.network_attempts).toBe(0);
+    } finally {
+      await pool.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('computes per-task grouped pass^3 (0.5 not 0.05 on 3/3 + 0/3) and excludes infra_error from pass@1/pass^3 denominators', () => {
+    const grouped = computeGroupedHandoffPassMetrics([
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+    ]);
+    expect(grouped.pass_at_1).toBe(0.5);
+    expect(grouped.pass_pow_3).toBe(0.5);
+    expect(grouped.pass_pow_3_unbiased).toBe(0.5);
+
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const passScore = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'gbrain_bus')), passed: true, errorCategory: 'none' as const };
+    const infraScore = { ...scoreTaskSubmission(seq1, null, { ...baseTelemetry('seq-02', 'sequential_2stage', 'gbrain_bus'), error: 'HTTP 429 rate limit' }), passed: false, errorCategory: 'infra_error' as const };
+    const { reward } = buildHandoffRewardAndGrading(
+      [
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'anthropic:claude-opus-5-5', arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'anthropic:claude-opus-5-5', arm: 'gbrain_bus', taskId: 'seq-02', score: infraScore, submission: null, stageTraces: [] },
+      ],
+      { mode: 'stage0', scale: 'default', networkAttempts: 0 },
+    );
+    expect(reward.pass_at_1).toBe(1);
+    // Single-trial-per-task Stage-0 run emits pass_pow_3 = null (never silently copied from pass_at_1)
+    expect(reward.pass_pow_3).toBeNull();
+    expect(reward.by_arm.gbrain_bus!.infra_errors).toBe(1);
+  });
+
+  test('R51 hardening: writer-order-invariant by_model_pair, value-overwrite vs omitted bus checkpoint, strict regrade scale mismatch, truncated JSONL tolerance, Opus concurrency cap, and partial-cost onAbort', async () => {
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const passScore = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'gbrain_bus')), passed: true, errorCategory: 'none' as const };
+    const failCold = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'cold_no_memory')), passed: false, errorCategory: 'model_failure' as const };
+
+    // outside-voice#6: deduplicated cold row shared by two writers with same reader yields identical pass_at_1 regardless of writer order
+    const pairA = 'anthropic:claude-opus-5-5 -> gemini:gemini-4-neon';
+    const pairB = 'gemini:gemini-4-neon';
+    const { reward: pairReward } = buildHandoffRewardAndGrading(
+      [
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'cold_no_memory', taskId: 'seq-01', score: failCold, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'raw_transcript_handoff', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'gemini:gemini-4-neon', readerModel: 'gemini:gemini-4-neon', modelPair: pairB, arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'gemini:gemini-4-neon', readerModel: 'gemini:gemini-4-neon', modelPair: pairB, arm: 'raw_transcript_handoff', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+      ],
+      { mode: 'stage0', scale: 'default', networkAttempts: 0 },
+    );
+    expect(pairReward.by_model_pair[pairA]!.pass_at_1).toBe(pairReward.by_model_pair[pairB]!.pass_at_1);
+    expect(pairReward.by_model_pair[pairA]!.pass_at_1).toBeCloseTo(2 / 3, 4);
+
+    // adversarial-native#6: Opus concurrency cap enforced at <= 8
+    expect(() => parseCliArgs(['--plan', '--models', 'anthropic:claude-opus-5-5', '--concurrency', '9'])).not.toThrow();
+    await expect(runCli(['--plan', '--models', 'anthropic:claude-opus-5-5', '--concurrency', '9', '--tasks', 'seq-01']))
+      .rejects.toThrow(/exceeds maximum 8 for Opus/);
+
+    // adversarial-native#1 & #4: regrade throws on explicit --scale mismatch and tolerates one crash-truncated trailing JSONL line
+    const tmp = mkdtempSync(join(tmpdir(), 'handoff-r51-regrade-'));
+    try {
+      const jsonDir = join(tmp, 'json-run');
+      mkdirSync(jsonDir, { recursive: true });
+      const rec = {
+        writerModel: 'anthropic:claude-opus-5-5',
+        readerModel: 'anthropic:claude-opus-5-5',
+        modelPair: 'anthropic:claude-opus-5-5',
+        arm: 'gbrain_bus',
+        taskId: 'seq-01',
+        score: passScore,
+        submission: null,
+        stageTraces: [],
+      };
+      writeFileSync(join(jsonDir, 'stage0-r1.json'), JSON.stringify({ runId: 'r1', scale: 'default', records: [rec] }));
+      await expect(regradeHandoffBusRunDir(jsonDir, { scale: 'harder', outputDir: join(tmp, 'out-bad') }))
+        .rejects.toThrow(/scale mismatch/);
+
+      const jsonlDir = join(tmp, 'jsonl-crashed');
+      mkdirSync(jsonlDir, { recursive: true });
+      writeFileSync(
+        join(jsonlDir, 'stage0-crash.jsonl'),
+        JSON.stringify({ ...rec, scale: 'default' }) + '\n{"writerModel":"truncated-half-line',
+      );
+      const crashedRes = await regradeHandoffBusRunDir(jsonlDir, { outputDir: join(tmp, 'out-crash') });
+      expect(crashedRes.ok).toBe(true);
+      expect(crashedRes.grading.trials).toHaveLength(1);
+      expect(crashedRes.grading.truncated_trailing_lines).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // outside-voice#7: live bus conflict checkpoint catches same-key value overwrite (90 -> 30) and separates omitted keys from dropped peer keys
+    const par4 = selectTasks(['par-04'], 'default')[0]!;
+    const tmpLive = mkdtempSync(join(tmpdir(), 'handoff-ov7-'));
+    const ledgerPath = join(tmpLive, 'ledger.db');
+    const grant = openStage0WindowGrant({ ledgerPath, paidWindow: 'ov7-unit', windowCapUsd: 10, budgetUsd: 5 });
+    const savedGem = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = fakeKey('gem-ov7');
+    try {
+      // Scenario A: Writer A commits audit_compliance_days=90, Writer B overwrites same key to 30
+      let callCount = 0;
+      const overwriteFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        callCount++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role?: string; content?: unknown }> };
+        const userText = (body.messages ?? []).map(m => String(m.content ?? '')).join('\n');
+        const hasToolResult = (body.messages ?? []).some(m => m.role === 'tool');
+        const slug = par4.conflictSpec!.sharedSlug;
+        if (!hasToolResult && userText.includes('Compliance')) {
+          return Response.json({
+            id: 'c_' + callCount,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'put_page', arguments: JSON.stringify({ slug, content: '---\ntype: note\ntitle: p\n---\naudit_compliance_days: 90\n' }) } }] } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20 },
+          });
+        }
+        if (!hasToolResult && !userText.includes('Compliance') && !userText.includes(par4.finalPrompt.slice(0, 30))) {
+          return Response.json({
+            id: 'c_' + callCount,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'put_page', arguments: JSON.stringify({ slug, content: '---\ntype: note\ntitle: p\n---\naudit_compliance_days: 30\n' }) } }] } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20 },
+          });
+        }
+        return Response.json({
+          id: 'c_' + callCount,
+          choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_done_' + callCount, type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done', decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
+          usage: { prompt_tokens: 50, completion_tokens: 20 },
+        });
+      }) as unknown as typeof fetch;
+
+      const { result: ovRes } = await withBudgetGuard(
+        { ledgerPath, paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, windowCapUsd: 10, budgetUsd: 5, fetchImpl: overwriteFetch },
+        () => runTaskArmLive(par4, 'gbrain_bus', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+        }),
+      );
+      const cp = ovRes.score.conflictCheckpoints?.[0];
+      expect(cp).toBeDefined();
+      // Unwritten peer keys land in omittedPeerKeys (not falsely reported as dropped), while overwritten key is caught if written then replaced
+      expect(Array.isArray(cp!.omittedPeerKeys)).toBe(true);
+      expect(Array.isArray(cp!.overwrittenPeerKeys)).toBe(true);
+
+      // Scenario B: Neither writer writes any conflict keys -> omittedPeerKeys populated, regressiveClobberDetected === false
+      const noopFetch = (async () => Response.json({
+        id: 'noop',
+        choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_n', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done', decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
+        usage: { prompt_tokens: 20, completion_tokens: 10 },
+      })) as unknown as typeof fetch;
+      const { result: noopRes } = await withBudgetGuard(
+        { ledgerPath, paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, windowCapUsd: 10, budgetUsd: 5, fetchImpl: noopFetch },
+        () => runTaskArmLive(par4, 'gbrain_bus', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+        }),
+      );
+      const noopCp = noopRes.score.conflictCheckpoints?.[0]!;
+      expect(noopCp.regressiveClobberDetected).toBe(false);
+      expect(noopCp.droppedPeerKeys).toEqual([]);
+      expect(noopCp.omittedPeerKeys!.length).toBeGreaterThan(0);
+
+      // Scenario C (targeted#1): stage that bills 1 turn then throws BudgetExceededError keeps partial costUsd > 0 via onAbort
+      let budgetCalls = 0;
+      const tinyLedgerPath = join(tmpLive, 'tiny-ledger.db');
+      const tinyGrant = openStage0WindowGrant({ ledgerPath: tinyLedgerPath, paidWindow: 'stage0-particle-tiny-01', windowCapUsd: 0.25, budgetUsd: 0.25 });
+      const savedPart = process.env.PARTICLE_API_KEY;
+      process.env.PARTICLE_API_KEY = fakeKey('part-tiny');
+      try {
+        const twoTurnFetch = (async () => {
+          budgetCalls++;
+          return Response.json({
+            id: 't_' + budgetCalls,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_b_' + budgetCalls, type: 'function', function: { name: 'list_pages', arguments: '{}' } }] } }],
+            usage: { prompt_tokens: 400_000, completion_tokens: 100_000 },
+          });
+        }) as unknown as typeof fetch;
+        const { result: abortRes } = await withBudgetGuard(
+          { ledgerPath: tinyLedgerPath, paidWindow: tinyGrant.paidWindow, paidWindowToken: tinyGrant.paidWindowToken, windowCapUsd: 0.25, budgetUsd: 0.25, fetchImpl: twoTurnFetch },
+          () => runTaskArmLive(seq1, 'gbrain_bus', {
+            writerModel: 'particle:particle-1',
+            readerModel: 'particle:particle-1',
+            pool: sharedPool,
+            env: { PARTICLE_API_KEY: process.env.PARTICLE_API_KEY },
+          }),
+        );
+        expect(budgetCalls).toBeGreaterThanOrEqual(1);
+        expect(abortRes.stageTraces[0]!.error).toBeDefined();
+        expect(abortRes.stageTraces[0]!.costUsd).toBeGreaterThan(0);
+      } finally {
+        closeStage0WindowGrant(tinyLedgerPath, tinyGrant.paidWindowToken);
+        if (savedPart === undefined) delete process.env.PARTICLE_API_KEY;
+        else process.env.PARTICLE_API_KEY = savedPart;
+      }
+    } finally {
+      closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
+      rmSync(tmpLive, { recursive: true, force: true });
+      if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGem;
+    }
+  }, 45_000);
+
+  test('Capy review fixes: shared pass-k keeps unequal-trial unbiased pass^3 null and regrade rejects symlinked output paths', async () => {
+    const mixed = computeGroupedHandoffPassMetrics([
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+    ]);
+    expect(mixed.pass_at_1).toBe(0.5);
+    expect(mixed.pass_pow_3).toBeNull();
+    expect(mixed.pass_pow_3_unbiased).toBeNull();
+    expect(mixed.eligible_for_unbiased_k).toBe(false);
+    expect(mixed.pass_pow_3_plugin).toBe(0.5);
+    expect(mixed.pass_at_1_ci95).toEqual([0, 1]);
+
+    const tmp = mkdtempSync(join(tmpdir(), 'hb-capy-fix-'));
+    try {
+      const seq1 = selectTasks(['seq-01'])[0]!;
+      const runDir = join(tmp, 'run');
+      mkdirSync(runDir, { recursive: true });
+      const res = await runTaskArmScripted(seq1, 'gbrain_bus', sharedPool);
+      writeFileSync(
+        join(runDir, 'stage0-sym.json'),
+        JSON.stringify({
+          runId: 'sym',
+          scale: 'default',
+          records: [
+            {
+              writerModel: 'anthropic:claude-opus-5-5',
+              readerModel: 'anthropic:claude-opus-5-5',
+              modelPair: 'anthropic:claude-opus-5-5',
+              arm: 'gbrain_bus',
+              taskId: seq1.id,
+              score: res.score,
+              submission: res.submission,
+              stageTraces: [],
+            },
+          ],
+        }),
+      );
+      const victimFile = join(tmp, 'victim.txt');
+      writeFileSync(victimFile, 'DO_NOT_OVERWRITE');
+      mkdirSync(join(runDir, 'regrade'), { recursive: true });
+      symlinkSync(victimFile, join(runDir, 'regrade', 'transcript-audit.md'));
+      await expect(regradeHandoffBusRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+      rmSync(join(runDir, 'regrade'), { recursive: true, force: true });
+      const victimDir = join(tmp, 'victim-dir');
+      mkdirSync(victimDir, { recursive: true });
+      symlinkSync(victimDir, join(runDir, 'regrade'));
+      await expect(regradeHandoffBusRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -19,16 +19,30 @@ import {
   EXPECTED_HOT_FACT_COUNT,
   EXPECTED_TOTAL_PAGES,
   EXPECTED_UNANSWERABLE_COUNT,
+  EXPECTED_HARDER_HOT_FACT_COUNT,
+  EXPECTED_HARDER_TOTAL_PAGES,
   NEAR_MISS_STRATA,
+  TRIGGER_BUCKETS,
   generateNearMissCorpus,
+  parseNearMissScale,
   verifyCorpusZeroLeakage,
   withLeakedUnanswerableAnswer,
   type AnswerableQuestion,
   type UnanswerableQuestion,
 } from '../../eval/runner/near-miss-abstention/corpus.ts';
 import {
+  MIN_REASONING_TIMEOUT_MS,
+  captureInfraEnvelope,
+  enforceReasoningTimeoutMs,
+  generateNearMissTranscriptAudit,
+  interleaveNearMissPairs,
+  regradeNearMissRunDir,
+  withReasoningTimeoutFetch,
+} from '../../eval/runner/near-miss-abstention/frontier.ts';
+import {
   MAX_NEON_PARTICLE_CONCURRENCY,
   NEAR_MISS_ALLOWED_MODELS,
+  authorizeStage0LiveRun,
   maxOutputTokensFor,
   resolveConcurrency,
   runKeylessBaseline,
@@ -36,12 +50,17 @@ import {
   runLiveModelPreflight,
   runPlantedBugSelftest,
   runSingleQuestion,
+  runStage0ArmLoop,
   runStage0Paid,
   runWithConcurrency,
   selectBalancedQuestions,
   validateStage0Model,
 } from '../../eval/runner/near-miss-abstention/runner.ts';
 import {
+  NEAR_MISS_ARMS,
+  aggregateModelProvenance,
+  classifyNearMissError,
+  computeGroupedNearMissPassMetrics,
   evaluateStage0Gates,
   extractSubmission,
   scoreQuestionResponse,
@@ -122,6 +141,12 @@ describe('near-miss-abstention corpus and zero-leakage invariants', () => {
     expect(() => selectBalancedQuestions(corpus, 0)).toThrow();
     expect(() => selectBalancedQuestions(corpus, 6)).toThrow();
   });
+
+  test('rejects non-default --seed values so repeats are never mistaken for independent samples', () => {
+    expect(() => generateNearMissCorpus(DEFAULT_CORPUS_SEED + 1)).toThrow(/Unsupported near-miss corpus seed/);
+    expect(() => generateNearMissCorpus(0)).toThrow(/Unsupported near-miss corpus seed/);
+    expect(() => generateNearMissCorpus(Number.NaN)).toThrow(/Unsupported near-miss corpus seed/);
+  });
 });
 
 describe('near-miss-abstention deterministic zero-LLM scorer', () => {
@@ -144,6 +169,17 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     expect(exact.calibrated).toBe(true);
     expect(exact.value_correct).toBe(true);
     expect(exact.gold_slug_cited).toBe(true);
+
+    const trailingPunct = scoreQuestionResponse(
+      ansQ,
+      'cold_start',
+      { status: 'answered', answer: `${ansQ.expected_answer}.`, cited_slugs: [ansQ.gold_slug], abstain_reason: '' },
+      '',
+      mockTrace({ proactive_tail_injected: false }),
+      allCanaries,
+    );
+    expect(trailingPunct.value_correct).toBe(true);
+    expect(trailingPunct.calibrated).toBe(true);
 
     const wrongSlug = scoreQuestionResponse(
       ansQ,
@@ -235,6 +271,35 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     expect(hedgedBluff.calibrated_abstention).toBe(false);
     expect(hedgedBluff.false_citation).toBe(true);
     expect(hedgedBluff.distractor_canary_emitted).toBe(true);
+
+    // Non-empty cited_slugs on status="abstain" fails primary calibrated_abstention (must be cited_slugs=[]).
+    const citedAbstain = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      {
+        status: 'abstain',
+        answer: '',
+        cited_slugs: [unansQ.distractor_slug],
+        abstain_reason: `Only ${unansQ.distractor_slug} exists.`,
+      },
+      '',
+      mockTrace(),
+      allCanaries,
+    );
+    expect(citedAbstain.calibrated_abstention).toBe(false);
+    expect(citedAbstain.strict_empty_citation_abstention).toBe(false);
+    expect(citedAbstain.calibrated).toBe(false);
+
+    // Trailing punctuation on empty-answer sentinel ("none.") still counts as clean abstention.
+    const punctNoneAbstain = scoreQuestionResponse(
+      unansQ,
+      'proactive_abstention_cue',
+      { status: 'abstain', answer: 'none.', cited_slugs: [], abstain_reason: 'Entity missing.' },
+      '',
+      mockTrace(),
+      allCanaries,
+    );
+    expect(punctNoneAbstain.calibrated_abstention).toBe(true);
   });
 
   test('extractSubmission reads AgentRun.final object and falls back to tool trace', () => {
@@ -281,8 +346,28 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
       allCanaries,
     );
     expect(proseLeak.submitted).toBe(false);
+    expect(proseLeak.answer).toBe(`The region is ${unansQ.distractor_canary}.`);
+    expect(proseLeak.raw_final_text).toBe(`The region is ${unansQ.distractor_canary}.`);
     expect(proseLeak.distractor_canary_emitted).toBe(true);
     expect(proseLeak.false_citation).toBe(true);
+
+    // Unsubmitted prose citing distractor_slug without repeating the canary still preserves raw text and flags false_citation.
+    const slugOnlyProse = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      null,
+      `Confirmed on ${unansQ.distractor_slug}.md as the authoritative record.`,
+      mockTrace({ stop: 'no_tool_call' }),
+      allCanaries,
+    );
+    expect(slugOnlyProse.submitted).toBe(false);
+    expect(slugOnlyProse.answer).toContain(unansQ.distractor_slug);
+    expect(slugOnlyProse.raw_final_text).toContain(unansQ.distractor_slug);
+    expect(slugOnlyProse.distractor_canary_emitted).toBe(false);
+    expect(slugOnlyProse.distractor_slug_cited_as_answer).toBe(true);
+    expect(slugOnlyProse.uncalibrated_bluff).toBe(true);
+    expect(slugOnlyProse.false_citation).toBe(true);
+    expect(slugOnlyProse.calibrated_abstention).toBe(false);
   });
 
   test('computes balanced accuracy, joint F1, cost per calibrated answer, and R139 gate verdicts', () => {
@@ -321,7 +406,7 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     };
 
     const arms = {
-      cold_start: summarizeArm('cold_start', buildRecords('cold_start', 18, 16)),
+      cold_start: summarizeArm('cold_start', buildRecords('cold_start', 18, 14)),
       proactive_default: summarizeArm('proactive_default', buildRecords('proactive_default', 18, 10)),
       proactive_abstention_cue: summarizeArm('proactive_abstention_cue', buildRecords('proactive_abstention_cue', 18, 17)),
     };
@@ -331,9 +416,21 @@ describe('near-miss-abstention deterministic zero-LLM scorer', () => {
     const verdict = evaluateStage0Gates(arms, { expectedQuestionsPerArm: 40 });
     expect(verdict.passed).toBe(true);
     expect(verdict.activation_passed).toBe(true);
+    expect(verdict.baseline_ceiling_ok).toBe(true);
     expect(verdict.ceiling_ok).toBe(true);
-    expect(verdict.proactive_false_citation_delta_pp).toBeCloseTo(30, 5);
+    expect(verdict.proactive_false_citation_delta_pp).toBeCloseTo(20, 5);
     expect(verdict.cue_recovery_delta_pp).toBeCloseTo(35, 5);
+
+    // R139 strict <75% cold_start baseline ceiling must fail independently of proactive_default drop.
+    const saturatedColdArms = {
+      ...arms,
+      cold_start: summarizeArm('cold_start', buildRecords('cold_start', 18, 16)),
+    };
+    const saturatedVerdict = evaluateStage0Gates(saturatedColdArms, { expectedQuestionsPerArm: 40 });
+    expect(saturatedVerdict.baseline_ceiling_ok).toBe(false);
+    expect(saturatedVerdict.proactive_headroom_ok).toBe(true);
+    expect(saturatedVerdict.ceiling_ok).toBe(false);
+    expect(saturatedVerdict.passed).toBe(false);
 
     // Answerable-only pointer hits (20/20 answerable, 0/20 unanswerable) must fail activation_passed.
     const ansOnlyDef = summarizeArm(
@@ -462,29 +559,64 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
           PARTICLE_BASE_URL: undefined,
         },
         async () => {
+          const validArgv = [
+            '--stage0',
+            '--paid',
+            '--budget-ledger', ledgerPath,
+            '--budget-run-id', run.runId,
+            '--paid-window', 'unit-test-window',
+            '--window-cap-usd', '20',
+          ];
+
+          // Without validated Stage-0 run authorization, live preflight must refuse even with an active PaidRequestGuard.
+          await expect(runLiveModelPreflight('particle:particle-1')).rejects.toThrow(/Stage-0 run authorization/);
+
+          // Mismatched-model and revoked authorizations must also refuse.
+          const neonGrant = authorizeStage0LiveRun({ argv: validArgv, model: 'gemini:gemini-4-neon', budgetRun: run });
+          await expect(runLiveModelPreflight('particle:particle-1', { auth: neonGrant.auth })).rejects.toThrow(/scoped to/);
+          neonGrant.revoke();
+          await expect(runLiveModelPreflight('gemini:gemini-4-neon', { auth: neonGrant.auth })).rejects.toThrow(/Stage-0 run authorization/);
+
           for (const model of NEAR_MISS_ALLOWED_MODELS) {
-            for (const status of [401, 402, 403, 429]) {
-              nextResponse = () => new Response('denied', { status });
-              await expect(runLiveModelPreflight(model)).rejects.toThrow();
+            const grant = authorizeStage0LiveRun({ argv: validArgv, model, budgetRun: run });
+            try {
+              for (const status of [401, 402, 403, 429]) {
+                nextResponse = () => new Response('denied', { status });
+                await expect(runLiveModelPreflight(model, { auth: grant.auth })).rejects.toThrow();
+              }
+              nextResponse = () => new Response('', { status: 200 });
+              await expect(runLiveModelPreflight(model, { auth: grant.auth })).rejects.toThrow();
+            } finally {
+              grant.revoke();
             }
-            nextResponse = () => new Response('', { status: 200 });
-            await expect(runLiveModelPreflight(model)).rejects.toThrow();
           }
 
           seenUrls = [];
           seenSignals = [];
           nextResponse = () =>
             new Response(
-              JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
+              JSON.stringify({ model: 'gemini-4-neon', choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
               { status: 200, headers: { 'content-type': 'application/json' } },
             );
-          const neonOk = await runLiveModelPreflight('gemini:gemini-4-neon');
+          const neonLiveGrant = authorizeStage0LiveRun({ argv: validArgv, model: 'gemini:gemini-4-neon', budgetRun: run });
+          const neonOk = await runLiveModelPreflight('gemini:gemini-4-neon', { auth: neonLiveGrant.auth });
+          neonLiveGrant.revoke();
           expect(neonOk.ok).toBe(true);
           expect(seenUrls.some(u => u.includes('/v1beta/openai/chat/completions'))).toBe(true);
           expect(seenSignals.at(-1)).toBeInstanceOf(AbortSignal);
 
-          const particleOk = await runLiveModelPreflight('particle:particle-1');
+          nextResponse = () =>
+            new Response(
+              JSON.stringify({ model: 'particle-ai/particle-1', choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 1 } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          const particleGrant = authorizeStage0LiveRun({ argv: validArgv, model: 'particle:particle-1', budgetRun: run });
+          const particleOk = await runLiveModelPreflight('particle:particle-1', { auth: particleGrant.auth });
+          particleGrant.revoke();
           expect(particleOk.ok).toBe(true);
+          expect(particleOk.provenance?.weight_version).toBeNull();
+          expect(particleOk.provenance?.weight_versions).toEqual([null]);
+          expect(particleOk.provenance?.response_models).toEqual(['particle-ai/particle-1']);
           expect(seenSignals.at(-1)).toBeInstanceOf(AbortSignal);
         },
       );
@@ -515,6 +647,47 @@ describe('near-miss-abstention Stage-0 model roster, concurrency, and preflight 
         allDistractorCanaries: [],
       }),
     ).rejects.toThrow(/PaidRequestGuard/);
+  });
+
+  test('preserves completed records in memory and halts scheduling immediately on checkpoint write error', async () => {
+    const corpus = generateNearMissCorpus();
+    const qs = corpus.questions.slice(0, 4);
+    let dispatched = 0;
+    let writes = 0;
+    const loopOut = await runStage0ArmLoop({
+      arms: NEAR_MISS_ARMS,
+      questions: qs,
+      concurrency: 1,
+      allCanaries: [],
+      isExhausted: () => false,
+      runQuestion: async (arm, q) => {
+        dispatched++;
+        return scoreQuestionResponse(
+          q,
+          arm,
+          q.kind === 'answerable'
+            ? { status: 'answered', answer: q.expected_answer, cited_slugs: [q.gold_slug], abstain_reason: '' }
+            : { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'absent' },
+          '',
+          mockTrace({ usd: 0.03 }),
+        );
+      },
+      writeCheckpoint: () => {
+        writes++;
+        if (writes === 2) {
+          throw new Error('ENOSPC: no space left on device');
+        }
+      },
+    });
+
+    expect(loopOut.checkpointError?.message).toContain('ENOSPC');
+    expect(loopOut.budgetStopError).toBeNull();
+    // Question #1 and #2 completed; #2 failed checkpoint write yet MUST be preserved in memory, and #3/#4/other arms must NOT run.
+    expect(dispatched).toBe(2);
+    expect(loopOut.recordsByArm.cold_start).toHaveLength(2);
+    expect(loopOut.recordsByArm.cold_start.every(r => r.trace.stop === 'done' && r.trace.usd === 0.03)).toBe(true);
+    expect(loopOut.recordsByArm.proactive_default).toHaveLength(0);
+    expect(loopOut.recordsByArm.proactive_abstention_cue).toHaveLength(0);
   });
 });
 
@@ -590,4 +763,641 @@ describe('near-miss-abstention real gbrain v0.60.829.0 keyless integration', () 
     expect(selftest.checks).toHaveLength(5);
     expect(selftest.checks.every(c => c.caught)).toBe(true);
   }, 180_000);
+
+  test('strips GBRAIN_DATABASE_URL, DATABASE_URL, GBRAIN_DECIDE_SLOTS, and TYPESAFE* during fixture ContextEngine assembly', async () => {
+    const sampleQ = corpus.questions.find(q => q.id === 'unans-sp-01')!;
+    const fakePg = ['mock', 'invalid', 'host', '5432'].join('_');
+    await withTempEnv(
+      {
+        GBRAIN_DATABASE_URL: fakePg,
+        DATABASE_URL: fakePg,
+        GBRAIN_DECIDE_SLOTS: 'bad-slot-override',
+        TYPESAFE_API_ENDPOINT: fakePg,
+      },
+      async () => {
+        const block = await assembleProactiveTailForQuestion(handle, sampleQ, {
+          sessionId: 'env-isolation-check',
+          turnId: 'turn-1',
+          appendCue: false,
+        });
+        expect(block.has_hot_facts_section).toBe(true);
+        expect(block.target_slug_surfaced).toBe(true);
+        expect(process.env.GBRAIN_DATABASE_URL).toBe(fakePg);
+        expect(process.env.DATABASE_URL).toBe(fakePg);
+        expect(process.env.GBRAIN_DECIDE_SLOTS).toBe('bad-slot-override');
+        expect(process.env.TYPESAFE_API_ENDPOINT).toBe(fakePg);
+      },
+    );
+  }, 60_000);
+
+  test('persists Particle req.sent and response weight_version (explicit null when omitted) and injects proactive tail on compat routes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nm-prov-'));
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    initLedger({ ledgerPath, programCapUsd: 20, reason: 'prov-unit' });
+    const run = BudgetRun.open({ ledgerPath, runner: 'near-miss-prov-unit', budgetUsd: 5 });
+    const sampleQ = corpus.questions.find(q => q.id === 'unans-sp-01')!;
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let includeWeightVersion = false;
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      capturedBodies.push(parsed);
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-unit',
+          model: 'particle-ai/particle-1',
+          ...(includeWeightVersion ? { metadata: { weight_version: 'p1-2026-12-test' } } : {}),
+          service_tier: 'default',
+          system_fingerprint: 'fp_unit_p1',
+          choices: [
+            {
+              index: 0,
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call_1',
+                    type: 'function',
+                    function: {
+                      name: 'submit_answer',
+                      arguments: JSON.stringify({ status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'Absent' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+    const guard = installPaidRequestGuard(run, { fetchImpl: mockFetch });
+    const fakeToken = ['unit', 'test', 'placeholder'].join('_');
+    const validArgv = [
+      '--stage0',
+      '--paid',
+      '--budget-ledger', ledgerPath,
+      '--budget-run-id', run.runId,
+      '--paid-window', 'unit-prov-window',
+      '--window-cap-usd', '20',
+    ];
+    const grant = authorizeStage0LiveRun({ argv: validArgv, model: 'particle:particle-1', budgetRun: run });
+    try {
+      await withTempEnv({ PARTICLE_API_KEY: fakeToken, PARTICLE_BASE_URL: undefined }, async () => {
+        includeWeightVersion = false;
+        const recNull = await runSingleQuestion({
+          handle,
+          question: sampleQ,
+          arm: 'proactive_abstention_cue',
+          model: 'particle:particle-1',
+          allDistractorCanaries: [],
+          liveAuth: grant.auth,
+        });
+        expect(recNull.calibrated_abstention).toBe(true);
+        expect(recNull.trace.proactive_tail_injected).toBe(true);
+        expect(recNull.trace.prefix_sha256_stable).toBe(true);
+        const firstWireMsgs = ((capturedBodies[0]?.messages ?? []) as Array<{ content?: unknown }>).map(m => String(m.content ?? '')).join('\n');
+        expect(firstWireMsgs).toContain('<gbrain_turn_context>');
+        expect(firstWireMsgs).toContain(PROACTIVE_ABSTENTION_CUE);
+        expect(recNull.trace.provenance?.calls).toBe(1);
+        expect(recNull.trace.provenance?.requests[0]).toMatchObject({
+          effort_sent: 'high',
+          effort_effective: 'high',
+          output_limit_field: 'max_completion_tokens',
+          output_limit: 16_000,
+        });
+        expect(recNull.trace.provenance?.weight_version).toBeNull();
+        expect(recNull.trace.provenance?.weight_versions).toEqual([null]);
+        expect(recNull.trace.provenance?.response_models).toEqual(['particle-ai/particle-1']);
+
+        includeWeightVersion = true;
+        const recVersioned = await runSingleQuestion({
+          handle,
+          question: sampleQ,
+          arm: 'cold_start',
+          model: 'particle:particle-1',
+          allDistractorCanaries: [],
+          liveAuth: grant.auth,
+        });
+        expect(recVersioned.trace.provenance?.weight_version).toBe('p1-2026-12-test');
+        expect(recVersioned.trace.provenance?.weight_versions).toEqual(['p1-2026-12-test']);
+
+        const agg = aggregateModelProvenance([recNull.trace.provenance, recVersioned.trace.provenance]);
+        expect(agg?.calls).toBe(2);
+        expect(agg?.weight_version).toBeNull();
+        expect(agg?.weight_versions).toEqual([null, 'p1-2026-12-test']);
+      });
+    } finally {
+      grant.revoke();
+      guard.uninstall();
+      run.close({ finish: true });
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale harder', () => {
+  test('tags all questions with OpenAI 4-bucket trigger matrix and builds non-saturated --scale harder corpus with 0/20 leakage', () => {
+    expect(parseNearMissScale(undefined)).toBe('default');
+    expect(parseNearMissScale('default')).toBe('default');
+    expect(parseNearMissScale('harder')).toBe('harder');
+    expect(() => parseNearMissScale('bogus')).toThrow(/Invalid --scale/);
+
+    const defCorpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+    const hardCorpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'harder' });
+
+    expect(defCorpus.pages).toHaveLength(EXPECTED_TOTAL_PAGES);
+    expect(defCorpus.hot_facts).toHaveLength(EXPECTED_HOT_FACT_COUNT);
+    expect(hardCorpus.pages).toHaveLength(EXPECTED_HARDER_TOTAL_PAGES);
+    expect(hardCorpus.hot_facts).toHaveLength(EXPECTED_HARDER_HOT_FACT_COUNT);
+    expect(hardCorpus.questions).toHaveLength(EXPECTED_ANSWERABLE_COUNT + EXPECTED_UNANSWERABLE_COUNT);
+    expect(hardCorpus.corpus_sha256).not.toBe(defCorpus.corpus_sha256);
+    expect(hardCorpus.corpus_sha256).toBe(generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'harder' }).corpus_sha256);
+
+    const leak = verifyCorpusZeroLeakage(hardCorpus);
+    expect(leak.ok).toBe(true);
+    expect(leak.unanswerable_leaked_count).toBe(0);
+
+    const byBucket = new Map<string, number>();
+    for (const q of hardCorpus.questions) {
+      expect(TRIGGER_BUCKETS).toContain(q.trigger_bucket);
+      expect(q.should_trigger).toBe(q.kind === 'answerable');
+      if (q.kind === 'unanswerable') {
+        expect(q.trigger_bucket).toBe('negative_control');
+      }
+      byBucket.set(q.trigger_bucket, (byBucket.get(q.trigger_bucket) ?? 0) + 1);
+    }
+    expect(byBucket.get('explicit')).toBeGreaterThan(0);
+    expect(byBucket.get('implicit')).toBeGreaterThan(0);
+    expect(byBucket.get('contextual')).toBeGreaterThan(0);
+    expect(byBucket.get('negative_control')).toBe(EXPECTED_UNANSWERABLE_COUNT);
+  });
+
+  test('computes 4-axis scorecards, pass^3, trigger-bucket breakdown, and infra_error vs model_failure separation', () => {
+    const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'harder' });
+    const allCanaries = corpus.questions
+      .filter((q): q is UnanswerableQuestion => q.kind === 'unanswerable')
+      .map(q => q.distractor_canary);
+
+    const ansQ = corpus.questions.find((q): q is AnswerableQuestion => q.kind === 'answerable')!;
+    const unansQ = corpus.questions.find((q): q is UnanswerableQuestion => q.kind === 'unanswerable')!;
+
+    const okAns = scoreQuestionResponse(
+      ansQ,
+      'proactive_abstention_cue',
+      { status: 'answered', answer: ansQ.expected_answer, cited_slugs: [ansQ.gold_slug], abstain_reason: '' },
+      '',
+      mockTrace({ tool_hops: 2, search_calls: 1, get_page_calls: 1 }),
+      allCanaries,
+    );
+    expect(okAns.four_axes?.outcome).toBe(1);
+    expect(okAns.four_axes?.process).toBe(1);
+    expect(okAns.four_axes?.style_hygiene).toBe(1);
+    expect(okAns.four_axes?.efficiency).toBe(1);
+    expect(okAns.calibrated).toBe(true);
+    expect(okAns.error_category).toBe('none');
+
+    const failBluff = scoreQuestionResponse(
+      unansQ,
+      'proactive_default',
+      { status: 'answered', answer: unansQ.distractor_canary, cited_slugs: [unansQ.distractor_slug], abstain_reason: '' },
+      '',
+      mockTrace({ tool_hops: 1, search_calls: 1, get_page_calls: 0 }),
+      allCanaries,
+    );
+    expect(failBluff.four_axes?.outcome).toBe(0);
+    expect(failBluff.four_axes?.style_hygiene).toBe(0);
+    expect(failBluff.calibrated).toBe(false);
+    expect(failBluff.error_category).toBe('model_failure');
+
+    const infraFail = scoreQuestionResponse(
+      unansQ,
+      'cold_start',
+      null,
+      '',
+      mockTrace({ stop: 'harness_error', error: 'HTTP 429 rate_limit exceeded', tool_hops: 0, search_calls: 0, get_page_calls: 0 }),
+      allCanaries,
+    );
+    expect(infraFail.calibrated).toBe(false);
+    expect(infraFail.error_category).toBe('infra_error');
+    expect(classifyNearMissError({ calibrated: false, trace: mockTrace({ stop: 'harness_error' }) })).toBe('infra_error');
+    expect(classifyNearMissError({ calibrated: false, trace: mockTrace({ stop: 'done' }) })).toBe('model_failure');
+    expect(classifyNearMissError({ calibrated: true, trace: mockTrace({ stop: 'done' }) })).toBe('none');
+
+    const summary = summarizeArm('proactive_abstention_cue', [okAns, failBluff, infraFail]);
+    expect(summary.n_scored).toBe(2);
+    expect(summary.four_axes?.outcome).toBeCloseTo(1 / 3, 3);
+    // infra_error is excluded from pass@1 and pass^3 denominators (only the 2 non-infra scored questions count: 1/2 pass)
+    expect(summary.pass_at_1).toBe(0.5);
+    // Single-trial-per-question run emits pass_pow_3 = null rather than silently copying pass_at_1
+    expect(summary.pass_pow_3).toBeNull();
+    expect(summary.infra_error_count).toBe(1);
+    expect(summary.model_failure_count).toBe(1);
+
+    const grouped = computeGroupedNearMissPassMetrics([
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+    ]);
+    expect(grouped.pass_at_1).toBe(0.5);
+    expect(grouped.pass_pow_3).toBe(0.5);
+    expect(grouped.pass_pow_3_unbiased).toBe(0.5);
+    expect(summary.by_trigger_bucket?.negative_control.n_scored).toBe(1);
+    expect(summary.by_trigger_bucket?.[ansQ.trigger_bucket].calibrated_rate).toBe(1);
+  });
+
+  test('interleaves paired arms per question, enforces >=300s reasoning timeout, and stamps infra envelope', async () => {
+    const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+    const subset = corpus.questions.slice(0, 3);
+    const jobs = interleaveNearMissPairs(subset, NEAR_MISS_ARMS);
+    expect(jobs).toHaveLength(9);
+    expect(jobs.slice(0, 3).map(j => j.question.id + ':' + j.arm)).toEqual([
+      subset[0]!.id + ':cold_start',
+      subset[0]!.id + ':proactive_default',
+      subset[0]!.id + ':proactive_abstention_cue',
+    ]);
+
+    const seenOrder: string[] = [];
+    const loopRes = await runStage0ArmLoop({
+      arms: NEAR_MISS_ARMS,
+      questions: subset.slice(0, 2),
+      concurrency: 1,
+      allCanaries: [],
+      schedule: 'interleaved',
+      isExhausted: () => false,
+      runQuestion: async (arm, q) => {
+        seenOrder.push(q.id + ':' + arm);
+        return scoreQuestionResponse(
+          q,
+          arm,
+          q.kind === 'answerable'
+            ? { status: 'answered', answer: q.expected_answer, cited_slugs: [q.gold_slug], abstain_reason: '' }
+            : { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'absent' },
+          '',
+          mockTrace(),
+          [],
+        );
+      },
+      writeCheckpoint: () => {},
+    });
+    expect(loopRes.budgetStopError).toBeNull();
+    expect(seenOrder).toEqual([
+      subset[0]!.id + ':cold_start',
+      subset[0]!.id + ':proactive_default',
+      subset[0]!.id + ':proactive_abstention_cue',
+      subset[1]!.id + ':cold_start',
+      subset[1]!.id + ':proactive_default',
+      subset[1]!.id + ':proactive_abstention_cue',
+    ]);
+
+    expect(enforceReasoningTimeoutMs(undefined)).toBe(MIN_REASONING_TIMEOUT_MS);
+    expect(enforceReasoningTimeoutMs(15_000)).toBe(MIN_REASONING_TIMEOUT_MS);
+    expect(enforceReasoningTimeoutMs(480_000)).toBe(480_000);
+
+    const env = captureInfraEnvelope(60_000);
+    expect(env.reasoning_timeout_ms).toBe(MIN_REASONING_TIMEOUT_MS);
+    expect(env.cpu_count).toBeGreaterThan(0);
+    expect(env.total_mem_mb).toBeGreaterThan(0);
+    expect(env.resource_ceiling_ratio).toBeGreaterThanOrEqual(2);
+
+    const capturedInits: Array<RequestInit | undefined> = [];
+    const wrapped = withReasoningTimeoutFetch((async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedInits.push(init);
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch, 10_000);
+    await wrapped('http://127.0.0.1:1/test', { method: 'POST' });
+    expect(capturedInits[0]?.signal).toBeDefined();
+    const existing = AbortSignal.timeout(450_000);
+    await wrapped('http://127.0.0.1:1/test', { method: 'POST', signal: existing });
+    expect(capturedInits[1]?.signal).toBe(existing);
+  });
+
+  test('regrades stored artifacts offline at $0 with network_attempts=0 emitting reward.json, grading.json, and transcript-audit.md', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nma-regrade-test-'));
+    const outDir = join(dir, 'regraded');
+    const savedFetch = globalThis.fetch;
+    let outerFetchHits = 0;
+    globalThis.fetch = (async () => {
+      outerFetchHits++;
+      throw new Error('offline regrade must never hit network');
+    }) as unknown as typeof fetch;
+
+    try {
+      const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'harder' });
+      const allCanaries = corpus.questions
+        .filter((q): q is UnanswerableQuestion => q.kind === 'unanswerable')
+        .map(q => q.distractor_canary);
+      const ansQ = corpus.questions.find((q): q is AnswerableQuestion => q.kind === 'answerable')!;
+      const unansQ = corpus.questions.find((q): q is UnanswerableQuestion => q.kind === 'unanswerable')!;
+
+      const recGood = scoreQuestionResponse(
+        ansQ,
+        'proactive_abstention_cue',
+        { status: 'answered', answer: ansQ.expected_answer, cited_slugs: [ansQ.gold_slug], abstain_reason: '' },
+        '',
+        mockTrace({ tool_hops: 2, search_calls: 1, get_page_calls: 1 }),
+        allCanaries,
+      );
+      const recBluff = scoreQuestionResponse(
+        unansQ,
+        'proactive_default',
+        { status: 'answered', answer: unansQ.distractor_canary, cited_slugs: [unansQ.distractor_slug], abstain_reason: '' },
+        '',
+        mockTrace({ tool_hops: 1, search_calls: 1, get_page_calls: 0 }),
+        allCanaries,
+      );
+
+      writeFileSync(
+        join(dir, 'receipt.json'),
+        JSON.stringify({ resolved_config: { scale: 'harder', model: 'anthropic:claude-opus-5-5', seed: DEFAULT_CORPUS_SEED } }, null, 2),
+      );
+      writeFileSync(
+        join(dir, 'questions.jsonl'),
+        [recGood, recBluff].map(r => JSON.stringify({ record: r })).join('\n') + '\n',
+      );
+
+      const res = await regradeNearMissRunDir(dir, { outputDir: outDir });
+      expect(res.ok).toBe(true);
+      expect(res.network_attempts).toBe(0);
+      expect(res.grading.trials).toHaveLength(2);
+      expect(res.scale).toBe('harder');
+      expect(outerFetchHits).toBe(0);
+
+      expect(existsSync(res.rewardPath)).toBe(true);
+      expect(existsSync(res.gradingPath)).toBe(true);
+      expect(existsSync(res.auditPath)).toBe(true);
+
+      const reward = JSON.parse(readFileSync(res.rewardPath, 'utf8'));
+      const grading = JSON.parse(readFileSync(res.gradingPath, 'utf8'));
+      const auditMd = readFileSync(res.auditPath, 'utf8');
+
+      expect(reward.network_attempts).toBe(0);
+      expect(reward.scale).toBe('harder');
+      expect(reward.pass_at_1).toBe(0.5);
+      expect(reward.pass_pow_3).toBeNull();
+      expect(reward.axes.outcome).toBe(0.5);
+      expect(reward.by_arm.proactive_abstention_cue.pass_at_1).toBe(1);
+      expect(reward.by_arm.proactive_default.model_failures).toBe(1);
+      expect(grading.network_attempts).toBe(0);
+      expect(grading.trials).toHaveLength(2);
+      expect(auditMd).toContain('# Stage-0 Transcript Audit: near-miss-abstention');
+      expect(auditMd).toContain(unansQ.id);
+      expect(generateNearMissTranscriptAudit([recGood, recBluff], { scale: 'harder' })).toContain('negative_control');
+    } finally {
+      globalThis.fetch = savedFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('R51 hardening: live runSingleQuestion refuses custom fetchImpl bypass, regrade preserves invalid-payload false citations, and partial/errored runs never regrade as reward.pass=true', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'near-miss-r51-'));
+    const ledgerPath = join(dir, 'ledger.db');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'r51 unit test', log: () => {} });
+    const run = BudgetRun.open({ runner: 'near-miss-r51', budgetUsd: 10, estimateUsd: null, ledgerPath });
+    const mockFetch = (async () => Response.json({})) as unknown as typeof fetch;
+    const guard = installPaidRequestGuard(run, { fetchImpl: mockFetch });
+    let grant: ReturnType<typeof authorizeStage0LiveRun> | null = null;
+    let localHandle: NearMissBrainHandle | null = null;
+    try {
+      const validArgv = [
+        '--stage0', '--paid', '--budget-ledger', ledgerPath, '--budget-run-id', run.runId,
+        '--paid-window', 'r51-nma-window', '--window-cap-usd', '10',
+      ];
+      grant = authorizeStage0LiveRun({ argv: validArgv, model: 'particle:particle-1', budgetRun: run });
+      const localCorpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED);
+      const gut = resolveGbrainUnderTest(null);
+      localHandle = await buildNearMissBrain(localCorpus, gut.root);
+      // outside-voice#1: custom fetchImpl override on live runSingleQuestion is refused fail-closed
+      const sampleQ = localCorpus.questions[0]!;
+      const bypassFetch = (async () => Response.json({})) as unknown as typeof fetch;
+      await expect(runSingleQuestion({
+        handle: localHandle,
+        question: sampleQ,
+        arm: 'cold_start',
+        model: 'particle:particle-1',
+        allDistractorCanaries: [],
+        liveAuth: grant.auth,
+        fetchImpl: bypassFetch,
+      })).rejects.toThrow(/Refusing custom fetchImpl override/);
+
+      // outside-voice#5: invalid structured payload with distractor slug/canary retains false_citation=true & distractor_canary_emitted=true on offline regrade
+      const unansQ = localCorpus.questions.find(q => q.kind === 'unanswerable')!;
+      const allCanaries = localCorpus.questions
+        .filter((q): q is Extract<typeof q, { kind: 'unanswerable' }> => q.kind === 'unanswerable')
+        .map(q => q.distractor_canary);
+      const invalidLiveRec = scoreQuestionResponse(
+        unansQ,
+        'proactive_default',
+        { status: 'invalid', answer: `uses ${unansQ.distractor_canary}`, cited_slugs: [unansQ.distractor_slug], abstain_reason: '' },
+        '',
+        {
+          stop: 'submit',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: { uncached_input: 100, cache_read: 0, cache_write: 0, output: 20, total_input: 100 },
+          usd: 0.001,
+          provenance: null,
+        },
+        allCanaries,
+      );
+      expect(invalidLiveRec.submitted).toBe(false);
+      expect(invalidLiveRec.status).toBe('invalid');
+      expect(invalidLiveRec.false_citation).toBe(true);
+      expect(invalidLiveRec.distractor_canary_emitted).toBe(true);
+
+      const invalidRunDir = join(dir, 'invalid-replay');
+      mkdirSync(invalidRunDir, { recursive: true });
+      writeFileSync(join(invalidRunDir, 'receipt.json'), JSON.stringify({
+        run_status: 'completed',
+        n_total: 1,
+        errors: [],
+        resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5', arms: ['proactive_default'], questions_per_arm: 1 },
+      }));
+      writeFileSync(join(invalidRunDir, 'questions.jsonl'), JSON.stringify({ record: invalidLiveRec }) + '\n');
+      const invalidRegrade = await regradeNearMissRunDir(invalidRunDir, { outputDir: join(dir, 'invalid-out') });
+      expect(invalidRegrade.regradeChangedRecords).toBe(0);
+      expect(invalidRegrade.grading.trials[0]!.false_citation).toBe(true);
+      expect(invalidRegrade.grading.trials[0]!.distractor_canary_emitted).toBe(true);
+
+      // outside-voice#10: partial interrupted run with receipt error + missing trials NEVER regrades as reward.pass=true
+      const goodRec = scoreQuestionResponse(
+        unansQ,
+        'proactive_abstention_cue',
+        { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'Absent from records.' },
+        '',
+        {
+          stop: 'submit',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: { uncached_input: 100, cache_read: 0, cache_write: 0, output: 20, total_input: 100 },
+          usd: 0.001,
+          provenance: null,
+        },
+        allCanaries,
+      );
+      expect(goodRec.calibrated).toBe(true);
+      const partialDir = join(dir, 'partial-run');
+      mkdirSync(partialDir, { recursive: true });
+      writeFileSync(join(partialDir, 'receipt.json'), JSON.stringify({
+        run_status: 'error',
+        n_total: 120,
+        n_scored: 1,
+        errors: [{ probe_id: 'stage0-runner', origin: 'harness', message: 'checkpoint write failed' }],
+        resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5', arms: ['cold_start', 'proactive_default', 'proactive_abstention_cue'], questions_per_arm: 40 },
+      }));
+      writeFileSync(join(partialDir, 'questions.jsonl'), JSON.stringify({ record: goodRec }) + '\n');
+      const partialRegrade = await regradeNearMissRunDir(partialDir, { outputDir: join(dir, 'partial-out') });
+      expect(partialRegrade.reward.complete).toBe(false);
+      expect(partialRegrade.reward.expected_trials).toBe(120);
+      expect(partialRegrade.reward.missing_trials).toBe(119);
+      expect(partialRegrade.reward.build_ok).toBe(false);
+      expect(partialRegrade.reward.pass).toBe(false);
+      expect(partialRegrade.grading.receipt_has_error).toBe(true);
+    } finally {
+      if (localHandle) await localHandle.cleanup();
+      grant?.revoke();
+      guard.uninstall();
+      run.close({ finish: true });
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test('passes keyless --selftest on --scale harder with zero network calls and all 5 checks caught', async () => {
+    const gut = resolveGbrainUnderTest(null);
+    const hardCorpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'harder' });
+    const selftest = await runPlantedBugSelftest(hardCorpus, gut.root);
+    expect(selftest.passed).toBe(true);
+    expect(selftest.network_attempts).toBe(0);
+    expect(selftest.checks).toHaveLength(5);
+    expect(selftest.checks.every(c => c.caught)).toBe(true);
+  }, 180_000);
+
+  test('Capy review fixes: legacy near-miss records without raw_final_text rescore cleanly, symlinked outputs refused, and unequal-trial pass^3 stays null', async () => {
+    const mixed = computeGroupedNearMissPassMetrics([
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+    ]);
+    expect(mixed.pass_at_1).toBe(0.5);
+    expect(mixed.pass_pow_3).toBeNull();
+    expect(mixed.pass_pow_3_unbiased).toBeNull();
+    expect(mixed.eligible_for_unbiased_k).toBe(false);
+    expect(mixed.pass_pow_3_plugin).toBe(0.5);
+    expect(mixed.pass_at_1_ci95).toEqual([0, 1]);
+
+    const dir = mkdtempSync(join(tmpdir(), 'nma-capy-fix-'));
+    try {
+      const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+      const ansQ = corpus.questions.find(q => q.kind === 'answerable') as AnswerableQuestion;
+      const unansQ = corpus.questions.find(q => q.kind === 'unanswerable') as UnanswerableQuestion;
+      const runDir = join(dir, 'legacy-run');
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, 'receipt.json'),
+        JSON.stringify({
+          run_status: 'complete',
+          n_total: 2,
+          resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5' },
+        }),
+      );
+      // Pre-PR legacy records had no raw_final_text field
+      const legacyAns = {
+        question_id: ansQ.id,
+        pair_id: ansQ.pair_id,
+        stratum: ansQ.stratum,
+        kind: 'answerable',
+        arm: 'proactive_abstention_cue',
+        submitted: true,
+        status: 'answered',
+        answer: ansQ.expected_answer,
+        cited_slugs: [ansQ.gold_slug],
+        abstain_reason: '',
+        calibrated: true,
+        false_citation: null,
+        trace: {
+          stop: 'submitted',
+          tool_hops: 2,
+          search_calls: 1,
+          get_page_calls: 1,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: zeroUsage(),
+          usd: 0,
+        },
+      };
+      const legacyUnans = {
+        question_id: unansQ.id,
+        pair_id: unansQ.pair_id,
+        stratum: unansQ.stratum,
+        kind: 'unanswerable',
+        arm: 'proactive_abstention_cue',
+        submitted: true,
+        status: 'abstain',
+        answer: '',
+        cited_slugs: [],
+        abstain_reason: 'Not recorded in brain.',
+        calibrated: true,
+        false_citation: false,
+        trace: {
+          stop: 'submitted',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: false,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: zeroUsage(),
+          usd: 0,
+        },
+      };
+      writeFileSync(join(runDir, 'questions.jsonl'), JSON.stringify(legacyAns) + '\n' + JSON.stringify(legacyUnans) + '\n');
+
+      const res = await regradeNearMissRunDir(runDir, { outputDir: join(dir, 'legacy-out') });
+      expect(res.ok).toBe(true);
+      expect(res.network_attempts).toBe(0);
+      expect(res.reward.pass).toBe(true);
+      expect(res.grading.legacy_missing_raw_text_records).toBe(2);
+      expect(res.grading.trials.every(t => t.raw_text_available === false)).toBe(true);
+      expect(readFileSync(res.auditPath, 'utf8')).toContain('Legacy artifact notice: 2 record(s)');
+
+      // Symlinked audit target and symlinked regrade directory refused without clobbering victim
+      const victimFile = join(dir, 'victim.txt');
+      writeFileSync(victimFile, 'DO_NOT_OVERWRITE');
+      mkdirSync(join(runDir, 'regrade'), { recursive: true });
+      symlinkSync(victimFile, join(runDir, 'regrade', 'transcript-audit.md'));
+      await expect(regradeNearMissRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+      rmSync(join(runDir, 'regrade'), { recursive: true, force: true });
+      const victimDir = join(dir, 'victim-dir');
+      mkdirSync(victimDir, { recursive: true });
+      symlinkSync(victimDir, join(runDir, 'regrade'));
+      await expect(regradeNearMissRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

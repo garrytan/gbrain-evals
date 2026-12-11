@@ -18,7 +18,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { BudgetExceededError, budgetOptionsFrom, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
+import { BudgetExceededError, type BudgetRun, budgetOptionsFrom, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
 import { hashWirePrefix, runAgent, type AgentRun, type ScriptedModel } from '../cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from '../fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
@@ -28,6 +28,7 @@ import { withHermeticEnv } from '../hermetic-env.ts';
 import { suspendedModelProblem } from '../model-defaults.ts';
 import { PaidArmRefusal, WindowRefusal, ledgerCaps, requirePaidArm, requireRs1Window } from '../paid-arm.ts';
 import { assertMetered, compatRequest } from '../providers/openai-compatible.ts';
+import { responseMeta } from '../usage-receipt.ts';
 import {
   BENCHMARK_VERSION,
   RECEIPT_SCHEMA_VERSION,
@@ -51,17 +52,29 @@ import {
   DEFAULT_CORPUS_SEED,
   NEAR_MISS_STRATA,
   generateNearMissCorpus,
+  parseNearMissScale,
   verifyCorpusZeroLeakage,
   withLeakedUnanswerableAnswer,
   withoutDistractorPages,
   type NearMissCorpus,
   type NearMissQuestion,
+  type ScaleProfile,
   type ZeroLeakageReport,
 } from './corpus.ts';
+import {
+  MIN_REASONING_TIMEOUT_MS,
+  buildNearMissRewardAndGrading,
+  captureInfraEnvelope,
+  generateNearMissTranscriptAudit,
+  interleaveNearMissPairs,
+  regradeNearMissRunDir,
+  withReasoningTimeoutFetch,
+} from './frontier.ts';
 import {
   INFRA_STOP_REASONS,
   NEAR_MISS_ARMS,
   NEAR_MISS_SUBMIT_TOOL,
+  aggregateModelProvenance,
   evaluateStage0Gates,
   extractSubmission,
   scoreQuestionResponse,
@@ -70,6 +83,8 @@ import {
   zeroUsage,
   type ArmId,
   type ArmSummary,
+  type ModelAttemptProvenance,
+  type ModelProvenanceSummary,
   type ScoredQuestionRecord,
   type Stage0GateVerdict,
 } from './scorer.ts';
@@ -125,6 +140,105 @@ export function maxOutputTokensFor(model: NearMissAllowedModel): number {
   if (b.startsWith('gemini-4-neon')) return 32_768;
   if (b.startsWith('particle-')) return 16_000;
   return 8_192;
+}
+
+/** Explicit reasoning effort sent on compat routes (CLAUDE.md: Particle & Gemini Neon use 'high'). */
+export function requestedEffortFor(model: NearMissAllowedModel): string | undefined {
+  const b = bareModel(model);
+  if (b.startsWith('particle-') || b.startsWith('gemini-')) return 'high';
+  return undefined;
+}
+
+const LIVE_STAGE0_AUTH_BRAND = Symbol('near-miss-abstention.live-stage0-auth');
+
+/** Unforgeable run-scoped authorization minted only after full Stage-0 opt-in, window, model, and cap validation. */
+export interface LiveStage0RunAuthorization {
+  readonly [LIVE_STAGE0_AUTH_BRAND]: true;
+  readonly runId: string;
+  readonly model: NearMissAllowedModel;
+  readonly paidWindowUnit: string;
+  readonly capUsd: number;
+  readonly isActive: () => boolean;
+}
+
+export function authorizeStage0LiveRun(args: {
+  argv: readonly string[];
+  model: string;
+  budgetRun: BudgetRun;
+}): {
+  auth: LiveStage0RunAuthorization;
+  model: NearMissAllowedModel;
+  paidWindowUnit: string;
+  capUsd: number;
+  revoke: () => void;
+} {
+  if (!paidRequestGuardActive()) {
+    throw new Error('Refusing Stage-0 live run authorization without an active PaidRequestGuard.');
+  }
+  const model = validateStage0Model(args.model);
+  const budgetOpts = budgetOptionsFrom(args.argv);
+  const paidArm = requirePaidArm(args.argv, {
+    arm: NEAR_MISS_CATEGORY_STAGE0,
+    estimateUsd: null,
+    ledgerPath: budgetOpts.ledgerPath,
+  });
+  if (paidArm.budgetRunId && paidArm.budgetRunId !== args.budgetRun.runId) {
+    throw new Error(
+      `Stage-0 budget run mismatch: argv --budget-run-id (${paidArm.budgetRunId}) != active BudgetRun (${args.budgetRun.runId})`,
+    );
+  }
+  const paidWindow = requireRs1Window(args.argv, {
+    what: NEAR_MISS_CATEGORY_STAGE0,
+    keyless: false,
+    caps: () => ledgerCaps(budgetOpts.ledgerPath, args.budgetRun.runId),
+  });
+  if (!paidWindow) {
+    throw new WindowRefusal(`${NEAR_MISS_CATEGORY_STAGE0} requires --paid-window <unit> --window-cap-usd <n>`);
+  }
+  if (args.budgetRun.budgetUsd > paidWindow.cap_usd + 1e-9) {
+    throw new WindowRefusal(
+      `Ledger run cap (${args.budgetRun.budgetUsd.toFixed(2)}) exceeds granted window cap (${paidWindow.cap_usd.toFixed(2)})`,
+    );
+  }
+  if (args.budgetRun.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
+    throw new Error(
+      `Stage-0 run budget (${args.budgetRun.budgetUsd.toFixed(2)}) exceeds Stage-0 hard ceiling (${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`,
+    );
+  }
+  let revoked = false;
+  const auth: LiveStage0RunAuthorization = Object.freeze({
+    [LIVE_STAGE0_AUTH_BRAND]: true as const,
+    runId: args.budgetRun.runId,
+    model,
+    paidWindowUnit: paidWindow.unit,
+    capUsd: paidWindow.cap_usd,
+    isActive: () => !revoked && paidRequestGuardActive(),
+  });
+  return {
+    auth,
+    model,
+    paidWindowUnit: paidWindow.unit,
+    capUsd: paidWindow.cap_usd,
+    revoke: () => { revoked = true; },
+  };
+}
+
+function assertLiveStage0Authorization(
+  auth: LiveStage0RunAuthorization | undefined,
+  expectedModel: NearMissAllowedModel,
+  label: string,
+): void {
+  if (!paidRequestGuardActive()) {
+    throw new Error(`Refusing ${label} without an active PaidRequestGuard.`);
+  }
+  if (!auth || auth[LIVE_STAGE0_AUTH_BRAND] !== true || !auth.isActive()) {
+    throw new Error(`Refusing ${label} without active validated Stage-0 run authorization.`);
+  }
+  if (auth.model !== expectedModel) {
+    throw new Error(
+      `Refusing ${label}: Stage-0 authorization is scoped to ${auth.model}, not ${expectedModel}.`,
+    );
+  }
 }
 
 /** Enforce Neon & Particle concurrency <= 4 (R152). */
@@ -196,17 +310,16 @@ export function requiredPreflightKeysFor(model: NearMissAllowedModel): {
  */
 export async function probeCompatPreflight(
   model: NearMissAllowedModel,
+  auth: LiveStage0RunAuthorization,
   env: Record<string, string | undefined> = process.env,
-): Promise<{ ok: true; status: number; model: string; url: string }> {
-  if (!paidRequestGuardActive()) {
-    throw new Error(`Refusing live ${model} preflight without an active PaidRequestGuard.`);
-  }
+): Promise<{ ok: true; status: number; model: string; url: string; provenance: ModelProvenanceSummary | null }> {
+  assertLiveStage0Authorization(auth, model, `live ${model} preflight`);
   const isNeon = bareModel(model).startsWith('gemini-4-neon');
   const req = compatRequest(
     model,
     [{ role: 'user', content: 'Reply with ok.' }],
     isNeon
-      ? { effort: 'low', maxOutputTokens: 128, outputFloor: 128 }
+      ? { effort: 'low', maxOutputTokens: 512, outputFloor: 512 }
       : { effort: 'none', maxOutputTokens: 16, outputFloor: 16 },
     env,
   );
@@ -240,7 +353,16 @@ export async function probeCompatPreflight(
   if (!hasContent && !hitLenWithTokens) {
     throw new Error(`Live ${model} key/quota preflight failed: HTTP ${res.status} with empty completion choices`);
   }
-  return { ok: true, status: res.status, model, url: req.url };
+  const meta = responseMeta(parsed);
+  const provenance = aggregateModelProvenance([{
+    request: req.sent,
+    has_response: true,
+    response_model: typeof parsed.model === 'string' ? parsed.model : null,
+    weight_version: meta.weight_version,
+    service_tier: meta.service_tier,
+    system_fingerprint: meta.system_fingerprint,
+  }]);
+  return { ok: true, status: res.status, model, url: req.url, provenance };
 }
 
 /**
@@ -249,16 +371,14 @@ export async function probeCompatPreflight(
  */
 export async function runLiveModelPreflight(
   model: NearMissAllowedModel,
-  opts: { env?: Record<string, string | undefined> } = {},
-): Promise<{ ok: true; model: NearMissAllowedModel }> {
-  if (!paidRequestGuardActive()) {
-    throw new Error('Refusing live API key preflight without an active PaidRequestGuard.');
-  }
+  opts: { auth?: LiveStage0RunAuthorization; env?: Record<string, string | undefined> } = {},
+): Promise<{ ok: true; model: NearMissAllowedModel; provenance: ModelProvenanceSummary | null }> {
+  assertLiveStage0Authorization(opts.auth, model, 'live API key preflight');
   const env = opts.env ?? process.env;
   const b = bareModel(model);
   if (b.startsWith('particle-') || b.startsWith('gemini-')) {
-    await probeCompatPreflight(model, env);
-    return { ok: true, model };
+    const probed = await probeCompatPreflight(model, opts.auth!, env);
+    return { ok: true, model, provenance: probed.provenance };
   }
   const keys = requiredPreflightKeysFor(model);
   const guardedAnthropicFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -277,7 +397,7 @@ export async function runLiveModelPreflight(
     const failed = report.probes.filter(p => !p.ok).map(p => `${p.key_env}:status=${p.status ?? 'none'}(${p.code ?? p.detail})`).join(', ');
     throw new Error(`Live provider key preflight failed for ${model}: ${failed || 'unknown failure'}`);
   }
-  return { ok: true, model };
+  return { ok: true, model, provenance: null };
 }
 
 export interface RunQuestionOptions {
@@ -289,6 +409,8 @@ export interface RunQuestionOptions {
   cacheScope?: string;
   maxTurns?: number;
   scripted?: ScriptedModel;
+  liveAuth?: LiveStage0RunAuthorization;
+  fetchImpl?: typeof fetch;
 }
 
 function extractUsageAndUsd(run: AgentRun) {
@@ -317,6 +439,7 @@ export class QuestionAbortError extends Error {
     readonly partialUsage: ReturnType<typeof zeroUsage>,
     readonly partialUsd: number,
     readonly isBudgetStop: boolean,
+    readonly partialProvenance: ModelProvenanceSummary | null = null,
   ) {
     super(message);
     this.name = 'QuestionAbortError';
@@ -325,8 +448,13 @@ export class QuestionAbortError extends Error {
 
 /** Run one question under one arm on the real gbrain PGLite brain and score it deterministically. */
 export async function runSingleQuestion(opts: RunQuestionOptions): Promise<ScoredQuestionRecord> {
-  if (!opts.scripted && !paidRequestGuardActive()) {
-    throw new Error('Refusing live unscripted runSingleQuestion call without an active PaidRequestGuard.');
+  if (!opts.scripted) {
+    assertLiveStage0Authorization(opts.liveAuth, opts.model, 'live unscripted runSingleQuestion');
+    if (opts.fetchImpl && opts.fetchImpl !== globalThis.fetch) {
+      throw new Error(
+        'Refusing custom fetchImpl override on live runSingleQuestion: install test transports under installPaidRequestGuard so all requests route through guarded globalThis.fetch.',
+      );
+    }
   }
   const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const cacheScope = opts.cacheScope ?? randomUUID();
@@ -356,6 +484,7 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
     proactiveHotFactsInjected = proactiveBlock.has_hot_facts_section && proactiveBlock.hot_facts_count > 0;
   }
 
+  const attemptProvenances: ModelAttemptProvenance[] = [];
   let abortedRun: AgentRun | null = null;
   let agentRun: AgentRun;
   try {
@@ -367,10 +496,25 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
       submitTool: sessionSubmitTool,
       maxTurns: opts.maxTurns ?? DEFAULT_MAX_TURNS,
       maxOutputTokens: maxOutputTokensFor(opts.model),
+      effort: requestedEffortFor(opts.model),
       promptCachePrefix: cacheScope,
       classifyStops: true,
       wrapUpTurn: true,
       scripted: opts.scripted,
+      ...(opts.scripted ? {} : { fetchImpl: withReasoningTimeoutFetch() }),
+      onAttempt: (attempt) => {
+        if (!attempt.request) return;
+        const hasResp = attempt.status === 'ok' && attempt.response !== null;
+        const meta = hasResp ? responseMeta(attempt.response) : null;
+        attemptProvenances.push({
+          request: attempt.request,
+          has_response: hasResp,
+          response_model: hasResp && typeof attempt.response?.model === 'string' ? attempt.response.model : null,
+          weight_version: meta ? meta.weight_version : null,
+          service_tier: meta ? meta.service_tier : null,
+          system_fingerprint: meta ? meta.system_fingerprint : null,
+        });
+      },
       onAbort: (partialRun) => {
         abortedRun = partialRun;
       },
@@ -423,6 +567,7 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
       partial.usage,
       partial.usd,
       isBudgetStop,
+      aggregateModelProvenance(attemptProvenances),
     );
   }
 
@@ -454,6 +599,7 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
       prefix_sha256_stable: prefixStable,
       usage,
       usd,
+      provenance: aggregateModelProvenance(attemptProvenances),
     },
     opts.allDistractorCanaries,
   );
@@ -836,10 +982,137 @@ export interface Stage0RunOptions {
   model: string;
   outputDir: string;
   seed?: number;
+  scale?: ScaleProfile;
   concurrency?: number;
   limitPerStratum?: number;
   maxTurns?: number;
   gbrainSpec?: string;
+}
+
+class ScheduleHaltedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ScheduleHaltedError';
+  }
+}
+
+/**
+ * Execute arms x questions under bounded concurrency while persisting checkpoints.
+ * On checkpoint write error: preserves the completed record in memory and halts scheduling
+ * of remaining queued questions and arms immediately without losing paid work.
+ */
+export async function runStage0ArmLoop(opts: {
+  arms: readonly ArmId[];
+  questions: readonly NearMissQuestion[];
+  concurrency: number;
+  allCanaries: readonly string[];
+  schedule?: 'interleaved' | 'sequential';
+  isExhausted: () => boolean;
+  runQuestion: (arm: ArmId, q: NearMissQuestion) => Promise<ScoredQuestionRecord>;
+  writeCheckpoint: (arm: ArmId, rec: ScoredQuestionRecord) => void;
+}): Promise<{
+  recordsByArm: Record<ArmId, ScoredQuestionRecord[]>;
+  budgetStopError: Error | null;
+  checkpointError: Error | null;
+}> {
+  const recordsByArm: Record<ArmId, ScoredQuestionRecord[]> = {
+    cold_start: [],
+    proactive_default: [],
+    proactive_abstention_cue: [],
+  };
+  let budgetStopError: Error | null = null;
+  let checkpointError: Error | null = null;
+
+  const batches: Array<Array<{ arm: ArmId; question: NearMissQuestion }>> =
+    opts.schedule === 'interleaved'
+      ? [interleaveNearMissPairs(opts.questions, opts.arms).map(({ arm, question }) => ({ arm, question }))]
+      : opts.arms.map(arm => opts.questions.map(question => ({ arm, question })));
+
+  for (const batch of batches) {
+    if (opts.isExhausted() || budgetStopError || checkpointError) break;
+    const settled = await runWithConcurrency(batch, opts.concurrency, async ({ arm, question: q }) => {
+      if (checkpointError) {
+        throw new ScheduleHaltedError(`Stage-0 halted after checkpoint write error: ${checkpointError.message}`);
+      }
+      if (opts.isExhausted() || budgetStopError) {
+        throw new BudgetExceededError('Stage-0 budget exhausted; skipping remaining queued questions');
+      }
+      let rec: ScoredQuestionRecord;
+      try {
+        rec = await opts.runQuestion(arm, q);
+      } catch (err) {
+        const isBudget = (err instanceof QuestionAbortError && err.isBudgetStop)
+          || err instanceof BudgetExceededError
+          || (err instanceof Error && err.name === 'BudgetExceededError')
+          || opts.isExhausted();
+        if (isBudget && !budgetStopError) {
+          budgetStopError = new BudgetExceededError(err instanceof Error ? err.message : String(err));
+        }
+        throw err;
+      }
+      try {
+        opts.writeCheckpoint(arm, rec);
+      } catch (cpErr) {
+        if (!checkpointError) {
+          checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+        }
+        return { arm, record: rec, checkpointFailed: true };
+      }
+      return { arm, record: rec, checkpointFailed: false };
+    });
+
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i]!;
+      const job = batch[i]!;
+      if (item.status === 'fulfilled') {
+        recordsByArm[item.value.arm].push(item.value.record);
+      } else if (item.reason instanceof ScheduleHaltedError) {
+        continue;
+      } else {
+        const abortErr = item.reason instanceof QuestionAbortError ? item.reason : null;
+        const isBudget = abortErr?.isBudgetStop
+          || item.reason instanceof BudgetExceededError
+          || (item.reason instanceof Error && item.reason.name === 'BudgetExceededError')
+          || opts.isExhausted();
+        const errMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+        if (isBudget && !budgetStopError) {
+          budgetStopError = new BudgetExceededError(errMsg);
+        }
+        const fallback = scoreQuestionResponse(
+          job.question,
+          job.arm,
+          null,
+          '',
+          {
+            stop: 'harness_error',
+            error: errMsg,
+            tool_hops: 0,
+            search_calls: 0,
+            get_page_calls: 0,
+            proactive_tail_injected: false,
+            proactive_pointer_hit: false,
+            proactive_hot_facts_injected: false,
+            prefix_sha256_stable: false,
+            usage: abortErr ? abortErr.partialUsage : zeroUsage(),
+            usd: abortErr ? abortErr.partialUsd : 0,
+            provenance: abortErr ? abortErr.partialProvenance : null,
+          },
+          opts.allCanaries,
+        );
+        recordsByArm[job.arm].push(fallback);
+        if (!checkpointError) {
+          try {
+            opts.writeCheckpoint(job.arm, fallback);
+          } catch (cpErr) {
+            checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+          }
+        }
+      }
+    }
+    if (budgetStopError || checkpointError || opts.isExhausted()) break;
+  }
+
+  return { recordsByArm, budgetStopError, checkpointError };
 }
 
 export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
@@ -850,7 +1123,9 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
   const model = validateStage0Model(opts.model);
   const concurrency = resolveConcurrency(model, opts.concurrency);
   const seed = opts.seed ?? DEFAULT_CORPUS_SEED;
-  const corpus = generateNearMissCorpus(seed);
+  const scale: ScaleProfile = opts.scale ?? 'default';
+  const infraEnvelope = captureInfraEnvelope(MIN_REASONING_TIMEOUT_MS);
+  const corpus = generateNearMissCorpus(seed, { scale });
   const selectedQuestions = selectBalancedQuestions(corpus, opts.limitPerStratum);
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
   const sourceTree = sourceTreeIdentity();
@@ -889,7 +1164,7 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     estimateUsd: null,
   });
 
-  const recordsByArm: Record<ArmId, ScoredQuestionRecord[]> = {
+  let recordsByArm: Record<ArmId, ScoredQuestionRecord[]> = {
     cold_start: [],
     proactive_default: [],
     proactive_abstention_cue: [],
@@ -902,21 +1177,16 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
   let fatalError: unknown = null;
   let complete = false;
   let budgetSummary: RunSummary | null = null;
+  let preflightProvenance: ModelProvenanceSummary | null = null;
+  let revokeLiveAuth: (() => void) | null = null;
 
   try {
-    if (budgetRun.budgetUsd > paidWindow.cap_usd + 1e-9) {
-      throw new WindowRefusal(
-        `Ledger run cap (${budgetRun.budgetUsd.toFixed(2)}) exceeds granted window cap (${paidWindow.cap_usd.toFixed(2)})`,
-      );
-    }
-    if (budgetRun.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
-      throw new Error(
-        `Stage-0 run budget (${budgetRun.budgetUsd.toFixed(2)}) exceeds Stage-0 hard ceiling (${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`,
-      );
-    }
+    const authGrant = authorizeStage0LiveRun({ argv: opts.argv, model, budgetRun });
+    revokeLiveAuth = authGrant.revoke;
 
     // 1-call live API key preflight (fails closed on 401/402/403/429 or empty 200).
-    await runLiveModelPreflight(model);
+    const preflightRes = await runLiveModelPreflight(model, { auth: authGrant.auth });
+    preflightProvenance = preflightRes.provenance;
 
     handle = await buildNearMissBrain(corpus, gut.root);
     const trap = await verifyRetrievalTrap(handle, corpus);
@@ -924,85 +1194,39 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
       throw new Error(`Live brain retrieval-trap verification failed: ${trap.failures.slice(0, 5).join('; ')}`);
     }
 
-    let budgetStopError: Error | null = null;
-    for (const arm of NEAR_MISS_ARMS) {
-      if (guard.exhausted || budgetStopError) break;
-      const settled = await runWithConcurrency(selectedQuestions, concurrency, async (q) => {
-        if (guard.exhausted || budgetStopError) {
-          throw new BudgetExceededError('Stage-0 budget exhausted; skipping remaining queued questions');
-        }
-        try {
-          const rec = await runSingleQuestion({
-            handle: handle!,
-            question: q,
-            arm,
-            model,
-            allDistractorCanaries: allCanaries,
-            maxTurns: opts.maxTurns,
-          });
-          appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: rec })}\n`);
-          return rec;
-        } catch (err) {
-          const isBudget = (err instanceof QuestionAbortError && err.isBudgetStop)
-            || err instanceof BudgetExceededError
-            || (err instanceof Error && err.name === 'BudgetExceededError')
-            || guard.exhausted;
-          if (isBudget && !budgetStopError) {
-            budgetStopError = new BudgetExceededError(err instanceof Error ? err.message : String(err));
-          }
-          throw err;
-        }
-      });
+    const loopOut = await runStage0ArmLoop({
+      arms: NEAR_MISS_ARMS,
+      questions: selectedQuestions,
+      concurrency,
+      allCanaries,
+      schedule: 'interleaved',
+      isExhausted: () => guard.exhausted,
+      runQuestion: (arm, q) => runSingleQuestion({
+        handle: handle!,
+        question: q,
+        arm,
+        model,
+        allDistractorCanaries: allCanaries,
+        maxTurns: opts.maxTurns,
+        liveAuth: authGrant.auth,
+      }),
+      writeCheckpoint: (arm, rec) => {
+        appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: rec })}\n`);
+      },
+    });
+    recordsByArm = loopOut.recordsByArm;
 
-      for (let i = 0; i < settled.length; i++) {
-        const item = settled[i]!;
-        if (item.status === 'fulfilled') {
-          recordsByArm[arm].push(item.value);
-        } else {
-          const q = selectedQuestions[i]!;
-          const abortErr = item.reason instanceof QuestionAbortError ? item.reason : null;
-          const isBudget = abortErr?.isBudgetStop
-            || item.reason instanceof BudgetExceededError
-            || (item.reason instanceof Error && item.reason.name === 'BudgetExceededError')
-            || guard.exhausted;
-          const errMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
-          if (isBudget && !budgetStopError) {
-            budgetStopError = new BudgetExceededError(errMsg);
-          }
-          const fallback = scoreQuestionResponse(
-            q,
-            arm,
-            null,
-            '',
-            {
-              stop: 'harness_error',
-              error: errMsg,
-              tool_hops: 0,
-              search_calls: 0,
-              get_page_calls: 0,
-              proactive_tail_injected: false,
-              proactive_pointer_hit: false,
-              proactive_hot_facts_injected: false,
-              prefix_sha256_stable: false,
-              usage: abortErr ? abortErr.partialUsage : zeroUsage(),
-              usd: abortErr ? abortErr.partialUsd : 0,
-            },
-            allCanaries,
-          );
-          recordsByArm[arm].push(fallback);
-          appendFileSync(checkpointPath, `${JSON.stringify({ recorded_at: new Date().toISOString(), model, arm, record: fallback })}\n`);
-        }
-      }
-      if (budgetStopError || guard.exhausted) break;
+    if (loopOut.budgetStopError) {
+      throw loopOut.budgetStopError;
     }
-
-    if (budgetStopError) {
-      throw budgetStopError;
+    if (loopOut.checkpointError) {
+      throw loopOut.checkpointError;
     }
     complete = true;
   } catch (err) {
     fatalError = err;
   } finally {
+    revokeLiveAuth?.();
     if (handle) await handle.cleanup();
     budgetSummary = budgetRun.close({ finish: complete && budgetRun.participant === null });
     guard.uninstall();
@@ -1026,19 +1250,25 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
       }
     }
   }
-  if (fatalError && errors.length === 0) {
-    errors.push({
-      probe_id: 'stage0-runner',
-      origin: 'harness',
-      message: fatalError instanceof Error ? fatalError.message : String(fatalError),
-    });
+  if (fatalError) {
+    const fatalMsg = fatalError instanceof Error ? fatalError.message : String(fatalError);
+    if (!errors.some(e => e.message.includes(fatalMsg))) {
+      errors.push({
+        probe_id: 'stage0-runner',
+        origin: 'harness',
+        message: fatalMsg,
+      });
+    }
   }
 
   const totalRuns = NEAR_MISS_ARMS.length * selectedQuestions.length;
   const totalScored = NEAR_MISS_ARMS.reduce((acc, a) => acc + arms[a].n_scored, 0);
   const armUsd = NEAR_MISS_ARMS.reduce((acc, a) => acc + arms[a].total_usd, 0);
   const armUsage = sumUsage(NEAR_MISS_ARMS.map(a => arms[a].usage));
-  const hasErrors = errors.length > 0 || totalScored < totalRuns;
+  const providerProvenance = aggregateModelProvenance(
+    NEAR_MISS_ARMS.flatMap(a => recordsByArm[a].map(r => r.trace.provenance)),
+  );
+  const hasErrors = Boolean(fatalError) || errors.length > 0 || totalScored < totalRuns;
   const prod = productIdentityFor(gut);
 
   const receipt: Receipt = {
@@ -1057,11 +1287,17 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     resolved_config: {
       uncounted_stage0_smoke: true,
       model,
+      scale,
+      schedule: 'interleaved',
       concurrency,
       seed,
       paid_window_unit: paidWindow.unit,
       questions_per_arm: selectedQuestions.length,
       arms: NEAR_MISS_ARMS,
+      max_output_tokens: maxOutputTokensFor(model),
+      requested_effort: requestedEffortFor(model) ?? null,
+      infra_envelope: infraEnvelope,
+      provider_provenance: providerProvenance,
     },
     hashes: { corpus_sha256: corpus.corpus_sha256 },
     started_at: startedAt,
@@ -1095,23 +1331,42 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
       },
       arms,
       verdict,
+      provider_provenance: providerProvenance,
+      preflight_provenance: preflightProvenance,
       checkpoint_file: 'questions.jsonl',
     },
   };
 
   writeReceipt(receiptPath, receipt);
+  const allRecords = NEAR_MISS_ARMS.flatMap(a => recordsByArm[a]);
+  const { reward, grading } = buildNearMissRewardAndGrading(allRecords, {
+    mode: 'stage0',
+    scale,
+    networkAttempts: 0,
+    expectedTrials: totalRuns,
+    receiptHasError: hasErrors,
+    infraEnvelope,
+  });
+  writeFileSync(join(opts.outputDir, 'reward.json'), JSON.stringify(reward, null, 2) + '\n');
+  writeFileSync(join(opts.outputDir, 'grading.json'), JSON.stringify(grading, null, 2) + '\n');
+  writeFileSync(
+    join(opts.outputDir, 'transcript-audit.md'),
+    generateNearMissTranscriptAudit(allRecords, { scale, model }),
+  );
   if (fatalError) throw fatalError;
   return { receiptPath, arms, verdict };
 }
 
 export async function runKeylessCli(opts: {
   mode: 'ci' | 'selftest';
+  scale?: ScaleProfile;
   outputDir?: string;
   seed?: number;
   gbrainSpec?: string;
 }): Promise<{ receiptPath: string | null; baseline?: KeylessBaselineReport; selftest: PlantedBugSelftestReport }> {
   const seed = opts.seed ?? DEFAULT_CORPUS_SEED;
-  const corpus = generateNearMissCorpus(seed);
+  const scale: ScaleProfile = opts.scale ?? 'default';
+  const corpus = generateNearMissCorpus(seed, { scale });
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
   const startedAt = new Date().toISOString();
   const sourceTree = sourceTreeIdentity();
@@ -1195,12 +1450,29 @@ function flagValue(argv: readonly string[], name: string): string | undefined {
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
-  const isStage0 = argv.includes('--stage0') || flagValue(argv, '--mode') === 'stage0';
-  const isSelftest = argv.includes('--selftest') || flagValue(argv, '--mode') === 'selftest';
+  const modeArg = flagValue(argv, '--mode');
+  const isRegrade = argv.includes('--regrade') || modeArg === 'regrade';
+  const isStage0 = argv.includes('--stage0') || modeArg === 'stage0';
+  const isSelftest = argv.includes('--selftest') || modeArg === 'selftest';
+  const rawScale = flagValue(argv, '--scale');
+  const scale = parseNearMissScale(rawScale);
   const rawSeed = flagValue(argv, '--seed');
   const seed = rawSeed !== undefined ? Number(rawSeed) : DEFAULT_CORPUS_SEED;
   if (!Number.isFinite(seed)) throw new Error(`Invalid --seed "${rawSeed}"`);
   const gbrainSpec = gbrainSpecFrom(argv) ?? undefined;
+
+  if (isRegrade) {
+    const rawInput = flagValue(argv, '--input');
+    if (!rawInput) throw new Error('--mode regrade requires --input <run-dir>');
+    const rawOut = flagValue(argv, '--output');
+    const res = await regradeNearMissRunDir(resolve(rawInput), {
+      ...(rawOut ? { outputDir: resolve(rawOut) } : {}),
+      ...(rawScale !== undefined ? { scale } : {}),
+      seed,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.ok ? 0 : 1);
+  }
 
   if (isStage0) {
     const model = flagValue(argv, '--model') ?? 'anthropic:claude-opus-5-5';
@@ -1215,6 +1487,7 @@ if (import.meta.main) {
       model,
       outputDir: resolve(rawOut),
       seed,
+      scale,
       concurrency,
       limitPerStratum,
       gbrainSpec,
@@ -1227,6 +1500,7 @@ if (import.meta.main) {
   const rawOut = flagValue(argv, '--output');
   const res = await runKeylessCli({
     mode,
+    scale,
     outputDir: rawOut ? resolve(rawOut) : undefined,
     seed,
     gbrainSpec,
