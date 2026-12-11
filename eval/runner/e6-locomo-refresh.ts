@@ -507,6 +507,18 @@ export function judgedAnswerDigest(ans: Pick<AnswerRow, 'text'> & Partial<Pick<A
   return sha256(JSON.stringify({ context_sha256: ans.context_sha256 ?? null, text: ans.text }));
 }
 
+export function hasRequiredParticleProvenance(ans: Pick<AnswerRow, 'sent' | 'response_meta'>): boolean {
+  const limit = ans.sent?.output_limit;
+  const wv = ans.response_meta?.weight_version;
+  return (
+    typeof limit === 'number' &&
+    Number.isFinite(limit) &&
+    limit > 0 &&
+    typeof wv === 'string' &&
+    wv.trim().length > 0
+  );
+}
+
 export function retrieveOutDirSha256(outDir: string): string {
   const resolved = resolve(outDir);
   try {
@@ -955,6 +967,8 @@ export function validatePublicationGate(input: {
   retrievalCheck?: RetrievalGateCheck;
   expectedJudgmentPoolSha?: Readonly<Record<string, string>>;
   questionSelectionCheck?: { valid: boolean; reason?: string };
+  particleProvenanceMissing?: ReadonlyArray<string>;
+  contextConsistencyFailures?: ReadonlyArray<string>;
 }): { passes: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (input.questionSelectionCheck && !input.questionSelectionCheck.valid) {
@@ -999,6 +1013,16 @@ export function validatePublicationGate(input: {
       }
     }
   }
+  if (input.particleProvenanceMissing && input.particleProvenanceMissing.length > 0) {
+    reasons.push(
+      `missing Particle req.sent or response_meta.weight_version provenance on ${input.particleProvenanceMissing.length} scored row(s) (first: ${input.particleProvenanceMissing[0]})`,
+    );
+  }
+  if (input.contextConsistencyFailures && input.contextConsistencyFailures.length > 0) {
+    reasons.push(
+      `answer/context consistency failure on ${input.contextConsistencyFailures.length} check(s) (first: ${input.contextConsistencyFailures[0]})`,
+    );
+  }
   return { passes: reasons.length === 0, reasons };
 }
 
@@ -1022,6 +1046,35 @@ function flag(argv: readonly string[], name: string): string | undefined {
 
 function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
+}
+
+export function parseArmFlag(argv: readonly string[]): string | undefined {
+  let raw: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    let nextVal: string | undefined;
+    if (a === '--arm') {
+      const v = argv[i + 1];
+      if (v === undefined || v.trim() === '' || v.startsWith('-')) {
+        throw new Error('invalid --arm flag: missing arm value (refusing to widen to all arms)');
+      }
+      nextVal = v;
+      i++;
+    } else if (a.startsWith('--arm=')) {
+      const v = a.slice('--arm='.length);
+      if (v.trim() === '') {
+        throw new Error('invalid --arm= flag: empty arm value (refusing to widen to all arms)');
+      }
+      nextVal = v;
+    } else {
+      continue;
+    }
+    if (raw !== undefined && raw !== nextVal) {
+      throw new Error(`conflicting --arm flags: ${raw} vs ${nextVal}`);
+    }
+    raw = nextVal;
+  }
+  return raw;
 }
 
 export function parseDateRepackFlag(argv: readonly string[]): boolean {
@@ -1524,6 +1577,56 @@ export function assertLivePreflightGate(
   }
 }
 
+export function assertValidPilotQuestions(
+  pilotQuestions: readonly MemoryQuestion[],
+  campaign: CampaignConfig,
+  pilotQuestionsPath: string,
+  expectedSelection: readonly FrozenLocomoSelectionEntry[] = loadFrozenLocomoSelection(),
+): void {
+  if (!Array.isArray(pilotQuestions) || pilotQuestions.length === 0) {
+    throw new Error(`refusing run: empty ${pilotQuestionsPath}`);
+  }
+  if (campaign.exactPilotCount !== undefined && pilotQuestions.length !== campaign.exactPilotCount) {
+    throw new Error(
+      `refusing run: ${campaign.id} requires exactly ${campaign.exactPilotCount} pilot questions in ${pilotQuestionsPath}, got ${pilotQuestions.length}`,
+    );
+  }
+  const seenPilotIds = new Set<string>();
+  for (const pq of pilotQuestions) {
+    if (typeof pq?.id !== 'string' || !pq.id.trim()) {
+      throw new Error(`refusing run: ${pilotQuestionsPath} contains a pilot question with a missing id`);
+    }
+    if (seenPilotIds.has(pq.id)) {
+      throw new Error(`refusing run: ${pilotQuestionsPath} contains duplicate pilot question id ${pq.id}`);
+    }
+    seenPilotIds.add(pq.id);
+  }
+  if (campaign.exactPilotCount !== undefined) {
+    const expectedPilot = selectPilotQuestions(expectedSelection as unknown as MemoryQuestion[], campaign.exactPilotCount);
+    const expectedPilotById = new Map(expectedPilot.map(e => [e.id, e as unknown as FrozenLocomoSelectionEntry]));
+    for (const pq of pilotQuestions) {
+      const exp = expectedPilotById.get(pq.id);
+      if (!exp) {
+        throw new Error(
+          `refusing run: pilot question id ${pq.id} in ${pilotQuestionsPath} is not in the preregistered ${campaign.exactPilotCount}-question LoCoMo10 pilot set`,
+        );
+      }
+      if (pq.conversation && pq.conversation !== exp.conversation) {
+        throw new Error(`refusing run: pilot question ${pq.id} conversation mismatch (${pq.conversation} !== ${exp.conversation})`);
+      }
+      if (pq.category && pq.category !== exp.category) {
+        throw new Error(`refusing run: pilot question ${pq.id} category mismatch (${pq.category} !== ${exp.category})`);
+      }
+      if (typeof pq.question === 'string' && sha256(pq.question) !== exp.question_sha256) {
+        throw new Error(`refusing run: pilot question ${pq.id} content digest mismatch against frozen selection`);
+      }
+      if (typeof pq.answer === 'string' && sha256(pq.answer) !== exp.answer_sha256) {
+        throw new Error(`refusing run: pilot question ${pq.id} reference answer digest mismatch against frozen selection`);
+      }
+    }
+  }
+}
+
 export function assertCountedLaunchGates(
   out: string,
   campaign: CampaignConfig,
@@ -1538,48 +1641,7 @@ export function assertCountedLaunchGates(
     throw new Error(`refusing counted run without ${pilotQuestionsPath}; run prepare and --pilot stages first`);
   }
   const pilotQuestions = JSON.parse(readFileSync(pilotQuestionsPath, 'utf8')) as MemoryQuestion[];
-  if (!Array.isArray(pilotQuestions) || pilotQuestions.length === 0) {
-    throw new Error(`refusing counted run: empty ${pilotQuestionsPath}`);
-  }
-  if (campaign.exactPilotCount !== undefined && pilotQuestions.length !== campaign.exactPilotCount) {
-    throw new Error(
-      `refusing counted run: ${campaign.id} requires exactly ${campaign.exactPilotCount} pilot questions in ${pilotQuestionsPath}, got ${pilotQuestions.length}`,
-    );
-  }
-  const seenPilotIds = new Set<string>();
-  for (const pq of pilotQuestions) {
-    if (typeof pq?.id !== 'string' || !pq.id.trim()) {
-      throw new Error(`refusing counted run: ${pilotQuestionsPath} contains a pilot question with a missing id`);
-    }
-    if (seenPilotIds.has(pq.id)) {
-      throw new Error(`refusing counted run: ${pilotQuestionsPath} contains duplicate pilot question id ${pq.id}`);
-    }
-    seenPilotIds.add(pq.id);
-  }
-  if (campaign.exactPilotCount !== undefined) {
-    const expectedPilot = selectPilotQuestions(expectedSelection as unknown as MemoryQuestion[], campaign.exactPilotCount);
-    const expectedPilotById = new Map(expectedPilot.map(e => [e.id, e as unknown as FrozenLocomoSelectionEntry]));
-    for (const pq of pilotQuestions) {
-      const exp = expectedPilotById.get(pq.id);
-      if (!exp) {
-        throw new Error(
-          `refusing counted run: pilot question id ${pq.id} in ${pilotQuestionsPath} is not in the preregistered ${campaign.exactPilotCount}-question LoCoMo10 pilot set`,
-        );
-      }
-      if (pq.conversation && pq.conversation !== exp.conversation) {
-        throw new Error(`refusing counted run: pilot question ${pq.id} conversation mismatch (${pq.conversation} !== ${exp.conversation})`);
-      }
-      if (pq.category && pq.category !== exp.category) {
-        throw new Error(`refusing counted run: pilot question ${pq.id} category mismatch (${pq.category} !== ${exp.category})`);
-      }
-      if (typeof pq.question === 'string' && sha256(pq.question) !== exp.question_sha256) {
-        throw new Error(`refusing counted run: pilot question ${pq.id} content digest mismatch against frozen selection`);
-      }
-      if (typeof pq.answer === 'string' && sha256(pq.answer) !== exp.answer_sha256) {
-        throw new Error(`refusing counted run: pilot question ${pq.id} reference answer digest mismatch against frozen selection`);
-      }
-    }
-  }
+  assertValidPilotQuestions(pilotQuestions, campaign, pilotQuestionsPath, expectedSelection);
   const pilotRetrievePath = join(out, 'pilot-retrieve-receipt.json');
   if (!existsSync(pilotRetrievePath)) {
     throw new Error(`refusing counted run without completed pilot retrieve receipt at ${pilotRetrievePath}; run --pilot stages first`);
@@ -1643,6 +1705,11 @@ export function assertCountedLaunchGates(
         }
         if (a.outcome === 'scored') {
           scoredCount++;
+          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:') && !hasRequiredParticleProvenance(a)) {
+            throw new Error(
+              `refusing counted run: missing Particle req.sent or response_meta.weight_version provenance on pilot answer for ${reader} / ${arm} / ${pq.id}`,
+            );
+          }
           const j = pilotJudgments.get(`${arm}|${reader}|${pq.id}`);
           if (!j || j.outcome !== 'scored' || j.score === null) {
             throw new Error(`refusing counted run: missing or failed pilot judgment for ${reader} / ${arm} / ${pq.id}`);
@@ -2374,6 +2441,7 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
         fallbackDate,
         counter,
       });
+      const approxContextTokens = Math.ceil(pack.delivered.chars_delivered / 4);
       const approxPromptTokens = APPROX_COUNTER.perReader(APPROX_COUNTER.measure(pack.prompt))['*'] ?? pack.tokens;
       const readerPromptTokens = counter.perReader(counter.measure(pack.prompt));
       pasteContexts.push({
@@ -2384,7 +2452,7 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
         tokens: pack.tokens,
         budget_tokens: null,
         budget_unit: 'unbounded',
-        approx_context_tokens: approxPromptTokens,
+        approx_context_tokens: approxContextTokens,
         approx_prompt_tokens: approxPromptTokens,
         reader_context_tokens: { ...pack.reader_tokens },
         reader_prompt_tokens: readerPromptTokens,
@@ -2452,6 +2520,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const corpus = loadCorpus('locomo');
   const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
   const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
   const targetConvs = [...new Set(questions.map(q => q.conversation))].sort();
 
   const outSha = retrieveOutDirSha256(out);
@@ -2731,7 +2800,7 @@ export async function runPool<T>(items: readonly T[], concurrency: number, fn: (
 
 async function cmdAnswer(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
-  const arms = resolveArmSelection(flag(argv, '--arm'), campaign);
+  const arms = resolveArmSelection(parseArmFlag(argv), campaign);
   const readers = (flag(argv, '--readers') ?? campaign.readers.join(',')).split(',').filter(Boolean);
   for (const r of readers) judgeForReader(r, campaign);
   const pilot = hasFlag(argv, '--pilot');
@@ -2743,7 +2812,9 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
 
-  const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
   const qIds = new Set(questions.map(q => q.id));
 
   const ctxByArm = new Map<ArmName, Map<string, ContextRow>>();
@@ -2769,9 +2840,15 @@ async function cmdAnswer(argv: readonly string[], out: string) {
       for (const arm of arms) {
         const outPath = join(baseDir, arm, `${slug(reader)}.ndjson`);
         const existing = latestBy(readJsonl<AnswerRow>(outPath), r => r.question_id);
+        const armCtxMap = ctxByArm.get(arm);
         const done = new Set(
           [...existing.values()]
-            .filter(r => isTerminalAnswerOutcome(r.outcome, retryMayHaveBilled))
+            .filter(r => {
+              if (!isTerminalAnswerOutcome(r.outcome, retryMayHaveBilled)) return false;
+              const curCtx = armCtxMap?.get(r.question_id);
+              if (curCtx && r.context_sha256 && r.context_sha256 !== curCtx.context_sha256) return false;
+              return true;
+            })
             .map(r => r.question_id),
         );
         const todo = questions.filter(q => qIds.has(q.id) && !done.has(q.id));
@@ -2975,7 +3052,9 @@ async function cmdJudge(argv: readonly string[], out: string) {
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
 
-  const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
   const qById = new Map(questions.map(q => [q.id, q]));
   const instrument = instrumentFor('locomo');
 
@@ -3651,6 +3730,26 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
 
   const perReader: Record<string, unknown> = {};
   const armCoverage: Array<{ reader: string; arm: ArmName; accounted: number; readerErrors: number; judgeErrors: number }> = [];
+  const particleProvenanceMissing: string[] = [];
+  const contextConsistencyFailures: string[] = [];
+  if (campaign.requireJudgmentAnswerDigest) {
+    const gbrainCtxMap = new Map<GbrainArmName, Map<string, ContextRow>>();
+    for (const spec of campaign.gbrainArms) {
+      gbrainCtxMap.set(spec.arm, contextsByArm.get(spec.arm) ?? new Map());
+    }
+    try {
+      assertConsistentArmContexts(campaign, questions, uniqueRetrievalMap, gbrainCtxMap);
+    } catch (e) {
+      contextConsistencyFailures.push(String((e as Error)?.message ?? e));
+    }
+    const pasteCtx = contextsByArm.get('whole-conversation-paste') ?? new Map<string, ContextRow>();
+    for (const q of questions) {
+      if (!pasteCtx.has(q.id)) {
+        contextConsistencyFailures.push(`missing whole-conversation-paste context row for ${q.id}`);
+        break;
+      }
+    }
+  }
   const pooledPairs: PairedItem[] = [];
   let pooledGbrainCorrect = 0, pooledPasteCorrect = 0, pooledN = 0;
 
@@ -3687,6 +3786,18 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         if (typeof localTok === 'number' && Number.isFinite(localTok)) localPromptToks.push(localTok);
         if (a.safety_stop || a.outcome === 'safety_stop') { safetyStops++; continue; }
         if (a.outcome !== 'scored') { readerErrors++; continue; }
+        if (campaign.requireJudgmentAnswerDigest) {
+          if (reader.startsWith('particle:') && !hasRequiredParticleProvenance(a)) {
+            particleProvenanceMissing.push(`${reader}/${arm}/${q.id}`);
+          }
+          if (!ctxRow) {
+            contextConsistencyFailures.push(`missing context row for ${reader}/${arm}/${q.id}`);
+          } else if (a.context_sha256 !== ctxRow.context_sha256) {
+            contextConsistencyFailures.push(
+              `stale answer context_sha256 for ${reader}/${arm}/${q.id} (answer=${a.context_sha256}, latest_context=${ctxRow.context_sha256})`,
+            );
+          }
+        }
         if (!j || j.outcome !== 'scored' || j.score === null) { judgeErrors++; continue; }
         if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
           const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
@@ -3771,6 +3882,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         }
       }
       const delta = pairs.length ? clusteredPairedDelta(pairs, { draws: 10_000, seed: campaign.defaultSeed }) : null;
+      const isPasteComparison = armA === 'whole-conversation-paste';
       return delta
         ? {
             arm_a: armA,
@@ -3779,16 +3891,14 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
             n_clusters: delta.n_clusters,
             arm_a_acc: delta.mean_a,
             arm_b_acc: delta.mean_b,
-            paste_acc: delta.mean_a,
-            gbrain_acc: delta.mean_b,
+            ...(isPasteComparison ? { paste_acc: delta.mean_a, gbrain_acc: delta.mean_b } : {}),
             delta: delta.delta,
             ci95: delta.ci95,
             p_two_sided_sign_flip: delta.p_two_sided,
             p_method: delta.p_method,
             b_only: bOnly,
             a_only: aOnly,
-            gbrain_only: bOnly,
-            paste_only: aOnly,
+            ...(isPasteComparison ? { gbrain_only: bOnly, paste_only: aOnly } : {}),
             mcnemar_exact_p: exactMcNemar(bOnly, aOnly),
           }
         : null;
@@ -3855,6 +3965,9 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
       deferredPages: expectedRetrievalRows.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0),
       rerankMissing: expectedRetrievalRows.filter(r => !r.rerank_present).length,
     },
+    ...(campaign.requireJudgmentAnswerDigest
+      ? { particleProvenanceMissing, contextConsistencyFailures }
+      : {}),
   });
   if (!gate.passes && !allowPartial) {
     throw new Error(`publication gate failed (pass --allow-partial for diagnostic-only output): ${gate.reasons.join('; ')}`);

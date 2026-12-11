@@ -18,6 +18,7 @@ import {
   assertCompleteJudgmentPool,
   assertConsistentArmContexts,
   assertCountedLaunchGates,
+  assertValidPilotQuestions,
   assertLivePreflightGate,
   assertPanelCompleteness,
   campaignArms,
@@ -25,7 +26,9 @@ import {
   cmdPanelCheck,
   cmdPanelExport,
   computeJudgmentPoolSha256,
+  hasRequiredParticleProvenance,
   judgedAnswerDigest,
+  parseArmFlag,
   loadFrozenLocomoSelection,
   needsJudgment,
   packGbrainArmContext,
@@ -384,9 +387,12 @@ describe('GST-6125: 6 Pass-3 Astra runner-edge hardening fixes in e6-locomo-refr
         const armDir = join(dir, 'pilot', 'answers', arm);
         mkdirSync(armDir, { recursive: true });
         for (const r of campaign.readers) {
+          const pMeta = r.startsWith('particle:')
+            ? { sent: { effort_sent: 'medium', effort_effective: 'medium', output_limit: 2048 }, response_meta: { weight_version: 'p1-2026-12' } }
+            : {};
           writeFileSync(
             join(armDir, `${slug(r)}.ndjson`),
-            canonicalPilot.map(q => JSON.stringify({ question_id: q.id, arm, reader: r, outcome: 'scored', text: 'ok', context_sha256: 'ctx-p' })).join('\n') + '\n',
+            canonicalPilot.map(q => JSON.stringify({ question_id: q.id, arm, reader: r, outcome: 'scored', text: 'ok', context_sha256: 'ctx-p', ...pMeta })).join('\n') + '\n',
           );
           for (const q of canonicalPilot) {
             jLines.push(JSON.stringify({ question_id: q.id, arm, reader: r, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1, answer_sha256: ansDigest }));
@@ -396,6 +402,19 @@ describe('GST-6125: 6 Pass-3 Astra runner-edge hardening fixes in e6-locomo-refr
       mkdirSync(join(dir, 'pilot', 'judgments'), { recursive: true });
       writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), jLines.join('\n') + '\n');
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-pilot', ledgerPath)).not.toThrow();
+
+      // Missing Particle provenance on pilot answer -> FAIL CLOSED
+      const pFile = join(dir, 'pilot', 'answers', 'gbrain_5k', `${slug('particle:particle-1')}.ndjson`);
+      const pSaved = readFileSync(pFile, 'utf8');
+      writeFileSync(
+        pFile,
+        canonicalPilot.map(q => JSON.stringify({ question_id: q.id, arm: 'gbrain_5k', reader: 'particle:particle-1', outcome: 'scored', text: 'ok', context_sha256: 'ctx-p' })).join('\n') + '\n',
+      );
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-pilot', ledgerPath)).toThrow(/missing Particle req\.sent or response_meta\.weight_version/i);
+      writeFileSync(pFile, pSaved);
+
+      // Pilot entry validation fails closed before any pilot spend on tampered pilot-questions.json
+      expect(() => assertValidPilotQuestions(canonicalPilot.slice(0, 3) as unknown as MemoryQuestion[], campaign, 'pilot-questions.json')).toThrow(/requires exactly 10 pilot questions/i);
 
       // Tampering a pilot judgment answer_sha256 -> FAIL CLOSED
       const badLines = [jLines[0]!.replace(ansDigest, '0'.repeat(64)), ...jLines.slice(1)];
@@ -541,6 +560,13 @@ describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, deliver
     expect(resolveArmSelection('paste', campaign)).toEqual(['whole-conversation-paste']);
     expect(resolveArmSelection('gbrain_5k,gbrain_12k', campaign)).toEqual(['gbrain_5k', 'gbrain_12k']);
     expect(() => resolveArmSelection('bogus-arm', campaign)).toThrow(/invalid --arm/i);
+    expect(parseArmFlag(['answer', '--arm=gbrain_5k'])).toBe('gbrain_5k');
+    expect(parseArmFlag(['answer', '--arm', 'gbrain_12k'])).toBe('gbrain_12k');
+    expect(() => parseArmFlag(['answer', '--arm'])).toThrow(/missing arm value/i);
+    expect(() => parseArmFlag(['answer', '--arm', '--pilot'])).toThrow(/missing arm value/i);
+    expect(() => parseArmFlag(['answer', '--arm='])).toThrow(/empty arm value/i);
+    expect(hasRequiredParticleProvenance({ sent: { effort_sent: 'medium', effort_effective: 'medium', output_limit: 2048 }, response_meta: { weight_version: 'p1-v1' } })).toBe(true);
+    expect(hasRequiredParticleProvenance({ sent: { effort_sent: 'medium', effort_effective: 'medium', output_limit: 2048 }, response_meta: { weight_version: null } })).toBe(false);
 
     const allReaders = new Set(campaign.readers);
     expect(() => assertPanelCompleteness(campaign, 120, { gbrain_5k: 40, gbrain_12k: 40, 'whole-conversation-paste': 40 }, allReaders, campaign.readers, 120)).not.toThrow();
@@ -672,6 +698,28 @@ describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, deliver
       expect(analysis.pooled_comparisons.gbrain_12k_minus_paste.delta).toBeCloseTo(0.25, 4);
       expect(analysis.per_reader['gemini:gemini-4-neon'].arms.gbrain_12k.delivered_tokens.local_prompt_tokens.median).toBe(11840);
       expect(analysis.per_reader['gemini:gemini-4-neon'].arms.gbrain_12k.delivered_tokens.provider_input_tokens.median).toBe(11800);
+      // Budget-only comparison omits legacy paste_acc/paste_only aliases while paste comparisons keep them
+      expect(analysis.per_reader['gemini:gemini-4-neon'].paired_comparisons.gbrain_12k_minus_gbrain_5k.paste_acc).toBeUndefined();
+      expect(analysis.per_reader['gemini:gemini-4-neon'].paired_comparisons.gbrain_12k_minus_gbrain_5k.paste_only).toBeUndefined();
+      expect(analysis.per_reader['gemini:gemini-4-neon'].paired_comparisons.gbrain_5k_minus_paste.paste_acc).toBeDefined();
+
+      // Publication gate fails closed if a scored Particle answer loses weight_version provenance
+      const pAnsPath = join(dir, 'answers', 'gbrain_12k', `${slug('particle:particle-1')}.ndjson`);
+      const pAnsOrig = readFileSync(pAnsPath, 'utf8');
+      const firstLine = JSON.parse(pAnsOrig.split('\n')[0]!) as Record<string, unknown>;
+      delete firstLine.response_meta;
+      writeFileSync(pAnsPath, [JSON.stringify(firstLine), ...pAnsOrig.trim().split('\n').slice(1)].join('\n') + '\n');
+      expect(() => cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection)).toThrow(/missing Particle req\.sent or response_meta\.weight_version/i);
+      writeFileSync(pAnsPath, pAnsOrig);
+
+      // Publication gate fails closed if an answer context_sha256 drifts from the latest arm context row
+      const ctx12kPath = join(dir, 'gbrain-12k-contexts.ndjson');
+      const ctx12kOrig = readFileSync(ctx12kPath, 'utf8');
+      const firstCtx = JSON.parse(ctx12kOrig.split('\n')[0]!) as Record<string, unknown>;
+      firstCtx.context_sha256 = 'regenerated-context-sha';
+      writeFileSync(ctx12kPath, [JSON.stringify(firstCtx), ...ctx12kOrig.trim().split('\n').slice(1)].join('\n') + '\n');
+      expect(() => cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection)).toThrow(/answer\/context consistency failure/i);
+      writeFileSync(ctx12kPath, ctx12kOrig);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
