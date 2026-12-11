@@ -349,6 +349,59 @@ export function summarizeTriggerBuckets(rows: readonly Cat8TrialScore[]): {
   };
 }
 
+export interface Cat8Thresholds {
+  brain_first_compliance: number;
+  back_link_compliance: number;
+  citation_format: number;
+  tier_escalation: number;
+  trigger_recall: number;
+  max_false_trigger_rate: number;
+}
+
+export const DEFAULT_CAT8_THRESHOLDS: Readonly<Cat8Thresholds> = {
+  brain_first_compliance: 0.95,
+  back_link_compliance: 0.9,
+  citation_format: 0.95,
+  tier_escalation: 0.8,
+  trigger_recall: 0.9,
+  max_false_trigger_rate: 0.1,
+};
+
+export function evaluateCat8ThresholdGate(
+  rows: readonly Cat8TrialScore[],
+  overrides?: Partial<Cat8Thresholds>,
+): boolean {
+  const thresholds: Cat8Thresholds = { ...DEFAULT_CAT8_THRESHOLDS, ...overrides };
+  const total = rows.length;
+  const positiveRows = rows.filter(p => p.should_trigger);
+  const brain = positiveRows.filter(p => p.brain_first_compliant).length;
+  const back = rows.filter(p => p.back_link_compliant).length;
+  const cite = rows.filter(p => p.citation_format_compliant).length;
+  const tier = rows.filter(p => p.tier_escalation_correct).length;
+  const triggerMetrics = summarizeTriggerBuckets(rows);
+
+  const brainFirstRate = positiveRows.length === 0 ? 0 : brain / positiveRows.length;
+  const backLinkRate = total === 0 ? 0 : back / total;
+  const citationRate = total === 0 ? 0 : cite / total;
+  const tierRate = total === 0 ? 0 : tier / total;
+
+  const positiveGateOk =
+    positiveRows.length === 0 ||
+    (brainFirstRate >= thresholds.brain_first_compliance &&
+      triggerMetrics.trigger_recall >= thresholds.trigger_recall);
+  const negativeGateOk =
+    triggerMetrics.negative_control_probes === 0 ||
+    triggerMetrics.false_trigger_rate <= thresholds.max_false_trigger_rate;
+
+  return (
+    positiveGateOk &&
+    negativeGateOk &&
+    backLinkRate >= thresholds.back_link_compliance &&
+    citationRate >= thresholds.citation_format &&
+    tierRate >= thresholds.tier_escalation
+  );
+}
+
 export function meanAxes(rows: readonly Cat8TrialScore[]): FourAxisScore {
   if (rows.length === 0) {
     return { outcome: 0, process: 0, style_hygiene: 0, efficiency: 0 };

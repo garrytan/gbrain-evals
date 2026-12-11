@@ -48,11 +48,23 @@ export interface DeliverableEntry {
   required: boolean;
 }
 
+export const MASKED_VERIFIER_PATHS: readonly string[] = [
+  '/opt/runner/cat41/classify.ts',
+  '/opt/runner/cat41/reward.ts',
+  '/opt/runner/cat41/selftest.ts',
+];
+
+export const VERIFIER_BOUNDARY_NOTE =
+  'Unit tests (test/) are unmounted and host-only scorer modules (classify.ts, reward.ts, selftest.ts) are masked to /dev/null:ro; in-container.ts + scenarios.ts run as root for setup/probe orchestration while host scoring reads strictly from the verified allowlist deliverables.';
+
 export interface VerifierManifest {
   schema_version: 1;
   verifier_mode: 'separate';
   network_disabled: true;
   test_code_mounted_in_agent_container: false;
+  scorer_code_mounted_in_agent_container: false;
+  masked_verifier_paths: readonly string[];
+  in_container_driver_note: string;
   deliverable_allowlist: readonly string[];
   deliverables: DeliverableEntry[];
   forbidden_paths: readonly string[];
@@ -187,6 +199,9 @@ export function writeSeparateDeliverables(
     verifier_mode: 'separate',
     network_disabled: true,
     test_code_mounted_in_agent_container: false,
+    scorer_code_mounted_in_agent_container: false,
+    masked_verifier_paths: [...MASKED_VERIFIER_PATHS],
+    in_container_driver_note: VERIFIER_BOUNDARY_NOTE,
     deliverable_allowlist: [...VERIFIER_DELIVERABLE_ALLOWLIST],
     deliverables,
     forbidden_paths: [...VERIFIER_FORBIDDEN_PATHS],
@@ -229,6 +244,9 @@ export function verifyArtifactManifest(runDir: string): ManifestVerificationResu
   if (manifest.network_disabled !== true) errors.push('verifier manifest must declare network_disabled=true');
   if (manifest.test_code_mounted_in_agent_container !== false) {
     errors.push('verifier manifest must declare test_code_mounted_in_agent_container=false');
+  }
+  if (manifest.scorer_code_mounted_in_agent_container !== false) {
+    errors.push('verifier manifest must declare scorer_code_mounted_in_agent_container=false');
   }
   if (!Array.isArray(manifest.deliverables) || manifest.deliverables.length === 0) {
     errors.push('verifier manifest must list non-empty deliverables');

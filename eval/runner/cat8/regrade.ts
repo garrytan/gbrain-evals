@@ -25,8 +25,10 @@ import {
   BRAIN_READ_TOOLS,
   aggregateCat8Reward,
   emitStage0TranscriptAudit,
+  evaluateCat8ThresholdGate,
   scoreCat8ProbeTrial,
   type Cat8Reward,
+  type Cat8Thresholds,
   type Cat8TrialScore,
 } from './scoring.ts';
 
@@ -42,11 +44,25 @@ export interface Cat8TrialMeta {
   provider?: string;
 }
 
+export interface Cat8BundleRunConfig {
+  enable_threshold: boolean;
+  thresholds?: Partial<Cat8Thresholds>;
+}
+
 export interface RegradeCat8Options {
   bundleDir: string;
   /** Optional explicit probes list; falls back to bundle `cat8-probes.json`, then default catalog. */
   probes?: readonly SkillComplianceProbe[];
-  /** Directory where updated `reward.json` (and optional `regrade-summary.json`) are written. Defaults to bundleDir. */
+  /** Optional threshold gate override; falls back to bundle `cat8-run-config.json`. */
+  enableThreshold?: boolean;
+  /** Optional threshold values override; falls back to bundle `cat8-run-config.json`. */
+  thresholds?: Partial<Cat8Thresholds>;
+  /**
+   * Directory where regraded reward JSON is written. When omitted or equal to
+   * `bundleDir`, writes `reward.regrade.json` so the live `reward.json` is
+   * never overwritten in place; when a distinct directory is given, writes
+   * `reward.json`.
+   */
   outDir?: string;
   /** Optional path to write Stage-0 transcript audit markdown. */
   auditOut?: string;
@@ -209,22 +225,32 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
     transcripts[0]?.turns.find(t => t.kind === 'model_call')?.model_call?.model_id ??
     'unknown';
 
+  const runConfigPath = join(bundleDir, 'cat8-run-config.json');
+  const bundleConfig: Cat8BundleRunConfig | undefined = existsSync(runConfigPath)
+    ? (JSON.parse(readFileSync(runConfigPath, 'utf8')) as Cat8BundleRunConfig)
+    : undefined;
+  const enableThreshold = opts.enableThreshold ?? bundleConfig?.enable_threshold ?? false;
+  const thresholds = opts.thresholds ?? bundleConfig?.thresholds;
+
   const rows: Cat8TrialScore[] = [];
   for (const t of transcripts) {
     const meta = metaById.get(t.probe_id);
     if (meta?.stop_reason === 'rate_limit_exhausted') continue;
-    const probe: SkillComplianceProbe = probesById.get(t.probe_id) ?? {
-      id: t.probe_id,
-      text: '',
-      tier: 'simple',
-    };
+    const probe = probesById.get(t.probe_id);
+    if (!probe) {
+      throw new Error(
+        `cat8 regrade: unresolved probe_id "${t.probe_id}" (bundle ${bundleDir} is missing matching cat8-probes.json entry)`,
+      );
+    }
     const runResult = reconstructAgentRunFromTranscript(t, meta);
     rows.push(scoreCat8ProbeTrial(probe, runResult));
   }
 
+  const gatePass = enableThreshold ? evaluateCat8ThresholdGate(rows, thresholds) : undefined;
   const reward = aggregateCat8Reward(rows, {
     regradedFrom: bundleDir,
     model,
+    ...(gatePass !== undefined ? { gatePass } : {}),
   });
 
   const { markdown: auditMarkdown } = emitStage0TranscriptAudit({
@@ -240,7 +266,8 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
   if (!opts.dryRun) {
     const outDir = resolve(opts.outDir ?? bundleDir);
     mkdirSync(outDir, { recursive: true });
-    rewardPath = join(outDir, 'reward.json');
+    const sameAsBundle = outDir === bundleDir;
+    rewardPath = join(outDir, sameAsBundle ? 'reward.regrade.json' : 'reward.json');
     writeFileSync(rewardPath, JSON.stringify(reward, null, 2) + '\n');
     if (opts.auditOut) {
       auditPath = resolve(opts.auditOut);

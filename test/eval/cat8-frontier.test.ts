@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
@@ -372,5 +372,54 @@ describe('Cat 8 4-axis scoring, reward.json, $0 offline regrade, selftest, and a
     expect(audit.markdown).toContain('## Stage-0 Gate Checklist');
     expect(audit.markdown).toContain('FAILED');
     expect(audit.markdown).toContain('SURPRISING PASS');
+  });
+
+  test('offline regrade preserves enableThreshold gate parity, avoids clobbering live reward.json, and fails closed on unknown probe_id', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const probes: SkillComplianceProbe[] = [
+      { id: 'neg-ok-1', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'What is 3 * 9?' },
+      { id: 'neg-ok-2', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'Define idempotency.' },
+    ];
+    const stubClient = {
+      messages: {
+        create: async () => ({
+          content: [{ type: 'text', text: 'Direct clean answer.' }],
+          usage: { input_tokens: 40, output_tokens: 15 },
+          stop_reason: 'end_turn',
+        }),
+      },
+    } as unknown as Anthropic;
+
+    const reportsRoot = tmpDir('cat8-gate-parity-');
+    try {
+      const report = await runCat8({
+        probes,
+        state,
+        client: stubClient,
+        concurrency: 1,
+        enableThreshold: true,
+        reportsRoot,
+        runId: 'gate-parity',
+      });
+      const bundleDir = report.bundle_dir!;
+      expect(report.verdict).toBe('pass');
+      expect(report.reward.binary_pass).toBe(true);
+      expect(existsSync(join(bundleDir, 'cat8-run-config.json'))).toBe(true);
+
+      // Default same-dir regrade writes reward.regrade.json without clobbering live reward.json
+      const liveBefore = readFileSync(join(bundleDir, 'reward.json'), 'utf8');
+      const sameDirRegrade = regradeCat8Bundle({ bundleDir });
+      expect(sameDirRegrade.reward_path).toBe(join(bundleDir, 'reward.regrade.json'));
+      expect(existsSync(join(bundleDir, 'reward.regrade.json'))).toBe(true);
+      expect(readFileSync(join(bundleDir, 'reward.json'), 'utf8')).toBe(liveBefore);
+      expect(sameDirRegrade.reward.binary_pass).toBe(report.reward.binary_pass);
+      expect(sameDirRegrade.reward.pass).toBe(report.reward.pass);
+
+      // Unresolved probe_id in transcript fails closed instead of synthesizing a default probe
+      writeFileSync(join(bundleDir, 'cat8-probes.json'), JSON.stringify([probes[0]], null, 2));
+      expect(() => regradeCat8Bundle({ bundleDir, dryRun: true })).toThrow('unresolved probe_id');
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
   });
 });

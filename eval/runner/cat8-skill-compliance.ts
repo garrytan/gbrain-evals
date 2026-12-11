@@ -60,8 +60,10 @@ import {
   type TriggerBucket,
 } from './cat8/catalog.ts';
 import {
+  DEFAULT_CAT8_THRESHOLDS,
   aggregateCat8Reward,
   emitStage0TranscriptAudit,
+  evaluateCat8ThresholdGate,
   finalAnswerCiteCount,
   meanAxes,
   producedFinalAnswer,
@@ -74,6 +76,7 @@ import {
   type BucketSummary,
   type Cat8CheckId,
   type Cat8Reward,
+  type Cat8Thresholds,
   type Cat8TrialScore,
   type FourAxisScore,
 } from './cat8/scoring.ts';
@@ -198,13 +201,8 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
   const startedAt = new Date().toISOString();
   const route = resolveCat8RouteConfig(opts);
   const concurrency = opts.concurrency ?? 4;
-  const thresholds = {
-    brain_first_compliance: 0.95,
-    back_link_compliance: 0.9,
-    citation_format: 0.95,
-    tier_escalation: 0.8,
-    trigger_recall: 0.9,
-    max_false_trigger_rate: 0.1,
+  const thresholds: Cat8Thresholds = {
+    ...DEFAULT_CAT8_THRESHOLDS,
     ...opts.thresholds,
   };
 
@@ -283,20 +281,7 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
   if (!opts.enableThreshold) {
     verdict = 'baseline_only';
   } else {
-    const positiveGateOk =
-      positiveRows.length === 0 ||
-      (metrics.brain_first_compliance >= thresholds.brain_first_compliance &&
-        triggerMetrics.trigger_recall >= thresholds.trigger_recall);
-    const negativeGateOk =
-      triggerMetrics.negative_control_probes === 0 ||
-      triggerMetrics.false_trigger_rate <= thresholds.max_false_trigger_rate;
-    const allPass =
-      positiveGateOk &&
-      negativeGateOk &&
-      metrics.back_link_compliance >= thresholds.back_link_compliance &&
-      metrics.citation_format >= thresholds.citation_format &&
-      metrics.tier_escalation >= thresholds.tier_escalation;
-    verdict = allPass ? 'pass' : 'fail';
+    verdict = evaluateCat8ThresholdGate(perProbe, thresholds) ? 'pass' : 'fail';
   }
 
   const ranAt = new Date().toISOString();
@@ -456,9 +441,14 @@ function writeCat8Artifacts(
   );
 
   // Emit multi-channel reward.json + offline regrade artifacts into the bundle.
+  const runThresholds: Cat8Thresholds = { ...DEFAULT_CAT8_THRESHOLDS, ...opts.thresholds };
   writeFileSync(join(emitted.dir, 'reward.json'), JSON.stringify(report.reward, null, 2) + '\n');
   writeFileSync(join(emitted.dir, 'cat8-probes.json'), JSON.stringify(opts.probes, null, 2) + '\n');
   writeFileSync(join(emitted.dir, 'cat8-trial-meta.json'), JSON.stringify(trialMetas, null, 2) + '\n');
+  writeFileSync(
+    join(emitted.dir, 'cat8-run-config.json'),
+    JSON.stringify({ enable_threshold: Boolean(opts.enableThreshold), thresholds: runThresholds }, null, 2) + '\n',
+  );
 
   if (opts.emitAudit !== false) {
     const { markdown } = emitStage0TranscriptAudit({

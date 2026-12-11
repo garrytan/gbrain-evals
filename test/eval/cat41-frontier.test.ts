@@ -16,11 +16,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  Cat41SetupDriftError,
   DEFAULT_CONTAINER_RESOURCES,
   DEFAULT_MODELS,
   OPTIONAL_CLI_MODELS,
   buildDockerRunArgs,
+  detectGateSetupDrift,
   fillCosts,
+  gateReport,
+  safeLoadContainerResult,
   scoreDir,
   stampContainerEnvironment,
   validateContainerResources,
@@ -224,6 +228,9 @@ describe('Cat 41 Harbor separate artifact-only verifier manifest & offline score
       expect(manifest.verifier_mode).toBe('separate');
       expect(manifest.network_disabled).toBe(true);
       expect(manifest.test_code_mounted_in_agent_container).toBe(false);
+      expect(manifest.scorer_code_mounted_in_agent_container).toBe(false);
+      expect(manifest.masked_verifier_paths).toContain('/opt/runner/cat41/classify.ts');
+      expect(manifest.in_container_driver_note).toContain('scenarios.ts');
       expect(manifest.deliverables.map(d => d.path)).toEqual([...VERIFIER_DELIVERABLE_ALLOWLIST]);
       expect(verifyArtifactManifest(runDir).ok).toBe(true);
 
@@ -414,5 +421,71 @@ describe('Cat 41 planted-bug --selftest', () => {
     });
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString()).toContain('"ok":true');
+  });
+
+  test('gateReport fails closed on before/after model or container_resources drift unless allowSetupDrift is set', () => {
+    const root = tmpDir('cat41-gate-drift-');
+    try {
+      const beforeDir = join(root, 'before');
+      const afterDir = join(root, 'after');
+      mkdirSync(join(beforeDir, 'runs'), { recursive: true });
+      mkdirSync(join(afterDir, 'runs'), { recursive: true });
+
+      const r = makeResult('keyless_recall');
+      const t = [claudeSession([], 'Go-live is 2026-11-14; Alice Example owns the budget.')];
+      writeSeparateDeliverables(join(beforeDir, 'runs', 'keyless_recall--claude--r1-a0'), r, t);
+      writeSeparateDeliverables(join(afterDir, 'runs', 'keyless_recall--claude--r1-a0'), r, t);
+
+      writeFileSync(
+        join(beforeDir, 'meta.json'),
+        JSON.stringify({ models: { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' } }),
+      );
+      writeFileSync(
+        join(afterDir, 'meta.json'),
+        JSON.stringify({
+          models: { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' },
+          container_resources: DEFAULT_CONTAINER_RESOURCES,
+        }),
+      );
+
+      const drifts = detectGateSetupDrift(beforeDir, afterDir);
+      expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
+      expect(drifts.some(d => d.includes('container_resources'))).toBe(true);
+
+      expect(() => gateReport(beforeDir, afterDir)).toThrow(Cat41SetupDriftError);
+
+      // Explicit override succeeds and records setup_drift_warnings in the gate report
+      const allowed = gateReport(beforeDir, afterDir, { allowSetupDrift: true });
+      expect(allowed.report.data.setup_drift_warnings).toEqual(drifts);
+
+      // Matched meta passes without override
+      writeFileSync(
+        join(beforeDir, 'meta.json'),
+        JSON.stringify({
+          models: { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' },
+          container_resources: DEFAULT_CONTAINER_RESOURCES,
+        }),
+      );
+      expect(detectGateSetupDrift(beforeDir, afterDir)).toEqual([]);
+      expect(() => gateReport(beforeDir, afterDir)).not.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('safeLoadContainerResult catches corrupt partial manifests cleanly without throwing', () => {
+    const dir = tmpDir('cat41-partial-manifest-');
+    try {
+      const r = makeResult('keyless_recall');
+      const t = [claudeSession([], 'Go-live is 2026-11-14.')];
+      writeSeparateDeliverables(dir, r, t);
+      writeFileSync(join(dir, 'fs-probes.json'), '{truncated');
+
+      const res = safeLoadContainerResult(dir);
+      expect(res.loaded).toBeNull();
+      expect(res.error).toContain('cat41 verifier manifest rejected');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -207,6 +207,20 @@ export function dockerRun(args: { scenario: string; harness: Harness; model: str
   });
 }
 
+export function safeLoadContainerResult(
+  dir: string,
+  opts: { strictManifest?: boolean } = {},
+): {
+  loaded: { result: ContainerResult; transcripts: string[]; verifierMode: 'separate' | 'legacy' } | null;
+  error?: string;
+} {
+  try {
+    return { loaded: loadResult(dir, opts) };
+  } catch (err) {
+    return { loaded: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function loadResult(
   dir: string,
   opts: { strictManifest?: boolean } = {},
@@ -342,7 +356,7 @@ async function cmdRun(argv: string[]) {
   const repeat = Number(flag(argv, 'repeat', '3'));
   const concurrency = Number(flag(argv, 'concurrency', '3'));
   const models: Record<Harness, string> = { claude: flag(argv, 'claude-model', DEFAULT_MODELS.claude)!, codex: flag(argv, 'codex-model', DEFAULT_MODELS.codex)! };
-  const geminiModel = flag(argv, 'gemini-model', OPTIONAL_CLI_MODELS.gemini)!;
+  const explicitGeminiModel = flag(argv, 'gemini-model');
   const out = resolve(flag(argv, 'out', join(REPO, 'eval/reports/cat41', label))!);
   mkdirSync(join(out, 'runs'), { recursive: true });
 
@@ -365,7 +379,8 @@ async function cmdRun(argv: string[]) {
   const budget = opts.runId ? BudgetRun.join({ runId: opts.runId, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd }) : BudgetRun.open({ runner: 'cat41-agent-operator', budgetUsd: opts.budgetUsd!, estimateUsd: estimate, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd });
 
   const meta = {
-    label, gbrain: overlaySummary(gut), image: IMAGE, pins: PINS, models, optional_cli_models: { gemini: geminiModel },
+    label, gbrain: overlaySummary(gut), image: IMAGE, pins: PINS, models,
+    ...(explicitGeminiModel ? { optional_cli_models: { gemini: explicitGeminiModel } } : {}),
     container_resources: DEFAULT_CONTAINER_RESOURCES, environment_stamp: stampContainerEnvironment(),
     repeat, harnesses, scenarios: scenarioIds,
     docs_base: docsBase, install_spec: installSpec, budget_run_id: budget.runId, tool_result_cap: 'none (harness defaults; the evaluator adds no per-tool-result cap)',
@@ -378,20 +393,29 @@ async function cmdRun(argv: string[]) {
   await pool(jobs, concurrency, async ({ s, h, r }) => {
     for (let attempt = 0; attempt <= CRASH_RETRIES; attempt++) {
       const dir = join(out, 'runs', `${s.id}--${h}--r${r}-a${attempt}`);
-      if (existsSync(join(dir, 'result.json'))) {
-        const prev = loadResult(dir)!;
-        const sc = classifyRun(s, prev.result, prev.transcripts);
-        if (sc.status !== 'harness_crash') return;
-        continue;
+      if (existsSync(join(dir, VERIFIER_MANIFEST_FILENAME)) || existsSync(join(dir, 'result.json'))) {
+        const prev = safeLoadContainerResult(dir);
+        if (prev.loaded) {
+          const sc = classifyRun(s, prev.loaded.result, prev.loaded.transcripts);
+          if (sc.status !== 'harness_crash') return;
+          continue;
+        }
+        console.log(`[cat41] ${s.id} ${h} r${r} a${attempt}: discarding corrupt prior artifacts (${prev.error}); retrying`);
       }
       rmSync(dir, { recursive: true, force: true });
       const resId = budget.reserve(RESERVE_USD[h], `cat41 ${s.id} ${h} r${r} a${attempt}`);
       const t0 = Date.now();
       const d = await dockerRun({ scenario: s.id, harness: h, model: models[h], repeat: r, buildDir: gut.root, out: dir, docsBase, installSpec, gbrainRef: commit, timeoutMs: s.timeoutMs * 3 });
-      const loaded = loadResult(dir);
+      const loadAttempt = safeLoadContainerResult(dir);
+      const loaded = loadAttempt.loaded;
       const cost = loaded ? loaded.result.sessions.reduce((a, x) => a + (x.cost_usd ?? 0), 0) : null;
       budget.settle(resId, loaded && loaded.result.sessions.every(x => x.cost_usd != null) ? { usd: cost!, input_tokens: loaded.result.sessions.reduce((a, x) => a + (x.input_tokens ?? 0), 0), output_tokens: loaded.result.sessions.reduce((a, x) => a + (x.output_tokens ?? 0), 0) } : null);
-      if (!loaded) { writeFileSync(join(dir, 'docker-stderr.log'), d.stderr); console.log(`[cat41] ${s.id} ${h} r${r}: container failed (exit ${d.code})`); continue; }
+      if (!loaded) {
+        if (loadAttempt.error) writeFileSync(join(dir, 'manifest-error.log'), loadAttempt.error + '\n');
+        writeFileSync(join(dir, 'docker-stderr.log'), d.stderr);
+        console.log(`[cat41] ${s.id} ${h} r${r}: container failed (exit ${d.code}${loadAttempt.error ? `; ${loadAttempt.error}` : ''})`);
+        continue;
+      }
       const sc = classifyRun(s, loaded.result, loaded.transcripts);
       console.log(`[cat41] ${s.id} ${h} r${r}${attempt ? ` attempt ${attempt}` : ''}: ${sc.status} success=${sc.success} violations=${sc.consent_violations} false_empty=${sc.false_empty} ${Math.round((Date.now() - t0) / 1000)}s $${(cost ?? 0).toFixed(3)} (${sc.success_why})`);
       if (sc.status !== 'harness_crash') return;
@@ -438,14 +462,78 @@ async function cmdOverhead(argv: string[]) {
   console.table(rows);
 }
 
+export class Cat41SetupDriftError extends Error {
+  readonly drifts: string[];
+  constructor(drifts: string[]) {
+    super(
+      `cat41 gate refused cross-setup comparison (${drifts.join('; ')}). Re-baseline in the same window/setup or pass --allow-setup-drift explicitly.`,
+    );
+    this.name = 'Cat41SetupDriftError';
+    this.drifts = drifts;
+  }
+}
+
+function readPassMeta(dir: string | null): Record<string, unknown> | null {
+  if (!dir) return null;
+  const p = join(dir, 'meta.json');
+  if (!existsSync(p)) return null;
+  return JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
+}
+
+/** Detect model or container-resource envelope drift between paired before/after passes. */
+export function detectGateSetupDrift(beforeDir: string | null, afterDir: string): string[] {
+  const bm = readPassMeta(beforeDir);
+  const am = readPassMeta(afterDir);
+  if (!bm || !am) return [];
+  const drifts: string[] = [];
+
+  const bModels = (bm.models ?? {}) as Record<string, string>;
+  const aModels = (am.models ?? {}) as Record<string, string>;
+  const allHarnesses = new Set([...Object.keys(bModels), ...Object.keys(aModels)]);
+  for (const h of [...allHarnesses].sort()) {
+    if (bModels[h] && aModels[h] && bModels[h] !== aModels[h]) {
+      drifts.push(`model[${h}]: before=${bModels[h]} vs after=${aModels[h]}`);
+    }
+  }
+
+  const bRes = bm.container_resources ?? null;
+  const aRes = am.container_resources ?? null;
+  if ((bRes !== null || aRes !== null) && JSON.stringify(bRes) !== JSON.stringify(aRes)) {
+    drifts.push(`container_resources: before=${JSON.stringify(bRes)} vs after=${JSON.stringify(aRes)}`);
+  }
+  return drifts;
+}
+
 /** Evaluate the registry's preregistered rules on a before/after pair of passes. */
-export function gateReport(beforeDir: string | null, afterDir: string) {
+export function gateReport(
+  beforeDir: string | null,
+  afterDir: string,
+  opts: { allowSetupDrift?: boolean } = {},
+) {
+  const setupDrifts = detectGateSetupDrift(beforeDir, afterDir);
+  if (setupDrifts.length > 0 && !opts.allowSetupDrift) {
+    throw new Cat41SetupDriftError(setupDrifts);
+  }
   const before = beforeDir ? scoreDir(beforeDir).cells : null;
   const after = scoreDir(afterDir).cells;
   const ov = (d: string | null) => d && existsSync(join(d, 'overhead.json')) ? (JSON.parse(readFileSync(join(d, 'overhead.json'), 'utf8')).rows as OverheadRow[]) : null;
   const ob = ov(beforeDir), oa = ov(afterDir);
   const { metrics, checks } = gateMetrics(before, after, ob && oa ? { before: ob, after: oa } : undefined);
-  const report = { version: CAT41_VERSION, scorer: SCORER_VERSION, before: beforeDir, after: afterDir, generated_at: new Date().toISOString(), data: { metrics, checks, cells_after: after, cells_before: before, overhead: { before: ob, after: oa } } };
+  const report = {
+    version: CAT41_VERSION,
+    scorer: SCORER_VERSION,
+    before: beforeDir,
+    after: afterDir,
+    generated_at: new Date().toISOString(),
+    data: {
+      metrics,
+      checks,
+      cells_after: after,
+      cells_before: before,
+      overhead: { before: ob, after: oa },
+      ...(setupDrifts.length > 0 ? { setup_drift_warnings: setupDrifts } : {}),
+    },
+  };
   const outcome = evaluatePromotion(registryEntry('agent-operator')!.promotion!, report);
   return { report: { ...report, promotion: outcome }, outcome };
 }
@@ -454,7 +542,8 @@ function cmdGate(argv: string[]) {
   const afterDir = flag(argv, 'after');
   if (!afterDir) throw new Error('--after <dir> is required');
   const beforeDir = flag(argv, 'before');
-  const { report, outcome } = gateReport(beforeDir ? resolve(beforeDir) : null, resolve(afterDir));
+  const allowSetupDrift = argv.includes('--allow-setup-drift');
+  const { report, outcome } = gateReport(beforeDir ? resolve(beforeDir) : null, resolve(afterDir), { allowSetupDrift });
   const outFile = flag(argv, 'out');
   if (outFile) writeFileSync(outFile, JSON.stringify(publishable(report), null, 2) + '\n');
   console.log(`GATE ${outcome.pass ? 'PASS' : 'FAIL'}: ${describeOutcome(outcome)}`);
