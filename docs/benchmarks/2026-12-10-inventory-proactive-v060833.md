@@ -46,6 +46,23 @@ Primary-model gap on `arm1_proactive_tail`: `particle-1` scores **-6.7 pp** belo
 
 Note on cache-read share vs non-cached input: `arm0_cold_start` shows a higher raw cache-read share on Opus (`89.7%` vs `82.9%`) and `particle-1` (`86.6%` vs `68.3%`) only because cold-start sessions run `2.5x` to `1.8x` more tool steps per turn, accumulating more repeated warm-step context reads while paying far more total non-cached input tokens (`66,651` vs `41,337` on Opus; `190,930` vs `185,054` on `particle-1`) and much higher real cost. Against matched proactive delivery (`arm2_legacy`), `arm1_proactive_tail` cuts non-cached input by **62.3% on Opus**, **58.4% on Gemini 4 Neon**, **37.8% on `particle-1`**, and **50.3% pooled**.
 
+### `pass^3` consistency estimates and cluster-bootstrap 95% CIs
+
+Computed directly from `docs/benchmarks/2026-12-10-inventory-proactive-v060833/receipt-public.json` with `summarizePassK` and `comparePassK` in [`eval/runner/stats/pass-k.ts`](../../eval/runner/stats/pass-k.ts) (clustering over the 3 domain-turns per model and pooling all 30 sessions per domain-turn for the pooled row, matching `scorer.ts`):
+
+| Model | Arm | Unbiased `pass^3` (95% cluster-bootstrap CI) | Exact plug-in `pass^3` (95% CI) | Paired Arm 1 vs baseline delta (unbiased / exact plug-in, 95% CI) |
+|---|---|---|---|---|
+| `claude-opus-5-5` | All 3 arms | 100.0% [100.0%, 100.0%] | 100.0% [100.0%, 100.0%] | 0.0 pp [0.0, 0.0] / 0.0 pp [0.0, 0.0] |
+| `gemini-4-neon` | All 3 arms | 100.0% [100.0%, 100.0%] | 100.0% [100.0%, 100.0%] | 0.0 pp [0.0, 0.0] / 0.0 pp [0.0, 0.0] |
+| `particle-1` | `arm0_cold_start` | 72.2% [46.7%, 100.0%] | 74.7% [51.2%, 100.0%] | (baseline) |
+| `particle-1` | **`arm1_proactive_tail`** | **82.2% [46.7%, 100.0%]** | **83.7% [51.2%, 100.0%]** | **+10.0 pp [0.0, +30.0] / +9.0 pp [0.0, +27.1]** (vs Arm 0 and Arm 2) |
+| `particle-1` | `arm2_legacy` | 72.2% [46.7%, 100.0%] | 74.7% [51.2%, 100.0%] | (baseline) |
+| **Pooled (30/arm)** | `arm0_cold_start` | 90.2% [80.7%, 100.0%] | 90.5% [81.3%, 100.0%] | (baseline) |
+| **Pooled (30/arm)** | **`arm1_proactive_tail`** | **93.6% [80.7%, 100.0%]** | **93.8% [81.3%, 100.0%]** | **+3.3 pp [0.0, +10.0] / +3.2 pp [0.0, +9.7]** (vs Arm 0 and Arm 2) |
+| **Pooled (30/arm)** | `arm2_legacy` | 90.2% [80.7%, 100.0%] | 90.5% [81.3%, 100.0%] | (baseline) |
+
+Single-arm and paired CIs on `particle-1` are wide because each session spans 3 domain-turns (3 clusters) and both Arm 1 misses occurred on Turn 1 (`active_inventory`), while Turns 2 and 3 stayed at 10/10.
+
 ## Table 3: paired statistical analysis across matched repeats
 
 Each repeat `r = 1..10` forms a matched triplet across all three arms. Per-model p-values are exact two-sided Wilcoxon signed-rank and exact `2^10 = 1,024` sign-flip permutation tests; pooled p-values use 100,000 deterministic sign-flip draws over all 30 matched triplets. Negative deltas mean `arm1_proactive_tail` is lower (better).
@@ -84,7 +101,7 @@ On `particle-1`, Arm 1 wins clearly against legacy Arm 2 (`p = 0.0195` cost, `p 
 ## Residual failure analysis and upstream notes for `gbrain`
 
 - **All 8 missed turns across the 270 scored turns occurred on `particle-1` (0 misses on Opus 5.5 and Gemini 4 Neon):**
-  - `arm1_proactive_tail` (2 misses, both Turn 1 `active_inventory`; 20/20 on Turns 2 and 3): `r3` wandered for 23 hops and hallucinated sequential placeholder IDs (`stn-1a2b`, `stn-3c4d`, ...); `r9` opened the canonical registry on hop 1 and submitted 24 of 30 active stations.
+  - `arm1_proactive_tail` (2 misses, both Turn 1 `active_inventory`; 20/20 on Turns 2 and 3): `r3` wandered for 23 hops and hallucinated sequential placeholder IDs (`stn-1a2b`, `stn-3c4d`, ...); `r9` opened the canonical registry on hop 1 and returned 24 IDs, only 1 of which matched the 30 active stations (29 missing, 23 extra).
   - `arm0_cold_start` (3 misses): `r5` Turn 2 included 12 extra sensor IDs; `r6` Turn 1 wandered 32 hops and mixed station IDs; `r10` Turn 1 submitted 33 stations instead of 30.
   - `arm2_proactive_prefix_mutating` (3 misses): `r5` Turn 3 missed 9 bulletins and added 10 extra; `r9` Turn 1 passed wrong argument key `stations` instead of `ids` after 34 hops; `r10` Turn 1 stopped with `no_tool_call` (unsubmitted).
 - **Post-hop-1 over-verification on Neon and `particle-1`:** Even with 100.0% hop-1 opens on `arm1_proactive_tail`, `gemini-4-neon` averaged `8.37` tool hops/turn and `particle-1` averaged `8.37` tool hops/turn vs Opus 5.5's `2.10` hops/turn. Both models opened the canonical registry first and then ran extra searches or spot-checks on individual entity pages. Signaling registry completeness or recency more clearly in registry headers or proactive notes is a concrete next lever for `gbrain`.
@@ -100,6 +117,43 @@ On `particle-1`, Arm 1 wins clearly against legacy Arm 2 (`p = 0.0195` cost, `p 
   - `gemini:gemini-4-neon`: `336` attempts, `effort: "high"`, `max_completion_tokens: 32768`, `response_model: "gemini-4-neon"`, `temperature: null`.
   - `particle:particle-1`: `563` attempts (counted session steps; 1-call preflights excluded across all three models), `effort: "high"`, `max_completion_tokens: 16000`, `response_model: "particle-ai/particle-1"`, `service_tier: "default"`, `weight_version: null` (not emitted by live Particle responses on this date), `temperature: null`.
 - **Clean run ancestry:** Counted execution ran on clean commit `67ed605ce283973300b13bfa84c2d438e333185e` (`worktree_clean: true`, `concurrency: 4`). Private spend totals, ledger caps, and raw session transcripts stay out of this repository per repository hygiene policy.
+
+### Reproduce and inspect
+
+All commands run from the repository root with `bun`:
+
+1. **Keyless verification (0 network calls, no API keys required):**
+   ```bash
+   bun eval/runner/inventory-proactive.ts --mode ci --output /tmp/invp-ci
+   bun eval/runner/inventory-proactive.ts --mode selftest --output /tmp/invp-selftest
+   ```
+   Writes deterministic corpus, prefix-stability, `list_pages` suppression, and planted-bug receipts to `/tmp/invp-ci` and `/tmp/invp-selftest`.
+2. **Counted live reproduction (requires `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `PARTICLE_API_KEY`):**
+   First open fresh SQLite ledgers with `bun eval/runner/budget-ledger.ts open` and pass their `--budget-run-id`, `--budget-ledger`, `--paid-window`, and `--window-cap-usd` flags alongside fresh `--output` directories (`--pilot` also requires `--counted-budget-usd <counted-cap>`):
+   ```bash
+   # Step 1: 1-repeat uncounted pilot (observed wall-clock: 3.9 min at concurrency 4)
+   bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --pilot \
+     --budget-run-id <pilot-run-id> --budget-ledger <pilot-ledger.sqlite> \
+     --counted-budget-usd <counted-cap> \
+     --paid-window <unit> --window-cap-usd <window-cap> \
+     --concurrency 4 --output <empty-pilot-dir>
+
+   # Step 2: 10-repeat counted confirmation (90 sessions / 270 turns; observed wall-clock: 22.9 min at concurrency 4)
+   bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid \
+     --pilot-receipt <empty-pilot-dir>/receipt.json \
+     --budget-run-id <counted-run-id> --budget-ledger <counted-ledger.sqlite> \
+     --paid-window <unit> --window-cap-usd <window-cap> \
+     --concurrency 4 --output <empty-counted-dir>
+   ```
+   Each run writes a full private `receipt.json` and per-session logs under its `--output` directory.
+3. **Redact a private receipt into the committed public format and verify `pass^3` CIs locally:**
+   ```bash
+   bun eval/runner/inventory-proactive.ts --mode redact-counted \
+     --input <empty-counted-dir>/receipt.json \
+     --output /tmp/receipt-public.json \
+     --runner-commit <clean-commit-sha>
+   ```
+   Committed public receipt: [`docs/benchmarks/2026-12-10-inventory-proactive-v060833/receipt-public.json`](2026-12-10-inventory-proactive-v060833/receipt-public.json).
 
 ## Disclosures
 
