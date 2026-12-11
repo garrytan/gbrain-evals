@@ -1452,6 +1452,7 @@ export async function runStage0Smoke(opts: {
       if (cap.usd > stage0Window.cap_usd + 1e-9) throw new WindowRefusal(`stage0-smoke: ${cap.label} is above paid window ${stage0Window.unit}'s cap`);
     }
   }
+  assertDirectMeteredEndpoints([model]);
   if (budgetOpts.budgetUsd !== null && budgetOpts.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
     throw new Error(`Stage-0 effective budget ($${budgetOpts.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
   }
@@ -1956,8 +1957,8 @@ export function verifyPilotReceiptForCounted(
     throw new Error(`Pilot receipt does not cover requested model(s): ${missingModels.join(', ')}`);
   }
   const data = (r.data ?? {}) as Record<string, unknown>;
-  if (typeof data.charged_reservations === 'number' && data.charged_reservations > 0) {
-    throw new Error(`Pilot receipt recorded ${data.charged_reservations} unreconciled charged reservation(s); repair before scaling.`);
+  if (!Number.isSafeInteger(data.charged_reservations) || (data.charged_reservations as number) !== 0) {
+    throw new Error(`Pilot receipt recorded missing or non-zero charged_reservations (${String(data.charged_reservations)}); repair before scaling.`);
   }
   const byModel = data.by_model as Record<string, CountedModelReport> | undefined;
   if (!byModel || typeof byModel !== 'object') {
@@ -1975,8 +1976,8 @@ export function verifyPilotReceiptForCounted(
     if (rep.verdict?.gates?.all_billed_turns_have_usage !== true) {
       throw new Error(`Pilot receipt is missing billed usage for ${m}; repair before scaling.`);
     }
-    if (rep.verdict?.gates?.no_unreconciled_reservations === false) {
-      throw new Error(`Pilot receipt has unreconciled reservations for ${m}; repair before scaling.`);
+    if (rep.verdict?.gates?.no_unreconciled_reservations !== true) {
+      throw new Error(`Pilot receipt has missing or failed no_unreconciled_reservations gate for ${m}; repair before scaling.`);
     }
     if (!Number.isSafeInteger(arm1.warm_steps) || arm1.warm_steps <= 0) {
       throw new Error(`Pilot receipt recorded invalid or zero Arm 1 warm_steps (${String(arm1.warm_steps)}) for ${m}; prefix invariance was not exercised.`);
@@ -1995,17 +1996,17 @@ export function verifyPilotReceiptForCounted(
     }
   }
   if (expected.countedBudgetUsd !== undefined) {
-    const maxPilotUsd = expected.countedBudgetUsd * PILOT_MAX_BUDGET_FRACTION;
+    const maxPilotUsd = Math.min(PILOT_MAX_BUDGET_USD, expected.countedBudgetUsd * PILOT_MAX_BUDGET_FRACTION);
     const pilotBudgetUsd = typeof cfg.budget_usd === 'number' ? cfg.budget_usd : Number.NaN;
     if (!Number.isFinite(pilotBudgetUsd) || pilotBudgetUsd <= 0) {
       throw new Error('Pilot receipt is missing resolved_config.budget_usd; cannot verify <=10% pilot budget ceiling.');
     }
     if (pilotBudgetUsd > maxPilotUsd + 1e-9) {
-      throw new Error(`Pilot ledger cap ($${pilotBudgetUsd.toFixed(2)}) exceeds 10% of counted cap ($${maxPilotUsd.toFixed(2)}).`);
+      throw new Error(`Pilot ledger cap ($${pilotBudgetUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
     }
     const pilotSpentUsd = typeof r.cost?.usd === 'number' ? r.cost.usd : null;
     if (pilotSpentUsd !== null && pilotSpentUsd > maxPilotUsd + 1e-9) {
-      throw new Error(`Pilot spend ($${pilotSpentUsd.toFixed(2)}) exceeds 10% of counted cap ($${maxPilotUsd.toFixed(2)}).`);
+      throw new Error(`Pilot spend ($${pilotSpentUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
     }
   }
 }

@@ -99,10 +99,21 @@ export function isCompleteSession(session: SessionScoreSummary): boolean {
   return session.turns.length === 3 && session.turns.every(t => !INFRA_STOP_REASONS.has(t.stop));
 }
 export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps'>): boolean {
-  return turn.usd <= 0
+  return !Number.isFinite(turn.usd)
+    || turn.usd <= 0
+    || !Number.isFinite(turn.usage.total_input)
     || turn.usage.total_input <= 0
+    || !Number.isFinite(turn.usage.output)
     || turn.usage.output <= 0
-    || turn.steps.some(st => st.usage === null || st.usd <= 0);
+    || turn.steps.length === 0
+    || turn.steps.some(st =>
+      st.usage === null
+      || !Number.isFinite(st.usd)
+      || st.usd <= 0
+      || !Number.isFinite(st.usage.total_input)
+      || st.usage.total_input <= 0
+      || !Number.isFinite(st.usage.output)
+      || st.usage.output <= 0);
 }
 const SEARCH_TOOLS = new Set(['search', 'query', 'recall']);
 const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);

@@ -18,7 +18,7 @@ import {
   type InventoryTurnSpec,
 } from '../../eval/runner/inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, evaluateTailEphemeralGate, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
+  evaluateStage0Gates, evaluateTailEphemeralGate, isMissingBillingUsage, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
@@ -2011,7 +2011,38 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
         models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
         declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 50,
-      })).toThrow(/exceeds 10% of counted cap/);
+      })).toThrow(/exceeds allowed pilot ceiling/);
+      // Exceeding absolute $50 PILOT_MAX_BUDGET_USD fails even when 10% of counted cap is larger ($60 > min($50, $100)):
+      const overAbsPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      overAbsPilot.resolved_config.budget_usd = 60;
+      const overAbsPilotPath = join(tmp, 'pilot-over-50.json');
+      writeFileSync(overAbsPilotPath, JSON.stringify(overAbsPilot));
+      expect(() => verifyPilotReceiptForCounted(overAbsPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 1000,
+      })).toThrow(/exceeds allowed pilot ceiling/);
+      // Missing charged_reservations or no_unreconciled_reservations fails closed:
+      const missingResPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      delete missingResPilot.data.charged_reservations;
+      const missingResPath = join(tmp, 'pilot-missing-res.json');
+      writeFileSync(missingResPath, JSON.stringify(missingResPilot));
+      expect(() => verifyPilotReceiptForCounted(missingResPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing or non-zero charged_reservations/);
+      const missingGatePilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      delete missingGatePilot.data.by_model['particle:particle-1'].verdict.gates.no_unreconciled_reservations;
+      const missingGatePath = join(tmp, 'pilot-missing-gate.json');
+      writeFileSync(missingGatePath, JSON.stringify(missingGatePilot));
+      expect(() => verifyPilotReceiptForCounted(missingGatePath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing or failed no_unreconciled_reservations/);
+      // Partially billed two-step turn (step 0 missing output usage while turn totals stay positive) fails isMissingBillingUsage:
+      const partialTurn = mkTurn(1, 0.02, 1000, 1, true, true);
+      partialTurn.steps[0]!.usage = { uncached_input: 500, cache_read: 0, cache_write: 0, output: 0, total_input: 500 };
+      partialTurn.steps[1]!.usage = { uncached_input: 500, cache_read: 400, cache_write: 0, output: 100, total_input: 900 };
+      expect(isMissingBillingUsage(partialTurn)).toBe(true);
       // Wrong declared_sha or package_sha256 fails:
       expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
         models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
@@ -2054,6 +2085,19 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       usedRun.settle(resId, { usd: 0.01 });
       const guardFetch = installDeadFetch('ex14-window-guards');
       try {
+        // Stage-0 refuses loopback/unmetered provider endpoint before any preflight or paid call:
+        const savedPtclUrl = process.env.PARTICLE_BASE_URL;
+        process.env.PARTICLE_BASE_URL = 'http://127.0.0.1:9999/v1';
+        try {
+          await expect(runStage0Smoke({
+            argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--paid-window', 'INV-S0', '--window-cap-usd', '100'],
+            outputDir: join(tmp, 'out-stage0-loopback'),
+            model: 'particle:particle-1',
+          })).rejects.toThrow(/Refusing unmetered\/loopback/);
+          expect(guardFetch.count()).toBe(0);
+        } finally {
+          if (savedPtclUrl === undefined) delete process.env.PARTICLE_BASE_URL; else process.env.PARTICLE_BASE_URL = savedPtclUrl;
+        }
         await expect(runCountedConfirmation({
           argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--counted-budget-usd', '100'],
           outputDir: join(tmp, 'out-no-window'), pilot: true,
