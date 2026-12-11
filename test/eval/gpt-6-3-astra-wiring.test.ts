@@ -222,6 +222,7 @@ describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => 
     // Passing { panel: ACTIVE_PANEL } directly into panelFor enforces the same 3-family floor and R160 backups
     expect(panelFor('anthropic:claude-opus-5-5', 'family', { panel: ACTIVE_PANEL })).toEqual(opusPanel);
     expect(panelFor('anthropic:claude-opus-5-5', 'family', { panel: [...ACTIVE_PANEL] })).toEqual(opusPanel);
+    expect(panelFor('anthropic:claude-opus-5-5', 'family', { panel: [...ACTIVE_PANEL].reverse() }).map(m => m.model).sort()).toEqual(opusPanel.map(m => m.model).sort());
     expect(() => activePanelFor('anthropic:claude-opus-5-5', 'family', { minFamilies: 2 })).toThrow(/at least 3 distinct provider families/);
 
     // Astra check: Neon+Carbon (google) + Opus (anthropic) + Grok (xai) = 3 distinct families
@@ -344,7 +345,7 @@ describe('historical gpt-6.2-astra and gpt-6-astra compatibility remains untouch
 
     // Check frozen lme-redis.ts statically (avoiding runtime import side effects on LME_REDIS_MANIFEST_DIR)
     const lmeRedisSrc = readFileSync(resolve(import.meta.dir, '../../eval/runner/batch/lme-redis.ts'), 'utf8');
-    expect(lmeRedisSrc).toContain("astra: { provider: 'openai', model: 'gpt-6.2-astra'");
+    expect(lmeRedisSrc).toMatch(/astra:\s*\{\s*provider:\s*'openai',\s*model:\s*'gpt-6\.2-astra'/);
 
     // All 84 counted Q1 cells in q1-cells.json stay byte-identical (only non-counted SOTA-dev addon_cells move)
     const q1Json = JSON.parse(readFileSync(resolve(import.meta.dir, '../../eval/runner/q1/cells/q1-cells.json'), 'utf8'));

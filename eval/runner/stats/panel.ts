@@ -65,7 +65,7 @@ export interface PanelForOptions {
   excludeFamilies?: readonly string[];
   /** Minimum distinct provider families required; when set (e.g. 3 under R138), independent backup families are seated in order to meet it. */
   minFamilies?: number;
-  /** Backup voters to draw from when exclusions leave fewer than `minFamilies` distinct families (defaults to `R138_BACKUP_PANEL`). */
+  /** Backup voters to draw from when exclusions leave fewer than `minFamilies` distinct families (defaults to `R160_BACKUP_PANEL` for active R160 rosters and `R138_BACKUP_PANEL` for frozen R131 replays). */
   backupVoters?: readonly PanelMember[];
 }
 
@@ -95,7 +95,7 @@ export function familyOf(model: string): string {
  * Refuses fewer than three voters, unmet `minFamilies`, a particle-1 judge, a suspended gpt-4o judge, or an unknown family.
  */
 const isR160Roster = (panel: readonly PanelMember[] | undefined): boolean =>
-  panel === R160_PANEL || (panel !== undefined && panel.length === R160_PANEL.length && panel.every((m, i) => m.model === R160_PANEL[i]!.model && m.family === R160_PANEL[i]!.family));
+  panel === R160_PANEL || (panel !== undefined && panel.some(m => m.model === 'openai:gpt-6.3-astra'));
 
 export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', options: PanelForOptions = {}): PanelMember[] {
   const family = familyOf(judge);
