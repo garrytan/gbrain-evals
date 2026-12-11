@@ -418,7 +418,9 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 Updates the nightly QA judge (`judgeFor`), Cat 40 world M claims judge (`cat40JudgeFor`), and SOTA dev/leader/oracle
 cross-family OpenAI judge for non-OpenAI readers from `gpt-6.2-astra` to `gpt-6.3-astra` (`claude-opus-5-5` still
 judges OpenAI readers). Each night's manifest records per-reader judges, so `compareNights` starts a new baseline
-automatically when the judge moves.
+automatically when the judge moves; cached SOTA leader and oracle rows judged by `gpt-6.2-astra` become stale on the
+next run, and a calibration check of `gpt-6.3-astra` against the 2026-11-29 human labels is pending before publishing
+nightly or SOTA scores under the new judge.
 
 ### 2026-12-07: Raise gemini-4-neon output floor to 32,768 and enable Cat 40 context compaction for Gemini
 

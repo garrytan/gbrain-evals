@@ -270,9 +270,11 @@ When a claim changes, keep the old result identifiable and explain the new evide
 ### 2026-12-11: Wire openai:gpt-6.3-astra for active cross-family OpenAI frontier judging (R160)
 
 "Choose models" updates active cross-family OpenAI frontier judge examples from `gpt-6.2-astra` / `openai:gpt-6.2-astra`
-to `gpt-6.3-astra` / `openai:gpt-6.3-astra` for new runs (pricing, frontier reasoning defaults, shared/category/nightly
-active default judges, and `R160_PANEL`), while preserving `gpt-6.2-astra` and `gpt-6-astra` pricing, routing, `R131_PANEL`,
-and all frozen preregistrations and published receipts unchanged.
+to `gpt-6.3-astra` / `openai:gpt-6.3-astra` for new runs (pricing, frontier reasoning defaults, and shared/category/nightly
+active default judges), and `eval/runner/stats/panel.ts` exports `R160_PANEL` / `ACTIVE_PANEL` + `R160_BACKUP_PANEL`
+(enforcing 3 distinct families with Grok/Muse backups) for new panel checks while existing frozen panel runners keep
+`R131_PANEL` and `R138_BACKUP_PANEL`. All `gpt-6.2-astra` / `gpt-6-astra` pricing, routing, frozen preregistrations,
+and published receipts stay unchanged.
 
 ### 2026-12-07: Raise gemini-4-neon output floor to 32,768 tokens
 
