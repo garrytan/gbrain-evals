@@ -270,14 +270,11 @@ function serializeToolError(err: unknown): string {
 /** The tool-bridge internal contract-break Error is a harness programmer bug — the one rethrow. */
 let mutedConsoleDepth = 0;
 let savedConsoleLog: typeof console.log | null = null;
-let savedConsoleError: typeof console.error | null = null;
 
-async function withMutedConsole<T>(fn: () => Promise<T>): Promise<T> {
+async function withMutedConsoleLog<T>(fn: () => Promise<T>): Promise<T> {
   if (mutedConsoleDepth === 0) {
     savedConsoleLog = console.log;
-    savedConsoleError = console.error;
     console.log = () => {};
-    console.error = () => {};
   }
   mutedConsoleDepth++;
   try {
@@ -286,9 +283,7 @@ async function withMutedConsole<T>(fn: () => Promise<T>): Promise<T> {
     mutedConsoleDepth--;
     if (mutedConsoleDepth === 0) {
       if (savedConsoleLog) console.log = savedConsoleLog;
-      if (savedConsoleError) console.error = savedConsoleError;
       savedConsoleLog = null;
-      savedConsoleError = null;
     }
   }
 }
@@ -324,7 +319,8 @@ export class ClaudeSonnetWithToolsAdapter implements Adapter {
       await engine.setConfig(key, value);
       resolvedSearchConfig[key] = value;
     }
-    await withMutedConsole(async () => {
+    await withMutedConsoleLog(async () => {
+      const failures: string[] = [];
       for (const p of rawPages) {
         const parts = [
           '---',
@@ -345,7 +341,15 @@ export class ClaudeSonnetWithToolsAdapter implements Adapter {
             parts.push('', '## Timeline', '', trimmedTimeline);
           }
         }
-        await importFromContent(engine, p.slug, parts.join('\n'), { noEmbed: true });
+        const res = await importFromContent(engine, p.slug, parts.join('\n'), { noEmbed: true });
+        if (res.status !== 'imported' || res.quarantined) {
+          failures.push(
+            `${p.slug}: status=${res.status}${res.quarantined ? ' (quarantined)' : ''}${res.error ? ` (${res.error})` : ''}`,
+          );
+        }
+      }
+      if (failures.length > 0) {
+        throw new Error(`ClaudeSonnetWithToolsAdapter.init failed to index seed page(s): ${failures.join('; ')}`);
       }
       await runExtract(engine, ['links', '--source', 'db']);
       await runExtract(engine, ['timeline', '--source', 'db']);

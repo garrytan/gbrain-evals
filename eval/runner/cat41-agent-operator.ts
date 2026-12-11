@@ -564,8 +564,14 @@ export function detectPlannedSetupDrift(
     container_resources?: ContainerResourceEnvelope;
   } = {},
 ): string[] {
-  const bm = readPassMeta(beforeDir);
-  if (!bm) return [];
+  if (!beforeDir) return ['missing --before baseline directory'];
+  let bm: Record<string, unknown> | null = null;
+  try {
+    bm = readPassMeta(beforeDir);
+  } catch (err) {
+    return [`unreadable meta.json in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`];
+  }
+  if (!bm) return [`missing meta.json in ${beforeDir}`];
   return compareSetupMeta(bm, {
     models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
     container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,

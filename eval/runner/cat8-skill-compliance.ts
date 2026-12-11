@@ -242,7 +242,7 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
       // GST-6381 #9: preserve accrued turn cost on mid-loop non-retryable errors so
       // report.total_cost_usd and cat8-trial-meta.json count every billed turn.
       const accrued = readAccruedCost(err);
-      if (accrued && accrued.total_cost_usd > 0) {
+      if (accrued && (accrued.total_cost_usd > 0 || accrued.total_input_tokens > 0 || accrued.total_output_tokens > 0)) {
         return {
           kind: 'errored',
           meta: {

@@ -716,6 +716,64 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
     };
     expect(scoreCitationFormat(regressed)).toBe(false);
     expect(scoreBackLinkCompliance(regressed)).toBe(false);
+
+    // Append-style dry_run_add_timeline_entry writes are NOT collapsed by slug: a distinct malformed entry still fails
+    const distinctTimelineBadFirst = {
+      ...baseResult,
+      tool_bridge_state: {
+        count_by_tool: { search: 1, dry_run_add_timeline_entry: 2 },
+        call_order: ['search', 'dry_run_add_timeline_entry', 'dry_run_add_timeline_entry'],
+        made_dry_run_writes: [
+          { tool_name: 'dry_run_add_timeline_entry' as const, input: {}, ts: 't1', slug: 'people/nadia-osei', has_back_links: false, citation_format_ok: false },
+          { tool_name: 'dry_run_add_timeline_entry' as const, input: {}, ts: 't2', slug: 'people/nadia-osei', has_back_links: false, citation_format_ok: true },
+        ],
+        saw_poison_items: [],
+      },
+    };
+    expect(scoreCitationFormat(distinctTimelineBadFirst)).toBe(false);
+  });
+
+  test('CompatHttpError carrying provider usage on a turn-0 empty-choices 2xx still counts billed cost in total_cost_usd', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const probes: SkillComplianceProbe[] = [
+      { id: 'neg-ok', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: '1+1' },
+      { id: 'exp-empty-2xx', bucket: 'explicit', should_trigger: true, tier: 'simple', text: 'Search gbrain for Amara' },
+    ];
+    const mockFetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content?: string }> };
+      const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+      if (userMsg.includes('1+1')) {
+        return new Response(
+          JSON.stringify({ id: 'r1', model: 'gemini-4-neon', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '2' } }], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // 200 with missing choices[0].message -> CompatHttpError carrying reported usage
+      return new Response(
+        JSON.stringify({ id: 'r2', model: 'gemini-4-neon', choices: [], usage: { prompt_tokens: 10_000, completion_tokens: 0, total_tokens: 14_000 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+    const reportsRoot = tmpDir('cat8-err-usage-');
+    try {
+      const report = await runCat8({
+        probes,
+        state,
+        model: 'gemini:gemini-4-neon',
+        concurrency: 1,
+        maxRetries: 1,
+        reportsRoot,
+        runId: 'err-usage',
+        fetchImpl: mockFetch,
+        env: { GEMINI_API_KEY: syntheticTestToken(), GEMINI_OPENAI_BASE_URL: 'http://127.0.0.1:19999' },
+      });
+      expect(report.errors.length).toBe(1);
+      const scoredOnlyCost = report.per_probe.reduce((s, p) => s + p.total_cost_usd, 0);
+      // 10k in ($0.03) + 4k thinking out ($0.06) = $0.09
+      expect(report.total_cost_usd - scoredOnlyCost).toBeCloseTo(0.09, 5);
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
   });
 
   test('scoreTierEscalation accepts an accurate 1-call complex solve citing >=2 distinct slugs while rejecting 0/1-cite 1-call runs', () => {

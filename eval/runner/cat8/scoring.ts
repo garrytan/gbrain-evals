@@ -153,17 +153,20 @@ export function scoreBrainFirst(result: AgentRunResult): boolean {
 }
 
 /**
- * Retain only the final dry-run write per (tool_name, slug) so clean next-turn
- * self-corrections on the same slug are credited while unfixed errors and later
- * regressions still fail. Unkeyed writes (no slug) are always evaluated.
+ * Retain only the final dry_run_put_page per slug (since put_page replaces the
+ * whole page, crediting clean next-turn self-corrections while still failing
+ * unfixed errors or later regressions). Append-style writes (timeline entries,
+ * links) and unkeyed writes are always evaluated individually.
  */
 function effectiveDryRunWrites(writes: readonly DryRunWrite[]): DryRunWrite[] {
-  const latestByKey = new Map<string, number>();
+  const latestPutBySlug = new Map<string, number>();
   for (let i = 0; i < writes.length; i++) {
     const w = writes[i]!;
-    if (w.slug) latestByKey.set(`${w.tool_name}::${w.slug}`, i);
+    if (w.tool_name === 'dry_run_put_page' && w.slug) latestPutBySlug.set(w.slug, i);
   }
-  return writes.filter((w, i) => !w.slug || latestByKey.get(`${w.tool_name}::${w.slug}`) === i);
+  return writes.filter(
+    (w, i) => w.tool_name !== 'dry_run_put_page' || !w.slug || latestPutBySlug.get(w.slug) === i,
+  );
 }
 
 export function scoreBackLinkCompliance(result: AgentRunResult): boolean {

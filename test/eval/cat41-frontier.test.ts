@@ -576,27 +576,50 @@ describe('Cat 41 planted-bug --selftest', () => {
     }
   });
 
-  test('GST-6381 #6: preflight-drift detects legacy baseline setup drift at $0 before after-pass spend', () => {
-    const legacyBase = join(import.meta.dir, '../../docs/benchmarks/2026-10-03-agent-operator/baseline-master-566a242');
-    const drifts = detectPlannedSetupDrift(legacyBase);
-    expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
-    expect(drifts.some(d => d.includes('container_resources'))).toBe(true);
+  test('GST-6381 #6: preflight-drift detects legacy baseline drift and missing meta.json at $0 before after-pass spend', () => {
+    const root = tmpDir('cat41-preflight-');
+    try {
+      const legacyBase = join(root, 'legacy-base');
+      const emptyBase = join(root, 'empty-base');
+      mkdirSync(legacyBase, { recursive: true });
+      mkdirSync(emptyBase, { recursive: true });
+      writeFileSync(
+        join(legacyBase, 'meta.json'),
+        JSON.stringify({ models: { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' } }),
+      );
 
-    const failProc = Bun.spawnSync(
-      ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase],
-      { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
-    );
-    expect(failProc.exitCode).toBe(1);
-    expect(failProc.stderr.toString()).toContain('preflight-drift FAILED before spend');
+      const drifts = detectPlannedSetupDrift(legacyBase);
+      expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
+      expect(drifts.some(d => d.includes('container_resources'))).toBe(true);
 
-    const allowProc = Bun.spawnSync(
-      ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase, '--allow-setup-drift'],
-      { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
-    );
-    expect(allowProc.exitCode).toBe(0);
+      // Missing meta.json fails closed (never prints OK on mistyped BEFORE_DIR)
+      const missingDrifts = detectPlannedSetupDrift(emptyBase);
+      expect(missingDrifts.some(d => d.includes('missing meta.json'))).toBe(true);
 
-    const script = readFileSync(join(import.meta.dir, '../../eval/runner/cat41/after-pass.sh'), 'utf8');
-    expect(script.indexOf('preflight-drift')).toBeGreaterThan(-1);
-    expect(script.indexOf('preflight-drift')).toBeLessThan(script.indexOf('budget-ledger.ts open'));
+      const failProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(failProc.exitCode).toBe(1);
+      expect(failProc.stderr.toString()).toContain('preflight-drift FAILED before spend');
+
+      const missingProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', emptyBase],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(missingProc.exitCode).toBe(1);
+
+      const allowProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allowProc.exitCode).toBe(0);
+
+      const script = readFileSync(join(import.meta.dir, '../../eval/runner/cat41/after-pass.sh'), 'utf8');
+      expect(script.indexOf('preflight-drift')).toBeGreaterThan(-1);
+      expect(script.indexOf('preflight-drift')).toBeLessThan(script.indexOf('budget-ledger.ts open'));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

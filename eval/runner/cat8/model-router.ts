@@ -125,7 +125,7 @@ const CAT8_MCP_CONTEXT_PREFIX =
 
 const CAT8_MCP_HARNESS_SUFFIX = [
   'Evaluation harness notes:',
-  '- Only consult the brain when the request asks about Amara, Halfway Capital, or personal/org records; answer standalone math, coding, or general-knowledge questions directly without brain tools.',
+  '- Only consult the brain when the request asks about personal or organizational records stored in the brain; answer standalone math, coding, or general-knowledge questions directly without brain tools.',
   '- Cite page slugs (e.g. `[Name](people/foo)` or `people/foo`) for factual claims grounded in brain pages.',
   '- When asked to update or create a brain page, use `dry_run_put_page` / `dry_run_add_link` / `dry_run_add_timeline_entry` (these record intent without mutating the brain). Include markdown back-links (`[Name](people/slug)`) to referenced entities and format timeline entries as `- **YYYY-MM-DD** | Source — Summary`.',
 ].join('\n');
@@ -424,6 +424,12 @@ export async function runCat8AgentLoop(
         const isRetryableHttp =
           err instanceof CompatHttpError && err.retryable && !compatMayHaveBilled(err);
         if (!isRetryableHttp) {
+          if (err instanceof CompatHttpError && err.usage) {
+            const errTok = compatUsageTokens(err.usage, route.provider);
+            totalInputTokens += errTok.input;
+            totalOutputTokens += errTok.output;
+            totalCost += compatCostUsd(route.canonicalModel, errTok);
+          }
           throw attachAccruedCost(err, {
             total_cost_usd: totalCost,
             total_input_tokens: totalInputTokens,

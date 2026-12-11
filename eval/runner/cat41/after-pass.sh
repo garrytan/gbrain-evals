@@ -30,7 +30,7 @@ if [ "${REBASELINE_SAME_WINDOW:-0}" != "1" ]; then
     tar xzf "$PUB/baseline-master-566a242/runs.tar.gz" -C "$BASE"
     cp "$PUB/baseline-master-566a242/"{meta.json,overhead.json} "$BASE/"
   fi
-  if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" "${DRIFT_FLAGS[@]}"; then
+  if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"}; then
     echo "[cat41/after-pass] Aborting at \$0 spend: baseline '$BASE' drifts from current Cat 41 models/container_resources." >&2
     echo "[cat41/after-pass] Re-baseline in the same window with REBASELINE_SAME_WINDOW=1 (or point BEFORE_DIR=<dir>), or pass ALLOW_SETUP_DRIFT=1 to explicitly allow cross-setup comparison." >&2
     exit 1
@@ -53,7 +53,7 @@ bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$SHA" --label "aft
   --paid --budget-run-id "$RID" --out "$AFTER"
 bun eval/runner/budget-ledger.ts close --budget-run-id "$RID"
 bun eval/runner/cat41-agent-operator.ts overhead --gbrain "$GBRAIN@$SHA" --out "$AFTER"
-bun eval/runner/cat41-agent-operator.ts gate --before "$BASE" --after "$AFTER" "${DRIFT_FLAGS[@]}" --out "$AFTER/gate.json" || GATE_FAILED=1
+bun eval/runner/cat41-agent-operator.ts gate --before "$BASE" --after "$AFTER" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"} --out "$AFTER/gate.json" || GATE_FAILED=1
 
 # Cat 40 F1/F10 check. Amendment 2026-10-04: the baseline build is rerun in the same window right before the
 # candidate, because gpt-5.4-mini's behavior moved by 13 points between two runs of the same baseline code six hours
