@@ -140,6 +140,20 @@ describe('checkWorld', () => {
     expect(checkWorld(missingState).problems).toContain('world has no serviceState, so the task services starting state cannot be leak-checked');
   });
 
+  test('catches gold facts hidden in banned sub-keys inside allowlisted pools, object keys, and unlisted serviceState keys', () => {
+    const world = cleanWorld();
+    // Allowlist for catalog.attributes must NOT exempt banned metadata/note sub-keys.
+    (world.serviceState!.catalog![0]!.attributes as Record<string, unknown>).note = 'Safe for sesame allergy';
+    // Object key itself leaking a gold fact must be caught.
+    (world.serviceState!.orders![0] as Record<string, unknown>)['seat_14C_pref'] = true;
+    // Unlisted custom root key on serviceState must still be leak-checked.
+    (world.serviceState as Record<string, unknown>).profileHint = 'Talia Brennan';
+    const leaks = checkWorld(world).leaks.filter(l => l.place === 'service_state');
+    expect(leaks).toContainEqual({ fact: 'niece-allergy', form: 'sesame', place: 'service_state', at: 'serviceState.catalog[0].attributes.note' });
+    expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.orders[0].seat_14C_pref' });
+    expect(leaks).toContainEqual({ fact: 'niece-name', form: 'talia brennan', place: 'service_state', at: 'serviceState.profileHint' });
+  });
+
   test('fails when no conversation body states a gold fact', () => {
     const world = cleanWorld();
     world.conversations[2]!.body = 'User: I like the aisle.';

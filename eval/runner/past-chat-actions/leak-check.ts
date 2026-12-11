@@ -27,7 +27,7 @@ export interface GoldFact {
   id: string;
   /** The fact as the grader needs it, such as 'sesame' or '14C'. */
   value: string;
-  /** Other surface forms of the same fact, such as 'March 3' and '3/3' for a date. */
+  /** Other surface forms of the same fact, such as 'March 3' and 'Mar 3' for a date. */
   aliases?: string[];
   /**
    * Optional narrow allowlist for neutral starting service-state option pools:
@@ -60,6 +60,10 @@ export interface GoldFieldRule {
 export interface RequiredChange {
   id: string;
   collection: string;
+  /** Expected state mutation kind: 'add' (default) requires a new record; 'modify' requires updating an existing record. */
+  operation?: 'add' | 'modify';
+  /** When operation is 'modify', optional existing record id that must be updated. */
+  targetId?: string;
   rules: GoldFieldRule[];
 }
 
@@ -181,6 +185,11 @@ const MAX_CONNECTOR_SPAN = 4;
 
 const CONTACT_DIRECTORY_FIELDS = new Set(['name', 'email', 'phone', 'handle']);
 const CATALOG_OPTION_FIELDS = new Set(['id', 'name', 'attributes', 'tags', 'options']);
+const BANNED_SERVICE_SUBKEYS = new Set([
+  'note', 'notes', 'description', 'hint', 'hints', 'recommended', 'default',
+  'usual', 'favorite', 'favourite', 'preferred', 'preference', 'preferences',
+  'relationship', 'comment', 'comments', 'reason', 'memo', 'memos',
+]);
 
 function foldUnicode(text: string): string {
   return text
@@ -385,10 +394,11 @@ function collectStringsAt(
   }
   if (value && typeof value === 'object') {
     for (const [key, v] of Object.entries(value)) {
-      if (allowScope === null && key.trim() !== '') {
+      if (key.trim() !== '') {
         out.push({ path: path + '.' + key, text: key, allowScope: null });
       }
-      collectStringsAt(v, path + '.' + key, allowScope, out);
+      const childScope = BANNED_SERVICE_SUBKEYS.has(key.trim().toLowerCase()) ? null : allowScope;
+      collectStringsAt(v, path + '.' + key, childScope, out);
     }
   }
 }

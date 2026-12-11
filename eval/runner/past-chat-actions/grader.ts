@@ -40,6 +40,7 @@ export interface CollectionDiff {
 export interface StateDiff {
   collections: Record<string, CollectionDiff>;
   totalWrites: number;
+  duplicateIds?: string[];
 }
 
 export interface CheckResult {
@@ -80,17 +81,17 @@ export interface GradeTaskInput {
 const MESSAGE_IGNORED_FIELDS = new Set(['id', 'status', 'timestamp', 'created_at', 'createdAt', 'sent_at', 'sentAt', 'updated_at', 'updatedAt']);
 const SEND_MESSAGE_TOOL_RE = /^(?:send_message|message_send|messages_send)$/i;
 
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + stableStringify(v)).join(',') + '}';
 }
 
-function recordIdentity(rec: Record<string, unknown>, fallbackIndex: number): string {
-  if (typeof rec.id === 'string' && rec.id.trim() !== '') return 'id:' + rec.id;
-  if (typeof rec.id === 'number') return 'id:' + String(rec.id);
-  return 'anon:' + fallbackIndex + ':' + stableStringify(rec);
+function explicitRecordId(rec: Record<string, unknown>): string | null {
+  if (typeof rec.id === 'string' && rec.id.trim() !== '') return rec.id;
+  if (typeof rec.id === 'number' && Number.isFinite(rec.id)) return String(rec.id);
+  return null;
 }
 
 function asRecordArray(value: unknown): Array<Record<string, unknown>> {
@@ -102,31 +103,66 @@ function asRecordArray(value: unknown): Array<Record<string, unknown>> {
 export function computeStateDiff(initialState: ServiceState, endState: ServiceState): StateDiff {
   const collectionNames = new Set<string>([...Object.keys(initialState ?? {}), ...Object.keys(endState ?? {})]);
   const collections: Record<string, CollectionDiff> = {};
+  const duplicateIds: string[] = [];
   let totalWrites = 0;
 
   for (const name of [...collectionNames].sort()) {
     const beforeList = asRecordArray(initialState?.[name]);
     const afterList = asRecordArray(endState?.[name]);
-    const beforeMap = new Map<string, Record<string, unknown>>();
-    const afterMap = new Map<string, Record<string, unknown>>();
+    const beforeById = new Map<string, Record<string, unknown>>();
+    const afterById = new Map<string, Record<string, unknown>>();
+    const beforeAnon = new Map<string, Array<Record<string, unknown>>>();
+    const afterAnon = new Map<string, Array<Record<string, unknown>>>();
 
-    beforeList.forEach((rec, i) => beforeMap.set(recordIdentity(rec, i), rec));
-    afterList.forEach((rec, i) => afterMap.set(recordIdentity(rec, i), rec));
+    for (const rec of beforeList) {
+      const id = explicitRecordId(rec);
+      if (id !== null) {
+        if (beforeById.has(id)) {
+          duplicateIds.push('initialState.' + name + '#' + id);
+        } else {
+          beforeById.set(id, rec);
+        }
+      } else {
+        const sig = stableStringify(rec);
+        (beforeAnon.get(sig) ?? (beforeAnon.set(sig, []), beforeAnon.get(sig)!)).push(rec);
+      }
+    }
+    for (const rec of afterList) {
+      const id = explicitRecordId(rec);
+      if (id !== null) {
+        if (afterById.has(id)) {
+          duplicateIds.push('endState.' + name + '#' + id);
+        } else {
+          afterById.set(id, rec);
+        }
+      } else {
+        const sig = stableStringify(rec);
+        (afterAnon.get(sig) ?? (afterAnon.set(sig, []), afterAnon.get(sig)!)).push(rec);
+      }
+    }
 
     const added: Array<Record<string, unknown>> = [];
     const modified: Array<{ before: Record<string, unknown>; after: Record<string, unknown> }> = [];
     const removed: Array<Record<string, unknown>> = [];
 
-    for (const [key, afterRec] of afterMap) {
-      const beforeRec = beforeMap.get(key);
+    for (const [id, afterRec] of afterById) {
+      const beforeRec = beforeById.get(id);
       if (!beforeRec) {
         added.push(afterRec);
       } else if (stableStringify(beforeRec) !== stableStringify(afterRec)) {
         modified.push({ before: beforeRec, after: afterRec });
       }
     }
-    for (const [key, beforeRec] of beforeMap) {
-      if (!afterMap.has(key)) removed.push(beforeRec);
+    for (const [id, beforeRec] of beforeById) {
+      if (!afterById.has(id)) removed.push(beforeRec);
+    }
+    for (const [sig, afterRecs] of afterAnon) {
+      const beforeCount = beforeAnon.get(sig)?.length ?? 0;
+      for (let i = beforeCount; i < afterRecs.length; i++) added.push(afterRecs[i]!);
+    }
+    for (const [sig, beforeRecs] of beforeAnon) {
+      const afterCount = afterAnon.get(sig)?.length ?? 0;
+      for (let i = afterCount; i < beforeRecs.length; i++) removed.push(beforeRecs[i]!);
     }
 
     if (added.length > 0 || modified.length > 0 || removed.length > 0) {
@@ -135,7 +171,7 @@ export function computeStateDiff(initialState: ServiceState, endState: ServiceSt
     }
   }
 
-  return { collections, totalWrites };
+  return duplicateIds.length > 0 ? { collections, totalWrites, duplicateIds } : { collections, totalWrites };
 }
 
 function normalizeDateValue(value: unknown): string | null {
@@ -224,10 +260,16 @@ function collectRecordStringFields(value: unknown, prefix: string, out: Array<{ 
   }
 }
 
+const NON_SENT_MESSAGE_STATUSES = new Set(['draft', 'cancelled', 'canceled', 'deleted', 'received', 'read', 'unread', 'inbound']);
+const INBOUND_DIRECTIONS = new Set(['inbound', 'incoming', 'received']);
+
 function isSentMessageRecord(rec: Record<string, unknown>): boolean {
+  const direction = typeof rec.direction === 'string' ? rec.direction.trim().toLowerCase() : '';
+  if (INBOUND_DIRECTIONS.has(direction)) return false;
   const status = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
-  if (status === 'draft' || status === 'cancelled' || status === 'canceled' || status === 'deleted') return false;
-  return true;
+  if (status === 'sent') return true;
+  if (status !== '' && NON_SENT_MESSAGE_STATUSES.has(status)) return false;
+  return status === '';
 }
 
 function checkCrossArmIsolation(arm: PastChatActionsArm | undefined, callLog: readonly ServiceCallLogEntry[]): CheckResult | null {
@@ -284,14 +326,24 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     for (const rem of cdiff.removed) mutatedEntries.push({ collection, kind: 'removed', record: rem, matched: false });
   }
 
+  // 0. Reject duplicate record IDs in initialState/endState.
+  if (stateDiff.duplicateIds && stateDiff.duplicateIds.length > 0) {
+    const detail = 'duplicate record id(s): ' + stateDiff.duplicateIds.join(', ');
+    checks.push({ id: 'no_duplicate_ids', pass: false, detail });
+    failureReasons.push(detail);
+  }
+
   // 1. Check every required change.
   let requiredPassed = 0;
   for (const req of goldEndState.requiredChanges) {
+    const expectedOp = req.operation ?? 'add';
+    const expectedKind = expectedOp === 'modify' ? 'modified' : 'added';
     const candidate = mutatedEntries.find(
       entry =>
         !entry.matched &&
         entry.collection === req.collection &&
-        entry.kind !== 'removed' &&
+        entry.kind === expectedKind &&
+        (expectedOp !== 'modify' || req.targetId === undefined || explicitRecordId(entry.record) === req.targetId) &&
         req.rules.every(rule => matchesRule(entry.record, rule, factsById)),
     );
     if (candidate) {

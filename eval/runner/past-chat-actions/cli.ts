@@ -12,8 +12,9 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { budgetOptionsFrom } from '../budget-ledger.ts';
 import { checkWorld, type World } from './leak-check.ts';
-import { collectConfinedImportFiles } from './path-confinement.ts';
+import { verifyConfinedWorldConversations } from './path-confinement.ts';
 import { computeResizingPlan } from './resizing.ts';
 import {
   assertStage0PaidGuard,
@@ -130,7 +131,7 @@ export async function runCli(
       const worldDir = readFlag(argv, '--world-dir');
       let confinedCount: number | null = null;
       if (worldDir) {
-        confinedCount = collectConfinedImportFiles(worldDir).length;
+        confinedCount = verifyConfinedWorldConversations(world, worldDir).length;
       }
       const ok = check.leaks.length === 0 && check.problems.length === 0;
       if (jsonOut) {
@@ -173,7 +174,8 @@ export async function runCli(
       const modelsRaw = readFlag(argv, '--models');
       const requestedModels = modelsRaw ? modelsRaw.split(',').map(s => s.trim()).filter(Boolean) : [...PAST_CHAT_ACTIONS_UNDER_TEST_MODELS];
 
-      const verified = assertStage0PaidGuard({ allowPaid, paidWindow, budgetUsd, budgetRunId, models: requestedModels });
+      const ledgerPath = budgetOptionsFrom(argv).ledgerPath;
+      const verified = assertStage0PaidGuard({ allowPaid, paidWindow, budgetUsd, budgetRunId, ledgerPath, models: requestedModels });
       const worldsDir = readFlag(argv, '--worlds-dir');
       if (!worldsDir || !existsSync(resolve(worldsDir))) {
         throw new PastChatStage0Error('WORLDS_REQUIRED', 'Live Stage-0 requires an existing --worlds-dir containing leak-checked worlds and confined chats/');
@@ -191,7 +193,7 @@ export async function runCli(
       if (leakCheck.leaks.length > 0 || leakCheck.problems.length > 0) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 world failed leak check before launch');
       }
-      const confinedFiles = collectConfinedImportFiles(resolve(worldsDir));
+      const confinedFiles = verifyConfinedWorldConversations(world, resolve(worldsDir));
       const schedule = buildStage0Schedule([world], verified.models);
       return {
         exitCode: 2,

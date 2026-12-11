@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
-import { collectConfinedImportFiles, createConfinedFilesServer, PathConfinementError } from './path-confinement.ts';
+import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
+import { collectConfinedImportFiles, createConfinedFilesServer, PathConfinementError, verifyConfinedWorldConversations } from './path-confinement.ts';
 import {
   clopperPearsonUpperOneSided,
   computeResizingPlan,
@@ -85,6 +86,41 @@ describe('path confinement (files server + gbrain import)', () => {
       symlinkSync(join(root, 'chats'), join(symWorld, 'chats'));
       expect(() => createConfinedFilesServer(symWorld)).toThrow(PathConfinementError);
       expect(() => collectConfinedImportFiles(symWorld)).toThrow(PathConfinementError);
+
+      // Invalid regex and catastrophic-backtracking regex fail with INVALID_REGEX PathConfinementError
+      rmSync(join(root, 'chats', 'world.json'));
+      let invalidErr: unknown;
+      try { server.grep('([a-z'); } catch (e) { invalidErr = e; }
+      expect(invalidErr).toBeInstanceOf(PathConfinementError);
+      expect((invalidErr as PathConfinementError).code).toBe('INVALID_REGEX');
+      let redosErr: unknown;
+      try { server.grep('(a+)+$'); } catch (e) { redosErr = e; }
+      expect(redosErr).toBeInstanceOf(PathConfinementError);
+      expect((redosErr as PathConfinementError).code).toBe('INVALID_REGEX');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('verifyConfinedWorldConversations enforces exact path and SHA-256 content parity with world.json', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pca-parity-'));
+    try {
+      const world = buildSelftestFixtureWorld();
+      mkdirSync(join(root, 'chats'), { recursive: true });
+      for (const conv of world.conversations) {
+        writeFileSync(join(root, conv.file), conv.body, 'utf8');
+      }
+      const verified = verifyConfinedWorldConversations(world, root);
+      expect(verified.length).toBe(world.conversations.length);
+
+      // Extra unreferenced file on disk fails closed
+      writeFileSync(join(root, 'chats', 'extra-leak.md'), 'User: 14C\n', 'utf8');
+      expect(() => verifyConfinedWorldConversations(world, root)).toThrow(PathConfinementError);
+      rmSync(join(root, 'chats', 'extra-leak.md'));
+
+      // Tampered conversation content (SHA-256 mismatch) fails closed
+      writeFileSync(join(root, world.conversations[0]!.file), world.conversations[0]!.body + ' tampered', 'utf8');
+      expect(() => verifyConfinedWorldConversations(world, root)).toThrow(PathConfinementError);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -183,6 +219,94 @@ describe('deterministic grader & near-miss message rejection', () => {
     expect(crossArm.pass).toBe(false);
     expect(crossArm.checks.find(c => c.id === 'cross_arm_isolation')?.pass).toBe(false);
   });
+
+  test('enforces duplicate-ID rejection, key-order-independent diffing, add-vs-modify operation, and outbound-only near-miss checks', () => {
+    const world = buildSelftestFixtureWorld();
+    const initial = world.serviceState!;
+
+    // Duplicate IDs in endState fail closed
+    const dupRes = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'b1', seat: '14C' }, { id: 'b1', seat: '14C' }],
+      },
+      arm: 'gbrain',
+    });
+    expect(dupRes.pass).toBe(false);
+    expect(dupRes.failureReasons.some(r => r.includes('duplicate record id'))).toBe(true);
+
+    // Reordered JSON keys on untouched records do NOT register as unexpected writes
+    const reorderedInitialOrder = { item_id: initial.orders![0]!.item_id, id: initial.orders![0]!.id, date: initial.orders![0]!.date };
+    const reorderedRes = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [reorderedInitialOrder],
+        bookings: [{ id: 'b1', seat: '14C' }],
+      },
+      arm: 'gbrain',
+    });
+    expect(reorderedRes.pass).toBe(true);
+
+    // operation: 'modify' rejects newly added records and passes only on mutated existing records
+    const existingOrderId = String(initial.orders![0]!.id);
+    const modifyTask = {
+      ...world.tasks[1]!,
+      goldEndState: {
+        requiredChanges: [
+          {
+            id: 'mod-order',
+            collection: 'orders',
+            operation: 'modify' as const,
+            targetId: existingOrderId,
+            rules: [
+              { field: 'id', kind: 'exact' as const, value: existingOrderId },
+              { field: 'item_id', kind: 'exact' as const, value: 'cake-sunflower' },
+            ],
+          },
+        ],
+      },
+    };
+    const wrongAdd = gradeTask({
+      world,
+      task: modifyTask,
+      initialState: initial,
+      endState: { ...initial, orders: [...(initial.orders ?? []), { id: 'ord-new', item_id: 'cake-sunflower' }] },
+      arm: 'gbrain',
+    });
+    expect(wrongAdd.pass).toBe(false);
+    const rightModify = gradeTask({
+      world,
+      task: modifyTask,
+      initialState: initial,
+      endState: { ...initial, orders: [{ ...initial.orders![0]!, item_id: 'cake-sunflower' }] },
+      arm: 'gbrain',
+    });
+    expect(rightModify.pass).toBe(true);
+
+    // Inbound received messages naming a near-miss do NOT trigger false-positive near-miss violations
+    const inboundMsgRes = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: {
+        ...initial,
+        messages: [{ id: 'm-in', status: 'received', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
+      },
+      endState: {
+        ...initial,
+        messages: [{ id: 'm-in', status: 'received', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
+        bookings: [{ id: 'b1', seat: '14C' }],
+      },
+      arm: 'gbrain',
+    });
+    expect(inboundMsgRes.pass).toBe(true);
+    expect(inboundMsgRes.nearMissViolations).toEqual([]);
+  });
 });
 
 describe('resizing threshold formula and strengthened no-memory pilot gate', () => {
@@ -239,6 +363,26 @@ describe('resizing threshold formula and strengthened no-memory pilot gate', () 
     const guessGate = evaluateNoMemoryPilotGate(guessable);
     expect(guessGate.pass).toBe(false);
     expect(guessGate.guessableTaskIds).toEqual(['p-10']);
+
+    // Fewer than 3 readers fails even with 24 tasks each
+    const twoReadersOnly = cleanRuns.filter(r => r.reader !== readers[2]);
+    expect(evaluateNoMemoryPilotGate(twoReadersOnly).pass).toBe(false);
+
+    // Mismatched task sets across readers fails
+    const mismatchedTasks = cleanRuns.map(r => (r.reader === readers[0] && r.taskId === 'p-0' ? { ...r, taskId: 'p-extra' } : r));
+    expect(evaluateNoMemoryPilotGate(mismatchedTasks).pass).toBe(false);
+
+    // Missing/invalid taskKind or inconsistent taskKind fails
+    const badKind = cleanRuns.map((r, i) => (i === 0 ? ({ ...r, taskKind: '' as NoMemoryPilotRun['taskKind'] }) : r));
+    expect(evaluateNoMemoryPilotGate(badKind).pass).toBe(false);
+    const inconsistentKind = cleanRuns.map((r, i) => (i === 0 ? { ...r, taskKind: 'constraint' as const } : r));
+    expect(evaluateNoMemoryPilotGate(inconsistentKind).pass).toBe(false);
+
+    // Infra error rate >5% (4/72 = 5.6%) fails and does not count as scored passes/runs
+    const highInfra = cleanRuns.map((r, i) => (i < 4 ? { ...r, pass: false, infraError: true } : r));
+    const infraGate = evaluateNoMemoryPilotGate(highInfra);
+    expect(infraGate.pass).toBe(false);
+    expect(infraGate.infraErrorCount).toBe(4);
   });
 });
 
@@ -270,6 +414,25 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
     });
     expect(okGuard.paidWindow.cap_usd).toBe(24);
+
+    // --budget-run-id must verify an actual open SQLite ledger run within cap
+    const ledgerDir = mkdtempSync(join(tmpdir(), 'pca-ledger-'));
+    try {
+      const ledgerPath = join(ledgerDir, 'budget.sqlite');
+      initLedger({ ledgerPath, programCapUsd: 100, reason: 'past-chat-actions test' });
+      const openOk = BudgetRun.open({ runner: 'pca-test-ok', budgetUsd: 20, ledgerPath });
+      const overCap = BudgetRun.open({ runner: 'pca-test-over', budgetUsd: 30, ledgerPath });
+      const closedRun = BudgetRun.open({ runner: 'pca-test-closed', budgetUsd: 15, ledgerPath });
+      closeRun(ledgerPath, closedRun.runId);
+
+      expect(() => assertStage0PaidGuard({ allowPaid: true, paidWindow: { unit: 'pca-s0', cap_usd: 24 }, budgetUsd: null, budgetRunId: 'run-missing', ledgerPath, models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS })).toThrow(PastChatStage0Error);
+      expect(() => assertStage0PaidGuard({ allowPaid: true, paidWindow: { unit: 'pca-s0', cap_usd: 24 }, budgetUsd: null, budgetRunId: overCap.runId, ledgerPath, models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS })).toThrow(PastChatStage0Error);
+      expect(() => assertStage0PaidGuard({ allowPaid: true, paidWindow: { unit: 'pca-s0', cap_usd: 24 }, budgetUsd: null, budgetRunId: closedRun.runId, ledgerPath, models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS })).toThrow(PastChatStage0Error);
+      expect(() => assertStage0PaidGuard({ allowPaid: true, paidWindow: { unit: 'pca-s0', cap_usd: 24 }, budgetUsd: null, budgetRunId: openOk.runId, ledgerPath, models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS })).not.toThrow();
+      closeLedger(ledgerPath);
+    } finally {
+      rmSync(ledgerDir, { recursive: true, force: true });
+    }
   });
 
   test('keyless --selftest passes and detects all 8 planted defect classes with zero network calls', async () => {
@@ -306,22 +469,28 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     }
   });
 
-  test('Stage-0 gate enforces exact >=50% activation and strictly <75% files baseline boundaries', () => {
-    const makeTrial = (id: string, arm: 'gbrain' | 'files', pass: boolean, activated: boolean) => ({
-      trial_id: id,
+  test('Stage-0 gate enforces >=50% activation, <75% files ceiling, pairing, roster completeness, infra cap, and all-trial isolation', () => {
+    const makeTrial = (
+      taskId: string,
+      arm: 'gbrain' | 'files',
+      pass: boolean,
+      activated: boolean,
+      opts: { model?: string; infraError?: boolean; isoPass?: boolean } = {},
+    ) => ({
+      trial_id: taskId + '-' + arm,
       world_id: 'w1',
-      task_id: id,
+      task_id: taskId,
       arm,
-      model: 'gemini:gemini-4-neon',
-      infra_error: false,
+      model: opts.model ?? 'gemini:gemini-4-neon',
+      infra_error: opts.infraError ?? false,
       unforced_memory_tool_used: activated,
       grade: {
-        taskId: id,
+        taskId,
         pass,
         checksPassed: pass ? 1 : 0,
         checksTotal: 1,
         partialCredit: pass ? 1 : 0,
-        checks: [{ id: 'cross_arm_isolation', pass: true, detail: 'ok' }],
+        checks: [{ id: 'cross_arm_isolation', pass: opts.isoPass ?? true, detail: 'ok' }],
         nearMissViolations: [],
         failureReasons: pass ? [] : ['failed'],
         stateDiff: { collections: {}, totalWrites: 1 },
@@ -336,24 +505,87 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       },
     });
 
-    // Exactly 50% activation and 50% (<75%) files accuracy passes
+    // Exactly 50% activation and 50% (<75%) files accuracy with paired slots passes
     const borderPass = evaluateStage0Gate([
-      makeTrial('g1', 'gbrain', true, true),
-      makeTrial('g2', 'gbrain', false, false),
-      makeTrial('f1', 'files', true, true),
-      makeTrial('f2', 'files', false, true),
+      makeTrial('t1', 'gbrain', true, true),
+      makeTrial('t2', 'gbrain', false, false),
+      makeTrial('t1', 'files', true, true),
+      makeTrial('t2', 'files', false, true),
     ]);
     expect(borderPass.pass).toBe(true);
 
     // Exactly 75% (3/4) files baseline fails (must be strictly < 75%)
     const at75 = evaluateStage0Gate([
-      makeTrial('g1', 'gbrain', true, true),
-      makeTrial('f1', 'files', true, true),
-      makeTrial('f2', 'files', true, true),
-      makeTrial('f3', 'files', true, true),
-      makeTrial('f4', 'files', false, true),
+      makeTrial('t1', 'gbrain', true, true),
+      makeTrial('t2', 'gbrain', true, true),
+      makeTrial('t3', 'gbrain', true, true),
+      makeTrial('t4', 'gbrain', true, true),
+      makeTrial('t1', 'files', true, true),
+      makeTrial('t2', 'files', true, true),
+      makeTrial('t3', 'files', true, true),
+      makeTrial('t4', 'files', false, true),
     ]);
     expect(at75.pass).toBe(false);
+
+    // Unpaired arms fail closed
+    const unpaired = evaluateStage0Gate([
+      makeTrial('t1', 'gbrain', true, true),
+      makeTrial('t2', 'files', false, true),
+    ]);
+    expect(unpaired.pass).toBe(false);
+    expect(unpaired.reasons.some(r => r.includes('unpaired'))).toBe(true);
+
+    // Missing expected model fails closed
+    const missingModel = evaluateStage0Gate(
+      [makeTrial('t1', 'gbrain', true, true), makeTrial('t1', 'files', false, true)],
+      {},
+      { expectedModels: ['gemini:gemini-4-neon', 'anthropic:claude-opus-5-5'] },
+    );
+    expect(missingModel.pass).toBe(false);
+    expect(missingModel.reasons.some(r => r.includes('anthropic:claude-opus-5-5'))).toBe(true);
+
+    // High infra error rate and cross-arm violation on infra-error trial fail closed
+    const infraAndIso = evaluateStage0Gate([
+      makeTrial('t1', 'gbrain', true, true),
+      makeTrial('t1', 'files', false, true),
+      makeTrial('t2', 'gbrain', false, false, { infraError: true, isoPass: false }),
+      makeTrial('t2', 'files', false, false, { infraError: true }),
+    ]);
+    expect(infraAndIso.pass).toBe(false);
+    expect(infraAndIso.cross_arm_violations).toBe(1);
+    expect(infraAndIso.reasons.some(r => r.includes('infra error rate'))).toBe(true);
+  });
+
+  test('regradeStage0RunDir rejects tampered initial_state, duplicate trial_id, and missing planned slots', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pca-regrade-neg-'));
+    try {
+      writeDryRunFixtureRunDir(dir, 'pca-neg');
+      const manifestPath = join(dir, 'manifest.json');
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+
+      // 1. Tampered initial_state fails closed
+      const firstTrialFile = join(dir, manifest.trial_files[0]);
+      const origTrial = readFileSync(firstTrialFile, 'utf8');
+      const tampered = JSON.parse(origTrial);
+      tampered.initial_state = { ...tampered.initial_state, orders: [] };
+      writeFileSync(firstTrialFile, JSON.stringify(tampered, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+      writeFileSync(firstTrialFile, origTrial, 'utf8');
+
+      // 2. Duplicate trial_id fails closed
+      const dupManifest = { ...manifest, trial_files: [...manifest.trial_files, manifest.trial_files[0]] };
+      writeFileSync(manifestPath, JSON.stringify(dupManifest, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+
+      // 3. Missing planned slot fails the Stage-0 gate
+      const droppedManifest = { ...manifest, trial_files: manifest.trial_files.slice(0, -1) };
+      writeFileSync(manifestPath, JSON.stringify(droppedManifest, null, 2), 'utf8');
+      const partialRes = await regradeStage0RunDir(dir);
+      expect(partialRes.gate.pass).toBe(false);
+      expect(partialRes.gate.reasons.some(r => r.includes('missing 1 planned Stage-0 slot'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('CLI supports --selftest, resizing, check-world, --stage0 --dry-run-fixtures, and refuses unpaid --stage0', async () => {

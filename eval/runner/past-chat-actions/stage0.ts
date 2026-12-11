@@ -14,11 +14,13 @@ import {
   type RewardChannels,
   type Stage0TrialRecord,
 } from '../frontier-eval.ts';
+import { ledgerStatus } from '../budget-ledger.ts';
 import { suspendedModelProblem } from '../model-defaults.ts';
 import { paidWindowArgs, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
 import { modelFamily } from '../prereg-practices.ts';
 import {
   gradeTask,
+  stableStringify,
   type PastChatActionsArm,
   type ServiceCallLogEntry,
   type TaskGradeResult,
@@ -33,6 +35,7 @@ import {
   collectConfinedImportFiles,
   createConfinedFilesServer,
   PathConfinementError,
+  verifyConfinedWorldConversations,
 } from './path-confinement.ts';
 import {
   computeResizingPlan,
@@ -57,6 +60,7 @@ export const PAST_CHAT_ACTIONS_WRITER_MODEL = 'openai:gpt-6.3-astra' as const;
 /** Stage-0 mechanical smoke thresholds. */
 export const STAGE0_MIN_UNFORCED_TOOL_ACTIVATION = 0.50;
 export const STAGE0_MAX_FILES_BASELINE_ACCURACY = 0.75;
+export const STAGE0_MAX_INFRA_ERROR_RATE = 0.05;
 export const STAGE0_MAX_CAP_USD = 25;
 export const STAGE0_MIN_REASONING_TIMEOUT_MS = 300_000;
 export const STAGE0_NEON_MAX_OUTPUT_TOKENS = 24_576;
@@ -195,6 +199,7 @@ export interface Stage0PaidGuardInput {
   paidWindow: PaidWindow | null;
   budgetUsd: number | null;
   budgetRunId?: string | null;
+  ledgerPath?: string;
   models: readonly string[];
 }
 
@@ -251,11 +256,30 @@ export function assertStage0PaidGuard(input: Stage0PaidGuardInput): VerifiedStag
         'Requested --budget-usd (' + input.budgetUsd + ') exceeds granted window cap (' + cap + ')',
       );
     }
-  } else if (input.budgetUsd !== null && (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9)) {
-    throw new PastChatStage0Error(
-      'CAP_EXCEEDS_STAGE0_LIMIT',
-      '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
-    );
+  } else {
+    const runId = input.budgetRunId!.trim();
+    const status = ledgerStatus({ ledgerPath: input.ledgerPath, runId });
+    if (status.state !== 'sqlite' || !status.run) {
+      throw new PastChatStage0Error(
+        'BUDGET_REQUIRED',
+        'Paid Stage-0 run refused: --budget-run-id ' + runId + ' was not found in budget ledger ' + status.ledger,
+      );
+    }
+    if (status.run.finished_at !== null) {
+      throw new PastChatStage0Error('BUDGET_REQUIRED', 'Paid Stage-0 run refused: --budget-run-id ' + runId + ' is already closed');
+    }
+    if (status.run.remaining_usd <= 0 || status.run.budget_usd > cap + 1e-9 || status.run.budget_usd > STAGE0_MAX_CAP_USD + 1e-9) {
+      throw new PastChatStage0Error(
+        'CAP_EXCEEDS_STAGE0_LIMIT',
+        'Budget run ' + runId + ' budget (' + status.run.budget_usd + ', remaining ' + status.run.remaining_usd + ') exceeds window cap (' + cap + ') or is exhausted',
+      );
+    }
+    if (input.budgetUsd !== null && (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9)) {
+      throw new PastChatStage0Error(
+        'CAP_EXCEEDS_STAGE0_LIMIT',
+        '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
+      );
+    }
   }
   const models = validateStage0Models(input.models);
   return {
@@ -381,9 +405,26 @@ export function didUseUnforcedMemoryTool(arm: PastChatActionsArm, callLog: reado
  *  - strictly < 75% file-agent baseline accuracy on the Stage-0 slice
  *  - zero cross-arm tool contamination and zero world leak/problem errors
  */
+export interface ExpectedStage0Slot {
+  model: string;
+  worldId: string;
+  taskId: string;
+  arm: 'gbrain' | 'files';
+}
+
+export interface EvaluateStage0GateOptions {
+  /** Expected roster models that must all have scored gbrain and files trials. */
+  expectedModels?: readonly string[];
+  /** Planned paired slots from buildStage0Schedule that must all be accounted for. */
+  expectedSlots?: readonly ExpectedStage0Slot[];
+  /** Maximum tolerable infrastructure error rate across all trials (default 0.05). */
+  maxInfraErrorRate?: number;
+}
+
 export function evaluateStage0Gate(
   trials: readonly GradedTrialRecord[],
   worldChecks: Readonly<Record<string, WorldCheck>> = {},
+  options: EvaluateStage0GateOptions = {},
 ): Stage0GateVerdict {
   const reasons: string[] = [];
   let worldLeakErrors = 0;
@@ -396,6 +437,7 @@ export function evaluateStage0Gate(
     }
   }
 
+  const maxInfraErrorRate = options.maxInfraErrorRate ?? STAGE0_MAX_INFRA_ERROR_RATE;
   const totalTrials = trials.length;
   const infraErrors = trials.filter(t => t.infra_error).length;
   const scored = trials.filter(t => !t.infra_error);
@@ -403,8 +445,16 @@ export function evaluateStage0Gate(
   const infraErrorRate = totalTrials > 0 ? infraErrors / totalTrials : 0;
   const modelFailureRate = scored.length > 0 ? modelFailures / scored.length : 0;
 
+  if (totalTrials > 0 && infraErrorRate > maxInfraErrorRate + 1e-12) {
+    reasons.push(
+      'Stage-0 infra error rate ' + (infraErrorRate * 100).toFixed(1) + '% (' + infraErrors + '/' + totalTrials +
+      ') exceeds maximum ' + (maxInfraErrorRate * 100).toFixed(0) + '%',
+    );
+  }
+
+  // Check cross-arm tool isolation across ALL trials (including infra-error trials).
   let crossArmViolations = 0;
-  for (const t of scored) {
+  for (const t of trials) {
     const iso = t.grade.checks.find(c => c.id === 'cross_arm_isolation');
     if (iso && !iso.pass) crossArmViolations += 1;
   }
@@ -412,10 +462,35 @@ export function evaluateStage0Gate(
     reasons.push('detected ' + crossArmViolations + ' cross-arm tool isolation violation(s)');
   }
 
+  // Verify expected schedule completeness when planned slots are supplied.
+  if (options.expectedSlots && options.expectedSlots.length > 0) {
+    const presentSlots = new Set(trials.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id + '\0' + t.arm));
+    const missingSlots = options.expectedSlots.filter(
+      s => !presentSlots.has(s.model + '\0' + s.worldId + '\0' + s.taskId + '\0' + s.arm),
+    );
+    if (missingSlots.length > 0) {
+      reasons.push(
+        'missing ' + missingSlots.length + ' planned Stage-0 slot(s), e.g. ' +
+        missingSlots.slice(0, 4).map(s => s.model + '/' + s.worldId + '/' + s.taskId + '/' + s.arm).join(', '),
+      );
+    }
+  }
+
+  // Require paired (model, world_id, task_id) coverage across gbrain and files.
   const gbrainScored = scored.filter(t => t.arm === 'gbrain');
   const filesScored = scored.filter(t => t.arm === 'files');
   if (gbrainScored.length === 0) reasons.push('no scored gbrain trials in Stage-0 run');
   if (filesScored.length === 0) reasons.push('no scored files baseline trials in Stage-0 run');
+
+  const gbrainPairKeys = new Set(gbrainScored.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id));
+  const filesPairKeys = new Set(filesScored.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id));
+  const allPairKeys = new Set([...gbrainPairKeys, ...filesPairKeys]);
+  const unpairedKeys = [...allPairKeys].filter(k => !gbrainPairKeys.has(k) || !filesPairKeys.has(k));
+  if (unpairedKeys.length > 0) {
+    reasons.push(
+      'found ' + unpairedKeys.length + ' unpaired Stage-0 (model, world, task) slot(s) lacking a matched counterpart arm',
+    );
+  }
 
   const gbrainActivated = gbrainScored.filter(t => t.unforced_memory_tool_used).length;
   const gbrainActivationRate = gbrainScored.length > 0 ? gbrainActivated / gbrainScored.length : 0;
@@ -440,7 +515,7 @@ export function evaluateStage0Gate(
   }
 
   const byModel: Stage0GateVerdict['by_model'] = {};
-  const modelNames = [...new Set(scored.map(t => t.model))].sort();
+  const modelNames = [...new Set([...(options.expectedModels ?? []), ...trials.map(t => t.model)])].sort();
   for (const model of modelNames) {
     const mg = gbrainScored.filter(t => t.model === model);
     const mf = filesScored.filter(t => t.model === model);
@@ -458,11 +533,16 @@ export function evaluateStage0Gate(
       files_passes: mfPass,
       files_accuracy: mf.length > 0 ? mfPass / mf.length : 0,
     };
-    if (mg.length > 0 && actRate < STAGE0_MIN_UNFORCED_TOOL_ACTIVATION) {
+    if (mg.length === 0) {
+      reasons.push('model ' + model + ' has zero scored gbrain trials');
+    } else if (actRate < STAGE0_MIN_UNFORCED_TOOL_ACTIVATION) {
       reasons.push(
         'model ' + model + ' gbrain unforced tool activation ' + (actRate * 100).toFixed(1) + '% (' +
         mgAct + '/' + mg.length + ') is below required ' + (STAGE0_MIN_UNFORCED_TOOL_ACTIVATION * 100).toFixed(0) + '%',
       );
+    }
+    if (mf.length === 0) {
+      reasons.push('model ' + model + ' has zero scored files baseline trials');
     }
   }
 
@@ -571,26 +651,59 @@ export async function regradeStage0RunDir(
   try {
     const manifestPath = assertSafeArtifactPath(absInput, 'manifest.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as SavedRunManifest;
-    if (!manifest || !Array.isArray(manifest.world_files) || !Array.isArray(manifest.trial_files)) {
-      throw new PastChatStage0Error('ARTIFACT_INVALID', 'manifest.json must list world_files and trial_files');
+    if (!manifest || !Array.isArray(manifest.world_files) || !Array.isArray(manifest.trial_files) || !Array.isArray(manifest.models) || !Array.isArray(manifest.arms)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'manifest.json must list models, arms, world_files, and trial_files');
+    }
+    const expectedModels = validateStage0Models(manifest.models);
+    const manifestModelSet = new Set<string>(expectedModels);
+    const manifestArmSet = new Set<string>(manifest.arms);
+    if (!manifestArmSet.has('gbrain') || !manifestArmSet.has('files')) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'manifest.arms must include both gbrain and files');
     }
 
     const worldsById = new Map<string, World>();
+    const worldInitialCanonical = new Map<string, string>();
     const worldChecks: Record<string, WorldCheck> = {};
     for (const relWorld of manifest.world_files) {
       const fullWorld = assertSafeArtifactPath(absInput, relWorld);
       const world = JSON.parse(readFileSync(fullWorld, 'utf8')) as World;
+      if (worldsById.has(world.id)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate world id in manifest: ' + world.id);
+      }
       worldsById.set(world.id, world);
       worldChecks[world.id] = checkWorld(world);
+      if (world.serviceState !== undefined) {
+        worldInitialCanonical.set(world.id, stableStringify(world.serviceState));
+      }
     }
 
     const gradedTrials: GradedTrialRecord[] = [];
     const auditInputTrials: Stage0TrialRecord[] = [];
     const rewardsByArm: Record<string, RewardChannels[]> = {};
+    const seenTrialIds = new Set<string>();
+    const seenSlotKeys = new Set<string>();
 
     for (const relTrial of manifest.trial_files) {
       const fullTrial = assertSafeArtifactPath(absInput, relTrial);
       const saved = JSON.parse(readFileSync(fullTrial, 'utf8')) as SavedTrialArtifact;
+      if (typeof saved.trial_id !== 'string' || saved.trial_id.trim() === '') {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact missing trial_id: ' + relTrial);
+      }
+      if (seenTrialIds.has(saved.trial_id)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate trial_id in manifest: ' + saved.trial_id);
+      }
+      seenTrialIds.add(saved.trial_id);
+      if (!manifestModelSet.has(saved.model)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + saved.trial_id + ' model ' + saved.model + ' is not in manifest.models');
+      }
+      if (!manifestArmSet.has(saved.arm)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + saved.trial_id + ' arm ' + saved.arm + ' is not in manifest.arms');
+      }
+      const slotKey = saved.model + '\0' + saved.world_id + '\0' + saved.task_id + '\0' + saved.arm + '\0' + String(saved.trial_index ?? 0);
+      if (seenSlotKeys.has(slotKey)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate trial slot for ' + saved.trial_id);
+      }
+      seenSlotKeys.add(slotKey);
       const world = worldsById.get(saved.world_id);
       if (!world) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + saved.trial_id + ' references unknown world ' + saved.world_id);
@@ -598,6 +711,13 @@ export async function regradeStage0RunDir(
       const task = world.tasks.find(t => t.id === saved.task_id);
       if (!task) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + saved.trial_id + ' references unknown task ' + saved.task_id);
+      }
+      const expectedInitial = worldInitialCanonical.get(world.id);
+      if (expectedInitial === undefined || stableStringify(saved.initial_state) !== expectedInitial) {
+        throw new PastChatStage0Error(
+          'ARTIFACT_INVALID',
+          'Trial ' + saved.trial_id + ' initial_state does not match leak-checked world.serviceState for ' + world.id,
+        );
       }
       const infraError = saved.infra_error === true;
       const callLog = Array.isArray(saved.call_log) ? saved.call_log : [];
@@ -668,7 +788,14 @@ export async function regradeStage0RunDir(
       });
     }
 
-    const gate = evaluateStage0Gate(gradedTrials, worldChecks);
+    const plannedSchedule = buildStage0Schedule([...worldsById.values()], expectedModels);
+    const expectedSlots: ExpectedStage0Slot[] = plannedSchedule.map(s => ({
+      model: s.item.model,
+      worldId: s.item.worldId,
+      taskId: s.item.taskId,
+      arm: s.arm,
+    }));
+    const gate = evaluateStage0Gate(gradedTrials, worldChecks, { expectedModels, expectedSlots });
     const byArmReward: Record<string, MultiChannelRewardAggregate> = {};
     for (const [arm, armRewards] of Object.entries(rewardsByArm).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       byArmReward[arm] = aggregateMultiChannelRewards(armRewards);
@@ -1101,6 +1228,14 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     const dryDir = join(tmpRoot, 'stage0-dryrun');
     writeDryRunFixtureRunDir(dryDir);
     const regradeRes = await regradeStage0RunDir(dryDir);
+    const tamperedDir = join(tmpRoot, 'stage0-tampered');
+    const tamperedManifest = writeDryRunFixtureRunDir(tamperedDir);
+    const firstTrialPath = join(tamperedDir, tamperedManifest.trial_files[0]!);
+    const tamperedTrial = JSON.parse(readFileSync(firstTrialPath, 'utf8'));
+    tamperedTrial.initial_state = { ...tamperedTrial.initial_state, orders: [{ id: 'o-tamper', item_id: 'fake' }] };
+    writeFileSync(firstTrialPath, JSON.stringify(tamperedTrial, null, 2) + '\n', 'utf8');
+    let tamperedInitialRejected = false;
+    try { await regradeStage0RunDir(tamperedDir); } catch (err) { tamperedInitialRejected = err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID'; }
     const lowActGate = evaluateStage0Gate([
       {
         trial_id: 'g1', world_id: 'w', task_id: 't1', arm: 'gbrain', model: 'gemini:gemini-4-neon',
@@ -1123,12 +1258,17 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     ]);
     checks.push({
       id: 'mutant_stage0_gate_and_offline_regrade',
-      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && !lowActGate.pass && !ceilingGate.pass,
-      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
+      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && tamperedInitialRejected && !lowActGate.pass && !ceilingGate.pass,
+      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' tamperedRejected=' + tamperedInitialRejected + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
     });
 
-    // 7. Planted mutant: weak 8-task no-memory gate rejected + resizing formula matches 42/53 worlds.
-    const weakNoMem: NoMemoryPilotRun[] = Array.from({ length: 8 }, (_, i) => ({ reader: 'gemini:gemini-4-neon', taskId: 't' + i, pass: false }));
+    // 7. Planted mutant: weak 8-task / single-reader no-memory gate rejected + resizing formula matches 42/53 worlds.
+    const weakNoMem: NoMemoryPilotRun[] = Array.from({ length: 8 }, (_, i) => ({
+      reader: 'gemini:gemini-4-neon',
+      taskId: 't' + i,
+      taskKind: 'one-fact',
+      pass: false,
+    }));
     const weakGate = evaluateNoMemoryPilotGate(weakNoMem);
     const resize40 = computeResizingPlan(0.40);
     const resize50 = computeResizingPlan(0.50);

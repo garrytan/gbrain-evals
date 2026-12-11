@@ -152,7 +152,13 @@ export function computeResizingPlan(pilotDiscordance: number, opts: SizingOption
 
 // ─── Strengthened No-Memory Pilot Gate (Item 6) ─────────────────────
 
+export const NO_MEMORY_TASK_KINDS = ['one-fact', 'two-hop', 'changed-fact', 'constraint'] as const;
+export type NoMemoryTaskKind = (typeof NO_MEMORY_TASK_KINDS)[number];
+const VALID_TASK_KINDS = new Set<string>(NO_MEMORY_TASK_KINDS);
+
 export const NO_MEMORY_PILOT_GATE = {
+  /** All 3 active readers under test must complete the no-memory gate (3 x 24 = 72 runs). */
+  minReaders: 3,
   /** Upgraded from 8 to 24 tasks per reader (3 pilot worlds + 3 extra pilot-seed probe worlds). */
   minTasksPerReader: 24,
   /** Maximum per-reader pass rate without memory (at most 4 of 24 = 16.7%, strictly below 20%). */
@@ -163,17 +169,23 @@ export const NO_MEMORY_PILOT_GATE = {
   maxReadersSolvingSameTask: 1,
   /** Maximum pooled pass rate within any single task kind (one-fact, two-hop, changed-fact, constraint). */
   maxPerTaskKindPassRate: 0.25,
+  /** Maximum harness/infrastructure error rate across attempted no-memory runs. */
+  maxInfraErrorRate: 0.05,
 } as const;
 
 export interface NoMemoryPilotRun {
   reader: string;
   taskId: string;
-  taskKind?: 'one-fact' | 'two-hop' | 'changed-fact' | 'constraint';
+  taskKind: NoMemoryTaskKind;
   pass: boolean;
+  infraError?: boolean;
 }
 
 export interface NoMemoryPilotGateResult {
   pass: boolean;
+  totalAttempted: number;
+  infraErrorCount: number;
+  infraErrorRate: number;
   totalRuns: number;
   totalPasses: number;
   pooledPassRate: number;
@@ -251,26 +263,58 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
   const byReader: Record<string, { total: number; passes: number; rate: number }> = {};
   const byTaskKind: Record<string, { total: number; passes: number; rate: number }> = {};
   const taskReadersPassed = new Map<string, Set<string>>();
-  const readerTasks = new Map<string, Set<string>>();
+  const readerAllTasks = new Map<string, Set<string>>();
+  const readerScoredTasks = new Map<string, Set<string>>();
+  const taskKindById = new Map<string, string>();
+  const allTasksUnion = new Set<string>();
+
+  const totalAttempted = runs.length;
+  let infraErrorCount = 0;
+  let totalRuns = 0;
+  let totalPasses = 0;
 
   for (const run of runs) {
+    const allSeen = readerAllTasks.get(run.reader) ?? new Set<string>();
+    if (allSeen.has(run.taskId)) {
+      reasons.push('duplicate no-memory run for reader ' + run.reader + ' on task ' + run.taskId);
+    }
+    allSeen.add(run.taskId);
+    readerAllTasks.set(run.reader, allSeen);
+    allTasksUnion.add(run.taskId);
+
+    const rawKind = typeof run.taskKind === 'string' ? run.taskKind : '';
+    if (!VALID_TASK_KINDS.has(rawKind)) {
+      reasons.push('no-memory run for reader ' + run.reader + ' on task ' + run.taskId + ' is missing a valid taskKind');
+    } else {
+      const existingKind = taskKindById.get(run.taskId);
+      if (existingKind && existingKind !== rawKind) {
+        reasons.push('inconsistent taskKind for task ' + run.taskId + ': ' + existingKind + ' vs ' + rawKind);
+      }
+      taskKindById.set(run.taskId, rawKind);
+    }
+
+    if (run.infraError === true) {
+      infraErrorCount += 1;
+      if (!(run.reader in byReader)) byReader[run.reader] = { total: 0, passes: 0, rate: 0 };
+      continue;
+    }
+
+    totalRuns += 1;
+    if (run.pass) totalPasses += 1;
     const r = byReader[run.reader] ?? { total: 0, passes: 0, rate: 0 };
     r.total += 1;
     if (run.pass) r.passes += 1;
     byReader[run.reader] = r;
 
-    const seen = readerTasks.get(run.reader) ?? new Set<string>();
-    if (seen.has(run.taskId)) {
-      reasons.push('duplicate no-memory run for reader ' + run.reader + ' on task ' + run.taskId);
-    }
-    seen.add(run.taskId);
-    readerTasks.set(run.reader, seen);
+    const scoredSeen = readerScoredTasks.get(run.reader) ?? new Set<string>();
+    scoredSeen.add(run.taskId);
+    readerScoredTasks.set(run.reader, scoredSeen);
 
-    if (run.taskKind) {
-      const k = byTaskKind[run.taskKind] ?? { total: 0, passes: 0, rate: 0 };
+    if (VALID_TASK_KINDS.has(rawKind)) {
+      const k = byTaskKind[rawKind] ?? { total: 0, passes: 0, rate: 0 };
       k.total += 1;
       if (run.pass) k.passes += 1;
-      byTaskKind[run.taskKind] = k;
+      byTaskKind[rawKind] = k;
     }
     if (run.pass) {
       const passedSet = taskReadersPassed.get(run.taskId) ?? new Set<string>();
@@ -279,21 +323,29 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
     }
   }
 
-  const totalRuns = runs.length;
-  const totalPasses = runs.filter(r => r.pass).length;
+  const infraErrorRate = totalAttempted > 0 ? infraErrorCount / totalAttempted : 0;
+  if (infraErrorRate > NO_MEMORY_PILOT_GATE.maxInfraErrorRate + 1e-12) {
+    reasons.push(
+      'no-memory infra error rate ' + (infraErrorRate * 100).toFixed(1) + '% (' +
+      infraErrorCount + '/' + totalAttempted + ') exceeds ' + (NO_MEMORY_PILOT_GATE.maxInfraErrorRate * 100).toFixed(0) + '% cap',
+    );
+  }
+
   const pooledPassRate = totalRuns > 0 ? totalPasses / totalRuns : 1;
   const pooledUpperBound95 = totalRuns > 0 ? clopperPearsonUpperOneSided(totalPasses, totalRuns, 0.05) : 1;
 
   const readers = Object.keys(byReader).sort();
-  if (readers.length === 0) {
-    reasons.push('no no-memory pilot runs provided');
+  if (readers.length < NO_MEMORY_PILOT_GATE.minReaders) {
+    reasons.push(
+      'no-memory pilot gate requires at least ' + NO_MEMORY_PILOT_GATE.minReaders + ' readers (got ' + readers.length + ')',
+    );
   }
   for (const reader of readers) {
     const stats = byReader[reader]!;
     stats.rate = stats.total > 0 ? stats.passes / stats.total : 1;
     if (stats.total < NO_MEMORY_PILOT_GATE.minTasksPerReader) {
       reasons.push(
-        'reader ' + reader + ' ran only ' + stats.total + ' no-memory tasks (minimum ' +
+        'reader ' + reader + ' scored only ' + stats.total + ' no-memory tasks (minimum ' +
         NO_MEMORY_PILOT_GATE.minTasksPerReader + ' required)',
       );
     }
@@ -302,6 +354,11 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
         'reader ' + reader + ' no-memory pass rate ' + (stats.rate * 100).toFixed(1) + '% (' +
         stats.passes + '/' + stats.total + ') exceeds ' + (NO_MEMORY_PILOT_GATE.maxPerReaderPassRate * 100).toFixed(1) + '% cap',
       );
+    }
+    const rTasks = readerAllTasks.get(reader) ?? new Set<string>();
+    const missing = [...allTasksUnion].filter(id => !rTasks.has(id)).sort();
+    if (missing.length > 0) {
+      reasons.push('reader ' + reader + ' is missing shared no-memory task(s): ' + missing.slice(0, 5).join(', '));
     }
   }
 
@@ -323,8 +380,13 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
     }
   }
 
-  for (const [kind, stats] of Object.entries(byTaskKind).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    stats.rate = stats.total > 0 ? stats.passes / stats.total : 0;
+  for (const kind of NO_MEMORY_TASK_KINDS) {
+    const stats = byTaskKind[kind];
+    if (!stats || stats.total === 0) {
+      reasons.push('no scored no-memory runs present for task kind ' + kind);
+      continue;
+    }
+    stats.rate = stats.passes / stats.total;
     if (stats.rate > NO_MEMORY_PILOT_GATE.maxPerTaskKindPassRate + 1e-12) {
       reasons.push(
         'task kind ' + kind + ' pooled no-memory pass rate ' + (stats.rate * 100).toFixed(1) + '% (' +
@@ -335,6 +397,9 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
 
   return {
     pass: reasons.length === 0,
+    totalAttempted,
+    infraErrorCount,
+    infraErrorRate,
     totalRuns,
     totalPasses,
     pooledPassRate,

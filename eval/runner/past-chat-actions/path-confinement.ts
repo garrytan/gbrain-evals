@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { World } from './leak-check.ts';
 
 export type PathConfinementErrorCode =
   | 'MISSING_CHATS_ROOT'
@@ -15,6 +16,7 @@ export type PathConfinementErrorCode =
   | 'PATH_TRAVERSAL'
   | 'ABSOLUTE_PATH'
   | 'NON_MARKDOWN_FILE'
+  | 'INVALID_REGEX'
   | 'INVALID_PATH';
 
 export class PathConfinementError extends Error {
@@ -31,6 +33,8 @@ export const FILES_SERVER_MAX_GREP_MATCHES = 200;
 export const FILES_SERVER_MAX_GREP_CHARS = 20_000;
 export const FILES_SERVER_MAX_READ_LINES = 2_000;
 export const FILES_SERVER_MAX_READ_CHARS = 40_000;
+export const FILES_SERVER_MAX_GREP_PATTERN_LENGTH = 500;
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/;
 
 function isInsideRoot(rootReal: string, candidateReal: string): boolean {
   const rel = relative(rootReal, candidateReal);
@@ -215,6 +219,39 @@ export function collectConfinedImportFiles(worldDir: string): ConfinedImportFile
   return out;
 }
 
+/**
+ * Cross-check that the on-disk confined files inside <worldDir>/chats/ match world.conversations
+ * 1-to-1 by relative path and exact UTF-8 SHA-256 body digest.
+ * Fails closed on extra files (such as stray answers.md), missing files, duplicates, or byte mismatches.
+ */
+export function verifyConfinedWorldConversations(world: Pick<World, 'id' | 'conversations'>, worldDir: string): ConfinedImportFile[] {
+  const confined = collectConfinedImportFiles(worldDir);
+  const expectedByPath = new Map<string, string>();
+  for (const conv of world.conversations) {
+    if (expectedByPath.has(conv.file)) {
+      throw new PathConfinementError('INVALID_PATH', 'world ' + world.id + ' declares duplicate conversation path: ' + conv.file);
+    }
+    const bodySha = createHash('sha256').update(Buffer.from(conv.body, 'utf8')).digest('hex');
+    expectedByPath.set(conv.file, bodySha);
+  }
+  const confinedByPath = new Map<string, ConfinedImportFile>(confined.map(f => [f.relativePath, f]));
+  const extra = confined.filter(f => !expectedByPath.has(f.relativePath)).map(f => f.relativePath);
+  if (extra.length > 0) {
+    throw new PathConfinementError('INVALID_PATH', 'un-checked file(s) inside chats/ not declared in world.conversations: ' + extra.join(', '));
+  }
+  const missing = [...expectedByPath.keys()].filter(p => !confinedByPath.has(p));
+  if (missing.length > 0) {
+    throw new PathConfinementError('INVALID_PATH', 'conversation file(s) declared in world.conversations missing from chats/: ' + missing.join(', '));
+  }
+  for (const [relPath, expectedSha] of expectedByPath) {
+    const actual = confinedByPath.get(relPath)!;
+    if (actual.sha256 !== expectedSha) {
+      throw new PathConfinementError('INVALID_PATH', 'on-disk content of ' + relPath + ' does not match the leak-checked conversation body in world ' + world.id);
+    }
+  }
+  return confined;
+}
+
 export interface GrepMatch {
   file: string;
   line: number;
@@ -251,9 +288,20 @@ export function createConfinedFilesServer(worldDir: string): ConfinedFilesServer
 
     grep(pattern: string, subpath = 'chats'): { matches: GrepMatch[]; truncated: boolean } {
       if (typeof pattern !== 'string' || pattern.length === 0) {
-        throw new PathConfinementError('INVALID_PATH', 'grep pattern must be a non-empty string');
+        throw new PathConfinementError('INVALID_REGEX', 'grep pattern must be a non-empty string');
       }
-      const regex = new RegExp(pattern, 'u');
+      if (pattern.length > FILES_SERVER_MAX_GREP_PATTERN_LENGTH) {
+        throw new PathConfinementError('INVALID_REGEX', 'grep pattern exceeds max length ' + FILES_SERVER_MAX_GREP_PATTERN_LENGTH);
+      }
+      if (NESTED_QUANTIFIER_RE.test(pattern)) {
+        throw new PathConfinementError('INVALID_REGEX', 'grep pattern rejected due to nested quantifier backtracking risk');
+      }
+      let regex: RegExp;
+      try {
+        regex = new RegExp(pattern, 'u');
+      } catch (err) {
+        throw new PathConfinementError('INVALID_REGEX', 'invalid grep regex: ' + (err instanceof Error ? err.message : String(err)));
+      }
       const target = resolveConfinedChatPath(chatsRoot, subpath, { allowDirectory: true });
       const st = lstatSync(target);
       const targets: ConfinedImportFile[] = [];
