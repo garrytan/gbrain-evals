@@ -66,6 +66,7 @@ export interface TailEphemeralGateVerdict {
     all_sessions_complete: boolean;
     no_duplicate_keys: boolean;
     all_billed_turns_have_usage: boolean;
+    no_unreconciled_reservations: boolean;
     arm1_non_inferior_accuracy: boolean;
     arm1_zero_prefix_mutations: boolean;
     arm1_lower_usd_per_session: boolean;
@@ -96,6 +97,12 @@ export interface Stage0GateVerdict {
 export const INFRA_STOP_REASONS = new Set(['error', 'budget', 'timed_out', 'harness_error']);
 export function isCompleteSession(session: SessionScoreSummary): boolean {
   return session.turns.length === 3 && session.turns.every(t => !INFRA_STOP_REASONS.has(t.stop));
+}
+export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps'>): boolean {
+  return turn.usd <= 0
+    || turn.usage.total_input <= 0
+    || turn.usage.output <= 0
+    || turn.steps.some(st => st.usage === null || st.usd <= 0);
 }
 const SEARCH_TOOLS = new Set(['search', 'query', 'recall']);
 const LIST_FIND_TOOLS = new Set(['list_pages', 'find_pages', 'resolve_slugs']);
@@ -346,11 +353,13 @@ export function evaluateStage0Gates(
 export function evaluateTailEphemeralGate(
   arms: Record<ArmId, ArmAggregateSummary>,
   duplicateKeys = 0,
-  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
+  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; unreconciledReservations?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
 ): TailEphemeralGateVerdict {
   const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
   const margin = opts?.nonInferiorityMargin ?? 0.05;
   const hop1Min = opts?.hop1MinRate ?? 0.70;
+  const unreconciledReservations = opts?.unreconciledReservations ?? 0;
+  const noUnreconciledReservations = unreconciledReservations === 0;
   const allComplete = [a0, a1, a2].every(a =>
     a.sessions > 0
     && a.complete_sessions === a.sessions
@@ -361,15 +370,11 @@ export function evaluateTailEphemeralGate(
   );
   const turnsHaveBilling = !opts?.sessionsByArm || (['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'] as const).every(armId =>
     opts.sessionsByArm![armId].every(s =>
-      s.turns.filter(t => !INFRA_STOP_REASONS.has(t.stop)).every(t =>
-        t.usd > 0
-        && t.usage.total_input > 0
-        && t.usage.output > 0
-        && t.steps.every(st => st.usage !== null && st.usd > 0),
-      ),
+      s.turns.filter(t => !INFRA_STOP_REASONS.has(t.stop)).every(t => !isMissingBillingUsage(t)),
     ),
   );
   const allBilledTurnsHaveUsage = armsHaveBilling && turnsHaveBilling;
+  const billingReconciled = allBilledTurnsHaveUsage && noUnreconciledReservations;
   const bestBaselineAcc = Math.max(a0.exact_complete_rate, a2.exact_complete_rate);
   const nonCachedRedVsArm2 = a2.mean_non_cached_input_per_session > 0
     ? (a2.mean_non_cached_input_per_session - a1.mean_non_cached_input_per_session) / a2.mean_non_cached_input_per_session
@@ -386,10 +391,11 @@ export function evaluateTailEphemeralGate(
     all_sessions_complete: allComplete,
     no_duplicate_keys: duplicateKeys === 0,
     all_billed_turns_have_usage: allBilledTurnsHaveUsage,
+    no_unreconciled_reservations: noUnreconciledReservations,
     arm1_non_inferior_accuracy: a1.exact_complete_rate + 1e-9 >= bestBaselineAcc - margin,
     arm1_zero_prefix_mutations: a1.prefix_sha256_mutated_steps === 0,
-    arm1_lower_usd_per_session: allBilledTurnsHaveUsage && a1.mean_usd_per_session < a0.mean_usd_per_session && a1.mean_usd_per_session < a2.mean_usd_per_session,
-    arm1_lower_usd_per_exact: allBilledTurnsHaveUsage && a1.usd_per_exact_complete_turn !== null
+    arm1_lower_usd_per_session: billingReconciled && a1.mean_usd_per_session < a0.mean_usd_per_session && a1.mean_usd_per_session < a2.mean_usd_per_session,
+    arm1_lower_usd_per_exact: billingReconciled && a1.usd_per_exact_complete_turn !== null
       && (a0.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a0.usd_per_exact_complete_turn)
       && (a2.usd_per_exact_complete_turn === null || a1.usd_per_exact_complete_turn < a2.usd_per_exact_complete_turn),
     arm1_lower_non_cached_vs_arm2: allBilledTurnsHaveUsage && a1.mean_non_cached_input_per_session < a2.mean_non_cached_input_per_session,
@@ -404,6 +410,7 @@ export function evaluateTailEphemeralGate(
   }
   if (!gates.no_duplicate_keys) reasons.push(`duplicate_keys=${duplicateKeys}`);
   if (!gates.all_billed_turns_have_usage) reasons.push('missing measured billing usage (zero USD or missing step usage on at least one billed turn/arm)');
+  if (!gates.no_unreconciled_reservations) reasons.push(`unreconciled retried reservation(s) in ledger (charged_reservations=${unreconciledReservations}); refusing counted cost verdict`);
   if (!gates.arm1_non_inferior_accuracy) {
     reasons.push(`Arm 1 accuracy ${(a1.exact_complete_rate * 100).toFixed(1)}% trailed best baseline ${(bestBaselineAcc * 100).toFixed(1)}% by more than ${(margin * 100).toFixed(1)} pp`);
   }
