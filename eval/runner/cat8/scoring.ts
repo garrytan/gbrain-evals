@@ -205,8 +205,7 @@ export function validateCat8ProbePatterns(probes: readonly Pick<SkillComplianceP
     if (!patterns) continue;
     for (const pat of patterns) {
       try {
-        // eslint-disable-next-line no-new
-        new RegExp(pat, 'i');
+        void new RegExp(pat, 'i');
       } catch (err) {
         throw new Error(
           `Invalid expected_answer_patterns regex on probe "${probe.id}" (${JSON.stringify(pat)}): ${err instanceof Error ? err.message : String(err)}`,
