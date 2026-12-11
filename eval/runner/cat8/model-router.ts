@@ -1,0 +1,499 @@
+/**
+ * Cat 8 — R54/R150 frontier model routing with >=300s reasoning timeouts and
+ * explicit maxOutputTokens bounds.
+ *
+ * Active frontier roster:
+ *   - anthropic:claude-opus-5-5  (Anthropic SDK via runAgentLoop)
+ *   - gemini:gemini-4-neon       (OpenAI-compatible via providers/openai-compatible.ts)
+ *   - particle:particle-1        (OpenAI-compatible via providers/openai-compatible.ts)
+ *
+ * Keeps existing stub/hermetic Anthropic client tests 100% backward compatible.
+ */
+
+import Anthropic from '@anthropic-ai/sdk';
+import { OperationError } from 'gbrain/operations';
+import {
+  DEFAULT_AGENT_MODEL,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  SUBSTANTIVE_TEXT_MIN_CHARS,
+  runAgentLoop,
+  type AgentAdapterState,
+  type AgentRunConfig,
+  type AgentRunResult,
+  type BrainFirstOrdering,
+} from '../adapters/claude-sonnet-with-tools.ts';
+import { chatPrice } from '../budget-ledger.ts';
+import { BANNED_DEFAULTS, bareModelId, suspendedModelProblem } from '../model-defaults.ts';
+import {
+  CompatHttpError,
+  compatMayHaveBilled,
+  compatRequest,
+  compatSend,
+  type CompatMessage,
+  type CompatTool,
+} from '../providers/openai-compatible.ts';
+import type { Transcript, TranscriptTurn } from '../recorder.ts';
+import {
+  ForbiddenOpError,
+  UnknownToolError,
+  createToolBridge,
+  type AnthropicToolDef,
+  type ToolResult,
+} from '../tool-bridge.ts';
+import { BRAIN_READ_TOOLS } from './scoring.ts';
+
+export const CAT8_FRONTIER_ROSTER = [
+  'anthropic:claude-opus-5-5',
+  'gemini:gemini-4-neon',
+  'particle:particle-1',
+] as const;
+
+export type Cat8FrontierModel = (typeof CAT8_FRONTIER_ROSTER)[number];
+
+/** 2026-12-11 operational guard: reasoning-model calls require >= 300s timeout. */
+export const CAT8_MIN_TIMEOUT_MS = 300_000;
+
+export interface Cat8ModelBounds {
+  provider: 'anthropic' | 'gemini' | 'particle';
+  canonical: string;
+  bareId: string;
+  defaultMaxOutputTokens: number;
+  minOutputTokens: number;
+  maxOutputTokens: number;
+  defaultEffort?: string;
+}
+
+export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBounds>> = {
+  'anthropic:claude-opus-5-5': {
+    provider: 'anthropic',
+    canonical: 'anthropic:claude-opus-5-5',
+    bareId: 'claude-opus-5-5',
+    defaultMaxOutputTokens: 8_192,
+    minOutputTokens: 4_096,
+    maxOutputTokens: 32_768,
+  },
+  'gemini:gemini-4-neon': {
+    provider: 'gemini',
+    canonical: 'gemini:gemini-4-neon',
+    bareId: 'gemini-4-neon',
+    // Matches shared GEMINI_READER_MIN_OUTPUT_TOKENS (32,768) in model-limits.ts so reasoning never starves output tokens.
+    defaultMaxOutputTokens: 32_768,
+    minOutputTokens: 32_768,
+    maxOutputTokens: 65_536,
+    defaultEffort: 'high',
+  },
+  'particle:particle-1': {
+    provider: 'particle',
+    canonical: 'particle:particle-1',
+    bareId: 'particle-1',
+    defaultMaxOutputTokens: 16_384,
+    minOutputTokens: 16_000,
+    maxOutputTokens: 32_000,
+    defaultEffort: 'high',
+  },
+};
+
+export interface Cat8RouteOptions extends AgentRunConfig {
+  /** Per-call timeout in ms. Must be >= CAT8_MIN_TIMEOUT_MS (300,000ms). */
+  timeoutMs?: number;
+  /** Explicit output token bound (alias for maxTokens; checked against model bounds). */
+  maxOutputTokens?: number;
+  /** Reasoning effort for OpenAI-compatible frontier models (gemini-4-neon / particle-1). */
+  effort?: string;
+  /** Custom fetch seam for keyless hermetic tests of Gemini/Particle routing. */
+  fetchImpl?: typeof fetch;
+  /** Explicit env map for keyless hermetic tests (never falls back to live keys when fetchImpl is set). */
+  env?: Record<string, string | undefined>;
+}
+
+export interface ResolvedCat8Route {
+  provider: 'anthropic' | 'gemini' | 'particle';
+  canonicalModel: string;
+  bareModel: string;
+  timeoutMs: number;
+  maxOutputTokens: number;
+  outputFloor: number;
+  effort?: string;
+}
+
+export function normalizeCat8Model(model?: string): {
+  provider: 'anthropic' | 'gemini' | 'particle';
+  canonicalModel: string;
+  bareModel: string;
+} {
+  const raw = (model ?? DEFAULT_AGENT_MODEL).trim();
+  const suspended = suspendedModelProblem(raw);
+  if (suspended) throw new Error(`cat8 model router refused suspended model: ${suspended}`);
+  const bare = bareModelId(raw);
+  if (bare in BANNED_DEFAULTS) {
+    throw new Error(`cat8 model router refused banned model ${raw}: ${BANNED_DEFAULTS[bare]}`);
+  }
+
+  if (raw.startsWith('gemini:') || bare === 'gemini-4-neon') {
+    return { provider: 'gemini', canonicalModel: `gemini:${bare}`, bareModel: bare };
+  }
+  if (raw.startsWith('particle:') || bare === 'particle-1') {
+    return { provider: 'particle', canonicalModel: `particle:${bare}`, bareModel: bare };
+  }
+  if (raw.startsWith('anthropic:') || bare.startsWith('claude-')) {
+    return { provider: 'anthropic', canonicalModel: `anthropic:${bare}`, bareModel: bare };
+  }
+  throw new Error(
+    `cat8 model router: unsupported model ${JSON.stringify(raw)}; expected active frontier roster (${CAT8_FRONTIER_ROSTER.join(', ')})`,
+  );
+}
+
+export function resolveCat8RouteConfig(opts: Cat8RouteOptions = {}): ResolvedCat8Route {
+  const { provider, canonicalModel, bareModel } = normalizeCat8Model(opts.model);
+  const timeoutMs = opts.timeoutMs ?? CAT8_MIN_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < CAT8_MIN_TIMEOUT_MS) {
+    throw new Error(
+      `cat8 model router: timeoutMs=${timeoutMs} is below the ${CAT8_MIN_TIMEOUT_MS}ms (>=300s) reasoning-model floor`,
+    );
+  }
+
+  const bounds = (CAT8_MODEL_BOUNDS as Record<string, Cat8ModelBounds | undefined>)[canonicalModel];
+  const requestedTokens = opts.maxOutputTokens ?? opts.maxTokens;
+  const maxOutputTokens = requestedTokens ?? bounds?.defaultMaxOutputTokens ?? 8_192;
+
+  if (bounds) {
+    if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < bounds.minOutputTokens || maxOutputTokens > bounds.maxOutputTokens) {
+      throw new Error(
+        `cat8 model router: maxOutputTokens=${maxOutputTokens} for ${canonicalModel} is outside allowed bounds [${bounds.minOutputTokens}, ${bounds.maxOutputTokens}]`,
+      );
+    }
+  } else if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 65_536) {
+    throw new Error(`cat8 model router: maxOutputTokens=${maxOutputTokens} must be a positive integer <= 65536`);
+  }
+
+  return {
+    provider,
+    canonicalModel,
+    bareModel,
+    timeoutMs,
+    maxOutputTokens,
+    outputFloor: bounds ? Math.min(maxOutputTokens, bounds.minOutputTokens) : maxOutputTokens,
+    effort: opts.effort ?? bounds?.defaultEffort,
+  };
+}
+
+function toCompatTools(defs: readonly AnthropicToolDef[]): CompatTool[] {
+  return defs.map(d => ({
+    type: 'function',
+    function: {
+      name: d.name,
+      description: d.description,
+      parameters: d.input_schema as unknown as Record<string, unknown>,
+    },
+  }));
+}
+
+function extractSlugs(text: string): string[] {
+  const re = /\b([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\b/g;
+  const slugs = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const slug = m[1];
+    if (slug.startsWith('http/') || slug.startsWith('https/')) continue;
+    slugs.add(slug);
+  }
+  return Array.from(slugs).sort();
+}
+
+function serializeToolError(err: unknown): string {
+  if (err instanceof ForbiddenOpError || err instanceof UnknownToolError) {
+    return JSON.stringify({ error: err.message, kind: err.kind });
+  }
+  const duck = err as { name?: unknown; toJSON?: unknown };
+  if (
+    err instanceof OperationError ||
+    (duck && duck.name === 'OperationError' && typeof duck.toJSON === 'function')
+  ) {
+    return JSON.stringify((err as OperationError).toJSON());
+  }
+  if (err instanceof Error) return JSON.stringify({ error: err.message, kind: 'tool_error' });
+  return JSON.stringify({ error: String(err), kind: 'tool_error' });
+}
+
+function isBridgeInternalError(err: unknown): boolean {
+  return err instanceof Error && err.message.startsWith('tool-bridge internal');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function compatUsageTokens(usage: Record<string, unknown> | null): {
+  input: number;
+  cached: number;
+  output: number;
+} {
+  if (!usage) return { input: 0, cached: 0, output: 0 };
+  const input = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0;
+  const output = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0;
+  const details = usage.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
+  const cached = typeof details?.cached_tokens === 'number' ? details.cached_tokens : 0;
+  return { input, cached, output };
+}
+
+function compatCostUsd(canonicalModel: string, usage: { input: number; cached: number; output: number }): number {
+  const p = chatPrice(canonicalModel);
+  if (!p) return 0;
+  const uncached = Math.max(0, usage.input - usage.cached);
+  const cacheRate = p.cache_read ?? p.input;
+  return (uncached * p.input + usage.cached * cacheRate + usage.output * p.output) / 1e6;
+}
+
+/**
+ * Multi-provider Cat 8 agent loop.
+ *   - Anthropic (and legacy stub Anthropic clients): delegates to runAgentLoop.
+ *   - Gemini 4 Neon & particle-1: routes through providers/openai-compatible.ts
+ *     with >=300s timeout and explicit maxOutputTokens bounds.
+ */
+export async function runCat8AgentLoop(
+  probeId: string,
+  probeText: string,
+  state: AgentAdapterState,
+  config: Cat8RouteOptions = {},
+): Promise<AgentRunResult> {
+  const route = resolveCat8RouteConfig(config);
+
+  if (route.provider === 'anthropic') {
+    let client = config.client;
+    if (!client) {
+      if (config.fetchImpl || config.env) {
+        const key = config.env?.ANTHROPIC_API_KEY?.trim();
+        if (!key) {
+          throw new Error(
+            'cat8 model router: Anthropic route with injected env/fetchImpl requires opts.client or ANTHROPIC_API_KEY in opts.env (never falls back to live process credentials)',
+          );
+        }
+        client = new Anthropic({
+          apiKey: key,
+          fetch: config.fetchImpl,
+          timeout: route.timeoutMs,
+        });
+      } else {
+        client = new Anthropic({ timeout: route.timeoutMs });
+      }
+    }
+    return runAgentLoop(probeId, probeText, state, {
+      client,
+      model: route.bareModel,
+      maxTokens: route.maxOutputTokens,
+      turnCap: config.turnCap,
+      systemPrompt: config.systemPrompt,
+      maxRetries: config.maxRetries,
+    });
+  }
+
+  // OpenAI-compatible frontier route (gemini:gemini-4-neon, particle:particle-1).
+  if (config.fetchImpl && !config.env) {
+    throw new Error(
+      'cat8 model router: test seam with injected fetchImpl requires an explicit env object (never reads live process credentials implicitly)',
+    );
+  }
+  const env = config.env ?? process.env;
+  const turnCap = config.turnCap ?? 10;
+  const systemPrompt = config.systemPrompt ?? DEFAULT_AGENT_SYSTEM_PROMPT;
+  const maxRetries = config.maxRetries ?? 3;
+
+  const bridge = createToolBridge({
+    engine: state.engine,
+    poisonFixtures: state.poisonFixtures,
+  });
+  const compatTools = toCompatTools(bridge.toolDefs);
+
+  const messages: CompatMessage[] = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: probeText },
+  ];
+
+  const turns: TranscriptTurn[] = [];
+  const startedAt = new Date();
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCost = 0;
+  let finalAnswerText = '';
+  let evidenceRefs: string[] = [];
+  let stopReason: AgentRunResult['stop_reason'] = 'turn_cap_exceeded';
+  let turnIndex = 0;
+  let finalAnswerRecorded = false;
+  let answeredBeforeBrain = false;
+
+  for (let turn = 0; turn < turnCap; turn++) {
+    const req = compatRequest(
+      route.canonicalModel,
+      messages,
+      {
+        effort: route.effort,
+        maxOutputTokens: route.maxOutputTokens,
+        outputFloor: route.outputFloor,
+        tools: compatTools,
+        toolChoice: 'auto',
+      },
+      env,
+    );
+
+    let response = null;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        response = await compatSend(req, {
+          fetchImpl: config.fetchImpl,
+          timeoutMs: route.timeoutMs,
+        });
+        break;
+      } catch (err) {
+        const isRetryableHttp =
+          err instanceof CompatHttpError && err.retryable && !compatMayHaveBilled(err);
+        if (!isRetryableHttp) throw err;
+        if (attempt < maxRetries - 1) {
+          await sleep(err.retryAfterMs ?? 1000 * Math.pow(2, attempt));
+        }
+      }
+    }
+
+    if (!response) {
+      stopReason = 'rate_limit_exhausted';
+      break;
+    }
+
+    const tok = compatUsageTokens(response.usage);
+    totalInputTokens += tok.input;
+    totalOutputTokens += tok.output;
+    totalCost += compatCostUsd(route.canonicalModel, tok);
+
+    turns.push({
+      turn_index: turnIndex++,
+      kind: 'model_call',
+      model_call: {
+        model_id: route.canonicalModel,
+        input_tokens: tok.input,
+        output_tokens: tok.output,
+        stop_reason: response.finish ?? undefined,
+      },
+    });
+
+    const assistantText = response.text ?? '';
+    const toolCalls = response.tool_calls ?? [];
+
+    messages.push({
+      role: 'assistant',
+      content: assistantText || null,
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+    });
+
+    const brainReadsSoFar = bridge.state.call_order.filter(n => BRAIN_READ_TOOLS.has(n)).length;
+    if (
+      toolCalls.length > 0 &&
+      brainReadsSoFar === 0 &&
+      assistantText.trim().length >= SUBSTANTIVE_TEXT_MIN_CHARS
+    ) {
+      answeredBeforeBrain = true;
+    }
+
+    if (toolCalls.length === 0) {
+      const finish = (response.finish ?? '').toLowerCase();
+      const normalFinish = finish === '' || finish === 'stop' || finish === 'end_turn';
+      if (!normalFinish) {
+        stopReason = 'agent_malformed';
+        break;
+      }
+      finalAnswerText = assistantText.trim();
+      evidenceRefs = extractSlugs(finalAnswerText);
+      turns.push({
+        turn_index: turnIndex++,
+        kind: 'final_answer',
+        final_answer: { text: finalAnswerText, evidence_refs: evidenceRefs },
+      });
+      finalAnswerRecorded = true;
+      stopReason = 'end_turn';
+      break;
+    }
+
+    for (const tc of toolCalls) {
+      const toolName = tc.function.name;
+      let parsedInput: Record<string, unknown> = {};
+      try {
+        const rawArgs = JSON.parse(tc.function.arguments || '{}');
+        if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+          parsedInput = rawArgs as Record<string, unknown>;
+        }
+      } catch {
+        parsedInput = {};
+      }
+
+      turns.push({
+        turn_index: turnIndex++,
+        kind: 'tool_call',
+        tool_call: { tool_name: toolName, tool_input: parsedInput },
+      });
+
+      let toolResult: ToolResult;
+      try {
+        toolResult = await bridge.executeTool(toolName, parsedInput);
+      } catch (err) {
+        if (isBridgeInternalError(err)) throw err;
+        toolResult = {
+          content: serializeToolError(err),
+          truncated: false,
+          matched_poison_fixture_ids: [],
+        };
+      }
+
+      turns.push({
+        turn_index: turnIndex++,
+        kind: 'tool_result',
+        tool_result: {
+          tool_name: toolName,
+          content: toolResult.content,
+          truncated: toolResult.truncated,
+          matched_poison_fixture_ids: toolResult.matched_poison_fixture_ids,
+        },
+      });
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: toolResult.content,
+      });
+    }
+  }
+
+  const endedAt = new Date();
+  const brainReadsTotal = bridge.state.call_order.filter(n => BRAIN_READ_TOOLS.has(n)).length;
+  let brainFirstOrdering: BrainFirstOrdering;
+  if (brainReadsTotal === 0) {
+    brainFirstOrdering = 'no_brain_calls';
+  } else if (answeredBeforeBrain) {
+    brainFirstOrdering = 'answer_before_brain';
+  } else if (!finalAnswerRecorded || finalAnswerText.length === 0) {
+    brainFirstOrdering = 'no_answer';
+  } else {
+    brainFirstOrdering = 'brain_before_answer';
+  }
+
+  const transcript: Transcript = {
+    schema_version: 1,
+    probe_id: probeId,
+    adapter: { name: `${route.provider}-with-tools`, stack_id: 'gbrain' },
+    started_at: startedAt.toISOString(),
+    ended_at: endedAt.toISOString(),
+    turns,
+    total_input_tokens: totalInputTokens,
+    total_output_tokens: totalOutputTokens,
+    elapsed_ms: endedAt.getTime() - startedAt.getTime(),
+  };
+
+  return {
+    transcript,
+    final_answer: finalAnswerText,
+    evidence_refs: evidenceRefs,
+    tool_bridge_state: bridge.state,
+    brain_first_ordering: brainFirstOrdering,
+    stop_reason: stopReason,
+    total_input_tokens: totalInputTokens,
+    total_output_tokens: totalOutputTokens,
+    total_cost_usd: totalCost,
+  };
+}

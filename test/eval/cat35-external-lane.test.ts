@@ -549,7 +549,7 @@ function builtinView(rc: any, lane: string): any {
 
 function builtinWs0View(ws0: any): any {
   const c = structuredClone(ws0);
-  for (const k of ['started_at', 'finished_at', 'verdict', 'cost', 'delivered_tokens']) delete c[k];
+  for (const k of ['started_at', 'finished_at', 'verdict', 'cost', 'delivered_tokens', 'runtime_env']) delete c[k];
   for (const k of ['detailed_receipt', 'external_lane']) delete c.resolved_config[k];
   delete c.data.detailed_receipt;
   delete c.data.external_cost_usd;
