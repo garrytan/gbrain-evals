@@ -107,13 +107,54 @@
     ]
   },
   "verdict": {
-    "settled_call": "Update README Row 6 to the counted v0.60.835.0 Step A and 12k balanced-budget scoreboard (archiving v0.60.829.0 alongside superseded v0.60.806.0): on pinned gbrain v0.60.835.0, gbrain_12k scores 83.5% pooled vs 83.0% same-run whole-conversation-paste (+0.5 pp, 95% CI -2.3 to +3.0, sign-flip p = 0.8086; Opus 91.5% vs 90.5%, Neon 91.0% vs 90.5%, particle-1 68.0% vs 68.0%) and closes the multi-hop accuracy deficit vs paste (81.3% vs 78.1% pooled, +3.1 pp; 0.0 pp gap with 0 discordant pairs on both Opus 87.5% and Neon 84.4%; +15.6 pp vs v0.60.829.0 5k on every model, pooled exact McNemar p = 0.0026). At the continuity 5k budget, gbrain_5k scores 82.5% pooled (-0.5 pp vs paste, 95% CI -5.4 to +2.9, p = 0.9141; Opus 90.0%, Neon 89.0%, particle-1 68.5%) with higher multi-hop ranked recall (recall_all@5 59.4% vs 50.0%, recall_all@10 71.9% vs 65.6%) yet still trails paste on multi-hop by -9.4 pp (68.8% vs 78.1%, McNemar p = 0.0490) because three multi-hop questions rank their complete gold evidence in hits 11 to 21 and are dropped by 5k packing. Cached paste remains cheaper per correct answer on Opus 5.5 ($0.0292 vs $0.0491/$0.0497 at 5k and $0.0888/$0.0894 at 12k) and particle-1 ($0.0040 vs $0.0042/$0.0049 at 5k and $0.0063/$0.0071 at 12k), while gbrain is cheaper on Gemini 4 Neon at both budgets ($0.0415/$0.0421 at 5k and $0.0629/$0.0634 at 12k vs $0.0647 paste). Cross-run paste stability held on Opus (+1.0 pp, p = 0.7500) and Neon (0.0 pp, p = 1.0000) while particle-1 dropped -8.5 pp on identical paste prompts (76.5% to 68.0%, p = 0.0391) with weight_version unexposed (null on 600/600 rows).",
+    "settled_call": "Update README Row 6 to the counted v0.60.835.0 Step A and 12k balanced-budget scoreboard (archiving v0.60.829.0 alongside superseded v0.60.806.0): on pinned gbrain v0.60.835.0, gbrain_12k scores 83.5% pooled vs 83.0% same-run whole-conversation-paste (+0.5 pp, 95% CI -2.3 to +3.0, sign-flip p = 0.8086; Opus 91.5% vs 90.5%, Neon 91.0% vs 90.5%, particle-1 68.0% vs 68.0%) and closes the multi-hop accuracy deficit vs paste (81.3% vs 78.1% pooled, +3.1 pp; 0.0 pp gap with 0 discordant pairs on both Opus 87.5% and Neon 84.4%; isolated 5k to 12k budget delta +12.5 pp pooled McNemar p = 0.0118; combined build+budget delta vs v0.60.829.0 5k is +15.6 pp on every model, pooled exact McNemar p = 0.0026). At the continuity 5k budget, gbrain_5k scores 82.5% pooled (-0.5 pp vs paste, 95% CI -5.4 to +2.9, p = 0.9141; Opus 90.0%, Neon 89.0%, particle-1 68.5%) with higher multi-hop ranked recall (recall_all@5 59.4% vs 50.0%, recall_all@10 71.9% vs 65.6%; isolated matched-5k Step A multi-hop delta +3.1 pp pooled, Opus +9.4 pp, Neon +6.3 pp, particle-1 -6.3 pp) yet still trails paste on multi-hop by -9.4 pp (68.8% vs 78.1%, McNemar p = 0.0490), with three multi-hop questions (conv-41:q003, conv-41:q006, conv-47:q024) flipping from 0/3 readers at 5k to 3/3 readers at 12k as 12k packing adds sessions at ranks 10 to 21. Cached paste remains cheaper per correct answer on Opus 5.5 ($0.0292 vs $0.0491/$0.0497 at 5k and $0.0888/$0.0894 at 12k) and particle-1 ($0.0040 vs $0.0042/$0.0049 at 5k and $0.0063/$0.0071 at 12k), while gbrain is cheaper on Gemini 4 Neon at both budgets ($0.0415/$0.0421 at 5k and $0.0629/$0.0634 at 12k vs $0.0647 paste). Cross-run paste stability held on Opus (+1.0 pp, p = 0.7500) and Neon (0.0 pp, p = 1.0000) while particle-1 dropped -8.5 pp on identical paste prompts (76.5% to 68.0%, p = 0.0391); per Preregistration Amendment 1, Particle API responses omitted weight_version (explicit null persisted on 30/30 pilot and 600/600 counted rows).",
     "judge_passed_r138_panel": true,
     "publication_gate_passes": true,
+    "publication_gate_amended": true,
     "safety_filter_stops": 0,
     "reader_errors": 0,
     "judge_errors": 0
   },
+  "preregistration_deviations": [
+    {
+      "id": "amendment-1-particle-weight-version-null",
+      "dated": "2026-12-11",
+      "commit": "0a6422c2b01cb005b4b2f3d597c776f61035d244",
+      "summary": "PR 1 runner code originally required a non-empty string for response_meta.weight_version, which the live Particle API omits on particle-ai/particle-1 (normalized to explicit null across 30/30 pilot rows and 600/600 counted rows). Commit 1 relaxed hasParticleResponseMetaProvenance before any paid call to require explicit response_meta.weight_version key persistence (string or null) alongside req.sent (output_limit, effort_effective), recorded as Amendment 1 in the preregistration."
+    }
+  ],
+  "multi_hop_5k_to_12k_flip_diagnostics": [
+    {
+      "question_id": "conv-41:q003",
+      "gold_sessions": ["session_2 (2022-12-22)", "session_3 (2023-01-01)"],
+      "gbrain_5k_packed_sources": 11,
+      "gbrain_12k_packed_sources": 21,
+      "readers_correct_5k": 0,
+      "readers_correct_12k": 3,
+      "readers_correct_paste": 3,
+      "packed_evidence_note": "gbrain_5k packed 0 of 2 gold sessions; gbrain_12k added gold session_3 (2023-01-01) at rank 18 while session_2 was not in the 21 retrieved hits, supplying sufficient shelter-volunteering context to flip all 3 readers from 0/3 to 3/3."
+    },
+    {
+      "question_id": "conv-41:q006",
+      "gold_sessions": ["session_2 (2022-12-22)", "session_4 (2023-01-09)", "session_14 (2023-05-06)", "session_19 (2023-06-16)"],
+      "gbrain_5k_packed_sources": 10,
+      "gbrain_12k_packed_sources": 20,
+      "readers_correct_5k": 0,
+      "readers_correct_12k": 3,
+      "readers_correct_paste": 3,
+      "packed_evidence_note": "gbrain_5k packed gold session_4 (rank 1) and cut gold session_2 at rank 10 with 0 gym mentions; gbrain_12k packed session_2 uncut at rank 10 plus corroborating sessions in ranks 11 to 20 carrying gym (0 to 1) and church (2 to 3) references while gold session_14 and session_19 were not in the 20 retrieved hits."
+    },
+    {
+      "question_id": "conv-47:q024",
+      "gold_sessions": ["session_1 (2022-03-17)", "session_13 (2022-06-13)", "session_27 (2022-10-13)"],
+      "gbrain_5k_packed_sources": 11,
+      "gbrain_12k_packed_sources": 21,
+      "readers_correct_5k": 0,
+      "readers_correct_12k": 3,
+      "readers_correct_paste": 3,
+      "packed_evidence_note": "gbrain_5k packed gold session_27 (rank 4) and session_1 (rank 6) with 0 mentions of football, simulator, or virtual world; gbrain_12k added the missing 3rd gold session_13 (2022-06-13) at rank 21, bringing football (0 to 5), simulator (0 to 1), and virtual world (0 to 3) mentions and flipping all 3 readers from 0/3 to 3/3."
+    }
+  ],
   "retrieval": {
     "questions": 200,
     "answerable_with_gold_evidence": 126,

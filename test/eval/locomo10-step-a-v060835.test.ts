@@ -17,6 +17,8 @@ import {
   STEP_A_GBRAIN_VERSION,
   STEP_A_PREREGISTRATION_PATH,
   V060829_BASELINE_JUDGMENTS_PATH,
+  V060829_BASELINE_JUDGMENTS_SHA256,
+  computeBaselineComparison,
   assertAndRecordPreflightLedgerBinding,
   assertCompleteJudgmentPool,
   assertConsistentArmContexts,
@@ -1307,8 +1309,89 @@ describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and repor
     expect(reportMd).toContain('Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes particle-1.');
     expect(reportMd).toContain('Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.');
 
+    expect(report.verdict.publication_gate_amended).toBe(true);
+    expect(report.preregistration_deviations.length).toBe(1);
+    expect(report.multi_hop_5k_to_12k_flip_diagnostics.length).toBe(3);
+
+    const preregMd = readFileSync(PREREG_MD_PATH, 'utf8');
+    expect(preregMd).toContain('Amendment 1 (2026-12-11');
+    expect(reportMd).toContain('Preregistration deviation (Amendment 1)');
+
     const sparsePaths = readFileSync(join(ROOT, 'scripts/ci-sparse-paths.txt'), 'utf8');
     expect(sparsePaths).toContain('docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/records/judgments.jsonl');
     expect(sparsePaths).toContain('docs/benchmarks/2026-12-11-locomo10-step-a-v060835/');
+  });
+
+  test('computeBaselineComparison fails closed on SHA mismatch, duplicate keys, wrong judge, or truncated coverage', () => {
+    const campaign = CAMPAIGNS[STEP_A_CAMPAIGN_ID];
+    const selection = loadFrozenLocomoSelection();
+    const questions = selection.map(s => ({ id: s.id, conversation: s.conversation, category: s.category }));
+    const alwaysOne = () => 1;
+    const rawLines = readFileSync(V060829_BASELINE_JUDGMENTS_PATH, 'utf8').trim().split('\n');
+
+    // Exact pinned SHA succeeds with complete 600/600 pairs
+    const ok = computeBaselineComparison({
+      campaign,
+      questions,
+      verifiedCurrentScore: alwaysOne,
+      baselinePath: V060829_BASELINE_JUDGMENTS_PATH,
+      expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256,
+    });
+    expect(ok.baseline_judgments_sha256).toBe(V060829_BASELINE_JUDGMENTS_SHA256);
+    expect(ok.pooled.gbrain_5k_minus_v060829_5k?.n_pairs).toBe(600);
+
+    const dir = mkdtempSync(join(tmpdir(), 'baseline-fail-closed-'));
+    try {
+      // 1. SHA mismatch fails closed
+      expect(() =>
+        computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: alwaysOne,
+          baselinePath: V060829_BASELINE_JUDGMENTS_PATH,
+          expectedSha256: '0'.repeat(64),
+        }),
+      ).toThrow(/SHA-256 mismatch/i);
+
+      // 2. Truncated baseline fails closed instead of shrinking denominator
+      const truncatedPath = join(dir, 'truncated.jsonl');
+      writeFileSync(truncatedPath, rawLines.slice(0, -1).join('\n') + '\n');
+      expect(() =>
+        computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: alwaysOne,
+          baselinePath: truncatedPath,
+        }),
+      ).toThrow(/missing required pair/i);
+
+      // 3. Duplicate key fails closed
+      const dupPath = join(dir, 'dup.jsonl');
+      writeFileSync(dupPath, [...rawLines, rawLines[0]!].join('\n') + '\n');
+      expect(() =>
+        computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: alwaysOne,
+          baselinePath: dupPath,
+        }),
+      ).toThrow(/duplicate key/i);
+
+      // 4. Mismatched judge fails closed
+      const wrongJudgePath = join(dir, 'wrong-judge.jsonl');
+      const firstRow = JSON.parse(rawLines[0]!) as Record<string, unknown>;
+      firstRow.judge = 'anthropic:claude-opus-5-5';
+      writeFileSync(wrongJudgePath, [JSON.stringify(firstRow), ...rawLines.slice(1)].join('\n') + '\n');
+      expect(() =>
+        computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: alwaysOne,
+          baselinePath: wrongJudgePath,
+        }),
+      ).toThrow(/judge mismatch/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

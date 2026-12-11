@@ -64,7 +64,7 @@ longer separate systems.
 <tr>
 <td valign="top">Window-sized chats (LoCoMo10, 200 stratified questions across 10 conversations, ~14K to 38K tokens), single-shot gbrain Step A at continuity 5k (<code>gbrain_5k</code>) and production <code>balanced</code> 12k (<code>gbrain_12k</code>) vs pasting the whole conversation (three active models; cross-family <code>gpt-6.2-astra</code> judge)<br><sub>gbrain <code>02007baa33ad</code> (v0.60.835.0, <code>dateRepack: true</code>) · measured 2026-12-11 · <a href="benchmarks/2026-12-11-locomo10-step-a-v060835.md">LoCoMo10 v0.60.835.0</a> · <a href="benchmarks/2026-12-09-locomo10-date-repack-v060829.md">Prior v0.60.829.0</a></sub></td>
 <td valign="top">whole conversation paste: Opus 5.5 <b>90.5%</b> ($0.0292/correct), <code>particle-1</code> <b>68.0%</b> ($0.0040), Neon 90.5% ($0.0647); pooled <b>83.0%</b> (498/600)²²</td>
-<td valign="top"><h3><code>gbrain_12k</code> +0.5 pp vs paste pooled (multi-hop deficit closed); <code>gbrain_5k</code> −0.5 pp (multi-hop −9.4 pp)</h3><b><code>gbrain_12k</code>:</b> Opus 5.5 <b>91.5%</b> (+1.0 pp, p = 0.750, $0.0888 reader / $0.0894 e2e), <code>particle-1</code> <b>68.0%</b> (0.0 pp, p = 1.000, $0.0063 / $0.0071; −23.5 pp vs Opus), Neon <b>91.0%</b> (+0.5 pp, p = 1.000, $0.0629 / $0.0634); pooled <b>83.5%</b> (+0.5 pp, 95% CI −2.3 to +3.0, p = 0.809; <code>multi-hop</code> 81.3% vs 78.1% paste, 0.0 pp gap on Opus and Neon, +15.6 pp vs <code>v0.60.829.0</code> 5k on every model). <b><code>gbrain_5k</code>:</b> Opus 5.5 <b>90.0%</b> (−0.5 pp, $0.0491 / $0.0497), <code>particle-1</code> <b>68.5%</b> (+0.5 pp, $0.0042 / $0.0049; −21.5 pp vs Opus), Neon <b>89.0%</b> (−1.5 pp, $0.0415 / $0.0421); pooled <b>82.5%</b> (−0.5 pp, 95% CI −5.4 to +2.9, p = 0.914; <code>multi-hop</code> ranked <code>recall_all@10</code> 71.9% vs 65.6%, answer acc 68.8% vs 78.1% paste, McNemar p = 0.049). Cached paste stays cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and <code>particle-1</code> (1.03x / 1.57x), while gbrain is cheaper on Neon (1.56x at 5k, 1.03x at 12k)²²</td>
+<td valign="top"><h3><code>gbrain_12k</code> +0.5 pp vs paste pooled (multi-hop deficit closed); <code>gbrain_5k</code> −0.5 pp (multi-hop −9.4 pp)</h3><b><code>gbrain_12k</code>:</b> Opus 5.5 <b>91.5%</b> (+1.0 pp, p = 0.750, $0.0888 reader / $0.0894 e2e), <code>particle-1</code> <b>68.0%</b> (0.0 pp, p = 1.000, $0.0063 / $0.0071; −23.5 pp vs Opus), Neon <b>91.0%</b> (+0.5 pp, p = 1.000, $0.0629 / $0.0634); pooled <b>83.5%</b> (+0.5 pp, 95% CI −2.3 to +3.0, p = 0.809; <code>multi-hop</code> 81.3% vs 78.1% paste, 0.0 pp gap on Opus and Neon, +12.5 pp vs same-build 5k, +15.6 pp combined build+budget vs <code>v0.60.829.0</code> 5k on every model). <b><code>gbrain_5k</code>:</b> Opus 5.5 <b>90.0%</b> (−0.5 pp, $0.0491 / $0.0497), <code>particle-1</code> <b>68.5%</b> (+0.5 pp, $0.0042 / $0.0049; −21.5 pp vs Opus), Neon <b>89.0%</b> (−1.5 pp, $0.0415 / $0.0421); pooled <b>82.5%</b> (−0.5 pp, 95% CI −5.4 to +2.9, p = 0.914; <code>multi-hop</code> ranked <code>recall_all@10</code> 71.9% vs 65.6%, answer acc 68.8% vs 78.1% paste, McNemar p = 0.049). Cached paste stays cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and <code>particle-1</code> (1.03x / 1.57x), while gbrain is cheaper on Neon (1.56x at 5k, 1.03x at 12k)²²</td>
 </tr>
 <tr>
 <td valign="top"><em>Prior Row 6 archive:</em> Window-sized chats (LoCoMo10, 200 stratified questions), single-shot gbrain with <code>--date-repack</code> at continuity 5k vs pasting the whole conversation<br><sub>gbrain <code>165907e964c6</code> (v0.60.829.0, <code>dateRepack: true</code>) · measured 2026-12-10 · <a href="benchmarks/2026-12-09-locomo10-date-repack-v060829.md">LoCoMo10 v0.60.829.0</a></sub></td>
@@ -322,11 +322,13 @@ canaries.
     `openai:gpt-6.2-astra` graded all three readers cross-family and passed a 120-item blind three-family panel
     excluding OpenAI and Google (`claude-opus-5-5`, `grok-4.7`, `muse-spark-1.3`; `kappa = 0.817`, 95% CI 0.713 to
     0.920, 120/120 decided, 0% `cant_tell`, 0 failed votes, per-arm agreement 36/40 `gbrain_5k`, 35/40 `gbrain_12k`,
-    38/40 paste; **checked by a model panel, not people**). Moving `5k -> 12k` lifted pooled `multi-hop` +12.5 pp
-    (68.8% to 81.3%, McNemar `p = 0.0118`) and +15.6 pp (+5/32 Qs on every model) over `v0.60.829.0` 5k (McNemar
-    `p = 0.0026`). Cross-run paste stability held on Opus (+1.0 pp, `p = 0.750`) and Neon (0.0 pp, `p = 1.000`),
-    while `particle-1` dropped -8.5 pp on identical paste prompts (76.5% to 68.0%, `p = 0.0391`) with
-    `response_meta.weight_version: null` on 600/600 rows. On `v0.60.835.0`, `particle-1` trailed Opus by -21.5 pp on
+    38/40 paste; **checked by a model panel, not people**). Isolated matched-5k Step A changed pooled `multi-hop` by +3.1 pp (65.6% to 68.8%; Opus +9.4 pp, Neon +6.3 pp,
+    `particle-1` -6.3 pp); isolated `5k -> 12k` lifted pooled `multi-hop` +12.5 pp (68.8% to 81.3%, McNemar
+    `p = 0.0118`); combined build+budget (`v0.60.829.0` 5k to `v0.60.835.0` 12k) gained +15.6 pp (+5/32 Qs on every
+    model, pooled McNemar `p = 0.0026`). Cross-run paste stability held on Opus (+1.0 pp, `p = 0.750`) and Neon
+    (0.0 pp, `p = 1.000`), while `particle-1` dropped -8.5 pp on identical paste prompts (76.5% to 68.0%,
+    `p = 0.0391`); per Preregistration Amendment 1, Particle API responses omitted `weight_version` (explicit `null`
+    persisted on 30/30 pilot and 600/600 counted rows). On `v0.60.835.0`, `particle-1` trailed Opus by -21.5 pp on
     `gbrain_5k` (-26.3 to -16.7, `p = 0.0020`), -23.5 pp on `gbrain_12k` (-28.4 to -18.3, `p = 0.0020`), and -22.5 pp
     on paste (-28.4 to -15.4, `p = 0.0039`). Paste cache read share was 94.9% on Opus (paste 1.68x cheaper than 5k and
     3.04x cheaper than 12k), 83.5% on `particle-1` (paste 1.03x / 1.57x cheaper reader), and 46.2% on Neon (gbrain
@@ -633,10 +635,11 @@ the same reranker 128 ([matched comparison](benchmarks/2026-10-02-concept-vector
   residual `multi-hop` accuracy deficit (-14.6 pp; ranked `recall_all@10` is 65.6%) and a 1.73x cached-paste cost
   advantage on Anthropic Opus 5.5 ([LoCoMo10 v0.60.829.0](benchmarks/2026-12-09-locomo10-date-repack-v060829.md)).
   In the December 11 `v0.60.835.0` Step A and 12k refresh (again with no date-off control arm), `gbrain_12k` closed
-  the `multi-hop` accuracy deficit vs paste (81.3% vs 78.1% pooled; 0.0 pp gap on Opus and Neon; +15.6 pp over
-  `v0.60.829.0` 5k on every model) and scored 83.5% vs 83.0% paste pooled (+0.5 pp, `p = 0.809`), while `gbrain_5k`
-  (82.5% pooled) improved multi-hop ranked `recall_all@10` to 71.9% yet still trailed paste on `multi-hop` by -9.4 pp
-  due to 5k packing drops on 3 questions; cached paste remained cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and
+  the `multi-hop` accuracy deficit vs paste (81.3% vs 78.1% pooled; 0.0 pp gap on Opus and Neon; +12.5 pp vs
+  same-build 5k; +15.6 pp combined build+budget vs `v0.60.829.0` 5k on every model) and scored 83.5% vs 83.0% paste
+  pooled (+0.5 pp, `p = 0.809`), while `gbrain_5k` (82.5% pooled) improved multi-hop ranked `recall_all@10` to 71.9%
+  yet still trailed paste on `multi-hop` by -9.4 pp (with 3 questions flipping 0/3 to 3/3 as 12k packing expands from
+  10-11 to 20-21 hits); cached paste remained cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and
   `particle-1` (1.03x / 1.57x), while gbrain stayed cheaper on Neon at both budgets
   ([LoCoMo10 v0.60.835.0](benchmarks/2026-12-11-locomo10-step-a-v060835.md)).
 

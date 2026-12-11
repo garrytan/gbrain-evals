@@ -37,4 +37,6 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ## Amendments
 
-None yet.
+### Amendment 1 (2026-12-11, pre-paid Commit 1 `0a6422c2b`)
+
+Before any paid call, live Particle API responses for `particle-ai/particle-1` were confirmed to omit a `weight_version` field (normalized to explicit `null` on all `30/30` pilot rows and `600/600` counted rows). Commit 1 (`0a6422c2b`) updated `hasParticleResponseMetaProvenance` from requiring a non-empty string to requiring explicit `response_meta.weight_version` key persistence (string or `null`) alongside `req.sent` (`output_limit`, `effort_effective`) so provider omission is explicitly persisted rather than blocking live Particle execution. Because no backend weight version was exposed, cross-run `particle-1` comparisons are anchored to the same-run paste stability control and this change is disclosed as a preregistration deviation in the results report.

@@ -2609,6 +2609,11 @@ export async function cmdRetrieve(argv: readonly string[], out: string) {
   const auth = parsePaidAuth(argv, 'retrieve');
   const ledgerPath = ledgerPaths(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite')).ledger;
 
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
+
   const gut = resolveGbrainUnderTest(gbrainSpec);
   const prod = productIdentityFor(gut);
   const resolvedCommit = gut.overlay?.build.commit ?? prod.loaded_git_head ?? prod.declared_sha;
@@ -2617,11 +2622,6 @@ export async function cmdRetrieve(argv: readonly string[], out: string) {
   attestCampaignPreregistration(campaign);
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
-
-  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
-  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
-  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
-  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
   const corpus = loadCorpus('locomo');
   const targetConvs = [...new Set(questions.map(q => q.conversation))].sort();
 
@@ -3780,6 +3780,7 @@ export const V060829_BASELINE_JUDGMENTS_PATH = resolve(
   'judgments.jsonl',
 );
 export const V060829_BASELINE_GBRAIN_ARM = 'gbrain-v060829-date-repack' as const;
+export const V060829_BASELINE_JUDGMENTS_SHA256 = '991bfd44f0cd115846fe6c5a3e2551be82e4e578d8a5336cf498bcadb30a9126';
 
 export interface PairedDeltaSummary {
   arm_a: string;
@@ -3859,6 +3860,7 @@ export function computeBaselineComparison(input: {
   verifiedCurrentScore: (arm: ArmName, reader: string, qid: string) => number | null;
   baselinePath: string;
   baselineGbrainArm?: string;
+  expectedSha256?: string;
 }): {
   baseline_path: string;
   baseline_judgments_sha256: string;
@@ -3871,21 +3873,12 @@ export function computeBaselineComparison(input: {
   }
   const baselineRaw = readFileSync(input.baselinePath, 'utf8');
   const baselineSha = sha256(baselineRaw);
-  const baselineGbrainArm = input.baselineGbrainArm ?? V060829_BASELINE_GBRAIN_ARM;
-  const baselineByKey = new Map<string, number>();
-  for (const line of baselineRaw.split('\n')) {
-    if (!line.trim()) continue;
-    const row = JSON.parse(line) as {
-      arm?: string;
-      reader?: string;
-      question_id?: string;
-      outcome?: string;
-      score?: number | null;
-    };
-    if (row.outcome !== 'scored' || typeof row.score !== 'number' || !row.arm || !row.reader || !row.question_id) continue;
-    baselineByKey.set(`${row.arm}|${row.reader}|${row.question_id}`, row.score >= 0.5 ? 1 : 0);
+  if (input.expectedSha256 && baselineSha !== input.expectedSha256) {
+    throw new Error(
+      `baseline judgments SHA-256 mismatch for ${input.baselinePath}: expected ${input.expectedSha256}, got ${baselineSha}`,
+    );
   }
-
+  const baselineGbrainArm = input.baselineGbrainArm ?? V060829_BASELINE_GBRAIN_ARM;
   const specs: Array<{ id: string; baselineArm: string; currentArm: ArmName }> = [
     { id: `${input.campaign.gbrainArm}_minus_v060829_5k`, baselineArm: baselineGbrainArm, currentArm: input.campaign.gbrainArm },
   ];
@@ -3897,6 +3890,41 @@ export function computeBaselineComparison(input: {
     baselineArm: 'whole-conversation-paste',
     currentArm: 'whole-conversation-paste',
   });
+
+  const requiredReaders = new Set<string>(input.campaign.readers);
+  const requiredBaselineArms = new Set<string>(specs.map(s => s.baselineArm));
+  const baselineByKey = new Map<string, number>();
+  for (const line of baselineRaw.split('\n')) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as {
+      arm?: string;
+      reader?: string;
+      question_id?: string;
+      judge?: string;
+      outcome?: string;
+      score?: number | null;
+    };
+    if (!row.arm || !row.reader || !row.question_id) {
+      throw new Error(`baseline judgments file ${input.baselinePath} contains malformed row missing arm/reader/question_id`);
+    }
+    if (!requiredReaders.has(row.reader) || !requiredBaselineArms.has(row.arm)) continue;
+    if (row.outcome !== 'scored' || typeof row.score !== 'number') {
+      throw new Error(
+        `baseline judgments file ${input.baselinePath} has non-scored row for ${row.arm}|${row.reader}|${row.question_id} (outcome=${row.outcome ?? 'missing'})`,
+      );
+    }
+    const expectedJudge = judgeForReader(row.reader, input.campaign);
+    if (row.judge !== expectedJudge) {
+      throw new Error(
+        `baseline judgments judge mismatch for ${row.arm}|${row.reader}|${row.question_id}: expected ${expectedJudge}, got ${row.judge ?? 'missing'}`,
+      );
+    }
+    const key = `${row.arm}|${row.reader}|${row.question_id}`;
+    if (baselineByKey.has(key)) {
+      throw new Error(`baseline judgments file ${input.baselinePath} has duplicate key ${key}`);
+    }
+    baselineByKey.set(key, row.score >= 0.5 ? 1 : 0);
+  }
 
   const pooledPairs = new Map<string, PairedItem[]>(specs.map(s => [s.id, []]));
   const pooledByCat = new Map<string, Map<string, PairedItem[]>>(specs.map(s => [s.id, new Map()]));
@@ -3912,7 +3940,12 @@ export function computeBaselineComparison(input: {
       for (const q of input.questions) {
         const a = baselineByKey.get(`${s.baselineArm}|${reader}|${q.id}`);
         const cur = input.verifiedCurrentScore(s.currentArm, reader, q.id);
-        if (a === undefined || cur === null) continue;
+        if (cur === null) continue;
+        if (a === undefined) {
+          throw new Error(
+            `baseline judgments file ${input.baselinePath} is missing required pair ${s.baselineArm}|${reader}|${q.id} (incomplete baseline coverage)`,
+          );
+        }
         const b = cur >= 0.5 ? 1 : 0;
         const item: PairedItem = { id: q.id, cluster: q.conversation, a, b };
         pairs.push(item);
@@ -4358,15 +4391,21 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
 
   const explicitBaselinePath = flag(argv, '--baseline-judgments');
   const skipBaseline = hasFlag(argv, '--no-baseline-judgments');
+  const usingDefaultStepABaseline = !skipBaseline && !explicitBaselinePath && campaign.id === STEP_A_CAMPAIGN_ID;
   const baselinePath = !skipBaseline
     ? explicitBaselinePath
       ? resolve(explicitBaselinePath)
-      : campaign.id === STEP_A_CAMPAIGN_ID && existsSync(V060829_BASELINE_JUDGMENTS_PATH)
+      : usingDefaultStepABaseline
         ? V060829_BASELINE_JUDGMENTS_PATH
         : null
     : null;
   if (explicitBaselinePath && !skipBaseline && !existsSync(resolve(explicitBaselinePath))) {
     throw new Error(`--baseline-judgments file not found: ${resolve(explicitBaselinePath)}`);
+  }
+  if (usingDefaultStepABaseline && !existsSync(V060829_BASELINE_JUDGMENTS_PATH)) {
+    throw new Error(
+      `required v0.60.829.0 baseline judgments file not found: ${V060829_BASELINE_JUDGMENTS_PATH} (pass --no-baseline-judgments to omit explicitly)`,
+    );
   }
   const baselineComparison =
     gate.passes && baselinePath
@@ -4375,6 +4414,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
           questions,
           verifiedCurrentScore: (arm, reader, qid) => verifiedScoresByKey.get(`${arm}|${reader}|${qid}`) ?? null,
           baselinePath,
+          ...(usingDefaultStepABaseline ? { expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256 } : {}),
         })
       : null;
 

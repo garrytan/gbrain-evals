@@ -30,9 +30,11 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
   the full trust-labelled configuration rather than labels alone.
 - **We learned** on `v0.60.835.0` (Step A + production `balanced` 12k budget, `gbrain_12k`), single-shot
   gbrain closes the LoCoMo10 multi-hop accuracy deficit vs whole-conversation paste (81.3% vs 78.1% pooled;
-  0.0 pp gap on Opus 87.5% and Neon 84.4%; +15.6 pp vs `v0.60.829.0` 5k on every model) and sits at 83.5% vs
-  83.0% paste pooled (+0.5 pp, `p = 0.809`), while `gbrain_5k` improves multi-hop ranked recall (71.9% vs 65.6%
-  `recall_all@10`) yet still trails paste on multi-hop (-9.4 pp) due to 5k packing drops; cached paste stays
+  0.0 pp gap on Opus 87.5% and Neon 84.4%; +12.5 pp vs same-build `gbrain_5k`, McNemar `p = 0.0118`; +15.6 pp
+  combined build+budget vs `v0.60.829.0` 5k on every model) and sits at 83.5% vs 83.0% paste pooled (+0.5 pp,
+  `p = 0.809`), while `gbrain_5k` improves multi-hop ranked recall (71.9% vs 65.6% `recall_all@10`; isolated
+  matched-5k Step A multi-hop +3.1 pp pooled, Opus +9.4 pp, Neon +6.3 pp, `particle-1` -6.3 pp) yet still trails
+  paste on multi-hop (-9.4 pp) when 5k packing drops lower-ranked sessions; cached paste stays
   cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and `particle-1` (1.03x / 1.57x) while gbrain is cheaper on Neon
   (1.56x at 5k, 1.03x at 12k), and shipped gbrain still trails on renamed entities, conflicting short documents
   (`<20k`-char pages), and 10M-token chronology and summarization. **You should** use gbrain's `balanced` 12k
@@ -46,7 +48,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
 | **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
 | **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
-| **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +15.6 pp vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
+| **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
@@ -100,8 +102,9 @@ published gbrain comparisons unchanged
   budget (`gbrain_12k`), single-shot gbrain closes the multi-hop deficit vs whole-conversation paste (81.3% vs
   78.1% pooled; 0.0 pp gap on Opus 87.5% and Neon 84.4%) and scores 83.5% vs 83.0% paste pooled (+0.5 pp,
   `p = 0.809`). At the ~5k continuity budget (`gbrain_5k`, 82.5% pooled), multi-hop still trails paste by -9.4 pp
-  (68.8% vs 78.1%, McNemar `p = 0.049`; ranked `recall_all@10` 71.9%) because three multi-hop questions rank
-  their complete gold sessions in hits 11 to 21 and are dropped by 5k packing. On Opus 5.5, 94.9% paste prefix
+  (68.8% vs 78.1%, McNemar `p = 0.049`; ranked `recall_all@10` 71.9%), driven by three multi-hop questions
+  (`conv-41:q003`, `conv-41:q006`, `conv-47:q024`) that flip from 0/3 readers at 5k to 3/3 readers at 12k as
+  packing expands from 10-11 hits to 20-21 hits. On Opus 5.5, 94.9% paste prefix
   caching still makes whole-conversation paste (~20K to 38K tokens) 1.68x cheaper than `gbrain_5k` (`$0.0292` vs
   `$0.0491` reader / `$0.0497` e2e) and 3.04x cheaper than `gbrain_12k` (`$0.0888` / `$0.0894`, where 12k
   `chars/4` expands to 17.4k Anthropic tokens), and `particle-1` paste is slightly cheaper (`$0.0040` vs
