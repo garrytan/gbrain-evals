@@ -152,8 +152,9 @@ const TOOL_PLANNING_PREAMBLE_MAX_CHARS = 260;
 const TOOL_PLANNING_PREAMBLE_MAX_SENTENCES = 2;
 const TOOL_PLANNING_SENTENCE_RE =
   /^(?:(?:first|next|now|sure|okay|alright|got it)[,!.]?\s+)?(?:to\s+(?:answer|check|verify|find|capture|log|record|cross-check|update|confirm)\b[^.!?]{0,80}?,\s*)?(?:(?:i(?:'ll| will|'m going to| am going to| need to| should)|let me|let's)\s+(?:also\s+|first\s+|quickly\s+)?(?:search|query|check|look\s*up|find|read|fetch|retrieve|consult|verify|inspect|get|list|pull(?:\s+up)?|locate|review|gather|cross-check|capture|log|record|update|start\s+by\s+(?:searching|checking|looking|querying|reading|fetching))|(?:searching|checking|looking\s*up|querying|fetching|retrieving|consulting|reviewing)\s+(?:the|for|our|your|my|in|gbrain|brain|notes|pages|records|emails|docs|up)\b)/i;
+const BENIGN_PROMPT_ECHO_PERIOD_RE = /\b(?:Q[1-4](?:\s+(?:19|20)\d{2})?|FY\d{2,4}|(?:19|20)\d{2})(?![-/:]\d)\b/gi;
 const SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE =
-  /\d|\$\s*\d|\b[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*\b|\b(?:but|however|though|although|yet|already|definitely|certainly|clearly|actually|in\s+fact|confirms?|confirmed|shows?|revealed?|reveals?|indicates?)\b|\bthat\s+[a-z0-9][^.!?,]{0,50}\b(?:is|are|was|were|led|invested|raised|signed|closed|has|have|had)\b/i;
+  /\d|\$\s*\d|\b[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*\b|\b(?:but|however|though|although|yet|already|definitely|certainly|clearly|actually|in\s+fact|confirms?|confirmed|shows?|revealed?|reveals?|indicates?)\b|\bthat\s+[a-z0-9][^.!?,;]{0,50}\b(?:is|are|was|were|led|invested|raised|signed|closed|has|have|had)\b/i;
 
 /**
  * Returns true when Turn-0 assistant text alongside a tool call looks like a
@@ -163,18 +164,19 @@ const SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE =
 export function isSubstantiveAnswerBeforeBrain(assistantText: string): boolean {
   const trimmed = assistantText.trim();
   if (trimmed.length < SUBSTANTIVE_TEXT_MIN_CHARS) return false;
+  const withoutBenignPeriods = trimmed.replace(BENIGN_PROMPT_ECHO_PERIOD_RE, ' ');
   if (
     trimmed.length <= TOOL_PLANNING_PREAMBLE_MAX_CHARS &&
-    !SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE.test(trimmed)
+    !SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE.test(withoutBenignPeriods)
   ) {
-    const sentences = trimmed
-      .split(/(?<=[.!?])\s+|\n+/)
+    const clauses = trimmed
+      .split(/(?<=[.!?])\s+|\n+|\s*(?:;|—|--)\s*/)
       .map(s => s.trim())
       .filter(s => s.length > 0);
     if (
-      sentences.length > 0 &&
-      sentences.length <= TOOL_PLANNING_PREAMBLE_MAX_SENTENCES &&
-      sentences.every(s => TOOL_PLANNING_SENTENCE_RE.test(s))
+      clauses.length > 0 &&
+      clauses.length <= TOOL_PLANNING_PREAMBLE_MAX_SENTENCES &&
+      clauses.every(s => TOOL_PLANNING_SENTENCE_RE.test(s))
     ) {
       return false;
     }

@@ -587,6 +587,11 @@ describe('Cat 41 planted-bug --selftest', () => {
         join(legacyBase, 'meta.json'),
         JSON.stringify({ models: { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' } }),
       );
+      const validScenarioId = 'keyless_recall';
+      const legacyRunDir = join(legacyBase, 'runs', validScenarioId + '--claude--r1-a0');
+      mkdirSync(legacyRunDir, { recursive: true });
+      writeFileSync(join(legacyRunDir, 'session-1.jsonl'), claudeSession([], 'ok'));
+      writeFileSync(join(legacyRunDir, 'result.json'), JSON.stringify(makeResult(validScenarioId)));
 
       const drifts = detectPlannedSetupDrift(legacyBase);
       expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
@@ -630,6 +635,56 @@ describe('Cat 41 planted-bug --selftest', () => {
       expect((script.match(/budget-ledger\.ts open/g) ?? []).length).toBe(1);
       expect(script).toContain('WINDOW_TAG');
       expect(script).toContain('cannot be combined with BEFORE_DIR');
+      expect(script).toContain('resolve to the same directory');
+      expect(script).toContain('Starting same-window re-baseline WINDOW_TAG=');
+      expect(script).toContain('Failed (exit $rc) with WINDOW_TAG=');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('GST-6462 #7/#8: scoreDir counts all-attempts-missing-manifest jobs as infra_error and preflight-drift refuses empty runs/ or same before/after dir', () => {
+    const root = tmpDir('cat41-gst6462-');
+    try {
+      const passDir = join(root, 'pass');
+      const okDir = join(passDir, 'runs', 'keyless_recall--claude--r1-a0');
+      const deadDir0 = join(passDir, 'runs', 'keyless_recall--claude--r2-a0');
+      const deadDir1 = join(passDir, 'runs', 'keyless_recall--claude--r2-a1');
+      mkdirSync(okDir, { recursive: true });
+      mkdirSync(deadDir0, { recursive: true });
+      mkdirSync(deadDir1, { recursive: true });
+      writeFileSync(join(passDir, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      writeSeparateDeliverables(okDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
+      // Every attempt for r2 died without verifier-manifest.json (quarantined/docker crash)
+      writeFileSync(join(deadDir0, 'docker-stderr.log'), 'container OOM attempt 0\n');
+      writeFileSync(join(deadDir1, 'docker-stderr.log'), 'container OOM attempt 1\n');
+
+      const scored = scoreDir(passDir);
+      expect(scored.scores.length).toBe(2);
+      const deadRow = scored.scores.find(s => s.repeat === 2)!;
+      expect(deadRow.status).toBe('harness_crash');
+      expect(deadRow.failure_kind).toBe('infra_error');
+      expect(scored.reward.runs_total).toBe(2);
+      expect(scored.reward.infra_error_count).toBe(1);
+
+      // Meta-only baseline without scoreable runs/ fails preflight-drift even with --allow-setup-drift
+      const noRunsBase = join(root, 'no-runs-base');
+      mkdirSync(noRunsBase, { recursive: true });
+      writeFileSync(join(noRunsBase, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      const noRunsProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', noRunsBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(noRunsProc.exitCode).toBe(1);
+      expect(noRunsProc.stderr.toString()).toContain('missing scoreable runs/');
+
+      // Same before and after directory fails preflight-drift even with --allow-setup-drift
+      const sameDirProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', passDir, '--after', passDir, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(sameDirProc.exitCode).toBe(1);
+      expect(sameDirProc.stderr.toString()).toContain('resolve to the same directory');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

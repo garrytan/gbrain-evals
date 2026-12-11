@@ -425,6 +425,10 @@ export function runCat8Selftest(): Cat8SelftestReport {
       provider: 'anthropic',
     }));
     writeFileSync(join(emitted.dir, 'cat8-trial-meta.json'), JSON.stringify(trialMeta, null, 2) + '\n');
+    writeFileSync(
+      join(emitted.dir, 'cat8-run-config.json'),
+      JSON.stringify({ enable_threshold: false, run_invalid: false, run_complete: true, probes_total: catalog.length }, null, 2) + '\n',
+    );
 
     const regraded = regradeCat8Bundle({ bundleDir: emitted.dir });
     const regradeOk =

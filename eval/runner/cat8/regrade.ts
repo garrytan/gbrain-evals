@@ -54,6 +54,8 @@ export interface Cat8BundleRunConfig {
   enable_threshold: boolean;
   thresholds?: Partial<Cat8Thresholds>;
   run_invalid?: boolean;
+  run_complete?: boolean;
+  probes_total?: number;
 }
 
 export interface RegradeCat8Options {
@@ -296,11 +298,32 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
     'unknown';
 
   const runConfigPath = join(bundleDir, 'cat8-run-config.json');
-  const bundleConfig: Cat8BundleRunConfig | undefined = existsSync(runConfigPath)
-    ? (JSON.parse(readFileSync(runConfigPath, 'utf8')) as Cat8BundleRunConfig)
-    : undefined;
-  const enableThreshold = opts.enableThreshold ?? bundleConfig?.enable_threshold ?? false;
-  const thresholds = opts.thresholds ?? bundleConfig?.thresholds;
+  if (!existsSync(runConfigPath)) {
+    throw new Error(
+      `cat8 regrade: incomplete bundle in ${bundleDir} — missing cat8-run-config.json completion metadata`,
+    );
+  }
+  const bundleConfig = JSON.parse(readFileSync(runConfigPath, 'utf8')) as Cat8BundleRunConfig;
+  if (!bundleConfig || typeof bundleConfig !== 'object' || Array.isArray(bundleConfig)) {
+    throw new Error(`cat8 regrade: invalid cat8-run-config.json in ${bundleDir}`);
+  }
+  if (bundleConfig.run_complete === false) {
+    throw new Error(
+      `cat8 regrade: incomplete bundle in ${bundleDir} — cat8-run-config.json marks run_complete=false`,
+    );
+  }
+  if (
+    typeof bundleConfig.probes_total === 'number'
+    && bundleConfig.probes_total > 0
+    && metaById.size > 0
+    && metaById.size < bundleConfig.probes_total
+  ) {
+    throw new Error(
+      `cat8 regrade: incomplete bundle in ${bundleDir} — expected ${bundleConfig.probes_total} probes per cat8-run-config.json, found ${metaById.size}`,
+    );
+  }
+  const enableThreshold = opts.enableThreshold ?? bundleConfig.enable_threshold ?? false;
+  const thresholds = opts.thresholds ?? bundleConfig.thresholds;
 
   const rows: Cat8TrialScore[] = [];
   for (const t of transcripts) {

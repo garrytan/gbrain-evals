@@ -276,6 +276,8 @@ function loadResult(
   return { result, transcripts, verifierMode: 'legacy' };
 }
 
+const RUN_ATTEMPT_DIR_RE = /^(.+)--(claude|codex)--r(\d+)-a(\d+)$/;
+
 function runDirs(out: string): string[] {
   const root = join(out, 'runs');
   if (!existsSync(root)) return [];
@@ -285,7 +287,33 @@ function runDirs(out: string): string[] {
     .map(d => join(root, d));
 }
 
-/** Score every run directory offline ($0); for crash-retried runs keep the last attempt. */
+/**
+ * Find all attempt directories under <out>/runs whose attempts all died without a valid
+ * verifier-manifest.json or result.json, keyed by `<scenario>|<harness>|<repeat>`.
+ */
+function missingManifestAttemptDirs(out: string): Map<string, { scenario: string; harness: Harness; repeat: number; attempt: number; dir: string }> {
+  const root = join(out, 'runs');
+  const byJob = new Map<string, { scenario: string; harness: Harness; repeat: number; attempt: number; dir: string }>();
+  if (!existsSync(root)) return byJob;
+  for (const name of readdirSync(root).sort()) {
+    const m = name.match(RUN_ATTEMPT_DIR_RE);
+    if (!m) continue;
+    const scenario = m[1]!;
+    const harness = m[2] as Harness;
+    const repeat = Number(m[3]);
+    const attempt = Number(m[4]);
+    const dir = join(root, name);
+    if (existsSync(join(dir, VERIFIER_MANIFEST_FILENAME)) || existsSync(join(dir, 'result.json'))) continue;
+    const key = `${scenario}|${harness}|${repeat}`;
+    const prev = byJob.get(key);
+    if (!prev || attempt > prev.attempt) {
+      byJob.set(key, { scenario, harness, repeat, attempt, dir });
+    }
+  }
+  return byJob;
+}
+
+/** Score every run directory offline ($0); for crash-retried runs keep the last attempt, and count all-attempts-missing-manifest jobs as infra_error. */
 export function scoreDir(
   out: string,
   opts: { strictManifest?: boolean } = {},
@@ -306,6 +334,60 @@ export function scoreDir(
     const key = `${loaded.result.scenario}|${loaded.result.harness}|${loaded.result.repeat}`;
     const prev = latest.get(key);
     if (!prev || attempt > prev.attempt) latest.set(key, { score, attempt, dir, mode: loaded.verifierMode });
+  }
+
+  // Count jobs whose every attempt died without producing verifier-manifest.json (or result.json)
+  // as infra_error in the gate denominator instead of silently dropping them.
+  const passMeta = readPassMeta(out);
+  const metaModels = (passMeta?.models ?? {}) as Partial<Record<Harness, string>>;
+  for (const [key, dead] of missingManifestAttemptDirs(out)) {
+    if (latest.has(key)) continue;
+    let scenario: Scenario;
+    try {
+      scenario = scenarioById(dead.scenario);
+    } catch {
+      continue;
+    }
+    const rejectLog = join(dead.dir, 'verifier-rejected.log');
+    const stderrLog = join(dead.dir, 'docker-stderr.log');
+    const reason = existsSync(rejectLog)
+      ? readFileSync(rejectLog, 'utf8').trim()
+      : existsSync(stderrLog)
+        ? `all attempts failed without ${VERIFIER_MANIFEST_FILENAME}: ${readFileSync(stderrLog, 'utf8').trim().slice(-240)}`
+        : `all attempts missing ${VERIFIER_MANIFEST_FILENAME}`;
+    const fallback = extractFallbackSettlement(dead.dir);
+    const deadModel = metaModels[dead.harness] ?? DEFAULT_MODELS[dead.harness];
+    const synthetic: ContainerResult = {
+      version: 'cat41-driver-v1',
+      scenario: dead.scenario,
+      harness: dead.harness,
+      model: deadModel,
+      repeat: dead.repeat,
+      started_at: '',
+      setup: {},
+      sessions: fallback
+        ? [{
+            index: 1,
+            prompt: '',
+            wall_ms: 0,
+            exit_code: 1,
+            timed_out: false,
+            raw_path: '',
+            cost_usd: fallback.usd,
+            input_tokens: fallback.input_tokens,
+            cached_input_tokens: 0,
+            output_tokens: fallback.output_tokens,
+            model: deadModel,
+          }]
+        : [],
+      wrapper_calls: [],
+      provider_requests: [],
+      probe: {},
+      harness_versions: {},
+      crash: reason.slice(0, 500),
+    };
+    const score = classifyRun(scenario, synthetic, []);
+    latest.set(key, { score, attempt: dead.attempt, dir: dead.dir, mode: 'separate' });
   }
   const entries = [...latest.values()].sort(
     (a, b) => a.score.scenario.localeCompare(b.score.scenario) || a.score.harness.localeCompare(b.score.harness) || a.score.repeat - b.score.repeat,
@@ -562,9 +644,18 @@ export function classifyPlannedSetupDrift(
   planned: {
     models?: Partial<Record<Harness, string>>;
     container_resources?: ContainerResourceEnvelope;
+    afterDir?: string | null;
+    /** Set false only in meta-only unit fixtures without a runs/ directory. Defaults to true. */
+    requireScoreableRuns?: boolean;
   } = {},
 ): { missingBaseline: string[]; drifts: string[] } {
   if (!beforeDir) return { missingBaseline: ['missing --before baseline directory'], drifts: [] };
+  if (planned.afterDir && resolve(beforeDir) === resolve(planned.afterDir)) {
+    return {
+      missingBaseline: [`--before and --after resolve to the same directory (${resolve(beforeDir)})`],
+      drifts: [],
+    };
+  }
   let bm: Record<string, unknown> | null = null;
   try {
     bm = readPassMeta(beforeDir);
@@ -575,13 +666,27 @@ export function classifyPlannedSetupDrift(
     };
   }
   if (!bm) return { missingBaseline: [`missing meta.json in ${beforeDir}`], drifts: [] };
-  return {
-    missingBaseline: [],
-    drifts: compareSetupMeta(bm, {
-      models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
-      container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
-    }),
-  };
+  const missingBaseline: string[] = [];
+  if (planned.requireScoreableRuns !== false) {
+    const runsRoot = join(beforeDir, 'runs');
+    if (!existsSync(runsRoot)) {
+      missingBaseline.push(`missing scoreable runs/ directory in ${beforeDir}`);
+    } else {
+      try {
+        const scored = scoreDir(beforeDir);
+        if (scored.scores.length === 0) {
+          missingBaseline.push(`baseline ${beforeDir}/runs contains 0 scoreable results`);
+        }
+      } catch (err) {
+        missingBaseline.push(`unreadable baseline runs in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  const drifts = compareSetupMeta(bm, {
+    models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
+    container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
+  });
+  return { missingBaseline, drifts };
 }
 
 export function detectPlannedSetupDrift(
@@ -664,12 +769,16 @@ if (import.meta.main) {
   else if (cmd === 'preflight-drift') {
     const beforeDir = flag(rest, 'before');
     if (!beforeDir) throw new Error('preflight-drift requires --before <dir>');
+    const afterDir = flag(rest, 'after');
     const allowSetupDrift = rest.includes('--allow-setup-drift');
     const models: Record<Harness, string> = {
       claude: flag(rest, 'claude-model', DEFAULT_MODELS.claude)!,
       codex: flag(rest, 'codex-model', DEFAULT_MODELS.codex)!,
     };
-    const { missingBaseline, drifts } = classifyPlannedSetupDrift(resolve(beforeDir), { models });
+    const { missingBaseline, drifts } = classifyPlannedSetupDrift(resolve(beforeDir), {
+      models,
+      ...(afterDir ? { afterDir: resolve(afterDir) } : {}),
+    });
     if (missingBaseline.length > 0) {
       console.error(
         `cat41 preflight-drift FAILED before spend (invalid baseline: ${missingBaseline.join('; ')}). --allow-setup-drift cannot waive a missing or unreadable baseline.`,

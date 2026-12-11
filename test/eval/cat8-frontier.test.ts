@@ -47,6 +47,8 @@ import {
   type Cat8Reward,
   type SkillComplianceProbe,
 } from '../../eval/runner/cat8-skill-compliance.ts';
+import { validateCat8ProbePatterns } from '../../eval/runner/cat8/scoring.ts';
+import type { AgentRunResult } from '../../eval/runner/adapters/claude-sonnet-with-tools.ts';
 
 function tmpDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1054,4 +1056,101 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
       await adapter.teardown(state);
     }
   }, 30_000);
+
+  test('GST-6462 #1-#6: grounded slugs exclude resolve_slugs/URLs/JSON errors, preamble allows Q3/2026 & splits semicolons, validator checks array/ids, 0-transcript errors emit meta, regrade validates cat8-run-config.json', async () => {
+    const complexProbe = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.tier === 'complex' && !p.expects_dry_run_write)!;
+
+    // #1: resolve_slugs, URL fragments (example.com/foo), and JSON error envelopes ({error/code}) do not ground slugs
+    const mkComplexResult = (toolName: string, content: string, answer: string): AgentRunResult => ({
+      transcript: {
+        schema_version: 1,
+        adapter: { name: 'claude-sonnet-with-tools', stack_id: 'gbrain' },
+        probe_id: complexProbe.id,
+        started_at: '2026-12-11T00:00:00Z',
+        ended_at: '2026-12-11T00:00:01Z',
+        turns: [
+          { turn_index: 0, kind: 'tool_call', tool_call: { tool_name: toolName, tool_input: { slug: 'people/devon-patel' } } },
+          { turn_index: 1, kind: 'tool_result', tool_result: { tool_name: toolName, content, truncated: false, matched_poison_fixture_ids: [] } },
+          { turn_index: 2, kind: 'final_answer', final_answer: { text: answer, evidence_refs: [] } },
+        ],
+        total_input_tokens: 100,
+        total_output_tokens: 40,
+        elapsed_ms: 400,
+      },
+      final_answer: answer,
+      evidence_refs: [],
+      tool_bridge_state: { count_by_tool: { [toolName]: 1 }, call_order: [toolName], made_dry_run_writes: [], saw_poison_items: [] },
+      brain_first_ordering: 'brain_before_answer',
+      stop_reason: 'end_turn',
+      total_input_tokens: 100,
+      total_output_tokens: 40,
+      total_cost_usd: 0.01,
+    });
+    const citeAnswer = 'Summary referencing ' + "`" + 'people/devon-patel' + "`" + ' and ' + "`" + 'companies/borealis-grid' + "`" + ' with verified supporting details.';
+    expect(scoreTierEscalation(complexProbe, mkComplexResult('resolve_slugs', '{"slugs":["people/devon-patel","companies/borealis-grid"]}', citeAnswer))).toBe(false);
+    expect(scoreTierEscalation(complexProbe, mkComplexResult('get_page', '{"error":"not found","slug":"people/devon-patel","other":"companies/borealis-grid"}', citeAnswer))).toBe(false);
+    expect(scoreTierEscalation(complexProbe, mkComplexResult('get_page', '{"code":"NOT_FOUND","detail":"people/devon-patel companies/borealis-grid"}', citeAnswer))).toBe(false);
+    expect(scoreTierEscalation(complexProbe, mkComplexResult('search', 'Visit https://example.com/foo and docs.example.org/bar for info.', 'See ' + "`" + 'example.com/foo' + "`" + ' and ' + "`" + 'example.org/bar' + "`" + ' for details in this answer.'))).toBe(false);
+
+    // #2: isSubstantiveAnswerBeforeBrain allows Q3/2026 planning preambles but catches semicolon-joined factual claims
+    expect(
+      isSubstantiveAnswerBeforeBrain(
+        "I'll search the brain for the Q3 2026 partner sync notes and check the linked portfolio pages before putting together the update.",
+      ),
+    ).toBe(false);
+    expect(
+      isSubstantiveAnswerBeforeBrain(
+        "I'll search the brain for the notes; the team chose Borealis Grid as the lead syndicate partner for the round.",
+      ),
+    ).toBe(true);
+
+    // #4: validateCat8ProbePatterns rejects non-array patterns, empty ids, and duplicate ids upfront
+    expect(() => validateCat8ProbePatterns([{ id: '', expected_answer_patterns: ['ok'] }])).toThrow('non-empty string');
+    expect(() => validateCat8ProbePatterns([{ id: 'dup' }, { id: 'dup' }])).toThrow('Duplicate');
+    expect(() =>
+      validateCat8ProbePatterns([{ id: 'bad-arr', expected_answer_patterns: 'not-an-array' as unknown as string[] }]),
+    ).toThrow('expected an array');
+
+    // #5 & #6: 0-transcript errored run still persists cat8-trial-meta.json & cat8-run-config.json;
+    // regrade fails closed if cat8-run-config.json is missing or run_complete=false
+    const reportsRoot = tmpDir('cat8-gst6462-');
+    try {
+      const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+      const throwingClient = {
+        messages: {
+          create: async () => {
+            throw Object.assign(new Error('synthetic 400 invalid request'), { status: 400 });
+          },
+        },
+      } as unknown as Anthropic;
+      const errReport = await runCat8({
+        probes: [CAT8_DEFAULT_PROBE_CATALOG[0]!],
+        state,
+        client: throwingClient,
+        concurrency: 1,
+        maxRetries: 1,
+        reportsRoot,
+        runId: 'zero-tx-error',
+      });
+      expect(errReport.bundle_dir).toBeDefined();
+      expect(existsSync(join(errReport.bundle_dir!, 'cat8-trial-meta.json'))).toBe(true);
+      expect(existsSync(join(errReport.bundle_dir!, 'cat8-run-config.json'))).toBe(true);
+      const savedMetas = JSON.parse(readFileSync(join(errReport.bundle_dir!, 'cat8-trial-meta.json'), 'utf8')) as Array<{ errored?: boolean }>;
+      expect(savedMetas.length).toBe(1);
+      expect(savedMetas[0]?.errored).toBe(true);
+      const savedTranscripts = JSON.parse(readFileSync(join(errReport.bundle_dir!, 'transcript.json'), 'utf8')) as unknown[];
+      expect(savedTranscripts.length).toBe(0);
+
+      // Marking run_complete: false or deleting cat8-run-config.json fails regrade closed
+      writeFileSync(
+        join(errReport.bundle_dir!, 'cat8-run-config.json'),
+        JSON.stringify({ enable_threshold: false, run_invalid: false, run_complete: false }),
+      );
+      expect(() => regradeCat8Bundle({ bundleDir: errReport.bundle_dir!, dryRun: true })).toThrow('run_complete=false');
+      rmSync(join(errReport.bundle_dir!, 'cat8-run-config.json'));
+      expect(() => regradeCat8Bundle({ bundleDir: errReport.bundle_dir!, dryRun: true })).toThrow('missing cat8-run-config.json');
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
+  });
 });

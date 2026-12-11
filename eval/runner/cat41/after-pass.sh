@@ -29,13 +29,22 @@ if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ] && [ -n "${BEFORE_DIR:-}" ]; then
   exit 1
 fi
 
+WINDOW_TAG=""
 if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then
   WINDOW_TAG="${CAT41_WINDOW_TAG:-$(date -u +%Y%m%dT%H%M%SZ)}"
   BASE="eval/reports/cat41/base-same-window-$SHORT-$WINDOW_TAG"
   AFTER="eval/reports/cat41/after-$SHORT-$WINDOW_TAG"
+  echo "[cat41/after-pass] Starting same-window re-baseline WINDOW_TAG=$WINDOW_TAG BASE=$BASE AFTER=$AFTER"
 else
   BASE="${BEFORE_DIR:-eval/reports/cat41/baseline-master-566a242}"
   AFTER="eval/reports/cat41/after-$SHORT"
+fi
+
+RESOLVED_BASE="$(bun -e 'import { resolve } from "node:path"; console.log(resolve(process.argv[1]!));' "$BASE")"
+RESOLVED_AFTER="$(bun -e 'import { resolve } from "node:path"; console.log(resolve(process.argv[1]!));' "$AFTER")"
+if [ "$RESOLVED_BASE" = "$RESOLVED_AFTER" ]; then
+  echo "[cat41/after-pass] Aborting at \$0 spend: BEFORE_DIR and AFTER resolve to the same directory ('$RESOLVED_BASE')." >&2
+  exit 1
 fi
 
 DRIFT_FLAGS=()
@@ -43,15 +52,15 @@ if [ "${ALLOW_SETUP_DRIFT:-0}" = "1" ]; then
   DRIFT_FLAGS+=(--allow-setup-drift)
 fi
 
-# GST-6381 #3/#6: check setup drift BEFORE spending or building containers unless re-baselining in the same window.
+# GST-6381 #3/#6 + GST-6462 #8: check scoreable baseline, distinct paths, and setup drift BEFORE spending or building containers.
 if [ "${REBASELINE_SAME_WINDOW:-0}" != "1" ]; then
   if [ ! -d "$BASE/runs" ] && [ "$BASE" = "eval/reports/cat41/baseline-master-566a242" ]; then
     mkdir -p "$BASE"
     tar xzf "$PUB/baseline-master-566a242/runs.tar.gz" -C "$BASE"
     cp "$PUB/baseline-master-566a242/"{meta.json,overhead.json} "$BASE/"
   fi
-  if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"}; then
-    echo "[cat41/after-pass] Aborting at \$0 spend: baseline '$BASE' failed preflight check (missing/unreadable meta.json or setup drift)." >&2
+  if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" --after "$AFTER" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"}; then
+    echo "[cat41/after-pass] Aborting at \$0 spend: baseline '$BASE' failed preflight check (missing/unreadable meta.json, unscoreable runs/, same before/after dir, or setup drift)." >&2
     echo "[cat41/after-pass] Re-baseline in the same window with REBASELINE_SAME_WINDOW=1 (or point BEFORE_DIR=<dir>), or pass ALLOW_SETUP_DRIFT=1 for intentional cross-setup drift." >&2
     exit 1
   fi
@@ -63,9 +72,13 @@ docker image inspect gbrain-evals-cat41:v1 >/dev/null 2>&1 || docker build -t gb
 RID="$(bun eval/runner/budget-ledger.ts open --runner cat41-agent-operator --budget-usd "$CAT41_USD" | tail -1)"
 BUDGET_CLOSED=0
 cleanup_budget() {
+  local rc=$?
   if [ "$BUDGET_CLOSED" = "0" ] && [ -n "${RID:-}" ]; then
     bun eval/runner/budget-ledger.ts close --budget-run-id "$RID" >/dev/null 2>&1 || true
     BUDGET_CLOSED=1
+  fi
+  if [ "$rc" -ne 0 ] && [ -n "${WINDOW_TAG:-}" ]; then
+    echo "[cat41/after-pass] Failed (exit $rc) with WINDOW_TAG=$WINDOW_TAG BASE=$BASE AFTER=$AFTER" >&2
   fi
 }
 trap cleanup_budget EXIT
