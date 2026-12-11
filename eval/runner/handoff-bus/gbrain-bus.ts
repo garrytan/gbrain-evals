@@ -76,6 +76,14 @@ export interface BusCallLogEntry {
   errorText?: string;
 }
 
+export interface BusPageSnapshot {
+  slug: string;
+  agentLabel: string;
+  role: 'seed' | 'writer';
+  tool: string;
+  body: string;
+}
+
 export interface TaskGbrainBus {
   readonly taskId: string;
   readonly dbPath: string;
@@ -84,6 +92,7 @@ export interface TaskGbrainBus {
   writerArm(agentLabel: string): Promise<Arm>;
   readerArm(agentLabel: string): Promise<Arm>;
   callRaw(agentLabel: string, toolName: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  pageHistory(slug: string): BusPageSnapshot[];
   stats(): {
     writeCalls: number;
     readCalls: number;
@@ -224,6 +233,7 @@ export class GbrainBusPool {
     let revisionConflicts = 0;
     let readerResultTokens = 0;
     const callLog: BusCallLogEntry[] = [];
+    const pageSnapshots = new Map<string, BusPageSnapshot[]>();
 
     const makeDispatchOpts = (allowed: readonly string[]) => ({
       remote: false,
@@ -252,6 +262,37 @@ export class GbrainBusPool {
       const isErr = Boolean(res.isError);
       const isConflict = isErr && /revision_conflict|revision_required/i.test(text);
       const tokens = estimateTextTokens(text);
+
+      if (!isErr && (toolName === 'put_page' || toolName === 'edit_page') && typeof args.slug === 'string') {
+        const targetSlug = args.slug;
+        let committedBody = typeof args.content === 'string' ? args.content : '';
+        if (toolName === 'edit_page' || !committedBody) {
+          const snapRes = await m.dispatchToolCall(
+            engine,
+            'get_page',
+            { slug: targetSlug, include_content: true },
+            makeDispatchOpts(['get_page']),
+          );
+          const snapText = snapRes.content
+            .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
+            .join('\n');
+          try {
+            const parsed = JSON.parse(snapText) as { content?: string; raw_content?: string; page?: { content?: string; raw_content?: string } };
+            committedBody = parsed.content ?? parsed.raw_content ?? parsed.page?.content ?? parsed.page?.raw_content ?? snapText;
+          } catch {
+            committedBody = snapText;
+          }
+        }
+        const list = pageSnapshots.get(targetSlug) ?? [];
+        list.push({
+          slug: targetSlug,
+          agentLabel,
+          role: role === 'seed' ? 'seed' : 'writer',
+          tool: toolName,
+          body: committedBody,
+        });
+        pageSnapshots.set(targetSlug, list);
+      }
 
       if (role !== 'seed') {
         if (isConflict) revisionConflicts++;
@@ -318,6 +359,7 @@ export class GbrainBusPool {
       readerArm: (agentLabel: string) => buildArm(agentLabel, 'reader', READER_GBRAIN_TOOLS),
       callRaw: (agentLabel: string, toolName: string, args: Record<string, unknown>) =>
         invoke(agentLabel, 'writer', ALL_BUS_TOOLS, toolName, args),
+      pageHistory: (slug: string) => [...(pageSnapshots.get(slug) ?? [])],
       stats: () => ({
         writeCalls,
         readCalls,

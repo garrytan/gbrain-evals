@@ -19,7 +19,7 @@
 import '../budget-ledger.ts';
 
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parseHandoffScale, selectTasks } from './corpus.ts';
@@ -320,7 +320,7 @@ export async function runStage0Paid(
 
   try {
     const identity = await pool.gbrainIdentity();
-    const { result: records, spentUsd, budgetRunId } = await withBudgetGuard(
+    const { result: guardedOut, spentUsd, budgetRunId } = await withBudgetGuard(
       {
         ledgerPath: gate.ledgerPath,
         paidWindow: gate.paidWindow,
@@ -346,7 +346,18 @@ export async function runStage0Paid(
         // Interleave paired arms task-by-task in the same UTC window (while preserving cold-arm dedup).
         const jobs = interleaveHandoffJobs(tasks, modelPairs, parsed.arms);
 
+        class ScheduleHaltedError extends Error {
+          constructor(message: string) {
+            super(message);
+            this.name = 'ScheduleHaltedError';
+          }
+        }
+        let checkpointError: Error | null = null;
+
         const settled = await mapWithBoundedConcurrency(jobs, gate.concurrency, async job => {
+          if (checkpointError) {
+            throw new ScheduleHaltedError('Stage-0 halted after checkpoint persistence error: ' + checkpointError.message);
+          }
           // Omit fetchImpl so every runAgent request routes through globalThis.fetch wrapped by installPaidRequestGuard.
           const { score, submission, stageTraces } = await runTaskArmLive(job.task, job.arm, {
             writerModel: job.writerModel,
@@ -367,8 +378,12 @@ export async function runStage0Paid(
             submission,
             stageTraces,
           };
-          if (outPaths) {
-            appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
+          if (outPaths && !checkpointError) {
+            try {
+              appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
+            } catch (cpErr) {
+              checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+            }
           }
           return rec;
         });
@@ -378,6 +393,8 @@ export async function runStage0Paid(
           const s = settled[i]!;
           if (s.status === 'fulfilled') {
             out.push(s.value);
+          } else if (s.reason instanceof ScheduleHaltedError) {
+            continue;
           } else {
             const job = jobs[i]!;
             const msg = s.reason instanceof Error ? s.reason.message : String(s.reason);
@@ -423,16 +440,22 @@ export async function runStage0Paid(
               submission: null,
               stageTraces: partialTraces,
             };
-            if (outPaths) {
-              appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
+            if (outPaths && !checkpointError) {
+              try {
+                appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
+              } catch (cpErr) {
+                checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+              }
             }
             out.push(rec);
           }
         }
-        return out;
+        return { records: out, checkpointError };
       },
     );
 
+    const records = guardedOut.records;
+    const checkpointError = guardedOut.checkpointError;
     const scores = records.map(r => r.score);
     const armSummaries: Partial<Record<HandoffArm, ArmSummary>> = {};
     for (const arm of parsed.arms) {
@@ -501,6 +524,11 @@ export async function runStage0Paid(
     };
 
     if (outPaths) {
+      const writeAtomic = (target: string, body: string) => {
+        const tmp = target + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
+        writeFileSync(tmp, body);
+        renameSync(tmp, target);
+      };
       writeFileSync(outPaths.jsonPath, JSON.stringify(output, null, 2) + '\n', { flag: 'wx' });
       const { reward, grading } = buildHandoffRewardAndGrading(records, {
         mode: 'stage0',
@@ -509,15 +537,18 @@ export async function runStage0Paid(
         infraEnvelope,
       });
       const auditMd = generateHandoffTranscriptAudit(records, { scale: parsed.scale, runId });
-      writeFileSync(outPaths.rewardPath, JSON.stringify(reward, null, 2) + '\n', { flag: 'wx' });
-      writeFileSync(outPaths.gradingPath, JSON.stringify(grading, null, 2) + '\n', { flag: 'wx' });
+      const rewardStr = JSON.stringify(reward, null, 2) + '\n';
+      const gradingStr = JSON.stringify(grading, null, 2) + '\n';
+      writeFileSync(outPaths.rewardPath, rewardStr, { flag: 'wx' });
+      writeFileSync(outPaths.gradingPath, gradingStr, { flag: 'wx' });
       writeFileSync(outPaths.auditPath, auditMd, { flag: 'wx' });
-      const rootReward = join(outPaths.dir, 'reward.json');
-      const rootGrading = join(outPaths.dir, 'grading.json');
-      const rootAudit = join(outPaths.dir, 'transcript-audit.md');
-      if (!existsSync(rootReward)) writeFileSync(rootReward, JSON.stringify(reward, null, 2) + '\n', { flag: 'wx' });
-      if (!existsSync(rootGrading)) writeFileSync(rootGrading, JSON.stringify(grading, null, 2) + '\n', { flag: 'wx' });
-      if (!existsSync(rootAudit)) writeFileSync(rootAudit, auditMd, { flag: 'wx' });
+      // Update root convenience aliases atomically so reused --out directories stay fresh and race-free.
+      writeAtomic(join(outPaths.dir, 'reward.json'), rewardStr);
+      writeAtomic(join(outPaths.dir, 'grading.json'), gradingStr);
+      writeAtomic(join(outPaths.dir, 'transcript-audit.md'), auditMd);
+    }
+    if (checkpointError) {
+      throw checkpointError;
     }
     return output;
   } finally {

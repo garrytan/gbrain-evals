@@ -22,6 +22,7 @@ import { ALLOWED_STAGE0_MODELS, type AllowedStage0Model } from './types.ts';
 
 export const PAID_WINDOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const MAX_NEON_PARTICLE_CONCURRENCY = 4;
+export const MAX_OPUS_CONCURRENCY = 8;
 export const DEFAULT_OPUS_CONCURRENCY = 4;
 export const ABORT_PREFLIGHT_STATUSES = new Set<number>([401, 402, 403, 429]);
 
@@ -175,6 +176,12 @@ export function validateStage0ModelsAndConcurrency(
     throw new HandoffGuardError(
       'CONCURRENCY_CAP_EXCEEDED',
       'concurrency ' + input.concurrency + ' exceeds maximum ' + MAX_NEON_PARTICLE_CONCURRENCY + ' for Gemini Neon and Particle',
+    );
+  }
+  if (!hasCappedProvider && input.concurrency > MAX_OPUS_CONCURRENCY) {
+    throw new HandoffGuardError(
+      'CONCURRENCY_CAP_EXCEEDED',
+      'concurrency ' + input.concurrency + ' exceeds maximum ' + MAX_OPUS_CONCURRENCY + ' for Opus',
     );
   }
 
@@ -669,25 +676,32 @@ function validatePreflightBody(provider: 'anthropic' | 'gemini' | 'particle', bo
 }
 
 /**
- * Assert that a live provider call either runs behind an active installPaidRequestGuard
- * or uses an explicit injected non-default transport (for keyless tests).
+ * Assert that every live provider call runs strictly behind an active installPaidRequestGuard
+ * on globalThis.fetch and never accepts an unguarded custom fetchImpl bypass.
+ * Keyless tests install their mock transport UNDER withBudgetGuard(..., { fetchImpl })
+ * or installPaidRequestGuard(run, { fetchImpl }) so the ledger guard always wraps dispatch.
  */
 export function assertGuardedOrInjectedTransport(
   caller: string,
   fetchImpl?: typeof fetch,
 ): void {
-  const hasInjectedTransport = Boolean(fetchImpl && fetchImpl !== globalThis.fetch);
-  if (!hasInjectedTransport && !paidRequestGuardActive()) {
+  if (!paidRequestGuardActive()) {
     throw new HandoffGuardError(
       'PAID_OPT_IN_REQUIRED',
-      caller + ' refused outside an active withBudgetGuard() paid window (pass an explicit mock fetchImpl for keyless tests, or run inside withBudgetGuard)',
+      caller + ' refused outside an active withBudgetGuard() paid window (install test transports under withBudgetGuard or installPaidRequestGuard)',
+    );
+  }
+  if (fetchImpl && fetchImpl !== globalThis.fetch) {
+    throw new HandoffGuardError(
+      'PAID_OPT_IN_REQUIRED',
+      caller + ' refused custom fetchImpl override: install test transports under withBudgetGuard() so all requests route through guarded globalThis.fetch',
     );
   }
 }
 
 /**
  * 1-call live API key preflight (R152).
- * Gated behind active installPaidRequestGuard or explicit injected transport.
+ * Always gated behind active installPaidRequestGuard on globalThis.fetch.
  * Fails closed on missing key, invalid/cleartext/unbound endpoint, HTTP 401/402/403/429,
  * any non-2xx, network error, or empty/blank assistant text in 200 response.
  * Never logs or includes raw keys in error text.
@@ -703,7 +717,7 @@ export async function probeStage0ProviderKeys(
 ): Promise<KeyPreflightOutcome[]> {
   assertGuardedOrInjectedTransport('probeStage0ProviderKeys', opts.fetchImpl);
   const env = opts.env ?? process.env;
-  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = globalThis.fetch;
   const seenProviders = new Set<string>();
   const targets: AllowedStage0Model[] = [];
   for (const raw of models) {

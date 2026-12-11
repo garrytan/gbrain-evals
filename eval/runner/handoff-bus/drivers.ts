@@ -726,21 +726,101 @@ async function runScriptedSequentialWriters(
   }
 }
 
+function stripFactsFence(body: string): string {
+  return body
+    .replace(/<!-+\s*gbrain:facts:begin[\s\S]*?gbrain:facts:end\s*-+>/gi, '')
+    .toLowerCase();
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function tokenPresentNearKey(strippedLower: string, keyLower: string, tokenLower: string): boolean {
+  if (!tokenLower) return strippedLower.includes(keyLower);
+  const tokenRe = new RegExp('(?<![a-z0-9])' + escapeRe(tokenLower) + '(?![a-z0-9])', 'i');
+  const lines = strippedLower.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.includes(keyLower)) continue;
+    const windowText = line + ' ' + (lines[i + 1] ?? '');
+    if (tokenRe.test(windowText)) return true;
+  }
+  return false;
+}
+
+function snapshotPreservesKeyValue(
+  strippedLower: string,
+  key: string,
+  expectedValues?: readonly string[],
+): boolean {
+  const keyLower = key.toLowerCase();
+  if (!strippedLower.includes(keyLower)) return false;
+  if (!expectedValues || expectedValues.length === 0) return true;
+  return expectedValues.every(v => tokenPresentNearKey(strippedLower, keyLower, v.toLowerCase()));
+}
+
+function expectedValuesForTaskKey(task: HandoffTask, key: string): string[] {
+  const rule = task.requiredInvariants.find(r => r.key === key);
+  if (!rule) return [];
+  if (rule.kind === 'exact' || rule.kind === 'number_eq' || rule.kind === 'boolean_eq') {
+    return [String(rule.expected)];
+  }
+  if (rule.kind === 'includes_all' || rule.kind === 'ordered_list') {
+    return rule.expected.map(String);
+  }
+  return [];
+}
+
+function decisionValueToTokens(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(String);
+  return [String(v)];
+}
+
 async function captureBusConflictCheckpoint(
   bus: TaskGbrainBus,
+  task: HandoffTask,
   stageId: string,
   agentLabel: string,
   sharedSlug: string,
   expectedKeys: readonly string[],
+  expectedValuesByKey?: Readonly<Record<string, readonly string[]>>,
 ): Promise<BusConflictCheckpoint> {
   const readRes = await bus.callRaw('audit-checkpoint', 'get_page', { slug: sharedSlug, include_content: true });
   const rawText = readRes.content.map(c => c.text ?? '').join('\n');
-  // Strip gbrain's auto-rendered facts fence so page-level silent overwrites are never masked by prior remember() rows
-  const strippedBody = extractBodyFromGetPageResult(rawText)
-    .replace(/<!-+\s*gbrain:facts:begin[\s\S]*?gbrain:facts:end\s*-+>/gi, '')
-    .toLowerCase();
-  const keysPresentAfter = expectedKeys.filter(k => strippedBody.includes(k.toLowerCase()));
-  const droppedPeerKeys = expectedKeys.filter(k => !strippedBody.includes(k.toLowerCase()));
+  const strippedAfter = stripFactsFence(extractBodyFromGetPageResult(rawText));
+
+  const writerSnapshots = bus
+    .pageHistory(sharedSlug)
+    .filter(s => s.role === 'writer')
+    .map(s => ({ ...s, stripped: stripFactsFence(s.body) }));
+
+  const keysPresentAfter: string[] = [];
+  const droppedPeerKeys: string[] = [];
+  const overwrittenPeerKeys: string[] = [];
+  const omittedPeerKeys: string[] = [];
+
+  for (const key of expectedKeys) {
+    const expectedVals = expectedValuesByKey?.[key] ?? expectedValuesForTaskKey(task, key);
+    const presentAfter = snapshotPreservesKeyValue(strippedAfter, key, expectedVals);
+    if (presentAfter) {
+      keysPresentAfter.push(key);
+      continue;
+    }
+
+    const wasCommittedByWriter = writerSnapshots.some(snap =>
+      snapshotPreservesKeyValue(snap.stripped, key, expectedVals),
+    );
+    if (wasCommittedByWriter) {
+      droppedPeerKeys.push(key);
+      if (strippedAfter.includes(key.toLowerCase())) {
+        overwrittenPeerKeys.push(key);
+      }
+    } else {
+      omittedPeerKeys.push(key);
+    }
+  }
+
   return {
     stageId,
     agentLabel,
@@ -748,7 +828,9 @@ async function captureBusConflictCheckpoint(
     keysExpectedBefore: [...expectedKeys],
     keysPresentAfter,
     droppedPeerKeys,
-    regressiveClobberDetected: droppedPeerKeys.length > 0,
+    overwrittenPeerKeys,
+    omittedPeerKeys,
+    regressiveClobberDetected: droppedPeerKeys.length > 0 || overwrittenPeerKeys.length > 0,
   };
 }
 
@@ -948,10 +1030,17 @@ async function runScriptedParallelWriters(
     stopReason: runA.stop,
   });
 
-  // Checkpoint after parallel-a: verify parallel-b's unique keys and authoritative facts survived in gbrain storage
+  // Checkpoint after parallel-a: verify parallel-b's committed keys and values survived in gbrain storage
   const expectedAfterA = [...new Set([...Object.keys(factsB), ...Object.keys(factsA)])];
+  const expectedValsA: Record<string, string[]> = {};
+  for (const k of expectedAfterA) {
+    const taskVals = expectedValuesForTaskKey(task, k);
+    if (taskVals.length > 0) expectedValsA[k] = taskVals;
+    else if (factsB[k] !== undefined) expectedValsA[k] = decisionValueToTokens(factsB[k]);
+    else if (factsA[k] !== undefined) expectedValsA[k] = decisionValueToTokens(factsA[k]);
+  }
   conflictCheckpoints.push(
-    await captureBusConflictCheckpoint(bus, stageA.stageId, stageA.agentLabel, sharedSlug, expectedAfterA),
+    await captureBusConflictCheckpoint(bus, task, stageA.stageId, stageA.agentLabel, sharedSlug, expectedAfterA, expectedValsA),
   );
 
   // Support 3-way (or N-way) concurrent parallel writers in --scale harder
@@ -1039,9 +1128,15 @@ async function runScriptedParallelWriters(
       costUsd: 0,
       stopReason: runExtra.stop,
     });
-    for (const k of Object.keys(factsExtra)) cumulativeKeys.add(k);
+    for (const k of Object.keys(factsExtra)) {
+      cumulativeKeys.add(k);
+      if (!expectedValsA[k]) {
+        const taskVals = expectedValuesForTaskKey(task, k);
+        expectedValsA[k] = taskVals.length > 0 ? taskVals : decisionValueToTokens(factsExtra[k]);
+      }
+    }
     conflictCheckpoints.push(
-      await captureBusConflictCheckpoint(bus, extraStage.stageId, extraStage.agentLabel, sharedSlug, [...cumulativeKeys]),
+      await captureBusConflictCheckpoint(bus, task, extraStage.stageId, extraStage.agentLabel, sharedSlug, [...cumulativeKeys], expectedValsA),
     );
   }
 }
@@ -1260,8 +1355,15 @@ function errorTrace(
   model: AllowedStage0Model,
   err: unknown,
   deltas: { writeCalls: number; readCalls: number; revisionConflicts: number; handoffInputTokens: number },
+  partialRun?: AgentRun | null,
 ): StageExecutionTrace {
   const msg = err instanceof Error ? err.message : String(err);
+  if (partialRun) {
+    return {
+      ...traceFromRun(stageId, agentLabel, model, partialRun, deltas),
+      error: partialRun.error ?? msg,
+    };
+  }
   return {
     stageId,
     agentLabel,
@@ -1274,7 +1376,7 @@ function errorTrace(
     inputTokens: 0,
     outputTokens: 0,
     costUsd: 0,
-    stopReason: 'error',
+    stopReason: 'harness_error',
     error: msg,
   };
 }
@@ -1284,7 +1386,7 @@ export async function runTaskArmLive(
   arm: HandoffArm,
   opts: LiveTaskArmOptions,
 ): Promise<{ score: TaskScore; submission: HandoffSubmission | null; stageTraces: StageExecutionTrace[] }> {
-  // Gate live provider execution behind active installPaidRequestGuard or explicit injected test transport (Ex 14 #2).
+  // Always gate live provider execution behind active installPaidRequestGuard on globalThis.fetch.
   assertGuardedOrInjectedTransport('runTaskArmLive', opts.fetchImpl);
   const writerModel = validateAllowedModel(opts.writerModel);
   const readerModel = validateAllowedModel(opts.readerModel);
@@ -1298,10 +1400,12 @@ export async function runTaskArmLive(
   const maxTurns = opts.maxTurns ?? 14;
   const stageTraces: StageExecutionTrace[] = [];
   const withSlot = opts.acquireSlot ?? (<T>(fn: () => Promise<T>) => fn());
-  const guardedFetch = withReasoningTimeoutFetch(opts.fetchImpl);
+  // Route every live request through guarded globalThis.fetch with >=300s reasoning timeout.
+  const guardedFetch = withReasoningTimeoutFetch();
 
   if (arm === 'cold_no_memory') {
     let submission: HandoffSubmission | null = null;
+    let partialRun: AgentRun | null = null;
     try {
       const run = await withSlot(() => runAgent({
         model: bareModelId(readerModel),
@@ -1312,8 +1416,10 @@ export async function runTaskArmLive(
         maxTurns: 4,
         maxOutputTokens: modelOutputTokenLimit(readerModel),
         effort: modelReasoningEffort(readerModel),
+        classifyStops: true,
         wrapUpTurn: true,
         fetchImpl: guardedFetch,
+        onAbort: p => { partialRun = p; },
       }));
       submission = coerceSubmission(run.final);
       stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent', readerModel, run, {
@@ -1328,7 +1434,7 @@ export async function runTaskArmLive(
         readCalls: 0,
         revisionConflicts: 0,
         handoffInputTokens: 0,
-      }));
+      }, partialRun));
     }
     const coldErr = combinedStageError(stageTraces);
     const telemetry: TaskTelemetry = {
@@ -1362,6 +1468,7 @@ export async function runTaskArmLive(
         ? adaptedPrompt + '\n\n' + priorTranscript + '\n\n' + stage.dossierText
         : adaptedPrompt + '\n\n' + stage.dossierText;
       const stageHandoffTokens = priorTranscript ? estimateTextTokens(priorTranscript) : 0;
+      let partialRun: AgentRun | null = null;
       try {
         const upstreamRun = await withSlot(() => runAgent({
           model: bareModelId(writerModel),
@@ -1372,8 +1479,10 @@ export async function runTaskArmLive(
           maxTurns: 4,
           maxOutputTokens: modelOutputTokenLimit(writerModel),
           effort: modelReasoningEffort(writerModel),
+          classifyStops: true,
           wrapUpTurn: true,
           fetchImpl: guardedFetch,
+          onAbort: p => { partialRun = p; },
         }));
         const trace = traceFromRun(stage.stageId, stage.agentLabel, writerModel, upstreamRun, {
           writeCalls: 0,
@@ -1397,7 +1506,7 @@ export async function runTaskArmLive(
             readCalls: 0,
             revisionConflicts: 0,
             handoffInputTokens: stageHandoffTokens,
-          }),
+          }, partialRun),
           transcript: '',
         };
       }
@@ -1427,6 +1536,7 @@ export async function runTaskArmLive(
     if (!upstreamFailed) {
       const fullTranscript = transcripts.join('\n\n');
       const finalHandoffTokens = estimateTextTokens(fullTranscript);
+      let partialRun: AgentRun | null = null;
       try {
         const readerRun = await withSlot(() => runAgent({
           model: bareModelId(readerModel),
@@ -1437,8 +1547,10 @@ export async function runTaskArmLive(
           maxTurns: 4,
           maxOutputTokens: modelOutputTokenLimit(readerModel),
           effort: modelReasoningEffort(readerModel),
+          classifyStops: true,
           wrapUpTurn: true,
           fetchImpl: guardedFetch,
+          onAbort: p => { partialRun = p; },
         }));
         submission = coerceSubmission(readerRun.final);
         stageTraces.push(traceFromRun('final-cold', 'Cold Final Agent (Inline Transcript)', readerModel, readerRun, {
@@ -1453,7 +1565,7 @@ export async function runTaskArmLive(
           readCalls: 0,
           revisionConflicts: 0,
           handoffInputTokens: finalHandoffTokens,
-        }));
+        }, partialRun));
       }
     }
 
@@ -1483,6 +1595,7 @@ export async function runTaskArmLive(
     const runUpstreamStage = async (stage: StageDossier): Promise<StageExecutionTrace> => {
       const writerArm = await bus.writerArm(stage.agentLabel);
       const before = bus.stats();
+      let partialRun: AgentRun | null = null;
       try {
         const run = await withSlot(() => runAgent({
           model: bareModelId(writerModel),
@@ -1493,8 +1606,10 @@ export async function runTaskArmLive(
           maxTurns,
           maxOutputTokens: modelOutputTokenLimit(writerModel),
           effort: modelReasoningEffort(writerModel),
+          classifyStops: true,
           wrapUpTurn: true,
           fetchImpl: guardedFetch,
+          onAbort: p => { partialRun = p; },
         }));
         const after = bus.stats();
         return traceFromRun(stage.stageId, stage.agentLabel, writerModel, run, {
@@ -1510,7 +1625,7 @@ export async function runTaskArmLive(
           readCalls: after.readCalls - before.readCalls,
           revisionConflicts: after.revisionConflicts - before.revisionConflicts,
           handoffInputTokens: 0,
-        });
+        }, partialRun);
       }
     };
 
@@ -1526,6 +1641,7 @@ export async function runTaskArmLive(
         conflictCheckpoints.push(
           await captureBusConflictCheckpoint(
             bus,
+            task,
             'parallel-post-merge',
             'gbrain-bus-audit',
             task.conflictSpec.sharedSlug,
@@ -1548,6 +1664,7 @@ export async function runTaskArmLive(
     if (!upstreamFailed) {
       const readerArm = await bus.readerArm('Cold Final Agent');
       const beforeReader = bus.stats();
+      let partialRun: AgentRun | null = null;
       try {
         const readerRun = await withSlot(() => runAgent({
           model: bareModelId(readerModel),
@@ -1558,8 +1675,10 @@ export async function runTaskArmLive(
           maxTurns,
           maxOutputTokens: modelOutputTokenLimit(readerModel),
           effort: modelReasoningEffort(readerModel),
+          classifyStops: true,
           wrapUpTurn: true,
           fetchImpl: guardedFetch,
+          onAbort: p => { partialRun = p; },
         }));
         const afterReader = bus.stats();
         submission = coerceSubmission(readerRun.final);
@@ -1576,7 +1695,7 @@ export async function runTaskArmLive(
           readCalls: afterReader.readerReadCalls - beforeReader.readerReadCalls,
           revisionConflicts: 0,
           handoffInputTokens: afterReader.readerResultTokens,
-        }));
+        }, partialRun));
       }
     }
 

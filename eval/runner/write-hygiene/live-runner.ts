@@ -7,6 +7,7 @@
  * (fail closed on missing key, 401, 402, 403, 429, non-2xx, network error, or empty 200) +
  * Promise.allSettled bounded concurrency (capped at <= 4 for Neon and Particle).
  */
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
@@ -1155,31 +1156,78 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
   };
   AUTHORIZED_STAGE0_RUNS.add(runAuth);
 
-  const safeRunId = run.runId.replace(/[^A-Za-z0-9._-]/g, '_');
-  const runOutputDir = options.outputDir ? join(options.outputDir, 'runs', safeRunId) : undefined;
-  const cellsDir = runOutputDir ? join(runOutputDir, 'cells') : undefined;
-  const deliverablesDir = runOutputDir ? join(runOutputDir, 'deliverables') : undefined;
-  if (cellsDir) mkdirSync(cellsDir, { recursive: true });
-  if (deliverablesDir) mkdirSync(deliverablesDir, { recursive: true });
-
-  const checkpointCell = (result: WorkstreamArmResult) => {
-    if (!cellsDir) return;
-    const safeModel = result.model.replace(/[^A-Za-z0-9._-]/g, '_');
-    const payload = {
-      schema: WRITE_HYGIENE_SCHEMA,
-      scale,
-      runId: run.runId,
-      paidWindow,
-      checkpointedAt: new Date().toISOString(),
-      result,
-    };
-    writeJsonAtomic(join(cellsDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
-    if (deliverablesDir) {
-      writeJsonAtomic(join(deliverablesDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
-    }
-  };
-
   try {
+    // Reserve an exclusive per-invocation output directory INSIDE the cleanup try/finally scope
+    // BEFORE any paid preflight or model call so:
+    //  (a) output-dir I/O errors never leak the process-global PaidRequestGuard or open ledger run, and
+    //  (b) two workers joining the same budgetRunId never overwrite each other's paid deliverables or receipts.
+    const safeRunId = run.runId.replace(/[^A-Za-z0-9._-]/g, '_');
+    let runOutputDir: string | undefined;
+    let cellsDir: string | undefined;
+    let deliverablesDir: string | undefined;
+    if (options.outputDir) {
+      const runsRoot = join(options.outputDir, 'runs');
+      mkdirSync(runsRoot, { recursive: true });
+      const invocationId = `${safeRunId}__${randomUUID().slice(0, 8)}`;
+      runOutputDir = join(runsRoot, invocationId);
+      mkdirSync(runOutputDir, { recursive: false });
+      cellsDir = join(runOutputDir, 'cells');
+      deliverablesDir = join(runOutputDir, 'deliverables');
+      mkdirSync(cellsDir, { recursive: false });
+      mkdirSync(deliverablesDir, { recursive: false });
+    }
+
+    const checkpointCell = (result: WorkstreamArmResult) => {
+      if (!cellsDir) return;
+      const safeModel = result.model.replace(/[^A-Za-z0-9._-]/g, '_');
+      const payload = {
+        schema: WRITE_HYGIENE_SCHEMA,
+        scale,
+        runId: run.runId,
+        paidWindow,
+        checkpointedAt: new Date().toISOString(),
+        result,
+      };
+      writeJsonAtomic(join(cellsDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
+      if (deliverablesDir) {
+        writeJsonAtomic(join(deliverablesDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
+      }
+    };
+
+    const makeFailedRow = (
+      task: { workstream: (typeof workstreams)[number]; arm: WritePolicyArm; model: Stage0ModelId },
+      err: unknown,
+    ): WorkstreamArmResult => ({
+      workstreamId: task.workstream.id,
+      arm: task.arm,
+      model: task.model,
+      mutant: 'none',
+      telemetry: {
+        putPageCalls: 0,
+        editPageCalls: 0,
+        rememberCalls: 0,
+        forgetCalls: 0,
+        getPageCalls: 0,
+        searchCalls: 0,
+        recallCalls: 0,
+        totalPages: 0,
+        totalPageBytes: 0,
+        activeFacts: 0,
+        expiredFacts: 0,
+        totalActiveFactBytes: 0,
+        sessionsWithWriteCalls: 0,
+        totalSessions: task.workstream.sessions.length,
+      },
+      canonicalFactCount: task.workstream.quiz.length,
+      canonicalTruthBytes: task.workstream.canonicalTruthBytes,
+      itemScores: [],
+      costUsd: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      provenance: null,
+      error: err instanceof Error ? err.message : String(err),
+    });
+
     // Verify the actual opened or joined ledger run's budget never exceeds the granted paid window cap.
     if (!Number.isFinite(run.budgetUsd) || run.budgetUsd <= 0 || run.budgetUsd > paidWindow.cap_usd + 1e-9) {
       throw new Stage0GuardError(
@@ -1203,52 +1251,41 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       models.map(m => [m, createLiveDrivers(m, { env: options.env, allowLoopback })]),
     );
 
+    class ScheduleHaltedError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = 'ScheduleHaltedError';
+      }
+    }
+    let checkpointError: Error | null = null;
+
     const settled = await runWithConcurrencySettled(tasks, concurrency, async task => {
+      if (checkpointError) {
+        throw new ScheduleHaltedError(`Stage-0 halted after checkpoint persistence error: ${checkpointError.message}`);
+      }
       const drivers = driversByModel.get(task.model)!;
+      let row: WorkstreamArmResult;
       try {
-        const res = await runWorkstreamArm({
+        row = await runWorkstreamArm({
           workstream: task.workstream,
           arm: task.arm,
           model: task.model,
           ...(task.arm === 'raw_archive_only' ? {} : { sessionWriter: drivers.sessionWriter }),
           quizReader: drivers.quizReader,
         });
-        checkpointCell(res);
-        return res;
       } catch (err) {
-        const failedRow: WorkstreamArmResult = {
-          workstreamId: task.workstream.id,
-          arm: task.arm,
-          model: task.model,
-          mutant: 'none',
-          telemetry: {
-            putPageCalls: 0,
-            editPageCalls: 0,
-            rememberCalls: 0,
-            forgetCalls: 0,
-            getPageCalls: 0,
-            searchCalls: 0,
-            recallCalls: 0,
-            totalPages: 0,
-            totalPageBytes: 0,
-            activeFacts: 0,
-            expiredFacts: 0,
-            totalActiveFactBytes: 0,
-            sessionsWithWriteCalls: 0,
-            totalSessions: task.workstream.sessions.length,
-          },
-          canonicalFactCount: task.workstream.quiz.length,
-          canonicalTruthBytes: task.workstream.canonicalTruthBytes,
-          itemScores: [],
-          costUsd: null,
-          inputTokens: 0,
-          outputTokens: 0,
-          provenance: null,
-          error: err instanceof Error ? err.message : String(err),
-        };
-        checkpointCell(failedRow);
-        return failedRow;
+        row = makeFailedRow(task, err);
       }
+      // Keep checkpoint I/O outside model execution catch so persistence errors NEVER overwrite
+      // or discard completed paid submissions, and halt scheduling immediately.
+      if (!checkpointError) {
+        try {
+          checkpointCell(row);
+        } catch (cpErr) {
+          checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+        }
+      }
+      return row;
     });
 
     const grouped = new Map<string, WorkstreamArmResult[]>();
@@ -1258,38 +1295,17 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       const list = grouped.get(key) ?? [];
       if (res.status === 'fulfilled') {
         list.push(res.value);
+      } else if (res.reason instanceof ScheduleHaltedError) {
+        return;
       } else {
-        const failedRow: WorkstreamArmResult = {
-          workstreamId: task.workstream.id,
-          arm: task.arm,
-          model: task.model,
-          mutant: 'none',
-          telemetry: {
-            putPageCalls: 0,
-            editPageCalls: 0,
-            rememberCalls: 0,
-            forgetCalls: 0,
-            getPageCalls: 0,
-            searchCalls: 0,
-            recallCalls: 0,
-            totalPages: 0,
-            totalPageBytes: 0,
-            activeFacts: 0,
-            expiredFacts: 0,
-            totalActiveFactBytes: 0,
-            sessionsWithWriteCalls: 0,
-            totalSessions: task.workstream.sessions.length,
-          },
-          canonicalFactCount: task.workstream.quiz.length,
-          canonicalTruthBytes: task.workstream.canonicalTruthBytes,
-          itemScores: [],
-          costUsd: null,
-          inputTokens: 0,
-          outputTokens: 0,
-          provenance: null,
-          error: res.reason instanceof Error ? res.reason.message : String(res.reason),
-        };
-        checkpointCell(failedRow);
+        const failedRow = makeFailedRow(task, res.reason);
+        if (!checkpointError) {
+          try {
+            checkpointCell(failedRow);
+          } catch (cpErr) {
+            checkpointError = cpErr instanceof Error ? cpErr : new Error(String(cpErr));
+          }
+        }
         list.push(failedRow);
       }
       grouped.set(key, list);
@@ -1318,7 +1334,7 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       (acc, s) => acc + (s.modelFailureCount ?? s.workstreams.filter(w => classifyWriteHygieneError(w) === 'model_failure').length),
       0,
     );
-    const complete = failedCells === 0;
+    const complete = failedCells === 0 && !checkpointError;
 
     const summary = run.close();
     runClosed = true;
@@ -1349,21 +1365,31 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     };
 
     if (runOutputDir) {
-      mkdirSync(runOutputDir, { recursive: true });
-      writeJsonAtomic(join(runOutputDir, 'stage0-receipt.json'), receipt);
-      writeTextAtomic(join(runOutputDir, 'stage0-summary.md'), renderStage0SummaryTable(scorecards));
-      const { reward, grading } = buildWriteHygieneRewardAndGrading(scorecards, {
-        mode: 'stage0',
-        scale,
-        networkAttempts: 0,
-        infraEnvelope,
-      });
-      writeJsonAtomic(join(runOutputDir, 'reward.json'), reward);
-      writeJsonAtomic(join(runOutputDir, 'grading.json'), grading);
-      writeTextAtomic(
-        join(runOutputDir, 'transcript-audit.md'),
-        generateWriteHygieneTranscriptAudit(scorecards, { scale, runId: run.runId }),
-      );
+      try {
+        mkdirSync(runOutputDir, { recursive: true });
+        writeJsonAtomic(join(runOutputDir, 'stage0-receipt.json'), receipt);
+        writeTextAtomic(join(runOutputDir, 'stage0-summary.md'), renderStage0SummaryTable(scorecards));
+        const { reward, grading } = buildWriteHygieneRewardAndGrading(scorecards, {
+          mode: 'stage0',
+          scale,
+          networkAttempts: 0,
+          infraEnvelope,
+        });
+        writeJsonAtomic(join(runOutputDir, 'reward.json'), reward);
+        writeJsonAtomic(join(runOutputDir, 'grading.json'), grading);
+        writeTextAtomic(
+          join(runOutputDir, 'transcript-audit.md'),
+          generateWriteHygieneTranscriptAudit(scorecards, { scale, runId: run.runId }),
+        );
+      } catch (ioErr) {
+        if (!checkpointError) {
+          checkpointError = ioErr instanceof Error ? ioErr : new Error(String(ioErr));
+        }
+      }
+    }
+
+    if (checkpointError) {
+      throw checkpointError;
     }
 
     return receipt;

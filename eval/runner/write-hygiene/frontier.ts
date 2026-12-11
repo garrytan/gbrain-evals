@@ -553,7 +553,12 @@ export async function regradeWriteHygieneRunDir(
         scorecards?: ArmScorecard[];
       };
       if (parsed.runId) runId = parsed.runId;
-      if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
+      if (parsed.scale === 'default' || parsed.scale === 'harder') {
+        if (opts.scale && opts.scale !== parsed.scale) {
+          throw new Error(
+            `Refusing write-hygiene regrade scale mismatch: receipt recorded scale=${parsed.scale} but --scale ${opts.scale} was passed.`,
+          );
+        }
         inferredScale = parsed.scale;
       }
       if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;

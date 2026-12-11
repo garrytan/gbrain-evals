@@ -47,6 +47,8 @@ export interface BusConflictCheckpoint {
   keysExpectedBefore: string[];
   keysPresentAfter: string[];
   droppedPeerKeys: string[];
+  overwrittenPeerKeys?: string[];
+  omittedPeerKeys?: string[];
   regressiveClobberDetected: boolean;
 }
 

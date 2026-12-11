@@ -6,7 +6,7 @@
  * transport/concurrency guards using injected mock fetchers (zero outbound network calls, zero live keys).
  */
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
@@ -1297,6 +1297,114 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       const parsedCli = JSON.parse(cliRes.stdout);
       expect(parsedCli.network_attempts).toBe(0);
       expect(parsedCli.reward.axes.outcome).toBe(1);
+    } finally {
+      closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('R51 hardening: exclusive per-invocation dirs for joined workers, guard cleanup on unwritable outputDir, deterministic final trajectory checkpoint, and scale mismatch rejection', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-r51-'));
+    const ledgerPath = join(tmpDir, 'ledger.db');
+    const bindingDir = join(tmpDir, 'bindings');
+    const sharedOutDir = join(tmpDir, 'shared-out');
+    const blockedOutFile = join(tmpDir, 'not-a-dir');
+    writeFileSync(blockedOutFile, 'blocker file');
+    const fakeKey = ['wh', 'r51', 'placeholder'].join('_');
+    const fakeEnv = { PARTICLE_API_KEY: fakeKey };
+
+    const mockFetch = (async () =>
+      Response.json({
+        id: 'cmpl_r51',
+        model: 'particle-ai/particle-1',
+        choices: [{ message: { role: 'assistant', content: 'ok: checkout-v2-blue-green' } }],
+        usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+      })) as unknown as typeof fetch;
+
+    try {
+      initLedger({ ledgerPath, programCapUsd: 10, reason: 'r51 write-hygiene unit test', log: () => {} });
+      // outside-voice#4: unwritable outputDir throws cleanly AND restores PaidRequestGuard so subsequent runs succeed
+      await expect(
+        runStage0Paid({
+          allowPaid: true,
+          paidWindow: { unit: 'stage0-r51-cleanup', cap_usd: 10 },
+          budgetOptions: { ledgerPath, budgetUsd: 5, programCapUsd: 10, programCapSource: '--program-cap-usd' },
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: ['ws01-checkout-migration'],
+          outputDir: blockedOutFile,
+          windowBindingDir: bindingDir,
+          env: fakeEnv,
+          fetchImpl: mockFetch,
+        }),
+      ).rejects.toThrow();
+      expect(paidRequestGuardActive()).toBe(false);
+
+      // Prove guard was uninstalled (next paid run can install its guard without collision)
+      const sharedRun = BudgetRun.open({
+        runner: 'write-hygiene-stage0',
+        budgetUsd: 5,
+        estimateUsd: null,
+        ledgerPath,
+        programCapUsd: 10,
+        programCapSource: '--program-cap-usd',
+        log: () => {},
+      });
+
+      // outside-voice#2: two workers joining the SAME budgetRunId get distinct exclusive runOutputDirs and never clobber each other
+      const w1 = await runStage0Paid({
+        allowPaid: true,
+        paidWindow: { unit: 'stage0-r51-shared', cap_usd: 10 },
+        budgetOptions: { ledgerPath, runId: sharedRun.runId, budgetUsd: null, programCapUsd: 10, programCapSource: '--program-cap-usd' },
+        models: ['particle:particle-1'],
+        arms: ['raw_archive_only'],
+        workstreamIds: ['ws01-checkout-migration'],
+        outputDir: sharedOutDir,
+        windowBindingDir: bindingDir,
+        env: fakeEnv,
+        fetchImpl: mockFetch,
+      });
+      const w2 = await runStage0Paid({
+        allowPaid: true,
+        paidWindow: { unit: 'stage0-r51-shared', cap_usd: 10 },
+        budgetOptions: { ledgerPath, runId: sharedRun.runId, budgetUsd: null, programCapUsd: 10, programCapSource: '--program-cap-usd' },
+        models: ['particle:particle-1'],
+        arms: ['raw_archive_only'],
+        workstreamIds: ['ws01-checkout-migration'],
+        outputDir: sharedOutDir,
+        windowBindingDir: bindingDir,
+        env: fakeEnv,
+        fetchImpl: mockFetch,
+      });
+      expect(w1.runOutputDir).toBeTruthy();
+      expect(w2.runOutputDir).toBeTruthy();
+      expect(w1.runOutputDir).not.toBe(w2.runOutputDir);
+      expect(existsSync(join(w1.runOutputDir!, 'stage0-receipt.json'))).toBe(true);
+      expect(existsSync(join(w2.runOutputDir!, 'stage0-receipt.json'))).toBe(true);
+      // Scale mismatch rejection on regrade
+      await expect(regradeWriteHygieneRunDir(w1.runOutputDir!, { scale: 'harder', outputDir: join(tmpDir, 'bad-scale') }))
+        .rejects.toThrow(/scale mismatch/);
+      sharedRun.close({ finish: true });
+
+      // outside-voice#9: dissenting quizReader cannot fabricate spurious trajectory regressive flips when stored evidence stays clean
+      const ws = selectWorkstreams(['ws01-checkout-migration'], undefined, { scale: 'default' })[0]!;
+      const dissentingRes = await runWorkstreamArm({
+        workstream: ws,
+        arm: 'compile_on_close',
+        model: 'test-reader',
+        quizReader: {
+          answerQuiz: async () => ({
+            answerText: 'I refuse to answer',
+            inputTokens: 10,
+            outputTokens: 5,
+            costUsd: 0,
+          }),
+        },
+      });
+      // Final paid quiz score reflects the dissenting quizReader (0% correct), while memory trajectory uses
+      // the same deterministic extractor across all checkpoints so regressiveFlips stays 0!
+      expect(dissentingRes.itemScores.every(i => !i.correct)).toBe(true);
+      expect(dissentingRes.trajectory!.regressiveFlips).toBe(0);
     } finally {
       closeLedgers();
       rmSync(tmpDir, { recursive: true, force: true });

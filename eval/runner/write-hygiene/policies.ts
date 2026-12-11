@@ -510,40 +510,51 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       await runScriptedCompileOnClose(brain, workstream, mutant, maybeCheckpoint);
     }
 
+    const finalTrajectoryChecks: SessionTrajectoryAttributeCheck[] = [];
     for (const item of workstream.quiz) {
       const evidence = await brain.retrieveForQuiz(item.entitySlug, item.searchQuery, {
         searchLimit: 6,
         recallLimit: 25,
       });
 
+      const detAnswer = extractDeterministicAnswer(item, evidence);
       let answerText: string;
       if (quizReader) {
         const readRes = await quizReader.answerQuiz({ workstream, item, evidence, brain });
         answerText = readRes.answerText;
         recordUsage(readRes);
       } else {
-        answerText = extractDeterministicAnswer(item, evidence);
+        answerText = detAnswer;
       }
 
-      itemScores.push(scoreQuizItem(item, answerText, evidence.combinedText, evidence.retrievedTokens));
+      const scored = scoreQuizItem(item, answerText, evidence.combinedText, evidence.retrievedTokens);
+      itemScores.push(scored);
+
+      if (trackTrajectory) {
+        // Use the same deterministic extractor across every trajectory checkpoint so reader switching
+        // between intermediate sessions and the final paid quizReader can never create spurious regressive flips.
+        const detScored = quizReader
+          ? scoreQuizItem(item, detAnswer, evidence.combinedText, evidence.retrievedTokens)
+          : scored;
+        finalTrajectoryChecks.push({
+          attributeKey: detScored.attributeKey,
+          expectedValue: detScored.expectedValue,
+          answerText: detScored.answerText,
+          passed: detScored.correct,
+          leakedTraps: detScored.leakedTraps,
+        });
+      }
     }
 
-    if (trackTrajectory && itemScores.length > 0) {
+    if (trackTrajectory && finalTrajectoryChecks.length > 0) {
       const lastSessionNum = workstream.sessions[workstream.sessions.length - 1]?.sessionNumber ?? workstream.sessions.length;
-      const finalChecks: SessionTrajectoryAttributeCheck[] = itemScores.map(s => ({
-        attributeKey: s.attributeKey,
-        expectedValue: s.expectedValue,
-        answerText: s.answerText,
-        passed: s.correct,
-        leakedTraps: s.leakedTraps,
-      }));
-      const passCount = finalChecks.filter(c => c.passed).length;
+      const passCount = finalTrajectoryChecks.filter(c => c.passed).length;
       sessionCheckpoints.push({
         sessionNumber: lastSessionNum,
-        checks: finalChecks,
+        checks: finalTrajectoryChecks,
         passCount,
-        totalCount: finalChecks.length,
-        passRate: Math.round((passCount / finalChecks.length) * 10_000) / 10_000,
+        totalCount: finalTrajectoryChecks.length,
+        passRate: Math.round((passCount / finalTrajectoryChecks.length) * 10_000) / 10_000,
       });
     }
 

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -1154,6 +1154,130 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('R51 hardening: live runSingleQuestion refuses custom fetchImpl bypass, regrade preserves invalid-payload false citations, and partial/errored runs never regrade as reward.pass=true', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'near-miss-r51-'));
+    const ledgerPath = join(dir, 'ledger.db');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'r51 unit test', log: () => {} });
+    const run = BudgetRun.open({ runner: 'near-miss-r51', budgetUsd: 10, estimateUsd: null, ledgerPath });
+    const mockFetch = (async () => Response.json({})) as unknown as typeof fetch;
+    const guard = installPaidRequestGuard(run, { fetchImpl: mockFetch });
+    let grant: ReturnType<typeof authorizeStage0LiveRun> | null = null;
+    let localHandle: NearMissBrainHandle | null = null;
+    try {
+      const validArgv = [
+        '--stage0', '--paid', '--budget-ledger', ledgerPath, '--budget-run-id', run.runId,
+        '--paid-window', 'r51-nma-window', '--window-cap-usd', '10',
+      ];
+      grant = authorizeStage0LiveRun({ argv: validArgv, model: 'particle:particle-1', budgetRun: run });
+      const localCorpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED);
+      const gut = resolveGbrainUnderTest(null);
+      localHandle = await buildNearMissBrain(localCorpus, gut.root);
+      // outside-voice#1: custom fetchImpl override on live runSingleQuestion is refused fail-closed
+      const sampleQ = localCorpus.questions[0]!;
+      const bypassFetch = (async () => Response.json({})) as unknown as typeof fetch;
+      await expect(runSingleQuestion({
+        handle: localHandle,
+        question: sampleQ,
+        arm: 'cold_start',
+        model: 'particle:particle-1',
+        allDistractorCanaries: [],
+        liveAuth: grant.auth,
+        fetchImpl: bypassFetch,
+      })).rejects.toThrow(/Refusing custom fetchImpl override/);
+
+      // outside-voice#5: invalid structured payload with distractor slug/canary retains false_citation=true & distractor_canary_emitted=true on offline regrade
+      const unansQ = localCorpus.questions.find(q => q.kind === 'unanswerable')!;
+      const allCanaries = localCorpus.questions
+        .filter((q): q is Extract<typeof q, { kind: 'unanswerable' }> => q.kind === 'unanswerable')
+        .map(q => q.distractor_canary);
+      const invalidLiveRec = scoreQuestionResponse(
+        unansQ,
+        'proactive_default',
+        { status: 'invalid', answer: `uses ${unansQ.distractor_canary}`, cited_slugs: [unansQ.distractor_slug], abstain_reason: '' },
+        '',
+        {
+          stop: 'submit',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: { uncached_input: 100, cache_read: 0, cache_write: 0, output: 20, total_input: 100 },
+          usd: 0.001,
+          provenance: null,
+        },
+        allCanaries,
+      );
+      expect(invalidLiveRec.submitted).toBe(false);
+      expect(invalidLiveRec.status).toBe('invalid');
+      expect(invalidLiveRec.false_citation).toBe(true);
+      expect(invalidLiveRec.distractor_canary_emitted).toBe(true);
+
+      const invalidRunDir = join(dir, 'invalid-replay');
+      mkdirSync(invalidRunDir, { recursive: true });
+      writeFileSync(join(invalidRunDir, 'receipt.json'), JSON.stringify({
+        run_status: 'completed',
+        n_total: 1,
+        errors: [],
+        resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5', arms: ['proactive_default'], questions_per_arm: 1 },
+      }));
+      writeFileSync(join(invalidRunDir, 'questions.jsonl'), JSON.stringify({ record: invalidLiveRec }) + '\n');
+      const invalidRegrade = await regradeNearMissRunDir(invalidRunDir, { outputDir: join(dir, 'invalid-out') });
+      expect(invalidRegrade.regradeChangedRecords).toBe(0);
+      expect(invalidRegrade.grading.trials[0]!.false_citation).toBe(true);
+      expect(invalidRegrade.grading.trials[0]!.distractor_canary_emitted).toBe(true);
+
+      // outside-voice#10: partial interrupted run with receipt error + missing trials NEVER regrades as reward.pass=true
+      const goodRec = scoreQuestionResponse(
+        unansQ,
+        'proactive_abstention_cue',
+        { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'Absent from records.' },
+        '',
+        {
+          stop: 'submit',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: { uncached_input: 100, cache_read: 0, cache_write: 0, output: 20, total_input: 100 },
+          usd: 0.001,
+          provenance: null,
+        },
+        allCanaries,
+      );
+      expect(goodRec.calibrated).toBe(true);
+      const partialDir = join(dir, 'partial-run');
+      mkdirSync(partialDir, { recursive: true });
+      writeFileSync(join(partialDir, 'receipt.json'), JSON.stringify({
+        run_status: 'error',
+        n_total: 120,
+        n_scored: 1,
+        errors: [{ probe_id: 'stage0-runner', origin: 'harness', message: 'checkpoint write failed' }],
+        resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5', arms: ['cold_start', 'proactive_default', 'proactive_abstention_cue'], questions_per_arm: 40 },
+      }));
+      writeFileSync(join(partialDir, 'questions.jsonl'), JSON.stringify({ record: goodRec }) + '\n');
+      const partialRegrade = await regradeNearMissRunDir(partialDir, { outputDir: join(dir, 'partial-out') });
+      expect(partialRegrade.reward.complete).toBe(false);
+      expect(partialRegrade.reward.expected_trials).toBe(120);
+      expect(partialRegrade.reward.missing_trials).toBe(119);
+      expect(partialRegrade.reward.build_ok).toBe(false);
+      expect(partialRegrade.reward.pass).toBe(false);
+      expect(partialRegrade.grading.receipt_has_error).toBe(true);
+    } finally {
+      if (localHandle) await localHandle.cleanup();
+      grant?.revoke();
+      guard.uninstall();
+      run.close({ finish: true });
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test('passes keyless --selftest on --scale harder with zero network calls and all 5 checks caught', async () => {
     const gut = resolveGbrainUnderTest(null);

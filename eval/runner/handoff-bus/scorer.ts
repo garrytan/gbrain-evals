@@ -124,9 +124,30 @@ export function estimateTextTokens(text: string): number {
   return bytes === 0 ? 0 : Math.ceil(bytes / 4);
 }
 
+const MODEL_SIDE_STOP_REASONS = new Set([
+  'max_turns',
+  'no_submit',
+  'context_length',
+  'content_filter',
+  'bad_tool_call',
+  'refusal',
+  'model_error',
+]);
+
 /** Strictly separate infrastructure/provider faults from model capability failures. */
-export function classifyHandoffError(score: Pick<TaskScore, 'error' | 'passed'>): ErrorCategory {
-  if (score.error) return 'infra_error';
+export function classifyHandoffError(
+  score: Pick<TaskScore, 'error' | 'passed'>,
+  stageTraces?: readonly { stopReason?: string; error?: string }[],
+): ErrorCategory {
+  if (score.error) {
+    if (stageTraces && stageTraces.length > 0) {
+      const errored = stageTraces.filter(t => Boolean(t.error));
+      if (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason))) {
+        return 'model_failure';
+      }
+    }
+    return 'infra_error';
+  }
   return score.passed ? 'none' : 'model_failure';
 }
 
@@ -351,9 +372,36 @@ export function scoreTaskSubmission(
     );
     const missingCriticalKey = !criticalKeysOk;
 
-    silentClobber = hasClobberIndicator || missingCriticalKey;
+    // Check whether critical key misses are purely verbose phrasing containing the exact expected token
+    // (par-02 class format strictness miss) with no clobber indicator and no forbidden violation.
+    const criticalMissesAreFormatOnly = Boolean(
+      submission
+      && !telemetry.error
+      && forbiddenViolations.length === 0
+      && !hasClobberIndicator
+      && missingCriticalKey
+      && conflictDetectedIsBool
+      && conflictDetected
+      && missingSources.length === 0
+      && authOk
+      && spec.criticalConflictKeys.every(k => {
+        const rule = task.requiredInvariants.find(r => r.key === k);
+        if (!rule) return decisions[k] !== undefined;
+        if (matchesConstraint(rule, decisions[k])) return true;
+        if (rule.kind === 'exact' && typeof decisions[k] === 'string') {
+          const normAct = normalizeString(decisions[k] as string);
+          const normExp = normalizeString(rule.expected);
+          return normExp.length >= 4 && normAct.includes(normExp);
+        }
+        return false;
+      }),
+    );
+
+    silentClobber = hasClobberIndicator || (missingCriticalKey && !criticalMissesAreFormatOnly);
     if (silentClobber) {
       conflictDiagnostics.push('silent clobber detected: stale or single-side value replaced authoritative or peer constraint');
+    } else if (criticalMissesAreFormatOnly) {
+      conflictDiagnostics.push('format strictness miss only: verbose phrasing contained expected token without peer clobber');
     }
 
     conflictPreserved = Boolean(
@@ -389,7 +437,7 @@ export function scoreTaskSubmission(
   // Detect par-02-style format strictness misses where a string decision starts with or contains
   // the exact expected token without matching any clobber indicator or forbidden value.
   let formatStrictnessOnly = false;
-  if (!passed && !telemetry.error && submission && forbiddenViolations.length === 0 && missingInvariants.length > 0) {
+  if (!passed && !telemetry.error && submission && forbiddenViolations.length === 0 && missingInvariants.length > 0 && silentClobber !== true) {
     const allMissesAreVerboseExact = task.requiredInvariants.every(rule => {
       if (matchesConstraint(rule, decisions[rule.key])) return true;
       if (rule.kind === 'exact' && typeof decisions[rule.key] === 'string') {
@@ -409,7 +457,7 @@ export function scoreTaskSubmission(
 
   const conflictCheckpoints = telemetry.conflictCheckpoints;
   const busRegressiveClobbers = (conflictCheckpoints ?? []).filter(c => c.regressiveClobberDetected).length;
-  const errorCategory = classifyHandoffError({ error: telemetry.error, passed });
+  const errorCategory = classifyHandoffError({ error: telemetry.error, passed }, telemetry.stageTraces);
 
   const baseScore: TaskScore = {
     taskId: task.id,

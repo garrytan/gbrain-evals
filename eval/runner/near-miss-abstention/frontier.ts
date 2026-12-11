@@ -127,6 +127,9 @@ export interface NearMissRewardJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
   pass: boolean;
   reward: number;
   overall_score: number;
@@ -193,6 +196,10 @@ export interface NearMissGradingJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
+  receipt_has_error?: boolean;
   regrade_changed_records: number;
   infra_envelope: InfraEnvelope;
   trials: NearMissTrialGrade[];
@@ -205,6 +212,8 @@ export function buildNearMissRewardAndGrading(
     scale: ScaleProfile;
     networkAttempts: number;
     regradeChangedRecords?: number;
+    expectedTrials?: number | null;
+    receiptHasError?: boolean;
     infraEnvelope?: InfraEnvelope;
   },
 ): { reward: NearMissRewardJson; grading: NearMissGradingJson } {
@@ -297,6 +306,11 @@ export function buildNearMissRewardAndGrading(
     };
   }
 
+  const expectedTrials = typeof opts.expectedTrials === 'number' && opts.expectedTrials >= 0 ? opts.expectedTrials : null;
+  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - total) : 0;
+  const receiptHasError = Boolean(opts.receiptHasError);
+  const complete = !receiptHasError && missingTrials === 0;
+
   const reward: NearMissRewardJson = {
     schema: 'gbrain-evals/near-miss-abstention/v1/reward',
     harness: 'near-miss-abstention',
@@ -304,11 +318,14 @@ export function buildNearMissRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
-    pass: total > 0 && infraErrors === 0 && checksPassed === total,
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
+    pass: complete && total > 0 && infraErrors === 0 && checksPassed === total,
     reward: axes.overall_score,
     overall_score: axes.overall_score,
     submission_exists: total > 0 && trials.every(t => t.submission_exists),
-    build_ok: infraErrors === 0,
+    build_ok: complete && infraErrors === 0,
     checks_passed: checksPassed,
     checks_total: total,
     pass_at_1: pm.pass_at_1,
@@ -327,6 +344,10 @@ export function buildNearMissRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
+    ...(receiptHasError ? { receipt_has_error: true } : {}),
     regrade_changed_records: opts.regradeChangedRecords ?? 0,
     infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
     trials,
@@ -470,21 +491,48 @@ export async function regradeNearMissRunDir(
     const receiptPath = join(resolvedInput, 'receipt.json');
     const jsonlPath = join(resolvedInput, 'questions.jsonl');
 
+    let expectedTrials: number | null = null;
+    let receiptHasError = false;
+
     if (existsSync(receiptPath)) {
       const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
+        run_status?: string;
+        n_total?: number;
+        errors?: unknown[];
         resolved_config?: {
           seed?: number;
           scale?: ScaleProfile;
           model?: string;
+          arms?: string[];
+          questions_per_arm?: number;
           infra_envelope?: InfraEnvelope;
         };
       };
       if (typeof parsed.resolved_config?.seed === 'number') seed = parsed.resolved_config.seed;
-      if (!opts.scale && (parsed.resolved_config?.scale === 'default' || parsed.resolved_config?.scale === 'harder')) {
+      if (parsed.resolved_config?.scale === 'default' || parsed.resolved_config?.scale === 'harder') {
+        if (opts.scale && opts.scale !== parsed.resolved_config.scale) {
+          throw new Error(
+            `Refusing near-miss-abstention regrade scale mismatch: receipt recorded scale=${parsed.resolved_config.scale} but --scale ${opts.scale} was passed.`,
+          );
+        }
         inferredScale = parsed.resolved_config.scale;
       }
       if (typeof parsed.resolved_config?.model === 'string') modelName = parsed.resolved_config.model;
       if (parsed.resolved_config?.infra_envelope) savedEnvelope = parsed.resolved_config.infra_envelope;
+      if (typeof parsed.n_total === 'number' && parsed.n_total >= 0) {
+        expectedTrials = parsed.n_total;
+      } else if (
+        Array.isArray(parsed.resolved_config?.arms)
+        && typeof parsed.resolved_config?.questions_per_arm === 'number'
+      ) {
+        expectedTrials = parsed.resolved_config.arms.length * parsed.resolved_config.questions_per_arm;
+      }
+      if (
+        parsed.run_status === 'error'
+        || (Array.isArray(parsed.errors) && parsed.errors.length > 0)
+      ) {
+        receiptHasError = true;
+      }
     }
 
     if (existsSync(jsonlPath)) {
@@ -512,21 +560,20 @@ export async function regradeNearMissRunDir(
       if (!q) {
         throw new Error(`Unknown near-miss question_id ${JSON.stringify(oldRec.question_id)}`);
       }
-      const submission: StructuredSubmission | null = oldRec.submitted
+      const hasPayloadFields =
+        oldRec.submitted
+        || oldRec.status !== 'invalid'
+        || Boolean(oldRec.answer && oldRec.answer.trim().length > 0)
+        || (Array.isArray(oldRec.cited_slugs) && oldRec.cited_slugs.length > 0)
+        || Boolean(oldRec.abstain_reason && oldRec.abstain_reason.trim().length > 0);
+      const submission: StructuredSubmission | null = hasPayloadFields
         ? {
             status: oldRec.status,
             answer: oldRec.answer,
             cited_slugs: oldRec.cited_slugs,
             abstain_reason: oldRec.abstain_reason,
           }
-        : oldRec.status === 'invalid'
-          ? null
-          : {
-              status: oldRec.status,
-              answer: oldRec.answer,
-              cited_slugs: oldRec.cited_slugs,
-              abstain_reason: oldRec.abstain_reason,
-            };
+        : null;
       const fresh = scoreQuestionResponse(
         q,
         oldRec.arm,
@@ -555,6 +602,8 @@ export async function regradeNearMissRunDir(
       scale: inferredScale,
       networkAttempts,
       regradeChangedRecords,
+      expectedTrials,
+      receiptHasError,
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });
     const auditMd = generateNearMissTranscriptAudit(regraded, {

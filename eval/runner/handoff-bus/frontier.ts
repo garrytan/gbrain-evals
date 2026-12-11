@@ -205,6 +205,7 @@ export interface HandoffGradingJson {
   graded_at: string;
   network_attempts: number;
   regrade_changed_trials: number;
+  truncated_trailing_lines?: number;
   infra_envelope: InfraEnvelope;
   trials: HandoffTrialGrade[];
 }
@@ -216,6 +217,7 @@ export function buildHandoffRewardAndGrading(
     scale: ScaleProfile;
     networkAttempts: number;
     regradeChangedTrials?: number;
+    truncatedTrailingLines?: number;
     infraEnvelope?: InfraEnvelope;
   },
 ): { reward: HandoffRewardJson; grading: HandoffGradingJson } {
@@ -303,9 +305,33 @@ export function buildHandoffRewardAndGrading(
     };
   }
 
+  // Reuse deduplicated cold_no_memory rows by (readerModel, taskId) across every writer sharing that reader
+  // so by_model_pair scores never depend on writer ordering.
+  const coldTrialsByReader = new Map<string, HandoffTrialGrade[]>();
+  const readerByPair = new Map<string, string>();
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i]!;
+    const tr = trials[i]!;
+    readerByPair.set(rec.modelPair, rec.readerModel);
+    if (rec.arm === 'cold_no_memory') {
+      const list = coldTrialsByReader.get(rec.readerModel) ?? [];
+      list.push(tr);
+      coldTrialsByReader.set(rec.readerModel, list);
+    }
+  }
+
   const byModelPair: HandoffRewardJson['by_model_pair'] = {};
   for (const pair of [...new Set(trials.map(t => t.model_pair))]) {
-    const rows = trials.filter(t => t.model_pair === pair);
+    const nonColdRows = trials.filter(t => t.model_pair === pair && t.arm !== 'cold_no_memory');
+    const ownColdRows = trials.filter(t => t.model_pair === pair && t.arm === 'cold_no_memory');
+    const readerModel = readerByPair.get(pair);
+    const sharedColdRows = readerModel ? (coldTrialsByReader.get(readerModel) ?? []) : [];
+    const seenColdTaskIds = new Set(ownColdRows.map(r => r.task_id));
+    const mergedColdRows = [
+      ...ownColdRows,
+      ...sharedColdRows.filter(r => !seenColdTaskIds.has(r.task_id)),
+    ];
+    const rows = [...nonColdRows, ...mergedColdRows];
     const pairScored = rows.filter(t => t.error_category !== 'infra_error');
     const mpm = computeGroupedHandoffPassMetrics(
       pairScored.map(r => ({ taskId: r.arm + '::' + r.task_id, passed: r.pass })),
@@ -356,6 +382,7 @@ export function buildHandoffRewardAndGrading(
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
     regrade_changed_trials: opts.regradeChangedTrials ?? 0,
+    ...(opts.truncatedTrailingLines ? { truncated_trailing_lines: opts.truncatedTrailingLines } : {}),
     infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
     trials,
   };
@@ -528,6 +555,8 @@ export async function regradeHandoffBusRunDir(
       jsonCandidate = join(resolvedInput, jsonCandidates[0]!);
     }
 
+    let truncatedTrailingLines = 0;
+
     if (jsonCandidate && existsSync(jsonCandidate)) {
       const parsed = JSON.parse(readFileSync(jsonCandidate, 'utf8')) as {
         runId?: string;
@@ -538,7 +567,12 @@ export async function regradeHandoffBusRunDir(
       if (parsed.runId) runId = parsed.runId;
       if (parsed.scale === 'default' || parsed.scale === 'harder') {
         scaleFromArtifact = true;
-        if (!opts.scale) inferredScale = parsed.scale;
+        if (opts.scale && opts.scale !== parsed.scale) {
+          throw new Error(
+            'Refusing handoff-bus regrade scale mismatch: artifact recorded scale=' + parsed.scale + ' but --scale ' + opts.scale + ' was passed.',
+          );
+        }
+        inferredScale = parsed.scale;
       }
       if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
       if (Array.isArray(parsed.records)) rawRecords = parsed.records;
@@ -562,13 +596,27 @@ export async function regradeHandoffBusRunDir(
 
     if (rawRecords.length === 0 && jsonlCandidate && existsSync(jsonlCandidate)) {
       const lines = readFileSync(jsonlCandidate, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        rawRecords.push(JSON.parse(line) as Stage0JobRecord & { scale?: ScaleProfile });
+      for (let idx = 0; idx < lines.length; idx++) {
+        try {
+          rawRecords.push(JSON.parse(lines[idx]!) as Stage0JobRecord & { scale?: ScaleProfile });
+        } catch (err) {
+          if (idx === lines.length - 1) {
+            // Tolerate one crash-truncated trailing JSONL line during crashed-run regrade.
+            truncatedTrailingLines += 1;
+          } else {
+            throw err;
+          }
+        }
       }
       const recordScale = rawRecords.find(r => r.scale === 'default' || r.scale === 'harder')?.scale;
       if (recordScale) {
         scaleFromArtifact = true;
-        if (!opts.scale) inferredScale = recordScale;
+        if (opts.scale && opts.scale !== recordScale) {
+          throw new Error(
+            'Refusing handoff-bus regrade scale mismatch: JSONL artifact recorded scale=' + recordScale + ' but --scale ' + opts.scale + ' was passed.',
+          );
+        }
+        inferredScale = recordScale;
       }
     }
 
@@ -628,6 +676,7 @@ export async function regradeHandoffBusRunDir(
       scale: inferredScale,
       networkAttempts,
       regradeChangedTrials,
+      ...(truncatedTrailingLines > 0 ? { truncatedTrailingLines } : {}),
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });
     const auditMd = generateHandoffTranscriptAudit(regradedRecords, {

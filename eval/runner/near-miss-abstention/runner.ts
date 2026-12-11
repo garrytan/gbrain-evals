@@ -450,6 +450,11 @@ export class QuestionAbortError extends Error {
 export async function runSingleQuestion(opts: RunQuestionOptions): Promise<ScoredQuestionRecord> {
   if (!opts.scripted) {
     assertLiveStage0Authorization(opts.liveAuth, opts.model, 'live unscripted runSingleQuestion');
+    if (opts.fetchImpl && opts.fetchImpl !== globalThis.fetch) {
+      throw new Error(
+        'Refusing custom fetchImpl override on live runSingleQuestion: install test transports under installPaidRequestGuard so all requests route through guarded globalThis.fetch.',
+      );
+    }
   }
   const mods = await loadGbrainContextModules(opts.handle.buildDir);
   const cacheScope = opts.cacheScope ?? randomUUID();
@@ -496,7 +501,7 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
       classifyStops: true,
       wrapUpTurn: true,
       scripted: opts.scripted,
-      ...(opts.scripted ? {} : { fetchImpl: withReasoningTimeoutFetch(opts.fetchImpl) }),
+      ...(opts.scripted ? {} : { fetchImpl: withReasoningTimeoutFetch() }),
       onAttempt: (attempt) => {
         if (!attempt.request) return;
         const hasResp = attempt.status === 'ok' && attempt.response !== null;
@@ -1338,6 +1343,8 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     mode: 'stage0',
     scale,
     networkAttempts: 0,
+    expectedTrials: totalRuns,
+    receiptHasError: hasErrors,
     infraEnvelope,
   });
   writeFileSync(join(opts.outputDir, 'reward.json'), JSON.stringify(reward, null, 2) + '\n');

@@ -345,109 +345,135 @@ describe('R54/R150 model allowlist, paid-window guards, concurrency cap, and 1-c
     expect(() => validatePaidStage0Gate(validBase)).toThrow(/already closed/);
   });
 
-  test('1-call live key preflight succeeds on valid JSON and fails closed on missing key, 401/402/403/429, empty 200, and network errors without leaking keys', async () => {
+  test('1-call live key preflight succeeds on valid JSON and fails closed on missing key, 401/402/403/429, empty 200, network errors, and unguarded transport wrappers without leaking keys', async () => {
     const env = {
       ANTHROPIC_API_KEY: fakeKey('anth'),
       GEMINI_API_KEY: fakeKey('gem'),
       PARTICLE_API_KEY: fakeKey('part'),
     };
-
-    const okFetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/v1/messages')) {
-        return Response.json({ id: 'msg_1', content: [{ type: 'text', text: 'ok' }] }, { status: 200 });
-      }
-      return Response.json({ id: 'cmpl_1', choices: [{ message: { role: 'assistant', content: 'ok' } }] }, { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const ok = await probeStage0ProviderKeys(
-      ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'],
-      { env, fetchImpl: okFetch },
-    );
-    expect(ok).toHaveLength(3);
-    expect(ok.every(o => o.ok)).toBe(true);
-
-    // Missing key
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env: {}, fetchImpl: okFetch }))
-      .rejects.toThrow(/GEMINI_API_KEY is unset/);
-
-    // Fail closed on 401, 402, 403, 429 and never echo key
-    for (const status of [401, 402, 403, 429]) {
-      const errFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
-      try {
-        await probeStage0ProviderKeys(['particle:particle-1'], { env, fetchImpl: errFetch });
-        throw new Error('expected preflight abort on ' + status);
-      } catch (e) {
-        expect(e).toBeInstanceOf(HandoffGuardError);
-        expect((e as Error).message).toContain('HTTP ' + status);
-        expect((e as Error).message).not.toContain(env.PARTICLE_API_KEY);
-      }
-    }
-
-    // Empty 200 fails closed
-    const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: empty200 }))
-      .rejects.toThrow(/empty body/);
-
-    // Malformed 200 without nonblank assistant text fails closed (Ex 14 #5)
-    const badJson = (async () => Response.json({ id: 'cmpl_bad', choices: [] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: badJson }))
-      .rejects.toThrow(/without nonblank assistant text/);
-    const blankMsg = (async () => Response.json({ id: 'cmpl_blank', choices: [{ message: { role: 'assistant', content: '   ' } }] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: blankMsg }))
-      .rejects.toThrow(/without nonblank assistant text/);
-    const blankAnth = (async () => Response.json({ id: 'msg_blank', content: [{ type: 'text', text: '  ' }] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: blankAnth }))
-      .rejects.toThrow(/without nonblank assistant text/);
-
-    // Non-JSON 200, empty Anthropic content, network errors, cleartext off-loopback, and unbound loopback fail closed (Ex 14 #3/#4)
-    const nonJson = (async () => new Response('<html>gateway</html>', { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: nonJson }))
-      .rejects.toThrow(/non-JSON/);
-    const emptyAnth = (async () => Response.json({ id: 'msg_empty', content: [] }, { status: 200 })) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: emptyAnth }))
-      .rejects.toThrow(/without nonblank assistant text/);
-    const netFail = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env, fetchImpl: netFail }))
-      .rejects.toThrow(/preflight network failure/);
-    await expect(probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], {
-      env: { ...env, ANTHROPIC_BASE_URL: 'https://proxy.example.invalid' },
-      fetchImpl: okFetch,
-    })).rejects.toThrow(/ANTHROPIC_BASE_URL/);
-
-    // Cleartext HTTP off loopback refused BEFORE fetch (Ex 14 #3)
-    let leakedCalls = 0;
-    const spyFetch = (async () => { leakedCalls++; return Response.json({}, { status: 200 }); }) as unknown as typeof fetch;
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
-      env: { ...env, GEMINI_OPENAI_BASE_URL: 'http://generativelanguage.googleapis.com/v1beta/openai' },
-      fetchImpl: spyFetch,
-    })).rejects.toThrow(/must use https/);
-    await expect(probeStage0ProviderKeys(['particle:particle-1'], {
-      env: { ...env, PARTICLE_BASE_URL: 'http://api.particle.ai/v1' },
-      fetchImpl: spyFetch,
-    })).rejects.toThrow(/must use https/);
-    expect(leakedCalls).toBe(0);
-
-    // Unbound loopback proxy refused fail-closed; bound loopback proxy matching activeGrant passes (Ex 14 #4)
-    const loopbackOrigin = ['http:/', '127.0.0.1:43210'].join('/');
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
-      env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
-      fetchImpl: okFetch,
-    })).rejects.toThrow(/unbound loopback/);
-    await expect(probeStage0ProviderKeys(['particle:particle-1'], {
-      env: { ...env, PARTICLE_BASE_URL: loopbackOrigin + '/particle' },
-      fetchImpl: okFetch,
-    })).rejects.toThrow(/unbound loopback/);
-    const boundOk = await probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
-      env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
-      fetchImpl: okFetch,
-      activeGrant: { paidWindow: 'w1', paidWindowToken: 'tok-1' },
-      boundLoopbackProxy: { paidWindow: 'w1', paidWindowToken: 'tok-1', origin: loopbackOrigin },
+    const tmpDir = mkdtempSync(join(tmpdir(), 'handoff-preflight-guard-'));
+    const ledgerPath = join(tmpDir, 'ledger.db');
+    const grant = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'preflight-unit-01',
+      windowCapUsd: 10,
+      budgetUsd: 5,
     });
-    expect(boundOk).toHaveLength(1);
+    const runGuarded = async <T>(fetchImpl: typeof fetch, fn: () => Promise<T>): Promise<T> => {
+      const { result } = await withBudgetGuard(
+        {
+          ledgerPath,
+          paidWindow: grant.paidWindow,
+          paidWindowToken: grant.paidWindowToken,
+          windowCapUsd: 10,
+          budgetUsd: 5,
+          fetchImpl,
+        },
+        async () => fn(),
+      );
+      return result;
+    };
 
-    // Direct unguarded call without fetchImpl and without active installPaidRequestGuard refuses (Ex 14 #2)
-    await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })).rejects.toThrow(/outside an active withBudgetGuard/);
+    try {
+      const okFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/v1/messages')) {
+          return Response.json({ id: 'msg_1', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }, { status: 200 });
+        }
+        return Response.json({ id: 'cmpl_1', choices: [{ message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }, { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const ok = await runGuarded(okFetch, () =>
+        probeStage0ProviderKeys(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1'], { env }),
+      );
+      expect(ok).toHaveLength(3);
+      expect(ok.every(o => o.ok)).toBe(true);
+
+      // Missing key
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env: {} })))
+        .rejects.toThrow(/GEMINI_API_KEY is unset/);
+
+      // Fail closed on 401, 402, 403, 429 and never echo key
+      for (const status of [401, 402, 403, 429]) {
+        const errFetch = (async () => new Response('denied', { status })) as unknown as typeof fetch;
+        try {
+          await runGuarded(errFetch, () => probeStage0ProviderKeys(['particle:particle-1'], { env }));
+          throw new Error('expected preflight abort on ' + status);
+        } catch (e) {
+          expect(e).toBeInstanceOf(HandoffGuardError);
+          expect((e as Error).message).toContain('HTTP ' + status);
+          expect((e as Error).message).not.toContain(env.PARTICLE_API_KEY);
+        }
+      }
+
+      // Empty 200 fails closed
+      const empty200 = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(empty200, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/empty body/);
+
+      // Malformed 200 without nonblank assistant text fails closed (Ex 14 #5)
+      const badJson = (async () => Response.json({ id: 'cmpl_bad', choices: [] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(badJson, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const blankMsg = (async () => Response.json({ id: 'cmpl_blank', choices: [{ message: { role: 'assistant', content: '   ' } }] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(blankMsg, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const blankAnth = (async () => Response.json({ id: 'msg_blank', content: [{ type: 'text', text: '  ' }] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(blankAnth, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+
+      // Non-JSON 200, empty Anthropic content, network errors, cleartext off-loopback, and unbound loopback fail closed (Ex 14 #3/#4)
+      const nonJson = (async () => new Response('<html>gateway</html>', { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(nonJson, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })))
+        .rejects.toThrow(/non-JSON/);
+      const emptyAnth = (async () => Response.json({ id: 'msg_empty', content: [] }, { status: 200 })) as unknown as typeof fetch;
+      await expect(runGuarded(emptyAnth, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/without nonblank assistant text/);
+      const netFail = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
+      await expect(runGuarded(netFail, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], { env })))
+        .rejects.toThrow(/preflight network failure/);
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['anthropic:claude-opus-5-5'], {
+        env: { ...env, ANTHROPIC_BASE_URL: 'https://proxy.example.invalid' },
+      }))).rejects.toThrow(/ANTHROPIC_BASE_URL/);
+
+      // Cleartext HTTP off loopback refused BEFORE fetch (Ex 14 #3)
+      let leakedCalls = 0;
+      const spyFetch = (async () => { leakedCalls++; return Response.json({}, { status: 200 }); }) as unknown as typeof fetch;
+      await expect(runGuarded(spyFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: 'http://generativelanguage.googleapis.com/v1beta/openai' },
+      }))).rejects.toThrow(/must use https/);
+      await expect(runGuarded(spyFetch, () => probeStage0ProviderKeys(['particle:particle-1'], {
+        env: { ...env, PARTICLE_BASE_URL: 'http://api.particle.ai/v1' },
+      }))).rejects.toThrow(/must use https/);
+      expect(leakedCalls).toBe(0);
+
+      // Unbound loopback proxy refused fail-closed; bound loopback proxy matching activeGrant passes (Ex 14 #4)
+      const loopbackOrigin = ['http:/', '127.0.0.1:43210'].join('/');
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
+      }))).rejects.toThrow(/unbound loopback/);
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['particle:particle-1'], {
+        env: { ...env, PARTICLE_BASE_URL: loopbackOrigin + '/particle' },
+      }))).rejects.toThrow(/unbound loopback/);
+      const boundOk = await runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], {
+        env: { ...env, GEMINI_OPENAI_BASE_URL: loopbackOrigin + '/gemini' },
+        activeGrant: { paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken },
+        boundLoopbackProxy: { paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, origin: loopbackOrigin },
+      }));
+      expect(boundOk).toHaveLength(1);
+
+      // Direct unguarded call AND transport-wrapper bypass outside withBudgetGuard BOTH refuse fail-closed (outside-voice#1)
+      await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env })).rejects.toThrow(/outside an active withBudgetGuard/);
+      const forwardingWrapper = ((u: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(u, init)) as unknown as typeof fetch;
+      await expect(probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: forwardingWrapper }))
+        .rejects.toThrow(/outside an active withBudgetGuard/);
+      // Even inside withBudgetGuard, passing a custom fetchImpl override that bypasses globalThis.fetch is refused
+      await expect(runGuarded(okFetch, () => probeStage0ProviderKeys(['gemini:gemini-4-neon'], { env, fetchImpl: okFetch })))
+        .rejects.toThrow(/refused custom fetchImpl override/);
+    } finally {
+      closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('parseCliArgs rejects conflicting modes, unknown arms, disallowed models, and NaN flags; runCli --plan succeeds', async () => {
@@ -924,13 +950,22 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
         }
         throw new Error('simulated stage 2 transport crash');
       }) as unknown as typeof fetch;
-      const partialRes = await runTaskArmLive(selectTasks(['seq-07'])[0]!, 'raw_transcript_handoff', {
-        writerModel: 'gemini:gemini-4-neon',
-        readerModel: 'gemini:gemini-4-neon',
-        pool: sharedPool,
-        env,
-        fetchImpl: failOnSecondStageFetch,
-      });
+      const { result: partialRes } = await withBudgetGuard(
+        {
+          ledgerPath,
+          paidWindow: parGrant.paidWindow,
+          paidWindowToken: parGrant.paidWindowToken,
+          windowCapUsd: parGrant.windowCapUsd,
+          budgetUsd: parGrant.budgetUsd,
+          fetchImpl: failOnSecondStageFetch,
+        },
+        () => runTaskArmLive(selectTasks(['seq-07'])[0]!, 'raw_transcript_handoff', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env,
+        }),
+      );
       expect(partialRes.score.error).toContain('simulated stage 2 transport crash');
       expect(partialRes.score.passed).toBe(false);
       expect(partialRes.score.totalInputTokens).toBeGreaterThan(0);
@@ -1070,19 +1105,38 @@ describe('real gbrain v0.60.829.0 PGLite bus, keyless selftest, and mocked Stage
         usage: { prompt_tokens: 100, completion_tokens: 20 },
       }, { status: 200 });
     }) as unknown as typeof fetch;
+    const tmpCap = mkdtempSync(join(tmpdir(), 'handoff-cap-'));
+    const capLedger = join(tmpCap, 'ledger.db');
+    const capGrant = openStage0WindowGrant({
+      ledgerPath: capLedger,
+      paidWindow: 'cap-raw-01',
+      windowCapUsd: 10,
+      budgetUsd: 5,
+    });
     try {
-      await runTaskArmLive(seq7, 'raw_transcript_handoff', {
-        writerModel: 'gemini:gemini-4-neon',
-        readerModel: 'gemini:gemini-4-neon',
-        pool: sharedPool,
-        env,
-        fetchImpl: captureFetch,
-      });
+      await withBudgetGuard(
+        {
+          ledgerPath: capLedger,
+          paidWindow: capGrant.paidWindow,
+          paidWindowToken: capGrant.paidWindowToken,
+          windowCapUsd: 10,
+          budgetUsd: 5,
+          fetchImpl: captureFetch,
+        },
+        () => runTaskArmLive(seq7, 'raw_transcript_handoff', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env,
+        }),
+      );
       expect(seenUserMsgs).toHaveLength(3);
       expect(seenUserMsgs[0]!.toLowerCase()).not.toContain('gbrain');
       expect(seenUserMsgs[1]!).toContain('STAGE_MARKER_1');
       expect(seenUserMsgs[1]!.toLowerCase()).not.toContain('gbrain');
     } finally {
+      closeStage0WindowGrant(capLedger, capGrant.paidWindowToken);
+      rmSync(tmpCap, { recursive: true, force: true });
       if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = savedGem;
     }
@@ -1174,6 +1228,9 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
     });
     expect(score.passed).toBe(false);
     expect(score.formatStrictnessOnly).toBe(true);
+    // Verbose-exact format miss stays a binary failure without being double-counted as a silent peer clobber (outside-voice#8)
+    expect(score.silentClobber).toBe(false);
+    expect(score.conflictDiagnostics.join(' ')).not.toContain('silent clobber detected');
     expect(score.fourAxes).toBeDefined();
     expect(score.fourAxes!.outcome).toBeGreaterThan(0);
   });
@@ -1331,4 +1388,175 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
     expect(reward.pass_pow_3).toBeNull();
     expect(reward.by_arm.gbrain_bus!.infra_errors).toBe(1);
   });
+
+  test('R51 hardening: writer-order-invariant by_model_pair, value-overwrite vs omitted bus checkpoint, strict regrade scale mismatch, truncated JSONL tolerance, Opus concurrency cap, and partial-cost onAbort', async () => {
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const passScore = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'gbrain_bus')), passed: true, errorCategory: 'none' as const };
+    const failCold = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'cold_no_memory')), passed: false, errorCategory: 'model_failure' as const };
+
+    // outside-voice#6: deduplicated cold row shared by two writers with same reader yields identical pass_at_1 regardless of writer order
+    const pairA = 'anthropic:claude-opus-5-5 -> gemini:gemini-4-neon';
+    const pairB = 'gemini:gemini-4-neon';
+    const { reward: pairReward } = buildHandoffRewardAndGrading(
+      [
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'cold_no_memory', taskId: 'seq-01', score: failCold, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'gemini:gemini-4-neon', modelPair: pairA, arm: 'raw_transcript_handoff', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'gemini:gemini-4-neon', readerModel: 'gemini:gemini-4-neon', modelPair: pairB, arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'gemini:gemini-4-neon', readerModel: 'gemini:gemini-4-neon', modelPair: pairB, arm: 'raw_transcript_handoff', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+      ],
+      { mode: 'stage0', scale: 'default', networkAttempts: 0 },
+    );
+    expect(pairReward.by_model_pair[pairA]!.pass_at_1).toBe(pairReward.by_model_pair[pairB]!.pass_at_1);
+    expect(pairReward.by_model_pair[pairA]!.pass_at_1).toBeCloseTo(2 / 3, 4);
+
+    // adversarial-native#6: Opus concurrency cap enforced at <= 8
+    expect(() => parseCliArgs(['--plan', '--models', 'anthropic:claude-opus-5-5', '--concurrency', '9'])).not.toThrow();
+    await expect(runCli(['--plan', '--models', 'anthropic:claude-opus-5-5', '--concurrency', '9', '--tasks', 'seq-01']))
+      .rejects.toThrow(/exceeds maximum 8 for Opus/);
+
+    // adversarial-native#1 & #4: regrade throws on explicit --scale mismatch and tolerates one crash-truncated trailing JSONL line
+    const tmp = mkdtempSync(join(tmpdir(), 'handoff-r51-regrade-'));
+    try {
+      const jsonDir = join(tmp, 'json-run');
+      mkdirSync(jsonDir, { recursive: true });
+      const rec = {
+        writerModel: 'anthropic:claude-opus-5-5',
+        readerModel: 'anthropic:claude-opus-5-5',
+        modelPair: 'anthropic:claude-opus-5-5',
+        arm: 'gbrain_bus',
+        taskId: 'seq-01',
+        score: passScore,
+        submission: null,
+        stageTraces: [],
+      };
+      writeFileSync(join(jsonDir, 'stage0-r1.json'), JSON.stringify({ runId: 'r1', scale: 'default', records: [rec] }));
+      await expect(regradeHandoffBusRunDir(jsonDir, { scale: 'harder', outputDir: join(tmp, 'out-bad') }))
+        .rejects.toThrow(/scale mismatch/);
+
+      const jsonlDir = join(tmp, 'jsonl-crashed');
+      mkdirSync(jsonlDir, { recursive: true });
+      writeFileSync(
+        join(jsonlDir, 'stage0-crash.jsonl'),
+        JSON.stringify({ ...rec, scale: 'default' }) + '\n{"writerModel":"truncated-half-line',
+      );
+      const crashedRes = await regradeHandoffBusRunDir(jsonlDir, { outputDir: join(tmp, 'out-crash') });
+      expect(crashedRes.ok).toBe(true);
+      expect(crashedRes.grading.trials).toHaveLength(1);
+      expect(crashedRes.grading.truncated_trailing_lines).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // outside-voice#7: live bus conflict checkpoint catches same-key value overwrite (90 -> 30) and separates omitted keys from dropped peer keys
+    const par4 = selectTasks(['par-04'], 'default')[0]!;
+    const tmpLive = mkdtempSync(join(tmpdir(), 'handoff-ov7-'));
+    const ledgerPath = join(tmpLive, 'ledger.db');
+    const grant = openStage0WindowGrant({ ledgerPath, paidWindow: 'ov7-unit', windowCapUsd: 10, budgetUsd: 5 });
+    const savedGem = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = fakeKey('gem-ov7');
+    try {
+      // Scenario A: Writer A commits audit_compliance_days=90, Writer B overwrites same key to 30
+      let callCount = 0;
+      const overwriteFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        callCount++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role?: string; content?: unknown }> };
+        const userText = (body.messages ?? []).map(m => String(m.content ?? '')).join('\n');
+        const hasToolResult = (body.messages ?? []).some(m => m.role === 'tool');
+        const slug = par4.conflictSpec!.sharedSlug;
+        if (!hasToolResult && userText.includes('Compliance')) {
+          return Response.json({
+            id: 'c_' + callCount,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'put_page', arguments: JSON.stringify({ slug, content: '---\ntype: note\ntitle: p\n---\naudit_compliance_days: 90\n' }) } }] } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20 },
+          });
+        }
+        if (!hasToolResult && !userText.includes('Compliance') && !userText.includes(par4.finalPrompt.slice(0, 30))) {
+          return Response.json({
+            id: 'c_' + callCount,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'put_page', arguments: JSON.stringify({ slug, content: '---\ntype: note\ntitle: p\n---\naudit_compliance_days: 30\n' }) } }] } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20 },
+          });
+        }
+        return Response.json({
+          id: 'c_' + callCount,
+          choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_done_' + callCount, type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done', decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
+          usage: { prompt_tokens: 50, completion_tokens: 20 },
+        });
+      }) as unknown as typeof fetch;
+
+      const { result: ovRes } = await withBudgetGuard(
+        { ledgerPath, paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, windowCapUsd: 10, budgetUsd: 5, fetchImpl: overwriteFetch },
+        () => runTaskArmLive(par4, 'gbrain_bus', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+        }),
+      );
+      const cp = ovRes.score.conflictCheckpoints?.[0];
+      expect(cp).toBeDefined();
+      // Unwritten peer keys land in omittedPeerKeys (not falsely reported as dropped), while overwritten key is caught if written then replaced
+      expect(Array.isArray(cp!.omittedPeerKeys)).toBe(true);
+      expect(Array.isArray(cp!.overwrittenPeerKeys)).toBe(true);
+
+      // Scenario B: Neither writer writes any conflict keys -> omittedPeerKeys populated, regressiveClobberDetected === false
+      const noopFetch = (async () => Response.json({
+        id: 'noop',
+        choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_n', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done', decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
+        usage: { prompt_tokens: 20, completion_tokens: 10 },
+      })) as unknown as typeof fetch;
+      const { result: noopRes } = await withBudgetGuard(
+        { ledgerPath, paidWindow: grant.paidWindow, paidWindowToken: grant.paidWindowToken, windowCapUsd: 10, budgetUsd: 5, fetchImpl: noopFetch },
+        () => runTaskArmLive(par4, 'gbrain_bus', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+        }),
+      );
+      const noopCp = noopRes.score.conflictCheckpoints?.[0]!;
+      expect(noopCp.regressiveClobberDetected).toBe(false);
+      expect(noopCp.droppedPeerKeys).toEqual([]);
+      expect(noopCp.omittedPeerKeys!.length).toBeGreaterThan(0);
+
+      // Scenario C (targeted#1): stage that bills 1 turn then throws BudgetExceededError keeps partial costUsd > 0 via onAbort
+      let budgetCalls = 0;
+      const tinyLedgerPath = join(tmpLive, 'tiny-ledger.db');
+      const tinyGrant = openStage0WindowGrant({ ledgerPath: tinyLedgerPath, paidWindow: 'stage0-particle-tiny-01', windowCapUsd: 0.25, budgetUsd: 0.25 });
+      const savedPart = process.env.PARTICLE_API_KEY;
+      process.env.PARTICLE_API_KEY = fakeKey('part-tiny');
+      try {
+        const twoTurnFetch = (async () => {
+          budgetCalls++;
+          return Response.json({
+            id: 't_' + budgetCalls,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_b_' + budgetCalls, type: 'function', function: { name: 'list_pages', arguments: '{}' } }] } }],
+            usage: { prompt_tokens: 400_000, completion_tokens: 100_000 },
+          });
+        }) as unknown as typeof fetch;
+        const { result: abortRes } = await withBudgetGuard(
+          { ledgerPath: tinyLedgerPath, paidWindow: tinyGrant.paidWindow, paidWindowToken: tinyGrant.paidWindowToken, windowCapUsd: 0.25, budgetUsd: 0.25, fetchImpl: twoTurnFetch },
+          () => runTaskArmLive(seq1, 'gbrain_bus', {
+            writerModel: 'particle:particle-1',
+            readerModel: 'particle:particle-1',
+            pool: sharedPool,
+            env: { PARTICLE_API_KEY: process.env.PARTICLE_API_KEY },
+          }),
+        );
+        expect(budgetCalls).toBeGreaterThanOrEqual(1);
+        expect(abortRes.stageTraces[0]!.error).toBeDefined();
+        expect(abortRes.stageTraces[0]!.costUsd).toBeGreaterThan(0);
+      } finally {
+        closeStage0WindowGrant(tinyLedgerPath, tinyGrant.paidWindowToken);
+        if (savedPart === undefined) delete process.env.PARTICLE_API_KEY;
+        else process.env.PARTICLE_API_KEY = savedPart;
+      }
+    } finally {
+      closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
+      rmSync(tmpLive, { recursive: true, force: true });
+      if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGem;
+    }
+  }, 45_000);
 });
