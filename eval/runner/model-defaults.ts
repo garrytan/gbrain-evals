@@ -8,6 +8,46 @@
  * never pool its results with the old model's.
  */
 
+import {
+  FRONTIER_REASONING_DEFAULTS,
+  REASONING_MIN_OUTPUT_TOKENS,
+  REASONING_TIMEOUT_FLOOR_MS,
+  assertReasoningLoopConfig,
+  getFrontierReasoningDefaults,
+  isFrontierReasoningModel,
+  validateReasoningLoopConfig,
+  type FrontierReasoningModelId,
+  type ReasoningLoopConfig,
+  type ReasoningLoopDefaults,
+  type ResolvedReasoningLoopConfig,
+} from './frontier-eval.ts';
+
+export {
+  FRONTIER_REASONING_DEFAULTS,
+  REASONING_MIN_OUTPUT_TOKENS,
+  REASONING_TIMEOUT_FLOOR_MS,
+  assertReasoningLoopConfig,
+  getFrontierReasoningDefaults,
+  isFrontierReasoningModel,
+  validateReasoningLoopConfig,
+  type FrontierReasoningModelId,
+  type ReasoningLoopConfig,
+  type ReasoningLoopDefaults,
+  type ResolvedReasoningLoopConfig,
+};
+
+/** Safe reasoning-model defaults (timeout_ms >= 300s, explicit max_output_tokens & thinking_budget) for a model, or null if non-reasoning. */
+export function defaultReasoningLoopConfig(model: string): ReasoningLoopConfig | null {
+  const defaults = getFrontierReasoningDefaults(model);
+  if (!defaults) return null;
+  return {
+    model,
+    timeout_ms: defaults.timeout_ms,
+    max_output_tokens: defaults.max_output_tokens,
+    thinking_budget: defaults.thinking_budget,
+  };
+}
+
 /** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-11-21). */
 export const CURRENT_GENERATION: readonly string[] = [
   'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',

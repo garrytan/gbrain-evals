@@ -16,7 +16,18 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SUSPENDED_SINCE, SUSPENSION_RULE, suspendedModelProblem } from './model-defaults.ts';
+import {
+  checkStage0TranscriptAuditReady,
+  type Stage0AuditReadinessOptions,
+  type Stage0AuditReadinessResult,
+} from './frontier-eval.ts';
 import type { ManifestEntry, OrderProblem } from './prereg.ts';
+
+export {
+  checkStage0TranscriptAuditReady,
+  type Stage0AuditReadinessOptions,
+  type Stage0AuditReadinessResult,
+};
 
 export const PRACTICES_CUTOFF = '2026-11-19';
 export const JUDGE_LABELS_RAISED_FROM = '2026-11-22';
@@ -209,6 +220,52 @@ function checkResultsPage(entry: PracticeEntry, required: boolean, cwd: string):
   return [];
 }
 
+/** Read and validate a Stage-0 transcript-audit.json file before launching a counted wave. */
+export function checkStage0TranscriptAuditFile(
+  filePath: string,
+  options?: Stage0AuditReadinessOptions,
+): Stage0AuditReadinessResult {
+  if (!existsSync(filePath)) {
+    return {
+      ready: false,
+      problems: [`stage0_transcript_audit file not found: ${filePath}`],
+      selected_count: 0,
+      reviewed_count: 0,
+      unresolved_grader_defects: 0,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    return {
+      ready: false,
+      problems: [`stage0_transcript_audit is not valid JSON: ${err instanceof Error ? err.message : String(err)}`],
+      selected_count: 0,
+      reviewed_count: 0,
+      unresolved_grader_defects: 0,
+    };
+  }
+  return checkStage0TranscriptAuditReady(parsed, options);
+}
+
+function checkStage0Audit(entry: PracticeEntry, cwd: string): string[] {
+  const audit = entry.stage0_transcript_audit;
+  if (audit === undefined) return [];
+  if (isText(audit)) {
+    if (audit.startsWith('/') || audit.startsWith('~') || audit.includes('..') || /^[A-Za-z]:\\/.test(audit)) {
+      return ['stage0_transcript_audit path must be repo-relative without ".." or machine-local prefixes'];
+    }
+    const res = checkStage0TranscriptAuditFile(join(cwd, audit));
+    return res.problems.map(p => `stage0_transcript_audit: ${p}`);
+  }
+  if (isObject(audit)) {
+    const res = checkStage0TranscriptAuditReady(audit);
+    return res.problems.map(p => `stage0_transcript_audit: ${p}`);
+  }
+  return ['stage0_transcript_audit must be a repo-relative path to transcript-audit.json or a Stage-0 audit object'];
+}
+
 export function checkEntry(entry: PracticeEntry, cwd = process.cwd()): string[] {
   const problems: string[] = [];
   const registered = entry.registered;
@@ -223,7 +280,7 @@ export function checkEntry(entry: PracticeEntry, cwd = process.cwd()): string[] 
     const plan = entry.quick_look;
     if (!isObject(plan)) problems.push('quick_look must carry the three-line plan: { "question", "decision", "stop_rule" } (R112)');
     else for (const k of missingText(plan, ['question', 'decision', 'stop_rule'])) problems.push(`quick_look.${k} is required (R112)`);
-    return [...problems, ...checkModels(entry), ...checkResultsPage(entry, false, cwd)];
+    return [...problems, ...checkModels(entry), ...checkStage0Audit(entry, cwd), ...checkResultsPage(entry, false, cwd)];
   }
   return [
     ...problems,
@@ -232,6 +289,7 @@ export function checkEntry(entry: PracticeEntry, cwd = process.cwd()): string[] 
     ...checkJudge(entry.judge_check, registered),
     ...checkModels(entry),
     ...checkInterim(tier as string, entry.interim_look),
+    ...checkStage0Audit(entry, cwd),
     ...checkResultsPage(entry, true, cwd),
   ];
 }

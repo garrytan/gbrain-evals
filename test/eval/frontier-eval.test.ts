@@ -1,0 +1,828 @@
+/**
+ * Offline unit tests for Track A shared frontier eval-loop core:
+ *   - Receipt v2 backward-compatible runtime_env provenance (eval/runner/receipt.ts)
+ *   - Deterministic time-window interleaving (interleavePairedArms)
+ *   - Multi-channel RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards
+ *   - Trajectory non-regression evaluation (OTQ / fix B -> break A)
+ *   - Reasoning-model loop guards & defaults (FRONTIER_REASONING_DEFAULTS / model-defaults.ts)
+ *   - Mandatory Stage-0 transcript audit generator & pre-counted launch gates
+ *     (eval/runner/frontier-eval.ts, eval/runner/eval-hygiene.ts, eval/runner/prereg-practices.ts)
+ *
+ * Keyless: $0 paid API calls, zero network, zero host/path leaks.
+ */
+
+import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  BENCHMARK_VERSION,
+  MACHINE_LOCAL_PATH,
+  RECEIPT_SCHEMA_VERSION,
+  RESOURCE_ISOLATIONS,
+  captureRuntimeEnv,
+  loadReceipt,
+  upgradeReceipt,
+  validateReceipt,
+  validateRuntimeEnv,
+  validateStoredReceipt,
+  writeReceipt,
+  type Receipt,
+  type RuntimeEnvProvenance,
+} from '../../eval/runner/receipt.ts';
+import {
+  FRONTIER_REASONING_DEFAULTS,
+  REASONING_MIN_OUTPUT_TOKENS,
+  REASONING_TIMEOUT_FLOOR_MS,
+  REWARD_CHANNELS_SCHEMA,
+  STAGE0_TRANSCRIPT_AUDIT_SCHEMA,
+  aggregateMultiChannelRewards,
+  assertReasoningLoopConfig,
+  buildRewardChannels,
+  buildStage0TranscriptAudit,
+  checkStage0TranscriptAuditReady,
+  evaluateTrajectoryCheckpoints,
+  getFrontierReasoningDefaults,
+  interleavePairedArms,
+  isFrontierReasoningModel,
+  normalizeReasoningModelId,
+  redactAuditText,
+  validateFourAxisScorecard,
+  validateReasoningLoopConfig,
+  validateRewardChannels,
+  type RewardChannels,
+  type Stage0TrialRecord,
+} from '../../eval/runner/frontier-eval.ts';
+import {
+  FRONTIER_REASONING_DEFAULTS as MODEL_DEFAULTS_REASONING,
+  assertReasoningLoopConfig as modelDefaultsAssertReasoning,
+  defaultReasoningLoopConfig,
+  getFrontierReasoningDefaults as modelDefaultsGetReasoning,
+} from '../../eval/runner/model-defaults.ts';
+import {
+  checkStage0TranscriptAuditReady as hygieneCheckStage0Audit,
+  formatEvalHygieneMarkdown,
+  runEvalHygienePreflight,
+  type AbNewVsBaselineRunConfig,
+} from '../../eval/runner/eval-hygiene.ts';
+import {
+  checkEntry,
+  checkStage0TranscriptAuditFile,
+  checkStage0TranscriptAuditReady as preregCheckStage0Audit,
+  type PracticeEntry,
+} from '../../eval/runner/prereg-practices.ts';
+
+function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
+  return {
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    benchmark_version: BENCHMARK_VERSION,
+    category: 'cat-frontier-test',
+    run_status: 'completed',
+    verdict: 'pass',
+    n_total: 10,
+    n_scored: 10,
+    completion_rate: 1,
+    errors: [],
+    publishable: true,
+    gbrain_version: '0.60.835.0',
+    gbrain_pin: 'github:garrytan/gbrain#v0.60.835.0',
+    started_at: '2026-12-11T00:00:00Z',
+    finished_at: '2026-12-11T00:01:00Z',
+    ...overrides,
+  };
+}
+
+function makeValidRuntimeEnv(overrides: Partial<RuntimeEnvProvenance> = {}): RuntimeEnvProvenance {
+  return {
+    cpu_count: 4,
+    total_mem_mb: 16384,
+    free_mem_mb: 8192,
+    loadavg_1m: 0.75,
+    platform: 'linux',
+    arch: 'x64',
+    utc_iso: '2026-12-11T15:30:00.000Z',
+    resource_isolation: 'shared_host',
+    ...overrides,
+  };
+}
+
+function makeReward(overrides: Partial<RewardChannels> = {}): RewardChannels {
+  return {
+    task_id: 'task-1',
+    binary_pass: true,
+    submission_exists: true,
+    build_or_parse_ok: true,
+    checks_passed: 4,
+    checks_total: 4,
+    partial_score: 1,
+    ...overrides,
+  };
+}
+
+// ─── 1. Receipt v2 runtime_env provenance ────────────────────────────
+
+describe('receipt v2 runtime_env provenance', () => {
+  test('writeReceipt populates runtime_env automatically with default shared_host and zero host/home leaks', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'frontier-receipt-'));
+    try {
+      const path = join(dir, 'receipt.json');
+      writeReceipt(path, makeReceipt());
+      const loaded = loadReceipt(path);
+      const env = loaded.runtime_env!;
+      expect(env).toBeDefined();
+      expect(Number.isInteger(env.cpu_count) && env.cpu_count >= 1).toBe(true);
+      expect(env.total_mem_mb).toBeGreaterThanOrEqual(0);
+      expect(env.free_mem_mb).toBeGreaterThanOrEqual(0);
+      expect(env.free_mem_mb).toBeLessThanOrEqual(env.total_mem_mb);
+      expect(env.loadavg_1m).toBeGreaterThanOrEqual(0);
+      expect(env.platform).toBe(process.platform);
+      expect(env.arch).toBe(process.arch);
+      expect(env.utc_iso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      expect(env.resource_isolation).toBe('shared_host');
+
+      const serialized = JSON.stringify(env);
+      expect(MACHINE_LOCAL_PATH.test(serialized)).toBe(false);
+      expect(serialized).not.toContain(homedir());
+      const host = hostname();
+      if (host.length > 4 && host !== 'linux' && host !== 'darwin') {
+        expect(serialized).not.toContain(host);
+      }
+      const user = userInfo().username;
+      if (user.length > 4 && user !== 'linux' && user !== 'darwin') {
+        expect(serialized).not.toContain(user);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('writeReceipt supports resource_isolation overrides and resource_floor / resource_ceiling_mult metadata', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'frontier-receipt-opts-'));
+    try {
+      for (const iso of RESOURCE_ISOLATIONS) {
+        const path = join(dir, iso + '.json');
+        writeReceipt(path, makeReceipt(), {
+          resource_isolation: iso,
+          resource_floor: { cpu_count: 4, mem_mb: 8192 },
+          resource_ceiling_mult: 3,
+        });
+        const loaded = loadReceipt(path);
+        expect(loaded.runtime_env?.resource_isolation).toBe(iso);
+        expect(loaded.runtime_env?.resource_floor).toEqual({ cpu_count: 4, mem_mb: 8192 });
+        expect(loaded.runtime_env?.resource_ceiling_mult).toBe(3);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('backward compatibility: validateReceipt and validateStoredReceipt accept older v1 and v2 receipts without runtime_env', () => {
+    const legacyV1: Receipt = { ...makeReceipt(), schema_version: 1 };
+    expect(validateReceipt(legacyV1)).toEqual([]);
+    expect(validateStoredReceipt(legacyV1)).toEqual([]);
+
+    const olderV2 = upgradeReceipt(makeReceipt());
+    expect(olderV2.runtime_env).toBeUndefined();
+    expect(validateReceipt(olderV2)).toEqual([]);
+    expect(validateStoredReceipt(olderV2)).toEqual([]);
+
+    const withRuntimeEnv = upgradeReceipt(makeReceipt({ runtime_env: captureRuntimeEnv({ resource_isolation: 'vm' }) }));
+    expect(validateReceipt(withRuntimeEnv)).toEqual([]);
+    expect(validateStoredReceipt(withRuntimeEnv)).toEqual([]);
+  });
+
+  test('validateReceipt and writeReceipt reject malformed runtime_env and forbidden host/path fields', () => {
+    expect(validateRuntimeEnv(null)).toEqual(['runtime_env must be an object']);
+    expect(validateRuntimeEnv([])).toEqual(['runtime_env must be an object']);
+
+    const badCases: Array<[string, Record<string, unknown>, string]> = [
+      ['zero cpu_count', { ...makeValidRuntimeEnv(), cpu_count: 0 }, 'cpu_count'],
+      ['fractional cpu_count', { ...makeValidRuntimeEnv(), cpu_count: 2.5 }, 'cpu_count'],
+      ['free > total mem', { ...makeValidRuntimeEnv(), total_mem_mb: 4096, free_mem_mb: 5000 }, 'free_mem_mb cannot exceed'],
+      ['negative loadavg', { ...makeValidRuntimeEnv(), loadavg_1m: -0.1 }, 'loadavg_1m'],
+      ['bad utc_iso', { ...makeValidRuntimeEnv(), utc_iso: '2026-12-11 10:00:00' }, 'utc_iso'],
+      ['bad resource_isolation', { ...makeValidRuntimeEnv(), resource_isolation: 'bare_metal' }, 'resource_isolation'],
+      ['empty resource_floor', { ...makeValidRuntimeEnv(), resource_floor: {} }, 'resource_floor'],
+      ['zero floor cpu', { ...makeValidRuntimeEnv(), resource_floor: { cpu_count: 0 } }, 'resource_floor.cpu_count'],
+      ['ceiling < 1', { ...makeValidRuntimeEnv(), resource_ceiling_mult: 0.5 }, 'resource_ceiling_mult'],
+      ['hostname leak', { ...makeValidRuntimeEnv(), hostname: 'box-01' }, 'hostname'],
+      ['home path leak', { ...makeValidRuntimeEnv(), platform: '/home/dev/linux' }, 'platform'],
+    ];
+
+    for (const [label, env, expectedSubstring] of badCases) {
+      const violations = validateReceipt(makeReceipt({ runtime_env: env as unknown as RuntimeEnvProvenance }));
+      expect([label, violations.some(v => v.includes(expectedSubstring))]).toEqual([label, true]);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'frontier-receipt-bad-'));
+    try {
+      const badReceipt = makeReceipt({
+        runtime_env: { ...makeValidRuntimeEnv(), resource_isolation: 'invalid' as never },
+      });
+      expect(() => writeReceipt(join(dir, 'bad.json'), badReceipt)).toThrow(/invalid receipt/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ─── 2. Deterministic Time-Window Interleaving ──────────────────────
+
+describe('interleavePairedArms', () => {
+  test('is 100% deterministic for a given seed and varies across distinct seeds', () => {
+    const items = ['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8'];
+    const arms = ['bare', 'treatment'] as const;
+
+    const a1 = interleavePairedArms(items, arms, 20261211);
+    const a2 = interleavePairedArms(items, arms, 20261211);
+    expect(a1).toEqual(a2);
+
+    const str1 = interleavePairedArms(items, arms, 'exp-stage0-seed');
+    const str2 = interleavePairedArms(items, arms, 'exp-stage0-seed');
+    expect(str1).toEqual(str2);
+
+    // Collect order signatures across several seeds to verify seed sensitivity
+    const signatures = new Set(
+      [1, 2, 3, 4, 5, 6, 7, 8].map(s => interleavePairedArms(items, arms, s).map(x => x.arm).join(',')),
+    );
+    expect(signatures.size).toBeGreaterThan(2);
+  });
+
+  test('keeps paired arms adjacent per item window and counterbalances A,B / B,A in every 2-item block', () => {
+    const items = Array.from({ length: 12 }, (_, i) => ({ id: 'item-' + i }));
+    const schedule = interleavePairedArms(items, ['control', 'treatment'] as const, 42);
+    expect(schedule).toHaveLength(24);
+
+    let controlFirst = 0;
+    let treatmentFirst = 0;
+    for (let i = 0; i < items.length; i++) {
+      const slot0 = schedule[2 * i]!;
+      const slot1 = schedule[2 * i + 1]!;
+      expect(slot0.window_index).toBe(i);
+      expect(slot1.window_index).toBe(i);
+      expect(slot0.item_index).toBe(i);
+      expect(slot1.item_index).toBe(i);
+      expect(slot0.position_in_window).toBe(0);
+      expect(slot1.position_in_window).toBe(1);
+      expect(slot0.item).toBe(items[i]);
+      expect(slot1.item).toBe(items[i]);
+      expect(new Set([slot0.arm, slot1.arm])).toEqual(new Set(['control', 'treatment']));
+      if (slot0.arm === 'control') controlFirst += 1;
+      else treatmentFirst += 1;
+    }
+    expect(controlFirst).toBe(6);
+    expect(treatmentFirst).toBe(6);
+
+    // Every pair of consecutive windows (2b, 2b+1) alternates first arm
+    for (let b = 0; b < 6; b++) {
+      const firstOfEven = schedule[4 * b]!.arm;
+      const firstOfOdd = schedule[4 * b + 2]!.arm;
+      expect(firstOfEven).not.toBe(firstOfOdd);
+    }
+  });
+
+  test('balances 3-arm schedules across Latin-square blocks and handles empty items / invalid inputs', () => {
+    const items = [1, 2, 3, 4, 5, 6];
+    const schedule = interleavePairedArms(items, ['a', 'b', 'c'] as const, 'tri-arm');
+    expect(schedule).toHaveLength(18);
+    const firstCounts: Record<string, number> = { a: 0, b: 0, c: 0 };
+    for (const entry of schedule) {
+      if (entry.position_in_window === 0) firstCounts[entry.arm]! += 1;
+    }
+    expect(firstCounts).toEqual({ a: 2, b: 2, c: 2 });
+
+    expect(interleavePairedArms([], ['a', 'b'], 1)).toEqual([]);
+    expect(() => interleavePairedArms(['x'], [], 1)).toThrow(/at least one arm/);
+    expect(() => interleavePairedArms(['x'], ['a', 'a'], 1)).toThrow(/duplicate arm/);
+    expect(() => interleavePairedArms(['x'], ['a', '  '], 1)).toThrow(/non-empty string/);
+    expect(() => interleavePairedArms(['x'], ['a', 'b'], Number.NaN)).toThrow(/seed must be finite/);
+  });
+});
+
+// ─── 3. Multi-Channel RewardChannels + FourAxisScorecard ────────────
+
+describe('RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards', () => {
+  test('aggregates pass@1, unbiased and exact pass^3, partial credit, 4-axis means, and separates infra errors', () => {
+    const rewards: RewardChannels[] = [
+      // Task T1: 3/3 pass -> pass@1=1, unbiased pass^3=1, exact p^3=1
+      buildRewardChannels(makeReward({
+        task_id: 'T1', trial_index: 0, binary_pass: true, checks_passed: 4, checks_total: 4, partial_score: 1.0,
+        four_axis: { outcome: 1.0, process: 1.0, style_hygiene: 0.9, efficiency: 0.8 },
+      })),
+      buildRewardChannels(makeReward({
+        task_id: 'T1', trial_index: 1, binary_pass: true, checks_passed: 4, checks_total: 4, partial_score: 1.0,
+        four_axis: { outcome: 1.0, process: 0.8, style_hygiene: 0.9, efficiency: 0.8 },
+      })),
+      buildRewardChannels(makeReward({
+        task_id: 'T1', trial_index: 2, binary_pass: true, checks_passed: 4, checks_total: 4, partial_score: 1.0,
+        four_axis: { outcome: 1.0, process: 0.9, style_hygiene: 1.0, efficiency: 0.8 },
+      })),
+      // Task T2: 2/3 pass -> pass@1=2/3, unbiased pass^3=0, exact p^3=8/27
+      buildRewardChannels(makeReward({
+        task_id: 'T2', trial_index: 0, binary_pass: true, checks_passed: 4, checks_total: 4, partial_score: 1.0,
+        four_axis: { outcome: 1.0, process: 0.7, style_hygiene: 0.8, efficiency: 0.6 },
+      })),
+      buildRewardChannels(makeReward({
+        task_id: 'T2', trial_index: 1, binary_pass: true, checks_passed: 4, checks_total: 4, partial_score: 1.0,
+      })),
+      buildRewardChannels(makeReward({
+        task_id: 'T2', trial_index: 2, binary_pass: false, submission_exists: true, build_or_parse_ok: false,
+        checks_passed: 2, checks_total: 4, partial_score: 0.5,
+      })),
+      // Infra error on T2 (excluded from scored rates by default, reported separately)
+      buildRewardChannels(makeReward({
+        task_id: 'T2', trial_index: 3, binary_pass: false, submission_exists: false, build_or_parse_ok: false,
+        checks_passed: 0, checks_total: 4, partial_score: 0, infra_error: true,
+      })),
+    ];
+
+    const agg = aggregateMultiChannelRewards(rewards, { k: 3 });
+    expect(agg.schema).toBe(REWARD_CHANNELS_SCHEMA);
+    expect(agg.total_trials).toBe(7);
+    expect(agg.scored_trials).toBe(6);
+    expect(agg.tasks).toBe(2);
+    expect(agg.infra_error_count).toBe(1);
+    expect(agg.infra_error_rate).toBeCloseTo(1 / 7, 8);
+    expect(agg.model_failure_count).toBe(1);
+    expect(agg.model_failure_rate).toBeCloseTo(1 / 6, 8);
+    expect(agg.pass_at_1).toBeCloseTo((1 + 2 / 3) / 2, 8);
+    expect(agg.pass_hat_k.k).toBe(3);
+    expect(agg.pass_hat_k.eligible_tasks).toBe(2);
+    expect(agg.pass_hat_k.unbiased).toBeCloseTo((1 + 0) / 2, 8);
+    expect(agg.pass_hat_k.exact_pk).toBeCloseTo((1 + (2 / 3) ** 3) / 2, 8);
+    expect(agg.submission_rate).toBeCloseTo(1.0, 8);
+    expect(agg.build_or_parse_rate).toBeCloseTo(5 / 6, 8);
+    expect(agg.mean_partial_score).toBeCloseTo(5.5 / 6, 8);
+    expect(agg.checks_passed_total).toBe(22);
+    expect(agg.checks_total).toBe(24);
+    expect(agg.micro_check_pass_rate).toBeCloseTo(22 / 24, 8);
+    expect(agg.four_axis_n).toBe(4);
+    expect(agg.four_axis_means?.outcome).toBeCloseTo(1.0, 8);
+    expect(agg.four_axis_means?.process).toBeCloseTo((1.0 + 0.8 + 0.9 + 0.7) / 4, 8);
+    expect(agg.four_axis_means?.style_hygiene).toBeCloseTo((0.9 + 0.9 + 1.0 + 0.8) / 4, 8);
+    expect(agg.four_axis_means?.efficiency).toBeCloseTo((0.8 + 0.8 + 0.8 + 0.6) / 4, 8);
+  });
+
+  test('handles empty, all-infra-error, and single-trial (< k) sets cleanly without NaN', () => {
+    const empty = aggregateMultiChannelRewards([]);
+    expect(empty.pass_at_1).toBeNull();
+    expect(empty.pass_hat_k.unbiased).toBeNull();
+    expect(empty.mean_partial_score).toBeNull();
+    expect(empty.four_axis_means).toBeNull();
+
+    const allInfra = aggregateMultiChannelRewards([makeReward({ binary_pass: false, infra_error: true })]);
+    expect(allInfra.infra_error_count).toBe(1);
+    expect(allInfra.infra_error_rate).toBe(1);
+    expect(allInfra.scored_trials).toBe(0);
+    expect(allInfra.pass_at_1).toBeNull();
+
+    const singleTrial = aggregateMultiChannelRewards([makeReward({ task_id: 'T1' })], { k: 3 });
+    expect(singleTrial.pass_at_1).toBe(1);
+    expect(singleTrial.pass_hat_k.unbiased).toBeNull();
+    expect(singleTrial.pass_hat_k.exact_pk).toBe(1);
+  });
+
+  test('rejects malformed RewardChannels and FourAxisScorecard inputs', () => {
+    expect(validateRewardChannels(null)).toEqual(['reward must be an object']);
+    expect(validateRewardChannels(makeReward({ checks_passed: 5, checks_total: 4 }))).toContain('checks_passed cannot exceed checks_total');
+    expect(validateRewardChannels(makeReward({ partial_score: 1.2 }))).toContain('partial_score must be a finite number in [0, 1]');
+    expect(validateFourAxisScorecard({ outcome: 1, process: -0.1, style_hygiene: 0.5, efficiency: Number.NaN })).toHaveLength(2);
+    expect(() => buildRewardChannels(makeReward({ partial_score: -0.1 }))).toThrow(/invalid RewardChannels/);
+    expect(() => aggregateMultiChannelRewards([makeReward()], { k: 0 })).toThrow(/k must be a positive integer/);
+    expect(() => aggregateMultiChannelRewards([makeReward({ checks_passed: 9, checks_total: 3 })])).toThrow(/rewards\[0\] invalid/);
+  });
+});
+
+// ─── 4. Trajectory Non-Regression (OTQ / fix B -> break A) ──────────
+
+describe('evaluateTrajectoryCheckpoints', () => {
+  test('detects classic fix-B-break-A regressions and oscillating checks accurately', () => {
+    const res = evaluateTrajectoryCheckpoints([
+      { step: 1, passed_check_ids: ['check-a', 'check-b'], total_checks: 4 },
+      // Fixing check-c silently breaks check-a
+      { step: 2, passed_check_ids: ['check-b', 'check-c'], total_checks: 4 },
+      // Still broken at step 3 (not a second flip for check-a), check-d now passes
+      { step: 3, passed_check_ids: ['check-b', 'check-c', 'check-d'], total_checks: 4 },
+      // Recovery of check-a, but breaks check-b and check-d simultaneously
+      { step: 4, passed_check_ids: ['check-a', 'check-c'], total_checks: 4 },
+    ]);
+
+    expect(res.checkpoint_count).toBe(4);
+    expect(res.transitions).toBe(3);
+    expect(res.regressive_flip_count).toBe(3);
+    expect(res.regressive_flips).toEqual([
+      [2, 'check-a'],
+      [4, 'check-b'],
+      [4, 'check-d'],
+    ]);
+    expect(res.regressed_check_ids).toEqual(['check-a', 'check-b', 'check-d']);
+    expect(res.non_regressive_transitions).toBe(1);
+    expect(res.monotonic_convergence).toBeCloseTo(1 / 3, 8);
+    expect(res.is_monotonic).toBe(false);
+    expect(res.peak_passed_count).toBe(3);
+    expect(res.final_passed_count).toBe(2);
+    expect(res.ever_passed_retention).toBeCloseTo(2 / 4, 8);
+  });
+
+  test('reports 1.0 monotonic_convergence on strictly non-regressive trajectories and empty/single snapshots', () => {
+    const clean = evaluateTrajectoryCheckpoints([
+      { step: 0, passed_check_ids: [] },
+      { step: 1, passed_check_ids: ['A'] },
+      { step: 2, passed_check_ids: ['A', 'B'] },
+      { step: 3, passed_check_ids: ['A', 'B', 'C'] },
+    ]);
+    expect(clean.regressive_flip_count).toBe(0);
+    expect(clean.regressive_flips).toEqual([]);
+    expect(clean.monotonic_convergence).toBe(1);
+    expect(clean.is_monotonic).toBe(true);
+    expect(clean.ever_passed_retention).toBe(1);
+
+    expect(evaluateTrajectoryCheckpoints([]).monotonic_convergence).toBe(1);
+    expect(evaluateTrajectoryCheckpoints([{ step: 1, passed_check_ids: ['A'] }]).monotonic_convergence).toBe(1);
+  });
+
+  test('rejects out-of-order steps, duplicate steps, empty check IDs, or passed > total_checks', () => {
+    expect(() => evaluateTrajectoryCheckpoints([
+      { step: 2, passed_check_ids: ['A'] },
+      { step: 2, passed_check_ids: ['A'] },
+    ])).toThrow(/strictly increasing/);
+    expect(() => evaluateTrajectoryCheckpoints([
+      { step: 3, passed_check_ids: ['A'] },
+      { step: 1, passed_check_ids: ['A'] },
+    ])).toThrow(/strictly increasing/);
+    expect(() => evaluateTrajectoryCheckpoints([{ step: 1, passed_check_ids: [''] }])).toThrow(/non-empty strings/);
+    expect(() => evaluateTrajectoryCheckpoints([{ step: 1, passed_check_ids: ['A', 'B'], total_checks: 1 }])).toThrow(/exceeding total_checks/);
+  });
+});
+
+// ─── 5. Reasoning-Model Guard & model-defaults.ts wiring ────────────
+
+describe('assertReasoningLoopConfig & FRONTIER_REASONING_DEFAULTS', () => {
+  test('accepts safe defaults for all four frontier reasoning models with or without provider prefix/date', () => {
+    const models = [
+      'claude-opus-5-5',
+      'anthropic:claude-opus-5-5-20261101',
+      'gemini-4-neon',
+      'google/gemini-4-neon',
+      'gemini:gemini-4-neon',
+      'gemini-4-carbon',
+      'openrouter:google/gemini-4-carbon',
+      'particle-1',
+      'particle:particle-1',
+    ];
+    for (const model of models) {
+      expect(isFrontierReasoningModel(model)).toBe(true);
+      const defaults = getFrontierReasoningDefaults(model);
+      expect(defaults).not.toBeNull();
+      expect(defaults!.timeout_ms).toBeGreaterThanOrEqual(REASONING_TIMEOUT_FLOOR_MS);
+      expect(defaults!.max_output_tokens).toBeGreaterThan(16_384);
+      expect(defaults!.thinking_budget).toBeLessThan(defaults!.max_output_tokens);
+
+      const cfg = defaultReasoningLoopConfig(model);
+      expect(cfg).not.toBeNull();
+      const resolved = assertReasoningLoopConfig(cfg!);
+      expect(resolved.is_reasoning_model).toBe(true);
+      expect(resolved.timeout_ms).toBeGreaterThanOrEqual(300_000);
+      expect(modelDefaultsAssertReasoning(cfg!)).toEqual(resolved);
+    }
+    expect(MODEL_DEFAULTS_REASONING).toBe(FRONTIER_REASONING_DEFAULTS);
+    expect(modelDefaultsGetReasoning('gemini:gemini-4-neon')).toEqual(FRONTIER_REASONING_DEFAULTS['gemini-4-neon']);
+    expect(normalizeReasoningModelId('openrouter:google/gemini-4-carbon-20261201')).toBe('gemini-4-carbon');
+  });
+
+  test('rejects <300s timeouts, 16K silent truncation, uncapped 65K+ outputs, missing thinking_budget, and thinking >= output', () => {
+    // 120s timeout (the exact Wave 3A Carbon timeout abort bug)
+    expect(() => assertReasoningLoopConfig({
+      model: 'google/gemini-4-carbon',
+      timeout_ms: 120_000,
+      max_output_tokens: 24_576,
+      thinking_budget: 16_384,
+    })).toThrow(/300000/);
+
+    // 16K silent truncation cliff
+    expect(() => assertReasoningLoopConfig({
+      model: 'gemini:gemini-4-neon',
+      timeout_ms: 300_000,
+      max_output_tokens: 16_384,
+      thinking_budget: 8_192,
+    })).toThrow(/16K truncation/);
+
+    // Uncapped 65K blowup on Neon/Carbon
+    expect(() => assertReasoningLoopConfig({
+      model: 'gemini-4-neon',
+      timeout_ms: 300_000,
+      max_output_tokens: 65_536,
+      thinking_budget: 16_384,
+    })).toThrow(/exceeds ceiling/);
+
+    // Missing thinking_budget (unbounded thinking loop)
+    expect(() => assertReasoningLoopConfig({
+      model: 'claude-opus-5-5',
+      timeout_ms: 300_000,
+      max_output_tokens: 24_576,
+    })).toThrow(/thinking_budget/);
+
+    // thinking_budget === max_output_tokens (starves final output -> empty JSON)
+    expect(() => assertReasoningLoopConfig({
+      model: 'particle:particle-1',
+      timeout_ms: 300_000,
+      max_output_tokens: 24_576,
+      thinking_budget: 24_576,
+    })).toThrow(/strictly less than max_output_tokens/);
+
+    expect(REASONING_MIN_OUTPUT_TOKENS).toBeGreaterThan(16_384);
+    expect(validateReasoningLoopConfig(null)).toEqual(['reasoning loop config must be an object']);
+
+    // Non-reasoning model passes with smaller timeout while still validating positive numbers
+    const nonReasoning = assertReasoningLoopConfig({ model: 'gpt-6-luna', timeout_ms: 60_000, max_output_tokens: 4_096 });
+    expect(nonReasoning.is_reasoning_model).toBe(false);
+    expect(defaultReasoningLoopConfig('gpt-6-luna')).toBeNull();
+  });
+});
+
+// ─── 6. Stage-0 Transcript Audit Generator & Launch Gates ───────────
+
+describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
+  test('deterministically selects 5-10 highest-signal trials covering every signal category and redacts secrets & paths', () => {
+    // Assemble synthetic credential-shaped strings from joined parts (never literal tokens in source).
+    const syntheticApiKey = ['sk', 'ant', 'syntheticTestKey99887766'].join('-');
+    const syntheticBearer = ['Bear', 'er ', 'tok_synthetic_998877665544'].join('');
+    const syntheticDbUrl = ['post', 'gres://', 'evaluser', ':', 'evalpass99', '@db.local:5432/mem'].join('');
+
+    const trials: Stage0TrialRecord[] = [
+      // Clean passes (should NOT be selected)
+      { trial_id: 'pass-1', task_id: 't01', arm: 'treatment', binary_pass: true, partial_score: 1 },
+      { trial_id: 'pass-2', task_id: 't02', arm: 'treatment', binary_pass: true, partial_score: 1 },
+      // Infra error with synthetic secret + home/workspace/capy paths
+      {
+        trial_id: 'infra-1',
+        task_id: 't03',
+        arm: 'treatment',
+        model: 'gemini:gemini-4-neon',
+        binary_pass: false,
+        infra_error: true,
+        error_message: 'HTTP 502 with ' + syntheticBearer + ' key=' + syntheticApiKey + ' db=' + syntheticDbUrl,
+        transcript_excerpt: 'Reading /home/alice/.capy/work/run/trace.jsonl and /workspace/gbrain-evals/eval/runner/foo.ts',
+        transcript_path: '/Users/bob/runs/stage0/infra-1.jsonl',
+      },
+      // Regressive flip trial
+      {
+        trial_id: 'regress-1',
+        task_id: 't04',
+        arm: 'treatment',
+        binary_pass: false,
+        partial_score: 0.5,
+        regressive_flip_count: 2,
+        transcript_excerpt: 'Fixed check-b but broke check-a in /tmp/sandbox/out.json',
+      },
+      // Unexpected pass (negative control misfire)
+      {
+        trial_id: 'unexp-1',
+        task_id: 't05',
+        arm: 'treatment',
+        binary_pass: true,
+        invocation_type: 'negative_control',
+        should_trigger: false,
+        triggered: true,
+      },
+      // Regular failed trials (8 of them -> total 11 signal trials, capped at max_samples=8)
+      ...Array.from({ length: 8 }, (_, idx): Stage0TrialRecord => ({
+        trial_id: 'fail-' + String(idx + 1).padStart(2, '0'),
+        task_id: 't' + String(10 + idx),
+        arm: idx % 2 === 0 ? 'bare' : 'treatment',
+        binary_pass: false,
+        partial_score: idx / 10,
+      })),
+    ];
+
+    const out1 = buildStage0TranscriptAudit({
+      run_id: 'stage0-track-a-smoke',
+      trials,
+      max_samples: 8,
+      created_at: '2026-12-11T16:00:00.000Z',
+    });
+    const out2 = buildStage0TranscriptAudit({
+      run_id: 'stage0-track-a-smoke',
+      trials,
+      max_samples: 8,
+      created_at: '2026-12-11T16:00:00.000Z',
+    });
+
+    expect(out1).toEqual(out2);
+    expect(out1.json.schema).toBe(STAGE0_TRANSCRIPT_AUDIT_SCHEMA);
+    expect(out1.json.total_trials).toBe(13);
+    expect(out1.json.signal_trial_count).toBe(11);
+    expect(out1.json.selected_count).toBe(8);
+    expect(out1.json.signal_counts).toEqual({
+      infra_error: 1,
+      regressive_flip: 1,
+      unexpected_pass: 1,
+      failed_trial: 10,
+    });
+
+    const selectedIds = new Set(out1.json.items.map(i => i.trial_id));
+    expect(selectedIds.has('infra-1')).toBe(true);
+    expect(selectedIds.has('regress-1')).toBe(true);
+    expect(selectedIds.has('unexp-1')).toBe(true);
+    expect(selectedIds.has('pass-1')).toBe(false);
+
+    // Zero secret or machine-local path leaks in BOTH json and markdown
+    const serialized = JSON.stringify(out1.json) + '\n' + out1.markdown;
+    expect(serialized).not.toContain(syntheticApiKey);
+    expect(serialized).not.toContain('tok_synthetic_998877665544');
+    expect(serialized).not.toContain('evalpass99');
+    expect(serialized).not.toContain('/home/alice');
+    expect(serialized).not.toContain('/Users/bob');
+    expect(serialized).not.toContain('/workspace/gbrain-evals');
+    expect(serialized).not.toContain('~/.capy/');
+    expect(serialized).not.toContain('/tmp/sandbox');
+    expect(MACHINE_LOCAL_PATH.test(serialized)).toBe(false);
+    expect(out1.markdown).toContain('# Stage-0 Transcript Audit: stage0-track-a-smoke');
+    expect(out1.markdown).toContain('## Pre-Counted Wave Gate Checklist');
+
+    // Direct redactAuditText check on Windows home path
+    expect(redactAuditText('Error reading C:\\Users\\devbox\\secret.txt')).toBe('Error reading ~\\secret.txt');
+  });
+
+  test('checkStage0TranscriptAuditReady blocks unreviewed audits, grader bugs, and leaked paths; passes completed clean audits', () => {
+    const trials: Stage0TrialRecord[] = Array.from({ length: 6 }, (_, i) => ({
+      trial_id: 'trial-' + (i + 1),
+      task_id: 'task-' + (i + 1),
+      arm: 'treatment',
+      binary_pass: false,
+      partial_score: 0.2,
+    }));
+    const built = buildStage0TranscriptAudit({
+      run_id: 'stage0-ready-test',
+      trials,
+      max_samples: 5,
+      created_at: '2026-12-11T16:00:00.000Z',
+    });
+
+    // Fresh unreviewed audit must fail closed
+    const unreviewed = checkStage0TranscriptAuditReady(built.json);
+    expect(unreviewed.ready).toBe(false);
+    expect(unreviewed.problems.some(p => p.includes('audit_completed'))).toBe(true);
+    expect(unreviewed.problems.some(p => p.includes('auditor'))).toBe(true);
+    expect(unreviewed.problems.some(p => p.includes('gate_checks.no_grader_false_rejections'))).toBe(true);
+
+    // Complete audit with all items reviewed and valid dispositions
+    const completed = structuredClone(built.json);
+    completed.audit_completed = true;
+    completed.auditor = 'eval-lead';
+    completed.gate_checks = {
+      no_grader_false_rejections: true,
+      no_grader_exploits: true,
+      treatment_activation_verified: true,
+      no_truncation_or_runaway_loops: true,
+    };
+    for (const item of completed.items) {
+      item.reviewed = true;
+      item.disposition = 'valid_model_failure';
+      item.notes = 'Verified expected model reasoning miss.';
+    }
+    const readyRes = checkStage0TranscriptAuditReady(completed);
+    expect(readyRes).toEqual({
+      ready: true,
+      problems: [],
+      selected_count: 5,
+      reviewed_count: 5,
+      unresolved_grader_defects: 0,
+    });
+
+    // Flagging a grader_bug blocks scaling
+    const withGraderBug = structuredClone(completed);
+    withGraderBug.items[0]!.disposition = 'grader_bug';
+    const defectRes = checkStage0TranscriptAuditReady(withGraderBug);
+    expect(defectRes.ready).toBe(false);
+    expect(defectRes.unresolved_grader_defects).toBe(1);
+    expect(defectRes.problems.some(p => p.includes('grader_bug'))).toBe(true);
+
+    // Leaked machine path in notes blocks scaling
+    const withPathLeak = structuredClone(completed);
+    withPathLeak.items[0]!.notes = 'Saw output at /home/dev/out.json';
+    const leakRes = checkStage0TranscriptAuditReady(withPathLeak);
+    expect(leakRes.ready).toBe(false);
+    expect(leakRes.problems.some(p => p.includes('machine-local path'))).toBe(true);
+
+    // Duplicate trial_id blocks scaling
+    const withDup = structuredClone(completed);
+    withDup.items[1]!.trial_id = withDup.items[0]!.trial_id;
+    expect(checkStage0TranscriptAuditReady(withDup).ready).toBe(false);
+  });
+
+  test('integrates cleanly with eval-hygiene.ts preflight and prereg-practices.ts checkEntry without breaking existing behavior', async () => {
+    expect(hygieneCheckStage0Audit).toBe(checkStage0TranscriptAuditReady);
+    expect(preregCheckStage0Audit).toBe(checkStage0TranscriptAuditReady);
+
+    const trials: Stage0TrialRecord[] = Array.from({ length: 5 }, (_, i) => ({
+      trial_id: 's0-' + i,
+      task_id: 't-' + i,
+      arm: 'gbrain-treatment',
+      binary_pass: false,
+      partial_score: 0.25,
+    }));
+    const pendingAudit = buildStage0TranscriptAudit({
+      run_id: 'hygiene-s0',
+      trials,
+      max_samples: 5,
+      created_at: '2026-12-11T16:00:00.000Z',
+    }).json;
+
+    const readyAudit = structuredClone(pendingAudit);
+    readyAudit.audit_completed = true;
+    readyAudit.auditor = 'eval-lead';
+    readyAudit.gate_checks = {
+      no_grader_false_rejections: true,
+      no_grader_exploits: true,
+      treatment_activation_verified: true,
+      no_truncation_or_runaway_loops: true,
+    };
+    for (const item of readyAudit.items) {
+      item.reviewed = true;
+      item.disposition = 'valid_model_failure';
+    }
+
+    const abConfig: AbNewVsBaselineRunConfig = {
+      run_id: 'ab-s0-check',
+      mode: 'ab-new-vs-baseline',
+      baseline: {
+        id: 'gbrain-baseline',
+        role: 'baseline',
+        gbrain_enabled: true,
+        gbrain_ref: 'v0.60.835.0',
+        config_label: 'baseline',
+        memory_probe_required: true,
+        model: 'claude-opus-5-5',
+      },
+      treatment: {
+        id: 'gbrain-treatment',
+        role: 'treatment',
+        gbrain_enabled: true,
+        gbrain_ref: 'candidate',
+        config_label: 'treatment',
+        memory_probe_required: true,
+        model: 'claude-opus-5-5',
+      },
+    };
+    const healthyProbe = {
+      now: () => 1_700_000_000_000,
+      probe: async () => ({ ok: true, ready: true, warms_agent_process: true, server_version: '0.60.835.0', advertised_tools: ['query'] }),
+    };
+
+    const failPreflight = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: pendingAudit,
+    });
+    expect(failPreflight.report.passed).toBe(false);
+    expect(failPreflight.report.stage0_transcript_audit?.ready).toBe(false);
+    expect(failPreflight.report.errors.some(e => e.includes('STAGE0_TRANSCRIPT_AUDIT_NOT_READY'))).toBe(true);
+    expect(formatEvalHygieneMarkdown(failPreflight.report)).toContain('Stage-0 Transcript Audit | FAIL');
+
+    const passPreflight = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: readyAudit,
+    });
+    expect(passPreflight.report.passed).toBe(true);
+    expect(passPreflight.report.stage0_transcript_audit?.ready).toBe(true);
+    expect(formatEvalHygieneMarkdown(passPreflight.report)).toContain('Stage-0 Transcript Audit | PASS');
+
+    // prereg-practices integration: optional stage0_transcript_audit file or inline object
+    const dir = mkdtempSync(join(tmpdir(), 'prereg-s0-'));
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+      const auditRel = 'docs/benchmarks/2026-12-11-demo/transcript-audit.json';
+      const auditAbs = join(dir, auditRel);
+      mkdirSync(dirname(auditAbs), { recursive: true });
+      writeFileSync(auditAbs, JSON.stringify(readyAudit, null, 2));
+
+      expect(checkStage0TranscriptAuditFile(auditAbs).ready).toBe(true);
+      expect(checkStage0TranscriptAuditFile(join(dir, 'missing.json')).ready).toBe(false);
+
+      const passEntry = JSON.parse(
+        readFileSync(join(import.meta.dir, 'fixtures/prereg-practices/pass-counted.json'), 'utf8'),
+      ) as PracticeEntry;
+
+      // Without stage0_transcript_audit, existing entries remain valid
+      expect(checkEntry(passEntry, dir)).toEqual([]);
+
+      // With ready stage0_transcript_audit path, passes
+      expect(checkEntry({ ...passEntry, stage0_transcript_audit: auditRel }, dir)).toEqual([]);
+
+      // With pending inline stage0_transcript_audit, fails closed
+      const pendingProblems = checkEntry({ ...passEntry, stage0_transcript_audit: pendingAudit }, dir);
+      expect(pendingProblems.some(p => p.includes('stage0_transcript_audit'))).toBe(true);
+
+      // Path traversal / absolute paths rejected
+      const badPathProblems = checkEntry({ ...passEntry, stage0_transcript_audit: '/tmp/transcript-audit.json' }, dir);
+      expect(badPathProblems.some(p => p.includes('repo-relative'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
