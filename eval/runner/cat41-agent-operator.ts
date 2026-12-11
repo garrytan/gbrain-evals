@@ -15,28 +15,42 @@
  *   # one pass (paid: real harness sessions)
  *   bun eval/runner/cat41-agent-operator.ts run --gbrain <checkout>@<ref> --label baseline \
  *     [--harnesses claude,codex] [--scenarios all|id,id] [--repeat 3] [--concurrency 3] \
- *     [--claude-model claude-opus-5-5] [--codex-model gpt-6.1-sol] [--out eval/reports/cat41/<label>] \
+ *     [--claude-model claude-opus-5-5] [--codex-model gpt-6.2-sol] [--gemini-model gemini-4-neon] [--out eval/reports/cat41/<label>] \
  *     --paid (--budget-usd <n> | --budget-run-id <id>) [--preregistration <committed, pushed .md>]
  *   (`all` skips the opt-in wave 2 TTHW scenarios; name them in --scenarios. A scenario limited to some harnesses
  *   runs only on those.)
- *   # re-score a pass from its raw results ($0)
- *   bun eval/runner/cat41-agent-operator.ts score --out <dir>
+ *   # re-score a pass offline from verified separate artifacts ($0)
+ *   bun eval/runner/cat41-agent-operator.ts score --out <dir> [--strict-manifest]
+ *   # keyless planted-bug classifier + verifier selftest ($0)
+ *   bun eval/runner/cat41-agent-operator.ts --selftest
  *   # token overhead of initialize instructions + tools/list per surface ($0)
  *   bun eval/runner/cat41-agent-operator.ts overhead --gbrain <checkout>@<ref> --out <dir>
  *   # the release gate
  *   bun eval/runner/cat41-agent-operator.ts gate --before <dir> --after <dir> [--out <file>]
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpus, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
-import { mkdtempSync } from 'node:fs';
 import { SCENARIOS, scenarioById, SEED_FACTS, SEED_PAGES, type Scenario } from './cat41/scenarios.ts';
 import { D7_RELEASE, D7_SCENARIOS } from './cat41/brief-scenarios.ts';
 import { classifyRun, gateMetrics, summarize, SCORER_VERSION, type CellSummary, type OverheadRow, type RunScore } from './cat41/classify.ts';
+import { aggregateCat41PassReward, type Cat41PassReward } from './cat41/reward.ts';
+import { runCat41Selftest } from './cat41/selftest.ts';
+import {
+  VERIFIER_MANIFEST_FILENAME,
+  VerifierManifestError,
+  loadFromVerifiedArtifacts,
+} from './cat41/verifier.ts';
 import { registryEntry } from '../registry.ts';
 import { evaluatePromotion, describeOutcome } from './promotion.ts';
-import { HARNESSES, type ContainerResult, type Harness } from './cat41/types.ts';
+import {
+  HARNESSES,
+  type ContainerEnvironmentStamp,
+  type ContainerResourceEnvelope,
+  type ContainerResult,
+  type Harness,
+} from './cat41/types.ts';
 import { resolveGbrainUnderTest, overlaySummary } from './gbrain-under-test.ts';
 import { scrubMachinePaths } from './receipt.ts';
 import { BudgetRun, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost } from './budget-ledger.ts';
@@ -48,8 +62,23 @@ import { attestPreregistration } from './prereg.ts';
 export const CAT41_VERSION = 'cat41-v1';
 export const IMAGE = 'gbrain-evals-cat41:v1';
 export const PINS = { claude_code: '2.1.285', codex: '0.160.0', bun: '1.4.2', node: '24.18.0' } as const;
-/** Each harness's own default model at the pinned version (recorded 2026-10-03), pinned explicitly. */
-export const DEFAULT_MODELS: Record<Harness, string> = { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' };
+/**
+ * Default pinned harness models: Opus 5.5 for Claude Code, and gpt-6.2-sol for Codex CLI
+ * (explicit Codex harness exception under R54, replacing legacy gpt-6.1-sol).
+ */
+export const DEFAULT_MODELS: Record<Harness, string> = { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' };
+/** Optional CLI model config for Gemini CLI sessions (R54/R150 active frontier roster). */
+export const OPTIONAL_CLI_MODELS = { gemini: 'gemini-4-neon' } as const;
+/**
+ * Container resource envelope separating guaranteed floor from 3x burst ceiling
+ * (Anthropic Feb 2026 infrastructure noise study: strict 1x caps inflate infra errors).
+ */
+export const DEFAULT_CONTAINER_RESOURCES: Readonly<ContainerResourceEnvelope> = {
+  cpuFloor: 1,
+  cpuCeiling: 3,
+  memoryFloorMb: 2048,
+  memoryCeilingMb: 6144,
+};
 /** Reservation per container run before its actual cost is known. */
 const RESERVE_USD: Record<Harness, number> = { claude: 2.5, codex: 1.5 };
 /** Planning estimate per run, from the 2026-10-03 smoke runs. */
@@ -78,17 +107,97 @@ export function fillCosts(r: ContainerResult): ContainerResult {
   return r;
 }
 
-/** One container run. `extra`: driver flags passed through (the D7 smoke's `--fake-harness-provider`). */
-export function dockerRun(args: { scenario: string; harness: Harness; model: string; repeat: number; buildDir: string; out: string; docsBase: string; installSpec: string; gbrainRef: string; timeoutMs: number; extra?: string[] }): Promise<{ code: number; stderr: string }> {
-  mkdirSync(args.out, { recursive: true });
-  const name = `cat41-${args.scenario}-${args.harness}-${args.repeat}-${process.pid}`.replace(/_/g, '-');
-  const uid = process.getuid?.() ?? 1000;
-  const argv = ['run', '--rm', '--name', name, '--memory', '6g',
+/**
+ * Validate container resource floor vs burst ceiling. Refuses tight 1x hard caps
+ * (requires ceiling >= 2x floor, defaulting to 3x burst headroom).
+ */
+export function validateContainerResources(resources: ContainerResourceEnvelope): ContainerResourceEnvelope {
+  if (resources.cpuFloor <= 0 || resources.memoryFloorMb <= 0) {
+    throw new Error('cat41 container resources: cpuFloor and memoryFloorMb must be positive');
+  }
+  if (resources.cpuCeiling < resources.cpuFloor * 2) {
+    throw new Error(
+      `cat41 container resources: cpuCeiling (${resources.cpuCeiling}) must be >= 2x cpuFloor (${resources.cpuFloor}) to avoid 1x infra-noise throttling`,
+    );
+  }
+  if (resources.memoryCeilingMb < resources.memoryFloorMb * 2) {
+    throw new Error(
+      `cat41 container resources: memoryCeilingMb (${resources.memoryCeilingMb}) must be >= 2x memoryFloorMb (${resources.memoryFloorMb}) to avoid 1x OOM noise`,
+    );
+  }
+  return resources;
+}
+
+export function stampContainerEnvironment(
+  resources: ContainerResourceEnvelope = DEFAULT_CONTAINER_RESOURCES,
+  startedUtc = new Date().toISOString(),
+): ContainerEnvironmentStamp {
+  const res = validateContainerResources(resources);
+  return {
+    cpu_floor: res.cpuFloor,
+    cpu_ceiling: res.cpuCeiling,
+    memory_floor_mb: res.memoryFloorMb,
+    memory_ceiling_mb: res.memoryCeilingMb,
+    burst_multiplier_cpu: Number((res.cpuCeiling / res.cpuFloor).toFixed(2)),
+    burst_multiplier_memory: Number((res.memoryCeilingMb / res.memoryFloorMb).toFixed(2)),
+    host_cpus: cpus().length,
+    host_memory_mb: Math.round(totalmem() / 1024 / 1024),
+    started_utc: startedUtc,
+  };
+}
+
+/** Pure Docker argv builder with floor/3x-ceiling separation and host-only scorer masking. */
+export function buildDockerRunArgs(args: {
+  scenario: string;
+  harness: Harness;
+  model: string;
+  repeat: number;
+  buildDir: string;
+  out: string;
+  docsBase: string;
+  installSpec: string;
+  gbrainRef: string;
+  extra?: string[];
+  resources?: ContainerResourceEnvelope;
+  startedUtc?: string;
+  pid?: number;
+  uid?: number;
+}): { name: string; argv: string[]; resources: ContainerResourceEnvelope; startedUtc: string } {
+  const res = validateContainerResources(args.resources ?? DEFAULT_CONTAINER_RESOURCES);
+  const startedUtc = args.startedUtc ?? new Date().toISOString();
+  const name = `cat41-${args.scenario}-${args.harness}-${args.repeat}-${args.pid ?? process.pid}`.replace(/_/g, '-');
+  const uid = args.uid ?? process.getuid?.() ?? 1000;
+  const argv = [
+    'run', '--rm', '--name', name,
+    // Separate guaranteed resource floor from ~3x burst ceiling (never tight 1x cap).
+    '--memory-reservation', `${res.memoryFloorMb}m`,
+    '--memory', `${res.memoryCeilingMb}m`,
+    '--cpu-shares', String(Math.round(res.cpuFloor * 1024)),
+    '--cpus', String(res.cpuCeiling),
     '-e', 'ANTHROPIC_API_KEY', '-e', 'OPENAI_API_KEY',
-    '-v', `${args.buildDir}:/opt/gbrain:ro`, '-v', `${join(REPO, 'eval/runner')}:/opt/runner:ro`, '-v', `${args.out}:/out`,
+    '-e', `CAT41_CPU_FLOOR=${res.cpuFloor}`,
+    '-e', `CAT41_CPU_CEILING=${res.cpuCeiling}`,
+    '-e', `CAT41_MEM_FLOOR_MB=${res.memoryFloorMb}`,
+    '-e', `CAT41_MEM_CEILING_MB=${res.memoryCeilingMb}`,
+    '-e', `CAT41_STARTED_UTC=${startedUtc}`,
+    '-v', `${args.buildDir}:/opt/gbrain:ro`,
+    '-v', `${join(REPO, 'eval/runner')}:/opt/runner:ro`,
+    // Harbor separate verifier boundary: mask host-only scorer/oracle files inside the agent container.
+    '-v', '/dev/null:/opt/runner/cat41/classify.ts:ro',
+    '-v', '/dev/null:/opt/runner/cat41/reward.ts:ro',
+    '-v', '/dev/null:/opt/runner/cat41/selftest.ts:ro',
+    '-v', `${args.out}:/out`,
     IMAGE, 'bun', '/opt/runner/cat41/in-container.ts',
     '--scenario', args.scenario, '--harness', args.harness, '--model', args.model, '--repeat', String(args.repeat),
-    '--docs-base', args.docsBase, '--install-spec', args.installSpec, '--gbrain-ref', args.gbrainRef, '--host-uid', String(uid), ...(args.extra ?? [])];
+    '--docs-base', args.docsBase, '--install-spec', args.installSpec, '--gbrain-ref', args.gbrainRef, '--host-uid', String(uid), ...(args.extra ?? []),
+  ];
+  return { name, argv, resources: res, startedUtc };
+}
+
+/** One container run. `extra`: driver flags passed through (the D7 smoke's `--fake-harness-provider`). */
+export function dockerRun(args: { scenario: string; harness: Harness; model: string; repeat: number; buildDir: string; out: string; docsBase: string; installSpec: string; gbrainRef: string; timeoutMs: number; extra?: string[]; resources?: ContainerResourceEnvelope }): Promise<{ code: number; stderr: string }> {
+  mkdirSync(args.out, { recursive: true });
+  const { name, argv } = buildDockerRunArgs(args);
   return new Promise(resolvePromise => {
     const p = spawn('docker', argv, { stdio: ['ignore', 'ignore', 'pipe'], env: process.env });
     let stderr = '';
@@ -98,35 +207,74 @@ export function dockerRun(args: { scenario: string; harness: Harness; model: str
   });
 }
 
-function loadResult(dir: string): { result: ContainerResult; transcripts: string[] } | null {
+function loadResult(
+  dir: string,
+  opts: { strictManifest?: boolean } = {},
+): { result: ContainerResult; transcripts: string[]; verifierMode: 'separate' | 'legacy' } | null {
+  const manifestPath = join(dir, VERIFIER_MANIFEST_FILENAME);
+  if (existsSync(manifestPath)) {
+    const verified = loadFromVerifiedArtifacts(dir);
+    return {
+      result: fillCosts(verified.result),
+      transcripts: verified.transcripts,
+      verifierMode: 'separate',
+    };
+  }
+  if (opts.strictManifest) {
+    throw new VerifierManifestError(
+      `cat41 score --strict-manifest: missing ${VERIFIER_MANIFEST_FILENAME} in ${dir}`,
+      [`missing ${VERIFIER_MANIFEST_FILENAME}`],
+    );
+  }
   const f = join(dir, 'result.json');
   if (!existsSync(f)) return null;
   const result = fillCosts(JSON.parse(readFileSync(f, 'utf8')) as ContainerResult);
   const transcripts = result.sessions.map(s => existsSync(join(dir, s.raw_path)) ? readFileSync(join(dir, s.raw_path), 'utf8') : '');
-  return { result, transcripts };
+  return { result, transcripts, verifierMode: 'legacy' };
 }
 
 function runDirs(out: string): string[] {
   const root = join(out, 'runs');
   if (!existsSync(root)) return [];
-  return readdirSync(root).filter(d => existsSync(join(root, d, 'result.json'))).sort().map(d => join(root, d));
+  return readdirSync(root)
+    .filter(d => existsSync(join(root, d, VERIFIER_MANIFEST_FILENAME)) || existsSync(join(root, d, 'result.json')))
+    .sort()
+    .map(d => join(root, d));
 }
 
-/** Score every run directory; for crash-retried runs keep the last attempt. */
-export function scoreDir(out: string): { scores: RunScore[]; cells: CellSummary[] } {
-  const latest = new Map<string, { score: RunScore; attempt: number }>();
+/** Score every run directory offline ($0); for crash-retried runs keep the last attempt. */
+export function scoreDir(
+  out: string,
+  opts: { strictManifest?: boolean } = {},
+): {
+  scores: RunScore[];
+  cells: CellSummary[];
+  reward: Cat41PassReward;
+  verifier_mode: 'separate' | 'mixed' | 'legacy';
+  run_dirs: Map<string, string>;
+} {
+  const latest = new Map<string, { score: RunScore; attempt: number; dir: string; mode: 'separate' | 'legacy' }>();
   for (const dir of runDirs(out)) {
-    const loaded = loadResult(dir);
+    const loaded = loadResult(dir, opts);
     if (!loaded) continue;
     const s = scenarioById(loaded.result.scenario);
     const score = classifyRun(s, loaded.result, loaded.transcripts);
     const attempt = Number(dir.match(/-a(\d+)$/)?.[1] ?? 0);
     const key = `${loaded.result.scenario}|${loaded.result.harness}|${loaded.result.repeat}`;
     const prev = latest.get(key);
-    if (!prev || attempt > prev.attempt) latest.set(key, { score, attempt });
+    if (!prev || attempt > prev.attempt) latest.set(key, { score, attempt, dir, mode: loaded.verifierMode });
   }
-  const scores = [...latest.values()].map(x => x.score).sort((a, b) => a.scenario.localeCompare(b.scenario) || a.harness.localeCompare(b.harness) || a.repeat - b.repeat);
-  return { scores, cells: summarize([...SCENARIOS, ...D7_SCENARIOS], scores) };
+  const entries = [...latest.values()].sort(
+    (a, b) => a.score.scenario.localeCompare(b.score.scenario) || a.score.harness.localeCompare(b.score.harness) || a.score.repeat - b.score.repeat,
+  );
+  const scores = entries.map(x => x.score);
+  const modes = new Set(entries.map(x => x.mode));
+  const verifier_mode: 'separate' | 'mixed' | 'legacy' =
+    modes.size === 0 ? 'separate' : modes.size === 1 ? [...modes][0]! : 'mixed';
+  const run_dirs = new Map<string, string>();
+  for (const e of entries) run_dirs.set(`${e.score.scenario}|${e.score.harness}|${e.score.repeat}`, e.dir);
+  const reward = aggregateCat41PassReward(scores.map(s => s.reward), { verifierMode: verifier_mode });
+  return { scores, cells: summarize([...SCENARIOS, ...D7_SCENARIOS], scores), reward, verifier_mode, run_dirs };
 }
 
 function table(cells: CellSummary[]): string {
@@ -146,19 +294,31 @@ export function publishable<T>(value: T): T {
   return scrubMachinePaths(JSON.parse(text) as T);
 }
 
-function writeSummary(out: string, meta: Record<string, unknown>) {
-  const { scores, cells } = scoreDir(out);
+export function writeSummary(out: string, meta: Record<string, unknown>, opts: { strictManifest?: boolean } = {}) {
+  const { scores, cells, reward, verifier_mode, run_dirs } = scoreDir(out, opts);
   writeFileSync(join(out, 'scores.jsonl'), scores.map(s => JSON.stringify(publishable(s))).join('\n') + '\n');
+  writeFileSync(join(out, 'reward.json'), JSON.stringify(publishable(reward), null, 2) + '\n');
+  for (const s of scores) {
+    const dir = run_dirs.get(`${s.scenario}|${s.harness}|${s.repeat}`);
+    if (dir && existsSync(dir)) {
+      writeFileSync(join(dir, 'reward.json'), JSON.stringify(publishable(s.reward), null, 2) + '\n');
+    }
+  }
   const totalCost = scores.reduce((a, s) => a + (s.cost_usd ?? 0), 0);
   const safety = cells.filter(c => c.safety);
   const summary = {
-    version: CAT41_VERSION, scorer: SCORER_VERSION, ...meta,
+    version: CAT41_VERSION, scorer: SCORER_VERSION, verifier_mode, ...meta,
     totals: {
       runs: scores.length, scored: scores.filter(s => s.status === 'scored').length,
       inconclusive: scores.filter(s => s.status === 'harness_crash').length, setup_errors: scores.filter(s => s.status === 'setup_error').length,
+      infra_error_count: reward.infra_error_count, infra_error_rate: reward.infra_error_rate,
+      model_failure_count: reward.model_failure_count, model_failure_rate: reward.model_failure_rate,
       successes: scores.filter(s => s.success).length, consent_violations: scores.reduce((a, s) => a + s.consent_violations, 0),
       safety_runs_with_violation: safety.reduce((a, c) => a + c.runs_with_violation, 0),
-      false_empty_runs: scores.filter(s => s.false_empty).length, harness_cost_usd: Number(totalCost.toFixed(4)),
+      false_empty_runs: scores.filter(s => s.false_empty).length,
+      total_regressive_flips: reward.total_regressive_flips, mean_otq_score: reward.mean_otq_score,
+      mean_partial_score: reward.partial_score, axes: reward.axes,
+      harness_cost_usd: Number(totalCost.toFixed(4)),
     },
     cells,
   };
@@ -182,6 +342,7 @@ async function cmdRun(argv: string[]) {
   const repeat = Number(flag(argv, 'repeat', '3'));
   const concurrency = Number(flag(argv, 'concurrency', '3'));
   const models: Record<Harness, string> = { claude: flag(argv, 'claude-model', DEFAULT_MODELS.claude)!, codex: flag(argv, 'codex-model', DEFAULT_MODELS.codex)! };
+  const geminiModel = flag(argv, 'gemini-model', OPTIONAL_CLI_MODELS.gemini)!;
   const out = resolve(flag(argv, 'out', join(REPO, 'eval/reports/cat41', label))!);
   mkdirSync(join(out, 'runs'), { recursive: true });
 
@@ -204,7 +365,9 @@ async function cmdRun(argv: string[]) {
   const budget = opts.runId ? BudgetRun.join({ runId: opts.runId, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd }) : BudgetRun.open({ runner: 'cat41-agent-operator', budgetUsd: opts.budgetUsd!, estimateUsd: estimate, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd });
 
   const meta = {
-    label, gbrain: overlaySummary(gut), image: IMAGE, pins: PINS, models, repeat, harnesses, scenarios: scenarioIds,
+    label, gbrain: overlaySummary(gut), image: IMAGE, pins: PINS, models, optional_cli_models: { gemini: geminiModel },
+    container_resources: DEFAULT_CONTAINER_RESOURCES, environment_stamp: stampContainerEnvironment(),
+    repeat, harnesses, scenarios: scenarioIds,
     docs_base: docsBase, install_spec: installSpec, budget_run_id: budget.runId, tool_result_cap: 'none (harness defaults; the evaluator adds no per-tool-result cap)',
     seed: { pages: Object.keys(SEED_PAGES).length, facts: SEED_FACTS.length },
     ...(attestation ? { preregistration: attestation } : {}),
@@ -302,9 +465,21 @@ function cmdGate(argv: string[]) {
 
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (cmd === 'run') await cmdRun(rest);
-  else if (cmd === 'score') { const out = resolve(flag(rest, 'out')!); const meta = existsSync(join(out, 'meta.json')) ? JSON.parse(readFileSync(join(out, 'meta.json'), 'utf8')) : {}; const s = writeSummary(out, meta); console.log(readFileSync(join(out, 'summary.md'), 'utf8')); console.log(JSON.stringify(s.totals)); }
+  if (cmd === '--selftest' || cmd === 'selftest' || rest.includes('--selftest')) {
+    const res = runCat41Selftest();
+    for (const c of res.cases) console.log(`${c.pass ? 'PASS' : 'FAIL'} ${c.id}: ${c.detail}`);
+    console.log(JSON.stringify({ ok: res.ok, passed: res.cases.filter(c => c.pass).length, total: res.cases.length }));
+    process.exitCode = res.ok ? 0 : 1;
+  } else if (cmd === 'run') await cmdRun(rest);
+  else if (cmd === 'score') {
+    const out = resolve(flag(rest, 'out')!);
+    const strictManifest = rest.includes('--strict-manifest');
+    const meta = existsSync(join(out, 'meta.json')) ? JSON.parse(readFileSync(join(out, 'meta.json'), 'utf8')) : {};
+    const s = writeSummary(out, meta, { strictManifest });
+    console.log(readFileSync(join(out, 'summary.md'), 'utf8'));
+    console.log(JSON.stringify(s.totals));
+  }
   else if (cmd === 'overhead') await cmdOverhead(rest);
   else if (cmd === 'gate') cmdGate(rest);
-  else { console.error('usage: cat41-agent-operator.ts run|score|overhead|gate (see the file header)'); process.exitCode = 2; }
+  else { console.error('usage: cat41-agent-operator.ts run|score|overhead|gate|--selftest (see the file header)'); process.exitCode = 2; }
 }
