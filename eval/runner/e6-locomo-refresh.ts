@@ -3588,18 +3588,18 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     }
   }
 
-  const comparisonDefs: Array<{ key: string; armA: ArmName; armB: ArmName }> = [
+  const comparisonDefs: Array<{ id: string; armA: ArmName; armB: ArmName }> = [
     ...campaign.gbrainArms.map(spec => ({
-      key: `${spec.arm}_minus_paste`,
+      id: `${spec.arm}_minus_paste`,
       armA: 'whole-conversation-paste' as ArmName,
       armB: spec.arm as ArmName,
     })),
   ];
   if (campaign.gbrainArms.some(s => s.arm === 'gbrain_5k') && campaign.gbrainArms.some(s => s.arm === 'gbrain_12k')) {
-    comparisonDefs.push({ key: 'gbrain_12k_minus_gbrain_5k', armA: 'gbrain_5k', armB: 'gbrain_12k' });
+    comparisonDefs.push({ id: 'gbrain_12k_minus_gbrain_5k', armA: 'gbrain_5k', armB: 'gbrain_12k' });
   }
   const pooledComparisonsRaw = new Map<string, { pairs: PairedItem[]; aCorrect: number; bCorrect: number; bOnly: number; aOnly: number }>(
-    comparisonDefs.map(d => [d.key, { pairs: [], aCorrect: 0, bCorrect: 0, bOnly: 0, aOnly: 0 }]),
+    comparisonDefs.map(d => [d.id, { pairs: [], aCorrect: 0, bCorrect: 0, bOnly: 0, aOnly: 0 }]),
   );
 
   const perReader: Record<string, unknown> = {};
@@ -3751,8 +3751,8 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     let primaryPaired: Record<string, unknown> | null = null;
     for (const def of comparisonDefs) {
       const isPrimary = def.armA === 'whole-conversation-paste' && def.armB === campaign.gbrainArm;
-      const res = computePaired(def.armA, def.armB, def.key, isPrimary);
-      pairedComparisons[def.key] = res;
+      const res = computePaired(def.armA, def.armB, def.id, isPrimary);
+      pairedComparisons[def.id] = res;
       if (isPrimary) primaryPaired = res;
     }
 
@@ -3829,9 +3829,9 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
   const pooledComparisons: Record<string, unknown> = {};
   if (gate.passes && campaign.gbrainArms.length > 1) {
     for (const def of comparisonDefs) {
-      const bucket = pooledComparisonsRaw.get(def.key)!;
+      const bucket = pooledComparisonsRaw.get(def.id)!;
       const d = bucket.pairs.length ? clusteredPairedDelta(bucket.pairs, { draws: 10_000, seed: campaign.defaultSeed }) : null;
-      pooledComparisons[def.key] = d
+      pooledComparisons[def.id] = d
         ? {
             arm_a: def.armA,
             arm_b: def.armB,
