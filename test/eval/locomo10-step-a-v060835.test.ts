@@ -1234,7 +1234,23 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6305 pre-paid gate)', () =>
       delete missingSentSafety.sent;
       writeFileSync(p5kPath, [JSON.stringify(missingSentSafety), ...lines.slice(1)].join('\n') + '\n');
       expect(() => cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection)).toThrow(/missing Particle req.sent or response_meta.weight_version/i);
+
+      // Missing/null effort_effective on Particle row FAILS CLOSED
+      const missingEffortRow = JSON.parse(lines[2]!) as Record<string, any>;
+      missingEffortRow.sent = { ...missingEffortRow.sent, effort_effective: null };
+      writeFileSync(p5kPath, [...lines.slice(0, 2), JSON.stringify(missingEffortRow), ...lines.slice(3)].join('\n') + '\n');
+      expect(() => cmdAnalyze(['analyze', '--out', dir], dir, fixtureSelection)).toThrow(/missing Particle req.sent or response_meta.weight_version/i);
       writeFileSync(p5kPath, p5kOrig);
+
+      // Explicit --baseline-judgments on Step A STILL enforces pinned v0.60.829.0 SHA-256
+      const altBaseLines = readFileSync(V060829_BASELINE_JUDGMENTS_PATH, 'utf8').trim().split('\n');
+      const altRow = JSON.parse(altBaseLines[0]!) as Record<string, unknown>;
+      altRow.score = altRow.score === 1 ? 0 : 1;
+      const altBaselinePath = join(dir, 'alt-baseline.jsonl');
+      writeFileSync(altBaselinePath, [JSON.stringify(altRow), ...altBaseLines.slice(1)].join('\n') + '\n');
+      expect(() =>
+        cmdAnalyze(['analyze', '--out', dir, '--baseline-judgments', altBaselinePath], dir, fixtureSelection),
+      ).toThrow(/SHA-256 mismatch/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1314,7 +1330,7 @@ describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and repor
     expect(report.multi_hop_5k_to_12k_flip_diagnostics.length).toBe(3);
 
     const preregMd = readFileSync(PREREG_MD_PATH, 'utf8');
-    expect(preregMd).toContain('Amendment 1 (2026-12-11');
+    expect(preregMd).toContain('### Amendment 1 (written 2026-12-11');
     expect(reportMd).toContain('Preregistration deviation (Amendment 1)');
 
     const sparsePaths = readFileSync(join(ROOT, 'scripts/ci-sparse-paths.txt'), 'utf8');
@@ -1390,6 +1406,20 @@ describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and repor
           baselinePath: wrongJudgePath,
         }),
       ).toThrow(/judge mismatch/i);
+
+      // 5. Missing/null/empty effort_effective fails closed in Particle provenance checks
+      expect(
+        classifyParticleProvenance({
+          sent: { effort_sent: 'medium', effort_effective: null, output_limit: 16000 },
+          response_meta: { weight_version: null },
+        }),
+      ).toBe('missing');
+      expect(
+        hasRequiredParticleProvenance({
+          sent: { effort_sent: 'medium', effort_effective: '   ', output_limit: 16000 },
+          response_meta: { weight_version: null },
+        }),
+      ).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

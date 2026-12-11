@@ -517,7 +517,14 @@ export type ParticleProvenanceKind =
 
 export function hasParticleRequestProvenance(ans: Pick<AnswerRow, 'sent'>): boolean {
   const limit = ans.sent?.output_limit;
-  return typeof limit === 'number' && Number.isFinite(limit) && limit > 0;
+  const effort = ans.sent?.effort_effective;
+  return (
+    typeof limit === 'number' &&
+    Number.isFinite(limit) &&
+    limit > 0 &&
+    typeof effort === 'string' &&
+    effort.trim().length > 0
+  );
 }
 
 export function hasParticleResponseMetaProvenance(ans: Pick<AnswerRow, 'response_meta'>): boolean {
@@ -4414,7 +4421,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
           questions,
           verifiedCurrentScore: (arm, reader, qid) => verifiedScoresByKey.get(`${arm}|${reader}|${qid}`) ?? null,
           baselinePath,
-          ...(usingDefaultStepABaseline ? { expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256 } : {}),
+          ...(campaign.id === STEP_A_CAMPAIGN_ID ? { expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256 } : {}),
         })
       : null;
 

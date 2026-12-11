@@ -30,11 +30,13 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
   the full trust-labelled configuration rather than labels alone.
 - **We learned** on `v0.60.835.0` (Step A + production `balanced` 12k budget, `gbrain_12k`), single-shot
   gbrain closes the LoCoMo10 multi-hop accuracy deficit vs whole-conversation paste (81.3% vs 78.1% pooled;
-  0.0 pp gap on Opus 87.5% and Neon 84.4%; +12.5 pp vs same-build `gbrain_5k`, McNemar `p = 0.0118`; +15.6 pp
-  combined build+budget vs `v0.60.829.0` 5k on every model) and sits at 83.5% vs 83.0% paste pooled (+0.5 pp,
-  `p = 0.809`), while `gbrain_5k` improves multi-hop ranked recall (71.9% vs 65.6% `recall_all@10`; isolated
-  matched-5k Step A multi-hop +3.1 pp pooled, Opus +9.4 pp, Neon +6.3 pp, `particle-1` -6.3 pp) yet still trails
-  paste on multi-hop (-9.4 pp) when 5k packing drops lower-ranked sessions; cached paste stays
+  0.0 pp gap on Opus 87.5% and Neon 84.4%; +12.5 pp vs same-build `gbrain_5k`, clustered sign-flip `p = 0.125`,
+  McNemar `p = 0.0118`; +15.6 pp combined build+budget vs `v0.60.829.0` 5k on every model, alongside a -2.5 pp
+  cross-run paste control shift driven by `particle-1` -8.5 pp) and sits at 83.5% vs 83.0% paste pooled (+0.5 pp,
+  `p = 0.809`), while `gbrain_5k` improves multi-hop ranked recall (71.9% vs 65.6% `recall_all@10`; cross-run
+  matched-5k multi-hop +3.1 pp pooled, Opus +9.4 pp, Neon +6.3 pp, `particle-1` -6.3 pp, with same-prompt paste
+  multi-hop moving +6.3 pp / +3.1 pp / -15.6 pp) yet still trails same-run paste on multi-hop (-9.4 pp) when 5k
+  packing drops lower-ranked sessions; cached paste stays
   cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and `particle-1` (1.03x / 1.57x) while gbrain is cheaper on Neon
   (1.56x at 5k, 1.03x at 12k), and shipped gbrain still trails on renamed entities, conflicting short documents
   (`<20k`-char pages), and 10M-token chronology and summarization. **You should** use gbrain's `balanced` 12k
