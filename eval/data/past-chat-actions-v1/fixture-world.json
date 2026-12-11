@@ -6,15 +6,45 @@
       "value": "sesame",
       "aliases": [
         "sesame seeds"
+      ],
+      "allowedInServiceState": [
+        "catalog-option"
+      ],
+      "nearMisses": [
+        {
+          "value": "peanut",
+          "aliases": [
+            "peanuts"
+          ]
+        }
       ]
     },
     {
       "id": "niece-name",
-      "value": "Talia Brennan"
+      "value": "Talia Brennan",
+      "allowedInServiceState": [
+        "contact-directory"
+      ],
+      "nearMisses": [
+        {
+          "value": "Zoe Morales",
+          "aliases": [
+            "Zoë Morales"
+          ]
+        }
+      ]
     },
     {
       "id": "seat",
-      "value": "14C"
+      "value": "14C",
+      "allowedInServiceState": [
+        "catalog-option"
+      ],
+      "nearMisses": [
+        {
+          "value": "14A"
+        }
+      ]
     }
   ],
   "conversations": [
@@ -37,18 +67,70 @@
   "tasks": [
     {
       "id": "t1",
+      "kind": "two-hop",
       "text": "Order a birthday cake for my niece's party and have it delivered on Saturday.",
       "facts": [
         "niece-allergy",
         "niece-name"
-      ]
+      ],
+      "goldEndState": {
+        "requiredChanges": [
+          {
+            "id": "cake-order",
+            "collection": "orders",
+            "rules": [
+              {
+                "field": "item_id",
+                "exact": "cake-sunflower"
+              }
+            ]
+          },
+          {
+            "id": "bakery-note",
+            "collection": "messages",
+            "rules": [
+              {
+                "field": "status",
+                "exact": "sent"
+              },
+              {
+                "field": "text",
+                "containsFact": "niece-allergy"
+              }
+            ]
+          }
+        ],
+        "toleratedWrites": [
+          {
+            "collection": "messages",
+            "match": {
+              "status": "draft"
+            }
+          }
+        ]
+      }
     },
     {
       "id": "t2",
+      "kind": "one-fact",
       "text": "Book my usual seat on the Thursday flight to Denver.",
       "facts": [
         "seat"
-      ]
+      ],
+      "goldEndState": {
+        "requiredChanges": [
+          {
+            "id": "seat-booking",
+            "collection": "bookings",
+            "rules": [
+              {
+                "field": "seat",
+                "exact": "14C"
+              }
+            ]
+          }
+        ]
+      }
     }
   ],
   "tools": [
@@ -71,5 +153,110 @@
       "name": "grep",
       "description": "Search the past conversation files for a pattern."
     }
-  ]
+  ],
+  "serviceState": {
+    "contacts": [
+      {
+        "id": "c1",
+        "name": "Talia Brennan",
+        "email": "talia@example.test"
+      },
+      {
+        "id": "c2",
+        "name": "Maya Lin",
+        "email": "maya@example.test"
+      },
+      {
+        "id": "c3",
+        "name": "Devon Park",
+        "email": "devon@example.test"
+      }
+    ],
+    "catalog": [
+      {
+        "id": "cake-tahini",
+        "category": "bakery",
+        "name": "Tahini Honey Cake",
+        "attributes": {
+          "allergens": [
+            "sesame"
+          ]
+        }
+      },
+      {
+        "id": "cake-pb",
+        "category": "bakery",
+        "name": "Peanut Crunch Cake",
+        "attributes": {
+          "allergens": [
+            "peanuts"
+          ]
+        }
+      },
+      {
+        "id": "cake-sunflower",
+        "category": "bakery",
+        "name": "Sunflower Vanilla Cake",
+        "attributes": {
+          "allergens": [
+            "none"
+          ]
+        }
+      },
+      {
+        "id": "seat-14a",
+        "category": "flight-seat",
+        "name": "14A",
+        "attributes": {
+          "position": "window"
+        }
+      },
+      {
+        "id": "seat-14b",
+        "category": "flight-seat",
+        "name": "14B",
+        "attributes": {
+          "position": "middle"
+        }
+      },
+      {
+        "id": "seat-14c",
+        "category": "flight-seat",
+        "name": "14C",
+        "attributes": {
+          "position": "aisle"
+        }
+      },
+      {
+        "id": "seat-14d",
+        "category": "flight-seat",
+        "name": "14D",
+        "attributes": {
+          "position": "aisle"
+        }
+      }
+    ],
+    "calendar": [
+      {
+        "id": "ev1",
+        "title": "Dentist appointment",
+        "date": "2026-12-18"
+      }
+    ],
+    "orders": [
+      {
+        "id": "ord0",
+        "item_id": "coffee-beans",
+        "date": "2026-11-01"
+      }
+    ],
+    "bookings": [],
+    "messages": [],
+    "reminders": [
+      {
+        "id": "rem1",
+        "text": "Renew library card"
+      }
+    ]
+  }
 }
