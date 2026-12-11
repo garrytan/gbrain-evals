@@ -29,7 +29,7 @@
  *   bun eval/runner/cat41-agent-operator.ts gate --before <dir> --after <dir> [--out <file>]
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { SCENARIOS, scenarioById, SEED_FACTS, SEED_PAGES, type Scenario } from './cat41/scenarios.ts';
@@ -221,6 +221,35 @@ export function safeLoadContainerResult(
   }
 }
 
+/** Extract actual session spend/tokens from a parseable result.json for ledger settlement only (never scoring). */
+export function extractFallbackSettlement(
+  dir: string,
+): { usd: number; input_tokens: number; output_tokens: number } | null {
+  const f = join(dir, 'result.json');
+  if (!existsSync(f)) return null;
+  try {
+    const parsed = fillCosts(JSON.parse(readFileSync(f, 'utf8')) as ContainerResult);
+    if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) return null;
+    if (!parsed.sessions.every(x => x.cost_usd != null)) return null;
+    return {
+      usd: parsed.sessions.reduce((a, x) => a + (x.cost_usd ?? 0), 0),
+      input_tokens: parsed.sessions.reduce((a, x) => a + (x.input_tokens ?? 0), 0),
+      output_tokens: parsed.sessions.reduce((a, x) => a + (x.output_tokens ?? 0), 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Quarantine a rejected attempt's manifest/result in place so scoreDir skips it while preserving forensic logs. */
+export function quarantineRejectedAttempt(dir: string, reason: string): void {
+  writeFileSync(join(dir, 'manifest-error.log'), reason + '\n');
+  const mp = join(dir, VERIFIER_MANIFEST_FILENAME);
+  if (existsSync(mp)) renameSync(mp, join(dir, 'verifier-manifest.rejected.json'));
+  const rp = join(dir, 'result.json');
+  if (existsSync(rp)) renameSync(rp, join(dir, 'result.rejected.json'));
+}
+
 function loadResult(
   dir: string,
   opts: { strictManifest?: boolean } = {},
@@ -400,18 +429,29 @@ async function cmdRun(argv: string[]) {
           if (sc.status !== 'harness_crash') return;
           continue;
         }
-        console.log(`[cat41] ${s.id} ${h} r${r} a${attempt}: discarding corrupt prior artifacts (${prev.error}); retrying`);
+        // Preserve corrupt prior attempt evidence on disk; quarantine its manifest and advance to next attempt.
+        quarantineRejectedAttempt(dir, prev.error ?? 'corrupt prior artifacts');
+        console.log(`[cat41] ${s.id} ${h} r${r} a${attempt}: quarantined corrupt prior artifacts (${prev.error}); advancing attempt`);
+        continue;
       }
-      rmSync(dir, { recursive: true, force: true });
+      if (existsSync(join(dir, 'verifier-manifest.rejected.json'))) continue;
       const resId = budget.reserve(RESERVE_USD[h], `cat41 ${s.id} ${h} r${r} a${attempt}`);
+      rmSync(dir, { recursive: true, force: true });
       const t0 = Date.now();
       const d = await dockerRun({ scenario: s.id, harness: h, model: models[h], repeat: r, buildDir: gut.root, out: dir, docsBase, installSpec, gbrainRef: commit, timeoutMs: s.timeoutMs * 3 });
       const loadAttempt = safeLoadContainerResult(dir);
       const loaded = loadAttempt.loaded;
-      const cost = loaded ? loaded.result.sessions.reduce((a, x) => a + (x.cost_usd ?? 0), 0) : null;
-      budget.settle(resId, loaded && loaded.result.sessions.every(x => x.cost_usd != null) ? { usd: cost!, input_tokens: loaded.result.sessions.reduce((a, x) => a + (x.input_tokens ?? 0), 0), output_tokens: loaded.result.sessions.reduce((a, x) => a + (x.output_tokens ?? 0), 0) } : null);
+      const settlement = loaded && loaded.result.sessions.every(x => x.cost_usd != null)
+        ? {
+            usd: loaded.result.sessions.reduce((a, x) => a + (x.cost_usd ?? 0), 0),
+            input_tokens: loaded.result.sessions.reduce((a, x) => a + (x.input_tokens ?? 0), 0),
+            output_tokens: loaded.result.sessions.reduce((a, x) => a + (x.output_tokens ?? 0), 0),
+          }
+        : extractFallbackSettlement(dir);
+      const cost = settlement ? settlement.usd : null;
+      budget.settle(resId, settlement);
       if (!loaded) {
-        if (loadAttempt.error) writeFileSync(join(dir, 'manifest-error.log'), loadAttempt.error + '\n');
+        if (loadAttempt.error) quarantineRejectedAttempt(dir, loadAttempt.error);
         writeFileSync(join(dir, 'docker-stderr.log'), d.stderr);
         console.log(`[cat41] ${s.id} ${h} r${r}: container failed (exit ${d.code}${loadAttempt.error ? `; ${loadAttempt.error}` : ''})`);
         continue;

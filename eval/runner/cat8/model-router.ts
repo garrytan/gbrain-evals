@@ -76,9 +76,9 @@ export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBoun
     provider: 'gemini',
     canonical: 'gemini:gemini-4-neon',
     bareId: 'gemini-4-neon',
-    // Bounded at 24,576 by default (2026-12-11 Wave 3A guard: avoids both 16K silent empty-200 truncation and uncapped 65K blowups).
-    defaultMaxOutputTokens: 24_576,
-    minOutputTokens: 16_384,
+    // Matches shared GEMINI_READER_MIN_OUTPUT_TOKENS (32,768) in model-limits.ts so reasoning never starves output tokens.
+    defaultMaxOutputTokens: 32_768,
+    minOutputTokens: 32_768,
     maxOutputTokens: 65_536,
     defaultEffort: 'high',
   },
@@ -259,7 +259,24 @@ export async function runCat8AgentLoop(
   const route = resolveCat8RouteConfig(config);
 
   if (route.provider === 'anthropic') {
-    const client = config.client ?? new Anthropic({ timeout: route.timeoutMs });
+    let client = config.client;
+    if (!client) {
+      if (config.fetchImpl || config.env) {
+        const key = config.env?.ANTHROPIC_API_KEY?.trim();
+        if (!key) {
+          throw new Error(
+            'cat8 model router: Anthropic route with injected env/fetchImpl requires opts.client or ANTHROPIC_API_KEY in opts.env (never falls back to live process credentials)',
+          );
+        }
+        client = new Anthropic({
+          apiKey: key,
+          fetch: config.fetchImpl,
+          timeout: route.timeoutMs,
+        });
+      } else {
+        client = new Anthropic({ timeout: route.timeoutMs });
+      }
+    }
     return runAgentLoop(probeId, probeText, state, {
       client,
       model: route.bareModel,
@@ -376,6 +393,12 @@ export async function runCat8AgentLoop(
     }
 
     if (toolCalls.length === 0) {
+      const finish = (response.finish ?? '').toLowerCase();
+      const normalFinish = finish === '' || finish === 'stop' || finish === 'end_turn';
+      if (!normalFinish) {
+        stopReason = 'agent_malformed';
+        break;
+      }
       finalAnswerText = assistantText.trim();
       evidenceRefs = extractSlugs(finalAnswerText);
       turns.push({

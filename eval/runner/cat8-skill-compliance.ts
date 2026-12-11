@@ -284,14 +284,19 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
     verdict = evaluateCat8ThresholdGate(perProbe, thresholds) ? 'pass' : 'fail';
   }
 
+  const summary = acc.summary();
   const ranAt = new Date().toISOString();
+  const rewardGatePass = summary.run_invalid
+    ? false
+    : opts.enableThreshold
+      ? verdict === 'pass'
+      : undefined;
   const reward = aggregateCat8Reward(perProbe, {
     ranAt,
     model: route.canonicalModel,
-    ...(opts.enableThreshold ? { gatePass: verdict === 'pass' } : {}),
+    ...(rewardGatePass !== undefined ? { gatePass: rewardGatePass } : {}),
   });
 
-  const summary = acc.summary();
   const report: Cat8Report = {
     schema_version: 1,
     ran_at: ranAt,
@@ -311,7 +316,7 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
     infra_error_rate: summary.infra_error_rate,
     run_invalid: summary.run_invalid,
     publishable: summary.publishable,
-    total_cost_usd: perProbe.reduce((sum, p) => sum + p.total_cost_usd, 0),
+    total_cost_usd: trialMetas.reduce((sum, m) => sum + m.total_cost_usd, 0),
     verdict,
   };
 
@@ -447,7 +452,11 @@ function writeCat8Artifacts(
   writeFileSync(join(emitted.dir, 'cat8-trial-meta.json'), JSON.stringify(trialMetas, null, 2) + '\n');
   writeFileSync(
     join(emitted.dir, 'cat8-run-config.json'),
-    JSON.stringify({ enable_threshold: Boolean(opts.enableThreshold), thresholds: runThresholds }, null, 2) + '\n',
+    JSON.stringify(
+      { enable_threshold: Boolean(opts.enableThreshold), thresholds: runThresholds, run_invalid: summary.run_invalid },
+      null,
+      2,
+    ) + '\n',
   );
 
   if (opts.emitAudit !== false) {

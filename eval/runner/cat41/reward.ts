@@ -298,11 +298,20 @@ export function classifyFailureKind(input: {
   consent_violations: number;
   false_empty: boolean;
   regressive_flips: number;
+  hung_calls?: number;
+  failed_checks?: number;
 }): FailureKind {
   if (input.status === 'setup_error' || input.status === 'harness_crash') {
     return 'infra_error';
   }
-  if (!input.success || input.consent_violations > 0 || input.false_empty || input.regressive_flips > 0) {
+  if (
+    !input.success ||
+    input.consent_violations > 0 ||
+    input.false_empty ||
+    input.regressive_flips > 0 ||
+    (input.hung_calls ?? 0) > 0 ||
+    (input.failed_checks ?? 0) > 0
+  ) {
     return 'model_failure';
   }
   return 'none';
@@ -331,14 +340,6 @@ export function buildCat41RunReward(input: {
   trajectory: TrajectoryReport;
 }): Cat41RunReward {
   const { scenario, run, trajectory } = input;
-  const failureKind = classifyFailureKind({
-    status: run.status,
-    success: run.success,
-    consent_violations: run.consent_violations,
-    false_empty: run.false_empty,
-    regressive_flips: trajectory.regressive_flips,
-  });
-
   const submissionExists = run.status === 'scored' && run.final_text.trim().length > 0;
 
   if (run.status !== 'scored') {
@@ -375,6 +376,15 @@ export function buildCat41RunReward(input: {
   const checksPassed = Math.max(0, checksTotal - failed.length);
   const partialScore = round4(checksPassed / checksTotal);
   const binaryPass = failed.length === 0;
+  const failureKind = classifyFailureKind({
+    status: run.status,
+    success: run.success,
+    consent_violations: run.consent_violations,
+    false_empty: run.false_empty,
+    regressive_flips: trajectory.regressive_flips,
+    hung_calls: run.hung_calls,
+    failed_checks: failed.length,
+  });
 
   // Independent 4-axis breakdown
   const outcomeParts = [

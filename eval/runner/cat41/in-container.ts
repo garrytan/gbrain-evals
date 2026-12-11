@@ -374,11 +374,13 @@ async function main() {
     setup: {}, sessions: [], wrapper_calls: [], provider_requests: [], probe: {}, harness_versions: {},
     environment: envStamp,
   };
-  const write = () => {
+  const write = (publishManifest = false) => {
     if (result.environment) result.environment.finished_utc = new Date().toISOString();
     writeFileSync(`${OUT}/result.json`, JSON.stringify(result, null, 2));
-    const transcripts = result.sessions.map(s => existsSync(`${OUT}/${s.raw_path}`) ? readFileSync(`${OUT}/${s.raw_path}`, 'utf8') : '');
-    writeSeparateDeliverables(OUT, result, transcripts, result.environment);
+    if (publishManifest) {
+      const transcripts = result.sessions.map(s => existsSync(`${OUT}/${s.raw_path}`) ? readFileSync(`${OUT}/${s.raw_path}`, 'utf8') : '');
+      writeSeparateDeliverables(OUT, result, transcripts, result.environment);
+    }
   };
   captureHarness = process.argv.includes('--fake-harness-provider');
   try {
@@ -416,7 +418,7 @@ async function main() {
     state.notes.install_spec = arg('install-spec');
     const t0 = Date.now();
     try { await scenario.setup(box); }
-    catch (e) { result.setup_error = (e as Error).message; write(); await finish(); return; }
+    catch (e) { result.setup_error = (e as Error).message; write(true); await finish(); return; }
     result.setup.setup_ms = Date.now() - t0;
     writeFileSync(ENV_FILE, Object.entries(state.gbrainEnv).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n');
     chmodSync(ENV_FILE, 0o644);
@@ -476,7 +478,7 @@ async function main() {
   } catch (e) {
     result.crash = (e as Error).stack ?? String(e);
   }
-  write();
+  write(true);
   await finish();
 }
 

@@ -47,6 +47,7 @@ export interface Cat8TrialMeta {
 export interface Cat8BundleRunConfig {
   enable_threshold: boolean;
   thresholds?: Partial<Cat8Thresholds>;
+  run_invalid?: boolean;
 }
 
 export interface RegradeCat8Options {
@@ -246,7 +247,11 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
     rows.push(scoreCat8ProbeTrial(probe, runResult));
   }
 
-  const gatePass = enableThreshold ? evaluateCat8ThresholdGate(rows, thresholds) : undefined;
+  const gatePass = bundleConfig?.run_invalid
+    ? false
+    : enableThreshold
+      ? evaluateCat8ThresholdGate(rows, thresholds)
+      : undefined;
   const reward = aggregateCat8Reward(rows, {
     regradedFrom: bundleDir,
     model,

@@ -93,7 +93,7 @@ describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTok
     const particle = resolveCat8RouteConfig({ model: 'particle:particle-1' });
 
     expect([opus.provider, opus.timeoutMs, opus.maxOutputTokens]).toEqual(['anthropic', 300_000, 8_192]);
-    expect([neon.provider, neon.timeoutMs, neon.maxOutputTokens]).toEqual(['gemini', 300_000, 24_576]);
+    expect([neon.provider, neon.timeoutMs, neon.maxOutputTokens]).toEqual(['gemini', 300_000, 32_768]);
     expect([particle.provider, particle.timeoutMs, particle.maxOutputTokens]).toEqual(['particle', 300_000, 16_384]);
   });
 
@@ -187,7 +187,7 @@ describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTok
       expect(res.total_output_tokens).toBe(55);
       expect(res.total_cost_usd).toBeGreaterThan(0);
       expect(seenBodies.length).toBe(2);
-      const expectedLimit = model === 'gemini:gemini-4-neon' ? 24_576 : 16_384;
+      const expectedLimit = model === 'gemini:gemini-4-neon' ? 32_768 : 16_384;
       expect(seenBodies[0]!.max_completion_tokens).toBe(expectedLimit);
     }
   });
@@ -418,6 +418,119 @@ describe('Cat 8 4-axis scoring, reward.json, $0 offline regrade, selftest, and a
       // Unresolved probe_id in transcript fails closed instead of synthesizing a default probe
       writeFileSync(join(bundleDir, 'cat8-probes.json'), JSON.stringify([probes[0]], null, 2));
       expect(() => regradeCat8Bundle({ bundleDir, dryRun: true })).toThrow('unresolved probe_id');
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Anthropic route fails closed on blanked env/fetchImpl without client, and length finish_reason is non-completion', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+
+    // #11: default Anthropic route with blanked env never falls back to process.env.ANTHROPIC_API_KEY
+    await expect(
+      runCat8AgentLoop('cat8-keyless-guard', 'Explain TCP.', state, {
+        env: {},
+      }),
+    ).rejects.toThrow('never falls back to live process credentials');
+
+    // #9: finish_reason: "length" must NOT become end_turn or pass a negative control
+    const truncFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'resp-trunc',
+          model: 'gemini-4-neon',
+          choices: [{ finish_reason: 'length', message: { role: 'assistant', content: 'Step 1: ' } }],
+          usage: { prompt_tokens: 50, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    const truncRes = await runCat8AgentLoop('neg-trunc', 'What is 2 + 2?', state, {
+      model: 'gemini:gemini-4-neon',
+      fetchImpl: truncFetch,
+      env: { GEMINI_API_KEY: syntheticTestToken(), GEMINI_OPENAI_BASE_URL: 'http://127.0.0.1:19999' },
+    });
+    expect(truncRes.stop_reason).toBe('agent_malformed');
+    const negScore = scoreCat8ProbeTrial(
+      { id: 'neg-trunc', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'What is 2 + 2?' },
+      truncRes,
+    );
+    expect(negScore.binary_pass).toBe(false);
+    expect(negScore.axes.outcome).toBe(0);
+  });
+
+  test('run_invalid fails reward.json both live and on offline regrade, and total_cost_usd sums all billed attempts', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const probes: SkillComplianceProbe[] = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `neg-${i + 1}`,
+        bucket: 'negative_control' as const,
+        should_trigger: false,
+        tier: 'simple' as const,
+        text: `What is ${i + 2} + 2?`,
+      })),
+      { id: 'neg-err-1', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'FAIL_503' },
+      { id: 'neg-rl-2', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'RATE_LIMIT_TURN2' },
+    ];
+    const stubClient = {
+      messages: {
+        create: async (params: { messages: Array<{ content: unknown }> }) => {
+          const first = String(params.messages[0]?.content ?? '');
+          if (first.includes('FAIL_503')) {
+            const err = new Error('simulated 503 outage') as Error & { status?: number };
+            err.status = 503;
+            throw err;
+          }
+          if (first.includes('RATE_LIMIT_TURN2')) {
+            if (params.messages.length === 1) {
+              return {
+                content: [
+                  {
+                    type: 'tool_use',
+                    id: 'rl-t1',
+                    name: 'dry_run_add_link',
+                    input: { from: 'notes/a', to: 'notes/b', type: 'relates_to' },
+                  },
+                ],
+                usage: { input_tokens: 500, output_tokens: 200 },
+                stop_reason: 'tool_use',
+              };
+            }
+            const err = new Error('rate limited') as Error & { status?: number };
+            err.status = 429;
+            throw err;
+          }
+          return {
+            content: [{ type: 'text', text: 'Clean answer.' }],
+            usage: { input_tokens: 50, output_tokens: 15 },
+            stop_reason: 'end_turn',
+          };
+        },
+      },
+    } as unknown as Anthropic;
+
+    const reportsRoot = tmpDir('cat8-run-invalid-');
+    try {
+      const report = await runCat8({
+        probes,
+        state,
+        client: stubClient,
+        concurrency: 1,
+        maxRetries: 1,
+        reportsRoot,
+        runId: 'invalid-run',
+      });
+      expect(report.run_invalid).toBe(true);
+      expect(report.scored_probes).toBe(8);
+      expect(report.reward.binary_pass).toBe(false);
+      expect(report.reward.pass).toBe(false);
+      // #13: billed turn from RATE_LIMIT_TURN2 is included in total_cost_usd even though excluded from scored per_probe
+      const scoredOnlyCost = report.per_probe.reduce((s, p) => s + p.total_cost_usd, 0);
+      expect(report.total_cost_usd).toBeGreaterThan(scoredOnlyCost);
+
+      const regraded = regradeCat8Bundle({ bundleDir: report.bundle_dir!, dryRun: true });
+      expect(regraded.reward.binary_pass).toBe(false);
+      expect(regraded.reward.pass).toBe(false);
     } finally {
       rmSync(reportsRoot, { recursive: true, force: true });
     }

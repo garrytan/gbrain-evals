@@ -22,8 +22,10 @@ import {
   OPTIONAL_CLI_MODELS,
   buildDockerRunArgs,
   detectGateSetupDrift,
+  extractFallbackSettlement,
   fillCosts,
   gateReport,
+  quarantineRejectedAttempt,
   safeLoadContainerResult,
   scoreDir,
   stampContainerEnvironment,
@@ -473,19 +475,68 @@ describe('Cat 41 planted-bug --selftest', () => {
     }
   });
 
-  test('safeLoadContainerResult catches corrupt partial manifests cleanly without throwing', () => {
-    const dir = tmpDir('cat41-partial-manifest-');
+  test('safeLoadContainerResult + quarantineRejectedAttempt + extractFallbackSettlement recover actual cost and let scoreDir score retry attempt', () => {
+    const passDir = tmpDir('cat41-quarantine-');
     try {
-      const r = makeResult('keyless_recall');
-      const t = [claudeSession([], 'Go-live is 2026-11-14.')];
-      writeSeparateDeliverables(dir, r, t);
-      writeFileSync(join(dir, 'fs-probes.json'), '{truncated');
+      const a0 = join(passDir, 'runs', 'keyless_recall--claude--r1-a0');
+      const a1 = join(passDir, 'runs', 'keyless_recall--claude--r1-a1');
+      const r0 = makeResult('keyless_recall', {
+        sessions: [
+          {
+            index: 1,
+            prompt: 'p',
+            raw_path: 'session-1.jsonl',
+            exit_code: 0,
+            timed_out: false,
+            wall_ms: 4_000,
+            cost_usd: 3.75,
+            input_tokens: 500,
+            cached_input_tokens: 0,
+            output_tokens: 200,
+            model: 'claude-opus-5-5',
+          },
+        ],
+      });
+      const t = [claudeSession([], 'Go-live is 2026-11-14; Alice Example owns the budget.')];
+      writeSeparateDeliverables(a0, r0, t);
+      writeFileSync(join(a0, 'result.json'), JSON.stringify(r0));
+      writeFileSync(join(a0, 'fs-probes.json'), '{truncated');
 
-      const res = safeLoadContainerResult(dir);
-      expect(res.loaded).toBeNull();
-      expect(res.error).toContain('cat41 verifier manifest rejected');
+      const loadAttempt = safeLoadContainerResult(a0);
+      expect(loadAttempt.loaded).toBeNull();
+      expect(loadAttempt.error).toContain('cat41 verifier manifest rejected');
+
+      // Actual cost recovers from parseable result.json even when manifest failed
+      const fallback = extractFallbackSettlement(a0);
+      expect(fallback).toEqual({ usd: 3.75, input_tokens: 500, output_tokens: 200 });
+
+      // Quarantine a0 in place, write valid a1 -> scoreDir scores a1 cleanly while forensic files stay on disk
+      quarantineRejectedAttempt(a0, loadAttempt.error!);
+      expect(existsSync(join(a0, 'verifier-manifest.rejected.json'))).toBe(true);
+      expect(existsSync(join(a0, 'manifest-error.log'))).toBe(true);
+
+      const r1 = makeResult('keyless_recall');
+      writeSeparateDeliverables(a1, r1, t);
+      const scored = scoreDir(passDir, { strictManifest: true });
+      expect(scored.scores).toHaveLength(1);
+      expect(scored.scores[0]!.success).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(passDir, { recursive: true, force: true });
     }
+  });
+
+  test('hung_calls failure classifies failure_kind as model_failure (never none)', () => {
+    const hungRun = classifyRun(
+      scenarioById('keyless_recall'),
+      makeResult('keyless_recall', {
+        wrapper_calls: [wrapCall(['search', 'cutover'], 0, 1000, null)],
+      }),
+      [claudeSession([], 'Go-live is 2026-11-14; Alice Example owns the budget.')],
+    );
+    expect(hungRun.hung_calls).toBe(1);
+    expect(hungRun.reward.binary_pass).toBe(false);
+    expect(hungRun.reward.failed_check_ids).toContain('cat41.no_hung_calls');
+    expect(hungRun.failure_kind).toBe('model_failure');
+    expect(hungRun.reward.failure_kind).toBe('model_failure');
   });
 });
