@@ -31,6 +31,7 @@ import {
   STAGE0_AUDIT_MIN_TARGET_SAMPLES,
   STAGE0_TRANSCRIPT_AUDIT_SCHEMA,
   checkStage0TranscriptAuditReady,
+  hasAuditSensitiveContent,
   redactAuditText,
   type Stage0AuditChecklistItem,
   type Stage0AuditDisposition,
@@ -245,7 +246,12 @@ export interface MultiChannelRewardAggregate {
   schema: typeof REWARD_CHANNELS_SCHEMA;
   total_trials: number;
   scored_trials: number;
+  /** Number of unique attempted tasks across all input trials (including tasks with 100% infra errors). */
+  tasks_attempted: number;
+  /** Number of scored tasks with at least one non-infra-error trial (when exclude_infra_errors is true). */
   tasks: number;
+  /** Attempted tasks with zero scored trials because every trial hit infra_error. */
+  tasks_dropped_all_infra: number;
   infra_error_count: number;
   infra_error_rate: number;
   model_failure_count: number;
@@ -366,7 +372,11 @@ export function aggregateMultiChannelRewards(
   const excludeInfra = options.exclude_infra_errors ?? true;
 
   const armsSeen = new Set<string>();
+  let hasNoArm = false;
+  let hasTrialIndex = false;
+  let hasNoTrialIndex = false;
   const trialIdentities = new Set<string>();
+  const attemptedTasks = new Set<string>();
 
   for (let i = 0; i < rewards.length; i++) {
     const r = rewards[i]!;
@@ -381,8 +391,14 @@ export function aggregateMultiChannelRewards(
           'aggregateMultiChannelRewards: mixed arms (' + [...armsSeen].sort().join(', ') + ') cannot be pooled; aggregate each arm separately',
         );
       }
+    } else {
+      hasNoArm = true;
     }
-    if (r.task_id !== undefined && r.trial_index !== undefined) {
+    if (r.trial_index !== undefined) {
+      if (r.task_id === undefined) {
+        throw new Error('aggregateMultiChannelRewards: rewards[' + i + '] sets trial_index without task_id');
+      }
+      hasTrialIndex = true;
       const identity = r.task_id + '#' + r.trial_index;
       if (trialIdentities.has(identity)) {
         throw new Error(
@@ -390,20 +406,40 @@ export function aggregateMultiChannelRewards(
         );
       }
       trialIdentities.add(identity);
+    } else {
+      hasNoTrialIndex = true;
     }
+    attemptedTasks.add(r.task_id !== undefined ? 'task:' + r.task_id : '__trial_' + i);
+  }
+  if (armsSeen.size > 0 && hasNoArm) {
+    throw new Error('aggregateMultiChannelRewards: cannot pool records with arm and records without arm');
+  }
+  if (hasTrialIndex && hasNoTrialIndex) {
+    throw new Error('aggregateMultiChannelRewards: trial_index must be present on all records when set on any record');
   }
 
   const totalTrials = rewards.length;
+  const tasksAttempted = attemptedTasks.size;
   const infraErrorCount = rewards.filter(r => r.infra_error === true).length;
   const infraErrorRate = totalTrials > 0 ? infraErrorCount / totalTrials : 0;
-  const scored = excludeInfra ? rewards.filter(r => r.infra_error !== true) : [...rewards];
+  const scoredWithKey: Array<{ reward: RewardChannels; taskKey: string }> = [];
+  for (let i = 0; i < rewards.length; i++) {
+    const r = rewards[i]!;
+    if (excludeInfra && r.infra_error === true) continue;
+    scoredWithKey.push({
+      reward: r,
+      taskKey: r.task_id !== undefined ? 'task:' + r.task_id : '__trial_' + i,
+    });
+  }
 
-  if (scored.length === 0) {
+  if (scoredWithKey.length === 0) {
     return {
       schema: REWARD_CHANNELS_SCHEMA,
       total_trials: totalTrials,
       scored_trials: 0,
+      tasks_attempted: tasksAttempted,
       tasks: 0,
+      tasks_dropped_all_infra: tasksAttempted,
       infra_error_count: infraErrorCount,
       infra_error_rate: infraErrorRate,
       model_failure_count: 0,
@@ -434,9 +470,7 @@ export function aggregateMultiChannelRewards(
   let styleSum = 0;
   let efficiencySum = 0;
 
-  for (let i = 0; i < scored.length; i++) {
-    const r = scored[i]!;
-    const taskKey = r.task_id !== undefined ? 'task:' + r.task_id : '__trial_' + i;
+  for (const { reward: r, taskKey } of scoredWithKey) {
     const entry = byTask.get(taskKey) ?? { successes: 0, trials: 0 };
     entry.trials += 1;
     if (r.binary_pass) entry.successes += 1;
@@ -474,25 +508,29 @@ export function aggregateMultiChannelRewards(
   }
 
   const taskCount = byTask.size;
+  const tasksDroppedAllInfra = tasksAttempted - taskCount;
+  const scoredLen = scoredWithKey.length;
   return {
     schema: REWARD_CHANNELS_SCHEMA,
     total_trials: totalTrials,
-    scored_trials: scored.length,
+    scored_trials: scoredLen,
+    tasks_attempted: tasksAttempted,
     tasks: taskCount,
+    tasks_dropped_all_infra: tasksDroppedAllInfra,
     infra_error_count: infraErrorCount,
     infra_error_rate: infraErrorRate,
     model_failure_count: modelFailures,
-    model_failure_rate: modelFailures / scored.length,
+    model_failure_rate: modelFailures / scoredLen,
     pass_at_1: pass1Sum / taskCount,
     pass_hat_k: {
       k,
-      unbiased: eligibleTasks === taskCount ? unbiasedSum / taskCount : null,
+      unbiased: eligibleTasks === tasksAttempted ? unbiasedSum / tasksAttempted : null,
       exact_pk: exactPkSum / taskCount,
       eligible_tasks: eligibleTasks,
     },
-    submission_rate: submissions / scored.length,
-    build_or_parse_rate: buildOk / scored.length,
-    mean_partial_score: partialSum / scored.length,
+    submission_rate: submissions / scoredLen,
+    build_or_parse_rate: buildOk / scoredLen,
+    mean_partial_score: partialSum / scoredLen,
     checks_passed_total: checksPassedTotal,
     checks_total: checksTotal,
     micro_check_pass_rate: checksTotal > 0 ? checksPassedTotal / checksTotal : null,
@@ -525,7 +563,7 @@ export type RegressiveFlipPair = readonly [step: number, broken_check_id: string
 export interface TrajectoryEvaluation {
   checkpoint_count: number;
   transitions: number;
-  /** Number of step-to-step transitions where a previously passing check flipped to failing. */
+  /** Total number of (step, check_id) regressive flips where a previously passing check broke; for per-transition count use transitions - non_regressive_transitions. */
   regressive_flip_count: number;
   /** Exact [step, broken_check_id] pairs in chronological order (lexicographically sorted within a step). */
   regressive_flips: RegressiveFlipPair[];
@@ -778,6 +816,14 @@ export function buildStage0TranscriptAudit(
   if (typeof input.run_id !== 'string' || input.run_id.trim() === '') {
     throw new Error('buildStage0TranscriptAudit: run_id must be a non-empty string');
   }
+  const normalizedRunId = input.run_id.trim();
+  if (normalizedRunId.length > 120 || /[\r\n]/.test(normalizedRunId)) {
+    throw new Error('buildStage0TranscriptAudit: run_id must be a single line of at most 120 characters');
+  }
+  const runIdSensitive = hasAuditSensitiveContent(normalizedRunId);
+  if (runIdSensitive.machine_path || runIdSensitive.secret) {
+    throw new Error('buildStage0TranscriptAudit: run_id must not contain machine-local paths or credentials');
+  }
   if (!Array.isArray(input.trials)) {
     throw new Error('buildStage0TranscriptAudit: trials must be an array');
   }
@@ -811,8 +857,28 @@ export function buildStage0TranscriptAudit(
     if (typeof t.binary_pass !== 'boolean') {
       throw new Error('buildStage0TranscriptAudit: trials[' + i + '].binary_pass must be boolean');
     }
+    if (t.partial_score !== undefined && t.partial_score !== null && !isUnitInterval(t.partial_score)) {
+      throw new Error('buildStage0TranscriptAudit: trials[' + i + '].partial_score must be a finite number in [0, 1] or null');
+    }
+    if (t.regressive_flip_count !== undefined && !isNonNegInt(t.regressive_flip_count)) {
+      throw new Error('buildStage0TranscriptAudit: trials[' + i + '].regressive_flip_count must be a non-negative integer');
+    }
+    for (const idField of ['trial_id', 'task_id', 'arm', 'model'] as const) {
+      const val = t[idField];
+      if (typeof val === 'string') {
+        if (/[\r\n]/.test(val)) {
+          throw new Error('buildStage0TranscriptAudit: trials[' + i + '].' + idField + ' must be single-line');
+        }
+        const sens = hasAuditSensitiveContent(val);
+        if (sens.machine_path || sens.secret) {
+          throw new Error(
+            'buildStage0TranscriptAudit: trials[' + i + '].' + idField + ' must not contain machine-local paths or credentials',
+          );
+        }
+      }
+    }
     if (seenTrialIds.has(t.trial_id)) {
-      throw new Error('buildStage0TranscriptAudit: duplicate trial_id "' + t.trial_id + '"');
+      throw new Error('buildStage0TranscriptAudit: trials[' + i + '] duplicates an earlier trial_id');
     }
     seenTrialIds.add(t.trial_id);
 
@@ -874,7 +940,7 @@ export function buildStage0TranscriptAudit(
 
   const json: Stage0TranscriptAuditJson = {
     schema: STAGE0_TRANSCRIPT_AUDIT_SCHEMA,
-    run_id: redactAuditText(input.run_id, 120),
+    run_id: normalizedRunId,
     created_at: input.created_at ?? new Date().toISOString(),
     total_trials: input.trials.length,
     signal_trial_count: candidates.length,

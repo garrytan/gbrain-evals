@@ -13,8 +13,8 @@
  * new preregistration file needs a registry entry. Cost never appears here: the paid tier is a band, not a figure (R79).
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { SUSPENDED_SINCE, SUSPENSION_RULE, suspendedModelProblem } from './model-defaults.ts';
 import type { ManifestEntry, OrderProblem } from './prereg.ts';
 
@@ -304,8 +304,8 @@ const REDACT_CAPY_WORK_RE = /~\/\.capy\/work\//g;
 const REDACT_CAPY_DIR_RE = /~\/\.capy\//g;
 const REDACT_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'\x60<>]+/g;
 const REDACT_URL_CRED_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/gi;
-const REDACT_BEARER_RE = /\b(Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
-const REDACT_TOKEN_PREFIX_RE = /\b(?:sk-(?:ant-|proj-)?|AIza|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g;
+const REDACT_BEARER_RE = /\b(Bearer|Basic|Token)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
+const REDACT_TOKEN_PREFIX_RE = /\b(?:sk-(?:ant-|proj-)?|AIza|github_pat_|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g;
 
 // Anchored linear-time KV secret patterns (single prefix quantifier -> O(N), zero backtracking):
 // 1) Escaped JSON quotes inside serialized strings: \"password\": \"...\"
@@ -317,19 +317,26 @@ const REDACT_DQUOTED_SECRET_RE =
 // 3) Single-quoted values (permits double quotes inside single-quoted credentials)
 const REDACT_SQUOTED_SECRET_RE =
   /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|')?\s*[:=]\s*')((?:\\.|[^'\\])*)(')/gi;
-// 4) Unquoted key=value or Header: value (matches authorization and *-key; preserves plural *_tokens)
+// 4) Unquoted Authorization / Proxy-Authorization headers (redacts entire scheme + credential value)
+const REDACT_AUTH_HEADER_RE =
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/gi;
+// 5) Unquoted key=value or Header: value (matches *-key and optional quoted keys; preserves plural *_tokens)
 const REDACT_UNQUOTED_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;}{)\]]+)/gi;
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))([^\s"',;}{)\]]+)/gi;
+const TRAILING_PARTIAL_REDACT_MARKER_RE = /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?:_(?:K(?:E(?:Y)?)?)?)?)?)?)?)?)?)?)?)?$/;
+const TRAILING_DANGLING_SECRET_KEY_RE =
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*$/i;
 
 /** Redact credentials and machine-local paths from audit excerpts before persisting to JSON/Markdown. */
 export function redactAuditText(raw: string, maxLength = 400): string {
   let out = raw
     .replace(REDACT_URL_CRED_RE, '$1[REDACTED]@')
-    .replace(REDACT_BEARER_RE, '$1 [REDACTED]')
-    .replace(REDACT_TOKEN_PREFIX_RE, '[REDACTED_KEY]')
     .replace(REDACT_ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2')
     .replace(REDACT_DQUOTED_SECRET_RE, '$1[REDACTED]$3')
     .replace(REDACT_SQUOTED_SECRET_RE, '$1[REDACTED]$3')
+    .replace(REDACT_AUTH_HEADER_RE, '$1[REDACTED]')
+    .replace(REDACT_BEARER_RE, '$1 [REDACTED]')
+    .replace(REDACT_TOKEN_PREFIX_RE, '[REDACTED_KEY]')
     .replace(REDACT_UNQUOTED_SECRET_RE, '$1[REDACTED]')
     .replace(REDACT_WORKSPACE_RE, '')
     .replace(REDACT_HOME_UNIX_RE, '~')
@@ -342,20 +349,32 @@ export function redactAuditText(raw: string, maxLength = 400): string {
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (out.length > maxLength) {
-    out = out.slice(0, Math.max(0, maxLength - 3)) + '...';
+    let cut = out.slice(0, Math.max(0, maxLength - 3));
+    cut = cut.replace(TRAILING_PARTIAL_REDACT_MARKER_RE, '').trimEnd();
+    cut = cut.replace(TRAILING_DANGLING_SECRET_KEY_RE, '').trimEnd();
+    out = cut + '...';
   }
   return out;
 }
 
 const AUDIT_RAW_SECRET_CHECKS: readonly RegExp[] = [
   /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/i,
-  /\b(?:Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i,
-  /\b(?:sk-(?:ant-|proj-)?|AIza|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED\](?:"|'|\\")?)(?!\[REDACTED_KEY\])[^\s"',;}{)\]]+/i,
+  /\b(?:Bearer|Basic|Token)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i,
+  /\b(?:sk-(?:ant-|proj-)?|AIza|github_pat_|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Bearer\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Basic\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))[^\s"',;}{)\]]+/i,
 ];
 
 function hasUnredactedSecret(text: string): boolean {
   return AUDIT_RAW_SECRET_CHECKS.some(re => re.test(text));
+}
+
+/** Check whether an identifier or free-text string contains a machine-local path or unredacted credential. */
+export function hasAuditSensitiveContent(text: string): { machine_path: boolean; secret: boolean } {
+  return {
+    machine_path: AUDIT_MACHINE_PATH_RE.test(text),
+    secret: hasUnredactedSecret(text),
+  };
 }
 
 const VALID_STAGE0_DISPOSITIONS = new Set<Stage0AuditDisposition>([
@@ -432,6 +451,32 @@ export function checkStage0TranscriptAuditReady(
     problems.push('max_samples must be an integer in [1, ' + STAGE0_AUDIT_DEFAULT_MAX_SAMPLES + ']');
   }
 
+  const signalCounts = audit.signal_counts;
+  if (!isObject(signalCounts)) {
+    problems.push('signal_counts object is required');
+  } else {
+    let bucketSum = 0;
+    let allBucketsValid = true;
+    for (const key of ['infra_error', 'regressive_flip', 'unexpected_pass', 'failed_trial'] as const) {
+      const val = signalCounts[key];
+      if (!isNonNegInt(val)) {
+        problems.push('signal_counts.' + key + ' must be a non-negative integer');
+        allBucketsValid = false;
+      } else {
+        bucketSum += val;
+        if (isNonNegInt(audit.signal_trial_count) && val > audit.signal_trial_count) {
+          problems.push('signal_counts.' + key + ' (' + val + ') cannot exceed signal_trial_count (' + audit.signal_trial_count + ')');
+        }
+        if (isNonNegInt(audit.total_trials) && val > audit.total_trials) {
+          problems.push('signal_counts.' + key + ' (' + val + ') cannot exceed total_trials (' + audit.total_trials + ')');
+        }
+      }
+    }
+    if (allBucketsValid && isNonNegInt(audit.signal_trial_count) && bucketSum < audit.signal_trial_count) {
+      problems.push('sum of signal_counts (' + bucketSum + ') cannot be less than signal_trial_count (' + audit.signal_trial_count + ')');
+    }
+  }
+
   if (audit.audit_completed !== true) {
     problems.push('audit_completed must be true before launching a counted wave');
   }
@@ -494,36 +539,38 @@ export function checkStage0TranscriptAuditReady(
       problems.push('items[' + i + '] must be an object with non-empty trial_id');
       continue;
     }
+    const idSensitive = AUDIT_MACHINE_PATH_RE.test(item.trial_id) || hasUnredactedSecret(item.trial_id);
+    const itemLabel = idSensitive ? 'items[' + i + ']' : 'items[' + i + '] (' + item.trial_id + ')';
     if (seenAuditTrialIds.has(item.trial_id)) {
-      problems.push('items[' + i + '] (' + item.trial_id + ') duplicates an earlier audited trial_id');
+      problems.push(itemLabel + ' duplicates an earlier audited trial_id');
     } else {
       seenAuditTrialIds.add(item.trial_id);
     }
     const disp = item.disposition as Stage0AuditDisposition;
     if (!VALID_STAGE0_DISPOSITIONS.has(disp)) {
-      problems.push('items[' + i + '] (' + item.trial_id + ') has invalid disposition "' + String(item.disposition) + '"');
+      problems.push(itemLabel + ' has invalid disposition "' + String(item.disposition) + '"');
     }
     if (item.reviewed === true && disp !== 'pending' && VALID_STAGE0_DISPOSITIONS.has(disp)) {
       reviewedCount += 1;
     } else {
-      problems.push('items[' + i + '] (' + item.trial_id + ') is not yet reviewed with a non-pending disposition');
+      problems.push(itemLabel + ' is not yet reviewed with a non-pending disposition');
     }
     if (disp === 'grader_bug' || disp === 'grader_exploit') {
       graderDefects += 1;
       if (blockOnDefects) {
         problems.push(
-          'items[' + i + '] (' + item.trial_id + ') flagged ' + disp + ': fix grader defect and rerun Stage-0 before scaling',
+          itemLabel + ' flagged ' + disp + ': fix grader defect and rerun Stage-0 before scaling',
         );
       }
     }
-    for (const field of ['error_summary', 'transcript_excerpt', 'transcript_path', 'notes'] as const) {
+    for (const field of ['trial_id', 'task_id', 'arm', 'model', 'error_summary', 'transcript_excerpt', 'transcript_path', 'notes'] as const) {
       const val = item[field];
       if (typeof val === 'string') {
         if (AUDIT_MACHINE_PATH_RE.test(val)) {
-          problems.push('items[' + i + '] (' + item.trial_id + ').' + field + ' contains an unredacted machine-local path');
+          problems.push(itemLabel + '.' + field + ' contains an unredacted machine-local path');
         }
         if (hasUnredactedSecret(val)) {
-          problems.push('items[' + i + '] (' + item.trial_id + ').' + field + ' contains an unredacted credential');
+          problems.push(itemLabel + '.' + field + ' contains an unredacted credential');
         }
       }
     }
@@ -567,18 +614,49 @@ export function checkStage0TranscriptAuditFile(
   return checkStage0TranscriptAuditReady(parsed, options);
 }
 
+const MAX_STAGE0_AUDIT_FILE_BYTES = 5 * 1024 * 1024;
+
 function checkStage0Audit(entry: PracticeEntry, cwd: string): string[] {
   const audit = entry.stage0_transcript_audit;
   if (audit === undefined) return [];
+  const expectedRunId = entry.stage0_run_id;
+  if (!isText(expectedRunId)) {
+    return ['stage0_run_id is required when stage0_transcript_audit is declared so the audit binds to this campaign'];
+  }
+  const boundOptions: Stage0AuditReadinessOptions = { expected_run_id: expectedRunId.trim() };
   if (isText(audit)) {
-    if (audit.startsWith('/') || audit.startsWith('~') || audit.includes('..') || /^[A-Za-z]:\\/.test(audit)) {
+    if (audit.startsWith('/') || audit.startsWith('~') || audit.includes('..') || audit.includes('\\') || /^[A-Za-z]:/.test(audit)) {
       return ['stage0_transcript_audit path must be repo-relative without ".." or machine-local prefixes'];
     }
-    const res = checkStage0TranscriptAuditFile(join(cwd, audit));
+    const candidatePath = resolve(cwd, audit);
+    if (!existsSync(candidatePath)) {
+      return [`stage0_transcript_audit: file not found: ${audit}`];
+    }
+    let rootReal: string;
+    let targetReal: string;
+    let st: ReturnType<typeof statSync>;
+    try {
+      rootReal = realpathSync(cwd);
+      targetReal = realpathSync(candidatePath);
+      st = statSync(targetReal);
+    } catch (err) {
+      return [`stage0_transcript_audit: unable to stat file: ${err instanceof Error ? err.message : String(err)}`];
+    }
+    const rel = relative(rootReal, targetReal);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      return ['stage0_transcript_audit resolves outside the repository root'];
+    }
+    if (!st.isFile()) {
+      return ['stage0_transcript_audit must be a regular file'];
+    }
+    if (st.size > MAX_STAGE0_AUDIT_FILE_BYTES) {
+      return [`stage0_transcript_audit exceeds maximum size (${MAX_STAGE0_AUDIT_FILE_BYTES} bytes)`];
+    }
+    const res = checkStage0TranscriptAuditFile(targetReal, boundOptions);
     return res.problems.map(p => `stage0_transcript_audit: ${p}`);
   }
   if (isObject(audit)) {
-    const res = checkStage0TranscriptAuditReady(audit);
+    const res = checkStage0TranscriptAuditReady(audit, boundOptions);
     return res.problems.map(p => `stage0_transcript_audit: ${p}`);
   }
   return ['stage0_transcript_audit must be a repo-relative path to transcript-audit.json or a Stage-0 audit object'];

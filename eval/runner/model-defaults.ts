@@ -97,18 +97,24 @@ export interface ResolvedReasoningLoopConfig {
   thinking_budget: number | null;
 }
 
-/** Normalize provider prefixes (anthropic:, google/, openrouter:google/) and trailing -YYYYMMDD dates. */
+/** Normalize provider prefixes (anthropic:, google/, openrouter:google/) and trailing -YYYYMMDD, @version, or -latest aliases. */
 export function normalizeReasoningModelId(model: string): string {
-  return model.trim().toLowerCase().replace(/^(?:[a-z0-9_-]+[:/])+/, '').replace(/-\d{8}$/, '');
+  return model
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:[a-z0-9_-]+[:/])+/, '')
+    .replace(/(?:@[a-z0-9._-]+|-\d{8}|-latest)+$/, '');
 }
 
 export function isFrontierReasoningModel(model: string): boolean {
-  return normalizeReasoningModelId(model) in FRONTIER_REASONING_DEFAULTS;
+  const id = normalizeReasoningModelId(model);
+  return Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id);
 }
 
 export function getFrontierReasoningDefaults(model: string): ReasoningLoopDefaults | null {
   const id = normalizeReasoningModelId(model);
-  return (FRONTIER_REASONING_DEFAULTS as Record<string, ReasoningLoopDefaults | undefined>)[id] ?? null;
+  if (!Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id)) return null;
+  return (FRONTIER_REASONING_DEFAULTS as Record<string, ReasoningLoopDefaults>)[id] ?? null;
 }
 
 /** Validate reasoning-model loop timeouts and explicit output/thinking token bounds. */

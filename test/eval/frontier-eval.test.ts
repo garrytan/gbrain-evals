@@ -13,7 +13,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -131,6 +131,7 @@ describe('receipt v2 runtime_env provenance', () => {
       const loaded = loadReceipt(path);
       const env = loaded.runtime_env!;
       expect(env).toBeDefined();
+      // gstack-timing-ok: verifies hardware cpu_count integer invariant, not elapsed CPU time
       expect(Number.isInteger(env.cpu_count) && env.cpu_count >= 1).toBe(true);
       expect(env.total_mem_mb).toBeGreaterThanOrEqual(0);
       expect(env.free_mem_mb).toBeGreaterThanOrEqual(0);
@@ -404,15 +405,44 @@ describe('RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards', ()
     expect(() => buildRewardChannels(makeReward({ partial_score: -0.1 }))).toThrow(/invalid RewardChannels/);
     expect(() => aggregateMultiChannelRewards([makeReward()], { k: 0 })).toThrow(/k must be a positive integer/);
     expect(() => aggregateMultiChannelRewards([makeReward({ checks_passed: 9, checks_total: 3 })])).toThrow(/rewards\[0\] invalid/);
-    // Reject mixed arms and duplicate (task_id, trial_index) that would inflate pass^k
+    // All-infra-error task must not vanish and make unbiased pass^k look like 100%
+    const partialCoverage = aggregateMultiChannelRewards(
+      [
+        makeReward({ task_id: 'T1', trial_index: 0, binary_pass: true }),
+        makeReward({ task_id: 'T1', trial_index: 1, binary_pass: true }),
+        makeReward({ task_id: 'T1', trial_index: 2, binary_pass: true }),
+        makeReward({ task_id: 'T2', trial_index: 0, binary_pass: false, infra_error: true }),
+        makeReward({ task_id: 'T2', trial_index: 1, binary_pass: false, infra_error: true }),
+        makeReward({ task_id: 'T2', trial_index: 2, binary_pass: false, infra_error: true }),
+      ],
+      { k: 3 },
+    );
+    expect(partialCoverage.tasks_attempted).toBe(2);
+    expect(partialCoverage.tasks).toBe(1);
+    expect(partialCoverage.tasks_dropped_all_infra).toBe(1);
+    expect(partialCoverage.pass_hat_k.eligible_tasks).toBe(1);
+    expect(partialCoverage.pass_hat_k.unbiased).toBeNull();
+
+    // Reject mixed arms (including armed + armless), duplicate (task_id, trial_index), and partial trial_index
     expect(() => aggregateMultiChannelRewards([
       makeReward({ task_id: 'T1', trial_index: 0, arm: 'bare' }),
       makeReward({ task_id: 'T1', trial_index: 1, arm: 'treatment' }),
     ])).toThrow(/mixed arms/);
     expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: 'T1', trial_index: 0, arm: 'bare' }),
+      makeReward({ task_id: 'T1', trial_index: 1 }),
+    ])).toThrow(/records with arm and records without arm/);
+    expect(() => aggregateMultiChannelRewards([
       makeReward({ task_id: 'T1', trial_index: 0, arm: 'treatment' }),
       makeReward({ task_id: 'T1', trial_index: 0, arm: 'treatment' }),
     ])).toThrow(/duplicate \(task_id, trial_index\)/);
+    expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: 'T1', trial_index: 0 }),
+      makeReward({ task_id: 'T1' }),
+    ])).toThrow(/trial_index must be present on all records/);
+    expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: undefined, trial_index: 0 }),
+    ])).toThrow(/trial_index without task_id/);
   });
 });
 
@@ -511,6 +541,15 @@ describe('assertReasoningLoopConfig & FRONTIER_REASONING_DEFAULTS', () => {
     expect(MODEL_DEFAULTS_REASONING).toBe(FRONTIER_REASONING_DEFAULTS);
     expect(modelDefaultsGetReasoning('gemini:gemini-4-neon')).toEqual(FRONTIER_REASONING_DEFAULTS['gemini-4-neon']);
     expect(normalizeReasoningModelId('openrouter:google/gemini-4-carbon-20261201')).toBe('gemini-4-carbon');
+    // Vertex @version and -latest aliases must not bypass frontier reasoning floors, and prototype keys must not match
+    expect(normalizeReasoningModelId('claude-opus-5-5@20261101')).toBe('claude-opus-5-5');
+    expect(normalizeReasoningModelId('anthropic/claude-opus-5-5-latest')).toBe('claude-opus-5-5');
+    expect(isFrontierReasoningModel('claude-opus-5-5@20261101')).toBe(true);
+    expect(isFrontierReasoningModel('anthropic/claude-opus-5-5-latest')).toBe(true);
+    expect(validateReasoningLoopConfig({ model: 'claude-opus-5-5@20261101', timeout_ms: 1_000, max_output_tokens: 4_096 }).length).toBeGreaterThan(0);
+    expect(isFrontierReasoningModel('constructor')).toBe(false);
+    expect(getFrontierReasoningDefaults('constructor')).toBeNull();
+    expect(isFrontierReasoningModel('toString')).toBe(false);
   });
 
   test('rejects <300s timeouts, 16K silent truncation, uncapped 65K+ outputs, missing thinking_budget, and thinking >= output', () => {
@@ -570,7 +609,7 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     // Assemble synthetic credential-shaped strings from joined parts (never literal tokens in source).
     const syntheticApiKey = ['sk', 'ant', 'syntheticTestKey99887766'].join('-');
     const syntheticBearer = ['Bear', 'er ', 'tok_synthetic_998877665544'].join('');
-    const syntheticDbUrl = ['post', 'gres://', 'evaluser', ':', 'evalpass99', '@db.local:5432/mem'].join('');
+    const syntheticDbUrl = ['post', 'gres://', 'evaluser', ':', 'evalpass99', '@db.example:5432/mem'].join('');
 
     const trials: Stage0TrialRecord[] = [
       // Clean passes (should NOT be selected)
@@ -696,8 +735,75 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     expect(redactAuditText('{"password": "' + apostrophePwd + '"}')).toBe('{"password": "[REDACTED]"}');
     expect(redactAuditText('{\"password\": \"' + opaqueVal + '\"}')).toBe('{\"password\": \"[REDACTED]\"}');
     expect(redactAuditText('Authorization: ' + opaqueVal + ' x-particle-key: ' + opaqueVal)).not.toContain(opaqueVal);
+    // Non-Bearer Authorization schemes (e.g. GitHub token + fine-grained PAT) must redact the entire header value
+    const syntheticPat = ['github', 'pat', '11ABCDEF1234567890'].join('_');
+    const redactedAuthPat = redactAuditText('Authorization: token ' + syntheticPat);
+    expect(redactedAuthPat).toBe('Authorization: [REDACTED]');
+    expect(redactedAuthPat).not.toContain(syntheticPat);
+    expect(redactAuditText('leaked ' + syntheticPat)).toBe('leaked [REDACTED_KEY]');
+    // Quoted key + unquoted value and prefixed token value (no double brackets)
+    const syntheticPrefixedKey = ['sk', 'ant', 'test1234567890'].join('-');
+    expect(redactAuditText('api_key=' + syntheticPrefixedKey)).toBe('api_key=[REDACTED_KEY]');
+    expect(redactAuditText('{"token":' + opaqueVal + '}')).toBe('{"token":[REDACTED]}');
+    // Truncating near [REDACTED] must never leave a partial marker that fails readiness
+    const nearCutoff = 'x'.repeat(390) + ' token=' + opaqueVal;
+    const truncatedAudit = buildStage0TranscriptAudit({
+      run_id: 'truncation-safe',
+      trials: [{
+        trial_id: 'tr-1',
+        task_id: 'tk-1',
+        arm: 'treatment',
+        binary_pass: false,
+        transcript_excerpt: nearCutoff,
+      }],
+      max_samples: 5,
+      created_at: '2026-12-11T16:30:00.000Z',
+    }).json;
+    const reviewedTrunc = {
+      ...truncatedAudit,
+      audit_completed: true,
+      auditor: 'alice',
+      gate_checks: {
+        no_grader_false_rejections: true,
+        no_grader_exploits: true,
+        treatment_activation_verified: true,
+        no_truncation_or_runaway_loops: true,
+      },
+      items: truncatedAudit.items.map(it => ({ ...it, reviewed: true, disposition: 'valid_model_failure' as const })),
+    };
+    expect(checkStage0TranscriptAuditReady(reviewedTrunc, { expected_run_id: 'truncation-safe' }).ready).toBe(true);
+    // Unsafe identifiers (machine paths, URL credentials) and malformed numeric fields rejected by builder without echoing raw secrets
+    const urlCredId = ['https://dev', opaqueVal + '@internal.example/task'].join(':');
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'safe-run',
+      trials: [{ trial_id: '/home/dev/transcripts/t1', task_id: 'tk-1', arm: 'treatment', binary_pass: false }],
+    })).toThrow(/trials\[0\]\.trial_id must not contain machine-local paths or credentials/);
+    let caughtUrlMsg = '';
+    try {
+      buildStage0TranscriptAudit({
+        run_id: 'safe-run',
+        trials: [{ trial_id: urlCredId, task_id: 'tk-1', arm: 'treatment', binary_pass: false }],
+      });
+    } catch (e) {
+      caughtUrlMsg = e instanceof Error ? e.message : String(e);
+    }
+    expect(caughtUrlMsg).toContain('trials[0].trial_id');
+    expect(caughtUrlMsg).not.toContain(opaqueVal);
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'r'.repeat(130),
+      trials: [{ trial_id: 't1', task_id: 'tk1', arm: 'treatment', binary_pass: false }],
+    })).toThrow(/at most 120 characters/);
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'safe-run',
+      trials: [{ trial_id: 't1', task_id: 'tk1', arm: 'treatment', binary_pass: false, partial_score: '0.5' as unknown as number }],
+    })).toThrow(/trials\[0\]\.partial_score/);
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'safe-run',
+      trials: [{ trial_id: 't1', task_id: 'tk1', arm: 'treatment', binary_pass: false, regressive_flip_count: Number.NaN }],
+    })).toThrow(/trials\[0\]\.regressive_flip_count/);
     const t0 = performance.now();
     redactAuditText('a'.repeat(40_000));
+    // gstack-timing-ok: O(N) regex non-backtracking regression bound on 40k alphanumeric input
     expect(performance.now() - t0).toBeLessThan(200);
   });
 
@@ -932,16 +1038,77 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
       // Without stage0_transcript_audit, existing entries remain valid
       expect(checkEntry(passEntry, dir)).toEqual([]);
 
-      // With ready stage0_transcript_audit path, passes
-      expect(checkEntry({ ...passEntry, stage0_transcript_audit: auditRel }, dir)).toEqual([]);
+      // Readiness check catches unredacted Authorization: token PAT, partial [REDACTED] + trailing PAT, unsafe identifiers, and inconsistent signal_counts
+      const pat = ['github', 'pat', '11XYZ9876543210'].join('_');
+      const authLeak = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        items: readyAudit.items.map((it, idx) =>
+          idx === 0 ? { ...it, transcript_excerpt: 'Authorization: [REDACTED] ' + pat } : it,
+        ),
+      });
+      expect(authLeak.ready).toBe(false);
+      expect(authLeak.problems.some(p => p.includes('unredacted credential'))).toBe(true);
+
+      const idLeak = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        items: readyAudit.items.map((it, idx) =>
+          idx === 0 ? { ...it, trial_id: '/home/dev/run/t1', task_id: 'https://u:' + pat + '@h/x' } : it,
+        ),
+      });
+      expect(idLeak.ready).toBe(false);
+      expect(idLeak.problems.some(p => p.includes('items[0].trial_id contains an unredacted machine-local path'))).toBe(true);
+      expect(idLeak.problems.some(p => p.includes('items[0].task_id contains an unredacted credential'))).toBe(true);
+      expect(idLeak.problems.join('\n')).not.toContain('/home/dev/run/t1');
+
+      const staleSignalCounts = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        signal_trial_count: 0,
+        selected_count: 0,
+        items: [],
+        signal_counts: { infra_error: 0, regressive_flip: 0, unexpected_pass: 0, failed_trial: 5 },
+      });
+      expect(staleSignalCounts.ready).toBe(false);
+      expect(staleSignalCounts.problems.some(p => p.includes('cannot exceed signal_trial_count'))).toBe(true);
+
+      const zeroBucketSum = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        signal_counts: { infra_error: 0, regressive_flip: 0, unexpected_pass: 0, failed_trial: 0 },
+      });
+      expect(zeroBucketSum.ready).toBe(false);
+      expect(zeroBucketSum.problems.some(p => p.includes('sum of signal_counts'))).toBe(true);
+
+      // With ready stage0_transcript_audit path + bound stage0_run_id, passes
+      expect(checkEntry({ ...passEntry, stage0_run_id: readyAudit.run_id, stage0_transcript_audit: auditRel }, dir)).toEqual([]);
+
+      // Missing stage0_run_id or cross-campaign mismatch fails closed on both file and inline audit
+      const missingRunId = checkEntry({ ...passEntry, stage0_transcript_audit: auditRel }, dir);
+      expect(missingRunId.some(p => p.includes('stage0_run_id is required'))).toBe(true);
+      const wrongRunIdFile = checkEntry({ ...passEntry, stage0_run_id: 'other-campaign-s0', stage0_transcript_audit: auditRel }, dir);
+      expect(wrongRunIdFile.some(p => p.includes('does not match expected_run_id'))).toBe(true);
+      const wrongRunIdInline = checkEntry({ ...passEntry, stage0_run_id: 'other-campaign-s0', stage0_transcript_audit: readyAudit }, dir);
+      expect(wrongRunIdInline.some(p => p.includes('does not match expected_run_id'))).toBe(true);
 
       // With pending inline stage0_transcript_audit, fails closed
-      const pendingProblems = checkEntry({ ...passEntry, stage0_transcript_audit: pendingAudit }, dir);
+      const pendingProblems = checkEntry({ ...passEntry, stage0_run_id: pendingAudit.run_id, stage0_transcript_audit: pendingAudit }, dir);
       expect(pendingProblems.some(p => p.includes('stage0_transcript_audit'))).toBe(true);
 
-      // Path traversal / absolute paths rejected
-      const badPathProblems = checkEntry({ ...passEntry, stage0_transcript_audit: '/tmp/transcript-audit.json' }, dir);
+      // Path traversal / absolute paths / symlinks escaping repo root / directories rejected
+      const badPathProblems = checkEntry({ ...passEntry, stage0_run_id: readyAudit.run_id, stage0_transcript_audit: '/tmp/transcript-audit.json' }, dir);
       expect(badPathProblems.some(p => p.includes('repo-relative'))).toBe(true);
+      const dirPathProblems = checkEntry({ ...passEntry, stage0_run_id: readyAudit.run_id, stage0_transcript_audit: 'docs/benchmarks/2026-12-11-demo' }, dir);
+      expect(dirPathProblems.some(p => p.includes('regular file'))).toBe(true);
+
+      const outsideDir = mkdtempSync(join(tmpdir(), 'prereg-outside-'));
+      try {
+        const outsideAudit = join(outsideDir, 'outside-audit.json');
+        writeFileSync(outsideAudit, JSON.stringify(readyAudit, null, 2));
+        const symlinkRel = 'docs/benchmarks/2026-12-11-demo/escaped-link.json';
+        symlinkSync(outsideAudit, join(dir, symlinkRel));
+        const symlinkProblems = checkEntry({ ...passEntry, stage0_run_id: readyAudit.run_id, stage0_transcript_audit: symlinkRel }, dir);
+        expect(symlinkProblems.some(p => p.includes('outside the repository root'))).toBe(true);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
