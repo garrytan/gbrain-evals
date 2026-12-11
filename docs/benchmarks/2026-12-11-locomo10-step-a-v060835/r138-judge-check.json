@@ -1,0 +1,131 @@
+{
+  "schema": "gbrain-evals/locomo10-step-a-v060835-r138-judge-check/v1",
+  "experiment_id": "2026-12-11-locomo10-step-a-v060835",
+  "preregistration": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md",
+    "preregistration_registry": "docs/benchmarks/preregistrations.d/locomo10-step-a-v060835.json",
+    "preregistration_commit": "2ea3d1cf06047ce52d90fcc53fda6af9baf6aca4",
+    "runner_commit": "0a6422c2b01cb005b4b2f3d597c776f61035d244",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "live_preflight_checked_at": "2026-12-11T10:30:24.895Z"
+  },
+  "disclosure": "checked by a model panel, not people",
+  "panel_seed": 20261211,
+  "external_family_routes": {
+    "anthropic:claude-opus-5-5": "direct Anthropic API via eval/runner/e6-locomo-refresh.ts panel-label (120 shuffled blinded items)",
+    "xai:grok-4.7": "blind Capy subagents labelling 4 shuffled 30-item chunks in an isolated blind folder (120 items)",
+    "meta:muse-spark-1.3": "blind Capy subagents labelling 4 shuffled 30-item chunks in an isolated blind folder (120 items)"
+  },
+  "judges": {
+    "openai:gpt-6.2-astra": {
+      "grades": [
+        "anthropic:claude-opus-5-5",
+        "gemini:gemini-4-neon",
+        "particle:particle-1"
+      ],
+      "schema": "e6-locomo-panel-report/v1",
+      "judge": "openai:gpt-6.2-astra",
+      "panel_options": {
+        "minFamilies": 3,
+        "excludeFamilies": [
+          "google"
+        ],
+        "backupVoters": [
+          {
+            "model": "xai:grok-4.7",
+            "family": "xai"
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "family": "meta"
+          }
+        ]
+      },
+      "export_sha256": "6185309b6b3efd6ed792e004fc61579572e9c7a344f62e22844e5bf25b830443",
+      "judgment_pool_sha256": "b3f472abfe66c6bdbd3ab0c0645b875a75033c6c6a8916e5a52249615a3523bf",
+      "disclosure": "checked by a model panel, not people",
+      "check": {
+        "judge": "openai:gpt-6.2-astra",
+        "voters": [
+          "anthropic:claude-opus-5-5",
+          "xai:grok-4.7",
+          "meta:muse-spark-1.3"
+        ],
+        "items": 120,
+        "counted": 120,
+        "cant_tell": 0,
+        "drop_rate": 0,
+        "no_verdict": 0,
+        "failed_votes": {
+          "anthropic:claude-opus-5-5": 0,
+          "xai:grok-4.7": 0,
+          "meta:muse-spark-1.3": 0
+        },
+        "kappa": {
+          "n": 120,
+          "kappa": 0.8166666666666667,
+          "po": 0.9083333333333333,
+          "pe": 0.5,
+          "ci95": [
+            0.7134105440938032,
+            0.9199227892395301
+          ],
+          "counts": [
+            {
+              "label": "yes",
+              "a": 67,
+              "b": 60
+            },
+            {
+              "label": "no",
+              "a": 53,
+              "b": 60
+            }
+          ],
+          "refusal": null,
+          "reason": null
+        },
+        "passes": true,
+        "failures": [],
+        "disclosure": "checked by a model panel, not people"
+      },
+      "per_arm": {
+        "gbrain_5k": {
+          "drawn": 40,
+          "decided": 40,
+          "cant_tell": 0,
+          "agree": 36,
+          "judge_fp": 1,
+          "judge_fn": 3,
+          "agreement_rate": 0.9,
+          "fp_rate": 0.05555555555555555,
+          "fn_rate": 0.13636363636363635
+        },
+        "gbrain_12k": {
+          "drawn": 40,
+          "decided": 40,
+          "cant_tell": 0,
+          "agree": 35,
+          "judge_fp": 1,
+          "judge_fn": 4,
+          "agreement_rate": 0.875,
+          "fp_rate": 0.058823529411764705,
+          "fn_rate": 0.17391304347826086
+        },
+        "whole-conversation-paste": {
+          "drawn": 40,
+          "decided": 40,
+          "cant_tell": 0,
+          "agree": 38,
+          "judge_fp": 0,
+          "judge_fn": 2,
+          "agreement_rate": 0.95,
+          "fp_rate": 0,
+          "fn_rate": 0.09090909090909091
+        }
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import {
   BudgetRun,
   chatPrice,
@@ -26,7 +26,7 @@ import {
 } from './fleet-preflight.ts';
 import { importGbrain, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { attestPreregistration } from './prereg.ts';
-import { loadCorpus, type Conversation, type MemoryQuestion, type Session } from './memory-qa/corpus.ts';
+import { loadCorpus, type Conversation, type Corpus, type MemoryQuestion, type Session } from './memory-qa/corpus.ts';
 import {
   CALIBRATED_JUDGE_SETTINGS,
   crossFamilyJudgeProblem,
@@ -73,6 +73,7 @@ import {
   packContext,
   packNative,
   readerCounter,
+  renderHistoryByEventTime,
   strictSources,
   validateSources,
   type PackCounter,
@@ -467,6 +468,7 @@ export interface AnswerRow {
     truncated?: boolean | null;
     raw?: Record<string, unknown> | null;
   };
+  cached?: boolean;
   error?: string;
 }
 
@@ -507,16 +509,54 @@ export function judgedAnswerDigest(ans: Pick<AnswerRow, 'text'> & Partial<Pick<A
   return sha256(JSON.stringify({ context_sha256: ans.context_sha256 ?? null, text: ans.text }));
 }
 
-export function hasRequiredParticleProvenance(ans: Pick<AnswerRow, 'sent' | 'response_meta'>): boolean {
+export type ParticleProvenanceKind =
+  | 'full_string_weight_version'
+  | 'full_null_weight_version'
+  | 'safety_stop_sent_only'
+  | 'missing';
+
+export function hasParticleRequestProvenance(ans: Pick<AnswerRow, 'sent'>): boolean {
   const limit = ans.sent?.output_limit;
-  const wv = ans.response_meta?.weight_version;
+  const effort = ans.sent?.effort_effective;
   return (
     typeof limit === 'number' &&
     Number.isFinite(limit) &&
     limit > 0 &&
-    typeof wv === 'string' &&
-    wv.trim().length > 0
+    typeof effort === 'string' &&
+    effort.trim().length > 0
   );
+}
+
+export function hasParticleResponseMetaProvenance(ans: Pick<AnswerRow, 'response_meta'>): boolean {
+  const meta = ans.response_meta;
+  if (!meta || typeof meta !== 'object' || !Object.prototype.hasOwnProperty.call(meta, 'weight_version')) {
+    return false;
+  }
+  const wv = meta.weight_version;
+  return wv === null || (typeof wv === 'string' && wv.trim().length > 0);
+}
+
+export function classifyParticleProvenance(
+  ans: Pick<AnswerRow, 'sent' | 'response_meta'> & Partial<Pick<AnswerRow, 'finish'>>,
+  opts: { isSafetyStop?: boolean } = {},
+): ParticleProvenanceKind {
+  if (!hasParticleRequestProvenance(ans)) return 'missing';
+  if (hasParticleResponseMetaProvenance(ans)) {
+    return typeof ans.response_meta!.weight_version === 'string'
+      ? 'full_string_weight_version'
+      : 'full_null_weight_version';
+  }
+  if (opts.isSafetyStop && (ans.finish === null || ans.finish === undefined) && ans.response_meta === undefined) {
+    return 'safety_stop_sent_only';
+  }
+  return 'missing';
+}
+
+export function hasRequiredParticleProvenance(
+  ans: Pick<AnswerRow, 'sent' | 'response_meta'> & Partial<Pick<AnswerRow, 'finish'>>,
+  opts: { isSafetyStop?: boolean } = {},
+): boolean {
+  return classifyParticleProvenance(ans, opts) !== 'missing';
 }
 
 export function retrieveOutDirSha256(outDir: string): string {
@@ -532,12 +572,32 @@ export function retrieveOutDirTag(outDir: string): string {
   return retrieveOutDirSha256(outDir).slice(0, 12);
 }
 
+export function isRetrievalQuestionPending(
+  campaign: CampaignConfig,
+  qid: string,
+  existingRByQ: ReadonlyMap<string, Pick<RetrievalRow, 'question_id' | 'arm_packs'>>,
+  existingCByArmByQ: ReadonlyMap<GbrainArmName, ReadonlyMap<string, Pick<ContextRow, 'question_id' | 'context_sha256'>>>,
+): boolean {
+  const r = existingRByQ.get(qid);
+  if (!r) return true;
+  const requireArmPackSha = campaign.gbrainArms.length > 1;
+  for (const spec of campaign.gbrainArms) {
+    const c = existingCByArmByQ.get(spec.arm)?.get(qid);
+    if (!c) return true;
+    const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+    if (requireArmPackSha && (typeof expectedSha !== 'string' || !expectedSha.trim())) return true;
+    if (expectedSha && c.context_sha256 !== expectedSha) return true;
+  }
+  return false;
+}
+
 export function assertConsistentArmContexts(
   campaign: CampaignConfig,
   questions: readonly Pick<MemoryQuestion, 'id'>[],
   retrievalsByQ: ReadonlyMap<string, Pick<RetrievalRow, 'question_id' | 'arm_packs'>>,
   contextsByArm: ReadonlyMap<GbrainArmName, ReadonlyMap<string, Pick<ContextRow, 'question_id' | 'context_sha256'>>>,
 ): void {
+  const requireArmPackSha = campaign.gbrainArms.length > 1;
   for (const q of questions) {
     const r = retrievalsByQ.get(q.id);
     if (!r) {
@@ -549,6 +609,11 @@ export function assertConsistentArmContexts(
         throw new Error(`gbrain retrieval consistency check failed: missing ${spec.arm} context row for ${q.id}`);
       }
       const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+      if (requireArmPackSha && (typeof expectedSha !== 'string' || !expectedSha.trim())) {
+        throw new Error(
+          `gbrain retrieval consistency check failed: missing arm_packs.${spec.arm}.context_sha256 in retrievals.ndjson for ${q.id}`,
+        );
+      }
       if (expectedSha && c.context_sha256 !== expectedSha) {
         throw new Error(
           `gbrain retrieval consistency check failed: ${spec.arm} context_sha256 mismatch for ${q.id} (expected ${expectedSha} from retrievals.ndjson, got ${c.context_sha256}; mixed-retrieval resume refused)`,
@@ -930,6 +995,27 @@ export function isTerminalAnswerOutcome(
   return false;
 }
 
+export function isAnswerRowDone(
+  row: Pick<AnswerRow, 'outcome' | 'context_sha256'>,
+  curCtx: Pick<ContextRow, 'context_sha256'> | undefined,
+  retryMayHaveBilled = false,
+): boolean {
+  if (row.outcome === 'may_have_billed') return !retryMayHaveBilled;
+  if (!isTerminalAnswerOutcome(row.outcome, retryMayHaveBilled)) return false;
+  if (curCtx && row.context_sha256 && row.context_sha256 !== curCtx.context_sha256) return false;
+  return true;
+}
+
+export function chatCacheDirForArm(
+  out: string,
+  pilot: boolean,
+  arm: ArmName,
+  campaign: CampaignConfig,
+): string {
+  const root = join(out, pilot ? 'pilot-chat-cache' : 'chat-cache');
+  return campaign.gbrainArms.length > 1 ? join(root, slug(arm)) : root;
+}
+
 export function panelItemHash(item: PanelItem): string {
   return sha256(panelPrompt(LOCOMO_PANEL_TASK, item));
 }
@@ -1015,7 +1101,7 @@ export function validatePublicationGate(input: {
   }
   if (input.particleProvenanceMissing && input.particleProvenanceMissing.length > 0) {
     reasons.push(
-      `missing Particle req.sent or response_meta.weight_version provenance on ${input.particleProvenanceMissing.length} scored row(s) (first: ${input.particleProvenanceMissing[0]})`,
+      `missing Particle req.sent or response_meta.weight_version provenance on ${input.particleProvenanceMissing.length} row(s) (first: ${input.particleProvenanceMissing[0]})`,
     );
   }
   if (input.contextConsistencyFailures && input.contextConsistencyFailures.length > 0) {
@@ -1703,9 +1789,20 @@ export function assertCountedLaunchGates(
         ) {
           throw new Error(`refusing counted run: failed pilot answer (${a.outcome}) for ${reader} / ${arm} / ${pq.id}`);
         }
+        if (a.outcome === 'safety_stop' || a.safety_stop) {
+          if (
+            campaign.requireJudgmentAnswerDigest &&
+            reader.startsWith('particle:') &&
+            !hasRequiredParticleProvenance(a, { isSafetyStop: true })
+          ) {
+            throw new Error(
+              `refusing counted run: missing Particle req.sent or response_meta.weight_version provenance on pilot safety_stop answer for ${reader} / ${arm} / ${pq.id}`,
+            );
+          }
+        }
         if (a.outcome === 'scored') {
           scoredCount++;
-          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:') && !hasRequiredParticleProvenance(a)) {
+          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:') && !hasRequiredParticleProvenance(a, { isSafetyStop: false })) {
             throw new Error(
               `refusing counted run: missing Particle req.sent or response_meta.weight_version provenance on pilot answer for ${reader} / ${arm} / ${pq.id}`,
             );
@@ -2391,14 +2488,19 @@ function recallAt(found: readonly string[], gold: readonly string[], k: number):
   return { all: hits === gold.length ? 1 : 0, any: hits > 0 ? 1 : 0 };
 }
 
-async function cmdPrepare(argv: readonly string[], out: string, pilotCount: number) {
+export async function cmdPrepare(
+  argv: readonly string[],
+  out: string,
+  pilotCount: number,
+  corpusOverride?: Corpus,
+) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const resolvedPilotCount = resolvePilotCountForCampaign(pilotCount, campaign);
   if (campaign.requireFreshOutDirOnPrepare || hasFlag(argv, '--require-empty-out')) {
     assertFreshOutDir(out);
   }
   mkdirSync(out, { recursive: true });
-  const corpus = loadCorpus('locomo');
+  const corpus = corpusOverride ?? loadCorpus('locomo');
   const actualSha = corpus.source.files[0]?.sha256;
   if (actualSha !== EXPECTED_LOCOMO_SHA256) {
     throw new Error(`locomo10.json sha256 mismatch: ${actualSha} !== ${EXPECTED_LOCOMO_SHA256}`);
@@ -2441,7 +2543,13 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
         fallbackDate,
         counter,
       });
-      const approxContextTokens = Math.ceil(pack.delivered.chars_delivered / 4);
+      const packedSessions = pack.source_ids
+        .map(src => sessionMap.get(src))
+        .filter((s): s is Session => Boolean(s));
+      const renderedHistory = renderHistoryByEventTime(packedSessions);
+      const approxContextTokens =
+        APPROX_COUNTER.perReader(APPROX_COUNTER.measure(renderedHistory))['*'] ??
+        Math.ceil(renderedHistory.length / 4);
       const approxPromptTokens = APPROX_COUNTER.perReader(APPROX_COUNTER.measure(pack.prompt))['*'] ?? pack.tokens;
       const readerPromptTokens = counter.perReader(counter.measure(pack.prompt));
       pasteContexts.push({
@@ -2497,7 +2605,7 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
   console.log(JSON.stringify({ ok: true, ...manifest }, null, 2));
 }
 
-async function cmdRetrieve(argv: readonly string[], out: string) {
+export async function cmdRetrieve(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const gbrainSpec = flag(argv, '--gbrain') ?? null;
   if (campaign.requireExplicitGbrainFlag && !gbrainSpec) {
@@ -2508,6 +2616,11 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const auth = parsePaidAuth(argv, 'retrieve');
   const ledgerPath = ledgerPaths(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite')).ledger;
 
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
+
   const gut = resolveGbrainUnderTest(gbrainSpec);
   const prod = productIdentityFor(gut);
   const resolvedCommit = gut.overlay?.build.commit ?? prod.loaded_git_head ?? prod.declared_sha;
@@ -2516,11 +2629,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   attestCampaignPreregistration(campaign);
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
-
   const corpus = loadCorpus('locomo');
-  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
-  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
-  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
   const targetConvs = [...new Set(questions.map(q => q.conversation))].sort();
 
   const outSha = retrieveOutDirSha256(out);
@@ -2557,17 +2666,8 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const existingCByArmByQ = new Map<GbrainArmName, Map<string, ContextRow>>(
     campaign.gbrainArms.map(spec => [spec.arm, latestBy(existingCByArm.get(spec.arm) ?? [], c => c.question_id)]),
   );
-  const isQuestionPending = (qid: string) => {
-    const r = existingRByQ.get(qid);
-    if (!r) return true;
-    for (const spec of campaign.gbrainArms) {
-      const c = existingCByArmByQ.get(spec.arm)?.get(qid);
-      if (!c) return true;
-      const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
-      if (expectedSha && c.context_sha256 !== expectedSha) return true;
-    }
-    return false;
-  };
+  const isQuestionPending = (qid: string) =>
+    isRetrievalQuestionPending(campaign, qid, existingRByQ, existingCByArmByQ);
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && isQuestionPending(q.id)));
 
   let runId: string | null = priorReceipt?.budget_run_id ?? null;
@@ -2798,7 +2898,7 @@ export async function runPool<T>(items: readonly T[], concurrency: number, fn: (
   if (failed) throw firstError;
 }
 
-async function cmdAnswer(argv: readonly string[], out: string) {
+export async function cmdAnswer(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const arms = resolveArmSelection(parseArmFlag(argv), campaign);
   const readers = (flag(argv, '--readers') ?? campaign.readers.join(',')).split(',').filter(Boolean);
@@ -2815,6 +2915,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
   const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
   if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
   const qIds = new Set(questions.map(q => q.id));
 
   const ctxByArm = new Map<ArmName, Map<string, ContextRow>>();
@@ -2833,7 +2934,20 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   });
 
   const baseDir = pilot ? join(out, 'pilot', 'answers') : join(out, 'answers');
-  const chatClient = new ChatClient(join(out, pilot ? 'pilot-chat-cache' : 'chat-cache'), attempt => 2000 * 2 ** attempt, undefined, { holdMayHaveBilled: true });
+  const chatClientsByArm = new Map<ArmName, ChatClient>();
+  const chatClientForArm = (arm: ArmName): ChatClient => {
+    let client = chatClientsByArm.get(arm);
+    if (!client) {
+      client = new ChatClient(
+        chatCacheDirForArm(out, pilot, arm, campaign),
+        attempt => 2000 * 2 ** attempt,
+        undefined,
+        { holdMayHaveBilled: true },
+      );
+      chatClientsByArm.set(arm, client);
+    }
+    return client;
+  };
 
   try {
     for (const reader of readers) {
@@ -2843,12 +2957,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
         const armCtxMap = ctxByArm.get(arm);
         const done = new Set(
           [...existing.values()]
-            .filter(r => {
-              if (!isTerminalAnswerOutcome(r.outcome, retryMayHaveBilled)) return false;
-              const curCtx = armCtxMap?.get(r.question_id);
-              if (curCtx && r.context_sha256 && r.context_sha256 !== curCtx.context_sha256) return false;
-              return true;
-            })
+            .filter(r => isAnswerRowDone(r, armCtxMap?.get(r.question_id), retryMayHaveBilled))
             .map(r => r.question_id),
         );
         const todo = questions.filter(q => qIds.has(q.id) && !done.has(q.id));
@@ -2898,7 +3007,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                       output_limit: okAttempt.output_limit,
                     }
                   : undefined;
-                const pasteMeta = okAttempt && okAttempt.weight_version !== undefined
+                const pasteMeta = okAttempt && okAttempt.status === 'ok' && okAttempt.weight_version !== undefined
                   ? { weight_version: okAttempt.weight_version ?? null }
                   : undefined;
                 const outcome: AnswerRow['outcome'] = safety
@@ -2934,6 +3043,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                 const safety = isSafetyStop(null, msg);
                 const isBudget = (e as Error)?.name === 'BudgetExceededError' || /budget_not_run|^budget:/i.test(msg);
                 const mayBilled = !safety && !isBudget && compatMayHaveBilled(e);
+                const errSent = (e as { sent?: AnswerRow['sent'] })?.sent;
                 if (isBudget) throw e;
                 row = {
                   question_id: q.id,
@@ -2951,6 +3061,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   latency_ms: Math.round(performance.now() - t0),
                   context_sha256: ctx.context_sha256,
                   delivered_prompt_tokens: deliveredPromptTokens,
+                  ...(errSent ? { sent: errSent } : {}),
                   error: msg.slice(0, 400),
                 };
               }
@@ -2960,7 +3071,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
               }
             } else {
               try {
-                const res = await chatClient.chat(reader, ctx.prompt, {
+                const res = await chatClientForArm(arm).chat(reader, ctx.prompt, {
                   maxTokens: readerMaxTokens(reader),
                   replicate: 0,
                   effort: FULL_CONTEXT_EFFORT,
@@ -2986,6 +3097,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   delivered_prompt_tokens: deliveredPromptTokens,
                   ...(res.sent ? { sent: res.sent } : {}),
                   ...(res.response_meta ? { response_meta: res.response_meta } : {}),
+                  ...(res.cached ? { cached: true } : {}),
                 };
               } catch (e) {
                 const msg = String((e as Error)?.message ?? e);
@@ -3040,7 +3152,7 @@ function latestBy<T>(rows: readonly T[], key: (r: T) => string): Map<string, T> 
   return m;
 }
 
-async function cmdJudge(argv: readonly string[], out: string) {
+export async function cmdJudge(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const readers = (flag(argv, '--readers') ?? campaign.readers.join(',')).split(',').filter(Boolean);
   for (const r of readers) judgeForReader(r, campaign);
@@ -3055,6 +3167,7 @@ async function cmdJudge(argv: readonly string[], out: string) {
   const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
   const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
   if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
   const qById = new Map(questions.map(q => [q.id, q]));
   const instrument = instrumentFor('locomo');
 
@@ -3663,6 +3776,230 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
   }
 }
 
+export const V060829_BASELINE_JUDGMENTS_PATH = resolve(
+  import.meta.dir,
+  '..',
+  '..',
+  'docs',
+  'benchmarks',
+  '2026-12-09-locomo10-date-repack-v060829',
+  'records',
+  'judgments.jsonl',
+);
+export const V060829_BASELINE_GBRAIN_ARM = 'gbrain-v060829-date-repack' as const;
+export const V060829_BASELINE_JUDGMENTS_SHA256 = '991bfd44f0cd115846fe6c5a3e2551be82e4e578d8a5336cf498bcadb30a9126';
+
+export interface PairedDeltaSummary {
+  arm_a: string;
+  arm_b: string;
+  n_pairs: number;
+  n_clusters: number;
+  arm_a_acc: number;
+  arm_b_acc: number;
+  paste_acc?: number;
+  gbrain_acc?: number;
+  delta: number;
+  ci95: [number, number] | null;
+  p_two_sided_sign_flip: number;
+  p_method: string;
+  b_only: number;
+  a_only: number;
+  gbrain_only?: number;
+  paste_only?: number;
+  mcnemar_exact_p: number;
+  n_readers?: number;
+  by_category?: Record<string, PairedDeltaSummary>;
+}
+
+function summarizePairedItems(
+  armA: string,
+  armB: string,
+  pairs: readonly PairedItem[],
+  seed: number,
+  opts: { includePasteAliases?: boolean; nReaders?: number } = {},
+): PairedDeltaSummary | null {
+  if (!pairs.length) return null;
+  let bOnly = 0;
+  let aOnly = 0;
+  for (const p of pairs) {
+    if (p.b === 1 && p.a === 0) bOnly++;
+    else if (p.b === 0 && p.a === 1) aOnly++;
+  }
+  const delta = clusteredPairedDelta(pairs, { draws: 10_000, seed });
+  return {
+    arm_a: armA,
+    arm_b: armB,
+    ...(opts.nReaders !== undefined ? { n_readers: opts.nReaders } : {}),
+    n_pairs: delta.n_pairs,
+    n_clusters: delta.n_clusters,
+    arm_a_acc: delta.mean_a,
+    arm_b_acc: delta.mean_b,
+    ...(opts.includePasteAliases ? { paste_acc: delta.mean_a, gbrain_acc: delta.mean_b } : {}),
+    delta: delta.delta,
+    ci95: delta.ci95,
+    p_two_sided_sign_flip: delta.p_two_sided,
+    p_method: delta.p_method,
+    b_only: bOnly,
+    a_only: aOnly,
+    ...(opts.includePasteAliases ? { gbrain_only: bOnly, paste_only: aOnly } : {}),
+    mcnemar_exact_p: exactMcNemar(bOnly, aOnly),
+  };
+}
+
+function summarizePairedByCategory(
+  armA: string,
+  armB: string,
+  pairsByCat: ReadonlyMap<string, PairedItem[]>,
+  seed: number,
+  opts: { includePasteAliases?: boolean; nReaders?: number } = {},
+): Record<string, PairedDeltaSummary> {
+  const out: Record<string, PairedDeltaSummary> = {};
+  for (const cat of [...pairsByCat.keys()].sort()) {
+    const summary = summarizePairedItems(armA, armB, pairsByCat.get(cat)!, seed, opts);
+    if (summary) out[cat] = summary;
+  }
+  return out;
+}
+
+export function computeBaselineComparison(input: {
+  campaign: CampaignConfig;
+  questions: readonly Pick<MemoryQuestion, 'id' | 'conversation' | 'category'>[];
+  verifiedCurrentScore: (arm: ArmName, reader: string, qid: string) => number | null;
+  baselinePath: string;
+  baselineGbrainArm?: string;
+  expectedSha256?: string;
+}): {
+  baseline_path: string;
+  baseline_judgments_sha256: string;
+  baseline_gbrain_arm: string;
+  per_reader: Record<string, Record<string, PairedDeltaSummary | null>>;
+  pooled: Record<string, PairedDeltaSummary | null>;
+} {
+  if (!existsSync(input.baselinePath)) {
+    throw new Error(`baseline judgments file not found: ${input.baselinePath}`);
+  }
+  const baselineRaw = readFileSync(input.baselinePath, 'utf8');
+  const baselineSha = sha256(baselineRaw);
+  if (input.expectedSha256 && baselineSha !== input.expectedSha256) {
+    throw new Error(
+      `baseline judgments SHA-256 mismatch for ${input.baselinePath}: expected ${input.expectedSha256}, got ${baselineSha}`,
+    );
+  }
+  const baselineGbrainArm = input.baselineGbrainArm ?? V060829_BASELINE_GBRAIN_ARM;
+  const specs: Array<{ id: string; baselineArm: string; currentArm: ArmName }> = [
+    { id: `${input.campaign.gbrainArm}_minus_v060829_5k`, baselineArm: baselineGbrainArm, currentArm: input.campaign.gbrainArm },
+  ];
+  if (input.campaign.gbrainArms.some(a => a.arm === 'gbrain_12k')) {
+    specs.push({ id: 'gbrain_12k_minus_v060829_5k', baselineArm: baselineGbrainArm, currentArm: 'gbrain_12k' });
+  }
+  specs.push({
+    id: 'paste_stability_v060835_minus_v060829',
+    baselineArm: 'whole-conversation-paste',
+    currentArm: 'whole-conversation-paste',
+  });
+
+  const requiredReaders = new Set<string>(input.campaign.readers);
+  const requiredBaselineArms = new Set<string>(specs.map(s => s.baselineArm));
+  const baselineByKey = new Map<string, number>();
+  for (const line of baselineRaw.split('\n')) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as {
+      arm?: string;
+      reader?: string;
+      question_id?: string;
+      judge?: string;
+      outcome?: string;
+      score?: number | null;
+    };
+    if (!row.arm || !row.reader || !row.question_id) {
+      throw new Error(`baseline judgments file ${input.baselinePath} contains malformed row missing arm/reader/question_id`);
+    }
+    if (!requiredReaders.has(row.reader) || !requiredBaselineArms.has(row.arm)) continue;
+    if (row.outcome !== 'scored' || typeof row.score !== 'number') {
+      throw new Error(
+        `baseline judgments file ${input.baselinePath} has non-scored row for ${row.arm}|${row.reader}|${row.question_id} (outcome=${row.outcome ?? 'missing'})`,
+      );
+    }
+    const expectedJudge = judgeForReader(row.reader, input.campaign);
+    if (row.judge !== expectedJudge) {
+      throw new Error(
+        `baseline judgments judge mismatch for ${row.arm}|${row.reader}|${row.question_id}: expected ${expectedJudge}, got ${row.judge ?? 'missing'}`,
+      );
+    }
+    const key = `${row.arm}|${row.reader}|${row.question_id}`;
+    if (baselineByKey.has(key)) {
+      throw new Error(`baseline judgments file ${input.baselinePath} has duplicate key ${key}`);
+    }
+    baselineByKey.set(key, row.score >= 0.5 ? 1 : 0);
+  }
+
+  const pooledPairs = new Map<string, PairedItem[]>(specs.map(s => [s.id, []]));
+  const pooledByCat = new Map<string, Map<string, PairedItem[]>>(specs.map(s => [s.id, new Map()]));
+  const perReader: Record<string, Record<string, PairedDeltaSummary | null>> = {};
+
+  for (const reader of input.campaign.readers) {
+    perReader[reader] = {};
+    for (const s of specs) {
+      const pairs: PairedItem[] = [];
+      const byCat = new Map<string, PairedItem[]>();
+      const pBucket = pooledPairs.get(s.id)!;
+      const pCatBucket = pooledByCat.get(s.id)!;
+      for (const q of input.questions) {
+        const a = baselineByKey.get(`${s.baselineArm}|${reader}|${q.id}`);
+        const cur = input.verifiedCurrentScore(s.currentArm, reader, q.id);
+        if (cur === null) continue;
+        if (a === undefined) {
+          throw new Error(
+            `baseline judgments file ${input.baselinePath} is missing required pair ${s.baselineArm}|${reader}|${q.id} (incomplete baseline coverage)`,
+          );
+        }
+        const b = cur >= 0.5 ? 1 : 0;
+        const item: PairedItem = { id: q.id, cluster: q.conversation, a, b };
+        pairs.push(item);
+        const catList = byCat.get(q.category) ?? [];
+        catList.push(item);
+        byCat.set(q.category, catList);
+
+        const pItem: PairedItem = { id: `${reader}|${q.id}`, cluster: q.conversation, a, b };
+        pBucket.push(pItem);
+        const pCatList = pCatBucket.get(q.category) ?? [];
+        pCatList.push(pItem);
+        pCatBucket.set(q.category, pCatList);
+      }
+      const overall = summarizePairedItems(s.baselineArm, s.currentArm, pairs, input.campaign.defaultSeed);
+      perReader[reader]![s.id] = overall
+        ? { ...overall, by_category: summarizePairedByCategory(s.baselineArm, s.currentArm, byCat, input.campaign.defaultSeed) }
+        : null;
+    }
+  }
+
+  const pooled: Record<string, PairedDeltaSummary | null> = {};
+  for (const s of specs) {
+    const overall = summarizePairedItems(s.baselineArm, s.currentArm, pooledPairs.get(s.id)!, input.campaign.defaultSeed, {
+      nReaders: input.campaign.readers.length,
+    });
+    pooled[s.id] = overall
+      ? {
+          ...overall,
+          by_category: summarizePairedByCategory(s.baselineArm, s.currentArm, pooledByCat.get(s.id)!, input.campaign.defaultSeed, {
+            nReaders: input.campaign.readers.length,
+          }),
+        }
+      : null;
+  }
+
+  const repoRoot = resolve(import.meta.dir, '..', '..');
+  const relBaseline = relative(repoRoot, resolve(input.baselinePath));
+  const displayBaselinePath = relBaseline && !relBaseline.startsWith('..') && !relBaseline.startsWith('/') ? relBaseline : input.baselinePath;
+  return {
+    baseline_path: displayBaselinePath,
+    baseline_judgments_sha256: baselineSha,
+    baseline_gbrain_arm: baselineGbrainArm,
+    per_reader: perReader,
+    pooled,
+  };
+}
+
 export function cmdAnalyze(argv: readonly string[], out: string, expectedSelection: readonly FrozenLocomoSelectionEntry[] = loadFrozenLocomoSelection()) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const allowPartial = hasFlag(argv, '--allow-partial');
@@ -3724,8 +4061,11 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
   if (campaign.gbrainArms.some(s => s.arm === 'gbrain_5k') && campaign.gbrainArms.some(s => s.arm === 'gbrain_12k')) {
     comparisonDefs.push({ id: 'gbrain_12k_minus_gbrain_5k', armA: 'gbrain_5k', armB: 'gbrain_12k' });
   }
-  const pooledComparisonsRaw = new Map<string, { pairs: PairedItem[]; aCorrect: number; bCorrect: number; bOnly: number; aOnly: number }>(
-    comparisonDefs.map(d => [d.id, { pairs: [], aCorrect: 0, bCorrect: 0, bOnly: 0, aOnly: 0 }]),
+  const pooledComparisonsRaw = new Map<
+    string,
+    { pairs: PairedItem[]; pairsByCat: Map<string, PairedItem[]>; aCorrect: number; bCorrect: number; bOnly: number; aOnly: number }
+  >(
+    comparisonDefs.map(d => [d.id, { pairs: [], pairsByCat: new Map(), aCorrect: 0, bCorrect: 0, bOnly: 0, aOnly: 0 }]),
   );
 
   const perReader: Record<string, unknown> = {};
@@ -3752,6 +4092,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
   }
   const pooledPairs: PairedItem[] = [];
   let pooledGbrainCorrect = 0, pooledPasteCorrect = 0, pooledN = 0;
+  const verifiedScoresByKey = new Map<string, number>();
 
   for (const reader of campaign.readers) {
     const judge = judgeForReader(reader, campaign);
@@ -3764,6 +4105,12 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     for (const arm of arms) {
       let n = 0, scored = 0, correct = 0, safetyStops = 0, readerErrors = 0, judgeErrors = 0, advTotal = 0, advCorrect = 0, advTrap = 0;
       let totalUsd = 0, inputTok = 0, cacheReadTok = 0, cacheWriteTok = 0, outputTok = 0;
+      let particleScoredWithWv = 0;
+      let particleScoredWithNullWv = 0;
+      let particleSafetyFullMeta = 0;
+      let particleSafetySentOnly = 0;
+      let particleMissingProv = 0;
+      const particleWeightVersions = new Set<string>();
       const localPromptToks: number[] = [];
       const providerInputToks: number[] = [];
       const byCat: Record<string, { n: number; correct: number; accuracy: number }> = {};
@@ -3784,18 +4131,44 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         const ctxRow = contextsByArm.get(arm)?.get(q.id);
         const localTok = a.delivered_prompt_tokens ?? ctxRow?.reader_prompt_tokens?.[reader] ?? ctxRow?.approx_prompt_tokens ?? ctxRow?.tokens;
         if (typeof localTok === 'number' && Number.isFinite(localTok)) localPromptToks.push(localTok);
-        if (a.safety_stop || a.outcome === 'safety_stop') { safetyStops++; continue; }
-        if (a.outcome !== 'scored') { readerErrors++; continue; }
         if (campaign.requireJudgmentAnswerDigest) {
-          if (reader.startsWith('particle:') && !hasRequiredParticleProvenance(a)) {
-            particleProvenanceMissing.push(`${reader}/${arm}/${q.id}`);
-          }
           if (!ctxRow) {
             contextConsistencyFailures.push(`missing context row for ${reader}/${arm}/${q.id}`);
           } else if (a.context_sha256 !== ctxRow.context_sha256) {
             contextConsistencyFailures.push(
               `stale answer context_sha256 for ${reader}/${arm}/${q.id} (answer=${a.context_sha256}, latest_context=${ctxRow.context_sha256})`,
             );
+          }
+        }
+        if (a.safety_stop || a.outcome === 'safety_stop') {
+          safetyStops++;
+          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')) {
+            const kind = classifyParticleProvenance(a, { isSafetyStop: true });
+            if (kind === 'missing') {
+              particleMissingProv++;
+              particleProvenanceMissing.push(`${reader}/${arm}/${q.id} (safety_stop)`);
+            } else if (kind === 'safety_stop_sent_only') {
+              particleSafetySentOnly++;
+            } else {
+              particleSafetyFullMeta++;
+              if (kind === 'full_string_weight_version' && a.response_meta?.weight_version) {
+                particleWeightVersions.add(a.response_meta.weight_version);
+              }
+            }
+          }
+          continue;
+        }
+        if (a.outcome !== 'scored') { readerErrors++; continue; }
+        if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')) {
+          const kind = classifyParticleProvenance(a, { isSafetyStop: false });
+          if (kind === 'missing') {
+            particleMissingProv++;
+            particleProvenanceMissing.push(`${reader}/${arm}/${q.id}`);
+          } else if (kind === 'full_string_weight_version') {
+            particleScoredWithWv++;
+            if (a.response_meta?.weight_version) particleWeightVersions.add(a.response_meta.weight_version);
+          } else if (kind === 'full_null_weight_version') {
+            particleScoredWithNullWv++;
           }
         }
         if (!j || j.outcome !== 'scored' || j.score === null) { judgeErrors++; continue; }
@@ -3835,6 +4208,18 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
           local_prompt_tokens: summarizeTokenDistribution(localPromptToks),
           provider_input_tokens: summarizeTokenDistribution(providerInputToks),
         },
+        ...(campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')
+          ? {
+              particle_provenance: {
+                scored_with_weight_version: particleScoredWithWv,
+                scored_with_null_weight_version: particleScoredWithNullWv,
+                weight_versions: [...particleWeightVersions].sort(),
+                safety_stop_with_response_meta: particleSafetyFullMeta,
+                safety_stop_sent_only: particleSafetySentOnly,
+                missing_provenance: particleMissingProv,
+              },
+            }
+          : {}),
         adversarial: { n: advTotal, correct: advCorrect, accuracy: advTotal ? advCorrect / advTotal : null, qa_trap_count: advTrap, qa_trap_rate: advTotal ? advTrap / advTotal : null },
         by_category: byCat,
       };
@@ -3853,16 +4238,27 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
       return { ...j, score: j.score };
     };
 
+    for (const arm of arms) {
+      for (const q of questions) {
+        const v = isVerifiedScored(arm, q.id);
+        if (v) verifiedScoresByKey.set(`${arm}|${reader}|${q.id}`, v.score);
+      }
+    }
+
     const computePaired = (armA: ArmName, armB: ArmName, trackPooledKey?: string, trackLegacy?: boolean) => {
       const pairs: PairedItem[] = [];
-      let bOnly = 0, aOnly = 0;
+      const pairsByCat = new Map<string, PairedItem[]>();
       for (const q of questions) {
         const jA = isVerifiedScored(armA, q.id);
         const jB = isVerifiedScored(armB, q.id);
         if (jB && jA) {
           const a = jA.score >= 0.5 ? 1 : 0;
           const b = jB.score >= 0.5 ? 1 : 0;
-          pairs.push({ id: q.id, cluster: q.conversation, a, b });
+          const item: PairedItem = { id: q.id, cluster: q.conversation, a, b };
+          pairs.push(item);
+          const catList = pairsByCat.get(q.category) ?? [];
+          catList.push(item);
+          pairsByCat.set(q.category, catList);
           if (trackLegacy) {
             pooledPairs.push({ id: `${reader}|${q.id}`, cluster: q.conversation, a, b });
             pooledPasteCorrect += a;
@@ -3871,37 +4267,33 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
           }
           if (trackPooledKey) {
             const bucket = pooledComparisonsRaw.get(trackPooledKey)!;
-            bucket.pairs.push({ id: `${reader}|${q.id}`, cluster: q.conversation, a, b });
+            const pItem: PairedItem = { id: `${reader}|${q.id}`, cluster: q.conversation, a, b };
+            bucket.pairs.push(pItem);
+            const pCatList = bucket.pairsByCat.get(q.category) ?? [];
+            pCatList.push(pItem);
+            bucket.pairsByCat.set(q.category, pCatList);
             bucket.aCorrect += a;
             bucket.bCorrect += b;
             if (b === 1 && a === 0) bucket.bOnly++;
             if (b === 0 && a === 1) bucket.aOnly++;
           }
-          if (b === 1 && a === 0) bOnly++;
-          if (b === 0 && a === 1) aOnly++;
         }
       }
-      const delta = pairs.length ? clusteredPairedDelta(pairs, { draws: 10_000, seed: campaign.defaultSeed }) : null;
       const isPasteComparison = armA === 'whole-conversation-paste';
-      return delta
-        ? {
-            arm_a: armA,
-            arm_b: armB,
-            n_pairs: delta.n_pairs,
-            n_clusters: delta.n_clusters,
-            arm_a_acc: delta.mean_a,
-            arm_b_acc: delta.mean_b,
-            ...(isPasteComparison ? { paste_acc: delta.mean_a, gbrain_acc: delta.mean_b } : {}),
-            delta: delta.delta,
-            ci95: delta.ci95,
-            p_two_sided_sign_flip: delta.p_two_sided,
-            p_method: delta.p_method,
-            b_only: bOnly,
-            a_only: aOnly,
-            ...(isPasteComparison ? { gbrain_only: bOnly, paste_only: aOnly } : {}),
-            mcnemar_exact_p: exactMcNemar(bOnly, aOnly),
-          }
-        : null;
+      const overall = summarizePairedItems(armA, armB, pairs, campaign.defaultSeed, {
+        includePasteAliases: isPasteComparison,
+      });
+      if (!overall) return null;
+      return {
+        ...overall,
+        ...(campaign.gbrainArms.length > 1
+          ? {
+              by_category: summarizePairedByCategory(armA, armB, pairsByCat, campaign.defaultSeed, {
+                includePasteAliases: isPasteComparison,
+              }),
+            }
+          : {}),
+      };
     };
 
     const pairedComparisons: Record<string, unknown> = {};
@@ -3990,26 +4382,48 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
   if (gate.passes && campaign.gbrainArms.length > 1) {
     for (const def of comparisonDefs) {
       const bucket = pooledComparisonsRaw.get(def.id)!;
-      const d = bucket.pairs.length ? clusteredPairedDelta(bucket.pairs, { draws: 10_000, seed: campaign.defaultSeed }) : null;
-      pooledComparisons[def.id] = d
+      const overall = summarizePairedItems(def.armA, def.armB, bucket.pairs, campaign.defaultSeed, {
+        nReaders: campaign.readers.length,
+      });
+      pooledComparisons[def.id] = overall
         ? {
-            arm_a: def.armA,
-            arm_b: def.armB,
-            n_readers: campaign.readers.length,
-            n_pairs: bucket.pairs.length,
-            n_clusters: d.n_clusters,
-            arm_a_acc: bucket.aCorrect / bucket.pairs.length,
-            arm_b_acc: bucket.bCorrect / bucket.pairs.length,
-            delta: d.delta,
-            ci95: d.ci95,
-            p_two_sided_sign_flip: d.p_two_sided,
-            b_only: bucket.bOnly,
-            a_only: bucket.aOnly,
-            mcnemar_exact_p: exactMcNemar(bucket.bOnly, bucket.aOnly),
+            ...overall,
+            by_category: summarizePairedByCategory(def.armA, def.armB, bucket.pairsByCat, campaign.defaultSeed, {
+              nReaders: campaign.readers.length,
+            }),
           }
         : null;
     }
   }
+
+  const explicitBaselinePath = flag(argv, '--baseline-judgments');
+  const skipBaseline = hasFlag(argv, '--no-baseline-judgments');
+  const usingDefaultStepABaseline = !skipBaseline && !explicitBaselinePath && campaign.id === STEP_A_CAMPAIGN_ID;
+  const baselinePath = !skipBaseline
+    ? explicitBaselinePath
+      ? resolve(explicitBaselinePath)
+      : usingDefaultStepABaseline
+        ? V060829_BASELINE_JUDGMENTS_PATH
+        : null
+    : null;
+  if (explicitBaselinePath && !skipBaseline && !existsSync(resolve(explicitBaselinePath))) {
+    throw new Error(`--baseline-judgments file not found: ${resolve(explicitBaselinePath)}`);
+  }
+  if (usingDefaultStepABaseline && !existsSync(V060829_BASELINE_JUDGMENTS_PATH)) {
+    throw new Error(
+      `required v0.60.829.0 baseline judgments file not found: ${V060829_BASELINE_JUDGMENTS_PATH} (pass --no-baseline-judgments to omit explicitly)`,
+    );
+  }
+  const baselineComparison =
+    gate.passes && baselinePath
+      ? computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: (arm, reader, qid) => verifiedScoresByKey.get(`${arm}|${reader}|${qid}`) ?? null,
+          baselinePath,
+          ...(campaign.id === STEP_A_CAMPAIGN_ID ? { expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256 } : {}),
+        })
+      : null;
 
   const analysis = {
     schema: 'e6-locomo-analysis/v1',
@@ -4026,6 +4440,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     per_reader: perReader,
     pooled_readers: pooledBlock,
     ...(campaign.gbrainArms.length > 1 ? { pooled_comparisons: gate.passes ? pooledComparisons : null } : {}),
+    ...(baselinePath ? { baseline_comparison: baselineComparison } : {}),
     ...(campaign.id === LEGACY_CAMPAIGN_ID ? { pooled_4_readers: pooledBlock } : {}),
     panel_reports: panelReports,
   };

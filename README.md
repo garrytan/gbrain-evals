@@ -28,13 +28,20 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
   standing questions while holding automatic dedupe at 100.0% precision. **You should** enforce access boundaries
   in the memory layer instead of system prompts, especially on low-cost models like `particle-1`, and evaluate
   the full trust-labelled configuration rather than labels alone.
-- **We learned** preserving session titles and dates (`--date-repack`) on `v0.60.829.0` brings single-shot
-  gbrain within a non-significant -2.5 pp of whole-conversation paste on window-sized chats (83.0% vs 85.5%,
-  `p = 0.3125`, temporal 93.8% vs 91.7%) and makes gbrain cheaper per correct answer on Neon and `particle-1`,
-  while cached paste remains cheaper on Opus (1.73x) and shipped gbrain still trails on multi-hop single-shot
-  recall, renamed entities, conflicting short documents (`<20k`-char pages), and 10M-token chronology and
-  summarization. **You should** preserve session dates in retrieved chunks, paste short histories when warm
-  caching favors paste (as on Opus), and check [Known limits](#known-limits) before adopting gbrain for those tasks.
+- **We learned** on `v0.60.835.0` (Step A + production `balanced` 12k budget, `gbrain_12k`), single-shot
+  gbrain closes the LoCoMo10 multi-hop accuracy deficit vs whole-conversation paste (81.3% vs 78.1% pooled;
+  0.0 pp gap on Opus 87.5% and Neon 84.4%; +12.5 pp vs same-build `gbrain_5k`, clustered sign-flip `p = 0.125`,
+  McNemar `p = 0.0118`; +15.6 pp combined build+budget vs `v0.60.829.0` 5k on every model, alongside a -2.5 pp
+  cross-run paste control shift driven by `particle-1` -8.5 pp) and sits at 83.5% vs 83.0% paste pooled (+0.5 pp,
+  `p = 0.809`), while `gbrain_5k` improves multi-hop ranked recall (71.9% vs 65.6% `recall_all@10`; cross-run
+  matched-5k multi-hop +3.1 pp pooled, Opus +9.4 pp, Neon +6.3 pp, `particle-1` -6.3 pp, with same-prompt paste
+  multi-hop moving +6.3 pp / +3.1 pp / -15.6 pp) yet still trails same-run paste on multi-hop (-9.4 pp) when 5k
+  packing drops lower-ranked sessions; cached paste stays
+  cheaper on Opus (1.68x vs 5k, 3.04x vs 12k) and `particle-1` (1.03x / 1.57x) while gbrain is cheaper on Neon
+  (1.56x at 5k, 1.03x at 12k), and shipped gbrain still trails on renamed entities, conflicting short documents
+  (`<20k`-char pages), and 10M-token chronology and summarization. **You should** use gbrain's `balanced` 12k
+  budget for single-shot multi-hop retrieval, paste short histories when warm caching favors paste (as on Opus),
+  and check [Known limits](#known-limits) before adopting gbrain for those tasks.
 
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
@@ -43,7 +50,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
 | **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
 | **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
-| **Window-sized chats** (LoCoMo10, 200 Q, `--date-repack`) | 2.5 pp behind whole-conversation paste (83.0% vs 85.5%, 95% CI -6.3 to +0.9, `p = 0.3125`; temporal accuracy 93.8% vs 91.7%; Neon 88.0% at `$0.0416` vs `$0.0710`); multi-hop trails -14.6 pp | 87.5% (`$0.0503` reader / `$0.0508` e2e vs `$0.0291` paste) / 73.5% (`$0.0033` / `$0.0038` vs `$0.0041`; -14.0 pp [-19.5 to -9.0]) | `v0.60.829.0` (`165907e964c6`) | [LoCoMo10 `--date-repack`](docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md) |
+| **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.793.0` (`e463caf11`) | [Auto dedupe](docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
@@ -52,7 +59,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](docs/benchmarks/2026-12-10-inventory-proactive-v060833.md) |
 
 *Model-judged rows use cross-family judges checked by blind model panels, not people (overall judge
-`kappa >= 0.83` on refreshed `v0.60.806.0` rows and `kappa = 0.933` on `v0.60.829.0` LoCoMo10; conflicting long docs uses a construction-labelled judge, and
+`kappa >= 0.83` on refreshed `v0.60.806.0` rows and `kappa = 0.817` on `v0.60.835.0` LoCoMo10; conflicting long docs uses a construction-labelled judge, and
 ontology SQL uses deterministic execution match). Earlier LongMemEval (419 items) and changing-facts (180 items,
 outside withdrawn facts) judges also agreed with blind human labels in the
 [human-labelled judge check](docs/benchmarks/2026-11-29-human-labelled-judge-check.md) (736 items total,
@@ -93,14 +100,21 @@ published gbrain comparisons unchanged
 
 ## Known limits
 
-- **Window-sized chats (LoCoMo10, `v0.60.829.0` `--date-repack`):** Restoring session titles and dates closes
-  the temporal gap (93.8% vs 91.7% paste), leaving a non-significant -2.5 pp pooled gap (83.0% vs 85.5%,
-  `p = 0.3125`) driven by `multi-hop` single-shot recall (65.6% `recall_all@10`, -14.6 pp vs paste); on Opus 5.5,
-  94.9% paste prefix caching still makes whole-conversation paste (~20K to 38K tokens) 1.73x cheaper per correct
-  answer (`$0.0291` vs `$0.0503` reader / `$0.0508` e2e), while gbrain is cheaper on Neon (`$0.0416` vs `$0.0710`)
-  and `particle-1` (`$0.0033` reader / `$0.0038` e2e vs `$0.0041`)
-  ([LoCoMo10 v0.60.829.0](docs/benchmarks/2026-12-09-locomo10-date-repack-v060829.md); superseded pre-fix
-  `v0.60.806.0` row archived in [docs/results-archive.md](docs/results-archive.md)).
+- **Window-sized chats (LoCoMo10, `v0.60.835.0` Step A + `12k`):** At gbrain's production `balanced` 12k
+  budget (`gbrain_12k`), single-shot gbrain closes the multi-hop deficit vs whole-conversation paste (81.3% vs
+  78.1% pooled; 0.0 pp gap on Opus 87.5% and Neon 84.4%) and scores 83.5% vs 83.0% paste pooled (+0.5 pp,
+  `p = 0.809`). At the ~5k continuity budget (`gbrain_5k`, 82.5% pooled), multi-hop still trails paste by -9.4 pp
+  (68.8% vs 78.1%, McNemar `p = 0.049`; ranked `recall_all@10` 71.9%), driven by three multi-hop questions
+  (`conv-41:q003`, `conv-41:q006`, `conv-47:q024`) that flip from 0/3 readers at 5k to 3/3 readers at 12k as
+  packing expands from 10-11 hits to 20-21 hits. On Opus 5.5, 94.9% paste prefix
+  caching still makes whole-conversation paste (~20K to 38K tokens) 1.68x cheaper than `gbrain_5k` (`$0.0292` vs
+  `$0.0491` reader / `$0.0497` e2e) and 3.04x cheaper than `gbrain_12k` (`$0.0888` / `$0.0894`, where 12k
+  `chars/4` expands to 17.4k Anthropic tokens), and `particle-1` paste is slightly cheaper (`$0.0040` vs
+  `$0.0042`/`$0.0049` at 5k and `$0.0063`/`$0.0071` at 12k, with an unexplained -8.5 pp cross-run paste drop
+  from Dec 10 and unexposed `weight_version: null`), while gbrain is cheaper on Neon at both budgets (`$0.0415` at
+  5k and `$0.0629` at 12k vs `$0.0647` paste)
+  ([LoCoMo10 v0.60.835.0](docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md); prior `v0.60.829.0` and
+  superseded `v0.60.806.0` rows archived in [docs/results-archive.md](docs/results-archive.md)).
 - **Renamed entities and changed facts (`v0.60.799.0` / `v0.60.809.0`):** On the 24-world Bitter Lesson eval,
   shipped `gbrain-f6` trails plain hybrid search by -6.2 pp (renamed entities 35.7% vs 55.5%, changed facts 29.7%
   vs 53.6%; `gbrain-f6` arm 68.9% `particle-1` vs 74.3% Opus; all-arm averages 60.2% vs 66.5%)
@@ -194,6 +208,13 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-11: Refresh Row 6 (LoCoMo10) with counted v0.60.835.0 Step A and 12k balanced-budget results
+
+Updated the top results table, takeaways, table note, and Known limits with the counted 200-question 3-arm LoCoMo10
+results on `gbrain v0.60.835.0` ([report](docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md)), reporting both
+`gbrain_5k` and production `balanced` `gbrain_12k` vs `whole-conversation-paste` and archiving the prior
+`v0.60.829.0` Row 6 in [docs/results-archive.md](docs/results-archive.md).
 
 ### 2026-12-11: Add counted tail-ephemeral proactive-loading results on gbrain v0.60.833.0
 
