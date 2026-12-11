@@ -377,6 +377,17 @@ describe('RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards', ()
     expect(allInfra.scored_trials).toBe(0);
     expect(allInfra.pass_at_1).toBeNull();
 
+    // Even when exclude_infra_errors is false, infra errors are NOT double-counted as model failures
+    const includedInfra = aggregateMultiChannelRewards(
+      [
+        makeReward({ task_id: 'T1', binary_pass: false, infra_error: true }),
+        makeReward({ task_id: 'T2', binary_pass: false, infra_error: false }),
+      ],
+      { exclude_infra_errors: false },
+    );
+    expect(includedInfra.infra_error_count).toBe(1);
+    expect(includedInfra.model_failure_count).toBe(1);
+
     const singleTrial = aggregateMultiChannelRewards([makeReward({ task_id: 'T1' })], { k: 3 });
     expect(singleTrial.pass_at_1).toBe(1);
     expect(singleTrial.pass_hat_k.unbiased).toBeNull();
@@ -641,8 +652,33 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     expect(out1.markdown).toContain('# Stage-0 Transcript Audit: stage0-track-a-smoke');
     expect(out1.markdown).toContain('## Pre-Counted Wave Gate Checklist');
 
-    // Direct redactAuditText check on Windows home path
+    // Direct redactAuditText check on Windows home path & JSON-quoted opaque credentials (while preserving *_tokens counts)
     expect(redactAuditText('Error reading C:\\Users\\devbox\\secret.txt')).toBe('Error reading ~\\secret.txt');
+    const opaqueVal = ['opaque', 'Secret', 'Value9876'].join('_');
+    const jsonLog = '{"api_key": "' + opaqueVal + '", "authorization": "Custom ' + opaqueVal + '", "output_tokens": 24576}';
+    const redactedJsonLog = redactAuditText(jsonLog);
+    expect(redactedJsonLog).not.toContain(opaqueVal);
+    expect(redactedJsonLog).toContain('"api_key": "[REDACTED]"');
+    expect(redactedJsonLog).toContain('"authorization": "[REDACTED]"');
+    expect(redactedJsonLog).toContain('"output_tokens": 24576');
+
+    // Audit JSON + Markdown both strip JSON-quoted opaque credentials
+    const jsonLogAudit = buildStage0TranscriptAudit({
+      run_id: 'json-log-redaction',
+      trials: [{
+        trial_id: 'j-1',
+        task_id: 't-j1',
+        arm: 'treatment',
+        binary_pass: false,
+        error_message: jsonLog,
+        transcript_excerpt: jsonLog,
+      }],
+      max_samples: 5,
+      created_at: '2026-12-11T16:30:00.000Z',
+    });
+    const combinedJsonLog = JSON.stringify(jsonLogAudit.json) + '\n' + jsonLogAudit.markdown;
+    expect(combinedJsonLog).not.toContain(opaqueVal);
+    expect(combinedJsonLog).toContain('"output_tokens": 24576');
   });
 
   test('checkStage0TranscriptAuditReady blocks unreviewed audits, grader bugs, and leaked paths; passes completed clean audits', () => {
@@ -710,6 +746,27 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     const withDup = structuredClone(completed);
     withDup.items[1]!.trial_id = withDup.items[0]!.trial_id;
     expect(checkStage0TranscriptAuditReady(withDup).ready).toBe(false);
+
+    // max_samples=1 cannot lower the 5-review launch floor when 6 failed trials exist
+    const underSampled = buildStage0TranscriptAudit({
+      run_id: 'stage0-undersampled',
+      trials,
+      max_samples: 1,
+      created_at: '2026-12-11T16:30:00.000Z',
+    }).json;
+    underSampled.audit_completed = true;
+    underSampled.auditor = 'eval-lead';
+    underSampled.gate_checks = {
+      no_grader_false_rejections: true,
+      no_grader_exploits: true,
+      treatment_activation_verified: true,
+      no_truncation_or_runaway_loops: true,
+    };
+    underSampled.items[0]!.reviewed = true;
+    underSampled.items[0]!.disposition = 'valid_model_failure';
+    const underRes = checkStage0TranscriptAuditReady(underSampled);
+    expect(underRes.ready).toBe(false);
+    expect(underRes.problems.some(p => p.includes('below required minimum 5'))).toBe(true);
   });
 
   test('integrates cleanly with eval-hygiene.ts preflight and prereg-practices.ts checkEntry without breaking existing behavior', async () => {

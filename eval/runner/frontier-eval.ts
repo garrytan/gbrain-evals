@@ -360,7 +360,7 @@ export function aggregateMultiChannelRewards(
     const entry = byTask.get(taskKey) ?? { successes: 0, trials: 0 };
     entry.trials += 1;
     if (r.binary_pass) entry.successes += 1;
-    else modelFailures += 1;
+    else if (r.infra_error !== true) modelFailures += 1;
     byTask.set(taskKey, entry);
 
     if (r.submission_exists) submissions += 1;
@@ -884,7 +884,8 @@ const REDACT_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'<>]+/g;
 const REDACT_URL_CRED_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/gi;
 const REDACT_BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const REDACT_TOKEN_PREFIX_RE = /\b(?:sk-(?:ant-|proj-)?|AIza|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g;
-const REDACT_KV_SECRET_RE = /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTH_KEY))\s*([=:])\s*([^\s"',;}{)\]]+)/gi;
+const REDACT_QUOTED_KV_SECRET_RE = /((?:["'])?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization)(?:["'])?\s*[:=]\s*)(["'])(?:\\.|[^"'\\])*\2/gi;
+const REDACT_KV_SECRET_RE = /(\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key)\s*[:=]\s*)([^\s"',;}{)\]]+)/gi;
 
 /** Redact credentials and machine-local paths from audit excerpts before persisting to JSON/Markdown. */
 export function redactAuditText(raw: string, maxLength = 400): string {
@@ -892,7 +893,8 @@ export function redactAuditText(raw: string, maxLength = 400): string {
     .replace(REDACT_URL_CRED_RE, '$1[REDACTED]@')
     .replace(REDACT_BEARER_RE, '$1 [REDACTED]')
     .replace(REDACT_TOKEN_PREFIX_RE, '[REDACTED_KEY]')
-    .replace(REDACT_KV_SECRET_RE, '$1$2[REDACTED]')
+    .replace(REDACT_QUOTED_KV_SECRET_RE, '$1$2[REDACTED]$2')
+    .replace(REDACT_KV_SECRET_RE, '$1[REDACTED]')
     .replace(REDACT_WORKSPACE_RE, '')
     .replace(REDACT_HOME_UNIX_RE, '~')
     .replace(REDACT_ROOT_UNIX_RE, '~')
@@ -1258,10 +1260,7 @@ export function checkStage0TranscriptAuditReady(
 
   const minTarget = options.min_reviewed_when_signals_exist ?? STAGE0_AUDIT_MIN_TARGET_SAMPLES;
   if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0) {
-    const maxCap = isNonNegInt(audit.max_samples)
-      ? Math.min(audit.max_samples, STAGE0_AUDIT_DEFAULT_MAX_SAMPLES)
-      : STAGE0_AUDIT_DEFAULT_MAX_SAMPLES;
-    const requiredFloor = Math.min(minTarget, audit.signal_trial_count, maxCap);
+    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
     if (items.length < requiredFloor) {
       problems.push(
         'stage0 transcript audit selected ' + items.length + ' item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
