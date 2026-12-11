@@ -578,9 +578,12 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   let conversation: LoopConversationState = {};
   let globalStep = 0;
   let arm1PinnedPrefixSha: string | null = null;
+  const priorOpenedSlugs = new Set<string>();
+  const normSlugLocal = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
 
   await withHarborBrainEnv(opts.handle.brain.run.env.GBRAIN_HOME, async () => {
     for (const turn of opts.corpus.turns) {
+      const targetOpenedInPriorTurn = priorOpenedSlugs.has(normSlugLocal(turn.registry_slug));
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
@@ -661,7 +664,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             const emitted = extractRefSlugs(dynamicTail);
             if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
             if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
-            if (currentTurnStep === 0 && !pointerDelivered) {
+            if (currentTurnStep === 0 && !pointerDelivered && !targetOpenedInPriorTurn) {
               throw new InventoryHarnessError('retrieval_not_harness', `Arm 1 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
             }
             const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: wirePayload, dynamicTail }) : { applied: false, format: 'unknown', payload: wirePayload, reason: undefined as string | undefined };
@@ -682,13 +685,21 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           const emitted = extractRefSlugs(addition);
           if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
           if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
-          if (currentTurnStep === 0 && !pointerDelivered) {
+          if (currentTurnStep === 0 && !pointerDelivered && !targetOpenedInPriorTurn) {
             throw new InventoryHarnessError('retrieval_not_harness', `Arm 2 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
           }
           return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition), meta: { pointer_slugs: emitted, system_addition_chars: addition.length } };
         },
       });
-      if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') conversation = agentRun.conversation;
+      if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') {
+        conversation = agentRun.conversation;
+        for (const ev of agentRun.tools) {
+          if (ev.name === 'get_page' && !ev.error && !isMcpToolErrorText(ev.result)) {
+            const slug = normSlugLocal(ev.args.slug ?? ev.args.path ?? ev.args.id);
+            if (slug) priorOpenedSlugs.add(slug);
+          }
+        }
+      }
       const { usage: runUsage, usd: runUsd } = extractRunUsage(agentRun);
       persistRawTurn(agentRun, undefined, runUsage, runUsd);
       const emitted = firstStepRef.slugs ?? [];
@@ -1202,6 +1213,8 @@ export function scrubAttemptError(raw: string): string {
       : 'network_error (raw transport detail omitted)';
   }
   const clean = scrubMachinePaths(trimmed)
+    .replace(/(?:\/home\/|\/Users\/)[^/\s"'<>]+\/[^\s"'<>]*/g, '<local-path>')
+    .replace(/(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)[^\s"'<>]*/g, '<local-path>')
     .replace(PUBLIC_SECRET_RE, '<redacted>')
     .replace(QUERY_SECRET_RE, '$1<redacted>');
   return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;

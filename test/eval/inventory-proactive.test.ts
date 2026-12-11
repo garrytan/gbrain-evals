@@ -2111,6 +2111,23 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       // Refuses overwriting existing output or aliasing private input:
       expect(() => writePublicCountedReceipt(privPath, privPath, { runnerCommit })).toThrow(/over private input/);
       expect(() => writePublicCountedReceipt(privPath, pubPath, { runnerCommit })).toThrow(/Refusing to overwrite/);
+
+      // 9. Prior-turn get_page on a future turn's canonical registry allows legitimate gbrain prior-context suppression on that later turn without throwing harness_error:
+      const earlyOpenRes = await runInventorySession({
+        handle: handle!, corpus, armId: 'arm2_proactive_prefix_mutating', model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeat: 1,
+        sessionId: 'early-open-suppression-ok',
+        scriptedByTurn: (turn) => (history) => {
+          if (turn.index === 1) {
+            if (history.length === 0) return { name: 'get_page', args: { slug: turn.registry_slug } };
+            if (history.length === 1) return { name: 'get_page', args: { slug: corpus.turns[1]!.registry_slug } };
+            return { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
+          }
+          if (history.length === 0) return { name: 'get_page', args: { slug: turn.registry_slug } };
+          return { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
+        },
+      });
+      expect(earlyOpenRes.summary.session_all3_pass).toBe(true);
+      expect(earlyOpenRes.summary.turns[1]!.trace.pointer_delivered).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
