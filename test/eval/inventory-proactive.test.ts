@@ -2043,6 +2043,31 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       partialTurn.steps[0]!.usage = { uncached_input: 500, cache_read: 0, cache_write: 0, output: 0, total_input: 500 };
       partialTurn.steps[1]!.usage = { uncached_input: 500, cache_read: 400, cache_write: 0, output: 100, total_input: 900 };
       expect(isMissingBillingUsage(partialTurn)).toBe(true);
+      // Pilot receipt with legacy stored all_billed_turns_have_usage=true but a partial-step turn fails verifyPilotReceiptForCounted:
+      const partialStepPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      partialStepPilot.data.by_model['particle:particle-1'].sessions.arm1_proactive_tail[0].turns[0].steps[0].usage.output = 0;
+      const partialStepPilotPath = join(tmp, 'pilot-partial-step.json');
+      writeFileSync(partialStepPilotPath, JSON.stringify(partialStepPilot));
+      expect(() => verifyPilotReceiptForCounted(partialStepPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/incomplete per-step billed usage/);
+      // Pilot receipt with missing/null cost.usd fails verifyPilotReceiptForCounted:
+      const nullCostPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      nullCostPilot.cost = null;
+      const nullCostPilotPath = join(tmp, 'pilot-null-cost.json');
+      writeFileSync(nullCostPilotPath, JSON.stringify(nullCostPilot));
+      expect(() => verifyPilotReceiptForCounted(nullCostPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing finite positive cost.usd/);
+      // Malformed provider URL parse error must not echo raw env value:
+      const synthBadMarker = ['bad', 'token', 'value999'].join('_');
+      const malformedUrl = ['https://', 'proxy_user:', synthBadMarker, '@bad host:notaport'].join('');
+      let malformedErr = '';
+      try { assertDirectMeteredEndpoints(['particle:particle-1'], { PARTICLE_BASE_URL: malformedUrl }); } catch (e) { malformedErr = (e as Error).message; }
+      expect(malformedErr).toContain('Refusing invalid PARTICLE_BASE_URL URL');
+      expect(malformedErr).not.toContain(synthBadMarker);
       // Wrong declared_sha or package_sha256 fails:
       expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
         models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,

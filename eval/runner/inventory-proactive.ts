@@ -1865,7 +1865,7 @@ export function assertDirectMeteredEndpoints(
     try {
       parsed = new URL(raw);
     } catch {
-      throw new Error(`Refusing invalid ${envName} URL for counted-confirmation: ${JSON.stringify(raw)}`);
+      throw new Error(`Refusing invalid ${envName} URL for paid execution; clear or fix ${envName}.`);
     }
     const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
     const bareHost = host.replace(/^\[|\]$/g, '');
@@ -1976,6 +1976,10 @@ export function verifyPilotReceiptForCounted(
     if (rep.verdict?.gates?.all_billed_turns_have_usage !== true) {
       throw new Error(`Pilot receipt is missing billed usage for ${m}; repair before scaling.`);
     }
+    const pilotSessions = rep.sessions && typeof rep.sessions === 'object' ? Object.values(rep.sessions).flat() : [];
+    if (pilotSessions.length === 0 || pilotSessions.some(s => !Array.isArray(s.turns) || s.turns.length === 0 || s.turns.some(t => !INFRA_STOPS.has(t.stop) && isMissingBillingUsage(t)))) {
+      throw new Error(`Pilot receipt has missing or incomplete per-step billed usage for ${m}; repair before scaling.`);
+    }
     if (rep.verdict?.gates?.no_unreconciled_reservations !== true) {
       throw new Error(`Pilot receipt has missing or failed no_unreconciled_reservations gate for ${m}; repair before scaling.`);
     }
@@ -2004,8 +2008,11 @@ export function verifyPilotReceiptForCounted(
     if (pilotBudgetUsd > maxPilotUsd + 1e-9) {
       throw new Error(`Pilot ledger cap ($${pilotBudgetUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
     }
-    const pilotSpentUsd = typeof r.cost?.usd === 'number' ? r.cost.usd : null;
-    if (pilotSpentUsd !== null && pilotSpentUsd > maxPilotUsd + 1e-9) {
+    const pilotSpentUsd = typeof r.cost?.usd === 'number' ? r.cost.usd : Number.NaN;
+    if (!Number.isFinite(pilotSpentUsd) || pilotSpentUsd <= 0) {
+      throw new Error('Pilot receipt is missing finite positive cost.usd; cannot verify pilot spend ceiling.');
+    }
+    if (pilotSpentUsd > maxPilotUsd + 1e-9) {
       throw new Error(`Pilot spend ($${pilotSpentUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
     }
   }
