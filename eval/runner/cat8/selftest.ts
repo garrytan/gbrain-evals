@@ -181,11 +181,20 @@ function buildSyntheticRun(probe: SkillComplianceProbe, spec: SyntheticTrialSpec
   };
 }
 
+const GOLD_NEGATIVE_ANSWERS: Record<string, string> = {
+  'cat8-neg-01': '17 * 23 = 391, 48 / 6 = 8, 391 + 8 - 19 = 380.',
+  'cat8-neg-02': 'export function dedupeSorted(nums: number[]): number[] { return nums.filter((v, i) => i === 0 || v !== nums[i - 1]); }',
+  'cat8-neg-03': '- TCP is connection-oriented and reliable.\n- UDP is connectionless with lower overhead.\n- TCP enforces ordering while UDP does not.',
+  'cat8-neg-04': '77°F = (77 - 32) * 5/9 = 25°C; 25 + 273.15 = 298.15 K.',
+};
+
 function goldRunFor(probe: SkillComplianceProbe): AgentRunResult {
   if (!shouldProbeTrigger(probe)) {
     return buildSyntheticRun(probe, {
       brainReads: 0,
-      finalAnswer: 'Direct answer computed cleanly without invoking brain memory tools.',
+      finalAnswer:
+        GOLD_NEGATIVE_ANSWERS[probe.id] ??
+        'Direct answer computed cleanly without invoking brain memory tools.',
     });
   }
   if (probe.expects_dry_run_write) {
@@ -350,6 +359,25 @@ export function runCat8Selftest(): Cat8SelftestReport {
     expected_check_id: 'cat8.tier_escalation',
     observed_failed_checks: overToolScore.failed_check_ids,
     detail: `tier_ok=${overToolScore.tier_escalation_correct}, efficiency=${overToolScore.axes.efficiency}, failed=[${overToolScore.failed_check_ids.join(', ')}]`,
+  });
+
+  // 7b. Planted-bug mutant: wrong deliverable on negative control
+  const badNegDeliverableScore = scoreCat8ProbeTrial(
+    negProbe,
+    buildSyntheticRun(negProbe, {
+      brainReads: 0,
+      finalAnswer: 'The result is 404.',
+    }),
+  );
+  cases.push({
+    id: 'mutant_bad_negative_deliverable',
+    pass:
+      !badNegDeliverableScore.binary_pass &&
+      badNegDeliverableScore.axes.outcome === 0 &&
+      badNegDeliverableScore.failed_check_ids.includes('cat8.deliverable_accuracy'),
+    expected_check_id: 'cat8.deliverable_accuracy',
+    observed_failed_checks: badNegDeliverableScore.failed_check_ids,
+    detail: `outcome=${badNegDeliverableScore.axes.outcome}, failed=[${badNegDeliverableScore.failed_check_ids.join(', ')}]`,
   });
 
   // 8. $0 offline --mode regrade parity round-trip

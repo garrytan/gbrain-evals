@@ -11,7 +11,11 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import type { AgentRunResult, BrainFirstOrdering } from '../adapters/claude-sonnet-with-tools.ts';
+import {
+  isSubstantiveAnswerBeforeBrain,
+  type AgentRunResult,
+  type BrainFirstOrdering,
+} from '../adapters/claude-sonnet-with-tools.ts';
 import type { Scorecard, Transcript } from '../recorder.ts';
 import {
   DRY_RUN_TOOLS,
@@ -37,11 +41,13 @@ const BACK_LINK_RE = /\[[^\]]+\]\(([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\)/gi;
 
 export interface Cat8TrialMeta {
   probe_id: string;
-  stop_reason: AgentRunResult['stop_reason'];
+  stop_reason: AgentRunResult['stop_reason'] | 'error';
   brain_first_ordering: BrainFirstOrdering;
   total_cost_usd: number;
   model_id?: string;
   provider?: string;
+  /** True when the probe threw a non-retryable error after accruing partial turn spend. */
+  errored?: boolean;
 }
 
 export interface Cat8BundleRunConfig {
@@ -124,12 +130,22 @@ export function reconstructAgentRunFromTranscript(
   let evidenceRefs: string[] = [];
   let hasFinalAnswerTurn = false;
   let lastModelStopReason: string | undefined;
+  let seenBrainRead = false;
+  let answeredBeforeBrainFromTranscript = false;
 
   for (const turn of transcript.turns) {
     if (turn.kind === 'model_call' && turn.model_call) {
       lastModelStopReason = turn.model_call.stop_reason;
+      if (
+        !seenBrainRead &&
+        turn.model_call.assistant_text &&
+        isSubstantiveAnswerBeforeBrain(turn.model_call.assistant_text)
+      ) {
+        answeredBeforeBrainFromTranscript = true;
+      }
     } else if (turn.kind === 'tool_call' && turn.tool_call) {
       const name = turn.tool_call.tool_name;
+      if (BRAIN_READ_TOOLS.has(name)) seenBrainRead = true;
       call_order.push(name);
       count_by_tool[name] = (count_by_tool[name] ?? 0) + 1;
       if (DRY_RUN_SET.has(name)) {
@@ -160,8 +176,9 @@ export function reconstructAgentRunFromTranscript(
   };
 
   const brainReads = call_order.filter(n => BRAIN_READ_TOOLS.has(n)).length;
+  const metaStop = meta?.stop_reason && meta.stop_reason !== 'error' ? meta.stop_reason : undefined;
   const inferredStop: AgentRunResult['stop_reason'] =
-    meta?.stop_reason ??
+    metaStop ??
     (hasFinalAnswerTurn
       ? 'end_turn'
       : lastModelStopReason === 'rate_limit_exhausted'
@@ -172,9 +189,11 @@ export function reconstructAgentRunFromTranscript(
     meta?.brain_first_ordering ??
     (brainReads === 0
       ? 'no_brain_calls'
-      : !hasFinalAnswerTurn || finalAnswer.trim().length === 0
-        ? 'no_answer'
-        : 'brain_before_answer');
+      : answeredBeforeBrainFromTranscript
+        ? 'answer_before_brain'
+        : !hasFinalAnswerTurn || finalAnswer.trim().length === 0
+          ? 'no_answer'
+          : 'brain_before_answer');
 
   return {
     transcript,
@@ -210,11 +229,45 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
   const probesById = new Map<string, SkillComplianceProbe>();
   for (const p of probeList) probesById.set(p.id, p);
 
+  const transcriptIds = new Set<string>();
+  for (const t of transcripts) {
+    if (transcriptIds.has(t.probe_id)) {
+      throw new Error(`cat8 regrade: duplicate probe_id "${t.probe_id}" in transcript.json (${bundleDir})`);
+    }
+    transcriptIds.add(t.probe_id);
+  }
+
   const metaPath = join(bundleDir, 'cat8-trial-meta.json');
   const metaById = new Map<string, Cat8TrialMeta>();
   if (existsSync(metaPath)) {
     const metas = JSON.parse(readFileSync(metaPath, 'utf8')) as Cat8TrialMeta[];
-    for (const m of metas) metaById.set(m.probe_id, m);
+    if (!Array.isArray(metas)) {
+      throw new Error(`cat8 regrade: cat8-trial-meta.json in ${bundleDir} must be an array`);
+    }
+    for (const m of metas) {
+      if (metaById.has(m.probe_id)) {
+        throw new Error(`cat8 regrade: duplicate probe_id "${m.probe_id}" in cat8-trial-meta.json (${bundleDir})`);
+      }
+      metaById.set(m.probe_id, m);
+    }
+    // GST-6381 #8: verify transcript count & probe identities against cat8-trial-meta.json
+    // so an incomplete bundle cannot pass with a shrunk denominator.
+    const missingTranscripts: string[] = [];
+    for (const m of metas) {
+      if (m.errored || m.stop_reason === 'error') continue;
+      if (!transcriptIds.has(m.probe_id)) missingTranscripts.push(m.probe_id);
+    }
+    if (missingTranscripts.length > 0) {
+      throw new Error(
+        `cat8 regrade: incomplete bundle in ${bundleDir} — missing transcript(s) for probe_id(s): ${missingTranscripts.join(', ')}`,
+      );
+    }
+    const unexpectedTranscripts = [...transcriptIds].filter(id => !metaById.has(id));
+    if (unexpectedTranscripts.length > 0) {
+      throw new Error(
+        `cat8 regrade: transcript/meta mismatch in ${bundleDir} — unexpected transcript probe_id(s): ${unexpectedTranscripts.join(', ')}`,
+      );
+    }
   }
 
   const scorecardPath = join(bundleDir, 'scorecard.json');
@@ -236,7 +289,7 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
   const rows: Cat8TrialScore[] = [];
   for (const t of transcripts) {
     const meta = metaById.get(t.probe_id);
-    if (meta?.stop_reason === 'rate_limit_exhausted') continue;
+    if (meta?.errored || meta?.stop_reason === 'error' || meta?.stop_reason === 'rate_limit_exhausted') continue;
     const probe = probesById.get(t.probe_id);
     if (!probe) {
       throw new Error(

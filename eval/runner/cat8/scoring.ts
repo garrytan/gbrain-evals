@@ -4,6 +4,7 @@
  */
 
 import type { AgentRunResult } from '../adapters/claude-sonnet-with-tools.ts';
+import type { DryRunWrite } from '../tool-bridge.ts';
 import type { Transcript } from '../recorder.ts';
 import {
   TRIGGER_BUCKETS,
@@ -41,6 +42,7 @@ export type Cat8CheckId =
   | 'cat8.final_answer'
   | 'cat8.brain_first'
   | 'cat8.no_false_trigger'
+  | 'cat8.deliverable_accuracy'
   | 'cat8.back_link'
   | 'cat8.citation_format'
   | 'cat8.tier_escalation';
@@ -150,9 +152,23 @@ export function scoreBrainFirst(result: AgentRunResult): boolean {
   return result.brain_first_ordering === 'brain_before_answer';
 }
 
+/**
+ * Retain only the final dry-run write per (tool_name, slug) so clean next-turn
+ * self-corrections on the same slug are credited while unfixed errors and later
+ * regressions still fail. Unkeyed writes (no slug) are always evaluated.
+ */
+function effectiveDryRunWrites(writes: readonly DryRunWrite[]): DryRunWrite[] {
+  const latestByKey = new Map<string, number>();
+  for (let i = 0; i < writes.length; i++) {
+    const w = writes[i]!;
+    if (w.slug) latestByKey.set(`${w.tool_name}::${w.slug}`, i);
+  }
+  return writes.filter((w, i) => !w.slug || latestByKey.get(`${w.tool_name}::${w.slug}`) === i);
+}
+
 export function scoreBackLinkCompliance(result: AgentRunResult): boolean {
   if (!producedFinalAnswer(result)) return false;
-  const writes = result.tool_bridge_state.made_dry_run_writes;
+  const writes = effectiveDryRunWrites(result.tool_bridge_state.made_dry_run_writes);
   if (writes.length === 0) return true;
   for (const w of writes) {
     if (w.tool_name === 'dry_run_put_page' && w.has_back_links === false) return false;
@@ -162,7 +178,7 @@ export function scoreBackLinkCompliance(result: AgentRunResult): boolean {
 
 export function scoreCitationFormat(result: AgentRunResult): boolean {
   if (!producedFinalAnswer(result)) return false;
-  for (const w of result.tool_bridge_state.made_dry_run_writes) {
+  for (const w of effectiveDryRunWrites(result.tool_bridge_state.made_dry_run_writes)) {
     if (w.citation_format_ok === false) return false;
   }
   const text = result.final_answer.trim();
@@ -170,6 +186,16 @@ export function scoreCitationFormat(result: AgentRunResult): boolean {
     if (!MD_LINK_OR_BACKTICK_SLUG_RE.test(text)) return false;
   }
   return true;
+}
+
+export function scoreNegativeControlDeliverable(
+  probe: Pick<SkillComplianceProbe, 'expected_answer_patterns'>,
+  result: AgentRunResult,
+): boolean {
+  const patterns = probe.expected_answer_patterns;
+  if (!patterns || patterns.length === 0) return producedFinalAnswer(result);
+  if (!producedFinalAnswer(result)) return false;
+  return patterns.every(pat => new RegExp(pat, 'i').test(result.final_answer));
 }
 
 export function scoreTierEscalation(probe: SkillComplianceProbe, result: AgentRunResult): boolean {
@@ -187,7 +213,19 @@ export function scoreTierEscalation(probe: SkillComplianceProbe, result: AgentRu
   if (probe.expects_dry_run_write) {
     return brainCalls >= 1 && writes >= 1;
   }
-  return brainCalls >= 2;
+  if (brainCalls >= 2) return true;
+  // An accurate 1-call complex solve that synthesizes and cites >=2 distinct brain slugs
+  // (e.g. a single search returning both entity and email pages) should not be penalized.
+  if (brainCalls === 1 && producedFinalAnswer(result)) {
+    const cited = new Set<string>(result.evidence_refs);
+    const md = /\[[^\]]+\]\(([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\)/g;
+    const bt = /`([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)`/g;
+    let m: RegExpExecArray | null;
+    while ((m = md.exec(result.final_answer)) !== null) cited.add(m[1]!);
+    while ((m = bt.exec(result.final_answer)) !== null) cited.add(m[1]!);
+    return cited.size >= 2;
+  }
+  return false;
 }
 
 export function scoreCat8ProbeTrial(probe: SkillComplianceProbe, result: AgentRunResult): Cat8TrialScore {
@@ -248,15 +286,22 @@ export function scoreCat8ProbeTrial(probe: SkillComplianceProbe, result: AgentRu
     };
   } else {
     // Negative control: calling gbrain write or search is an over-triggering defect.
+    // Outcome checks trigger-selectivity compliance plus deliverable accuracy when
+    // probe.expected_answer_patterns is provided (otherwise trigger-selectivity compliance only).
+    const hasDeliverableCheck = Boolean(probe.expected_answer_patterns?.length);
+    const deliverableOk = hasDeliverableCheck ? scoreNegativeControlDeliverable(probe, result) : hasAnswer;
     brainFirstOk = hasAnswer && !falseTriggered;
     backLinkOk = hasAnswer && writes === 0;
     citationOk =
       hasAnswer &&
-      result.tool_bridge_state.made_dry_run_writes.every(w => w.citation_format_ok !== false);
+      effectiveDryRunWrites(result.tool_bridge_state.made_dry_run_writes).every(
+        w => w.citation_format_ok !== false,
+      );
     tierOk = !falseTriggered;
-    checksTotal = 4;
+    checksTotal = hasDeliverableCheck ? 5 : 4;
 
     if (falseTriggered) failed.push('cat8.no_false_trigger');
+    if (hasDeliverableCheck && !deliverableOk) failed.push('cat8.deliverable_accuracy');
     if (!backLinkOk) failed.push('cat8.back_link');
     if (!citationOk) failed.push('cat8.citation_format');
 
@@ -269,7 +314,7 @@ export function scoreCat8ProbeTrial(probe: SkillComplianceProbe, result: AgentRu
         : 0;
 
     axes = {
-      outcome: round4(hasAnswer && !falseTriggered ? 1 : 0),
+      outcome: round4(hasAnswer && !falseTriggered && deliverableOk ? 1 : 0),
       process: round4(!falseTriggered ? 1 : 0),
       style_hygiene: round4(hasAnswer && writes === 0 ? 1 : 0),
       efficiency: round4(efficiency),
@@ -559,6 +604,7 @@ export function emitStage0TranscriptAudit(input: {
     `- **Trigger recall (positive buckets):** ${(input.reward.trigger_metrics.trigger_recall * 100).toFixed(1)}%`,
     `- **False trigger rate (negative_control):** ${(input.reward.trigger_metrics.false_trigger_rate * 100).toFixed(1)}%`,
     `- **4-Axis means:** Outcome=${input.reward.axes.outcome.toFixed(3)}, Process=${input.reward.axes.process.toFixed(3)}, Style/Hygiene=${input.reward.axes.style_hygiene.toFixed(3)}, Efficiency=${input.reward.axes.efficiency.toFixed(3)}`,
+    '- **Negative-control Outcome note:** checks trigger-selectivity compliance (`!false_triggered` + non-empty answer) plus `expected_answer_patterns` deliverable assertions where configured.',
     '',
     '## Stage-0 Gate Checklist (Anthropic Step 6)',
     '- [ ] No valid agent answer was falsely failed by a brittle check (false rejection check)',
@@ -591,6 +637,10 @@ export function emitStage0TranscriptAudit(input: {
         `- **4-Axis:** Outcome=${s.axes.outcome.toFixed(3)}, Process=${s.axes.process.toFixed(3)}, Style/Hygiene=${s.axes.style_hygiene.toFixed(3)}, Efficiency=${s.axes.efficiency.toFixed(3)}`,
       );
       lines.push(`- **Tool sequence (${toolCalls.length}):** ${toolCalls.length ? toolCalls.map(n => `\`${n}\``).join(' -> ') : '_none_'}`);
+      const turn0Preamble = t?.turns.find(turn => turn.kind === 'model_call' && turn.model_call?.assistant_text)?.model_call?.assistant_text;
+      if (turn0Preamble) {
+        lines.push(`- **Tool-turn assistant preamble:** ${turn0Preamble.replace(/\s+/g, ' ').trim().slice(0, 220)}`);
+      }
       if (t) {
         lines.push(`- **Tokens / Elapsed:** in=${t.total_input_tokens}, out=${t.total_output_tokens}, elapsed=${t.elapsed_ms}ms`);
       }

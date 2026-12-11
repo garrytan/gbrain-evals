@@ -71,6 +71,21 @@ describe('checkCitationFormat — wrong-bullet timelines can no longer pass', ()
   test('still rejects a dash bullet missing the date/source structure', () => {
     expect(checkCitationFormat('- Joined sometime recently.')).toBe(false);
   });
+
+  test('accepts gbrain get_page ## Timeline heading preceding canonical entries', () => {
+    const timeline = [
+      '## Timeline',
+      '- **2026-01-01** | emails/em-0001 — Joined Halfway Capital',
+      '- **2026-08-11** | meeting/mtg-0002 — Stepped into CTO role',
+    ].join('\n');
+    expect(checkCitationFormat(timeline)).toBe(true);
+    expect(checkCitationFormat('## Timeline')).toBe(true);
+  });
+
+  test('rejects ## Timeline heading when entries underneath are malformed or heading has trailing prose', () => {
+    expect(checkCitationFormat('## Timeline\n* **2026-01-01** | emails/em-0001 — Bad bullet')).toBe(false);
+    expect(checkCitationFormat('## Timeline: unformatted summary line')).toBe(false);
+  });
 });
 
 describe('dry_run_put_page scores wrong-bullet timelines as non-compliant', () => {

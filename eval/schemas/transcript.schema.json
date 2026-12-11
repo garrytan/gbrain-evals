@@ -42,7 +42,8 @@
               "model_id": {"type": "string"},
               "input_tokens": {"type": "integer"},
               "output_tokens": {"type": "integer"},
-              "stop_reason": {"type": "string"}
+              "stop_reason": {"type": "string"},
+              "assistant_text": {"type": "string"}
             }
           },
           "tool_call": {

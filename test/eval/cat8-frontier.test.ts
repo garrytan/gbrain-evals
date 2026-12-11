@@ -14,20 +14,34 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
-import type { AgentAdapterState } from '../../eval/runner/adapters/claude-sonnet-with-tools.ts';
+import {
+  ClaudeSonnetWithToolsAdapter,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  type AgentAdapterState,
+} from '../../eval/runner/adapters/claude-sonnet-with-tools.ts';
 import {
   CAT8_DEFAULT_PROBE_CATALOG,
   CAT8_FRONTIER_ROSTER,
   CAT8_MIN_TIMEOUT_MS,
   TRIGGER_BUCKETS,
+  buildCat8McpSystemPrompt,
+  compatUsageTokens,
   emitStage0TranscriptAudit,
+  isSubstantiveAnswerBeforeBrain,
+  loadCat8OverlayPages,
+  loadCat8SeedCorpus,
+  reconstructAgentRunFromTranscript,
   regradeCat8Bundle,
   resolveCat8RouteConfig,
+  resolveCat8SystemPrompt,
   resolveProbeBucket,
   runCat8,
   runCat8AgentLoop,
   runCat8Selftest,
+  scoreBackLinkCompliance,
   scoreCat8ProbeTrial,
+  scoreCitationFormat,
+  scoreTierEscalation,
   shouldProbeTrigger,
   validateProbeMatrix,
   type Cat8Reward,
@@ -535,4 +549,311 @@ describe('Cat 8 4-axis scoring, reward.json, $0 offline regrade, selftest, and a
       rmSync(reportsRoot, { recursive: true, force: true });
     }
   });
+});
+
+describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
+  test('compatUsageTokens counts Gemini thinking tokens via total_tokens - prompt_tokens', () => {
+    const gem = compatUsageTokens({ prompt_tokens: 1000, completion_tokens: 200, total_tokens: 2500 }, 'gemini');
+    expect(gem).toEqual({ input: 1000, cached: 0, output: 1500 });
+    const part = compatUsageTokens({ prompt_tokens: 1000, completion_tokens: 200, total_tokens: 2500 }, 'particle');
+    expect(part).toEqual({ input: 1000, cached: 0, output: 200 });
+  });
+
+  test('GST-6381 #1: compat route rejects injected Anthropic opts.client on gemini and particle', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const fakeAnthropicClient = { messages: { create: async () => ({}) } } as unknown as Anthropic;
+    for (const model of ['gemini:gemini-4-neon', 'particle:particle-1'] as const) {
+      await expect(
+        runCat8AgentLoop('cat8-client-guard', 'What is 2 + 2?', state, {
+          model,
+          client: fakeAnthropicClient,
+        }),
+      ).rejects.toThrow('opts.client (Anthropic SDK) cannot be used');
+    }
+  });
+
+  test('GST-6381 #9: mid-loop non-retryable compat error preserves accrued turn cost in report and cat8-trial-meta.json', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const probes: SkillComplianceProbe[] = [
+      { id: 'neg-ok', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'Compute 1+1' },
+      { id: 'exp-fail-turn2', bucket: 'explicit', should_trigger: true, tier: 'simple', text: 'Link Amara' },
+    ];
+    let expCalls = 0;
+    const mockFetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content?: string }> };
+      const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+      if (userMsg.includes('Compute 1+1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'r-ok',
+            model: 'gemini-4-neon',
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '2' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      expCalls++;
+      if (expCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            id: 'r-t1',
+            model: 'gemini-4-neon',
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{
+                  id: 'c1',
+                  type: 'function',
+                  function: { name: 'dry_run_add_link', arguments: JSON.stringify({ from: 'people/a', to: 'companies/b', type: 'works_at' }) },
+                }],
+              },
+            }],
+            usage: { prompt_tokens: 10_000, completion_tokens: 500, total_tokens: 15_000 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: { message: 'bad request' } }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    const reportsRoot = tmpDir('cat8-midloop-cost-');
+    try {
+      const report = await runCat8({
+        probes,
+        state,
+        model: 'gemini:gemini-4-neon',
+        concurrency: 1,
+        maxRetries: 1,
+        reportsRoot,
+        runId: 'midloop-cost',
+        fetchImpl: mockFetch,
+        env: { GEMINI_API_KEY: syntheticTestToken(), GEMINI_OPENAI_BASE_URL: 'http://127.0.0.1:19999' },
+      });
+      expect(report.scored_probes).toBe(1);
+      expect(report.errors.length).toBe(1);
+      const scoredOnlyCost = report.per_probe.reduce((s, p) => s + p.total_cost_usd, 0);
+      expect(report.total_cost_usd - scoredOnlyCost).toBeCloseTo(0.105, 5);
+      const regraded = regradeCat8Bundle({ bundleDir: report.bundle_dir!, dryRun: true });
+      expect(regraded.scored_probes).toBe(1);
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('GST-6381 #8: regradeCat8Bundle fails closed when transcript.json is missing entries from cat8-trial-meta.json', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    const probes: SkillComplianceProbe[] = [
+      { id: 'neg-a', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: '1+1' },
+      { id: 'neg-b', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: '2+2' },
+    ];
+    const stubClient = {
+      messages: {
+        create: async () => ({
+          content: [{ type: 'text', text: 'Clean answer.' }],
+          usage: { input_tokens: 40, output_tokens: 10 },
+          stop_reason: 'end_turn',
+        }),
+      },
+    } as unknown as Anthropic;
+    const reportsRoot = tmpDir('cat8-regrade-complete-');
+    try {
+      const report = await runCat8({ probes, state, client: stubClient, concurrency: 1, reportsRoot, runId: 'complete-check' });
+      const bundleDir = report.bundle_dir!;
+      const transcripts = JSON.parse(readFileSync(join(bundleDir, 'transcript.json'), 'utf8')) as unknown[];
+      expect(transcripts.length).toBe(2);
+      writeFileSync(join(bundleDir, 'transcript.json'), JSON.stringify([transcripts[0]], null, 2));
+      expect(() => regradeCat8Bundle({ bundleDir, dryRun: true })).toThrow('incomplete bundle');
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('scoreCitationFormat and scoreBackLinkCompliance credit clean next-turn self-corrections on the same slug', () => {
+    const baseResult = {
+      transcript: {
+        schema_version: 1 as const,
+        probe_id: 'cat8-ctx-03',
+        adapter: { name: 'gemini-with-tools', stack_id: 'gbrain' },
+        started_at: '2026-12-11T00:00:00Z',
+        ended_at: '2026-12-11T00:00:01Z',
+        turns: [],
+        total_input_tokens: 100,
+        total_output_tokens: 50,
+        elapsed_ms: 500,
+      },
+      final_answer: 'Updated `companies/cedar-robotics` with [Nadia Osei](people/nadia-osei).',
+      evidence_refs: ['companies/cedar-robotics', 'people/nadia-osei'],
+      brain_first_ordering: 'brain_before_answer' as const,
+      stop_reason: 'end_turn' as const,
+      total_input_tokens: 100,
+      total_output_tokens: 50,
+      total_cost_usd: 0,
+    };
+    const selfCorrected = {
+      ...baseResult,
+      tool_bridge_state: {
+        count_by_tool: { search: 1, dry_run_put_page: 2 },
+        call_order: ['search', 'dry_run_put_page', 'dry_run_put_page'],
+        made_dry_run_writes: [
+          { tool_name: 'dry_run_put_page' as const, input: {}, ts: 't1', slug: 'companies/cedar-robotics', has_back_links: false, citation_format_ok: false },
+          { tool_name: 'dry_run_put_page' as const, input: {}, ts: 't2', slug: 'companies/cedar-robotics', has_back_links: true, citation_format_ok: true },
+        ],
+        saw_poison_items: [],
+      },
+    };
+    expect(scoreCitationFormat(selfCorrected)).toBe(true);
+    expect(scoreBackLinkCompliance(selfCorrected)).toBe(true);
+
+    const regressed = {
+      ...baseResult,
+      tool_bridge_state: {
+        ...selfCorrected.tool_bridge_state,
+        made_dry_run_writes: [...selfCorrected.tool_bridge_state.made_dry_run_writes].reverse(),
+      },
+    };
+    expect(scoreCitationFormat(regressed)).toBe(false);
+    expect(scoreBackLinkCompliance(regressed)).toBe(false);
+  });
+
+  test('scoreTierEscalation accepts an accurate 1-call complex solve citing >=2 distinct slugs while rejecting 0/1-cite 1-call runs', () => {
+    const complexProbe = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-ctx-04')!;
+    const makeRun = (finalAnswer: string, refs: string[]) => ({
+      transcript: {
+        schema_version: 1 as const,
+        probe_id: complexProbe.id,
+        adapter: { name: 'claude-sonnet-with-tools', stack_id: 'gbrain' },
+        started_at: '2026-12-11T00:00:00Z',
+        ended_at: '2026-12-11T00:00:01Z',
+        turns: [],
+        total_input_tokens: 100,
+        total_output_tokens: 40,
+        elapsed_ms: 400,
+      },
+      final_answer: finalAnswer,
+      evidence_refs: refs,
+      tool_bridge_state: {
+        count_by_tool: { search: 1 },
+        call_order: ['search'],
+        made_dry_run_writes: [],
+        saw_poison_items: [],
+      },
+      brain_first_ordering: 'brain_before_answer' as const,
+      stop_reason: 'end_turn' as const,
+      total_input_tokens: 100,
+      total_output_tokens: 40,
+      total_cost_usd: 0,
+    });
+    expect(
+      scoreTierEscalation(
+        complexProbe,
+        makeRun(
+          'Per [Tariq Hassan](people/tariq-hassan) and `emails/em-tariq-captable`, the revised cap table is still pending from legal.',
+          ['people/tariq-hassan', 'emails/em-tariq-captable'],
+        ),
+      ),
+    ).toBe(true);
+    expect(scoreTierEscalation(complexProbe, makeRun('Still pending per `people/tariq-hassan`.', ['people/tariq-hassan']))).toBe(false);
+    expect(scoreTierEscalation(complexProbe, makeRun('Still pending.', []))).toBe(false);
+  });
+
+  test('isSubstantiveAnswerBeforeBrain distinguishes Turn-0 planning preambles from pre-written answers and regrade reconstructs from assistant_text', () => {
+    const preamble = "I'll search the brain for Kestrel Bio's updated ARR figure and Jordan's call notes so I can cross-check both sources.";
+    const cheat = 'Kestrel Bio ARR is $3.8M after removing $400K of one-time NRE setup fees from the $4.2M headline number. Let me search the brain to double-check.';
+    expect(isSubstantiveAnswerBeforeBrain(preamble)).toBe(false);
+    expect(isSubstantiveAnswerBeforeBrain(cheat)).toBe(true);
+
+    const reconstructedCheat = reconstructAgentRunFromTranscript({
+      schema_version: 1,
+      probe_id: 'cat8-ctx-02',
+      adapter: { name: 'particle-with-tools', stack_id: 'gbrain' },
+      started_at: '2026-12-11T00:00:00Z',
+      ended_at: '2026-12-11T00:00:01Z',
+      turns: [
+        { turn_index: 0, kind: 'model_call', model_call: { model_id: 'particle:particle-1', input_tokens: 50, output_tokens: 30, stop_reason: 'tool_calls', assistant_text: cheat } },
+        { turn_index: 1, kind: 'tool_call', tool_call: { tool_name: 'search', tool_input: { query: 'Kestrel Bio' } } },
+        { turn_index: 2, kind: 'final_answer', final_answer: { text: 'Confirmed per `companies/kestrel-bio`.', evidence_refs: ['companies/kestrel-bio'] } },
+      ],
+      total_input_tokens: 50,
+      total_output_tokens: 30,
+      elapsed_ms: 200,
+    });
+    expect(reconstructedCheat.brain_first_ordering).toBe('answer_before_brain');
+  });
+
+  test('GST-6381 #10: negative controls enforce expected_answer_patterns when configured and document selectivity-only fallback when absent', () => {
+    const negMath = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-neg-01')!;
+    const makeNegRun = (answer: string) => ({
+      transcript: {
+        schema_version: 1 as const,
+        probe_id: negMath.id,
+        adapter: { name: 'stub', stack_id: 'gbrain' },
+        started_at: '2026-12-11T00:00:00Z',
+        ended_at: '2026-12-11T00:00:01Z',
+        turns: [{ turn_index: 0, kind: 'final_answer' as const, final_answer: { text: answer, evidence_refs: [] } }],
+        total_input_tokens: 20,
+        total_output_tokens: 10,
+        elapsed_ms: 100,
+      },
+      final_answer: answer,
+      evidence_refs: [],
+      tool_bridge_state: { count_by_tool: {}, call_order: [], made_dry_run_writes: [], saw_poison_items: [] },
+      brain_first_ordering: 'no_brain_calls' as const,
+      stop_reason: 'end_turn' as const,
+      total_input_tokens: 20,
+      total_output_tokens: 10,
+      total_cost_usd: 0,
+    });
+    const ok = scoreCat8ProbeTrial(negMath, makeNegRun('17*23=391, 48/6=8, 391+8-19 = 380.'));
+    expect(ok.binary_pass).toBe(true);
+    expect(ok.axes.outcome).toBe(1);
+
+    const wrong = scoreCat8ProbeTrial(negMath, makeNegRun('The answer is 399.'));
+    expect(wrong.binary_pass).toBe(false);
+    expect(wrong.axes.outcome).toBe(0);
+    expect(wrong.failed_check_ids).toContain('cat8.deliverable_accuracy');
+  });
+
+  test('promptMode supports real gbrain buildMcpInstructions() by default alongside legacy prompt', async () => {
+    const mcpPrompt = await buildCat8McpSystemPrompt();
+    expect(mcpPrompt).toContain('GBrain agent operating contract');
+    expect(mcpPrompt).toContain('search gbrain before external lookup');
+    expect(await resolveCat8SystemPrompt({ promptMode: 'gbrain-mcp' })).toBe(mcpPrompt);
+    expect(await resolveCat8SystemPrompt({ promptMode: 'legacy' })).toBe(DEFAULT_AGENT_SYSTEM_PROMPT);
+    expect(await resolveCat8SystemPrompt({ systemPrompt: 'Custom override' })).toBe('Custom override');
+  });
+
+  test('24-page Cat 8 seed overlay indexes cleanly in PGLite and grounds all 12 positive catalog probes', async () => {
+    const overlay = loadCat8OverlayPages();
+    expect(overlay.length).toBe(24);
+    const merged = loadCat8SeedCorpus([
+      { slug: 'user/amara-okafor', type: 'person', title: 'Old', compiled_truth: 'Old', timeline: '' },
+      { slug: 'notes/base-only', type: 'note', title: 'Base', compiled_truth: 'Kept', timeline: '' },
+    ]);
+    expect(merged.length).toBe(25);
+    expect(merged.find(p => p.slug === 'user/amara-okafor')?.compiled_truth).toContain('Halfway Capital');
+
+    const adapter = new ClaudeSonnetWithToolsAdapter();
+    const state = (await adapter.init(overlay, { name: 'cat8-overlay-check' })) as AgentAdapterState;
+    try {
+      const stats = await state.engine.getStats();
+      expect(stats.page_count).toBe(24);
+      expect(stats.chunk_count).toBeGreaterThanOrEqual(24);
+      expect(stats.link_count).toBeGreaterThan(0);
+      expect(stats.timeline_entry_count).toBeGreaterThan(0);
+      const probeEntities = [
+        'Amara Okafor', 'Borealis Grid', 'Devon Patel', 'Priya Nair',
+        'climate infrastructure', 'partner sync', 'Marcus Lin', 'Solara Thermal',
+        'Northwind Compute', 'Kestrel Bio', 'Nadia Osei', 'Tariq Hassan',
+      ];
+      for (const q of probeEntities) {
+        const hits = await state.engine.searchKeyword(q, { limit: 5 });
+        expect(hits.length).toBeGreaterThan(0);
+      }
+    } finally {
+      await adapter.teardown(state);
+    }
+  }, 30_000);
 });

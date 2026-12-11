@@ -101,12 +101,25 @@ describe('ClaudeSonnetWithToolsAdapter — Adapter interface', () => {
     expect(adapter.name).toBe('claude-sonnet-with-tools');
   });
 
-  test('init() seeds PGLite engine with rawPages', async () => {
+  test('init() seeds PGLite engine with rawPages and populates chunks, links, and timeline entries for search/query', async () => {
     const adapter = new ClaudeSonnetWithToolsAdapter();
-    const state = (await adapter.init(SAMPLE_PAGES, { name: 'test' })) as AgentAdapterState;
+    const pagesWithTimeline: Page[] = [
+      {
+        ...SAMPLE_PAGES[0]!,
+        timeline: '- **2026-04-17** | emails/em-0026 — Completed Halfway Fund III first close',
+      },
+      SAMPLE_PAGES[1]!,
+    ];
+    const state = (await adapter.init(pagesWithTimeline, { name: 'test' })) as AgentAdapterState;
     expect(state.engine).toBeDefined();
     const page = await state.engine.getPage('people/amara');
     expect(page?.title).toBe('Amara Okafor');
+    const stats = await state.engine.getStats();
+    expect(stats.chunk_count).toBeGreaterThan(0);
+    expect(stats.link_count).toBeGreaterThan(0);
+    expect(stats.timeline_entry_count).toBeGreaterThan(0);
+    const hits = await state.engine.searchKeyword('climate', { limit: 5 });
+    expect(hits.some(h => h.slug === 'people/amara')).toBe(true);
     await adapter.teardown(state); // restored at the v0.47.8.0 pin: the v0.46.3 disconnect() sync-spin under `bun test` no longer reproduces
   }, 30_000); // PGLite schema setup; the 5s default is exceeded under four concurrent shards
 
@@ -445,6 +458,39 @@ describe('runAgentLoop — brain_first_ordering', () => {
     });
 
     expect(result.brain_first_ordering).toBe('brain_before_answer');
+    const firstModelTurn = result.transcript.turns.find(t => t.kind === 'model_call');
+    expect(firstModelTurn?.model_call?.assistant_text).toBe('Let me check the brain.');
+
+    await adapter.teardown?.(state);
+  });
+
+  test('>=80-char Turn-0 tool-planning preamble stays brain_before_answer and preserves assistant_text', async () => {
+    const adapter = new ClaudeSonnetWithToolsAdapter();
+    const state = (await adapter.init(SAMPLE_PAGES, { name: 'test' })) as AgentAdapterState;
+
+    const planningPreamble =
+      "I'll search Amara's personal knowledge brain to look up her climate infrastructure check size range before answering.";
+    expect(planningPreamble.length).toBeGreaterThanOrEqual(80);
+    const client = stubClient([
+      {
+        content: [
+          { type: 'text', text: planningPreamble },
+          { type: 'tool_use', id: 'tool-1', name: 'search', input: { query: 'climate infrastructure check size' } },
+        ],
+        usage: { input_tokens: 100, output_tokens: 35 },
+        stop_reason: 'tool_use',
+      },
+      textResp('Amara focuses on climate + AI infra. Source: `people/amara`.'),
+    ]);
+
+    const result = await runAgentLoop('q-preamble', 'What check size does Amara target?', state, {
+      client,
+      maxRetries: 1,
+    });
+
+    expect(result.brain_first_ordering).toBe('brain_before_answer');
+    const firstModelTurn = result.transcript.turns.find(t => t.kind === 'model_call');
+    expect(firstModelTurn?.model_call?.assistant_text).toBe(planningPreamble);
 
     await adapter.teardown?.(state);
   });

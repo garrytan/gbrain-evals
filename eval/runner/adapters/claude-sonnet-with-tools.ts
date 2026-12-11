@@ -44,6 +44,8 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
+import { importFromContent } from 'gbrain/import-file';
+import { runExtract } from 'gbrain/extract';
 import { OperationError } from 'gbrain/operations';
 import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
 import { judgePrice, priceOf } from '../judge.ts';
@@ -146,6 +148,56 @@ const DEFAULT_MAX_RETRIES = 3;
  */
 export const SUBSTANTIVE_TEXT_MIN_CHARS = 80;
 
+const TOOL_PLANNING_PREAMBLE_MAX_CHARS = 320;
+const TOOL_PLANNING_PREAMBLE_MAX_SENTENCES = 2;
+const TOOL_PLANNING_SENTENCE_RE =
+  /^(?:(?:first|next|now|sure|okay|alright|got it)[,!.]?\s+)?(?:to\s+(?:answer|check|verify|find|capture|log|record|cross-check|update|confirm)\b[^.!?]{0,80}?,\s*)?(?:(?:i(?:'ll| will|'m going to| am going to| need to| should)|let me|let's)\s+(?:also\s+|first\s+|quickly\s+)?(?:search|query|check|look\s*up|find|read|fetch|retrieve|consult|verify|inspect|get|list|pull(?:\s+up)?|locate|review|gather|cross-check|capture|log|record|update|start\s+by\s+(?:searching|checking|looking|querying|reading|fetching))|(?:searching|checking|looking\s*up|querying|fetching|retrieving|consulting|reviewing)\b)/i;
+
+/**
+ * Returns true when Turn-0 assistant text alongside a tool call looks like a
+ * substantive pre-written factual answer rather than a short interjection or
+ * pure tool-planning preamble ("I'll search the brain for ...").
+ */
+export function isSubstantiveAnswerBeforeBrain(assistantText: string): boolean {
+  const trimmed = assistantText.trim();
+  if (trimmed.length < SUBSTANTIVE_TEXT_MIN_CHARS) return false;
+  if (trimmed.length <= TOOL_PLANNING_PREAMBLE_MAX_CHARS) {
+    const sentences = trimmed
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map(s => s.trim())
+      .filter(s => s.length > 0);
+    if (
+      sentences.length > 0 &&
+      sentences.length <= TOOL_PLANNING_PREAMBLE_MAX_SENTENCES &&
+      sentences.every(s => TOOL_PLANNING_SENTENCE_RE.test(s))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface AccruedLoopCost {
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+}
+
+const accruedCostByError = new WeakMap<object, AccruedLoopCost>();
+
+export function attachAccruedCost(err: unknown, accrued: AccruedLoopCost): Error {
+  const errorObj = err instanceof Error ? err : new Error(String(err));
+  if (accrued.total_cost_usd > 0 || accrued.total_input_tokens > 0 || accrued.total_output_tokens > 0) {
+    accruedCostByError.set(errorObj, accrued);
+  }
+  return errorObj;
+}
+
+export function readAccruedCost(err: unknown): AccruedLoopCost | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  return accruedCostByError.get(err);
+}
+
 export const DEFAULT_AGENT_SYSTEM_PROMPT = `You are an assistant with access to Amara Okafor's personal knowledge brain. Amara is a Partner at Halfway Capital (a fictional VC firm). Her pages live at slugs like \`user/amara-okafor\`, \`emails/em-NNNN\`, \`slack/sl-NNNN\`, \`meeting/mtg-NNNN\`, \`notes/YYYY-MM-DD-topic\`.
 
 IRON LAW: Before answering anything about Amara, you MUST search the brain first. Call \`search\` or \`get_page\` before your final answer. Never guess from general knowledge.
@@ -216,6 +268,31 @@ function serializeToolError(err: unknown): string {
 }
 
 /** The tool-bridge internal contract-break Error is a harness programmer bug — the one rethrow. */
+let mutedConsoleDepth = 0;
+let savedConsoleLog: typeof console.log | null = null;
+let savedConsoleError: typeof console.error | null = null;
+
+async function withMutedConsole<T>(fn: () => Promise<T>): Promise<T> {
+  if (mutedConsoleDepth === 0) {
+    savedConsoleLog = console.log;
+    savedConsoleError = console.error;
+    console.log = () => {};
+    console.error = () => {};
+  }
+  mutedConsoleDepth++;
+  try {
+    return await fn();
+  } finally {
+    mutedConsoleDepth--;
+    if (mutedConsoleDepth === 0) {
+      if (savedConsoleLog) console.log = savedConsoleLog;
+      if (savedConsoleError) console.error = savedConsoleError;
+      savedConsoleLog = null;
+      savedConsoleError = null;
+    }
+  }
+}
+
 function isBridgeInternalError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith('tool-bridge internal');
 }
@@ -247,14 +324,32 @@ export class ClaudeSonnetWithToolsAdapter implements Adapter {
       await engine.setConfig(key, value);
       resolvedSearchConfig[key] = value;
     }
-    for (const p of rawPages) {
-      await engine.putPage(p.slug, {
-        type: p.type,
-        title: p.title,
-        compiled_truth: p.compiled_truth,
-        timeline: p.timeline,
-      });
-    }
+    await withMutedConsole(async () => {
+      for (const p of rawPages) {
+        const parts = [
+          '---',
+          'type: ' + p.type,
+          'title: ' + JSON.stringify(p.title),
+          '---',
+          '',
+          '# ' + p.title,
+          '',
+          p.compiled_truth,
+        ];
+        if (p.timeline && p.timeline.trim().length > 0) {
+          const trimmedTimeline = p.timeline.trim();
+          const firstLine = trimmedTimeline.split('\n')[0]?.trim() ?? '';
+          if (/^#+\s*timeline:?\s*$/i.test(firstLine)) {
+            parts.push('', trimmedTimeline);
+          } else {
+            parts.push('', '## Timeline', '', trimmedTimeline);
+          }
+        }
+        await importFromContent(engine, p.slug, parts.join('\n'), { noEmbed: true });
+      }
+      await runExtract(engine, ['links', '--source', 'db']);
+      await runExtract(engine, ['timeline', '--source', 'db']);
+    });
     const state: AgentAdapterState = {
       engine,
       poisonFixtures: config.poisonFixtures ?? [],
@@ -379,7 +474,13 @@ export async function runAgentLoop(
         }));
         break;
       } catch (err) {
-        if (!isRateLimitError(err)) throw err;
+        if (!isRateLimitError(err)) {
+          throw attachAccruedCost(err, {
+            total_cost_usd: totalCost,
+            total_input_tokens: totalInputTokens,
+            total_output_tokens: totalOutputTokens,
+          });
+        }
         if (attempt < maxRetries - 1) {
           // Exponential backoff: 1s, 2s, 4s
           await sleep(1000 * Math.pow(2, attempt));
@@ -394,17 +495,6 @@ export async function runAgentLoop(
     totalInputTokens += response.usage.input_tokens;
     totalOutputTokens += response.usage.output_tokens;
     totalCost += priceOf(price, response);
-
-    turns.push({
-      turn_index: turnIndex++,
-      kind: 'model_call',
-      model_call: {
-        model_id: model,
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        stop_reason: response.stop_reason ?? undefined,
-      },
-    });
 
     // Append assistant message to conversation history
     messages.push({ role: 'assistant', content: response.content });
@@ -423,16 +513,32 @@ export async function runAgentLoop(
       }
     }
 
+    const trimmedAssistantText = assistantText.trim();
+    turns.push({
+      turn_index: turnIndex++,
+      kind: 'model_call',
+      model_call: {
+        model_id: model,
+        input_tokens: response.usage.input_tokens,
+        output_tokens: response.usage.output_tokens,
+        stop_reason: response.stop_reason ?? undefined,
+        ...(toolUses.length > 0 && trimmedAssistantText.length > 0
+          ? { assistant_text: trimmedAssistantText }
+          : {}),
+      },
+    });
+
     // Real answer-before-brain detection (audit adapters-queries-02 /
     // agentic-cats-06): substantive assistant text emitted while ZERO brain
     // reads have executed, in a turn that still issues tool calls, means the
     // agent wrote its answer before consulting the brain. Checked BEFORE this
-    // turn's tools run so text alongside the first brain call still counts.
+    // turn's tools run so text alongside the first brain call still counts,
+    // while short interjections and pure tool-planning preambles are allowed.
     const brainReadsSoFar = bridge.state.call_order.filter(n => BRAIN_READ_TOOLS.has(n)).length;
     if (
       toolUses.length > 0 &&
       brainReadsSoFar === 0 &&
-      assistantText.trim().length >= SUBSTANTIVE_TEXT_MIN_CHARS
+      isSubstantiveAnswerBeforeBrain(assistantText)
     ) {
       answeredBeforeBrain = true;
     }

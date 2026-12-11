@@ -396,7 +396,7 @@ async function cmdRun(argv: string[]) {
 
   const jobs: Array<{ s: Scenario; h: Harness; r: number }> = [];
   for (const s of scenarios) for (const h of harnesses) for (let r = 1; r <= repeat; r++) if (!s.harnesses || s.harnesses.includes(h)) jobs.push({ s, h, r });
-  const estimate = jobs.filter(j => !existsSync(join(out, 'runs', `${j.s.id}--${j.h}--r${j.r}-a0`, 'result.json'))).reduce((a, j) => a + ESTIMATE_USD[j.h], 0);
+  const estimate = jobs.filter(j => !existsSync(join(out, 'runs', `${j.s.id}--${j.h}--r${j.r}-a0`, VERIFIER_MANIFEST_FILENAME))).reduce((a, j) => a + ESTIMATE_USD[j.h], 0);
   requirePaidArm(argv, { arm: 'cat41 agent sessions', estimateUsd: estimate, ledgerPath: budgetOptionsFrom(argv).ledgerPath });
   const prereg = flag(argv, 'preregistration');
   if (scenarioIds.some(id => id.startsWith('d7_')) && argv.includes('--paid')) {
@@ -423,23 +423,25 @@ async function cmdRun(argv: string[]) {
     for (let attempt = 0; attempt <= CRASH_RETRIES; attempt++) {
       const dir = join(out, 'runs', `${s.id}--${h}--r${r}-a${attempt}`);
       if (existsSync(join(dir, VERIFIER_MANIFEST_FILENAME)) || existsSync(join(dir, 'result.json'))) {
-        const prev = safeLoadContainerResult(dir);
+        // GST-6381 #3: strictManifest prevents a container killed after mid-run result.json checkpoint
+        // (before final verifier-manifest.json) from falling back to legacy loading.
+        const prev = safeLoadContainerResult(dir, { strictManifest: true });
         if (prev.loaded) {
           const sc = classifyRun(s, prev.loaded.result, prev.loaded.transcripts);
           if (sc.status !== 'harness_crash') return;
           continue;
         }
-        // Preserve corrupt prior attempt evidence on disk; quarantine its manifest and advance to next attempt.
+        // Preserve corrupt/incomplete prior attempt evidence on disk; quarantine and advance to next attempt.
         quarantineRejectedAttempt(dir, prev.error ?? 'corrupt prior artifacts');
-        console.log(`[cat41] ${s.id} ${h} r${r} a${attempt}: quarantined corrupt prior artifacts (${prev.error}); advancing attempt`);
+        console.log(`[cat41] ${s.id} ${h} r${r} a${attempt}: quarantined corrupt/incomplete prior artifacts (${prev.error}); advancing attempt`);
         continue;
       }
-      if (existsSync(join(dir, 'verifier-manifest.rejected.json'))) continue;
+      if (existsSync(join(dir, 'verifier-manifest.rejected.json')) || existsSync(join(dir, 'result.rejected.json'))) continue;
       const resId = budget.reserve(RESERVE_USD[h], `cat41 ${s.id} ${h} r${r} a${attempt}`);
       rmSync(dir, { recursive: true, force: true });
       const t0 = Date.now();
       const d = await dockerRun({ scenario: s.id, harness: h, model: models[h], repeat: r, buildDir: gut.root, out: dir, docsBase, installSpec, gbrainRef: commit, timeoutMs: s.timeoutMs * 3 });
-      const loadAttempt = safeLoadContainerResult(dir);
+      const loadAttempt = safeLoadContainerResult(dir, { strictManifest: true });
       const loaded = loadAttempt.loaded;
       const settlement = loaded && loaded.result.sessions.every(x => x.cost_usd != null)
         ? {
@@ -461,7 +463,7 @@ async function cmdRun(argv: string[]) {
       if (sc.status !== 'harness_crash') return;
     }
   });
-  const summary = writeSummary(out, { ...meta, finished_at: new Date().toISOString(), budget: receiptCost(budget.summary()) });
+  const summary = writeSummary(out, { ...meta, finished_at: new Date().toISOString(), budget: receiptCost(budget.summary()) }, { strictManifest: true });
   if (!opts.runId) budget.close();
   console.log(readFileSync(join(out, 'summary.md'), 'utf8'));
   console.log(JSON.stringify(summary.totals));
@@ -520,15 +522,14 @@ function readPassMeta(dir: string | null): Record<string, unknown> | null {
   return JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
 }
 
-/** Detect model or container-resource envelope drift between paired before/after passes. */
-export function detectGateSetupDrift(beforeDir: string | null, afterDir: string): string[] {
-  const bm = readPassMeta(beforeDir);
-  const am = readPassMeta(afterDir);
-  if (!bm || !am) return [];
+function compareSetupMeta(
+  beforeMeta: Record<string, unknown>,
+  afterMeta: Record<string, unknown>,
+): string[] {
   const drifts: string[] = [];
 
-  const bModels = (bm.models ?? {}) as Record<string, string>;
-  const aModels = (am.models ?? {}) as Record<string, string>;
+  const bModels = (beforeMeta.models ?? {}) as Record<string, string>;
+  const aModels = (afterMeta.models ?? {}) as Record<string, string>;
   const allHarnesses = new Set([...Object.keys(bModels), ...Object.keys(aModels)]);
   for (const h of [...allHarnesses].sort()) {
     if (bModels[h] && aModels[h] && bModels[h] !== aModels[h]) {
@@ -536,12 +537,39 @@ export function detectGateSetupDrift(beforeDir: string | null, afterDir: string)
     }
   }
 
-  const bRes = bm.container_resources ?? null;
-  const aRes = am.container_resources ?? null;
+  const bRes = beforeMeta.container_resources ?? null;
+  const aRes = afterMeta.container_resources ?? null;
   if ((bRes !== null || aRes !== null) && JSON.stringify(bRes) !== JSON.stringify(aRes)) {
     drifts.push(`container_resources: before=${JSON.stringify(bRes)} vs after=${JSON.stringify(aRes)}`);
   }
   return drifts;
+}
+
+/** Detect model or container-resource envelope drift between paired before/after passes. */
+export function detectGateSetupDrift(beforeDir: string | null, afterDir: string): string[] {
+  const bm = readPassMeta(beforeDir);
+  const am = readPassMeta(afterDir);
+  if (!bm || !am) return [];
+  return compareSetupMeta(bm, am);
+}
+
+/**
+ * Pre-flight ($0) setup-drift check comparing a candidate baseline's meta.json against
+ * the planned run's models and container resource envelope BEFORE spending on paid sessions.
+ */
+export function detectPlannedSetupDrift(
+  beforeDir: string | null,
+  planned: {
+    models?: Partial<Record<Harness, string>>;
+    container_resources?: ContainerResourceEnvelope;
+  } = {},
+): string[] {
+  const bm = readPassMeta(beforeDir);
+  if (!bm) return [];
+  return compareSetupMeta(bm, {
+    models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
+    container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
+  });
 }
 
 /** Evaluate the registry's preregistered rules on a before/after pair of passes. */
@@ -610,5 +638,28 @@ if (import.meta.main) {
   }
   else if (cmd === 'overhead') await cmdOverhead(rest);
   else if (cmd === 'gate') cmdGate(rest);
-  else { console.error('usage: cat41-agent-operator.ts run|score|overhead|gate|--selftest (see the file header)'); process.exitCode = 2; }
+  else if (cmd === 'preflight-drift') {
+    const beforeDir = flag(rest, 'before');
+    if (!beforeDir) throw new Error('preflight-drift requires --before <dir>');
+    const allowSetupDrift = rest.includes('--allow-setup-drift');
+    const models: Record<Harness, string> = {
+      claude: flag(rest, 'claude-model', DEFAULT_MODELS.claude)!,
+      codex: flag(rest, 'codex-model', DEFAULT_MODELS.codex)!,
+    };
+    const drifts = detectPlannedSetupDrift(resolve(beforeDir), { models });
+    if (drifts.length > 0 && !allowSetupDrift) {
+      console.error(
+        `cat41 preflight-drift FAILED before spend (${drifts.join('; ')}). Re-baseline in the same window/setup or pass --allow-setup-drift explicitly.`,
+      );
+      process.exitCode = 1;
+    } else {
+      if (drifts.length > 0) {
+        console.warn(`cat41 preflight-drift WARNING (--allow-setup-drift): ${drifts.join('; ')}`);
+      } else {
+        console.log('cat41 preflight-drift OK: baseline meta matches planned models and container_resources');
+      }
+      process.exitCode = 0;
+    }
+  }
+  else { console.error('usage: cat41-agent-operator.ts run|score|overhead|gate|preflight-drift|--selftest (see the file header)'); process.exitCode = 2; }
 }

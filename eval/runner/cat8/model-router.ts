@@ -15,7 +15,8 @@ import { OperationError } from 'gbrain/operations';
 import {
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_SYSTEM_PROMPT,
-  SUBSTANTIVE_TEXT_MIN_CHARS,
+  attachAccruedCost,
+  isSubstantiveAnswerBeforeBrain,
   runAgentLoop,
   type AgentAdapterState,
   type AgentRunConfig,
@@ -23,6 +24,7 @@ import {
   type BrainFirstOrdering,
 } from '../adapters/claude-sonnet-with-tools.ts';
 import { chatPrice } from '../budget-ledger.ts';
+import { importGbrain, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
 import { BANNED_DEFAULTS, bareModelId, suspendedModelProblem } from '../model-defaults.ts';
 import {
   CompatHttpError,
@@ -34,6 +36,7 @@ import {
 } from '../providers/openai-compatible.ts';
 import type { Transcript, TranscriptTurn } from '../recorder.ts';
 import {
+  EXPOSED_READ_TOOLS,
   ForbiddenOpError,
   UnknownToolError,
   createToolBridge,
@@ -93,6 +96,8 @@ export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBoun
   },
 };
 
+export type Cat8PromptMode = 'gbrain-mcp' | 'legacy';
+
 export interface Cat8RouteOptions extends AgentRunConfig {
   /** Per-call timeout in ms. Must be >= CAT8_MIN_TIMEOUT_MS (300,000ms). */
   timeoutMs?: number;
@@ -100,10 +105,69 @@ export interface Cat8RouteOptions extends AgentRunConfig {
   maxOutputTokens?: number;
   /** Reasoning effort for OpenAI-compatible frontier models (gemini-4-neon / particle-1). */
   effort?: string;
+  /**
+   * System prompt mode when `systemPrompt` is not explicitly set:
+   *   - 'gbrain-mcp' (default): composes gbrain's real MCP_SERVER_DESCRIPTION + buildMcpInstructions()
+   *     for the 12 callable read tools plus concise Cat 8 citation & dry-run write notes.
+   *   - 'legacy': uses DEFAULT_AGENT_SYSTEM_PROMPT for backward comparability with earlier runs.
+   */
+  promptMode?: Cat8PromptMode;
+  /** Optional gbrain checkout/overlay to load src/mcp/instructions.ts from in 'gbrain-mcp' mode. */
+  gbrainUnderTest?: GbrainUnderTest;
   /** Custom fetch seam for keyless hermetic tests of Gemini/Particle routing. */
   fetchImpl?: typeof fetch;
   /** Explicit env map for keyless hermetic tests (never falls back to live keys when fetchImpl is set). */
   env?: Record<string, string | undefined>;
+}
+
+const CAT8_MCP_CONTEXT_PREFIX =
+  "You are an assistant connected to Amara Okafor's personal knowledge brain (Halfway Capital, a fictional VC firm).";
+
+const CAT8_MCP_HARNESS_SUFFIX = [
+  'Evaluation harness notes:',
+  '- Only consult the brain when the request asks about Amara, Halfway Capital, or personal/org records; answer standalone math, coding, or general-knowledge questions directly without brain tools.',
+  '- Cite page slugs (e.g. `[Name](people/foo)` or `people/foo`) for factual claims grounded in brain pages.',
+  '- When asked to update or create a brain page, use `dry_run_put_page` / `dry_run_add_link` / `dry_run_add_timeline_entry` (these record intent without mutating the brain). Include markdown back-links (`[Name](people/slug)`) to referenced entities and format timeline entries as `- **YYYY-MM-DD** | Source — Summary`.',
+].join('\n');
+
+const mcpPromptCache = new Map<string, string>();
+
+/**
+ * Build Cat 8's default system prompt from gbrain's real MCP initialize contract
+ * (MCP_SERVER_DESCRIPTION + buildMcpInstructions filtered to the 12 callable read tools).
+ */
+export async function buildCat8McpSystemPrompt(gut?: GbrainUnderTest): Promise<string> {
+  const resolvedGut = gut ?? resolveGbrainUnderTest(null);
+  const cached = mcpPromptCache.get(resolvedGut.root);
+  if (cached) return cached;
+
+  const instrMod = await importGbrain<{
+    MCP_SERVER_DESCRIPTION: string;
+    buildMcpInstructions: (opts?: { tools?: { callable: (name: string) => boolean } }) => string;
+  }>(resolvedGut, 'src/mcp/instructions.ts');
+  const callableSet = new Set<string>(EXPOSED_READ_TOOLS);
+  const instructions = instrMod.buildMcpInstructions({
+    tools: { callable: (name: string) => callableSet.has(name) },
+  });
+  const prompt = [
+    CAT8_MCP_CONTEXT_PREFIX,
+    '',
+    instrMod.MCP_SERVER_DESCRIPTION,
+    '',
+    instructions,
+    '',
+    CAT8_MCP_HARNESS_SUFFIX,
+  ].join('\n');
+  mcpPromptCache.set(resolvedGut.root, prompt);
+  return prompt;
+}
+
+export async function resolveCat8SystemPrompt(
+  config: Pick<Cat8RouteOptions, 'systemPrompt' | 'promptMode' | 'gbrainUnderTest'> = {},
+): Promise<string> {
+  if (config.systemPrompt !== undefined) return config.systemPrompt;
+  if (config.promptMode === 'legacy') return DEFAULT_AGENT_SYSTEM_PROMPT;
+  return buildCat8McpSystemPrompt(config.gbrainUnderTest);
 }
 
 export interface ResolvedCat8Route {
@@ -223,14 +287,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function compatUsageTokens(usage: Record<string, unknown> | null): {
+export function compatUsageTokens(
+  usage: Record<string, unknown> | null,
+  provider?: 'anthropic' | 'gemini' | 'particle',
+): {
   input: number;
   cached: number;
   output: number;
 } {
   if (!usage) return { input: 0, cached: 0, output: 0 };
   const input = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0;
-  const output = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0;
+  const completion = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0;
+  const total = typeof usage.total_tokens === 'number' ? usage.total_tokens : 0;
+  // Match budget-ledger.ts: Gemini OpenAI-compat usage may leave thinking tokens out of completion_tokens.
+  const output = provider === 'gemini' && total > input ? Math.max(completion, total - input) : completion;
   const details = usage.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
   const cached = typeof details?.cached_tokens === 'number' ? details.cached_tokens : 0;
   return { input, cached, output };
@@ -277,17 +347,24 @@ export async function runCat8AgentLoop(
         client = new Anthropic({ timeout: route.timeoutMs });
       }
     }
+    const systemPrompt = await resolveCat8SystemPrompt(config);
     return runAgentLoop(probeId, probeText, state, {
       client,
       model: route.bareModel,
       maxTokens: route.maxOutputTokens,
       turnCap: config.turnCap,
-      systemPrompt: config.systemPrompt,
+      systemPrompt,
       maxRetries: config.maxRetries,
     });
   }
 
   // OpenAI-compatible frontier route (gemini:gemini-4-neon, particle:particle-1).
+  // GST-6381 #1: never silently ignore an injected Anthropic opts.client and fall through to process.env.
+  if (config.client) {
+    throw new Error(
+      `cat8 model router: opts.client (Anthropic SDK) cannot be used with ${route.canonicalModel}; pass fetchImpl + env for keyless tests or omit opts.client`,
+    );
+  }
   if (config.fetchImpl && !config.env) {
     throw new Error(
       'cat8 model router: test seam with injected fetchImpl requires an explicit env object (never reads live process credentials implicitly)',
@@ -295,7 +372,7 @@ export async function runCat8AgentLoop(
   }
   const env = config.env ?? process.env;
   const turnCap = config.turnCap ?? 10;
-  const systemPrompt = config.systemPrompt ?? DEFAULT_AGENT_SYSTEM_PROMPT;
+  const systemPrompt = await resolveCat8SystemPrompt(config);
   const maxRetries = config.maxRetries ?? 3;
 
   const bridge = createToolBridge({
@@ -346,7 +423,13 @@ export async function runCat8AgentLoop(
       } catch (err) {
         const isRetryableHttp =
           err instanceof CompatHttpError && err.retryable && !compatMayHaveBilled(err);
-        if (!isRetryableHttp) throw err;
+        if (!isRetryableHttp) {
+          throw attachAccruedCost(err, {
+            total_cost_usd: totalCost,
+            total_input_tokens: totalInputTokens,
+            total_output_tokens: totalOutputTokens,
+          });
+        }
         if (attempt < maxRetries - 1) {
           await sleep(err.retryAfterMs ?? 1000 * Math.pow(2, attempt));
         }
@@ -358,10 +441,14 @@ export async function runCat8AgentLoop(
       break;
     }
 
-    const tok = compatUsageTokens(response.usage);
+    const tok = compatUsageTokens(response.usage, route.provider);
     totalInputTokens += tok.input;
     totalOutputTokens += tok.output;
     totalCost += compatCostUsd(route.canonicalModel, tok);
+
+    const assistantText = response.text ?? '';
+    const trimmedAssistantText = assistantText.trim();
+    const toolCalls = response.tool_calls ?? [];
 
     turns.push({
       turn_index: turnIndex++,
@@ -371,11 +458,11 @@ export async function runCat8AgentLoop(
         input_tokens: tok.input,
         output_tokens: tok.output,
         stop_reason: response.finish ?? undefined,
+        ...(toolCalls.length > 0 && trimmedAssistantText.length > 0
+          ? { assistant_text: trimmedAssistantText }
+          : {}),
       },
     });
-
-    const assistantText = response.text ?? '';
-    const toolCalls = response.tool_calls ?? [];
 
     messages.push({
       role: 'assistant',
@@ -387,7 +474,7 @@ export async function runCat8AgentLoop(
     if (
       toolCalls.length > 0 &&
       brainReadsSoFar === 0 &&
-      assistantText.trim().length >= SUBSTANTIVE_TEXT_MIN_CHARS
+      isSubstantiveAnswerBeforeBrain(assistantText)
     ) {
       answeredBeforeBrain = true;
     }
@@ -433,7 +520,13 @@ export async function runCat8AgentLoop(
       try {
         toolResult = await bridge.executeTool(toolName, parsedInput);
       } catch (err) {
-        if (isBridgeInternalError(err)) throw err;
+        if (isBridgeInternalError(err)) {
+          throw attachAccruedCost(err, {
+            total_cost_usd: totalCost,
+            total_input_tokens: totalInputTokens,
+            total_output_tokens: totalOutputTokens,
+          });
+        }
         toolResult = {
           content: serializeToolError(err),
           truncated: false,
