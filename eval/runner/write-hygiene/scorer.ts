@@ -344,6 +344,68 @@ export function computePassMetrics(passFlags: readonly boolean[]): {
 }
 
 /**
+ * Compute per-workstream pass@1 and pass^3 reliability across grouped trials.
+ * Groups by workstreamId so distinct workstreams are averaged rather than pooled into one C(k,3)/C(n,3).
+ * Uses exact unbiased C(c_i,3)/C(n_i,3) when every workstream has >=3 trials; otherwise per-workstream plug-in p_i^3.
+ */
+export function computeGroupedPassMetrics(
+  items: ReadonlyArray<{ workstreamId: string; passed: boolean }>,
+): {
+  pass_at_1: number;
+  pass_pow_3: number;
+  pass_pow_3_unbiased: number | null;
+  pass_pow_3_plugin: number;
+  passed_count: number;
+  total_count: number;
+} {
+  if (items.length === 0) {
+    return {
+      pass_at_1: 0,
+      pass_pow_3: 0,
+      pass_pow_3_unbiased: null,
+      pass_pow_3_plugin: 0,
+      passed_count: 0,
+      total_count: 0,
+    };
+  }
+  const byWs = new Map<string, boolean[]>();
+  for (const item of items) {
+    const arr = byWs.get(item.workstreamId);
+    if (arr) arr.push(item.passed);
+    else byWs.set(item.workstreamId, [item.passed]);
+  }
+  const groups = [...byWs.values()];
+  const m = groups.length;
+  const passAt1 = round4(
+    groups.reduce((s, flags) => s + flags.filter(Boolean).length / flags.length, 0) / m,
+  );
+  const plugin = round4(
+    groups.reduce((s, flags) => {
+      const p = flags.filter(Boolean).length / flags.length;
+      return s + p * p * p;
+    }, 0) / m,
+  );
+  const allEligible = groups.every(flags => flags.length >= 3);
+  const unbiased = allEligible
+    ? round4(
+        groups.reduce((s, flags) => {
+          const n = flags.length;
+          const c = flags.filter(Boolean).length;
+          return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
+        }, 0) / m,
+      )
+    : null;
+  return {
+    pass_at_1: passAt1,
+    pass_pow_3: unbiased ?? plugin,
+    pass_pow_3_unbiased: unbiased,
+    pass_pow_3_plugin: plugin,
+    passed_count: items.filter(i => i.passed).length,
+    total_count: items.length,
+  };
+}
+
+/**
  * Compute 4-axis scorecard (Outcome, Process, Style/Hygiene, Efficiency) for one workstream run.
  */
 export function computeWorkstreamFourAxes(
@@ -467,10 +529,15 @@ export function aggregateArmScore(
   const costPerCorrectAnswer =
     complete && costUsd !== null && correctCount > 0 ? Number((costUsd / correctCount).toFixed(6)) : null;
 
-  const passFlags = workstreams.map(
-    w => w.error === null && w.itemScores.length > 0 && w.itemScores.every(i => i.correct),
+  const nonInfraWorkstreams = workstreams.filter(
+    w => (w.errorCategory ?? classifyWriteHygieneError(w)) !== 'infra_error',
   );
-  const passStats = computePassMetrics(passFlags);
+  const passStats = computeGroupedPassMetrics(
+    nonInfraWorkstreams.map(w => ({
+      workstreamId: w.workstreamId,
+      passed: w.error === null && w.itemScores.length > 0 && w.itemScores.every(i => i.correct),
+    })),
+  );
   const infraErrorCount = workstreams.filter(w => (w.errorCategory ?? classifyWriteHygieneError(w)) === 'infra_error').length;
   const modelFailureCount = workstreams.filter(w => (w.errorCategory ?? classifyWriteHygieneError(w)) === 'model_failure').length;
   const trajectories = succeeded.map(w => w.trajectory ?? computeTrajectoryMetrics(w.sessionCheckpoints ?? []));

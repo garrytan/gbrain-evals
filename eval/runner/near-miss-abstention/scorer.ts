@@ -595,6 +595,57 @@ export function computeNearMissPassMetrics(passFlags: readonly boolean[]): {
 }
 
 /**
+ * Compute per-question pass@1 and pass^3 reliability across grouped trials.
+ * Groups by questionId so distinct questions are averaged rather than pooled into one C(k,3)/C(n,3).
+ * Uses unbiased C(c_i,3)/C(n_i,3) when every question has >=3 trials; otherwise per-question plug-in p_i^3.
+ */
+export function computeGroupedNearMissPassMetrics(
+  items: ReadonlyArray<{ questionId: string; passed: boolean }>,
+): {
+  pass_at_1: number;
+  pass_pow_3: number;
+  pass_pow_3_unbiased: number | null;
+  pass_pow_3_plugin: number;
+} {
+  if (items.length === 0) {
+    return { pass_at_1: 0, pass_pow_3: 0, pass_pow_3_unbiased: null, pass_pow_3_plugin: 0 };
+  }
+  const byQ = new Map<string, boolean[]>();
+  for (const item of items) {
+    const arr = byQ.get(item.questionId);
+    if (arr) arr.push(item.passed);
+    else byQ.set(item.questionId, [item.passed]);
+  }
+  const groups = [...byQ.values()];
+  const m = groups.length;
+  const passAt1 = round4(
+    groups.reduce((s, flags) => s + flags.filter(Boolean).length / flags.length, 0) / m,
+  );
+  const plugin = round4(
+    groups.reduce((s, flags) => {
+      const p = flags.filter(Boolean).length / flags.length;
+      return s + p * p * p;
+    }, 0) / m,
+  );
+  const allEligible = groups.every(flags => flags.length >= 3);
+  const unbiased = allEligible
+    ? round4(
+        groups.reduce((s, flags) => {
+          const n = flags.length;
+          const c = flags.filter(Boolean).length;
+          return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
+        }, 0) / m,
+      )
+    : null;
+  return {
+    pass_at_1: passAt1,
+    pass_pow_3: unbiased ?? plugin,
+    pass_pow_3_unbiased: unbiased,
+    pass_pow_3_plugin: plugin,
+  };
+}
+
+/**
  * Compute 4-axis scorecard (Outcome, Process, Style/Hygiene, Efficiency) for one question run:
  *   - Outcome: calibrated accuracy/abstention + partial credit for value match / non-bluffing abstain
  *   - Process: entity-match verification (get_page on answerable), zero semantic near-miss bluff, stable prefix
@@ -723,7 +774,9 @@ export function summarizeArm(arm: ArmId, records: readonly ScoredQuestionRecord[
     prefix_sha256_stable_rate: safeRate(scored.filter(r => r.trace.prefix_sha256_stable).length, scored.length),
     mean_tool_hops: safeRate(scored.reduce((acc, r) => acc + r.trace.tool_hops, 0), scored.length),
     ...(() => {
-      const pm = computeNearMissPassMetrics(records.map(r => !INFRA_STOP_REASONS.has(r.trace.stop) && r.calibrated));
+      const pm = computeGroupedNearMissPassMetrics(
+        scored.map(r => ({ questionId: r.question_id, passed: r.calibrated })),
+      );
       const infra_error_count = records.filter(r => (r.error_category ?? classifyNearMissError(r)) === 'infra_error').length;
       const model_failure_count = records.filter(r => (r.error_category ?? classifyNearMissError(r)) === 'model_failure').length;
       const axesList = records.map(r => r.four_axes ?? computeQuestionFourAxes(r));

@@ -130,7 +130,7 @@ export function classifyHandoffError(score: Pick<TaskScore, 'error' | 'passed'>)
   return score.passed ? 'none' : 'model_failure';
 }
 
-/** Compute pass@1 and unbiased pass^3 (combinatoric when n>=3, plug-in p^3 otherwise). */
+/** Compute pass@1 and unbiased pass^3 (combinatoric when n>=3, plug-in p^3 otherwise) for one task's trials. */
 export function computeHandoffPassMetrics(passFlags: readonly boolean[]): {
   pass_at_1: number;
   pass_pow_3: number;
@@ -146,6 +146,57 @@ export function computeHandoffPassMetrics(passFlags: readonly boolean[]): {
       ? round4((k * Math.max(0, k - 1) * Math.max(0, k - 2)) / (n * (n - 1) * (n - 2)))
       : plugin;
   return { pass_at_1: round4(p), pass_pow_3: unbiased, pass_pow_3_plugin: plugin };
+}
+
+/**
+ * Compute per-task pass@1 and pass^3 reliability across grouped trials.
+ * Groups outcomes by taskId so distinct tasks are averaged rather than pooled into one C(k,3)/C(n,3).
+ * Uses unbiased C(c_i,3)/C(n_i,3) per task when every task has >=3 trials; otherwise per-task plug-in p_i^3.
+ */
+export function computeGroupedHandoffPassMetrics(
+  items: ReadonlyArray<{ taskId: string; passed: boolean }>,
+): {
+  pass_at_1: number;
+  pass_pow_3: number;
+  pass_pow_3_unbiased: number | null;
+  pass_pow_3_plugin: number;
+} {
+  if (items.length === 0) {
+    return { pass_at_1: 0, pass_pow_3: 0, pass_pow_3_unbiased: null, pass_pow_3_plugin: 0 };
+  }
+  const byTask = new Map<string, boolean[]>();
+  for (const item of items) {
+    const arr = byTask.get(item.taskId);
+    if (arr) arr.push(item.passed);
+    else byTask.set(item.taskId, [item.passed]);
+  }
+  const groups = [...byTask.values()];
+  const m = groups.length;
+  const passAt1 = round4(
+    groups.reduce((s, flags) => s + flags.filter(Boolean).length / flags.length, 0) / m,
+  );
+  const plugin = round4(
+    groups.reduce((s, flags) => {
+      const p = flags.filter(Boolean).length / flags.length;
+      return s + p * p * p;
+    }, 0) / m,
+  );
+  const allEligible = groups.every(flags => flags.length >= 3);
+  const unbiased = allEligible
+    ? round4(
+        groups.reduce((s, flags) => {
+          const n = flags.length;
+          const c = flags.filter(Boolean).length;
+          return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
+        }, 0) / m,
+      )
+    : null;
+  return {
+    pass_at_1: passAt1,
+    pass_pow_3: unbiased ?? plugin,
+    pass_pow_3_unbiased: unbiased,
+    pass_pow_3_plugin: plugin,
+  };
 }
 
 /** Compute 4-axis scorecard (Outcome, Process, Style/Hygiene, Efficiency) for one task score. */
@@ -444,7 +495,10 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
     totalInputTokens,
     totalOutputTokens,
     ...(() => {
-      const pm = computeHandoffPassMetrics(rows.map(r => !r.error && r.passed));
+      const nonInfraRows = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) !== 'infra_error');
+      const pm = computeGroupedHandoffPassMetrics(
+        nonInfraRows.map(r => ({ taskId: r.taskId, passed: !r.error && r.passed })),
+      );
       const infraErrorCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'infra_error').length;
       const modelFailureCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'model_failure').length;
       const busRegressiveClobberCount = rows.reduce((s, r) => s + (r.busRegressiveClobbers ?? 0), 0);

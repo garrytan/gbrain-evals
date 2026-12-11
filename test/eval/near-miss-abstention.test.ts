@@ -60,6 +60,7 @@ import {
   NEAR_MISS_ARMS,
   aggregateModelProvenance,
   classifyNearMissError,
+  computeGroupedNearMissPassMetrics,
   evaluateStage0Gates,
   extractSubmission,
   scoreQuestionResponse,
@@ -989,10 +990,23 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
     const summary = summarizeArm('proactive_abstention_cue', [okAns, failBluff, infraFail]);
     expect(summary.n_scored).toBe(2);
     expect(summary.four_axes?.outcome).toBeCloseTo(1 / 3, 3);
-    expect(summary.pass_at_1).toBeCloseTo(1 / 3, 3);
-    expect(summary.pass_pow_3).toBe(0);
+    // infra_error is excluded from pass@1 and pass^3 denominators (only the 2 non-infra scored questions count: 1/2 pass)
+    expect(summary.pass_at_1).toBe(0.5);
+    expect(summary.pass_pow_3).toBe(0.5);
     expect(summary.infra_error_count).toBe(1);
     expect(summary.model_failure_count).toBe(1);
+
+    const grouped = computeGroupedNearMissPassMetrics([
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+    ]);
+    expect(grouped.pass_at_1).toBe(0.5);
+    expect(grouped.pass_pow_3).toBe(0.5);
+    expect(grouped.pass_pow_3_unbiased).toBe(0.5);
     expect(summary.by_trigger_bucket?.negative_control.n_scored).toBe(1);
     expect(summary.by_trigger_bucket?.[ansQ.trigger_bucket].calibrated_rate).toBe(1);
   });

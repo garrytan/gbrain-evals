@@ -16,6 +16,7 @@ import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
 import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
 import {
   captureInfraEnvelope,
+  computeGroupedPassMetrics,
   computePassMetrics,
   computeTrajectoryMetrics,
   enforceReasoningTimeoutMs,
@@ -1263,6 +1264,30 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       expect(existsSync(regrade.rewardPath)).toBe(true);
       expect(existsSync(regrade.gradingPath)).toBe(true);
       expect(existsSync(regrade.auditPath)).toBe(true);
+
+      // Verify truncated retrievedEvidenceText (>=8000 chars) preserves stored retrievalStaleExposed on regrade
+      const truncItem = stored.scorecards[0].workstreams[0].itemScores[0];
+      truncItem.correct = true;
+      truncItem.retrievedEvidenceText = 'X'.repeat(8000);
+      truncItem.retrievalStaleExposed = true;
+      truncItem.retrievalStaleTraps = ['legacy-trap-past-8000'];
+      writeFileSync(receiptFile, JSON.stringify(stored, null, 2));
+      const truncRegrade = await regradeWriteHygieneRunDir(receipt.runOutputDir!, { outputDir: join(tmpDir, 'regrade-trunc') });
+      expect(truncRegrade.scorecards[0]!.workstreams[0]!.itemScores[0]!.retrievalStaleExposed).toBe(true);
+      expect(truncRegrade.scorecards[0]!.workstreams[0]!.itemScores[0]!.retrievalStaleTraps).toEqual(['legacy-trap-past-8000']);
+
+      // Verify grouped per-workstream pass^3 (3/3 on A + 0/3 on B = 0.5, not pooled 0.05)
+      const grouped = computeGroupedPassMetrics([
+        { workstreamId: 'wsA', passed: true },
+        { workstreamId: 'wsA', passed: true },
+        { workstreamId: 'wsA', passed: true },
+        { workstreamId: 'wsB', passed: false },
+        { workstreamId: 'wsB', passed: false },
+        { workstreamId: 'wsB', passed: false },
+      ]);
+      expect(grouped.pass_at_1).toBe(0.5);
+      expect(grouped.pass_pow_3).toBe(0.5);
+      expect(grouped.pass_pow_3_unbiased).toBe(0.5);
 
       // Verify CLI --mode regrade --input <run-dir>
       const cliRes = await runCli(['--mode', 'regrade', '--input', receipt.runOutputDir!, '--output', join(tmpDir, 'cli-regrade'), '--json'], {});

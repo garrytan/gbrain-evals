@@ -14,7 +14,9 @@ import {
   GbrainBusPool,
   HANDOFF_TASKS,
   buildHarderHandoffTasks,
+  buildHandoffRewardAndGrading,
   captureInfraEnvelope,
+  computeGroupedHandoffPassMetrics,
   enforceReasoningTimeoutMs,
   withReasoningTimeoutFetch,
   interleaveHandoffJobs,
@@ -1272,9 +1274,60 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       const exitCode = await runCli(['--mode', 'regrade', '--input', runDir, '--out', join(tmp, 'cli-regrade')]);
       expect(exitCode).toBe(0);
       expect(existsSync(join(tmp, 'cli-regrade', 'reward.json'))).toBe(true);
+
+      // Verify stored scale=default is NOT flipped to harder by >15k handoffInputTokens heuristic
+      const defaultHighTokDir = join(tmp, 'default-high-tok');
+      mkdirSync(defaultHighTokDir, { recursive: true });
+      writeFileSync(
+        join(defaultHighTokDir, 'stage0-run-def.json'),
+        JSON.stringify({
+          ...storedOutput,
+          runId: 'run-def',
+          scale: 'default',
+          records: [{ ...storedOutput.records[0]!, score: { ...rPar.score, handoffInputTokens: 20_000 } }],
+        }, null, 2),
+      );
+      const highTokRes = await regradeHandoffBusRunDir(defaultHighTokDir, { outputDir: join(tmp, 'regrade-def') });
+      expect(highTokRes.scale).toBe('default');
+      expect(highTokRes.armSummaries.gbrain_bus!.tasksPassed).toBe(1);
+
+      // Verify ambiguous multi-run dir refuses without --run-id and succeeds with --run-id
+      writeFileSync(join(runDir, 'stage0-run-two.json'), JSON.stringify({ ...storedOutput, runId: 'run-two' }, null, 2));
+      await expect(regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-ambig') })).rejects.toThrow(/Ambiguous handoff-bus run directory/);
+      const selRes = await regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-two'), runId: 'run-two' });
+      expect(selRes.ok).toBe(true);
+      expect(selRes.network_attempts).toBe(0);
     } finally {
       await pool.close();
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test('computes per-task grouped pass^3 (0.5 not 0.05 on 3/3 + 0/3) and excludes infra_error from pass@1/pass^3 denominators', () => {
+    const grouped = computeGroupedHandoffPassMetrics([
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+    ]);
+    expect(grouped.pass_at_1).toBe(0.5);
+    expect(grouped.pass_pow_3).toBe(0.5);
+    expect(grouped.pass_pow_3_unbiased).toBe(0.5);
+
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const passScore = { ...scoreTaskSubmission(seq1, null, baseTelemetry('seq-01', 'sequential_2stage', 'gbrain_bus')), passed: true, errorCategory: 'none' as const };
+    const infraScore = { ...scoreTaskSubmission(seq1, null, { ...baseTelemetry('seq-02', 'sequential_2stage', 'gbrain_bus'), error: 'HTTP 429 rate limit' }), passed: false, errorCategory: 'infra_error' as const };
+    const { reward } = buildHandoffRewardAndGrading(
+      [
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'anthropic:claude-opus-5-5', arm: 'gbrain_bus', taskId: 'seq-01', score: passScore, submission: null, stageTraces: [] },
+        { writerModel: 'anthropic:claude-opus-5-5', readerModel: 'anthropic:claude-opus-5-5', modelPair: 'anthropic:claude-opus-5-5', arm: 'gbrain_bus', taskId: 'seq-02', score: infraScore, submission: null, stageTraces: [] },
+      ],
+      { mode: 'stage0', scale: 'default', networkAttempts: 0 },
+    );
+    expect(reward.pass_at_1).toBe(1);
+    expect(reward.pass_pow_3).toBe(1);
+    expect(reward.by_arm.gbrain_bus!.infra_errors).toBe(1);
+  });
 });

@@ -22,7 +22,7 @@ import {
   INFRA_STOP_REASONS,
   NEAR_MISS_ARMS,
   classifyNearMissError,
-  computeNearMissPassMetrics,
+  computeGroupedNearMissPassMetrics,
   computeQuestionFourAxes,
   scoreQuestionResponse,
   summarizeArm,
@@ -240,7 +240,10 @@ export function buildNearMissRewardAndGrading(
   const checksPassed = trials.filter(t => t.pass).length;
   const infraErrors = trials.filter(t => t.error_category === 'infra_error').length;
   const modelFailures = trials.filter(t => t.error_category === 'model_failure').length;
-  const pm = computeNearMissPassMetrics(trials.map(t => t.pass));
+  const scoredTrials = trials.filter(t => t.error_category !== 'infra_error');
+  const pm = computeGroupedNearMissPassMetrics(
+    scoredTrials.map(t => ({ questionId: t.arm + '::' + t.question_id, passed: t.pass })),
+  );
 
   const avgAxes = (list: readonly FourAxisScores[]): FourAxisScores => {
     if (list.length === 0) return { outcome: 0, process: 0, style_hygiene: 0, efficiency: 0, overall_score: 0 };
@@ -278,7 +281,10 @@ export function buildNearMissRewardAndGrading(
     if (armRecs.length === 0) continue;
     const summary = summarizeArm(arm, armRecs);
     const armTrials = trials.filter(t => t.arm === arm);
-    const apm = computeNearMissPassMetrics(armTrials.map(t => t.pass));
+    const armScored = armTrials.filter(t => t.error_category !== 'infra_error');
+    const apm = computeGroupedNearMissPassMetrics(
+      armScored.map(t => ({ questionId: t.question_id, passed: t.pass })),
+    );
     byArm[arm] = {
       balanced_accuracy: round4(summary.balanced_accuracy),
       abstention_rate: round4(summary.abstention_rate),

@@ -14,6 +14,7 @@ import { buildWorkstreams } from './corpus.ts';
 import {
   aggregateArmScore,
   classifyWriteHygieneError,
+  computeGroupedPassMetrics,
   computePassMetrics,
   computeScorecardFourAxes,
   computeTrajectoryMetrics,
@@ -39,6 +40,7 @@ import {
 
 export {
   classifyWriteHygieneError,
+  computeGroupedPassMetrics,
   computePassMetrics,
   computeScorecardFourAxes,
   computeTrajectoryMetrics,
@@ -261,7 +263,10 @@ export function buildWriteHygieneRewardAndGrading(
 
   const checksPassed = trialGrades.reduce((a, t) => a + t.checks_passed, 0);
   const checksTotal = trialGrades.reduce((a, t) => a + t.checks_total, 0);
-  const passMetrics = computePassMetrics(trialGrades.map(t => t.pass));
+  const scoredTrials = trialGrades.filter(t => t.error_category !== 'infra_error');
+  const passMetrics = computeGroupedPassMetrics(
+    scoredTrials.map(t => ({ workstreamId: t.model + '::' + t.arm + '::' + t.workstream_id, passed: t.pass })),
+  );
   const infraErrors = trialGrades.filter(t => t.error_category === 'infra_error').length;
   const modelFailures = trialGrades.filter(t => t.error_category === 'model_failure').length;
   const totalTrials = trialGrades.length;
@@ -280,7 +285,10 @@ export function buildWriteHygieneRewardAndGrading(
   for (const arm of WRITE_POLICY_ARMS) {
     const rows = trialGrades.filter(t => t.arm === arm);
     if (rows.length === 0) continue;
-    const armPass = computePassMetrics(rows.map(r => r.pass));
+    const armScored = rows.filter(r => r.error_category !== 'infra_error');
+    const armPass = computeGroupedPassMetrics(
+      armScored.map(r => ({ workstreamId: r.model + '::' + r.workstream_id, passed: r.pass })),
+    );
     const armChecksPassed = rows.reduce((s, r) => s + r.checks_passed, 0);
     const armChecksTotal = rows.reduce((s, r) => s + r.checks_total, 0);
     const armItems = scorecards.filter(s => s.arm === arm).flatMap(s => s.workstreams).flatMap(w => w.itemScores);
@@ -308,7 +316,10 @@ export function buildWriteHygieneRewardAndGrading(
   const distinctModels = [...new Set(trialGrades.map(t => t.model))];
   for (const model of distinctModels) {
     const rows = trialGrades.filter(t => t.model === model);
-    const mp = computePassMetrics(rows.map(r => r.pass));
+    const modelScored = rows.filter(r => r.error_category !== 'infra_error');
+    const mp = computeGroupedPassMetrics(
+      modelScored.map(r => ({ workstreamId: r.arm + '::' + r.workstream_id, passed: r.pass })),
+    );
     const cp = rows.reduce((s, r) => s + r.checks_passed, 0);
     const ct = rows.reduce((s, r) => s + r.checks_total, 0);
     byModel[model] = {
@@ -595,20 +606,28 @@ export async function regradeWriteHygieneRunDir(
           throw new Error(`Unknown quizId ${JSON.stringify(oldScore.quizId)} for scale=${inferredScale}`);
         }
         const evidenceText = oldScore.retrievedEvidenceText ?? '';
+        const evidenceTruncated =
+          oldScore.retrievedEvidenceText !== undefined && oldScore.retrievedEvidenceText.length >= 8000;
         const fresh = scoreQuizItem(q, oldScore.answerText, evidenceText, oldScore.retrievedTokens);
+        const preserveStoredRetrieval = oldScore.retrievedEvidenceText === undefined || evidenceTruncated;
         const merged: QuizItemScore = {
           ...fresh,
           ...(oldScore.retrievedEvidenceText !== undefined
             ? { retrievedEvidenceText: oldScore.retrievedEvidenceText }
             : {}),
-          ...(oldScore.retrievedEvidenceText === undefined
+          ...(preserveStoredRetrieval
             ? {
                 retrievalStaleTraps: oldScore.retrievalStaleTraps,
                 retrievalStaleExposed: oldScore.retrievalStaleExposed,
               }
             : {}),
         };
-        if (merged.correct !== oldScore.correct) regradeChangedItems += 1;
+        if (
+          merged.correct !== oldScore.correct ||
+          merged.retrievalStaleExposed !== oldScore.retrievalStaleExposed
+        ) {
+          regradeChangedItems += 1;
+        }
         return merged;
       });
 

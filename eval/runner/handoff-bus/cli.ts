@@ -254,19 +254,29 @@ function makeUniqueRunId(paidWindow: string, explicitRunId?: string): string {
 function prepareExclusiveOutPaths(
   outDir: string,
   runId: string,
-): { dir: string; jsonPath: string; jsonlPath: string } {
+): {
+  dir: string;
+  jsonPath: string;
+  jsonlPath: string;
+  rewardPath: string;
+  gradingPath: string;
+  auditPath: string;
+} {
   if (existsSync(outDir) && !statSync(outDir).isDirectory()) {
     throw new Error('--out path exists and is not a directory: ' + outDir);
   }
   mkdirSync(outDir, { recursive: true });
   const jsonPath = join(outDir, 'stage0-' + runId + '.json');
   const jsonlPath = join(outDir, 'stage0-' + runId + '.jsonl');
-  if (existsSync(jsonPath) || existsSync(jsonlPath)) {
+  const rewardPath = join(outDir, 'reward-' + runId + '.json');
+  const gradingPath = join(outDir, 'grading-' + runId + '.json');
+  const auditPath = join(outDir, 'transcript-audit-' + runId + '.md');
+  if ([jsonPath, jsonlPath, rewardPath, gradingPath, auditPath].some(p => existsSync(p))) {
     throw new Error('refusing --out collision: output file already exists for runId "' + runId + '" in ' + outDir);
   }
   // Reserve the incremental JSONL file atomically before any paid call so concurrent writers collide fail-closed.
   writeFileSync(jsonlPath, '', { flag: 'wx' });
-  return { dir: outDir, jsonPath, jsonlPath };
+  return { dir: outDir, jsonPath, jsonlPath, rewardPath, gradingPath, auditPath };
 }
 
 export async function runStage0Paid(
@@ -358,7 +368,7 @@ export async function runStage0Paid(
             stageTraces,
           };
           if (outPaths) {
-            appendFileSync(outPaths.jsonlPath, JSON.stringify(rec) + '\n');
+            appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
           }
           return rec;
         });
@@ -414,7 +424,7 @@ export async function runStage0Paid(
               stageTraces: partialTraces,
             };
             if (outPaths) {
-              appendFileSync(outPaths.jsonlPath, JSON.stringify(rec) + '\n');
+              appendFileSync(outPaths.jsonlPath, JSON.stringify({ ...rec, scale: parsed.scale }) + '\n');
             }
             out.push(rec);
           }
@@ -498,12 +508,16 @@ export async function runStage0Paid(
         networkAttempts: 0,
         infraEnvelope,
       });
-      writeFileSync(join(outPaths.dir, 'reward.json'), JSON.stringify(reward, null, 2) + '\n');
-      writeFileSync(join(outPaths.dir, 'grading.json'), JSON.stringify(grading, null, 2) + '\n');
-      writeFileSync(
-        join(outPaths.dir, 'transcript-audit.md'),
-        generateHandoffTranscriptAudit(records, { scale: parsed.scale, runId }),
-      );
+      const auditMd = generateHandoffTranscriptAudit(records, { scale: parsed.scale, runId });
+      writeFileSync(outPaths.rewardPath, JSON.stringify(reward, null, 2) + '\n', { flag: 'wx' });
+      writeFileSync(outPaths.gradingPath, JSON.stringify(grading, null, 2) + '\n', { flag: 'wx' });
+      writeFileSync(outPaths.auditPath, auditMd, { flag: 'wx' });
+      const rootReward = join(outPaths.dir, 'reward.json');
+      const rootGrading = join(outPaths.dir, 'grading.json');
+      const rootAudit = join(outPaths.dir, 'transcript-audit.md');
+      if (!existsSync(rootReward)) writeFileSync(rootReward, JSON.stringify(reward, null, 2) + '\n', { flag: 'wx' });
+      if (!existsSync(rootGrading)) writeFileSync(rootGrading, JSON.stringify(grading, null, 2) + '\n', { flag: 'wx' });
+      if (!existsSync(rootAudit)) writeFileSync(rootAudit, auditMd, { flag: 'wx' });
     }
     return output;
   } finally {
@@ -520,6 +534,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
     const res = await regradeHandoffBusRunDir(parsed.inputDir, {
       ...(parsed.outDir ? { outputDir: parsed.outDir } : {}),
+      ...(parsed.runId ? { runId: parsed.runId } : {}),
       ...(argv.includes('--scale') || argv.some(a => a.startsWith('--scale=')) ? { scale: parsed.scale } : {}),
     });
     if (parsed.json) {

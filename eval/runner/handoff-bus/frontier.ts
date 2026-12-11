@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 import { getTasksForScale } from './corpus.ts';
 import {
   classifyHandoffError,
-  computeHandoffPassMetrics,
+  computeGroupedHandoffPassMetrics,
   computeTaskFourAxes,
   scoreTaskSubmission,
   summarizeArm,
@@ -256,7 +256,10 @@ export function buildHandoffRewardAndGrading(
 
   const checksPassed = trials.reduce((s, t) => s + t.constraints_satisfied, 0);
   const checksTotal = trials.reduce((s, t) => s + t.constraints_total, 0);
-  const pm = computeHandoffPassMetrics(trials.map(t => t.pass));
+  const scoredTrials = trials.filter(t => t.error_category !== 'infra_error');
+  const pm = computeGroupedHandoffPassMetrics(
+    scoredTrials.map(t => ({ taskId: t.model_pair + '::' + t.arm + '::' + t.task_id, passed: t.pass })),
+  );
   const total = trials.length;
   const infraErrors = trials.filter(t => t.error_category === 'infra_error').length;
   const modelFailures = trials.filter(t => t.error_category === 'model_failure').length;
@@ -276,7 +279,10 @@ export function buildHandoffRewardAndGrading(
     const armTrials = trials.filter(t => t.arm === arm);
     if (armTrials.length === 0) continue;
     const armSummary = summarizeArm(arm, records.map(r => r.score));
-    const apm = computeHandoffPassMetrics(armTrials.map(t => t.pass));
+    const armScored = armTrials.filter(t => t.error_category !== 'infra_error');
+    const apm = computeGroupedHandoffPassMetrics(
+      armScored.map(t => ({ taskId: t.model_pair + '::' + t.task_id, passed: t.pass })),
+    );
     byArm[arm] = {
       pass_rate: round4(armSummary.passRate),
       pass_at_1: apm.pass_at_1,
@@ -300,7 +306,10 @@ export function buildHandoffRewardAndGrading(
   const byModelPair: HandoffRewardJson['by_model_pair'] = {};
   for (const pair of [...new Set(trials.map(t => t.model_pair))]) {
     const rows = trials.filter(t => t.model_pair === pair);
-    const mpm = computeHandoffPassMetrics(rows.map(r => r.pass));
+    const pairScored = rows.filter(t => t.error_category !== 'infra_error');
+    const mpm = computeGroupedHandoffPassMetrics(
+      pairScored.map(r => ({ taskId: r.arm + '::' + r.task_id, passed: r.pass })),
+    );
     byModelPair[pair] = {
       pass_at_1: mpm.pass_at_1,
       pass_pow_3: mpm.pass_pow_3,
@@ -481,7 +490,7 @@ export interface HandoffOfflineRegradeResult {
  */
 export async function regradeHandoffBusRunDir(
   inputDir: string,
-  opts: { outputDir?: string; scale?: ScaleProfile } = {},
+  opts: { outputDir?: string; scale?: ScaleProfile; runId?: string } = {},
 ): Promise<HandoffOfflineRegradeResult> {
   const resolvedInput = resolve(inputDir);
   if (!existsSync(resolvedInput)) {
@@ -496,18 +505,28 @@ export async function regradeHandoffBusRunDir(
   }) as unknown as typeof fetch;
 
   try {
-    let rawRecords: Stage0JobRecord[] = [];
+    let rawRecords: Array<Stage0JobRecord & { scale?: ScaleProfile }> = [];
     let inferredScale: ScaleProfile = opts.scale ?? 'default';
-    let runId = 'offline-regrade';
+    let scaleFromArtifact = false;
+    let runId = opts.runId ?? 'offline-regrade';
     let savedEnvelope: InfraEnvelope | undefined;
 
     const dirEntries = readdirSync(resolvedInput).sort();
-    const jsonCandidate = existsSync(join(resolvedInput, 'stage0-results.json'))
-      ? join(resolvedInput, 'stage0-results.json')
-      : (() => {
-          const match = dirEntries.find(f => f.startsWith('stage0-') && f.endsWith('.json'));
-          return match ? join(resolvedInput, match) : null;
-        })();
+    const jsonCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.json'));
+    const jsonlCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.jsonl'));
+
+    let jsonCandidate: string | null = null;
+    if (opts.runId) {
+      const exactJson = join(resolvedInput, 'stage0-' + opts.runId + '.json');
+      if (existsSync(exactJson)) jsonCandidate = exactJson;
+    } else if (jsonCandidates.length > 1) {
+      throw new Error(
+        'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.json files ('
+        + jsonCandidates.join(', ') + '); pass --run-id <id> to select one.',
+      );
+    } else if (jsonCandidates.length === 1) {
+      jsonCandidate = join(resolvedInput, jsonCandidates[0]!);
+    }
 
     if (jsonCandidate && existsSync(jsonCandidate)) {
       const parsed = JSON.parse(readFileSync(jsonCandidate, 'utf8')) as {
@@ -517,24 +536,39 @@ export async function regradeHandoffBusRunDir(
         records?: Stage0JobRecord[];
       };
       if (parsed.runId) runId = parsed.runId;
-      if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
-        inferredScale = parsed.scale;
+      if (parsed.scale === 'default' || parsed.scale === 'harder') {
+        scaleFromArtifact = true;
+        if (!opts.scale) inferredScale = parsed.scale;
       }
       if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
       if (Array.isArray(parsed.records)) rawRecords = parsed.records;
     }
 
-    const jsonlCandidate = existsSync(join(resolvedInput, 'stage0-records.jsonl'))
-      ? join(resolvedInput, 'stage0-records.jsonl')
-      : (() => {
-          const match = dirEntries.find(f => f.startsWith('stage0-') && f.endsWith('.jsonl'));
-          return match ? join(resolvedInput, match) : null;
-        })();
+    let jsonlCandidate: string | null = null;
+    if (opts.runId) {
+      const exactJsonl = join(resolvedInput, 'stage0-' + opts.runId + '.jsonl');
+      if (existsSync(exactJsonl)) jsonlCandidate = exactJsonl;
+    } else if (rawRecords.length === 0) {
+      if (jsonlCandidates.length > 1) {
+        throw new Error(
+          'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.jsonl files ('
+          + jsonlCandidates.join(', ') + '); pass --run-id <id> to select one.',
+        );
+      }
+      if (jsonlCandidates.length === 1) {
+        jsonlCandidate = join(resolvedInput, jsonlCandidates[0]!);
+      }
+    }
 
     if (rawRecords.length === 0 && jsonlCandidate && existsSync(jsonlCandidate)) {
       const lines = readFileSync(jsonlCandidate, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
       for (const line of lines) {
-        rawRecords.push(JSON.parse(line) as Stage0JobRecord);
+        rawRecords.push(JSON.parse(line) as Stage0JobRecord & { scale?: ScaleProfile });
+      }
+      const recordScale = rawRecords.find(r => r.scale === 'default' || r.scale === 'harder')?.scale;
+      if (recordScale) {
+        scaleFromArtifact = true;
+        if (!opts.scale) inferredScale = recordScale;
       }
     }
 
@@ -542,7 +576,7 @@ export async function regradeHandoffBusRunDir(
       throw new Error('No stored handoff-bus trial records found under ' + resolvedInput);
     }
 
-    if (!opts.scale) {
+    if (!opts.scale && !scaleFromArtifact) {
       const hasHarderParallel = rawRecords.some(r =>
         r.stageTraces.some(t => t.stageId === 'parallel-c')
         || r.score.handoffInputTokens > 15_000,
