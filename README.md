@@ -49,6 +49,7 @@ release ([the pin](docs/gbrain-under-test.md#the-pin)). Rows below name the exac
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
 | **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](docs/benchmarks/2026-11-29-ontology-sql.md) |
+| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](docs/benchmarks/2026-12-10-inventory-proactive-v060833.md) |
 
 *Model-judged rows use cross-family judges checked by blind model panels, not people (overall judge
 `kappa >= 0.83` on refreshed `v0.60.806.0` rows and `kappa = 0.933` on `v0.60.829.0` LoCoMo10; conflicting long docs uses a construction-labelled judge, and
@@ -193,6 +194,10 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-11: Add counted tail-ephemeral proactive-loading results on gbrain v0.60.833.0
+
+Added the counted 90-session proactive tail-ephemeral confirmation row on `gbrain v0.60.833.0` ([report](docs/benchmarks/2026-12-10-inventory-proactive-v060833.md)): unanimous GO across `claude-opus-5-5`, `particle-1`, and `gemini-4-neon` with 0/313 warm prefix mutations and lower unit cost and non-cached input than both cold start and legacy prefix-mutating injection.
 
 ### 2026-12-10: Refresh Row 6 (LoCoMo10) with counted v0.60.829.0 `--date-repack` results
 
