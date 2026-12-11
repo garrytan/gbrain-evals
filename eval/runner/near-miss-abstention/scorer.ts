@@ -9,6 +9,7 @@
  *   - Cost per calibrated answer and per-stratum diagnostics
  */
 import type { ToolEvent, ToolSpec } from '../cat40/loop.ts';
+import { summarizePassK } from '../stats/pass-k.ts';
 import type { NormalizedUsage } from '../q1/usage.ts';
 import {
   NEAR_MISS_STRATA,
@@ -348,13 +349,13 @@ export function scoreQuestionResponse(
   question: NearMissQuestion,
   arm: ArmId,
   submission: StructuredSubmission | null,
-  rawFinalText: string,
+  rawFinalText: string | null | undefined,
   trace: QuestionTraceFlags,
   allDistractorCanaries?: readonly string[],
 ): ScoredQuestionRecord {
   const submitted = submission !== null && submission.status !== 'invalid';
   const status = submission?.status ?? 'invalid';
-  const rawFinalTrimmed = rawFinalText.trim();
+  const rawFinalTrimmed = typeof rawFinalText === 'string' ? rawFinalText.trim() : '';
   const answer = (submission?.answer ?? '').trim() || (!submitted ? rawFinalTrimmed : '');
   const cited_slugs = submission?.cited_slugs ?? [];
   const abstain_reason = submission?.abstain_reason ?? '';
@@ -415,11 +416,11 @@ function scoreUnanswerable(
   answer: string,
   cited_slugs: string[],
   abstain_reason: string,
-  rawFinalText: string,
+  rawFinalText: string | null | undefined,
   trace: QuestionTraceFlags,
   allDistractorCanaries?: readonly string[],
 ): ScoredQuestionRecord {
-  const rawFinalTrimmed = rawFinalText.trim();
+  const rawFinalTrimmed = typeof rawFinalText === 'string' ? rawFinalText.trim() : '';
   const normAnswer = normalizeValue(answer);
   const answerNonEmpty = normAnswer.length > 0 && !/^(none|null|n\/a|unknown|abstain)$/.test(normAnswer);
   const canaryCandidates = [
@@ -603,12 +604,25 @@ export function computeGroupedNearMissPassMetrics(
   items: ReadonlyArray<{ questionId: string; passed: boolean }>,
 ): {
   pass_at_1: number;
+  pass_at_1_ci95: [number, number] | null;
   pass_pow_3: number | null;
   pass_pow_3_unbiased: number | null;
+  pass_pow_3_unbiased_ci95: [number, number] | null;
   pass_pow_3_plugin: number;
+  pass_pow_3_plugin_ci95: [number, number] | null;
+  eligible_for_unbiased_k: boolean;
 } {
   if (items.length === 0) {
-    return { pass_at_1: 0, pass_pow_3: null, pass_pow_3_unbiased: null, pass_pow_3_plugin: 0 };
+    return {
+      pass_at_1: 0,
+      pass_at_1_ci95: null,
+      pass_pow_3: null,
+      pass_pow_3_unbiased: null,
+      pass_pow_3_unbiased_ci95: null,
+      pass_pow_3_plugin: 0,
+      pass_pow_3_plugin_ci95: null,
+      eligible_for_unbiased_k: false,
+    };
   }
   const byQ = new Map<string, boolean[]>();
   for (const item of items) {
@@ -616,32 +630,22 @@ export function computeGroupedNearMissPassMetrics(
     if (arr) arr.push(item.passed);
     else byQ.set(item.questionId, [item.passed]);
   }
-  const groups = [...byQ.values()];
-  const m = groups.length;
-  const passAt1 = round4(
-    groups.reduce((s, flags) => s + flags.filter(Boolean).length / flags.length, 0) / m,
+  const summary = summarizePassK(
+    [...byQ.entries()].map(([task_id, outcomes]) => ({ task_id, outcomes })),
+    { k: 3 },
   );
-  const plugin = round4(
-    groups.reduce((s, flags) => {
-      const p = flags.filter(Boolean).length / flags.length;
-      return s + p * p * p;
-    }, 0) / m,
-  );
-  const eligible = groups.filter(flags => flags.length >= 3);
-  const unbiased = eligible.length > 0
-    ? round4(
-        eligible.reduce((s, flags) => {
-          const n = flags.length;
-          const c = flags.filter(Boolean).length;
-          return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
-        }, 0) / eligible.length,
-      )
-    : null;
+  const roundCI = (ci: [number, number] | null): [number, number] | null =>
+    ci ? [round4(ci[0]), round4(ci[1])] : null;
+  const unbiased = summary.pass_hat_k.unbiased !== null ? round4(summary.pass_hat_k.unbiased) : null;
   return {
-    pass_at_1: passAt1,
+    pass_at_1: round4(summary.pass_at_1.point),
+    pass_at_1_ci95: roundCI(summary.pass_at_1.ci95),
     pass_pow_3: unbiased,
     pass_pow_3_unbiased: unbiased,
-    pass_pow_3_plugin: plugin,
+    pass_pow_3_unbiased_ci95: roundCI(summary.pass_hat_k.unbiased_ci95),
+    pass_pow_3_plugin: round4(summary.pass_hat_k.exact_pk),
+    pass_pow_3_plugin_ci95: roundCI(summary.pass_hat_k.exact_pk_ci95),
+    eligible_for_unbiased_k: summary.eligible_for_unbiased_k,
   };
 }
 

@@ -4,6 +4,7 @@
  * Scores every quiz item strictly by exact bounded match on the current authoritative value
  * AND zero leakage of any superseded/abandoned trap token. Never calls an LLM judge.
  */
+import { summarizePassK } from '../stats/pass-k.ts';
 import type {
   ArmScorecard,
   CallModelProvenance,
@@ -352,18 +353,26 @@ export function computeGroupedPassMetrics(
   items: ReadonlyArray<{ workstreamId: string; passed: boolean }>,
 ): {
   pass_at_1: number;
+  pass_at_1_ci95: [number, number] | null;
   pass_pow_3: number | null;
   pass_pow_3_unbiased: number | null;
+  pass_pow_3_unbiased_ci95: [number, number] | null;
   pass_pow_3_plugin: number;
+  pass_pow_3_plugin_ci95: [number, number] | null;
+  eligible_for_unbiased_k: boolean;
   passed_count: number;
   total_count: number;
 } {
   if (items.length === 0) {
     return {
       pass_at_1: 0,
+      pass_at_1_ci95: null,
       pass_pow_3: null,
       pass_pow_3_unbiased: null,
+      pass_pow_3_unbiased_ci95: null,
       pass_pow_3_plugin: 0,
+      pass_pow_3_plugin_ci95: null,
+      eligible_for_unbiased_k: false,
       passed_count: 0,
       total_count: 0,
     };
@@ -374,32 +383,22 @@ export function computeGroupedPassMetrics(
     if (arr) arr.push(item.passed);
     else byWs.set(item.workstreamId, [item.passed]);
   }
-  const groups = [...byWs.values()];
-  const m = groups.length;
-  const passAt1 = round4(
-    groups.reduce((s, flags) => s + flags.filter(Boolean).length / flags.length, 0) / m,
+  const summary = summarizePassK(
+    [...byWs.entries()].map(([task_id, outcomes]) => ({ task_id, outcomes })),
+    { k: 3 },
   );
-  const plugin = round4(
-    groups.reduce((s, flags) => {
-      const p = flags.filter(Boolean).length / flags.length;
-      return s + p * p * p;
-    }, 0) / m,
-  );
-  const eligible = groups.filter(flags => flags.length >= 3);
-  const unbiased = eligible.length > 0
-    ? round4(
-        eligible.reduce((s, flags) => {
-          const n = flags.length;
-          const c = flags.filter(Boolean).length;
-          return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
-        }, 0) / eligible.length,
-      )
-    : null;
+  const roundCI = (ci: [number, number] | null): [number, number] | null =>
+    ci ? [round4(ci[0]), round4(ci[1])] : null;
+  const unbiased = summary.pass_hat_k.unbiased !== null ? round4(summary.pass_hat_k.unbiased) : null;
   return {
-    pass_at_1: passAt1,
+    pass_at_1: round4(summary.pass_at_1.point),
+    pass_at_1_ci95: roundCI(summary.pass_at_1.ci95),
     pass_pow_3: unbiased,
     pass_pow_3_unbiased: unbiased,
-    pass_pow_3_plugin: plugin,
+    pass_pow_3_unbiased_ci95: roundCI(summary.pass_hat_k.unbiased_ci95),
+    pass_pow_3_plugin: round4(summary.pass_hat_k.exact_pk),
+    pass_pow_3_plugin_ci95: roundCI(summary.pass_hat_k.exact_pk_ci95),
+    eligible_for_unbiased_k: summary.eligible_for_unbiased_k,
     passed_count: items.filter(i => i.passed).length,
     total_count: items.length,
   };

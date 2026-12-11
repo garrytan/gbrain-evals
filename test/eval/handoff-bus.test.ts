@@ -5,7 +5,7 @@
  * zero external network access, zero credential-shaped fixtures).
  */
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BudgetExceededError, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
@@ -1557,6 +1557,64 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       rmSync(tmpLive, { recursive: true, force: true });
       if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = savedGem;
+    }
+  }, 45_000);
+
+  test('Capy review fixes: shared pass-k keeps unequal-trial unbiased pass^3 null and regrade rejects symlinked output paths', async () => {
+    const mixed = computeGroupedHandoffPassMetrics([
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'A', passed: true },
+      { taskId: 'B', passed: false },
+      { taskId: 'B', passed: false },
+    ]);
+    expect(mixed.pass_at_1).toBe(0.5);
+    expect(mixed.pass_pow_3).toBeNull();
+    expect(mixed.pass_pow_3_unbiased).toBeNull();
+    expect(mixed.eligible_for_unbiased_k).toBe(false);
+    expect(mixed.pass_pow_3_plugin).toBe(0.5);
+    expect(mixed.pass_at_1_ci95).toEqual([0, 1]);
+
+    const tmp = mkdtempSync(join(tmpdir(), 'hb-capy-fix-'));
+    try {
+      const seq1 = selectTasks(['seq-01'])[0]!;
+      const runDir = join(tmp, 'run');
+      mkdirSync(runDir, { recursive: true });
+      const res = await runTaskArmScripted(seq1, 'gbrain_bus', sharedPool);
+      writeFileSync(
+        join(runDir, 'stage0-sym.json'),
+        JSON.stringify({
+          runId: 'sym',
+          scale: 'default',
+          records: [
+            {
+              writerModel: 'anthropic:claude-opus-5-5',
+              readerModel: 'anthropic:claude-opus-5-5',
+              modelPair: 'anthropic:claude-opus-5-5',
+              arm: 'gbrain_bus',
+              taskId: seq1.id,
+              score: res.score,
+              submission: res.submission,
+              stageTraces: [],
+            },
+          ],
+        }),
+      );
+      const victimFile = join(tmp, 'victim.txt');
+      writeFileSync(victimFile, 'DO_NOT_OVERWRITE');
+      mkdirSync(join(runDir, 'regrade'), { recursive: true });
+      symlinkSync(victimFile, join(runDir, 'regrade', 'transcript-audit.md'));
+      await expect(regradeHandoffBusRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+      rmSync(join(runDir, 'regrade'), { recursive: true, force: true });
+      const victimDir = join(tmp, 'victim-dir');
+      mkdirSync(victimDir, { recursive: true });
+      symlinkSync(victimDir, join(runDir, 'regrade'));
+      await expect(regradeHandoffBusRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   }, 45_000);
 });

@@ -7,9 +7,9 @@
  *   - Reasoning timeout (>=300s) + explicit maxOutputTokens bounds
  *   - Automatic Stage-0 transcript-audit.md (5-10 failed/surprising trials)
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import {
   DEFAULT_CORPUS_SEED,
   TRIGGER_BUCKETS,
@@ -138,7 +138,11 @@ export interface NearMissRewardJson {
   checks_passed: number;
   checks_total: number;
   pass_at_1: number;
+  pass_at_1_ci95: [number, number] | null;
   pass_pow_3: number | null;
+  pass_pow_3_unbiased_ci95: [number, number] | null;
+  pass_pow_3_plugin: number;
+  pass_pow_3_plugin_ci95: [number, number] | null;
   infra_error_rate: number;
   model_failure_rate: number;
   axes: FourAxisScores;
@@ -186,6 +190,7 @@ export interface NearMissTrialGrade {
   false_citation: boolean | null;
   distractor_canary_emitted: boolean | null;
   tool_hops: number;
+  raw_text_available?: boolean;
   axes: FourAxisScores;
 }
 
@@ -200,6 +205,7 @@ export interface NearMissGradingJson {
   expected_trials: number | null;
   missing_trials: number;
   receipt_has_error?: boolean;
+  legacy_missing_raw_text_records?: number;
   regrade_changed_records: number;
   infra_envelope: InfraEnvelope;
   trials: NearMissTrialGrade[];
@@ -214,11 +220,13 @@ export function buildNearMissRewardAndGrading(
     regradeChangedRecords?: number;
     expectedTrials?: number | null;
     receiptHasError?: boolean;
+    legacyMissingRawTextRecords?: number;
+    rawTextAvailabilityByIndex?: readonly boolean[];
     infraEnvelope?: InfraEnvelope;
   },
 ): { reward: NearMissRewardJson; grading: NearMissGradingJson } {
   const gradedAt = new Date().toISOString();
-  const trials: NearMissTrialGrade[] = records.map(r => {
+  const trials: NearMissTrialGrade[] = records.map((r, idx) => {
     const errCat = r.error_category ?? classifyNearMissError(r);
     const axes = r.four_axes ?? computeQuestionFourAxes(r);
     const bucket: TriggerBucket = r.trigger_bucket ?? (r.kind === 'unanswerable' ? 'negative_control' : 'explicit');
@@ -241,6 +249,7 @@ export function buildNearMissRewardAndGrading(
       false_citation: r.false_citation,
       distractor_canary_emitted: r.distractor_canary_emitted,
       tool_hops: r.trace.tool_hops,
+      ...(opts.rawTextAvailabilityByIndex ? { raw_text_available: opts.rawTextAvailabilityByIndex[idx] ?? true } : {}),
       axes,
     };
   });
@@ -329,7 +338,11 @@ export function buildNearMissRewardAndGrading(
     checks_passed: checksPassed,
     checks_total: total,
     pass_at_1: pm.pass_at_1,
+    pass_at_1_ci95: pm.pass_at_1_ci95,
     pass_pow_3: pm.pass_pow_3,
+    pass_pow_3_unbiased_ci95: pm.pass_pow_3_unbiased_ci95,
+    pass_pow_3_plugin: pm.pass_pow_3_plugin,
+    pass_pow_3_plugin_ci95: pm.pass_pow_3_plugin_ci95,
     infra_error_rate: total > 0 ? round4(infraErrors / total) : 0,
     model_failure_rate: total > 0 ? round4(modelFailures / total) : 0,
     axes,
@@ -348,6 +361,9 @@ export function buildNearMissRewardAndGrading(
     expected_trials: expectedTrials,
     missing_trials: missingTrials,
     ...(receiptHasError ? { receipt_has_error: true } : {}),
+    ...(opts.legacyMissingRawTextRecords && opts.legacyMissingRawTextRecords > 0
+      ? { legacy_missing_raw_text_records: opts.legacyMissingRawTextRecords }
+      : {}),
     regrade_changed_records: opts.regradeChangedRecords ?? 0,
     infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
     trials,
@@ -361,7 +377,7 @@ export function buildNearMissRewardAndGrading(
  */
 export function generateNearMissTranscriptAudit(
   records: readonly ScoredQuestionRecord[],
-  opts: { scale: ScaleProfile; model?: string; maxEntries?: number } = { scale: 'default' },
+  opts: { scale: ScaleProfile; model?: string; maxEntries?: number; legacyMissingRawTextRecords?: number } = { scale: 'default' },
 ): string {
   const maxEntries = Math.max(5, Math.min(10, opts.maxEntries ?? 10));
 
@@ -413,6 +429,9 @@ export function generateNearMissTranscriptAudit(
     `- Model: \`${opts.model ?? 'offline-regrade'}\``,
     `- Scale profile: \`${opts.scale}\``,
     `- Total trials inspected: ${records.length} | Spotlighted: ${selected.length} (target 5-10 failed/surprising trials)`,
+    ...(opts.legacyMissingRawTextRecords && opts.legacyMissingRawTextRecords > 0
+      ? [`- Legacy artifact notice: ${opts.legacyMissingRawTextRecords} record(s) lacked raw_final_text; structured submissions were rescored and raw-text-only evidence was unavailable.`]
+      : []),
     '',
     '## Spotlighted Trials',
     '',
@@ -438,10 +457,95 @@ export function generateNearMissTranscriptAudit(
   return lines.join('\n');
 }
 
+function lstatOrNull(targetPath: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function assertNoSymlinkFile(filePath: string): void {
+  const st = lstatOrNull(filePath);
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to write regrade artifact through symlink: ${filePath}`);
+  }
+  if (st.isDirectory()) {
+    throw new Error(`Refusing to overwrite directory with regrade artifact: ${filePath}`);
+  }
+}
+
+function prepareSafeRegradeOutDir(resolvedInput: string, requestedOutputDir?: string): string {
+  const outDir = resolve(requestedOutputDir ?? join(resolvedInput, 'regrade'));
+  const relFromInput = relative(resolvedInput, outDir);
+  if (relFromInput && !relFromInput.startsWith('..') && relFromInput !== '.') {
+    let cursor = resolvedInput;
+    for (const seg of relFromInput.split(sep).filter(Boolean)) {
+      cursor = join(cursor, seg);
+      const st = lstatOrNull(cursor);
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refusing to write regrade artifacts through symlinked directory: ${cursor}`);
+        }
+        if (!st.isDirectory()) {
+          throw new Error(`Regrade output path is not a directory: ${cursor}`);
+        }
+      }
+    }
+  } else {
+    let cursor = outDir;
+    while (cursor !== '/' && cursor !== '/tmp' && cursor !== '/var') {
+      const st = lstatOrNull(cursor);
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refusing to write regrade artifacts through symlinked directory: ${cursor}`);
+        }
+        if (cursor === outDir && !st.isDirectory()) {
+          throw new Error(`Regrade output path is not a directory: ${cursor}`);
+        }
+        break;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  mkdirSync(outDir, { recursive: true });
+  const outStat = lstatSync(outDir);
+  if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+    throw new Error(`Refusing to write regrade artifacts through unsafe directory: ${outDir}`);
+  }
+  if (!requestedOutputDir) {
+    const realInput = realpathSync(resolvedInput);
+    const realOut = realpathSync(outDir);
+    const realRel = relative(realInput, realOut);
+    if (!realRel || realRel.startsWith('..')) {
+      throw new Error(`Refusing regrade output directory escaping run dir: ${outDir}`);
+    }
+  }
+  return outDir;
+}
+
+function writeTextAtomic(filePath: string, content: string): void {
+  assertNoSymlinkFile(filePath);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmp, content, { flag: 'wx' });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore tmp cleanup failure */
+    }
+    throw err;
+  }
+}
+
 function writeJsonAtomic(filePath: string, data: unknown): void {
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
-  renameSync(tmp, filePath);
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 export interface NearMissOfflineRegradeResult {
@@ -555,30 +659,38 @@ export async function regradeNearMissRunDir(
       .map(q => q.distractor_canary);
 
     let regradeChangedRecords = 0;
+    let legacyMissingRawTextRecords = 0;
+    const rawTextAvailabilityByIndex: boolean[] = [];
     const regraded: ScoredQuestionRecord[] = rawRecords.map(oldRec => {
       const q = qById.get(oldRec.question_id);
       if (!q) {
         throw new Error(`Unknown near-miss question_id ${JSON.stringify(oldRec.question_id)}`);
       }
+      const hasRawFinalText = typeof oldRec.raw_final_text === 'string';
+      rawTextAvailabilityByIndex.push(hasRawFinalText);
+      if (!hasRawFinalText) legacyMissingRawTextRecords += 1;
+      const rawAnswer = typeof oldRec.answer === 'string' ? oldRec.answer : '';
+      const rawCitedSlugs = Array.isArray(oldRec.cited_slugs) ? oldRec.cited_slugs : [];
+      const rawAbstainReason = typeof oldRec.abstain_reason === 'string' ? oldRec.abstain_reason : '';
       const hasPayloadFields =
         oldRec.submitted
         || oldRec.status !== 'invalid'
-        || Boolean(oldRec.answer && oldRec.answer.trim().length > 0)
-        || (Array.isArray(oldRec.cited_slugs) && oldRec.cited_slugs.length > 0)
-        || Boolean(oldRec.abstain_reason && oldRec.abstain_reason.trim().length > 0);
+        || rawAnswer.trim().length > 0
+        || rawCitedSlugs.length > 0
+        || rawAbstainReason.trim().length > 0;
       const submission: StructuredSubmission | null = hasPayloadFields
         ? {
             status: oldRec.status,
-            answer: oldRec.answer,
-            cited_slugs: oldRec.cited_slugs,
-            abstain_reason: oldRec.abstain_reason,
+            answer: rawAnswer,
+            cited_slugs: rawCitedSlugs,
+            abstain_reason: rawAbstainReason,
           }
         : null;
       const fresh = scoreQuestionResponse(
         q,
         oldRec.arm,
         submission,
-        oldRec.raw_final_text,
+        hasRawFinalText ? oldRec.raw_final_text : '',
         oldRec.trace,
         allCanaries,
       );
@@ -604,21 +716,23 @@ export async function regradeNearMissRunDir(
       regradeChangedRecords,
       expectedTrials,
       receiptHasError,
+      legacyMissingRawTextRecords,
+      rawTextAvailabilityByIndex,
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });
     const auditMd = generateNearMissTranscriptAudit(regraded, {
       scale: inferredScale,
       model: modelName,
+      legacyMissingRawTextRecords,
     });
 
-    const outDir = resolve(opts.outputDir ?? join(resolvedInput, 'regrade'));
-    mkdirSync(outDir, { recursive: true });
+    const outDir = prepareSafeRegradeOutDir(resolvedInput, opts.outputDir);
     const rewardPath = join(outDir, 'reward.json');
     const gradingPath = join(outDir, 'grading.json');
     const auditPath = join(outDir, 'transcript-audit.md');
     writeJsonAtomic(rewardPath, reward);
     writeJsonAtomic(gradingPath, grading);
-    writeFileSync(auditPath, auditMd);
+    writeTextAtomic(auditPath, auditMd);
 
     if (networkAttempts !== 0) {
       throw new Error(`Offline regrade violated zero-network invariant (network_attempts=${networkAttempts})`);

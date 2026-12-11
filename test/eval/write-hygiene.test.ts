@@ -6,7 +6,7 @@
  * transport/concurrency guards using injected mock fetchers (zero outbound network calls, zero live keys).
  */
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
@@ -15,6 +15,7 @@ import { declaredPin } from '../../eval/runner/pins.ts';
 import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
 import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
 import {
+  buildWriteHygieneRewardAndGrading,
   captureInfraEnvelope,
   computeGroupedPassMetrics,
   computePassMetrics,
@@ -1407,6 +1408,84 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       expect(dissentingRes.trajectory!.regressiveFlips).toBe(0);
     } finally {
       closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('Capy review fixes: symlink-safe regrade output, incomplete-run fail-closed reward, and shared pass-k stats for unequal trial counts', async () => {
+    // 1) Unequal trial counts (Task A 3/3 + Task B 0/2): unbiased pass^3 stays null instead of silently excluding Task B
+    const mixed = computeGroupedPassMetrics([
+      { workstreamId: 'wsA', passed: true },
+      { workstreamId: 'wsA', passed: true },
+      { workstreamId: 'wsA', passed: true },
+      { workstreamId: 'wsB', passed: false },
+      { workstreamId: 'wsB', passed: false },
+    ]);
+    expect(mixed.pass_at_1).toBe(0.5);
+    expect(mixed.pass_pow_3).toBeNull();
+    expect(mixed.pass_pow_3_unbiased).toBeNull();
+    expect(mixed.eligible_for_unbiased_k).toBe(false);
+    expect(mixed.pass_pow_3_plugin).toBe(0.5);
+    expect(mixed.pass_at_1_ci95).toEqual([0, 1]);
+    expect(mixed.pass_pow_3_plugin_ci95).toEqual([0, 1]);
+
+    // 2) Incomplete run cannot emit pass: true or build_ok: true (live & offline regrade)
+    const ws = selectWorkstreams(['ws01-checkout-migration'], undefined, { scale: 'default' })[0]!;
+    const okRow = await runWorkstreamArm({ workstream: ws, arm: 'compile_on_close', model: 'anthropic:claude-opus-5-5' });
+    const card = aggregateArmScore('compile_on_close', 'anthropic:claude-opus-5-5', 'none', [okRow]);
+    const partialDirect = buildWriteHygieneRewardAndGrading([card], {
+      mode: 'stage0',
+      scale: 'default',
+      networkAttempts: 0,
+      complete: false,
+      expectedTrials: 6,
+    });
+    expect(partialDirect.reward.complete).toBe(false);
+    expect(partialDirect.reward.expected_trials).toBe(6);
+    expect(partialDirect.reward.missing_trials).toBe(5);
+    expect(partialDirect.reward.pass).toBe(false);
+    expect(partialDirect.reward.build_ok).toBe(false);
+    expect(partialDirect.reward.submission_exists).toBe(false);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'wh-capy-fix-'));
+    try {
+      const runDir = join(tmpDir, 'run');
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, 'stage0-receipt.json'),
+        JSON.stringify({
+          runId: 'partial-run',
+          scale: 'default',
+          complete: false,
+          models: ['anthropic:claude-opus-5-5'],
+          arms: ['compile_on_close', 'raw_archive_only'],
+          workstreamIds: ['ws01-checkout-migration', 'ws02-billing-cutover'],
+          scorecards: [card],
+        }),
+      );
+      const regradePartial = await regradeWriteHygieneRunDir(runDir, { outputDir: join(tmpDir, 'out-partial') });
+      expect(regradePartial.reward.complete).toBe(false);
+      expect(regradePartial.reward.expected_trials).toBe(4);
+      expect(regradePartial.reward.missing_trials).toBe(3);
+      expect(regradePartial.reward.pass).toBe(false);
+      expect(regradePartial.reward.build_ok).toBe(false);
+
+      // 3) Symlinked output file and symlinked regrade dir are refused without touching victim file
+      const victimFile = join(tmpDir, 'victim.txt');
+      writeFileSync(victimFile, 'DO_NOT_OVERWRITE');
+      const symlinkAuditDir = join(runDir, 'regrade');
+      mkdirSync(symlinkAuditDir, { recursive: true });
+      symlinkSync(victimFile, join(symlinkAuditDir, 'transcript-audit.md'));
+      await expect(regradeWriteHygieneRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+      rmSync(symlinkAuditDir, { recursive: true, force: true });
+      const victimDir = join(tmpDir, 'victim-dir');
+      mkdirSync(victimDir, { recursive: true });
+      symlinkSync(victimDir, join(runDir, 'regrade'));
+      await expect(regradeWriteHygieneRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 45_000);

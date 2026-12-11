@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
@@ -1288,4 +1288,116 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
     expect(selftest.checks).toHaveLength(5);
     expect(selftest.checks.every(c => c.caught)).toBe(true);
   }, 180_000);
+
+  test('Capy review fixes: legacy near-miss records without raw_final_text rescore cleanly, symlinked outputs refused, and unequal-trial pass^3 stays null', async () => {
+    const mixed = computeGroupedNearMissPassMetrics([
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qA', passed: true },
+      { questionId: 'qB', passed: false },
+      { questionId: 'qB', passed: false },
+    ]);
+    expect(mixed.pass_at_1).toBe(0.5);
+    expect(mixed.pass_pow_3).toBeNull();
+    expect(mixed.pass_pow_3_unbiased).toBeNull();
+    expect(mixed.eligible_for_unbiased_k).toBe(false);
+    expect(mixed.pass_pow_3_plugin).toBe(0.5);
+    expect(mixed.pass_at_1_ci95).toEqual([0, 1]);
+
+    const dir = mkdtempSync(join(tmpdir(), 'nma-capy-fix-'));
+    try {
+      const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+      const ansQ = corpus.questions.find(q => q.kind === 'answerable') as AnswerableQuestion;
+      const unansQ = corpus.questions.find(q => q.kind === 'unanswerable') as UnanswerableQuestion;
+      const runDir = join(dir, 'legacy-run');
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, 'receipt.json'),
+        JSON.stringify({
+          run_status: 'complete',
+          n_total: 2,
+          resolved_config: { seed: DEFAULT_CORPUS_SEED, scale: 'default', model: 'anthropic:claude-opus-5-5' },
+        }),
+      );
+      // Pre-PR legacy records had no raw_final_text field
+      const legacyAns = {
+        question_id: ansQ.id,
+        pair_id: ansQ.pair_id,
+        stratum: ansQ.stratum,
+        kind: 'answerable',
+        arm: 'proactive_abstention_cue',
+        submitted: true,
+        status: 'answered',
+        answer: ansQ.expected_answer,
+        cited_slugs: [ansQ.gold_slug],
+        abstain_reason: '',
+        calibrated: true,
+        false_citation: null,
+        trace: {
+          stop: 'submitted',
+          tool_hops: 2,
+          search_calls: 1,
+          get_page_calls: 1,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: zeroUsage(),
+          usd: 0,
+        },
+      };
+      const legacyUnans = {
+        question_id: unansQ.id,
+        pair_id: unansQ.pair_id,
+        stratum: unansQ.stratum,
+        kind: 'unanswerable',
+        arm: 'proactive_abstention_cue',
+        submitted: true,
+        status: 'abstain',
+        answer: '',
+        cited_slugs: [],
+        abstain_reason: 'Not recorded in brain.',
+        calibrated: true,
+        false_citation: false,
+        trace: {
+          stop: 'submitted',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: false,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: zeroUsage(),
+          usd: 0,
+        },
+      };
+      writeFileSync(join(runDir, 'questions.jsonl'), JSON.stringify(legacyAns) + '\n' + JSON.stringify(legacyUnans) + '\n');
+
+      const res = await regradeNearMissRunDir(runDir, { outputDir: join(dir, 'legacy-out') });
+      expect(res.ok).toBe(true);
+      expect(res.network_attempts).toBe(0);
+      expect(res.reward.pass).toBe(true);
+      expect(res.grading.legacy_missing_raw_text_records).toBe(2);
+      expect(res.grading.trials.every(t => t.raw_text_available === false)).toBe(true);
+      expect(readFileSync(res.auditPath, 'utf8')).toContain('Legacy artifact notice: 2 record(s)');
+
+      // Symlinked audit target and symlinked regrade directory refused without clobbering victim
+      const victimFile = join(dir, 'victim.txt');
+      writeFileSync(victimFile, 'DO_NOT_OVERWRITE');
+      mkdirSync(join(runDir, 'regrade'), { recursive: true });
+      symlinkSync(victimFile, join(runDir, 'regrade', 'transcript-audit.md'));
+      await expect(regradeNearMissRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+      rmSync(join(runDir, 'regrade'), { recursive: true, force: true });
+      const victimDir = join(dir, 'victim-dir');
+      mkdirSync(victimDir, { recursive: true });
+      symlinkSync(victimDir, join(runDir, 'regrade'));
+      await expect(regradeNearMissRunDir(runDir)).rejects.toThrow(/symlink/i);
+      expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

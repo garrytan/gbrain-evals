@@ -7,9 +7,9 @@
  *   - Reasoning timeout (>=300s) + explicit maxOutputTokens bounds
  *   - Automatic Stage-0 transcript-audit.md (5-10 failed/surprising trials)
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { buildWorkstreams } from './corpus.ts';
 import {
   aggregateArmScore,
@@ -119,6 +119,9 @@ export interface WriteHygieneRewardJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
   pass: boolean;
   reward: number;
   overall_score: number;
@@ -127,7 +130,11 @@ export interface WriteHygieneRewardJson {
   checks_passed: number;
   checks_total: number;
   pass_at_1: number;
+  pass_at_1_ci95: [number, number] | null;
   pass_pow_3: number | null;
+  pass_pow_3_unbiased_ci95: [number, number] | null;
+  pass_pow_3_plugin: number;
+  pass_pow_3_plugin_ci95: [number, number] | null;
   infra_error_rate: number;
   model_failure_rate: number;
   axes: FourAxisScores;
@@ -198,6 +205,9 @@ export interface WriteHygieneGradingJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
   regrade_changed_items: number;
   infra_envelope: InfraEnvelope;
   trials: WriteHygieneTrialGrade[];
@@ -209,6 +219,8 @@ export function buildWriteHygieneRewardAndGrading(
     mode: 'stage0' | 'regrade';
     scale: ScaleProfile;
     networkAttempts: number;
+    complete?: boolean;
+    expectedTrials?: number | null;
     regradeChangedItems?: number;
     infraEnvelope?: InfraEnvelope;
   },
@@ -340,6 +352,13 @@ export function buildWriteHygieneRewardAndGrading(
   const totalRegFlips = trialGrades.reduce((s, t) => s + t.regressive_flips, 0);
   const sameTargetRegFlips = trialGrades.reduce((s, t) => s + t.same_target_regressive_flips, 0);
 
+  const expectedTrials =
+    typeof opts.expectedTrials === 'number' && Number.isInteger(opts.expectedTrials) && opts.expectedTrials >= 0
+      ? opts.expectedTrials
+      : null;
+  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - totalTrials) : 0;
+  const complete = (opts.complete ?? true) && missingTrials === 0 && scorecards.every(s => s.complete);
+
   const reward: WriteHygieneRewardJson = {
     schema: `${WRITE_HYGIENE_SCHEMA}/reward`,
     harness: 'write-hygiene',
@@ -347,15 +366,22 @@ export function buildWriteHygieneRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
-    pass: totalTrials > 0 && infraErrors === 0 && checksPassed === checksTotal,
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
+    pass: complete && totalTrials > 0 && infraErrors === 0 && checksTotal > 0 && checksPassed === checksTotal,
     reward: axes.overall_score,
     overall_score: axes.overall_score,
-    submission_exists: totalTrials > 0 && trialGrades.every(t => t.submission_exists),
-    build_ok: infraErrors === 0,
+    submission_exists: complete && totalTrials > 0 && trialGrades.every(t => t.submission_exists),
+    build_ok: complete && infraErrors === 0,
     checks_passed: checksPassed,
     checks_total: checksTotal,
     pass_at_1: passMetrics.pass_at_1,
+    pass_at_1_ci95: passMetrics.pass_at_1_ci95,
     pass_pow_3: passMetrics.pass_pow_3,
+    pass_pow_3_unbiased_ci95: passMetrics.pass_pow_3_unbiased_ci95,
+    pass_pow_3_plugin: passMetrics.pass_pow_3_plugin,
+    pass_pow_3_plugin_ci95: passMetrics.pass_pow_3_plugin_ci95,
     infra_error_rate: totalTrials > 0 ? round4(infraErrors / totalTrials) : 0,
     model_failure_rate: totalTrials > 0 ? round4(modelFailures / totalTrials) : 0,
     axes,
@@ -375,6 +401,9 @@ export function buildWriteHygieneRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
     regrade_changed_items: opts.regradeChangedItems ?? 0,
     infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
     trials: trialGrades,
@@ -492,10 +521,95 @@ export function generateWriteHygieneTranscriptAudit(
   return lines.join('\n');
 }
 
+function lstatOrNull(targetPath: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function assertNoSymlinkFile(filePath: string): void {
+  const st = lstatOrNull(filePath);
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to write regrade artifact through symlink: ${filePath}`);
+  }
+  if (st.isDirectory()) {
+    throw new Error(`Refusing to overwrite directory with regrade artifact: ${filePath}`);
+  }
+}
+
+function prepareSafeRegradeOutDir(resolvedInput: string, requestedOutputDir?: string): string {
+  const outDir = resolve(requestedOutputDir ?? join(resolvedInput, 'regrade'));
+  const relFromInput = relative(resolvedInput, outDir);
+  if (relFromInput && !relFromInput.startsWith('..') && relFromInput !== '.') {
+    let cursor = resolvedInput;
+    for (const seg of relFromInput.split(sep).filter(Boolean)) {
+      cursor = join(cursor, seg);
+      const st = lstatOrNull(cursor);
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refusing to write regrade artifacts through symlinked directory: ${cursor}`);
+        }
+        if (!st.isDirectory()) {
+          throw new Error(`Regrade output path is not a directory: ${cursor}`);
+        }
+      }
+    }
+  } else {
+    let cursor = outDir;
+    while (cursor !== '/' && cursor !== '/tmp' && cursor !== '/var') {
+      const st = lstatOrNull(cursor);
+      if (st) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refusing to write regrade artifacts through symlinked directory: ${cursor}`);
+        }
+        if (cursor === outDir && !st.isDirectory()) {
+          throw new Error(`Regrade output path is not a directory: ${cursor}`);
+        }
+        break;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  mkdirSync(outDir, { recursive: true });
+  const outStat = lstatSync(outDir);
+  if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+    throw new Error(`Refusing to write regrade artifacts through unsafe directory: ${outDir}`);
+  }
+  if (!requestedOutputDir) {
+    const realInput = realpathSync(resolvedInput);
+    const realOut = realpathSync(outDir);
+    const realRel = relative(realInput, realOut);
+    if (!realRel || realRel.startsWith('..')) {
+      throw new Error(`Refusing regrade output directory escaping run dir: ${outDir}`);
+    }
+  }
+  return outDir;
+}
+
+function writeTextAtomic(filePath: string, content: string): void {
+  assertNoSymlinkFile(filePath);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmp, content, { flag: 'wx' });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore tmp cleanup failure */
+    }
+    throw err;
+  }
+}
+
 function writeJsonAtomic(filePath: string, data: unknown): void {
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
-  renameSync(tmp, filePath);
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 export interface OfflineRegradeResult {
@@ -540,6 +654,8 @@ export async function regradeWriteHygieneRunDir(
     let inferredScale: ScaleProfile = opts.scale ?? 'default';
     let runId = 'offline-regrade';
     let savedEnvelope: InfraEnvelope | undefined;
+    let receiptComplete: boolean | undefined;
+    let expectedTrials: number | null = null;
 
     const receiptPath = join(resolvedInput, 'stage0-receipt.json');
     const deliverablesDir = join(resolvedInput, 'deliverables');
@@ -549,10 +665,25 @@ export async function regradeWriteHygieneRunDir(
       const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
         runId?: string;
         scale?: ScaleProfile;
+        complete?: boolean;
+        models?: unknown[];
+        arms?: unknown[];
+        workstreamIds?: unknown[];
         infraEnvelope?: InfraEnvelope;
         scorecards?: ArmScorecard[];
       };
       if (parsed.runId) runId = parsed.runId;
+      if (typeof parsed.complete === 'boolean') receiptComplete = parsed.complete;
+      if (
+        Array.isArray(parsed.models)
+        && Array.isArray(parsed.arms)
+        && Array.isArray(parsed.workstreamIds)
+        && parsed.models.length > 0
+        && parsed.arms.length > 0
+        && parsed.workstreamIds.length > 0
+      ) {
+        expectedTrials = parsed.models.length * parsed.arms.length * parsed.workstreamIds.length;
+      }
       if (parsed.scale === 'default' || parsed.scale === 'harder') {
         if (opts.scale && opts.scale !== parsed.scale) {
           throw new Error(
@@ -669,6 +800,8 @@ export async function regradeWriteHygieneRunDir(
       mode: 'regrade',
       scale: inferredScale,
       networkAttempts,
+      ...(receiptComplete !== undefined ? { complete: receiptComplete } : {}),
+      expectedTrials,
       regradeChangedItems,
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });
@@ -677,14 +810,13 @@ export async function regradeWriteHygieneRunDir(
       runId,
     });
 
-    const outDir = resolve(opts.outputDir ?? join(resolvedInput, 'regrade'));
-    mkdirSync(outDir, { recursive: true });
+    const outDir = prepareSafeRegradeOutDir(resolvedInput, opts.outputDir);
     const rewardPath = join(outDir, 'reward.json');
     const gradingPath = join(outDir, 'grading.json');
     const auditPath = join(outDir, 'transcript-audit.md');
     writeJsonAtomic(rewardPath, reward);
     writeJsonAtomic(gradingPath, grading);
-    writeFileSync(auditPath, auditMd);
+    writeTextAtomic(auditPath, auditMd);
 
     if (networkAttempts !== 0) {
       throw new Error(`Offline regrade violated zero-network invariant (network_attempts=${networkAttempts})`);

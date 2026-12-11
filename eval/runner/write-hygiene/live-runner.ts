@@ -1373,6 +1373,8 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
           mode: 'stage0',
           scale,
           networkAttempts: 0,
+          complete,
+          expectedTrials: tasks.length,
           infraEnvelope,
         });
         writeJsonAtomic(join(runOutputDir, 'reward.json'), reward);
