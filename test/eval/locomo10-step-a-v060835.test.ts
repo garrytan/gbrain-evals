@@ -1238,3 +1238,77 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6305 pre-paid gate)', () =>
     }
   });
 });
+
+describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and report integrity', () => {
+  const RECEIPT_DIR = join(ROOT, 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835');
+  const REPORT_MD_PATH = join(ROOT, 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md');
+
+  test('all five redacted receipt files exist, stay R79/R78/em-dash clean, and match counts', () => {
+    const reportRaw = readFileSync(join(RECEIPT_DIR, 'report.json'), 'utf8');
+    const pilotsRaw = readFileSync(join(RECEIPT_DIR, 'r111-pilots.json'), 'utf8');
+    const panelRaw = readFileSync(join(RECEIPT_DIR, 'r138-judge-check.json'), 'utf8');
+    const judgmentsRaw = readFileSync(join(RECEIPT_DIR, 'records/judgments.jsonl'), 'utf8');
+    const retrievalsRaw = readFileSync(join(RECEIPT_DIR, 'records/retrievals.jsonl'), 'utf8');
+    const reportMd = readFileSync(REPORT_MD_PATH, 'utf8');
+
+    for (const raw of [reportRaw, pilotsRaw, panelRaw, judgmentsRaw, retrievalsRaw, reportMd]) {
+      expect(raw).not.toContain('\u2014');
+      expect(raw).not.toMatch(/ledger_status|program_cap_usd|committed_usd|reconciled_usd|cumulative_retrieve_usd/i);
+    }
+
+    const report = JSON.parse(reportRaw) as any;
+    const pilots = JSON.parse(pilotsRaw) as any;
+    const panel = JSON.parse(panelRaw) as any;
+    const judgments = judgmentsRaw.trim().split('\n').map(l => JSON.parse(l));
+    const retrievals = retrievalsRaw.trim().split('\n').map(l => JSON.parse(l));
+
+    expect(report.gbrain_build.version).toBe('v0.60.835.0');
+    expect(report.gbrain_build.commit).toBe('02007baa33ad2ed542b5d56674c1aa21410ab1ed');
+    expect(report.preregistration_attestation.preregistration_commit).toBe('2ea3d1cf06047ce52d90fcc53fda6af9baf6aca4');
+    expect(report.preregistration_attestation.runner_commit).toBe('0a6422c2b01cb005b4b2f3d597c776f61035d244');
+    expect(report.verdict.publication_gate_passes).toBe(true);
+    expect(report.verdict.judge_passed_r138_panel).toBe(true);
+    expect(report.verdict.safety_filter_stops).toBe(0);
+    expect(report.verdict.reader_errors).toBe(0);
+    expect(report.verdict.judge_errors).toBe(0);
+    expect(report.judge_disclosure).toBe('checked by a model panel, not people');
+
+    expect(pilots.pilot_questions).toBe(10);
+    expect(pilots.retrieve_pilot.passes).toBe(true);
+    expect(pilots.particle_provenance.rows_checked).toBe(30);
+    expect(pilots.particle_provenance.weight_version_persisted_count).toBe(30);
+
+    expect(panel.disclosure).toBe('checked by a model panel, not people');
+    expect(panel.judges['openai:gpt-6.2-astra'].check.passes).toBe(true);
+    expect(panel.judges['openai:gpt-6.2-astra'].check.counted).toBe(120);
+    expect(panel.judges['openai:gpt-6.2-astra'].check.kappa.kappa).toBeGreaterThanOrEqual(0.6);
+
+    expect(judgments.length).toBe(1800);
+    expect(retrievals.length).toBe(200);
+    for (const r of retrievals) {
+      expect(r.rerank_present).toBe(true);
+      expect(r.embedding_deferred_pages).toBe(0);
+      expect(r.arm_packs.gbrain_5k.context_sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(r.arm_packs.gbrain_12k.context_sha256).toMatch(/^[a-f0-9]{64}$/);
+    }
+    for (const reader of ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1']) {
+      for (const arm of ['gbrain_5k', 'gbrain_12k', 'whole-conversation-paste']) {
+        const subset = judgments.filter(j => j.reader === reader && j.arm === arm);
+        expect(subset.length).toBe(200);
+        expect(subset.every(j => j.outcome === 'scored')).toBe(true);
+        const correct = subset.filter(j => j.score === 1).length;
+        expect(correct).toBe(report.per_reader[reader].arms[arm].correct);
+      }
+    }
+
+    expect(reportMd).toContain('checked by a model panel, not people');
+    expect(reportMd).toContain('no causal "dates closed the gap"');
+    expect(reportMd).toContain("gbrain is Garry Tan's own project.");
+    expect(reportMd).toContain('Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes particle-1.');
+    expect(reportMd).toContain('Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.');
+
+    const sparsePaths = readFileSync(join(ROOT, 'scripts/ci-sparse-paths.txt'), 'utf8');
+    expect(sparsePaths).toContain('docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/records/judgments.jsonl');
+    expect(sparsePaths).toContain('docs/benchmarks/2026-12-11-locomo10-step-a-v060835/');
+  });
+});

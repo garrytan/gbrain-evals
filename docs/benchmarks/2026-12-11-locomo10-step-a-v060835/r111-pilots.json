@@ -1,0 +1,157 @@
+{
+  "schema": "gbrain-evals/locomo10-step-a-v060835-pilots/v1",
+  "experiment_id": "2026-12-11-locomo10-step-a-v060835",
+  "preregistration": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md",
+    "preregistration_registry": "docs/benchmarks/preregistrations.d/locomo10-step-a-v060835.json",
+    "preregistration_commit": "2ea3d1cf06047ce52d90fcc53fda6af9baf6aca4",
+    "runner_commit": "0a6422c2b01cb005b4b2f3d597c776f61035d244",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "live_preflight_checked_at": "2026-12-11T10:30:24.895Z"
+  },
+  "gbrain_build": {
+    "version": "v0.60.835.0",
+    "commit": "02007baa33ad2ed542b5d56674c1aa21410ab1ed",
+    "package_sha256": "7826efbb16a737f4fe6aae8b7c62da8a6bfa5a49d526c4e394817e6fd92f1cff",
+    "commit_source": "verified_package_sha256",
+    "embedder": "openai:text-embedding-3-large",
+    "reranker": "voyage:rerank-3-lite",
+    "date_repack": true,
+    "arms": {
+      "gbrain_5k": {
+        "budget_tokens": 8000,
+        "budget_unit": "max-reader-calibrated"
+      },
+      "gbrain_12k": {
+        "budget_tokens": 12000,
+        "budget_unit": "chars-per-4-approx"
+      },
+      "whole-conversation-paste": {
+        "budget_tokens": null,
+        "budget_unit": "unbounded"
+      }
+    },
+    "retrieval_policy": "single-ingest fixed-evidence (limit=40)"
+  },
+  "pilot_questions": 10,
+  "pilot_conversation": "conv-42",
+  "retrieve_pilot": {
+    "questions": 10,
+    "answerable": 8,
+    "recall_all_5": 0.625,
+    "recall_any_5": 0.75,
+    "recall_all_10": 0.75,
+    "recall_any_10": 0.875,
+    "fidelity": {
+      "embedding_deferred_pages": 0,
+      "rerank_missing_queries": 0,
+      "reranked_queries": 10
+    },
+    "headers_by_arm": {
+      "gbrain_5k": {
+        "chunks_with_title": 97,
+        "chunks_with_valid_date": 97,
+        "total_chunks": 97,
+        "prompts_with_title": 10,
+        "prompts_with_valid_date": 10,
+        "prompts_total": 10
+      },
+      "gbrain_12k": {
+        "chunks_with_title": 213,
+        "chunks_with_valid_date": 213,
+        "total_chunks": 213,
+        "prompts_with_title": 10,
+        "prompts_with_valid_date": 10,
+        "prompts_total": 10
+      }
+    },
+    "passes": true
+  },
+  "particle_provenance": {
+    "rows_checked": 30,
+    "response_model": "particle-ai/particle-1",
+    "effort_effective": "high",
+    "output_limit": 16000,
+    "weight_version_persisted_count": 30,
+    "weight_version_observed": null
+  },
+  "reader_and_judge_pilots": {
+    "anthropic:claude-opus-5-5": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain_5k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "gbrain_12k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    },
+    "gemini:gemini-4-neon": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain_5k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "gbrain_12k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 8,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    },
+    "particle:particle-1": {
+      "judge": "openai:gpt-6.2-astra",
+      "gbrain_5k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 4,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "gbrain_12k": {
+        "n": 10,
+        "scored": 10,
+        "correct": 5,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "whole-conversation-paste": {
+        "n": 10,
+        "scored": 10,
+        "correct": 3,
+        "safety_stops": 0,
+        "does_not_fit": 0
+      },
+      "passes": true
+    }
+  }
+}
