@@ -345,7 +345,7 @@ measures.
 
 ### 2026-12-11: Counted tail-ephemeral proactive-loading confirmation results (gbrain v0.60.833.0)
 
-The top guide table adds the [counted tail-ephemeral proactive-loading results](benchmarks/2026-12-10-inventory-proactive-v060833.md) ([preregistration](benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md)) on `gbrain v0.60.833.0`: unanimous GO across `claude-opus-5-5`, `particle-1`, and `gemini-4-neon` with zero warm prefix mutations and lower unit cost and non-cached input than both cold start and legacy prefix-mutating injection.
+The top guide table adds the [counted tail-ephemeral proactive-loading results](benchmarks/2026-12-10-inventory-proactive-v060833.md) ([preregistration](benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md)) on `gbrain v0.60.833.0`: unanimous GO across `claude-opus-5-5`, `particle-1`, and `gemini-4-neon` with zero warm prefix mutations and lower unit cost and non-cached input than both cold start and legacy prefix-mutating injection. The row carries the gbrain ownership and Y Combinator Particle investor disclosures inline.
 
 ### 2026-12-10: Counted LoCoMo10 `--date-repack` refresh results (gbrain v0.60.829.0)
 

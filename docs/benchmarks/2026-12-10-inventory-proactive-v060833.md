@@ -129,14 +129,22 @@ All commands run from the repository root with `bun`:
    ```
    Writes deterministic corpus, prefix-stability, `list_pages` suppression, and planted-bug receipts to `/tmp/invp-ci` and `/tmp/invp-selftest`.
 2. **Counted live reproduction (requires `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `PARTICLE_API_KEY`):**
-   First open fresh SQLite ledgers with `bun eval/runner/budget-ledger.ts open` and pass their `--budget-run-id`, `--budget-ledger`, `--paid-window`, and `--window-cap-usd` flags alongside fresh `--output` directories (`--pilot` also requires `--counted-budget-usd <counted-cap>`):
+   Initialize and open a separate SQLite ledger for the 1-repeat pilot and for the 10-repeat counted run, then pass the printed run IDs alongside fresh `--output` directories:
    ```bash
+   # Initialize and open the dedicated 1-repeat pilot ledger (prints <pilot-run-id>)
+   bun eval/runner/budget-ledger.ts init --budget-ledger <pilot-ledger.sqlite> --program-cap-usd <pilot-cap> --reason "inventory-proactive pilot"
+   bun eval/runner/budget-ledger.ts open --budget-ledger <pilot-ledger.sqlite> --runner inventory-proactive --budget-usd <pilot-cap>
+
    # Step 1: 1-repeat uncounted pilot (observed wall-clock: 3.9 min at concurrency 4)
    bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --pilot \
      --budget-run-id <pilot-run-id> --budget-ledger <pilot-ledger.sqlite> \
      --counted-budget-usd <counted-cap> \
      --paid-window <unit> --window-cap-usd <window-cap> \
      --concurrency 4 --output <empty-pilot-dir>
+
+   # Initialize and open the counted confirmation ledger (prints <counted-run-id>)
+   bun eval/runner/budget-ledger.ts init --budget-ledger <counted-ledger.sqlite> --program-cap-usd <counted-cap> --reason "inventory-proactive counted"
+   bun eval/runner/budget-ledger.ts open --budget-ledger <counted-ledger.sqlite> --runner inventory-proactive --budget-usd <counted-cap>
 
    # Step 2: 10-repeat counted confirmation (90 sessions / 270 turns; observed wall-clock: 22.9 min at concurrency 4)
    bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid \
@@ -146,7 +154,7 @@ All commands run from the repository root with `bun`:
      --concurrency 4 --output <empty-counted-dir>
    ```
    Each run writes a full private `receipt.json` and per-session logs under its `--output` directory.
-3. **Redact a private receipt into the committed public format and verify `pass^3` CIs locally:**
+3. **Redact a private receipt into the committed public format:**
    ```bash
    bun eval/runner/inventory-proactive.ts --mode redact-counted \
      --input <empty-counted-dir>/receipt.json \
@@ -154,6 +162,26 @@ All commands run from the repository root with `bun`:
      --runner-commit <clean-commit-sha>
    ```
    Committed public receipt: [`docs/benchmarks/2026-12-10-inventory-proactive-v060833/receipt-public.json`](2026-12-10-inventory-proactive-v060833/receipt-public.json).
+4. **Recompute `pass^3` consistency estimates and 95% cluster-bootstrap CIs locally from the committed public receipt:**
+   ```bash
+   bun -e '
+   import { readFileSync } from "node:fs";
+   import { summarizePassK, comparePassK } from "./eval/runner/stats/pass-k.ts";
+   const pub = JSON.parse(readFileSync("docs/benchmarks/2026-12-10-inventory-proactive-v060833/receipt-public.json", "utf8"));
+   const arms = ["arm0_cold_start", "arm1_proactive_tail", "arm2_proactive_prefix_mutating"];
+   const toTasks = (sessions) => {
+     const byTurn = new Map();
+     for (const s of sessions) for (const t of s.turns) byTurn.set(t.turn_id, [...(byTurn.get(t.turn_id) ?? []), Boolean(t.answer?.exact_match)]);
+     return [...byTurn.entries()].map(([task_id, outcomes]) => ({ task_id, cluster: task_id, outcomes }));
+   };
+   for (const [m, entry] of Object.entries(pub.data.by_model)) {
+     const t = Object.fromEntries(arms.map((a) => [a, toTasks(entry.sessions[a])]));
+     console.log(m, Object.fromEntries(arms.map((a) => [a, summarizePassK(t[a], { k: 3 }).pass_hat_k])), comparePassK(t.arm0_cold_start, t.arm1_proactive_tail, { k: 3 }));
+   }
+   const pooled = Object.fromEntries(arms.map((a) => [a, toTasks(Object.values(pub.data.by_model).flatMap((e) => e.sessions[a]))]));
+   console.log("pooled", Object.fromEntries(arms.map((a) => [a, summarizePassK(pooled[a], { k: 3 }).pass_hat_k])), comparePassK(pooled.arm0_cold_start, pooled.arm1_proactive_tail, { k: 3 }));
+   '
+   ```
 
 ## Disclosures
 
