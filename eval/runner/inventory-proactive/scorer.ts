@@ -43,6 +43,7 @@ export interface TurnTraceFlags {
 export interface ScoredTurnRecord {
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; stop: string; error?: string;
   answer: TurnAnswerScore; trace: TurnTraceFlags; usage: NormalizedUsage; usd: number; steps: LoopStepRecord[];
+  incomplete_usage?: true;
 }
 export interface SessionScoreSummary {
   session_id: string; arm: ArmId; repeat: number; model: string; turns: ScoredTurnRecord[];
@@ -98,8 +99,9 @@ export const INFRA_STOP_REASONS = new Set(['error', 'budget', 'timed_out', 'harn
 export function isCompleteSession(session: SessionScoreSummary): boolean {
   return session.turns.length === 3 && session.turns.every(t => !INFRA_STOP_REASONS.has(t.stop));
 }
-export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps'>): boolean {
-  return !Number.isFinite(turn.usd)
+export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps' | 'incomplete_usage'>): boolean {
+  return turn.incomplete_usage === true
+    || !Number.isFinite(turn.usd)
     || turn.usd <= 0
     || !Number.isFinite(turn.usage.total_input)
     || turn.usage.total_input <= 0
@@ -108,6 +110,7 @@ export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usag
     || turn.steps.length === 0
     || turn.steps.some(st =>
       st.usage === null
+      || (st.provider === 'anthropic' && st.usage.input_tokens_present === false)
       || !Number.isFinite(st.usd)
       || st.usd <= 0
       || !Number.isFinite(st.usage.total_input)
@@ -364,12 +367,12 @@ export function evaluateStage0Gates(
 export function evaluateTailEphemeralGate(
   arms: Record<ArmId, ArmAggregateSummary>,
   duplicateKeys = 0,
-  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; unreconciledReservations?: number; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
+  opts?: { expectedRepeats?: number; nonInferiorityMargin?: number; hop1MinRate?: number; unreconciledReservations?: number | null; sessionsByArm?: Record<ArmId, readonly SessionScoreSummary[]> },
 ): TailEphemeralGateVerdict {
   const [a0, a1, a2] = [arms.arm0_cold_start, arms.arm1_proactive_tail, arms.arm2_proactive_prefix_mutating];
   const margin = opts?.nonInferiorityMargin ?? 0.05;
   const hop1Min = opts?.hop1MinRate ?? 0.70;
-  const unreconciledReservations = opts?.unreconciledReservations ?? 0;
+  const unreconciledReservations = opts?.unreconciledReservations === undefined ? 0 : opts.unreconciledReservations;
   const noUnreconciledReservations = unreconciledReservations === 0;
   const allComplete = [a0, a1, a2].every(a =>
     a.sessions > 0
@@ -421,7 +424,11 @@ export function evaluateTailEphemeralGate(
   }
   if (!gates.no_duplicate_keys) reasons.push(`duplicate_keys=${duplicateKeys}`);
   if (!gates.all_billed_turns_have_usage) reasons.push('missing measured billing usage (zero USD or missing step usage on at least one billed turn/arm)');
-  if (!gates.no_unreconciled_reservations) reasons.push(`unreconciled retried reservation(s) in ledger (charged_reservations=${unreconciledReservations}); refusing counted cost verdict`);
+  if (!gates.no_unreconciled_reservations) {
+    reasons.push(unreconciledReservations === null
+      ? 'missing ledger budgetSummary (charged_reservations unknown); refusing counted cost verdict'
+      : `unreconciled retried reservation(s) in ledger (charged_reservations=${unreconciledReservations}); refusing counted cost verdict`);
+  }
   if (!gates.arm1_non_inferior_accuracy) {
     reasons.push(`Arm 1 accuracy ${(a1.exact_complete_rate * 100).toFixed(1)}% trailed best baseline ${(bestBaselineAcc * 100).toFixed(1)}% by more than ${(margin * 100).toFixed(1)} pp`);
   }
