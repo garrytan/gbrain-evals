@@ -10,7 +10,7 @@
  *   bun eval/runner/inventory-proactive.ts --mode stage0-smoke --paid --budget-run-id <id> --output <empty-dir>
  *   bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --budget-run-id <id> --output <empty-dir> [--models ...] [--repeats 10] [--concurrency 2] [--pilot]
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -28,7 +28,7 @@ import { DECIDE_OFF, withHermeticEnv } from './hermetic-env.ts';
 import { runCli } from './lifecycle/drivers.ts';
 import { suspendedModelProblem } from './model-defaults.ts';
 import { AgentBrain, ToolsArm } from './p5-agent.ts';
-import { requirePaidArm } from './paid-arm.ts';
+import { ledgerCaps, paidWindowArgs, requirePaidArm, WindowRefusal } from './paid-arm.ts';
 import { attestPreregistration, loadManifest, type Attestation } from './prereg.ts';
 import { assertMetered, compatRequest } from './providers/openai-compatible.ts';
 import type { NormalizedUsage } from './q1/usage.ts';
@@ -40,7 +40,7 @@ import {
   type BulletinPriority, type GeneratedCorpus, type InventoryTurnSpec, type TurnId,
 } from './inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, evaluateTailEphemeralGate, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
+  evaluateStage0Gates, evaluateTailEphemeralGate, INFRA_STOP_REASONS, INVENTORY_SUBMIT_TOOL, isMcpToolErrorText, isMissingBillingUsage, scoreToolTrace, scoreTurnAnswer, sumUsage, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary, type Stage0GateVerdict, type TailEphemeralGateVerdict,
 } from './inventory-proactive/scorer.ts';
 
@@ -57,6 +57,8 @@ export const INVENTORY_PROACTIVE_COUNTED_REPEATS = 10;
 export const INVENTORY_PROACTIVE_MAX_REPEATS = 10;
 export const INVENTORY_PROACTIVE_DEFAULT_CONCURRENCY = 2;
 export const INVENTORY_PROACTIVE_MAX_CONCURRENCY = 4;
+export const PILOT_MAX_BUDGET_FRACTION = 0.1;
+export const PILOT_MAX_BUDGET_USD = 50;
 export const INVENTORY_ARMS: readonly ArmId[] = ['arm0_cold_start', 'arm1_proactive_tail', 'arm2_proactive_prefix_mutating'];
 
 export type InventoryFaultCode = 'retrieval_not_harness' | 'search_ceiling_breach' | 'tail_prefix_mutation_leak' | 'list_pages_slug_suppression';
@@ -503,7 +505,7 @@ export interface RawTurnOutputRecord {
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
   sessionId?: string; cacheScope?: string; maxTurns?: number; effort?: string; fetchImpl?: typeof fetch;
-  rawOutputPath?: string; abortOnInfraStop?: boolean;
+  rawOutputPath?: string; abortOnInfraStop?: boolean; abortOnMissingUsage?: boolean;
   onTurnComplete?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   onTurnAbort?: (turn: ScoredTurnRecord, partialSummary: SessionScoreSummary) => void;
   onProviderAttempt?: (attempt: ProviderAttemptSummary) => void;
@@ -576,9 +578,12 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   let conversation: LoopConversationState = {};
   let globalStep = 0;
   let arm1PinnedPrefixSha: string | null = null;
+  const priorOpenedSlugs = new Set<string>();
+  const normSlugLocal = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
 
   await withHarborBrainEnv(opts.handle.brain.run.env.GBRAIN_HOME, async () => {
     for (const turn of opts.corpus.turns) {
+      const targetOpenedInPriorTurn = priorOpenedSlugs.has(normSlugLocal(turn.registry_slug));
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
       let pointerDelivered = false;
@@ -590,7 +595,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         const rawTurn: RawTurnOutputRecord = {
           recorded_at: new Date().toISOString(), session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model,
           turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, prompt: turn.prompt,
-          stop: stopOverride ?? run.stop, ...(run.error ? { error: run.error } : {}),
+          stop: stopOverride ?? run.stop, ...(run.error ? { error: scrubAttemptError(run.error) } : {}),
           final: run.final, tools: run.tools, conversation: run.conversation ?? null,
           ...(usage ? { usage } : {}), ...(usd !== undefined ? { usd } : {}), ...(steps.length > 0 ? { steps } : {}),
           ...(turnAttempts.length > 0 ? { provider_attempts: [...turnAttempts] } : {}),
@@ -604,14 +609,18 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
         onAttempt: (a: ProviderAttempt) => {
+          const rawMeta = responseMeta(a.response);
+          const safeMeta: ResponseMeta = a.status === 'error'
+            ? { ...rawMeta, metadata: null }
+            : rawMeta;
           const entry: ProviderAttemptSummary = {
             status: a.status,
             ...(a.turn !== undefined ? { turn: a.turn } : {}),
             ms: a.ms,
             request: a.request ?? null,
             response_model: typeof a.response?.model === 'string' ? a.response.model : null,
-            meta: responseMeta(a.response),
-            ...(a.error ? { error: a.error } : {}),
+            meta: safeMeta,
+            ...(a.error ? { error: scrubAttemptError(a.error) } : {}),
             ...(a.retry_after_ms !== undefined ? { retry_after_ms: a.retry_after_ms } : {}),
           };
           turnAttempts.push(entry);
@@ -631,7 +640,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
               const abortedTurn: ScoredTurnRecord = {
                 turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug,
                 stop: isBudget ? 'budget' : 'harness_error',
-                ...(partialRun.error ? { error: partialRun.error } : {}),
+                ...(partialRun.error ? { error: scrubAttemptError(partialRun.error) } : {}),
                 answer: scoreTurnAnswer(turn, opts.corpus.gold, partialRun.final as Record<string, unknown> | null),
                 trace: scoreToolTrace(turn, partialRun.tools, pointerDelivered),
                 usage, usd, steps,
@@ -655,7 +664,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
             const emitted = extractRefSlugs(dynamicTail);
             if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
             if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
-            if (currentTurnStep === 0 && !pointerDelivered) {
+            if (currentTurnStep === 0 && !pointerDelivered && !targetOpenedInPriorTurn) {
               throw new InventoryHarnessError('retrieval_not_harness', `Arm 1 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
             }
             const injected = dynamicTail ? mods.injectDynamicTailIntoModelRequest({ provider: ctx.provider, model: ctx.model, payload: wirePayload, dynamicTail }) : { applied: false, format: 'unknown', payload: wirePayload, reason: undefined as string | undefined };
@@ -676,13 +685,21 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           const emitted = extractRefSlugs(addition);
           if (firstStepRef.slugs === null) firstStepRef.slugs = emitted;
           if (emitted.includes(turn.registry_slug)) pointerDelivered = true;
-          if (currentTurnStep === 0 && !pointerDelivered) {
+          if (currentTurnStep === 0 && !pointerDelivered && !targetOpenedInPriorTurn) {
             throw new InventoryHarnessError('retrieval_not_harness', `Arm 2 (${sessionId}) turn ${turn.index} step 0 failed to deliver pointer for ${turn.registry_slug} (emitted: ${JSON.stringify(emitted)})`);
           }
           return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition), meta: { pointer_slugs: emitted, system_addition_chars: addition.length } };
         },
       });
-      if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') conversation = agentRun.conversation;
+      if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') {
+        conversation = agentRun.conversation;
+        for (const ev of agentRun.tools) {
+          if (ev.name === 'get_page' && !ev.error && !isMcpToolErrorText(ev.result)) {
+            const slug = normSlugLocal(ev.args.slug ?? ev.args.path ?? ev.args.id);
+            if (slug) priorOpenedSlugs.add(slug);
+          }
+        }
+      }
       const { usage: runUsage, usd: runUsd } = extractRunUsage(agentRun);
       persistRawTurn(agentRun, undefined, runUsage, runUsd);
       const emitted = firstStepRef.slugs ?? [];
@@ -690,7 +707,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       proactive_turn_pointers.push({ turn_index: turn.index, expected: turn.registry_slug, emitted, precision: emitted.length > 0 ? tp / emitted.length : 0, recall: tp });
       const turnRecord: ScoredTurnRecord = {
         turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, stop: agentRun.stop,
-        ...(agentRun.error ? { error: agentRun.error } : {}),
+        ...(agentRun.error ? { error: scrubAttemptError(agentRun.error) } : {}),
         answer: scoreTurnAnswer(turn, opts.corpus.gold, agentRun.final as Record<string, unknown> | null),
         trace: scoreToolTrace(turn, agentRun.tools, pointerDelivered),
         usage: runUsage, usd: runUsd, steps: agentRun.steps ?? [],
@@ -698,6 +715,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       turns.push(turnRecord);
       opts.onTurnComplete?.(turnRecord, summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns] }));
       if (opts.abortOnInfraStop && INFRA_STOPS.has(agentRun.stop)) break;
+      if (opts.abortOnMissingUsage && !INFRA_STOPS.has(agentRun.stop) && isMissingBillingUsage(turnRecord)) break;
     }
   });
 
@@ -1164,11 +1182,43 @@ export function buildStage0Receipt(params: {
 const PUBLIC_REDACT_KEYS = new Set([
   'usd', 'total_usd', 'mean_usd_per_session', 'usd_per_exact_complete_turn', 'actual_usd', 'budget_usd',
   'program_cap_usd', 'overshoot_usd', 'ledger', 'raw_sessions_file',
+  'paid_window', 'window_cap_usd', 'budget_run_id', 'pilot_budget_run_id', 'pilot_budget_usd',
+  'counted_budget_usd', 'pilot_receipt_path',
 ]);
 const CAPY_LOCAL_PATH_RE = /(?:^|[\s"'=(:,\[])(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)/;
 const PUBLIC_DOLLAR_RE = /\$\s?\d[\d,]*(?:\.\d+)?/g;
-const PUBLIC_SECRET_RE = /(?:\bBearer\s+\S+|\b(?:sk|pk|rk)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*["']?\s*[:=]\s*["']?[^\s,;'"}\]\)]+|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
+const PUBLIC_SECRET_RE = /(?:(?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?[^\s,;'"}\]\)]+|\bBearer\s+\S+|\b(?:sk|pk|rk)-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|https?:\/\/[^@\s/]+:[^@\s/]+@)/gi;
+const QUERY_SECRET_RE = /([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s"'<>]+/gi;
 const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:x-api-key|authorization|api[_-]?key)\s*["']?\s*[:=]\s*["']?(?!<redacted>)[A-Za-z0-9._-]{6,})/i;
+
+/**
+ * Scrub raw provider error bodies to allowlisted status/error classes (never persisting echoed HTTP bodies,
+ * Authorization/Bearer headers, query-string keys, or local machine paths into private logs or checkpoints).
+ */
+export function scrubAttemptError(raw: string): string {
+  const trimmed = raw.trim();
+  const httpPrefix = /^(?:provider\s+error\s+|HTTP\s+)?(\d{3})(?:\s*[:\s]|$)/i.exec(trimmed)
+    ?? /\banswered\s+(\d{3})\b/i.exec(trimmed);
+  if (httpPrefix) {
+    const code = httpPrefix[1]!;
+    if (/without\s+choices|not\s+JSON/i.test(trimmed)) {
+      return `http=${code} malformed_provider_response (raw provider body omitted)`;
+    }
+    return `http=${code} provider_error (raw provider body omitted)`;
+  }
+  if (/^network:/i.test(trimmed)) {
+    const statusInNet = /reading\s+the\s+(\d{3})\s+body/i.exec(trimmed);
+    return statusInNet
+      ? `network_error http=${statusInNet[1]} (raw body read failure omitted)`
+      : 'network_error (raw transport detail omitted)';
+  }
+  const clean = scrubMachinePaths(trimmed)
+    .replace(/(?:\/home\/|\/Users\/)[^/\s"'<>]+\/[^\s"'<>]*/g, '<local-path>')
+    .replace(/(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)[^\s"'<>]*/g, '<local-path>')
+    .replace(PUBLIC_SECRET_RE, '<redacted>')
+    .replace(QUERY_SECRET_RE, '$1<redacted>');
+  return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;
+}
 
 function sanitizePublicError(err: ProbeError): ProbeError {
   const msg = err.message;
@@ -1277,6 +1327,104 @@ export function buildPublicStage0Receipt(
   return scrubbed;
 }
 
+/** Build a scrubbed public counted confirmation receipt (zero dollar fields, caps, window grants, credentials, or local paths). */
+export function buildPublicCountedReceipt(
+  privateReceipt: Receipt,
+  opts: { runnerCommit: string; rawReceiptSha256: string; finalizedByCommit?: string },
+): Record<string, unknown> {
+  if (privateReceipt.category !== INVENTORY_PROACTIVE_CATEGORY_COUNTED) {
+    throw new Error(`Expected counted category ${INVENTORY_PROACTIVE_CATEGORY_COUNTED}, got ${privateReceipt.category}`);
+  }
+  const recordedHead = privateReceipt.execution?.source_tree?.git_head ?? null;
+  if (recordedHead && opts.runnerCommit !== recordedHead) {
+    throw new Error(`Counted public receipt runnerCommit (${opts.runnerCommit}) does not match recorded execution.source_tree.git_head (${recordedHead})`);
+  }
+  const data = (privateReceipt.data ?? {}) as Record<string, unknown>;
+  const pooledArms = (data.pooled_arms ?? {}) as Record<string, ArmAggregateSummary>;
+  const totalUsage = sumUsage(Object.values(pooledArms).map(a => a.usage).filter(Boolean));
+  const sanitizedErrors = privateReceipt.errors.map(sanitizePublicError);
+  const rawPublic = {
+    schema_version: privateReceipt.schema_version,
+    benchmark_version: privateReceipt.benchmark_version,
+    category: privateReceipt.category,
+    run_status: privateReceipt.run_status,
+    ...(privateReceipt.verdict !== undefined ? { verdict: privateReceipt.verdict } : {}),
+    n_total: privateReceipt.n_total,
+    n_scored: privateReceipt.n_scored,
+    completion_rate: privateReceipt.completion_rate,
+    errors: sanitizedErrors,
+    publishable: privateReceipt.publishable,
+    gbrain_version: privateReceipt.gbrain_version,
+    gbrain_pin: privateReceipt.gbrain_pin,
+    runner_attestation: {
+      runner_commit: opts.runnerCommit,
+      ...(opts.finalizedByCommit ? { finalized_by_commit: opts.finalizedByCommit } : {}),
+      source_tree_sha256: privateReceipt.execution?.source_tree?.sha256 ?? null,
+      worktree_clean: privateReceipt.execution?.source_tree?.dirty === false,
+      attested_at: privateReceipt.started_at,
+    },
+    resolved_config: stripPublicSpendKeys(privateReceipt.resolved_config ?? {}),
+    hashes: { ...(privateReceipt.hashes ?? {}), raw_receipt_sha256: opts.rawReceiptSha256 },
+    started_at: privateReceipt.started_at,
+    finished_at: privateReceipt.finished_at,
+    execution: privateReceipt.execution,
+    accounting: privateReceipt.accounting,
+    cost: null,
+    delivered_tokens: null,
+    latency_ms: null,
+    usage_tokens: {
+      input_tokens: totalUsage.uncached_input,
+      output_tokens: totalUsage.output,
+      cache_read_tokens: totalUsage.cache_read,
+      cache_write_tokens: totalUsage.cache_write,
+    },
+    data: stripPublicSpendKeys(data),
+    public_redaction_note: 'Dollar totals, per-session/per-turn dollar fields, budget caps, paid-window grants, local ledger paths, raw provider diagnostics, and raw session transcripts are omitted for public repository hygiene; relative cost ratios remain in gate verdicts and the unredacted receipt is archived privately with matching raw_receipt_sha256.',
+  };
+  const scrubbed = scrubMachinePaths(rawPublic) as Record<string, unknown>;
+  const violations = validateStoredReceipt(scrubbed);
+  if (violations.length > 0) throw new Error(`Counted public receipt schema violations: ${violations.join('; ')}`);
+  const serialized = JSON.stringify(scrubbed, null, 2);
+  if (MACHINE_LOCAL_PATH.test(serialized) || CAPY_LOCAL_PATH_RE.test(serialized)) {
+    throw new Error('Scrubbed counted public receipt still contains a machine-local or workspace path');
+  }
+  if (/\$\s?\d/.test(serialized)) {
+    throw new Error('Scrubbed counted public receipt still contains a dollar figure');
+  }
+  if (PUBLIC_CREDENTIAL_ASSERT_RE.test(serialized)) {
+    throw new Error('Scrubbed counted public receipt still contains a credential-shaped token');
+  }
+  return scrubbed;
+}
+
+/** Read a private counted receipt from disk, scrub it via buildPublicCountedReceipt, and write the public JSON. */
+export function writePublicCountedReceipt(
+  privateReceiptPath: string,
+  outputPath: string,
+  opts: { runnerCommit: string; finalizedByCommit?: string },
+): { outputPath: string; rawReceiptSha256: string; publicReceipt: Record<string, unknown> } {
+  const absIn = resolve(privateReceiptPath);
+  const absOut = resolve(outputPath);
+  if (absIn === absOut) {
+    throw new Error(`Refusing to write public counted receipt over private input: ${absOut}`);
+  }
+  const rawBytes = readFileSync(absIn);
+  const rawReceiptSha256 = createHash('sha256').update(rawBytes).digest('hex');
+  const privateReceipt = JSON.parse(rawBytes.toString('utf8')) as Receipt;
+  const publicReceipt = buildPublicCountedReceipt(privateReceipt, {
+    runnerCommit: opts.runnerCommit,
+    rawReceiptSha256,
+    finalizedByCommit: opts.finalizedByCommit,
+  });
+  mkdirSync(dirname(absOut), { recursive: true });
+  try {
+    writeFileSync(absOut, `${JSON.stringify(publicReceipt, null, 2)}\n`, { flag: 'wx' });
+  } catch (err) {
+    throw new Error(`Refusing to overwrite existing public counted receipt at ${absOut}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { outputPath: absOut, rawReceiptSha256, publicReceipt };
+}
+
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
 export async function runStage0Smoke(opts: {
   argv: readonly string[]; outputDir: string; model?: string; repeats?: number; seed?: number; gbrainSpec?: string;
@@ -1294,6 +1442,17 @@ export async function runStage0Smoke(opts: {
   if (susp) throw new Error(susp);
   requirePaidArm(opts.argv, { arm: INVENTORY_PROACTIVE_CATEGORY_STAGE0, estimateUsd: null });
   const budgetOpts = budgetOptionsFrom(opts.argv);
+  const stage0Window = paidWindowArgs(opts.argv);
+  if (bareModel(model).startsWith('particle-') && !stage0Window) {
+    throw new WindowRefusal('stage0-smoke on particle-1 requires --paid-window <unit> and --window-cap-usd <n> from the granted paid window.');
+  }
+  if (stage0Window) {
+    for (const cap of ledgerCaps(budgetOpts.ledgerPath, budgetOpts.runId ?? undefined)) {
+      if (cap.usd === null) throw new WindowRefusal(`stage0-smoke: ${cap.label} is unknown, so it cannot be checked against paid window ${stage0Window.unit}`);
+      if (cap.usd > stage0Window.cap_usd + 1e-9) throw new WindowRefusal(`stage0-smoke: ${cap.label} is above paid window ${stage0Window.unit}'s cap`);
+    }
+  }
+  assertDirectMeteredEndpoints([model]);
   if (budgetOpts.budgetUsd !== null && budgetOpts.budgetUsd > STAGE0_HARD_BUDGET_CAP_USD + 1e-9) {
     throw new Error(`Stage-0 effective budget ($${budgetOpts.budgetUsd.toFixed(2)}) exceeds hard Stage-0 cap ($${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`);
   }
@@ -1417,7 +1576,9 @@ export function buildCountedConfirmationReceipt(params: {
   sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>>;
   attemptsByModel: Record<string, ProviderAttemptSummary[]>;
   sourceTree?: SourceTreeIdentity; claimOutputDir?: string;
-  duplicateKeys?: number; budgetSummary?: Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> | null;
+  duplicateKeys?: number;
+  budgetSummary?: (Pick<RunSummary, 'actual_usd' | 'input_tokens' | 'output_tokens'> & { charged_reservations?: number }) | null;
+  budgetRunId?: string; budgetUsd?: number; paidWindow?: string;
   rawSessionsFile?: string; workerErrors?: ProbeError[]; fatalError?: unknown;
 }): {
   receipt: Receipt;
@@ -1437,6 +1598,18 @@ export function buildCountedConfirmationReceipt(params: {
   let scoredTurns = 0;
   let exactTotal = 0;
   let attemptedTurns = 0;
+  const chargedReservations = params.budgetSummary?.charged_reservations ?? 0;
+  if (chargedReservations > 0) {
+    const probeId = 'counted-confirmation-billing';
+    if (!seenErrorProbes.has(probeId)) {
+      seenErrorProbes.add(probeId);
+      errors.push({
+        probe_id: probeId,
+        origin: 'dependency',
+        message: `unreconciled retried reservation(s) in ledger (charged_reservations=${chargedReservations}); refusing counted cost verdict`,
+      });
+    }
+  }
 
   for (const model of params.models) {
     const modelSessions = params.sessionsByModel[model] ?? {
@@ -1469,10 +1642,7 @@ export function buildCountedConfirmationReceipt(params: {
               });
             }
           } else {
-            const missingUsage = t.usd <= 0
-              || t.usage.total_input <= 0
-              || t.usage.output <= 0
-              || t.steps.some(st => st.usage === null || st.usd <= 0);
+            const missingUsage = isMissingBillingUsage(t);
             if (missingUsage) {
               const probeId = `${s.session_id}/turn-${t.turn_index}`;
               if (!seenErrorProbes.has(probeId)) {
@@ -1493,6 +1663,7 @@ export function buildCountedConfirmationReceipt(params: {
     }
     const verdict = evaluateTailEphemeralGate(arms, (params.duplicateKeys ?? 0) + modelDuplicates, {
       expectedRepeats: params.repeats,
+      unreconciledReservations: chargedReservations,
       sessionsByArm: modelSessions,
     });
     byModel[model] = {
@@ -1517,13 +1688,29 @@ export function buildCountedConfirmationReceipt(params: {
   const totalDuplicates = (params.duplicateKeys ?? 0) + recordedDuplicates;
   const pooledVerdict = evaluateTailEphemeralGate(pooledArms, totalDuplicates, {
     expectedRepeats: params.repeats * params.models.length,
+    unreconciledReservations: chargedReservations,
     sessionsByArm: pooledSessions,
   });
   const passedModels = params.models.filter(m => byModel[m]!.verdict.passed);
-  const allModelsPassed = params.models.length > 0 && passedModels.length === params.models.length && pooledVerdict.passed;
-  const countedVerdict: ReceiptVerdict = allModelsPassed ? 'pass' : passedModels.length > 0 ? 'partial' : 'fail';
+  const everyModelPassed = params.models.length > 0 && passedModels.length === params.models.length;
+  const allModelsPassed = everyModelPassed && pooledVerdict.passed;
+  const anyArm1PrefixMutation = !pooledVerdict.gates.arm1_zero_prefix_mutations;
+  const verdictBasis = allModelsPassed
+    ? 'go_all_models_and_pooled'
+    : anyArm1PrefixMutation
+      ? 'nogo_arm1_prefix_mutation'
+      : passedModels.length === 0
+        ? 'nogo_no_models_passed'
+        : everyModelPassed && !pooledVerdict.passed
+          ? 'partial_all_models_pooled_failed'
+          : 'partial_model_subset';
+  const countedVerdict: ReceiptVerdict = allModelsPassed
+    ? 'pass'
+    : (!anyArm1PrefixMutation && passedModels.length > 0)
+      ? 'partial'
+      : 'fail';
   const totalTurns = params.models.length * params.repeats * INVENTORY_ARMS.length * 3;
-  const hasErrors = errors.length > 0 || scoredTurns < totalTurns || totalDuplicates > 0;
+  const hasErrors = errors.length > 0 || scoredTurns < totalTurns || totalDuplicates > 0 || chargedReservations > 0;
   const matchesFullPrereg = params.repeats === INVENTORY_PROACTIVE_COUNTED_REPEATS
     && params.seed === DEFAULT_CORPUS_SEED
     && params.corpusSha256 === PINNED_DEFAULT_CORPUS_SHA256
@@ -1556,6 +1743,9 @@ export function buildCountedConfirmationReceipt(params: {
       seed: params.seed,
       arms: INVENTORY_ARMS,
       preregistration: params.preregistration,
+      ...(params.budgetRunId ? { budget_run_id: params.budgetRunId } : {}),
+      ...(params.budgetUsd !== undefined ? { budget_usd: params.budgetUsd } : {}),
+      ...(params.paidWindow ? { paid_window: params.paidWindow } : {}),
     },
     hashes: { corpus_sha256: params.corpusSha256 },
     started_at: params.startedAt,
@@ -1588,7 +1778,11 @@ export function buildCountedConfirmationReceipt(params: {
       pooled_arms: pooledArms,
       pooled_verdict: pooledVerdict,
       passed_models: passedModels,
+      every_model_passed: everyModelPassed,
+      pooled_passed: pooledVerdict.passed,
       all_models_passed: allModelsPassed,
+      verdict_basis: verdictBasis,
+      charged_reservations: chargedReservations,
     },
   };
   return { receipt, byModel, pooledArms, pooledVerdict, allModelsPassed };
@@ -1671,25 +1865,39 @@ export function assertDirectMeteredEndpoints(
     try {
       parsed = new URL(raw);
     } catch {
-      throw new Error(`Refusing invalid ${envName} URL for counted-confirmation: ${JSON.stringify(raw)}`);
+      throw new Error(`Refusing invalid ${envName} URL for paid execution; clear or fix ${envName}.`);
     }
     const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    const isLoopback = host === 'localhost'
-      || host === '0.0.0.0'
-      || host === '::1'
-      || host === '[::1]'
-      || /^127\./.test(host)
-      || host.endsWith('.local');
+    const bareHost = host.replace(/^\[|\]$/g, '');
+    const isLoopback = bareHost === 'localhost'
+      || bareHost.endsWith('.localhost')
+      || bareHost === '0.0.0.0'
+      || bareHost === '::1'
+      || bareHost === '::'
+      || /^127\./.test(bareHost)
+      || /^::ffff:127\./.test(bareHost)
+      || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bareHost)
+      || bareHost === '::ffff:0.0.0.0'
+      || bareHost === '::ffff:0:0'
+      || bareHost.endsWith('.local');
     if (isLoopback || parsed.protocol !== 'https:') {
       throw new Error(`Refusing unmetered/loopback ${envName} override (${parsed.origin}) in counted-confirmation; clear ${envName} so PaidRequestGuard meters the direct HTTPS provider endpoint.`);
     }
   }
 }
 
-/** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, and model roster before launching a full counted run. */
+/** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, model roster, zero Arm 1 warm prefix mutations, and dedicated <=10% pilot ledger run before launching a full counted run. */
 export function verifyPilotReceiptForCounted(
   pilotReceiptPath: string,
-  expected: { models: readonly string[]; gbrainVersion: string; corpusSha256: string },
+  expected: {
+    models: readonly string[];
+    gbrainVersion: string;
+    corpusSha256: string;
+    declaredSha?: string;
+    packageSha256?: string;
+    countedBudgetRunId?: string;
+    countedBudgetUsd?: number;
+  },
 ): void {
   if (!pilotReceiptPath || !pilotReceiptPath.trim()) {
     throw new Error('counted-confirmation requires --pilot-receipt <path> proving the mandatory 1-repeat pilot completed cleanly before scaling.');
@@ -1714,12 +1922,31 @@ export function verifyPilotReceiptForCounted(
   if (r.run_status !== 'completed') {
     throw new Error(`Pilot receipt did not complete cleanly (run_status=${r.run_status}); repair before scaling to counted repeats.`);
   }
-  const cfg = (r.resolved_config ?? {}) as { pilot?: unknown; repeats?: unknown; models?: unknown };
+  const cfg = (r.resolved_config ?? {}) as { pilot?: unknown; repeats?: unknown; models?: unknown; budget_run_id?: unknown; budget_usd?: unknown };
   if (cfg.pilot !== true || cfg.repeats !== 1) {
     throw new Error(`Pilot receipt must record pilot=true and repeats=1 (got pilot=${String(cfg.pilot)}, repeats=${String(cfg.repeats)}).`);
   }
   if (r.gbrain_version !== expected.gbrainVersion) {
     throw new Error(`Pilot receipt gbrain_version mismatch: expected ${expected.gbrainVersion}, got ${r.gbrain_version}`);
+  }
+  const pilotProduct = r.execution?.product as { declared_sha?: string | null; loaded_git_head?: string | null; package_sha256?: string | null } | undefined;
+  if (expected.declaredSha) {
+    const expSha = expected.declaredSha.toLowerCase();
+    const validHexSha = /^[0-9a-f]{7,40}$/;
+    const pilotDeclared = pilotProduct?.declared_sha?.toLowerCase() ?? null;
+    const pilotLoaded = pilotProduct?.loaded_git_head?.toLowerCase() ?? null;
+    if (!pilotDeclared && !pilotLoaded) {
+      throw new Error('Pilot receipt execution.product lacks declared_sha and loaded_git_head');
+    }
+    if (pilotDeclared && (!validHexSha.test(pilotDeclared) || (!pilotDeclared.startsWith(expSha) && !expSha.startsWith(pilotDeclared)))) {
+      throw new Error(`Pilot receipt declared_sha mismatch: expected ${expSha}, got ${pilotDeclared}`);
+    }
+    if (pilotLoaded && (!validHexSha.test(pilotLoaded) || (!pilotLoaded.startsWith(expSha) && !expSha.startsWith(pilotLoaded)))) {
+      throw new Error(`Pilot receipt loaded_git_head mismatch: expected ${expSha}, got ${pilotLoaded}`);
+    }
+  }
+  if (expected.packageSha256 && pilotProduct?.package_sha256 !== expected.packageSha256) {
+    throw new Error(`Pilot receipt package_sha256 mismatch: expected ${expected.packageSha256}, got ${String(pilotProduct?.package_sha256)}`);
   }
   if (r.hashes?.corpus_sha256 !== expected.corpusSha256) {
     throw new Error(`Pilot receipt corpus_sha256 mismatch: expected ${expected.corpusSha256}, got ${String(r.hashes?.corpus_sha256)}`);
@@ -1728,6 +1955,66 @@ export function verifyPilotReceiptForCounted(
   const missingModels = expected.models.filter(m => !pilotModels.includes(m));
   if (missingModels.length > 0) {
     throw new Error(`Pilot receipt does not cover requested model(s): ${missingModels.join(', ')}`);
+  }
+  const data = (r.data ?? {}) as Record<string, unknown>;
+  if (!Number.isSafeInteger(data.charged_reservations) || (data.charged_reservations as number) !== 0) {
+    throw new Error(`Pilot receipt recorded missing or non-zero charged_reservations (${String(data.charged_reservations)}); repair before scaling.`);
+  }
+  const byModel = data.by_model as Record<string, CountedModelReport> | undefined;
+  if (!byModel || typeof byModel !== 'object') {
+    throw new Error('Pilot receipt is missing data.by_model readiness metrics');
+  }
+  for (const m of expected.models) {
+    const rep = byModel[m];
+    const arm1 = rep?.arms?.arm1_proactive_tail;
+    if (!rep || !arm1) {
+      throw new Error(`Pilot receipt is missing Arm 1 readiness report for ${m}`);
+    }
+    if (rep.verdict?.gates?.all_sessions_complete !== true) {
+      throw new Error(`Pilot receipt has incomplete sessions for ${m}; repair before scaling.`);
+    }
+    if (rep.verdict?.gates?.all_billed_turns_have_usage !== true) {
+      throw new Error(`Pilot receipt is missing billed usage for ${m}; repair before scaling.`);
+    }
+    const pilotSessions = rep.sessions && typeof rep.sessions === 'object' ? Object.values(rep.sessions).flat() : [];
+    if (pilotSessions.length === 0 || pilotSessions.some(s => !Array.isArray(s.turns) || s.turns.length === 0 || s.turns.some(t => !INFRA_STOPS.has(t.stop) && isMissingBillingUsage(t)))) {
+      throw new Error(`Pilot receipt has missing or incomplete per-step billed usage for ${m}; repair before scaling.`);
+    }
+    if (rep.verdict?.gates?.no_unreconciled_reservations !== true) {
+      throw new Error(`Pilot receipt has missing or failed no_unreconciled_reservations gate for ${m}; repair before scaling.`);
+    }
+    if (!Number.isSafeInteger(arm1.warm_steps) || arm1.warm_steps <= 0) {
+      throw new Error(`Pilot receipt recorded invalid or zero Arm 1 warm_steps (${String(arm1.warm_steps)}) for ${m}; prefix invariance was not exercised.`);
+    }
+    if (!Number.isSafeInteger(arm1.prefix_sha256_mutated_steps) || arm1.prefix_sha256_mutated_steps !== 0) {
+      throw new Error(`Pilot receipt recorded invalid or non-zero Arm 1 warm prefix mutation(s) (${String(arm1.prefix_sha256_mutated_steps)}) for ${m}; repair before scaling to counted repeats.`);
+    }
+  }
+  if (expected.countedBudgetRunId) {
+    const pilotRunId = typeof cfg.budget_run_id === 'string' ? cfg.budget_run_id.trim() : '';
+    if (!pilotRunId) {
+      throw new Error('Pilot receipt is missing resolved_config.budget_run_id; pilot must be bound to its own dedicated ledger run.');
+    }
+    if (pilotRunId === expected.countedBudgetRunId) {
+      throw new Error(`Pilot receipt reused counted ledger run ${expected.countedBudgetRunId}; pilot must run under a separate dedicated <=10% ledger run.`);
+    }
+  }
+  if (expected.countedBudgetUsd !== undefined) {
+    const maxPilotUsd = Math.min(PILOT_MAX_BUDGET_USD, expected.countedBudgetUsd * PILOT_MAX_BUDGET_FRACTION);
+    const pilotBudgetUsd = typeof cfg.budget_usd === 'number' ? cfg.budget_usd : Number.NaN;
+    if (!Number.isFinite(pilotBudgetUsd) || pilotBudgetUsd <= 0) {
+      throw new Error('Pilot receipt is missing resolved_config.budget_usd; cannot verify <=10% pilot budget ceiling.');
+    }
+    if (pilotBudgetUsd > maxPilotUsd + 1e-9) {
+      throw new Error(`Pilot ledger cap ($${pilotBudgetUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
+    }
+    const pilotSpentUsd = typeof r.cost?.usd === 'number' ? r.cost.usd : Number.NaN;
+    if (!Number.isFinite(pilotSpentUsd) || pilotSpentUsd <= 0) {
+      throw new Error('Pilot receipt is missing finite positive cost.usd; cannot verify pilot spend ceiling.');
+    }
+    if (pilotSpentUsd > maxPilotUsd + 1e-9) {
+      throw new Error(`Pilot spend ($${pilotSpentUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
+    }
   }
 }
 
@@ -1773,8 +2060,38 @@ export async function runCountedConfirmation(opts: {
   if (!existsSync(budgetOpts.ledgerPath)) {
     throw new Error(`Missing budget ledger at ${budgetOpts.ledgerPath}; open a ledger run before starting counted-confirmation.`);
   }
-  const existingRun = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: budgetOpts.runId }).run;
+  const status = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: budgetOpts.runId });
+  const existingRun = status.run;
   if (!existingRun) throw new Error(`Unknown --budget-run-id "${budgetOpts.runId}" in ledger; open the ledger run before starting counted-confirmation.`);
+
+  const includesParticle = models.some(m => bareModel(m).startsWith('particle-'));
+  const paidWindow = paidWindowArgs(opts.argv);
+  if (includesParticle && !paidWindow) {
+    throw new WindowRefusal('counted-confirmation includes particle:particle-1, so it requires --paid-window <unit> and --window-cap-usd <n> from the granted paid window.');
+  }
+  if (paidWindow) {
+    for (const cap of ledgerCaps(budgetOpts.ledgerPath, budgetOpts.runId)) {
+      if (cap.usd === null) throw new WindowRefusal(`counted-confirmation: ${cap.label} is unknown, so it cannot be checked against paid window ${paidWindow.unit}`);
+      if (cap.usd > paidWindow.cap_usd + 1e-9) throw new WindowRefusal(`counted-confirmation: ${cap.label} is above paid window ${paidWindow.unit}'s cap; a run's cap never exceeds its window`);
+    }
+  }
+  if (pilot) {
+    if (existingRun.committed_usd > 0) {
+      throw new Error(`Refusing --pilot on ledger run ${budgetOpts.runId} with existing committed spend ($${existingRun.committed_usd.toFixed(4)}); open a fresh dedicated <=10% pilot ledger run.`);
+    }
+    const rawCountedBudget = strictFlagValue(opts.argv, '--counted-budget-usd');
+    if (rawCountedBudget === undefined) {
+      throw new Error('Refusing --pilot without --counted-budget-usd <n>: bind the pilot reservation ceiling to <=10% of the counted ledger cap before spending.');
+    }
+    const countedBudgetUsd = Number(rawCountedBudget);
+    if (!Number.isFinite(countedBudgetUsd) || countedBudgetUsd <= 0) {
+      throw new Error(`Invalid --counted-budget-usd value: ${JSON.stringify(rawCountedBudget)}`);
+    }
+    const maxPilotUsd = Math.min(PILOT_MAX_BUDGET_USD, countedBudgetUsd * PILOT_MAX_BUDGET_FRACTION);
+    if (existingRun.budget_usd > maxPilotUsd + 1e-9) {
+      throw new Error(`Refusing --pilot on ledger run ${budgetOpts.runId}: budget ($${existingRun.budget_usd.toFixed(2)}) exceeds pilot <=10% ceiling ($${maxPilotUsd.toFixed(2)}).`);
+    }
+  }
 
   assertDirectMeteredEndpoints(models);
 
@@ -1795,10 +2112,15 @@ export async function runCountedConfirmation(opts: {
   const product = productIdentityFor(gut);
   const attestedBuild = assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
   if (!pilot) {
+    const attestedSha = /#([0-9a-f]{7,40})$/i.exec(attestedBuild.gbrain_pin)?.[1]?.toLowerCase();
     verifyPilotReceiptForCounted(opts.pilotReceiptPath ?? '', {
       models,
       gbrainVersion: attestedBuild.gbrain_version,
       corpusSha256: corpus.corpus_sha256,
+      declaredSha: attestedSha,
+      packageSha256: attestedBuild.gbrain_package_sha256,
+      countedBudgetRunId: budgetOpts.runId,
+      countedBudgetUsd: existingRun.budget_usd,
     });
   }
 
@@ -1856,9 +2178,9 @@ export async function runCountedConfirmation(opts: {
     const sharedHandle = handle;
     interface WorkItem { model: string; repeat: number; armId: ArmId; sessionId: string }
     const queue: WorkItem[] = [];
-    for (const model of models) {
-      for (let r = 1; r <= repeats; r++) {
-        for (const armId of INVENTORY_ARMS) {
+    for (let r = 1; r <= repeats; r++) {
+      for (const armId of INVENTORY_ARMS) {
+        for (const model of models) {
           const sessionId = `${bareModel(model)}--${armId}-r${r}`;
           if (seenKeys.has(sessionId)) duplicateKeys++;
           seenKeys.add(sessionId);
@@ -1869,6 +2191,12 @@ export async function runCountedConfirmation(opts: {
 
     let nextIdx = 0;
     let stopScheduling = false;
+    const seenWorkerErrorProbes = new Set<string>();
+    const pushWorkerError = (err: ProbeError) => {
+      if (seenWorkerErrorProbes.has(err.probe_id)) return;
+      seenWorkerErrorProbes.add(err.probe_id);
+      workerErrors.push(err);
+    };
     const workerCount = Math.min(concurrency, queue.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (!stopScheduling) {
@@ -1881,6 +2209,13 @@ export async function runCountedConfirmation(opts: {
           if (INFRA_STOPS.has(turnRec.stop)) {
             recordedInfraTurn = true;
             stopScheduling = true;
+          } else if (isMissingBillingUsage(turnRec)) {
+            stopScheduling = true;
+            pushWorkerError({
+              probe_id: `${item.sessionId}/turn-${turnRec.turn_index}`,
+              origin: 'dependency',
+              message: 'missing_billing_usage (provider response omitted usage or billed zero USD)',
+            });
           }
           const list = sessionsByModel[item.model]![item.armId];
           if (slotIndex === null) { slotIndex = list.length; list.push(partialSummary); }
@@ -1897,6 +2232,7 @@ export async function runCountedConfirmation(opts: {
             sessionId: item.sessionId,
             rawOutputPath: rawSessionsPath,
             abortOnInfraStop: true,
+            abortOnMissingUsage: true,
             throwOnArm1PrefixMutation: false,
             onTurnComplete: recordTurn,
             onTurnAbort: recordTurn,
@@ -1908,7 +2244,7 @@ export async function runCountedConfirmation(opts: {
           const infraTurn = result.summary.turns.find(t => INFRA_STOPS.has(t.stop));
           if (infraTurn) {
             stopScheduling = true;
-            workerErrors.push({
+            pushWorkerError({
               probe_id: `${item.sessionId}/turn-${infraTurn.turn_index}`,
               origin: infraTurn.stop === 'harness_error' ? 'harness' : 'dependency',
               message: `stop=${infraTurn.stop}${infraTurn.error ? ` (${infraTurn.error})` : ''}`,
@@ -1917,7 +2253,7 @@ export async function runCountedConfirmation(opts: {
         } catch (err) {
           stopScheduling = true;
           if (!recordedInfraTurn) {
-            workerErrors.push({
+            pushWorkerError({
               probe_id: item.sessionId,
               origin: err instanceof InventoryHarnessError ? 'harness' : 'dependency',
               message: err instanceof Error ? err.message : String(err),
@@ -1970,10 +2306,17 @@ export async function runCountedConfirmation(opts: {
     }
   }
 
+  if (budgetSummary && budgetSummary.charged_reservations > 0) {
+    fatalError ??= new Error(`counted-confirmation recorded ${budgetSummary.charged_reservations} unreconciled charged reservation(s) in ledger; refusing counted cost verdict`);
+  }
+
   const built = buildCountedConfirmationReceipt({
     models, repeats, seed, corpusSha256: corpus.corpus_sha256, startedAt, pilot, concurrency,
     preregistration, product, sessionsByModel, attemptsByModel,
     sourceTree, duplicateKeys, budgetSummary,
+    budgetRunId: budgetOpts.runId,
+    budgetUsd: existingRun.budget_usd,
+    paidWindow: paidWindow?.unit,
     rawSessionsFile: existsSync(rawSessionsPath) ? 'raw-sessions.jsonl' : undefined,
     workerErrors, fatalError,
   });
@@ -2037,7 +2380,16 @@ if (import.meta.main) {
     console.log(JSON.stringify({
       mode, receipt: res.receiptPath, all_models_passed: res.allModelsPassed, pooled_verdict: res.pooledVerdict,
     }, null, 2));
+  } else if (mode === 'redact-counted') {
+    const rawInput = strictFlagValue(argv, '--input');
+    const runnerCommit = strictFlagValue(argv, '--runner-commit');
+    const finalizedByCommit = strictFlagValue(argv, '--finalized-by-commit');
+    if (!rawInput || !rawOutput || !runnerCommit) {
+      throw new Error('redact-counted requires --input <private-receipt.json> --output <public-receipt.json> --runner-commit <sha>');
+    }
+    const res = writePublicCountedReceipt(resolve(rawInput), resolve(rawOutput), { runnerCommit, finalizedByCommit });
+    console.log(JSON.stringify({ mode, output: res.outputPath, raw_receipt_sha256: res.rawReceiptSha256 }, null, 2));
   } else {
-    throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, stage0-smoke, or counted-confirmation.`);
+    throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, stage0-smoke, counted-confirmation, or redact-counted.`);
   }
 }

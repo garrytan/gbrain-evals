@@ -6,6 +6,7 @@ import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/m
 import { spawnSync } from 'node:child_process';
 import { BudgetRun, closeLedgers, installPaidRequestGuard, paidRequestGuardActive, priceRequest } from '../../eval/runner/budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, ProviderError, runAgent } from '../../eval/runner/cat40/loop.ts';
+import { registryEntry } from '../../eval/registry.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { loadManifest } from '../../eval/runner/prereg.ts';
 import { validateReceipt, validateStoredReceipt, type SourceTreeIdentity } from '../../eval/runner/receipt.ts';
@@ -17,17 +18,17 @@ import {
   type InventoryTurnSpec,
 } from '../../eval/runner/inventory-proactive/corpus.ts';
 import {
-  evaluateStage0Gates, evaluateTailEphemeralGate, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
+  evaluateStage0Gates, evaluateTailEphemeralGate, isMissingBillingUsage, scoreToolTrace, scoreTurnAnswer, summarizeArm, summarizeSession,
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  assertCountedBuildMatchesRegistry, assertDirectMeteredEndpoints, assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
+  assertCountedBuildMatchesRegistry, assertDirectMeteredEndpoints, assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicCountedReceipt, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
   checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
   INVENTORY_PROACTIVE_CATEGORY_COUNTED, INVENTORY_PROACTIVE_COUNTED_PREREG, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
   INVENTORY_PROACTIVE_FRONTIER_ROSTER, InventoryHarnessError, maxOutputFor, parseBoundedConcurrency, parseBoundedRepeats,
   parseFiniteSeed, parseFrontierModels, parseRegistryToSubmission, probeCompatPreflight, probeParticlePreflight,
   readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runCountedConfirmation,
-  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, strictFlagValue, summarizeProviderMetadata, verifyPilotReceiptForCounted,
+  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, scrubAttemptError, strictFlagValue, summarizeProviderMetadata, verifyPilotReceiptForCounted, writePublicCountedReceipt,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -1790,6 +1791,414 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
     } finally {
       guardFetch.restore();
       rmSync(nonEmptyDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test('PR 2 pre-paid hardening: Ex 14 items (retried reservation refusal, pilot mutation/cap/SHA binding, error scrub, per-turn missing-usage stop, catalog command) + Pass-3 notes (partial/pooled edge, IPv4-mapped IPv6, Particle window, public counted receipt)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'invp-ex14-'));
+    try {
+      // 1. Ex 14 #6: registry catalog command includes dedicated --pilot, --pilot-receipt, and --paid-window:
+      const cat = registryEntry(INVENTORY_PROACTIVE_CATEGORY_COUNTED);
+      expect(cat?.run.kind).toBe('listed');
+      if (cat?.run.kind === 'listed') {
+        expect(cat.run.command).toContain('--pilot ');
+        expect(cat.run.command).toContain('--counted-budget-usd');
+        expect(cat.run.command).toContain('--pilot-receipt');
+        expect(cat.run.command).toContain('--paid-window');
+      }
+
+      // 2. Pass-3 IPv4-mapped IPv6 and subdomain loopback checks:
+      for (const badUrl of [
+        'https://[::ffff:127.0.0.1]/v1',
+        'https://[::ffff:127.255.0.1]/v1',
+        'https://[::ffff:0.0.0.0]/v1',
+        'https://[::]/v1',
+        'https://sub.localhost/v1',
+      ]) {
+        expect(() => assertDirectMeteredEndpoints(['particle:particle-1'], { PARTICLE_BASE_URL: badUrl })).toThrow(/Refusing unmetered\/loopback/);
+      }
+
+      // 3. Ex 14 #4: scrubAttemptError scrubs joined synthetic tokens, query-string keys, and local paths:
+      const synthBearer = ['Bear', 'er ', 'tok', '_live_abcdef123456'].join('');
+      const synthAuthHeader = ['Author', 'ization: ', synthBearer].join('');
+      const synthSk = ['sk', '-ant-', 'test0123456789abcdef'].join('');
+      const synthQuery = ['https://generativelanguage.googleapis.com/v1?k', 'ey=AIzaSySyntheticTestKey999&alt=json'].join('');
+      // HTTP error bodies collapse to allowlisted status class:
+      const scrubbedHttp = scrubAttemptError(`500: ${synthAuthHeader} ${synthSk} ${synthQuery}`);
+      expect(scrubbedHttp).toBe('http=500 provider_error (raw provider body omitted)');
+      // Non-HTTP strings still scrub Authorization: Bearer <token>, sk-..., query secrets, and local paths:
+      const scrubbedOther = scrubAttemptError(`harness rejected ${synthAuthHeader} ${synthSk} ${synthQuery} at /home/user/.capy/secret.txt`);
+      expect(scrubbedOther).not.toContain('abcdef123456');
+      expect(scrubbedOther).not.toContain('test0123456789abcdef');
+      expect(scrubbedOther).not.toContain('AIzaSySyntheticTestKey999');
+      expect(scrubbedOther).not.toContain('/home/user/');
+      expect(scrubbedOther).toContain('<redacted>');
+
+      // Also verify onAttempt writes scrubbed error to raw-sessions.jsonl and abortOnMissingUsage stops after Turn 1:
+      const rawScrubPath = join(tmp, 'raw-scrub.jsonl');
+      let errCalls = 0;
+      await withMockProviderEnv(['PARTICLE_API_KEY'], async () => {
+        const errRes = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm0_cold_start', model: 'particle:particle-1', repeat: 1,
+          sessionId: 'ptcl-scrub-test', rawOutputPath: rawScrubPath, abortOnInfraStop: true,
+          fetchImpl: (async () => {
+            errCalls++;
+            return new Response(`bad request ${synthAuthHeader} ${synthSk}`, { status: 400, headers: { 'content-type': 'text/plain' } });
+          }) as unknown as typeof fetch,
+        });
+        expect(errCalls).toBe(1);
+        expect(errRes.summary.turns).toHaveLength(1);
+        expect(errRes.summary.turns[0]!.error).toBe('http=400 provider_error (raw provider body omitted)');
+        const rawText = readFileSync(rawScrubPath, 'utf8');
+        expect(rawText).not.toContain('abcdef123456');
+        expect(rawText).not.toContain('test0123456789abcdef');
+
+        // Ex 14 #5: abortOnMissingUsage halts session after Turn 1 when provider returns zero usage:
+        let zeroUsageSteps = 0;
+        const zeroRes = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm0_cold_start', model: 'particle:particle-1', repeat: 1,
+          sessionId: 'ptcl-zero-usage-stop', abortOnMissingUsage: true,
+          fetchImpl: (async () => {
+            zeroUsageSteps++;
+            return new Response(JSON.stringify({
+              model: 'particle-ai/particle-1',
+              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: `c_${zeroUsageSteps}`, type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ ids: [], count: 0, sources: [] }) } }] } }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }) as unknown as typeof fetch,
+        });
+        expect(zeroUsageSteps).toBe(1);
+        expect(zeroRes.summary.turns).toHaveLength(1);
+      });
+
+      // Build synthetic billed sessions for receipt/verdict/pilot/redaction tests:
+      const regEntry = loadManifest(process.cwd()).find(e => e.id === INVENTORY_PROACTIVE_CATEGORY_COUNTED) as unknown as Record<string, string>;
+      const attestedSha = /#([0-9a-f]{7,40})$/i.exec(regEntry.gbrain_pin!)![1]!;
+      const frozenProduct = {
+        ...productIdentityFor(resolveGbrainUnderTest(null)),
+        version: regEntry.gbrain_version!,
+        declared_sha: attestedSha,
+        loaded_git_head: attestedSha,
+        package_sha256: regEntry.gbrain_package_sha256!,
+      };
+      const preregStub = { preregistration: INVENTORY_PROACTIVE_COUNTED_PREREG, preregistration_commit: 'a'.repeat(40), runner_commit: 'b'.repeat(40), worktree_clean_for_preregistration: true as const, on_origin: true as const, attested_at: new Date().toISOString() };
+      const mkTurn = (idx: 1 | 2 | 3, usd: number, nonCached: number, hops: number, hop1Open: boolean, exact = true): ScoredTurnRecord => ({
+        turn_index: idx,
+        turn_id: idx === 1 ? 'active_inventory' : idx === 2 ? 'audit_and_supersession' : 'recent_arrivals',
+        registry_slug: corpus.turns[idx - 1]!.registry_slug,
+        stop: 'submitted',
+        answer: { submitted: true, exact_match: exact, precision: exact ? 1 : 0, recall: exact ? 1 : 0, f1: exact ? 1 : 0, count_match: idx === 1 ? exact : null, missing_ids: [], extra_ids: [], wrong_pairings: [] },
+        trace: { opened_canonical_registry: true, hop1_registry_open: hop1Open, tool_hops: hops, search_calls: 0, list_find_calls: 0, item_page_reads: 0, pointer_delivered: true, pointer_followed: true },
+        usage: { uncached_input: nonCached, cache_read: 400, cache_write: 0, output: 100, total_input: nonCached + 400 },
+        usd,
+        steps: [
+          { step: 0, provider: 'anthropic', prefix_sha256: 'p0', tools_sha256: 't0', system_sha256: 's0', usage: { uncached_input: nonCached, cache_read: 0, cache_write: 0, output: 50, total_input: nonCached }, usd: usd / 2 },
+          { step: 1, provider: 'anthropic', prefix_sha256: 'p0', tools_sha256: 't0', system_sha256: 's0', usage: { uncached_input: 0, cache_read: 400, cache_write: 0, output: 50, total_input: 400 }, usd: usd / 2 },
+        ],
+      });
+      const mkSess = (model: string, arm: ArmId, repeat: number, usd: number, nonCached: number, hops: number, hop1Open: boolean, mutated = 0, exact = true): SessionScoreSummary => {
+        const turns = ([1, 2, 3] as const).map(i => mkTurn(i, usd / 3, Math.floor(nonCached / 3), hops, hop1Open, exact));
+        const base = summarizeSession({ session_id: `${model}--${arm}-r${repeat}`, arm, repeat, model, turns });
+        return { ...base, prefix_sha256_mutated_steps: mutated, warm_steps: 5 };
+      };
+      const mkModelGrid = (model: string, repeats: number, arm1Mutated = 0, a0Usd = 0.60, a1Usd = 0.30, a2Usd = 0.90): Record<ArmId, SessionScoreSummary[]> => {
+        const out: Record<ArmId, SessionScoreSummary[]> = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
+        for (let r = 1; r <= repeats; r++) {
+          out.arm0_cold_start.push(mkSess(model, 'arm0_cold_start', r, a0Usd, 12_000, 4, false));
+          out.arm1_proactive_tail.push(mkSess(model, 'arm1_proactive_tail', r, a1Usd, 5_000, 2, true, arm1Mutated));
+          out.arm2_proactive_prefix_mutating.push(mkSess(model, 'arm2_proactive_prefix_mutating', r, a2Usd, 17_000, 2, true, 3));
+        }
+        return out;
+      };
+      const allPassSessions: Record<string, Record<ArmId, SessionScoreSummary[]>> = {
+        'anthropic:claude-opus-5-5': mkModelGrid('anthropic:claude-opus-5-5', 10),
+        'gemini:gemini-4-neon': mkModelGrid('gemini:gemini-4-neon', 10),
+        'particle:particle-1': mkModelGrid('particle:particle-1', 10),
+      };
+
+      // 4. Ex 14 #1: unreconciled retried reservation refuses counted cost verdict:
+      const retriedBuilt = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 10, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: false, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: allPassSessions, attemptsByModel: {},
+        budgetSummary: { actual_usd: 25, input_tokens: 1000, output_tokens: 500, charged_reservations: 1 },
+      });
+      expect(retriedBuilt.receipt.run_status).toBe('error');
+      expect(retriedBuilt.receipt.publishable).toBe(false);
+      expect(retriedBuilt.pooledVerdict.gates.no_unreconciled_reservations).toBe(false);
+      expect(retriedBuilt.pooledVerdict.gates.arm1_lower_usd_per_session).toBe(false);
+      expect(retriedBuilt.pooledVerdict.gates.arm1_lower_usd_per_exact).toBe(false);
+      expect(retriedBuilt.byModel['anthropic:claude-opus-5-5']!.verdict.gates.no_unreconciled_reservations).toBe(false);
+
+      // 5. Pass-3 #7a: any Arm 1 warm prefix mutation forces NO-GO ('fail'), and all-models-pass + pooled-fail emits explicit 'partial':
+      const mutatedOneModel = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 10, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: false, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: { ...allPassSessions, 'particle:particle-1': mkModelGrid('particle:particle-1', 10, 1) },
+        attemptsByModel: {},
+      });
+      expect(mutatedOneModel.receipt.verdict).toBe('fail');
+      expect((mutatedOneModel.receipt.data as Record<string, unknown>).verdict_basis).toBe('nogo_arm1_prefix_mutation');
+
+      // Simpson's paradox case: every model individually passes, yet pooled usd_per_exact fails:
+      const simpsonSessions: Record<string, Record<ArmId, SessionScoreSummary[]>> = {
+        'anthropic:claude-opus-5-5': {
+          arm0_cold_start: Array.from({ length: 10 }, (_, i) => mkSess('anthropic:claude-opus-5-5', 'arm0_cold_start', i + 1, 2.00, 12_000, 4, false, 0, true)),
+          arm1_proactive_tail: Array.from({ length: 10 }, (_, i) => mkSess('anthropic:claude-opus-5-5', 'arm1_proactive_tail', i + 1, 1.95, 5_000, 2, true, 0, true)),
+          arm2_proactive_prefix_mutating: Array.from({ length: 10 }, (_, i) => mkSess('anthropic:claude-opus-5-5', 'arm2_proactive_prefix_mutating', i + 1, 3.00, 17_000, 2, true, 3, true)),
+        },
+        'gemini:gemini-4-neon': {
+          arm0_cold_start: Array.from({ length: 10 }, (_, i) => mkSess('gemini:gemini-4-neon', 'arm0_cold_start', i + 1, 0.20, 12_000, 4, false, 0, true)),
+          arm1_proactive_tail: Array.from({ length: 10 }, (_, i) => mkSess('gemini:gemini-4-neon', 'arm1_proactive_tail', i + 1, 0.10, 5_000, 2, true, 0, true)),
+          arm2_proactive_prefix_mutating: Array.from({ length: 10 }, (_, i) => mkSess('gemini:gemini-4-neon', 'arm2_proactive_prefix_mutating', i + 1, 0.30, 17_000, 2, true, 3, true)),
+        },
+        'particle:particle-1': {
+          arm0_cold_start: Array.from({ length: 10 }, (_, i) => mkSess('particle:particle-1', 'arm0_cold_start', i + 1, 0.10, 12_000, 4, false, 0, true)),
+          arm1_proactive_tail: Array.from({ length: 10 }, (_, i) => mkSess('particle:particle-1', 'arm1_proactive_tail', i + 1, 0.08, 5_000, 2, true, 0, i < 9)), // 90% vs 100% fails >5pp? Wait: 27/30=90%, make 29/30=96.7%!
+          arm2_proactive_prefix_mutating: Array.from({ length: 10 }, (_, i) => mkSess('particle:particle-1', 'arm2_proactive_prefix_mutating', i + 1, 0.15, 17_000, 2, true, 3, true)),
+        },
+      };
+      // Set only 1 turn false in particle arm1 (29/30 = 96.7%, within 5pp margin) and make opus arm1=1.99 vs arm0=2.00 so pooled usd/exact (2.17/89 = 0.02438) > arm0 (2.30/90? Make arm1=1.995 and opus arm0=2.00, neon arm0=0.02, arm1=0.019, particle arm0=0.02, arm1=0.018):
+      simpsonSessions['anthropic:claude-opus-5-5']!.arm1_proactive_tail = Array.from({ length: 10 }, (_, i) => mkSess('anthropic:claude-opus-5-5', 'arm1_proactive_tail', i + 1, 1.995, 5_000, 2, true, 0, true));
+      simpsonSessions['gemini:gemini-4-neon']!.arm0_cold_start = Array.from({ length: 10 }, (_, i) => mkSess('gemini:gemini-4-neon', 'arm0_cold_start', i + 1, 0.02, 12_000, 4, false, 0, true));
+      simpsonSessions['gemini:gemini-4-neon']!.arm1_proactive_tail = Array.from({ length: 10 }, (_, i) => mkSess('gemini:gemini-4-neon', 'arm1_proactive_tail', i + 1, 0.019, 5_000, 2, true, 0, true));
+      simpsonSessions['particle:particle-1']!.arm0_cold_start = Array.from({ length: 10 }, (_, i) => mkSess('particle:particle-1', 'arm0_cold_start', i + 1, 0.02, 12_000, 4, false, 0, true));
+      simpsonSessions['particle:particle-1']!.arm1_proactive_tail = Array.from({ length: 10 }, (_, i) => {
+        const s = mkSess('particle:particle-1', 'arm1_proactive_tail', i + 1, 0.018, 5_000, 2, true, 0, true);
+        if (i === 0) {
+          const turns = s.turns.map((t, ti) => ti === 0 ? { ...t, answer: { ...t.answer, exact_match: false } } : t);
+          return { ...summarizeSession({ session_id: s.session_id, arm: s.arm, repeat: s.repeat, model: s.model, turns }), warm_steps: 5 };
+        }
+        return s;
+      });
+      const simpsonBuilt = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 10, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: false, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: simpsonSessions, attemptsByModel: {},
+      });
+      expect(simpsonBuilt.byModel['anthropic:claude-opus-5-5']!.verdict.passed).toBe(true);
+      expect(simpsonBuilt.byModel['gemini:gemini-4-neon']!.verdict.passed).toBe(true);
+      expect(simpsonBuilt.byModel['particle:particle-1']!.verdict.passed).toBe(true);
+      expect(simpsonBuilt.pooledVerdict.passed).toBe(false);
+      expect(simpsonBuilt.receipt.verdict).toBe('partial');
+      expect((simpsonBuilt.receipt.data as Record<string, unknown>).verdict_basis).toBe('partial_all_models_pooled_failed');
+      expect((simpsonBuilt.receipt.data as Record<string, unknown>).every_model_passed).toBe(true);
+      expect((simpsonBuilt.receipt.data as Record<string, unknown>).pooled_passed).toBe(false);
+
+      // 6. Ex 14 #2, #3 + Pass-3 #7d: verifyPilotReceiptForCounted checks mutations, declared_sha/package_sha256, dedicated budget_run_id, and <=10% cap:
+      const pilotSessions: Record<string, Record<ArmId, SessionScoreSummary[]>> = {
+        'anthropic:claude-opus-5-5': mkModelGrid('anthropic:claude-opus-5-5', 1),
+        'gemini:gemini-4-neon': mkModelGrid('gemini:gemini-4-neon', 1),
+        'particle:particle-1': mkModelGrid('particle:particle-1', 1),
+      };
+      const goodPilotBuilt = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 1, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: true, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: pilotSessions, attemptsByModel: {},
+        budgetRunId: 'pilot-run-1', budgetUsd: 10, paidWindow: 'INV-PILOT',
+      });
+      const goodPilotPath = join(tmp, 'pilot-good.json');
+      writeFileSync(goodPilotPath, JSON.stringify(goodPilotBuilt.receipt));
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).not.toThrow();
+      // Reusing counted ledger run fails:
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'pilot-run-1', countedBudgetUsd: 100,
+      })).toThrow(/reused counted ledger run/);
+      // Exceeding 10% pilot budget ceiling fails ($10 > 10% of $50 = $5):
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 50,
+      })).toThrow(/exceeds allowed pilot ceiling/);
+      // Exceeding absolute $50 PILOT_MAX_BUDGET_USD fails even when 10% of counted cap is larger ($60 > min($50, $100)):
+      const overAbsPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      overAbsPilot.resolved_config.budget_usd = 60;
+      const overAbsPilotPath = join(tmp, 'pilot-over-50.json');
+      writeFileSync(overAbsPilotPath, JSON.stringify(overAbsPilot));
+      expect(() => verifyPilotReceiptForCounted(overAbsPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 1000,
+      })).toThrow(/exceeds allowed pilot ceiling/);
+      // Missing charged_reservations or no_unreconciled_reservations fails closed:
+      const missingResPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      delete missingResPilot.data.charged_reservations;
+      const missingResPath = join(tmp, 'pilot-missing-res.json');
+      writeFileSync(missingResPath, JSON.stringify(missingResPilot));
+      expect(() => verifyPilotReceiptForCounted(missingResPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing or non-zero charged_reservations/);
+      const missingGatePilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      delete missingGatePilot.data.by_model['particle:particle-1'].verdict.gates.no_unreconciled_reservations;
+      const missingGatePath = join(tmp, 'pilot-missing-gate.json');
+      writeFileSync(missingGatePath, JSON.stringify(missingGatePilot));
+      expect(() => verifyPilotReceiptForCounted(missingGatePath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing or failed no_unreconciled_reservations/);
+      // Partially billed two-step turn (step 0 missing output usage while turn totals stay positive) fails isMissingBillingUsage:
+      const partialTurn = mkTurn(1, 0.02, 1000, 1, true, true);
+      partialTurn.steps[0]!.usage = { uncached_input: 500, cache_read: 0, cache_write: 0, output: 0, total_input: 500 };
+      partialTurn.steps[1]!.usage = { uncached_input: 500, cache_read: 400, cache_write: 0, output: 100, total_input: 900 };
+      expect(isMissingBillingUsage(partialTurn)).toBe(true);
+      // Pilot receipt with legacy stored all_billed_turns_have_usage=true but a partial-step turn fails verifyPilotReceiptForCounted:
+      const partialStepPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      partialStepPilot.data.by_model['particle:particle-1'].sessions.arm1_proactive_tail[0].turns[0].steps[0].usage.output = 0;
+      const partialStepPilotPath = join(tmp, 'pilot-partial-step.json');
+      writeFileSync(partialStepPilotPath, JSON.stringify(partialStepPilot));
+      expect(() => verifyPilotReceiptForCounted(partialStepPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/incomplete per-step billed usage/);
+      // Pilot receipt with missing/null cost.usd fails verifyPilotReceiptForCounted:
+      const nullCostPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      nullCostPilot.cost = null;
+      const nullCostPilotPath = join(tmp, 'pilot-null-cost.json');
+      writeFileSync(nullCostPilotPath, JSON.stringify(nullCostPilot));
+      expect(() => verifyPilotReceiptForCounted(nullCostPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/missing finite positive cost.usd/);
+      // Malformed provider URL parse error must not echo raw env value:
+      const synthBadMarker = ['bad', 'token', 'value999'].join('_');
+      const malformedUrl = ['https://', 'proxy_user:', synthBadMarker, '@bad host:notaport'].join('');
+      let malformedErr = '';
+      try { assertDirectMeteredEndpoints(['particle:particle-1'], { PARTICLE_BASE_URL: malformedUrl }); } catch (e) { malformedErr = (e as Error).message; }
+      expect(malformedErr).toContain('Refusing invalid PARTICLE_BASE_URL URL');
+      expect(malformedErr).not.toContain(synthBadMarker);
+      // Wrong declared_sha or package_sha256 fails:
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: 'deadbeef1234', packageSha256: regEntry.gbrain_package_sha256!,
+      })).toThrow(/declared_sha mismatch/);
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: '0'.repeat(64),
+      })).toThrow(/package_sha256 mismatch/);
+      // Arm 1 warm prefix mutation in pilot fails:
+      const mutatedPilotBuilt = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 1, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: true, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: { ...pilotSessions, 'gemini:gemini-4-neon': mkModelGrid('gemini:gemini-4-neon', 1, 1) },
+        attemptsByModel: {}, budgetRunId: 'pilot-run-2', budgetUsd: 10,
+      });
+      const mutatedPilotPath = join(tmp, 'pilot-mutated.json');
+      writeFileSync(mutatedPilotPath, JSON.stringify(mutatedPilotBuilt.receipt));
+      expect(() => verifyPilotReceiptForCounted(mutatedPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/Arm 1 warm prefix mutation/);
+      // Missing/undefined Arm 1 counters in pilot fail closed (never silently pass undefined <= 0 / > 0):
+      const missingCountersPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      delete missingCountersPilot.data.by_model['particle:particle-1'].arms.arm1_proactive_tail.warm_steps;
+      delete missingCountersPilot.data.by_model['particle:particle-1'].arms.arm1_proactive_tail.prefix_sha256_mutated_steps;
+      const missingCountersPath = join(tmp, 'pilot-missing-counters.json');
+      writeFileSync(missingCountersPath, JSON.stringify(missingCountersPilot));
+      expect(() => verifyPilotReceiptForCounted(missingCountersPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/invalid or zero Arm 1 warm_steps/);
+
+      // 7. Pass-3 #7c + Ex 14 #3: Particle requires --paid-window / --window-cap-usd and pilot requires --counted-budget-usd and rejects non-fresh or >10% ledger run:
+      const ledgerPath = join(tmp, 'ledger.sqlite');
+      const overRun = BudgetRun.open({ runner: 'test-pilot', budgetUsd: 12, ledgerPath, programCapUsd: 100 });
+      const freshRun = BudgetRun.open({ runner: 'test-pilot-small', budgetUsd: 10, ledgerPath });
+      const usedRun = BudgetRun.open({ runner: 'test-pilot-used', budgetUsd: 10, ledgerPath });
+      const resId = usedRun.reserve(0.01, 'prior-work');
+      usedRun.settle(resId, { usd: 0.01 });
+      const guardFetch = installDeadFetch('ex14-window-guards');
+      try {
+        // Stage-0 refuses loopback/unmetered provider endpoint before any preflight or paid call:
+        const savedPtclUrl = process.env.PARTICLE_BASE_URL;
+        process.env.PARTICLE_BASE_URL = 'http://127.0.0.1:9999/v1';
+        try {
+          await expect(runStage0Smoke({
+            argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--paid-window', 'INV-S0', '--window-cap-usd', '100'],
+            outputDir: join(tmp, 'out-stage0-loopback'),
+            model: 'particle:particle-1',
+          })).rejects.toThrow(/Refusing unmetered\/loopback/);
+          expect(guardFetch.count()).toBe(0);
+        } finally {
+          if (savedPtclUrl === undefined) delete process.env.PARTICLE_BASE_URL; else process.env.PARTICLE_BASE_URL = savedPtclUrl;
+        }
+        await expect(runCountedConfirmation({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--counted-budget-usd', '100'],
+          outputDir: join(tmp, 'out-no-window'), pilot: true,
+        })).rejects.toThrow(/--paid-window/);
+        await expect(runCountedConfirmation({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--counted-budget-usd', '100', '--paid-window', 'INV-P1', '--window-cap-usd', '10'],
+          outputDir: join(tmp, 'out-cap-exceeded'), pilot: true,
+        })).rejects.toThrow(/above paid window/);
+        await expect(runCountedConfirmation({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', freshRun.runId, '--paid-window', 'INV-P1', '--window-cap-usd', '100'],
+          outputDir: join(tmp, 'out-missing-counted-budget'), pilot: true,
+        })).rejects.toThrow(/--counted-budget-usd/);
+        await expect(runCountedConfirmation({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', usedRun.runId, '--counted-budget-usd', '100', '--paid-window', 'INV-P1', '--window-cap-usd', '100'],
+          outputDir: join(tmp, 'out-used-pilot'), pilot: true,
+        })).rejects.toThrow(/existing committed spend/);
+        await expect(runCountedConfirmation({
+          argv: ['--paid', '--budget-ledger', ledgerPath, '--budget-run-id', overRun.runId, '--counted-budget-usd', '100', '--paid-window', 'INV-P1', '--window-cap-usd', '100'],
+          outputDir: join(tmp, 'out-over-pilot'), pilot: true,
+        })).rejects.toThrow(/exceeds pilot <=10% ceiling/);
+        expect(guardFetch.count()).toBe(0);
+      } finally {
+        guardFetch.restore();
+        closeLedgers();
+      }
+
+      // 8. Pass-3 #7e: buildPublicCountedReceipt & writePublicCountedReceipt strip all dollar/cap/window/ledger fields:
+      const cleanBuilt = buildCountedConfirmationReceipt({
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], repeats: 10, seed: DEFAULT_CORPUS_SEED, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        startedAt: new Date().toISOString(), pilot: false, concurrency: 3, preregistration: preregStub, product: frozenProduct,
+        sessionsByModel: allPassSessions,
+        attemptsByModel: { 'particle:particle-1': [{ status: 'ok', ms: 100, request: null, response_model: 'particle-ai/particle-1', meta: { weight_version: 'wv-1', service_tier: null, system_fingerprint: null, metadata: null, non_default_tier: false, truncated: false } }] },
+        budgetRunId: 'counted-run-99', budgetUsd: 100, paidWindow: 'INV-COUNTED-1', rawSessionsFile: 'raw-sessions.jsonl',
+        budgetSummary: { actual_usd: 42.15, input_tokens: 100_000, output_tokens: 10_000, charged_reservations: 0 },
+      });
+      const privPath = join(tmp, 'counted-private.json');
+      const pubPath = join(tmp, 'counted-public.json');
+      writeFileSync(privPath, JSON.stringify(cleanBuilt.receipt));
+      const runnerCommit = cleanBuilt.receipt.execution?.source_tree?.git_head ?? 'c'.repeat(40);
+      const written = writePublicCountedReceipt(privPath, pubPath, { runnerCommit });
+      const pubText = readFileSync(pubPath, 'utf8');
+      expect(written.publicReceipt.publishable).toBe(true);
+      expect(written.publicReceipt.verdict).toBe('pass');
+      expect(written.publicReceipt.cost).toBeNull();
+      expect(validateStoredReceipt(written.publicReceipt)).toEqual([]);
+      expect(pubText).not.toMatch(/\$\s?\d/);
+      expect(pubText).not.toContain('total_usd');
+      expect(pubText).not.toContain('mean_usd_per_session');
+      expect(pubText).not.toContain('budget_usd');
+      expect(pubText).not.toContain('budget_run_id');
+      expect(pubText).not.toContain('paid_window');
+      expect(pubText).not.toContain('raw_sessions_file');
+      expect(pubText).toContain('wv-1');
+      expect(pubText).toContain(written.rawReceiptSha256);
+      // Refuses overwriting existing output or aliasing private input:
+      expect(() => writePublicCountedReceipt(privPath, privPath, { runnerCommit })).toThrow(/over private input/);
+      expect(() => writePublicCountedReceipt(privPath, pubPath, { runnerCommit })).toThrow(/Refusing to overwrite/);
+
+      // 9. Prior-turn get_page on a future turn's canonical registry allows legitimate gbrain prior-context suppression on that later turn without throwing harness_error:
+      const earlyOpenRes = await runInventorySession({
+        handle: handle!, corpus, armId: 'arm2_proactive_prefix_mutating', model: INVENTORY_PROACTIVE_DEFAULT_SUBJECT, repeat: 1,
+        sessionId: 'early-open-suppression-ok',
+        scriptedByTurn: (turn) => (history) => {
+          if (turn.index === 1) {
+            if (history.length === 0) return { name: 'get_page', args: { slug: turn.registry_slug } };
+            if (history.length === 1) return { name: 'get_page', args: { slug: corpus.turns[1]!.registry_slug } };
+            return { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
+          }
+          if (history.length === 0) return { name: 'get_page', args: { slug: turn.registry_slug } };
+          return { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
+        },
+      });
+      expect(earlyOpenRes.summary.session_all3_pass).toBe(true);
+      expect(earlyOpenRes.summary.turns[1]!.trace.pointer_delivered).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   }, 60_000);
 
