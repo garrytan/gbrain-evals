@@ -7,7 +7,7 @@
  *   - Reasoning timeout (>=300s) + explicit maxOutputTokens bounds
  *   - Automatic Stage-0 transcript-audit.md (5-10 failed/surprising trials)
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, totalmem } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { getTasksForScale } from './corpus.ts';
@@ -574,11 +574,7 @@ function writeTextAtomic(filePath: string, content: string): void {
     writeFileSync(tmp, content, { flag: 'wx' });
     renameSync(tmp, filePath);
   } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      /* ignore tmp cleanup failure */
-    }
+    rmSync(tmp, { force: true });
     throw err;
   }
 }
