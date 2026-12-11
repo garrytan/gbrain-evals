@@ -34,6 +34,8 @@ import {
   classifyAgentError,
   DEFAULT_AGENT_MODEL,
   AGENT_TEMPERATURE,
+  isSubstantiveAnswerBeforeBrain,
+  readAccruedCost,
   type AgentAdapterState,
   type AgentRunResult,
 } from './adapters/claude-sonnet-with-tools.ts';
@@ -50,8 +52,11 @@ import {
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
 import { emitBundle, type Transcript, type Scorecard } from './recorder.ts';
 import {
+  CAT8_CORPUS_OVERLAY_PATH,
   CAT8_DEFAULT_PROBE_CATALOG,
   TRIGGER_BUCKETS,
+  loadCat8OverlayPages,
+  loadCat8SeedCorpus,
   resolveProbeBucket,
   shouldProbeTrigger,
   validateProbeMatrix,
@@ -71,8 +76,10 @@ import {
   scoreBrainFirst,
   scoreCat8ProbeTrial,
   scoreCitationFormat,
+  scoreNegativeControlDeliverable,
   scoreTierEscalation,
   summarizeTriggerBuckets,
+  validateCat8ProbePatterns,
   type BucketSummary,
   type Cat8CheckId,
   type Cat8Reward,
@@ -84,10 +91,14 @@ import {
   CAT8_FRONTIER_ROSTER,
   CAT8_MIN_TIMEOUT_MS,
   CAT8_MODEL_BOUNDS,
+  buildCat8McpSystemPrompt,
+  compatUsageTokens,
   normalizeCat8Model,
   resolveCat8RouteConfig,
+  resolveCat8SystemPrompt,
   runCat8AgentLoop,
   type Cat8FrontierModel,
+  type Cat8PromptMode,
   type Cat8RouteOptions,
   type ResolvedCat8Route,
 } from './cat8/model-router.ts';
@@ -198,6 +209,7 @@ type ProbeOutcome =
   | { kind: 'errored'; transcript?: Transcript; meta?: Cat8TrialMeta };
 
 export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
+  validateCat8ProbePatterns(opts.probes);
   const startedAt = new Date().toISOString();
   const route = resolveCat8RouteConfig(opts);
   const concurrency = opts.concurrency ?? 4;
@@ -220,6 +232,8 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
         effort: opts.effort,
         turnCap: opts.turnCap,
         systemPrompt: opts.systemPrompt,
+        promptMode: opts.promptMode,
+        gbrainUnderTest: opts.gbrainUnderTest,
         maxRetries: opts.maxRetries,
         fetchImpl: opts.fetchImpl,
         env: opts.env,
@@ -227,7 +241,21 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       acc.error(probe.id, classifyAgentError(err), msg);
-      return { kind: 'errored' };
+      // GST-6381 #9: preserve accrued turn cost on mid-loop non-retryable errors so
+      // report.total_cost_usd and cat8-trial-meta.json count every billed turn.
+      const accrued = readAccruedCost(err);
+      return {
+        kind: 'errored',
+        meta: {
+          probe_id: probe.id,
+          stop_reason: 'error',
+          brain_first_ordering: 'no_answer',
+          total_cost_usd: accrued?.total_cost_usd ?? 0,
+          model_id: route.canonicalModel,
+          provider: route.provider,
+          errored: true,
+        },
+      };
     }
 
     const trialMeta: Cat8TrialMeta = {
@@ -347,6 +375,7 @@ function writeCat8Artifacts(
     ...(route.effort ? { effort: route.effort } : {}),
     agent_temperature: AGENT_TEMPERATURE,
     temperature_sent: { agent: route.provider === 'anthropic' ? temperatureSent(route.bareModel, AGENT_TEMPERATURE) : null },
+    prompt_mode: opts.systemPrompt !== undefined ? 'custom' : (opts.promptMode ?? 'gbrain-mcp'),
     turn_cap: opts.turnCap ?? 10,
     max_retries: opts.maxRetries ?? 3,
     search_config:
@@ -556,19 +585,26 @@ if (import.meta.main) {
 
 // Exports for tests and downstream consumers
 export {
+  CAT8_CORPUS_OVERLAY_PATH,
   CAT8_DEFAULT_PROBE_CATALOG,
   CAT8_FRONTIER_ROSTER,
   CAT8_MIN_TIMEOUT_MS,
   CAT8_MODEL_BOUNDS,
   TRIGGER_BUCKETS,
   aggregateCat8Reward,
+  buildCat8McpSystemPrompt,
+  compatUsageTokens,
   emitStage0TranscriptAudit,
   finalAnswerCiteCount,
+  isSubstantiveAnswerBeforeBrain,
+  loadCat8OverlayPages,
+  loadCat8SeedCorpus,
   normalizeCat8Model,
   producedFinalAnswer,
   reconstructAgentRunFromTranscript,
   regradeCat8Bundle,
   resolveCat8RouteConfig,
+  resolveCat8SystemPrompt,
   resolveProbeBucket,
   runCat8AgentLoop,
   runCat8Selftest,
@@ -576,6 +612,7 @@ export {
   scoreBrainFirst,
   scoreCat8ProbeTrial,
   scoreCitationFormat,
+  scoreNegativeControlDeliverable,
   scoreTierEscalation,
   shouldProbeTrigger,
   validateProbeMatrix,
@@ -585,6 +622,7 @@ export type {
   BucketSummary,
   Cat8CheckId,
   Cat8FrontierModel,
+  Cat8PromptMode,
   Cat8Reward,
   Cat8RouteOptions,
   Cat8SelftestReport,

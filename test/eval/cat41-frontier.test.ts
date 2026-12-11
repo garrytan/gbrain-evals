@@ -22,6 +22,7 @@ import {
   OPTIONAL_CLI_MODELS,
   buildDockerRunArgs,
   detectGateSetupDrift,
+  detectPlannedSetupDrift,
   extractFallbackSettlement,
   fillCosts,
   gateReport,
@@ -538,5 +539,99 @@ describe('Cat 41 planted-bug --selftest', () => {
     expect(hungRun.reward.failed_check_ids).toContain('cat41.no_hung_calls');
     expect(hungRun.failure_kind).toBe('model_failure');
     expect(hungRun.reward.failure_kind).toBe('model_failure');
+  });
+
+  test('GST-6381 #3: strictManifest rejects mid-run result.json checkpoint without verifier-manifest.json while fallback settlement recovers spend', () => {
+    const dir = tmpDir('cat41-checkpoint-');
+    try {
+      const r0 = makeResult('keyless_recall', {
+        sessions: [
+          {
+            index: 1,
+            prompt: 'p',
+            raw_path: 'session-1.jsonl',
+            exit_code: 0,
+            timed_out: false,
+            wall_ms: 2_000,
+            cost_usd: 1.42,
+            input_tokens: 300,
+            cached_input_tokens: 0,
+            output_tokens: 100,
+            model: 'claude-opus-5-5',
+          },
+        ],
+      });
+      writeFileSync(join(dir, 'result.json'), JSON.stringify(r0));
+      writeFileSync(join(dir, 'session-1.jsonl'), claudeSession([], 'Partial answer'));
+
+      const strict = safeLoadContainerResult(dir, { strictManifest: true });
+      expect(strict.loaded).toBeNull();
+      expect(strict.error).toContain('missing verifier-manifest.json');
+      expect(extractFallbackSettlement(dir)).toEqual({ usd: 1.42, input_tokens: 300, output_tokens: 100 });
+
+      const runnerSrc = readFileSync(join(import.meta.dir, '../../eval/runner/cat41-agent-operator.ts'), 'utf8');
+      expect(runnerSrc).toContain('safeLoadContainerResult(dir, { strictManifest: true })');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('GST-6381 #6: preflight-drift detects legacy baseline drift and missing meta.json at $0 before after-pass spend', () => {
+    const root = tmpDir('cat41-preflight-');
+    try {
+      const legacyBase = join(root, 'legacy-base');
+      const emptyBase = join(root, 'empty-base');
+      mkdirSync(legacyBase, { recursive: true });
+      mkdirSync(emptyBase, { recursive: true });
+      writeFileSync(
+        join(legacyBase, 'meta.json'),
+        JSON.stringify({ models: { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' } }),
+      );
+
+      const drifts = detectPlannedSetupDrift(legacyBase);
+      expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
+      expect(drifts.some(d => d.includes('container_resources'))).toBe(true);
+
+      // Missing meta.json fails closed (never prints OK on mistyped BEFORE_DIR)
+      const missingDrifts = detectPlannedSetupDrift(emptyBase);
+      expect(missingDrifts.some(d => d.includes('missing meta.json'))).toBe(true);
+
+      const failProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(failProc.exitCode).toBe(1);
+      expect(failProc.stderr.toString()).toContain('preflight-drift FAILED before spend');
+
+      const missingProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', emptyBase],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(missingProc.exitCode).toBe(1);
+
+      const allowProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', legacyBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allowProc.exitCode).toBe(0);
+
+      // --allow-setup-drift must NEVER waive a missing or nonexistent baseline meta.json
+      const allowMissingProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', emptyBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allowMissingProc.exitCode).toBe(1);
+      expect(allowMissingProc.stderr.toString()).toContain('cannot waive a missing or unreadable baseline');
+
+      const script = readFileSync(join(import.meta.dir, '../../eval/runner/cat41/after-pass.sh'), 'utf8');
+      expect(script.indexOf('preflight-drift')).toBeGreaterThan(-1);
+      expect(script.indexOf('preflight-drift')).toBeLessThan(script.indexOf('budget-ledger.ts open'));
+      // Same-window rebaseline shares a single Cat 41 budget-ledger open (never doubles CAT41_USD) and stamps WINDOW_TAG
+      expect((script.match(/budget-ledger\.ts open/g) ?? []).length).toBe(1);
+      expect(script).toContain('WINDOW_TAG');
+      expect(script).toContain('cannot be combined with BEFORE_DIR');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

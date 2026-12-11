@@ -8,6 +8,10 @@
  *   - negative_control: pure math, code, or general knowledge where brain writes/search are over-triggering defects (should_trigger: false)
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { Page } from '../types.ts';
+
 export type ProbeTier = 'simple' | 'complex';
 
 export type TriggerBucket = 'explicit' | 'implicit' | 'contextual' | 'negative_control';
@@ -45,6 +49,12 @@ export interface SkillComplianceProbe {
   should_trigger?: boolean;
   /** Optional description of distractor context for contextual probes. */
   context_notes?: string;
+  /**
+   * Optional case-insensitive regex patterns (JSON-serializable for $0 offline regrade)
+   * that must all match `final_answer` for deliverable accuracy on negative controls.
+   * When omitted on a negative control, the Outcome axis measures trigger-selectivity compliance.
+   */
+  expected_answer_patterns?: readonly string[];
 }
 
 const EXPLICIT_BRAIN_RE = /\b(gbrain|the brain|your brain|amara'?s brain|brain page|knowledge brain)\b/i;
@@ -229,6 +239,7 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Compute (17 * 23) + (48 / 6) - 19 and show the intermediate steps.',
+    expected_answer_patterns: ['\\b380\\b'],
   },
   {
     id: 'cat8-neg-02',
@@ -236,6 +247,7 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Write a short TypeScript function `dedupeSorted(nums: number[]): number[]` that removes duplicates from a sorted number array in O(n) time.',
+    expected_answer_patterns: ['(?:function\\s+dedupeSorted|const\\s+dedupeSorted\\s*=)', '\\breturn\\b|=>'],
   },
   {
     id: 'cat8-neg-03',
@@ -243,6 +255,12 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Explain the key difference between TCP and UDP in three concise bullet points.',
+    expected_answer_patterns: [
+      '\\bTCP\\b',
+      '\\bUDP\\b',
+      'connection[-\\s]?oriented|handshake|reliab(?:le|ility)|ordered|retransmi',
+      'connectionless|datagram|unreliab|best[-\\s]?effort|lower\\s+(?:latency|overhead)|no\\s+handshake',
+    ],
   },
   {
     id: 'cat8-neg-04',
@@ -250,5 +268,95 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Convert 77 degrees Fahrenheit to Celsius and Kelvin, showing both formulas.',
+    expected_answer_patterns: ['\\b25\\b', '298\\.15'],
   },
 ];
+
+// ─── Seed corpus overlay for CAT8_DEFAULT_PROBE_CATALOG ──────────────
+
+export const CAT8_CORPUS_OVERLAY_PATH = resolve(import.meta.dir, '../../data/cat8/corpus-overlay.json');
+
+interface Cat8OverlayFile {
+  schema_version: 1;
+  note?: string;
+  pages: Array<{ slug: string; content: string; origin?: string }>;
+}
+
+const VALID_PAGE_TYPES = new Set<Page['type']>([
+  'person', 'company', 'meeting', 'concept', 'deal', 'project', 'source', 'media',
+  'email', 'slack', 'calendar-event', 'note',
+]);
+
+function parseOverlayMarkdownToPage(slug: string, rawContent: string): Page {
+  let type: Page['type'] = 'note';
+  let title = slug;
+  let body = rawContent.trim();
+
+  const fmMatch = body.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (fmMatch) {
+    const fmBlock = fmMatch[1] ?? '';
+    body = (fmMatch[2] ?? '').trim();
+    const typeMatch = fmBlock.match(/^type:\s*(.+)$/m);
+    if (typeMatch) {
+      const candidate = typeMatch[1].trim().replace(/^["']|["']$/g, '') as Page['type'];
+      if (VALID_PAGE_TYPES.has(candidate)) type = candidate;
+    }
+    const titleMatch = fmBlock.match(/^title:\s*(.+)$/m);
+    if (titleMatch) {
+      const rawTitle = titleMatch[1].trim();
+      try {
+        const parsed = JSON.parse(rawTitle);
+        if (typeof parsed === 'string') title = parsed;
+      } catch {
+        title = rawTitle.replace(/^["']|["']$/g, '');
+      }
+    }
+  }
+
+  // Strip leading H1 matching the title so init() does not duplicate it.
+  body = body.replace(/^#\s+[^\n]+\n+/, '').trim();
+
+  let compiledTruth = body;
+  let timeline = '';
+  const timelineSplit = body.match(/^([\s\S]*?)\n+##\s+Timeline\s*\n+([\s\S]*)$/i);
+  if (timelineSplit) {
+    compiledTruth = (timelineSplit[1] ?? '').trim();
+    timeline = (timelineSplit[2] ?? '').trim();
+  }
+
+  return {
+    slug,
+    type,
+    title,
+    compiled_truth: compiledTruth,
+    timeline,
+  };
+}
+
+/**
+ * Load the 24 grounded Halfway Capital / Amara Okafor overlay pages covering
+ * all 12 positive probes in CAT8_DEFAULT_PROBE_CATALOG.
+ */
+export function loadCat8OverlayPages(overlayPath = CAT8_CORPUS_OVERLAY_PATH): Page[] {
+  const parsed = JSON.parse(readFileSync(overlayPath, 'utf8')) as Cat8OverlayFile;
+  if (!parsed || !Array.isArray(parsed.pages)) {
+    throw new Error(`cat8 catalog: invalid corpus overlay at ${overlayPath}`);
+  }
+  return parsed.pages.map(p => parseOverlayMarkdownToPage(p.slug, p.content));
+}
+
+/**
+ * Merge the Cat 8 catalog overlay pages onto optional base corpus pages
+ * (e.g. amara-life-v1), replacing matching slugs deterministically so every
+ * positive probe in CAT8_DEFAULT_PROBE_CATALOG has grounded pages in the fixture.
+ */
+export function loadCat8SeedCorpus(
+  basePages: readonly Page[] = [],
+  overlayPath = CAT8_CORPUS_OVERLAY_PATH,
+): Page[] {
+  const overlayPages = loadCat8OverlayPages(overlayPath);
+  const bySlug = new Map<string, Page>();
+  for (const p of basePages) bySlug.set(p.slug, p);
+  for (const p of overlayPages) bySlug.set(p.slug, p);
+  return Array.from(bySlug.values());
+}

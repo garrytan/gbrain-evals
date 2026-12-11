@@ -349,7 +349,8 @@ export function checkCitationFormat(timeline: string): boolean {
   const lines = timeline
     .split('\n')
     .map(l => l.trim())
-    .filter(l => l.length > 0);
+    .filter(l => l.length > 0 && !/^#+\s*timeline:?\s*$/i.test(l));
+  if (lines.length === 0) return true;
   return lines.every(l => re.test(l));
 }
 
