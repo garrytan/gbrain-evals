@@ -1,11 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BudgetRun, closeRun, initLedger } from '../../eval/runner/budget-ledger.ts';
 import {
   CAMPAIGNS,
+  DATE_REPACK_CAMPAIGN_ID,
   GBRAIN_BALANCED_BUDGET_TOKENS,
   GBRAIN_BUDGET_TOKENS,
   STEP_A_CAMPAIGN_ID,
@@ -15,6 +16,7 @@ import {
   STEP_A_PREREGISTRATION_PATH,
   assertAndRecordPreflightLedgerBinding,
   assertCompleteJudgmentPool,
+  assertConsistentArmContexts,
   assertCountedLaunchGates,
   assertLivePreflightGate,
   assertPanelCompleteness,
@@ -22,6 +24,7 @@ import {
   cmdAnalyze,
   cmdPanelCheck,
   cmdPanelExport,
+  computeJudgmentPoolSha256,
   judgedAnswerDigest,
   loadFrozenLocomoSelection,
   needsJudgment,
@@ -274,9 +277,53 @@ describe('GST-6125: 6 Pass-3 Astra runner-edge hardening fixes in e6-locomo-refr
     const d2 = judgedAnswerDigest(ansV2);
     expect(d1).not.toBe(d2);
 
-    expect(needsJudgment(ansV1, { outcome: 'scored', answer_sha256: d1 })).toBe(false);
-    expect(needsJudgment(ansV1, { outcome: 'scored' })).toBe(true);
-    expect(needsJudgment(ansV2, { outcome: 'scored', answer_sha256: d1 })).toBe(true);
+    expect(needsJudgment(ansV1, { outcome: 'scored', answer_sha256: d1 }, { requireDigest: true })).toBe(false);
+    expect(needsJudgment(ansV1, { outcome: 'scored' }, { requireDigest: true })).toBe(true);
+    expect(needsJudgment(ansV2, { outcome: 'scored', answer_sha256: d1 }, { requireDigest: true })).toBe(true);
+    // Legacy #800 rows without answer_sha256 remain reusable (not re-judged), while present mismatched digests are still caught
+    expect(needsJudgment(ansV1, { outcome: 'scored' }, { requireDigest: false })).toBe(false);
+    expect(needsJudgment(ansV2, { outcome: 'scored', answer_sha256: d1 }, { requireDigest: false })).toBe(true);
+
+    // Verify published DATE_REPACK_CAMPAIGN_ID keeps pre-change pool hash and accepts legacy rows without answer_sha256
+    const legacyCampaign = CAMPAIGNS[DATE_REPACK_CAMPAIGN_ID];
+    const legacyArms = campaignArms(legacyCampaign);
+    const legacyAns = new Map<string, { outcome: 'scored'; safety_stop: boolean; context_sha256: string; text: string }>();
+    const legacyJ = new Map<string, { judge: string; outcome: 'scored'; verdict: 'yes'; score: number }>();
+    for (const arm of legacyArms) {
+      for (const r of legacyCampaign.readers) {
+        legacyAns.set(`${arm}|${r}|q-1`, { outcome: 'scored', safety_stop: false, context_sha256: 'ctx-1', text: 'May 7, 2023' });
+        legacyJ.set(`${arm}|${r}|q-1`, { judge: 'openai:gpt-6.2-astra', outcome: 'scored', verdict: 'yes', score: 1 });
+      }
+    }
+    const q1 = [{ id: 'q-1', conversation: 'c1', category: 'temporal', abstention: false, gold: [], question: 'When?', answer: 'May 7, 2023' }];
+    expect(() => assertCompleteJudgmentPool({
+      campaign: legacyCampaign,
+      judge: 'openai:gpt-6.2-astra',
+      readers: legacyCampaign.readers,
+      questions: q1,
+      ansMap: legacyAns,
+      jRows: legacyJ,
+    })).not.toThrow();
+    const expectedPreChangeEntries = [...legacyArms].sort().flatMap(arm =>
+      [...legacyCampaign.readers].sort().map(r => [
+        arm, r, 'q-1', 'scored', false, 'ctx-1', createHash('sha256').update('May 7, 2023').digest('hex'), 'scored', 'yes', 1,
+      ]),
+    );
+    const expectedPreChangeSha = createHash('sha256').update(JSON.stringify({
+      schema: 'e6-locomo-judgment-pool/v1',
+      campaign: DATE_REPACK_CAMPAIGN_ID,
+      judge: 'openai:gpt-6.2-astra',
+      entries: expectedPreChangeEntries,
+    })).digest('hex');
+    expect(computeJudgmentPoolSha256({
+      campaignId: DATE_REPACK_CAMPAIGN_ID,
+      judge: 'openai:gpt-6.2-astra',
+      readers: legacyCampaign.readers,
+      arms: legacyArms,
+      questions: [{ id: 'q-1' }],
+      ansMap: legacyAns,
+      jRows: legacyJ,
+    })).toBe(expectedPreChangeSha);
 
     const arms = campaignArms(campaign);
     const judge = 'openai:gpt-6.2-astra';
@@ -288,7 +335,6 @@ describe('GST-6125: 6 Pass-3 Astra runner-edge hardening fixes in e6-locomo-refr
         jRows.set(`${arm}|${r}|q-1`, { judge, outcome: 'scored', verdict: 'yes', score: 1, answer_sha256: d1 });
       }
     }
-    const q1 = [{ id: 'q-1', conversation: 'c1', category: 'temporal', abstention: false, gold: [], question: 'When?', answer: 'May 7, 2023' }];
     expect(() => assertCompleteJudgmentPool({ campaign, judge, readers: campaign.readers, questions: q1, ansMap, jRows })).not.toThrow();
 
     ansMap.set(`gbrain_12k|${campaign.readers[0]}|q-1`, { outcome: 'scored', safety_stop: false, context_sha256: 'ctx-1', text: 'May 8, 2023' });
@@ -459,6 +505,34 @@ describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, deliver
     expect(armStats.delivered_prompt_tokens_by_reader['anthropic:claude-opus-5-5']?.median).toBe(
       packed12k.metrics.reader_prompt_tokens['anthropic:claude-opus-5-5'],
     );
+
+    // Single-retrieval consistency check across gbrain_5k and gbrain_12k fails closed on mixed-retrieval contexts
+    const rMap = new Map([
+      [q.id, { question_id: q.id, arm_packs: { gbrain_5k: packed5k.metrics, gbrain_12k: packed12k.metrics } }],
+    ]);
+    const cByArm = new Map([
+      ['gbrain_5k' as const, new Map([[q.id, packed5k.contextRow]])],
+      ['gbrain_12k' as const, new Map([[q.id, packed12k.contextRow]])],
+    ]);
+    expect(() => assertConsistentArmContexts(campaign, [q], rMap, cByArm)).not.toThrow();
+    const mismatchedByArm = new Map([
+      ['gbrain_5k' as const, new Map([[q.id, packed5k.contextRow]])],
+      ['gbrain_12k' as const, new Map([[q.id, { ...packed12k.contextRow, context_sha256: 'different-retrieval-sha' }]])],
+    ]);
+    expect(() => assertConsistentArmContexts(campaign, [q], rMap, mismatchedByArm)).toThrow(/mixed-retrieval resume refused/i);
+
+    // Symlinked --out path resolves to the same canonical retrieveOutDirSha256 as the real path
+    const symBase = mkdtempSync(join(tmpdir(), 'step-a-sym-'));
+    try {
+      const realOut = join(symBase, 'real-out');
+      const linkOut = join(symBase, 'link-out');
+      mkdirSync(realOut);
+      symlinkSync(realOut, linkOut);
+      expect(retrieveOutDirSha256(linkOut)).toBe(retrieveOutDirSha256(realOut));
+      expect(retrieveOutDirTag(linkOut)).toBe(retrieveOutDirTag(realOut));
+    } finally {
+      rmSync(symBase, { recursive: true, force: true });
+    }
   });
 
   test('resolveArmSelection, 3-arm panel-export/panel-check (40 per arm = 120), and 3-arm analyze work end-to-end keylessly', async () => {

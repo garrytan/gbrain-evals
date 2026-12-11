@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   BudgetRun,
@@ -160,6 +160,7 @@ export interface CampaignConfig {
   requireFreshOutDirOnPrepare: boolean;
   attestPreregistrationOnPaid: boolean;
   requireLaunchGatesBeforeCounted: boolean;
+  requireJudgmentAnswerDigest: boolean;
   exactPilotCount?: number;
   exactPanelDraws?: number;
   lockDefaultSeed: boolean;
@@ -192,6 +193,7 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     requireFreshOutDirOnPrepare: false,
     attestPreregistrationOnPaid: false,
     requireLaunchGatesBeforeCounted: false,
+    requireJudgmentAnswerDigest: false,
     lockDefaultSeed: false,
     readers: READERS,
     judgeForReader: JUDGE_FOR_READER,
@@ -220,6 +222,7 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     requireFreshOutDirOnPrepare: true,
     attestPreregistrationOnPaid: true,
     requireLaunchGatesBeforeCounted: true,
+    requireJudgmentAnswerDigest: false,
     exactPilotCount: 10,
     exactPanelDraws: 120,
     lockDefaultSeed: true,
@@ -257,6 +260,7 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     requireFreshOutDirOnPrepare: true,
     attestPreregistrationOnPaid: true,
     requireLaunchGatesBeforeCounted: true,
+    requireJudgmentAnswerDigest: true,
     exactPilotCount: 10,
     exactPanelDraws: 120,
     lockDefaultSeed: true,
@@ -504,11 +508,42 @@ export function judgedAnswerDigest(ans: Pick<AnswerRow, 'text'> & Partial<Pick<A
 }
 
 export function retrieveOutDirSha256(outDir: string): string {
-  return sha256(resolve(outDir));
+  const resolved = resolve(outDir);
+  try {
+    return sha256(realpathSync(resolved));
+  } catch {
+    return sha256(resolved);
+  }
 }
 
 export function retrieveOutDirTag(outDir: string): string {
   return retrieveOutDirSha256(outDir).slice(0, 12);
+}
+
+export function assertConsistentArmContexts(
+  campaign: CampaignConfig,
+  questions: readonly Pick<MemoryQuestion, 'id'>[],
+  retrievalsByQ: ReadonlyMap<string, Pick<RetrievalRow, 'question_id' | 'arm_packs'>>,
+  contextsByArm: ReadonlyMap<GbrainArmName, ReadonlyMap<string, Pick<ContextRow, 'question_id' | 'context_sha256'>>>,
+): void {
+  for (const q of questions) {
+    const r = retrievalsByQ.get(q.id);
+    if (!r) {
+      throw new Error(`gbrain retrieval consistency check failed: missing retrieval row for ${q.id}`);
+    }
+    for (const spec of campaign.gbrainArms) {
+      const c = contextsByArm.get(spec.arm)?.get(q.id);
+      if (!c) {
+        throw new Error(`gbrain retrieval consistency check failed: missing ${spec.arm} context row for ${q.id}`);
+      }
+      const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+      if (expectedSha && c.context_sha256 !== expectedSha) {
+        throw new Error(
+          `gbrain retrieval consistency check failed: ${spec.arm} context_sha256 mismatch for ${q.id} (expected ${expectedSha} from retrievals.ndjson, got ${c.context_sha256}; mixed-retrieval resume refused)`,
+        );
+      }
+    }
+  }
 }
 
 export function summarizeTokenDistribution(values: readonly number[]): TokenDistribution | null {
@@ -784,12 +819,14 @@ export function exactMcNemar(bOnly: number, cOnly: number): number {
 export function needsJudgment(
   ans: (Pick<AnswerRow, 'outcome'> & Partial<Pick<AnswerRow, 'text' | 'context_sha256'>>) | undefined,
   prev: (Pick<JudgmentRow, 'outcome'> & Partial<Pick<JudgmentRow, 'answer_sha256'>>) | undefined,
+  opts?: { requireDigest?: boolean },
 ): boolean {
   if (!ans) return false;
   if (!prev) return true;
   if (prev.outcome === 'scored') {
     if (ans.outcome !== 'scored') return true;
     if (typeof ans.text === 'string') {
+      if (prev.answer_sha256 === undefined) return Boolean(opts?.requireDigest);
       const expected = judgedAnswerDigest({ text: ans.text, context_sha256: ans.context_sha256 });
       return prev.answer_sha256 !== expected;
     }
@@ -1610,7 +1647,7 @@ export function assertCountedLaunchGates(
           if (!j || j.outcome !== 'scored' || j.score === null) {
             throw new Error(`refusing counted run: missing or failed pilot judgment for ${reader} / ${arm} / ${pq.id}`);
           }
-          if (typeof a.text === 'string') {
+          if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
             const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
             if (j.answer_sha256 !== expectedDigest) {
               throw new Error(
@@ -1805,7 +1842,7 @@ export function assertCompleteJudgmentPool(input: {
         if (!j || j.judge !== input.judge || j.outcome !== 'scored' || j.verdict === null || j.score === null) {
           throw new Error(`incomplete judgment pool for ${input.judge}: missing or failed judgment for ${reader} / ${arm} / ${q.id}`);
         }
-        if (typeof ans.text === 'string' && (input.campaign.requireLaunchGatesBeforeCounted || j.answer_sha256 !== undefined)) {
+        if (typeof ans.text === 'string' && (input.campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
           const expectedDigest = judgedAnswerDigest({ text: ans.text, context_sha256: ans.context_sha256 });
           if (j.answer_sha256 !== expectedDigest) {
             throw new Error(
@@ -1827,6 +1864,7 @@ export function computeJudgmentPoolSha256(input: {
   ansMap: ReadonlyMap<string, Pick<AnswerRow, 'outcome' | 'safety_stop' | 'context_sha256' | 'text'>>;
   jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'> & Partial<Pick<JudgmentRow, 'answer_sha256'>>>;
 }): string {
+  const includeAnswerDigest = Boolean(CAMPAIGNS[input.campaignId]?.requireJudgmentAnswerDigest);
   const sortedArms = [...input.arms].sort();
   const sortedReaders = [...input.readers].sort();
   const sortedQIds = input.questions.map(q => q.id).sort();
@@ -1838,7 +1876,7 @@ export function computeJudgmentPoolSha256(input: {
         const ans = input.ansMap.get(key);
         const j = input.jRows.get(key);
         const matchedJ = j && j.judge === input.judge ? j : null;
-        entries.push([
+        const tuple: unknown[] = [
           arm,
           reader,
           qid,
@@ -1849,8 +1887,9 @@ export function computeJudgmentPoolSha256(input: {
           matchedJ?.outcome ?? null,
           matchedJ?.verdict ?? null,
           matchedJ?.score ?? null,
-          matchedJ?.answer_sha256 ?? null,
-        ]);
+        ];
+        if (includeAnswerDigest) tuple.push(matchedJ?.answer_sha256 ?? null);
+        entries.push(tuple);
       }
     }
   }
@@ -2445,12 +2484,21 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
       outDir: out,
     });
   }
-  const doneQs = new Set(existingR.map(r => r.question_id));
-  const doneCtxByArm = new Map<GbrainArmName, Set<string>>(
-    campaign.gbrainArms.map(spec => [spec.arm, new Set((existingCByArm.get(spec.arm) ?? []).map(c => c.question_id))]),
+  const existingRByQ = latestBy(existingR, r => r.question_id);
+  const existingCByArmByQ = new Map<GbrainArmName, Map<string, ContextRow>>(
+    campaign.gbrainArms.map(spec => [spec.arm, latestBy(existingCByArm.get(spec.arm) ?? [], c => c.question_id)]),
   );
-  const isQuestionPending = (qid: string) =>
-    !doneQs.has(qid) || campaign.gbrainArms.some(spec => !doneCtxByArm.get(spec.arm)!.has(qid));
+  const isQuestionPending = (qid: string) => {
+    const r = existingRByQ.get(qid);
+    if (!r) return true;
+    for (const spec of campaign.gbrainArms) {
+      const c = existingCByArmByQ.get(spec.arm)?.get(qid);
+      if (!c) return true;
+      const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+      if (expectedSha && c.context_sha256 !== expectedSha) return true;
+    }
+    return false;
+  };
   const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && isQuestionPending(q.id)));
 
   let runId: string | null = priorReceipt?.budget_run_id ?? null;
@@ -2533,9 +2581,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
           });
           armPacks[spec.arm] = packed.metrics;
           if (spec.arm === campaign.gbrainArm) primaryPackRow = packed.contextRow;
-          if (!doneCtxByArm.get(spec.arm)!.has(q.id)) {
-            pendingCByArm.get(spec.arm)!.push(packed.contextRow);
-          }
+          pendingCByArm.get(spec.arm)!.push(packed.contextRow);
         }
         const primaryMetrics = armPacks[campaign.gbrainArm]!;
         const found5 = strictSources(res.items, 5).sources.map(src => sanitizer.sessionOf(ns, src)).filter((x): x is string => Boolean(x));
@@ -2543,39 +2589,37 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
         const r5 = q.abstention || !q.gold.length ? null : recallAt(found5, q.gold, 5);
         const r10 = q.abstention || !q.gold.length ? null : recallAt(found10, q.gold, 10);
 
-        if (!doneQs.has(q.id)) {
-          pendingR.push({
-            question_id: q.id,
-            conversation: q.conversation,
-            category: q.category,
-            abstention: q.abstention,
-            gold_count: q.gold.length,
-            service_ms: Math.round(res.service_ms ?? 0),
-            hits: res.items.length,
-            rerank_present: Boolean(res.accounting?.rerank_present),
-            embedding_deferred_pages: deferredDelta,
-            recall_all_5: r5 ? r5.all : null,
-            recall_any_5: r5 ? r5.any : null,
-            recall_all_10: r10 ? r10.all : null,
-            recall_any_10: r10 ? r10.any : null,
-            packed_tokens: primaryPackRow?.tokens ?? primaryMetrics.packed_tokens,
-            packed_sources: primaryMetrics.packed_sources,
-            context_sha256: primaryMetrics.context_sha256,
-            arm_packs: armPacks,
-            ...(dateRepack ? { date_repack: true } : {}),
-          });
-        }
+        pendingR.push({
+          question_id: q.id,
+          conversation: q.conversation,
+          category: q.category,
+          abstention: q.abstention,
+          gold_count: q.gold.length,
+          service_ms: Math.round(res.service_ms ?? 0),
+          hits: res.items.length,
+          rerank_present: Boolean(res.accounting?.rerank_present),
+          embedding_deferred_pages: deferredDelta,
+          recall_all_5: r5 ? r5.all : null,
+          recall_any_5: r5 ? r5.any : null,
+          recall_all_10: r10 ? r10.all : null,
+          recall_any_10: r10 ? r10.any : null,
+          packed_tokens: primaryPackRow?.tokens ?? primaryMetrics.packed_tokens,
+          packed_sources: primaryMetrics.packed_sources,
+          context_sha256: primaryMetrics.context_sha256,
+          arm_packs: armPacks,
+          ...(dateRepack ? { date_repack: true } : {}),
+        });
       }
       const rerankMissingDelta = system.fidelity.rerank_missing_queries - rerankMissingBefore;
       if (rerankMissingDelta > 0) {
         throw new Error(`gbrain retrieval fidelity failure on ${convId}: rerank_missing_queries=${rerankMissingDelta} (refusing to persist rows)`);
       }
-      for (const row of pendingR) { appendJsonl(retrievalsPath, row); doneQs.add(row.question_id); }
       for (const { spec, path } of armPaths) {
         const armPending = pendingCByArm.get(spec.arm)!;
-        const armDone = doneCtxByArm.get(spec.arm)!;
-        for (const row of armPending) { appendJsonl(path, row); armDone.add(row.question_id); }
+        const armByQ = existingCByArmByQ.get(spec.arm)!;
+        for (const row of armPending) { appendJsonl(path, row); armByQ.set(row.question_id, row); }
       }
+      for (const row of pendingR) { appendJsonl(retrievalsPath, row); existingRByQ.set(row.question_id, row); }
       console.log(`[retrieve] ${convId}: ${convQs.length} questions retrieved (reranked=${system.fidelity.reranked_queries}, deferred=${system.fidelity.embedding_deferred_pages})`);
     }
     totalDeferred = system.fidelity.embedding_deferred_pages;
@@ -2609,15 +2653,18 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   if (scopedR.length !== questions.length || persistedDeferred > 0 || persistedRerankMissing > 0) {
     throw new Error(`gbrain retrieval receipt check failed: rows=${scopedR.length}/${questions.length}, deferred=${persistedDeferred}, rerank_missing=${persistedRerankMissing}`);
   }
+  const armContextsByQ = new Map<GbrainArmName, Map<string, ContextRow>>();
   const armTokenStats: Record<string, ArmDeliveredTokenStats> = {};
   for (const { spec, path } of armPaths) {
     const byQ = latestBy(readJsonl<ContextRow>(path), c => c.question_id);
+    armContextsByQ.set(spec.arm, byQ);
     const scopedC = questions.map(q => byQ.get(q.id)).filter((c): c is ContextRow => Boolean(c));
     if (scopedC.length !== questions.length) {
       throw new Error(`gbrain retrieval context check failed for ${spec.arm}: rows=${scopedC.length}/${questions.length}`);
     }
     armTokenStats[spec.arm] = summarizeArmContexts(spec.arm, spec.budgetTokens, spec.budgetUnit, scopedC, campaign.readers);
   }
+  assertConsistentArmContexts(campaign, questions, allR, armContextsByQ);
   const answerable = scopedR.filter(r => r.recall_all_5 !== null);
   const receipt = {
     schema: 'e6-locomo-retrieve-receipt/v1',
@@ -2965,7 +3012,7 @@ async function cmdJudge(argv: readonly string[], out: string) {
           const k = `${arm}|${reader}|${q.id}`;
           const prev = existing.get(k);
           const ans = answers.get(q.id);
-          if (!ans || !needsJudgment(ans, prev)) continue;
+          if (!ans || !needsJudgment(ans, prev, { requireDigest: campaign.requireJudgmentAnswerDigest })) continue;
           todo.push({ ans, q });
         }
       }
@@ -3641,7 +3688,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         if (a.safety_stop || a.outcome === 'safety_stop') { safetyStops++; continue; }
         if (a.outcome !== 'scored') { readerErrors++; continue; }
         if (!j || j.outcome !== 'scored' || j.score === null) { judgeErrors++; continue; }
-        if (typeof a.text === 'string' && (campaign.requireLaunchGatesBeforeCounted || j.answer_sha256 !== undefined)) {
+        if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
           const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
           if (j.answer_sha256 !== expectedDigest) { judgeErrors++; continue; }
         }
@@ -3688,7 +3735,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
       const j = judgmentsByKey.get(`${arm}|${reader}|${qid}`);
       if (!a || a.safety_stop || a.outcome !== 'scored') return null;
       if (!j || j.outcome !== 'scored' || j.score === null) return null;
-      if (typeof a.text === 'string' && (campaign.requireLaunchGatesBeforeCounted || j.answer_sha256 !== undefined)) {
+      if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
         const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
         if (j.answer_sha256 !== expectedDigest) return null;
       }

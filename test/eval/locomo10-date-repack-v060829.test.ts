@@ -634,19 +634,18 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       const arms = [campaign.gbrainArm, 'whole-conversation-paste'] as const;
       mkdirSync(join(dir, 'pilot', 'judgments'), { recursive: true });
       const partialJudgments: string[] = [];
-      const okAnsDigest = judgedAnswerDigest({ text: 'ok', context_sha256: 'ctx-pilot' });
       for (const arm of arms) {
         const armDir = join(dir, 'pilot', 'answers', arm);
         mkdirSync(armDir, { recursive: true });
         for (const reader of campaign.readers) {
           writeFileSync(join(armDir, `${slug(reader)}.ndjson`), JSON.stringify({ question_id: pilotQs[0]!.id, arm, reader, outcome: 'scored', text: 'ok', context_sha256: 'ctx-pilot' }) + '\n');
-          partialJudgments.push(JSON.stringify({ question_id: pilotQs[0]!.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1, answer_sha256: okAnsDigest }));
+          partialJudgments.push(JSON.stringify({ question_id: pilotQs[0]!.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1 }));
         }
       }
       writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), partialJudgments.join('\n') + '\n');
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(new RegExp(`missing pilot answer.*${pilotQs[1]!.id}`, 'i'));
 
-      // 5. Write all 10 scored pilot answers for all 3 readers x 2 arms, plus all 60 scored judgments -> PASSES
+      // 5. Write all 10 scored pilot answers for all 3 readers x 2 arms, plus all 60 legacy scored judgments (no answer_sha256) -> PASSES
       const judgmentLines: string[] = [];
       for (const arm of arms) {
         const armDir = join(dir, 'pilot', 'answers', arm);
@@ -656,7 +655,7 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
             pilotQs.map(q => JSON.stringify({ question_id: q.id, arm, reader, outcome: 'scored', text: 'ok', context_sha256: 'ctx-pilot' })).join('\n') + '\n',
           );
           for (const q of pilotQs) {
-            judgmentLines.push(JSON.stringify({ question_id: q.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1, answer_sha256: okAnsDigest }));
+            judgmentLines.push(JSON.stringify({ question_id: q.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1 }));
           }
         }
       }
@@ -1320,11 +1319,9 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
           for (let idx = 0; idx < qs.length; idx++) {
             const q = qs[idx]!;
             const ok = idx % 2 === 0;
-            const ansText = ok ? q.answer : 'wrong';
             allJudgments.push({
               question_id: q.id, conversation: q.conversation, category: q.category, arm, reader, judge,
               outcome: 'scored', score: ok ? 1 : 0, verdict: ok ? 'yes' : 'no', qa_trap: false, template: null, raw: [], calls: 1,
-              answer_sha256: judgedAnswerDigest({ text: ansText, context_sha256: `ctx-${q.id}` }),
             });
           }
         }
@@ -1403,12 +1400,11 @@ describe('Ex 14 Commit 1 runner-hardening fixes (GST-6062)', () => {
 
       // Direct helper unit check: assertCompleteJudgmentPool rejects unresolved reader_error/does_not_fit and computeJudgmentPoolSha256 is deterministic
       const ansMap = new Map<string, { outcome: 'scored' | 'does_not_fit'; safety_stop: boolean; context_sha256: string; text: string }>();
-      const jMap = new Map<string, { judge: string; outcome: 'scored'; verdict: 'yes'; score: number; answer_sha256: string }>();
-      const q1Digest = judgedAnswerDigest({ text: 'ok', context_sha256: 'c1' });
+      const jMap = new Map<string, { judge: string; outcome: 'scored'; verdict: 'yes'; score: number }>();
       for (const arm of arms) {
         for (const r of campaign.readers) {
           ansMap.set(`${arm}|${r}|q-001`, { outcome: 'scored', safety_stop: false, context_sha256: 'c1', text: 'ok' });
-          jMap.set(`${arm}|${r}|q-001`, { judge, outcome: 'scored', verdict: 'yes', score: 1, answer_sha256: q1Digest });
+          jMap.set(`${arm}|${r}|q-001`, { judge, outcome: 'scored', verdict: 'yes', score: 1 });
         }
       }
       const h1 = computeJudgmentPoolSha256({ campaignId: DATE_REPACK_CAMPAIGN_ID, judge, readers: campaign.readers, arms, questions: [{ id: 'q-001' }], ansMap, jRows: jMap });
