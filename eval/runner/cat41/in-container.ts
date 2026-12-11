@@ -20,11 +20,13 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { cpus, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { hashEmbedding } from '../lifecycle/fake-embedder.ts';
 import { scenarioById, type Box, type CmdResult, type Followup } from './scenarios.ts';
 import { parseSession } from './transcript.ts';
-import type { ContainerResult, Harness, ProviderRequest, SessionRecord, WrapperCall } from './types.ts';
+import type { ContainerEnvironmentStamp, ContainerResult, Harness, ProviderRequest, SessionRecord, WrapperCall } from './types.ts';
+import { writeSeparateDeliverables } from './verifier.ts';
 
 export const DRIVER_VERSION = 'cat41-driver-v1';
 const OUT = '/out';
@@ -343,15 +345,43 @@ async function runHarness(harness: Harness, model: string, prompt: string, opts:
 
 // ─── Main ────────────────────────────────────────────────────────────
 
+function buildEnvironmentStamp(startedUtc: string): ContainerEnvironmentStamp {
+  const cpuFloor = Number(process.env.CAT41_CPU_FLOOR ?? 1);
+  const cpuCeiling = Number(process.env.CAT41_CPU_CEILING ?? 3);
+  const memFloorMb = Number(process.env.CAT41_MEM_FLOOR_MB ?? 2048);
+  const memCeilingMb = Number(process.env.CAT41_MEM_CEILING_MB ?? 6144);
+  return {
+    cpu_floor: cpuFloor,
+    cpu_ceiling: cpuCeiling,
+    memory_floor_mb: memFloorMb,
+    memory_ceiling_mb: memCeilingMb,
+    burst_multiplier_cpu: Number((cpuCeiling / Math.max(0.1, cpuFloor)).toFixed(2)),
+    burst_multiplier_memory: Number((memCeilingMb / Math.max(1, memFloorMb)).toFixed(2)),
+    host_cpus: cpus().length,
+    host_memory_mb: Math.round(totalmem() / 1024 / 1024),
+    started_utc: process.env.CAT41_STARTED_UTC || startedUtc,
+  };
+}
+
 async function main() {
   const scenario = scenarioById(arg('scenario'));
   const harness = arg('harness') as Harness;
   const model = arg('model');
+  const startedAt = new Date().toISOString();
+  const envStamp = buildEnvironmentStamp(startedAt);
   const result: ContainerResult = {
-    version: DRIVER_VERSION, scenario: scenario.id, harness, model, repeat: Number(arg('repeat', '1')), started_at: new Date().toISOString(),
+    version: DRIVER_VERSION, scenario: scenario.id, harness, model, repeat: Number(arg('repeat', '1')), started_at: startedAt,
     setup: {}, sessions: [], wrapper_calls: [], provider_requests: [], probe: {}, harness_versions: {},
+    environment: envStamp,
   };
-  const write = () => writeFileSync(`${OUT}/result.json`, JSON.stringify(result, null, 2));
+  const write = (publishManifest = false) => {
+    if (result.environment) result.environment.finished_utc = new Date().toISOString();
+    writeFileSync(`${OUT}/result.json`, JSON.stringify(result, null, 2));
+    if (publishManifest) {
+      const transcripts = result.sessions.map(s => existsSync(`${OUT}/${s.raw_path}`) ? readFileSync(`${OUT}/${s.raw_path}`, 'utf8') : '');
+      writeSeparateDeliverables(OUT, result, transcripts, result.environment);
+    }
+  };
   captureHarness = process.argv.includes('--fake-harness-provider');
   try {
     if (captureHarness) {
@@ -388,7 +418,7 @@ async function main() {
     state.notes.install_spec = arg('install-spec');
     const t0 = Date.now();
     try { await scenario.setup(box); }
-    catch (e) { result.setup_error = (e as Error).message; write(); await finish(); return; }
+    catch (e) { result.setup_error = (e as Error).message; write(true); await finish(); return; }
     result.setup.setup_ms = Date.now() - t0;
     writeFileSync(ENV_FILE, Object.entries(state.gbrainEnv).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n');
     chmodSync(ENV_FILE, 0o644);
@@ -448,7 +478,7 @@ async function main() {
   } catch (e) {
     result.crash = (e as Error).stack ?? String(e);
   }
-  write();
+  write(true);
   await finish();
 }
 
