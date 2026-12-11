@@ -462,11 +462,21 @@ export function evaluateStage0Gate(
     reasons.push('detected ' + crossArmViolations + ' cross-arm tool isolation violation(s)');
   }
 
-  // Verify expected schedule completeness when planned slots are supplied.
+  // Verify expected schedule completeness and 1-to-1 slot counts when planned slots are supplied.
   if (options.expectedSlots && options.expectedSlots.length > 0) {
-    const presentSlots = new Set(trials.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id + '\0' + t.arm));
+    const expectedCounts = new Map<string, number>();
+    for (const s of options.expectedSlots) {
+      const key = s.model + '\0' + s.worldId + '\0' + s.taskId + '\0' + s.arm;
+      expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1);
+    }
+    const actualCounts = new Map<string, number>();
+    for (const t of trials) {
+      const key = t.model + '\0' + t.world_id + '\0' + t.task_id + '\0' + t.arm;
+      actualCounts.set(key, (actualCounts.get(key) ?? 0) + 1);
+    }
     const missingSlots = options.expectedSlots.filter(
-      s => !presentSlots.has(s.model + '\0' + s.worldId + '\0' + s.taskId + '\0' + s.arm),
+      s => (actualCounts.get(s.model + '\0' + s.worldId + '\0' + s.taskId + '\0' + s.arm) ?? 0) <
+        (expectedCounts.get(s.model + '\0' + s.worldId + '\0' + s.taskId + '\0' + s.arm) ?? 0),
     );
     if (missingSlots.length > 0) {
       reasons.push(
@@ -474,21 +484,37 @@ export function evaluateStage0Gate(
         missingSlots.slice(0, 4).map(s => s.model + '/' + s.worldId + '/' + s.taskId + '/' + s.arm).join(', '),
       );
     }
+    const extraSlots: string[] = [];
+    for (const [key, count] of actualCounts) {
+      const expected = expectedCounts.get(key) ?? 0;
+      if (count > expected) extraSlots.push(key.replaceAll('\0', '/') + ' (' + count + ' vs expected ' + expected + ')');
+    }
+    if (extraSlots.length > 0) {
+      reasons.push('found ' + extraSlots.length + ' unexpected/duplicate Stage-0 slot(s): ' + extraSlots.slice(0, 4).join(', '));
+    }
   }
 
-  // Require paired (model, world_id, task_id) coverage across gbrain and files.
+  // Require exact 1-to-1 paired counts per (model, world_id, task_id) across gbrain and files.
   const gbrainScored = scored.filter(t => t.arm === 'gbrain');
   const filesScored = scored.filter(t => t.arm === 'files');
   if (gbrainScored.length === 0) reasons.push('no scored gbrain trials in Stage-0 run');
   if (filesScored.length === 0) reasons.push('no scored files baseline trials in Stage-0 run');
 
-  const gbrainPairKeys = new Set(gbrainScored.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id));
-  const filesPairKeys = new Set(filesScored.map(t => t.model + '\0' + t.world_id + '\0' + t.task_id));
-  const allPairKeys = new Set([...gbrainPairKeys, ...filesPairKeys]);
-  const unpairedKeys = [...allPairKeys].filter(k => !gbrainPairKeys.has(k) || !filesPairKeys.has(k));
+  const gbrainCounts = new Map<string, number>();
+  for (const t of gbrainScored) {
+    const k = t.model + '\0' + t.world_id + '\0' + t.task_id;
+    gbrainCounts.set(k, (gbrainCounts.get(k) ?? 0) + 1);
+  }
+  const filesCounts = new Map<string, number>();
+  for (const t of filesScored) {
+    const k = t.model + '\0' + t.world_id + '\0' + t.task_id;
+    filesCounts.set(k, (filesCounts.get(k) ?? 0) + 1);
+  }
+  const allPairKeys = new Set([...gbrainCounts.keys(), ...filesCounts.keys()]);
+  const unpairedKeys = [...allPairKeys].filter(k => (gbrainCounts.get(k) ?? 0) !== (filesCounts.get(k) ?? 0));
   if (unpairedKeys.length > 0) {
     reasons.push(
-      'found ' + unpairedKeys.length + ' unpaired Stage-0 (model, world, task) slot(s) lacking a matched counterpart arm',
+      'found ' + unpairedKeys.length + ' unpaired Stage-0 (model, world, task) slot(s) with mismatched gbrain/files counts',
     );
   }
 
@@ -699,7 +725,7 @@ export async function regradeStage0RunDir(
       if (!manifestArmSet.has(saved.arm)) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + saved.trial_id + ' arm ' + saved.arm + ' is not in manifest.arms');
       }
-      const slotKey = saved.model + '\0' + saved.world_id + '\0' + saved.task_id + '\0' + saved.arm + '\0' + String(saved.trial_index ?? 0);
+      const slotKey = saved.model + '\0' + saved.world_id + '\0' + saved.task_id + '\0' + saved.arm;
       if (seenSlotKeys.has(slotKey)) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate trial slot for ' + saved.trial_id);
       }

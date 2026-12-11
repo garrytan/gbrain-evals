@@ -35,6 +35,7 @@ export const FILES_SERVER_MAX_READ_LINES = 2_000;
 export const FILES_SERVER_MAX_READ_CHARS = 40_000;
 export const FILES_SERVER_MAX_GREP_PATTERN_LENGTH = 500;
 const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/;
+const QUANTIFIED_ALTERNATION_RE = /\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[+*{]/;
 
 function isInsideRoot(rootReal: string, candidateReal: string): boolean {
   const rel = relative(rootReal, candidateReal);
@@ -293,7 +294,7 @@ export function createConfinedFilesServer(worldDir: string): ConfinedFilesServer
       if (pattern.length > FILES_SERVER_MAX_GREP_PATTERN_LENGTH) {
         throw new PathConfinementError('INVALID_REGEX', 'grep pattern exceeds max length ' + FILES_SERVER_MAX_GREP_PATTERN_LENGTH);
       }
-      if (NESTED_QUANTIFIER_RE.test(pattern)) {
+      if (NESTED_QUANTIFIER_RE.test(pattern) || QUANTIFIED_ALTERNATION_RE.test(pattern)) {
         throw new PathConfinementError('INVALID_REGEX', 'grep pattern rejected due to nested quantifier backtracking risk');
       }
       let regex: RegExp;

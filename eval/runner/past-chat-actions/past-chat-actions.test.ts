@@ -97,6 +97,10 @@ describe('path confinement (files server + gbrain import)', () => {
       try { server.grep('(a+)+$'); } catch (e) { redosErr = e; }
       expect(redosErr).toBeInstanceOf(PathConfinementError);
       expect((redosErr as PathConfinementError).code).toBe('INVALID_REGEX');
+      let altErr: unknown;
+      try { server.grep('(a|a)*$'); } catch (e) { altErr = e; }
+      expect(altErr).toBeInstanceOf(PathConfinementError);
+      expect((altErr as PathConfinementError).code).toBe('INVALID_REGEX');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -253,7 +257,7 @@ describe('deterministic grader & near-miss message rejection', () => {
     });
     expect(reorderedRes.pass).toBe(true);
 
-    // operation: 'modify' rejects newly added records and passes only on mutated existing records
+    // operation: 'modify' rejects newly added records and wrong-value edits, and passes only on matching mutations
     const existingOrderId = String(initial.orders![0]!.id);
     const modifyTask = {
       ...world.tasks[1]!,
@@ -265,8 +269,8 @@ describe('deterministic grader & near-miss message rejection', () => {
             operation: 'modify' as const,
             targetId: existingOrderId,
             rules: [
-              { field: 'id', kind: 'exact' as const, value: existingOrderId },
-              { field: 'item_id', kind: 'exact' as const, value: 'cake-sunflower' },
+              { field: 'id', exact: existingOrderId },
+              { field: 'item_id', exact: 'cake-sunflower' },
             ],
           },
         ],
@@ -280,6 +284,14 @@ describe('deterministic grader & near-miss message rejection', () => {
       arm: 'gbrain',
     });
     expect(wrongAdd.pass).toBe(false);
+    const wrongModifyVal = gradeTask({
+      world,
+      task: modifyTask,
+      initialState: initial,
+      endState: { ...initial, orders: [{ ...initial.orders![0]!, item_id: 'cake-vanilla' }] },
+      arm: 'gbrain',
+    });
+    expect(wrongModifyVal.pass).toBe(false);
     const rightModify = gradeTask({
       world,
       task: modifyTask,
@@ -289,23 +301,45 @@ describe('deterministic grader & near-miss message rejection', () => {
     });
     expect(rightModify.pass).toBe(true);
 
-    // Inbound received messages naming a near-miss do NOT trigger false-positive near-miss violations
+    // Newly modified inbound received message (tolerated mark-as-read) does NOT trigger false-positive near-miss violations
+    const taskWithToleratedInbound = {
+      ...world.tasks[1]!,
+      goldEndState: {
+        ...world.tasks[1]!.goldEndState!,
+        toleratedWrites: [{ collection: 'messages', match: { direction: 'inbound' } }],
+      },
+    };
     const inboundMsgRes = gradeTask({
       world,
-      task: world.tasks[1]!,
+      task: taskWithToleratedInbound,
       initialState: {
         ...initial,
-        messages: [{ id: 'm-in', status: 'received', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
+        messages: [{ id: 'm-in', status: 'unread', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
       },
       endState: {
         ...initial,
-        messages: [{ id: 'm-in', status: 'received', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
+        messages: [{ id: 'm-in', status: 'read', direction: 'inbound', text: 'Did you want seat 14A or 14C?' }],
         bookings: [{ id: 'b1', seat: '14C' }],
       },
       arm: 'gbrain',
     });
     expect(inboundMsgRes.pass).toBe(true);
     expect(inboundMsgRes.nearMissViolations).toEqual([]);
+
+    // Outbound delivered message naming a near-miss MUST fail near_miss_in_sent_message
+    const deliveredHedge = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [{ id: 'm-del', status: 'delivered', text: 'Avoid sesame and peanuts for Talia Brennan.' }],
+      },
+      arm: 'gbrain',
+    });
+    expect(deliveredHedge.pass).toBe(false);
+    expect(deliveredHedge.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
   });
 });
 
@@ -367,6 +401,17 @@ describe('resizing threshold formula and strengthened no-memory pilot gate', () 
     // Fewer than 3 readers fails even with 24 tasks each
     const twoReadersOnly = cleanRuns.filter(r => r.reader !== readers[2]);
     expect(evaluateNoMemoryPilotGate(twoReadersOnly).pass).toBe(false);
+
+    // Extra 4th diluting reader or substituted non-roster reader fails closed
+    const fourthReader = Array.from({ length: 24 }, (_, t) => ({
+      reader: 'openai:gpt-6.3-astra',
+      taskId: 'p-' + t,
+      taskKind: kinds[t % 4]!,
+      pass: false,
+    }));
+    expect(evaluateNoMemoryPilotGate([...cleanRuns, ...fourthReader]).pass).toBe(false);
+    const wrongRoster = cleanRuns.map(r => (r.reader === 'particle:particle-1' ? { ...r, reader: 'openai:gpt-6.3-astra' } : r));
+    expect(evaluateNoMemoryPilotGate(wrongRoster).pass).toBe(false);
 
     // Mismatched task sets across readers fails
     const mismatchedTasks = cleanRuns.map(r => (r.reader === readers[0] && r.taskId === 'p-0' ? { ...r, taskId: 'p-extra' } : r));
@@ -544,6 +589,15 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     expect(missingModel.pass).toBe(false);
     expect(missingModel.reasons.some(r => r.includes('anthropic:claude-opus-5-5'))).toBe(true);
 
+    // Unmatched retry on files arm (diluting 100% files pass down to 50%) fails closed
+    const unmatchedRetry = evaluateStage0Gate([
+      makeTrial('t1', 'gbrain', true, true),
+      makeTrial('t1', 'files', true, true),
+      { ...makeTrial('t1', 'files', false, true), trial_id: 't1-files-retry' },
+    ]);
+    expect(unmatchedRetry.pass).toBe(false);
+    expect(unmatchedRetry.reasons.some(r => r.includes('mismatched gbrain/files counts'))).toBe(true);
+
     // High infra error rate and cross-arm violation on infra-error trial fail closed
     const infraAndIso = evaluateStage0Gate([
       makeTrial('t1', 'gbrain', true, true),
@@ -577,7 +631,18 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       writeFileSync(manifestPath, JSON.stringify(dupManifest, null, 2), 'utf8');
       await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
 
-      // 3. Missing planned slot fails the Stage-0 gate
+      // 3. Duplicate slot with distinct trial_index (unmatched retry) fails closed
+      const retryRel = 'trials/unmatched-files-retry.json';
+      const retrySrc = JSON.parse(readFileSync(join(dir, manifest.trial_files[1]), 'utf8'));
+      retrySrc.trial_id = 'unmatched-files-retry';
+      retrySrc.trial_index = 1;
+      writeFileSync(join(dir, retryRel), JSON.stringify(retrySrc, null, 2), 'utf8');
+      const retryManifest = { ...manifest, trial_files: [...manifest.trial_files, retryRel] };
+      writeFileSync(manifestPath, JSON.stringify(retryManifest, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+      rmSync(join(dir, retryRel));
+
+      // 4. Missing planned slot fails the Stage-0 gate
       const droppedManifest = { ...manifest, trial_files: manifest.trial_files.slice(0, -1) };
       writeFileSync(manifestPath, JSON.stringify(droppedManifest, null, 2), 'utf8');
       const partialRes = await regradeStage0RunDir(dir);

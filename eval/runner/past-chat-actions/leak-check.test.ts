@@ -144,14 +144,31 @@ describe('checkWorld', () => {
     const world = cleanWorld();
     // Allowlist for catalog.attributes must NOT exempt banned metadata/note sub-keys.
     (world.serviceState!.catalog![0]!.attributes as Record<string, unknown>).note = 'Safe for sesame allergy';
-    // Object key itself leaking a gold fact must be caught.
+    // Object keys at root, contact, catalog, and order levels leaking gold facts must all be caught.
+    (world.serviceState as Record<string, unknown>)['seat_14C_root'] = true;
+    (world.serviceState!.contacts![0] as Record<string, unknown>)['seat_14C_contact'] = true;
+    (world.serviceState!.catalog![0] as Record<string, unknown>)['seat_14C_catalog'] = true;
     (world.serviceState!.orders![0] as Record<string, unknown>)['seat_14C_pref'] = true;
     // Unlisted custom root key on serviceState must still be leak-checked.
     (world.serviceState as Record<string, unknown>).profileHint = 'Talia Brennan';
     const leaks = checkWorld(world).leaks.filter(l => l.place === 'service_state');
     expect(leaks).toContainEqual({ fact: 'niece-allergy', form: 'sesame', place: 'service_state', at: 'serviceState.catalog[0].attributes.note' });
+    expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.seat_14C_root' });
+    expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.contacts[0].seat_14C_contact' });
+    expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.catalog[0].seat_14C_catalog' });
     expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.orders[0].seat_14C_pref' });
     expect(leaks).toContainEqual({ fact: 'niece-name', form: 'talia brennan', place: 'service_state', at: 'serviceState.profileHint' });
+
+    // Duplicate serviceState record IDs and invalid requiredChange operation/targetId are flagged as world problems.
+    const badWorld = cleanWorld();
+    badWorld.serviceState!.orders!.push({ ...badWorld.serviceState!.orders![0]! });
+    badWorld.tasks[0]!.goldEndState!.requiredChanges[0]!.operation = 'update' as unknown as 'add';
+    badWorld.tasks[1]!.goldEndState!.requiredChanges[0]!.operation = 'modify';
+    badWorld.tasks[1]!.goldEndState!.requiredChanges[0]!.targetId = 'missing-id';
+    const badCheck = checkWorld(badWorld);
+    expect(badCheck.problems.some(p => p.includes('duplicate record id'))).toBe(true);
+    expect(badCheck.problems.some(p => p.includes('invalid operation'))).toBe(true);
+    expect(badCheck.problems.some(p => p.includes('not found in serviceState'))).toBe(true);
   });
 
   test('fails when no conversation body states a gold fact', () => {

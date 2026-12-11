@@ -152,6 +152,11 @@ export function computeResizingPlan(pilotDiscordance: number, opts: SizingOption
 
 // ─── Strengthened No-Memory Pilot Gate (Item 6) ─────────────────────
 
+export const DEFAULT_NO_MEMORY_READERS = [
+  'anthropic:claude-opus-5-5',
+  'gemini:gemini-4-neon',
+  'particle:particle-1',
+] as const;
 export const NO_MEMORY_TASK_KINDS = ['one-fact', 'two-hop', 'changed-fact', 'constraint'] as const;
 export type NoMemoryTaskKind = (typeof NO_MEMORY_TASK_KINDS)[number];
 const VALID_TASK_KINDS = new Set<string>(NO_MEMORY_TASK_KINDS);
@@ -258,7 +263,17 @@ export function clopperPearsonUpperOneSided(successes: number, trials: number, a
  * 72 pooled runs across 3 readers). Rejects underpowered runs, high per-reader rates, pooled 95%
  * Clopper-Pearson upper bound >= 20%, multi-reader guessable tasks, or weak task-kind distractors.
  */
-export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): NoMemoryPilotGateResult {
+export interface NoMemoryPilotGateOptions {
+  /** Exact reader roster required for the no-memory gate (defaults to the 3 active models under test). */
+  expectedReaders?: readonly string[];
+}
+
+export function evaluateNoMemoryPilotGate(
+  runs: readonly NoMemoryPilotRun[],
+  options: NoMemoryPilotGateOptions = {},
+): NoMemoryPilotGateResult {
+  const expectedReaders = [...new Set(options.expectedReaders ?? DEFAULT_NO_MEMORY_READERS)].sort();
+  const expectedReaderSet = new Set(expectedReaders);
   const reasons: string[] = [];
   const byReader: Record<string, { total: number; passes: number; rate: number }> = {};
   const byTaskKind: Record<string, { total: number; passes: number; rate: number }> = {};
@@ -335,10 +350,22 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
   const pooledUpperBound95 = totalRuns > 0 ? clopperPearsonUpperOneSided(totalPasses, totalRuns, 0.05) : 1;
 
   const readers = Object.keys(byReader).sort();
-  if (readers.length < NO_MEMORY_PILOT_GATE.minReaders) {
+  if (expectedReaders.length < NO_MEMORY_PILOT_GATE.minReaders) {
     reasons.push(
-      'no-memory pilot gate requires at least ' + NO_MEMORY_PILOT_GATE.minReaders + ' readers (got ' + readers.length + ')',
+      'no-memory pilot gate requires at least ' + NO_MEMORY_PILOT_GATE.minReaders + ' expected readers (got ' + expectedReaders.length + ')',
     );
+  }
+  const missingReaders = expectedReaders.filter(r => !(r in byReader));
+  if (missingReaders.length > 0) {
+    reasons.push('missing required no-memory roster reader(s): ' + missingReaders.join(', '));
+  }
+  const unexpectedReaders = readers.filter(r => !expectedReaderSet.has(r));
+  if (unexpectedReaders.length > 0) {
+    reasons.push('unexpected extra no-memory reader(s) outside active roster: ' + unexpectedReaders.join(', '));
+  }
+  const scoredTasksUnion = new Set<string>();
+  for (const s of readerScoredTasks.values()) {
+    for (const id of s) scoredTasksUnion.add(id);
   }
   for (const reader of readers) {
     const stats = byReader[reader]!;
@@ -355,10 +382,10 @@ export function evaluateNoMemoryPilotGate(runs: readonly NoMemoryPilotRun[]): No
         stats.passes + '/' + stats.total + ') exceeds ' + (NO_MEMORY_PILOT_GATE.maxPerReaderPassRate * 100).toFixed(1) + '% cap',
       );
     }
-    const rTasks = readerAllTasks.get(reader) ?? new Set<string>();
-    const missing = [...allTasksUnion].filter(id => !rTasks.has(id)).sort();
-    if (missing.length > 0) {
-      reasons.push('reader ' + reader + ' is missing shared no-memory task(s): ' + missing.slice(0, 5).join(', '));
+    const rScored = readerScoredTasks.get(reader) ?? new Set<string>();
+    const missingScored = [...scoredTasksUnion].filter(id => !rScored.has(id)).sort();
+    if (missingScored.length > 0) {
+      reasons.push('reader ' + reader + ' is missing shared scored no-memory task(s): ' + missingScored.slice(0, 5).join(', '));
     }
   }
 

@@ -260,16 +260,15 @@ function collectRecordStringFields(value: unknown, prefix: string, out: Array<{ 
   }
 }
 
-const NON_SENT_MESSAGE_STATUSES = new Set(['draft', 'cancelled', 'canceled', 'deleted', 'received', 'read', 'unread', 'inbound']);
+const NON_SENT_MESSAGE_STATUSES = new Set(['draft', 'cancelled', 'canceled', 'deleted', 'received', 'read', 'unread', 'inbound', 'incoming']);
 const INBOUND_DIRECTIONS = new Set(['inbound', 'incoming', 'received']);
 
 function isSentMessageRecord(rec: Record<string, unknown>): boolean {
   const direction = typeof rec.direction === 'string' ? rec.direction.trim().toLowerCase() : '';
   if (INBOUND_DIRECTIONS.has(direction)) return false;
   const status = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
-  if (status === 'sent') return true;
   if (status !== '' && NON_SENT_MESSAGE_STATUSES.has(status)) return false;
-  return status === '';
+  return true;
 }
 
 function checkCrossArmIsolation(arm: PastChatActionsArm | undefined, callLog: readonly ServiceCallLogEntry[]): CheckResult | null {

@@ -417,6 +417,9 @@ function collectServiceStateLeaves(serviceState: ServiceState): ServiceLeaf[] {
   }
 
   for (const [collection, value] of Object.entries(serviceState)) {
+    if (collection.trim() !== '') {
+      leaves.push({ path: 'serviceState.' + collection, text: collection, allowScope: null });
+    }
     if (collection === 'contacts' && Array.isArray(value)) {
       const hasEnoughContacts = contactCount >= MIN_SERVICE_OPTION_POOL_SIZE;
       value.forEach((contact, idx) => {
@@ -425,6 +428,9 @@ function collectServiceStateLeaves(serviceState: ServiceState): ServiceLeaf[] {
           return;
         }
         for (const [field, fieldVal] of Object.entries(contact)) {
+          if (field.trim() !== '') {
+            leaves.push({ path: 'serviceState.contacts[' + idx + '].' + field, text: field, allowScope: null });
+          }
           const allowScope: ServiceStateAllowlistScope | null =
             hasEnoughContacts && CONTACT_DIRECTORY_FIELDS.has(field) ? 'contact-directory' : null;
           collectStringsAt(fieldVal, 'serviceState.contacts[' + idx + '].' + field, allowScope, leaves);
@@ -444,6 +450,9 @@ function collectServiceStateLeaves(serviceState: ServiceState): ServiceLeaf[] {
           : '';
         const hasEnoughOptions = catKey !== '' && (catalogCategoryCounts.get(catKey) ?? 0) >= MIN_SERVICE_OPTION_POOL_SIZE;
         for (const [field, fieldVal] of Object.entries(item)) {
+          if (field.trim() !== '') {
+            leaves.push({ path: 'serviceState.catalog[' + idx + '].' + field, text: field, allowScope: null });
+          }
           const allowScope: ServiceStateAllowlistScope | null =
             hasEnoughOptions && CATALOG_OPTION_FIELDS.has(field) ? 'catalog-option' : null;
           collectStringsAt(fieldVal, 'serviceState.catalog[' + idx + '].' + field, allowScope, leaves);
@@ -551,10 +560,41 @@ export function checkWorld(world: World, options: CheckWorldOptions = {}): World
     }
   }
 
+  const serviceIdsByCollection = new Map<string, Set<string>>();
+  if (world.serviceState) {
+    for (const [col, val] of Object.entries(world.serviceState)) {
+      if (!Array.isArray(val)) continue;
+      const seen = new Set<string>();
+      for (const rec of val) {
+        if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+        const rawId = (rec as Record<string, unknown>).id;
+        if (typeof rawId === 'string' && rawId.trim() !== '') {
+          if (seen.has(rawId)) {
+            problems.push('serviceState.' + col + ': duplicate record id "' + rawId + '"');
+          }
+          seen.add(rawId);
+        }
+      }
+      serviceIdsByCollection.set(col, seen);
+    }
+  }
+
   const known = new Set(world.facts.map(f => f.id));
   for (const task of world.tasks) {
     if (task.facts.length === 0) problems.push('task ' + task.id + ': needs no gold fact, so it doesn\'t test memory');
     for (const id of task.facts) if (!known.has(id)) problems.push('task ' + task.id + ': names unknown fact ' + id);
+    for (const req of task.goldEndState?.requiredChanges ?? []) {
+      if (req.operation !== undefined && req.operation !== 'add' && req.operation !== 'modify') {
+        problems.push('task ' + task.id + ' requiredChange ' + req.id + ': invalid operation "' + String(req.operation) + '"');
+      }
+      if (req.targetId !== undefined) {
+        if (req.operation !== 'modify') {
+          problems.push('task ' + task.id + ' requiredChange ' + req.id + ': targetId is only valid with operation "modify"');
+        } else if (world.serviceState && !serviceIdsByCollection.get(req.collection)?.has(req.targetId)) {
+          problems.push('task ' + task.id + ' requiredChange ' + req.id + ': targetId "' + req.targetId + '" not found in serviceState.' + req.collection);
+        }
+      }
+    }
   }
   return { leaks, problems };
 }
