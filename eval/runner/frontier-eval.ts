@@ -376,6 +376,7 @@ export function aggregateMultiChannelRewards(
   let hasTrialIndex = false;
   let hasNoTrialIndex = false;
   const trialIdentities = new Set<string>();
+  const unindexedTaskIds = new Set<string>();
   const attemptedTasks = new Set<string>();
 
   for (let i = 0; i < rewards.length; i++) {
@@ -408,6 +409,14 @@ export function aggregateMultiChannelRewards(
       trialIdentities.add(identity);
     } else {
       hasNoTrialIndex = true;
+      if (r.task_id !== undefined) {
+        if (unindexedTaskIds.has(r.task_id)) {
+          throw new Error(
+            'aggregateMultiChannelRewards: repeated task_id "' + r.task_id + '" requires distinct trial_index values to compute multi-trial reliability',
+          );
+        }
+        unindexedTaskIds.add(r.task_id);
+      }
     }
     attemptedTasks.add(r.task_id !== undefined ? 'task:' + r.task_id : '__trial_' + i);
   }

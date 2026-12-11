@@ -97,13 +97,13 @@ export interface ResolvedReasoningLoopConfig {
   thinking_budget: number | null;
 }
 
-/** Normalize provider prefixes (anthropic:, google/, openrouter:google/) and trailing -YYYYMMDD, @version, or -latest aliases. */
+/** Normalize known provider prefixes (anthropic:, google/, openrouter:google/) and trailing :variant, @version, -YYYYMMDD, -latest, -preview, or -exp aliases. */
 export function normalizeReasoningModelId(model: string): string {
   return model
     .trim()
     .toLowerCase()
-    .replace(/^(?:[a-z0-9_-]+[:/])+/, '')
-    .replace(/(?:@[a-z0-9._-]+|-\d{8}|-latest)+$/, '');
+    .replace(/^(?:(?:anthropic|google|openai|openrouter|gemini|particle|vertex|bedrock|azure|xai|meta|deepseek|models)[:/])+/, '')
+    .replace(/(?::[a-z0-9._-]+|@[a-z0-9._-]+|-\d{8}|-(?:latest|preview|exp))+$/, '');
 }
 
 export function isFrontierReasoningModel(model: string): boolean {

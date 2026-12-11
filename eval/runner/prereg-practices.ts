@@ -296,40 +296,44 @@ export interface Stage0AuditReadinessResult {
 const AUDIT_MACHINE_PATH_RE =
   /(?:^|[\s"'\x60=(:,\[])(?:\/home\/[^/\s"'\x60]+\/|\/Users\/[^/\s"'\x60]+\/|\/root\/|\/private\/var\/|\/var\/folders\/|\/tmp\/|\/workspace\/|~\/\.capy\/|[A-Za-z]:\\Users\\)/;
 
-const REDACT_HOME_UNIX_RE = /\/(?:home|Users)\/[^/\s"'\x60<>]+(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_ROOT_UNIX_RE = /\/root(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_TMP_UNIX_RE = /\/(?:private\/var\/folders\/[^\s"'\x60<>]+|private\/var|var\/folders\/[^\s"'\x60<>]+|tmp)(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_WORKSPACE_RE = /\/workspace\/(?:[^/\s"'\x60<>]+\/)?/g;
+const REDACT_HOME_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/(?:home|Users)\/[^/\s"'\x60<>]+(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_ROOT_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/root(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_TMP_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/(?:private\/var\/folders\/[^\s"'\x60<>]+|private\/var|var\/folders\/[^\s"'\x60<>]+|tmp)(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_WORKSPACE_RE = /(?<![A-Za-z0-9_.:/-])\/workspace\/(?:[^/\s"'\x60<>]+\/)?/g;
 const REDACT_CAPY_WORK_RE = /~\/\.capy\/work\//g;
 const REDACT_CAPY_DIR_RE = /~\/\.capy\//g;
 const REDACT_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'\x60<>]+/g;
 const REDACT_URL_CRED_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/gi;
-const REDACT_BEARER_RE = /\b(Bearer|Basic|Token)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
-const REDACT_TOKEN_PREFIX_RE = /\b(?:sk-(?:ant-|proj-)?|AIza|github_pat_|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g;
+const REDACT_PEM_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+const REDACT_BEARER_RE =
+  /(?<![A-Za-z0-9_-])(Bearer|Basic)\s+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/g;
+const REDACT_TOKEN_PREFIX_RE =
+  /\b(?:sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|pa-[A-Za-z0-9_-]{20,}|AQ\.[0-9A-Za-z_-][0-9A-Za-z_.-]{19,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b/g;
 
 // Anchored linear-time KV secret patterns (single prefix quantifier -> O(N), zero backtracking):
 // 1) Escaped JSON quotes inside serialized strings: \"password\": \"...\"
 const REDACT_ESCAPED_JSON_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])(\\"[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)\\"\s*[:=]\s*\\")(?:\\\\.|[^"\\])*(\\")/gi;
+  /(?<![A-Za-z0-9_.-])(\\"[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)\\"\s*[:=]\s*\\")(?:\\\\.|[^"\\])*(\\")/gi;
 // 2) Double-quoted values (permits apostrophes inside double-quoted credentials)
 const REDACT_DQUOTED_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|')?\s*[:=]\s*")((?:\\.|[^"\\])*)(")/gi;
+  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|')?\s*[:=]\s*")((?:\\.|[^"\\])*)(")/gi;
 // 3) Single-quoted values (permits double quotes inside single-quoted credentials)
 const REDACT_SQUOTED_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|')?\s*[:=]\s*')((?:\\.|[^'\\])*)(')/gi;
+  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|')?\s*[:=]\s*')((?:\\.|[^'\\])*)(')/gi;
 // 4) Unquoted Authorization / Proxy-Authorization headers (redacts entire scheme + credential value)
 const REDACT_AUTH_HEADER_RE =
   /(?<![A-Za-z0-9_.-])((?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/gi;
-// 5) Unquoted key=value or Header: value (matches *-key and optional quoted keys; preserves plural *_tokens)
+// 5) Unquoted key=value or Header: value (matches *_key/*-key, cookie, and optional quoted keys; preserves plural *_tokens)
 const REDACT_UNQUOTED_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))([^\s"',;}{)\]]+)/gi;
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))([^\s"',;}{)\]]+)/gi;
 const TRAILING_PARTIAL_REDACT_MARKER_RE = /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?:_(?:K(?:E(?:Y)?)?)?)?)?)?)?)?)?)?)?)?$/;
 const TRAILING_DANGLING_SECRET_KEY_RE =
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*$/i;
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*$/i;
 
 /** Redact credentials and machine-local paths from audit excerpts before persisting to JSON/Markdown. */
 export function redactAuditText(raw: string, maxLength = 400): string {
   let out = raw
+    .replace(REDACT_PEM_KEY_RE, '[REDACTED_KEY]')
     .replace(REDACT_URL_CRED_RE, '$1[REDACTED]@')
     .replace(REDACT_ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2')
     .replace(REDACT_DQUOTED_SECRET_RE, '$1[REDACTED]$3')
@@ -345,6 +349,7 @@ export function redactAuditText(raw: string, maxLength = 400): string {
     .replace(REDACT_CAPY_DIR_RE, '<capy>/')
     .replace(REDACT_TMP_UNIX_RE, '<tmp>')
     .replace(REDACT_WIN_HOME_RE, '~')
+    .replace(/(\[REDACTED\])[ \t]*[\r\n]+(?=\s*\S)/g, '$1; ')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -358,11 +363,12 @@ export function redactAuditText(raw: string, maxLength = 400): string {
 }
 
 const AUDIT_RAW_SECRET_CHECKS: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/i,
-  /\b(?:Bearer|Basic|Token)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i,
-  /\b(?:sk-(?:ant-|proj-)?|AIza|github_pat_|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/,
+  /(?<![A-Za-z0-9_-])(?:Bearer|Basic)\s+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/,
+  /\b(?:sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|pa-[A-Za-z0-9_-]{20,}|AQ\.[0-9A-Za-z_-][0-9A-Za-z_.-]{19,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b/,
   /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Bearer\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Basic\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))[^\s"',;}{)\]]+/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))[^\s"',;}{)\]]+/i,
 ];
 
 function hasUnredactedSecret(text: string): boolean {
@@ -384,6 +390,13 @@ const VALID_STAGE0_DISPOSITIONS = new Set<Stage0AuditDisposition>([
   'infra_issue',
   'valid_model_failure',
   'valid_pass',
+]);
+
+const VALID_STAGE0_SIGNALS = new Set<Stage0SignalKind>([
+  'infra_error',
+  'regressive_flip',
+  'unexpected_pass',
+  'failed_trial',
 ]);
 
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
@@ -426,7 +439,7 @@ export function checkStage0TranscriptAuditReady(
       problems.push('stage0 transcript audit run_id contains an unredacted credential');
     }
     if (options.expected_run_id !== undefined && audit.run_id !== options.expected_run_id) {
-      problems.push('stage0 transcript audit run_id ("' + audit.run_id + '") does not match expected_run_id ("' + options.expected_run_id + '")');
+      problems.push('stage0 transcript audit run_id does not match expected_run_id');
     }
   }
 
@@ -518,6 +531,9 @@ export function checkStage0TranscriptAuditReady(
   if (isNonNegInt(audit.selected_count) && items.length !== audit.selected_count) {
     problems.push('selected_count (' + audit.selected_count + ') does not match items.length (' + items.length + ')');
   }
+  if (isNonNegInt(audit.max_samples) && items.length > audit.max_samples) {
+    problems.push('items.length (' + items.length + ') exceeds max_samples (' + audit.max_samples + ')');
+  }
 
   if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
     const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
@@ -546,13 +562,34 @@ export function checkStage0TranscriptAuditReady(
     } else {
       seenAuditTrialIds.add(item.trial_id);
     }
+    let evidenceValid = true;
+    if (typeof item.task_id !== 'string' || item.task_id.trim() === '') {
+      problems.push(itemLabel + '.task_id must be a non-empty string');
+      evidenceValid = false;
+    }
+    if (typeof item.arm !== 'string' || item.arm.trim() === '') {
+      problems.push(itemLabel + '.arm must be a non-empty string');
+      evidenceValid = false;
+    }
+    if (typeof item.binary_pass !== 'boolean') {
+      problems.push(itemLabel + '.binary_pass must be boolean');
+      evidenceValid = false;
+    }
+    if (
+      !Array.isArray(item.signals) ||
+      item.signals.length === 0 ||
+      !item.signals.every(s => typeof s === 'string' && VALID_STAGE0_SIGNALS.has(s as Stage0SignalKind))
+    ) {
+      problems.push(itemLabel + '.signals must be a non-empty array of valid signal kinds');
+      evidenceValid = false;
+    }
     const disp = item.disposition as Stage0AuditDisposition;
     if (!VALID_STAGE0_DISPOSITIONS.has(disp)) {
-      problems.push(itemLabel + ' has invalid disposition "' + String(item.disposition) + '"');
+      problems.push(itemLabel + ' has invalid disposition');
     }
-    if (item.reviewed === true && disp !== 'pending' && VALID_STAGE0_DISPOSITIONS.has(disp)) {
+    if (evidenceValid && item.reviewed === true && disp !== 'pending' && VALID_STAGE0_DISPOSITIONS.has(disp)) {
       reviewedCount += 1;
-    } else {
+    } else if (item.reviewed !== true || disp === 'pending' || !VALID_STAGE0_DISPOSITIONS.has(disp)) {
       problems.push(itemLabel + ' is not yet reviewed with a non-pending disposition');
     }
     if (disp === 'grader_bug' || disp === 'grader_exploit') {

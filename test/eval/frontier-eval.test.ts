@@ -443,6 +443,11 @@ describe('RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards', ()
     expect(() => aggregateMultiChannelRewards([
       makeReward({ task_id: undefined, trial_index: 0 }),
     ])).toThrow(/trial_index without task_id/);
+    expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: 'T1', binary_pass: true }),
+      makeReward({ task_id: 'T1', binary_pass: true }),
+      makeReward({ task_id: 'T1', binary_pass: true }),
+    ], { k: 3 })).toThrow(/requires distinct trial_index/);
   });
 });
 
@@ -550,6 +555,10 @@ describe('assertReasoningLoopConfig & FRONTIER_REASONING_DEFAULTS', () => {
     expect(isFrontierReasoningModel('constructor')).toBe(false);
     expect(getFrontierReasoningDefaults('constructor')).toBeNull();
     expect(isFrontierReasoningModel('toString')).toBe(false);
+    expect(normalizeReasoningModelId('google/gemini-4-neon:thinking')).toBe('gemini-4-neon');
+    expect(normalizeReasoningModelId('anthropic/claude-opus-5-5:beta')).toBe('claude-opus-5-5');
+    expect(normalizeReasoningModelId('gemini-4-neon-preview')).toBe('gemini-4-neon');
+    expect(validateReasoningLoopConfig({ model: 'google/gemini-4-neon:thinking', timeout_ms: 30_000, max_output_tokens: 8_000 }).length).toBeGreaterThan(0);
   });
 
   test('rejects <300s timeouts, 16K silent truncation, uncapped 65K+ outputs, missing thinking_budget, and thinking >= output', () => {
@@ -745,6 +754,22 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     const syntheticPrefixedKey = ['sk', 'ant', 'test1234567890'].join('-');
     expect(redactAuditText('api_key=' + syntheticPrefixedKey)).toBe('api_key=[REDACTED_KEY]');
     expect(redactAuditText('{"token":' + opaqueVal + '}')).toBe('{"token":[REDACTED]}');
+    // Voyage (pa-), Google (AQ.), AWS (AKIA), PEM block, *_KEY env assignments, and Cookie headers
+    const syntheticVoyage = ['pa', '1234567890abcdefghij1234567890ab'].join('-');
+    const syntheticGoogleAq = ['AQ', 'Ab8RN6L1234567890abcdef'].join('.');
+    const syntheticAws = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const syntheticPem = ['-----BEGIN ', 'PRIVATE KEY-----\nabc123\n-----END ', 'PRIVATE KEY-----'].join('');
+    expect(redactAuditText('err ' + syntheticVoyage)).toBe('err [REDACTED_KEY]');
+    expect(redactAuditText('err ' + syntheticGoogleAq)).toBe('err [REDACTED_KEY]');
+    expect(redactAuditText('err ' + syntheticAws)).toBe('err [REDACTED_KEY]');
+    expect(redactAuditText(syntheticPem)).toBe('[REDACTED_KEY]');
+    expect(redactAuditText('OPENAI_KEY=' + opaqueVal + ' Cookie: ' + opaqueVal)).toBe('OPENAI_KEY=[REDACTED] Cookie: [REDACTED]');
+    // Multiline Authorization header boundary stays valid after newline flattening, and ordinary prose / URLs are preserved
+    expect(redactAuditText('Authorization: ' + opaqueVal + '\nrequest failed')).toBe('Authorization: [REDACTED]; request failed');
+    expect(redactAuditText('Authorization: [REDACTED]\nrequest failed')).toBe('Authorization: [REDACTED]; request failed');
+    expect(redactAuditText('Basic understanding of token generation at https://example.com/home/page')).toBe(
+      'Basic understanding of token generation at https://example.com/home/page',
+    );
     // Truncating near [REDACTED] must never leave a partial marker that fails readiness
     const nearCutoff = 'x'.repeat(390) + ' token=' + opaqueVal;
     const truncatedAudit = buildStage0TranscriptAudit({
@@ -1048,6 +1073,41 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
       });
       expect(authLeak.ready).toBe(false);
       expect(authLeak.problems.some(p => p.includes('unredacted credential'))).toBe(true);
+
+      // Sanitized multiline Authorization excerpt + ordinary prose auditor notes pass cleanly
+      const sanitizedMultiline = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        items: readyAudit.items.map((it, idx) =>
+          idx === 0
+            ? {
+                ...it,
+                transcript_excerpt: redactAuditText('Authorization: [REDACTED]\nrequest failed'),
+                notes: 'Basic understanding of token generation verified',
+              }
+            : it,
+        ),
+      });
+      expect(sanitizedMultiline.ready).toBe(true);
+
+      // Run-id mismatch never echoes a sensitive run_id verbatim in diagnostics
+      const sensitiveRunMismatch = checkStage0TranscriptAuditReady(
+        { ...readyAudit, run_id: 'run-' + pat },
+        { expected_run_id: readyAudit.run_id },
+      );
+      expect(sensitiveRunMismatch.ready).toBe(false);
+      expect(sensitiveRunMismatch.problems.join('\n')).not.toContain(pat);
+
+      // Truncated selected item missing evidence fields (task_id, arm, binary_pass, signals) must not count as reviewed
+      const missingEvidence = checkStage0TranscriptAuditReady({
+        ...readyAudit,
+        items: readyAudit.items.map((it, idx) =>
+          idx === 0 ? ({ trial_id: it.trial_id, reviewed: true, disposition: 'valid_model_failure' } as unknown as typeof it) : it,
+        ),
+      });
+      expect(missingEvidence.ready).toBe(false);
+      expect(missingEvidence.reviewed_count).toBe(readyAudit.items.length - 1);
+      expect(missingEvidence.problems.some(p => p.includes('.task_id'))).toBe(true);
+      expect(missingEvidence.problems.some(p => p.includes('.signals'))).toBe(true);
 
       const idLeak = checkStage0TranscriptAuditReady({
         ...readyAudit,
