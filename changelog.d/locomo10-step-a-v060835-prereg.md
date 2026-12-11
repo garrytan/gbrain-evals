@@ -1,0 +1,5 @@
+### LoCoMo10 Step A and 12k balanced-budget refresh preregistration and runner hardening
+
+- Hardened `eval/runner/e6-locomo-refresh.ts` across all six deferred runner-edge checks (GST-6125): SQLite `preflight_run_id` verification before every paid stage, prior-preflight ledger evidence on legacy receipts omitting `budget_ledger_path`, rollback-safe first-preflight binding coordination with `BudgetRun.open`, output-specific provenance for legacy prior-only retrieve run IDs, `answer_sha256` persistence and verification on judgment rows, and 10 distinct preregistered pilot ID validation.
+- Wired the `gbrain_12k` production `balanced` 12,000-token reader budget arm alongside `gbrain_5k` and `whole-conversation-paste` with single-ingest retrieval, per-question and arm-level delivered reader token logging, and Particle request and `weight_version` persistence.
+- Registered the one-page preregistration [docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md](docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md) and registry record `2026-12-11-locomo10-step-a-v060835` on pinned `gbrain v0.60.835.0` (`02007baa3`).

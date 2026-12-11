@@ -1771,6 +1771,19 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Completed unanimous GO counted confirmation (docs/benchmarks/2026-12-10-inventory-proactive-v060833.md, preregistration docs/benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md) on pinned gbrain v0.60.833.0 (84745befc978870d613b4c4da07556f0c865d09e) across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1 using deterministic zero-LLM grading: arm1_proactive_tail cleared all 12 gate clauses on every model and pooled with 0/313 warm prefix mutations, 100% hop-1 opens, and lower unit cost and non-cached input than cold start and legacy prefix injection.',
   },
   {
+    id: '2026-12-11-locomo10-step-a-v060835', legacy_alias: '2026-12-11-locomo10-step-a-v060835', name: 'Counted 200-Q LoCoMo10 Step A and 12k balanced-budget refresh on gbrain v0.60.835.0',
+    family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
+    run: {
+      kind: 'listed',
+      reason: 'paid Row 6 LoCoMo10 200-question Step A and 12k balanced-budget refresh comparing gbrain_5k (continuity), gbrain_12k (production balanced 12k), and whole-conversation-paste across claude-opus-5-5, gemini-4-neon, and particle-1 on gbrain v0.60.835.0 with cross-family openai:gpt-6.2-astra judge and R138 blind 3-family panel (anthropic, xai, meta)',
+      command: 'bun eval/runner/e6-locomo-refresh.ts preflight --campaign 2026-12-11-locomo10-step-a-v060835 --out <empty-dir>',
+    },
+    cost_estimate: UNMEASURED, receipt_path: 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md (preregistered; results pending PR 2)',
+    headline: { metric: 'overall accuracy, multi-hop and per-category breakdown, conversation-clustered paired deltas (v0.60.829.0 -> v0.60.835.0 at 5k, 5k -> 12k budget delta, and each vs paste), delivered reader token distributions, and reader plus end-to-end cost per correct answer', denominator: '200 stratified LoCoMo10 questions across 10 conversations (seed q1-locomo, >=40 adversarial) x 3 arms (gbrain_5k, gbrain_12k, whole-conversation-paste) x 3 active readers' },
+    gate: 'report-only', evidence_maturity: 'independently-labeled-held-out',
+    contract: 'Runs the preregistered LoCoMo10 Step A and 12k balanced-budget refresh (docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md) on pinned gbrain v0.60.835.0 (02007baa33ad2ed542b5d56674c1aa21410ab1ed) with single-ingest dateRepack retrieval packed into gbrain_5k and gbrain_12k against whole-conversation-paste across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1, judged cross-family by openai:gpt-6.2-astra and verified by a 120-draw R138 blind 3-family panel (40 per arm; anthropic:claude-opus-5-5, xai:grok-4.7, meta:muse-spark-1.3; zero OpenAI or Google voters) after fail-closed keyless selftest, live key preflight with SQLite run-ID verification, fresh --out guard, and 10-question distinct-ID per-arm pilots.',
+  },
+  {
     id: '2026-12-09-locomo10-date-repack-v060829', legacy_alias: '2026-12-09-locomo10-date-repack-v060829', name: 'Counted 200-Q LoCoMo10 --date-repack refresh on gbrain v0.60.829.0',
     family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
     run: {

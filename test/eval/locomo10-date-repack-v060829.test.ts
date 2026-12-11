@@ -40,7 +40,10 @@ import {
   computeQuestionsSelectionSha256,
   judgeForReader,
   judgeGroupsForCampaign,
+  judgedAnswerDigest,
   loadFrozenLocomoSelection,
+  retrieveOutDirSha256,
+  selectPilotQuestions,
   type FrozenLocomoSelectionEntry,
   measurePreflightProbeCost,
   mergeRetrieveRuns,
@@ -530,9 +533,16 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       expect(jdgRes.exitCode).not.toBe(0);
       expect(jdgRes.stderr.toString()).toMatch(/preflight receipt/i);
 
-      // Seed a prior passing preflight receipt for the same window, then trigger a failing live recheck (missing keys in cleanEnv) -> prior receipt MUST be invalidated
+      // Seed a prior passing preflight receipt + SQLite preflight run for the same window, then trigger a failing live recheck (missing keys in cleanEnv) -> prior receipt MUST be invalidated
+      const pfLedger = join(dir, 'ledger.sqlite');
+      initLedger({ ledgerPath: pfLedger, programCapUsd: 5, reason: 'test-recheck' });
+      const pfRun = BudgetRun.open({ runner: 'e6-locomo-preflight:w-gate-test', budgetUsd: 1, estimateUsd: 0.03, ledgerPath: pfLedger, programCapUsd: 5 });
+      closeRun(pfLedger, pfRun.runId);
       const pfReceipt = join(dir, 'preflight-receipt.json');
-      writeFileSync(pfReceipt, JSON.stringify({ ok: true, mode: 'live', campaign: DATE_REPACK_CAMPAIGN_ID, paid_window: 'w-gate-test', checked_at: '2026-12-09T00:00:00Z' }));
+      writeFileSync(pfReceipt, JSON.stringify({
+        ok: true, mode: 'live', campaign: DATE_REPACK_CAMPAIGN_ID, paid_window: 'w-gate-test',
+        preflight_run_id: pfRun.runId, budget_ledger_path: pfLedger, checked_at: '2026-12-09T00:00:00Z',
+      }));
       const recheck = Bun.spawnSync(
         ['bun', runnerPath, 'preflight', '--out', dir, '--live-keys', '--paid-window', 'w-gate-test', '--budget-usd', '1', '--program-cap-usd', '5'],
         { cwd: ROOT, env: cleanEnv },
@@ -567,7 +577,8 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
     const slug = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, '_');
     const ledgerPath = join(dir, 'ledger.sqlite');
     const otherLedgerPath = join(dir, 'other-ledger.sqlite');
-    const pilotQs = Array.from({ length: 10 }, (_, i) => ({ id: `pq-${i + 1}`, conversation: 'c1', category: 'temporal' }));
+    const pilotQs = selectPilotQuestions(loadFrozenLocomoSelection() as unknown as Parameters<typeof selectPilotQuestions>[0], 10)
+      .map(q => ({ id: q.id, conversation: q.conversation, category: q.category }));
     try {
       // 1. Missing preflight-receipt.json
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/preflight receipt/i);
@@ -575,26 +586,32 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       // 2. Mismatched paid_window or missing checked_at fails closed
       writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
         ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-old', checked_at: '2026-12-09T00:00:00Z',
-        budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+        preflight_run_id: 'pf-placeholder', budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
       }));
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/passing live preflight/i);
 
       // 2b. Missing budget_ledger_path in receipt fails closed (Ex 14 #1)
       writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
         ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-1', checked_at: '2026-12-09T00:00:00Z',
-        gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+        preflight_run_id: 'pf-placeholder', gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
       }));
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/budget_ledger_path/i);
 
       // 2c. Receipt points to non-existent ledger file -> fails closed (Ex 14 #1)
       writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
         ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-1', checked_at: '2026-12-09T00:00:00Z',
-        budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+        preflight_run_id: 'pf-placeholder', budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
       }));
       expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/does not exist/i);
 
-      // Initialize real canonical ledger, then verify a different --budget-ledger is rejected (Ex 14 #1)
+      // Initialize real canonical ledger with a real preflight run, then verify a different --budget-ledger is rejected (Ex 14 #1 + GST-6125 #1)
       initLedger({ ledgerPath, programCapUsd: 85, reason: 'test-canonical' });
+      const pfRun = BudgetRun.open({ runner: 'e6-locomo-preflight:w-1', budgetUsd: 1, estimateUsd: 0.03, ledgerPath, programCapUsd: 85 });
+      closeRun(ledgerPath, pfRun.runId);
+      writeFileSync(join(dir, 'preflight-receipt.json'), JSON.stringify({
+        ok: true, mode: 'live', campaign: campaign.id, paid_window: 'w-1', checked_at: '2026-12-09T00:00:00Z',
+        preflight_run_id: pfRun.runId, budget_ledger_path: ledgerPath, gbrain_commit: campaign.gbrainCommit, gbrain_version: campaign.gbrainVersion,
+      }));
       initLedger({ ledgerPath: otherLedgerPath, programCapUsd: 85, reason: 'test-other' });
       expect(() => assertLivePreflightGate(dir, campaign, 'w-1', otherLedgerPath)).toThrow(/does not match live preflight receipt/i);
       expect(() => assertLivePreflightGate(dir, campaign, 'w-1', '')).toThrow(/missing --budget-ledger/i);
@@ -621,21 +638,21 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
         const armDir = join(dir, 'pilot', 'answers', arm);
         mkdirSync(armDir, { recursive: true });
         for (const reader of campaign.readers) {
-          writeFileSync(join(armDir, `${slug(reader)}.ndjson`), JSON.stringify({ question_id: 'pq-1', arm, reader, outcome: 'scored', answer: 'ok' }) + '\n');
-          partialJudgments.push(JSON.stringify({ question_id: 'pq-1', arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1 }));
+          writeFileSync(join(armDir, `${slug(reader)}.ndjson`), JSON.stringify({ question_id: pilotQs[0]!.id, arm, reader, outcome: 'scored', text: 'ok', context_sha256: 'ctx-pilot' }) + '\n');
+          partialJudgments.push(JSON.stringify({ question_id: pilotQs[0]!.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1 }));
         }
       }
       writeFileSync(join(dir, 'pilot', 'judgments', `${slug('openai:gpt-6.2-astra')}.ndjson`), partialJudgments.join('\n') + '\n');
-      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(/missing pilot answer.*pq-2/i);
+      expect(() => assertCountedLaunchGates(dir, campaign, 'w-1', ledgerPath)).toThrow(new RegExp(`missing pilot answer.*${pilotQs[1]!.id}`, 'i'));
 
-      // 5. Write all 10 scored pilot answers for all 3 readers x 2 arms, plus all 60 scored judgments -> PASSES
+      // 5. Write all 10 scored pilot answers for all 3 readers x 2 arms, plus all 60 legacy scored judgments (no answer_sha256) -> PASSES
       const judgmentLines: string[] = [];
       for (const arm of arms) {
         const armDir = join(dir, 'pilot', 'answers', arm);
         for (const reader of campaign.readers) {
           writeFileSync(
             join(armDir, `${slug(reader)}.ndjson`),
-            pilotQs.map(q => JSON.stringify({ question_id: q.id, arm, reader, outcome: 'scored', answer: 'ok' })).join('\n') + '\n',
+            pilotQs.map(q => JSON.stringify({ question_id: q.id, arm, reader, outcome: 'scored', text: 'ok', context_sha256: 'ctx-pilot' })).join('\n') + '\n',
           );
           for (const q of pilotQs) {
             judgmentLines.push(JSON.stringify({ question_id: q.id, arm, reader, judge: 'openai:gpt-6.2-astra', outcome: 'scored', score: 1 }));
@@ -773,12 +790,24 @@ describe('counted launch gates, provenance guards, cumulative retrieval cost, an
       expect(healed.retrieve_runs[rOther.runId]).toBeUndefined();
       expect(healed.cumulative_retrieve_usd).toBeCloseTo(0.25, 6);
 
-      // Lost run log on resume: prior receipt holds r1 (same window w-crash), retry logs only r2 -> BOTH r1 and r2 summed!
-      const lostLogPrior = {
+      // Lost run log on resume without output-specific provenance -> MUST FAIL CLOSED (GST-6125 #4)
+      const lostLogPriorNoProv = {
         retrieve_runs: { [r1.runId]: 0.25, [rOther.runId]: 0.99 },
         budget_run_id: r1.runId,
       };
-      const resumed = reconstructRetrieveRuns(lostLogPrior, [r2.runId], ledgerPath, false, { paidWindow: 'w-crash' });
+      expect(() => reconstructRetrieveRuns(lostLogPriorNoProv, [r2.runId], ledgerPath, false, { paidWindow: 'w-crash' })).toThrow(
+        /output-specific provenance/i,
+      );
+
+      // Lost run log on resume WITH output-specific provenance -> BOTH r1 and r2 summed while foreign-window rOther dropped!
+      const outSha = retrieveOutDirSha256(dir);
+      const lostLogPrior = {
+        retrieve_runs: { [r1.runId]: 0.25, [rOther.runId]: 0.99 },
+        budget_run_id: r1.runId,
+        out_dir_sha256: outSha,
+        retrieve_run_provenance: { [r1.runId]: outSha },
+      };
+      const resumed = reconstructRetrieveRuns(lostLogPrior, [r2.runId], ledgerPath, false, { paidWindow: 'w-crash', outDir: dir });
       expect(resumed.retrieve_runs[r1.runId]).toBeCloseTo(0.25, 6);
       expect(resumed.retrieve_runs[r2.runId]).toBeCloseTo(0.15, 6);
       expect(resumed.retrieve_runs[rOther.runId]).toBeUndefined();

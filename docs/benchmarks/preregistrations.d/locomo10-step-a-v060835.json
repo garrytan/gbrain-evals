@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "2026-12-11-locomo10-step-a-v060835",
+      "preregistration": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md",
+        "docs/benchmarks/2026-12-11-locomo10-step-a-v060835/**"
+      ],
+      "results_page": "docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md",
+      "registered": "2026-12-11",
+      "paid_tier": "under-500",
+      "gbrain_pin": "github:garrytan/gbrain#02007baa33ad2ed542b5d56674c1aa21410ab1ed",
+      "gbrain_version": "0.60.835.0",
+      "gbrain_package_sha256": "7826efbb16a737f4fe6aae8b7c62da8a6bfa5a49d526c4e394817e6fd92f1cff",
+      "decision": [
+        {
+          "if": "all three active readers complete 200-Q paired coverage across gbrain_5k, gbrain_12k, and whole-conversation-paste with zero retrieval-fidelity failures, logged delivered reader tokens, persisted Particle req.sent and weight_version metadata, and openai:gpt-6.2-astra passes its 120-draw R138 blind 3-family panel check (kappa >= 0.6, >=100 decided items, <=15% cant_tell drop, <=1% per-voter failures)",
+          "then": "publish docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md and update README Row 6 with the counted v0.60.835.0 scoreboard reporting gbrain_5k, gbrain_12k, and whole-conversation-paste accuracy, multi-hop and per-category breakdown, v0.60.829.0 -> v0.60.835.0 Step A delta at 5k, 5k -> 12k budget delta on v0.60.835.0, delivered reader token distributions, and cost per correct answer (whether gbrain wins, ties, or trails paste), without making any causal dates-closed-the-gap claim"
+        },
+        {
+          "if": "coverage is incomplete, retrieval fidelity fails (deferred embeddings or missing reranking), Particle request/weight_version provenance is missing, or the R138 blind 3-family judge panel fails its kappa, sample, drop-rate, or voter-failure gate",
+          "then": "hold judged accuracy numbers unpublished as unchecked, keep existing README Row 6 intact, and repair the defect by dated amendment before publishing"
+        }
+      ],
+      "arms": [
+        "gbrain_5k",
+        "gbrain_12k",
+        "whole-conversation-paste"
+      ],
+      "models": [
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.2-astra",
+          "role": "judge"
+        },
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "judge"
+        },
+        {
+          "model": "xai:grok-4.7",
+          "role": "judge"
+        },
+        {
+          "model": "meta:muse-spark-1.3",
+          "role": "judge"
+        },
+        {
+          "model": "openai:text-embedding-3-large",
+          "role": "embedder"
+        },
+        {
+          "model": "voyage:rerank-3-lite",
+          "role": "system-internal",
+          "system": "gbrain_5k and gbrain_12k (shipped retrieval reranker)"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "gbrain_5k",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "10-question distinct preregistered-ID (<=10%) stratified pilot confirms gbrain v0.60.835.0 ingests chronologically with zero deferred embeddings, 100% rerank coverage, dateRepack headers preserved, and ~5.4k raw-token continuity packing logged",
+          "judge_passes": "pilot judge calls parse cleanly on openai:gpt-6.2-astra across all three readers with answer_sha256 verified; full 120-draw R138 blind 3-family panel (anthropic, xai, meta; zero OpenAI or Google voters) gates publication with per-arm FP/FN error rates",
+          "units_supplied_at_rate": "pilot questions complete across claude-opus-5-5, gemini-4-neon, and particle-1 with Particle req.sent and weight_version persisted and zero rate-limit stops or stranded reservations"
+        },
+        {
+          "arm": "gbrain_12k",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "10-question distinct preregistered-ID (<=10%) stratified pilot confirms the same v0.60.835.0 retrieval packs cleanly at the production balanced 12,000-token (chars/4) budget with zero redundant re-ingests and exact delivered reader tokens logged",
+          "judge_passes": "pilot judge calls parse cleanly on openai:gpt-6.2-astra across all three readers with answer_sha256 verified; per-arm FP/FN error rates are checked in the 120-draw R138 panel (40 draws per arm)",
+          "units_supplied_at_rate": "pilot 12k prompts complete across claude-opus-5-5, gemini-4-neon, and particle-1 with Particle req.sent and weight_version persisted and zero context-cap or rate-limit failures"
+        },
+        {
+          "arm": "whole-conversation-paste",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "10-question distinct preregistered-ID (<=10%) stratified pilot confirms full conversations paste cleanly in numeric session-date order within all three readers' context windows with exact delivered reader tokens logged",
+          "judge_passes": "pilot judge calls parse cleanly on openai:gpt-6.2-astra across all three readers with answer_sha256 verified; per-arm error rates are checked separately in the 120-draw R138 panel",
+          "units_supplied_at_rate": "pilot whole-conversation prompts complete across claude-opus-5-5, gemini-4-neon, and particle-1 with Particle req.sent and weight_version persisted and zero context-cap or rate-limit failures"
+        }
+      ],
+      "judge_check": {
+        "judges": [
+          {
+            "model": "openai:gpt-6.2-astra",
+            "grades": [
+              "anthropic:claude-opus-5-5",
+              "gemini:gemini-4-neon",
+              "particle:particle-1"
+            ],
+            "labelled_outputs": 120,
+            "kappa_min": 0.6
+          }
+        ],
+        "read_per_arm": true
+      },
+      "interim_look": {
+        "not_required": "under-500 paid tier; fixed 200-Q LoCoMo10 Step A refresh with no early stopping rule"
+      }
+    }
+  ]
+}
