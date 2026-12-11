@@ -691,10 +691,18 @@ function addServed(run: AgentRun, model: unknown) {
 function addUsage(run: AgentRun, usage: unknown): { usage: NonNullable<LoopStepRecord['usage']>; usd: number } {
   const p = provider(run.model);
   const raw = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage as Record<string, unknown> : null;
+  const isNonNegNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   const inputTokensPresent = p === 'anthropic'
-    ? (raw !== null && typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens) && raw.input_tokens >= 0)
+    ? (raw !== null && isNonNegNum(raw.input_tokens))
     : undefined;
-  if (inputTokensPresent === false) run.incomplete_usage = true;
+  const nonAnthropicInputPresent = p === 'anthropic' || (raw !== null && (isNonNegNum(raw.prompt_tokens) || isNonNegNum(raw.input_tokens)));
+  const outputTokensPresent = raw !== null && (
+    p === 'anthropic'
+      ? isNonNegNum(raw.output_tokens)
+      : (isNonNegNum(raw.completion_tokens) || isNonNegNum(raw.output_tokens)
+        || (isNonNegNum(raw.total_tokens) && isNonNegNum(raw.prompt_tokens) && raw.total_tokens >= raw.prompt_tokens))
+  );
+  if (inputTokensPresent === false || !nonAnthropicInputPresent || !outputTokensPresent) run.incomplete_usage = true;
   const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', raw ?? undefined);
   const output = p === 'gemini' && raw !== null && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
     ? Math.max(u.output, raw.total_tokens - raw.prompt_tokens) : u.output;

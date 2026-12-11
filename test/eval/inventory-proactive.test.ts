@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
@@ -2263,7 +2263,8 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       const scrubbedBodyOnly = scrubAttemptError(`unclassified transport fault. Body: ${synthBodySecret}\nline2`);
       expect(scrubbedBodyOnly).toContain('Body: <raw provider body omitted>');
       expect(scrubbedBodyOnly).not.toContain(synthBodySecret);
-      // Bare numeric prefix on harness messages must not collapse into http=NNN, while sanitizeThrownError strips provider bodies and CLI stderr stays clean:
+      // cat40/loop.ts non-JSON 200 body format is scrubbed without collapsing ordinary turn counts into http=NNN:
+      expect(scrubAttemptError(`200 with a body that is not JSON: ${synthBodySecret}`)).toBe('http=200 malformed_provider_response (raw provider body omitted)');
       expect(scrubAttemptError('270 turns did not complete cleanly')).toBe('270 turns did not complete cleanly');
       const safeThrown402 = sanitizeThrownError(ptcl402);
       expect(safeThrown402).toBeInstanceOf(BudgetExceededError);
@@ -2366,10 +2367,29 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
         declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
       })).toThrow(/session identity mismatch/);
-      // Non-gitignored repo-internal ledger/output paths are refused before pilot spend, while /tmp and gitignored .budget/ or eval/reports/ are accepted:
+      // Non-gitignored repo-internal ledger/output paths (including via symlink alias into the checkout or when cwd differs from repo root) are refused before pilot spend:
       expect(() => assertPathOutsideTrackedSourceTree(join(process.cwd(), 'unignored-pilot-out'), '--output')).toThrow(/non-gitignored path/);
+      const repoAlias = join(tmp, 'repo-alias');
+      symlinkSync(process.cwd(), repoAlias);
+      expect(() => assertPathOutsideTrackedSourceTree(join(repoAlias, 'unignored-pilot-out'), '--output')).toThrow(/non-gitignored path/);
+      expect(() => assertPathOutsideTrackedSourceTree(join(repoAlias, '.budget', 'invp-window.sqlite'), '--budget-ledger')).not.toThrow();
       expect(() => assertPathOutsideTrackedSourceTree(join(process.cwd(), '.budget', 'invp-window.sqlite'), '--budget-ledger')).not.toThrow();
       expect(() => assertPathOutsideTrackedSourceTree(join(tmp, 'outside-pilot-out'), '--output')).not.toThrow();
+      // Separate-ledger counted run binds runBudgetMaxUsd to existingRun.budget_usd (95), not the full window cap (100):
+      const sepCountedLedger = join(tmp, 'sep-counted.sqlite');
+      const sepCountedRun = BudgetRun.open({ runner: 'test-sep-counted', budgetUsd: 95, ledgerPath: sepCountedLedger, programCapUsd: 100 });
+      const sepStarted = startPaidRun(
+        INVENTORY_PROACTIVE_CATEGORY_COUNTED,
+        paidRunBudgetOptions(budgetOptionsFrom(['--budget-ledger', sepCountedLedger, '--budget-run-id', sepCountedRun.runId]), 100, sepCountedRun.budgetUsd),
+      );
+      try {
+        setRunBudget({ ledgerPath: sepCountedLedger, runId: sepCountedRun.runId, budgetUsd: 100 });
+        expect(() => sepStarted.run.reserve(0.01, 'after-counted-raise-past-verified-run-budget')).toThrow(BudgetExceededError);
+      } finally {
+        sepStarted.run.close({ finish: false });
+        sepStarted.guard.uninstall();
+      }
+      sepCountedRun.close({ finish: false });
 
       const missingArmPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
       missingArmPilot.data.by_model['particle:particle-1'].sessions.arm2_proactive_prefix_mutating = [];
@@ -2466,6 +2486,31 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         expect(retryIncompleteRes.summary.turns).toHaveLength(1);
         expect(retryIncompleteRes.summary.turns[0]!.incomplete_usage).toBe(true);
         expect(isMissingBillingUsage(retryIncompleteRes.summary.turns[0]!)).toBe(true);
+
+        // Retryable 503 reporting positive input_tokens without output_tokens followed by complete 200 also marks incomplete_usage fail-closed:
+        let retryOutAttempt = 0;
+        const retry503NoOutputFetch = (async () => {
+          retryOutAttempt++;
+          if (retryOutAttempt === 1) {
+            return new Response(JSON.stringify({
+              error: { type: 'overloaded_error', message: 'overloaded' },
+              usage: { input_tokens: 200, cache_read_input_tokens: 400 },
+            }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '0' } });
+          }
+          return new Response(JSON.stringify({
+            id: 'msg_retry_out_ok', type: 'message', role: 'assistant', model: 'claude-opus-5-5',
+            stop_reason: 'tool_use', usage: { input_tokens: 200, cache_read_input_tokens: 400, output_tokens: 50 },
+            content: [{ type: 'tool_use', id: 'tu_retry_out', name: 'submit_answer', input: { ids: [], count: 0, sources: [] } }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch;
+        const retryNoOutputRes = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm0_cold_start', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          sessionId: 'anth-503-missing-output-retry', abortOnMissingUsage: true, fetchImpl: retry503NoOutputFetch,
+        });
+        expect(retryOutAttempt).toBe(2);
+        expect(retryNoOutputRes.summary.turns).toHaveLength(1);
+        expect(retryNoOutputRes.summary.turns[0]!.incomplete_usage).toBe(true);
+        expect(isMissingBillingUsage(retryNoOutputRes.summary.turns[0]!)).toBe(true);
       });
 
       // 16. GST-6253 #7 (priorOpenedSlugs): Arm 1 leading-slash / .md variant exempts legitimate suppression when get_page succeeds, while MCP error text (Error: or JSON ok:false) on get_page does NOT mark the slug as opened:

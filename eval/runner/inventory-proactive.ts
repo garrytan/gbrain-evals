@@ -11,10 +11,10 @@
  *   bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --budget-run-id <id> --output <empty-dir> [--models ...] [--repeats 10] [--concurrency 2] [--pilot]
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/context-engine.ts';
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
@@ -1201,7 +1201,7 @@ const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:an
 export function scrubAttemptError(raw: string): string {
   const trimmed = raw.trim();
   const httpPrefix = /^(?:provider\s+error\s+|HTTP\s+)(\d{3})(?:\s*[:\s]|$)/i.exec(trimmed)
-    ?? /^([1-5]\d{2})(?:\s*:|$)/.exec(trimmed)
+    ?? /^([1-5]\d{2})(?:\s*:|\s+with\s+a\s+body\b|$)/i.exec(trimmed)
     ?? /\banswered\s+(?:HTTP\s+)?(\d{3})\b/i.exec(trimmed)
     ?? /\(HTTP\s+(\d{3})\)/i.exec(trimmed);
   if (httpPrefix) {
@@ -1479,10 +1479,33 @@ export function paidRunBudgetOptions(
   };
 }
 
+const RUNNER_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+function canonicalizePathForTreeCheck(targetPath: string, depth = 0): string {
+  if (depth > 16) throw new Error(`Refusing path with excessive symlink nesting: ${targetPath}`);
+  const abs = resolve(targetPath);
+  const missing: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    try {
+      if (lstatSync(cur).isSymbolicLink()) {
+        const linked = resolve(dirname(cur), readlinkSync(cur));
+        return canonicalizePathForTreeCheck(missing.length ? join(linked, ...missing) : linked, depth + 1);
+      }
+    } catch { /* non-existent segment */ }
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    missing.unshift(basename(cur));
+    cur = parent;
+  }
+  const realBase = realpathSync(cur);
+  return missing.length ? join(realBase, ...missing) : realBase;
+}
+
 /** Refuse non-gitignored repo-internal ledger or output paths before paid work so pilot writes cannot mutate source_tree.sha256 before the counted run. */
-export function assertPathOutsideTrackedSourceTree(targetPath: string, label: string, repoRoot = process.cwd()): void {
-  const absRoot = resolve(repoRoot);
-  const absTarget = resolve(targetPath);
+export function assertPathOutsideTrackedSourceTree(targetPath: string, label: string, repoRoot = RUNNER_REPO_ROOT): void {
+  const absRoot = canonicalizePathForTreeCheck(repoRoot);
+  const absTarget = canonicalizePathForTreeCheck(targetPath);
   if (absTarget !== absRoot && !absTarget.startsWith(`${absRoot}${sep}`)) return;
   const res = spawnSync('git', ['check-ignore', '-q', absTarget], { cwd: absRoot, stdio: 'ignore' });
   if (res.status !== 0) {
@@ -2310,7 +2333,7 @@ export async function runCountedConfirmation(opts: {
   const startedAt = new Date().toISOString();
   const { run: budgetRun, guard } = startPaidRun(
     INVENTORY_PROACTIVE_CATEGORY_COUNTED,
-    paidRunBudgetOptions(budgetOpts, paidWindow?.cap_usd, pilot ? pilotRunBudgetMaxUsd : paidWindow?.cap_usd),
+    paidRunBudgetOptions(budgetOpts, paidWindow?.cap_usd, pilot ? Math.min(existingRun.budget_usd, pilotRunBudgetMaxUsd!) : existingRun.budget_usd),
   );
   const sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>> = {};
   const attemptsByModel: Record<string, ProviderAttemptSummary[]> = {};
