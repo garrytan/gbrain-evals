@@ -187,7 +187,12 @@ export async function openWriteHygieneBrain(opts: OpenBrainOptions = {}): Promis
           if (typeof existing.revision === 'string' && existing.revision) {
             expectedRevision = existing.revision;
           }
-        } catch {
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!(code === 'page_not_found' || code === 'not_found' || /not found/i.test(msg))) {
+            throw err;
+          }
           // Page does not exist yet; create fresh.
         }
       }

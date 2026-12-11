@@ -7,15 +7,16 @@
  * (fail closed on missing key, 401, 402, 403, 429, non-2xx, network error, or empty 200) +
  * Promise.allSettled bounded concurrency (capped at <= 4 for Neon and Particle).
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
 import {
+  BudgetExceededError,
   BudgetRun,
   budgetOptionsFrom,
-  chatPrice,
   DEFAULT_LEDGER_PATH,
   installPaidRequestGuard,
+  ledgerStatus,
   paidRequestGuardActive,
   receiptCost,
   responseUsd,
@@ -25,17 +26,39 @@ import {
 } from '../budget-ledger.ts';
 import { suspendedModelProblem } from '../model-defaults.ts';
 import { paidWindowArgs, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
-import { carriesKeyInCleartext, compatRequest, compatSend } from '../providers/openai-compatible.ts';
+import {
+  carriesKeyInCleartext,
+  CompatHttpError,
+  compatRequest,
+  compatSend,
+  isLoopbackUrl,
+  parseCompatResponse,
+  ParticleCreditExhausted,
+} from '../providers/openai-compatible.ts';
+import { normalizeUsage, usageSourceOf } from '../usage-receipt.ts';
 import { corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from './corpus.ts';
+import {
+  buildWriteHygieneRewardAndGrading,
+  captureInfraEnvelope,
+  enforceReasoningTimeoutMs,
+  generateWriteHygieneTranscriptAudit,
+  interleaveWriteHygieneTasks,
+  maxOutputTokensFor,
+} from './frontier.ts';
 import { GBRAIN_VERSION, type WriteHygieneBrain } from './gbrain-store.ts';
 import { formatTurnSliceTranscript, runWorkstreamArm, type LiveQuizReader, type LiveSessionWriter } from './policies.ts';
-import { aggregateArmScore } from './scorer.ts';
+import { aggregateArmScore, classifyWriteHygieneError, summarizeModelProvenance } from './scorer.ts';
 import {
   MAX_NEON_PARTICLE_CONCURRENCY,
+  MIN_REASONING_TIMEOUT_MS,
   STAGE0_ALLOWED_MODELS,
   WRITE_HYGIENE_SCHEMA,
   WRITE_POLICY_ARMS,
   type ArmScorecard,
+  type CallModelProvenance,
+  type CellModelProvenance,
+  type InfraEnvelope,
+  type ScaleProfile,
   type Stage0ModelId,
   type Workstream,
   type WorkstreamArmResult,
@@ -54,6 +77,7 @@ export class Stage0GuardError extends Error {
   constructor(
     readonly code:
       | 'DISALLOWED_MODEL'
+      | 'DISALLOWED_ARM'
       | 'PAID_OPT_IN_REQUIRED'
       | 'PAID_WINDOW_REQUIRED'
       | 'BUDGET_REQUIRED'
@@ -68,6 +92,30 @@ export class Stage0GuardError extends Error {
     super(message);
     this.name = 'Stage0GuardError';
   }
+}
+
+const ALLOWED_ARM_SET = new Set<string>(WRITE_POLICY_ARMS);
+
+/** Validate and deduplicate requested Stage-0 arms preserving order. */
+export function validateStage0Arms(arms?: readonly string[]): WritePolicyArm[] {
+  if (!arms || arms.length === 0) return [...WRITE_POLICY_ARMS];
+  const seen = new Set<WritePolicyArm>();
+  const valid: WritePolicyArm[] = [];
+  for (const raw of arms) {
+    const trimmed = raw.trim();
+    if (!ALLOWED_ARM_SET.has(trimmed)) {
+      throw new Stage0GuardError(
+        'DISALLOWED_ARM',
+        `Arm ${JSON.stringify(trimmed)} is not permitted in write-hygiene Stage-0. Allowed arms: ${WRITE_POLICY_ARMS.join(', ')}`,
+      );
+    }
+    const id = trimmed as WritePolicyArm;
+    if (!seen.has(id)) {
+      seen.add(id);
+      valid.push(id);
+    }
+  }
+  return valid;
 }
 
 /** Validate that every requested model is strictly in the active 3-model Stage-0 roster. */
@@ -191,19 +239,39 @@ export function defaultWindowLedgerPath(unit: string, baseLedgerPath: string = D
   return resolve(dirname(baseLedgerPath), 'windows', `${trimmed}.sqlite`);
 }
 
-/** Refuse sending provider credentials in cleartext over non-loopback HTTP URLs without leaking raw URL credentials. */
-export function assertSecureCredentialTransport(url: string, provider: string): void {
-  if (carriesKeyInCleartext(url)) {
-    let endpoint = '<invalid URL>';
-    try {
-      const parsed = new URL(url);
-      endpoint = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`;
-    } catch {
-      endpoint = '<invalid URL>';
-    }
+/**
+ * Refuse sending provider credentials over insecure or unmetered endpoints without leaking raw URL credentials:
+ *   - Always refuses invalid URLs and non-loopback cleartext HTTP URLs.
+ *   - In live mode (allowLoopback: false, the default), also refuses unbound loopback proxy routes because
+ *     installPaidRequestGuard forwards loopback hosts unmetered.
+ */
+export function assertSecureCredentialTransport(
+  url: string,
+  provider: string,
+  opts: { allowLoopback?: boolean } = {},
+): void {
+  let endpoint = '<invalid URL>';
+  try {
+    const parsed = new URL(url);
+    endpoint = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`;
+  } catch {
     throw new Stage0GuardError(
       'INSECURE_TRANSPORT',
-      `Refusing to send ${provider} credentials in cleartext to non-loopback endpoint ${endpoint}; use https:// or a loopback metering proxy.`,
+      `Refusing to send ${provider} credentials to invalid URL endpoint ${endpoint}.`,
+    );
+  }
+
+  if (carriesKeyInCleartext(url)) {
+    throw new Stage0GuardError(
+      'INSECURE_TRANSPORT',
+      `Refusing to send ${provider} credentials in cleartext to non-loopback endpoint ${endpoint}; use https://.`,
+    );
+  }
+
+  if (!opts.allowLoopback && isLoopbackUrl(url)) {
+    throw new Stage0GuardError(
+      'INSECURE_TRANSPORT',
+      `Refusing unbound loopback route ${endpoint} for ${provider} in live Stage-0 mode (installPaidRequestGuard does not meter loopback hosts).`,
     );
   }
 }
@@ -212,6 +280,95 @@ function scrubSecret(text: string, secret: string): string {
   if (!secret || secret.length < 4) return text;
   return text.split(secret).join('[REDACTED]');
 }
+
+function classifyHttpStatusCategory(status: number): string {
+  if (status === 401 || status === 403) return 'auth_error';
+  if (status === 402) return 'credit_exhausted';
+  if (status === 429) return 'rate_limited';
+  if (status >= 500) return 'server';
+  if (status >= 400) return 'client';
+  return 'invalid_response';
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n');
+  renameSync(tmpPath, filePath);
+}
+
+function writeTextAtomic(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(tmpPath, content);
+  renameSync(tmpPath, filePath);
+}
+
+interface WindowLedgerBinding {
+  unit: string;
+  ledgerPath: string;
+  capUsd: number;
+}
+
+/**
+ * Bind a granted paid window unit to exactly one authoritative SQLite ledger path and cap across
+ * opens, joins, and retries so the same window can never be split across multiple ledgers or caps.
+ */
+function bindWindowLedgerIdentity(
+  paidWindow: PaidWindow,
+  ledgerPath: string,
+  bindingDir: string,
+): string {
+  const canonicalLedger = resolve(ledgerPath);
+  mkdirSync(bindingDir, { recursive: true });
+  const bindingFile = join(bindingDir, `${paidWindow.unit}.binding.json`);
+  const record: WindowLedgerBinding = {
+    unit: paidWindow.unit,
+    ledgerPath: canonicalLedger,
+    capUsd: paidWindow.cap_usd,
+  };
+  try {
+    writeFileSync(bindingFile, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
+    return canonicalLedger;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EEXIST') throw err;
+  }
+
+  let existing: Partial<WindowLedgerBinding>;
+  try {
+    existing = JSON.parse(readFileSync(bindingFile, 'utf8')) as Partial<WindowLedgerBinding>;
+  } catch {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Paid window ${paidWindow.unit} ledger binding at ${bindingFile} is unreadable; refusing to open or join.`,
+    );
+  }
+
+  const existingLedger = typeof existing.ledgerPath === 'string' ? resolve(existing.ledgerPath) : '';
+  const existingCap = typeof existing.capUsd === 'number' ? existing.capUsd : Number.NaN;
+  if (existing.unit !== paidWindow.unit || existingLedger !== canonicalLedger) {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Paid window ${paidWindow.unit} is already bound to authoritative ledger ${existingLedger}; refusing different ledger ${canonicalLedger}.`,
+    );
+  }
+  if (!Number.isFinite(existingCap) || Math.abs(existingCap - paidWindow.cap_usd) > 1e-9) {
+    throw new Stage0GuardError(
+      'PAID_WINDOW_REQUIRED',
+      `Paid window ${paidWindow.unit} is already bound to cap ${existingCap}; refusing different cap ${paidWindow.cap_usd}.`,
+    );
+  }
+  return canonicalLedger;
+}
+
+interface Stage0RunAuth {
+  readonly runId: string;
+  readonly models: ReadonlySet<Stage0ModelId>;
+  readonly paidWindow: PaidWindow;
+  readonly allowLoopback: boolean;
+  active: boolean;
+}
+
+const AUTHORIZED_STAGE0_RUNS = new WeakSet<Stage0RunAuth>();
 
 export interface PreflightProbeOutcome {
   model: Stage0ModelId;
@@ -242,34 +399,55 @@ function providerMetaFor(model: Stage0ModelId): {
  *   - Aborts on missing key, HTTP 401/402/403/429, any non-2xx status, network failure, or empty 200 body.
  *   - Never prints or logs keys or authorization headers.
  */
-export async function runProviderPreflight(
+async function runProviderPreflightInternal(
   models: readonly Stage0ModelId[],
   opts: {
     env?: Record<string, string | undefined>;
     fetchImpl?: FetchLike;
     timeoutMs?: number;
-  } = {},
+    allowLoopback?: boolean;
+  },
+  runAuth: Stage0RunAuth | null,
 ): Promise<PreflightProbeOutcome[]> {
-  if (opts.fetchImpl) {
+  const validatedModels = validateStage0Models(models);
+  const isTestSeam = Boolean(opts.fetchImpl);
+  if (isTestSeam) {
     if (!opts.env) {
       throw new Stage0GuardError(
         'PAID_OPT_IN_REQUIRED',
         'Preflight test seam with injected fetchImpl requires an explicit env object (never reads process credentials implicitly).',
       );
     }
-  } else if (!paidRequestGuardActive()) {
-    throw new Stage0GuardError(
-      'PAID_OPT_IN_REQUIRED',
-      'Live provider preflight refused: no active PaidRequestGuard is installed (invoke via runStage0Paid with --allow-paid, --paid-window, --window-cap-usd, and --budget-usd).',
-    );
+  } else {
+    if (!paidRequestGuardActive()) {
+      throw new Stage0GuardError(
+        'PAID_OPT_IN_REQUIRED',
+        'Live provider preflight refused: no active PaidRequestGuard is installed (invoke via runStage0Paid with --allow-paid, --paid-window, --window-cap-usd, and --budget-usd).',
+      );
+    }
+    if (!runAuth || !AUTHORIZED_STAGE0_RUNS.has(runAuth) || !runAuth.active) {
+      throw new Stage0GuardError(
+        'PAID_OPT_IN_REQUIRED',
+        'Live provider preflight refused: missing validated Stage-0 run authorization (invoke only via runStage0Paid).',
+      );
+    }
+    for (const m of validatedModels) {
+      if (!runAuth.models.has(m)) {
+        throw new Stage0GuardError(
+          'PAID_OPT_IN_REQUIRED',
+          `Live provider preflight refused: model ${m} is not authorized by Stage-0 run ${runAuth.runId}.`,
+        );
+      }
+    }
   }
 
+  const allowLoopback = isTestSeam ? (opts.allowLoopback ?? true) : Boolean(runAuth?.allowLoopback);
   const env = opts.env ?? process.env;
   const fetchImpl: FetchLike = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const timeoutMs = opts.timeoutMs ?? 60_000;
   const outcomes: PreflightProbeOutcome[] = [];
 
-  for (const model of models) {
+  for (const model of validatedModels) {
     const { provider, keyEnv } = providerMetaFor(model);
     const key = (env[keyEnv] ?? '').trim();
     if (!key) {
@@ -293,15 +471,16 @@ export async function runProviderPreflight(
       };
       body = fitAnthropicRequest({
         model: 'claude-opus-5-5',
-        max_tokens: 16,
+        max_tokens: withThinkingRoom('claude-opus-5-5', 512),
         messages: [{ role: 'user', content: 'Reply with OK.' }],
       }) as unknown as Record<string, unknown>;
     } else {
       const effort = provider === 'particle' ? 'none' : 'low';
+      const limit = provider === 'particle' ? 64 : 2048;
       const req = compatRequest(
         model,
         [{ role: 'user', content: 'Reply with OK.' }],
-        { maxOutputTokens: 32, outputFloor: 32, effort },
+        { maxOutputTokens: limit, outputFloor: limit, effort },
         env,
       );
       url = req.url;
@@ -309,7 +488,7 @@ export async function runProviderPreflight(
       body = req.body;
     }
 
-    assertSecureCredentialTransport(url, provider);
+    assertSecureCredentialTransport(url, provider, { allowLoopback });
 
     let res: Response;
     try {
@@ -329,11 +508,11 @@ export async function runProviderPreflight(
 
     const rawText = await res.text();
     if (!res.ok) {
-      const snippet = scrubSecret(rawText.trim().slice(0, 200), key);
+      const category = classifyHttpStatusCategory(res.status);
       const tag = PREFLIGHT_ABORT_STATUSES.has(res.status) ? `auth/quota HTTP ${res.status}` : `HTTP ${res.status}`;
       throw new Stage0GuardError(
         'PREFLIGHT_HTTP_ERROR',
-        `Live preflight aborted for ${model} (${provider}) with ${tag}: ${snippet || 'empty error body'}`,
+        `Live preflight aborted for ${model} (${provider}) with ${tag} (${category}).`,
       );
     }
 
@@ -356,18 +535,26 @@ export async function runProviderPreflight(
 
     if (provider === 'anthropic') {
       const content = parsed.content;
-      if (!Array.isArray(content) || content.length === 0) {
+      const assistantText = Array.isArray(content)
+        ? content
+            .filter((b): b is { type?: string; text?: string } => Boolean(b) && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string')
+            .map(b => b.text!)
+            .join('\n')
+            .trim()
+        : '';
+      if (!assistantText) {
         throw new Stage0GuardError(
           'PREFLIGHT_EMPTY_BODY',
-          `Live preflight aborted for ${model} (${provider}): HTTP ${res.status} returned empty content[].`,
+          `Live preflight aborted for ${model} (${provider}): HTTP ${res.status} returned empty assistant text.`,
         );
       }
     } else {
-      const choices = parsed.choices;
-      if (!Array.isArray(choices) || choices.length === 0) {
+      const choices = parsed.choices as Array<{ message?: unknown }> | undefined;
+      const compat = parseCompatResponse(parsed);
+      if (!Array.isArray(choices) || choices.length === 0 || !choices[0]?.message || !compat.text.trim()) {
         throw new Stage0GuardError(
           'PREFLIGHT_EMPTY_BODY',
-          `Live preflight aborted for ${model} (${provider}): HTTP ${res.status} returned empty choices[].`,
+          `Live preflight aborted for ${model} (${provider}): HTTP ${res.status} returned empty assistant text.`,
         );
       }
     }
@@ -376,6 +563,18 @@ export async function runProviderPreflight(
   }
 
   return outcomes;
+}
+
+export async function runProviderPreflight(
+  models: readonly Stage0ModelId[],
+  opts: {
+    env?: Record<string, string | undefined>;
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+    allowLoopback?: boolean;
+  } = {},
+): Promise<PreflightProbeOutcome[]> {
+  return runProviderPreflightInternal(models, opts, null);
 }
 
 /** Run async tasks with strict concurrency cap using Promise.allSettled so one failure never aborts peers. */
@@ -410,103 +609,165 @@ interface ModelCallResult {
   text: string;
   inputTokens: number;
   outputTokens: number;
-  /** Measured USD cost from response usage, or null when provider response lacked usage metadata. */
+  /** Measured USD cost from ledger responseUsd, or null when response lacked billable usage metadata. */
   costUsd: number | null;
+  /** Request settings and provider weight_version metadata (retaining explicit null when omitted). */
+  provenance: CallModelProvenance;
 }
 
-function estimateCallUsd(model: Stage0ModelId, inputTokens: number, outputTokens: number, rawResponse: unknown): number | null {
+function estimateCallUsd(model: Stage0ModelId, rawResponse: unknown): number | null {
   const provider = providerMetaFor(model).provider;
   const fromResp = responseUsd(provider, model.slice(model.indexOf(':') + 1), rawResponse);
-  if (typeof fromResp === 'number' && Number.isFinite(fromResp)) return fromResp;
-  const price = chatPrice(model);
-  if (!price) return null;
-  return (inputTokens * price.input + outputTokens * price.output) / 1_000_000;
+  return typeof fromResp === 'number' && Number.isFinite(fromResp) ? fromResp : null;
+}
+
+function sanitizeCompatFailure(provider: string, err: unknown, key: string): Error {
+  if (err instanceof ParticleCreditExhausted) {
+    return new BudgetExceededError(`budget: ${provider} HTTP 402 (credit_exhausted)`);
+  }
+  if (err instanceof CompatHttpError) {
+    return new Error(`${provider} HTTP ${err.status} (${err.kind})`);
+  }
+  if (err instanceof BudgetExceededError) {
+    const extra = err as { status?: unknown; body?: unknown };
+    if (typeof extra.body === 'string') {
+      const st = typeof extra.status === 'number' ? extra.status : 402;
+      return new BudgetExceededError(`budget: ${provider} HTTP ${st} (proxy_budget)`);
+    }
+    return err;
+  }
+  const kind = err instanceof Error ? err.name : 'Error';
+  const msg = scrubSecret(err instanceof Error ? err.message : String(err), key);
+  return new Error(`${provider} transport error (${kind}): ${msg.slice(0, 120)}`);
 }
 
 async function callStage0Model(
   model: Stage0ModelId,
   systemPrompt: string,
   userPrompt: string,
-  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; maxTokens?: number } = {},
+  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; maxTokens?: number; timeoutMs?: number; allowLoopback?: boolean } = {},
 ): Promise<ModelCallResult> {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const allowLoopback = Boolean(opts.allowLoopback);
+  const maxRetries = allowLoopback ? 0 : 2;
+  const timeoutMs = enforceReasoningTimeoutMs(opts.timeoutMs);
 
   if (model === 'anthropic:claude-opus-5-5') {
     const key = (env.ANTHROPIC_API_KEY ?? '').trim();
     const base = (env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/+$/, '');
     const url = `${base}/v1/messages`;
-    assertSecureCredentialTransport(url, 'anthropic');
+    assertSecureCredentialTransport(url, 'anthropic', { allowLoopback });
 
-    const maxTokens = withThinkingRoom('claude-opus-5-5', opts.maxTokens ?? 4096);
+    const maxTokens = withThinkingRoom('claude-opus-5-5', opts.maxTokens ?? maxOutputTokensFor(model));
     const body = fitAnthropicRequest({
       model: 'claude-opus-5-5',
       max_tokens: maxTokens,
       system: systemPrompt,
       messages: [{ role: 'user', content: userPrompt }],
     });
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(300_000),
-    });
-    const raw = await res.text();
-    if (!res.ok) {
-      throw new Error(`Anthropic HTTP ${res.status}: ${scrubSecret(raw.slice(0, 300), key)}`);
+    let res: Response | null = null;
+    let raw = "";
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      raw = await res.text();
+      if (res.ok) break;
+      if ((res.status === 429 || res.status === 503 || res.status === 529) && attempt < maxRetries) {
+        await Bun.sleep(Math.min(15_000, 2000 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(`anthropic HTTP ${res.status} (${classifyHttpStatusCategory(res.status)})`);
     }
     const json = JSON.parse(raw) as {
+      model?: unknown;
       content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+      usage?: Record<string, unknown>;
     };
     const text = (json.content ?? [])
       .filter(b => b.type === 'text' && typeof b.text === 'string')
       .map(b => b.text!)
       .join('\n')
       .trim();
-    const rawIn = json.usage?.input_tokens;
-    const rawOut = json.usage?.output_tokens;
-    const hasUsage =
-      typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn >= 0 &&
-      typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0;
-    const inputTokens = hasUsage ? rawIn : 0;
-    const outputTokens = hasUsage ? rawOut : 0;
+    const norm = normalizeUsage(usageSourceOf(model), json.usage);
+    const inputTokens = norm ? norm.input_total : 0;
+    const outputTokens = norm ? norm.output_total : 0;
+    const costUsd = norm ? estimateCallUsd(model, json) : null;
     return {
       text,
       inputTokens,
       outputTokens,
-      costUsd: hasUsage ? estimateCallUsd(model, inputTokens, outputTokens, json) : null,
+      costUsd,
+      provenance: {
+        request: {
+          effort_sent: null,
+          effort_effective: null,
+          output_limit_field: 'max_tokens',
+          output_limit: maxTokens,
+          temperature_sent: null,
+          seed_sent: null,
+        },
+        response_model: typeof json.model === 'string' ? json.model : null,
+        weight_version: null,
+      },
     };
   }
 
+  const explicitMaxOut = opts.maxTokens ?? maxOutputTokensFor(model);
   const req = compatRequest(
     model,
     [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    opts.maxTokens ? { maxOutputTokens: opts.maxTokens } : {},
+    { maxOutputTokens: explicitMaxOut },
     env,
   );
-  assertSecureCredentialTransport(req.url, req.provider);
-  const resp = await compatSend(req, { fetchImpl: fetchImpl as typeof fetch });
-  const usage = resp.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
-  const rawIn = usage?.prompt_tokens;
-  const rawOut = usage?.completion_tokens;
-  const hasUsage =
-    typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn >= 0 &&
-    typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0;
-  const inputTokens = hasUsage ? rawIn : 0;
-  const outputTokens = hasUsage ? rawOut : 0;
+  assertSecureCredentialTransport(req.url, req.provider, { allowLoopback });
+  const providerKey = (env[providerMetaFor(model).keyEnv] ?? '').trim();
+  let resp: Awaited<ReturnType<typeof compatSend>> | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      resp = await compatSend(req, { fetchImpl: fetchImpl as typeof fetch, timeoutMs });
+      break;
+    } catch (err) {
+      if (err instanceof CompatHttpError && (err.status === 429 || err.status === 503) && attempt < maxRetries) {
+        const delay = err.retryAfterMs !== null ? Math.min(15_000, err.retryAfterMs) : 2000 * (attempt + 1);
+        await Bun.sleep(delay);
+        continue;
+      }
+      throw sanitizeCompatFailure(req.provider, err, providerKey);
+    }
+  }
+  const norm = normalizeUsage(usageSourceOf(model), resp!.usage);
+  const inputTokens = norm ? norm.input_total : 0;
+  const outputTokens = norm ? norm.output_total : 0;
+  const costUsd = norm ? estimateCallUsd(model, { usage: resp!.usage }) : null;
   return {
-    text: (resp.text ?? '').trim(),
+    text: (resp!.text ?? '').trim(),
     inputTokens,
     outputTokens,
-    costUsd: hasUsage ? estimateCallUsd(model, inputTokens, outputTokens, { usage: resp.usage }) : null,
+    costUsd,
+    provenance: {
+      request: {
+        effort_sent: req.sent.effort_sent ?? null,
+        effort_effective: req.sent.effort_effective ?? null,
+        output_limit_field: req.sent.output_limit_field,
+        output_limit: req.sent.output_limit,
+        temperature_sent: req.sent.temperature_sent ?? null,
+        seed_sent: req.sent.seed_sent ?? null,
+      },
+      response_model: resp!.response_model ?? null,
+      weight_version: resp!.meta?.weight_version ?? null,
+    },
   };
 }
 
@@ -544,6 +805,37 @@ export function parseAgentActions(rawText: string): AgentAction[] {
   } catch {
     return [];
   }
+}
+
+const RECOVERABLE_AGENT_ACTION_CODES = new Set([
+  'invalid_params',
+  'not_found',
+  'page_not_found',
+  'provenance_required',
+  'revision_conflict',
+  'revision_required',
+  'edit_conflict',
+  'edit_protected_span',
+  'edit_no_match',
+  'edit_ambiguous_match',
+  'edit_invalid',
+  'invalid_fence',
+  'ambiguous_match',
+  'ambiguous_id',
+  'no_match',
+  'already_exists',
+  'conflict',
+  'validation_error',
+]);
+
+function isRecoverableAgentActionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown };
+  return (
+    (e.name === 'OperationError' || e.name === 'PageRevisionConflictError') &&
+    typeof e.code === 'string' &&
+    RECOVERABLE_AGENT_ACTION_CODES.has(e.code)
+  );
 }
 
 export async function applyAgentActions(
@@ -584,7 +876,8 @@ export async function applyAgentActions(
         await brain.forget(act.fact_id.trim(), act.reason ?? 'superseded');
         wrote = true;
       }
-    } catch {
+    } catch (err) {
+      if (!isRecoverableAgentActionError(err)) throw err;
       // Individual malformed agent tool arguments must not abort remaining actions in the batch.
     }
   }
@@ -593,7 +886,7 @@ export async function applyAgentActions(
 
 function createLiveDrivers(
   model: Stage0ModelId,
-  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike } = {},
+  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; allowLoopback?: boolean } = {},
 ): { sessionWriter: LiveSessionWriter; quizReader: LiveQuizReader } {
   const sessionWriter: LiveSessionWriter = {
     async runSessionBatch({ arm, workstream, session, turns, batchIndex, totalBatches, brain }) {
@@ -641,6 +934,7 @@ function createLiveDrivers(
         inputTokens: res.inputTokens,
         outputTokens: res.outputTokens,
         costUsd: res.costUsd,
+        provenance: res.provenance,
       };
     },
   };
@@ -660,6 +954,7 @@ function createLiveDrivers(
         inputTokens: res.inputTokens,
         outputTokens: res.outputTokens,
         costUsd: res.costUsd,
+        provenance: res.provenance,
       };
     },
   };
@@ -669,7 +964,8 @@ function createLiveDrivers(
 
 export interface Stage0RunOptions {
   models: readonly string[];
-  arms?: readonly WritePolicyArm[];
+  arms?: readonly string[];
+  scale?: ScaleProfile;
   workstreamIds?: readonly string[];
   workstreamLimit?: number;
   concurrency?: number;
@@ -677,6 +973,8 @@ export interface Stage0RunOptions {
   paidWindow: PaidWindow | null;
   budgetOptions: BudgetOptions;
   outputDir?: string;
+  /** Optional directory for durable window-to-ledger identity bindings (primarily for isolated tests). */
+  windowBindingDir?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchLike;
 }
@@ -684,10 +982,15 @@ export interface Stage0RunOptions {
 export interface Stage0Receipt {
   schema: typeof WRITE_HYGIENE_SCHEMA;
   mode: 'stage0-paid';
+  scale: ScaleProfile;
+  runId: string;
   complete: boolean;
   failedCells: number;
+  infraErrorCount: number;
+  modelFailureCount: number;
   startedAt: string;
   finishedAt: string;
+  infraEnvelope: InfraEnvelope;
   gbrainVersion: string;
   corpusDigest: string;
   paidWindow: PaidWindow;
@@ -696,8 +999,10 @@ export interface Stage0Receipt {
   workstreamIds: string[];
   concurrency: number;
   preflight: PreflightProbeOutcome[];
+  modelProvenance: Record<string, CellModelProvenance | null>;
   scorecards: ArmScorecard[];
   cost: ReturnType<typeof receiptCost>;
+  runOutputDir?: string;
 }
 
 /** Render a concise Markdown summary table (Opus 5.5 and particle-1 lead, plus Gemini 4 Neon). */
@@ -747,7 +1052,7 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
 
   const startedAt = new Date().toISOString();
   const models = validateStage0Models(options.models);
-  const arms: WritePolicyArm[] = options.arms && options.arms.length > 0 ? [...options.arms] : [...WRITE_POLICY_ARMS];
+  const arms = validateStage0Arms(options.arms);
   const concurrency = validateConcurrency(models, options.concurrency ?? 2);
 
   const paidWindow = validatePaidGate({
@@ -769,20 +1074,45 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       ? Math.min(paidWindow.cap_usd, options.budgetOptions.programCapMaxUsd)
       : paidWindow.cap_usd;
 
-  // Bind each granted paid window without a custom ledger path to one durable window-capped SQLite ledger
-  // so retries and concurrent invocations share a single remaining balance capped at paidWindow.cap_usd.
-  const boundLedgerPath =
-    !options.budgetOptions.runId && options.budgetOptions.ledgerPath === DEFAULT_LEDGER_PATH
+  // Bind EVERY open and join for a granted paid window to one authoritative SQLite ledger path and cap
+  // so retries, joins, and concurrent runs share one immutable ledger identity.
+  const candidateLedgerPath =
+    resolve(options.budgetOptions.ledgerPath) === resolve(DEFAULT_LEDGER_PATH)
       ? defaultWindowLedgerPath(paidWindow.unit)
-      : options.budgetOptions.ledgerPath;
+      : resolve(options.budgetOptions.ledgerPath);
+  const bindingDir =
+    options.windowBindingDir ??
+    (options.fetchImpl
+      ? resolve(dirname(candidateLedgerPath), '.window-bindings')
+      : resolve(dirname(DEFAULT_LEDGER_PATH), 'windows'));
+  const boundLedgerPath = bindWindowLedgerIdentity(paidWindow, candidateLedgerPath, bindingDir);
 
+  if (options.budgetOptions.runId) {
+    const status = ledgerStatus({ ledgerPath: boundLedgerPath, runId: options.budgetOptions.runId });
+    if (!status.run) {
+      throw new Stage0GuardError(
+        'PAID_WINDOW_REQUIRED',
+        `Run ${options.budgetOptions.runId} does not belong to authoritative window ledger ${boundLedgerPath}.`,
+      );
+    }
+    if (status.run.finished_at !== null) {
+      throw new Stage0GuardError(
+        'PAID_WINDOW_REQUIRED',
+        `Run ${options.budgetOptions.runId} on window ledger ${boundLedgerPath} is already closed.`,
+      );
+    }
+  }
+
+  const scale: ScaleProfile = options.scale ?? 'default';
+  const infraEnvelope = captureInfraEnvelope(MIN_REASONING_TIMEOUT_MS);
   const workstreams =
     options.workstreamIds && options.workstreamIds.length > 0
-      ? selectWorkstreams(options.workstreamIds)
+      ? selectWorkstreams(options.workstreamIds, undefined, { scale })
       : options.workstreamLimit !== undefined
-        ? selectWorkstreams(undefined, options.workstreamLimit)
-        : selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS);
+        ? selectWorkstreams(undefined, options.workstreamLimit, { scale })
+        : selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS, undefined, { scale });
 
+  const allowLoopback = Boolean(options.fetchImpl);
   let run: BudgetRun;
   let guard: PaidRequestGuard;
   let runClosed = false;
@@ -816,6 +1146,39 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     }));
   }
 
+  const runAuth: Stage0RunAuth = {
+    runId: run.runId,
+    models: new Set(models),
+    paidWindow,
+    allowLoopback,
+    active: true,
+  };
+  AUTHORIZED_STAGE0_RUNS.add(runAuth);
+
+  const safeRunId = run.runId.replace(/[^A-Za-z0-9._-]/g, '_');
+  const runOutputDir = options.outputDir ? join(options.outputDir, 'runs', safeRunId) : undefined;
+  const cellsDir = runOutputDir ? join(runOutputDir, 'cells') : undefined;
+  const deliverablesDir = runOutputDir ? join(runOutputDir, 'deliverables') : undefined;
+  if (cellsDir) mkdirSync(cellsDir, { recursive: true });
+  if (deliverablesDir) mkdirSync(deliverablesDir, { recursive: true });
+
+  const checkpointCell = (result: WorkstreamArmResult) => {
+    if (!cellsDir) return;
+    const safeModel = result.model.replace(/[^A-Za-z0-9._-]/g, '_');
+    const payload = {
+      schema: WRITE_HYGIENE_SCHEMA,
+      scale,
+      runId: run.runId,
+      paidWindow,
+      checkpointedAt: new Date().toISOString(),
+      result,
+    };
+    writeJsonAtomic(join(cellsDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
+    if (deliverablesDir) {
+      writeJsonAtomic(join(deliverablesDir, `${safeModel}__${result.arm}__${result.workstreamId}.json`), payload);
+    }
+  };
+
   try {
     // Verify the actual opened or joined ledger run's budget never exceeds the granted paid window cap.
     if (!Number.isFinite(run.budgetUsd) || run.budgetUsd <= 0 || run.budgetUsd > paidWindow.cap_usd + 1e-9) {
@@ -825,50 +1188,35 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       );
     }
 
-    // Route all live and mocked HTTP calls through the installed PaidRequestGuard on globalThis.fetch.
-    const preflight = await runProviderPreflight(models, {
-      env: options.env,
-    });
+    // Route all live and mocked HTTP calls through the installed PaidRequestGuard on globalThis.fetch,
+    // strictly bound to this validated Stage-0 run authorization.
+    const preflight = await runProviderPreflightInternal(
+      models,
+      { env: options.env, allowLoopback },
+      runAuth,
+    );
 
-    interface CellTask {
-      model: Stage0ModelId;
-      arm: WritePolicyArm;
-      workstream: Workstream;
-    }
-
-    const tasks: CellTask[] = [];
-    for (const model of models) {
-      for (const arm of arms) {
-        for (const workstream of workstreams) {
-          tasks.push({ model, arm, workstream });
-        }
-      }
-    }
+    // Interleave paired arms task-by-task in the same UTC window to eliminate temporal API drift.
+    const tasks = interleaveWriteHygieneTasks(workstreams, models, arms);
 
     const driversByModel = new Map(
-      models.map(m => [m, createLiveDrivers(m, { env: options.env })]),
+      models.map(m => [m, createLiveDrivers(m, { env: options.env, allowLoopback })]),
     );
 
     const settled = await runWithConcurrencySettled(tasks, concurrency, async task => {
       const drivers = driversByModel.get(task.model)!;
-      return runWorkstreamArm({
-        workstream: task.workstream,
-        arm: task.arm,
-        model: task.model,
-        ...(task.arm === 'raw_archive_only' ? {} : { sessionWriter: drivers.sessionWriter }),
-        quizReader: drivers.quizReader,
-      });
-    });
-
-    const grouped = new Map<string, WorkstreamArmResult[]>();
-    settled.forEach((res, idx) => {
-      const task = tasks[idx]!;
-      const key = `${task.model}::${task.arm}`;
-      const list = grouped.get(key) ?? [];
-      if (res.status === 'fulfilled') {
-        list.push(res.value);
-      } else {
-        list.push({
+      try {
+        const res = await runWorkstreamArm({
+          workstream: task.workstream,
+          arm: task.arm,
+          model: task.model,
+          ...(task.arm === 'raw_archive_only' ? {} : { sessionWriter: drivers.sessionWriter }),
+          quizReader: drivers.quizReader,
+        });
+        checkpointCell(res);
+        return res;
+      } catch (err) {
+        const failedRow: WorkstreamArmResult = {
           workstreamId: task.workstream.id,
           arm: task.arm,
           model: task.model,
@@ -895,8 +1243,54 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
           costUsd: null,
           inputTokens: 0,
           outputTokens: 0,
+          provenance: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        checkpointCell(failedRow);
+        return failedRow;
+      }
+    });
+
+    const grouped = new Map<string, WorkstreamArmResult[]>();
+    settled.forEach((res, idx) => {
+      const task = tasks[idx]!;
+      const key = `${task.model}::${task.arm}`;
+      const list = grouped.get(key) ?? [];
+      if (res.status === 'fulfilled') {
+        list.push(res.value);
+      } else {
+        const failedRow: WorkstreamArmResult = {
+          workstreamId: task.workstream.id,
+          arm: task.arm,
+          model: task.model,
+          mutant: 'none',
+          telemetry: {
+            putPageCalls: 0,
+            editPageCalls: 0,
+            rememberCalls: 0,
+            forgetCalls: 0,
+            getPageCalls: 0,
+            searchCalls: 0,
+            recallCalls: 0,
+            totalPages: 0,
+            totalPageBytes: 0,
+            activeFacts: 0,
+            expiredFacts: 0,
+            totalActiveFactBytes: 0,
+            sessionsWithWriteCalls: 0,
+            totalSessions: task.workstream.sessions.length,
+          },
+          canonicalFactCount: task.workstream.quiz.length,
+          canonicalTruthBytes: task.workstream.canonicalTruthBytes,
+          itemScores: [],
+          costUsd: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          provenance: null,
           error: res.reason instanceof Error ? res.reason.message : String(res.reason),
-        });
+        };
+        checkpointCell(failedRow);
+        list.push(failedRow);
       }
       grouped.set(key, list);
     });
@@ -909,7 +1303,21 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       }
     }
 
+    const modelProvenance: Record<string, CellModelProvenance | null> = {};
+    for (const model of models) {
+      const modelCards = scorecards.filter(s => s.model === model);
+      modelProvenance[model] = summarizeModelProvenance(modelCards.map(c => c.provenance));
+    }
+
     const failedCells = scorecards.reduce((acc, s) => acc + s.workstreamsFailed, 0);
+    const infraErrorCount = scorecards.reduce(
+      (acc, s) => acc + (s.infraErrorCount ?? s.workstreams.filter(w => classifyWriteHygieneError(w) === 'infra_error').length),
+      0,
+    );
+    const modelFailureCount = scorecards.reduce(
+      (acc, s) => acc + (s.modelFailureCount ?? s.workstreams.filter(w => classifyWriteHygieneError(w) === 'model_failure').length),
+      0,
+    );
     const complete = failedCells === 0;
 
     const summary = run.close();
@@ -917,30 +1325,50 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     const receipt: Stage0Receipt = {
       schema: WRITE_HYGIENE_SCHEMA,
       mode: 'stage0-paid',
+      scale,
+      runId: run.runId,
       complete,
       failedCells,
+      infraErrorCount,
+      modelFailureCount,
       startedAt,
       finishedAt: new Date().toISOString(),
+      infraEnvelope,
       gbrainVersion: GBRAIN_VERSION,
-      corpusDigest: corpusDigest(),
+      corpusDigest: corpusDigest(scale),
       paidWindow,
       models,
       arms,
       workstreamIds: workstreams.map(w => w.id),
       concurrency,
       preflight,
+      modelProvenance,
       scorecards,
       cost: receiptCost(summary),
+      ...(runOutputDir ? { runOutputDir } : {}),
     };
 
-    if (options.outputDir) {
-      mkdirSync(options.outputDir, { recursive: true });
-      writeFileSync(join(options.outputDir, 'stage0-receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
-      writeFileSync(join(options.outputDir, 'stage0-summary.md'), renderStage0SummaryTable(scorecards));
+    if (runOutputDir) {
+      mkdirSync(runOutputDir, { recursive: true });
+      writeJsonAtomic(join(runOutputDir, 'stage0-receipt.json'), receipt);
+      writeTextAtomic(join(runOutputDir, 'stage0-summary.md'), renderStage0SummaryTable(scorecards));
+      const { reward, grading } = buildWriteHygieneRewardAndGrading(scorecards, {
+        mode: 'stage0',
+        scale,
+        networkAttempts: 0,
+        infraEnvelope,
+      });
+      writeJsonAtomic(join(runOutputDir, 'reward.json'), reward);
+      writeJsonAtomic(join(runOutputDir, 'grading.json'), grading);
+      writeTextAtomic(
+        join(runOutputDir, 'transcript-audit.md'),
+        generateWriteHygieneTranscriptAudit(scorecards, { scale, runId: run.runId }),
+      );
     }
 
     return receipt;
   } finally {
+    runAuth.active = false;
     guard.uninstall();
     if (!runClosed) run.close();
   }

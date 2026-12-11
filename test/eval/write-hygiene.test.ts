@@ -6,14 +6,23 @@
  * transport/concurrency guards using injected mock fetchers (zero outbound network calls, zero live keys).
  */
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BudgetRun, closeLedgers, initLedger, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
+import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard, paidRequestGuardActive } from '../../eval/runner/budget-ledger.ts';
 import { gbrainInstallTag } from '../../eval/runner/gbrain-version.ts';
 import { declaredPin } from '../../eval/runner/pins.ts';
 import { runCli } from '../../eval/runner/write-hygiene/cli.ts';
 import { buildWorkstreams, corpusDigest, selectWorkstreams, STAGE0_DEFAULT_WORKSTREAM_IDS } from '../../eval/runner/write-hygiene/corpus.ts';
+import {
+  captureInfraEnvelope,
+  computePassMetrics,
+  computeTrajectoryMetrics,
+  enforceReasoningTimeoutMs,
+  interleaveWriteHygieneTasks,
+  maxOutputTokensFor,
+  regradeWriteHygieneRunDir,
+} from '../../eval/runner/write-hygiene/frontier.ts';
 import { GBRAIN_VERSION, openWriteHygieneBrain } from '../../eval/runner/write-hygiene/gbrain-store.ts';
 import {
   applyAgentActions,
@@ -27,6 +36,7 @@ import {
   Stage0GuardError,
   validateConcurrency,
   validatePaidGate,
+  validateStage0Arms,
   validateStage0Models,
 } from '../../eval/runner/write-hygiene/live-runner.ts';
 import { runWorkstreamArm, type LiveSessionWriter } from '../../eval/runner/write-hygiene/policies.ts';
@@ -84,6 +94,19 @@ describe('write-hygiene deterministic zero-LLM scorer', () => {
   test('matches exact current value with strict token boundaries and detects stale trap leakage', () => {
     expect(matchesValueToken('Current limit is 1150 req/min.', '1150 req/min')).toBe(true);
     expect(matchesValueToken('Current limit is 11150 req/min.', '1150 req/min')).toBe(false);
+    // Hardened decimal, hyphen, underscore, and dotted-identifier boundaries
+    expect(matchesValueToken('Budget allows 16.6 retries on peak.', '6 retries')).toBe(false);
+    expect(matchesValueToken('Budget allows .6 retries on peak.', '6 retries')).toBe(false);
+    expect(matchesValueToken('Budget allows -6 retries.', '6 retries')).toBe(false);
+    expect(matchesValueToken('Budget allows 6 retries.', '6 retries')).toBe(true);
+    expect(matchesValueToken('Active worker is queue-clearing-v3-backup.', 'queue-clearing-v3')).toBe(false);
+    expect(matchesValueToken('Active worker is backup-queue-clearing-v3.', 'queue-clearing-v3')).toBe(false);
+    expect(matchesValueToken('Active worker is queue-clearing-v3_old.', 'queue-clearing-v3')).toBe(false);
+    expect(matchesValueToken('Active worker is queue-clearing-v3.2.', 'queue-clearing-v3')).toBe(false);
+    expect(matchesValueToken('Active worker is queue-clearing-v3.', 'queue-clearing-v3')).toBe(true);
+    expect(matchesValueToken('Active worker is (queue-clearing-v3).', 'queue-clearing-v3')).toBe(true);
+    expect(matchesValueToken('Error cap is 0.4% checkout errors.', '0.4% checkout errors')).toBe(true);
+    expect(matchesValueToken('Error cap is 10.4% checkout errors.', '0.4% checkout errors')).toBe(false);
 
     const clean = scoreQuizItem(sampleItem, 'Gateway rate limit: 1150 req/min', 'Gateway rate limit: 1150 req/min', 40);
     expect(clean.currentMatched).toBe(true);
@@ -259,7 +282,7 @@ describe('write-hygiene real gbrain PGLite integration & planted-bug selftest', 
       report.arms.unconstrained_writes.meanRetrievedTokensPerQuery,
     );
 
-    expect(report.mutants.length).toBe(3);
+    expect(report.mutants.length).toBe(4);
     for (const m of report.mutants) {
       expect(m.detected).toBe(true);
     }
@@ -479,7 +502,13 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
       expect(msg).not.toContain('hidden99');
     }
     const loopbackProxy = ['http://127.0.0.1', ':8787', '/v1/messages'].join('');
-    expect(() => assertSecureCredentialTransport(loopbackProxy, 'anthropic')).not.toThrow();
+    const loopbackHttps = ['https://localhost', ':8443', '/v1/chat/completions'].join('');
+    // Unbound loopback proxy routes are refused in live mode (default allowLoopback: false)
+    expect(() => assertSecureCredentialTransport(loopbackProxy, 'anthropic')).toThrow(Stage0GuardError);
+    expect(() => assertSecureCredentialTransport(loopbackHttps, 'gemini')).toThrow(Stage0GuardError);
+    // Explicit test seam may permit loopback while still refusing non-loopback cleartext HTTP
+    expect(() => assertSecureCredentialTransport(loopbackProxy, 'anthropic', { allowLoopback: true })).not.toThrow();
+    expect(() => assertSecureCredentialTransport(credUrl, 'anthropic', { allowLoopback: true })).toThrow(Stage0GuardError);
 
     let leakedFetch = false;
     await expect(
@@ -692,8 +721,12 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
       expect(failedCard.complete).toBe(false);
       expect(failedCard.workstreamsFailed).toBe(1);
       expect(failedCard.costPerCorrectAnswer).toBeNull();
-      // Partial usage incurred before failure is preserved
+      // Partial usage AND already-scored quiz answers incurred before failure are preserved
       expect(failedCard.totalInputTokens).toBeGreaterThan(0);
+      expect(failedCard.workstreams[0]!.itemScores.length).toBe(1);
+      // Upstream HTTP error body is never leaked into stored cell error
+      expect(failedCard.workstreams[0]!.error).toContain('particle HTTP 500 (server)');
+      expect(failedCard.workstreams[0]!.error).not.toContain('server error');
       expect(okCard.complete).toBe(true);
       expect(okCard.currentFactAccuracy).toBe(1);
       expect(renderStage0SummaryTable(partial.scorecards)).toContain('INCOMPLETE (1/1 failed)');
@@ -775,4 +808,471 @@ describe('write-hygiene Stage-0 paid guards, model allowlist, preflight, transpo
     expect(res.telemetry.editPageCalls).toBeGreaterThan(0);
     expect(res.telemetry.rememberCalls).toBeGreaterThan(0);
   }, 20_000);
+
+  test('pre-window hardening: provenance, window binding, run-auth preflight, error redaction, storage propagation, Neon reasoning, zero-token null cost, checkpoints, and arm dedup', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-hardening-'));
+    const ledgerA = join(tmpDir, 'ledger-a.sqlite');
+    const ledgerB = join(tmpDir, 'ledger-b.sqlite');
+    const bindingDir = join(tmpDir, 'bindings');
+    const outDir = join(tmpDir, 'out');
+    const ws0 = buildWorkstreams()[0]!;
+    const answersByAttr = new Map(ws0.quiz.map(q => [q.question, q.currentValue]));
+    initLedger({ ledgerPath: ledgerA, programCapUsd: 15, reason: 'hardening test A', log: () => {} });
+    initLedger({ ledgerPath: ledgerB, programCapUsd: 15, reason: 'hardening test B', log: () => {} });
+    try {
+      // 1) Duplicate --arms deduplication & unknown arm rejection
+      expect(validateStage0Arms(['compile_on_close', 'compile_on_close', 'raw_archive_only'])).toEqual([
+        'compile_on_close',
+        'raw_archive_only',
+      ]);
+      expect(() => validateStage0Arms(['bogus_arm'])).toThrow(Stage0GuardError);
+
+      // 2) Live preflight refuses even when an unrelated PaidRequestGuard is active (requires runStage0Paid auth)
+      const extRun = BudgetRun.open({ runner: 'external', budgetUsd: 2, estimateUsd: null, ledgerPath: ledgerA, log: () => {} });
+      let extFetched = false;
+      const extGuard = installPaidRequestGuard(extRun, {
+        fetchImpl: (async () => {
+          extFetched = true;
+          return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      try {
+        await expect(runProviderPreflight(['particle:particle-1'])).rejects.toThrow('missing validated Stage-0 run authorization');
+        expect(extFetched).toBe(false);
+      } finally {
+        extGuard.uninstall();
+        extRun.close();
+      }
+
+      // 3) Preflight requires nonempty assistant answer text (rejects thinking-only, empty, whitespace, null)
+      await expect(
+        runProviderPreflight(['anthropic:claude-opus-5-5'], {
+          env: { ANTHROPIC_API_KEY: fakeCredential('ant', 'thinkonly') },
+          fetchImpl: async () => new Response(JSON.stringify({ content: [{ type: 'thinking', thinking: '...' }] }), { status: 200 }),
+        }),
+      ).rejects.toThrow('empty assistant text');
+      await expect(
+        runProviderPreflight(['gemini:gemini-4-neon'], {
+          env: { GEMINI_API_KEY: fakeCredential('gem', 'blank') },
+          fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '   ' } }] }), { status: 200 }),
+        }),
+      ).rejects.toThrow('empty assistant text');
+      await expect(
+        runProviderPreflight(['particle:particle-1'], {
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'nullcontent') },
+          fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null } }] }), { status: 200 }),
+        }),
+      ).rejects.toThrow('empty assistant text');
+
+      // 4) applyAgentActions propagates storage failures instead of swallowing them
+      const brain = await openWriteHygieneBrain();
+      await brain.close();
+      const brokenBrain = {
+        ...brain,
+        async putPage() {
+          throw new Error('storage failure: database closed');
+        },
+      };
+      await expect(
+        applyAgentActions(brokenBrain, ws0, ws0.sessions[0]!, [{ op: 'put_page', slug: 'projects/x', content: 'hi' }]),
+      ).rejects.toThrow('storage failure: database closed');
+
+      // 4b) Recoverable gbrain edit_protected_span on a page with active facts does not abort the batch,
+      //     and Arm B raw session log write upserts cleanly if the agent pre-wrote logs/<ws>/session-NN.
+      const editBrain = await openWriteHygieneBrain();
+      try {
+        await editBrain.putPage(ws0.entitySlug, '# Title\n\n- Line: v1\n', { upsert: true });
+        await editBrain.remember({ fact: 'Protected fact row', entity: ws0.entitySlug, provenance: 's1' });
+        const okAfterProtected = await applyAgentActions(editBrain, ws0, ws0.sessions[0]!, [
+          { op: 'edit_page', slug: ws0.entitySlug, old_text: 'Protected fact row', new_text: 'Tampered fact row' },
+          { op: 'edit_page', slug: ws0.entitySlug, old_text: '- Line: v1', new_text: '- Line: v2' },
+        ]);
+        expect(okAfterProtected).toBe(true);
+        expect((await editBrain.getPage(ws0.entitySlug)).content).toContain('- Line: v2');
+      } finally {
+        await editBrain.close();
+      }
+      const collisionRes = await runWorkstreamArm({
+        workstream: ws0,
+        arm: 'unconstrained_writes',
+        model: 'mock-collision',
+        sessionWriter: {
+          async runSessionBatch({ session, brain: b }) {
+            const nn = String(session.sessionNumber).padStart(2, '0');
+            await b.putPage(`logs/${ws0.id}/session-${nn}`, '# Agent draft log\n', { upsert: true });
+            return { hadAgentWrite: true, inputTokens: 1, outputTokens: 1, costUsd: 0.0001 };
+          },
+        },
+        quizReader: {
+          async answerQuiz() {
+            return { answerText: 'UNKNOWN', inputTokens: 1, outputTokens: 1, costUsd: 0.0001 };
+          },
+        },
+      });
+      expect(collisionRes.error).toBeNull();
+
+      // 5) Particle provenance (with weight_version AND explicit null when omitted), Neon reasoning tokens,
+      //    duplicate --arms deduplication, incremental per-cell checkpoints, and non-clobbering run IDs
+      let particleCallIdx = 0;
+      const r1 = await runStage0Paid({
+        models: ['particle:particle-1', 'gemini:gemini-4-neon'],
+        arms: ['raw_archive_only', 'raw_archive_only'],
+        workstreamIds: [ws0.id],
+        concurrency: 2,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-bind-unit', cap_usd: 15 },
+        budgetOptions: { budgetUsd: 5, ledgerPath: ledgerA, programCapUsd: null },
+        windowBindingDir: bindingDir,
+        outputDir: outDir,
+        env: {
+          PARTICLE_API_KEY: fakeCredential('par', 'prov'),
+          GEMINI_API_KEY: fakeCredential('gem', 'prov'),
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          const replyText = userMsg.startsWith('Question:')
+            ? (answersByAttr.get(userMsg.split('\n')[0]!.replace(/^Question:\s*/, '').trim()) ?? 'OK')
+            : 'OK';
+          if (url.includes('particle.ai')) {
+            particleCallIdx += 1;
+            // Alternate explicit weight_version and omitted metadata to prove both string and explicit null persist.
+            const metadata = particleCallIdx % 2 === 0 ? { weight_version: 'p1-2026-12-09' } : undefined;
+            return new Response(
+              JSON.stringify({
+                model: 'particle-ai/particle-1',
+                choices: [{ message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 100, completion_tokens: 25 },
+                ...(metadata ? { metadata } : {}),
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          // Gemini 4 Neon: completion_tokens omits 400 reasoning tokens, total_tokens includes them (100 + 420 = 520)
+          return new Response(
+            JSON.stringify({
+              model: 'gemini-4-neon',
+              choices: [{ message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+              usage: {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 520,
+                completion_tokens_details: { reasoning_tokens: 400 },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      // Arms deduplicated to 1 arm x 2 models = 2 scorecards
+      expect(r1.arms).toEqual(['raw_archive_only']);
+      expect(r1.scorecards.length).toBe(2);
+      expect(r1.runOutputDir).toBeTruthy();
+      expect(existsSync(join(r1.runOutputDir!, 'stage0-receipt.json'))).toBe(true);
+      const cellFiles = readdirSync(join(r1.runOutputDir!, 'cells'));
+      expect(cellFiles.length).toBe(2);
+
+      // Particle req.sent and weight_version (preserving both string and explicit null) persisted in cell, scorecard, checkpoint, and receipt
+      const pProv = r1.modelProvenance['particle:particle-1']!;
+      expect(pProv).not.toBeNull();
+      expect(pProv.requests[0]!.effort_sent).toBe('high');
+      expect(pProv.requests[0]!.effort_effective).toBe('high');
+      expect(pProv.requests[0]!.output_limit_field).toBe('max_completion_tokens');
+      expect(pProv.requests[0]!.output_limit).toBe(16_000);
+      expect(pProv.weight_versions).toContain('p1-2026-12-09');
+      expect(pProv.weight_versions).toContain(null);
+      expect(pProv.weight_version).toBeNull();
+      const particleCellCheckpoint = JSON.parse(
+        readFileSync(join(r1.runOutputDir!, 'cells', 'particle_particle-1__raw_archive_only__ws01-checkout-migration.json'), 'utf8'),
+      ) as { result: { provenance: { weight_versions: Array<string | null> } } };
+      expect(particleCellCheckpoint.result.provenance.weight_versions).toContain(null);
+      expect(particleCellCheckpoint.result.provenance.weight_versions).toContain('p1-2026-12-09');
+
+      // Gemini 4 Neon reasoning tokens included in outputTokens (6 quiz calls x 420 = 2520) and costUsd
+      const gCard = r1.scorecards.find(s => s.model === 'gemini:gemini-4-neon')!;
+      expect(gCard.totalOutputTokens).toBe(6 * 420);
+      const expectedNeonCost = Number((6 * ((100 * 3 + 420 * 15) / 1_000_000)).toFixed(6));
+      expect(gCard.costUsd).toBeCloseTo(expectedNeonCost, 6);
+
+      // 6) Authoritative window binding refuses opening the same window on a second ledger or altered cap
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [ws0.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-bind-unit', cap_usd: 15 },
+          budgetOptions: { budgetUsd: 5, ledgerPath: ledgerB, programCapUsd: null },
+          windowBindingDir: bindingDir,
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'split') },
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+        }),
+      ).rejects.toThrow('already bound to authoritative ledger');
+
+      await expect(
+        runStage0Paid({
+          models: ['particle:particle-1'],
+          arms: ['raw_archive_only'],
+          workstreamIds: [ws0.id],
+          concurrency: 1,
+          allowPaid: true,
+          paidWindow: { unit: 'wh-bind-unit', cap_usd: 20 },
+          budgetOptions: { budgetUsd: 5, ledgerPath: ledgerA, programCapUsd: null },
+          windowBindingDir: bindingDir,
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'capbump') },
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+        }),
+      ).rejects.toThrow('already bound to cap');
+
+      // 7) Zero-token usage preserves null costUsd (never 0.0000), and second run writes distinct runOutputDir
+      const r2 = await runStage0Paid({
+        models: ['particle:particle-1'],
+        arms: ['raw_archive_only'],
+        workstreamIds: [ws0.id],
+        concurrency: 1,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-bind-unit', cap_usd: 15 },
+        budgetOptions: { budgetUsd: 2, ledgerPath: ledgerA, programCapUsd: null },
+        windowBindingDir: bindingDir,
+        outputDir: outDir,
+        env: { PARTICLE_API_KEY: fakeCredential('par', 'zero') },
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          const replyText = userMsg.startsWith('Question:')
+            ? (answersByAttr.get(userMsg.split('\n')[0]!.replace(/^Question:\s*/, '').trim()) ?? 'OK')
+            : 'OK';
+          return new Response(
+            JSON.stringify({
+              model: 'particle-ai/particle-1',
+              choices: [{ message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 0, completion_tokens: 0 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      expect(r2.runId).not.toBe(r1.runId);
+      expect(r2.runOutputDir).not.toBe(r1.runOutputDir);
+      expect(existsSync(join(r1.runOutputDir!, 'stage0-receipt.json'))).toBe(true);
+      expect(existsSync(join(r2.runOutputDir!, 'stage0-receipt.json'))).toBe(true);
+      expect(r2.scorecards[0]!.costUsd).toBeNull();
+      expect(r2.scorecards[0]!.costPerCorrectAnswer).toBeNull();
+      expect(r2.modelProvenance['particle:particle-1']!.weight_version).toBeNull();
+      expect(r2.modelProvenance['particle:particle-1']!.weight_versions).toEqual([null]);
+
+      // 8) Upstream CompatHttpError raw body is never persisted in cell error
+      const rErr = await runStage0Paid({
+        models: ['gemini:gemini-4-neon'],
+        arms: ['raw_archive_only'],
+        workstreamIds: [ws0.id],
+        concurrency: 1,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-bind-unit', cap_usd: 15 },
+        budgetOptions: { budgetUsd: 2, ledgerPath: ledgerA, programCapUsd: null },
+        windowBindingDir: bindingDir,
+        env: { GEMINI_API_KEY: fakeCredential('gem', 'redact') },
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          if (userMsg.startsWith('Question:')) {
+            return new Response('SENSITIVE_UPSTREAM_BODY_MARKER_999', { status: 400 });
+          }
+          return new Response(
+            JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const errText = rErr.scorecards[0]!.workstreams[0]!.error!;
+      expect(errText).toBe('gemini HTTP 400 (client)');
+      expect(errText).not.toContain('SENSITIVE_UPSTREAM_BODY_MARKER_999');
+    } finally {
+      closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+});
+
+describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder profile', () => {
+  test('--scale harder builds 10 deterministic 30-session workstreams (~40k-60k raw tokens) while default stays 7 sessions', () => {
+    const defWs = buildWorkstreams({ scale: 'default' });
+    const hardWs = buildWorkstreams({ scale: 'harder' });
+    expect(defWs.length).toBe(10);
+    expect(hardWs.length).toBe(10);
+    expect(corpusDigest('default')).not.toBe(corpusDigest('harder'));
+
+    for (const ws of defWs) {
+      expect(ws.sessions.length).toBe(7);
+    }
+    for (const ws of hardWs) {
+      expect(ws.scale).toBe('harder');
+      expect(ws.sessions.length).toBe(30);
+      expect(ws.quiz.length).toBe(6);
+      expect(ws.rawTranscriptTokens).toBeGreaterThanOrEqual(40_000);
+      expect(ws.rawTranscriptTokens).toBeLessThanOrEqual(65_000);
+    }
+  });
+
+  test('interleaves paired arms per workstream and enforces >=300s reasoning timeout + bounded maxOutputTokens', () => {
+    const ws = selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS).slice(0, 2);
+    const scheduled = interleaveWriteHygieneTasks(
+      ws,
+      ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'],
+      ['raw_archive_only', 'unconstrained_writes', 'compile_on_close'],
+    );
+    expect(scheduled.length).toBe(12);
+    // First 3 tasks are paired arms for workstream 0 + Opus in the same window
+    expect(scheduled.slice(0, 3).map(t => [t.workstream.id, t.model, t.arm])).toEqual([
+      [ws[0]!.id, 'anthropic:claude-opus-5-5', 'raw_archive_only'],
+      [ws[0]!.id, 'anthropic:claude-opus-5-5', 'unconstrained_writes'],
+      [ws[0]!.id, 'anthropic:claude-opus-5-5', 'compile_on_close'],
+    ]);
+    expect(enforceReasoningTimeoutMs(undefined)).toBe(300_000);
+    expect(enforceReasoningTimeoutMs(60_000)).toBe(300_000);
+    expect(enforceReasoningTimeoutMs(420_000)).toBe(420_000);
+    expect(maxOutputTokensFor('anthropic:claude-opus-5-5')).toBe(8_192);
+    expect(maxOutputTokensFor('gemini:gemini-4-neon')).toBe(32_768);
+    expect(maxOutputTokensFor('particle:particle-1')).toBe(16_000);
+
+    const envStamp = captureInfraEnvelope();
+    expect(envStamp.cpu_count).toBeGreaterThan(0);
+    expect(envStamp.total_mem_mb).toBeGreaterThan(0);
+    expect(envStamp.resource_ceiling_ratio).toBe(3);
+    expect(envStamp.reasoning_timeout_ms).toBe(300_000);
+  });
+
+  test('OTQ trajectory tracker catches session-over-session regressive flips and computes pass@1 / pass^3', () => {
+    const traj = computeTrajectoryMetrics([
+      {
+        sessionNumber: 6,
+        checks: [
+          { attributeKey: 'a', expectedValue: 'v3', answerText: 'v3', passed: true, leakedTraps: [] },
+          { attributeKey: 'b', expectedValue: 'v3b', answerText: 'v3b', passed: true, leakedTraps: [] },
+        ],
+        passCount: 2,
+        totalCount: 2,
+        passRate: 1,
+      },
+      {
+        sessionNumber: 7,
+        checks: [
+          { attributeKey: 'a', expectedValue: 'v3', answerText: 'v3 | v1', passed: false, leakedTraps: ['v1'] },
+          { attributeKey: 'b', expectedValue: 'v3b', answerText: 'v3b', passed: true, leakedTraps: [] },
+        ],
+        passCount: 1,
+        totalCount: 2,
+        passRate: 0.5,
+      },
+    ]);
+    expect(traj.regressiveFlips).toBe(1);
+    expect(traj.sameTargetRegressiveFlips).toBe(1);
+    expect(traj.otq).toBe(0.75);
+    expect(traj.nonRegressionRate).toBe(0.5);
+
+    const pm = computePassMetrics([true, true, true, false]);
+    expect(pm.pass_at_1).toBe(0.75);
+    expect(pm.pass_pow_3).toBe(0.25);
+  });
+
+  test('keyless --selftest --scale harder passes all checks and detects all 4 planted mutants including regressive-write-flip', async () => {
+    const report = await runSelftest({ scale: 'harder', workstreamLimit: 2 });
+    expect(report.ok).toBe(true);
+    expect(report.scale).toBe('harder');
+    expect(report.workstreamsCount).toBe(2);
+    expect(report.mutants.length).toBe(4);
+    expect(report.arms.compile_on_close.currentFactAccuracy).toBe(1);
+    expect(report.arms.compile_on_close.totalRegressiveFlips).toBe(0);
+    expect(report.arms.compile_on_close.meanOtq).toBe(1);
+    expect(report.arms.compile_on_close.fourAxes!.overall_score).toBeGreaterThan(
+      report.arms.unconstrained_writes.fourAxes!.overall_score,
+    );
+    expect(report.arms.raw_archive_only.pageBloatRatio).toBe(30);
+    for (const m of report.mutants) {
+      expect(m.detected).toBe(true);
+    }
+  }, 90_000);
+
+  test('--mode regrade --input <run-dir> re-scores stored deliverables offline with network_attempts=0 and emits reward.json, grading.json, and transcript-audit.md', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-regrade-'));
+    const ledgerPath = join(tmpDir, 'ledger.sqlite');
+    const bindingDir = join(tmpDir, 'bindings');
+    const outDir = join(tmpDir, 'out');
+    const regradeOut = join(tmpDir, 'regrade-out');
+    initLedger({ ledgerPath, programCapUsd: 10 });
+    try {
+      const ws0 = selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS)[0]!;
+      const answerByQ = new Map(ws0.quiz.map(q => [q.question, q.currentValue]));
+      const receipt = await runStage0Paid({
+        models: ['particle:particle-1'],
+        arms: ['raw_archive_only', 'compile_on_close'],
+        workstreamIds: [ws0.id],
+        concurrency: 1,
+        allowPaid: true,
+        paidWindow: { unit: 'wh-regrade-unit', cap_usd: 10 },
+        budgetOptions: { budgetUsd: 2, ledgerPath, programCapUsd: null },
+        windowBindingDir: bindingDir,
+        outputDir: outDir,
+        env: { PARTICLE_API_KEY: fakeCredential('part', 'regrade') },
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+          const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? '';
+          let content = '[]';
+          if (userMsg === 'Reply with OK.') content = 'OK';
+          else if (userMsg.startsWith('Question:')) {
+            for (const [qText, val] of answerByQ.entries()) {
+              if (userMsg.includes(qText)) {
+                content = val;
+                break;
+              }
+            }
+          }
+          return new Response(
+            JSON.stringify({
+              model: 'particle-ai/particle-1',
+              choices: [{ message: { role: 'assistant', content } }],
+              usage: { prompt_tokens: 80, completion_tokens: 15 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      expect(receipt.runOutputDir).toBeTruthy();
+      expect(receipt.infraEnvelope.reasoning_timeout_ms).toBe(300_000);
+      expect(existsSync(join(receipt.runOutputDir!, 'reward.json'))).toBe(true);
+      expect(existsSync(join(receipt.runOutputDir!, 'grading.json'))).toBe(true);
+      expect(existsSync(join(receipt.runOutputDir!, 'transcript-audit.md'))).toBe(true);
+
+      // Tamper with stored cached boolean to prove offline regrade recomputes from raw answerText
+      const receiptFile = join(receipt.runOutputDir!, 'stage0-receipt.json');
+      const stored = JSON.parse(readFileSync(receiptFile, 'utf8'));
+      stored.scorecards[0].workstreams[0].itemScores[0].correct = false;
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(receiptFile, JSON.stringify(stored, null, 2));
+
+      const regrade = await regradeWriteHygieneRunDir(receipt.runOutputDir!, { outputDir: regradeOut });
+      expect(regrade.ok).toBe(true);
+      expect(regrade.network_attempts).toBe(0);
+      expect(regrade.regradeChangedItems).toBe(1);
+      expect(regrade.reward.network_attempts).toBe(0);
+      expect(regrade.reward.checks_passed).toBe(regrade.reward.checks_total);
+      expect(regrade.reward.axes.outcome).toBe(1);
+      expect(existsSync(regrade.rewardPath)).toBe(true);
+      expect(existsSync(regrade.gradingPath)).toBe(true);
+      expect(existsSync(regrade.auditPath)).toBe(true);
+
+      // Verify CLI --mode regrade --input <run-dir>
+      const cliRes = await runCli(['--mode', 'regrade', '--input', receipt.runOutputDir!, '--output', join(tmpDir, 'cli-regrade'), '--json'], {});
+      expect(cliRes.exitCode).toBe(0);
+      const parsedCli = JSON.parse(cliRes.stdout);
+      expect(parsedCli.network_attempts).toBe(0);
+      expect(parsedCli.reward.axes.outcome).toBe(1);
+    } finally {
+      closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });
