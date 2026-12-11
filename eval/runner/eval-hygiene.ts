@@ -37,6 +37,19 @@ import {
   parseStreamJsonTranscript,
   parseToolNamespace,
 } from './transcript-context-metrics.ts';
+import {
+  checkStage0TranscriptAuditReady,
+  type Stage0AuditReadinessOptions,
+  type Stage0AuditReadinessResult,
+  type Stage0TranscriptAuditJson,
+} from './frontier-eval.ts';
+
+export {
+  checkStage0TranscriptAuditReady,
+  type Stage0AuditReadinessOptions,
+  type Stage0AuditReadinessResult,
+  type Stage0TranscriptAuditJson,
+};
 
 export const EVAL_HYGIENE_SCHEMA = 'gbrain-evals/eval-hygiene/v1' as const;
 
@@ -54,7 +67,8 @@ export type EvalHygieneErrorCode =
   | 'TOOL_BLOCKED_IN_CONTROL_ARM'
   | 'CONTROL_ARM_CONTAMINATED'
   | 'BASELINE_TOOLS_UNAVAILABLE'
-  | 'HARNESS_SPLIT_VIOLATION';
+  | 'HARNESS_SPLIT_VIOLATION'
+  | 'STAGE0_TRANSCRIPT_AUDIT_NOT_READY';
 
 export class EvalHygieneError extends Error {
   constructor(
@@ -3279,6 +3293,12 @@ export interface EvalHygienePreflightOptions {
   cliGuardRootDir?: string;
   /** When true, clean up the temporary CLI guard after verification (default true for preflight checks). */
   cleanupCliGuard?: boolean;
+  /** Optional Stage-0 transcript-audit.json payload verified before scaling to a counted wave. */
+  stage0TranscriptAudit?: unknown;
+  /** When true, fail closed if stage0TranscriptAudit is omitted (counted-wave enforcement). */
+  requireStage0TranscriptAudit?: boolean;
+  /** Optional readiness thresholds for checkStage0TranscriptAuditReady(). */
+  stage0AuditOptions?: Stage0AuditReadinessOptions;
 }
 
 export interface EvalHygienePreflightReport {
@@ -3291,6 +3311,8 @@ export interface EvalHygienePreflightReport {
   harness_split: HarnessSplitValidationResult;
   memory_probes: Record<string, MemoryProbeResult>;
   control_arm_cli_guard: ControlArmEnvVerification | null;
+  /** Present when options.stage0TranscriptAudit was supplied to runEvalHygienePreflight(). */
+  stage0_transcript_audit?: Stage0AuditReadinessResult;
   errors: string[];
 }
 
@@ -3472,20 +3494,33 @@ export async function runEvalHygienePreflight(
     }
   }
 
-  return {
-    report: {
-      schema: EVAL_HYGIENE_SCHEMA,
-      passed: errors.length === 0,
-      run_id: typed.run_id,
-      mode: typed.mode,
-      guard_retained: cliGuard !== null,
-      harness_split: split,
-      memory_probes: memoryProbes,
-      control_arm_cli_guard: controlGuardVerification,
-      errors,
-    },
-    cliGuard,
+  let stage0AuditResult: Stage0AuditReadinessResult | undefined;
+  if (options.stage0TranscriptAudit !== undefined || options.requireStage0TranscriptAudit === true) {
+    stage0AuditResult = checkStage0TranscriptAuditReady(
+      options.stage0TranscriptAudit,
+      options.stage0AuditOptions,
+    );
+    if (!stage0AuditResult.ready) {
+      for (const p of stage0AuditResult.problems) {
+        errors.push(`[STAGE0_TRANSCRIPT_AUDIT_NOT_READY] ${p}`);
+      }
+    }
+  }
+
+  const report: EvalHygienePreflightReport = {
+    schema: EVAL_HYGIENE_SCHEMA,
+    passed: errors.length === 0,
+    run_id: typed.run_id,
+    mode: typed.mode,
+    guard_retained: cliGuard !== null,
+    harness_split: split,
+    memory_probes: memoryProbes,
+    control_arm_cli_guard: controlGuardVerification,
+    ...(stage0AuditResult !== undefined ? { stage0_transcript_audit: stage0AuditResult } : {}),
+    errors,
   };
+
+  return { report, cliGuard };
 }
 
 function canonicalize(value: unknown): unknown {
@@ -3526,6 +3561,17 @@ export function formatEvalHygieneMarkdown(report: EvalHygienePreflightReport): s
     );
   } else if (report.mode === 'ab-new-vs-baseline') {
     lines.push('| No-Gbrain CLI Block (R44) | N/A | both arms gbrain-on (`ab-new-vs-baseline`) |');
+  }
+
+  if (report.stage0_transcript_audit) {
+    const a = report.stage0_transcript_audit;
+    const defectNote = a.unresolved_grader_defects === 0
+      ? '0 unresolved grader defects'
+      : `${a.unresolved_grader_defects} unresolved grader defect(s) (override active)`;
+    const summary = a.ready
+      ? `${a.reviewed_count}/${a.selected_count} reviewed, ${defectNote}`
+      : a.problems.join('; ');
+    lines.push(`| Stage-0 Transcript Audit | ${a.ready ? 'PASS' : 'FAIL'} | ${summary} |`);
   }
 
   return lines.join('\n');

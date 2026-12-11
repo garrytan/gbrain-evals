@@ -8,6 +8,213 @@
  * never pool its results with the old model's.
  */
 
+/** Minimum per-call timeout for frontier reasoning models (300s floor). */
+export const REASONING_TIMEOUT_FLOOR_MS = 300_000;
+
+/** Strict minimum output budget above the 16K silent-truncation cliff. */
+export const REASONING_MIN_OUTPUT_TOKENS = 20_480;
+
+export type FrontierReasoningModelId =
+  | 'claude-opus-5-5'
+  | 'gemini-4-neon'
+  | 'gemini-4-carbon'
+  | 'particle-1';
+
+export interface ReasoningLoopDefaults {
+  model: FrontierReasoningModelId;
+  /** Safe default per-call timeout in milliseconds (>= 300_000). */
+  timeout_ms: number;
+  /** Minimum permitted per-call timeout in milliseconds. */
+  min_timeout_ms: number;
+  /** Safe default max_output_tokens (avoids 16K silent truncation and uncapped 65K+ blowups). */
+  max_output_tokens: number;
+  /** Minimum permitted max_output_tokens (strictly above 16,384). */
+  min_output_tokens: number;
+  /** Maximum permitted max_output_tokens to prevent runaway loops. */
+  max_output_tokens_ceiling: number;
+  /** Safe default explicit thinking_budget in tokens. */
+  thinking_budget: number;
+  /** Maximum permitted explicit thinking_budget in tokens. */
+  thinking_budget_ceiling: number;
+}
+
+export const FRONTIER_REASONING_DEFAULTS: Readonly<Record<FrontierReasoningModelId, ReasoningLoopDefaults>> = {
+  'claude-opus-5-5': {
+    model: 'claude-opus-5-5',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 64_000,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 48_000,
+  },
+  'gemini-4-neon': {
+    model: 'gemini-4-neon',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 49_152,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 32_768,
+  },
+  'gemini-4-carbon': {
+    model: 'gemini-4-carbon',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 49_152,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 32_768,
+  },
+  'particle-1': {
+    model: 'particle-1',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 65_536,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 49_152,
+  },
+};
+
+export interface ReasoningLoopConfig {
+  model: string;
+  timeout_ms?: number;
+  max_output_tokens?: number;
+  thinking_budget?: number;
+}
+
+export interface ResolvedReasoningLoopConfig {
+  model: string;
+  bare_model: string;
+  is_reasoning_model: boolean;
+  timeout_ms: number;
+  max_output_tokens: number;
+  thinking_budget: number | null;
+}
+
+/** Normalize known provider prefixes (anthropic:, google/, openrouter:google/) and trailing :variant, @version, -YYYYMMDD, -latest, -preview, or -exp aliases. */
+export function normalizeReasoningModelId(model: string): string {
+  return model
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:(?:anthropic|google|openai|openrouter|gemini|particle|vertex|bedrock|azure|xai|meta|deepseek|models)[:/])+/, '')
+    .replace(/(?::[a-z0-9._-]+|@[a-z0-9._-]+|-\d{8}|-(?:latest|preview|exp))+$/, '');
+}
+
+export function isFrontierReasoningModel(model: string): boolean {
+  const id = normalizeReasoningModelId(model);
+  return Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id);
+}
+
+export function getFrontierReasoningDefaults(model: string): ReasoningLoopDefaults | null {
+  const id = normalizeReasoningModelId(model);
+  if (!Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id)) return null;
+  return (FRONTIER_REASONING_DEFAULTS as Record<string, ReasoningLoopDefaults>)[id] ?? null;
+}
+
+/** Validate reasoning-model loop timeouts and explicit output/thinking token bounds. */
+export function validateReasoningLoopConfig(config: unknown): string[] {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    return ['reasoning loop config must be an object'];
+  }
+  const c = config as Record<string, unknown>;
+  const violations: string[] = [];
+  if (typeof c.model !== 'string' || c.model.trim() === '') {
+    return ['model must be a non-empty string'];
+  }
+  const bare = normalizeReasoningModelId(c.model);
+  const defaults = getFrontierReasoningDefaults(c.model);
+
+  const timeout = c.timeout_ms;
+  const maxOut = c.max_output_tokens;
+  const thinking = c.thinking_budget;
+
+  if (defaults) {
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < defaults.min_timeout_ms) {
+      violations.push(
+        `${bare}: timeout_ms must be >= ${defaults.min_timeout_ms} (300s floor for reasoning models; got ${String(timeout)})`,
+      );
+    }
+    if (typeof maxOut !== 'number' || !Number.isInteger(maxOut)) {
+      violations.push(
+        `${bare}: max_output_tokens must be an explicit integer in [${defaults.min_output_tokens}, ${defaults.max_output_tokens_ceiling}] (got ${String(maxOut)})`,
+      );
+    } else if (maxOut < defaults.min_output_tokens) {
+      violations.push(
+        `${bare}: max_output_tokens=${maxOut} is below ${defaults.min_output_tokens} (risks silent 16K truncation)`,
+      );
+    } else if (maxOut > defaults.max_output_tokens_ceiling) {
+      violations.push(
+        `${bare}: max_output_tokens=${maxOut} exceeds ceiling ${defaults.max_output_tokens_ceiling} (risks uncapped runaway loop)`,
+      );
+    }
+    if (typeof thinking !== 'number' || !Number.isInteger(thinking) || thinking < 1) {
+      violations.push(
+        `${bare}: thinking_budget must be an explicit positive integer <= ${defaults.thinking_budget_ceiling} (unbounded thinking loops are disallowed; got ${String(thinking)})`,
+      );
+    } else {
+      if (thinking > defaults.thinking_budget_ceiling) {
+        violations.push(`${bare}: thinking_budget=${thinking} exceeds ceiling ${defaults.thinking_budget_ceiling}`);
+      }
+      if (typeof maxOut === 'number' && Number.isInteger(maxOut) && thinking >= maxOut) {
+        violations.push(
+          `${bare}: thinking_budget=${thinking} must be strictly less than max_output_tokens=${maxOut} so reasoning cannot starve final output`,
+        );
+      }
+    }
+    return violations;
+  }
+
+  if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+    violations.push(`${bare}: timeout_ms must be a finite positive number (got ${String(timeout)})`);
+  }
+  if (typeof maxOut !== 'number' || !Number.isInteger(maxOut) || maxOut < 1) {
+    violations.push(`${bare}: max_output_tokens must be a positive integer (got ${String(maxOut)})`);
+  }
+  if (thinking !== undefined) {
+    if (typeof thinking !== 'number' || !Number.isInteger(thinking) || thinking < 1) {
+      violations.push(`${bare}: thinking_budget must be a positive integer when set (got ${String(thinking)})`);
+    } else if (typeof maxOut === 'number' && Number.isInteger(maxOut) && thinking >= maxOut) {
+      violations.push(`${bare}: thinking_budget=${thinking} must be strictly less than max_output_tokens=${maxOut}`);
+    }
+  }
+  return violations;
+}
+
+/** Fail-closed guard for reasoning-model runner loops. */
+export function assertReasoningLoopConfig(config: ReasoningLoopConfig): ResolvedReasoningLoopConfig {
+  const violations = validateReasoningLoopConfig(config);
+  if (violations.length > 0) {
+    throw new Error(`invalid reasoning loop config: ${violations.join('; ')}`);
+  }
+  const bare = normalizeReasoningModelId(config.model);
+  return {
+    model: config.model,
+    bare_model: bare,
+    is_reasoning_model: isFrontierReasoningModel(config.model),
+    timeout_ms: config.timeout_ms!,
+    max_output_tokens: config.max_output_tokens!,
+    thinking_budget: config.thinking_budget ?? null,
+  };
+}
+
+/** Safe reasoning-model defaults (timeout_ms >= 300s, explicit max_output_tokens & thinking_budget) for a model, or null if non-reasoning. */
+export function defaultReasoningLoopConfig(model: string): ReasoningLoopConfig | null {
+  const defaults = getFrontierReasoningDefaults(model);
+  if (!defaults) return null;
+  return {
+    model,
+    timeout_ms: defaults.timeout_ms,
+    max_output_tokens: defaults.max_output_tokens,
+    thinking_budget: defaults.thinking_budget,
+  };
+}
+
 /** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-11-21). */
 export const CURRENT_GENERATION: readonly string[] = [
   'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
