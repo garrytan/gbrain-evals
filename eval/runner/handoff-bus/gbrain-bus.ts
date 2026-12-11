@@ -87,6 +87,7 @@ export interface TaskGbrainBus {
   stats(): {
     writeCalls: number;
     readCalls: number;
+    readerReadCalls: number;
     revisionConflicts: number;
     readerResultTokens: number;
     callLog: BusCallLogEntry[];
@@ -219,6 +220,7 @@ export class GbrainBusPool {
 
     let writeCalls = 0;
     let readCalls = 0;
+    let readerReadCalls = 0;
     let revisionConflicts = 0;
     let readerResultTokens = 0;
     const callLog: BusCallLogEntry[] = [];
@@ -256,7 +258,10 @@ export class GbrainBusPool {
         if (!isErr && WRITE_TOOL_SET.has(toolName)) writeCalls++;
         if (!isErr && READ_TOOL_SET.has(toolName)) {
           readCalls++;
-          if (role === 'reader') readerResultTokens += tokens;
+          if (role === 'reader') {
+            readerReadCalls++;
+            readerResultTokens += tokens;
+          }
         }
         callLog.push({
           agentLabel,
@@ -316,6 +321,7 @@ export class GbrainBusPool {
       stats: () => ({
         writeCalls,
         readCalls,
+        readerReadCalls,
         revisionConflicts,
         readerResultTokens,
         callLog: [...callLog],

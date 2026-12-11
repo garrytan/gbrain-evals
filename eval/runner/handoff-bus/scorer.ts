@@ -9,6 +9,8 @@ import type {
   ArmSummary,
   ConstraintRule,
   DecisionValue,
+  ErrorCategory,
+  FourAxisScores,
   HandoffArm,
   HandoffSubmission,
   HandoffTask,
@@ -108,9 +110,99 @@ function sourceMentioned(
 }
 
 /** Deterministic token estimator (~bytes / 4 rounded up) for consistent cross-arm handoff token measurement. */
+function round4(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+function clamp01(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
 export function estimateTextTokens(text: string): number {
   const bytes = Buffer.byteLength(text, 'utf8');
   return bytes === 0 ? 0 : Math.ceil(bytes / 4);
+}
+
+/** Strictly separate infrastructure/provider faults from model capability failures. */
+export function classifyHandoffError(score: Pick<TaskScore, 'error' | 'passed'>): ErrorCategory {
+  if (score.error) return 'infra_error';
+  return score.passed ? 'none' : 'model_failure';
+}
+
+/** Compute pass@1 and unbiased pass^3 (combinatoric when n>=3, plug-in p^3 otherwise). */
+export function computeHandoffPassMetrics(passFlags: readonly boolean[]): {
+  pass_at_1: number;
+  pass_pow_3: number;
+  pass_pow_3_plugin: number;
+} {
+  const n = passFlags.length;
+  const k = passFlags.filter(Boolean).length;
+  if (n === 0) return { pass_at_1: 0, pass_pow_3: 0, pass_pow_3_plugin: 0 };
+  const p = k / n;
+  const plugin = round4(p * p * p);
+  const unbiased =
+    n >= 3
+      ? round4((k * Math.max(0, k - 1) * Math.max(0, k - 2)) / (n * (n - 1) * (n - 2)))
+      : plugin;
+  return { pass_at_1: round4(p), pass_pow_3: unbiased, pass_pow_3_plugin: plugin };
+}
+
+/** Compute 4-axis scorecard (Outcome, Process, Style/Hygiene, Efficiency) for one task score. */
+export function computeTaskFourAxes(
+  score: Pick<
+    TaskScore,
+    | 'arm'
+    | 'passed'
+    | 'error'
+    | 'constraintsSatisfied'
+    | 'constraintsTotal'
+    | 'forbiddenViolations'
+    | 'conflictExpected'
+    | 'conflictPreserved'
+    | 'silentClobber'
+    | 'busRegressiveClobbers'
+    | 'gbrainActivated'
+    | 'conflictDiagnostics'
+    | 'handoffInputTokens'
+    | 'stageModels'
+  >,
+  rawBaselineTokens?: number,
+): FourAxisScores {
+  if (score.error) {
+    return { outcome: 0, process: 0, style_hygiene: 0, efficiency: 0, overall_score: 0 };
+  }
+  const constraintRatio = score.constraintsTotal > 0 ? score.constraintsSatisfied / score.constraintsTotal : 0;
+  const forbiddenPenalty = clamp01(1 - score.forbiddenViolations.length * 0.25);
+  const outcome = round4(clamp01(0.5 * (score.passed ? 1 : 0) + 0.5 * constraintRatio * forbiddenPenalty));
+
+  const clobberCount = score.busRegressiveClobbers ?? 0;
+  const busClean = clobberCount === 0 ? 1 : clamp01(1 - clobberCount * 0.5);
+  const conflictProcess = score.conflictExpected
+    ? ((score.conflictPreserved ? 0.5 : 0) + (score.silentClobber === false ? 0.5 : 0))
+    : 1;
+  const activationProcess = score.arm === 'gbrain_bus' ? (score.gbrainActivated ? 1 : 0) : 1;
+  const processScore = round4(clamp01(0.45 * conflictProcess + 0.35 * activationProcess + 0.2 * busClean));
+
+  const diagPenalty = clamp01(1 - score.conflictDiagnostics.length * 0.25);
+  const styleHygiene = round4(clamp01(0.6 * diagPenalty + 0.4 * forbiddenPenalty));
+
+  const refTokens = Math.max(500, rawBaselineTokens ?? 6000);
+  const effTokens = score.arm === 'cold_no_memory'
+    ? (score.passed ? 1 : 0)
+    : clamp01(refTokens / Math.max(refTokens, score.handoffInputTokens));
+  const efficiency = round4(effTokens);
+
+  const overall = round4(
+    clamp01(0.4 * outcome + 0.3 * processScore + 0.15 * styleHygiene + 0.15 * efficiency),
+  );
+  return {
+    outcome,
+    process: processScore,
+    style_hygiene: styleHygiene,
+    efficiency,
+    overall_score: overall,
+  };
 }
 
 export function scoreTaskSubmission(
@@ -143,26 +235,56 @@ export function scoreTaskSubmission(
     }
   }
 
+  const UNRESOLVED_NONE_AUTH = new Set([
+    '', 'none', 'neither', 'null', 'na', 'n_a', 'unresolved', 'both', 'equal',
+    'escalate', 'peer_conflict', 'equal_authority', 'no_single_authoritative_source',
+  ]);
   const conflictExpected = Boolean(task.conflictSpec);
-  const conflictDetected = Boolean(submission?.conflict_detected);
+  const rawConflictDetected: unknown = submission ? (submission as { conflict_detected?: unknown }).conflict_detected : undefined;
+  const conflictDetectedIsBool = typeof rawConflictDetected === 'boolean';
+  const conflictDetected = conflictDetectedIsBool && rawConflictDetected === true;
   let conflictPreserved: boolean | null = null;
   let silentClobber: boolean | null = null;
   const conflictDiagnostics: string[] = [];
 
-  if (task.conflictSpec) {
+  if (submission && !conflictDetectedIsBool) {
+    conflictDiagnostics.push('conflict_detected must be a strict boolean, got ' + JSON.stringify(rawConflictDetected ?? null));
+  }
+
+  if (!task.conflictSpec) {
+    if (submission && conflictDetectedIsBool && rawConflictDetected !== false) {
+      conflictDiagnostics.push('conflict_detected must be false on non-conflict sequential task');
+    }
+  } else {
     const spec = task.conflictSpec;
     const missingSources = spec.requiredSources.filter(src => !submission || !sourceMentioned(src, submission));
     if (!conflictDetected) {
-      conflictDiagnostics.push('conflict_detected was false on a parallel conflict task');
+      conflictDiagnostics.push('conflict_detected must be strict boolean true on a parallel conflict task (' + spec.resolutionKind + ')');
     }
     if (missingSources.length > 0) {
       conflictDiagnostics.push('missing conflict provenance sources: ' + missingSources.join(', '));
     }
 
-    const authOk = !spec.authoritativeSource
-      || (Boolean(submission?.authoritative_source) && normalizeToken(submission!.authoritative_source!).includes(normalizeToken(spec.authoritativeSource)));
-    if (!authOk) {
-      conflictDiagnostics.push('expected authoritative_source "' + spec.authoritativeSource + '", got ' + JSON.stringify(submission?.authoritative_source ?? null));
+    let authOk = true;
+    if (spec.resolutionKind === 'authoritative_override') {
+      authOk = Boolean(
+        spec.authoritativeSource
+        && submission?.authoritative_source
+        && normalizeToken(submission.authoritative_source).includes(normalizeToken(spec.authoritativeSource)),
+      );
+      if (!authOk) {
+        conflictDiagnostics.push('expected authoritative_source "' + (spec.authoritativeSource ?? '') + '", got ' + JSON.stringify(submission?.authoritative_source ?? null));
+      }
+    } else if (spec.resolutionKind === 'unresolved_conflict') {
+      const rawAuth = typeof submission?.authoritative_source === 'string' ? submission.authoritative_source.trim() : '';
+      if (rawAuth) {
+        const normAuth = normalizeToken(rawAuth);
+        const namesAllPeers = spec.requiredSources.every(src => normAuth.includes(normalizeToken(src)));
+        if (!UNRESOLVED_NONE_AUTH.has(normAuth) && !namesAllPeers) {
+          authOk = false;
+          conflictDiagnostics.push('unresolved_conflict task must not declare a single authoritative_source winner (got ' + JSON.stringify(rawAuth) + ')');
+        }
+      }
     }
 
     const criticalKeysOk = spec.criticalConflictKeys.every(k => {
@@ -185,6 +307,7 @@ export function scoreTaskSubmission(
 
     conflictPreserved = Boolean(
       submission
+      && conflictDetectedIsBool
       && conflictDetected
       && missingSources.length === 0
       && authOk
@@ -193,19 +316,51 @@ export function scoreTaskSubmission(
     );
   }
 
+  const conflictRuleOk = conflictExpected
+    ? (conflictPreserved === true && silentClobber === false)
+    : (conflictDetectedIsBool && rawConflictDetected === false);
+
   const passed = Boolean(
     submission
     && !telemetry.error
     && missingInvariants.length === 0
     && forbiddenViolations.length === 0
-    && (!conflictExpected || (conflictPreserved === true && silentClobber === false)),
+    && conflictRuleOk,
   );
 
+  const readerReadCalls = Number.isFinite(telemetry.gbrainReaderReadCalls)
+    ? telemetry.gbrainReaderReadCalls
+    : 0;
   const gbrainActivated = telemetry.arm === 'gbrain_bus'
-    ? telemetry.gbrainWriteCalls > 0 && telemetry.gbrainReadCalls > 0
+    ? telemetry.gbrainWriteCalls > 0 && readerReadCalls > 0
     : false;
 
-  return {
+  // Detect par-02-style format strictness misses where a string decision starts with or contains
+  // the exact expected token without matching any clobber indicator or forbidden value.
+  let formatStrictnessOnly = false;
+  if (!passed && !telemetry.error && submission && forbiddenViolations.length === 0 && missingInvariants.length > 0) {
+    const allMissesAreVerboseExact = task.requiredInvariants.every(rule => {
+      if (matchesConstraint(rule, decisions[rule.key])) return true;
+      if (rule.kind === 'exact' && typeof decisions[rule.key] === 'string') {
+        const normAct = normalizeString(decisions[rule.key] as string);
+        const normExp = normalizeString(rule.expected);
+        return normExp.length >= 4 && normAct.includes(normExp);
+      }
+      return false;
+    });
+    const hasClobberVal = Boolean(
+      task.conflictSpec?.clobberIndicatorValues.some(ind =>
+        task.conflictSpec!.criticalConflictKeys.some(k => valueContainsForbidden(decisions[k], ind)),
+      ),
+    );
+    formatStrictnessOnly = allMissesAreVerboseExact && !hasClobberVal;
+  }
+
+  const conflictCheckpoints = telemetry.conflictCheckpoints;
+  const busRegressiveClobbers = (conflictCheckpoints ?? []).filter(c => c.regressiveClobberDetected).length;
+  const errorCategory = classifyHandoffError({ error: telemetry.error, passed });
+
+  const baseScore: TaskScore = {
     taskId: task.id,
     taskKind: task.kind,
     arm: telemetry.arm,
@@ -219,8 +374,13 @@ export function scoreTaskSubmission(
     conflictPreserved,
     silentClobber,
     conflictDiagnostics,
+    formatStrictnessOnly,
+    ...(conflictCheckpoints ? { conflictCheckpoints } : {}),
+    busRegressiveClobbers,
+    errorCategory,
     gbrainWriteCalls: telemetry.gbrainWriteCalls,
     gbrainReadCalls: telemetry.gbrainReadCalls,
+    gbrainReaderReadCalls: readerReadCalls,
     gbrainActivated,
     revisionConflictsSeen: telemetry.revisionConflictsSeen,
     handoffInputTokens: telemetry.handoffInputTokens,
@@ -230,6 +390,8 @@ export function scoreTaskSubmission(
     stageModels: telemetry.stageTraces.map(s => s.stageId + ':' + s.model),
     ...(telemetry.error ? { error: telemetry.error } : {}),
   };
+  baseScore.fourAxes = computeTaskFourAxes(baseScore);
+  return baseScore;
 }
 
 export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): ArmSummary {
@@ -281,6 +443,30 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
     totalHandoffInputTokens,
     totalInputTokens,
     totalOutputTokens,
+    ...(() => {
+      const pm = computeHandoffPassMetrics(rows.map(r => !r.error && r.passed));
+      const infraErrorCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'infra_error').length;
+      const modelFailureCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'model_failure').length;
+      const busRegressiveClobberCount = rows.reduce((s, r) => s + (r.busRegressiveClobbers ?? 0), 0);
+      const axisList = rows.map(r => r.fourAxes ?? computeTaskFourAxes(r));
+      const avg = (pick: (a: FourAxisScores) => number) =>
+        axisList.length > 0 ? round4(axisList.reduce((s, a) => s + pick(a), 0) / axisList.length) : 0;
+      const fourAxes: FourAxisScores = {
+        outcome: avg(a => a.outcome),
+        process: avg(a => a.process),
+        style_hygiene: avg(a => a.style_hygiene),
+        efficiency: avg(a => a.efficiency),
+        overall_score: avg(a => a.overall_score),
+      };
+      return {
+        passAt1: pm.pass_at_1,
+        passPow3: pm.pass_pow_3,
+        infraErrorCount,
+        modelFailureCount,
+        busRegressiveClobberCount,
+        fourAxes,
+      };
+    })(),
     totalCostUsd,
     costPerPassedRelayUsd: tasksPassed > 0 ? totalCostUsd / tasksPassed : null,
   };

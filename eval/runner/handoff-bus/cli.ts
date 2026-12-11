@@ -5,10 +5,12 @@
  * Modes:
  *   --selftest   Keyless end-to-end verification over all 15 tasks on real gbrain v0.60.829.0
  *                plus 4 planted-bug mutants proving the deterministic scorer fails closed.
- *   --plan       Keyless dry-run matrix plan validating models, arms, tasks, and concurrency caps.
+ *   --plan       Keyless dry-run matrix plan validating models, Particle isolation, arms, tasks,
+ *                and concurrency caps (shared validator with --stage0).
  *   --stage0     Paid Stage-0 execution (strictly refused without explicit --paid, --paid-window,
- *                --paid-window-token, --window-cap-usd, --budget-usd, 1-call live API key preflight,
- *                and BudgetRun + installPaidRequestGuard).
+ *                --paid-window-token bound to an existing open SQLite grant in --ledger,
+ *                --window-cap-usd, --budget-usd, 1-call live API key preflight, and
+ *                BudgetRun.join + installPaidRequestGuard).
  *
  * Allowed models (R54 / R150):
  *   anthropic:claude-opus-5-5, gemini:gemini-4-neon, particle:particle-1
@@ -16,39 +18,62 @@
 // Import budget-ledger FIRST so globalThis.fetch delegating guard wraps any SDKs loaded later.
 import '../budget-ledger.ts';
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { selectTasks } from './corpus.ts';
+import { parseHandoffScale, selectTasks } from './corpus.ts';
 import { runKeylessSelftest, runTaskArmLive } from './drivers.ts';
+import {
+  buildHandoffRewardAndGrading,
+  captureInfraEnvelope,
+  generateHandoffTranscriptAudit,
+  interleaveHandoffJobs,
+  regradeHandoffBusRunDir,
+} from './frontier.ts';
 import { GbrainBusPool } from './gbrain-bus.ts';
 import {
   DEFAULT_OPUS_CONCURRENCY,
+  HandoffGuardError,
   MAX_NEON_PARTICLE_CONCURRENCY,
   createConcurrencySemaphore,
   mapWithBoundedConcurrency,
   probeStage0ProviderKeys,
   validateAllowedModel,
   validatePaidStage0Gate,
+  validateStage0ModelsAndConcurrency,
+  validateStage0ProviderEndpoints,
   withBudgetGuard,
+  type BoundLoopbackProxy,
 } from './paid-guards.ts';
 import { evaluateStage0Gates, summarizeArm } from './scorer.ts';
 import {
   ALLOWED_STAGE0_MODELS,
   HANDOFF_ARMS,
   HANDOFF_BUS_SCHEMA,
+  MIN_REASONING_TIMEOUT_MS,
   type AllowedStage0Model,
   type ArmSummary,
   type HandoffArm,
+  type InfraEnvelope,
+  type ScaleProfile,
   type Stage0GateEvaluation,
+  type Stage0JobRecord,
   type TaskScore,
+  type TaskTelemetry,
 } from './types.ts';
 
+export const STAGE0_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 export interface ParsedCliArgs {
-  mode: 'selftest' | 'plan' | 'stage0';
+  mode: 'selftest' | 'plan' | 'stage0' | 'regrade';
+  scale: ScaleProfile;
+  inputDir?: string;
   json: boolean;
   outDir?: string;
+  runId?: string;
   paid: boolean;
+  closeGrant: boolean;
   paidWindow?: string;
   paidWindowToken?: string;
   windowCapUsd?: number;
@@ -85,9 +110,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       selftest: { type: 'boolean', default: false },
       plan: { type: 'boolean', default: false },
       stage0: { type: 'boolean', default: false },
+      regrade: { type: 'boolean', default: false },
+      mode: { type: 'string' },
+      scale: { type: 'string' },
+      input: { type: 'string' },
+      output: { type: 'string' },
       json: { type: 'boolean', default: false },
       paid: { type: 'boolean', default: false },
+      'close-grant': { type: 'boolean', default: false },
       out: { type: 'string' },
+      'run-id': { type: 'string' },
       'paid-window': { type: 'string' },
       'paid-window-token': { type: 'string' },
       'window-cap-usd': { type: 'string' },
@@ -103,15 +135,27 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     allowPositionals: false,
   });
 
-  const modesSelected = [values.selftest, values.plan, values.stage0].filter(Boolean).length;
-  if (modesSelected > 1) {
-    throw new Error('pass exactly one mode flag: --selftest, --plan, or --stage0');
+  const modeFlag = values.mode?.trim();
+  if (modeFlag !== undefined && !['selftest', 'plan', 'stage0', 'regrade'].includes(modeFlag)) {
+    throw new Error('unknown --mode ' + JSON.stringify(modeFlag) + '; expected selftest, plan, stage0, or regrade');
   }
-  const mode: ParsedCliArgs['mode'] = values.stage0
-    ? 'stage0'
-    : values.plan
-      ? 'plan'
-      : 'selftest';
+  const modesSelected = [
+    values.selftest || modeFlag === 'selftest',
+    values.plan || modeFlag === 'plan',
+    values.stage0 || modeFlag === 'stage0',
+    values.regrade || modeFlag === 'regrade',
+  ].filter(Boolean).length;
+  if (modesSelected > 1) {
+    throw new Error('pass exactly one mode flag: --selftest, --plan, --stage0, or --mode regrade');
+  }
+  const mode: ParsedCliArgs['mode'] = (values.regrade || modeFlag === 'regrade')
+    ? 'regrade'
+    : (values.stage0 || modeFlag === 'stage0')
+      ? 'stage0'
+      : (values.plan || modeFlag === 'plan')
+        ? 'plan'
+        : 'selftest';
+  const scale = parseHandoffScale(values.scale);
 
   const rawModels = parseCsv(values.models);
   const models: AllowedStage0Model[] = rawModels.length > 0
@@ -137,11 +181,21 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const windowCapUsd = parseFiniteFlag('window-cap-usd', values['window-cap-usd']);
   const budgetUsd = parseFiniteFlag('budget-usd', values['budget-usd']);
 
+  const runId = values['run-id']?.trim();
+  if (runId !== undefined && !STAGE0_RUN_ID_RE.test(runId)) {
+    throw new Error('--run-id must match ' + STAGE0_RUN_ID_RE.source);
+  }
+
+  const resolvedOut = values.out ?? values.output;
   return {
     mode,
+    scale,
+    ...(values.input ? { inputDir: resolve(values.input) } : {}),
     json: Boolean(values.json),
-    ...(values.out ? { outDir: resolve(values.out) } : {}),
+    ...(resolvedOut ? { outDir: resolve(resolvedOut) } : {}),
+    ...(runId ? { runId } : {}),
     paid: Boolean(values.paid),
+    closeGrant: Boolean(values['close-grant']),
     ...(values['paid-window'] ? { paidWindow: values['paid-window'] } : {}),
     ...(values['paid-window-token'] ? { paidWindowToken: values['paid-window-token'] } : {}),
     ...(windowCapUsd !== undefined ? { windowCapUsd } : {}),
@@ -158,6 +212,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 export interface Stage0RunOutput {
   schema: typeof HANDOFF_BUS_SCHEMA;
   mode: 'stage0';
+  scale: ScaleProfile;
+  infraEnvelope: InfraEnvelope;
+  runId: string;
+  outputPath: string | null;
   gbrainVersion: string;
   gbrainCommit: string;
   paidWindow: string;
@@ -168,9 +226,47 @@ export interface Stage0RunOutput {
   tasksCount: number;
   concurrency: number;
   scores: TaskScore[];
+  /** Full audit records pairing each score with its raw submitted answer and stage traces. */
+  records: Stage0JobRecord[];
   armSummaries: Partial<Record<HandoffArm, ArmSummary>>;
+  byModelArmSummaries: Record<string, Partial<Record<HandoffArm, ArmSummary>>>;
+  byModelGates: Record<string, Stage0GateEvaluation>;
   stage0Gates: Stage0GateEvaluation;
   ledgerSpentUsd: number;
+}
+
+function modelPairKey(writerModel: AllowedStage0Model, readerModel: AllowedStage0Model): string {
+  return writerModel === readerModel ? writerModel : writerModel + '->' + readerModel;
+}
+
+function makeUniqueRunId(paidWindow: string, explicitRunId?: string): string {
+  if (explicitRunId) {
+    if (!STAGE0_RUN_ID_RE.test(explicitRunId)) {
+      throw new HandoffGuardError('PAID_WINDOW_INVALID', '--run-id must match ' + STAGE0_RUN_ID_RE.source);
+    }
+    return explicitRunId;
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safeWindow = paidWindow.replace(/[^A-Za-z0-9._-]/g, '_');
+  return safeWindow + '-' + stamp + '-' + randomUUID().slice(0, 8);
+}
+
+function prepareExclusiveOutPaths(
+  outDir: string,
+  runId: string,
+): { dir: string; jsonPath: string; jsonlPath: string } {
+  if (existsSync(outDir) && !statSync(outDir).isDirectory()) {
+    throw new Error('--out path exists and is not a directory: ' + outDir);
+  }
+  mkdirSync(outDir, { recursive: true });
+  const jsonPath = join(outDir, 'stage0-' + runId + '.json');
+  const jsonlPath = join(outDir, 'stage0-' + runId + '.jsonl');
+  if (existsSync(jsonPath) || existsSync(jsonlPath)) {
+    throw new Error('refusing --out collision: output file already exists for runId "' + runId + '" in ' + outDir);
+  }
+  // Reserve the incremental JSONL file atomically before any paid call so concurrent writers collide fail-closed.
+  writeFileSync(jsonlPath, '', { flag: 'wx' });
+  return { dir: outDir, jsonPath, jsonlPath };
 }
 
 export async function runStage0Paid(
@@ -179,6 +275,7 @@ export async function runStage0Paid(
     env?: Record<string, string | undefined>;
     fetchImpl?: typeof fetch;
     pool?: GbrainBusPool;
+    boundLoopbackProxy?: BoundLoopbackProxy;
   } = {},
 ): Promise<Stage0RunOutput> {
   const allModels = parsed.readerModel
@@ -191,51 +288,82 @@ export async function runStage0Paid(
     paidWindowToken: parsed.paidWindowToken,
     windowCapUsd: parsed.windowCapUsd,
     budgetUsd: parsed.budgetUsd,
+    ledgerPath: parsed.ledgerPath,
     models: allModels,
     concurrency: parsed.concurrency,
   });
 
-  const tasks = selectTasks(parsed.taskIds);
-  const ledgerPath = parsed.ledgerPath ?? resolve('.budget', 'handoff-bus-' + gate.paidWindow + '.sqlite');
+  const env = deps.env ?? process.env;
+  const activeGrant = { paidWindow: gate.paidWindow, paidWindowToken: gate.paidWindowToken };
+  validateStage0ProviderEndpoints(gate.models, env, {
+    activeGrant,
+    ...(deps.boundLoopbackProxy ? { boundLoopbackProxy: deps.boundLoopbackProxy } : {}),
+  });
+
+  const infraEnvelope = captureInfraEnvelope(MIN_REASONING_TIMEOUT_MS);
+  const runId = makeUniqueRunId(gate.paidWindow, parsed.runId);
+  const outPaths = parsed.outDir ? prepareExclusiveOutPaths(parsed.outDir, runId) : null;
+
+  const tasks = selectTasks(parsed.taskIds, parsed.scale);
   const ownsPool = !deps.pool;
   const pool = deps.pool ?? new GbrainBusPool({ embed: 'hash' });
 
   try {
     const identity = await pool.gbrainIdentity();
-    const { result: scores, spentUsd, budgetRunId } = await withBudgetGuard(
+    const { result: records, spentUsd, budgetRunId } = await withBudgetGuard(
       {
-        ledgerPath,
+        ledgerPath: gate.ledgerPath,
+        paidWindow: gate.paidWindow,
+        paidWindowToken: gate.paidWindowToken,
         windowCapUsd: gate.windowCapUsd,
         budgetUsd: gate.budgetUsd,
-        runnerName: 'handoff-bus-stage0:' + gate.paidWindow,
+        closeGrantOnExit: parsed.closeGrant,
         fetchImpl: deps.fetchImpl,
       },
       async () => {
         // 1-call live API key preflight INSIDE withBudgetGuard so preflight calls are ledgered too
-        await probeStage0ProviderKeys(gate.models, { env: deps.env });
+        await probeStage0ProviderKeys(gate.models, {
+          env,
+          activeGrant,
+          ...(deps.boundLoopbackProxy ? { boundLoopbackProxy: deps.boundLoopbackProxy } : {}),
+        });
 
         const acquireSlot = createConcurrencySemaphore(gate.concurrency);
-        const jobs: Array<{ writerModel: AllowedStage0Model; readerModel: AllowedStage0Model; arm: HandoffArm; task: (typeof tasks)[number] }> = [];
-        for (const writerModel of parsed.models) {
+        const modelPairs = parsed.models.map(writerModel => {
           const readerModel = parsed.readerModel ?? writerModel;
-          for (const arm of parsed.arms) {
-            for (const task of tasks) {
-              jobs.push({ writerModel, readerModel, arm, task });
-            }
-          }
-        }
+          return { writerModel, readerModel, modelPair: modelPairKey(writerModel, readerModel) };
+        });
+        // Interleave paired arms task-by-task in the same UTC window (while preserving cold-arm dedup).
+        const jobs = interleaveHandoffJobs(tasks, modelPairs, parsed.arms);
+
         const settled = await mapWithBoundedConcurrency(jobs, gate.concurrency, async job => {
           // Omit fetchImpl so every runAgent request routes through globalThis.fetch wrapped by installPaidRequestGuard.
-          const { score } = await runTaskArmLive(job.task, job.arm, {
+          const { score, submission, stageTraces } = await runTaskArmLive(job.task, job.arm, {
             writerModel: job.writerModel,
             readerModel: job.readerModel,
             pool,
             acquireSlot,
+            env,
+            activeGrant,
+            ...(deps.boundLoopbackProxy ? { boundLoopbackProxy: deps.boundLoopbackProxy } : {}),
           });
-          return score;
+          const rec: Stage0JobRecord = {
+            writerModel: job.writerModel,
+            readerModel: job.readerModel,
+            modelPair: job.modelPair,
+            arm: job.arm,
+            taskId: job.task.id,
+            score,
+            submission,
+            stageTraces,
+          };
+          if (outPaths) {
+            appendFileSync(outPaths.jsonlPath, JSON.stringify(rec) + '\n');
+          }
+          return rec;
         });
 
-        const out: TaskScore[] = [];
+        const out: Stage0JobRecord[] = [];
         for (let i = 0; i < settled.length; i++) {
           const s = settled[i]!;
           if (s.status === 'fulfilled') {
@@ -243,7 +371,11 @@ export async function runStage0Paid(
           } else {
             const job = jobs[i]!;
             const msg = s.reason instanceof Error ? s.reason.message : String(s.reason);
-            out.push({
+            const partial = (s.reason && typeof s.reason === 'object'
+              ? (s.reason as { partialTelemetry?: Partial<TaskTelemetry> }).partialTelemetry
+              : undefined);
+            const partialTraces = partial?.stageTraces ?? [];
+            const fallbackScore: TaskScore = {
               taskId: job.task.id,
               taskKind: job.task.kind,
               arm: job.arm,
@@ -257,32 +389,89 @@ export async function runStage0Paid(
               conflictPreserved: job.task.conflictSpec ? false : null,
               silentClobber: job.task.conflictSpec ? true : null,
               conflictDiagnostics: ['runner error: ' + msg],
-              gbrainWriteCalls: 0,
-              gbrainReadCalls: 0,
+              gbrainWriteCalls: partial?.gbrainWriteCalls ?? 0,
+              gbrainReadCalls: partial?.gbrainReadCalls ?? 0,
+              gbrainReaderReadCalls: partial?.gbrainReaderReadCalls ?? 0,
               gbrainActivated: false,
-              revisionConflictsSeen: 0,
-              handoffInputTokens: 0,
-              totalInputTokens: 0,
-              totalOutputTokens: 0,
-              costUsd: 0,
-              stageModels: ['writer:' + job.writerModel, 'reader:' + job.readerModel],
+              revisionConflictsSeen: partial?.revisionConflictsSeen ?? 0,
+              handoffInputTokens: partial?.handoffInputTokens ?? 0,
+              totalInputTokens: partial?.totalInputTokens ?? partialTraces.reduce((acc, t) => acc + t.inputTokens, 0),
+              totalOutputTokens: partial?.totalOutputTokens ?? partialTraces.reduce((acc, t) => acc + t.outputTokens, 0),
+              costUsd: partial?.costUsd ?? partialTraces.reduce((acc, t) => acc + t.costUsd, 0),
+              stageModels: partialTraces.length > 0
+                ? partialTraces.map(t => t.stageId + ':' + t.model)
+                : ['writer:' + job.writerModel, 'reader:' + job.readerModel],
               error: msg,
-            });
+            };
+            const rec: Stage0JobRecord = {
+              writerModel: job.writerModel,
+              readerModel: job.readerModel,
+              modelPair: job.modelPair,
+              arm: job.arm,
+              taskId: job.task.id,
+              score: fallbackScore,
+              submission: null,
+              stageTraces: partialTraces,
+            };
+            if (outPaths) {
+              appendFileSync(outPaths.jsonlPath, JSON.stringify(rec) + '\n');
+            }
+            out.push(rec);
           }
         }
         return out;
       },
     );
 
+    const scores = records.map(r => r.score);
     const armSummaries: Partial<Record<HandoffArm, ArmSummary>> = {};
     for (const arm of parsed.arms) {
       armSummaries[arm] = summarizeArm(arm, scores);
     }
-    const stage0Gates = evaluateStage0Gates(armSummaries);
+
+    // Per-model-pair arm summaries and gates so multi-model runs are never silently pooled (adversarial-native#1).
+    const byModelArmSummaries: Record<string, Partial<Record<HandoffArm, ArmSummary>>> = {};
+    const byModelGates: Record<string, Stage0GateEvaluation> = {};
+    const pairMap = new Map<string, { writerModel: AllowedStage0Model; readerModel: AllowedStage0Model; pair: string }>();
+    for (const w of parsed.models) {
+      const r = parsed.readerModel ?? w;
+      const pair = modelPairKey(w, r);
+      if (!pairMap.has(pair)) pairMap.set(pair, { writerModel: w, readerModel: r, pair });
+    }
+    const pairs = [...pairMap.values()];
+    for (const { writerModel, readerModel, pair } of pairs) {
+      const pairRecords = records.filter(r =>
+        r.arm === 'cold_no_memory'
+          ? r.readerModel === readerModel
+          : (r.writerModel === writerModel && r.readerModel === readerModel),
+      );
+      const pairScores = pairRecords.map(r => r.score);
+      const pairArms: Partial<Record<HandoffArm, ArmSummary>> = {};
+      for (const arm of parsed.arms) {
+        pairArms[arm] = summarizeArm(arm, pairScores);
+      }
+      byModelArmSummaries[pair] = pairArms;
+      byModelGates[pair] = evaluateStage0Gates(pairArms);
+    }
+
+    const pooledGates = evaluateStage0Gates(armSummaries);
+    const failedPairs = Object.entries(byModelGates).filter(([, g]) => !g.readyForPaidOrPrereg);
+    const stage0Gates: Stage0GateEvaluation = {
+      ...pooledGates,
+      readyForPaidOrPrereg: pooledGates.readyForPaidOrPrereg && failedPairs.length === 0,
+      notes: [
+        ...pooledGates.notes,
+        ...failedPairs.map(([pair, g]) => 'model pair ' + pair + ' failed Stage-0 gate: ' + g.notes.join('; ')),
+      ],
+    };
 
     const output: Stage0RunOutput = {
       schema: HANDOFF_BUS_SCHEMA,
       mode: 'stage0',
+      scale: parsed.scale,
+      infraEnvelope,
+      runId,
+      outputPath: outPaths ? outPaths.jsonPath : null,
       gbrainVersion: identity.version,
       gbrainCommit: identity.commit,
       paidWindow: gate.paidWindow,
@@ -293,14 +482,28 @@ export async function runStage0Paid(
       tasksCount: tasks.length,
       concurrency: gate.concurrency,
       scores,
+      records,
       armSummaries,
+      byModelArmSummaries,
+      byModelGates,
       stage0Gates,
       ledgerSpentUsd: spentUsd,
     };
 
-    if (parsed.outDir) {
-      mkdirSync(parsed.outDir, { recursive: true });
-      writeFileSync(join(parsed.outDir, 'stage0-results.json'), JSON.stringify(output, null, 2) + '\n');
+    if (outPaths) {
+      writeFileSync(outPaths.jsonPath, JSON.stringify(output, null, 2) + '\n', { flag: 'wx' });
+      const { reward, grading } = buildHandoffRewardAndGrading(records, {
+        mode: 'stage0',
+        scale: parsed.scale,
+        networkAttempts: 0,
+        infraEnvelope,
+      });
+      writeFileSync(join(outPaths.dir, 'reward.json'), JSON.stringify(reward, null, 2) + '\n');
+      writeFileSync(join(outPaths.dir, 'grading.json'), JSON.stringify(grading, null, 2) + '\n');
+      writeFileSync(
+        join(outPaths.dir, 'transcript-audit.md'),
+        generateHandoffTranscriptAudit(records, { scale: parsed.scale, runId }),
+      );
     }
     return output;
   } finally {
@@ -311,20 +514,54 @@ export async function runStage0Paid(
 export async function runCli(argv: readonly string[]): Promise<number> {
   const parsed = parseCliArgs(argv);
 
+  if (parsed.mode === 'regrade') {
+    if (!parsed.inputDir) {
+      throw new Error('--mode regrade requires --input <run-dir>');
+    }
+    const res = await regradeHandoffBusRunDir(parsed.inputDir, {
+      ...(parsed.outDir ? { outputDir: parsed.outDir } : {}),
+      ...(argv.includes('--scale') || argv.some(a => a.startsWith('--scale=')) ? { scale: parsed.scale } : {}),
+    });
+    if (parsed.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(
+        'handoff-bus offline regrade (scale=' + res.scale + ', network_attempts=' + res.network_attempts + '): PASS'
+        + ' overall=' + res.reward.overall_score.toFixed(4)
+        + ' pass@1=' + res.reward.pass_at_1.toFixed(4)
+        + ' pass^3=' + res.reward.pass_pow_3.toFixed(4)
+        + ' out=' + res.outputDir,
+      );
+    }
+    return 0;
+  }
+
   if (parsed.mode === 'plan') {
-    const tasks = selectTasks(parsed.taskIds);
+    const allModels = parsed.readerModel
+      ? [...new Set<AllowedStage0Model>([...parsed.models, parsed.readerModel])]
+      : parsed.models;
+    // Share model-isolation and concurrency validation between --plan and --stage0 (Ex 14 #12).
+    const validated = validateStage0ModelsAndConcurrency({
+      models: allModels,
+      concurrency: parsed.concurrency,
+      ...(parsed.paidWindow ? { paidWindow: parsed.paidWindow } : {}),
+    });
+
+    const tasks = selectTasks(parsed.taskIds, parsed.scale);
     const plan = {
       schema: HANDOFF_BUS_SCHEMA,
       mode: 'plan',
+      scale: parsed.scale,
       allowedModels: [...ALLOWED_STAGE0_MODELS],
       selectedWriterModels: parsed.models,
       selectedReaderModel: parsed.readerModel ?? null,
+      validatedModels: validated.models,
       arms: parsed.arms,
       tasksCount: tasks.length,
       sequentialCount: tasks.filter(t => t.kind !== 'parallel_conflict').length,
       parallelCount: tasks.filter(t => t.kind === 'parallel_conflict').length,
       maxNeonParticleConcurrency: MAX_NEON_PARTICLE_CONCURRENCY,
-      requestedConcurrency: parsed.concurrency,
+      requestedConcurrency: validated.concurrency,
       tasks: tasks.map(t => ({
         id: t.id,
         kind: t.kind,
@@ -339,8 +576,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (parsed.mode === 'selftest') {
-    const tasks = selectTasks(parsed.taskIds);
-    const report = await runKeylessSelftest(tasks);
+    const tasks = selectTasks(parsed.taskIds, parsed.scale);
+    const report = await runKeylessSelftest(tasks, { scale: parsed.scale });
     if (parsed.outDir) {
       mkdirSync(parsed.outDir, { recursive: true });
       writeFileSync(join(parsed.outDir, 'selftest-report.json'), JSON.stringify(report, null, 2) + '\n');
@@ -381,7 +618,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   if (parsed.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log('Stage-0 complete: window=' + result.paidWindow + ' tasks=' + result.tasksCount + ' errored=' + erroredCount + ' ready=' + result.stage0Gates.readyForPaidOrPrereg);
+    console.log('Stage-0 complete: runId=' + result.runId + ' window=' + result.paidWindow + ' tasks=' + result.tasksCount + ' errored=' + erroredCount + ' ready=' + result.stage0Gates.readyForPaidOrPrereg + (result.outputPath ? ' out=' + result.outputPath : ''));
   }
   return erroredCount === 0 && result.stage0Gates.readyForPaidOrPrereg ? 0 : 1;
 }
