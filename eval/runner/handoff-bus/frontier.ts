@@ -142,7 +142,7 @@ export interface HandoffRewardJson {
   checks_passed: number;
   checks_total: number;
   pass_at_1: number;
-  pass_pow_3: number;
+  pass_pow_3: number | null;
   infra_error_rate: number;
   model_failure_rate: number;
   bus_regressive_clobbers: number;
@@ -153,7 +153,7 @@ export interface HandoffRewardJson {
     {
       pass_rate: number;
       pass_at_1: number;
-      pass_pow_3: number;
+      pass_pow_3: number | null;
       conflict_preservation_rate: number | null;
       non_clobber_rate: number | null;
       bus_regressive_clobbers: number;
@@ -167,7 +167,7 @@ export interface HandoffRewardJson {
     string,
     {
       pass_at_1: number;
-      pass_pow_3: number;
+      pass_pow_3: number | null;
       axes: FourAxisScores;
     }
   >;

@@ -100,7 +100,7 @@ export async function runCli(
         `  reward.json: ${res.rewardPath}`,
         `  grading.json: ${res.gradingPath}`,
         `  transcript-audit.md: ${res.auditPath}`,
-        `  overall_score=${res.reward.overall_score.toFixed(4)} pass@1=${res.reward.pass_at_1.toFixed(4)} pass^3=${res.reward.pass_pow_3.toFixed(4)} otq=${res.reward.trajectory.mean_otq.toFixed(4)} regressive_flips=${res.reward.trajectory.total_regressive_flips}`,
+        `  overall_score=${res.reward.overall_score.toFixed(4)} pass@1=${res.reward.pass_at_1.toFixed(4)} pass^3=${res.reward.pass_pow_3 !== null ? res.reward.pass_pow_3.toFixed(4) : 'n/a'} otq=${res.reward.trajectory.mean_otq.toFixed(4)} regressive_flips=${res.reward.trajectory.total_regressive_flips}`,
       ].join('\n');
       return { exitCode: 0, stdout: summary + '\n', stderr: '' };
     } catch (err) {

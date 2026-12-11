@@ -1261,6 +1261,8 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       expect(regrade.reward.network_attempts).toBe(0);
       expect(regrade.reward.checks_passed).toBe(regrade.reward.checks_total);
       expect(regrade.reward.axes.outcome).toBe(1);
+      // Single-trial-per-workstream Stage-0 run reports pass_pow_3 = null (never silently equal to pass_at_1)
+      expect(regrade.reward.pass_pow_3).toBeNull();
       expect(existsSync(regrade.rewardPath)).toBe(true);
       expect(existsSync(regrade.gradingPath)).toBe(true);
       expect(existsSync(regrade.auditPath)).toBe(true);

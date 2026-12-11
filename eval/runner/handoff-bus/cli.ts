@@ -544,7 +544,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         'handoff-bus offline regrade (scale=' + res.scale + ', network_attempts=' + res.network_attempts + '): PASS'
         + ' overall=' + res.reward.overall_score.toFixed(4)
         + ' pass@1=' + res.reward.pass_at_1.toFixed(4)
-        + ' pass^3=' + res.reward.pass_pow_3.toFixed(4)
+        + ' pass^3=' + (res.reward.pass_pow_3 !== null ? res.reward.pass_pow_3.toFixed(4) : 'n/a')
         + ' out=' + res.outputDir,
       );
     }

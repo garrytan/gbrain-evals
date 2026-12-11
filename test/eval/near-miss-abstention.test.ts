@@ -992,7 +992,8 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
     expect(summary.four_axes?.outcome).toBeCloseTo(1 / 3, 3);
     // infra_error is excluded from pass@1 and pass^3 denominators (only the 2 non-infra scored questions count: 1/2 pass)
     expect(summary.pass_at_1).toBe(0.5);
-    expect(summary.pass_pow_3).toBe(0.5);
+    // Single-trial-per-question run emits pass_pow_3 = null rather than silently copying pass_at_1
+    expect(summary.pass_pow_3).toBeNull();
     expect(summary.infra_error_count).toBe(1);
     expect(summary.model_failure_count).toBe(1);
 
@@ -1139,6 +1140,7 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
       expect(reward.network_attempts).toBe(0);
       expect(reward.scale).toBe('harder');
       expect(reward.pass_at_1).toBe(0.5);
+      expect(reward.pass_pow_3).toBeNull();
       expect(reward.axes.outcome).toBe(0.5);
       expect(reward.by_arm.proactive_abstention_cue.pass_at_1).toBe(1);
       expect(reward.by_arm.proactive_default.model_failures).toBe(1);

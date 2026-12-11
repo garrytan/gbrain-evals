@@ -274,7 +274,7 @@ export interface ArmSummary {
   totalInputTokens: number;
   totalOutputTokens: number;
   passAt1?: number;
-  passPow3?: number;
+  passPow3?: number | null;
   infraErrorCount?: number;
   modelFailureCount?: number;
   busRegressiveClobberCount?: number;

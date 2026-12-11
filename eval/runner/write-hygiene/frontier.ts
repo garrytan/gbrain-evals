@@ -127,7 +127,7 @@ export interface WriteHygieneRewardJson {
   checks_passed: number;
   checks_total: number;
   pass_at_1: number;
-  pass_pow_3: number;
+  pass_pow_3: number | null;
   infra_error_rate: number;
   model_failure_rate: number;
   axes: FourAxisScores;
@@ -142,7 +142,7 @@ export interface WriteHygieneRewardJson {
       current_fact_accuracy: number;
       stale_claim_leakage_rate: number;
       pass_at_1: number;
-      pass_pow_3: number;
+      pass_pow_3: number | null;
       mean_otq: number;
       regressive_flips: number;
       axes: FourAxisScores;
@@ -155,7 +155,7 @@ export interface WriteHygieneRewardJson {
     {
       current_fact_accuracy: number;
       pass_at_1: number;
-      pass_pow_3: number;
+      pass_pow_3: number | null;
       axes: FourAxisScores;
     }
   >;

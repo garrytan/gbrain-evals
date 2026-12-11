@@ -1327,7 +1327,8 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       { mode: 'stage0', scale: 'default', networkAttempts: 0 },
     );
     expect(reward.pass_at_1).toBe(1);
-    expect(reward.pass_pow_3).toBe(1);
+    // Single-trial-per-task Stage-0 run emits pass_pow_3 = null (never silently copied from pass_at_1)
+    expect(reward.pass_pow_3).toBeNull();
     expect(reward.by_arm.gbrain_bus!.infra_errors).toBe(1);
   });
 });

@@ -330,7 +330,7 @@ export interface ArmScorecard {
   totalRetrievedTokens: number;
   /** Strict binary workstream-level pass@1 and pass^3 reliability metrics. */
   passAt1?: number;
-  passPow3?: number;
+  passPow3?: number | null;
   /** Session-over-session trajectory non-regression metrics (OTQ & regressive flips). */
   meanOtq?: number;
   totalRegressiveFlips?: number;

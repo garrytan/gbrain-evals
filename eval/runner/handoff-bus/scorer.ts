@@ -157,12 +157,12 @@ export function computeGroupedHandoffPassMetrics(
   items: ReadonlyArray<{ taskId: string; passed: boolean }>,
 ): {
   pass_at_1: number;
-  pass_pow_3: number;
+  pass_pow_3: number | null;
   pass_pow_3_unbiased: number | null;
   pass_pow_3_plugin: number;
 } {
   if (items.length === 0) {
-    return { pass_at_1: 0, pass_pow_3: 0, pass_pow_3_unbiased: null, pass_pow_3_plugin: 0 };
+    return { pass_at_1: 0, pass_pow_3: null, pass_pow_3_unbiased: null, pass_pow_3_plugin: 0 };
   }
   const byTask = new Map<string, boolean[]>();
   for (const item of items) {
@@ -181,19 +181,19 @@ export function computeGroupedHandoffPassMetrics(
       return s + p * p * p;
     }, 0) / m,
   );
-  const allEligible = groups.every(flags => flags.length >= 3);
-  const unbiased = allEligible
+  const eligible = groups.filter(flags => flags.length >= 3);
+  const unbiased = eligible.length > 0
     ? round4(
-        groups.reduce((s, flags) => {
+        eligible.reduce((s, flags) => {
           const n = flags.length;
           const c = flags.filter(Boolean).length;
           return s + (c * Math.max(0, c - 1) * Math.max(0, c - 2)) / (n * (n - 1) * (n - 2));
-        }, 0) / m,
+        }, 0) / eligible.length,
       )
     : null;
   return {
     pass_at_1: passAt1,
-    pass_pow_3: unbiased ?? plugin,
+    pass_pow_3: unbiased,
     pass_pow_3_unbiased: unbiased,
     pass_pow_3_plugin: plugin,
   };

@@ -135,7 +135,7 @@ export interface NearMissRewardJson {
   checks_passed: number;
   checks_total: number;
   pass_at_1: number;
-  pass_pow_3: number;
+  pass_pow_3: number | null;
   infra_error_rate: number;
   model_failure_rate: number;
   axes: FourAxisScores;
@@ -157,7 +157,7 @@ export interface NearMissRewardJson {
       abstention_rate: number;
       false_citation_rate: number;
       pass_at_1: number;
-      pass_pow_3: number;
+      pass_pow_3: number | null;
       axes: FourAxisScores;
       infra_errors: number;
       model_failures: number;
