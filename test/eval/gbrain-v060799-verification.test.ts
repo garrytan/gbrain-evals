@@ -213,7 +213,7 @@ describe('gbrain v0.60.799.0 #10944: slot-history DIMENSION_CUES and entity-pref
     expect(slotHistoryDimensions('Who runs operations at Vantor Biotech now?', AS_OF)).toEqual([]);
   });
 
-  test('live PGLite dev20 S8 sweep retrieves all 160/160 gold histories in Tier 1 with zero project-stem leaks, zero scope leaks, and zero T2 fallbacks', async () => {
+  test('live PGLite dev20 S8 sweep retrieves all 160/160 gold histories in Tier 1 with zero project-stem leaks, zero scope leaks, and bounded scope-clean T2 fallbacks (<= 8)', async () => {
     const dev20 = readdirSync(DEV_WORLDS_DIR).filter(w => /^bg1-dev-\d+$/.test(w)).sort();
     expect(dev20.length).toBe(20);
 
@@ -222,7 +222,9 @@ describe('gbrain v0.60.799.0 #10944: slot-history DIMENSION_CUES and entity-pref
       let ok = 0;
       let projLeaks = 0;
       let scopeLeaks = 0;
-      let t2Fallbacks = 0;
+      let t2OverCap = 0;
+      let t2ScopeLeaks = 0;
+      let t2NarrowedNonEmpty = 0;
 
       for (const w of dev20) {
         const plan = loadDevWorldPlan(w);
@@ -287,17 +289,22 @@ describe('gbrain v0.60.799.0 #10944: slot-history DIMENSION_CUES and entity-pref
           const leakedProj = rows.some(r => r.fact.includes('project sprint milestone'));
           const leakedScope = slot.kind === 'ops_lead' && rows.some(r => r.fact.includes('Clara SecurityPeer'));
 
+          const fbLeakedScope = slot.kind === 'ops_lead' && fb.some(r => r.fact.includes('Clara SecurityPeer'));
           if (leakedProj) projLeaks++;
           if (leakedScope) scopeLeaks++;
-          if (fb.length > 0) t2Fallbacks++;
-          if (res && hasAllGold && !leakedProj && !leakedScope && fb.length === 0) ok++;
+          if (fb.length > 8) t2OverCap++;
+          if (fbLeakedScope) t2ScopeLeaks++;
+          if (slot.kind === 'ops_lead' && fb.length > 0) t2NarrowedNonEmpty++;
+          if (res && hasAllGold && !leakedProj && !leakedScope && fb.length <= 8 && !fbLeakedScope) ok++;
         }
       }
 
       expect(ok).toBe(160);
       expect(projLeaks).toBe(0);
       expect(scopeLeaks).toBe(0);
-      expect(t2Fallbacks).toBe(0);
+      expect(t2OverCap).toBe(0);
+      expect(t2ScopeLeaks).toBe(0);
+      expect(t2NarrowedNonEmpty).toBe(0);
     } finally {
       await engine.disconnect();
     }

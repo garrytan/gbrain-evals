@@ -129,29 +129,29 @@ All commands run from the repository root with `bun`:
    ```
    Writes deterministic corpus, prefix-stability, `list_pages` suppression, and planted-bug receipts to `/tmp/invp-ci` and `/tmp/invp-selftest`.
 2. **Counted live reproduction (requires `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `PARTICLE_API_KEY`):**
-   Initialize and open a separate SQLite ledger for the 1-repeat pilot and for the 10-repeat counted run, then pass the printed run IDs alongside fresh `--output` directories:
+   Reuse one window-capped SQLite ledger under the gitignored `.budget/` directory (or outside the repository) across separate pilot and counted run IDs, and put both `--output` directories outside the repository (such as `/tmp/...`) so pilot artifacts do not alter `execution.source_tree.sha256` before the counted run. If using separate ledger files instead, partition their caps so `<pilot-cap> + <counted-cap> <= <window-cap>`:
    ```bash
-   # Initialize and open the dedicated 1-repeat pilot ledger (prints <pilot-run-id>)
-   bun eval/runner/budget-ledger.ts init --budget-ledger <pilot-ledger.sqlite> --program-cap-usd <pilot-cap> --reason "inventory-proactive pilot"
-   bun eval/runner/budget-ledger.ts open --budget-ledger <pilot-ledger.sqlite> --runner inventory-proactive --budget-usd <pilot-cap>
+   # Initialize a single window-capped ledger under gitignored .budget/ (or outside the repo)
+   bun eval/runner/budget-ledger.ts init --budget-ledger .budget/invp-window.sqlite --program-cap-usd <window-cap> --reason "inventory-proactive window"
+   # Open the dedicated <=10% 1-repeat pilot run inside that ledger (prints <pilot-run-id>)
+   bun eval/runner/budget-ledger.ts open --budget-ledger .budget/invp-window.sqlite --runner inventory-proactive --budget-usd <pilot-cap>
 
    # Step 1: 1-repeat uncounted pilot (observed wall-clock: 3.9 min at concurrency 4)
    bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --pilot \
-     --budget-run-id <pilot-run-id> --budget-ledger <pilot-ledger.sqlite> \
+     --budget-run-id <pilot-run-id> --budget-ledger .budget/invp-window.sqlite \
      --counted-budget-usd <counted-cap> \
      --paid-window <unit> --window-cap-usd <window-cap> \
-     --concurrency 4 --output <empty-pilot-dir>
+     --concurrency 4 --output /tmp/invp-pilot
 
-   # Initialize and open the counted confirmation ledger (prints <counted-run-id>)
-   bun eval/runner/budget-ledger.ts init --budget-ledger <counted-ledger.sqlite> --program-cap-usd <counted-cap> --reason "inventory-proactive counted"
-   bun eval/runner/budget-ledger.ts open --budget-ledger <counted-ledger.sqlite> --runner inventory-proactive --budget-usd <counted-cap>
+   # Open a separate counted confirmation run inside the same window-capped ledger (prints <counted-run-id>)
+   bun eval/runner/budget-ledger.ts open --budget-ledger .budget/invp-window.sqlite --runner inventory-proactive --budget-usd <counted-cap>
 
    # Step 2: 10-repeat counted confirmation (90 sessions / 270 turns; observed wall-clock: 22.9 min at concurrency 4)
    bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid \
-     --pilot-receipt <empty-pilot-dir>/receipt.json \
-     --budget-run-id <counted-run-id> --budget-ledger <counted-ledger.sqlite> \
+     --pilot-receipt /tmp/invp-pilot/receipt.json \
+     --budget-run-id <counted-run-id> --budget-ledger .budget/invp-window.sqlite \
      --paid-window <unit> --window-cap-usd <window-cap> \
-     --concurrency 4 --output <empty-counted-dir>
+     --concurrency 4 --output /tmp/invp-counted
    ```
    Each run writes a full private `receipt.json` and per-session logs under its `--output` directory.
 3. **Redact a private receipt into the committed public format:**
