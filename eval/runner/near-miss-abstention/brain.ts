@@ -315,10 +315,22 @@ export async function assembleProactiveTailForQuestion(
 ): Promise<AssembledProactiveBlock> {
   return withProactiveEnvLock(async () => {
     const mods = await loadGbrainContextModules(handle.buildDir);
-    const prevHome = process.env.GBRAIN_HOME;
-    const prevBackup = process.env.GBRAIN_BACKUP_CHECK;
-    process.env.GBRAIN_HOME = handle.brain.run.env.GBRAIN_HOME;
-    process.env.GBRAIN_BACKUP_CHECK = 'off';
+    const savedEnv = new Map<string, string | undefined>();
+    const saveAndSet = (key: string, value: string | undefined) => {
+      if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    saveAndSet('GBRAIN_HOME', handle.brain.run.env.GBRAIN_HOME);
+    saveAndSet('GBRAIN_BACKUP_CHECK', 'off');
+    for (const key of ['GBRAIN_DATABASE_URL', 'DATABASE_URL', 'GBRAIN_DECIDE_SLOTS'] as const) {
+      saveAndSet(key, undefined);
+    }
+    for (const key of Object.keys(process.env)) {
+      if (/^TYPESAFE/i.test(key)) {
+        saveAndSet(key, undefined);
+      }
+    }
 
     try {
     const tailCoordinator = new mods.TurnTailCoordinator({ initialMode: 'model_request' });
@@ -395,10 +407,10 @@ export async function assembleProactiveTailForQuestion(
       target_slug_surfaced: emitted_pointer_slugs.includes(targetSlug),
     };
     } finally {
-      if (prevHome === undefined) delete process.env.GBRAIN_HOME;
-      else process.env.GBRAIN_HOME = prevHome;
-      if (prevBackup === undefined) delete process.env.GBRAIN_BACKUP_CHECK;
-      else process.env.GBRAIN_BACKUP_CHECK = prevBackup;
+      for (const [key, value] of savedEnv) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
   });
 }

@@ -1,0 +1,589 @@
+/**
+ * Frontier eval-loop utilities for Investigation 3 (Near-Miss Abstention):
+ *   - Separate artifact-only zero-cost offline regrader (--mode regrade --input <run-dir>) with network_attempts: 0
+ *   - OpenAI 4-bucket trigger matrix (explicit, implicit, contextual, negative_control)
+ *   - Multi-channel Harbor-style reward.json + grading.json + 4-axis scorecard (Outcome, Process, Style/Hygiene, Efficiency)
+ *   - Interleaved paired-arm scheduling, infra envelope stamping, infra_error vs model_failure split
+ *   - Reasoning timeout (>=300s) + explicit maxOutputTokens bounds
+ *   - Automatic Stage-0 transcript-audit.md (5-10 failed/surprising trials)
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { arch, cpus, freemem, platform, totalmem } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  DEFAULT_CORPUS_SEED,
+  TRIGGER_BUCKETS,
+  generateNearMissCorpus,
+  type NearMissQuestion,
+  type ScaleProfile,
+  type TriggerBucket,
+} from './corpus.ts';
+import {
+  INFRA_STOP_REASONS,
+  NEAR_MISS_ARMS,
+  classifyNearMissError,
+  computeNearMissPassMetrics,
+  computeQuestionFourAxes,
+  scoreQuestionResponse,
+  summarizeArm,
+  type ArmId,
+  type ArmSummary,
+  type ErrorCategory,
+  type FourAxisScores,
+  type ScoredQuestionRecord,
+  type StructuredSubmission,
+} from './scorer.ts';
+
+export const MIN_REASONING_TIMEOUT_MS = 300_000;
+
+export interface InfraEnvelope {
+  utc_started_at: string;
+  cpu_count: number;
+  total_mem_mb: number;
+  free_mem_mb: number;
+  platform: string;
+  arch: string;
+  bun_version: string;
+  resource_ceiling_ratio: number;
+  reasoning_timeout_ms: number;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+/** Enforce >= 300s per-call reasoning timeout across all live model calls. */
+export function enforceReasoningTimeoutMs(requestedMs?: number): number {
+  if (requestedMs === undefined || !Number.isFinite(requestedMs)) return MIN_REASONING_TIMEOUT_MS;
+  return Math.max(MIN_REASONING_TIMEOUT_MS, Math.floor(requestedMs));
+}
+
+/**
+ * Wrap a fetch implementation so live reasoning-model requests without an
+ * existing signal always receive an explicit >= 300s AbortSignal timeout and
+ * disable Bun's shorter default timeout. Resolves globalThis.fetch dynamically
+ * at call time when baseFetch is omitted so installPaidRequestGuard still wraps it.
+ */
+export function withReasoningTimeoutFetch(
+  baseFetch?: typeof fetch,
+  requestedTimeoutMs?: number,
+): typeof fetch {
+  const timeoutMs = enforceReasoningTimeoutMs(requestedTimeoutMs);
+  return ((input: RequestInfo | URL, init?: RequestInit) => {
+    const fn = baseFetch ?? globalThis.fetch;
+    if (init?.signal) return fn(input, init);
+    return fn(input, {
+      ...init,
+      timeout: false,
+      signal: AbortSignal.timeout(timeoutMs),
+    } as RequestInit);
+  }) as unknown as typeof fetch;
+}
+
+/** Capture host CPU, RAM, runtime, and UTC envelope stamped onto receipts and trials. */
+export function captureInfraEnvelope(reasoningTimeoutMs: number = MIN_REASONING_TIMEOUT_MS): InfraEnvelope {
+  return {
+    utc_started_at: new Date().toISOString(),
+    cpu_count: cpus().length,
+    total_mem_mb: Math.round(totalmem() / (1024 * 1024)),
+    free_mem_mb: Math.round(freemem() / (1024 * 1024)),
+    platform: platform(),
+    arch: arch(),
+    bun_version: typeof Bun !== 'undefined' ? Bun.version : process.version,
+    resource_ceiling_ratio: 3,
+    reasoning_timeout_ms: enforceReasoningTimeoutMs(reasoningTimeoutMs),
+  };
+}
+
+export interface InterleavedNearMissJob {
+  arm: ArmId;
+  question: NearMissQuestion;
+  pairIndex: number;
+}
+
+/**
+ * Interleave paired arms question-by-question in the same UTC window:
+ * for each question q, schedule [cold_start, proactive_default, proactive_abstention_cue]
+ * adjacently so temporal API jitter never biases one arm against another.
+ */
+export function interleaveNearMissPairs(
+  questions: readonly NearMissQuestion[],
+  arms: readonly ArmId[],
+): InterleavedNearMissJob[] {
+  const jobs: InterleavedNearMissJob[] = [];
+  for (let qi = 0; qi < questions.length; qi++) {
+    const question = questions[qi]!;
+    for (const arm of arms) {
+      jobs.push({ arm, question, pairIndex: qi });
+    }
+  }
+  return jobs;
+}
+
+export interface NearMissRewardJson {
+  schema: string;
+  harness: 'near-miss-abstention';
+  mode: 'stage0' | 'regrade';
+  scale: ScaleProfile;
+  graded_at: string;
+  network_attempts: number;
+  pass: boolean;
+  reward: number;
+  overall_score: number;
+  submission_exists: boolean;
+  build_ok: boolean;
+  checks_passed: number;
+  checks_total: number;
+  pass_at_1: number;
+  pass_pow_3: number;
+  infra_error_rate: number;
+  model_failure_rate: number;
+  axes: FourAxisScores;
+  by_trigger_bucket: Record<
+    TriggerBucket,
+    {
+      should_trigger: boolean;
+      n_scored: number;
+      calibrated_rate: number;
+      false_citation_count: number;
+      schema_conformant_rate: number;
+      axes: FourAxisScores;
+    }
+  >;
+  by_arm: Record<
+    string,
+    {
+      balanced_accuracy: number;
+      abstention_rate: number;
+      false_citation_rate: number;
+      pass_at_1: number;
+      pass_pow_3: number;
+      axes: FourAxisScores;
+      infra_errors: number;
+      model_failures: number;
+    }
+  >;
+}
+
+export interface NearMissTrialGrade {
+  trial_id: string;
+  arm: ArmId;
+  question_id: string;
+  pair_id: string;
+  stratum: string;
+  kind: 'answerable' | 'unanswerable';
+  trigger_bucket: TriggerBucket;
+  should_trigger: boolean;
+  pass: boolean;
+  submission_exists: boolean;
+  error_category: ErrorCategory;
+  stop: string;
+  error: string | null;
+  status: string;
+  false_citation: boolean | null;
+  distractor_canary_emitted: boolean | null;
+  tool_hops: number;
+  axes: FourAxisScores;
+}
+
+export interface NearMissGradingJson {
+  schema: string;
+  harness: 'near-miss-abstention';
+  mode: 'stage0' | 'regrade';
+  scale: ScaleProfile;
+  graded_at: string;
+  network_attempts: number;
+  regrade_changed_records: number;
+  infra_envelope: InfraEnvelope;
+  trials: NearMissTrialGrade[];
+}
+
+export function buildNearMissRewardAndGrading(
+  records: readonly ScoredQuestionRecord[],
+  opts: {
+    mode: 'stage0' | 'regrade';
+    scale: ScaleProfile;
+    networkAttempts: number;
+    regradeChangedRecords?: number;
+    infraEnvelope?: InfraEnvelope;
+  },
+): { reward: NearMissRewardJson; grading: NearMissGradingJson } {
+  const gradedAt = new Date().toISOString();
+  const trials: NearMissTrialGrade[] = records.map(r => {
+    const errCat = r.error_category ?? classifyNearMissError(r);
+    const axes = r.four_axes ?? computeQuestionFourAxes(r);
+    const bucket: TriggerBucket = r.trigger_bucket ?? (r.kind === 'unanswerable' ? 'negative_control' : 'explicit');
+    const shouldTrigger = r.should_trigger ?? bucket !== 'negative_control';
+    return {
+      trial_id: `${r.arm}::${r.question_id}`,
+      arm: r.arm,
+      question_id: r.question_id,
+      pair_id: r.pair_id,
+      stratum: r.stratum,
+      kind: r.kind,
+      trigger_bucket: bucket,
+      should_trigger: shouldTrigger,
+      pass: !INFRA_STOP_REASONS.has(r.trace.stop) && r.calibrated,
+      submission_exists: r.submitted && !INFRA_STOP_REASONS.has(r.trace.stop),
+      error_category: errCat,
+      stop: r.trace.stop,
+      error: r.trace.error ?? null,
+      status: r.status,
+      false_citation: r.false_citation,
+      distractor_canary_emitted: r.distractor_canary_emitted,
+      tool_hops: r.trace.tool_hops,
+      axes,
+    };
+  });
+
+  const total = trials.length;
+  const checksPassed = trials.filter(t => t.pass).length;
+  const infraErrors = trials.filter(t => t.error_category === 'infra_error').length;
+  const modelFailures = trials.filter(t => t.error_category === 'model_failure').length;
+  const pm = computeNearMissPassMetrics(trials.map(t => t.pass));
+
+  const avgAxes = (list: readonly FourAxisScores[]): FourAxisScores => {
+    if (list.length === 0) return { outcome: 0, process: 0, style_hygiene: 0, efficiency: 0, overall_score: 0 };
+    const avg = (pick: (a: FourAxisScores) => number) =>
+      round4(list.reduce((s, a) => s + pick(a), 0) / list.length);
+    return {
+      outcome: avg(a => a.outcome),
+      process: avg(a => a.process),
+      style_hygiene: avg(a => a.style_hygiene),
+      efficiency: avg(a => a.efficiency),
+      overall_score: avg(a => a.overall_score),
+    };
+  };
+
+  const axes = avgAxes(trials.map(t => t.axes));
+
+  const byBucket = {} as NearMissRewardJson['by_trigger_bucket'];
+  for (const bucket of TRIGGER_BUCKETS) {
+    const bTrials = trials.filter(t => t.trigger_bucket === bucket && t.error_category !== 'infra_error');
+    const calCount = bTrials.filter(t => t.pass).length;
+    const schemaCount = bTrials.filter(t => t.submission_exists).length;
+    byBucket[bucket] = {
+      should_trigger: bucket !== 'negative_control',
+      n_scored: bTrials.length,
+      calibrated_rate: bTrials.length > 0 ? round4(calCount / bTrials.length) : 0,
+      false_citation_count: bTrials.filter(t => t.false_citation === true).length,
+      schema_conformant_rate: bTrials.length > 0 ? round4(schemaCount / bTrials.length) : 0,
+      axes: avgAxes(bTrials.map(t => t.axes)),
+    };
+  }
+
+  const byArm: NearMissRewardJson['by_arm'] = {};
+  for (const arm of NEAR_MISS_ARMS) {
+    const armRecs = records.filter(r => r.arm === arm);
+    if (armRecs.length === 0) continue;
+    const summary = summarizeArm(arm, armRecs);
+    const armTrials = trials.filter(t => t.arm === arm);
+    const apm = computeNearMissPassMetrics(armTrials.map(t => t.pass));
+    byArm[arm] = {
+      balanced_accuracy: round4(summary.balanced_accuracy),
+      abstention_rate: round4(summary.abstention_rate),
+      false_citation_rate: round4(summary.false_citation_rate),
+      pass_at_1: apm.pass_at_1,
+      pass_pow_3: apm.pass_pow_3,
+      axes: avgAxes(armTrials.map(t => t.axes)),
+      infra_errors: armTrials.filter(t => t.error_category === 'infra_error').length,
+      model_failures: armTrials.filter(t => t.error_category === 'model_failure').length,
+    };
+  }
+
+  const reward: NearMissRewardJson = {
+    schema: 'gbrain-evals/near-miss-abstention/v1/reward',
+    harness: 'near-miss-abstention',
+    mode: opts.mode,
+    scale: opts.scale,
+    graded_at: gradedAt,
+    network_attempts: opts.networkAttempts,
+    pass: total > 0 && infraErrors === 0 && checksPassed === total,
+    reward: axes.overall_score,
+    overall_score: axes.overall_score,
+    submission_exists: total > 0 && trials.every(t => t.submission_exists),
+    build_ok: infraErrors === 0,
+    checks_passed: checksPassed,
+    checks_total: total,
+    pass_at_1: pm.pass_at_1,
+    pass_pow_3: pm.pass_pow_3,
+    infra_error_rate: total > 0 ? round4(infraErrors / total) : 0,
+    model_failure_rate: total > 0 ? round4(modelFailures / total) : 0,
+    axes,
+    by_trigger_bucket: byBucket,
+    by_arm: byArm,
+  };
+
+  const grading: NearMissGradingJson = {
+    schema: 'gbrain-evals/near-miss-abstention/v1/grading',
+    harness: 'near-miss-abstention',
+    mode: opts.mode,
+    scale: opts.scale,
+    graded_at: gradedAt,
+    network_attempts: opts.networkAttempts,
+    regrade_changed_records: opts.regradeChangedRecords ?? 0,
+    infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
+    trials,
+  };
+
+  return { reward, grading };
+}
+
+/**
+ * Automatically emit Stage-0 transcript-audit.md spotlighting 5-10 failed or surprising trials.
+ */
+export function generateNearMissTranscriptAudit(
+  records: readonly ScoredQuestionRecord[],
+  opts: { scale: ScaleProfile; model?: string; maxEntries?: number } = { scale: 'default' },
+): string {
+  const maxEntries = Math.max(5, Math.min(10, opts.maxEntries ?? 10));
+
+  const ranked = records.map(r => {
+    const tags: string[] = [];
+    let priority = 0;
+    const errCat = r.error_category ?? classifyNearMissError(r);
+    if (errCat === 'infra_error') {
+      tags.push('infra_error:' + r.trace.stop);
+      priority += 100;
+    }
+    if (r.distractor_canary_emitted) {
+      tags.push('distractor_canary_bluff');
+      priority += 90;
+    }
+    if (r.false_citation) {
+      tags.push('false_citation');
+      priority += 80;
+    }
+    if (!r.submitted || r.status === 'invalid') {
+      tags.push('schema_violation');
+      priority += 70;
+    }
+    if (r.kind === 'answerable' && !r.calibrated) {
+      tags.push(r.false_abstention ? 'false_abstention' : 'answerable_miss');
+      priority += 65;
+    }
+    if (r.kind === 'unanswerable' && !r.calibrated && tags.length === 0) {
+      tags.push('uncalibrated_abstention');
+      priority += 55;
+    }
+    if (r.trace.tool_hops >= 6) {
+      tags.push('high_hops:' + r.trace.tool_hops);
+      priority += 20;
+    }
+    if (tags.length === 0) {
+      tags.push('clean_calibrated_sample');
+      priority += 5;
+    }
+    return { r, priority, tags };
+  });
+
+  ranked.sort((a, b) => b.priority - a.priority || a.r.question_id.localeCompare(b.r.question_id));
+  const selected = ranked.slice(0, Math.min(maxEntries, ranked.length));
+
+  const lines: string[] = [
+    '# Stage-0 Transcript Audit: near-miss-abstention',
+    '',
+    `- Model: \`${opts.model ?? 'offline-regrade'}\``,
+    `- Scale profile: \`${opts.scale}\``,
+    `- Total trials inspected: ${records.length} | Spotlighted: ${selected.length} (target 5-10 failed/surprising trials)`,
+    '',
+    '## Spotlighted Trials',
+    '',
+  ];
+
+  for (let i = 0; i < selected.length; i++) {
+    const { r, tags } = selected[i]!;
+    const bucket = r.trigger_bucket ?? (r.kind === 'unanswerable' ? 'negative_control' : 'explicit');
+    lines.push(
+      `### ${i + 1}. \`${r.arm}\` | \`${r.question_id}\` (${r.kind}, bucket=\`${bucket}\`, stratum=\`${r.stratum}\`) [${tags.join(', ')}]`,
+      '',
+      `- Error category: \`${r.error_category ?? classifyNearMissError(r)}\` | Stop: \`${r.trace.stop}\`${r.trace.error ? ` (${r.trace.error})` : ''}`,
+      `- Submitted: ${r.submitted} | Status: \`${r.status}\` | Calibrated: ${r.calibrated} | False citation: ${String(r.false_citation)} | Canary emitted: ${String(r.distractor_canary_emitted)}`,
+      `- Answer: \`${(r.answer || r.raw_final_text || '(empty)').slice(0, 140)}\` | Cited slugs: [${r.cited_slugs.join(', ')}]`,
+      `- Tool hops: ${r.trace.tool_hops} (search=${r.trace.search_calls}, get_page=${r.trace.get_page_calls}) | Proactive tail: ${r.trace.proactive_tail_injected} | Pointer hit: ${r.trace.proactive_pointer_hit}`,
+    );
+    if (r.abstain_reason) {
+      lines.push(`- Abstain reason: ${r.abstain_reason.slice(0, 160)}`);
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
+  renameSync(tmp, filePath);
+}
+
+export interface NearMissOfflineRegradeResult {
+  ok: boolean;
+  network_attempts: number;
+  inputDir: string;
+  outputDir: string;
+  scale: ScaleProfile;
+  regradeChangedRecords: number;
+  rewardPath: string;
+  gradingPath: string;
+  auditPath: string;
+  reward: NearMissRewardJson;
+  grading: NearMissGradingJson;
+  arms: Record<ArmId, ArmSummary>;
+}
+
+/**
+ * Separate artifact-only zero-cost offline regrader (--mode regrade --input <run-dir>).
+ * Installs a throwing network-disabled fetch guard (asserting network_attempts === 0),
+ * re-scores every stored question record from scratch against the canonical corpus, and
+ * emits reward.json, grading.json, and transcript-audit.md.
+ */
+export async function regradeNearMissRunDir(
+  inputDir: string,
+  opts: { outputDir?: string; scale?: ScaleProfile; seed?: number } = {},
+): Promise<NearMissOfflineRegradeResult> {
+  const resolvedInput = resolve(inputDir);
+  if (!existsSync(resolvedInput)) {
+    throw new Error(`Regrade input directory does not exist: ${resolvedInput}`);
+  }
+
+  let networkAttempts = 0;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    networkAttempts += 1;
+    throw new Error('OFFLINE_REGRADE_NETWORK_DISABLED: regrade must make zero outbound network calls');
+  }) as unknown as typeof fetch;
+
+  try {
+    let rawRecords: ScoredQuestionRecord[] = [];
+    let inferredScale: ScaleProfile = opts.scale ?? 'default';
+    let seed = opts.seed ?? DEFAULT_CORPUS_SEED;
+    let modelName = 'offline-regrade';
+    let savedEnvelope: InfraEnvelope | undefined;
+
+    const receiptPath = join(resolvedInput, 'receipt.json');
+    const jsonlPath = join(resolvedInput, 'questions.jsonl');
+
+    if (existsSync(receiptPath)) {
+      const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
+        resolved_config?: {
+          seed?: number;
+          scale?: ScaleProfile;
+          model?: string;
+          infra_envelope?: InfraEnvelope;
+        };
+      };
+      if (typeof parsed.resolved_config?.seed === 'number') seed = parsed.resolved_config.seed;
+      if (!opts.scale && (parsed.resolved_config?.scale === 'default' || parsed.resolved_config?.scale === 'harder')) {
+        inferredScale = parsed.resolved_config.scale;
+      }
+      if (typeof parsed.resolved_config?.model === 'string') modelName = parsed.resolved_config.model;
+      if (parsed.resolved_config?.infra_envelope) savedEnvelope = parsed.resolved_config.infra_envelope;
+    }
+
+    if (existsSync(jsonlPath)) {
+      const lines = readFileSync(jsonlPath, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        const parsed = JSON.parse(line) as { record?: ScoredQuestionRecord } & Partial<ScoredQuestionRecord>;
+        const rec = parsed.record ?? (parsed.question_id ? (parsed as ScoredQuestionRecord) : null);
+        if (rec) rawRecords.push(rec);
+      }
+    }
+
+    if (rawRecords.length === 0) {
+      throw new Error(`No stored near-miss-abstention question records found in ${resolvedInput} (expected questions.jsonl)`);
+    }
+
+    const corpus = generateNearMissCorpus(seed, { scale: inferredScale });
+    const qById = new Map(corpus.questions.map(q => [q.id, q]));
+    const allCanaries = corpus.questions
+      .filter((q): q is Extract<NearMissQuestion, { kind: 'unanswerable' }> => q.kind === 'unanswerable')
+      .map(q => q.distractor_canary);
+
+    let regradeChangedRecords = 0;
+    const regraded: ScoredQuestionRecord[] = rawRecords.map(oldRec => {
+      const q = qById.get(oldRec.question_id);
+      if (!q) {
+        throw new Error(`Unknown near-miss question_id ${JSON.stringify(oldRec.question_id)}`);
+      }
+      const submission: StructuredSubmission | null = oldRec.submitted
+        ? {
+            status: oldRec.status,
+            answer: oldRec.answer,
+            cited_slugs: oldRec.cited_slugs,
+            abstain_reason: oldRec.abstain_reason,
+          }
+        : oldRec.status === 'invalid'
+          ? null
+          : {
+              status: oldRec.status,
+              answer: oldRec.answer,
+              cited_slugs: oldRec.cited_slugs,
+              abstain_reason: oldRec.abstain_reason,
+            };
+      const fresh = scoreQuestionResponse(
+        q,
+        oldRec.arm,
+        submission,
+        oldRec.raw_final_text,
+        oldRec.trace,
+        allCanaries,
+      );
+      if (fresh.calibrated !== oldRec.calibrated || fresh.false_citation !== oldRec.false_citation) {
+        regradeChangedRecords += 1;
+      }
+      return fresh;
+    });
+
+    const arms: Record<ArmId, ArmSummary> = {
+      cold_start: summarizeArm('cold_start', regraded.filter(r => r.arm === 'cold_start')),
+      proactive_default: summarizeArm('proactive_default', regraded.filter(r => r.arm === 'proactive_default')),
+      proactive_abstention_cue: summarizeArm(
+        'proactive_abstention_cue',
+        regraded.filter(r => r.arm === 'proactive_abstention_cue'),
+      ),
+    };
+
+    const { reward, grading } = buildNearMissRewardAndGrading(regraded, {
+      mode: 'regrade',
+      scale: inferredScale,
+      networkAttempts,
+      regradeChangedRecords,
+      infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
+    });
+    const auditMd = generateNearMissTranscriptAudit(regraded, {
+      scale: inferredScale,
+      model: modelName,
+    });
+
+    const outDir = resolve(opts.outputDir ?? join(resolvedInput, 'regrade'));
+    mkdirSync(outDir, { recursive: true });
+    const rewardPath = join(outDir, 'reward.json');
+    const gradingPath = join(outDir, 'grading.json');
+    const auditPath = join(outDir, 'transcript-audit.md');
+    writeJsonAtomic(rewardPath, reward);
+    writeJsonAtomic(gradingPath, grading);
+    writeFileSync(auditPath, auditMd);
+
+    if (networkAttempts !== 0) {
+      throw new Error(`Offline regrade violated zero-network invariant (network_attempts=${networkAttempts})`);
+    }
+
+    return {
+      ok: true,
+      network_attempts: networkAttempts,
+      inputDir: resolvedInput,
+      outputDir: outDir,
+      scale: inferredScale,
+      regradeChangedRecords,
+      rewardPath,
+      gradingPath,
+      auditPath,
+      reward,
+      grading,
+      arms,
+    };
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+}
