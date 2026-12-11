@@ -1145,7 +1145,7 @@ export function buildStage0Receipt(params: {
       message: `stop=${turn.stop}${turn.error ? ` (${turn.error})` : ''}`,
     }));
   if (params.fatalError && (!params.fatalFromInfraStop || errors.length === 0)) {
-    errors.push({ probe_id: 'stage0-session-loop', origin: 'harness', message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError) });
+    errors.push({ probe_id: 'stage0-session-loop', origin: 'harness', message: scrubAttemptError(params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError)) });
   }
   const verdict = evaluateStage0Gates(arms, params.duplicateKeys ?? 0, { expectedRepeats: params.repeats, sessionsByArm: params.sessionsByArm });
   const armUsage = sumUsage(Object.values(arms).map(a => a.usage));
@@ -1198,11 +1198,15 @@ const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:an
 export function scrubAttemptError(raw: string): string {
   const trimmed = raw.trim();
   const httpPrefix = /^(?:provider\s+error\s+|HTTP\s+)?(\d{3})(?:\s*[:\s]|$)/i.exec(trimmed)
-    ?? /\banswered\s+(\d{3})\b/i.exec(trimmed);
+    ?? /\banswered\s+(?:HTTP\s+)?(\d{3})\b/i.exec(trimmed)
+    ?? /\(HTTP\s+(\d{3})\)/i.exec(trimmed);
   if (httpPrefix) {
     const code = httpPrefix[1]!;
     if (/without\s+choices|not\s+JSON/i.test(trimmed)) {
       return `http=${code} malformed_provider_response (raw provider body omitted)`;
+    }
+    if (/^budget:/i.test(trimmed) || /\bcredit\s+exhausted\b|\bbilling\s+refused\b|\bmetering\s+proxy\s+refused\b/i.test(trimmed)) {
+      return `http=${code} budget_refusal (raw provider body omitted)`;
     }
     return `http=${code} provider_error (raw provider body omitted)`;
   }
@@ -1212,7 +1216,8 @@ export function scrubAttemptError(raw: string): string {
       ? `network_error http=${statusInNet[1]} (raw body read failure omitted)`
       : 'network_error (raw transport detail omitted)';
   }
-  const clean = scrubMachinePaths(trimmed)
+  const withoutBody = trimmed.replace(/\bBody:\s*[\s\S]*$/i, 'Body: <raw provider body omitted>');
+  const clean = scrubMachinePaths(withoutBody)
     .replace(/(?:\/home\/|\/Users\/)[^/\s"'<>]+\/[^\s"'<>]*/g, '<local-path>')
     .replace(/(?:\/workspace\/|~\/\.capy\/|\$HOME\/\.capy\/)[^\s"'<>]*/g, '<local-path>')
     .replace(PUBLIC_SECRET_RE, '<redacted>')
@@ -1225,7 +1230,8 @@ function sanitizePublicError(err: ProbeError): ProbeError {
   const stopMatch = msg.match(/\bstop=([a-z_]+)/i);
   const statusMatch = msg.match(/\bprovider\s+error\s+(\d{3})\b/i)
     ?? msg.match(/\bProviderError\b[^\n]*?\b(\d{3})\b/i)
-    ?? msg.match(/\bHTTP\s+(\d{3})\b/i);
+    ?? msg.match(/\bHTTP\s+(\d{3})\b/i)
+    ?? msg.match(/\bhttp=(\d{3})\b/i);
   if (err.origin === 'dependency' || statusMatch !== null || (stopMatch && INFRA_STOPS.has(stopMatch[1]!.toLowerCase()) && stopMatch[1]!.toLowerCase() !== 'harness_error')) {
     const parts = [
       stopMatch ? `stop=${stopMatch[1]!.toLowerCase()}` : 'provider_error',
@@ -1259,11 +1265,24 @@ function stripPublicSpendKeys(value: unknown, keyPath = ''): unknown {
   return value;
 }
 
+function assertPrivateReceiptInput(privateReceipt: Receipt, label: string): void {
+  const rawObj = privateReceipt as unknown as Record<string, unknown>;
+  const hashes = (privateReceipt.hashes ?? {}) as Record<string, unknown>;
+  if (
+    rawObj.public_redaction_note !== undefined
+    || hashes.raw_receipt_sha256 !== undefined
+    || rawObj.raw_receipt_sha256 !== undefined
+  ) {
+    throw new Error(`Refusing to redact an already-redacted public ${label} receipt (contains public_redaction_note or raw_receipt_sha256); pass the original private receipt.`);
+  }
+}
+
 /** Build a scrubbed public Stage-0 receipt (publishable: false, uncounted_stage0_smoke: true, zero dollar fields, credentials, or local paths). */
 export function buildPublicStage0Receipt(
   privateReceipt: Receipt,
   opts: { runnerCommit: string; rawReceiptSha256: string; finalizedByCommit?: string },
 ): Record<string, unknown> {
+  assertPrivateReceiptInput(privateReceipt, 'Stage-0');
   const recordedHead = privateReceipt.execution?.source_tree?.git_head ?? null;
   if (recordedHead && opts.runnerCommit !== recordedHead) {
     throw new Error(`Stage-0 public receipt runnerCommit (${opts.runnerCommit}) does not match recorded execution.source_tree.git_head (${recordedHead})`);
@@ -1293,12 +1312,12 @@ export function buildPublicStage0Receipt(
       worktree_clean: privateReceipt.execution?.source_tree?.dirty === false,
       attested_at: privateReceipt.started_at,
     },
-    resolved_config: privateReceipt.resolved_config,
+    resolved_config: stripPublicSpendKeys(privateReceipt.resolved_config ?? {}),
     hashes: { ...(privateReceipt.hashes ?? {}), raw_receipt_sha256: opts.rawReceiptSha256 },
     started_at: privateReceipt.started_at,
     finished_at: privateReceipt.finished_at,
-    execution: privateReceipt.execution,
-    accounting: privateReceipt.accounting,
+    execution: stripPublicSpendKeys(privateReceipt.execution),
+    accounting: stripPublicSpendKeys(privateReceipt.accounting),
     cost: null,
     delivered_tokens: null,
     latency_ms: null,
@@ -1332,6 +1351,7 @@ export function buildPublicCountedReceipt(
   privateReceipt: Receipt,
   opts: { runnerCommit: string; rawReceiptSha256: string; finalizedByCommit?: string },
 ): Record<string, unknown> {
+  assertPrivateReceiptInput(privateReceipt, 'counted');
   if (privateReceipt.category !== INVENTORY_PROACTIVE_CATEGORY_COUNTED) {
     throw new Error(`Expected counted category ${INVENTORY_PROACTIVE_CATEGORY_COUNTED}, got ${privateReceipt.category}`);
   }
@@ -1367,8 +1387,8 @@ export function buildPublicCountedReceipt(
     hashes: { ...(privateReceipt.hashes ?? {}), raw_receipt_sha256: opts.rawReceiptSha256 },
     started_at: privateReceipt.started_at,
     finished_at: privateReceipt.finished_at,
-    execution: privateReceipt.execution,
-    accounting: privateReceipt.accounting,
+    execution: stripPublicSpendKeys(privateReceipt.execution),
+    accounting: stripPublicSpendKeys(privateReceipt.accounting),
     cost: null,
     delivered_tokens: null,
     latency_ms: null,
@@ -1423,6 +1443,21 @@ export function writePublicCountedReceipt(
     throw new Error(`Refusing to overwrite existing public counted receipt at ${absOut}: ${err instanceof Error ? err.message : String(err)}`);
   }
   return { outputPath: absOut, rawReceiptSha256, publicReceipt };
+}
+
+/** Bind the granted paid-window cap into startPaidRun's programCapMaxUsd so BudgetRun.reserve enforces it in-transaction. */
+export function paidRunBudgetOptions(
+  budgetOpts: ReturnType<typeof budgetOptionsFrom>,
+  windowCapUsd: number | undefined,
+): ReturnType<typeof budgetOptionsFrom> & { estimateUsd: null } {
+  const programCapMaxUsd = windowCapUsd !== undefined
+    ? (budgetOpts.programCapMaxUsd != null ? Math.min(budgetOpts.programCapMaxUsd, windowCapUsd) : windowCapUsd)
+    : budgetOpts.programCapMaxUsd;
+  return {
+    ...budgetOpts,
+    ...(programCapMaxUsd != null ? { programCapMaxUsd } : {}),
+    estimateUsd: null,
+  };
 }
 
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
@@ -1482,7 +1517,10 @@ export async function runStage0Smoke(opts: {
   });
 
   const startedAt = new Date().toISOString();
-  const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_STAGE0, { ...budgetOpts, estimateUsd: null });
+  const { run: budgetRun, guard } = startPaidRun(
+    INVENTORY_PROACTIVE_CATEGORY_STAGE0,
+    paidRunBudgetOptions(budgetOpts, stage0Window?.cap_usd),
+  );
   const sessionsByArm: Record<ArmId, SessionScoreSummary[]> = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
   const seenKeys = new Set<string>();
   let duplicateKeys = 0;
@@ -1591,15 +1629,28 @@ export function buildCountedConfirmationReceipt(params: {
   const pooledSessions: Record<ArmId, SessionScoreSummary[]> = {
     arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [],
   };
-  const errors: ProbeError[] = [...(params.workerErrors ?? [])];
+  const errors: ProbeError[] = (params.workerErrors ?? []).map(e => ({ ...e, message: scrubAttemptError(e.message) }));
   const seenErrorProbes = new Set(errors.map(e => e.probe_id));
   const seenRecordedSessions = new Set<string>();
   let recordedDuplicates = 0;
   let scoredTurns = 0;
   let exactTotal = 0;
   let attemptedTurns = 0;
-  const chargedReservations = params.budgetSummary?.charged_reservations ?? 0;
-  if (chargedReservations > 0) {
+  const rawCharged = params.budgetSummary?.charged_reservations;
+  const chargedReservations: number | null = (typeof rawCharged === 'number' && Number.isSafeInteger(rawCharged) && rawCharged >= 0)
+    ? rawCharged
+    : null;
+  if (chargedReservations === null) {
+    const probeId = 'counted-confirmation-billing';
+    if (!seenErrorProbes.has(probeId)) {
+      seenErrorProbes.add(probeId);
+      errors.push({
+        probe_id: probeId,
+        origin: 'dependency',
+        message: 'missing ledger budgetSummary.charged_reservations; refusing counted cost verdict without ledger reconciliation',
+      });
+    }
+  } else if (chargedReservations > 0) {
     const probeId = 'counted-confirmation-billing';
     if (!seenErrorProbes.has(probeId)) {
       seenErrorProbes.add(probeId);
@@ -1676,7 +1727,7 @@ export function buildCountedConfirmationReceipt(params: {
     errors.push({
       probe_id: 'counted-confirmation-loop',
       origin: 'harness',
-      message: params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError),
+      message: scrubAttemptError(params.fatalError instanceof Error ? params.fatalError.message : String(params.fatalError)),
     });
   }
 
@@ -1710,7 +1761,7 @@ export function buildCountedConfirmationReceipt(params: {
       ? 'partial'
       : 'fail';
   const totalTurns = params.models.length * params.repeats * INVENTORY_ARMS.length * 3;
-  const hasErrors = errors.length > 0 || scoredTurns < totalTurns || totalDuplicates > 0 || chargedReservations > 0;
+  const hasErrors = errors.length > 0 || scoredTurns < totalTurns || totalDuplicates > 0 || chargedReservations !== 0;
   const matchesFullPrereg = params.repeats === INVENTORY_PROACTIVE_COUNTED_REPEATS
     && params.seed === DEFAULT_CORPUS_SEED
     && params.corpusSha256 === PINNED_DEFAULT_CORPUS_SHA256
@@ -1887,6 +1938,8 @@ export function assertDirectMeteredEndpoints(
 }
 
 /** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, model roster, zero Arm 1 warm prefix mutations, and dedicated <=10% pilot ledger run before launching a full counted run. */
+const EXPECTED_PILOT_TURN_IDS = new Set<string>(['active_inventory', 'audit_and_supersession', 'recent_arrivals']);
+
 export function verifyPilotReceiptForCounted(
   pilotReceiptPath: string,
   expected: {
@@ -1897,6 +1950,8 @@ export function verifyPilotReceiptForCounted(
     packageSha256?: string;
     countedBudgetRunId?: string;
     countedBudgetUsd?: number;
+    sourceTreeGitHead?: string | null;
+    sourceTreeSha256?: string | null;
   },
 ): void {
   if (!pilotReceiptPath || !pilotReceiptPath.trim()) {
@@ -1951,6 +2006,19 @@ export function verifyPilotReceiptForCounted(
   if (r.hashes?.corpus_sha256 !== expected.corpusSha256) {
     throw new Error(`Pilot receipt corpus_sha256 mismatch: expected ${expected.corpusSha256}, got ${String(r.hashes?.corpus_sha256)}`);
   }
+  const pilotSourceTree = r.execution?.source_tree as { git_head?: string | null; sha256?: string | null } | undefined;
+  if (expected.sourceTreeGitHead) {
+    const pilotHead = typeof pilotSourceTree?.git_head === 'string' ? pilotSourceTree.git_head.trim().toLowerCase() : '';
+    if (!pilotHead || pilotHead !== expected.sourceTreeGitHead.trim().toLowerCase()) {
+      throw new Error(`Pilot receipt execution.source_tree.git_head mismatch: expected ${expected.sourceTreeGitHead}, got ${String(pilotSourceTree?.git_head ?? null)}`);
+    }
+  }
+  if (expected.sourceTreeSha256) {
+    const pilotTreeSha = typeof pilotSourceTree?.sha256 === 'string' ? pilotSourceTree.sha256.trim() : '';
+    if (!pilotTreeSha || pilotTreeSha !== expected.sourceTreeSha256.trim()) {
+      throw new Error(`Pilot receipt execution.source_tree.sha256 mismatch: expected ${expected.sourceTreeSha256}, got ${String(pilotSourceTree?.sha256 ?? null)}`);
+    }
+  }
   const pilotModels = Array.isArray(cfg.models) ? cfg.models.map(String) : [];
   const missingModels = expected.models.filter(m => !pilotModels.includes(m));
   if (missingModels.length > 0) {
@@ -1970,15 +2038,46 @@ export function verifyPilotReceiptForCounted(
     if (!rep || !arm1) {
       throw new Error(`Pilot receipt is missing Arm 1 readiness report for ${m}`);
     }
+    const attemptCount = rep.provider_metadata?.attempt_count;
+    if (!Number.isSafeInteger(attemptCount) || (attemptCount as number) <= 0) {
+      throw new Error(`Pilot receipt is missing or has zero provider_metadata.attempt_count (${String(attemptCount)}) for ${m}; repair before scaling.`);
+    }
     if (rep.verdict?.gates?.all_sessions_complete !== true) {
       throw new Error(`Pilot receipt has incomplete sessions for ${m}; repair before scaling.`);
     }
     if (rep.verdict?.gates?.all_billed_turns_have_usage !== true) {
       throw new Error(`Pilot receipt is missing billed usage for ${m}; repair before scaling.`);
     }
-    const pilotSessions = rep.sessions && typeof rep.sessions === 'object' ? Object.values(rep.sessions).flat() : [];
-    if (pilotSessions.length === 0 || pilotSessions.some(s => !Array.isArray(s.turns) || s.turns.length === 0 || s.turns.some(t => !INFRA_STOPS.has(t.stop) && isMissingBillingUsage(t)))) {
-      throw new Error(`Pilot receipt has missing or incomplete per-step billed usage for ${m}; repair before scaling.`);
+    if (!rep.sessions || typeof rep.sessions !== 'object') {
+      throw new Error(`Pilot receipt is missing sessions map for ${m}; repair before scaling.`);
+    }
+    for (const armId of INVENTORY_ARMS) {
+      const armSessions = rep.sessions[armId];
+      if (!Array.isArray(armSessions) || armSessions.length !== 1) {
+        throw new Error(`Pilot receipt must contain exactly 1 session for ${m} / ${armId} (got ${Array.isArray(armSessions) ? armSessions.length : 'missing'}); repair before scaling.`);
+      }
+      const sess = armSessions[0]!;
+      if (!Array.isArray(sess.turns) || sess.turns.length !== 3) {
+        throw new Error(`Pilot receipt session for ${m} / ${armId} must have exactly 3 turns (got ${Array.isArray(sess.turns) ? sess.turns.length : 'missing'}); repair before scaling.`);
+      }
+      const seenTurnIndices = new Set<number>();
+      const seenTurnIds = new Set<string>();
+      for (const t of sess.turns) {
+        if (!t || typeof t !== 'object' || INFRA_STOPS.has(t.stop)) {
+          throw new Error(`Pilot receipt session for ${m} / ${armId} contains an infrastructure-stopped or invalid turn (stop=${String(t?.stop)}); repair before scaling.`);
+        }
+        if (!Number.isSafeInteger(t.turn_index) || t.turn_index < 1 || t.turn_index > 3 || seenTurnIndices.has(t.turn_index)) {
+          throw new Error(`Pilot receipt session for ${m} / ${armId} does not have 3 distinct turn indices (saw ${String(t.turn_index)}); repair before scaling.`);
+        }
+        seenTurnIndices.add(t.turn_index);
+        if (typeof t.turn_id !== 'string' || !EXPECTED_PILOT_TURN_IDS.has(t.turn_id) || seenTurnIds.has(t.turn_id)) {
+          throw new Error(`Pilot receipt session for ${m} / ${armId} does not have 3 distinct expected turn IDs (saw ${String(t.turn_id)}); repair before scaling.`);
+        }
+        seenTurnIds.add(t.turn_id);
+        if (isMissingBillingUsage(t)) {
+          throw new Error(`Pilot receipt has missing or incomplete per-step billed usage for ${m} / ${armId} turn ${t.turn_index}; repair before scaling.`);
+        }
+      }
     }
     if (rep.verdict?.gates?.no_unreconciled_reservations !== true) {
       throw new Error(`Pilot receipt has missing or failed no_unreconciled_reservations gate for ${m}; repair before scaling.`);
@@ -2111,6 +2210,7 @@ export async function runCountedConfirmation(opts: {
   const gut = resolveGbrainUnderTest(opts.gbrainSpec ?? null);
   const product = productIdentityFor(gut);
   const attestedBuild = assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
+  const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
   if (!pilot) {
     const attestedSha = /#([0-9a-f]{7,40})$/i.exec(attestedBuild.gbrain_pin)?.[1]?.toLowerCase();
     verifyPilotReceiptForCounted(opts.pilotReceiptPath ?? '', {
@@ -2121,10 +2221,11 @@ export async function runCountedConfirmation(opts: {
       packageSha256: attestedBuild.gbrain_package_sha256,
       countedBudgetRunId: budgetOpts.runId,
       countedBudgetUsd: existingRun.budget_usd,
+      sourceTreeGitHead: sourceTree.git_head,
+      sourceTreeSha256: sourceTree.sha256,
     });
   }
 
-  const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
   claimFreshOutputDir(opts.outputDir, { sourceTree });
   const rawSessionsPath = join(opts.outputDir, 'raw-sessions.jsonl');
   const turnsCheckpointPath = join(opts.outputDir, 'turns-checkpoint.jsonl');
@@ -2140,7 +2241,10 @@ export async function runCountedConfirmation(opts: {
   });
 
   const startedAt = new Date().toISOString();
-  const { run: budgetRun, guard } = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_COUNTED, { ...budgetOpts, estimateUsd: null });
+  const { run: budgetRun, guard } = startPaidRun(
+    INVENTORY_PROACTIVE_CATEGORY_COUNTED,
+    paidRunBudgetOptions(budgetOpts, paidWindow?.cap_usd),
+  );
   const sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>> = {};
   const attemptsByModel: Record<string, ProviderAttemptSummary[]> = {};
   for (const m of models) {
@@ -2195,7 +2299,7 @@ export async function runCountedConfirmation(opts: {
     const pushWorkerError = (err: ProbeError) => {
       if (seenWorkerErrorProbes.has(err.probe_id)) return;
       seenWorkerErrorProbes.add(err.probe_id);
-      workerErrors.push(err);
+      workerErrors.push({ ...err, message: scrubAttemptError(err.message) });
     };
     const workerCount = Math.min(concurrency, queue.length);
     const workers = Array.from({ length: workerCount }, async () => {
@@ -2247,7 +2351,7 @@ export async function runCountedConfirmation(opts: {
             pushWorkerError({
               probe_id: `${item.sessionId}/turn-${infraTurn.turn_index}`,
               origin: infraTurn.stop === 'harness_error' ? 'harness' : 'dependency',
-              message: `stop=${infraTurn.stop}${infraTurn.error ? ` (${infraTurn.error})` : ''}`,
+              message: `stop=${infraTurn.stop}${infraTurn.error ? ` (${scrubAttemptError(infraTurn.error)})` : ''}`,
             });
           }
         } catch (err) {
@@ -2256,7 +2360,7 @@ export async function runCountedConfirmation(opts: {
             pushWorkerError({
               probe_id: item.sessionId,
               origin: err instanceof InventoryHarnessError ? 'harness' : 'dependency',
-              message: err instanceof Error ? err.message : String(err),
+              message: scrubAttemptError(err instanceof Error ? err.message : String(err)),
             });
           }
         }
@@ -2267,10 +2371,10 @@ export async function runCountedConfirmation(opts: {
     for (const s of settled) {
       if (s.status === 'rejected') {
         stopScheduling = true;
-        workerErrors.push({
+        pushWorkerError({
           probe_id: 'counted-confirmation-worker',
           origin: 'harness',
-          message: s.reason instanceof Error ? s.reason.message : String(s.reason),
+          message: scrubAttemptError(s.reason instanceof Error ? s.reason.message : String(s.reason)),
         });
       }
     }
@@ -2300,7 +2404,7 @@ export async function runCountedConfirmation(opts: {
       workerErrors.push({
         probe_id: 'counted-confirmation-cleanup',
         origin: 'harness',
-        message: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        message: scrubAttemptError(cleanupError instanceof Error ? cleanupError.message : String(cleanupError)),
       });
       fatalError ??= cleanupError;
     }

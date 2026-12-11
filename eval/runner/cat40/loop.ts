@@ -161,7 +161,15 @@ export interface LoopStepRecord {
   prefix_sha256: string;
   tools_sha256: string;
   system_sha256: string;
-  usage: { uncached_input: number; cache_read: number; cache_write: number; output: number; total_input: number } | null;
+  usage: {
+    uncached_input: number;
+    cache_read: number;
+    cache_write: number;
+    output: number;
+    total_input: number;
+    /** Anthropic steps only: true iff raw usage carried a finite non-negative input_tokens field before normalizeUsage defaulted absent fields to 0. */
+    input_tokens_present?: boolean;
+  } | null;
   usd: number;
   meta?: Record<string, unknown>;
 }
@@ -680,16 +688,29 @@ function addServed(run: AgentRun, model: unknown) {
 
 function addUsage(run: AgentRun, usage: unknown): { usage: NonNullable<LoopStepRecord['usage']>; usd: number } {
   const p = provider(run.model);
-  const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', usage as object | undefined);
-  const raw = (usage ?? {}) as Record<string, unknown>;
-  const output = p === 'gemini' && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
+  const raw = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage as Record<string, unknown> : null;
+  const inputTokensPresent = p === 'anthropic'
+    ? (raw !== null && typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens) && raw.input_tokens >= 0)
+    : undefined;
+  const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', raw ?? undefined);
+  const output = p === 'gemini' && raw !== null && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
     ? Math.max(u.output, raw.total_tokens - raw.prompt_tokens) : u.output;
   const usd = responseUsd(p, run.model, { usage }) ?? 0;
   run.usage.input += u.uncached_input; run.usage.output += output;
   run.usage.cache_read += u.cache_read; run.usage.cache_write += u.cache_write;
   run.usage.requests++;
   run.usd += usd;
-  return { usage: { uncached_input: u.uncached_input, cache_read: u.cache_read, cache_write: u.cache_write, output, total_input: u.total_input }, usd };
+  return {
+    usage: {
+      uncached_input: u.uncached_input,
+      cache_read: u.cache_read,
+      cache_write: u.cache_write,
+      output,
+      total_input: u.total_input,
+      ...(inputTokensPresent !== undefined ? { input_tokens_present: inputTokensPresent } : {}),
+    },
+    usd,
+  };
 }
 
 const sha256Json = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
