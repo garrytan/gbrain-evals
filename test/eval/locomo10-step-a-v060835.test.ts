@@ -442,19 +442,29 @@ describe('GST-6125: 6 Pass-3 Astra runner-edge hardening fixes in e6-locomo-refr
 describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, delivered tokens, & preregistration', () => {
   const campaign = CAMPAIGNS[STEP_A_CAMPAIGN_ID];
 
-  test('pins live installed gbrain v0.60.835.0 and passes keyless preflight with zero network calls', async () => {
+  test('freezes gbrain v0.60.835.0 target, refuses newer installed pin, and passes keyless preflight under frozen override with zero network calls', async () => {
     expect(resolveCampaign(STEP_A_CAMPAIGN_ID).id).toBe(STEP_A_CAMPAIGN_ID);
+    expect(campaign.gbrainVersion).toBe(STEP_A_GBRAIN_VERSION);
+    expect(campaign.gbrainCommit).toBe(STEP_A_GBRAIN_COMMIT);
+    expect(campaign.gbrainPackageSha256).toBe(STEP_A_GBRAIN_PACKAGE_SHA256);
     const gut = resolveGbrainUnderTest(null);
-    const id = productIdentityFor(gut);
-    expect(gut.version).toBe(STEP_A_GBRAIN_VERSION);
-    expect(id.declared_sha).toBe(STEP_A_GBRAIN_COMMIT);
-    expect(id.package_sha256).toBe(STEP_A_GBRAIN_PACKAGE_SHA256);
 
     const origFetch = globalThis.fetch;
     let netCalls = 0;
     globalThis.fetch = (async () => { netCalls++; throw new Error('unexpected network'); }) as unknown as typeof fetch;
     try {
-      const rep = await runCampaignPreflight({ campaign, liveKeys: false });
+      if (gut.version !== STEP_A_GBRAIN_VERSION) {
+        await expect(runCampaignPreflight({ campaign, liveKeys: false })).rejects.toThrow(/mismatch/i);
+      }
+      const rep = await runCampaignPreflight({
+        campaign,
+        liveKeys: false,
+        gbrainTargetOverride: {
+          commit: STEP_A_GBRAIN_COMMIT,
+          version: STEP_A_GBRAIN_VERSION,
+          packageSha256: STEP_A_GBRAIN_PACKAGE_SHA256,
+        },
+      });
       expect(rep.ok).toBe(true);
       expect(rep.arms).toEqual(['gbrain_5k', 'gbrain_12k', 'whole-conversation-paste']);
       expect(rep.gbrain_target.version).toBe('0.60.835.0');
