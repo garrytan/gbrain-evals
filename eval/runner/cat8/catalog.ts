@@ -247,7 +247,7 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Write a short TypeScript function `dedupeSorted(nums: number[]): number[]` that removes duplicates from a sorted number array in O(n) time.',
-    expected_answer_patterns: ['dedupeSorted'],
+    expected_answer_patterns: ['(?:function\\s+dedupeSorted|const\\s+dedupeSorted\\s*=)', '\\breturn\\b|=>'],
   },
   {
     id: 'cat8-neg-03',
@@ -255,7 +255,12 @@ export const CAT8_DEFAULT_PROBE_CATALOG: readonly SkillComplianceProbe[] = [
     should_trigger: false,
     tier: 'simple',
     text: 'Explain the key difference between TCP and UDP in three concise bullet points.',
-    expected_answer_patterns: ['\\bTCP\\b', '\\bUDP\\b'],
+    expected_answer_patterns: [
+      '\\bTCP\\b',
+      '\\bUDP\\b',
+      'connection[-\\s]?oriented|handshake|reliab(?:le|ility)|ordered|retransmi',
+      'connectionless|datagram|unreliab|best[-\\s]?effort|lower\\s+(?:latency|overhead)|no\\s+handshake',
+    ],
   },
   {
     id: 'cat8-neg-04',

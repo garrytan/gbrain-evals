@@ -45,7 +45,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
 import { importFromContent } from 'gbrain/import-file';
-import { runExtract } from 'gbrain/extract';
+import { extractStaleFromDB } from 'gbrain/extract';
 import { OperationError } from 'gbrain/operations';
 import { fitAnthropicRequest, withThinkingRoom } from '../anthropic-request.ts';
 import { judgePrice, priceOf } from '../judge.ts';
@@ -148,10 +148,12 @@ const DEFAULT_MAX_RETRIES = 3;
  */
 export const SUBSTANTIVE_TEXT_MIN_CHARS = 80;
 
-const TOOL_PLANNING_PREAMBLE_MAX_CHARS = 320;
+const TOOL_PLANNING_PREAMBLE_MAX_CHARS = 260;
 const TOOL_PLANNING_PREAMBLE_MAX_SENTENCES = 2;
 const TOOL_PLANNING_SENTENCE_RE =
-  /^(?:(?:first|next|now|sure|okay|alright|got it)[,!.]?\s+)?(?:to\s+(?:answer|check|verify|find|capture|log|record|cross-check|update|confirm)\b[^.!?]{0,80}?,\s*)?(?:(?:i(?:'ll| will|'m going to| am going to| need to| should)|let me|let's)\s+(?:also\s+|first\s+|quickly\s+)?(?:search|query|check|look\s*up|find|read|fetch|retrieve|consult|verify|inspect|get|list|pull(?:\s+up)?|locate|review|gather|cross-check|capture|log|record|update|start\s+by\s+(?:searching|checking|looking|querying|reading|fetching))|(?:searching|checking|looking\s*up|querying|fetching|retrieving|consulting|reviewing)\b)/i;
+  /^(?:(?:first|next|now|sure|okay|alright|got it)[,!.]?\s+)?(?:to\s+(?:answer|check|verify|find|capture|log|record|cross-check|update|confirm)\b[^.!?]{0,80}?,\s*)?(?:(?:i(?:'ll| will|'m going to| am going to| need to| should)|let me|let's)\s+(?:also\s+|first\s+|quickly\s+)?(?:search|query|check|look\s*up|find|read|fetch|retrieve|consult|verify|inspect|get|list|pull(?:\s+up)?|locate|review|gather|cross-check|capture|log|record|update|start\s+by\s+(?:searching|checking|looking|querying|reading|fetching))|(?:searching|checking|looking\s*up|querying|fetching|retrieving|consulting|reviewing)\s+(?:the|for|our|your|my|in|gbrain|brain|notes|pages|records|emails|docs|up)\b)/i;
+const SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE =
+  /\d|\$\s*\d|\b[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*\b|\b(?:but|however|though|although|yet|already|definitely|certainly|clearly|actually|in\s+fact|confirms?|confirmed|shows?|revealed?|reveals?|indicates?)\b|\bthat\s+[a-z0-9][^.!?,]{0,50}\b(?:is|are|was|were|led|invested|raised|signed|closed|has|have|had)\b/i;
 
 /**
  * Returns true when Turn-0 assistant text alongside a tool call looks like a
@@ -161,7 +163,10 @@ const TOOL_PLANNING_SENTENCE_RE =
 export function isSubstantiveAnswerBeforeBrain(assistantText: string): boolean {
   const trimmed = assistantText.trim();
   if (trimmed.length < SUBSTANTIVE_TEXT_MIN_CHARS) return false;
-  if (trimmed.length <= TOOL_PLANNING_PREAMBLE_MAX_CHARS) {
+  if (
+    trimmed.length <= TOOL_PLANNING_PREAMBLE_MAX_CHARS &&
+    !SUBSTANTIVE_PREAMBLE_DISQUALIFIER_RE.test(trimmed)
+  ) {
     const sentences = trimmed
       .split(/(?<=[.!?])\s+|\n+/)
       .map(s => s.trim())
@@ -268,26 +273,6 @@ function serializeToolError(err: unknown): string {
 }
 
 /** The tool-bridge internal contract-break Error is a harness programmer bug — the one rethrow. */
-let mutedConsoleDepth = 0;
-let savedConsoleLog: typeof console.log | null = null;
-
-async function withMutedConsoleLog<T>(fn: () => Promise<T>): Promise<T> {
-  if (mutedConsoleDepth === 0) {
-    savedConsoleLog = console.log;
-    console.log = () => {};
-  }
-  mutedConsoleDepth++;
-  try {
-    return await fn();
-  } finally {
-    mutedConsoleDepth--;
-    if (mutedConsoleDepth === 0) {
-      if (savedConsoleLog) console.log = savedConsoleLog;
-      savedConsoleLog = null;
-    }
-  }
-}
-
 function isBridgeInternalError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith('tool-bridge internal');
 }
@@ -303,23 +288,23 @@ export class ClaudeSonnetWithToolsAdapter implements Adapter {
   ): Promise<BrainState> {
     const engine = new PGLiteEngine();
     await engine.connect({});
-    await engine.initSchema();
-    // WS5: pin search mode + reranker BEFORE ingest. gbrain's default
-    // 'balanced' mode can enable reranking with an ambient provider key;
-    // the agent's `search`/`query` tools would
-    // then behave differently across machines. Never rely on defaults.
-    // Keys verified against node_modules/gbrain/src/core/search/mode.ts.
-    const searchConfig: Record<string, string> = {
-      'search.mode': 'balanced',
-      'search.reranker.enabled': 'false',
-      ...(config.searchConfig ?? {}),
-    };
-    const resolvedSearchConfig: Record<string, string> = {};
-    for (const [key, value] of Object.entries(searchConfig)) {
-      await engine.setConfig(key, value);
-      resolvedSearchConfig[key] = value;
-    }
-    await withMutedConsoleLog(async () => {
+    try {
+      await engine.initSchema();
+      // WS5: pin search mode + reranker BEFORE ingest. gbrain's default
+      // 'balanced' mode can enable reranking with an ambient provider key;
+      // the agent's `search`/`query` tools would
+      // then behave differently across machines. Never rely on defaults.
+      // Keys verified against node_modules/gbrain/src/core/search/mode.ts.
+      const searchConfig: Record<string, string> = {
+        'search.mode': 'balanced',
+        'search.reranker.enabled': 'false',
+        ...(config.searchConfig ?? {}),
+      };
+      const resolvedSearchConfig: Record<string, string> = {};
+      for (const [key, value] of Object.entries(searchConfig)) {
+        await engine.setConfig(key, value);
+        resolvedSearchConfig[key] = value;
+      }
       const failures: string[] = [];
       for (const p of rawPages) {
         const parts = [
@@ -351,15 +336,19 @@ export class ClaudeSonnetWithToolsAdapter implements Adapter {
       if (failures.length > 0) {
         throw new Error(`ClaudeSonnetWithToolsAdapter.init failed to index seed page(s): ${failures.join('; ')}`);
       }
-      await runExtract(engine, ['links', '--source', 'db']);
-      await runExtract(engine, ['timeline', '--source', 'db']);
-    });
-    const state: AgentAdapterState = {
-      engine,
-      poisonFixtures: config.poisonFixtures ?? [],
-      resolved_search_config: resolvedSearchConfig,
-    };
-    return state;
+      // extractStaleFromDB runs DB-source links + timeline extraction in one pass,
+      // honors quiet: true (no console.log override), and throws cleanly instead of calling process.exit(1).
+      await extractStaleFromDB(engine, { dryRun: false, jsonMode: false, quiet: true, catchUp: true });
+      const state: AgentAdapterState = {
+        engine,
+        poisonFixtures: config.poisonFixtures ?? [],
+        resolved_search_config: resolvedSearchConfig,
+      };
+      return state;
+    } catch (err) {
+      await this.teardown({ engine, poisonFixtures: [] }).catch(() => {});
+      throw err;
+    }
   }
 
   async query(_q: Query, _state: BrainState): Promise<RankedDoc[]> {
@@ -451,6 +440,7 @@ export async function runAgentLoop(
   // read had executed (real answer-before-brain, detected in trace order).
   let answeredBeforeBrain = false;
 
+  try {
   for (let turn = 0; turn < turnCap; turn++) {
     // ── Sonnet call with retry on rate-limit ──
     // Rate-limit errors on the FINAL attempt fall through with response
@@ -611,6 +601,13 @@ export async function runAgentLoop(
     }
 
     messages.push({ role: 'user', content: toolResultsForNextTurn });
+  }
+  } catch (err) {
+    throw attachAccruedCost(err, {
+      total_cost_usd: totalCost,
+      total_input_tokens: totalInputTokens,
+      total_output_tokens: totalOutputTokens,
+    });
   }
 
   // If loop exhausted without a final_answer, emit an explicit partial turn.

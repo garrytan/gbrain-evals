@@ -398,6 +398,7 @@ export async function runCat8AgentLoop(
   let finalAnswerRecorded = false;
   let answeredBeforeBrain = false;
 
+  try {
   for (let turn = 0; turn < turnCap; turn++) {
     const req = compatRequest(
       route.canonicalModel,
@@ -557,6 +558,13 @@ export async function runCat8AgentLoop(
         content: toolResult.content,
       });
     }
+  }
+  } catch (err) {
+    throw attachAccruedCost(err, {
+      total_cost_usd: totalCost,
+      total_input_tokens: totalInputTokens,
+      total_output_tokens: totalOutputTokens,
+    });
   }
 
   const endedAt = new Date();

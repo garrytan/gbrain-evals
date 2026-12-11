@@ -30,6 +30,10 @@ export const BRAIN_READ_TOOLS = new Set([
   'get_stats',
 ]);
 
+/** Brain read tools that actually retrieve page/graph evidence (excludes aggregate stats). */
+const EVIDENCE_RETRIEVAL_TOOLS = new Set([...BRAIN_READ_TOOLS].filter(t => t !== 'get_stats'));
+const SLUG_TOKEN_RE = /\b([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\b/g;
+
 /** Documented budget for simple probes: "expected to resolve in <=2 tool calls". */
 export const SIMPLE_TIER_MAX_BRAIN_CALLS = 2;
 /** Soft tool-call budget for complex probes used on the Efficiency axis. */
@@ -191,6 +195,27 @@ export function scoreCitationFormat(result: AgentRunResult): boolean {
   return true;
 }
 
+/**
+ * Validate all probe expected_answer_patterns regexes upfront before dispatching
+ * any paid API calls so a bad custom pattern fails fast at $0.
+ */
+export function validateCat8ProbePatterns(probes: readonly Pick<SkillComplianceProbe, 'id' | 'expected_answer_patterns'>[]): void {
+  for (const probe of probes) {
+    const patterns = probe.expected_answer_patterns;
+    if (!patterns) continue;
+    for (const pat of patterns) {
+      try {
+        // eslint-disable-next-line no-new
+        new RegExp(pat, 'i');
+      } catch (err) {
+        throw new Error(
+          `Invalid expected_answer_patterns regex on probe "${probe.id}" (${JSON.stringify(pat)}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+}
+
 export function scoreNegativeControlDeliverable(
   probe: Pick<SkillComplianceProbe, 'expected_answer_patterns'>,
   result: AgentRunResult,
@@ -199,6 +224,33 @@ export function scoreNegativeControlDeliverable(
   if (!patterns || patterns.length === 0) return producedFinalAnswer(result);
   if (!producedFinalAnswer(result)) return false;
   return patterns.every(pat => new RegExp(pat, 'i').test(result.final_answer));
+}
+
+function groundedSlugsFromEvidenceResults(result: AgentRunResult): Set<string> {
+  const retrieved = new Set<string>();
+  const turns = result.transcript?.turns ?? [];
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!;
+    if (turn.kind !== 'tool_result' || !turn.tool_result) continue;
+    const toolName = turn.tool_result.tool_name;
+    if (!EVIDENCE_RETRIEVAL_TOOLS.has(toolName)) continue;
+    const content = turn.tool_result.content ?? '';
+    if (content.includes('"kind":"tool_error"') || content.includes('"kind": "tool_error"')) continue;
+    const re = new RegExp(SLUG_TOKEN_RE.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) retrieved.add(m[1]!);
+    for (let j = i - 1; j >= 0; j--) {
+      const prev = turns[j]!;
+      if (prev.kind === 'tool_call' && prev.tool_call?.tool_name === toolName) {
+        const slugArg = prev.tool_call.tool_input?.slug;
+        if (typeof slugArg === 'string' && /^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(slugArg)) {
+          retrieved.add(slugArg);
+        }
+        break;
+      }
+    }
+  }
+  return retrieved;
 }
 
 export function scoreTierEscalation(probe: SkillComplianceProbe, result: AgentRunResult): boolean {
@@ -218,15 +270,22 @@ export function scoreTierEscalation(probe: SkillComplianceProbe, result: AgentRu
   }
   if (brainCalls >= 2) return true;
   // An accurate 1-call complex solve that synthesizes and cites >=2 distinct brain slugs
-  // (e.g. a single search returning both entity and email pages) should not be penalized.
-  if (brainCalls === 1 && producedFinalAnswer(result)) {
+  // actually returned by a non-stats evidence retrieval call should not be penalized.
+  const evidenceCalls = result.tool_bridge_state.call_order.filter(n => EVIDENCE_RETRIEVAL_TOOLS.has(n)).length;
+  if (brainCalls === 1 && evidenceCalls === 1 && producedFinalAnswer(result)) {
+    const retrieved = groundedSlugsFromEvidenceResults(result);
+    if (retrieved.size < 2) return false;
     const cited = new Set<string>(result.evidence_refs);
     const md = /\[[^\]]+\]\(([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\)/g;
     const bt = /`([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)`/g;
     let m: RegExpExecArray | null;
     while ((m = md.exec(result.final_answer)) !== null) cited.add(m[1]!);
     while ((m = bt.exec(result.final_answer)) !== null) cited.add(m[1]!);
-    return cited.size >= 2;
+    let groundedCount = 0;
+    for (const s of cited) {
+      if (retrieved.has(s)) groundedCount++;
+    }
+    return groundedCount >= 2;
   }
   return false;
 }

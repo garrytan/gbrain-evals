@@ -557,6 +557,33 @@ export function detectGateSetupDrift(beforeDir: string | null, afterDir: string)
  * Pre-flight ($0) setup-drift check comparing a candidate baseline's meta.json against
  * the planned run's models and container resource envelope BEFORE spending on paid sessions.
  */
+export function classifyPlannedSetupDrift(
+  beforeDir: string | null,
+  planned: {
+    models?: Partial<Record<Harness, string>>;
+    container_resources?: ContainerResourceEnvelope;
+  } = {},
+): { missingBaseline: string[]; drifts: string[] } {
+  if (!beforeDir) return { missingBaseline: ['missing --before baseline directory'], drifts: [] };
+  let bm: Record<string, unknown> | null = null;
+  try {
+    bm = readPassMeta(beforeDir);
+  } catch (err) {
+    return {
+      missingBaseline: [`unreadable meta.json in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`],
+      drifts: [],
+    };
+  }
+  if (!bm) return { missingBaseline: [`missing meta.json in ${beforeDir}`], drifts: [] };
+  return {
+    missingBaseline: [],
+    drifts: compareSetupMeta(bm, {
+      models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
+      container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
+    }),
+  };
+}
+
 export function detectPlannedSetupDrift(
   beforeDir: string | null,
   planned: {
@@ -564,18 +591,8 @@ export function detectPlannedSetupDrift(
     container_resources?: ContainerResourceEnvelope;
   } = {},
 ): string[] {
-  if (!beforeDir) return ['missing --before baseline directory'];
-  let bm: Record<string, unknown> | null = null;
-  try {
-    bm = readPassMeta(beforeDir);
-  } catch (err) {
-    return [`unreadable meta.json in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`];
-  }
-  if (!bm) return [`missing meta.json in ${beforeDir}`];
-  return compareSetupMeta(bm, {
-    models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
-    container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
-  });
+  const { missingBaseline, drifts } = classifyPlannedSetupDrift(beforeDir, planned);
+  return [...missingBaseline, ...drifts];
 }
 
 /** Evaluate the registry's preregistered rules on a before/after pair of passes. */
@@ -652,8 +669,13 @@ if (import.meta.main) {
       claude: flag(rest, 'claude-model', DEFAULT_MODELS.claude)!,
       codex: flag(rest, 'codex-model', DEFAULT_MODELS.codex)!,
     };
-    const drifts = detectPlannedSetupDrift(resolve(beforeDir), { models });
-    if (drifts.length > 0 && !allowSetupDrift) {
+    const { missingBaseline, drifts } = classifyPlannedSetupDrift(resolve(beforeDir), { models });
+    if (missingBaseline.length > 0) {
+      console.error(
+        `cat41 preflight-drift FAILED before spend (invalid baseline: ${missingBaseline.join('; ')}). --allow-setup-drift cannot waive a missing or unreadable baseline.`,
+      );
+      process.exitCode = 1;
+    } else if (drifts.length > 0 && !allowSetupDrift) {
       console.error(
         `cat41 preflight-drift FAILED before spend (${drifts.join('; ')}). Re-baseline in the same window/setup or pass --allow-setup-drift explicitly.`,
       );

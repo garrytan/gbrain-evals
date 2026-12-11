@@ -79,6 +79,7 @@ import {
   scoreNegativeControlDeliverable,
   scoreTierEscalation,
   summarizeTriggerBuckets,
+  validateCat8ProbePatterns,
   type BucketSummary,
   type Cat8CheckId,
   type Cat8Reward,
@@ -208,6 +209,7 @@ type ProbeOutcome =
   | { kind: 'errored'; transcript?: Transcript; meta?: Cat8TrialMeta };
 
 export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
+  validateCat8ProbePatterns(opts.probes);
   const startedAt = new Date().toISOString();
   const route = resolveCat8RouteConfig(opts);
   const concurrency = opts.concurrency ?? 4;
@@ -242,21 +244,18 @@ export async function runCat8(opts: RunCat8Options): Promise<Cat8Report> {
       // GST-6381 #9: preserve accrued turn cost on mid-loop non-retryable errors so
       // report.total_cost_usd and cat8-trial-meta.json count every billed turn.
       const accrued = readAccruedCost(err);
-      if (accrued && (accrued.total_cost_usd > 0 || accrued.total_input_tokens > 0 || accrued.total_output_tokens > 0)) {
-        return {
-          kind: 'errored',
-          meta: {
-            probe_id: probe.id,
-            stop_reason: 'error',
-            brain_first_ordering: 'no_answer',
-            total_cost_usd: accrued.total_cost_usd,
-            model_id: route.canonicalModel,
-            provider: route.provider,
-            errored: true,
-          },
-        };
-      }
-      return { kind: 'errored' };
+      return {
+        kind: 'errored',
+        meta: {
+          probe_id: probe.id,
+          stop_reason: 'error',
+          brain_first_ordering: 'no_answer',
+          total_cost_usd: accrued?.total_cost_usd ?? 0,
+          model_id: route.canonicalModel,
+          provider: route.provider,
+          errored: true,
+        },
+      };
     }
 
     const trialMeta: Cat8TrialMeta = {

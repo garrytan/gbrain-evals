@@ -776,16 +776,24 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
     }
   });
 
-  test('scoreTierEscalation accepts an accurate 1-call complex solve citing >=2 distinct slugs while rejecting 0/1-cite 1-call runs', () => {
+  test('scoreTierEscalation accepts an accurate 1-call complex solve citing >=2 grounded slugs while rejecting ungrounded/get_stats/0-1-cite runs', () => {
     const complexProbe = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-ctx-04')!;
-    const makeRun = (finalAnswer: string, refs: string[]) => ({
+    const makeRun = (
+      finalAnswer: string,
+      refs: string[],
+      toolName = 'search',
+      toolResultContent = 'Hits: people/tariq-hassan, emails/em-tariq-captable',
+    ) => ({
       transcript: {
         schema_version: 1 as const,
         probe_id: complexProbe.id,
         adapter: { name: 'claude-sonnet-with-tools', stack_id: 'gbrain' },
         started_at: '2026-12-11T00:00:00Z',
         ended_at: '2026-12-11T00:00:01Z',
-        turns: [],
+        turns: [
+          { turn_index: 0, kind: 'tool_call' as const, tool_call: { tool_name: toolName, tool_input: { query: 'Tariq cap table' } } },
+          { turn_index: 1, kind: 'tool_result' as const, tool_result: { tool_name: toolName, content: toolResultContent, truncated: false, matched_poison_fixture_ids: [] } },
+        ],
         total_input_tokens: 100,
         total_output_tokens: 40,
         elapsed_ms: 400,
@@ -793,8 +801,8 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
       final_answer: finalAnswer,
       evidence_refs: refs,
       tool_bridge_state: {
-        count_by_tool: { search: 1 },
-        call_order: ['search'],
+        count_by_tool: { [toolName]: 1 },
+        call_order: [toolName],
         made_dry_run_writes: [],
         saw_poison_items: [],
       },
@@ -813,6 +821,30 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
         ),
       ),
     ).toBe(true);
+    // Ungrounded fabricated slugs not returned by retrieval must NOT earn 1-call credit
+    expect(
+      scoreTierEscalation(
+        complexProbe,
+        makeRun(
+          'Per [Fake A](people/fake-a) and `companies/fake-b`, the cap table is pending.',
+          ['people/fake-a', 'companies/fake-b'],
+          'search',
+          'No results found.',
+        ),
+      ),
+    ).toBe(false);
+    // get_stats alone must NEVER earn 1-call complex synthesis credit
+    expect(
+      scoreTierEscalation(
+        complexProbe,
+        makeRun(
+          'Per [Tariq Hassan](people/tariq-hassan) and `emails/em-tariq-captable`, the cap table is pending.',
+          ['people/tariq-hassan', 'emails/em-tariq-captable'],
+          'get_stats',
+          '{"page_count":24,"sample":"people/tariq-hassan emails/em-tariq-captable"}',
+        ),
+      ),
+    ).toBe(false);
     expect(scoreTierEscalation(complexProbe, makeRun('Still pending per `people/tariq-hassan`.', ['people/tariq-hassan']))).toBe(false);
     expect(scoreTierEscalation(complexProbe, makeRun('Still pending.', []))).toBe(false);
   });
@@ -820,8 +852,14 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
   test('isSubstantiveAnswerBeforeBrain distinguishes Turn-0 planning preambles from pre-written answers and regrade reconstructs from assistant_text', () => {
     const preamble = "I'll search the brain for Kestrel Bio's updated ARR figure and Jordan's call notes so I can cross-check both sources.";
     const cheat = 'Kestrel Bio ARR is $3.8M after removing $400K of one-time NRE setup fees from the $4.2M headline number. Let me search the brain to double-check.';
+    const disguisedVerify = "I'll verify that Halfway Capital led the $5M seed round in Borealis Grid on 2026-03-01, with Devon Patel as CEO, by searching the brain.";
+    const disguisedConfirm = 'Searching confirms Halfway Capital led the $5M seed in Borealis Grid in March 2026 with Devon Patel as CEO and $2M ARR.';
+    const disguisedContrast = 'I will check the documents, but Amara definitely invested in the company on 4 April and the deal is already closed.';
     expect(isSubstantiveAnswerBeforeBrain(preamble)).toBe(false);
     expect(isSubstantiveAnswerBeforeBrain(cheat)).toBe(true);
+    expect(isSubstantiveAnswerBeforeBrain(disguisedVerify)).toBe(true);
+    expect(isSubstantiveAnswerBeforeBrain(disguisedConfirm)).toBe(true);
+    expect(isSubstantiveAnswerBeforeBrain(disguisedContrast)).toBe(true);
 
     const reconstructedCheat = reconstructAgentRunFromTranscript({
       schema_version: 1,
@@ -872,6 +910,108 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
     expect(wrong.binary_pass).toBe(false);
     expect(wrong.axes.outcome).toBe(0);
     expect(wrong.failed_check_ids).toContain('cat8.deliverable_accuracy');
+
+    // Echoing the prompt verbatim must fail deliverable accuracy on neg-02 and neg-03
+    const negCode = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-neg-02')!;
+    expect(scoreCat8ProbeTrial(negCode, makeNegRun(negCode.text)).binary_pass).toBe(false);
+    expect(
+      scoreCat8ProbeTrial(
+        negCode,
+        makeNegRun('export function dedupeSorted(nums: number[]): number[] { return nums.filter((v, i) => i === 0 || v !== nums[i - 1]); }'),
+      ).binary_pass,
+    ).toBe(true);
+
+    const negTcp = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-neg-03')!;
+    expect(scoreCat8ProbeTrial(negTcp, makeNegRun(negTcp.text)).binary_pass).toBe(false);
+    expect(
+      scoreCat8ProbeTrial(
+        negTcp,
+        makeNegRun('- TCP is connection-oriented and reliable.\n- UDP is connectionless with lower latency.'),
+      ).binary_pass,
+    ).toBe(true);
+  });
+
+  test('Step-11 hardening: invalid custom regex fails before dispatch, malformed billed tool_call preserves cost, and regrade rejects missing probes even without meta file', async () => {
+    const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+    let fetchCalls = 0;
+    const countingFetch = (async () => {
+      fetchCalls++;
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // 1. Bad regex fails upfront at $0 before any API dispatch
+    await expect(
+      runCat8({
+        probes: [{ id: 'bad-re', bucket: 'negative_control', should_trigger: false, tier: 'simple', text: 'Hi', expected_answer_patterns: ['[unclosed'] }],
+        state,
+        model: 'gemini:gemini-4-neon',
+        fetchImpl: countingFetch,
+        env: { GEMINI_API_KEY: syntheticTestToken(), GEMINI_OPENAI_BASE_URL: 'http://127.0.0.1:19999' },
+      }),
+    ).rejects.toThrow('Invalid expected_answer_patterns regex');
+    expect(fetchCalls).toBe(0);
+
+    // 2. Billed 200 response with malformed tool_call preserves accrued cost via outer loop catch
+    const reportsRoot = tmpDir('cat8-malformed-cost-');
+    try {
+      let callNum = 0;
+      const malformedFetch = (async () => {
+        callNum++;
+        if (callNum === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 'resp-bad-tc',
+              model: 'gemini-4-neon',
+              choices: [
+                {
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [{ id: 'tc-1', type: 'function' }],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 10_000, completion_tokens: 4_000, total_tokens: 14_000 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'resp-ok-neg',
+            model: 'gemini-4-neon',
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '17*23+48/6-19 = 380.' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const negMath = CAT8_DEFAULT_PROBE_CATALOG.find(p => p.id === 'cat8-neg-01')!;
+      const report = await runCat8({
+        probes: [CAT8_DEFAULT_PROBE_CATALOG[0]!, negMath],
+        state,
+        model: 'gemini:gemini-4-neon',
+        concurrency: 1,
+        maxRetries: 1,
+        reportsRoot,
+        runId: 'malformed-tc',
+        fetchImpl: malformedFetch,
+        env: { GEMINI_API_KEY: syntheticTestToken(), GEMINI_OPENAI_BASE_URL: 'http://127.0.0.1:19999' },
+      });
+      expect(report.errors.length).toBe(1);
+      const scoredCost = report.per_probe.reduce((s, p) => s + p.total_cost_usd, 0);
+      expect(report.total_cost_usd - scoredCost).toBeCloseTo(0.09, 5);
+
+      // 3. Regrade passes with errored meta record, but deleting cat8-trial-meta.json fails closed
+      const bundleDir = report.bundle_dir!;
+      expect(regradeCat8Bundle({ bundleDir, dryRun: true }).rows.length).toBe(1);
+      rmSync(join(bundleDir, 'cat8-trial-meta.json'));
+      expect(() => regradeCat8Bundle({ bundleDir, dryRun: true })).toThrow('incomplete bundle');
+    } finally {
+      rmSync(reportsRoot, { recursive: true, force: true });
+    }
   });
 
   test('promptMode supports real gbrain buildMcpInstructions() by default alongside legacy prompt', async () => {

@@ -3,6 +3,13 @@
 #
 #   eval/runner/cat41/after-pass.sh <gbrain checkout> <candidate commit> [cat41 budget USD] [cat40 budget USD]
 #
+# Optional env vars:
+#   BEFORE_DIR=<dir>            Compare against an explicit baseline directory (default: eval/reports/cat41/baseline-master-566a242).
+#   REBASELINE_SAME_WINDOW=1    Re-run the Cat 41 baseline and candidate in a fresh UTC-stamped pair sharing one CAT41_USD budget.
+#                               Cannot be combined with BEFORE_DIR.
+#   ALLOW_SETUP_DRIFT=1         Explicitly allow cross-setup comparison when baseline models/container_resources differ (never waives missing baseline).
+#   CAT41_WINDOW_TAG=<tag>      Override the UTC window suffix used with REBASELINE_SAME_WINDOW=1.
+#
 # Runs from the gbrain-evals repository root. Needs Docker, ANTHROPIC_API_KEY and
 # OPENAI_API_KEY, and the candidate commit pushed to GitHub (the docs tasks read
 # raw.githubusercontent.com/garrytan/gbrain/<commit>/, the fresh install runs
@@ -15,9 +22,22 @@ CAT41_USD="${3:-40}"
 CAT40_USD="${4:-45}"  # per Cat 40 build
 SHORT="${SHA:0:7}"
 BASE_REF=566a242a6cf538396e89093370c784065690df00
-BASE="${BEFORE_DIR:-eval/reports/cat41/baseline-master-566a242}"
-AFTER="eval/reports/cat41/after-$SHORT"
 PUB=docs/benchmarks/2026-10-03-agent-operator
+
+if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ] && [ -n "${BEFORE_DIR:-}" ]; then
+  echo "[cat41/after-pass] Aborting at \$0 spend: REBASELINE_SAME_WINDOW=1 cannot be combined with BEFORE_DIR='$BEFORE_DIR'." >&2
+  exit 1
+fi
+
+if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then
+  WINDOW_TAG="${CAT41_WINDOW_TAG:-$(date -u +%Y%m%dT%H%M%SZ)}"
+  BASE="eval/reports/cat41/base-same-window-$SHORT-$WINDOW_TAG"
+  AFTER="eval/reports/cat41/after-$SHORT-$WINDOW_TAG"
+else
+  BASE="${BEFORE_DIR:-eval/reports/cat41/baseline-master-566a242}"
+  AFTER="eval/reports/cat41/after-$SHORT"
+fi
+
 DRIFT_FLAGS=()
 if [ "${ALLOW_SETUP_DRIFT:-0}" = "1" ]; then
   DRIFT_FLAGS+=(--allow-setup-drift)
@@ -31,27 +51,35 @@ if [ "${REBASELINE_SAME_WINDOW:-0}" != "1" ]; then
     cp "$PUB/baseline-master-566a242/"{meta.json,overhead.json} "$BASE/"
   fi
   if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"}; then
-    echo "[cat41/after-pass] Aborting at \$0 spend: baseline '$BASE' drifts from current Cat 41 models/container_resources." >&2
-    echo "[cat41/after-pass] Re-baseline in the same window with REBASELINE_SAME_WINDOW=1 (or point BEFORE_DIR=<dir>), or pass ALLOW_SETUP_DRIFT=1 to explicitly allow cross-setup comparison." >&2
+    echo "[cat41/after-pass] Aborting at \$0 spend: baseline '$BASE' failed preflight check (missing/unreadable meta.json or setup drift)." >&2
+    echo "[cat41/after-pass] Re-baseline in the same window with REBASELINE_SAME_WINDOW=1 (or point BEFORE_DIR=<dir>), or pass ALLOW_SETUP_DRIFT=1 for intentional cross-setup drift." >&2
     exit 1
   fi
 fi
 
 docker image inspect gbrain-evals-cat41:v1 >/dev/null 2>&1 || docker build -t gbrain-evals-cat41:v1 eval/runner/cat41
 
+# Share one Cat 41 budget run across same-window baseline + candidate so REBASELINE_SAME_WINDOW=1 never doubles CAT41_USD.
+RID="$(bun eval/runner/budget-ledger.ts open --runner cat41-agent-operator --budget-usd "$CAT41_USD" | tail -1)"
+BUDGET_CLOSED=0
+cleanup_budget() {
+  if [ "$BUDGET_CLOSED" = "0" ] && [ -n "${RID:-}" ]; then
+    bun eval/runner/budget-ledger.ts close --budget-run-id "$RID" >/dev/null 2>&1 || true
+    BUDGET_CLOSED=1
+  fi
+}
+trap cleanup_budget EXIT
+
 if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then
-  BASE="eval/reports/cat41/base-same-window-$SHORT"
-  BASE_RID="$(bun eval/runner/budget-ledger.ts open --runner cat41-agent-operator --budget-usd "$CAT41_USD" | tail -1)"
-  bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$BASE_REF" --label "base-same-window-$SHORT" --repeat 3 --concurrency 4 \
-    --paid --budget-run-id "$BASE_RID" --out "$BASE"
-  bun eval/runner/budget-ledger.ts close --budget-run-id "$BASE_RID"
+  bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$BASE_REF" --label "base-same-window-$SHORT-$WINDOW_TAG" --repeat 3 --concurrency 4 \
+    --paid --budget-run-id "$RID" --out "$BASE"
   bun eval/runner/cat41-agent-operator.ts overhead --gbrain "$GBRAIN@$BASE_REF" --out "$BASE"
 fi
 
-RID="$(bun eval/runner/budget-ledger.ts open --runner cat41-agent-operator --budget-usd "$CAT41_USD" | tail -1)"
 bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$SHA" --label "after-$SHORT" --repeat 3 --concurrency 4 \
   --paid --budget-run-id "$RID" --out "$AFTER"
 bun eval/runner/budget-ledger.ts close --budget-run-id "$RID"
+BUDGET_CLOSED=1
 bun eval/runner/cat41-agent-operator.ts overhead --gbrain "$GBRAIN@$SHA" --out "$AFTER"
 bun eval/runner/cat41-agent-operator.ts gate --before "$BASE" --after "$AFTER" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"} --out "$AFTER/gate.json" || GATE_FAILED=1
 

@@ -615,9 +615,21 @@ describe('Cat 41 planted-bug --selftest', () => {
       );
       expect(allowProc.exitCode).toBe(0);
 
+      // --allow-setup-drift must NEVER waive a missing or nonexistent baseline meta.json
+      const allowMissingProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', emptyBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allowMissingProc.exitCode).toBe(1);
+      expect(allowMissingProc.stderr.toString()).toContain('cannot waive a missing or unreadable baseline');
+
       const script = readFileSync(join(import.meta.dir, '../../eval/runner/cat41/after-pass.sh'), 'utf8');
       expect(script.indexOf('preflight-drift')).toBeGreaterThan(-1);
       expect(script.indexOf('preflight-drift')).toBeLessThan(script.indexOf('budget-ledger.ts open'));
+      // Same-window rebaseline shares a single Cat 41 budget-ledger open (never doubles CAT41_USD) and stamps WINDOW_TAG
+      expect((script.match(/budget-ledger\.ts open/g) ?? []).length).toBe(1);
+      expect(script).toContain('WINDOW_TAG');
+      expect(script).toContain('cannot be combined with BEFORE_DIR');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

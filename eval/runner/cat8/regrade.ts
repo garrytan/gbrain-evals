@@ -269,6 +269,22 @@ export function regradeCat8Bundle(opts: RegradeCat8Options): RegradeCat8Result {
       );
     }
   }
+  if (opts.probes || existsSync(probesPath)) {
+    const missingProbes: string[] = [];
+    for (const p of probeList) {
+      if (transcriptIds.has(p.id)) continue;
+      const meta = metaById.get(p.id);
+      if (meta && (meta.errored || meta.stop_reason === 'error' || meta.stop_reason === 'rate_limit_exhausted')) {
+        continue;
+      }
+      missingProbes.push(p.id);
+    }
+    if (missingProbes.length > 0) {
+      throw new Error(
+        `cat8 regrade: incomplete bundle in ${bundleDir} — probe_id(s) missing transcript and error record: ${missingProbes.join(', ')}`,
+      );
+    }
+  }
 
   const scorecardPath = join(bundleDir, 'scorecard.json');
   const scorecard = existsSync(scorecardPath)
