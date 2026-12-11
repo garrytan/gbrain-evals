@@ -126,6 +126,8 @@ export interface AgentRun {
   steps?: LoopStepRecord[];
   /** Updated multi-turn conversation state when `cfg.conversation` is supplied. */
   conversation?: LoopConversationState;
+  /** True when any Anthropic response or billed retry attempt in this run lacked a finite non-negative input_tokens field. */
+  incomplete_usage?: true;
 }
 
 export interface LoopTranscriptMessage {
@@ -692,6 +694,7 @@ function addUsage(run: AgentRun, usage: unknown): { usage: NonNullable<LoopStepR
   const inputTokensPresent = p === 'anthropic'
     ? (raw !== null && typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens) && raw.input_tokens >= 0)
     : undefined;
+  if (inputTokensPresent === false) run.incomplete_usage = true;
   const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', raw ?? undefined);
   const output = p === 'gemini' && raw !== null && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
     ? Math.max(u.output, raw.total_tokens - raw.prompt_tokens) : u.output;

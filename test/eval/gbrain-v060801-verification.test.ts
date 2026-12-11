@@ -396,7 +396,7 @@ describe('gbrain v0.60.801.0 #10976: live PGLite S6+S7+S8 sweep, in-charge-of sc
     const engine = await openMemoryBrain();
     try {
       const runMode = async (mode: 'slotted' | 'unslotted', strata: readonly string[]) => {
-        const stats: Record<string, { total: number; t1Gold: number; scopeLeaks: number; projLeaks: number; t2NonEmpty: number }> = {};
+        const stats: Record<string, { total: number; t1Gold: number; scopeLeaks: number; projLeaks: number; t2NonEmpty: number; t2OverCap: number; t2ScopeLeaks: number; t2NarrowedNonEmpty: number }> = {};
 
         for (const w of dev20) {
           const plan = loadDevWorldPlan(w);
@@ -473,7 +473,7 @@ describe('gbrain v0.60.801.0 #10976: live PGLite S6+S7+S8 sweep, in-charge-of sc
             if (SLOT_KIND_TO_DIM[slot.kind] === null) continue;
             const rendered = resolveBg1Dates(q.question, WORLD_END);
             const st = q.bg1.stratum;
-            stats[st] ??= { total: 0, t1Gold: 0, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 };
+            stats[st] ??= { total: 0, t1Gold: 0, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 };
             const bucket = stats[st]!;
             bucket.total++;
 
@@ -485,11 +485,15 @@ describe('gbrain v0.60.801.0 #10976: live PGLite S6+S7+S8 sweep, in-charge-of sc
               : q.bg1.gold_values.some(g => rows.some(r => r.fact.includes(g)));
             const leakedProj = rows.some(r => r.fact.includes('project sprint milestone'));
             const leakedScope = slot.kind === 'ops_lead' && rows.some(r => r.fact.includes('Clara SecurityPeer'));
+            const fbLeakedScope = slot.kind === 'ops_lead' && fb.some(r => r.fact.includes('Clara SecurityPeer'));
 
             if (res && hasGold && !leakedProj && !leakedScope) bucket.t1Gold++;
             if (leakedProj) bucket.projLeaks++;
             if (leakedScope) bucket.scopeLeaks++;
             if (fb.length > 0) bucket.t2NonEmpty++;
+            if (fb.length > 8) bucket.t2OverCap++;
+            if (fbLeakedScope) bucket.t2ScopeLeaks++;
+            if (slot.kind === 'ops_lead' && fb.length > 0) bucket.t2NarrowedNonEmpty++;
           }
         }
 
@@ -497,8 +501,10 @@ describe('gbrain v0.60.801.0 #10976: live PGLite S6+S7+S8 sweep, in-charge-of sc
       };
 
       const slotted = await runMode('slotted', ['s6_as_of', 's7_as_known', 's8_history']);
-      expect(slotted.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(slotted.s8_history).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(slotted.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 });
+      // Since gbrain v0.60.836.0 (GST-5852 #11424 Fix 4), unbounded s8_history queries intentionally emit bounded
+      // Tier-2 partial-chain fallback rows (<= 8) while keeping Tier-1 gold 160/160 and narrowed scopes strictly clean.
+      expect(slotted.s8_history).toMatchObject({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 });
       // All 153 non-"Who led <Project> on <Date>?" S6 queries pass Tier-1 cleanly; the 7 "Who led <Project> on <Date>?"
       // queries drop 'lead' after stripEntityName collapses the entity into 'led   on' (tracked as a follow-up).
       expect(slotted.s6_as_of?.total).toBe(160);
@@ -509,7 +515,7 @@ describe('gbrain v0.60.801.0 #10976: live PGLite S6+S7+S8 sweep, in-charge-of sc
       // Unslotted S8 sweep verifies 13/13 ops_lead|paraphrase ('in charge of operations') scope narrowing and
       // DIMENSION_FACT_CUES coverage across all 160 dev20 S8 queries with zero scope or project-stem leaks
       const unslottedS8 = await runMode('unslotted', ['s8_history']);
-      expect(unslottedS8.s8_history).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(unslottedS8.s8_history).toMatchObject({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 });
     } finally {
       await engine.disconnect();
     }

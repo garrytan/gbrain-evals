@@ -43,6 +43,7 @@ export interface TurnTraceFlags {
 export interface ScoredTurnRecord {
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; stop: string; error?: string;
   answer: TurnAnswerScore; trace: TurnTraceFlags; usage: NormalizedUsage; usd: number; steps: LoopStepRecord[];
+  incomplete_usage?: true;
 }
 export interface SessionScoreSummary {
   session_id: string; arm: ArmId; repeat: number; model: string; turns: ScoredTurnRecord[];
@@ -98,8 +99,9 @@ export const INFRA_STOP_REASONS = new Set(['error', 'budget', 'timed_out', 'harn
 export function isCompleteSession(session: SessionScoreSummary): boolean {
   return session.turns.length === 3 && session.turns.every(t => !INFRA_STOP_REASONS.has(t.stop));
 }
-export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps'>): boolean {
-  return !Number.isFinite(turn.usd)
+export function isMissingBillingUsage(turn: Pick<ScoredTurnRecord, 'usd' | 'usage' | 'steps' | 'incomplete_usage'>): boolean {
+  return turn.incomplete_usage === true
+    || !Number.isFinite(turn.usd)
     || turn.usd <= 0
     || !Number.isFinite(turn.usage.total_input)
     || turn.usage.total_input <= 0

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TURN_TAIL_OPEN_TAG } from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import { spawnSync } from 'node:child_process';
-import { BudgetExceededError, budgetOptionsFrom, BudgetRun, closeLedgers, installPaidRequestGuard, paidRequestGuardActive, priceRequest, setProgramCap, startPaidRun } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, budgetOptionsFrom, BudgetRun, closeLedgers, installPaidRequestGuard, paidRequestGuardActive, priceRequest, setProgramCap, setRunBudget, startPaidRun } from '../../eval/runner/budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, ProviderError, runAgent } from '../../eval/runner/cat40/loop.ts';
 import { ParticleCreditExhausted } from '../../eval/runner/providers/openai-compatible.ts';
 import { registryEntry } from '../../eval/registry.ts';
@@ -23,13 +23,13 @@ import {
   type ArmAggregateSummary, type ArmId, type ScoredTurnRecord, type SessionScoreSummary,
 } from '../../eval/runner/inventory-proactive/scorer.ts';
 import {
-  assertCountedBuildMatchesRegistry, assertDirectMeteredEndpoints, assertKeylessCiOutputSafe, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicCountedReceipt, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
+  assertCountedBuildMatchesRegistry, assertDirectMeteredEndpoints, assertKeylessCiOutputSafe, assertPathOutsideTrackedSourceTree, buildCountedConfirmationReceipt, buildHarborBrain, buildPublicCountedReceipt, buildPublicStage0Receipt, buildStage0Receipt, callMcpOk,
   checkListPagesSuppressionSafe, claimFreshOutputDir, installDeadFetch, INVENTORY_PROACTIVE_CATEGORY_CI,
   INVENTORY_PROACTIVE_CATEGORY_COUNTED, INVENTORY_PROACTIVE_COUNTED_PREREG, INVENTORY_PROACTIVE_DEFAULT_SUBJECT,
   INVENTORY_PROACTIVE_FRONTIER_ROSTER, InventoryHarnessError, maxOutputFor, paidRunBudgetOptions, parseBoundedConcurrency, parseBoundedRepeats,
   parseFiniteSeed, parseFrontierModels, parseRegistryToSubmission, probeCompatPreflight, probeParticlePreflight,
   readClaimedSourceTree, rewriteAnthropicPreflightBody, rewritePreflightUrlForLedger, runCountedConfirmation,
-  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, scrubAttemptError, strictFlagValue, summarizeProviderMetadata, verifyPilotReceiptForCounted, writePublicCountedReceipt,
+  runInventorySession, runKeylessBaseline, runPlantedBugSelftest, runStage0Smoke, sanitizeThrownError, scrubAttemptError, strictFlagValue, summarizeProviderMetadata, verifyPilotReceiptForCounted, writePublicCountedReceipt,
   type HarborBrainHandle, type RawTurnOutputRecord,
 } from '../../eval/runner/inventory-proactive.ts';
 
@@ -2235,6 +2235,20 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
           started.guard.uninstall();
         }
         capRun.close({ finish: false });
+
+        // Also verify runBudgetMaxUsd refuses mid-run setRunBudget raises past the pilot/Stage-0 ceiling in-transaction:
+        const sharedLedgerPath = join(tmp, 'shared-window-run-cap.sqlite');
+        const pilotRun = BudgetRun.open({ runner: 'test-pilot-cap', budgetUsd: 10, ledgerPath: sharedLedgerPath, programCapUsd: 100 });
+        const pilotBOpts = budgetOptionsFrom(['--budget-ledger', sharedLedgerPath, '--budget-run-id', pilotRun.runId]);
+        const pilotStarted = startPaidRun(INVENTORY_PROACTIVE_CATEGORY_COUNTED, paidRunBudgetOptions(pilotBOpts, 100, 10));
+        try {
+          setRunBudget({ ledgerPath: sharedLedgerPath, runId: pilotRun.runId, budgetUsd: 80 });
+          expect(() => pilotStarted.run.reserve(0.01, 'after-mid-run-run-budget-raise')).toThrow(BudgetExceededError);
+        } finally {
+          pilotStarted.run.close({ finish: false });
+          pilotStarted.guard.uninstall();
+        }
+        pilotRun.close({ finish: false });
       } finally {
         closeLedgers();
       }
@@ -2249,6 +2263,16 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
       const scrubbedBodyOnly = scrubAttemptError(`unclassified transport fault. Body: ${synthBodySecret}\nline2`);
       expect(scrubbedBodyOnly).toContain('Body: <raw provider body omitted>');
       expect(scrubbedBodyOnly).not.toContain(synthBodySecret);
+      // Bare numeric prefix on harness messages must not collapse into http=NNN, while sanitizeThrownError strips provider bodies and CLI stderr stays clean:
+      expect(scrubAttemptError('270 turns did not complete cleanly')).toBe('270 turns did not complete cleanly');
+      const safeThrown402 = sanitizeThrownError(ptcl402);
+      expect(safeThrown402).toBeInstanceOf(BudgetExceededError);
+      expect(safeThrown402.message).toBe('http=402 budget_refusal (raw provider body omitted)');
+      expect(safeThrown402.message).not.toContain(synthBodySecret);
+      const cliErr = spawnSync(process.execPath, ['eval/runner/inventory-proactive.ts', '--mode', `bad-mode Body: ${synthBodySecret}`], { encoding: 'utf8' });
+      expect(cliErr.status).toBe(1);
+      expect(cliErr.stderr).toContain('Body: <raw provider body omitted>');
+      expect(cliErr.stderr).not.toContain(synthBodySecret);
 
       const raw402Path = join(tmp, 'raw-402-scrub.jsonl');
       const aborted402Turns: ScoredTurnRecord[] = [];
@@ -2313,6 +2337,39 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
         sourceTreeGitHead: pilotSourceTree.git_head, sourceTreeSha256: '1'.repeat(64),
       })).toThrow(/execution.source_tree.sha256 mismatch/);
+      // Null current git_head / sha256 fail closed (never silently skip tree binding):
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+        sourceTreeGitHead: null, sourceTreeSha256: pilotSourceTree.sha256,
+      })).toThrow(/git_head is missing or null/);
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+        sourceTreeGitHead: pilotSourceTree.git_head, sourceTreeSha256: null,
+      })).toThrow(/sha256 is missing or null/);
+      // Combined pilot spend + counted cap cannot exceed paid window cap:
+      expect(() => verifyPilotReceiptForCounted(goodPilotPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+        paidWindowCapUsd: 102,
+      })).toThrow(/Combined pilot spend/);
+      // Swapped session arm/model identity inside pilot sessions map fails closed:
+      const swappedArmPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
+      const origArm0 = swappedArmPilot.data.by_model['particle:particle-1'].sessions.arm0_cold_start[0];
+      const origArm1 = swappedArmPilot.data.by_model['particle:particle-1'].sessions.arm1_proactive_tail[0];
+      swappedArmPilot.data.by_model['particle:particle-1'].sessions.arm0_cold_start = [origArm1];
+      swappedArmPilot.data.by_model['particle:particle-1'].sessions.arm1_proactive_tail = [origArm0];
+      const swappedArmPath = join(tmp, 'pilot-swapped-arm.json');
+      writeFileSync(swappedArmPath, JSON.stringify(swappedArmPilot));
+      expect(() => verifyPilotReceiptForCounted(swappedArmPath, {
+        models: [...INVENTORY_PROACTIVE_FRONTIER_ROSTER], gbrainVersion: regEntry.gbrain_version!, corpusSha256: PINNED_DEFAULT_CORPUS_SHA256,
+        declaredSha: attestedSha, packageSha256: regEntry.gbrain_package_sha256!, countedBudgetRunId: 'counted-run-1', countedBudgetUsd: 100,
+      })).toThrow(/session identity mismatch/);
+      // Non-gitignored repo-internal ledger/output paths are refused before pilot spend, while /tmp and gitignored .budget/ or eval/reports/ are accepted:
+      expect(() => assertPathOutsideTrackedSourceTree(join(process.cwd(), 'unignored-pilot-out'), '--output')).toThrow(/non-gitignored path/);
+      expect(() => assertPathOutsideTrackedSourceTree(join(process.cwd(), '.budget', 'invp-window.sqlite'), '--budget-ledger')).not.toThrow();
+      expect(() => assertPathOutsideTrackedSourceTree(join(tmp, 'outside-pilot-out'), '--output')).not.toThrow();
 
       const missingArmPilot = JSON.parse(JSON.stringify(goodPilotBuilt.receipt)) as Record<string, any>;
       missingArmPilot.data.by_model['particle:particle-1'].sessions.arm2_proactive_prefix_mutating = [];
@@ -2384,6 +2441,31 @@ describe('inventory-proactive real gbrain serve integration (keyless + mock HTTP
         expect(zeroInputRes.summary.turns).toHaveLength(3);
         expect(zeroInputRes.summary.turns[0]!.steps[0]!.usage?.input_tokens_present).toBe(true);
         expect(isMissingBillingUsage(zeroInputRes.summary.turns[0]!)).toBe(false);
+
+        // Retryable 503 reporting cache_read + output without input_tokens followed by complete 200 carries incomplete_usage forward across the turn:
+        let retryAttempt = 0;
+        const retry503Fetch = (async () => {
+          retryAttempt++;
+          if (retryAttempt === 1) {
+            return new Response(JSON.stringify({
+              error: { type: 'overloaded_error', message: 'overloaded' },
+              usage: { cache_read_input_tokens: 400, output_tokens: 50 },
+            }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '0' } });
+          }
+          return new Response(JSON.stringify({
+            id: 'msg_retry_ok', type: 'message', role: 'assistant', model: 'claude-opus-5-5',
+            stop_reason: 'tool_use', usage: { input_tokens: 200, cache_read_input_tokens: 400, output_tokens: 50 },
+            content: [{ type: 'tool_use', id: 'tu_retry', name: 'submit_answer', input: { ids: [], count: 0, sources: [] } }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as unknown as typeof fetch;
+        const retryIncompleteRes = await runInventorySession({
+          handle: handle!, corpus, armId: 'arm0_cold_start', model: 'anthropic:claude-opus-5-5', repeat: 1,
+          sessionId: 'anth-503-incomplete-retry', abortOnMissingUsage: true, fetchImpl: retry503Fetch,
+        });
+        expect(retryAttempt).toBe(2);
+        expect(retryIncompleteRes.summary.turns).toHaveLength(1);
+        expect(retryIncompleteRes.summary.turns[0]!.incomplete_usage).toBe(true);
+        expect(isMissingBillingUsage(retryIncompleteRes.summary.turns[0]!)).toBe(true);
       });
 
       // 16. GST-6253 #7 (priorOpenedSlugs): Arm 1 leading-slash / .md variant exempts legitimate suppression when get_page succeeds, while MCP error text (Error: or JSON ok:false) on get_page does NOT mark the slug as opened:

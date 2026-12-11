@@ -12,13 +12,14 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type * as ContextEngineMod from '../../node_modules/gbrain/src/core/context-engine.ts';
 import type * as ModelRequestTailMod from '../../node_modules/gbrain/src/core/context/model-request-tail.ts';
 import type * as ResolveIpcMod from '../../node_modules/gbrain/src/core/context/resolve-ipc.ts';
 import type * as TurnTailMod from '../../node_modules/gbrain/src/core/context/turn-tail.ts';
-import { budgetOptionsFrom, ledgerStatus, paidRequestGuardActive, startPaidRun, type RunSummary } from './budget-ledger.ts';
+import { BudgetExceededError, budgetOptionsFrom, ledgerStatus, paidRequestGuardActive, startPaidRun, type RunSummary } from './budget-ledger.ts';
 import { FAIL_CLOSED_ERROR, hashWirePrefix, runAgent, type AgentRun, type LoopConversationState, type LoopStepRecord, type LoopTranscriptMessage, type ProviderAttempt, type ScriptedModel, type ToolEvent, type ToolSpec } from './cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from './fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
@@ -644,6 +645,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
                 answer: scoreTurnAnswer(turn, opts.corpus.gold, partialRun.final as Record<string, unknown> | null),
                 trace: scoreToolTrace(turn, partialRun.tools, pointerDelivered),
                 usage, usd, steps,
+                ...(partialRun.incomplete_usage ? { incomplete_usage: true as const } : {}),
               };
               const partialSummary = summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns, abortedTurn] });
               if (opts.onTurnAbort) opts.onTurnAbort(abortedTurn, partialSummary);
@@ -711,6 +713,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         answer: scoreTurnAnswer(turn, opts.corpus.gold, agentRun.final as Record<string, unknown> | null),
         trace: scoreToolTrace(turn, agentRun.tools, pointerDelivered),
         usage: runUsage, usd: runUsd, steps: agentRun.steps ?? [],
+        ...(agentRun.incomplete_usage ? { incomplete_usage: true as const } : {}),
       };
       turns.push(turnRecord);
       opts.onTurnComplete?.(turnRecord, summarizeSession({ session_id: sessionId, arm: opts.armId, repeat: opts.repeat, model: opts.model, turns: [...turns] }));
@@ -1197,7 +1200,8 @@ const PUBLIC_CREDENTIAL_ASSERT_RE = /(?:\bBearer\s+[A-Za-z0-9._-]{6,}|\bsk-(?:an
  */
 export function scrubAttemptError(raw: string): string {
   const trimmed = raw.trim();
-  const httpPrefix = /^(?:provider\s+error\s+|HTTP\s+)?(\d{3})(?:\s*[:\s]|$)/i.exec(trimmed)
+  const httpPrefix = /^(?:provider\s+error\s+|HTTP\s+)(\d{3})(?:\s*[:\s]|$)/i.exec(trimmed)
+    ?? /^([1-5]\d{2})(?:\s*:|$)/.exec(trimmed)
     ?? /\banswered\s+(?:HTTP\s+)?(\d{3})\b/i.exec(trimmed)
     ?? /\(HTTP\s+(\d{3})\)/i.exec(trimmed);
   if (httpPrefix) {
@@ -1223,6 +1227,15 @@ export function scrubAttemptError(raw: string): string {
     .replace(PUBLIC_SECRET_RE, '<redacted>')
     .replace(QUERY_SECRET_RE, '$1<redacted>');
   return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;
+}
+
+/** Scrub raw provider bodies/secrets from rethrown paid-runner exceptions while preserving harness/window/budget error classes. */
+export function sanitizeThrownError(err: unknown): Error {
+  if (err instanceof InventoryHarnessError || err instanceof WindowRefusal) return err;
+  const raw = err instanceof Error ? err.message : String(err);
+  const safe = scrubAttemptError(raw);
+  if (err instanceof BudgetExceededError) return new BudgetExceededError(safe);
+  return new Error(safe);
 }
 
 function sanitizePublicError(err: ProbeError): ProbeError {
@@ -1445,19 +1458,36 @@ export function writePublicCountedReceipt(
   return { outputPath: absOut, rawReceiptSha256, publicReceipt };
 }
 
-/** Bind the granted paid-window cap into startPaidRun's programCapMaxUsd so BudgetRun.reserve enforces it in-transaction. */
+/** Bind the granted paid-window cap and run-budget ceiling into startPaidRun so BudgetRun.reserve enforces both in-transaction. */
 export function paidRunBudgetOptions(
   budgetOpts: ReturnType<typeof budgetOptionsFrom>,
   windowCapUsd: number | undefined,
+  runBudgetMaxUsd?: number | undefined,
 ): ReturnType<typeof budgetOptionsFrom> & { estimateUsd: null } {
   const programCapMaxUsd = windowCapUsd !== undefined
     ? (budgetOpts.programCapMaxUsd != null ? Math.min(budgetOpts.programCapMaxUsd, windowCapUsd) : windowCapUsd)
     : budgetOpts.programCapMaxUsd;
+  const candidates = [budgetOpts.runBudgetMaxUsd, windowCapUsd, runBudgetMaxUsd].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v),
+  );
+  const boundRunBudgetMaxUsd = candidates.length > 0 ? Math.min(...candidates) : undefined;
   return {
     ...budgetOpts,
     ...(programCapMaxUsd != null ? { programCapMaxUsd } : {}),
+    ...(boundRunBudgetMaxUsd !== undefined ? { runBudgetMaxUsd: boundRunBudgetMaxUsd } : {}),
     estimateUsd: null,
   };
+}
+
+/** Refuse non-gitignored repo-internal ledger or output paths before paid work so pilot writes cannot mutate source_tree.sha256 before the counted run. */
+export function assertPathOutsideTrackedSourceTree(targetPath: string, label: string, repoRoot = process.cwd()): void {
+  const absRoot = resolve(repoRoot);
+  const absTarget = resolve(targetPath);
+  if (absTarget !== absRoot && !absTarget.startsWith(`${absRoot}${sep}`)) return;
+  const res = spawnSync('git', ['check-ignore', '-q', absTarget], { cwd: absRoot, stdio: 'ignore' });
+  if (res.status !== 0) {
+    throw new Error(`Refusing ${label} inside the repository at a non-gitignored path (${targetPath}): writes there mutate execution.source_tree.sha256 between pilot and counted runs. Place it outside the repo (for example under /tmp/...) or inside a gitignored directory (.budget/ or eval/reports/).`);
+  }
 }
 
 /** Single-worker paid Stage-0 smoke into a fresh empty output dir (never invoked in keyless CI or tests). */
@@ -1519,7 +1549,7 @@ export async function runStage0Smoke(opts: {
   const startedAt = new Date().toISOString();
   const { run: budgetRun, guard } = startPaidRun(
     INVENTORY_PROACTIVE_CATEGORY_STAGE0,
-    paidRunBudgetOptions(budgetOpts, stage0Window?.cap_usd),
+    paidRunBudgetOptions(budgetOpts, stage0Window?.cap_usd, STAGE0_HARD_BUDGET_CAP_USD),
   );
   const sessionsByArm: Record<ArmId, SessionScoreSummary[]> = { arm0_cold_start: [], arm1_proactive_tail: [], arm2_proactive_prefix_mutating: [] };
   const seenKeys = new Set<string>();
@@ -1594,7 +1624,7 @@ export async function runStage0Smoke(opts: {
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, built.receipt);
-  if (fatalError) throw fatalError;
+  if (fatalError) throw sanitizeThrownError(fatalError);
   return { receiptPath, arms: built.arms, verdict: built.verdict };
 }
 
@@ -1937,9 +1967,9 @@ export function assertDirectMeteredEndpoints(
   }
 }
 
-/** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, model roster, zero Arm 1 warm prefix mutations, and dedicated <=10% pilot ledger run before launching a full counted run. */
 const EXPECTED_PILOT_TURN_IDS = new Set<string>(['active_inventory', 'audit_and_supersession', 'recent_arrivals']);
 
+/** Verify that the mandatory separate 1-repeat pilot receipt passed for the exact same build, corpus, model roster, zero Arm 1 warm prefix mutations, and dedicated <=10% pilot ledger run before launching a full counted run. */
 export function verifyPilotReceiptForCounted(
   pilotReceiptPath: string,
   expected: {
@@ -1950,6 +1980,7 @@ export function verifyPilotReceiptForCounted(
     packageSha256?: string;
     countedBudgetRunId?: string;
     countedBudgetUsd?: number;
+    paidWindowCapUsd?: number;
     sourceTreeGitHead?: string | null;
     sourceTreeSha256?: string | null;
   },
@@ -2007,16 +2038,24 @@ export function verifyPilotReceiptForCounted(
     throw new Error(`Pilot receipt corpus_sha256 mismatch: expected ${expected.corpusSha256}, got ${String(r.hashes?.corpus_sha256)}`);
   }
   const pilotSourceTree = r.execution?.source_tree as { git_head?: string | null; sha256?: string | null } | undefined;
-  if (expected.sourceTreeGitHead) {
+  if (expected.sourceTreeGitHead !== undefined) {
+    const expectedHead = typeof expected.sourceTreeGitHead === 'string' ? expected.sourceTreeGitHead.trim().toLowerCase() : '';
+    if (!expectedHead) {
+      throw new Error('Cannot verify pilot execution.source_tree.git_head: current run git_head is missing or null.');
+    }
     const pilotHead = typeof pilotSourceTree?.git_head === 'string' ? pilotSourceTree.git_head.trim().toLowerCase() : '';
-    if (!pilotHead || pilotHead !== expected.sourceTreeGitHead.trim().toLowerCase()) {
-      throw new Error(`Pilot receipt execution.source_tree.git_head mismatch: expected ${expected.sourceTreeGitHead}, got ${String(pilotSourceTree?.git_head ?? null)}`);
+    if (!pilotHead || pilotHead !== expectedHead) {
+      throw new Error(`Pilot receipt execution.source_tree.git_head mismatch: expected ${expectedHead}, got ${String(pilotSourceTree?.git_head ?? null)}`);
     }
   }
-  if (expected.sourceTreeSha256) {
+  if (expected.sourceTreeSha256 !== undefined) {
+    const expectedTreeSha = typeof expected.sourceTreeSha256 === 'string' ? expected.sourceTreeSha256.trim() : '';
+    if (!expectedTreeSha) {
+      throw new Error('Cannot verify pilot execution.source_tree.sha256: current run source_tree.sha256 is missing or null.');
+    }
     const pilotTreeSha = typeof pilotSourceTree?.sha256 === 'string' ? pilotSourceTree.sha256.trim() : '';
-    if (!pilotTreeSha || pilotTreeSha !== expected.sourceTreeSha256.trim()) {
-      throw new Error(`Pilot receipt execution.source_tree.sha256 mismatch: expected ${expected.sourceTreeSha256}, got ${String(pilotSourceTree?.sha256 ?? null)}`);
+    if (!pilotTreeSha || pilotTreeSha !== expectedTreeSha) {
+      throw new Error(`Pilot receipt execution.source_tree.sha256 mismatch: expected ${expectedTreeSha}, got ${String(pilotSourceTree?.sha256 ?? null)} (keep ledger and output directories outside the repo or under gitignored paths such as .budget/ or eval/reports/)`);
     }
   }
   const pilotModels = Array.isArray(cfg.models) ? cfg.models.map(String) : [];
@@ -2032,6 +2071,7 @@ export function verifyPilotReceiptForCounted(
   if (!byModel || typeof byModel !== 'object') {
     throw new Error('Pilot receipt is missing data.by_model readiness metrics');
   }
+  const seenPilotSessionIds = new Set<string>();
   for (const m of expected.models) {
     const rep = byModel[m];
     const arm1 = rep?.arms?.arm1_proactive_tail;
@@ -2057,6 +2097,22 @@ export function verifyPilotReceiptForCounted(
         throw new Error(`Pilot receipt must contain exactly 1 session for ${m} / ${armId} (got ${Array.isArray(armSessions) ? armSessions.length : 'missing'}); repair before scaling.`);
       }
       const sess = armSessions[0]!;
+      if (sess.arm !== armId || sess.model !== m || sess.repeat !== 1) {
+        throw new Error(`Pilot receipt session identity mismatch for ${m} / ${armId} (got model=${String(sess.model)}, arm=${String(sess.arm)}, repeat=${String(sess.repeat)}); repair before scaling.`);
+      }
+      const sid = typeof sess.session_id === 'string' ? sess.session_id.trim() : '';
+      if (!sid || seenPilotSessionIds.has(sid)) {
+        throw new Error(`Pilot receipt has missing or duplicate session_id (${String(sess.session_id)}) for ${m} / ${armId}; repair before scaling.`);
+      }
+      seenPilotSessionIds.add(sid);
+      if (armId === 'arm1_proactive_tail') {
+        if (!Number.isSafeInteger(sess.warm_steps) || sess.warm_steps <= 0) {
+          throw new Error(`Pilot receipt Arm 1 session for ${m} recorded invalid or zero Arm 1 warm_steps (${String(sess.warm_steps)}); repair before scaling.`);
+        }
+        if (!Number.isSafeInteger(sess.prefix_sha256_mutated_steps) || sess.prefix_sha256_mutated_steps !== 0) {
+          throw new Error(`Pilot receipt Arm 1 session for ${m} recorded invalid or non-zero Arm 1 warm prefix mutation(s) (${String(sess.prefix_sha256_mutated_steps)}); repair before scaling.`);
+        }
+      }
       if (!Array.isArray(sess.turns) || sess.turns.length !== 3) {
         throw new Error(`Pilot receipt session for ${m} / ${armId} must have exactly 3 turns (got ${Array.isArray(sess.turns) ? sess.turns.length : 'missing'}); repair before scaling.`);
       }
@@ -2113,6 +2169,9 @@ export function verifyPilotReceiptForCounted(
     }
     if (pilotSpentUsd > maxPilotUsd + 1e-9) {
       throw new Error(`Pilot spend ($${pilotSpentUsd.toFixed(2)}) exceeds allowed pilot ceiling ($${maxPilotUsd.toFixed(2)}, min($${PILOT_MAX_BUDGET_USD}, 10% of counted cap)).`);
+    }
+    if (expected.paidWindowCapUsd !== undefined && pilotSpentUsd + expected.countedBudgetUsd > expected.paidWindowCapUsd + 1e-9) {
+      throw new Error(`Combined pilot spend ($${pilotSpentUsd.toFixed(2)}) plus counted run cap ($${expected.countedBudgetUsd.toFixed(2)}) exceeds paid window cap ($${expected.paidWindowCapUsd.toFixed(2)}); reuse one window-capped ledger or partition caps within the window.`);
     }
   }
 }
@@ -2174,6 +2233,7 @@ export async function runCountedConfirmation(opts: {
       if (cap.usd > paidWindow.cap_usd + 1e-9) throw new WindowRefusal(`counted-confirmation: ${cap.label} is above paid window ${paidWindow.unit}'s cap; a run's cap never exceeds its window`);
     }
   }
+  let pilotRunBudgetMaxUsd: number | undefined;
   if (pilot) {
     if (existingRun.committed_usd > 0) {
       throw new Error(`Refusing --pilot on ledger run ${budgetOpts.runId} with existing committed spend ($${existingRun.committed_usd.toFixed(4)}); open a fresh dedicated <=10% pilot ledger run.`);
@@ -2190,8 +2250,11 @@ export async function runCountedConfirmation(opts: {
     if (existingRun.budget_usd > maxPilotUsd + 1e-9) {
       throw new Error(`Refusing --pilot on ledger run ${budgetOpts.runId}: budget ($${existingRun.budget_usd.toFixed(2)}) exceeds pilot <=10% ceiling ($${maxPilotUsd.toFixed(2)}).`);
     }
+    pilotRunBudgetMaxUsd = maxPilotUsd;
   }
 
+  assertPathOutsideTrackedSourceTree(opts.outputDir, '--output');
+  assertPathOutsideTrackedSourceTree(budgetOpts.ledgerPath, '--budget-ledger');
   assertDirectMeteredEndpoints(models);
 
   const preregistration = opts.attestFn
@@ -2211,6 +2274,9 @@ export async function runCountedConfirmation(opts: {
   const product = productIdentityFor(gut);
   const attestedBuild = assertCountedBuildMatchesRegistry(product, INVENTORY_PROACTIVE_CATEGORY_COUNTED);
   const sourceTree = (opts.captureSourceTree ?? sourceTreeIdentity)();
+  if (!sourceTree.git_head || !sourceTree.sha256) {
+    throw new Error(`Refusing counted-confirmation without valid execution.source_tree git_head and sha256 (got git_head=${String(sourceTree.git_head)}, sha256=${String(sourceTree.sha256)}); run from a valid git checkout.`);
+  }
   if (!pilot) {
     const attestedSha = /#([0-9a-f]{7,40})$/i.exec(attestedBuild.gbrain_pin)?.[1]?.toLowerCase();
     verifyPilotReceiptForCounted(opts.pilotReceiptPath ?? '', {
@@ -2221,6 +2287,7 @@ export async function runCountedConfirmation(opts: {
       packageSha256: attestedBuild.gbrain_package_sha256,
       countedBudgetRunId: budgetOpts.runId,
       countedBudgetUsd: existingRun.budget_usd,
+      paidWindowCapUsd: paidWindow?.cap_usd,
       sourceTreeGitHead: sourceTree.git_head,
       sourceTreeSha256: sourceTree.sha256,
     });
@@ -2243,7 +2310,7 @@ export async function runCountedConfirmation(opts: {
   const startedAt = new Date().toISOString();
   const { run: budgetRun, guard } = startPaidRun(
     INVENTORY_PROACTIVE_CATEGORY_COUNTED,
-    paidRunBudgetOptions(budgetOpts, paidWindow?.cap_usd),
+    paidRunBudgetOptions(budgetOpts, paidWindow?.cap_usd, pilot ? pilotRunBudgetMaxUsd : paidWindow?.cap_usd),
   );
   const sessionsByModel: Record<string, Record<ArmId, SessionScoreSummary[]>> = {};
   const attemptsByModel: Record<string, ProviderAttemptSummary[]> = {};
@@ -2426,7 +2493,7 @@ export async function runCountedConfirmation(opts: {
   });
   if (existsSync(receiptPath)) throw new Error(`Refusing to overwrite existing receipt: ${receiptPath}`);
   writeReceipt(receiptPath, built.receipt);
-  if (fatalError) throw fatalError;
+  if (fatalError) throw sanitizeThrownError(fatalError);
   return {
     receiptPath,
     byModel: built.byModel,
@@ -2437,6 +2504,7 @@ export async function runCountedConfirmation(opts: {
 }
 
 if (import.meta.main) {
+  try {
   const argv = process.argv.slice(2);
   const mode = strictFlagValue(argv, '--mode') ?? 'ci';
   const rawSeed = strictFlagValue(argv, '--seed', { allowNegativeNumber: true });
@@ -2495,5 +2563,9 @@ if (import.meta.main) {
     console.log(JSON.stringify({ mode, output: res.outputPath, raw_receipt_sha256: res.rawReceiptSha256 }, null, 2));
   } else {
     throw new Error(`Unknown --mode "${mode}". Expected ci, selftest, stage0-smoke, counted-confirmation, or redact-counted.`);
+  }
+  } catch (err) {
+    process.stderr.write(`${scrubAttemptError(err instanceof Error ? err.message : String(err))}\n`);
+    process.exit(1);
   }
 }
