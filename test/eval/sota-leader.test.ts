@@ -34,7 +34,7 @@ const OPUS = 'anthropic:claude-opus-5-5', SOL = 'openai:gpt-6.2-sol', NEON = 'ge
 /** The BEAM judges rule's judge of Claude rows (q1 frontierJudgeOf), which the q1 leader cells keep (R116). */
 const CLAUDE_ROW_JUDGE = 'openai:gpt-6.1-sol';
 /** The nightly's QA judge of Claude rows (nightly/adapters.ts judgeFor), which leader rows are judged by. */
-const NIGHTLY_CLAUDE_JUDGE = 'openai:gpt-6.2-astra';
+const NIGHTLY_CLAUDE_JUDGE = 'openai:gpt-6.3-astra';
 const BEAM_CELL = 'sota-leader-beam.baseline-file-agent.baseline', LME_CELL = 'sota-leader-lme.baseline-full-context.baseline';
 const DEV_GREP = 'sota-dev.baseline-file-agent.baseline', DEV_GBRAIN = 'sota-dev.gbrain-defaults.agent-tools';
 const kinds = new Set((JSON.parse(readFileSync(join(ROOT, 'eval/systems/kinds.json'), 'utf8')) as { kinds: Array<{ id: string }> }).kinds.map(k => k.id));

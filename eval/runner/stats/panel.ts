@@ -23,12 +23,21 @@ import { seededRandom } from './paired.ts';
 
 export interface PanelMember { model: string; family: string }
 
+/** Frozen R131/R138 panel (preserves published vote-log replays and pre-R160 preregistrations). */
 export const R131_PANEL: readonly PanelMember[] = [
   { model: 'gemini:gemini-4-neon', family: 'google' },
   { model: 'gemini:gemini-4-carbon', family: 'google' },
   { model: 'openai:gpt-6.2-astra', family: 'openai' },
   { model: 'anthropic:claude-opus-5-5', family: 'anthropic' },
 ];
+/** Active R160 panel for new runs (GPT-6.3 Astra on the OpenAI frontier seat; preserves Gemini 4 Carbon and all other seats). */
+export const R160_PANEL: readonly PanelMember[] = [
+  { model: 'gemini:gemini-4-neon', family: 'google' },
+  { model: 'gemini:gemini-4-carbon', family: 'google' },
+  { model: 'openai:gpt-6.3-astra', family: 'openai' },
+  { model: 'anthropic:claude-opus-5-5', family: 'anthropic' },
+];
+export const ACTIVE_PANEL: readonly PanelMember[] = R160_PANEL;
 /** Independent 4th-family backup voters seated at weight 1.0 when exclusions leave fewer than 3 distinct provider families (R138, 2026-12-01). */
 export const R138_BACKUP_PANEL: readonly PanelMember[] = [
   { model: 'xai:grok-4.7', family: 'xai' },
@@ -44,6 +53,8 @@ export const PANEL_MAX_DROP_SHARE = 0.15;
 export const PANEL_DISCLOSURE = 'checked by a model panel, not people';
 
 export interface PanelForOptions {
+  /** Base panel roster (defaults to `R131_PANEL` for historical replay compatibility; pass `R160_PANEL` / `ACTIVE_PANEL` for new R160 runs). */
+  panel?: readonly PanelMember[];
   /** Additional provider families excluded from voting (for example a builder family under R142). */
   excludeFamilies?: readonly string[];
   /** Minimum distinct provider families required; when set (e.g. 3 under R138), independent backup families are seated in order to meet it. */
@@ -83,13 +94,14 @@ export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', 
   if (/gpt-?4o/.test(bare(judge))) throw new Error(`${judge} is suspended (gpt-4o and gpt-4o-mini, 2026-11-21)`);
   const targetFamilies = options.minFamilies ?? (options.backupVoters !== undefined ? 3 : 0);
   if (targetFamilies !== 0 && (!Number.isInteger(targetFamilies) || targetFamilies < 1)) throw new Error(`minFamilies must be a positive integer, got ${targetFamilies}`);
+  const basePanel = options.panel ?? R131_PANEL;
   const backups = options.backupVoters ?? (targetFamilies > 0 ? R138_BACKUP_PANEL : []);
-  const knownRoster = [...R131_PANEL, ...backups];
+  const knownRoster = [...basePanel, ...backups];
   if (!knownRoster.some(m => m.family === family)) throw new Error(`${judge} has no known family (${family}), so the panel can't leave its own family out`);
   const extraExcluded = new Set((options.excludeFamilies ?? []).map(f => f.toLowerCase()));
   const sameModel = (m: PanelMember) => bare(judge).startsWith(bare(m.model)) || bare(m.model).startsWith(bare(judge));
   const allowed = (m: PanelMember) => !extraExcluded.has(m.family.toLowerCase()) && (exclude === 'family' ? m.family !== family : !sameModel(m));
-  const voters = R131_PANEL.filter(allowed);
+  const voters = basePanel.filter(allowed);
   if (targetFamilies > 0) {
     const seatedFamilies = new Set(voters.map(m => m.family));
     const seatedModels = new Set(voters.map(m => m.model));
@@ -106,6 +118,11 @@ export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', 
   }
   if (voters.length < 3) throw new Error(`a panel for ${judge} less its ${exclude} has ${voters.length} voters; it needs 3 (try exclude 'model' or minFamilies: 3)`);
   return voters;
+}
+
+/** Convenience wrapper seating the active R160 frontier panel (`openai:gpt-6.3-astra` + `gemini:gemini-4-neon` + `gemini:gemini-4-carbon` + `anthropic:claude-opus-5-5`). */
+export function activePanelFor(judge: string, exclude: 'family' | 'model' = 'family', options: Omit<PanelForOptions, 'panel'> = {}): PanelMember[] {
+  return panelFor(judge, exclude, { ...options, panel: ACTIVE_PANEL });
 }
 
 export interface PanelTask {

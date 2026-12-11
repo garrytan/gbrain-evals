@@ -76,9 +76,9 @@ k is the number of trials per item. Agent suites run each item 3 times; QA suite
 smokes run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
 once (`stable_trials` in its suite config) while master keeps 3, so master and stable are compared at pass^1 over all
 trials and no strong flip is filed between them. The QA suites are judged across model families, so no judge
-grades its own family: GPT-6.2 Astra judges every family's answers except OpenAI's, which Claude Opus 5.5 judges (so
+grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.5 judges (so
 Google never judges `gemini-4-neon`). Thus `claude-opus-5-5`, `gemini-4-neon` and `particle-1` share a cross-family
-judge. Cat 40 world M follows the same rule with one cells run per reader: `gpt-6.2-astra` grades the claims of Claude's,
+judge. Cat 40 world M follows the same rule with one cells run per reader: `gpt-6.3-astra` grades the claims of Claude's,
 Gemini's and `particle-1`'s rows, and Claude Opus 5.5 grades OpenAI rows, so no family judges itself. QA judgments and
 provider calls are cached by content, so a resumed night repeats none of them.
 
@@ -412,6 +412,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-11: Move nightly QA and Cat 40 world M cross-family OpenAI judge to gpt-6.3-astra
+
+Updates the nightly QA judge (`judgeFor`), Cat 40 world M claims judge (`cat40JudgeFor`), and SOTA dev/leader/oracle
+cross-family OpenAI judge for non-OpenAI readers from `gpt-6.2-astra` to `gpt-6.3-astra` (`claude-opus-5-5` still
+judges OpenAI readers). Each night's manifest records per-reader judges, so `compareNights` starts a new baseline
+automatically when the judge moves.
 
 ### 2026-12-07: Raise gemini-4-neon output floor to 32,768 and enable Cat 40 context compaction for Gemini
 

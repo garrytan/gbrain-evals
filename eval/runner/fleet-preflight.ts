@@ -427,7 +427,7 @@ function extractSafeErrorSnippet(bodyText: string, secrets: readonly string[]): 
 
 // ─── Check 1: Keyless planted-bug selftest ───────────────────────────
 
-const SELFTEST_REGISTERED_JUDGE = 'gpt-6.2-astra';
+const SELFTEST_REGISTERED_JUDGE = 'gpt-6.3-astra';
 const SELFTEST_WRONG_REQUESTED_JUDGE = 'gpt-6.2-sol';
 const SELFTEST_WRONG_OBSERVED_JUDGE = 'claude-sonnet-5-5';
 const SELFTEST_GROUND_TRUTH = 'The quarterly deployment freeze starts on October 15 and ends on October 22.';

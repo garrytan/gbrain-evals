@@ -187,7 +187,7 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
 - **particle-1 never judges a counted cell.** Counted judges stay protocol-matched (for example `gpt-6.1-sol` for Cat 40
   Hard), within the gpt-4o suspension below. particle-1 becomes the default reader and agent for a development loop
   once it passes that loop's preregistered agreement test; development judges are the ones the dataset's harness fixes,
-  else a cross-family frontier judge (such as `gpt-6.2-astra` or `claude-opus-5-5`).
+  else a cross-family frontier judge (such as `gpt-6.3-astra` or `claude-opus-5-5`).
 - **Sonnet and Haiku are not models under test (Garry, 2026-11-01).** A comparison run no longer needs them. Never run
   one as an agent, reader, answer model, optimizer or optimization target, never use one as a stand-in for a frontier
   model, and never spend a run on transfer between them. The exception is a run that asks a question about that tier
@@ -195,7 +195,7 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
 - **Judges are separate from the models under test.** A protocol's judge stays. Where the protocol leaves the judge
   open, a cheaper judge is fine, Sonnet and Haiku included, as long as no model judges its own family's rows: a Claude
   judge never grades a Claude model's answers, a GPT judge never grades a GPT model's, and a Google/Gemini judge never
-  grades `gemini-4-neon`'s counted rows (use a non-Google judge such as `openai:gpt-6.2-astra` or
+  grades `gemini-4-neon`'s counted rows (use a non-Google judge such as `openai:gpt-6.3-astra` or
   `anthropic:claude-opus-5-5`). R138 blind three-family model panels exclude the judge's provider family and keep Google
   voters off `gemini-4-neon` sensitivity checks.
 - **Fable is for smoke tests only (Garry, 2026-10-07).** Opus 5.5 is the top Anthropic model in counted runs. Run
@@ -266,6 +266,13 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-11: Wire openai:gpt-6.3-astra for active cross-family OpenAI frontier judging (R160)
+
+"Choose models" updates active cross-family OpenAI frontier judge examples from `gpt-6.2-astra` / `openai:gpt-6.2-astra`
+to `gpt-6.3-astra` / `openai:gpt-6.3-astra` for new runs (pricing, frontier reasoning defaults, shared/category/nightly
+active default judges, and `R160_PANEL`), while preserving `gpt-6.2-astra` and `gpt-6-astra` pricing, routing, `R131_PANEL`,
+and all frozen preregistrations and published receipts unchanged.
 
 ### 2026-12-07: Raise gemini-4-neon output floor to 32,768 tokens
 
