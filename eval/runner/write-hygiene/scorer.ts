@@ -142,19 +142,31 @@ export function scoreQuizItem(
     retrievalStaleTraps,
     retrievalStaleExposed: retrievalStaleTraps.length > 0,
     retrievedTokens,
-    ...(retrievedText ? { retrievedEvidenceText: retrievedText.slice(0, 8000) } : {}),
+    ...(retrievedText
+      ? {
+          retrievedEvidenceText: retrievedText,
+          ...(retrievedText.length >= 8000 ? { retrievedEvidenceTruncated: false } : {}),
+        }
+      : {}),
   };
 }
 
 /**
  * Extract the concise `<attributeLabel>: <value>` clause from a line without copying surrounding
- * historical preambles (such as "superseding prior v2 (...). Locked <label>: <value>.").
+ * historical preambles or trailing supersession/provenance notes (such as
+ * "(superseding v2 2026-10-04 UTC)", "(replacing ...)", or ", superseding v2 ...").
  */
 function extractAttributeClause(line: string, attributeLabel: string): string {
   const re = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*([^\\n;?.]+(?:\\.\\d+[^\\n;?.]*)?)`, 'i');
   const m = re.exec(line);
   if (m && m[1]) {
-    const val = m[1].trim().replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied)[^)]*\)\s*$/i, '').trim();
+    const val = m[1]
+      .trim()
+      .replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)\s*$/i, '')
+      .replace(/\s*(?:,|—|--|-)\s*(?:supersed(?:ing|ed)|replac(?:ing|ed)|moving\s+on\s+from|instead\s+of|rather\s+than|formerly|previously|overriding)\b.*$/i, '')
+      .replace(/\s+(?:instead\s+of|rather\s+than|supersed(?:ing|ed)|replac(?:ing|ed))\b.*$/i, '')
+      .replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)\s*$/i, '')
+      .trim();
     if (val) return `${attributeLabel}: ${val}`;
   }
   return line.trim();

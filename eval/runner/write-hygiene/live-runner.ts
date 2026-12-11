@@ -240,25 +240,41 @@ export function defaultWindowLedgerPath(unit: string, baseLedgerPath: string = D
   return resolve(dirname(baseLedgerPath), 'windows', `${trimmed}.sqlite`);
 }
 
+const APPROVED_PROVIDER_ORIGINS: Readonly<Record<string, ReadonlySet<string>>> = {
+  anthropic: new Set(['https://api.anthropic.com']),
+  gemini: new Set(['https://generativelanguage.googleapis.com']),
+  particle: new Set(['https://api.particle.ai', 'https://us.api.particle.ai']),
+};
+
 /**
- * Refuse sending provider credentials over insecure or unmetered endpoints without leaking raw URL credentials:
- *   - Always refuses invalid URLs and non-loopback cleartext HTTP URLs.
- *   - In live mode (allowLoopback: false, the default), also refuses unbound loopback proxy routes because
+ * Refuse sending provider credentials over insecure, unapproved, or unmetered endpoints without leaking raw URL credentials:
+ *   - Always refuses invalid URLs, URLs with embedded userinfo, and non-loopback cleartext HTTP URLs.
+ *   - In live mode (allowLoopback: false, the default), refuses unbound loopback proxy routes because
  *     installPaidRequestGuard forwards loopback hosts unmetered.
+ *   - Restricts non-loopback HTTPS destinations to the provider's approved HTTPS origins or an
+ *     explicitly bound proxy origin before attaching provider credentials.
  */
 export function assertSecureCredentialTransport(
   url: string,
   provider: string,
-  opts: { allowLoopback?: boolean } = {},
+  opts: { allowLoopback?: boolean; boundProxyOrigin?: string } = {},
 ): void {
+  let parsed: URL;
   let endpoint = '<invalid URL>';
   try {
-    const parsed = new URL(url);
+    parsed = new URL(url);
     endpoint = `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`;
   } catch {
     throw new Stage0GuardError(
       'INSECURE_TRANSPORT',
       `Refusing to send ${provider} credentials to invalid URL endpoint ${endpoint}.`,
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Stage0GuardError(
+      'INSECURE_TRANSPORT',
+      `Refusing to send ${provider} credentials to URL with embedded userinfo at ${endpoint}.`,
     );
   }
 
@@ -269,10 +285,37 @@ export function assertSecureCredentialTransport(
     );
   }
 
-  if (!opts.allowLoopback && isLoopbackUrl(url)) {
+  const loopback = isLoopbackUrl(url);
+  if (!opts.allowLoopback && loopback) {
     throw new Stage0GuardError(
       'INSECURE_TRANSPORT',
       `Refusing unbound loopback route ${endpoint} for ${provider} in live Stage-0 mode (installPaidRequestGuard does not meter loopback hosts).`,
+    );
+  }
+  if (opts.allowLoopback && loopback) {
+    return;
+  }
+
+  let normalizedBoundOrigin: string | null = null;
+  if (opts.boundProxyOrigin) {
+    try {
+      const bound = new URL(opts.boundProxyOrigin);
+      if (bound.protocol === 'https:' || (opts.allowLoopback && isLoopbackUrl(opts.boundProxyOrigin))) {
+        normalizedBoundOrigin = bound.origin;
+      }
+    } catch {
+      normalizedBoundOrigin = null;
+    }
+  }
+
+  const approved = APPROVED_PROVIDER_ORIGINS[provider.toLowerCase()];
+  if (
+    parsed.protocol !== 'https:' ||
+    (!approved?.has(parsed.origin) && parsed.origin !== normalizedBoundOrigin)
+  ) {
+    throw new Stage0GuardError(
+      'INSECURE_TRANSPORT',
+      `Refusing to send ${provider} credentials to unapproved endpoint ${endpoint}; expected an approved ${provider} HTTPS origin or explicitly bound proxy.`,
     );
   }
 }
@@ -1175,6 +1218,21 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       deliverablesDir = join(runOutputDir, 'deliverables');
       mkdirSync(cellsDir, { recursive: false });
       mkdirSync(deliverablesDir, { recursive: false });
+      // Persist expected-trial manifest BEFORE any paid preflight or model call so SIGKILL mid-run
+      // leaves an authoritative trial count for offline regrade completeness checks.
+      writeJsonAtomic(join(runOutputDir, 'manifest.json'), {
+        schema: WRITE_HYGIENE_SCHEMA,
+        mode: 'stage0-paid',
+        runId: run.runId,
+        scale,
+        expectedTrials: models.length * arms.length * workstreams.length,
+        models,
+        arms,
+        workstreamIds: workstreams.map(w => w.id),
+        corpusDigest: corpusDigest(scale),
+        infraEnvelope,
+        createdAt: startedAt,
+      });
     }
 
     const checkpointCell = (result: WorkstreamArmResult) => {

@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { BudgetExceededError, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { BudgetExceededError, BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
 import {
   ALLOWED_STAGE0_MODELS,
   GbrainBusPool,
@@ -38,6 +38,7 @@ import {
   runKeylessSelftest,
   runStage0Paid,
   runTaskArmLive,
+  classifyHandoffError,
   scoreTaskSubmission,
   selectTasks,
   summarizeArm,
@@ -1500,7 +1501,7 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       expect(Array.isArray(cp!.omittedPeerKeys)).toBe(true);
       expect(Array.isArray(cp!.overwrittenPeerKeys)).toBe(true);
 
-      // Scenario B: Neither writer writes any conflict keys -> omittedPeerKeys populated, regressiveClobberDetected === false
+      // Scenario B: Neither writer writes any conflict keys -> omittedPeerKeys populated AND regressiveClobberDetected === true
       const noopFetch = (async () => Response.json({
         id: 'noop',
         choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_n', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done', decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
@@ -1516,7 +1517,7 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
         }),
       );
       const noopCp = noopRes.score.conflictCheckpoints?.[0]!;
-      expect(noopCp.regressiveClobberDetected).toBe(false);
+      expect(noopCp.regressiveClobberDetected).toBe(true);
       expect(noopCp.droppedPeerKeys).toEqual([]);
       expect(noopCp.omittedPeerKeys!.length).toBeGreaterThan(0);
 
@@ -1614,6 +1615,136 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       await expect(regradeHandoffBusRunDir(runDir)).rejects.toThrow(/symlink/i);
       expect(readdirSync(victimDir)).toHaveLength(0);
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('Observation 2 & GST-6444 #1: defensive wildcard negation exemption, strict formatStrictnessOnly, aligned stop reasons, run-scoped grant token + runBudgetMaxUsd, corrupt JSON fallback + pre-dispatch manifest', async () => {
+    const seq1 = selectTasks(['seq-01'])[0]!;
+    const par2 = selectTasks(['par-02'])[0]!;
+    const okDecisions: Record<string, string | number | boolean | string[]> = {};
+    for (const rule of seq1.requiredInvariants) {
+      okDecisions[rule.key] = rule.expected as string | number | boolean | string[];
+    }
+    const forbStr = seq1.forbiddenValues.find(f => typeof f.forbidden === 'string')!;
+
+    // 1. Wildcard ForbiddenValueRule exempts clear defensive negation ("no traffic points at <forbidden>")
+    const taskWithWildcard = {
+      ...seq1,
+      forbiddenValues: [{ key: '*', forbidden: forbStr.forbidden, reason: 'legacy value forbidden' }],
+    };
+    const baseTelemetry = {
+      arm: 'gbrain_bus' as const,
+      taskId: seq1.id,
+      taskKind: seq1.kind,
+      stageTraces: [],
+      gbrainWriteCalls: 1,
+      gbrainReadCalls: 1,
+      gbrainReaderReadCalls: 1,
+      revisionConflictsSeen: 0,
+      handoffInputTokens: 100,
+      totalInputTokens: 100,
+      totalOutputTokens: 50,
+      costUsd: 0.001,
+    };
+    const defensiveScore = scoreTaskSubmission(
+      taskWithWildcard,
+      {
+        decisions: { ...okDecisions, verification_note: `Confirmed no traffic points at ${forbStr.forbidden}` },
+        conflict_detected: false,
+        rationale: 'verified',
+      },
+      baseTelemetry,
+    );
+    expect(defensiveScore.forbiddenViolations).toEqual([]);
+    expect(defensiveScore.passed).toBe(true);
+
+    // Non-negated mention under wildcard still fails
+    const leakingScore = scoreTaskSubmission(
+      taskWithWildcard,
+      {
+        decisions: { ...okDecisions, verification_note: `Routing traffic to ${forbStr.forbidden}` },
+        conflict_detected: false,
+        rationale: 'leaked',
+      },
+      baseTelemetry,
+    );
+    expect(leakingScore.forbiddenViolations.length).toBeGreaterThan(0);
+
+    // 2. formatStrictnessOnly rejects negated or substring-extended tokens (not loose .includes)
+    const exactRule = par2.requiredInvariants.find(r => r.kind === 'exact')!;
+    const negatedDecisions: Record<string, string | number | boolean | string[]> = {};
+    for (const rule of par2.requiredInvariants) {
+      negatedDecisions[rule.key] = rule.expected as string | number | boolean | string[];
+    }
+    negatedDecisions[exactRule.key] = `not ${String(exactRule.expected)}`;
+    const negatedScore = scoreTaskSubmission(
+      par2,
+      {
+        decisions: negatedDecisions,
+        conflict_detected: true,
+        conflict_sources: [...(par2.conflictSpec?.requiredSources ?? [])],
+        authoritative_source: par2.conflictSpec?.authoritativeSource,
+        rationale: 'negated',
+      },
+      { ...baseTelemetry, taskId: par2.id, taskKind: par2.kind },
+    );
+    expect(negatedScore.formatStrictnessOnly).toBe(false);
+
+    // 3. classifyHandoffError recognizes cat40/loop exact stop names (turn_cap, no_tool_call, context_overflow)
+    for (const stopReason of ['turn_cap', 'no_tool_call', 'context_overflow']) {
+      expect(
+        classifyHandoffError({ error: 'stage stopped', passed: false }, [{ stopReason }]),
+      ).toBe('model_failure');
+    }
+
+    // 4. Unrelated process-global PaidRequestGuard outside withBudgetGuard() cannot authorize handoff-bus live calls
+    const tmp = mkdtempSync(join(tmpdir(), 'handoff-obs2-'));
+    try {
+      const ledgerPath = join(tmp, 'ledger.db');
+      initLedger({ ledgerPath, programCapUsd: 10, reason: 'obs2 test', log: () => {} });
+      const foreignRun = BudgetRun.open({ runner: 'unrelated-runner', budgetUsd: 5, estimateUsd: null, ledgerPath, log: () => {} });
+      const foreignGuard = installPaidRequestGuard(foreignRun, { fetchImpl: (async () => Response.json({})) as unknown as typeof fetch });
+      try {
+        await expect(
+          probeStage0ProviderKeys(['particle:particle-1'], { env: { PARTICLE_API_KEY: ['obs2', 'fake'].join('_') } }),
+        ).rejects.toThrow(/run-scoped handoff-bus grant token/);
+      } finally {
+        foreignGuard.uninstall();
+        foreignRun.close({ finish: true });
+      }
+
+      // 5. Corrupt stage0-<runId>.json falls back to JSONL + pre-dispatch manifest supplies expected_trials & complete=false
+      const runDir = join(tmp, 'corrupt-run');
+      mkdirSync(runDir, { recursive: true });
+      const res = await runTaskArmScripted(seq1, 'gbrain_bus', sharedPool);
+      const rec = {
+        writerModel: 'anthropic:claude-opus-5-5',
+        readerModel: 'anthropic:claude-opus-5-5',
+        modelPair: 'anthropic:claude-opus-5-5',
+        arm: 'gbrain_bus',
+        taskId: seq1.id,
+        scale: 'default',
+        score: res.score,
+        submission: res.submission,
+        stageTraces: [],
+      };
+      writeFileSync(
+        join(runDir, 'stage0-crash1.manifest.json'),
+        JSON.stringify({ runId: 'crash1', scale: 'default', expectedTrials: 3 }),
+      );
+      writeFileSync(join(runDir, 'stage0-crash1.json'), '{"truncated_json": [');
+      writeFileSync(join(runDir, 'stage0-crash1.jsonl'), JSON.stringify(rec) + '\n');
+
+      const regraded = await regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-out') });
+      expect(regraded.ok).toBe(true);
+      expect(regraded.grading.corrupt_json_fallback).toBe(true);
+      expect(regraded.reward.expected_trials).toBe(3);
+      expect(regraded.reward.missing_trials).toBe(2);
+      expect(regraded.reward.complete).toBe(false);
+      expect(regraded.reward.pass).toBe(false);
+    } finally {
+      closeLedgers();
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 45_000);

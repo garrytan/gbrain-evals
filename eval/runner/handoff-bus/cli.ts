@@ -256,6 +256,7 @@ function prepareExclusiveOutPaths(
   runId: string,
 ): {
   dir: string;
+  manifestPath: string;
   jsonPath: string;
   jsonlPath: string;
   rewardPath: string;
@@ -266,17 +267,24 @@ function prepareExclusiveOutPaths(
     throw new Error('--out path exists and is not a directory: ' + outDir);
   }
   mkdirSync(outDir, { recursive: true });
+  const manifestPath = join(outDir, 'stage0-' + runId + '.manifest.json');
   const jsonPath = join(outDir, 'stage0-' + runId + '.json');
   const jsonlPath = join(outDir, 'stage0-' + runId + '.jsonl');
   const rewardPath = join(outDir, 'reward-' + runId + '.json');
   const gradingPath = join(outDir, 'grading-' + runId + '.json');
   const auditPath = join(outDir, 'transcript-audit-' + runId + '.md');
-  if ([jsonPath, jsonlPath, rewardPath, gradingPath, auditPath].some(p => existsSync(p))) {
+  if ([manifestPath, jsonPath, jsonlPath, rewardPath, gradingPath, auditPath].some(p => existsSync(p))) {
     throw new Error('refusing --out collision: output file already exists for runId "' + runId + '" in ' + outDir);
   }
   // Reserve the incremental JSONL file atomically before any paid call so concurrent writers collide fail-closed.
   writeFileSync(jsonlPath, '', { flag: 'wx' });
-  return { dir: outDir, jsonPath, jsonlPath, rewardPath, gradingPath, auditPath };
+  return { dir: outDir, manifestPath, jsonPath, jsonlPath, rewardPath, gradingPath, auditPath };
+}
+
+function writeFileAtomic(target: string, body: string): void {
+  const tmp = target + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
+  writeFileSync(tmp, body, { flag: 'wx' });
+  renameSync(tmp, target);
 }
 
 export async function runStage0Paid(
@@ -315,6 +323,35 @@ export async function runStage0Paid(
   const outPaths = parsed.outDir ? prepareExclusiveOutPaths(parsed.outDir, runId) : null;
 
   const tasks = selectTasks(parsed.taskIds, parsed.scale);
+  const plannedModelPairs = parsed.models.map(writerModel => {
+    const readerModel = parsed.readerModel ?? writerModel;
+    return { writerModel, readerModel, modelPair: modelPairKey(writerModel, readerModel) };
+  });
+  const plannedJobs = interleaveHandoffJobs(tasks, plannedModelPairs, parsed.arms);
+  if (outPaths) {
+    // Persist expected-trial manifest atomically BEFORE paid preflight/dispatch so SIGKILL leaves
+    // an authoritative expected_trials denominator for offline regrade.
+    writeFileAtomic(
+      outPaths.manifestPath,
+      JSON.stringify(
+        {
+          schema: HANDOFF_BUS_SCHEMA + '/manifest',
+          mode: 'stage0',
+          runId,
+          scale: parsed.scale,
+          expectedTrials: plannedJobs.length,
+          models: parsed.models,
+          readerModel: parsed.readerModel ?? null,
+          arms: parsed.arms,
+          taskIds: tasks.map(t => t.id),
+          infraEnvelope,
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+  }
   const ownsPool = !deps.pool;
   const pool = deps.pool ?? new GbrainBusPool({ embed: 'hash' });
 
@@ -524,28 +561,24 @@ export async function runStage0Paid(
     };
 
     if (outPaths) {
-      const writeAtomic = (target: string, body: string) => {
-        const tmp = target + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
-        writeFileSync(tmp, body);
-        renameSync(tmp, target);
-      };
-      writeFileSync(outPaths.jsonPath, JSON.stringify(output, null, 2) + '\n', { flag: 'wx' });
+      writeFileAtomic(outPaths.jsonPath, JSON.stringify(output, null, 2) + '\n');
       const { reward, grading } = buildHandoffRewardAndGrading(records, {
         mode: 'stage0',
         scale: parsed.scale,
         networkAttempts: 0,
+        expectedTrials: plannedJobs.length,
         infraEnvelope,
       });
       const auditMd = generateHandoffTranscriptAudit(records, { scale: parsed.scale, runId });
       const rewardStr = JSON.stringify(reward, null, 2) + '\n';
       const gradingStr = JSON.stringify(grading, null, 2) + '\n';
-      writeFileSync(outPaths.rewardPath, rewardStr, { flag: 'wx' });
-      writeFileSync(outPaths.gradingPath, gradingStr, { flag: 'wx' });
-      writeFileSync(outPaths.auditPath, auditMd, { flag: 'wx' });
+      writeFileAtomic(outPaths.rewardPath, rewardStr);
+      writeFileAtomic(outPaths.gradingPath, gradingStr);
+      writeFileAtomic(outPaths.auditPath, auditMd);
       // Update root convenience aliases atomically so reused --out directories stay fresh and race-free.
-      writeAtomic(join(outPaths.dir, 'reward.json'), rewardStr);
-      writeAtomic(join(outPaths.dir, 'grading.json'), gradingStr);
-      writeAtomic(join(outPaths.dir, 'transcript-audit.md'), auditMd);
+      writeFileAtomic(join(outPaths.dir, 'reward.json'), rewardStr);
+      writeFileAtomic(join(outPaths.dir, 'grading.json'), gradingStr);
+      writeFileAtomic(join(outPaths.dir, 'transcript-audit.md'), auditMd);
     }
     if (checkpointError) {
       throw checkpointError;

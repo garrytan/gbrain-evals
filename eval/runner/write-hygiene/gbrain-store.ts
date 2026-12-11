@@ -346,9 +346,11 @@ export async function openWriteHygieneBrain(opts: OpenBrainOptions = {}): Promis
         snippetChars: 1600,
       });
 
+      const maxChunks = retOpts.searchLimit ?? 6;
       const seenChunkKeys = new Set<string>();
       const chunks: RetrievedChunk[] = [];
       for (const c of [...searched, ...recalled.chunks]) {
+        if (chunks.length >= maxChunks) break;
         const key = `${c.slug}::${c.text.slice(0, 120)}`;
         if (seenChunkKeys.has(key)) continue;
         seenChunkKeys.add(key);

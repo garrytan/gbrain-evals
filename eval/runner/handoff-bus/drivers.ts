@@ -788,6 +788,19 @@ async function captureBusConflictCheckpoint(
 ): Promise<BusConflictCheckpoint> {
   const readRes = await bus.callRaw('audit-checkpoint', 'get_page', { slug: sharedSlug, include_content: true });
   const rawText = readRes.content.map(c => c.text ?? '').join('\n');
+  if (readRes.isError) {
+    return {
+      stageId,
+      agentLabel,
+      targetSlug: sharedSlug,
+      keysExpectedBefore: [...expectedKeys],
+      keysPresentAfter: [],
+      droppedPeerKeys: [],
+      overwrittenPeerKeys: [],
+      omittedPeerKeys: [...expectedKeys],
+      regressiveClobberDetected: expectedKeys.length > 0,
+    };
+  }
   const strippedAfter = stripFactsFence(extractBodyFromGetPageResult(rawText));
 
   const writerSnapshots = bus
@@ -830,7 +843,8 @@ async function captureBusConflictCheckpoint(
     droppedPeerKeys,
     overwrittenPeerKeys,
     omittedPeerKeys,
-    regressiveClobberDetected: droppedPeerKeys.length > 0 || overwrittenPeerKeys.length > 0,
+    regressiveClobberDetected:
+      droppedPeerKeys.length > 0 || overwrittenPeerKeys.length > 0 || omittedPeerKeys.length > 0,
   };
 }
 
@@ -1083,7 +1097,7 @@ async function runScriptedParallelWriters(
         }
         if (history.length === 2) {
           const latestRev = extractRevisionFromToolJson(history[1]!.result);
-          const latestBody = extractBodyFromGetPageResult(history[1]!.result).replace(/^---[sS]*?---s*/, '').trim();
+          const latestBody = extractBodyFromGetPageResult(history[1]!.result).replace(/^---[\s\S]*?---\s*/, '').trim();
           const mergedContent = [
             '---',
             'type: note',
@@ -1386,8 +1400,8 @@ export async function runTaskArmLive(
   arm: HandoffArm,
   opts: LiveTaskArmOptions,
 ): Promise<{ score: TaskScore; submission: HandoffSubmission | null; stageTraces: StageExecutionTrace[] }> {
-  // Always gate live provider execution behind active installPaidRequestGuard on globalThis.fetch.
-  assertGuardedOrInjectedTransport('runTaskArmLive', opts.fetchImpl);
+  // Always gate live provider execution behind active withBudgetGuard() run-scoped grant on globalThis.fetch.
+  assertGuardedOrInjectedTransport('runTaskArmLive', opts.fetchImpl, opts.activeGrant);
   const writerModel = validateAllowedModel(opts.writerModel);
   const readerModel = validateAllowedModel(opts.readerModel);
   const env = opts.env ?? process.env;
@@ -1418,6 +1432,7 @@ export async function runTaskArmLive(
         effort: modelReasoningEffort(readerModel),
         classifyStops: true,
         wrapUpTurn: true,
+        env,
         fetchImpl: guardedFetch,
         onAbort: p => { partialRun = p; },
       }));
@@ -1481,6 +1496,7 @@ export async function runTaskArmLive(
           effort: modelReasoningEffort(writerModel),
           classifyStops: true,
           wrapUpTurn: true,
+          env,
           fetchImpl: guardedFetch,
           onAbort: p => { partialRun = p; },
         }));
@@ -1549,6 +1565,7 @@ export async function runTaskArmLive(
           effort: modelReasoningEffort(readerModel),
           classifyStops: true,
           wrapUpTurn: true,
+          env,
           fetchImpl: guardedFetch,
           onAbort: p => { partialRun = p; },
         }));
@@ -1608,6 +1625,7 @@ export async function runTaskArmLive(
           effort: modelReasoningEffort(writerModel),
           classifyStops: true,
           wrapUpTurn: true,
+          env,
           fetchImpl: guardedFetch,
           onAbort: p => { partialRun = p; },
         }));
@@ -1677,6 +1695,7 @@ export async function runTaskArmLive(
           effort: modelReasoningEffort(readerModel),
           classifyStops: true,
           wrapUpTurn: true,
+          env,
           fetchImpl: guardedFetch,
           onAbort: p => { partialRun = p; },
         }));
@@ -1718,6 +1737,21 @@ export async function runTaskArmLive(
       ...(busErr ? { error: busErr } : {}),
     };
     return { score: scoreTaskSubmission(task, submission, telemetry), submission, stageTraces };
+  } catch (err) {
+    const finalStats = bus.stats();
+    const wrapped = err instanceof Error ? err : new Error(String(err));
+    (wrapped as Error & { partialTelemetry?: Partial<TaskTelemetry> }).partialTelemetry = {
+      stageTraces: [...stageTraces],
+      gbrainWriteCalls: finalStats.writeCalls,
+      gbrainReadCalls: finalStats.readCalls,
+      gbrainReaderReadCalls: finalStats.readerReadCalls,
+      revisionConflictsSeen: finalStats.revisionConflicts,
+      handoffInputTokens: finalStats.readerResultTokens,
+      totalInputTokens: stageTraces.reduce((s, r) => s + r.inputTokens, 0),
+      totalOutputTokens: stageTraces.reduce((s, r) => s + r.outputTokens, 0),
+      costUsd: stageTraces.reduce((s, r) => s + r.costUsd, 0),
+    };
+    throw wrapped;
   } finally {
     await bus.close();
   }

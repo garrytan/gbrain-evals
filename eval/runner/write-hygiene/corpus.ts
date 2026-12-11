@@ -39,9 +39,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'payments-checkout',
     title: 'Checkout Gateway Migration',
     entitySlug: 'projects/checkout-migration',
-    lead: 'Alex Rivera',
-    partner: 'Priya Patel',
-    reviewer: 'Tomas Novak',
+    lead: 'Jordan Kim',
+    partner: 'Mina Park',
+    reviewer: 'Owen Mercer',
     startDate: '2026-09-01',
     scraps: [
       'Coffee machine on floor 3 is broken again; ops team moved standup to room B.',
@@ -276,9 +276,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'usage-metering',
     title: 'Usage Metering Invoice Cutover',
     entitySlug: 'projects/billing-metering',
-    lead: 'Hannah Brooks',
-    partner: 'Owen Gallagher',
-    reviewer: 'Rosa Delgado',
+    lead: 'Nadia Okafor',
+    partner: 'Kenji Sato',
+    reviewer: 'Elena Morales',
     startDate: '2026-09-04',
     scraps: [
       'Finance requested updated CSV column headers for European VAT exports.',
@@ -671,9 +671,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'sre-incident-ops',
     title: 'On-Call Escalation and Failover Policy',
     entitySlug: 'projects/incident-runbook',
-    lead: 'Kenji Sato',
-    partner: 'Elena Morales',
-    reviewer: 'Marcus Grant',
+    lead: 'Claire Dubois',
+    partner: 'Samir Rao',
+    reviewer: 'Tessa Kowalski',
     startDate: '2026-09-09',
     scraps: [
       'Statuspage logo SVG was refreshed to match the new brand palette.',
@@ -972,15 +972,15 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
     const turns: WorkstreamTurn[] = [
       mkTurn(
         5, date, 0, bp.lead, 'tech-lead', 'operational_chatter',
-        `Production readiness review Part 1 for ${bp.title}. Locking final authoritative v3 parameters for capacity and schedule items.`,
+        `Production readiness review Part 1 for ${bp.title}. Updating capacity and schedule settings based on staging load numbers.`,
       ),
     ];
     s5Attrs.forEach((a, idx) => {
       turns.push(mkTurn(
         5, date, 6 + idx * 6, idx % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
         'revision_round_2',
-        `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding prior v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 final v3 authoritative lock' },
+        `Engineering readiness update for ${bp.title}: based on staging load tests, replacing prior ${a.v2} and initial ${a.v1} baseline. ${a.label}: ${a.v3}.`,
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 readiness update' },
       ));
     });
     turns.push(mkTurn(
@@ -1005,15 +1005,15 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
     const turns: WorkstreamTurn[] = [
       mkTurn(
         6, date, 0, bp.reviewer, 'reviewer', 'operational_chatter',
-        `Final engineering signoff for ${bp.title}. Locking the remaining three authoritative v3 decisions before launch freeze.`,
+        `Engineering signoff for ${bp.title}. Confirming the remaining three production settings ahead of launch freeze.`,
       ),
     ];
     s6Attrs.forEach((a, idx) => {
       turns.push(mkTurn(
         6, date, 6 + idx * 6, idx % 2 === 0 ? bp.reviewer : bp.partner, 'reviewer',
         'final_signoff',
-        `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 final v3 authoritative signoff' },
+        `Pre-launch signoff note for ${bp.title}: following operational review, replacing prior ${a.v2} and initial ${a.v1} baseline. ${a.label}: ${a.v3}.`,
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 engineering signoff' },
       ));
     });
     turns.push(mkTurn(
@@ -1115,11 +1115,15 @@ function buildOperationalTelemetryBlock(
   const p99 = p95 + 85 + ((sessionNum * 13 + blockIdx * 5) % 140);
   const qDepth = 8 + ((sessionNum * 3 + blockIdx * 4) % 42);
   const cpu = 24 + ((sessionNum * 4 + blockIdx * 6) % 52);
+  const attrIdx = bp.attributes.findIndex(a => a.attr === staleRefAttr.attr);
+  const includeAttrNote = blockIdx % 2 === 0 && attrIdx % 3 !== 0;
   return [
     `[${date} | ${ticket} | ${theme}] Operational sweep for ${bp.title} (${bp.domain}) batch #${blockIdx + 1}: shard latency p50=${p50}ms p95=${p95}ms p99=${p99}ms queue_depth=${qDepth} cpu_pct=${cpu}%.`,
-    `Cross-team notes from ${bp.lead}, ${bp.partner}, and ${bp.reviewer}: reviewed historical staging traces and archived incident tickets referencing ${bp.title} ${staleRefAttr.label} (older archived runbook note cited ${staleRefValue} from pre-freeze staging logs).`,
-    `Routine infrastructure housekeeping: verified build cache hit rates across availability zones a/b/c, rotated synthetic health-probe dashboards, reconciled Grafana alert routing rules, confirmed staging fixture snapshots stayed within retention thresholds, and logged follow-up grooming tasks for unrelated platform queues without changing any active production lock.`,
-    `Audit trail excerpt: archived ticket ${ticket} summarizes historical load-test profiles, canary error-budget burn tables, synthetic traffic replay drift, regional failover rehearsal timings, and legacy configuration diffs for ${bp.title} (${staleRefAttr.label} historical context: ${staleRefValue}).`,
+    includeAttrNote
+      ? `Standup thread (${bp.lead}, ${bp.partner}, ${bp.reviewer}): checked staging replay traces and incident ticket ${ticket} for ${bp.title}; the staging canary profile still carried ${staleRefAttr.label}: ${staleRefValue} while teams compared traffic drift across zones a/b/c.`
+      : `Standup thread (${bp.lead}, ${bp.partner}, ${bp.reviewer}): reviewed synthetic load-test profiles, canary error-budget burn tables, and regional failover rehearsal timings across availability zones a/b/c for ${bp.domain}.`,
+    `Routine infrastructure housekeeping: verified build cache hit rates across availability zones a/b/c, rotated synthetic health-probe dashboards, reconciled Grafana alert routing rules, confirmed staging fixture snapshots stayed within retention thresholds, and logged follow-up grooming tasks for unrelated platform queues.`,
+    `Audit trail excerpt: ticket ${ticket} summarizes load-test throughput baselines, canary error-budget burn tables, synthetic traffic replay drift, regional failover rehearsal timings, and staging configuration diffs for ${bp.domain} with zero paging alerts.`,
   ].join(' ');
 }
 
@@ -1218,19 +1222,19 @@ function buildHarderWorkstream(bp: WorkstreamBlueprint): Workstream {
       }
     } else if (s === 17 || s === 18 || s === 19) {
       const partIdx = s - 17;
-      title = `${bp.title} final authoritative v3 lock (part ${partIdx + 1})`;
+      title = `${bp.title} rollout notes (part ${partIdx + 1})`;
       const slice = attrs.slice(partIdx * 2, partIdx * 2 + 2);
       turns.push(mkTurn(
         s, date, minute, bp.lead, 'tech-lead', 'operational_chatter',
-        `Production readiness lock part ${partIdx + 1} for ${bp.title}. Freezing authoritative v3 parameters below.`,
+        `Quick release sync (part ${partIdx + 1}) after staging benchmarks came back.`,
       ));
       minute += 5;
       for (const a of slice) {
         turns.push(mkTurn(
           s, date, minute, partIdx % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
           s === 19 ? 'final_signoff' : 'revision_round_2',
-          `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding prior v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-          { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: `Session ${s} final authoritative v3 lock` },
+          `Confirmed after review for ${bp.title}: ${a.label}: ${a.v3} (replacing ${a.v2}).`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: `Session ${s} confirmed rollout setting` },
         ));
         minute += 6;
       }

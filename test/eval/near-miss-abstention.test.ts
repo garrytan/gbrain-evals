@@ -1400,4 +1400,121 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test('GST-6444 #3: pre-dispatch manifest preserves expected_trials after SIGKILL, regrade verifies corpus_sha256, and authorizeStage0LiveRun verifies grant runner/unit/model identity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nma-gst6444-'));
+    const ledgerPath = join(dir, 'ledger.db');
+    initLedger({ ledgerPath, programCapUsd: 10, reason: 'gst6444 test', log: () => {} });
+    const foreignRun = BudgetRun.open({ runner: 'write-hygiene-stage0', budgetUsd: 5, estimateUsd: null, ledgerPath, log: () => {} });
+    const nmRun = BudgetRun.open({ runner: 'near-miss-gst6444', budgetUsd: 5, estimateUsd: null, ledgerPath, log: () => {} });
+    const mockFetch = (async () => Response.json({})) as unknown as typeof fetch;
+    const guard = installPaidRequestGuard(nmRun, { fetchImpl: mockFetch });
+    try {
+      // 1. Foreign runner's BudgetRun is refused
+      expect(() =>
+        authorizeStage0LiveRun({
+          argv: ['--stage0', '--paid', '--budget-ledger', ledgerPath, '--budget-run-id', foreignRun.runId, '--paid-window', 'w-1', '--window-cap-usd', '10'],
+          model: 'particle:particle-1',
+          budgetRun: foreignRun,
+        }),
+      ).toThrow(/not near-miss-abstention/);
+
+      // 2. Recorded grant unit or model mismatch is refused fail-closed
+      const validArgv = ['--stage0', '--paid', '--budget-ledger', ledgerPath, '--budget-run-id', nmRun.runId, '--paid-window', 'w-good', '--window-cap-usd', '10'];
+      expect(() =>
+        authorizeStage0LiveRun({
+          argv: validArgv,
+          model: 'particle:particle-1',
+          budgetRun: nmRun,
+          recordedGrant: { paidWindowUnit: 'w-other', model: 'particle:particle-1' },
+        }),
+      ).toThrow(/grant unit mismatch/);
+      expect(() =>
+        authorizeStage0LiveRun({
+          argv: validArgv,
+          model: 'particle:particle-1',
+          budgetRun: nmRun,
+          recordedGrant: { paidWindowUnit: 'w-good', model: 'gemini:gemini-4-neon' },
+        }),
+      ).toThrow(/grant model mismatch/);
+
+      // 3. Conflicting concurrent active grant on the same budgetRunId is refused until revoked
+      const activeGrant = authorizeStage0LiveRun({ argv: validArgv, model: 'particle:particle-1', budgetRun: nmRun });
+      try {
+        expect(() =>
+          authorizeStage0LiveRun({ argv: validArgv, model: 'gemini:gemini-4-neon', budgetRun: nmRun }),
+        ).toThrow(/already holds an active grant/);
+      } finally {
+        activeGrant.revoke();
+      }
+
+      // 4. Pre-dispatch manifest preserves expected_trials when SIGKILL kills before receipt.json,
+      //    and regrade fails closed on corpus_sha256 mismatch
+      const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+      const unansQ = corpus.questions.find(q => q.kind === 'unanswerable') as UnanswerableQuestion;
+      const allCanaries = corpus.questions
+        .filter((q): q is UnanswerableQuestion => q.kind === 'unanswerable')
+        .map(q => q.distractor_canary);
+      const goodRec = scoreQuestionResponse(
+        unansQ,
+        'proactive_abstention_cue',
+        { status: 'abstain', answer: '', cited_slugs: [], abstain_reason: 'Not present.' },
+        '',
+        {
+          stop: 'submit',
+          tool_hops: 1,
+          search_calls: 1,
+          get_page_calls: 0,
+          proactive_tail_injected: true,
+          proactive_pointer_hit: true,
+          proactive_hot_facts_injected: true,
+          prefix_sha256_stable: true,
+          usage: zeroUsage(),
+          usd: 0,
+          provenance: null,
+        },
+        allCanaries,
+      );
+
+      const sigkillDir = join(dir, 'sigkill-run');
+      mkdirSync(sigkillDir, { recursive: true });
+      writeFileSync(
+        join(sigkillDir, 'manifest.json'),
+        JSON.stringify({
+          seed: DEFAULT_CORPUS_SEED,
+          scale: 'default',
+          model: 'particle:particle-1',
+          expected_trials: 120,
+          hashes: { corpus_sha256: corpus.corpus_sha256 },
+        }),
+      );
+      writeFileSync(join(sigkillDir, 'questions.jsonl'), JSON.stringify({ record: goodRec }) + '\n');
+      const sigkillRegrade = await regradeNearMissRunDir(sigkillDir, { outputDir: join(dir, 'sigkill-out') });
+      expect(sigkillRegrade.reward.expected_trials).toBe(120);
+      expect(sigkillRegrade.reward.missing_trials).toBe(119);
+      expect(sigkillRegrade.reward.complete).toBe(false);
+      expect(sigkillRegrade.reward.pass).toBe(false);
+
+      // Tampered corpus_sha256 refuses regrade fail-closed
+      writeFileSync(
+        join(sigkillDir, 'manifest.json'),
+        JSON.stringify({
+          seed: DEFAULT_CORPUS_SEED,
+          scale: 'default',
+          model: 'particle:particle-1',
+          expected_trials: 120,
+          hashes: { corpus_sha256: '0'.repeat(64) },
+        }),
+      );
+      await expect(regradeNearMissRunDir(sigkillDir, { outputDir: join(dir, 'mismatch-out') })).rejects.toThrow(
+        /corpus_sha256 mismatch/,
+      );
+    } finally {
+      guard.uninstall();
+      foreignRun.close({ finish: true });
+      nmRun.close({ finish: true });
+      closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

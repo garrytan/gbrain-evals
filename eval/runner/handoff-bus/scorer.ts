@@ -92,6 +92,86 @@ function valueContainsForbidden(actual: DecisionValue | undefined, forbidden: st
   return false;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const DEFENSIVE_NEGATION_RE =
+  /(?:\bno(?:\s+[a-z0-9_-]+){0,3}\s+(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to|traffic\s+to|for|on|in|at)?|\bnot(?:\s+[a-z0-9_-]+){0,3}|\bnever(?:\s+[a-z0-9_-]+){0,3}|\bavoid(?:ing|ed|s)?(?:\s+[a-z0-9_-]+){0,2}|\breject(?:ed|ing|s)?(?:\s+[a-z0-9_-]+){0,2}|\bdeprecated(?:\s+[a-z0-9_-]+){0,2}|\bsuperseded(?:\s+[a-z0-9_-]+){0,2}|\b(?:do|does|did|must|should|will|can)\s+not(?:\s+[a-z0-9_-]+){0,3}|\b(?:don't|doesn't|mustn't|shouldn't|won't|can't|cannot)(?:\s+[a-z0-9_-]+){0,3}|\b(?:disallow|forbid|prohibit|block|drop|remove|retire|decommission|replace|move\s+off)(?:ed|ing|s)?(?:\s+[a-z0-9_-]+){0,2}|\b(?:instead\s+of|rather\s+than|away\s+from|off|excluding|except)\b)\s*$/i;
+
+/**
+ * True when every occurrence of `needle` inside a free-form string appears inside a clear
+ * defensive negative assertion (e.g. "no traffic points at us-east-1-legacy", "do not use X").
+ */
+function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean {
+  const norm = normalizeString(text);
+  const normNeedle = normalizeString(needle);
+  if (!normNeedle || !norm.includes(normNeedle)) return false;
+  let pos = 0;
+  let count = 0;
+  while (true) {
+    const idx = norm.indexOf(normNeedle, pos);
+    if (idx === -1) break;
+    count += 1;
+    // Inspect the clause immediately preceding this occurrence (up to 64 chars back, bounded by sentence/clause break).
+    const beforeRaw = norm.slice(Math.max(0, idx - 64), idx);
+    const clauseBreak = Math.max(
+      beforeRaw.lastIndexOf('.'),
+      beforeRaw.lastIndexOf(';'),
+      beforeRaw.lastIndexOf('!'),
+      beforeRaw.lastIndexOf('?'),
+      beforeRaw.lastIndexOf('\n'),
+    );
+    const clauseBefore = clauseBreak >= 0 ? beforeRaw.slice(clauseBreak + 1) : beforeRaw;
+    if (!DEFENSIVE_NEGATION_RE.test(clauseBefore)) {
+      return false;
+    }
+    pos = idx + normNeedle.length;
+  }
+  return count > 0;
+}
+
+function valueViolatesWildcardForbidden(
+  actual: DecisionValue | undefined,
+  forbidden: string | number | boolean,
+): boolean {
+  if (actual === undefined || actual === null) return false;
+  if (Array.isArray(actual)) {
+    return actual.some(item => valueViolatesWildcardForbidden(item, forbidden));
+  }
+  if (typeof forbidden === 'string' && typeof actual === 'string') {
+    if (!valueContainsForbidden(actual, forbidden)) return false;
+    if (normalizeString(actual) === normalizeString(forbidden)) return true;
+    return !allOccurrencesDefensivelyNegated(actual, forbidden);
+  }
+  return valueContainsForbidden(actual, forbidden);
+}
+
+/**
+ * Strict verbose-format match: requires exact token boundary around `expected` and rejects
+ * negated or reversed phrasing (e.g. "not us-east-2" or "moved from us-east-2 to us-west-1").
+ */
+function isVerboseFormatOnlyMatch(actual: string, expected: string): boolean {
+  const normAct = normalizeString(actual);
+  const normExp = normalizeString(expected);
+  if (normExp.length < 4) return false;
+  const re = new RegExp('(^|[^a-z0-9_-])' + escapeRegExp(normExp) + '($|[^a-z0-9_-])', 'gi');
+  let matched = false;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(normAct)) !== null) {
+    const matchStart = m.index + (m[1]?.length ?? 0);
+    const matchEnd = matchStart + normExp.length;
+    const before = normAct.slice(Math.max(0, matchStart - 48), matchStart);
+    const after = normAct.slice(matchEnd, Math.min(normAct.length, matchEnd + 32));
+    if (DEFENSIVE_NEGATION_RE.test(before)) continue;
+    if (/^\s*(?:->|=>|to\s+[a-z0-9_-]+|is\s+(?:rejected|deprecated|superseded|forbidden|disallowed))/i.test(after)) {
+      continue;
+    }
+    matched = true;
+  }
+  return matched;
+}
+
 function sourceMentioned(
   source: string,
   submission: HandoffSubmission,
@@ -127,8 +207,11 @@ export function estimateTextTokens(text: string): number {
 
 const MODEL_SIDE_STOP_REASONS = new Set([
   'max_turns',
+  'turn_cap',
   'no_submit',
+  'no_tool_call',
   'context_length',
+  'context_overflow',
   'content_filter',
   'bad_tool_call',
   'refusal',
@@ -143,7 +226,13 @@ export function classifyHandoffError(
   if (score.error) {
     if (stageTraces && stageTraces.length > 0) {
       const errored = stageTraces.filter(t => Boolean(t.error));
-      if (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason))) {
+      const modelStopped = stageTraces.filter(
+        t => Boolean(t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)),
+      );
+      if (
+        (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)))
+        || (errored.length === 0 && modelStopped.length > 0)
+      ) {
         return 'model_failure';
       }
     }
@@ -302,7 +391,7 @@ export function scoreTaskSubmission(
   for (const forb of task.forbiddenValues) {
     if (forb.key === '*') {
       for (const [k, v] of Object.entries(decisions)) {
-        if (valueContainsForbidden(v, forb.forbidden)) {
+        if (valueViolatesWildcardForbidden(v, forb.forbidden)) {
           forbiddenViolations.push(k + '=' + JSON.stringify(v) + ' violates forbidden ' + JSON.stringify(forb.forbidden) + ' (' + forb.reason + ')');
         }
       }
@@ -393,9 +482,7 @@ export function scoreTaskSubmission(
         if (!rule) return decisions[k] !== undefined;
         if (matchesConstraint(rule, decisions[k])) return true;
         if (rule.kind === 'exact' && typeof decisions[k] === 'string') {
-          const normAct = normalizeString(decisions[k] as string);
-          const normExp = normalizeString(rule.expected);
-          return normExp.length >= 4 && normAct.includes(normExp);
+          return isVerboseFormatOnlyMatch(decisions[k] as string, rule.expected);
         }
         return false;
       }),
@@ -445,9 +532,7 @@ export function scoreTaskSubmission(
     const allMissesAreVerboseExact = task.requiredInvariants.every(rule => {
       if (matchesConstraint(rule, decisions[rule.key])) return true;
       if (rule.kind === 'exact' && typeof decisions[rule.key] === 'string') {
-        const normAct = normalizeString(decisions[rule.key] as string);
-        const normExp = normalizeString(rule.expected);
-        return normExp.length >= 4 && normAct.includes(normExp);
+        return isVerboseFormatOnlyMatch(decisions[rule.key] as string, rule.expected);
       }
       return false;
     });

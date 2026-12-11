@@ -226,8 +226,17 @@ export function buildWriteHygieneRewardAndGrading(
   },
 ): { reward: WriteHygieneRewardJson; grading: WriteHygieneGradingJson } {
   const gradedAt = new Date().toISOString();
-  const rawBaseline = scorecards.find(s => s.arm === 'raw_archive_only' && s.meanRetrievedTokensPerQuery > 0);
-  const baselineTokens = rawBaseline?.meanRetrievedTokensPerQuery ?? 2000;
+  const rawBaselineByModel = new Map<string, number>();
+  for (const s of scorecards) {
+    if (s.arm === 'raw_archive_only' && s.meanRetrievedTokensPerQuery > 0) {
+      rawBaselineByModel.set(s.model, s.meanRetrievedTokensPerQuery);
+    }
+  }
+  const pooledRawValues = [...rawBaselineByModel.values()];
+  const pooledBaselineTokens =
+    pooledRawValues.length > 0
+      ? pooledRawValues.reduce((a, b) => a + b, 0) / pooledRawValues.length
+      : 2000;
 
   const allWorkstreams = scorecards.flatMap(s => s.workstreams);
   const trialGrades: WriteHygieneTrialGrade[] = allWorkstreams.map(w => {
@@ -239,7 +248,8 @@ export function buildWriteHygieneRewardAndGrading(
     const staleLeak = n > 0 ? round4(w.itemScores.filter(i => i.leakedTraps.length > 0).length / n) : 0;
     const meanRetTok = n > 0 ? round4(w.itemScores.reduce((a, b) => a + b.retrievedTokens, 0) / n) : 0;
     const traj = w.trajectory ?? computeTrajectoryMetrics(w.sessionCheckpoints ?? []);
-    const axes = w.fourAxes ?? computeWorkstreamFourAxes({ ...w, trajectory: traj }, baselineTokens);
+    const baselineTokens = rawBaselineByModel.get(w.model) ?? pooledBaselineTokens;
+    const axes = computeWorkstreamFourAxes({ ...w, trajectory: traj }, baselineTokens);
     const pass = w.error === null && checksTotal > 0 && checksPassed === checksTotal;
 
     return {
@@ -654,8 +664,47 @@ export async function regradeWriteHygieneRunDir(
     let expectedTrials: number | null = null;
 
     const receiptPath = join(resolvedInput, 'stage0-receipt.json');
+    const manifestPath = join(resolvedInput, 'manifest.json');
     const deliverablesDir = join(resolvedInput, 'deliverables');
     const cellsDir = join(resolvedInput, 'cells');
+
+    if (existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+          runId?: string;
+          scale?: ScaleProfile;
+          expectedTrials?: number;
+          models?: unknown[];
+          arms?: unknown[];
+          workstreamIds?: unknown[];
+          infraEnvelope?: InfraEnvelope;
+        };
+        if (manifest.runId) runId = manifest.runId;
+        if (typeof manifest.expectedTrials === 'number' && manifest.expectedTrials > 0) {
+          expectedTrials = manifest.expectedTrials;
+        } else if (
+          Array.isArray(manifest.models)
+          && Array.isArray(manifest.arms)
+          && Array.isArray(manifest.workstreamIds)
+          && manifest.models.length > 0
+          && manifest.arms.length > 0
+          && manifest.workstreamIds.length > 0
+        ) {
+          expectedTrials = manifest.models.length * manifest.arms.length * manifest.workstreamIds.length;
+        }
+        if (manifest.scale === 'default' || manifest.scale === 'harder') {
+          if (opts.scale && opts.scale !== manifest.scale) {
+            throw new Error(
+              `Refusing write-hygiene regrade scale mismatch: manifest recorded scale=${manifest.scale} but --scale ${opts.scale} was passed.`,
+            );
+          }
+          inferredScale = manifest.scale;
+        }
+        if (manifest.infraEnvelope) savedEnvelope = manifest.infraEnvelope;
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+      }
+    }
 
     if (existsSync(receiptPath)) {
       const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
@@ -695,24 +744,37 @@ export async function regradeWriteHygieneRunDir(
     }
 
     if (rawWorkstreamResults.length === 0) {
-      const scanDir = existsSync(deliverablesDir) ? deliverablesDir : existsSync(cellsDir) ? cellsDir : null;
-      if (scanDir) {
+      // Take the union across deliverables/ and cells/ keyed by cell identity so a crash between
+      // writing cells/<id>.json and deliverables/<id>.json never silently drops completed work.
+      const recoveredByCell = new Map<string, WorkstreamArmResult>();
+      const scanDirs = [deliverablesDir, cellsDir].filter(d => existsSync(d));
+      for (const scanDir of scanDirs) {
         const files = readdirSync(scanDir)
           .filter(f => f.endsWith('.json'))
           .sort();
         for (const f of files) {
-          const parsed = JSON.parse(readFileSync(join(scanDir, f), 'utf8')) as {
-            runId?: string;
-            scale?: ScaleProfile;
-            result?: WorkstreamArmResult;
-          };
-          if (parsed.runId) runId = parsed.runId;
-          if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
-            inferredScale = parsed.scale;
+          try {
+            const parsed = JSON.parse(readFileSync(join(scanDir, f), 'utf8')) as {
+              runId?: string;
+              scale?: ScaleProfile;
+              result?: WorkstreamArmResult;
+            };
+            if (parsed.runId && runId === 'offline-regrade') runId = parsed.runId;
+            if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
+              inferredScale = parsed.scale;
+            }
+            if (parsed.result) {
+              const cellKey = `${parsed.result.model}::${parsed.result.arm}::${parsed.result.workstreamId}`;
+              if (!recoveredByCell.has(cellKey)) {
+                recoveredByCell.set(cellKey, parsed.result);
+              }
+            }
+          } catch {
+            // Skip corrupt/half-written cell file so a valid sibling in cells/ or deliverables/ can recover it.
           }
-          if (parsed.result) rawWorkstreamResults.push(parsed.result);
         }
       }
+      rawWorkstreamResults = [...recoveredByCell.values()];
     }
 
     if (rawWorkstreamResults.length === 0) {
@@ -738,14 +800,22 @@ export async function regradeWriteHygieneRunDir(
           throw new Error(`Unknown quizId ${JSON.stringify(oldScore.quizId)} for scale=${inferredScale}`);
         }
         const evidenceText = oldScore.retrievedEvidenceText ?? '';
+        // Only treat stored evidence as truncated when flagged true, or on legacy artifacts lacking
+        // retrievedEvidenceTruncated that hit the old 8000-char slice ceiling exactly.
         const evidenceTruncated =
-          oldScore.retrievedEvidenceText !== undefined && oldScore.retrievedEvidenceText.length >= 8000;
+          oldScore.retrievedEvidenceTruncated === true ||
+          (oldScore.retrievedEvidenceTruncated === undefined &&
+            oldScore.retrievedEvidenceText !== undefined &&
+            oldScore.retrievedEvidenceText.length === 8000);
         const fresh = scoreQuizItem(q, oldScore.answerText, evidenceText, oldScore.retrievedTokens);
         const preserveStoredRetrieval = oldScore.retrievedEvidenceText === undefined || evidenceTruncated;
         const merged: QuizItemScore = {
           ...fresh,
           ...(oldScore.retrievedEvidenceText !== undefined
-            ? { retrievedEvidenceText: oldScore.retrievedEvidenceText }
+            ? {
+                retrievedEvidenceText: oldScore.retrievedEvidenceText,
+                retrievedEvidenceTruncated: evidenceTruncated,
+              }
             : {}),
           ...(preserveStoredRetrieval
             ? {
@@ -774,9 +844,31 @@ export async function regradeWriteHygieneRunDir(
         errorCategory,
         passed,
       };
-      updated.fourAxes = computeWorkstreamFourAxes(updated);
       return updated;
     });
+
+    // Compute per-model and pooled measured raw_archive_only retrieval baselines before fourAxes scoring.
+    const rawTokensByModel = new Map<string, number[]>();
+    for (const row of regradedRows) {
+      if (row.arm !== 'raw_archive_only' || row.error !== null || row.itemScores.length === 0) continue;
+      const list = rawTokensByModel.get(row.model) ?? [];
+      for (const item of row.itemScores) list.push(item.retrievedTokens);
+      rawTokensByModel.set(row.model, list);
+    }
+    const rawBaselineByModel = new Map<string, number>();
+    for (const [model, vals] of rawTokensByModel.entries()) {
+      if (vals.length > 0) {
+        rawBaselineByModel.set(model, vals.reduce((a, b) => a + b, 0) / vals.length);
+      }
+    }
+    const allRawBaselines = [...rawBaselineByModel.values()];
+    const pooledRawBaseline =
+      allRawBaselines.length > 0
+        ? allRawBaselines.reduce((a, b) => a + b, 0) / allRawBaselines.length
+        : 2000;
+    for (const row of regradedRows) {
+      row.fourAxes = computeWorkstreamFourAxes(row, rawBaselineByModel.get(row.model) ?? pooledRawBaseline);
+    }
 
     const grouped = new Map<string, { model: string; arm: WritePolicyArm; rows: WorkstreamArmResult[] }>();
     for (const row of regradedRows) {
