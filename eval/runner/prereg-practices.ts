@@ -16,18 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SUSPENDED_SINCE, SUSPENSION_RULE, suspendedModelProblem } from './model-defaults.ts';
-import {
-  checkStage0TranscriptAuditReady,
-  type Stage0AuditReadinessOptions,
-  type Stage0AuditReadinessResult,
-} from './frontier-eval.ts';
 import type { ManifestEntry, OrderProblem } from './prereg.ts';
-
-export {
-  checkStage0TranscriptAuditReady,
-  type Stage0AuditReadinessOptions,
-  type Stage0AuditReadinessResult,
-};
 
 export const PRACTICES_CUTOFF = '2026-11-19';
 export const JUDGE_LABELS_RAISED_FROM = '2026-11-22';
@@ -218,6 +207,335 @@ function checkResultsPage(entry: PracticeEntry, required: boolean, cwd: string):
   if (!line || !isText(line[1])) return [`${page} needs one line "Settled call: <the ship-or-kill call this result settled, or none>"`];
   if (/\$\s?\d/.test(line[1])) return [`${page}: the settled-call line names a cost; cost goes in the private ledger, not the repo (R79)`];
   return [];
+}
+
+export const STAGE0_TRANSCRIPT_AUDIT_SCHEMA = 'gbrain-evals/stage0-transcript-audit/v1' as const;
+export const STAGE0_AUDIT_DEFAULT_MAX_SAMPLES = 10;
+export const STAGE0_AUDIT_MIN_TARGET_SAMPLES = 5;
+
+export type Stage0SignalKind =
+  | 'infra_error'
+  | 'regressive_flip'
+  | 'unexpected_pass'
+  | 'failed_trial';
+
+export type Stage0AuditDisposition =
+  | 'pending'
+  | 'grader_bug'
+  | 'grader_exploit'
+  | 'infra_issue'
+  | 'valid_model_failure'
+  | 'valid_pass';
+
+export interface Stage0AuditChecklistItem {
+  trial_id: string;
+  task_id: string;
+  arm: string;
+  model: string | null;
+  signals: Stage0SignalKind[];
+  priority_score: number;
+  binary_pass: boolean;
+  partial_score: number | null;
+  infra_error: boolean;
+  regressive_flip_count: number;
+  unexpected_pass: boolean;
+  error_summary: string | null;
+  transcript_excerpt: string | null;
+  transcript_path: string | null;
+  reviewed: boolean;
+  disposition: Stage0AuditDisposition;
+  notes: string;
+}
+
+export interface Stage0AuditGateChecks {
+  no_grader_false_rejections: boolean;
+  no_grader_exploits: boolean;
+  treatment_activation_verified: boolean;
+  no_truncation_or_runaway_loops: boolean;
+}
+
+export interface Stage0TranscriptAuditJson {
+  schema: typeof STAGE0_TRANSCRIPT_AUDIT_SCHEMA;
+  run_id: string;
+  created_at: string;
+  total_trials: number;
+  signal_trial_count: number;
+  selected_count: number;
+  max_samples: number;
+  signal_counts: {
+    infra_error: number;
+    regressive_flip: number;
+    unexpected_pass: number;
+    failed_trial: number;
+  };
+  gate_checks: Stage0AuditGateChecks;
+  audit_completed: boolean;
+  auditor: string | null;
+  items: Stage0AuditChecklistItem[];
+}
+
+export interface Stage0AuditReadinessOptions {
+  /** Minimum reviewed high-signal items required when signal trials exist (1..10; floor is min(option, signal_trial_count), never lowered by max_samples; default 5). */
+  min_reviewed_when_signals_exist?: number;
+  /** Require non-empty auditor name (default true). */
+  require_auditor?: boolean;
+  /** Block scaling when any audited item has disposition grader_bug or grader_exploit (default true). */
+  block_on_grader_defects?: boolean;
+  /** Optional expected Stage-0 run_id binding: when provided, audit.run_id must match exactly. */
+  expected_run_id?: string;
+}
+
+export interface Stage0AuditReadinessResult {
+  ready: boolean;
+  problems: string[];
+  selected_count: number;
+  reviewed_count: number;
+  unresolved_grader_defects: number;
+}
+
+const AUDIT_MACHINE_PATH_RE =
+  /(?:^|[\s"'\x60=(:,\[])(?:\/home\/[^/\s"'\x60]+\/|\/Users\/[^/\s"'\x60]+\/|\/root\/|\/private\/var\/|\/var\/folders\/|\/tmp\/|\/workspace\/|~\/\.capy\/|[A-Za-z]:\\Users\\)/;
+
+const REDACT_HOME_UNIX_RE = /\/(?:home|Users)\/[^/\s"'\x60<>]+(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_ROOT_UNIX_RE = /\/root(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_TMP_UNIX_RE = /\/(?:private\/var\/folders\/[^\s"'\x60<>]+|private\/var|var\/folders\/[^\s"'\x60<>]+|tmp)(?=\/|[\s"'\x60<>]|$)/g;
+const REDACT_WORKSPACE_RE = /\/workspace\/(?:[^/\s"'\x60<>]+\/)?/g;
+const REDACT_CAPY_WORK_RE = /~\/\.capy\/work\//g;
+const REDACT_CAPY_DIR_RE = /~\/\.capy\//g;
+const REDACT_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'\x60<>]+/g;
+const REDACT_URL_CRED_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/gi;
+const REDACT_BEARER_RE = /\b(Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
+const REDACT_TOKEN_PREFIX_RE = /\b(?:sk-(?:ant-|proj-)?|AIza|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g;
+
+// Anchored linear-time KV secret patterns (single prefix quantifier -> O(N), zero backtracking):
+// 1) Escaped JSON quotes inside serialized strings: \"password\": \"...\"
+const REDACT_ESCAPED_JSON_SECRET_RE =
+  /(?<![A-Za-z0-9_.-])(\\"[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)\\"\s*[:=]\s*\\")(?:\\\\.|[^"\\])*(\\")/gi;
+// 2) Double-quoted values (permits apostrophes inside double-quoted credentials)
+const REDACT_DQUOTED_SECRET_RE =
+  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|')?\s*[:=]\s*")((?:\\.|[^"\\])*)(")/gi;
+// 3) Single-quoted values (permits double quotes inside single-quoted credentials)
+const REDACT_SQUOTED_SECRET_RE =
+  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|')?\s*[:=]\s*')((?:\\.|[^'\\])*)(')/gi;
+// 4) Unquoted key=value or Header: value (matches authorization and *-key; preserves plural *_tokens)
+const REDACT_UNQUOTED_SECRET_RE =
+  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;}{)\]]+)/gi;
+
+/** Redact credentials and machine-local paths from audit excerpts before persisting to JSON/Markdown. */
+export function redactAuditText(raw: string, maxLength = 400): string {
+  let out = raw
+    .replace(REDACT_URL_CRED_RE, '$1[REDACTED]@')
+    .replace(REDACT_BEARER_RE, '$1 [REDACTED]')
+    .replace(REDACT_TOKEN_PREFIX_RE, '[REDACTED_KEY]')
+    .replace(REDACT_ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2')
+    .replace(REDACT_DQUOTED_SECRET_RE, '$1[REDACTED]$3')
+    .replace(REDACT_SQUOTED_SECRET_RE, '$1[REDACTED]$3')
+    .replace(REDACT_UNQUOTED_SECRET_RE, '$1[REDACTED]')
+    .replace(REDACT_WORKSPACE_RE, '')
+    .replace(REDACT_HOME_UNIX_RE, '~')
+    .replace(REDACT_ROOT_UNIX_RE, '~')
+    .replace(REDACT_CAPY_WORK_RE, '<work>/')
+    .replace(REDACT_CAPY_DIR_RE, '<capy>/')
+    .replace(REDACT_TMP_UNIX_RE, '<tmp>')
+    .replace(REDACT_WIN_HOME_RE, '~')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (out.length > maxLength) {
+    out = out.slice(0, Math.max(0, maxLength - 3)) + '...';
+  }
+  return out;
+}
+
+const AUDIT_RAW_SECRET_CHECKS: readonly RegExp[] = [
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/i,
+  /\b(?:Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i,
+  /\b(?:sk-(?:ant-|proj-)?|AIza|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|-key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED\](?:"|'|\\")?)(?!\[REDACTED_KEY\])[^\s"',;}{)\]]+/i,
+];
+
+function hasUnredactedSecret(text: string): boolean {
+  return AUDIT_RAW_SECRET_CHECKS.some(re => re.test(text));
+}
+
+const VALID_STAGE0_DISPOSITIONS = new Set<Stage0AuditDisposition>([
+  'pending',
+  'grader_bug',
+  'grader_exploit',
+  'infra_issue',
+  'valid_model_failure',
+  'valid_pass',
+]);
+
+const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+/**
+ * Pre-counted wave launch check verifying a Stage-0 transcript audit is complete,
+ * non-empty, redacted (no machine paths or credentials), and free of unresolved
+ * grader defects before scaling past Stage-0.
+ */
+export function checkStage0TranscriptAuditReady(
+  audit: unknown,
+  options: Stage0AuditReadinessOptions = {},
+): Stage0AuditReadinessResult {
+  const problems: string[] = [];
+  if (!isObject(audit)) {
+    return {
+      ready: false,
+      problems: ['stage0 transcript audit must be a JSON object'],
+      selected_count: 0,
+      reviewed_count: 0,
+      unresolved_grader_defects: 0,
+    };
+  }
+
+  const minTarget = options.min_reviewed_when_signals_exist ?? STAGE0_AUDIT_MIN_TARGET_SAMPLES;
+  if (!Number.isInteger(minTarget) || minTarget < 1 || minTarget > STAGE0_AUDIT_DEFAULT_MAX_SAMPLES) {
+    problems.push('min_reviewed_when_signals_exist must be an integer in [1, ' + STAGE0_AUDIT_DEFAULT_MAX_SAMPLES + ']');
+  }
+
+  if (audit.schema !== STAGE0_TRANSCRIPT_AUDIT_SCHEMA) {
+    problems.push('stage0 transcript audit schema must be "' + STAGE0_TRANSCRIPT_AUDIT_SCHEMA + '"');
+  }
+  if (typeof audit.run_id !== 'string' || audit.run_id.trim() === '') {
+    problems.push('stage0 transcript audit run_id is required');
+  } else {
+    if (AUDIT_MACHINE_PATH_RE.test(audit.run_id)) {
+      problems.push('stage0 transcript audit run_id contains an unredacted machine-local path');
+    }
+    if (hasUnredactedSecret(audit.run_id)) {
+      problems.push('stage0 transcript audit run_id contains an unredacted credential');
+    }
+    if (options.expected_run_id !== undefined && audit.run_id !== options.expected_run_id) {
+      problems.push('stage0 transcript audit run_id ("' + audit.run_id + '") does not match expected_run_id ("' + options.expected_run_id + '")');
+    }
+  }
+
+  if (!isNonNegInt(audit.total_trials)) {
+    problems.push('total_trials must be a non-negative integer');
+  } else if (audit.total_trials < 1) {
+    problems.push('total_trials must be >= 1: an empty Stage-0 run cannot unlock a counted wave');
+  }
+  if (!isNonNegInt(audit.signal_trial_count)) problems.push('signal_trial_count must be a non-negative integer');
+  if (!isNonNegInt(audit.selected_count)) problems.push('selected_count must be a non-negative integer');
+  if (isNonNegInt(audit.total_trials) && isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > audit.total_trials) {
+    problems.push('signal_trial_count cannot exceed total_trials');
+  }
+  if (isNonNegInt(audit.signal_trial_count) && isNonNegInt(audit.selected_count) && audit.selected_count > audit.signal_trial_count) {
+    problems.push('selected_count cannot exceed signal_trial_count');
+  }
+  if (
+    !isNonNegInt(audit.max_samples) ||
+    (audit.max_samples as number) < 1 ||
+    (audit.max_samples as number) > STAGE0_AUDIT_DEFAULT_MAX_SAMPLES
+  ) {
+    problems.push('max_samples must be an integer in [1, ' + STAGE0_AUDIT_DEFAULT_MAX_SAMPLES + ']');
+  }
+
+  if (audit.audit_completed !== true) {
+    problems.push('audit_completed must be true before launching a counted wave');
+  }
+  if ((options.require_auditor ?? true) && (typeof audit.auditor !== 'string' || audit.auditor.trim() === '')) {
+    problems.push('auditor must name who completed the Stage-0 transcript audit');
+  } else if (typeof audit.auditor === 'string') {
+    if (AUDIT_MACHINE_PATH_RE.test(audit.auditor)) problems.push('auditor contains an unredacted machine-local path');
+    if (hasUnredactedSecret(audit.auditor)) problems.push('auditor contains an unredacted credential');
+  }
+
+  const gateChecks = audit.gate_checks;
+  if (!isObject(gateChecks)) {
+    problems.push('gate_checks object is required');
+  } else {
+    for (const key of [
+      'no_grader_false_rejections',
+      'no_grader_exploits',
+      'treatment_activation_verified',
+      'no_truncation_or_runaway_loops',
+    ] as const) {
+      if (gateChecks[key] !== true) {
+        problems.push('gate_checks.' + key + ' must be true before scaling past Stage-0');
+      }
+    }
+  }
+
+  if (!Array.isArray(audit.items)) {
+    problems.push('items must be an array');
+    return {
+      ready: false,
+      problems,
+      selected_count: 0,
+      reviewed_count: 0,
+      unresolved_grader_defects: 0,
+    };
+  }
+
+  const items = audit.items as unknown[];
+  if (isNonNegInt(audit.selected_count) && items.length !== audit.selected_count) {
+    problems.push('selected_count (' + audit.selected_count + ') does not match items.length (' + items.length + ')');
+  }
+
+  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
+    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
+    if (items.length < requiredFloor) {
+      problems.push(
+        'stage0 transcript audit selected ' + items.length + ' item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
+      );
+    }
+  }
+
+  const blockOnDefects = options.block_on_grader_defects ?? true;
+  let reviewedCount = 0;
+  let graderDefects = 0;
+  const seenAuditTrialIds = new Set<string>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!isObject(item) || typeof item.trial_id !== 'string' || item.trial_id.trim() === '') {
+      problems.push('items[' + i + '] must be an object with non-empty trial_id');
+      continue;
+    }
+    if (seenAuditTrialIds.has(item.trial_id)) {
+      problems.push('items[' + i + '] (' + item.trial_id + ') duplicates an earlier audited trial_id');
+    } else {
+      seenAuditTrialIds.add(item.trial_id);
+    }
+    const disp = item.disposition as Stage0AuditDisposition;
+    if (!VALID_STAGE0_DISPOSITIONS.has(disp)) {
+      problems.push('items[' + i + '] (' + item.trial_id + ') has invalid disposition "' + String(item.disposition) + '"');
+    }
+    if (item.reviewed === true && disp !== 'pending' && VALID_STAGE0_DISPOSITIONS.has(disp)) {
+      reviewedCount += 1;
+    } else {
+      problems.push('items[' + i + '] (' + item.trial_id + ') is not yet reviewed with a non-pending disposition');
+    }
+    if (disp === 'grader_bug' || disp === 'grader_exploit') {
+      graderDefects += 1;
+      if (blockOnDefects) {
+        problems.push(
+          'items[' + i + '] (' + item.trial_id + ') flagged ' + disp + ': fix grader defect and rerun Stage-0 before scaling',
+        );
+      }
+    }
+    for (const field of ['error_summary', 'transcript_excerpt', 'transcript_path', 'notes'] as const) {
+      const val = item[field];
+      if (typeof val === 'string') {
+        if (AUDIT_MACHINE_PATH_RE.test(val)) {
+          problems.push('items[' + i + '] (' + item.trial_id + ').' + field + ' contains an unredacted machine-local path');
+        }
+        if (hasUnredactedSecret(val)) {
+          problems.push('items[' + i + '] (' + item.trial_id + ').' + field + ' contains an unredacted credential');
+        }
+      }
+    }
+  }
+
+  return {
+    ready: problems.length === 0,
+    problems,
+    selected_count: items.length,
+    reviewed_count: reviewedCount,
+    unresolved_grader_defects: graderDefects,
+  };
 }
 
 /** Read and validate a Stage-0 transcript-audit.json file before launching a counted wave. */

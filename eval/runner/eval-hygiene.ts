@@ -3295,6 +3295,8 @@ export interface EvalHygienePreflightOptions {
   cleanupCliGuard?: boolean;
   /** Optional Stage-0 transcript-audit.json payload verified before scaling to a counted wave. */
   stage0TranscriptAudit?: unknown;
+  /** When true, fail closed if stage0TranscriptAudit is omitted (counted-wave enforcement). */
+  requireStage0TranscriptAudit?: boolean;
   /** Optional readiness thresholds for checkStage0TranscriptAuditReady(). */
   stage0AuditOptions?: Stage0AuditReadinessOptions;
 }
@@ -3493,7 +3495,7 @@ export async function runEvalHygienePreflight(
   }
 
   let stage0AuditResult: Stage0AuditReadinessResult | undefined;
-  if (options.stage0TranscriptAudit !== undefined) {
+  if (options.stage0TranscriptAudit !== undefined || options.requireStage0TranscriptAudit === true) {
     stage0AuditResult = checkStage0TranscriptAuditReady(
       options.stage0TranscriptAudit,
       options.stage0AuditOptions,
@@ -3563,8 +3565,11 @@ export function formatEvalHygieneMarkdown(report: EvalHygienePreflightReport): s
 
   if (report.stage0_transcript_audit) {
     const a = report.stage0_transcript_audit;
+    const defectNote = a.unresolved_grader_defects === 0
+      ? '0 unresolved grader defects'
+      : `${a.unresolved_grader_defects} unresolved grader defect(s) (override active)`;
     const summary = a.ready
-      ? `${a.reviewed_count}/${a.selected_count} reviewed, 0 unresolved grader defects`
+      ? `${a.reviewed_count}/${a.selected_count} reviewed, ${defectNote}`
       : a.problems.join('; ');
     lines.push(`| Stage-0 Transcript Audit | ${a.ready ? 'PASS' : 'FAIL'} | ${summary} |`);
   }

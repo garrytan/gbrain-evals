@@ -207,6 +207,8 @@ describe('receipt v2 runtime_env provenance', () => {
       ['zero floor cpu', { ...makeValidRuntimeEnv(), resource_floor: { cpu_count: 0 } }, 'resource_floor.cpu_count'],
       ['ceiling < 1', { ...makeValidRuntimeEnv(), resource_ceiling_mult: 0.5 }, 'resource_ceiling_mult'],
       ['hostname leak', { ...makeValidRuntimeEnv(), hostname: 'box-01' }, 'hostname'],
+      ['undeclared extra field', { ...makeValidRuntimeEnv(), box_note: 'private' }, 'undeclared field'],
+      ['undeclared field inside resource_floor', { ...makeValidRuntimeEnv(), resource_floor: { cpu_count: 4, hostname: 'box-01', cwd: '/home/dev/app' } }, 'resource_floor contains undeclared field'],
       ['home path leak', { ...makeValidRuntimeEnv(), platform: '/home/dev/linux' }, 'platform'],
     ];
 
@@ -402,6 +404,15 @@ describe('RewardChannels + FourAxisScorecard + aggregateMultiChannelRewards', ()
     expect(() => buildRewardChannels(makeReward({ partial_score: -0.1 }))).toThrow(/invalid RewardChannels/);
     expect(() => aggregateMultiChannelRewards([makeReward()], { k: 0 })).toThrow(/k must be a positive integer/);
     expect(() => aggregateMultiChannelRewards([makeReward({ checks_passed: 9, checks_total: 3 })])).toThrow(/rewards\[0\] invalid/);
+    // Reject mixed arms and duplicate (task_id, trial_index) that would inflate pass^k
+    expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: 'T1', trial_index: 0, arm: 'bare' }),
+      makeReward({ task_id: 'T1', trial_index: 1, arm: 'treatment' }),
+    ])).toThrow(/mixed arms/);
+    expect(() => aggregateMultiChannelRewards([
+      makeReward({ task_id: 'T1', trial_index: 0, arm: 'treatment' }),
+      makeReward({ task_id: 'T1', trial_index: 0, arm: 'treatment' }),
+    ])).toThrow(/duplicate \(task_id, trial_index\)/);
   });
 });
 
@@ -679,6 +690,15 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     const combinedJsonLog = JSON.stringify(jsonLogAudit.json) + '\n' + jsonLogAudit.markdown;
     expect(combinedJsonLog).not.toContain(opaqueVal);
     expect(combinedJsonLog).toContain('"output_tokens": 24576');
+
+    // Apostrophe inside double-quoted credential, escaped JSON quotes, unquoted Authorization & *-key headers, and linear speed on 40K alphanumeric runs
+    const apostrophePwd = ['it', 's', opaqueVal].join("'");
+    expect(redactAuditText('{"password": "' + apostrophePwd + '"}')).toBe('{"password": "[REDACTED]"}');
+    expect(redactAuditText('{\"password\": \"' + opaqueVal + '\"}')).toBe('{\"password\": \"[REDACTED]\"}');
+    expect(redactAuditText('Authorization: ' + opaqueVal + ' x-particle-key: ' + opaqueVal)).not.toContain(opaqueVal);
+    const t0 = performance.now();
+    redactAuditText('a'.repeat(40_000));
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 
   test('checkStage0TranscriptAuditReady blocks unreviewed audits, grader bugs, and leaked paths; passes completed clean audits', () => {
@@ -767,6 +787,27 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     const underRes = checkStage0TranscriptAuditReady(underSampled);
     expect(underRes.ready).toBe(false);
     expect(underRes.problems.some(p => p.includes('below required minimum 5'))).toBe(true);
+
+    // Empty Stage-0 run (total_trials === 0) cannot unlock a counted wave
+    const emptyStage0 = buildStage0TranscriptAudit({ run_id: 'empty-s0', trials: [], created_at: '2026-12-11T16:30:00.000Z' }).json;
+    emptyStage0.audit_completed = true;
+    emptyStage0.auditor = 'eval-lead';
+    emptyStage0.gate_checks = { ...completed.gate_checks };
+    expect(checkStage0TranscriptAuditReady(emptyStage0).problems.some(p => p.includes('total_trials must be >= 1'))).toBe(true);
+
+    // Hand-written credential or backtick-wrapped path in notes fails readiness
+    const withSecretNote = structuredClone(completed);
+    withSecretNote.items[0]!.notes = 'saw ' + ['api', 'key'].join('_') + '=' + ['raw', 'Val9876'].join('');
+    expect(checkStage0TranscriptAuditReady(withSecretNote).problems.some(p => p.includes('unredacted credential'))).toBe(true);
+
+    const withBacktickPath = structuredClone(completed);
+    withBacktickPath.items[0]!.notes = 'checked `/home/dev/trace.jsonl`';
+    expect(checkStage0TranscriptAuditReady(withBacktickPath).problems.some(p => p.includes('machine-local path'))).toBe(true);
+
+    // expected_run_id binding & min_reviewed_when_signals_exist validation
+    expect(checkStage0TranscriptAuditReady(completed, { expected_run_id: 'other-run' }).problems.some(p => p.includes('expected_run_id'))).toBe(true);
+    expect(checkStage0TranscriptAuditReady(completed, { expected_run_id: 'stage0-ready-test' }).ready).toBe(true);
+    expect(checkStage0TranscriptAuditReady(completed, { min_reviewed_when_signals_exist: 0 }).ready).toBe(false);
   });
 
   test('integrates cleanly with eval-hygiene.ts preflight and prereg-practices.ts checkEntry without breaking existing behavior', async () => {
@@ -848,6 +889,29 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     expect(passPreflight.report.passed).toBe(true);
     expect(passPreflight.report.stage0_transcript_audit?.ready).toBe(true);
     expect(formatEvalHygieneMarkdown(passPreflight.report)).toContain('Stage-0 Transcript Audit | PASS');
+
+    // requireStage0TranscriptAudit fails closed when audit is omitted
+    const missingRequired = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      requireStage0TranscriptAudit: true,
+    });
+    expect(missingRequired.report.passed).toBe(false);
+    expect(missingRequired.report.errors.some(e => e.includes('STAGE0_TRANSCRIPT_AUDIT_NOT_READY'))).toBe(true);
+
+    // Overridden grader defect reports exact unresolved count in Markdown (never hardcoded 0)
+    const overriddenAudit = structuredClone(readyAudit);
+    overriddenAudit.items[0]!.disposition = 'grader_bug';
+    const overridePreflight = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: overriddenAudit,
+      stage0AuditOptions: { block_on_grader_defects: false },
+    });
+    expect(overridePreflight.report.passed).toBe(true);
+    expect(formatEvalHygieneMarkdown(overridePreflight.report)).toContain('1 unresolved grader defect(s) (override active)');
 
     // prereg-practices integration: optional stage0_transcript_audit file or inline object
     const dir = mkdtempSync(join(tmpdir(), 'prereg-s0-'));

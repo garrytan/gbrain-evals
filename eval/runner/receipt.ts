@@ -45,7 +45,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
+import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
 
@@ -317,12 +317,18 @@ export function sourceTreeScheme(tree: SourceTreeIdentity): SourceTreeScheme {
 const nonNegative = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const nullableString = (value: unknown) => value === null || typeof value === 'string';
 
+const ALLOWED_RUNTIME_ENV_KEYS = new Set([
+  'cpu_count', 'total_mem_mb', 'free_mem_mb', 'loadavg_1m', 'platform', 'arch',
+  'utc_iso', 'resource_isolation', 'resource_floor', 'resource_ceiling_mult',
+]);
+const ALLOWED_RESOURCE_FLOOR_KEYS = new Set(['cpu_count', 'mem_mb']);
 const FORBIDDEN_RUNTIME_ENV_KEYS = ['hostname', 'host', 'username', 'user', 'homedir', 'home', 'cwd'] as const;
 const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 /** Capture sanitized host/container runtime metrics without hostnames or local paths. */
 export function captureRuntimeEnv(options: WriteReceiptOptions = {}): RuntimeEnvProvenance {
-  const cpuCount = Math.max(1, cpus().length);
+  const detectedCpus = typeof availableParallelism === 'function' ? availableParallelism() : cpus().length;
+  const cpuCount = Math.max(1, detectedCpus || cpus().length);
   const totalMemMb = Math.max(0, Math.round(totalmem() / (1024 * 1024)));
   const freeMemMb = Math.min(totalMemMb, Math.max(0, Math.round(freemem() / (1024 * 1024))));
   const rawLoad = loadavg()[0];
@@ -347,9 +353,12 @@ export function validateRuntimeEnv(env: unknown): string[] {
   if (!env || typeof env !== 'object' || Array.isArray(env)) return ['runtime_env must be an object'];
   const e = env as Record<string, unknown>;
   const v: string[] = [];
-  for (const forbidden of FORBIDDEN_RUNTIME_ENV_KEYS) {
-    if (forbidden in e && e[forbidden] !== undefined) {
-      v.push(`runtime_env must not include host, user, or path field "${forbidden}"`);
+  for (const key of Object.keys(e)) {
+    if (e[key] === undefined) continue;
+    if ((FORBIDDEN_RUNTIME_ENV_KEYS as readonly string[]).includes(key)) {
+      v.push(`runtime_env must not include host, user, or path field "${key}"`);
+    } else if (!ALLOWED_RUNTIME_ENV_KEYS.has(key)) {
+      v.push(`runtime_env contains undeclared field "${key}"`);
     }
   }
   if (typeof e.cpu_count !== 'number' || !Number.isInteger(e.cpu_count) || e.cpu_count < 1) {
@@ -379,6 +388,12 @@ export function validateRuntimeEnv(env: unknown): string[] {
     if (!floor || typeof floor !== 'object' || Array.isArray(floor)) {
       v.push('runtime_env.resource_floor must be an object with positive cpu_count and/or mem_mb');
     } else {
+      for (const fk of Object.keys(floor)) {
+        if (floor[fk] === undefined) continue;
+        if (!ALLOWED_RESOURCE_FLOOR_KEYS.has(fk)) {
+          v.push(`runtime_env.resource_floor contains undeclared field "${fk}"`);
+        }
+      }
       const hasCpu = floor.cpu_count !== undefined;
       const hasMem = floor.mem_mb !== undefined;
       if (!hasCpu && !hasMem) v.push('runtime_env.resource_floor must specify cpu_count and/or mem_mb');
