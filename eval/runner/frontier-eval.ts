@@ -966,29 +966,29 @@ export function buildStage0TranscriptAudit(
   const selected: ScoredCandidate[] = [];
   const selectedIds = new Set<string>();
   const selectedByArm = new Map<string, number>();
-  let selectedSignalCount = 0;
+  let selectedPassingCount = 0;
+  // Never let passing reservations dilute the high-signal review floor (min(5, signal_trial_count)).
+  const protectedSignalSlots = Math.min(STAGE0_AUDIT_MIN_TARGET_SAMPLES, candidates.length, maxSamples);
+  const maxPassingSlots = Math.max(0, maxSamples - protectedSignalSlots);
 
   const addSelected = (cand: ScoredCandidate): void => {
     selected.push(cand);
     selectedIds.add(cand.trial.trial_id);
     selectedByArm.set(cand.trial.arm, (selectedByArm.get(cand.trial.arm) ?? 0) + 1);
-    if (cand.primary !== 'passing_sample') selectedSignalCount += 1;
+    if (cand.primary === 'passing_sample') selectedPassingCount += 1;
   };
 
-  // Step A: optional passing-trial spot-check reservation (round-robin across arms; keeps >=1 slot for high-signal trials when any exist)
-  if (reservePassing > 0 && passingCandidates.length > 0) {
-    const passingCap =
-      candidates.length > 0 ? Math.min(reservePassing, Math.max(0, maxSamples - 1)) : Math.min(reservePassing, maxSamples);
-    let pickedPassing = 0;
+  // Step A: optional passing-trial spot-check reservation (round-robin across arms, capped so high-signal floor stays intact)
+  if (reservePassing > 0 && passingCandidates.length > 0 && maxPassingSlots > 0) {
+    const passingCap = Math.min(reservePassing, maxPassingSlots);
     let madeProgress = true;
-    while (pickedPassing < passingCap && selected.length < maxSamples && madeProgress) {
+    while (selectedPassingCount < passingCap && selected.length < maxSamples && madeProgress) {
       madeProgress = false;
       for (const arm of sortedArms) {
-        if (pickedPassing >= passingCap || selected.length >= maxSamples) break;
+        if (selectedPassingCount >= passingCap || selected.length >= maxSamples) break;
         const match = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
         if (match) {
           addSelected(match);
-          pickedPassing += 1;
           madeProgress = true;
         }
       }
@@ -1010,13 +1010,11 @@ export function buildStage0TranscriptAudit(
       }
       if (!progress) break;
     }
-    for (let round = 0; round < reservePerArm && selected.length < maxSamples; round++) {
+    for (let round = 0; round < reservePerArm && selected.length < maxSamples && selectedPassingCount < maxPassingSlots; round++) {
       let progress = false;
       for (const arm of sortedArms) {
-        if (selected.length >= maxSamples) break;
+        if (selected.length >= maxSamples || selectedPassingCount >= maxPassingSlots) break;
         if ((selectedByArm.get(arm) ?? 0) >= reservePerArm) continue;
-        const needSignalSlot = candidates.length > 0 && selectedSignalCount === 0;
-        if (needSignalSlot && selected.length >= maxSamples - 1) continue;
         const passMatch = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
         if (passMatch) {
           addSelected(passMatch);

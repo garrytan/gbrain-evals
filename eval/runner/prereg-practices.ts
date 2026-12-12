@@ -658,15 +658,6 @@ export function checkStage0TranscriptAuditReady(
     problems.push('items.length (' + items.length + ') exceeds max_samples (' + audit.max_samples + ')');
   }
 
-  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
-    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
-    if (items.length < requiredFloor) {
-      problems.push(
-        'stage0 transcript audit selected ' + items.length + ' item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
-      );
-    }
-  }
-
   const blockOnDefects = options.block_on_grader_defects ?? true;
   let reviewedCount = 0;
   let graderDefects = 0;
@@ -778,8 +769,14 @@ export function checkStage0TranscriptAuditReady(
       'passing_sample item count (' + passingSampleItemCount + ') does not match signal_counts.passing_sample (' + declaredPassingSamples + ')',
     );
   }
-  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && items.length > 0 && passingSampleItemCount === items.length) {
-    problems.push('at least one high-signal trial must be audited when signal_trial_count > 0');
+  const highSignalItemCount = items.length - passingSampleItemCount;
+  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
+    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
+    if (highSignalItemCount < requiredFloor) {
+      problems.push(
+        'stage0 transcript audit selected ' + highSignalItemCount + ' high-signal item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
+      );
+    }
   }
 
   return {

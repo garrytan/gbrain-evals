@@ -1550,16 +1550,16 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     expect(withPerArm.json.items.filter(i => i.arm === 'treatment').length).toBe(2);
     expect(withPerArm.json.signal_counts.passing_sample).toBeUndefined();
 
-    // reserve_passing_samples reserves passing spot-checks across arms and validates cleanly in checkStage0TranscriptAuditReady
+    // reserve_passing_samples reserves passing spot-checks across arms while protecting the 5-high-signal floor
     const withPassing = buildStage0TranscriptAudit({
       run_id: 'with-passing-s0',
       created_at: '2026-12-12T00:00:00.000Z',
-      max_samples: 6,
+      max_samples: 7,
       reserve_per_arm: 2,
       reserve_passing_samples: 2,
       trials: skewedTrials,
     });
-    expect(withPassing.json.selected_count).toBe(6);
+    expect(withPassing.json.selected_count).toBe(7);
     expect(withPassing.json.signal_counts.passing_sample).toBe(2);
     expect(withPassing.json.items.filter(i => i.signals.includes('passing_sample')).map(i => i.trial_id).sort()).toEqual([
       'bare-pass-1',
@@ -1587,6 +1587,47 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     const passIdx = exploitPass.items.findIndex(i => i.signals.includes('passing_sample'));
     exploitPass.items[passIdx]!.disposition = 'grader_exploit';
     expect(checkStage0TranscriptAuditReady(exploitPass).ready).toBe(false);
+
+    // Passing reservations never dilute the 5-high-signal review floor (builder caps passing slots; readiness rejects diluted audits)
+    const floorProtected = buildStage0TranscriptAudit({
+      run_id: 'floor-protected-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      reserve_passing_samples: 4,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'f-' + i,
+          task_id: 'tf-' + i,
+          arm: 'treatment',
+          binary_pass: false,
+        })),
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'p-' + i,
+          task_id: 'tp-' + i,
+          arm: 'treatment',
+          binary_pass: true,
+        })),
+      ],
+    });
+    expect(floorProtected.json.selected_count).toBe(5);
+    expect(floorProtected.json.signal_counts.passing_sample).toBeUndefined();
+    expect(floorProtected.json.items.every(i => !i.signals.includes('passing_sample'))).toBe(true);
+
+    const dilutedAudit = structuredClone(reviewedWithPassing);
+    const oneSignal = dilutedAudit.items.find(i => !i.signals.includes('passing_sample'))!;
+    const twoPassing = dilutedAudit.items.filter(i => i.signals.includes('passing_sample'));
+    dilutedAudit.items = [
+      oneSignal,
+      ...twoPassing,
+      { ...twoPassing[0]!, trial_id: 'extra-pass-1' },
+      { ...twoPassing[1]!, trial_id: 'extra-pass-2' },
+    ];
+    dilutedAudit.selected_count = 5;
+    dilutedAudit.signal_counts.passing_sample = 4;
+    dilutedAudit.total_trials = 12;
+    const dilutedRes = checkStage0TranscriptAuditReady(dilutedAudit, { expected_run_id: 'with-passing-s0' });
+    expect(dilutedRes.ready).toBe(false);
+    expect(dilutedRes.problems.some(p => p.includes('high-signal item(s), below required minimum 5'))).toBe(true);
 
     // Tampered passing_sample count or passing_sample on a failed trial is rejected
     const badPassCount = structuredClone(reviewedWithPassing);
