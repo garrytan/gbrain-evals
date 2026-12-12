@@ -239,18 +239,23 @@ export async function runCli(
         gbrainSurface: readFlag(argv, '--gbrain-surface'),
         onProgress: jsonOut ? undefined : msg => process.stderr.write(msg + '\n'),
       });
+      const overallPass = summary.regrade.gate.pass && summary.regrade_parity_ok;
       if (jsonOut) {
-        return { exitCode: summary.regrade.gate.pass ? 0 : 1, stdout: JSON.stringify(summary, null, 2) + '\n', stderr: '' };
+        return { exitCode: overallPass ? 0 : 1, stdout: JSON.stringify(summary, null, 2) + '\n', stderr: '' };
       }
       const g = summary.regrade.gate;
+      const allReasons = [
+        ...g.reasons,
+        ...(summary.regrade_parity_ok ? [] : ['live vs offline regrade parity mismatch (' + summary.regrade_parity_mismatches.join(', ') + ')']),
+      ];
       const lines = [
-        'past-chat-actions live Stage-0 (' + summary.run_id + ', trials=' + summary.trials_completed + ', regrade_parity=' + summary.regrade_parity_ok + ', network_attempts=' + summary.regrade.network_attempts + '): ' + (g.pass ? 'GO' : 'NO-GO'),
+        'past-chat-actions live Stage-0 (' + summary.run_id + ', trials=' + summary.trials_completed + ', regrade_parity=' + summary.regrade_parity_ok + ', network_attempts=' + summary.regrade.network_attempts + '): ' + (overallPass ? 'GO' : 'NO-GO'),
         '  gbrain_activation=' + (g.gbrain_activation_rate * 100).toFixed(1) + '% files_baseline=' + (g.files_baseline_accuracy * 100).toFixed(1) + '% gbrain_accuracy=' + (g.gbrain_accuracy * 100).toFixed(1) + '%',
         '  output_dir: ' + summary.output_dir,
         '  audit_md: ' + summary.regrade.paths.auditMarkdown,
-        ...(g.reasons.length > 0 ? ['  gate_reasons: ' + g.reasons.join('; ')] : []),
+        ...(allReasons.length > 0 ? ['  gate_reasons: ' + allReasons.join('; ')] : []),
       ];
-      return { exitCode: g.pass ? 0 : 1, stdout: lines.join('\n') + '\n', stderr: '' };
+      return { exitCode: overallPass ? 0 : 1, stdout: lines.join('\n') + '\n', stderr: '' };
     } catch (err) {
       const msg = err instanceof PastChatStage0Error ? err.code + ': ' + err.message : (err instanceof Error ? err.message : String(err));
       return { exitCode: 2, stdout: '', stderr: msg + '\n' };

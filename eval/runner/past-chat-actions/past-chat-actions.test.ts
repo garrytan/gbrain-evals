@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
-import { createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
+import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
 import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
 import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
@@ -1113,5 +1113,45 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(outcome.grade.pass).toBe(true);
     expect(outcome.artifact.call_log.every(c => c.tool.trim().length > 0)).toBe(true);
     expect(outcome.artifact.call_log.some(c => c.tool === '(empty)' && c.ok === false)).toBe(true);
+
+    // red-team#1: duplicate world IDs, colliding normalized slot IDs, and duplicate task IDs fail closed before spend.
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [
+          { world: w1, worldDir: '/tmp/a' },
+          { world: { ...w1, id: w1.id }, worldDir: '/tmp/b' },
+        ],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [
+          { world: { ...w1, id: 'world.1' }, worldDir: '/tmp/a' },
+          { world: { ...w1, id: 'world_1' }, worldDir: '/tmp/b' },
+        ],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [w1.tasks[0]!, w1.tasks[0]!] }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+
+    // red-team#4: send_message(draft_id) refuses an already-sent message (sent messages stay immutable).
+    const srvMsg = new TaskServicesServer(w1.serviceState!);
+    const sent = JSON.parse(srvMsg.call('send_message', { to: 'nadia@example.test', text: 'First send.' }));
+    const resend = JSON.parse(srvMsg.call('send_message', { draft_id: sent.message.id, text: 'Overwrite attempt.' }));
+    expect(resend.ok).toBe(false);
+    expect(String(resend.error)).toContain('not a draft');
+
+    // specialist-batched#1: unknown tool call in gbrain arm does NOT count as gbrain activation.
+    const isoLog: Array<{ server: string; tool: string; ok?: boolean }> = [];
+    const isoArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), fakeGbrain, isoLog);
+    await isoArm.call('web_search', { query: 'test' });
+    expect(isoLog.some(c => c.server === 'gbrain')).toBe(false);
+    expect(isoLog.some(c => c.server === 'errands' && c.tool === 'web_search' && c.ok === false)).toBe(true);
   });
 });

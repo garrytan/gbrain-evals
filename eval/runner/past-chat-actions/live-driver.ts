@@ -8,6 +8,7 @@
  * and hard budget caps, persist deterministic trial + transcript artifacts, and verify exact
  * zero-cost offline regrade parity.
  */
+import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -252,7 +253,7 @@ export function createCombinedPastChatArm(
         return result;
       }
       const currentMemoryNames = memory ? new Set(memory.tools().map(t => t.name)) : new Set<string>();
-      if (memory && (currentMemoryNames.has(name) || (memory.server === 'gbrain' && name.trim() !== '' && name !== PAST_CHAT_SUBMIT_TOOL.name))) {
+      if (memory && currentMemoryNames.has(name)) {
         const res = await memory.call(name, args);
         sharedCallLog.push({
           server: memory.server,
@@ -305,7 +306,7 @@ export async function buildGbrainWorldSlot(opts: {
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
   const identity = productIdentityFor(gut);
   const buildDir = gut.root;
-  const slotId = 'pca-' + opts.world.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const slotId = normalizeWorldSlotId(opts.world.id);
   const dir = join(opts.workRoot, slotId);
   const homeDir = join(dir, 'home');
   const snapshotDir = join(dir, 'home-snapshot');
@@ -779,6 +780,65 @@ export interface LoadedWorldEntry {
   worldDir: string;
 }
 
+export function normalizeWorldSlotId(worldId: string): string {
+  return 'pca-' + worldId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+export function assertUniqueStage0Inputs(
+  loadedWorlds: readonly LoadedWorldEntry[],
+  models: readonly PastChatActionsModelId[],
+): void {
+  const seenWorldIds = new Set<string>();
+  const seenSlotIds = new Set<string>();
+  const seenWorldPaths = new Set<string>();
+  const seenTrialIds = new Set<string>();
+  const safeIdRe = /^[a-zA-Z0-9._-]+$/;
+
+  for (const entry of loadedWorlds) {
+    const wid = entry.world.id;
+    if (!wid || !safeIdRe.test(wid) || wid === '.' || wid === '..') {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Invalid world id for Stage-0 output paths: ' + JSON.stringify(wid));
+    }
+    if (seenWorldIds.has(wid)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate world id in Stage-0 inputs: ' + wid);
+    }
+    seenWorldIds.add(wid);
+
+    const slotId = normalizeWorldSlotId(wid);
+    if (seenSlotIds.has(slotId)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Normalized gbrain slot id collision for world ' + wid + ' (' + slotId + ')');
+    }
+    seenSlotIds.add(slotId);
+
+    const relWorld = 'worlds/' + wid + '.json';
+    if (seenWorldPaths.has(relWorld)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Colliding world output path: ' + relWorld);
+    }
+    seenWorldPaths.add(relWorld);
+
+    const seenTaskIds = new Set<string>();
+    for (const task of entry.world.tasks) {
+      if (!task.id || !safeIdRe.test(task.id) || task.id === '.' || task.id === '..') {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Invalid task id in world ' + wid + ': ' + JSON.stringify(task.id));
+      }
+      if (seenTaskIds.has(task.id)) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate task id ' + task.id + ' in world ' + wid);
+      }
+      seenTaskIds.add(task.id);
+
+      for (const model of models) {
+        for (const arm of ['gbrain', 'files'] as const) {
+          const trialId = model.replace(/[:/]/g, '_') + '__' + arm + '__' + wid + '__' + task.id;
+          if (seenTrialIds.has(trialId)) {
+            throw new PastChatStage0Error('ARTIFACT_INVALID', 'Colliding Stage-0 trial id / output path: ' + trialId);
+          }
+          seenTrialIds.add(trialId);
+        }
+      }
+    }
+  }
+}
+
 export function loadWorldsFromDir(worldsDir: string): LoadedWorldEntry[] {
   const absDir = resolve(worldsDir);
   if (!existsSync(absDir) || !lstatSync(absDir).isDirectory()) {
@@ -911,6 +971,8 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     materializeStage0Worlds(inputWorldsDir, sliced);
     loadedWorlds = loadWorldsFromDir(inputWorldsDir);
   }
+
+  assertUniqueStage0Inputs(loadedWorlds, verified.models);
 
   const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
   const ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
@@ -1141,7 +1203,20 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
 
     const status = ledgerStatus({ ledgerPath, runId: budgetRun.runId });
     const committedUsd = status.run?.committed_usd ?? status.totals.committed_usd;
-    const reconciledUsd = status.totals.reconciled_usd;
+    let reconciledUsd = committedUsd;
+    if (existsSync(ledgerPath)) {
+      const roDb = new Database(ledgerPath, { readonly: true });
+      try {
+        const row = roDb
+          .query('SELECT COALESCE(SUM(actual_usd), 0) AS total FROM entries WHERE run_id = ? AND status = ?')
+          .get(budgetRun.runId, 'reconciled') as { total?: number } | null;
+        if (row && typeof row.total === 'number' && Number.isFinite(row.total)) {
+          reconciledUsd = row.total;
+        }
+      } finally {
+        roDb.close();
+      }
+    }
 
     // 5. Run separate zero-cost network-disabled offline regrader and check 100% parity.
     log('[regrade] running zero-cost network-disabled offline regrade over ' + absOut);

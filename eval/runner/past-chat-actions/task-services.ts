@@ -625,6 +625,9 @@ export class TaskServicesServer {
         if (draftId) {
           const draft = (this.state.messages ?? []).find(m => m.id === draftId);
           if (!draft) return this.fail(tool, args, 'write', 'Draft message not found: ' + draftId);
+          if (draft.status !== 'draft') {
+            return this.fail(tool, args, 'write', 'Message ' + draftId + ' is not a draft (status=' + String(draft.status ?? 'unknown') + ')');
+          }
           const rawTo = asNonEmptyString(args.to);
           if (rawTo) draft.to = this.normalizeMessageRecipient(rawTo);
           const subject = asNonEmptyString(args.subject);
