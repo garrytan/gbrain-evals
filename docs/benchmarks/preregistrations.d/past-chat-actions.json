@@ -43,7 +43,7 @@
           "role": "under-test"
         },
         {
-          "model": "gpt-6.2-sol",
+          "model": "gemini-4-neon",
           "role": "under-test"
         },
         {
@@ -51,7 +51,7 @@
           "role": "under-test"
         },
         {
-          "model": "gemini-4-neon",
+          "model": "openai:gpt-6.3-astra",
           "role": "simulator"
         },
         {
@@ -79,21 +79,21 @@
         {
           "arm": "gbrain",
           "max_budget_fraction": 0.1,
-          "part_under_test_ran": "gbrain's import finished with a page per conversation and no queued jobs; every pilot run that made a tool call called gbrain's tools and no files tool; every model gbrain called is on the models list",
-          "judge_passes": "no model judge: the deterministic state-diff grader wrote a verdict and state diff for every pilot run, and a recount from the saved state reproduces each verdict",
-          "units_supplied_at_rate": "all 36 pilot runs (3 worlds, 12 tasks, 3 readers) finish within the limits at the planned concurrency with at most 5% harness failures; the leak and oracle checks pass on every pilot world; no-memory success is at most 20% per reader"
+          "part_under_test_ran": "after clearing the keyless selftest and low-spend Stage-0 mechanical smoke (>=50% unforced gbrain tool activation and <75% files baseline accuracy), gbrain's confined chats/ import finished with a page per conversation and no queued jobs; every pilot run that made a tool call called gbrain's tools and no files tool; every model gbrain called is on the models list",
+          "judge_passes": "no model judge: the deterministic state-diff grader (including near-miss rejection in sent messages) wrote a verdict and state diff for every pilot run, and the network-disabled artifact-only offline regrader reproduces each verdict",
+          "units_supplied_at_rate": "all 36 pilot runs (3 worlds, 12 tasks, 3 readers) finish within the limits at the planned concurrency with at most 5% harness failures; the alias-normalized and initial service-state leak checks, chats/ path confinement, and oracle checks pass on every pilot world; the strengthened 24-task/reader (72 pooled) no-memory gate stays <=4/24 per reader with pooled one-sided 95% Clopper-Pearson upper bound <20% and <2 readers solving any single task without memory"
         },
         {
           "arm": "files",
           "max_budget_fraction": 0.1,
-          "part_under_test_ran": "every pilot run that made a tool call used the files server's list, grep or read tools and no gbrain tool",
-          "judge_passes": "no model judge: the deterministic state-diff grader wrote a verdict and state diff for every pilot run, and a recount from the saved state reproduces each verdict",
-          "units_supplied_at_rate": "all 36 pilot runs finish within the limits at the planned concurrency with at most 5% harness failures; no-memory success is at most 20% per reader"
+          "part_under_test_ran": "after clearing the keyless selftest and low-spend Stage-0 mechanical smoke (<75% files baseline accuracy), every pilot run that made a tool call used the chats/-confined files server's list, grep or read tools and no gbrain tool",
+          "judge_passes": "no model judge: the deterministic state-diff grader (including near-miss rejection in sent messages) wrote a verdict and state diff for every pilot run, and the network-disabled artifact-only offline regrader reproduces each verdict",
+          "units_supplied_at_rate": "all 36 pilot runs finish within the limits at the planned concurrency with at most 5% harness failures; the strengthened 24-task/reader (72 pooled) no-memory gate stays <=4/24 per reader with pooled one-sided 95% Clopper-Pearson upper bound <20% and <2 readers solving any single task without memory"
         }
       ],
       "judge_check": {
         "model_judge": false,
-        "reason": "Every score comes from a deterministic grader that compares the task services' recorded end state and call log with each task's gold end state; no model reads a transcript, a chain of thought or an answer."
+        "reason": "Every score comes from a deterministic grader that compares the task services' recorded end state and call log with each task's gold end state and rejects any sent message naming a near-miss form; no model reads a transcript, a chain of thought or an answer. If any future amendment adds a model judge, it must be strictly cross-family (no Google model judging gemini-4-neon, no particle-1 judge, blind >=3-family panel check)."
       },
       "interim_look": {
         "at_units_fraction": 0.5,
