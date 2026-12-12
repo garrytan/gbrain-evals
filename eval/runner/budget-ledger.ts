@@ -79,8 +79,6 @@ import { Database } from 'bun:sqlite';
 import { canonicalLookup } from 'gbrain/core/model-pricing';
 import { lookupEmbeddingPrice } from '../../node_modules/gbrain/src/core/embedding-pricing.ts';
 import { suspendedCallProblem } from './suspended-models.ts';
-import { sseUsage, streamEvents } from './stream-sse.ts';
-export { sseUsage };
 
 export const DEFAULT_PROGRAM_CAP_USD = 500;
 export const DEFAULT_LEDGER_PATH = resolve(import.meta.dir, '../../.budget/ledger.sqlite');
@@ -1557,6 +1555,43 @@ function geminiUsageCost(request: RequestPrice, responseBody: unknown): { usd: n
   const rates = request.long && prompt > request.long.above_input_tokens ? request.long : request;
   const usd = ((inputTokens - cached) * rates.input + cached * (rates.cache_read ?? rates.input) + outputTokens * rates.output) / 1e6;
   return { usd, input_tokens: inputTokens, output_tokens: outputTokens };
+}
+
+function* streamEvents(text: string): Generator<Record<string, any>> {
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    if (event && typeof event === 'object') yield event;
+  }
+}
+
+export function sseUsage(text: string, provider?: string): Record<string, unknown> | null {
+  let merged: Record<string, unknown> = {};
+  let anthropic = provider === 'anthropic';
+  let complete = false;
+  for (const event of streamEvents(text)) {
+    if (event.type === 'message_start') {
+      anthropic = true;
+      complete = false;
+      merged = {};
+    } else if (event.type === 'message_delta') {
+      anthropic = true;
+      const output = event.usage?.output_tokens;
+      complete = Number.isSafeInteger(merged.input_tokens) && Number(merged.input_tokens) >= 0 && Number.isSafeInteger(output) && output >= 0;
+    } else if (anthropic) {
+      if (event.type === 'error') break;
+      continue;
+    }
+    for (const u of [event.usage, event.response?.usage, event.message?.usage, event.x_groq?.usage]) {
+      if (!u || typeof u !== 'object') continue;
+      for (const [k, v] of Object.entries(u)) if (typeof v === 'number' || (v && typeof v === 'object')) merged[k] = v;
+    }
+  }
+  if (anthropic && !complete) return null;
+  return Object.keys(merged).length ? merged : null;
 }
 
 /**

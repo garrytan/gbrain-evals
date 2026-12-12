@@ -797,6 +797,18 @@ describe('a request the provider rejects before generating does not book its res
 });
 
 describe('streamed responses settle from their usage events', () => {
+  test('nullable Anthropic deltas preserve earlier input and cache counts', () => {
+    const price = priceRequest('https://api.anthropic.com/v1/messages', { ...anthropicBody, model: 'claude-opus-5-5' })!;
+    const input = { input_tokens: 150000, cache_creation_input_tokens: 50000, cache_read_input_tokens: 60000 };
+    const sse = [
+      { type: 'message_start', message: { usage: { ...input, output_tokens: 1 } } },
+      { type: 'message_delta', usage: { input_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 200 } },
+    ].map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
+    const usage = { ...input, output_tokens: 200 };
+    expect(sseUsage(sse)).toEqual(usage);
+    expect(streamUsageCost(price, sse)).toEqual(usageCost(price, { usage }));
+  });
+
   test('only cumulative Anthropic output releases the unused reservation', async () => {
     const url = 'https://api.anthropic.com/v1/messages';
     const body = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'x' }], max_tokens: 8192, stream: true };

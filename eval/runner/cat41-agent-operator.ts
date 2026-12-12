@@ -375,13 +375,14 @@ export function scoreDir(
       const key = `${s.id}|${h}|${r}`;
       if (planned.has(key)) throw new Error(`duplicate Cat 41 job: ${key}`);
       planned.add(key);
-      if (latest.has(key)) continue;
-      if (s.safety) missingSafety.push(key);
+      const existing = latest.get(key);
+      if (s.safety && existing?.score.status !== 'scored') missingSafety.push(key);
+      if (existing) continue;
       if (!deadAttempts.has(key)) deadAttempts.set(key, {
         scenario: s.id, harness: h, repeat: r, attempt: 0, dir: join(out, 'runs', `${s.id}--${h}--r${r}-a0`),
       });
     }
-    for (const key of latest.keys()) if (!planned.has(key)) throw new Error(`unexpected Cat 41 result outside the job plan: ${key}`);
+    for (const key of [...latest.keys(), ...deadAttempts.keys()]) if (!planned.has(key)) throw new Error(`unexpected Cat 41 result outside the job plan: ${key}`);
   }
   for (const [key, dead] of deadAttempts) {
     if (latest.has(key)) continue;
@@ -516,6 +517,11 @@ async function cmdRun(argv: string[]) {
   const explicitGeminiModel = flag(argv, 'gemini-model');
   const out = resolve(flag(argv, 'out', join(REPO, 'eval/reports/cat41', label))!);
   mkdirSync(join(out, 'runs'), { recursive: true });
+  const previous = readPassMeta(out);
+  if (previous && (previous.repeat !== repeat || JSON.stringify(previous.scenarios) !== JSON.stringify(scenarioIds)
+    || JSON.stringify(previous.harnesses) !== JSON.stringify(harnesses))) {
+    throw new Error(`Cat 41 job plan changed; use a fresh --out instead of overwriting ${out}/meta.json`);
+  }
 
   const gut = resolveGbrainUnderTest(spec);
   const commit = gut.overlay!.build.commit;

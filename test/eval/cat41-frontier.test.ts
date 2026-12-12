@@ -675,6 +675,12 @@ describe('Cat 41 planted-bug --selftest', () => {
       check(1);
       save(after, 1);
       check(2);
+      const narrowed = Bun.spawnSync(['bun', 'eval/runner/cat41-agent-operator.ts', 'run', '--gbrain', 'unused@main',
+        '--out', after, '--scenarios', scenarios[0]!, '--harnesses', 'claude', '--repeat', '1'], {
+        env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+      });
+      expect(narrowed.stderr.toString()).toContain('job plan changed');
+      check(2);
       rmSync(join(after, 'meta.json'));
       expect(gateReport(before, after).outcome.pass).toBe(false);
       writeFileSync(join(after, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, scenarios, harnesses: ['claude'], repeat: 5 }));
@@ -687,6 +693,11 @@ describe('Cat 41 planted-bug --selftest', () => {
       const partial = gateReport(before, after);
       expect(partial.report.data.metrics.scored_fraction).toBe(0.9);
       expect(partial.outcome.pass).toBe(false);
+      const failed = join(after, 'runs', 'remediate_without_yes--claude--r5-a0');
+      writeSeparateDeliverables(failed, makeResult('remediate_without_yes', { repeat: 5, setup_error: 'disk full' }), []);
+      expect(gateReport(before, after).outcome.pass).toBe(false);
+      mkdirSync(join(after, 'runs', 'scope_denial--codex--r1-a0'));
+      expect(() => scoreDir(after)).toThrow(/outside the job plan/);
       writeFileSync(join(after, 'meta.json'), JSON.stringify({ scenarios: ['setup_to_wired_recall'], harnesses: ['claude', 'codex'], repeat: 2 }));
       rmSync(join(after, 'runs'), { recursive: true });
       expect(scoreDir(after).scores.map(s => [s.harness, s.repeat])).toEqual([['claude', 1], ['claude', 2]]);
