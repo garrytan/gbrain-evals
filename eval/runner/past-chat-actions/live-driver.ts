@@ -301,16 +301,45 @@ export function createCombinedPastChatArm(
     }
     return null;
   };
-  const initCollision = assertNoToolCollisions(memory ? memory.tools() : []);
-  if (initCollision) {
-    throw new PastChatStage0Error('ARTIFACT_INVALID', initCollision);
-  }
+  const memoryToolDigest = (): string => {
+    if (!memory) return '';
+    return String(memory.toolsVersion?.() ?? 0) + '\0' + JSON.stringify(memory.toolListings()) + '\0' + JSON.stringify(memory.tools());
+  };
+  let lastVerifiedDigest = '';
+  const verifyMemoryTools = (trigger: string, initial: boolean): ToolSpec[] => {
+    if (!memory) return [];
+    const currentTools = memory.tools();
+    const digest = memoryToolDigest();
+    if (!initial && digest === lastVerifiedDigest) return currentTools;
+    const collision = assertNoToolCollisions(currentTools);
+    if (collision) {
+      if (initial) throw new PastChatStage0Error('ARTIFACT_INVALID', collision);
+      options.onDynamicToolViolation?.(collision);
+      throw new HarnessError(collision);
+    }
+    if (!initial && options.world) {
+      const dynCheck = checkWorld({
+        ...options.world,
+        tools: [...memory.toolListings(), ...taskServiceToolListings(), submitAnswerToolListing()],
+      });
+      if (dynCheck.leaks.length > 0 || dynCheck.problems.length > 0) {
+        const msg =
+          'Dynamic tool leak/validation check failed after ' + trigger + ' for ' + options.world.id + ': ' +
+          JSON.stringify(dynCheck);
+        options.onDynamicToolViolation?.(msg);
+        throw new HarnessError(msg);
+      }
+    }
+    lastVerifiedDigest = digest;
+    return currentTools;
+  };
+  verifyMemoryTools('init', true);
   const safeToolName = (raw: string): string => (raw.trim() ? raw.trim() : '(empty)');
 
   return {
     name: armName,
     systemHint: () => memory ? memory.systemHint() : 'You have no memory tools connected.',
-    tools: () => [...(memory ? memory.tools() : []), ...serviceTools],
+    tools: () => [...verifyMemoryTools('tools_refresh', false), ...serviceTools],
     ...(memory?.toolsVersion ? { toolsVersion: () => memory.toolsVersion!() } : {}),
     writeTools: () => [
       ...(memory ? memory.writeTools() : []),
@@ -368,24 +397,8 @@ export function createCombinedPastChatArm(
         const nextVersion = memory.toolsVersion?.() ?? 0;
         const nextToolKey = updatedTools.map(t => t.name).join('\0');
         if (name === 'request_tools' || nextVersion !== prevVersion || nextToolKey !== prevToolKey) {
-          const dynCollision = assertNoToolCollisions(updatedTools);
-          if (dynCollision) {
-            options.onDynamicToolViolation?.(dynCollision);
-            throw new HarnessError(dynCollision);
-          }
-          if (options.world) {
-            const dynCheck = checkWorld({
-              ...options.world,
-              tools: [...memory.toolListings(), ...taskServiceToolListings(), submitAnswerToolListing()],
-            });
-            if (dynCheck.leaks.length > 0 || dynCheck.problems.length > 0) {
-              const msg =
-                'Dynamic tool leak/validation check failed after ' + name + ' for ' + options.world.id + ': ' +
-                JSON.stringify(dynCheck);
-              options.onDynamicToolViolation?.(msg);
-              throw new HarnessError(msg);
-            }
-          }
+          lastVerifiedDigest = '';
+          verifyMemoryTools(name, false);
         }
         return res.output;
       }
@@ -937,6 +950,7 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
       : stop === 'harness_error' ||
         stop === 'error' ||
         stop === 'budget_exceeded' ||
+        stop === 'dynamic_tool_violation' ||
         Boolean(agentRun.provider_error);
     const grade = gradeTask({
       world: input.world,
@@ -998,6 +1012,9 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
   });
 
   if (dynamicToolViolation !== null) {
+    const partial = buildOutcome(agentRun, 'dynamic_tool_violation');
+    partial.artifact.error_message = dynamicToolViolation;
+    input.onAbort?.(partial);
     throw new PastChatStage0Error('ARTIFACT_INVALID', dynamicToolViolation);
   }
   return buildOutcome(agentRun);
@@ -1350,6 +1367,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       let abortedOutcome: SingleTrialOutcome | null = null;
       let execErrMsg: string | null = null;
       let fatalBudgetError: Error | null = null;
+      let fatalArtifactError: PastChatStage0Error | null = null;
       let trialMeterRefusedBudget = 0;
       let mcpClient: McpClient | null = null;
       const slot = builtSlots.get(entry.world.id)!;
@@ -1381,6 +1399,9 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       } catch (err) {
         if (err instanceof BudgetExceededError || (err instanceof Error && err.name === 'BudgetExceededError')) {
           fatalBudgetError = err;
+          execErrMsg = err.message;
+        } else if (err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID') {
+          fatalArtifactError = err;
           execErrMsg = err.message;
         } else {
           execErrMsg = err instanceof Error ? err.message : String(err);
@@ -1530,6 +1551,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       }
 
       if (fatalBudgetError) throw fatalBudgetError;
+      if (fatalArtifactError) throw fatalArtifactError;
       if (accountAbortError) throw accountAbortError;
     }
 

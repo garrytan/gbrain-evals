@@ -476,6 +476,15 @@ export function evaluateStage0Gate(
     );
   }
 
+  // Reject any trial that hit a dynamic tool leak or collision violation regardless of infra error rate.
+  const dynamicViolations = trials.filter(t => t.stop === 'dynamic_tool_violation');
+  if (dynamicViolations.length > 0) {
+    reasons.push(
+      'detected ' + dynamicViolations.length + ' dynamic tool leak/collision violation(s): ' +
+      dynamicViolations.slice(0, 4).map(t => t.trial_id).join(', '),
+    );
+  }
+
   // Check cross-arm tool isolation across ALL trials (including infra-error trials).
   let crossArmViolations = 0;
   for (const t of trials) {
@@ -868,7 +877,8 @@ export async function regradeStage0RunDir(
           : saved.infra_error === true ||
             saved.stop === 'harness_error' ||
             saved.stop === 'error' ||
-            saved.stop === 'budget_exceeded';
+            saved.stop === 'budget_exceeded' ||
+            saved.stop === 'dynamic_tool_violation';
       const callLog = saved.call_log;
       const grade = gradeTask({
         world,

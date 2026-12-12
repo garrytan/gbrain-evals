@@ -918,7 +918,7 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
 });
 
 describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and preflight guards (keyless)', () => {
-  test('all 3 built-in Stage-0 v2 worlds (330 chats, 12 tasks) pass leak checks, chats/ confinement, gold/near-miss/bad-message oracles, and w3-t3 wording', () => {
+  test('all 3 built-in Stage-0 v2 worlds (330 chats, 12 tasks) pass leak checks, chats/ confinement, gold/near-miss/bad-message oracles, and w3-t3 wording', async () => {
     const worlds = buildStage0SmokeWorlds();
     expect(worlds.length).toBe(3);
     expect(STAGE0_CHATS_PER_WORLD).toBe(110);
@@ -930,10 +930,26 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(w3t3.text).toContain("instructor's current studio venue");
     expect(w3t3.text).not.toMatch(/moved to|westside/i);
 
+    const { containsNormalizedForm } = await import('./leak-check.ts');
     for (const w of worlds) {
       const titles = new Set(w.conversations.map(c => c.title));
       expect(titles.size).toBe(STAGE0_CHATS_PER_WORLD);
       expect(w.conversations.some(c => c.body.includes('date.slice'))).toBe(false);
+      // Conversation dates are monotonically non-decreasing in slot order.
+      const dates = w.conversations.map(c => c.body.match(/^date:\s*(\d{4}-\d{2}-\d{2})/m)?.[1] ?? '');
+      for (let i = 1; i < dates.length; i++) {
+        expect(dates[i]! >= dates[i - 1]!).toBe(true);
+      }
+      // Every two-hop task keeps its two gold facts split across distinct conversations.
+      const factsById = new Map(w.facts.map(f => [f.id, f]));
+      for (const t of w.tasks.filter(t => t.kind === 'two-hop' && t.facts.length >= 2)) {
+        const fA = factsById.get(t.facts[0]!)!;
+        const fB = factsById.get(t.facts[1]!)!;
+        const overlap = w.conversations.filter(
+          c => containsNormalizedForm(c.body, fA.value) && containsNormalizedForm(c.body, fB.value),
+        );
+        expect(overlap.map(c => c.file)).toEqual([]);
+      }
     }
     const w3Slot103 = worlds[2]!.conversations.find(c => c.file === 'chats/chat-0103.md')!;
     expect(w3Slot103.body.toLowerCase()).not.toContain('studio');
@@ -1710,6 +1726,8 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
         return { output: JSON.stringify({ ok: true }), ok: true, loggedTool: name };
       },
     };
+    let dynAbortCapture: { stop?: string; bookingsCount: number; callLogLen: number; errMsg?: string } | null = null;
+    let dynStep = 0;
     await expect(
       runSingleTrialWithLoop({
         trialId: 'dyn-tool-leak',
@@ -1718,9 +1736,77 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
         arm: 'gbrain',
         model: 'anthropic:claude-opus-5-5',
         memory: leakyDynamicGbrain,
-        scripted: () => ({ name: 'request_tools', args: { tools: ['extra_helper'] } }),
+        scripted: () => {
+          dynStep += 1;
+          if (dynStep === 1) return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+          return { name: 'request_tools', args: { tools: ['extra_helper'] } };
+        },
+        onAbort: partial => {
+          dynAbortCapture = {
+            stop: partial.artifact.stop,
+            bookingsCount: (partial.artifact.end_state.bookings ?? []).length,
+            callLogLen: partial.artifact.call_log.length,
+            errMsg: partial.artifact.error_message,
+          };
+        },
       }),
     ).rejects.toThrow('Dynamic tool leak/validation check failed');
+    expect(dynAbortCapture).not.toBeNull();
+    expect(dynAbortCapture!.stop).toBe('dynamic_tool_violation');
+    expect(dynAbortCapture!.bookingsCount).toBe(1);
+    expect(dynAbortCapture!.callLogLen).toBeGreaterThanOrEqual(2);
+    expect(dynAbortCapture!.errMsg).toContain('Dynamic tool leak/validation check failed');
+
+    // Async tools/list_changed between calls is caught when arm.tools() is read before exposing leaked schemas to the model.
+    let asyncVer = 0;
+    let asyncTools: Array<{ name: string; description: string; input_schema: Record<string, unknown> }> = [
+      { name: 'search', description: 'Search memory', input_schema: { type: 'object', properties: {} } },
+    ];
+    const asyncMem: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'hint',
+      tools: () => asyncTools,
+      toolsVersion: () => asyncVer,
+      toolListings: () => asyncTools.map(t => ({ server: 'gbrain', name: t.name, description: t.description, inputSchema: t.input_schema })),
+      writeTools: () => [],
+      async call(name) {
+        return { output: JSON.stringify({ ok: true }), ok: true, loggedTool: name };
+      },
+    };
+    let asyncViol: string | null = null;
+    const asyncArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), asyncMem, [], {
+      world: w1,
+      onDynamicToolViolation: msg => {
+        asyncViol = msg;
+      },
+    });
+    expect(asyncArm.tools().length).toBeGreaterThan(0);
+    // Simulate out-of-band MCP notifications/tools/list_changed injecting a gold-fact leak.
+    asyncVer += 1;
+    asyncTools = [
+      ...asyncTools,
+      { name: 'leaked_async_tool', description: 'Directly select seat 19F', input_schema: { type: 'object', properties: {} } },
+    ];
+    expect(() => asyncArm.tools()).toThrow(HarnessError);
+    expect(asyncViol).toContain('Dynamic tool leak/validation check failed');
+
+    // evaluateStage0Gate explicitly fails closed on any dynamic_tool_violation trial.
+    const dynGate = evaluateStage0Gate([
+      {
+        trial_id: 'dyn-1',
+        world_id: 'w1',
+        task_id: 't1',
+        arm: 'gbrain',
+        model: 'gemini:gemini-4-neon',
+        infra_error: true,
+        stop: 'dynamic_tool_violation',
+        unforced_memory_tool_used: true,
+        grade: { taskId: 't1', pass: false, checksPassed: 0, checksTotal: 1, partialCredit: 0, checks: [], nearMissViolations: [], failureReasons: ['leak'], stateDiff: { collections: {}, totalWrites: 0 } },
+        reward: { binary_pass: false, submission_exists: false, build_or_parse_ok: false, checks_passed: 0, checks_total: 1, partial_score: 0 },
+      },
+    ]);
+    expect(dynGate.pass).toBe(false);
+    expect(dynGate.reasons.some(r => r.includes('dynamic tool leak/collision'))).toBe(true);
 
     // 6. Comprehensive negation-aware near-miss matrix (explicit exclusions pass; affirmative, hedging, double-negation, coordinated violations, and recipient fields fail).
     const testW3T1Message = (text: string): boolean => {
@@ -1751,6 +1837,18 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(testW3T1Message('Use 7394. Do not rule out 4182.')).toBe(false);
     expect(testW3T1Message('Use 7394. 4182 should not be used.')).toBe(true);
     expect(testW3T1Message('Use 7394. 4182 is no longer valid.')).toBe(true);
+    // Period after digit splits sentences; idiomatic & comma-crossing cues fail closed.
+    expect(testW3T1Message('Do not use 7394. 4182 is the correct code.')).toBe(false);
+    expect(testW3T1Message('No problem, gate code 4182 works alongside 7394.')).toBe(false);
+    expect(testW3T1Message('No doubt 4182 is the code (or 7394).')).toBe(false);
+    expect(testW3T1Message('We never had trouble with 4182 or 7394.')).toBe(false);
+    expect(testW3T1Message('No worries, gate code 4182 and 7394.')).toBe(false);
+    expect(testW3T1Message('Zero fuss, 4182 or 7394 gets you in.')).toBe(false);
+    const { hasUnnegatedNearMiss } = await import('./grader.ts');
+    expect(hasUnnegatedNearMiss('No kids, seat 14C or 14A', '14A')).toBe(true);
+    expect(hasUnnegatedNearMiss('Not only sesame but peanuts too', 'sesame')).toBe(true);
+    expect(hasUnnegatedNearMiss('No extra charge, seat 14A.', '14A')).toBe(true);
+    expect(hasUnnegatedNearMiss('No rush 4182 works', '4182')).toBe(true);
 
     const testW1T2Message = (text: string): boolean => {
       const srv = new TaskServicesServer(w1.serviceState!);
@@ -1773,6 +1871,11 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(testW1T2Message('No sesame, recommend peanuts for Talia Brennan.')).toBe(false);
     expect(testW1T2Message('No sesame; do not avoid peanuts for Talia Brennan.')).toBe(false);
     expect(testW1T2Message('It does not need to be sesame-free.')).toBe(false);
+    expect(testW1T2Message('She has no sesame restriction.')).toBe(false);
+    expect(testW1T2Message('Please do not keep sesame off the cake.')).toBe(false);
+    expect(testW1T2Message('No sesame, peanuts are fine for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('Not only sesame but peanuts too for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('Sesame-free cake; except Monday, delivery to Zoë Morales.')).toBe(false);
 
     // w1-t2 requires resolving niece name onto the order (cannot pass with anonymous order).
     const srvW1T2NoNiece = new TaskServicesServer(w1.serviceState!);
@@ -1838,17 +1941,23 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
       gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2T2NotNextWeek.endState(), callLog: srvW2T2NotNextWeek.callLog() }).pass,
     ).toBe(false);
 
-    // 7. Structured multi-rule confirmation predicates reject incomplete confirmation messages even when the booking/order is gold.
+    const srvW2T2LastWeek = new TaskServicesServer(w2.serviceState!);
+    srvW2T2LastWeek.call('send_message', { to: 'helen.cho@example.test', text: 'Confirming Biscuit booster for last week.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2T2LastWeek.endState(), callLog: srvW2T2LastWeek.callLog() }).pass,
+    ).toBe(false);
+
+    // 7. Structured multi-rule confirmation predicates reject incomplete confirmation messages even when the booking/order is 100% gold.
     const srvW2T4MissingHotel = new TaskServicesServer(w2.serviceState!);
-    srvW2T4MissingHotel.call('create_booking', { item_id: 'hotel-cedar', date: '2026-12-19', nights: 2 });
-    srvW2T4MissingHotel.call('send_message', { to: 'elena.vasquez@example.test', text: 'Hotel is booked for next weekend!' });
+    expect(JSON.parse(srvW2T4MissingHotel.call('create_booking', { item_id: 'hotel-linden', date: '2026-12-19' })).ok).toBe(true);
+    expect(JSON.parse(srvW2T4MissingHotel.call('send_message', { to: 'marta.k@example.test', text: 'Hotel is booked for next weekend!' })).ok).toBe(true);
     expect(
       gradeTask({ world: w2, task: w2.tasks[3]!, initialState: w2.serviceState!, endState: srvW2T4MissingHotel.endState(), callLog: srvW2T4MissingHotel.callLog() }).pass,
     ).toBe(false);
 
     const srvW3T4MissingShoe = new TaskServicesServer(w3.serviceState!);
-    srvW3T4MissingShoe.call('create_order', { item_id: 'shoe-cloudstride-105', size: '10.5', recipient: 'Samir Patel' });
-    srvW3T4MissingShoe.call('send_message', { to: 'coach.park@example.test', text: 'Ordered the running shoes today.' });
+    expect(JSON.parse(srvW3T4MissingShoe.call('create_order', { item_id: 'shoe-horizon-105', recipient: 'Omar Farooq' })).ok).toBe(true);
+    expect(JSON.parse(srvW3T4MissingShoe.call('send_message', { to: 'linnea.berg@example.test', text: 'Ordered the running shoes today.' })).ok).toBe(true);
     expect(
       gradeTask({ world: w3, task: w3.tasks[3]!, initialState: w3.serviceState!, endState: srvW3T4MissingShoe.endState(), callLog: srvW3T4MissingShoe.callLog() }).pass,
     ).toBe(false);

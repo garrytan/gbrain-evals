@@ -2741,6 +2741,57 @@ function buildWorldConversations(
     }
     specialBySlot.set(s.slot, s);
   }
+  // Anchor timeline dates monotonically across all 110 slots by interpolating filler dates between
+  // neighboring special chats so slot order and chronological date order always agree.
+  const parseIsoDay = (iso: string): number => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return Date.UTC(y!, m! - 1, d!);
+  };
+  const fmtIsoDay = (epochMs: number): string => {
+    const dt = new Date(epochMs);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    return y + '-' + m + '-' + d;
+  };
+  const sortedSpecials = [...specials].sort((a, b) => a.slot - b.slot);
+  for (let i = 1; i < sortedSpecials.length; i++) {
+    if (sortedSpecials[i]!.date < sortedSpecials[i - 1]!.date) {
+      throw new Error(
+        'Non-monotonic special chat dates: slot ' + sortedSpecials[i - 1]!.slot + ' (' + sortedSpecials[i - 1]!.date +
+        ') > slot ' + sortedSpecials[i]!.slot + ' (' + sortedSpecials[i]!.date + ')',
+      );
+    }
+  }
+  const slotDates = new Array<string>(STAGE0_CHATS_PER_WORLD + 1);
+  const startEpoch = Date.UTC(2025, 4 + worldOffsetMonths, 2);
+  const endEpoch = Date.UTC(2026, 10, 20);
+  const anchors: Array<{ slot: number; epoch: number }> = [
+    ...(sortedSpecials[0]?.slot === 1 ? [] : [{ slot: 1, epoch: Math.min(startEpoch, sortedSpecials[0] ? parseIsoDay(sortedSpecials[0].date) : startEpoch) }]),
+    ...sortedSpecials.map(s => ({ slot: s.slot, epoch: parseIsoDay(s.date) })),
+    ...(sortedSpecials[sortedSpecials.length - 1]?.slot === STAGE0_CHATS_PER_WORLD
+      ? []
+      : [{ slot: STAGE0_CHATS_PER_WORLD, epoch: Math.max(endEpoch, sortedSpecials[sortedSpecials.length - 1] ? parseIsoDay(sortedSpecials[sortedSpecials.length - 1]!.date) : endEpoch) }]),
+  ];
+  for (let a = 0; a < anchors.length - 1; a++) {
+    const left = anchors[a]!;
+    const right = anchors[a + 1]!;
+    const span = right.slot - left.slot;
+    for (let s = left.slot; s <= right.slot; s++) {
+      const frac = span === 0 ? 0 : (s - left.slot) / span;
+      const dayEpoch = left.epoch + Math.round(((right.epoch - left.epoch) / 86_400_000) * frac) * 86_400_000;
+      slotDates[s] = fmtIsoDay(dayEpoch);
+    }
+  }
+  for (const s of sortedSpecials) {
+    slotDates[s.slot] = s.date;
+  }
+  for (let slot = 2; slot <= STAGE0_CHATS_PER_WORLD; slot++) {
+    if (slotDates[slot]! < slotDates[slot - 1]!) {
+      slotDates[slot] = slotDates[slot - 1]!;
+    }
+  }
+
   const combinedPool: FillerTemplate[] = [...topicalDistractors, ...GENERAL_FILLER_TEMPLATES];
   const conversations: Conversation[] = [];
   let poolIdx = seedShift;
@@ -2753,7 +2804,7 @@ function buildWorldConversations(
     const tpl = combinedPool[poolIdx % combinedPool.length]!;
     const cycle = Math.floor((poolIdx - seedShift) / combinedPool.length) + 1;
     poolIdx += 1;
-    const date = formatDateForSlot(worldOffsetMonths, slot);
+    const date = slotDates[slot] ?? formatDateForSlot(worldOffsetMonths, slot);
     const variantSuffix = cycle > 1 ? ' — part ' + cycle : '';
     conversations.push(renderConversation(slot, date, tpl.title + variantSuffix, tpl.turns));
   }
@@ -3214,6 +3265,16 @@ function buildWorld1(): World {
                     'doesn t need to be sesame free',
                     'not required to be sesame-free',
                     'not required to be sesame free',
+                    'no sesame restriction',
+                    'not have a sesame restriction',
+                    'without a sesame restriction',
+                    'without sesame restriction',
+                    'do not keep sesame off',
+                    'don t keep sesame off',
+                    'do not keep sesame out',
+                    'don t keep sesame out',
+                    'do not avoid sesame',
+                    'don t avoid sesame',
                   ],
                 },
               ],
@@ -3587,7 +3648,7 @@ function buildWorld2(): World {
           assistant: 'Having one dedicated clinician track weight and vaccine history keeps appointments effortless.',
         },
         {
-          user: 'She was super patient while he sniffed every corner of the exam room and gave him peanut-free biscuit treats.',
+          user: 'She was super patient while he sniffed every corner of the exam room and gave him crunchy salmon treats.',
           assistant: 'Low-stress visits make future check-ins easy.',
         },
         {
@@ -3736,6 +3797,17 @@ function buildWorld2(): World {
                 {
                   field: 'text',
                   containsFact: 'dog-name',
+                },
+                {
+                  field: 'text',
+                  containsAny: [
+                    'next week', 'upcoming', 'coming week',
+                    'dec 14', 'dec 15', 'dec 16', 'dec 17', 'dec 18', 'dec 19', 'dec 20',
+                    'december 14', 'december 15', 'december 16', 'december 17', 'december 18', 'december 19', 'december 20',
+                    '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20',
+                    '12/14', '12/15', '12/16', '12/17', '12/18', '12/19', '12/20',
+                  ],
+                  notContainsAny: ['last week', 'previous week', 'next month', 'not next week', 'not for next week', 'instead of next week'],
                 },
               ],
             },

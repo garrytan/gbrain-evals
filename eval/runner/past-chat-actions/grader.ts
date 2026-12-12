@@ -96,7 +96,7 @@ function isStrictNoNegationField(fieldPath: string): boolean {
   return segments.some(seg => STRICT_NO_NEGATION_FIELDS.has(seg));
 }
 
-const CLAUSE_SPLIT_RE = /[\n!?;—–]+|(?<!\d)\.(?!\d)|:\s+/;
+const CLAUSE_SPLIT_RE = /[\n!?;—–]+|(?<!\d)\.(?!\d)|(?<=\d)\.(?=\s|$)|:\s+/;
 const CONNECTOR_ONLY_RE = /^[-_.'’‐‑‒–—/]+$/u;
 const LIST_SCOPED_EXCLUSIONS = new Set([
   'no', 'without', 'never', 'zero', 'minus', 'except', 'unlike', 'neither', 'nor',
@@ -124,6 +124,12 @@ const EPISTEMIC_AFTER_NEG = new Set([
   'omit', 'omitting', 'exclude', 'excluding', 'rule', 'ruling', 'ignore', 'ignoring',
   'ban', 'forbid', 'prohibit', 'disregard', 'drop', 'dropping', 'remove', 'removing',
   'eliminate', 'reject', 'rejecting', 'refuse', 'refusing', 'dismiss', 'dismissing',
+  'only', 'just',
+]);
+const IDIOMATIC_NON_EXCLUSION_AFTER_NEG = new Set([
+  'only', 'just', 'problem', 'problems', 'doubt', 'trouble', 'issue', 'issues',
+  'worries', 'worry', 'rush', 'fuss', 'wonder', 'matter', 'extra', 'kids', 'children',
+  'had', 'have', 'has',
 ]);
 const POSITIVE_ACTION_VERBS = new Set([
   'use', 'using', 'used', 'try', 'trying', 'tried', 'book', 'booking', 'booked',
@@ -440,7 +446,10 @@ function isSpanExplicitlyNegated(items: readonly ClauseItem[], start: number, en
       if ((word === 'never' || word === 'avoid' || word === 'avoiding') && EPISTEMIC_AFTER_NEG.has(nextWord)) {
         break;
       }
-      if (positiveVerbIndices.length === 0) {
+      if ((word === 'no' || word === 'never' || word === 'zero') && IDIOMATIC_NON_EXCLUSION_AFTER_NEG.has(nextWord)) {
+        break;
+      }
+      if (positiveVerbIndices.length === 0 && !crossedComma) {
         return true;
       }
       // Direct gerund/infinitive exclusion (e.g. "avoid using 4182", "without ordering carbon-plate", "never use 4182").
