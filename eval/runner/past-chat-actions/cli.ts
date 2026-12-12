@@ -10,15 +10,15 @@
  *   --stage0 [--dry-run-fixtures --output]   Stage-0 smoke runner (live execution fails closed without
  *                                            --allow-paid, --paid-window, --window-cap-usd, --budget-usd).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { budgetOptionsFrom } from '../budget-ledger.ts';
 import { checkWorld, type World } from './leak-check.ts';
+import { runLiveStage0 } from './live-driver.ts';
 import { verifyConfinedWorldConversations } from './path-confinement.ts';
 import { computeResizingPlan } from './resizing.ts';
 import {
   assertStage0PaidGuard,
-  buildStage0Schedule,
   parseStage0PaidWindow,
   PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
   PastChatStage0Error,
@@ -26,6 +26,7 @@ import {
   runPastChatActionsSelftest,
   writeDryRunFixtureRunDir,
 } from './stage0.ts';
+import { materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
 
 function readFlag(argv: readonly string[], name: string): string | undefined {
   const eq = argv.find(a => a.startsWith(name + '='));
@@ -50,8 +51,9 @@ const USAGE = [
   '  bun eval/runner/past-chat-actions/cli.ts --mode regrade --input <run-dir> [--output <dir>] [--json]',
   '  bun eval/runner/past-chat-actions/cli.ts resizing --discordance <0..1> [--json]',
   '  bun eval/runner/past-chat-actions/cli.ts check-world <world.json> [--world-dir <dir>] [--json]',
+  '  bun eval/runner/past-chat-actions/cli.ts --materialize-stage0-worlds --output <dir> [--json]',
   '  bun eval/runner/past-chat-actions/cli.ts --stage0 --dry-run-fixtures --output <dir> [--json]',
-  '  bun eval/runner/past-chat-actions/cli.ts --stage0 --worlds-dir <dir> --allow-paid --paid-window <unit> --window-cap-usd <n> --budget-usd <n> [--models ...] [--json]',
+  '  bun eval/runner/past-chat-actions/cli.ts --stage0 (--worlds-dir <dir> | --built-in-stage0-worlds) --output <dir> --allow-paid --paid-window <unit> --window-cap-usd <n> --budget-usd <n> [--models ...] [--max-worlds <n>] [--max-turns <n>] [--json]',
 ].join('\n');
 
 export async function runCli(
@@ -147,6 +149,43 @@ export async function runCli(
     }
   }
 
+  if (hasFlag(argv, '--materialize-stage0-worlds') || firstPositional === 'materialize-stage0-worlds') {
+    const outputDir = readFlag(argv, '--output');
+    if (!outputDir) {
+      return { exitCode: 2, stdout: '', stderr: 'Missing required --output <dir> for --materialize-stage0-worlds\n' };
+    }
+    try {
+      const materialized = materializeStage0Worlds(resolve(outputDir));
+      const oracle = runStage0OracleCheck(materialized.map(m => m.world));
+      const summary = {
+        ok: oracle.ok,
+        outputDir: resolve(outputDir),
+        worlds: materialized.map(m => ({
+          id: m.world.id,
+          worldDir: m.worldDir,
+          chats: m.confinedChatCount,
+          tasks: m.world.tasks.length,
+          leaks: m.check.leaks.length,
+          problems: m.check.problems.length,
+        })),
+        oraclePass: oracle.outcomes.filter(o => o.goldPass).length,
+        oracleNearMissRejected: oracle.outcomes.filter(o => !o.nearMissPass).length,
+        oracleTotal: oracle.outcomes.length,
+      };
+      if (jsonOut) {
+        return { exitCode: oracle.ok ? 0 : 1, stdout: JSON.stringify(summary, null, 2) + '\n', stderr: '' };
+      }
+      return {
+        exitCode: oracle.ok ? 0 : 1,
+        stdout: 'Materialized ' + summary.worlds.length + ' leak-checked Stage-0 worlds into ' + summary.outputDir +
+          ' (oracle gold=' + summary.oraclePass + '/' + summary.oracleTotal + ', nearMissRejected=' + summary.oracleNearMissRejected + '/' + summary.oracleTotal + ')\n',
+        stderr: '',
+      };
+    } catch (err) {
+      return { exitCode: 1, stdout: '', stderr: (err instanceof Error ? err.message : String(err)) + '\n' };
+    }
+  }
+
   if (hasFlag(argv, '--stage0') || modeFlag === 'stage0') {
     if (hasFlag(argv, '--dry-run-fixtures')) {
       const outputDir = readFlag(argv, '--output');
@@ -174,32 +213,44 @@ export async function runCli(
       const modelsRaw = readFlag(argv, '--models');
       const requestedModels = modelsRaw ? modelsRaw.split(',').map(s => s.trim()).filter(Boolean) : [...PAST_CHAT_ACTIONS_UNDER_TEST_MODELS];
 
-      const ledgerPath = budgetOptionsFrom(argv).ledgerPath;
-      const verified = assertStage0PaidGuard({ allowPaid, paidWindow, budgetUsd, budgetRunId, ledgerPath, models: requestedModels });
+      const ledgerPath = readFlag(argv, '--ledger') ?? budgetOptionsFrom(argv).ledgerPath;
+      // Fail closed on paid guard BEFORE checking --output so unpaid invocations always report PAID_OPT_IN_REQUIRED first.
+      assertStage0PaidGuard({ allowPaid, paidWindow, budgetUsd, budgetRunId, ledgerPath, models: requestedModels });
       const worldsDir = readFlag(argv, '--worlds-dir');
-      if (!worldsDir || !existsSync(resolve(worldsDir))) {
-        throw new PastChatStage0Error('WORLDS_REQUIRED', 'Live Stage-0 requires an existing --worlds-dir containing leak-checked worlds and confined chats/');
+      const builtInWorlds = hasFlag(argv, '--built-in-stage0-worlds');
+      const outputDir = readFlag(argv, '--output');
+      if (!outputDir) {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live Stage-0 requires --output <dir> for trial, transcript, and regrade artifacts');
       }
-      const selftest = await runPastChatActionsSelftest();
-      if (!selftest.ok) {
-        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pre-flight keyless --selftest failed; refusing paid Stage-0 launch');
+      const maxWorldsRaw = readFlag(argv, '--max-worlds');
+      const maxTurnsRaw = readFlag(argv, '--max-turns');
+      const summary = await runLiveStage0({
+        allowPaid,
+        paidWindow,
+        budgetUsd,
+        budgetRunId,
+        ledgerPath,
+        models: requestedModels,
+        worldsDir,
+        builtInWorlds,
+        outputDir,
+        maxWorlds: maxWorldsRaw !== undefined ? Number(maxWorldsRaw) : undefined,
+        maxTurns: maxTurnsRaw !== undefined ? Number(maxTurnsRaw) : undefined,
+        gbrainSurface: readFlag(argv, '--gbrain-surface'),
+        onProgress: jsonOut ? undefined : msg => process.stderr.write(msg + '\n'),
+      });
+      if (jsonOut) {
+        return { exitCode: summary.regrade.gate.pass ? 0 : 1, stdout: JSON.stringify(summary, null, 2) + '\n', stderr: '' };
       }
-      const worldJsonPath = resolve(worldsDir, 'world.json');
-      if (!existsSync(worldJsonPath)) {
-        throw new PastChatStage0Error('WORLDS_REQUIRED', 'Expected world.json inside ' + worldsDir);
-      }
-      const world = JSON.parse(readFileSync(worldJsonPath, 'utf8')) as World;
-      const leakCheck = checkWorld(world);
-      if (leakCheck.leaks.length > 0 || leakCheck.problems.length > 0) {
-        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 world failed leak check before launch');
-      }
-      const confinedFiles = verifyConfinedWorldConversations(world, resolve(worldsDir));
-      const schedule = buildStage0Schedule([world], verified.models);
-      return {
-        exitCode: 2,
-        stdout: '',
-        stderr: 'Stage-0 preflight passed (' + verified.models.length + ' models, ' + confinedFiles.length + ' confined chats, ' + schedule.length + ' interleaved slots); live container/MCP execution is invoked by the dedicated Stage-0 pilot runner after worlds are generated.\n',
-      };
+      const g = summary.regrade.gate;
+      const lines = [
+        'past-chat-actions live Stage-0 (' + summary.run_id + ', trials=' + summary.trials_completed + ', regrade_parity=' + summary.regrade_parity_ok + ', network_attempts=' + summary.regrade.network_attempts + '): ' + (g.pass ? 'GO' : 'NO-GO'),
+        '  gbrain_activation=' + (g.gbrain_activation_rate * 100).toFixed(1) + '% files_baseline=' + (g.files_baseline_accuracy * 100).toFixed(1) + '% gbrain_accuracy=' + (g.gbrain_accuracy * 100).toFixed(1) + '%',
+        '  output_dir: ' + summary.output_dir,
+        '  audit_md: ' + summary.regrade.paths.auditMarkdown,
+        ...(g.reasons.length > 0 ? ['  gate_reasons: ' + g.reasons.join('; ')] : []),
+      ];
+      return { exitCode: g.pass ? 0 : 1, stdout: lines.join('\n') + '\n', stderr: '' };
     } catch (err) {
       const msg = err instanceof PastChatStage0Error ? err.code + ': ' + err.message : (err instanceof Error ? err.message : String(err));
       return { exitCode: 2, stdout: '', stderr: msg + '\n' };

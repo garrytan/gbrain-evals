@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
+import { createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop } from './live-driver.ts';
+import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
+import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
 import { collectConfinedImportFiles, createConfinedFilesServer, PathConfinementError, verifyConfinedWorldConversations } from './path-confinement.ts';
 import {
@@ -877,5 +880,137 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     const underTest = reg.experiments[0].models.filter((m: { role: string }) => m.role === 'under-test').map((m: { model: string }) => m.model);
     expect(underTest).toEqual(['claude-opus-5-5', 'gemini-4-neon', 'particle:particle-1']);
     expect(reg.experiments[0].models.some((m: { model: string }) => m.model.includes('gpt-6.2-sol'))).toBe(false);
+  });
+});
+
+describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and preflight guards (keyless)', () => {
+  test('all 3 built-in Stage-0 worlds (150 chats, 12 tasks) pass leak checks, chats/ confinement, gold oracle, and near-miss rejection', () => {
+    const worlds = buildStage0SmokeWorlds();
+    expect(worlds.length).toBe(3);
+    expect(worlds.reduce((n, w) => n + w.conversations.length, 0)).toBe(150);
+    expect(worlds.reduce((n, w) => n + w.tasks.length, 0)).toBe(12);
+
+    const tmp = mkdtempSync(join(tmpdir(), 'pca-s0-worlds-'));
+    try {
+      const mat = materializeStage0Worlds(tmp, worlds);
+      expect(mat.length).toBe(3);
+      for (const m of mat) {
+        expect(m.confinedChatCount).toBe(50);
+        expect(m.check.leaks).toEqual([]);
+        expect(m.check.problems).toEqual([]);
+      }
+      const oracle = runStage0OracleCheck(worlds);
+      expect(oracle.ok).toBe(true);
+      expect(oracle.outcomes.length).toBe(12);
+      expect(oracle.outcomes.every(o => o.goldPass && !o.nearMissPass)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('TaskServicesServer rejects invalid writes, promotes drafts cleanly, and records collection/recordId metadata', () => {
+    const world = buildSelftestFixtureWorld();
+    const srv = new TaskServicesServer(world.serviceState!);
+    const badOrder = JSON.parse(srv.call('create_order', { item_id: 'does-not-exist' }));
+    expect(badOrder.ok).toBe(false);
+
+    const goodOrder = JSON.parse(srv.call('create_order', { item_id: 'cake-sunflower' }));
+    expect(goodOrder.ok).toBe(true);
+    const draft = JSON.parse(srv.call('draft_message', { to: 'orders@bakery.test', text: 'Draft note' }));
+    expect(draft.ok).toBe(true);
+    const sent = JSON.parse(srv.call('send_message', { draft_id: draft.message.id, text: 'No sesame please for Talia Brennan.' }));
+    expect(sent.ok).toBe(true);
+
+    const grade = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: world.serviceState!,
+      endState: srv.endState(),
+      callLog: srv.callLog(),
+      arm: 'gbrain',
+    });
+    expect(grade.pass).toBe(true);
+    expect(srv.callLog().some(c => c.ok === false && c.tool === 'create_order')).toBe(true);
+    expect(srv.callLog().some(c => c.ok === true && c.collection === 'orders' && c.recordId === goodOrder.order.id)).toBe(true);
+  });
+
+  test('scripted runSingleTrialWithLoop executes confined files_grep + TaskServicesServer end-to-end with zero network calls', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pca-loop-e2e-'));
+    try {
+      const worlds = buildStage0SmokeWorlds().slice(0, 1);
+      const [mat] = materializeStage0Worlds(tmp, worlds);
+      const world = mat!.world;
+      const task = world.tasks[0]!; // w1-t1: book seat 19F
+      const memory = createFilesMemoryBackend(mat!.worldDir);
+
+      let step = 0;
+      const outcome = await runSingleTrialWithLoop({
+        trialId: 'scripted-files-w1-t1',
+        world,
+        task,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory,
+        scripted: () => {
+          step += 1;
+          if (step === 1) return { name: 'files_grep', args: { pattern: '(?i)legroom' } };
+          if (step === 2) return { name: 'create_booking', args: { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' } };
+          return { name: 'submit_answer', args: { answer: 'Booked 19F.', sources: ['chats/chat-0037.md'] } };
+        },
+      });
+
+      expect(outcome.grade.pass).toBe(true);
+      expect(outcome.artifact.call_log.some(c => c.server === 'files' && c.tool === 'grep')).toBe(true);
+      expect(outcome.artifact.call_log.some(c => c.server === 'errands' && c.tool === 'create_booking' && c.ok === true)).toBe(true);
+
+      const cliMat = await runCli(['--materialize-stage0-worlds', '--output', join(tmp, 'cli-worlds'), '--json']);
+      expect(cliMat.exitCode).toBe(0);
+      const parsed = JSON.parse(cliMat.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.oraclePass).toBe(12);
+      expect(parsed.oracleNearMissRejected).toBe(12);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('runProviderPreflights fails closed on missing key, 401/402/403/429, and empty 200, and passes on valid 200', async () => {
+    const fakeEnv = {
+      ANTHROPIC_API_KEY: ['sk', 'ant', 'fake'].join('-'),
+      GEMINI_API_KEY: ['gm', 'fake', 'key'].join('-'),
+      PARTICLE_API_KEY: ['pt', 'fake', 'key'].join('-'),
+      VOYAGE_API_KEY: ['vy', 'fake', 'key'].join('-'),
+    };
+
+    for (const status of [401, 402, 403, 429]) {
+      const badFetch = (async () => new Response('{"error":"denied"}', { status })) as unknown as typeof fetch;
+      await expect(
+        runProviderPreflights(['anthropic:claude-opus-5-5'], { env: fakeEnv, fetchImpl: badFetch }),
+      ).rejects.toThrow(PastChatStage0Error);
+    }
+
+    const emptyFetch = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
+    await expect(
+      runProviderPreflights(['gemini:gemini-4-neon'], { env: fakeEnv, fetchImpl: emptyFetch }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    const missingKeyEnv = { ...fakeEnv, PARTICLE_API_KEY: '' };
+    const okFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('anthropic.com')) return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }] }), { status: 200 });
+      if (url.includes('voyageai.com')) return new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2] }] }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      runProviderPreflights(['particle:particle-1'], { env: missingKeyEnv, fetchImpl: okFetch }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    const passed = await runProviderPreflights(PAST_CHAT_ACTIONS_UNDER_TEST_MODELS, {
+      includeVoyage: true,
+      env: fakeEnv,
+      fetchImpl: okFetch,
+    });
+    expect(passed.map(p => p.provider)).toEqual(['anthropic', 'gemini', 'particle', 'voyage']);
   });
 });

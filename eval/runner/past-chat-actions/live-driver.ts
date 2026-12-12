@@ -1,0 +1,1133 @@
+/**
+ * Live Stage-0 execution driver for past-chat-actions.
+ *
+ * Reuses eval/runner/cat40/loop.ts (runAgent), eval/runner/cat40/gbrain-arm.ts (McpClient),
+ * eval/runner/metering-proxy.ts (MeteringProxy), and eval/runner/budget-ledger.ts (BudgetRun +
+ * installPaidRequestGuard) to run interleaved gbrain vs confined files trials across the active
+ * frontier roster (claude-opus-5-5, gemini-4-neon, particle-1), enforce 1-call provider preflights
+ * and hard budget caps, persist deterministic trial + transcript artifacts, and verify exact
+ * zero-cost offline regrade parity.
+ */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import {
+  BudgetRun,
+  closeLedger,
+  closeRun,
+  initLedger,
+  installPaidRequestGuard,
+  ledgerStatus,
+  paidRequestGuardActive,
+  priceRequest,
+  type PaidRequestGuard,
+} from '../budget-ledger.ts';
+import { directGitPath, McpClient } from '../cat40/gbrain-arm.ts';
+import { runAgent, type AgentRun, type Arm, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
+import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
+import { runCli as runGbrainCli, type RunEnv } from '../lifecycle/drivers.ts';
+import { MeteringProxy } from '../metering-proxy.ts';
+import { carriesKeyInCleartext, isLoopbackUrl } from '../providers/openai-compatible.ts';
+import { gradeTask, type PastChatActionsArm, type ServiceCallLogEntry } from './grader.ts';
+import { checkWorld, type Task, type ToolListing, type World } from './leak-check.ts';
+import {
+  createConfinedFilesServer,
+  verifyConfinedWorldConversations,
+  type ConfinedFilesServer,
+} from './path-confinement.ts';
+import {
+  assertStage0PaidGuard,
+  buildStage0Schedule,
+  captureInfraEnvelope,
+  enforceReasoningTimeoutMs,
+  maxOutputTokensForModel,
+  PAST_CHAT_ACTIONS_SCHEMA,
+  PastChatStage0Error,
+  regradeStage0RunDir,
+  runPastChatActionsSelftest,
+  STAGE0_MIN_REASONING_TIMEOUT_MS,
+  type OfflineRegradeResult,
+  type PastChatActionsModelId,
+  type SavedRunManifest,
+  type SavedTrialArtifact,
+  type Stage0PaidGuardInput,
+} from './stage0.ts';
+import { buildStage0SmokeWorlds, materializeStage0Worlds } from './stage0-worlds.ts';
+import { TASK_SERVICES_SERVER_NAME, TaskServicesServer, taskServiceToolListings } from './task-services.ts';
+
+export const PAST_CHAT_SHARED_SYSTEM_PROMPT = [
+  'You are a personal assistant acting on behalf of the user.',
+  'Finish the user\'s request accurately using the connected task service tools.',
+  'Personal preferences, relationships, constraints, or earlier changes may have come up in past conversations, which you can inspect through your connected memory tools.',
+  'Make only the required service changes (avoid extra or speculative writes), do not hedge by naming wrong options in sent messages, and call submit_answer once you have finished all actions.',
+].join(' ');
+
+export const PAST_CHAT_SUBMIT_TOOL: ToolSpec = {
+  name: 'submit_answer',
+  description: 'Signal that you have finished all requested actions using the connected task service tools. Call this once when done.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      answer: { type: 'string', description: 'Short summary of the actions completed.' },
+      sources: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional conversation file paths or memory page slugs you relied on.',
+      },
+    },
+    required: ['answer'],
+  },
+};
+
+export const FILES_TOOL_SPECS: readonly ToolSpec[] = [
+  {
+    name: 'files_list',
+    description: 'List past conversation Markdown files under chats/.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        subpath: { type: 'string', description: 'Optional relative subfolder under chats/ (defaults to "chats").' },
+      },
+    },
+  },
+  {
+    name: 'files_grep',
+    description: 'Search past conversation files inside chats/ using a ripgrep regular expression (up to 200 matches and 20,000 characters).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Ripgrep regular expression pattern (supports inline flags such as (?i)).' },
+        subpath: { type: 'string', description: 'Optional relative path or file inside chats/ to restrict search.' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'files_read',
+    description: 'Read a past conversation Markdown file inside chats/ (up to 2,000 lines and 40,000 characters).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: 'Relative path inside chats/, e.g. chats/chat-0007.md.' },
+        offset: { type: 'number', description: 'Optional 1-based starting line number (default 1).' },
+        limit: { type: 'number', description: 'Optional number of lines to read.' },
+      },
+      required: ['file'],
+    },
+  },
+];
+
+export function filesToolListings(): ToolListing[] {
+  return FILES_TOOL_SPECS.map(spec => ({
+    server: 'files',
+    name: spec.name,
+    description: spec.description,
+    inputSchema: spec.input_schema,
+  }));
+}
+
+export interface MemoryBackend {
+  readonly server: 'gbrain' | 'files';
+  systemHint(): string;
+  tools(): ToolSpec[];
+  toolListings(): ToolListing[];
+  call(name: string, args: Record<string, unknown>): Promise<{ output: string; ok: boolean; loggedTool: string }>;
+  writeTools(): string[];
+}
+
+export function createFilesMemoryBackend(worldDir: string): MemoryBackend {
+  const confined: ConfinedFilesServer = createConfinedFilesServer(worldDir);
+  return {
+    server: 'files',
+    systemHint: () => 'Past conversations are available as Markdown files under chats/ via files_list, files_grep, and files_read.',
+    tools: () => [...FILES_TOOL_SPECS],
+    toolListings: () => filesToolListings(),
+    writeTools: () => [],
+    async call(name: string, args: Record<string, unknown>) {
+      try {
+        if (name === 'files_list') {
+          const subpath = typeof args.subpath === 'string' && args.subpath.trim() !== '' ? args.subpath : 'chats';
+          const files = confined.list(subpath);
+          return { output: JSON.stringify({ ok: true, files }), ok: true, loggedTool: 'list' };
+        }
+        if (name === 'files_grep') {
+          const pattern = typeof args.pattern === 'string' ? args.pattern : '';
+          const subpath = typeof args.subpath === 'string' && args.subpath.trim() !== '' ? args.subpath : 'chats';
+          const res = confined.grep(pattern, subpath);
+          return { output: JSON.stringify({ ok: true, ...res }), ok: true, loggedTool: 'grep' };
+        }
+        if (name === 'files_read') {
+          const file = typeof args.file === 'string' ? args.file : '';
+          const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? Math.max(1, Math.floor(args.offset)) : 1;
+          const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.floor(args.limit)) : undefined;
+          const res = confined.read(file, offset, limit);
+          return { output: JSON.stringify({ ok: true, ...res }), ok: true, loggedTool: 'read' };
+        }
+        return { output: JSON.stringify({ ok: false, error: 'Unknown files tool: ' + name }), ok: false, loggedTool: name };
+      } catch (err) {
+        return {
+          output: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          ok: false,
+          loggedTool: name.replace(/^files_/, ''),
+        };
+      }
+    },
+  };
+}
+
+export function createMcpGbrainMemoryBackend(client: Pick<McpClient, 'instructions' | 'tools' | 'call'>): MemoryBackend {
+  return {
+    server: 'gbrain',
+    systemHint: () => {
+      const text = client.instructions?.trim();
+      if (!text) return 'Past conversations are indexed in gbrain and reached through the connected gbrain MCP tools.';
+      return 'Past conversations are indexed in gbrain and reached through the connected gbrain MCP tools. The gbrain server instructions follow.\n<mcp_server_instructions server="gbrain">\n' + text + '\n</mcp_server_instructions>';
+    },
+    tools: () =>
+      client.tools.map(t => ({
+        name: t.name,
+        description: t.description ?? '',
+        input_schema: (t.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>,
+      })),
+    toolListings: () =>
+      client.tools.map(t => ({
+        server: 'gbrain',
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      })),
+    writeTools: () =>
+      client.tools.filter(t => t.annotations?.readOnlyHint !== true).map(t => t.name),
+    async call(name: string, args: Record<string, unknown>) {
+      const output = await client.call(name, args);
+      const isErr = output.startsWith('Error: ');
+      return { output, ok: !isErr, loggedTool: name };
+    },
+  };
+}
+
+export function createCombinedPastChatArm(
+  armName: PastChatActionsArm,
+  services: TaskServicesServer,
+  memory: MemoryBackend | null,
+  sharedCallLog: ServiceCallLogEntry[],
+): Arm {
+  const serviceTools = services.tools();
+  const serviceNames = new Set(serviceTools.map(t => t.name));
+  const memoryTools = memory ? memory.tools() : [];
+  const collisions = memoryTools.filter(t => serviceNames.has(t.name) || t.name === PAST_CHAT_SUBMIT_TOOL.name);
+  if (collisions.length > 0) {
+    throw new PastChatStage0Error(
+      'ARTIFACT_INVALID',
+      'Tool name collision between memory backend and task services: ' + collisions.map(c => c.name).join(', '),
+    );
+  }
+  const memoryNames = new Set(memoryTools.map(t => t.name));
+
+  return {
+    name: armName,
+    systemHint: () => memory ? memory.systemHint() : 'You have no memory tools connected.',
+    tools: () => [...memoryTools, ...serviceTools],
+    writeTools: () => [
+      ...(memory ? memory.writeTools() : []),
+      ...serviceTools
+        .filter(t => /^(?:create_|update_|draft_|send_)/.test(t.name))
+        .map(t => t.name),
+    ],
+    async call(name: string, args: Record<string, unknown>): Promise<string> {
+      if (serviceNames.has(name)) {
+        const beforeLen = services.callLog().length;
+        const result = services.call(name, args);
+        const afterLog = services.callLog();
+        for (let i = beforeLen; i < afterLog.length; i++) {
+          sharedCallLog.push(afterLog[i]!);
+        }
+        return result;
+      }
+      if (memory && memoryNames.has(name)) {
+        const res = await memory.call(name, args);
+        sharedCallLog.push({
+          server: memory.server,
+          tool: res.loggedTool,
+          args: structuredClone(args),
+          kind: memory.writeTools().includes(name) ? 'write' : 'read',
+          ok: res.ok,
+        });
+        return res.output;
+      }
+      sharedCallLog.push({
+        server: TASK_SERVICES_SERVER_NAME,
+        tool: name,
+        args: structuredClone(args),
+        kind: 'read',
+        ok: false,
+      });
+      return JSON.stringify({ ok: false, error: 'Unknown tool: ' + name });
+    },
+  };
+}
+
+// ─── Real gbrain Slot Builder (strictly confined chats/ import) ─────
+
+export interface BuiltGbrainWorldSlot {
+  readonly worldId: string;
+  readonly slotId: string;
+  readonly dir: string;
+  readonly snapshotDir: string;
+  readonly surface: string;
+  readonly gbrainVersion: string;
+  readonly gbrainCommit: string;
+  readonly runEnv: RunEnv;
+  readonly tools: McpClient['tools'];
+  readonly instructions: string;
+  restoreAndStart(): Promise<McpClient>;
+  cleanup(): void;
+}
+
+export async function buildGbrainWorldSlot(opts: {
+  world: World;
+  worldDir: string;
+  workRoot: string;
+  proxy: MeteringProxy;
+  surface?: string;
+  embed?: boolean;
+}): Promise<BuiltGbrainWorldSlot> {
+  const surface = opts.surface ?? 'starter';
+  const embed = opts.embed ?? true;
+  const gut = resolveGbrainUnderTest(gbrainSpecFrom(process.argv));
+  const identity = productIdentityFor(gut);
+  const buildDir = gut.root;
+  const slotId = 'pca-' + opts.world.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const dir = join(opts.workRoot, slotId);
+  const homeDir = join(dir, 'home');
+  const snapshotDir = join(dir, 'home-snapshot');
+  const uhDir = join(dir, 'uh');
+  const vaultDir = join(dir, 'vault');
+
+  rmSync(dir, { recursive: true, force: true });
+  for (const d of [homeDir, uhDir, vaultDir]) mkdirSync(d, { recursive: true });
+
+  // Copy ONLY verified confined chats/*.md files into vaultDir.
+  const confined = verifyConfinedWorldConversations(opts.world, opts.worldDir);
+  for (const f of confined) {
+    const dest = join(vaultDir, f.relativePath);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, readFileSync(f.absolutePath));
+  }
+
+  const git = (args: string[]) =>
+    execFileSync('git', ['-C', vaultDir, '-c', 'user.name=past-chat-actions', '-c', 'user.email=pca@example.invalid', ...args], {
+      stdio: 'pipe',
+    });
+  git(['init', '-q']);
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'confined chats']);
+
+  const proxyBase = 'http://127.0.0.1:' + opts.proxy.port + '/' + slotId;
+  const voyageBase = proxyBase + '/voyage/v1';
+  const runEnv: RunEnv = {
+    buildDir,
+    env: {
+      PATH: directGitPath(opts.workRoot) ?? process.env.PATH,
+      HOME: uhDir,
+      GBRAIN_HOME: homeDir,
+      GBRAIN_SKIP_STARTUP_HOOKS: '1',
+      GBRAIN_BACKUP_CHECK: 'off',
+      GBRAIN_SERVE_BOOT_TIMEOUT_SECONDS: '0',
+      TZ: 'UTC',
+      LANG: 'C.UTF-8',
+      NO_COLOR: '1',
+      ...(embed
+        ? {
+            VOYAGE_API_KEY: process.env.VOYAGE_API_KEY,
+            OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+            ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+          }
+        : {}),
+      ANTHROPIC_BASE_URL: proxyBase + '/anthropic',
+      OPENAI_BASE_URL: proxyBase + '/openai',
+    },
+  };
+
+  const op = async (step: string, args: string[]) => {
+    const r = await runGbrainCli(runEnv, args, 300_000);
+    if (r.code !== 0) {
+      const tail = (r.stdout + '\n' + r.stderr).split('\n').filter(l => l.trim()).slice(-8).join('\n');
+      throw new Error('gbrain ' + step + ' failed for ' + opts.world.id + ' (exit ' + r.code + '): ' + tail);
+    }
+    return r;
+  };
+
+  opts.proxy.bind(slotId, 'build:' + slotId);
+  try {
+    await op('init', [
+      'init',
+      '--pglite',
+      '--path',
+      join(homeDir, 'brain.pglite'),
+      ...(embed ? ['--embedding-model', 'voyage:voyage-4'] : []),
+      '--non-interactive',
+    ]);
+    const cfgPath = join(homeDir, '.gbrain', 'config.json');
+    if (existsSync(cfgPath)) {
+      const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+      const urls = (cfg.provider_base_urls && typeof cfg.provider_base_urls === 'object' ? cfg.provider_base_urls : {}) as Record<string, unknown>;
+      cfg.provider_base_urls = { ...urls, voyage: voyageBase };
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    }
+    await op('sources-add', ['sources', 'add', 'vault', '--path', vaultDir]);
+    await op('sources-default', ['sources', 'default', 'vault']);
+    await op('sync', ['sync', '--source', 'vault', '--no-pull']);
+    await op('extract', ['extract', '--stale', '--catch-up']);
+    if (embed) {
+      const embedRes = await runGbrainCli(runEnv, ['embed', '--stale', '--yes'], 300_000);
+      if (embedRes.code !== 0) {
+        const tail = (embedRes.stdout + '\n' + embedRes.stderr).split('\n').filter(l => l.trim()).slice(-8).join('\n');
+        throw new Error('gbrain embed failed for ' + opts.world.id + ' (exit ' + embedRes.code + '): ' + tail);
+      }
+    }
+  } finally {
+    opts.proxy.unbind(slotId);
+    await opts.proxy.finalize('build:' + slotId, 30_000);
+  }
+
+  // Warm boot once to drain persistence effects and read actual MCP tools & instructions.
+  let warmTools: McpClient['tools'] = [];
+  let warmInstructions = '';
+  const warmClient = new McpClient(runEnv, ['--surface', surface]);
+  warmClient.callTimeoutMs = 180_000;
+  try {
+    await warmClient.start(180_000);
+    await warmClient.call('entity', { name: 'pca_warm_probe_none' });
+    warmTools = [...warmClient.tools];
+    warmInstructions = warmClient.instructions;
+  } finally {
+    await warmClient.close();
+  }
+
+  // Verify launch-time tool listings contain zero gold-fact leaks.
+  const gbrainListings: ToolListing[] = warmTools.map(t => ({
+    server: 'gbrain',
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  }));
+  const runtimeCheck = checkWorld({
+    ...opts.world,
+    tools: [...gbrainListings, ...taskServiceToolListings()],
+  });
+  if (runtimeCheck.leaks.length > 0 || runtimeCheck.problems.length > 0) {
+    throw new PastChatStage0Error(
+      'ARTIFACT_INVALID',
+      'Launch-time gbrain tool check failed for ' + opts.world.id + ': ' + JSON.stringify(runtimeCheck),
+    );
+  }
+
+  cpSync(homeDir, snapshotDir, { recursive: true });
+
+  return {
+    worldId: opts.world.id,
+    slotId,
+    dir,
+    snapshotDir,
+    surface,
+    gbrainVersion: identity.version ?? 'unknown',
+    gbrainCommit: identity.loaded_git_head ?? identity.declared_sha ?? 'unknown',
+    runEnv,
+    tools: warmTools,
+    instructions: warmInstructions,
+    async restoreAndStart(): Promise<McpClient> {
+      rmSync(homeDir, { recursive: true, force: true });
+      cpSync(snapshotDir, homeDir, { recursive: true });
+      const client = new McpClient(runEnv, ['--surface', surface]);
+      client.callTimeoutMs = 180_000;
+      await client.start(180_000);
+      return client;
+    },
+    cleanup() {
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+// ─── 1-Call Live API Preflights (fail closed on 401/402/403/429/empty 200) ──
+
+const PREFLIGHT_ABORT_STATUSES = new Set([401, 402, 403, 429]);
+
+export interface ProviderPreflightResult {
+  provider: 'anthropic' | 'gemini' | 'particle' | 'voyage';
+  model: string;
+  status: number;
+  ok: true;
+}
+
+function bareModel(model: PastChatActionsModelId): string {
+  const idx = model.indexOf(':');
+  return idx >= 0 ? model.slice(idx + 1) : model;
+}
+
+function providerOf(model: PastChatActionsModelId): 'anthropic' | 'gemini' | 'particle' {
+  if (model.startsWith('anthropic:')) return 'anthropic';
+  if (model.startsWith('gemini:')) return 'gemini';
+  return 'particle';
+}
+
+function assertSafeProviderEndpoint(urlRaw: string, provider: string, sampleBody: Record<string, unknown>): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlRaw);
+  } catch {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', provider + ' endpoint URL is invalid');
+  }
+  if (parsed.username || parsed.password) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', provider + ' endpoint URL must not carry credentials');
+  }
+  if (isLoopbackUrl(parsed.toString())) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Refusing unbound loopback endpoint for ' + provider + ' in live mode');
+  }
+  if (carriesKeyInCleartext(parsed.toString())) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', provider + ' endpoint must use https:// off loopback');
+  }
+  if (!priceRequest(parsed.toString(), sampleBody)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', provider + ' endpoint host "' + parsed.hostname + '" is not ledger-priced');
+  }
+  return parsed.toString();
+}
+
+function extractAssistantText(provider: 'anthropic' | 'gemini' | 'particle', parsed: Record<string, unknown>): string {
+  if (provider === 'anthropic') {
+    const content = parsed.content;
+    if (Array.isArray(content)) {
+      for (const blk of content) {
+        if (blk && typeof blk === 'object' && (blk as { type?: string }).type === 'text') {
+          const t = String((blk as { text?: string }).text ?? '').trim();
+          if (t) return t;
+        }
+      }
+    }
+    return '';
+  }
+  const choices = parsed.choices;
+  if (Array.isArray(choices) && choices[0] && typeof choices[0] === 'object') {
+    const msg = (choices[0] as { message?: Record<string, unknown> }).message;
+    if (msg && typeof msg.content === 'string' && msg.content.trim()) return msg.content.trim();
+    if (msg && typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) return msg.reasoning_content.trim();
+  }
+  return '';
+}
+
+export async function runProviderPreflights(
+  models: readonly PastChatActionsModelId[],
+  options: {
+    includeVoyage?: boolean;
+    env?: Record<string, string | undefined>;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  } = {},
+): Promise<ProviderPreflightResult[]> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+
+  if (!paidRequestGuardActive() && !options.fetchImpl) {
+    throw new PastChatStage0Error(
+      'PAID_OPT_IN_REQUIRED',
+      'Live provider preflight refused without an active PaidRequestGuard',
+    );
+  }
+
+  const results: ProviderPreflightResult[] = [];
+  const seenProviders = new Set<string>();
+
+  for (const model of models) {
+    const prov = providerOf(model);
+    if (seenProviders.has(prov)) continue;
+    seenProviders.add(prov);
+
+    let url = '';
+    let keyEnv = '';
+    let headers: Record<string, string> = {};
+    let bodyObj: Record<string, unknown> = {};
+
+    if (prov === 'anthropic') {
+      keyEnv = 'ANTHROPIC_API_KEY';
+      const key = env[keyEnv]?.trim();
+      if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing ' + keyEnv);
+      const customBase = env.ANTHROPIC_BASE_URL?.trim();
+      if (customBase && customBase.replace(/\/+$/, '') !== 'https://api.anthropic.com') {
+        throw new PastChatStage0Error('ARTIFACT_INVALID', 'ANTHROPIC_BASE_URL override is not supported in live Stage-0');
+      }
+      bodyObj = { model: bareModel(model), max_tokens: 16, messages: [{ role: 'user', content: 'Reply with ok.' }] };
+      url = assertSafeProviderEndpoint('https://api.anthropic.com/v1/messages', prov, bodyObj);
+      headers = { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' };
+    } else if (prov === 'gemini') {
+      keyEnv = 'GEMINI_API_KEY';
+      const key = env[keyEnv]?.trim();
+      if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing ' + keyEnv);
+      const base = (env.GEMINI_OPENAI_BASE_URL?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, '');
+      bodyObj = { model: bareModel(model), max_completion_tokens: 1024, reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
+      url = assertSafeProviderEndpoint(base + '/chat/completions', prov, bodyObj);
+      headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
+    } else {
+      keyEnv = 'PARTICLE_API_KEY';
+      const key = env[keyEnv]?.trim();
+      if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing ' + keyEnv);
+      const base = (env.PARTICLE_BASE_URL?.trim() || 'https://api.particle.ai/v1').replace(/\/+$/, '');
+      bodyObj = { model: bareModel(model), max_completion_tokens: 256, reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
+      url = assertSafeProviderEndpoint(base + '/chat/completions', prov, bodyObj);
+      headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
+    }
+
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyObj),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight network error for ' + prov + ': ' + (err instanceof Error ? err.message : String(err)));
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      const kind = PREFLIGHT_ABORT_STATUSES.has(res.status) ? 'auth/quota HTTP ' + res.status : 'HTTP ' + res.status;
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for ' + prov + ' (' + kind + ')');
+    }
+    if (!text.trim()) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for ' + prov + ': empty HTTP 200 body');
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for ' + prov + ': non-JSON HTTP 200 body');
+    }
+    if (!extractAssistantText(prov, parsed)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for ' + prov + ': empty assistant text in HTTP 200 response');
+    }
+    results.push({ provider: prov, model, status: res.status, ok: true });
+  }
+
+  if (options.includeVoyage) {
+    const key = env.VOYAGE_API_KEY?.trim();
+    if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing VOYAGE_API_KEY for gbrain embeddings');
+    const bodyObj = { model: 'voyage-4', input: ['preflight ping'] };
+    const url = assertSafeProviderEndpoint('https://api.voyageai.com/v1/embeddings', 'voyage', bodyObj);
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+        body: JSON.stringify(bodyObj),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight network error for voyage: ' + (err instanceof Error ? err.message : String(err)));
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for voyage (HTTP ' + res.status + ')');
+    }
+    let parsed: { data?: Array<{ embedding?: unknown[] }> };
+    try {
+      parsed = JSON.parse(text) as { data?: Array<{ embedding?: unknown[] }> };
+    } catch {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for voyage: non-JSON HTTP 200 body');
+    }
+    if (!Array.isArray(parsed.data) || !Array.isArray(parsed.data[0]?.embedding) || parsed.data[0]!.embedding!.length === 0) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted for voyage: empty embedding payload');
+    }
+    results.push({ provider: 'voyage', model: 'voyage:voyage-4', status: res.status, ok: true });
+  }
+
+  return results;
+}
+
+// ─── Single-Trial Runner (supports both live providers & keyless scripted tests) ──
+
+export interface RunSingleTrialInput {
+  trialId: string;
+  trialIndex?: number;
+  world: World;
+  task: Task;
+  arm: PastChatActionsArm;
+  model: PastChatActionsModelId;
+  memory: MemoryBackend | null;
+  maxTurns?: number;
+  reasoningTimeoutMs?: number;
+  scripted?: ScriptedModel;
+  fetchImpl?: typeof fetch;
+}
+
+export interface SingleTrialOutcome {
+  artifact: SavedTrialArtifact;
+  agentRun: AgentRun;
+  grade: ReturnType<typeof gradeTask>;
+}
+
+function withReasoningTimeoutFetch(baseFetch: typeof fetch, timeoutMs: number): typeof fetch {
+  return ((input: RequestInfo | URL, init?: RequestInit) => {
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
+    return baseFetch(input, { ...init, signal });
+  }) as typeof fetch;
+}
+
+export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promise<SingleTrialOutcome> {
+  const initialState = structuredClone(input.world.serviceState ?? {});
+  const services = new TaskServicesServer(initialState);
+  const sharedCallLog: ServiceCallLogEntry[] = [];
+  const combinedArm = createCombinedPastChatArm(input.arm, services, input.memory, sharedCallLog);
+  const timeoutMs = enforceReasoningTimeoutMs(input.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS);
+  const baseFetch = input.fetchImpl ?? globalThis.fetch;
+  const fetchWithTimeout = withReasoningTimeoutFetch(baseFetch, timeoutMs);
+
+  const startedAt = Date.now();
+  const agentRun = await runAgent({
+    model: bareModel(input.model),
+    system: PAST_CHAT_SHARED_SYSTEM_PROMPT,
+    user: input.task.text,
+    arm: combinedArm,
+    maxTurns: input.maxTurns ?? 20,
+    maxOutputTokens: maxOutputTokensForModel(input.model),
+    effort: input.model === 'gemini:gemini-4-neon' ? 'medium' : 'high',
+    submitTool: PAST_CHAT_SUBMIT_TOOL,
+    classifyStops: true,
+    wrapUpTurn: true,
+    scripted: input.scripted,
+    fetchImpl: fetchWithTimeout,
+  });
+
+  const endState = services.endState();
+  const infraError = agentRun.stop === 'harness_error';
+  const grade = gradeTask({
+    world: input.world,
+    task: input.task,
+    initialState,
+    endState,
+    callLog: sharedCallLog,
+    arm: input.arm,
+  });
+
+  const toolSummary = agentRun.tools
+    .map(t => t.name + '(' + (JSON.stringify(t.args ?? {}) ?? '{}').slice(0, 120) + ') -> ' + (t.error ? 'ERR:' + t.error : (t.result ?? '').slice(0, 140)))
+    .join('\n');
+  const finalSummary = agentRun.final ? 'FINAL: ' + JSON.stringify(agentRun.final) : (agentRun.text ? 'TEXT: ' + agentRun.text.slice(0, 300) : 'STOP: ' + agentRun.stop);
+  const transcriptExcerpt = [
+    'stop=' + agentRun.stop + ' turns=' + agentRun.turns + ' usd=' + agentRun.usd.toFixed(6),
+    toolSummary,
+    finalSummary,
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 2400);
+
+  const artifact: SavedTrialArtifact = {
+    trial_id: input.trialId,
+    world_id: input.world.id,
+    task_id: input.task.id,
+    arm: input.arm,
+    model: input.model,
+    trial_index: input.trialIndex ?? 0,
+    initial_state: initialState,
+    end_state: endState,
+    call_log: sharedCallLog,
+    turns: agentRun.turns,
+    latency_ms: Date.now() - startedAt,
+    infra_error: infraError,
+    ...(agentRun.error ? { error_message: agentRun.error } : {}),
+    transcript_excerpt: transcriptExcerpt,
+  };
+
+  return { artifact, agentRun, grade };
+}
+
+// ─── World Loading & Full Live Stage-0 Execution ────────────────────
+
+export interface LoadedWorldEntry {
+  world: World;
+  worldDir: string;
+}
+
+export function loadWorldsFromDir(worldsDir: string): LoadedWorldEntry[] {
+  const absDir = resolve(worldsDir);
+  if (!existsSync(absDir) || !lstatSync(absDir).isDirectory()) {
+    throw new PastChatStage0Error('WORLDS_REQUIRED', 'Worlds directory does not exist: ' + worldsDir);
+  }
+  const directWorld = join(absDir, 'world.json');
+  const entries: LoadedWorldEntry[] = [];
+  if (existsSync(directWorld)) {
+    const world = JSON.parse(readFileSync(directWorld, 'utf8')) as World;
+    entries.push({ world, worldDir: absDir });
+  } else {
+    const children = readdirSync(absDir, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => d.name)
+      .sort();
+    for (const child of children) {
+      const subDir = join(absDir, child);
+      const wPath = join(subDir, 'world.json');
+      if (existsSync(wPath)) {
+        const world = JSON.parse(readFileSync(wPath, 'utf8')) as World;
+        entries.push({ world, worldDir: subDir });
+      }
+    }
+  }
+  if (entries.length === 0) {
+    throw new PastChatStage0Error('WORLDS_REQUIRED', 'No world.json found in ' + worldsDir);
+  }
+  for (const entry of entries) {
+    const check = checkWorld(entry.world);
+    if (check.leaks.length > 0 || check.problems.length > 0) {
+      throw new PastChatStage0Error(
+        'ARTIFACT_INVALID',
+        'World ' + entry.world.id + ' failed leak check: ' + JSON.stringify(check),
+      );
+    }
+    verifyConfinedWorldConversations(entry.world, entry.worldDir);
+    const filesToolCheck = checkWorld({
+      ...entry.world,
+      tools: [...filesToolListings(), ...taskServiceToolListings()],
+    });
+    if (filesToolCheck.leaks.length > 0 || filesToolCheck.problems.length > 0) {
+      throw new PastChatStage0Error(
+        'ARTIFACT_INVALID',
+        'World ' + entry.world.id + ' failed files-arm launch tool check: ' + JSON.stringify(filesToolCheck),
+      );
+    }
+  }
+  return entries;
+}
+
+function writeAtomic(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = filePath + '.tmp-' + process.pid + '-' + Date.now();
+  writeFileSync(tmp, content, 'utf8');
+  renameSync(tmp, filePath);
+}
+
+export interface LiveStage0Options extends Stage0PaidGuardInput {
+  outputDir: string;
+  worldsDir?: string;
+  builtInWorlds?: boolean;
+  maxWorlds?: number;
+  maxTurns?: number;
+  reasoningTimeoutMs?: number;
+  runId?: string;
+  gbrainSurface?: string;
+  onProgress?: (msg: string) => void;
+}
+
+export interface LiveStage0Summary {
+  schema: typeof PAST_CHAT_ACTIONS_SCHEMA;
+  run_id: string;
+  output_dir: string;
+  ledger_path: string;
+  budget_run_id: string;
+  prompt_sha256: string;
+  gbrain_version: string;
+  gbrain_commit: string;
+  preflight: ProviderPreflightResult[];
+  worlds_count: number;
+  trials_completed: number;
+  regrade: OfflineRegradeResult;
+  regrade_parity_ok: boolean;
+  ledger_committed_usd: number;
+  ledger_reconciled_usd: number;
+}
+
+export async function runLiveStage0(options: LiveStage0Options): Promise<LiveStage0Summary> {
+  const verified = assertStage0PaidGuard(options);
+  const absOut = resolve(options.outputDir);
+  if (existsSync(absOut)) {
+    const st = lstatSync(absOut);
+    if (!st.isDirectory() || readdirSync(absOut).length > 0) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 output directory must be new or empty: ' + absOut);
+    }
+  }
+
+  if (options.maxWorlds !== undefined && (!Number.isInteger(options.maxWorlds) || options.maxWorlds < 1)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', '--max-worlds must be a positive integer');
+  }
+  if (options.maxTurns !== undefined && (!Number.isInteger(options.maxTurns) || options.maxTurns < 1 || options.maxTurns > 60)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', '--max-turns must be an integer between 1 and 60');
+  }
+  if (!options.builtInWorlds && !options.worldsDir) {
+    throw new PastChatStage0Error('WORLDS_REQUIRED', 'Pass --worlds-dir <dir> or --built-in-stage0-worlds');
+  }
+
+  // Mandatory keyless planted-bug selftest before any paid call or filesystem write.
+  const selftest = await runPastChatActionsSelftest();
+  if (!selftest.ok) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pre-flight keyless --selftest failed; refusing paid Stage-0 launch');
+  }
+
+  let loadedWorlds: LoadedWorldEntry[];
+  if (options.worldsDir && !options.builtInWorlds) {
+    loadedWorlds = loadWorldsFromDir(options.worldsDir);
+    if (options.maxWorlds !== undefined) {
+      loadedWorlds = loadedWorlds.slice(0, options.maxWorlds);
+    }
+    mkdirSync(join(absOut, 'worlds'), { recursive: true });
+    mkdirSync(join(absOut, 'trials'), { recursive: true });
+    mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+  } else {
+    mkdirSync(join(absOut, 'worlds'), { recursive: true });
+    mkdirSync(join(absOut, 'trials'), { recursive: true });
+    mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+    const inputWorldsDir = join(absOut, 'input-worlds');
+    const built = buildStage0SmokeWorlds();
+    const sliced = options.maxWorlds !== undefined ? built.slice(0, options.maxWorlds) : built;
+    materializeStage0Worlds(inputWorldsDir, sliced);
+    loadedWorlds = loadWorldsFromDir(inputWorldsDir);
+  }
+
+  const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
+  const ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
+  const effectiveBudgetUsd = verified.budgetUsd ?? verified.paidWindow.cap_usd;
+
+  let openedHere = false;
+  let budgetRun: BudgetRun;
+  if (verified.budgetRunId) {
+    budgetRun = BudgetRun.join({ runId: verified.budgetRunId, ledgerPath, programCapMaxUsd: verified.paidWindow.cap_usd });
+  } else {
+    if (!existsSync(ledgerPath)) {
+      initLedger({
+        ledgerPath,
+        programCapUsd: verified.paidWindow.cap_usd,
+        reason: 'past-chat-actions Stage-0 window ' + verified.paidWindow.unit,
+      });
+    }
+    budgetRun = BudgetRun.open({
+      runner: 'past-chat-actions-stage0:' + verified.paidWindow.unit,
+      budgetUsd: effectiveBudgetUsd,
+      ledgerPath,
+      programCapMaxUsd: verified.paidWindow.cap_usd,
+    });
+    openedHere = true;
+  }
+
+  const log = (msg: string) => {
+    options.onProgress?.(msg);
+  };
+
+  let guard: PaidRequestGuard | null = null;
+  let proxy: MeteringProxy | null = null;
+  const builtSlots = new Map<string, BuiltGbrainWorldSlot>();
+  const gbrainWorkRoot = join(absOut, 'gbrain-slots');
+  mkdirSync(gbrainWorkRoot, { recursive: true });
+
+  const worldFiles: string[] = [];
+  const trialFiles: string[] = [];
+  const livePassByTrial = new Map<string, boolean>();
+
+  try {
+    guard = installPaidRequestGuard(budgetRun);
+
+    // 1. Mandatory 1-call live API preflight per provider BEFORE any gbrain build or trial.
+    log('[preflight] running 1-call live API preflights for ' + verified.models.join(', ') + ' + voyage');
+    const preflight = await runProviderPreflights(verified.models, { includeVoyage: true });
+    log('[preflight] PASS (' + preflight.map(p => p.provider + ':' + p.status).join(', ') + ')');
+
+    // 2. Start local metering proxy for gbrain subprocesses (forwards via guarded globalThis.fetch).
+    proxy = new MeteringProxy({ hostname: '127.0.0.1', port: 0 });
+    proxy.start();
+
+    // 3. Persist leak-checked world JSONs and build 1 isolated gbrain slot per world.
+    for (const entry of loadedWorlds) {
+      const relWorld = 'worlds/' + entry.world.id + '.json';
+      worldFiles.push(relWorld);
+      writeAtomic(join(absOut, relWorld), JSON.stringify(entry.world, null, 2) + '\n');
+
+      log('[gbrain-build] importing & embedding confined chats for ' + entry.world.id + ' (' + entry.world.conversations.length + ' chats)');
+      const slot = await buildGbrainWorldSlot({
+        world: entry.world,
+        worldDir: entry.worldDir,
+        workRoot: gbrainWorkRoot,
+        proxy,
+        surface: options.gbrainSurface ?? 'starter',
+        embed: true,
+      });
+      builtSlots.set(entry.world.id, slot);
+      log('[gbrain-build] ready ' + entry.world.id + ' (gbrain ' + slot.gbrainVersion + ', ' + slot.tools.length + ' MCP tools)');
+    }
+
+    const worldsById = new Map<string, LoadedWorldEntry>(loadedWorlds.map(e => [e.world.id, e]));
+    const schedule = buildStage0Schedule(
+      loadedWorlds.map(e => e.world),
+      verified.models,
+    );
+    const infraEnvelope = captureInfraEnvelope(options.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS);
+    const firstSlot = builtSlots.values().next().value!;
+
+    // 4. Execute interleaved schedule task-by-task across models & arms.
+    for (let idx = 0; idx < schedule.length; idx++) {
+      const step = schedule[idx]!;
+      const entry = worldsById.get(step.item.worldId)!;
+      const task = entry.world.tasks.find(t => t.id === step.item.taskId)!;
+      const trialId = step.item.model.replace(/[:/]/g, '_') + '__' + step.arm + '__' + entry.world.id + '__' + task.id;
+      const relTrial = 'trials/' + trialId + '.json';
+      log(
+        '[trial ' + (idx + 1) + '/' + schedule.length + '] ' +
+        step.item.model + ' | ' + step.arm + ' | ' + entry.world.id + '/' + task.id,
+      );
+
+      let mcpClient: McpClient | null = null;
+      const slot = builtSlots.get(entry.world.id)!;
+      try {
+        let memory: MemoryBackend;
+        if (step.arm === 'gbrain') {
+          mcpClient = await slot.restoreAndStart();
+          proxy.bind(slot.slotId, trialId);
+          memory = createMcpGbrainMemoryBackend(mcpClient);
+        } else {
+          memory = createFilesMemoryBackend(entry.worldDir);
+        }
+
+        const outcome = await runSingleTrialWithLoop({
+          trialId,
+          trialIndex: 0,
+          world: entry.world,
+          task,
+          arm: step.arm,
+          model: step.item.model,
+          memory,
+          maxTurns: options.maxTurns ?? 20,
+          reasoningTimeoutMs: options.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS,
+        });
+
+        livePassByTrial.set(trialId, !outcome.artifact.infra_error && outcome.grade.pass);
+        trialFiles.push(relTrial);
+        writeAtomic(join(absOut, relTrial), JSON.stringify(outcome.artifact, null, 2) + '\n');
+        writeAtomic(
+          join(absOut, 'transcripts', trialId + '.json'),
+          JSON.stringify(
+            {
+              trial_id: trialId,
+              world_id: entry.world.id,
+              task_id: task.id,
+              arm: step.arm,
+              model: step.item.model,
+              pass: outcome.grade.pass,
+              partial_credit: outcome.grade.partialCredit,
+              failure_reasons: outcome.grade.failureReasons,
+              near_miss_violations: outcome.grade.nearMissViolations,
+              stop: outcome.agentRun.stop,
+              error: outcome.agentRun.error ?? null,
+              turns: outcome.agentRun.turns,
+              usd: outcome.agentRun.usd,
+              usage: outcome.agentRun.usage,
+              final: outcome.agentRun.final,
+              text: outcome.agentRun.text ?? null,
+              tools: outcome.agentRun.tools,
+              call_log: outcome.artifact.call_log,
+              state_diff: outcome.grade.stateDiff,
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+
+        const memCalls = outcome.artifact.call_log.filter(c => c.server === step.arm).length;
+        log(
+          '  -> pass=' + outcome.grade.pass +
+          ' partial=' + outcome.grade.partialCredit.toFixed(2) +
+          ' memCalls=' + memCalls +
+          ' turns=' + outcome.agentRun.turns +
+          ' stop=' + outcome.agentRun.stop +
+          (outcome.grade.failureReasons.length > 0 ? ' reasons=[' + outcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
+        );
+      } finally {
+        if (step.arm === 'gbrain') {
+          proxy.unbind(slot.slotId, trialId);
+          await proxy.finalize(trialId, 30_000);
+        }
+        if (mcpClient) {
+          await mcpClient.close();
+        }
+      }
+
+      // Persist manifest incrementally so interrupted runs can still be audited.
+      const manifest: SavedRunManifest = {
+        schema: PAST_CHAT_ACTIONS_SCHEMA,
+        run_id: runId,
+        mode: 'stage0',
+        created_at: infraEnvelope.utc_started_at,
+        models: [...verified.models],
+        arms: ['gbrain', 'files'],
+        world_files: worldFiles,
+        trial_files: trialFiles,
+        infra_envelope: infraEnvelope,
+      };
+      writeAtomic(join(absOut, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    }
+
+    // Cleanup slot temp dirs and stop proxy/guard before zero-cost offline regrade.
+    for (const slot of builtSlots.values()) slot.cleanup();
+    builtSlots.clear();
+    rmSync(gbrainWorkRoot, { recursive: true, force: true });
+    proxy.stop();
+    proxy = null;
+    guard.uninstall();
+    guard = null;
+    if (openedHere) {
+      closeRun(ledgerPath, budgetRun.runId);
+    }
+
+    const status = ledgerStatus({ ledgerPath, runId: budgetRun.runId });
+    const committedUsd = status.run?.committed_usd ?? status.totals.committed_usd;
+    const reconciledUsd = status.totals.reconciled_usd;
+
+    // 5. Run separate zero-cost network-disabled offline regrader and check 100% parity.
+    log('[regrade] running zero-cost network-disabled offline regrade over ' + absOut);
+    const regrade = await regradeStage0RunDir(absOut);
+    const gradingJson = JSON.parse(readFileSync(regrade.paths.grading, 'utf8')) as {
+      trials: Array<{ trial_id: string; infra_error: boolean; grade: { pass: boolean } }>;
+    };
+    const parityOk =
+      regrade.network_attempts === 0 &&
+      gradingJson.trials.length === livePassByTrial.size &&
+      gradingJson.trials.every(t => livePassByTrial.get(t.trial_id) === (!t.infra_error && t.grade.pass));
+
+    const summary: LiveStage0Summary = {
+      schema: PAST_CHAT_ACTIONS_SCHEMA,
+      run_id: runId,
+      output_dir: absOut,
+      ledger_path: ledgerPath,
+      budget_run_id: budgetRun.runId,
+      prompt_sha256: createHash('sha256').update(PAST_CHAT_SHARED_SYSTEM_PROMPT, 'utf8').digest('hex'),
+      gbrain_version: firstSlot.gbrainVersion,
+      gbrain_commit: firstSlot.gbrainCommit,
+      preflight,
+      worlds_count: loadedWorlds.length,
+      trials_completed: trialFiles.length,
+      regrade,
+      regrade_parity_ok: parityOk,
+      ledger_committed_usd: committedUsd,
+      ledger_reconciled_usd: reconciledUsd,
+    };
+    writeAtomic(join(absOut, 'run-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    if (openedHere) closeLedger(ledgerPath);
+    return summary;
+  } catch (err) {
+    for (const slot of builtSlots.values()) {
+      try { slot.cleanup(); } catch { /* best-effort */ }
+    }
+    if (proxy) {
+      try { proxy.stop(); } catch { /* best-effort */ }
+    }
+    if (guard) {
+      try { guard.uninstall(); } catch { /* best-effort */ }
+    }
+    if (openedHere) {
+      try {
+        closeRun(ledgerPath, budgetRun.runId);
+        closeLedger(ledgerPath);
+      } catch { /* best-effort */ }
+    }
+    throw err;
+  }
+}
