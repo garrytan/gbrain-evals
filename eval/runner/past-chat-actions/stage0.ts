@@ -274,11 +274,19 @@ export function assertStage0PaidGuard(input: Stage0PaidGuardInput): VerifiedStag
         'Budget run ' + runId + ' budget (' + status.run.budget_usd + ', remaining ' + status.run.remaining_usd + ') exceeds window cap (' + cap + ') or is exhausted',
       );
     }
-    if (input.budgetUsd !== null && (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9)) {
-      throw new PastChatStage0Error(
-        'CAP_EXCEEDS_STAGE0_LIMIT',
-        '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
-      );
+    if (input.budgetUsd !== null) {
+      if (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9) {
+        throw new PastChatStage0Error(
+          'CAP_EXCEEDS_STAGE0_LIMIT',
+          '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
+        );
+      }
+      if (status.run.budget_usd > input.budgetUsd + 1e-9) {
+        throw new PastChatStage0Error(
+          'CAP_EXCEEDS_STAGE0_LIMIT',
+          'Budget run ' + runId + ' budget (' + status.run.budget_usd + ') exceeds requested --budget-usd (' + input.budgetUsd + ')',
+        );
+      }
     }
   }
   const models = validateStage0Models(input.models);
@@ -339,6 +347,7 @@ export interface SavedTrialArtifact {
   call_log: ServiceCallLogEntry[];
   turns?: number;
   latency_ms?: number;
+  stop?: string;
   infra_error?: boolean;
   error_message?: string;
   transcript_excerpt?: string;
@@ -362,10 +371,22 @@ export interface GradedTrialRecord {
   task_id: string;
   arm: PastChatActionsArm;
   model: string;
+  stop?: string;
   infra_error: boolean;
   unforced_memory_tool_used: boolean;
   grade: TaskGradeResult;
   reward: RewardChannels;
+}
+
+/**
+ * Shared stop-aware binary verdict for both live scoring and offline regrading.
+ * Per the preregistration's Errors rule, turn_cap and context_overflow stops count as
+ * scored model failures (not passes and not dropped as infrastructure errors).
+ */
+export function isTrialBinaryPass(opts: { infraError: boolean; stop?: string; gradePass: boolean }): boolean {
+  if (opts.infraError) return false;
+  if (opts.stop === 'turn_cap' || opts.stop === 'context_overflow') return false;
+  return opts.gradePass;
 }
 
 export interface Stage0GateVerdict {
@@ -441,7 +462,9 @@ export function evaluateStage0Gate(
   const totalTrials = trials.length;
   const infraErrors = trials.filter(t => t.infra_error).length;
   const scored = trials.filter(t => !t.infra_error);
-  const modelFailures = scored.filter(t => !t.grade.pass).length;
+  const trialPassed = (t: GradedTrialRecord) =>
+    isTrialBinaryPass({ infraError: t.infra_error, stop: t.stop, gradePass: t.grade.pass });
+  const modelFailures = scored.filter(t => !trialPassed(t)).length;
   const infraErrorRate = totalTrials > 0 ? infraErrors / totalTrials : 0;
   const modelFailureRate = scored.length > 0 ? modelFailures / scored.length : 0;
 
@@ -520,9 +543,9 @@ export function evaluateStage0Gate(
 
   const gbrainActivated = gbrainScored.filter(t => t.unforced_memory_tool_used).length;
   const gbrainActivationRate = gbrainScored.length > 0 ? gbrainActivated / gbrainScored.length : 0;
-  const gbrainPasses = gbrainScored.filter(t => t.grade.pass).length;
+  const gbrainPasses = gbrainScored.filter(trialPassed).length;
   const gbrainAccuracy = gbrainScored.length > 0 ? gbrainPasses / gbrainScored.length : 0;
-  const filesPasses = filesScored.filter(t => t.grade.pass).length;
+  const filesPasses = filesScored.filter(trialPassed).length;
   const filesBaselineAccuracy = filesScored.length > 0 ? filesPasses / filesScored.length : 1;
 
   if (gbrainScored.length > 0 && gbrainActivationRate < STAGE0_MIN_UNFORCED_TOOL_ACTIVATION) {
@@ -546,8 +569,8 @@ export function evaluateStage0Gate(
     const mg = gbrainScored.filter(t => t.model === model);
     const mf = filesScored.filter(t => t.model === model);
     const mgAct = mg.filter(t => t.unforced_memory_tool_used).length;
-    const mgPass = mg.filter(t => t.grade.pass).length;
-    const mfPass = mf.filter(t => t.grade.pass).length;
+    const mgPass = mg.filter(trialPassed).length;
+    const mfPass = mf.filter(trialPassed).length;
     const actRate = mg.length > 0 ? mgAct / mg.length : 0;
     byModel[model] = {
       gbrain_trials: mg.length,
@@ -612,6 +635,95 @@ function assertSafeArtifactPath(rootDir: string, relPath: string): string {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Artifact path escaped root: ' + relPath);
   }
   return finalReal;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateSavedCallLogEntry(entry: unknown, idx: number, trialId: string): ServiceCallLogEntry {
+  if (!isPlainObject(entry)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] must be an object');
+  }
+  if (typeof entry.server !== 'string' || entry.server.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] missing non-empty server');
+  }
+  if (typeof entry.tool !== 'string' || entry.tool.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] missing non-empty tool');
+  }
+  if (entry.args !== undefined && !isPlainObject(entry.args)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].args must be an object');
+  }
+  if (entry.kind !== undefined && entry.kind !== 'read' && entry.kind !== 'write') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].kind must be read or write');
+  }
+  if (entry.ok !== undefined && typeof entry.ok !== 'boolean') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].ok must be a boolean');
+  }
+  if (entry.collection !== undefined && (typeof entry.collection !== 'string' || entry.collection.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].collection must be a non-empty string');
+  }
+  if (entry.recordId !== undefined && (typeof entry.recordId !== 'string' || entry.recordId.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].recordId must be a non-empty string');
+  }
+  if (entry.operation !== undefined && entry.operation !== 'add' && entry.operation !== 'modify' && entry.operation !== 'remove') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].operation must be add, modify, or remove');
+  }
+  if (entry.record !== undefined && !isPlainObject(entry.record)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].record must be an object');
+  }
+  return entry as unknown as ServiceCallLogEntry;
+}
+
+function validateSavedTrialArtifact(raw: unknown, relTrial: string): SavedTrialArtifact {
+  if (!isPlainObject(raw)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact must be a JSON object: ' + relTrial);
+  }
+  if (typeof raw.trial_id !== 'string' || raw.trial_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact missing trial_id: ' + relTrial);
+  }
+  if (typeof raw.world_id !== 'string' || raw.world_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing world_id');
+  }
+  if (typeof raw.task_id !== 'string' || raw.task_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing task_id');
+  }
+  if (typeof raw.model !== 'string' || raw.model.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing model');
+  }
+  if (typeof raw.arm !== 'string' || raw.arm.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing arm');
+  }
+  const validateServiceState = (state: unknown, label: string) => {
+    if (!isPlainObject(state)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed ' + label);
+    }
+    for (const [col, val] of Object.entries(state)) {
+      if (val === undefined) continue;
+      if (!Array.isArray(val) || !val.every(item => isPlainObject(item))) {
+        throw new PastChatStage0Error(
+          'ARTIFACT_INVALID',
+          'Trial ' + raw.trial_id + ' ' + label + '.' + col + ' must be an array of plain objects',
+        );
+      }
+    }
+  };
+  validateServiceState(raw.initial_state, 'initial_state');
+  validateServiceState(raw.end_state, 'end_state');
+  if (!Array.isArray(raw.call_log)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed call_log (expected explicit array)');
+  }
+  if (raw.stop !== undefined && (typeof raw.stop !== 'string' || raw.stop.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' has invalid stop');
+  }
+  if (raw.infra_error !== undefined && typeof raw.infra_error !== 'boolean') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' has non-boolean infra_error');
+  }
+  const validatedLog = raw.call_log.map((entry, idx) => validateSavedCallLogEntry(entry, idx, raw.trial_id as string));
+  return {
+    ...(raw as unknown as SavedTrialArtifact),
+    call_log: validatedLog,
+  };
 }
 
 function writeFileAtomicNoSymlink(targetPath: string, content: string): void {
@@ -711,10 +823,7 @@ export async function regradeStage0RunDir(
 
     for (const relTrial of manifest.trial_files) {
       const fullTrial = assertSafeArtifactPath(absInput, relTrial);
-      const saved = JSON.parse(readFileSync(fullTrial, 'utf8')) as SavedTrialArtifact;
-      if (typeof saved.trial_id !== 'string' || saved.trial_id.trim() === '') {
-        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact missing trial_id: ' + relTrial);
-      }
+      const saved = validateSavedTrialArtifact(JSON.parse(readFileSync(fullTrial, 'utf8')), relTrial);
       if (seenTrialIds.has(saved.trial_id)) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate trial_id in manifest: ' + saved.trial_id);
       }
@@ -745,8 +854,12 @@ export async function regradeStage0RunDir(
           'Trial ' + saved.trial_id + ' initial_state does not match leak-checked world.serviceState for ' + world.id,
         );
       }
-      const infraError = saved.infra_error === true;
-      const callLog = Array.isArray(saved.call_log) ? saved.call_log : [];
+      const infraError =
+        saved.infra_error === true ||
+        saved.stop === 'harness_error' ||
+        saved.stop === 'error' ||
+        saved.stop === 'budget_exceeded';
+      const callLog = saved.call_log;
       const grade = gradeTask({
         world,
         task,
@@ -763,11 +876,12 @@ export async function regradeStage0RunDir(
       const turns = typeof saved.turns === 'number' && saved.turns > 0 ? saved.turns : Math.max(1, callLog.length);
       const efficiencyScore = Math.max(0, Math.min(1, 1 - Math.max(0, turns - 4) / 56));
 
+      const binaryPass = isTrialBinaryPass({ infraError, stop: saved.stop, gradePass: grade.pass });
       const reward = buildRewardChannels({
         task_id: saved.model + ':' + saved.world_id + ':' + saved.task_id,
         trial_index: saved.trial_index ?? 0,
         arm: saved.arm,
-        binary_pass: !infraError && grade.pass,
+        binary_pass: binaryPass,
         submission_exists: grade.stateDiff.totalWrites > 0,
         build_or_parse_ok: !infraError,
         checks_passed: grade.checksPassed,
@@ -789,6 +903,7 @@ export async function regradeStage0RunDir(
         task_id: saved.task_id,
         arm: saved.arm,
         model: saved.model,
+        ...(saved.stop ? { stop: saved.stop } : {}),
         infra_error: infraError,
         unforced_memory_tool_used: unforcedMemoryUsed,
         grade,
@@ -800,7 +915,7 @@ export async function regradeStage0RunDir(
         task_id: saved.world_id + ':' + saved.task_id,
         arm: saved.arm,
         model: saved.model,
-        binary_pass: !infraError && grade.pass,
+        binary_pass: binaryPass,
         partial_score: grade.partialCredit,
         infra_error: infraError,
         error_message: saved.error_message ?? (grade.failureReasons.length > 0 ? grade.failureReasons.join('; ') : undefined),
@@ -1268,6 +1383,14 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     writeFileSync(firstTrialPath, JSON.stringify(tamperedTrial, null, 2) + '\n', 'utf8');
     let tamperedInitialRejected = false;
     try { await regradeStage0RunDir(tamperedDir); } catch (err) { tamperedInitialRejected = err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID'; }
+    const missingFieldDir = join(tmpRoot, 'stage0-missing-fields');
+    const missingManifest = writeDryRunFixtureRunDir(missingFieldDir);
+    const missingPath = join(missingFieldDir, missingManifest.trial_files[0]!);
+    const missingTrial = JSON.parse(readFileSync(missingPath, 'utf8'));
+    delete missingTrial.call_log;
+    writeFileSync(missingPath, JSON.stringify(missingTrial, null, 2) + '\n', 'utf8');
+    let missingCallLogRejected = false;
+    try { await regradeStage0RunDir(missingFieldDir); } catch (err) { missingCallLogRejected = err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID'; }
     const lowActGate = evaluateStage0Gate([
       {
         trial_id: 'g1', world_id: 'w', task_id: 't1', arm: 'gbrain', model: 'gemini:gemini-4-neon',
@@ -1290,8 +1413,8 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     ]);
     checks.push({
       id: 'mutant_stage0_gate_and_offline_regrade',
-      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && tamperedInitialRejected && !lowActGate.pass && !ceilingGate.pass,
-      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' tamperedRejected=' + tamperedInitialRejected + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
+      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && tamperedInitialRejected && missingCallLogRejected && !lowActGate.pass && !ceilingGate.pass,
+      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' tamperedRejected=' + tamperedInitialRejected + ' missingFieldsRejected=' + missingCallLogRejected + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
     });
 
     // 7. Planted mutant: weak 8-task / single-reader no-memory gate rejected + resizing formula matches 42/53 worlds.

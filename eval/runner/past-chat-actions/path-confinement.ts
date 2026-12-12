@@ -5,6 +5,7 @@
  * inside <worldDir>/chats/. They fail closed on .. traversal, absolute paths, NUL bytes, non-Markdown files
  * (such as world.json, gold end states, or near-miss lists), and any symlink at any component.
  */
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -297,12 +298,6 @@ export function createConfinedFilesServer(worldDir: string): ConfinedFilesServer
       if (NESTED_QUANTIFIER_RE.test(pattern) || QUANTIFIED_ALTERNATION_RE.test(pattern)) {
         throw new PathConfinementError('INVALID_REGEX', 'grep pattern rejected due to nested quantifier backtracking risk');
       }
-      let regex: RegExp;
-      try {
-        regex = new RegExp(pattern, 'u');
-      } catch (err) {
-        throw new PathConfinementError('INVALID_REGEX', 'invalid grep regex: ' + (err instanceof Error ? err.message : String(err)));
-      }
       const target = resolveConfinedChatPath(chatsRoot, subpath, { allowDirectory: true });
       const st = lstatSync(target);
       const targets: ConfinedImportFile[] = [];
@@ -314,22 +309,94 @@ export function createConfinedFilesServer(worldDir: string): ConfinedFilesServer
         targets.push({ relativePath: 'chats/' + relPosix, absolutePath: verified, sha256: '' });
       }
 
+      if (targets.length === 0) {
+        const validateOnly = spawnSync('rg', ['--no-config', '--quiet', '--regexp', pattern], {
+          input: '',
+          encoding: 'utf8',
+          timeout: 5_000,
+        });
+        if (validateOnly.error) {
+          throw new PathConfinementError('INVALID_REGEX', 'ripgrep unavailable: ' + validateOnly.error.message);
+        }
+        if (validateOnly.status !== 0 && validateOnly.status !== 1) {
+          throw new PathConfinementError('INVALID_REGEX', 'invalid ripgrep regex: ' + (validateOnly.stderr || '').trim());
+        }
+        return { matches: [], truncated: false };
+      }
+
+      const relTargets = targets.map(t => t.relativePath.replace(/^chats\//, ''));
+      const allowedRelMap = new Map<string, string>(relTargets.map((rel, i) => [rel, targets[i]!.relativePath]));
+      const rg = spawnSync(
+        'rg',
+        [
+          '--json',
+          '--no-follow',
+          '--no-config',
+          '--threads=1',
+          '--color=never',
+          '--max-count',
+          String(FILES_SERVER_MAX_GREP_MATCHES + 1),
+          '--regexp',
+          pattern,
+          '--',
+          ...relTargets,
+        ],
+        {
+          cwd: chatsRoot,
+          encoding: 'utf8',
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 10_000,
+        },
+      );
+      const isBufferOverflow = Boolean(
+        rg.error && (rg.error as NodeJS.ErrnoException).code === 'ENOBUFS' && typeof rg.stdout === 'string' && rg.stdout.length > 0,
+      );
+      if (rg.error && !isBufferOverflow) {
+        throw new PathConfinementError('INVALID_REGEX', 'ripgrep execution failed: ' + rg.error.message);
+      }
+      if (!isBufferOverflow && rg.status === 1) {
+        return { matches: [], truncated: false };
+      }
+      if (!isBufferOverflow && rg.status !== 0) {
+        throw new PathConfinementError('INVALID_REGEX', 'invalid ripgrep regex: ' + (rg.stderr || '').trim());
+      }
+
       const matches: GrepMatch[] = [];
       let totalChars = 0;
-      let truncated = false;
-      for (const file of targets) {
-        const lines = readFileSync(file.absolutePath, 'utf8').split(/\r?\n/);
-        for (let idx = 0; idx < lines.length; idx++) {
-          const lineText = lines[idx]!;
-          if (!regex.test(lineText)) continue;
-          const entryLen = file.relativePath.length + lineText.length + 16;
-          if (matches.length >= FILES_SERVER_MAX_GREP_MATCHES || totalChars + entryLen > FILES_SERVER_MAX_GREP_CHARS) {
-            truncated = true;
-            return { matches, truncated };
-          }
-          matches.push({ file: file.relativePath, line: idx + 1, text: lineText });
-          totalChars += entryLen;
+      let truncated = isBufferOverflow;
+      for (const rawLine of (rg.stdout ?? '').split('\n')) {
+        if (!rawLine) continue;
+        let evt: {
+          type?: string;
+          data?: {
+            path?: { text?: string };
+            line_number?: number;
+            lines?: { text?: string; bytes?: string };
+          };
+        };
+        try {
+          evt = JSON.parse(rawLine);
+        } catch {
+          continue;
         }
+        if (evt.type !== 'match' || !evt.data) continue;
+        const rawRel = (evt.data.path?.text ?? '').replace(/^\.\//, '').split(sep).join('/');
+        const canonicalFile = allowedRelMap.get(rawRel);
+        if (!canonicalFile) continue;
+        const lineText =
+          typeof evt.data.lines?.text === 'string'
+            ? evt.data.lines.text.replace(/\r?\n$/, '')
+            : typeof evt.data.lines?.bytes === 'string'
+              ? Buffer.from(evt.data.lines.bytes, 'base64').toString('utf8').replace(/\r?\n$/, '')
+              : '';
+        const lineNum = typeof evt.data.line_number === 'number' ? evt.data.line_number : 1;
+        const entryLen = canonicalFile.length + lineText.length + 16;
+        if (matches.length >= FILES_SERVER_MAX_GREP_MATCHES || totalChars + entryLen > FILES_SERVER_MAX_GREP_CHARS) {
+          truncated = true;
+          return { matches, truncated };
+        }
+        matches.push({ file: canonicalFile, line: lineNum, text: lineText });
+        totalChars += entryLen;
       }
       return { matches, truncated };
     },

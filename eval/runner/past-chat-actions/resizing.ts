@@ -164,8 +164,14 @@ const VALID_TASK_KINDS = new Set<string>(NO_MEMORY_TASK_KINDS);
 export const NO_MEMORY_PILOT_GATE = {
   /** All 3 active readers under test must complete the no-memory gate (3 x 24 = 72 runs). */
   minReaders: 3,
-  /** Upgraded from 8 to 24 tasks per reader (3 pilot worlds + 3 extra pilot-seed probe worlds). */
+  /** Upgraded from 8 to exact 24 tasks per reader (3 pilot worlds + 3 extra pilot-seed probe worlds). */
+  exactTasksPerReader: 24,
+  /** Alias preserved for existing callers; exactTasksPerReader is enforced strictly (neither <24 nor >24). */
   minTasksPerReader: 24,
+  /** Exact 6 shared tasks per task kind across the 6 pilot-seed worlds (4 kinds x 6 = 24). */
+  exactTasksPerKind: 6,
+  /** Maximum per-reader absolute pass count without memory (at most 4 of 24). */
+  maxPerReaderPasses: 4,
   /** Maximum per-reader pass rate without memory (at most 4 of 24 = 16.7%, strictly below 20%). */
   maxPerReaderPassRate: 4 / 24,
   /** Maximum exact one-sided 95% Clopper-Pearson upper confidence bound pooled across all readers. */
@@ -363,6 +369,12 @@ export function evaluateNoMemoryPilotGate(
   if (unexpectedReaders.length > 0) {
     reasons.push('unexpected extra no-memory reader(s) outside active roster: ' + unexpectedReaders.join(', '));
   }
+  if (allTasksUnion.size !== NO_MEMORY_PILOT_GATE.exactTasksPerReader) {
+    reasons.push(
+      'no-memory pilot gate requires exactly ' + NO_MEMORY_PILOT_GATE.exactTasksPerReader +
+      ' shared tasks (got ' + allTasksUnion.size + ')',
+    );
+  }
   const scoredTasksUnion = new Set<string>();
   for (const s of readerScoredTasks.values()) {
     for (const id of s) scoredTasksUnion.add(id);
@@ -370,10 +382,23 @@ export function evaluateNoMemoryPilotGate(
   for (const reader of readers) {
     const stats = byReader[reader]!;
     stats.rate = stats.total > 0 ? stats.passes / stats.total : 1;
-    if (stats.total < NO_MEMORY_PILOT_GATE.minTasksPerReader) {
+    const attemptedCount = readerAllTasks.get(reader)?.size ?? 0;
+    if (attemptedCount !== NO_MEMORY_PILOT_GATE.exactTasksPerReader) {
       reasons.push(
-        'reader ' + reader + ' scored only ' + stats.total + ' no-memory tasks (minimum ' +
-        NO_MEMORY_PILOT_GATE.minTasksPerReader + ' required)',
+        'reader ' + reader + ' attempted ' + attemptedCount + ' no-memory tasks (exact ' +
+        NO_MEMORY_PILOT_GATE.exactTasksPerReader + ' required)',
+      );
+    }
+    if (stats.total !== NO_MEMORY_PILOT_GATE.exactTasksPerReader) {
+      reasons.push(
+        'reader ' + reader + ' scored ' + stats.total + ' no-memory tasks (exact ' +
+        NO_MEMORY_PILOT_GATE.exactTasksPerReader + ' required)',
+      );
+    }
+    if (stats.passes > NO_MEMORY_PILOT_GATE.maxPerReaderPasses) {
+      reasons.push(
+        'reader ' + reader + ' passed ' + stats.passes + ' no-memory tasks (maximum ' +
+        NO_MEMORY_PILOT_GATE.maxPerReaderPasses + ' passes allowed)',
       );
     }
     if (stats.rate > NO_MEMORY_PILOT_GATE.maxPerReaderPassRate + 1e-12) {
@@ -407,7 +432,18 @@ export function evaluateNoMemoryPilotGate(
     }
   }
 
+  const taskCountByKind = new Map<string, number>();
+  for (const kind of taskKindById.values()) {
+    taskCountByKind.set(kind, (taskCountByKind.get(kind) ?? 0) + 1);
+  }
   for (const kind of NO_MEMORY_TASK_KINDS) {
+    const kindTasks = taskCountByKind.get(kind) ?? 0;
+    if (kindTasks !== NO_MEMORY_PILOT_GATE.exactTasksPerKind) {
+      reasons.push(
+        'task kind ' + kind + ' has ' + kindTasks + ' shared tasks (exact ' +
+        NO_MEMORY_PILOT_GATE.exactTasksPerKind + ' required)',
+      );
+    }
     const stats = byTaskKind[kind];
     if (!stats || stats.total === 0) {
       reasons.push('no scored no-memory runs present for task kind ' + kind);

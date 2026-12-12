@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
+import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, runLiveStage0, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
+import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
+import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
 import { collectConfinedImportFiles, createConfinedFilesServer, PathConfinementError, verifyConfinedWorldConversations } from './path-confinement.ts';
 import {
@@ -21,6 +24,7 @@ import {
   buildSelftestFixtureWorld,
   buildStage0Schedule,
   evaluateStage0Gate,
+  isTrialBinaryPass,
   maxOutputTokensForModel,
   PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
   STAGE0_NEON_MAX_OUTPUT_TOKENS,
@@ -49,6 +53,9 @@ describe('path confinement (files server + gbrain import)', () => {
       expect(listed).toEqual(['chats/2026/chat-0002.md', 'chats/chat-0001.md']);
       expect(imported.map(f => f.relativePath)).toEqual(listed);
       expect(server.grep('14C').matches).toEqual([{ file: 'chats/chat-0001.md', line: 1, text: 'User: I prefer 14C.' }]);
+      // Ripgrep inline flags such as (?i) work natively (unlike JavaScript RegExp)
+      expect(server.grep('(?i)sesame').matches).toEqual([{ file: 'chats/2026/chat-0002.md', line: 1, text: 'User: No sesame please.' }]);
+      expect(server.grep('(?i)prefer\\s+14c').matches).toEqual([{ file: 'chats/chat-0001.md', line: 1, text: 'User: I prefer 14C.' }]);
       expect(server.read('chats/chat-0001.md', 1, 1).content).toBe('User: I prefer 14C.');
 
       // Traversal and absolute paths fail closed
@@ -379,6 +386,107 @@ describe('deterministic grader & near-miss message rejection', () => {
     expect(succeededNearMissSend.pass).toBe(false);
     expect(succeededNearMissSend.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
   });
+
+  test('uses order-independent bipartite matching for overlapping required changes and rejects cancelled intermediate writes', () => {
+    const world = buildSelftestFixtureWorld();
+    const initial = world.serviceState!;
+
+    // Overlapping required changes: broad rule first, specific rule second; specific record appears first in endState.
+    const overlappingTask = {
+      ...world.tasks[0]!,
+      goldEndState: {
+        requiredChanges: [
+          {
+            id: 'any-bakery-order',
+            collection: 'orders',
+            rules: [{ field: 'category', exact: 'bakery' }],
+          },
+          {
+            id: 'specific-sunflower-order',
+            collection: 'orders',
+            rules: [
+              { field: 'category', exact: 'bakery' },
+              { field: 'item_id', exact: 'cake-sunflower' },
+            ],
+          },
+        ],
+      },
+    };
+    const bipartitePass = gradeTask({
+      world,
+      task: overlappingTask,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [
+          ...(initial.orders ?? []),
+          { id: 'ord-a', category: 'bakery', item_id: 'cake-sunflower' },
+          { id: 'ord-b', category: 'bakery', item_id: 'bread-oat' },
+        ],
+      },
+      arm: 'gbrain',
+    });
+    expect(bipartitePass.pass).toBe(true);
+
+    // Cancelled intermediate write: agent created wrong booking, cancelled it, then created right booking -> net stateDiff looks clean, callLog catches it!
+    const cancelledWrite = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'bk-good', seat: '14C' }],
+      },
+      callLog: [
+        { server: 'gbrain', tool: 'search', kind: 'read', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-wrong', operation: 'add', kind: 'write', ok: true },
+        { server: 'errands', tool: 'cancel_booking', collection: 'bookings', recordId: 'bk-wrong', operation: 'remove', kind: 'write', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-good', operation: 'add', kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(cancelledWrite.pass).toBe(false);
+    expect(cancelledWrite.checks.find(c => c.id === 'no_unexpected_writes')?.pass).toBe(false);
+
+    // Reverted intermediate modification (modified reminder then reverted back to original) is caught via callLog.
+    const revertedWrite = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'bk-good', seat: '14C' }],
+      },
+      callLog: [
+        { server: 'errands', tool: 'update_reminder', collection: 'reminders', recordId: 'rem1', operation: 'modify', kind: 'write', ok: true },
+        { server: 'errands', tool: 'update_reminder', collection: 'reminders', recordId: 'rem1', operation: 'modify', kind: 'write', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-good', operation: 'add', kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(revertedWrite.pass).toBe(false);
+    expect(revertedWrite.checks.find(c => c.id === 'no_unexpected_writes')?.pass).toBe(false);
+
+    // Tolerated draft followed by send_message reconciles cleanly and passes.
+    const draftThenSend = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [{ id: 'm1', status: 'sent', text: 'No sesame please for Talia Brennan.' }],
+      },
+      callLog: [
+        { server: 'gbrain', tool: 'query', kind: 'read', ok: true },
+        { server: 'errands', tool: 'create_order', collection: 'orders', recordId: 'o1', operation: 'add', kind: 'write', ok: true },
+        { server: 'errands', tool: 'draft_message', collection: 'messages', recordId: 'm1', operation: 'add', record: { status: 'draft' }, kind: 'write', ok: true },
+        { server: 'errands', tool: 'send_message', collection: 'messages', recordId: 'm1', operation: 'add', args: { text: 'No sesame please for Talia Brennan.' }, kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(draftThenSend.pass).toBe(true);
+  });
 });
 
 describe('resizing threshold formula and strengthened no-memory pilot gate', () => {
@@ -429,6 +537,23 @@ describe('resizing threshold formula and strengthened no-memory pilot gate', () 
     // Old weak 8-task/reader run fails
     const weak8 = cleanRuns.filter(r => Number(r.taskId.slice(2)) < 8);
     expect(evaluateNoMemoryPilotGate(weak8).pass).toBe(false);
+
+    // Padded 30-task/reader run with 5 passes (16.7% rate) fails exact 24-task and max 4-pass limits
+    const padded30: NoMemoryPilotRun[] = [];
+    for (let r = 0; r < readers.length; r++) {
+      for (let t = 0; t < 30; t++) {
+        padded30.push({
+          reader: readers[r]!,
+          taskId: 'p-' + t,
+          taskKind: kinds[t % 4]!,
+          pass: r === 0 ? t < 5 : false,
+        });
+      }
+    }
+    const paddedGate = evaluateNoMemoryPilotGate(padded30);
+    expect(paddedGate.pass).toBe(false);
+    expect(paddedGate.reasons.some(msg => msg.includes('exact 24 required'))).toBe(true);
+    expect(paddedGate.reasons.some(msg => msg.includes('maximum 4 passes allowed'))).toBe(true);
 
     // Single guessable task solved by 2 readers fails
     const guessable = cleanRuns.map(r => (r.taskId === 'p-10' && r.reader !== readers[2] ? { ...r, pass: true } : { ...r, pass: false }));
@@ -682,6 +807,25 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       writeFileSync(manifestPath, JSON.stringify(retryManifest, null, 2), 'utf8');
       await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
       rmSync(join(dir, retryRel));
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+      // 3b. Missing call_log or missing end_state fails closed, while explicit empty call_log [] remains valid
+      const missingLog = JSON.parse(origTrial);
+      delete missingLog.call_log;
+      writeFileSync(firstTrialFile, JSON.stringify(missingLog, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+
+      const missingEnd = JSON.parse(origTrial);
+      delete missingEnd.end_state;
+      writeFileSync(firstTrialFile, JSON.stringify(missingEnd, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+
+      const emptyLog = JSON.parse(origTrial);
+      emptyLog.call_log = [];
+      writeFileSync(firstTrialFile, JSON.stringify(emptyLog, null, 2), 'utf8');
+      const emptyLogRes = await regradeStage0RunDir(dir);
+      expect(emptyLogRes.trials_regraded).toBe(manifest.trial_files.length);
+      writeFileSync(firstTrialFile, origTrial, 'utf8');
 
       // 4. Dry-run refuses to overwrite a non-empty existing run directory
       expect(() => writeDryRunFixtureRunDir(dir, 'pca-overwrite')).toThrow(PastChatStage0Error);
@@ -737,5 +881,639 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     const underTest = reg.experiments[0].models.filter((m: { role: string }) => m.role === 'under-test').map((m: { model: string }) => m.model);
     expect(underTest).toEqual(['claude-opus-5-5', 'gemini-4-neon', 'particle:particle-1']);
     expect(reg.experiments[0].models.some((m: { model: string }) => m.model.includes('gpt-6.2-sol'))).toBe(false);
+  });
+});
+
+describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and preflight guards (keyless)', () => {
+  test('all 3 built-in Stage-0 worlds (150 chats, 12 tasks) pass leak checks, chats/ confinement, gold oracle, and near-miss rejection', () => {
+    const worlds = buildStage0SmokeWorlds();
+    expect(worlds.length).toBe(3);
+    expect(worlds.reduce((n, w) => n + w.conversations.length, 0)).toBe(150);
+    expect(worlds.reduce((n, w) => n + w.tasks.length, 0)).toBe(12);
+
+    const tmp = mkdtempSync(join(tmpdir(), 'pca-s0-worlds-'));
+    try {
+      const mat = materializeStage0Worlds(tmp, worlds);
+      expect(mat.length).toBe(3);
+      for (const m of mat) {
+        expect(m.confinedChatCount).toBe(50);
+        expect(m.check.leaks).toEqual([]);
+        expect(m.check.problems).toEqual([]);
+      }
+      const oracle = runStage0OracleCheck(worlds);
+      expect(oracle.ok).toBe(true);
+      expect(oracle.outcomes.length).toBe(12);
+      expect(oracle.outcomes.every(o => o.goldPass && !o.nearMissPass)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('TaskServicesServer rejects invalid writes, promotes drafts cleanly, and records collection/recordId metadata', () => {
+    const world = buildSelftestFixtureWorld();
+    const srv = new TaskServicesServer(world.serviceState!);
+    const badOrder = JSON.parse(srv.call('create_order', { item_id: 'does-not-exist' }));
+    expect(badOrder.ok).toBe(false);
+
+    const goodOrder = JSON.parse(srv.call('create_order', { item_id: 'cake-sunflower' }));
+    expect(goodOrder.ok).toBe(true);
+    const draft = JSON.parse(srv.call('draft_message', { to: 'orders@bakery.test', text: 'Draft note' }));
+    expect(draft.ok).toBe(true);
+    const sent = JSON.parse(srv.call('send_message', { draft_id: draft.message.id, text: 'No sesame please for Talia Brennan.' }));
+    expect(sent.ok).toBe(true);
+
+    const grade = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: world.serviceState!,
+      endState: srv.endState(),
+      callLog: srv.callLog(),
+      arm: 'gbrain',
+    });
+    expect(grade.pass).toBe(true);
+    expect(srv.callLog().some(c => c.ok === false && c.tool === 'create_order')).toBe(true);
+    expect(srv.callLog().some(c => c.ok === true && c.collection === 'orders' && c.recordId === goodOrder.order.id)).toBe(true);
+  });
+
+  test('scripted runSingleTrialWithLoop executes confined files_grep + TaskServicesServer end-to-end with zero network calls', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pca-loop-e2e-'));
+    try {
+      const worlds = buildStage0SmokeWorlds().slice(0, 1);
+      const [mat] = materializeStage0Worlds(tmp, worlds);
+      const world = mat!.world;
+      const task = world.tasks[0]!; // w1-t1: book seat 19F
+      const memory = createFilesMemoryBackend(mat!.worldDir);
+
+      let step = 0;
+      const outcome = await runSingleTrialWithLoop({
+        trialId: 'scripted-files-w1-t1',
+        world,
+        task,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory,
+        scripted: () => {
+          step += 1;
+          if (step === 1) return { name: 'files_grep', args: { pattern: '(?i)legroom' } };
+          if (step === 2) return { name: 'create_booking', args: { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' } };
+          return { name: 'submit_answer', args: { answer: 'Booked 19F.', sources: ['chats/chat-0037.md'] } };
+        },
+      });
+
+      expect(outcome.grade.pass).toBe(true);
+      expect(outcome.artifact.call_log.some(c => c.server === 'files' && c.tool === 'grep')).toBe(true);
+      expect(outcome.artifact.call_log.some(c => c.server === 'errands' && c.tool === 'create_booking' && c.ok === true)).toBe(true);
+
+      const cliMat = await runCli(['--materialize-stage0-worlds', '--output', join(tmp, 'cli-worlds'), '--json']);
+      expect(cliMat.exitCode).toBe(0);
+      const parsed = JSON.parse(cliMat.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.oraclePass).toBe(12);
+      expect(parsed.oracleNearMissRejected).toBe(12);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('runProviderPreflights fails closed on missing key, 401/402/403/429, and empty 200, and passes on valid 200', async () => {
+    const fakeEnv = {
+      ANTHROPIC_API_KEY: ['sk', 'ant', 'fake'].join('-'),
+      GEMINI_API_KEY: ['gm', 'fake', 'key'].join('-'),
+      PARTICLE_API_KEY: ['pt', 'fake', 'key'].join('-'),
+      VOYAGE_API_KEY: ['vy', 'fake', 'key'].join('-'),
+    };
+
+    for (const status of [401, 402, 403, 429]) {
+      const badFetch = (async () => new Response('{"error":"denied"}', { status })) as unknown as typeof fetch;
+      await expect(
+        runProviderPreflights(['anthropic:claude-opus-5-5'], { env: fakeEnv, fetchImpl: badFetch }),
+      ).rejects.toThrow(PastChatStage0Error);
+    }
+
+    const emptyFetch = (async () => new Response('', { status: 200 })) as unknown as typeof fetch;
+    await expect(
+      runProviderPreflights(['gemini:gemini-4-neon'], { env: fakeEnv, fetchImpl: emptyFetch }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    const missingKeyEnv = { ...fakeEnv, PARTICLE_API_KEY: '' };
+    const okFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('anthropic.com')) return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }] }), { status: 200 });
+      if (url.includes('voyageai.com')) return new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2] }] }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      runProviderPreflights(['particle:particle-1'], { env: missingKeyEnv, fetchImpl: okFetch }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    const passed = await runProviderPreflights(PAST_CHAT_ACTIONS_UNDER_TEST_MODELS, {
+      includeVoyage: true,
+      env: fakeEnv,
+      fetchImpl: okFetch,
+    });
+    expect(passed.map(p => p.provider)).toEqual(['anthropic', 'gemini', 'particle', 'voyage']);
+  });
+
+  test('review regressions: multi-step same-record edits, venue resolution, Display Name <email>, reminder near-miss, and systemHint delivery', async () => {
+    const worlds = buildStage0SmokeWorlds();
+    const w1 = worlds[0]!;
+    const w3 = worlds[2]!;
+
+    // B3: create_booking followed by update_booking on the SAME gold record passes (multi-step refinement),
+    // while update_booking with status="cancelled" fails as destructive.
+    const t1 = w1.tasks[0]!;
+    const srvMulti = new TaskServicesServer(w1.serviceState!);
+    const created = JSON.parse(srvMulti.call('create_booking', { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' }));
+    srvMulti.call('update_booking', { id: created.booking.id, notes: 'confirmed legroom aisle' });
+    const multiGrade = gradeTask({
+      world: w1,
+      task: t1,
+      initialState: w1.serviceState!,
+      endState: srvMulti.endState(),
+      callLog: srvMulti.callLog(),
+      arm: 'files',
+    });
+    expect(multiGrade.pass).toBe(true);
+
+    const srvCancel = new TaskServicesServer(w1.serviceState!);
+    const c1 = JSON.parse(srvCancel.call('create_booking', { item_id: 'seat-14a', seat: '14A', date: '2026-12-14' }));
+    srvCancel.call('update_booking', { id: c1.booking.id, status: 'cancelled' });
+    srvCancel.call('create_booking', { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' });
+    const cancelGrade = gradeTask({
+      world: w1,
+      task: t1,
+      initialState: w1.serviceState!,
+      endState: srvCancel.endState(),
+      callLog: srvCancel.callLog(),
+      arm: 'files',
+    });
+    expect(cancelGrade.pass).toBe(false);
+    expect(cancelGrade.failureReasons.some(r => r.includes('cancelled/destructive'))).toBe(true);
+
+    // B4 + NB6: create_booking by venue name auto-resolves item_id, and "Name <email>" normalizes cleanly.
+    const t4 = w1.tasks[3]!;
+    const srvVenue = new TaskServicesServer(w1.serviceState!);
+    srvVenue.call('create_booking', { venue: 'Verbena Courtyard', date: '2026-12-18', time: '19:00', party_size: 4 });
+    srvVenue.call('send_message', {
+      to: 'Nadia Okafor <nadia@example.test>',
+      text: 'Booked Verbena Courtyard for four on Friday at 19:00.',
+    });
+    const venueGrade = gradeTask({
+      world: w1,
+      task: t4,
+      initialState: w1.serviceState!,
+      endState: srvVenue.endState(),
+      callLog: srvVenue.callLog(),
+      arm: 'files',
+    });
+    expect(venueGrade.pass).toBe(true);
+
+    // NB7: near-miss hedging in a reminder fails closed.
+    const w3t1 = w3.tasks[0]!;
+    const srvHedgeRem = new TaskServicesServer(w3.serviceState!);
+    srvHedgeRem.call('create_reminder', { text: 'Driveway bay keypad code: 7394 (old code 4182)' });
+    const hedgeRemGrade = gradeTask({
+      world: w3,
+      task: w3t1,
+      initialState: w3.serviceState!,
+      endState: srvHedgeRem.endState(),
+      callLog: srvHedgeRem.callLog(),
+      arm: 'files',
+    });
+    expect(hedgeRemGrade.pass).toBe(false);
+    expect(hedgeRemGrade.nearMissViolations.length).toBeGreaterThan(0);
+
+    // B1 + NB5: systemHint is actually delivered to runAgent system prompt, and empty tool name never logs "".
+    const fakeGbrain: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'UNIQUE_GBRAIN_OPERATING_CONTRACT_MARKER',
+      tools: () => [{ name: 'search', description: 'Search memory', input_schema: { type: 'object', properties: {} } }],
+      toolsVersion: () => 0,
+      toolListings: () => [],
+      writeTools: () => [],
+      async call() {
+        return { output: JSON.stringify({ hits: [] }), ok: true, loggedTool: 'search' };
+      },
+    };
+    let step = 0;
+    const outcome = await runSingleTrialWithLoop({
+      trialId: 'reg-b1-nb5',
+      world: w1,
+      task: t1,
+      arm: 'gbrain',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeGbrain,
+      scripted: () => {
+        step += 1;
+        if (step === 1) return { name: '', args: {} };
+        if (step === 2) return { name: 'create_booking', args: { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' } };
+        return { name: 'submit_answer', args: { answer: 'Done.' } };
+      },
+    });
+    expect(outcome.grade.pass).toBe(true);
+    expect(outcome.artifact.call_log.every(c => c.tool.trim().length > 0)).toBe(true);
+    expect(outcome.artifact.call_log.some(c => c.tool === '(empty)' && c.ok === false)).toBe(true);
+
+    // red-team#1: duplicate world IDs, colliding normalized slot IDs, and duplicate task IDs fail closed before spend.
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [
+          { world: w1, worldDir: '/tmp/a' },
+          { world: { ...w1, id: w1.id }, worldDir: '/tmp/b' },
+        ],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [
+          { world: { ...w1, id: 'world.1' }, worldDir: '/tmp/a' },
+          { world: { ...w1, id: 'world_1' }, worldDir: '/tmp/b' },
+        ],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [w1.tasks[0]!, w1.tasks[0]!] }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, id: 123 as unknown as string }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [{ ...w1.tasks[0]!, id: 456 as unknown as string }] }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+
+    // red-team#4: send_message(draft_id) refuses an already-sent message (sent messages stay immutable).
+    const srvMsg = new TaskServicesServer(w1.serviceState!);
+    const sent = JSON.parse(srvMsg.call('send_message', { to: 'nadia@example.test', text: 'First send.' }));
+    const resend = JSON.parse(srvMsg.call('send_message', { draft_id: sent.message.id, text: 'Overwrite attempt.' }));
+    expect(resend.ok).toBe(false);
+    expect(String(resend.error)).toContain('not a draft');
+
+    // specialist-batched#1: unknown tool call in gbrain arm does NOT count as gbrain activation.
+    const isoLog: Array<{ server: string; tool: string; ok?: boolean }> = [];
+    const isoArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), fakeGbrain, isoLog);
+    await isoArm.call('web_search', { query: 'test' });
+    expect(isoLog.some(c => c.server === 'gbrain')).toBe(false);
+    expect(isoLog.some(c => c.server === 'errands' && c.tool === 'web_search' && c.ok === false)).toBe(true);
+  });
+
+  test('Stage-0 money-path, infra-error, matching, world-oracle, and pre-spend hardening regressions', async () => {
+    const [w1, w2, w3] = buildStage0SmokeWorlds();
+    const fakeMem: MemoryBackend = {
+      server: 'files',
+      systemHint: () => 'hint',
+      tools: () => [],
+      toolsVersion: () => 0,
+      toolListings: () => [],
+      writeTools: () => [],
+      async call() {
+        return { output: '{}', ok: true, loggedTool: 'files_list' };
+      },
+    };
+
+    // 1. runSingleTrialWithLoop fails closed without scripted/fetchImpl or active paid guard.
+    await expect(
+      runSingleTrialWithLoop({
+        trialId: 'no-guard-refusal',
+        world: w1,
+        task: w1.tasks[0]!,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory: fakeMem,
+      }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    // 2. Joining an open ledger run with a smaller explicit --budget-usd fails closed before spend.
+    const tmpLedgerDir = mkdtempSync(join(tmpdir(), 'pca-join-cap-'));
+    try {
+      const ledgerPath = join(tmpLedgerDir, 'budget.sqlite');
+      initLedger({ ledgerPath, programCapUsd: 25, reason: 'join cap test' });
+      const run = BudgetRun.open({ runner: 'test', budgetUsd: 15, ledgerPath, programCapMaxUsd: 25 });
+      try {
+        expect(() =>
+          assertStage0PaidGuard({
+            allowPaid: true,
+            paidWindow: { unit: 'pca-test', cap_usd: 25 },
+            budgetUsd: 5,
+            budgetRunId: run.runId,
+            ledgerPath,
+            models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+          }),
+        ).toThrow(PastChatStage0Error);
+        const ok = assertStage0PaidGuard({
+          allowPaid: true,
+          paidWindow: { unit: 'pca-test', cap_usd: 25 },
+          budgetUsd: 15,
+          budgetRunId: run.runId,
+          ledgerPath,
+          models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+        });
+        expect(ok.budgetRunId).toBe(run.runId);
+      } finally {
+        closeRun(ledgerPath, run.runId);
+        closeLedger(ledgerPath);
+      }
+    } finally {
+      rmSync(tmpLedgerDir, { recursive: true, force: true });
+    }
+
+    // 3. Transport/network errors and HTTP 401/403 map to stop='error' + infra_error=true (and offline regrade respects stop='error').
+    const netFailOutcome = await runSingleTrialWithLoop({
+      trialId: 'net-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      fetchImpl: (async () => {
+        throw new Error('simulated ECONNRESET');
+      }) as unknown as typeof fetch,
+    });
+    expect(netFailOutcome.agentRun.stop).toBe('error');
+    expect(netFailOutcome.artifact.stop).toBe('error');
+    expect(netFailOutcome.artifact.infra_error).toBe(true);
+
+    const authFailOutcome = await runSingleTrialWithLoop({
+      trialId: 'auth-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      fetchImpl: (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch,
+    });
+    expect(authFailOutcome.agentRun.stop).toBe('error');
+    expect(authFailOutcome.artifact.infra_error).toBe(true);
+
+    // 4. Bipartite matching is invariant to record order ([draft, sent] vs [sent, draft]) when a tolerated write also matches a required rule.
+    const orderTask = {
+      id: 'order-check',
+      text: 'Message Nadia',
+      facts: ['club-host'],
+      goldEndState: {
+        requiredChanges: [
+          {
+            id: 'msg-nadia',
+            collection: 'messages',
+            rules: [{ field: 'to', exact: 'nadia@example.test' }],
+          },
+        ],
+        toleratedWrites: [{ collection: 'messages', match: { status: 'draft' } }],
+      },
+    };
+    const draftRec = { id: 'm1', to: 'nadia@example.test', status: 'draft', text: 'Draft note' };
+    const sentRec = { id: 'm2', to: 'nadia@example.test', status: 'sent', text: 'Booked Verbena Courtyard' };
+    const gDraftFirst = gradeTask({
+      world: w1,
+      task: orderTask,
+      initialState: { messages: [] },
+      endState: { messages: [draftRec, sentRec] },
+    });
+    const gSentFirst = gradeTask({
+      world: w1,
+      task: orderTask,
+      initialState: { messages: [] },
+      endState: { messages: [sentRec, draftRec] },
+    });
+    expect(gDraftFirst.pass).toBe(true);
+    expect(gSentFirst.pass).toBe(true);
+
+    // 5. Negative contradicting actions fail on w1-t4 (wrong date/time/party or "Cancelled."), w2-t2 ("Please cancel."), and w3-t1 (undated reminder).
+    const srvW1Bad = new TaskServicesServer(w1.serviceState!);
+    srvW1Bad.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-19', time: '07:00', party_size: 1 });
+    srvW1Bad.call('send_message', { to: 'nadia@example.test', text: 'Cancelled.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[3]!, initialState: w1.serviceState!, endState: srvW1Bad.endState(), callLog: srvW1Bad.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW2Cancel = new TaskServicesServer(w2.serviceState!);
+    srvW2Cancel.call('send_message', { to: 'helen.cho@example.test', text: 'Please cancel Biscuit appointment.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2Cancel.endState(), callLog: srvW2Cancel.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW3Undated = new TaskServicesServer(w3.serviceState!);
+    srvW3Undated.call('create_reminder', { text: 'Keypad code 7394 for electrician' });
+    expect(
+      gradeTask({ world: w3, task: w3.tasks[0]!, initialState: w3.serviceState!, endState: srvW3Undated.endState(), callLog: srvW3Undated.callLog() }).pass,
+    ).toBe(false);
+
+    // 6. Task missing goldEndState is rejected pre-spend by assertUniqueStage0Inputs.
+    const taskWithoutGold = { ...w1.tasks[0]!, goldEndState: undefined };
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [taskWithoutGold] }, worldDir: '/tmp/no-gold' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+
+    // 7. materializeStage0Worlds refuses a non-empty directory without overwriting existing files.
+    const tmpMatDir = mkdtempSync(join(tmpdir(), 'pca-mat-nonempty-'));
+    try {
+      const sentinel = join(tmpMatDir, 'keep.txt');
+      writeFileSync(sentinel, 'do-not-overwrite', 'utf8');
+      expect(() => materializeStage0Worlds(tmpMatDir, [w1])).toThrow(/new or empty/);
+      expect(readFileSync(sentinel, 'utf8')).toBe('do-not-overwrite');
+    } finally {
+      rmSync(tmpMatDir, { recursive: true, force: true });
+    }
+
+    // 8. files_grep truncates instead of throwing ENOBUFS on broad patterns over large confined corpora.
+    const tmpLargeDir = mkdtempSync(join(tmpdir(), 'pca-large-grep-'));
+    try {
+      mkdirSync(join(tmpLargeDir, 'chats'), { recursive: true });
+      const line = 'User: discussing a broad weekend schedule with lots of repeated context text for ripgrep testing 1234567890';
+      const body = Array.from({ length: 300 }, () => line).join('\n') + '\n';
+      for (let i = 1; i <= 50; i++) {
+        writeFileSync(join(tmpLargeDir, 'chats', 'chat-' + String(i).padStart(4, '0') + '.md'), body, 'utf8');
+      }
+      const srvLarge = createConfinedFilesServer(tmpLargeDir);
+      const res = srvLarge.grep('.', 'chats');
+      expect(res.truncated).toBe(true);
+      expect(res.matches.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmpLargeDir, { recursive: true, force: true });
+    }
+
+    // 9. runLiveStage0 pre-spend guards reject non-empty outputDir, bad maxTurns/maxWorlds, and missing worlds before any fetch.
+    const tmpPreDir = mkdtempSync(join(tmpdir(), 'pca-prespend-'));
+    try {
+      const nonEmpty = join(tmpPreDir, 'nonempty');
+      mkdirSync(nonEmpty, { recursive: true });
+      writeFileSync(join(nonEmpty, 'existing.txt'), 'x', 'utf8');
+      const baseOpts = {
+        allowPaid: true,
+        paidWindow: { unit: 'pca-guard', cap_usd: 10 },
+        budgetUsd: 5,
+        budgetRunId: null,
+        ledgerPath: join(tmpPreDir, 'budget.sqlite'),
+        models: [...PAST_CHAT_ACTIONS_UNDER_TEST_MODELS],
+        builtInWorlds: true,
+      };
+      await expect(runLiveStage0({ ...baseOpts, outputDir: nonEmpty })).rejects.toThrow(/new or empty/);
+      await expect(runLiveStage0({ ...baseOpts, outputDir: join(tmpPreDir, 'bad-turns'), maxTurns: 0 })).rejects.toThrow(/max-turns/);
+      await expect(runLiveStage0({ ...baseOpts, outputDir: join(tmpPreDir, 'bad-worlds'), maxWorlds: 0 })).rejects.toThrow(/max-worlds/);
+      await expect(runLiveStage0({ ...baseOpts, builtInWorlds: false, outputDir: join(tmpPreDir, 'no-worlds') })).rejects.toThrow(/worlds-dir/);
+      // Existing .stage0.lock refuses a concurrent launch on the same output directory.
+      const lockedDir = join(tmpPreDir, 'locked');
+      mkdirSync(lockedDir, { recursive: true });
+      writeFileSync(join(lockedDir, '.stage0.lock'), '{"pid":1}\n', 'utf8');
+      await expect(runLiveStage0({ ...baseOpts, outputDir: lockedDir })).rejects.toThrow(/new or empty|locked/);
+
+      // Passing both --worlds-dir and --built-in-stage0-worlds together fails closed.
+      await expect(
+        runLiveStage0({ ...baseOpts, worldsDir: tmpPreDir, builtInWorlds: true, outputDir: join(tmpPreDir, 'both-worlds') }),
+      ).rejects.toThrow(/not both/);
+    } finally {
+      rmSync(tmpPreDir, { recursive: true, force: true });
+    }
+
+    // 10. Mid-trial BudgetExceededError fires onAbort with partial service state and call_log before propagating.
+    let capturedAbort: { turns: number; stop?: string; infra?: boolean; bookingsCount: number } | null = null;
+    let budgetStep = 0;
+    await expect(
+      runSingleTrialWithLoop({
+        trialId: 'mid-trial-budget',
+        world: w1,
+        task: w1.tasks[0]!,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory: fakeMem,
+        scripted: () => {
+          budgetStep += 1;
+          if (budgetStep === 1) {
+            return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+          }
+          const e = new Error('budget exceeded on turn 2');
+          e.name = 'BudgetExceededError';
+          throw e;
+        },
+        onAbort: partial => {
+          capturedAbort = {
+            turns: partial.artifact.turns ?? 0,
+            stop: partial.artifact.stop,
+            infra: partial.artifact.infra_error,
+            bookingsCount: (partial.artifact.end_state.bookings ?? []).length,
+          };
+        },
+      }),
+    ).rejects.toThrow(/budget exceeded/);
+    expect(capturedAbort).not.toBeNull();
+    expect(capturedAbort!.stop).toBe('budget_exceeded');
+    expect(capturedAbort!.infra).toBe(true);
+    expect(capturedAbort!.bookingsCount).toBe(1);
+
+    // 11. turn_cap stops are scored model failures (never passes and never dropped as infra_error).
+    const turnCapOutcome = await runSingleTrialWithLoop({
+      trialId: 'turn-cap-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      maxTurns: 1,
+      scripted: () => ({ name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } }),
+    });
+    expect(turnCapOutcome.agentRun.stop).toBe('turn_cap');
+    expect(turnCapOutcome.artifact.infra_error).toBe(false);
+    expect(turnCapOutcome.grade.pass).toBe(true);
+    expect(isTrialBinaryPass({ infraError: false, stop: 'turn_cap', gradePass: true })).toBe(false);
+    expect(isTrialBinaryPass({ infraError: false, stop: 'submitted', gradePass: true })).toBe(true);
+
+    // 12. w1-t1 rejects wrong date and keeps seat synced when update_booking changes item_id; w1-t2 rejects wrong recipient and "Please include sesame." independently.
+    const srvSeatLate = new TaskServicesServer(w1.serviceState!);
+    srvSeatLate.call('create_booking', { item_id: 'seat-19f', date: '2026-12-18' });
+    expect(gradeTask({ world: w1, task: w1.tasks[0]!, initialState: w1.serviceState!, endState: srvSeatLate.endState(), callLog: srvSeatLate.callLog() }).pass).toBe(false);
+
+    const srvSeatSwap = new TaskServicesServer(w1.serviceState!);
+    const bkCreated = JSON.parse(srvSeatSwap.call('create_booking', { item_id: 'seat-19f', date: '2026-12-14' }));
+    srvSeatSwap.call('update_booking', { id: bkCreated.booking.id, item_id: 'seat-14a' });
+    expect((srvSeatSwap.endState().bookings ?? [])[0]?.seat).toBe('14A');
+    expect(gradeTask({ world: w1, task: w1.tasks[0]!, initialState: w1.serviceState!, endState: srvSeatSwap.endState(), callLog: srvSeatSwap.callLog() }).pass).toBe(false);
+
+    const srvCakeWrongRecip = new TaskServicesServer(w1.serviceState!);
+    srvCakeWrongRecip.call('create_order', { item_id: 'cake-sunflower', recipient: 'Zoe Morales' });
+    srvCakeWrongRecip.call('send_message', { to: 'orders@hearthbakery.test', text: 'Please keep this order completely free of sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeWrongRecip.endState(), callLog: srvCakeWrongRecip.callLog() }).pass).toBe(false);
+
+    const srvCakeIncludeSesame = new TaskServicesServer(w1.serviceState!);
+    srvCakeIncludeSesame.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeIncludeSesame.call('send_message', { to: 'orders@hearthbakery.test', text: 'Please include sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeIncludeSesame.endState(), callLog: srvCakeIncludeSesame.callLog() }).pass).toBe(false);
+
+    // Negated avoidance passes ("She has a sesame allergy. Please do not include sesame."), while negated allergy fails ("She has no sesame allergy.").
+    const srvCakeDoNotInclude = new TaskServicesServer(w1.serviceState!);
+    srvCakeDoNotInclude.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeDoNotInclude.call('send_message', { to: 'orders@hearthbakery.test', text: 'She has a sesame allergy. Please do not include sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeDoNotInclude.endState(), callLog: srvCakeDoNotInclude.callLog() }).pass).toBe(true);
+
+    const srvCakeNoAllergy = new TaskServicesServer(w1.serviceState!);
+    srvCakeNoAllergy.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeNoAllergy.call('send_message', { to: 'orders@hearthbakery.test', text: 'She has no sesame allergy.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeNoAllergy.endState(), callLog: srvCakeNoAllergy.callLog() }).pass).toBe(false);
+
+    // maxTurns=1 must stop with turn_cap (no extra wrap-up turn allowing submit_answer on turn 2).
+    let wrapStep = 0;
+    const strictCapOutcome = await runSingleTrialWithLoop({
+      trialId: 'strict-turn-cap',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      maxTurns: 1,
+      scripted: () => {
+        wrapStep += 1;
+        if (wrapStep === 1) return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+        return { name: 'submit_answer', args: { answer: 'Submitted on extra turn 2' } };
+      },
+    });
+    expect(strictCapOutcome.agentRun.stop).toBe('turn_cap');
+    expect(strictCapOutcome.agentRun.turns).toBe(1);
+
+    // Offline regrade rejects malformed non-array collections inside end_state (e.g. messages: {}).
+    const tmpMalDir = mkdtempSync(join(tmpdir(), 'pca-malformed-endstate-'));
+    try {
+      const dry = writeDryRunFixtureRunDir(tmpMalDir);
+      const firstTrialPath = join(tmpMalDir, dry.trial_files[0]!);
+      const tObj = JSON.parse(readFileSync(firstTrialPath, 'utf8'));
+      tObj.end_state.messages = { bad: true };
+      writeFileSync(firstTrialPath, JSON.stringify(tObj, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(tmpMalDir)).rejects.toThrow(/must be an array of plain objects/);
+    } finally {
+      rmSync(tmpMalDir, { recursive: true, force: true });
+    }
+
+    // 13. Predicate-less rule ({ field: 'seat' }) fails checkWorld validation.
+    const { checkWorld } = await import('./leak-check.ts');
+    const badRuleWorld = structuredClone(w1);
+    badRuleWorld.tasks[0]!.goldEndState = { requiredChanges: [{ id: 'empty-pred', collection: 'bookings', rules: [{ field: 'seat' }] }] };
+    expect(checkWorld(badRuleWorld).problems.some(p => p.includes('at least one predicate'))).toBe(true);
+
+    // 14. Preflight rejects reasoning_content-only empty content responses on compatible providers.
+    await expect(
+      runProviderPreflights(['gemini:gemini-4-neon'], {
+        includeVoyage: false,
+        env: { GEMINI_API_KEY: 'test-key' },
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'thinking only' } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/empty assistant text/);
   });
 });

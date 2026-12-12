@@ -204,6 +204,33 @@ describe('checkWorld', () => {
     ]);
   });
 
+  test('blocks nested catalog attribute objects, compound banned sub-keys, empty requiredChanges, and numeric tool schema leaks', () => {
+    const world = cleanWorld();
+    const attrs = world.serviceState!.catalog![0]!.attributes as Record<string, unknown>;
+    attrs.staff_note = 'Avoid sesame here';
+    attrs.userPreference = '14C';
+    attrs.nestedMeta = { detail: 'sesame' };
+    world.facts.push({ id: 'pin-code', value: '7394' });
+    world.conversations[0]!.body += ' The side entry code is 7394.';
+    world.tools[0]!.inputSchema = { type: 'object', properties: { code: { type: 'number', default: 7394 } } };
+
+    const check = checkWorld(world);
+    const stateLeaks = check.leaks.filter(l => l.place === 'service_state');
+    expect(stateLeaks).toContainEqual({ fact: 'niece-allergy', form: 'sesame', place: 'service_state', at: 'serviceState.catalog[0].attributes.staff_note' });
+    expect(stateLeaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.catalog[0].attributes.userPreference' });
+    expect(stateLeaks).toContainEqual({ fact: 'niece-allergy', form: 'sesame', place: 'service_state', at: 'serviceState.catalog[0].attributes.nestedMeta.detail' });
+    expect(check.leaks).toContainEqual({ fact: 'pin-code', form: '7394', place: 'tool', at: 'errands/create_order' });
+
+    const emptyReqWorld = cleanWorld();
+    emptyReqWorld.tasks[0]!.goldEndState = { requiredChanges: [] };
+    emptyReqWorld.tasks[1]!.goldEndState = {
+      requiredChanges: [{ id: 'bad-rule', collection: 'messages', rules: [{ field: 'text', containsFact: 'niece-allergy' }] }],
+    };
+    const emptyCheck = checkWorld(emptyReqWorld);
+    expect(emptyCheck.problems.some(p => p.includes('goldEndState.requiredChanges must contain at least one required change'))).toBe(true);
+    expect(emptyCheck.problems.some(p => p.includes('is not listed in task.facts'))).toBe(true);
+  });
+
   test('rejects conversation paths escaping chats/ or non-Markdown extensions', () => {
     expect(conversationPathProblem('chats/chat-0001.md')).toBeNull();
     expect(conversationPathProblem('../world.json')).not.toBeNull();
