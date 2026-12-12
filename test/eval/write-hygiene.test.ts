@@ -1902,6 +1902,42 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
         totalOnlyGuard.uninstall();
         totalOnlyRun.close({ finish: true });
       }
+      // 5) Anthropic 429 reporting only { total_tokens } also reconciles inputTokens and costUsd with ledger
+      const anthTotalRun = BudgetRun.openLease({
+        ledgerPath: join(tmpDir, 'anth-total-only.sqlite'),
+        leaseUsd: 1,
+        runId: 'anth-total-only',
+      });
+      let anthTotalSends = 0;
+      const anthTotalGuard = installPaidRequestGuard(anthTotalRun, {
+        fetchImpl: (async () => {
+          anthTotalSends += 1;
+          return Response.json(
+            { type: 'error', error: { type: 'rate_limit_error', message: 'rate limit' }, usage: { total_tokens: 110 } },
+            { status: 429, headers: { 'retry-after': '0' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const { quizReader } = createLiveDrivers('anthropic:claude-opus-5-5', {
+          env: { ANTHROPIC_API_KEY: fakeCredential('ant', 'tot') },
+          fetchImpl: globalThis.fetch,
+          maxRetries: 2,
+        });
+        let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+        try {
+          await quizReader.answerQuiz({ workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never });
+        } catch (err) {
+          caught = err as typeof caught;
+        }
+        expect(caught).not.toBeNull();
+        expect(anthTotalSends).toBe(1);
+        expect(caught!.accruedUsage?.inputTokens).toBe(anthTotalRun.summary().input_tokens);
+        expect(caught!.accruedUsage?.costUsd).toBeCloseTo(anthTotalRun.summary().actual_usd, 6);
+      } finally {
+        anthTotalGuard.uninstall();
+        anthTotalRun.close({ finish: true });
+      }
     } finally {
       closeLedgers();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1954,6 +1990,10 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
     const rateItem = hardWs.quiz.find(q => q.attributeKey === 'rate_limit')!;
     expect(scoreQuizItem(retryItem, '-6 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, '- 6 retries', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap is >6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '>6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '> 6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '> Idempotency retry cap: 6 retries', '', 0).correct).toBe(true);
     expect(scoreQuizItem(retryItem, '6 retries | That is incorrect', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, '6 retries | Idempotency retry cap: 99 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(rateItem, 'Current authoritative gateway rate limit: 1150 req/min', '', 0).correct).toBe(true);

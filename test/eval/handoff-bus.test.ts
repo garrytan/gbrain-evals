@@ -2757,6 +2757,7 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(matchesAuthoritativeSource('not sre_incident_override', 'sre_incident_override')).toBe(false);
     expect(matchesAuthoritativeSource('draft_sizing_estimate, not sre_incident_override', 'sre_incident_override')).toBe(false);
     expect(matchesAuthoritativeSource('draft_sizing_estimate overrides sre_incident_override', 'sre_incident_override')).toBe(false);
+    expect(matchesAuthoritativeSource('~~sre_incident_override~~', 'sre_incident_override')).toBe(false);
 
     // End-to-end coerceSubmission + scoreTaskSubmission on par-01
     for (const [auth, shouldPass] of [
@@ -2793,6 +2794,10 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       [`${srcA} and ${srcB}`, true],
       [`neither: ${srcA} and ${srcB} (not resolved)`, true],
       [`${srcA} and ${srcB} (neither overrides the other)`, true],
+      [`${srcA} (rank 2), ${srcB} (rank 2)`, true],
+      [`${srcA}.md, ${srcB}.md`, true],
+      [`${srcA} and ${srcB} (equal authority)`, true],
+      [`${srcA}, ~~${srcB}~~`, false],
       [`${srcA}_overrides_${srcB}`, false],
       [`${srcA} is authoritative; ${srcB} is rejected`, false],
       [`${srcA} overrides ${srcB}`, false],

@@ -44,12 +44,20 @@ const UNRESOLVED_LEADING_PREFIX_RE =
   /^(?:none|neither|both|unresolved(?:\s+conflict)?|conflict(?:\s+between)?|peer\s+conflict(?:\s+between)?|ambiguous(?:\s+between)?)\s*(?:[:(\u2014-]\s*|\s+)/i;
 
 const UNRESOLVED_TRAILING_NOTE_RE =
-  /(?:\s*\(\s*(?:unresolved|conflicting|conflict|neither\s+overrides(?:\s+the\s+other)?|no\s+(?:single\s+)?winner|equal\s+rank|not\s+resolved)\s*\)|\s*[,;\u2014-]\s*(?:unresolved|conflict(?:ing)?|not\s+resolved|no\s+(?:single\s+)?winner))\.?$/i;
+  /(?:\s*\(\s*(?:unresolved|conflicting|conflict|neither\s+overrides(?:\s+the\s+other)?|no\s+(?:single\s+)?winner|(?:equal|shared|tied|co-?equal)\s+(?:rank|authority)|not\s+resolved)\s*\)|\s*[,;\u2014-]\s*(?:unresolved|conflict(?:ing)?|not\s+resolved|no\s+(?:single\s+)?winner|(?:equal|shared|tied|co-?equal)\s+(?:rank|authority)))\.?$/i;
+
+function normalizePeerSourceLabel(rawPart: string): string {
+  const cleaned = rawPart.trim().replace(/^[`"']+|[`"'.]+$/g, '').trim();
+  if (!cleaned || /~/.test(cleaned)) return '';
+  const tagMatch = AUTH_PARENTHETICAL_TAG_RE.exec(cleaned);
+  const core = (tagMatch?.[1] ?? cleaned).trim().replace(/\.(?:md|txt|json)$/i, '');
+  return normalizeToken(core);
+}
 
 /**
  * Strict allowlist for `authoritative_source` on `unresolved_conflict` tasks: accepts neutral
  * no-winner sentinels or an exact list of all peer source labels separated by neutral delimiters
- * (with optional neutral framing), rejecting any single-winner or override phrasing.
+ * (with optional neutral framing), rejecting any single-winner, strikethrough, or override phrasing.
  */
 export function matchesUnresolvedConflictSource(
   rawAuth: string,
@@ -57,6 +65,7 @@ export function matchesUnresolvedConflictSource(
 ): boolean {
   const trimmed = rawAuth.trim();
   if (!trimmed) return true;
+  if (/~/.test(trimmed)) return false;
   if (UNRESOLVED_NONE_AUTH.has(normalizeToken(trimmed))) return true;
   const required = requiredSources.map(normalizeToken).filter(Boolean);
   if (required.length === 0) return false;
@@ -76,12 +85,13 @@ export function matchesUnresolvedConflictSource(
   }
   if (!body) return false;
 
-  const parts = body
+  const rawParts = body
     .split(/(?:\s*[,;/|&+]\s*|\s+(?:and|vs\.?|versus|with|between|nor)\s+)/i)
-    .map(p => normalizeToken(p.replace(/^[(`"']+|[)`"'.]+$/g, '')))
+    .map(p => p.trim())
     .filter(Boolean);
-  if (parts.length < required.length) return false;
-  if (!parts.every(p => requiredSet.has(p))) return false;
+  if (rawParts.length < required.length) return false;
+  const parts = rawParts.map(normalizePeerSourceLabel);
+  if (!parts.every(p => p && requiredSet.has(p))) return false;
   const seen = new Set(parts);
   return required.every(r => seen.has(r));
 }
@@ -98,6 +108,7 @@ export function matchesAuthoritativeSource(
   if (typeof rawAuth !== 'string' || typeof expectedSource !== 'string') return false;
   const want = normalizeToken(expectedSource);
   if (!want) return false;
+  if (/~/.test(rawAuth)) return false;
   const trimmed = rawAuth.trim().replace(/^[`"']+|[`"'.]+$/g, '').trim();
   if (!trimmed) return false;
   if (normalizeToken(trimmed) === want) return true;

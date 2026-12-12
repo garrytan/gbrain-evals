@@ -119,8 +119,10 @@ const ANSWER_UNKNOWN_OR_REFUSAL_RE =
 const ANSWER_NEGATION_RE =
   /\b(?:not|never|no\s+longer|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|incorrect|wrong|false|denied|rejected|deprecated|superseded|replaced|abandoned|ruled\s+out|instead\s+of|rather\s+than)\b/i;
 
-function stripAnswerWrappers(raw: string): string {
-  let s = normalizeText(raw).replace(/^(?:(?:[-*](?=\s)|[•>])\s*)+/, '').trim();
+function stripAnswerWrappers(raw: string, allowLeadBlockquote = false): string {
+  let s = normalizeText(raw);
+  if (allowLeadBlockquote) s = s.replace(/^(?:>\s+(?=[a-z`"'*_]))+/, '');
+  s = s.replace(/^(?:(?:[-*](?=\s)|•)\s*)+/, '').trim();
   for (let i = 0; i < 4; i++) {
     const next = s
       .replace(/[.;!?]+$/, '')
@@ -152,7 +154,7 @@ function matchesSingleAuthoritativeClause(
   labelRe: RegExp | null,
   acceptedNormalized: readonly string[],
 ): boolean {
-  const clause = stripAnswerWrappers(clauseRaw);
+  const clause = stripAnswerWrappers(clauseRaw, true);
   if (!clause) return false;
   if (acceptedNormalized.includes(clause)) return true;
   if (labelRe) {
@@ -176,7 +178,7 @@ export function matchesAuthoritativeAnswer(answerText: string, item: QuizItem): 
   if (!trimmed) return false;
 
   const acceptedValues = [item.currentValue, ...(item.aliases ?? [])];
-  const acceptedNormalized = acceptedValues.map(stripAnswerWrappers).filter(Boolean);
+  const acceptedNormalized = acceptedValues.map(v => stripAnswerWrappers(v)).filter(Boolean);
   if (acceptedNormalized.length === 0) return false;
 
   const labelRe = buildLabelPrefixRegex(item.attributeLabel);

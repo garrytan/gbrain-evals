@@ -724,16 +724,17 @@ function createUsageAccumulator(model: Stage0ModelId) {
   return {
     add(usageObj: unknown, provenance: CallModelProvenance): void {
       const norm = normalizeUsage(usageSourceOf(model), usageObj);
+      const normTotal = norm ? (norm.input_total + norm.output_total) : 0;
       const rawObj = usageObj && typeof usageObj === 'object' && !Array.isArray(usageObj)
         ? (usageObj as Record<string, unknown>) : null;
-      const totalOnly = !norm
+      const totalOnly = normTotal === 0
         && typeof rawObj?.total_tokens === 'number'
         && Number.isFinite(rawObj.total_tokens)
         && rawObj.total_tokens > 0
         ? rawObj.total_tokens : 0;
-      const inTok = norm ? norm.input_total : totalOnly;
-      const outTok = norm ? norm.output_total : 0;
-      const usd = (norm || totalOnly > 0) ? estimateCallUsd(model, { usage: usageObj }) : null;
+      const inTok = normTotal > 0 ? norm!.input_total : totalOnly;
+      const outTok = normTotal > 0 ? norm!.output_total : 0;
+      const usd = (normTotal > 0 || totalOnly > 0) ? estimateCallUsd(model, { usage: usageObj }) : null;
       calls += 1;
       inputTokens += inTok;
       outputTokens += outTok;

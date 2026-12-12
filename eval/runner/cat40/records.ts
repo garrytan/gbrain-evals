@@ -124,14 +124,21 @@ type V1Like = { key: string; model: string; arm: string; task: string; family: s
 /** True when a v2 record logged `stop: "error"` from a 2xx non-JSON gateway response before any model response was counted. */
 export function isNonJsonGatewayErrorRecord(r: CellRecordV2): boolean {
   if (r.stop !== 'error') return false;
+  const hasNon2xxStatus = [r.run?.provider_error?.status, ...(r.sessions ?? []).map(s => s.run?.provider_error?.status)]
+    .some(st => typeof st === 'number' && (st < 200 || st >= 300));
+  if (hasNon2xxStatus) return false;
   const hasRequests = (r.run?.usage?.requests ?? 0) > 0
     || (r.sessions ?? []).some(s => (s.run?.usage?.requests ?? 0) > 0);
   if (hasRequests) return false;
-  const err = `${r.error ?? ''}\n${r.run?.error ?? ''}`;
-  return /\b2\d\d\s+with a body that is not JSON\b/i.test(err)
-    || /\banswered 2\d\d with a body that is not JSON\b/i.test(err)
-    || /\bJSON Parse error:\s*Unrecognized token ['"]?</i.test(err)
-    || /\bUnexpected token ['"]?<['"]?,?.*not valid JSON/i.test(err);
+  const errLines = [r.error, r.run?.error].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim());
+  const err = errLines.join('\n');
+  if (/\b(?:answered\s+)?2\d\d\s+with a body that is not JSON\b/i.test(err)) return true;
+  return errLines.some(line => {
+    const body = line.replace(/^session\s+\d+:\s*/i, '').trim();
+    return !/\b(?:HTTP\s+)?[45]\d\d\b/i.test(body)
+      && (/^JSON Parse error:\s*Unrecognized token ['"]?</i.test(body)
+        || /^Unexpected token ['"]?<['"]?,?[^\n]*not valid JSON/i.test(body));
+  });
 }
 
 export function view(raw: Record<string, unknown>): CellView {

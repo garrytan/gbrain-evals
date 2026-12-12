@@ -423,7 +423,21 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     expect(view(normalErr as unknown as Record<string, unknown>).stop).toBe('error');
     expect(view(normalErr as unknown as Record<string, unknown>).harness_clean).toBe(true);
 
-    // Legacy native Bun JSON Parse error with zero requests maps to harness_error (zero canonical failures)
+    // HTTP 400 with "Unexpected token '<'...not valid JSON" inside provider body stays a counted error
+    const http400JsonErr: CellRecordV2 = {
+      ...baseRec,
+      error: "session 1: provider error 400: Unexpected token '<' in request, not valid JSON",
+      run: {
+        ...baseRec.run,
+        error: "provider error 400: Unexpected token '<' in request, not valid JSON",
+        provider_error: { status: 400, billing: false },
+      },
+    };
+    expect(isNonJsonGatewayErrorRecord(http400JsonErr)).toBe(false);
+    expect(view(http400JsonErr as unknown as Record<string, unknown>).stop).toBe('error');
+    expect(view(http400JsonErr as unknown as Record<string, unknown>).harness_clean).toBe(true);
+
+    // Legacy native Bun JSON Parse error with zero requests maps to harness_error in BOTH canonicalCells and hardResumeState
     const legacyParseRec: CellRecordV2 = {
       ...baseRec,
       error: "session 1: JSON Parse error: Unrecognized token '<'",
@@ -433,6 +447,15 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     const legacyCanon = canonicalCells([legacyParseRec as unknown as Record<string, unknown>]);
     expect(legacyCanon.cells).toHaveLength(0);
     expect(legacyCanon.incomplete).toHaveLength(1);
+    const legacyResume = hardResumeState([legacyParseRec]);
+    expect(legacyResume.done.has(legacyParseRec.key)).toBe(false);
+    expect(legacyResume.quarantined.has(legacyParseRec.key)).toBe(false);
+    const legacyTimedOutRec: CellRecordV2 = {
+      ...legacyParseRec,
+      run: { ...legacyParseRec.run, timed_out: true },
+    };
+    expect(isQuarantinedAttempt(legacyTimedOutRec)).toBe(true);
+    expect(hardResumeState([legacyTimedOutRec]).quarantined.has(legacyTimedOutRec.key)).toBe(true);
 
     // Persisted timed_out harness_error stays quarantined across resume (hardResumeState), while ordinary 501 retries
     const quarantinedAttempt: CellRecordV2 = {
@@ -457,6 +480,66 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     expect(resumed.quarantined.has(quarantinedAttempt.key)).toBe(true);
     expect(resumed.done.has(retryableAttempt.key)).toBe(false);
     expect(resumed.quarantined.has(retryableAttempt.key)).toBe(false);
+
+    // End-to-end CLI resume: (a) quarantine-only resume throws HARD_CELLS_INCOMPLETE instead of exiting 0;
+    // (b) retiring the quarantined model via --retire-models allows active cells to complete cleanly.
+    const cliDir = tmp();
+    const hw = generateHardWorld(HARD_SEEDS.calibration);
+    const h4Task = hw.tasks.find(t => t.family === 'H4')!;
+    const worldFile = join(cliDir, 'hard-world.json');
+    writeFileSync(worldFile, JSON.stringify(hw));
+    const qScriptedKey = ['scripted', 'fs', h4Task.id, '0'].join('|');
+    const qScriptedAttempt: CellRecordV2 = {
+      ...quarantinedAttempt,
+      key: qScriptedKey,
+      attempt_id: `${qScriptedKey}#1`,
+      model: 'scripted',
+      provider: 'scripted',
+      task: h4Task.id,
+    };
+    const qOtherKey = ['particle-1', 'fs', h4Task.id, '0'].join('|');
+    const qOtherAttempt: CellRecordV2 = {
+      ...quarantinedAttempt,
+      key: qOtherKey,
+      attempt_id: `${qOtherKey}#1`,
+      model: 'particle-1',
+      provider: 'particle',
+      task: h4Task.id,
+    };
+    const qOnlyOut = join(cliDir, 'q-only');
+    const retiredOut = join(cliDir, 'q-retired');
+    const otherModelOut = join(cliDir, 'q-other-model');
+    const { mkdirSync, readdirSync } = await import('node:fs');
+    mkdirSync(qOnlyOut, { recursive: true });
+    writeFileSync(join(qOnlyOut, 'attempts.jsonl'), JSON.stringify(qScriptedAttempt) + '\n');
+    const qOnlyRes = spawnSync(
+      'bun',
+      ['eval/runner/cat40-model-ladder.ts', '--scripted', '--world', worldFile, '--out', qOnlyOut, '--arms', 'fs', '--tasks', h4Task.id],
+      { encoding: 'utf8' },
+    );
+    expect(qOnlyRes.status).toBe(3);
+    expect(qOnlyRes.stderr + qOnlyRes.stdout).toContain('HARD_CELLS_INCOMPLETE');
+
+    mkdirSync(retiredOut, { recursive: true });
+    writeFileSync(join(retiredOut, 'attempts.jsonl'), JSON.stringify(qScriptedAttempt) + '\n');
+    const retiredRes = spawnSync(
+      'bun',
+      ['eval/runner/cat40-model-ladder.ts', '--scripted', '--world', worldFile, '--out', retiredOut, '--retire-models', 'scripted', '--arms', 'fs', '--tasks', h4Task.id],
+      { encoding: 'utf8' },
+    );
+    expect(retiredRes.status).toBe(0);
+    expect(retiredRes.stderr + retiredRes.stdout).toContain('nothing to run');
+
+    mkdirSync(otherModelOut, { recursive: true });
+    writeFileSync(join(otherModelOut, 'attempts.jsonl'), JSON.stringify(qOtherAttempt) + '\n');
+    const otherModelRes = spawnSync(
+      'bun',
+      ['eval/runner/cat40-model-ladder.ts', '--scripted', '--world', worldFile, '--out', otherModelOut, '--arms', 'fs', '--tasks', h4Task.id],
+      { encoding: 'utf8' },
+    );
+    expect(otherModelRes.status).toBe(0);
+    const receiptFile = readdirSync(otherModelOut).filter(f => /^receipt-\d+\.json$/.test(f)).sort().pop()!;
+    expect(JSON.parse(readFileSync(join(otherModelOut, receiptFile), 'utf8')).complete).toBe(true);
 
     // JSON null arguments on first submit_answer still count as the first submission so a second call is marked duplicate_submit
     const toolEvents: Array<{ name: string; submitted?: boolean; error?: string }> = [];
