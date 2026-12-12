@@ -1204,7 +1204,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
         const pe = outcome.agentRun.provider_error;
         if (pe && (pe.billing || pe.status === 401 || pe.status === 402 || pe.status === 403)) {
           accountAbortError = new PastChatStage0Error(
-            'PREFLIGHT_FAILED',
+            'ARTIFACT_INVALID',
             'Account-wide provider refusal during trial ' + trialId + ' (status=' + pe.status + ', billing=' + pe.billing + ')',
           );
         }
