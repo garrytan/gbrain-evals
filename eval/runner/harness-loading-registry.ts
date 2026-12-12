@@ -446,17 +446,35 @@ function normalizeSlug(raw: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function parseLeadingJson(raw: string): unknown | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    // Fall through to leading JSON prefix scan when MCP appends trailing notice lines.
+  }
+  const open = trimmed[0];
+  if (open !== '{' && open !== '[') return null;
+  const close = open === '[' ? ']' : '}';
+  let idx = trimmed.lastIndexOf(close);
+  while (idx > 0) {
+    try {
+      return JSON.parse(trimmed.slice(0, idx + 1)) as unknown;
+    } catch {
+      idx = trimmed.lastIndexOf(close, idx - 1);
+    }
+  }
+  return null;
+}
+
 function extractResultObject(result: string): Record<string, unknown> | null {
   const trimmed = result.trim();
   if (!trimmed.startsWith('{')) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  const parsed = parseLeadingJson(trimmed);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
 }
 
 function isToolCallOk(ev: Pick<ToolCallEvent, 'error' | 'result'>): boolean {
@@ -694,9 +712,9 @@ export async function runZeroModelBaseline(
   let findTotal = 0;
   try {
     const rawFind = await brain.client.call('find_pages', { pattern: 'registry' });
-    const parsed = JSON.parse(rawFind) as { pages?: Array<{ slug?: string }>; total?: number };
-    const slugs = (parsed.pages ?? []).map(p => normalizeSlug(p.slug)).filter(Boolean);
-    findTotal = typeof parsed.total === 'number' ? parsed.total : slugs.length;
+    const parsed = parseLeadingJson(rawFind) as { pages?: Array<{ slug?: string }>; total?: number } | null;
+    const slugs = (parsed?.pages ?? []).map(p => normalizeSlug(p.slug)).filter(Boolean);
+    findTotal = typeof parsed?.total === 'number' ? parsed.total : slugs.length;
     findReturnedRegistry = slugs.includes(registrySlug);
   } catch {
     findReturnedRegistry = false;
@@ -728,8 +746,8 @@ export async function runZeroModelBaseline(
   let listReturnedRegistry = false;
   try {
     const rawList = await brain.client.call('list_pages', { slug_prefix: 'reports/', limit: 50 });
-    const parsed = JSON.parse(rawList) as Array<{ slug?: string }> | { pages?: Array<{ slug?: string }> };
-    const rows = Array.isArray(parsed) ? parsed : (parsed.pages ?? []);
+    const parsed = parseLeadingJson(rawList) as Array<{ slug?: string }> | { pages?: Array<{ slug?: string }> } | null;
+    const rows = Array.isArray(parsed) ? parsed : (parsed?.pages ?? []);
     listReturnedRegistry = rows.some(r => normalizeSlug(r.slug) === registrySlug);
   } catch {
     listReturnedRegistry = false;
