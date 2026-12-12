@@ -694,12 +694,22 @@ function validateSavedTrialArtifact(raw: unknown, relTrial: string): SavedTrialA
   if (typeof raw.arm !== 'string' || raw.arm.trim() === '') {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing arm');
   }
-  if (!isPlainObject(raw.initial_state)) {
-    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed initial_state');
-  }
-  if (!isPlainObject(raw.end_state)) {
-    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed end_state');
-  }
+  const validateServiceState = (state: unknown, label: string) => {
+    if (!isPlainObject(state)) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed ' + label);
+    }
+    for (const [col, val] of Object.entries(state)) {
+      if (val === undefined) continue;
+      if (!Array.isArray(val) || !val.every(item => isPlainObject(item))) {
+        throw new PastChatStage0Error(
+          'ARTIFACT_INVALID',
+          'Trial ' + raw.trial_id + ' ' + label + '.' + col + ' must be an array of plain objects',
+        );
+      }
+    }
+  };
+  validateServiceState(raw.initial_state, 'initial_state');
+  validateServiceState(raw.end_state, 'end_state');
   if (!Array.isArray(raw.call_log)) {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed call_log (expected explicit array)');
   }

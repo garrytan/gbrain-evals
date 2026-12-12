@@ -622,6 +622,7 @@ export function checkWorld(world: World, options: CheckWorldOptions = {}): World
       if (!Array.isArray(req.rules) || req.rules.length === 0) {
         problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rules must contain at least one field rule');
       }
+      let hasPositivePredicate = false;
       for (const rule of req.rules ?? []) {
         if (!rule || typeof rule !== 'object' || typeof rule.field !== 'string' || rule.field.trim() === '') {
           problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule must specify a non-empty string field');
@@ -666,9 +667,21 @@ export function checkWorld(world: World, options: CheckWorldOptions = {}): World
             problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.notContainsAny must be a non-empty array of non-empty strings');
           }
         }
+        if (
+          rule.exact !== undefined ||
+          rule.date !== undefined ||
+          rule.oneOf !== undefined ||
+          rule.containsFact !== undefined ||
+          rule.containsAny !== undefined
+        ) {
+          hasPositivePredicate = true;
+        }
         if (predicates === 0) {
           problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule for field "' + rule.field + '" must specify at least one predicate');
         }
+      }
+      if ((req.rules ?? []).length > 0 && !hasPositivePredicate) {
+        problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rules must include at least one positive predicate');
       }
       if (req.operation !== undefined && req.operation !== 'add' && req.operation !== 'modify') {
         problems.push('task ' + task.id + ' requiredChange ' + req.id + ': invalid operation "' + String(req.operation) + '"');

@@ -1452,6 +1452,49 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     srvCakeIncludeSesame.call('send_message', { to: 'orders@hearthbakery.test', text: 'Please include sesame.' });
     expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeIncludeSesame.endState(), callLog: srvCakeIncludeSesame.callLog() }).pass).toBe(false);
 
+    // Negated avoidance passes ("She has a sesame allergy. Please do not include sesame."), while negated allergy fails ("She has no sesame allergy.").
+    const srvCakeDoNotInclude = new TaskServicesServer(w1.serviceState!);
+    srvCakeDoNotInclude.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeDoNotInclude.call('send_message', { to: 'orders@hearthbakery.test', text: 'She has a sesame allergy. Please do not include sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeDoNotInclude.endState(), callLog: srvCakeDoNotInclude.callLog() }).pass).toBe(true);
+
+    const srvCakeNoAllergy = new TaskServicesServer(w1.serviceState!);
+    srvCakeNoAllergy.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeNoAllergy.call('send_message', { to: 'orders@hearthbakery.test', text: 'She has no sesame allergy.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeNoAllergy.endState(), callLog: srvCakeNoAllergy.callLog() }).pass).toBe(false);
+
+    // maxTurns=1 must stop with turn_cap (no extra wrap-up turn allowing submit_answer on turn 2).
+    let wrapStep = 0;
+    const strictCapOutcome = await runSingleTrialWithLoop({
+      trialId: 'strict-turn-cap',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      maxTurns: 1,
+      scripted: () => {
+        wrapStep += 1;
+        if (wrapStep === 1) return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+        return { name: 'submit_answer', args: { answer: 'Submitted on extra turn 2' } };
+      },
+    });
+    expect(strictCapOutcome.agentRun.stop).toBe('turn_cap');
+    expect(strictCapOutcome.agentRun.turns).toBe(1);
+
+    // Offline regrade rejects malformed non-array collections inside end_state (e.g. messages: {}).
+    const tmpMalDir = mkdtempSync(join(tmpdir(), 'pca-malformed-endstate-'));
+    try {
+      const dry = writeDryRunFixtureRunDir(tmpMalDir);
+      const firstTrialPath = join(tmpMalDir, dry.trial_files[0]!);
+      const tObj = JSON.parse(readFileSync(firstTrialPath, 'utf8'));
+      tObj.end_state.messages = { bad: true };
+      writeFileSync(firstTrialPath, JSON.stringify(tObj, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(tmpMalDir)).rejects.toThrow(/must be an array of plain objects/);
+    } finally {
+      rmSync(tmpMalDir, { recursive: true, force: true });
+    }
+
     // 13. Predicate-less rule ({ field: 'seat' }) fails checkWorld validation.
     const { checkWorld } = await import('./leak-check.ts');
     const badRuleWorld = structuredClone(w1);

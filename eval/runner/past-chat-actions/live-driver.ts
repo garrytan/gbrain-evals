@@ -795,7 +795,7 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
     effort: input.model === 'gemini:gemini-4-neon' ? 'medium' : 'high',
     submitTool: PAST_CHAT_SUBMIT_TOOL,
     classifyStops: true,
-    wrapUpTurn: true,
+    wrapUpTurn: false,
     scripted: input.scripted,
     fetchImpl: fetchWithTimeout,
     onAbort: (partialRun, err) => {
@@ -1021,6 +1021,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
   let guard: PaidRequestGuard | null = null;
   let proxy: MeteringProxy | null = null;
   const builtSlots = new Map<string, BuiltGbrainWorldSlot>();
+  const gbrainWorkRoot = join(absOut, 'gbrain-slots');
 
   try {
     // Mandatory keyless planted-bug selftest before any paid call or world materialization.
@@ -1029,27 +1030,25 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pre-flight keyless --selftest failed; refusing paid Stage-0 launch');
     }
 
-    let loadedWorlds: LoadedWorldEntry[];
+    // Materialize one immutable run-local snapshot of the verified worlds so gbrain build
+    // and every files-arm trial read identical bytes even if an external --worlds-dir changes mid-run.
+    const inputWorldsDir = join(absOut, 'input-worlds');
+    let sourceWorlds: World[];
     if (options.worldsDir && !options.builtInWorlds) {
-      loadedWorlds = loadWorldsFromDir(options.worldsDir);
-      if (options.maxWorlds !== undefined) {
-        loadedWorlds = loadedWorlds.slice(0, options.maxWorlds);
-      }
-      assertUniqueStage0Inputs(loadedWorlds, verified.models);
-      mkdirSync(join(absOut, 'worlds'), { recursive: true });
-      mkdirSync(join(absOut, 'trials'), { recursive: true });
-      mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+      const extLoaded = loadWorldsFromDir(options.worldsDir);
+      const sliced = options.maxWorlds !== undefined ? extLoaded.slice(0, options.maxWorlds) : extLoaded;
+      assertUniqueStage0Inputs(sliced, verified.models);
+      sourceWorlds = sliced.map(e => e.world);
     } else {
       const built = buildStage0SmokeWorlds();
-      const sliced = options.maxWorlds !== undefined ? built.slice(0, options.maxWorlds) : built;
-      const inputWorldsDir = join(absOut, 'input-worlds');
-      materializeStage0Worlds(inputWorldsDir, sliced);
-      loadedWorlds = loadWorldsFromDir(inputWorldsDir);
-      assertUniqueStage0Inputs(loadedWorlds, verified.models);
-      mkdirSync(join(absOut, 'worlds'), { recursive: true });
-      mkdirSync(join(absOut, 'trials'), { recursive: true });
-      mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+      sourceWorlds = options.maxWorlds !== undefined ? built.slice(0, options.maxWorlds) : built;
     }
+    materializeStage0Worlds(inputWorldsDir, sourceWorlds);
+    const loadedWorlds = loadWorldsFromDir(inputWorldsDir);
+    assertUniqueStage0Inputs(loadedWorlds, verified.models);
+    mkdirSync(join(absOut, 'worlds'), { recursive: true });
+    mkdirSync(join(absOut, 'trials'), { recursive: true });
+    mkdirSync(join(absOut, 'transcripts'), { recursive: true });
 
     const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
     ledgerPath = ledgerPaths(resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'))).ledger;
@@ -1075,6 +1074,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
         budgetUsd: effectiveBudgetUsd,
         ledgerPath,
         programCapMaxUsd: verified.paidWindow.cap_usd,
+        runBudgetMaxUsd: effectiveBudgetUsd,
       });
       openedHere = true;
     }
@@ -1087,8 +1087,6 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
         // Non-fatal progress callback error.
       }
     };
-
-    const gbrainWorkRoot = join(absOut, 'gbrain-slots');
     mkdirSync(gbrainWorkRoot, { recursive: true });
 
     const worldFiles: string[] = [];
@@ -1161,8 +1159,8 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       try {
         let memory: MemoryBackend;
         if (step.arm === 'gbrain') {
-          mcpClient = await slot.restoreAndStart();
           proxy.bind(slot.slotId, trialId);
+          mcpClient = await slot.restoreAndStart();
           memory = createMcpGbrainMemoryBackend(mcpClient);
         } else {
           memory = createFilesMemoryBackend(entry.worldDir);
@@ -1409,6 +1407,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     for (const slot of builtSlots.values()) {
       try { slot.cleanup(); } catch { /* best-effort */ }
     }
+    try { rmSync(gbrainWorkRoot, { recursive: true, force: true }); } catch { /* best-effort */ }
     if (proxy) {
       try { proxy.stop(); } catch { /* best-effort */ }
     }
