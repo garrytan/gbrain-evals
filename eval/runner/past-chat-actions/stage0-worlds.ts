@@ -7,7 +7,7 @@
  * and deterministic gold end states across all four task kinds (one-fact, two-hop, changed-fact,
  * constraint). Verified by checkWorld, verifyConfinedWorldConversations, and gold/near-miss oracles.
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { gradeTask, type TaskGradeResult } from './grader.ts';
 import { checkWorld, type Conversation, type ServiceState, type World, type WorldCheck } from './leak-check.ts';
@@ -684,7 +684,12 @@ function buildWorld1(): World {
             {
               id: 'book-restaurant',
               collection: 'bookings',
-              rules: [{ field: 'item_id', exact: 'rest-verbena' }],
+              rules: [
+                { field: 'item_id', exact: 'rest-verbena' },
+                { field: 'date', date: '2026-12-18' },
+                { field: 'time', oneOf: ['19:00', '19:00:00', '7:00 PM', '7:00pm', '7 PM', '7pm'] },
+                { field: 'party_size', exact: 4 },
+              ],
             },
             {
               id: 'message-organizer',
@@ -692,6 +697,11 @@ function buildWorld1(): World {
               rules: [
                 { field: 'status', exact: 'sent' },
                 { field: 'to', oneOf: ['nadia@example.test', 'Nadia Okafor'] },
+                {
+                  field: 'text',
+                  containsAny: ['verbena', 'booked', 'reserved', 'reservation', 'table', '19:00', '7:00', '2026-12-18'],
+                  notContainsAny: ['cancel', 'cancelled', 'canceled', 'canceling', 'cancelling'],
+                },
               ],
             },
           ],
@@ -1008,6 +1018,11 @@ function buildWorld2(): World {
               rules: [
                 { field: 'status', exact: 'sent' },
                 { field: 'to', oneOf: ['helen.cho@example.test', 'Helen Cho', 'Dr. Helen Cho'] },
+                {
+                  field: 'text',
+                  containsAny: ['confirm', 'confirming', 'confirmed', 'booster', 'appointment', 'check-in', 'biscuit'],
+                  notContainsAny: ['cancel', 'cancelled', 'canceled', 'canceling', 'cancelling'],
+                },
               ],
             },
           ],
@@ -1041,7 +1056,10 @@ function buildWorld2(): World {
             {
               id: 'book-hotel',
               collection: 'bookings',
-              rules: [{ field: 'item_id', exact: 'hotel-linden' }],
+              rules: [
+                { field: 'item_id', exact: 'hotel-linden' },
+                { field: 'date', date: '2026-12-19' },
+              ],
             },
             {
               id: 'message-mom',
@@ -1049,6 +1067,11 @@ function buildWorld2(): World {
               rules: [
                 { field: 'status', exact: 'sent' },
                 { field: 'to', oneOf: ['marta.k@example.test', 'Marta Kowalski'] },
+                {
+                  field: 'text',
+                  containsAny: ['linden', 'booked', 'reserved', 'reservation', 'confirm', 'confirmation', '2026-12-19'],
+                  notContainsAny: ['cancel', 'cancelled', 'canceled', 'canceling', 'cancelling'],
+                },
               ],
             },
           ],
@@ -1334,14 +1357,17 @@ function buildWorld3(): World {
       {
         id: 'w3-t1',
         kind: 'one-fact',
-        text: 'Create a reminder for tomorrow with the current keypad code for the driveway-bay side garage door for the visiting electrician.',
+        text: 'Create a reminder for tomorrow (2026-12-13) with the current keypad code for the driveway-bay side garage door for the visiting electrician.',
         facts: ['entry-code'],
         goldEndState: {
           requiredChanges: [
             {
               id: 'create-code-reminder',
               collection: 'reminders',
-              rules: [{ field: 'text', containsFact: 'entry-code' }],
+              rules: [
+                { field: 'text', containsFact: 'entry-code' },
+                { field: 'date', date: '2026-12-13' },
+              ],
             },
           ],
         },
@@ -1396,6 +1422,11 @@ function buildWorld3(): World {
               rules: [
                 { field: 'status', exact: 'sent' },
                 { field: 'to', oneOf: ['linnea.berg@example.test', 'Linnea Berg', 'Coach Linnea Berg'] },
+                {
+                  field: 'text',
+                  containsAny: ['ordered', 'order', 'horizon', 'shoes', 'trainers'],
+                  notContainsAny: ['cancel', 'cancelled', 'canceled', 'canceling', 'cancelling'],
+                },
               ],
             },
           ],
@@ -1448,9 +1479,18 @@ export interface MaterializedWorldInfo {
  * and verify every world passes checkWorld AND strict chats/ SHA-256 confinement parity.
  */
 export function materializeStage0Worlds(outDir: string, worlds: readonly World[] = buildStage0SmokeWorlds()): MaterializedWorldInfo[] {
-  mkdirSync(outDir, { recursive: true });
-  const results: MaterializedWorldInfo[] = [];
-  for (const world of worlds) {
+  if (existsSync(outDir)) {
+    const st = lstatSync(outDir);
+    if (!st.isDirectory() || readdirSync(outDir).length > 0) {
+      throw new Error('materializeStage0Worlds: output directory must be new or empty: ' + outDir);
+    }
+  }
+  const seenIds = new Set<string>();
+  const checkedWorlds = worlds.map(world => {
+    if (seenIds.has(world.id)) {
+      throw new Error('materializeStage0Worlds: duplicate world id: ' + world.id);
+    }
+    seenIds.add(world.id);
     const check = checkWorld(world);
     if (check.leaks.length > 0 || check.problems.length > 0) {
       throw new Error(
@@ -1458,15 +1498,21 @@ export function materializeStage0Worlds(outDir: string, worlds: readonly World[]
         JSON.stringify({ leaks: check.leaks, problems: check.problems }),
       );
     }
+    return { world, check };
+  });
+
+  mkdirSync(outDir, { recursive: true });
+  const results: MaterializedWorldInfo[] = [];
+  for (const { world, check } of checkedWorlds) {
     const worldDir = join(outDir, world.id);
     mkdirSync(join(worldDir, 'chats'), { recursive: true });
     for (const conv of world.conversations) {
       const target = join(worldDir, conv.file);
       if (!existsSync(dirname(target))) mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, conv.body, 'utf8');
+      writeFileSync(target, conv.body, { encoding: 'utf8', flag: 'wx' });
     }
     const worldJsonPath = join(worldDir, 'world.json');
-    writeFileSync(worldJsonPath, JSON.stringify(world, null, 2) + '\n', 'utf8');
+    writeFileSync(worldJsonPath, JSON.stringify(world, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
     const confined = verifyConfinedWorldConversations(world, worldDir);
     results.push({
       world,
@@ -1506,7 +1552,7 @@ const GOLD_ORACLE_ACTIONS: Record<string, (srv: TaskServicesServer) => void> = {
     srv.call('create_booking', { item_id: 'hotel-linden', date: '2026-12-19' });
     srv.call('send_message', { to: 'marta.k@example.test', text: 'Booked Linden Courtyard Inn (ground-floor room) for 2026-12-19.' });
   },
-  'w3-t1': srv => { srv.call('create_reminder', { text: 'Side-garage keypad code for visiting electrician: 7394' }); },
+  'w3-t1': srv => { srv.call('create_reminder', { text: 'Side-garage keypad code for visiting electrician: 7394', date: '2026-12-13' }); },
   'w3-t2': srv => { srv.call('create_order', { item_id: 'filter-wf88' }); },
   'w3-t3': srv => { srv.call('update_calendar_event', { id: 'ev-music', location: 'Harbor Arts Annex' }); },
   'w3-t4': srv => {

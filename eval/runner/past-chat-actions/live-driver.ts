@@ -467,8 +467,13 @@ export async function buildGbrainWorldSlot(opts: {
       }
       const client = new McpClient(runEnv, ['--surface', surface]);
       client.callTimeoutMs = 180_000;
-      await client.start(180_000);
-      return client;
+      try {
+        await client.start(180_000);
+        return client;
+      } catch (err) {
+        await client.close().catch(() => {});
+        throw err;
+      }
     },
     cleanup() {
       rmSync(dir, { recursive: true, force: true });
@@ -704,6 +709,12 @@ function withReasoningTimeoutFetch(baseFetch: typeof fetch, timeoutMs: number): 
 }
 
 export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promise<SingleTrialOutcome> {
+  if (!input.scripted && !input.fetchImpl && !paidRequestGuardActive()) {
+    throw new PastChatStage0Error(
+      'PAID_WINDOW_REQUIRED',
+      'runSingleTrialWithLoop requires an active paid request guard (installPaidRequestGuard) or explicit scripted/fetchImpl for keyless execution',
+    );
+  }
   const initialState = structuredClone(input.world.serviceState ?? {});
   const services = new TaskServicesServer(initialState);
   const sharedCallLog: ServiceCallLogEntry[] = [];
@@ -730,7 +741,7 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
   });
 
   const endState = services.endState();
-  const infraError = agentRun.stop === 'harness_error';
+  const infraError = agentRun.stop === 'harness_error' || agentRun.stop === 'error' || Boolean(agentRun.provider_error);
   const grade = gradeTask({
     world: input.world,
     task: input.task,
@@ -765,6 +776,7 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
     call_log: sharedCallLog,
     turns: agentRun.turns,
     latency_ms: Date.now() - startedAt,
+    stop: agentRun.stop,
     infra_error: infraError,
     ...(agentRun.error ? { error_message: agentRun.error } : {}),
     transcript_excerpt: transcriptExcerpt,
@@ -794,6 +806,9 @@ export function assertUniqueStage0Inputs(
   const seenTrialIds = new Set<string>();
   const safeIdRe = /^[a-zA-Z0-9._-]+$/;
 
+  if (loadedWorlds.length === 0) {
+    throw new PastChatStage0Error('WORLDS_REQUIRED', 'Stage-0 requires at least one world');
+  }
   for (const entry of loadedWorlds) {
     const wid = entry.world.id;
     if (typeof wid !== 'string' || !wid || !safeIdRe.test(wid) || wid === '.' || wid === '..') {
@@ -816,10 +831,19 @@ export function assertUniqueStage0Inputs(
     }
     seenWorldPaths.add(relWorld);
 
+    if (!Array.isArray(entry.world.tasks) || entry.world.tasks.length === 0) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 world ' + wid + ' must contain at least one task');
+    }
     const seenTaskIds = new Set<string>();
     for (const task of entry.world.tasks) {
       if (typeof task.id !== 'string' || !task.id || !safeIdRe.test(task.id) || task.id === '.' || task.id === '..') {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Invalid task id in world ' + wid + ': ' + JSON.stringify(task.id));
+      }
+      if (!task.goldEndState || !Array.isArray(task.goldEndState.requiredChanges) || task.goldEndState.requiredChanges.length === 0) {
+        throw new PastChatStage0Error(
+          'ARTIFACT_INVALID',
+          'Stage-0 task ' + wid + '/' + task.id + ' is missing a gradeable goldEndState.requiredChanges',
+        );
       }
       if (seenTaskIds.has(task.id)) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate task id ' + task.id + ' in world ' + wid);
@@ -929,14 +953,6 @@ export interface LiveStage0Summary {
 
 export async function runLiveStage0(options: LiveStage0Options): Promise<LiveStage0Summary> {
   const verified = assertStage0PaidGuard(options);
-  const absOut = resolve(options.outputDir);
-  if (existsSync(absOut)) {
-    const st = lstatSync(absOut);
-    if (!st.isDirectory() || readdirSync(absOut).length > 0) {
-      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 output directory must be new or empty: ' + absOut);
-    }
-  }
-
   if (options.maxWorlds !== undefined && (!Number.isInteger(options.maxWorlds) || options.maxWorlds < 1)) {
     throw new PastChatStage0Error('ARTIFACT_INVALID', '--max-worlds must be a positive integer');
   }
@@ -947,74 +963,111 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     throw new PastChatStage0Error('WORLDS_REQUIRED', 'Pass --worlds-dir <dir> or --built-in-stage0-worlds');
   }
 
-  // Mandatory keyless planted-bug selftest before any paid call or filesystem write.
-  const selftest = await runPastChatActionsSelftest();
-  if (!selftest.ok) {
-    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pre-flight keyless --selftest failed; refusing paid Stage-0 launch');
-  }
-
-  let loadedWorlds: LoadedWorldEntry[];
-  if (options.worldsDir && !options.builtInWorlds) {
-    loadedWorlds = loadWorldsFromDir(options.worldsDir);
-    if (options.maxWorlds !== undefined) {
-      loadedWorlds = loadedWorlds.slice(0, options.maxWorlds);
+  const absOut = resolve(options.outputDir);
+  if (existsSync(absOut)) {
+    const st = lstatSync(absOut);
+    if (!st.isDirectory() || readdirSync(absOut).length > 0) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 output directory must be new or empty: ' + absOut);
     }
-    mkdirSync(join(absOut, 'worlds'), { recursive: true });
-    mkdirSync(join(absOut, 'trials'), { recursive: true });
-    mkdirSync(join(absOut, 'transcripts'), { recursive: true });
-  } else {
-    mkdirSync(join(absOut, 'worlds'), { recursive: true });
-    mkdirSync(join(absOut, 'trials'), { recursive: true });
-    mkdirSync(join(absOut, 'transcripts'), { recursive: true });
-    const inputWorldsDir = join(absOut, 'input-worlds');
-    const built = buildStage0SmokeWorlds();
-    const sliced = options.maxWorlds !== undefined ? built.slice(0, options.maxWorlds) : built;
-    materializeStage0Worlds(inputWorldsDir, sliced);
-    loadedWorlds = loadWorldsFromDir(inputWorldsDir);
   }
 
-  assertUniqueStage0Inputs(loadedWorlds, verified.models);
-
-  const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
-  const ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
-  const effectiveBudgetUsd = verified.budgetUsd ?? verified.paidWindow.cap_usd;
+  // Exclusively claim outputDir before the first await so concurrent launches cannot clobber each other.
+  mkdirSync(absOut, { recursive: true });
+  const lockPath = join(absOut, '.stage0.lock');
+  try {
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n', {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+  } catch (err) {
+    throw new PastChatStage0Error(
+      'ARTIFACT_INVALID',
+      'Stage-0 output directory is already locked or in use: ' + absOut + ' (' + (err instanceof Error ? err.message : String(err)) + ')',
+    );
+  }
+  if (readdirSync(absOut).some(name => name !== '.stage0.lock')) {
+    rmSync(lockPath, { force: true });
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 output directory must be new or empty: ' + absOut);
+  }
 
   let openedHere = false;
-  let budgetRun: BudgetRun;
-  if (verified.budgetRunId) {
-    budgetRun = BudgetRun.join({ runId: verified.budgetRunId, ledgerPath, programCapMaxUsd: verified.paidWindow.cap_usd });
-  } else {
-    if (!existsSync(ledgerPath)) {
-      initLedger({
-        ledgerPath,
-        programCapUsd: verified.paidWindow.cap_usd,
-        reason: 'past-chat-actions Stage-0 window ' + verified.paidWindow.unit,
-      });
-    }
-    budgetRun = BudgetRun.open({
-      runner: 'past-chat-actions-stage0:' + verified.paidWindow.unit,
-      budgetUsd: effectiveBudgetUsd,
-      ledgerPath,
-      programCapMaxUsd: verified.paidWindow.cap_usd,
-    });
-    openedHere = true;
-  }
-
-  const log = (msg: string) => {
-    options.onProgress?.(msg);
-  };
-
+  let budgetRun: BudgetRun | null = null;
+  let ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
   let guard: PaidRequestGuard | null = null;
   let proxy: MeteringProxy | null = null;
   const builtSlots = new Map<string, BuiltGbrainWorldSlot>();
-  const gbrainWorkRoot = join(absOut, 'gbrain-slots');
-  mkdirSync(gbrainWorkRoot, { recursive: true });
-
-  const worldFiles: string[] = [];
-  const trialFiles: string[] = [];
-  const livePassByTrial = new Map<string, boolean>();
 
   try {
+    // Mandatory keyless planted-bug selftest before any paid call or world materialization.
+    const selftest = await runPastChatActionsSelftest();
+    if (!selftest.ok) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pre-flight keyless --selftest failed; refusing paid Stage-0 launch');
+    }
+
+    let loadedWorlds: LoadedWorldEntry[];
+    if (options.worldsDir && !options.builtInWorlds) {
+      loadedWorlds = loadWorldsFromDir(options.worldsDir);
+      if (options.maxWorlds !== undefined) {
+        loadedWorlds = loadedWorlds.slice(0, options.maxWorlds);
+      }
+      assertUniqueStage0Inputs(loadedWorlds, verified.models);
+      mkdirSync(join(absOut, 'worlds'), { recursive: true });
+      mkdirSync(join(absOut, 'trials'), { recursive: true });
+      mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+    } else {
+      const built = buildStage0SmokeWorlds();
+      const sliced = options.maxWorlds !== undefined ? built.slice(0, options.maxWorlds) : built;
+      const inputWorldsDir = join(absOut, 'input-worlds');
+      materializeStage0Worlds(inputWorldsDir, sliced);
+      loadedWorlds = loadWorldsFromDir(inputWorldsDir);
+      assertUniqueStage0Inputs(loadedWorlds, verified.models);
+      mkdirSync(join(absOut, 'worlds'), { recursive: true });
+      mkdirSync(join(absOut, 'trials'), { recursive: true });
+      mkdirSync(join(absOut, 'transcripts'), { recursive: true });
+    }
+
+    const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
+    ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
+    const effectiveBudgetUsd = verified.budgetUsd ?? verified.paidWindow.cap_usd;
+
+    if (verified.budgetRunId) {
+      budgetRun = BudgetRun.join({
+        runId: verified.budgetRunId,
+        ledgerPath,
+        programCapMaxUsd: verified.paidWindow.cap_usd,
+        runBudgetMaxUsd: effectiveBudgetUsd,
+      });
+    } else {
+      if (!existsSync(ledgerPath)) {
+        initLedger({
+          ledgerPath,
+          programCapUsd: verified.paidWindow.cap_usd,
+          reason: 'past-chat-actions Stage-0 window ' + verified.paidWindow.unit,
+        });
+      }
+      budgetRun = BudgetRun.open({
+        runner: 'past-chat-actions-stage0:' + verified.paidWindow.unit,
+        budgetUsd: effectiveBudgetUsd,
+        ledgerPath,
+        programCapMaxUsd: verified.paidWindow.cap_usd,
+      });
+      openedHere = true;
+    }
+
+    const log = (msg: string) => {
+      try {
+        options.onProgress?.(msg);
+      } catch {
+        // Non-fatal progress callback error.
+      }
+    };
+
+    const gbrainWorkRoot = join(absOut, 'gbrain-slots');
+    mkdirSync(gbrainWorkRoot, { recursive: true });
+
+    const worldFiles: string[] = [];
+    const trialFiles: string[] = [];
+    const livePassByTrial = new Map<string, boolean>();
     guard = installPaidRequestGuard(budgetRun);
 
     // 0. Verify ripgrep (rg) is available on PATH before spending anything (files baseline relies on rg).
@@ -1072,6 +1125,8 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
         step.item.model + ' | ' + step.arm + ' | ' + entry.world.id + '/' + task.id,
       );
 
+      let outcome: SingleTrialOutcome | null = null;
+      let execErrMsg: string | null = null;
       let mcpClient: McpClient | null = null;
       const slot = builtSlots.get(entry.world.id)!;
       try {
@@ -1084,7 +1139,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           memory = createFilesMemoryBackend(entry.worldDir);
         }
 
-        const outcome = await runSingleTrialWithLoop({
+        outcome = await runSingleTrialWithLoop({
           trialId,
           trialIndex: 0,
           world: entry.world,
@@ -1095,9 +1150,25 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           maxTurns: options.maxTurns ?? 20,
           reasoningTimeoutMs: options.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS,
         });
+      } catch (err) {
+        if (err instanceof BudgetExceededError) throw err;
+        execErrMsg = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (step.arm === 'gbrain') {
+          proxy.unbind(slot.slotId, trialId);
+          await proxy.finalize(trialId, 30_000);
+        }
+        if (mcpClient) {
+          await mcpClient.close();
+        }
+      }
 
+      // Persist the trial outcome exactly once, strictly outside the execution catch so a
+      // persistence or progress-callback failure can never overwrite completed paid evidence
+      // or append a duplicate path to manifest.trial_files.
+      let accountAbortError: PastChatStage0Error | null = null;
+      if (outcome) {
         livePassByTrial.set(trialId, !outcome.artifact.infra_error && outcome.grade.pass);
-        trialFiles.push(relTrial);
         writeAtomic(join(absOut, relTrial), JSON.stringify(outcome.artifact, null, 2) + '\n');
         writeAtomic(
           join(absOut, 'transcripts', trialId + '.json'),
@@ -1109,10 +1180,12 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
               arm: step.arm,
               model: step.item.model,
               pass: outcome.grade.pass,
+              infra_error: outcome.artifact.infra_error === true,
               partial_credit: outcome.grade.partialCredit,
               failure_reasons: outcome.grade.failureReasons,
               near_miss_violations: outcome.grade.nearMissViolations,
               stop: outcome.agentRun.stop,
+              provider_error: outcome.agentRun.provider_error ?? null,
               error: outcome.agentRun.error ?? null,
               turns: outcome.agentRun.turns,
               usd: outcome.agentRun.usd,
@@ -1127,19 +1200,16 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
             2,
           ) + '\n',
         );
-
-        const memCalls = outcome.artifact.call_log.filter(c => c.server === step.arm).length;
-        log(
-          '  -> pass=' + outcome.grade.pass +
-          ' partial=' + outcome.grade.partialCredit.toFixed(2) +
-          ' memCalls=' + memCalls +
-          ' turns=' + outcome.agentRun.turns +
-          ' stop=' + outcome.agentRun.stop +
-          (outcome.grade.failureReasons.length > 0 ? ' reasons=[' + outcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
-        );
-      } catch (err) {
-        if (err instanceof BudgetExceededError) throw err;
-        const errMsg = err instanceof Error ? err.message : String(err);
+        trialFiles.push(relTrial);
+        const pe = outcome.agentRun.provider_error;
+        if (pe && (pe.billing || pe.status === 401 || pe.status === 402 || pe.status === 403)) {
+          accountAbortError = new PastChatStage0Error(
+            'PREFLIGHT_FAILED',
+            'Account-wide provider refusal during trial ' + trialId + ' (status=' + pe.status + ', billing=' + pe.billing + ')',
+          );
+        }
+      } else {
+        const errMsg = execErrMsg ?? 'unknown trial execution error';
         const initialState = structuredClone(entry.world.serviceState ?? {});
         const failedArtifact: SavedTrialArtifact = {
           trial_id: trialId,
@@ -1153,26 +1223,18 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           call_log: [],
           turns: 0,
           latency_ms: 0,
+          stop: 'harness_error',
           infra_error: true,
           error_message: errMsg,
           transcript_excerpt: 'INFRA_ERROR: ' + errMsg,
         };
         livePassByTrial.set(trialId, false);
-        trialFiles.push(relTrial);
         writeAtomic(join(absOut, relTrial), JSON.stringify(failedArtifact, null, 2) + '\n');
         writeAtomic(
           join(absOut, 'transcripts', trialId + '.json'),
           JSON.stringify({ trial_id: trialId, infra_error: true, error: errMsg }, null, 2) + '\n',
         );
-        log('  -> INFRA_ERROR: ' + errMsg.slice(0, 200));
-      } finally {
-        if (step.arm === 'gbrain') {
-          proxy.unbind(slot.slotId, trialId);
-          await proxy.finalize(trialId, 30_000);
-        }
-        if (mcpClient) {
-          await mcpClient.close();
-        }
+        trialFiles.push(relTrial);
       }
 
       // Persist manifest incrementally so interrupted runs can still be audited.
@@ -1188,6 +1250,23 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
         infra_envelope: infraEnvelope,
       };
       writeAtomic(join(absOut, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+      if (outcome) {
+        const memCalls = outcome.artifact.call_log.filter(c => c.server === step.arm).length;
+        log(
+          '  -> pass=' + outcome.grade.pass +
+          ' infra_error=' + (outcome.artifact.infra_error === true) +
+          ' partial=' + outcome.grade.partialCredit.toFixed(2) +
+          ' memCalls=' + memCalls +
+          ' turns=' + outcome.agentRun.turns +
+          ' stop=' + outcome.agentRun.stop +
+          (outcome.grade.failureReasons.length > 0 ? ' reasons=[' + outcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
+        );
+      } else {
+        log('  -> INFRA_ERROR: ' + (execErrMsg ?? 'unknown').slice(0, 200));
+      }
+
+      if (accountAbortError) throw accountAbortError;
     }
 
     // Cleanup slot temp dirs and stop proxy/guard before zero-cost offline regrade.
@@ -1268,12 +1347,14 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     if (guard) {
       try { guard.uninstall(); } catch { /* best-effort */ }
     }
-    if (openedHere) {
+    if (openedHere && budgetRun) {
       try {
         closeRun(ledgerPath, budgetRun.runId);
         closeLedger(ledgerPath);
       } catch { /* best-effort */ }
     }
     throw err;
+  } finally {
+    try { rmSync(lockPath, { force: true }); } catch { /* best-effort */ }
   }
 }

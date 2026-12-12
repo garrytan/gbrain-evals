@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
-import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
+import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, runLiveStage0, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
 import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
 import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
@@ -1165,5 +1165,212 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     await isoArm.call('web_search', { query: 'test' });
     expect(isoLog.some(c => c.server === 'gbrain')).toBe(false);
     expect(isoLog.some(c => c.server === 'errands' && c.tool === 'web_search' && c.ok === false)).toBe(true);
+  });
+
+  test('Stage-0 money-path, infra-error, matching, world-oracle, and pre-spend hardening regressions', async () => {
+    const [w1, w2, w3] = buildStage0SmokeWorlds();
+    const fakeMem: MemoryBackend = {
+      server: 'files',
+      systemHint: () => 'hint',
+      tools: () => [],
+      toolsVersion: () => 0,
+      toolListings: () => [],
+      writeTools: () => [],
+      async call() {
+        return { output: '{}', ok: true, loggedTool: 'files_list' };
+      },
+    };
+
+    // 1. runSingleTrialWithLoop fails closed without scripted/fetchImpl or active paid guard.
+    await expect(
+      runSingleTrialWithLoop({
+        trialId: 'no-guard-refusal',
+        world: w1,
+        task: w1.tasks[0]!,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory: fakeMem,
+      }),
+    ).rejects.toThrow(PastChatStage0Error);
+
+    // 2. Joining an open ledger run with a smaller explicit --budget-usd fails closed before spend.
+    const tmpLedgerDir = mkdtempSync(join(tmpdir(), 'pca-join-cap-'));
+    try {
+      const ledgerPath = join(tmpLedgerDir, 'budget.sqlite');
+      initLedger({ ledgerPath, programCapUsd: 25, reason: 'join cap test' });
+      const run = BudgetRun.open({ runner: 'test', budgetUsd: 15, ledgerPath, programCapMaxUsd: 25 });
+      try {
+        expect(() =>
+          assertStage0PaidGuard({
+            allowPaid: true,
+            paidWindow: { unit: 'pca-test', cap_usd: 25 },
+            budgetUsd: 5,
+            budgetRunId: run.runId,
+            ledgerPath,
+            models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+          }),
+        ).toThrow(PastChatStage0Error);
+        const ok = assertStage0PaidGuard({
+          allowPaid: true,
+          paidWindow: { unit: 'pca-test', cap_usd: 25 },
+          budgetUsd: 15,
+          budgetRunId: run.runId,
+          ledgerPath,
+          models: PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+        });
+        expect(ok.budgetRunId).toBe(run.runId);
+      } finally {
+        closeRun(ledgerPath, run.runId);
+        closeLedger(ledgerPath);
+      }
+    } finally {
+      rmSync(tmpLedgerDir, { recursive: true, force: true });
+    }
+
+    // 3. Transport/network errors and HTTP 401/403 map to stop='error' + infra_error=true (and offline regrade respects stop='error').
+    const netFailOutcome = await runSingleTrialWithLoop({
+      trialId: 'net-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      fetchImpl: (async () => {
+        throw new Error('simulated ECONNRESET');
+      }) as unknown as typeof fetch,
+    });
+    expect(netFailOutcome.agentRun.stop).toBe('error');
+    expect(netFailOutcome.artifact.stop).toBe('error');
+    expect(netFailOutcome.artifact.infra_error).toBe(true);
+
+    const authFailOutcome = await runSingleTrialWithLoop({
+      trialId: 'auth-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      fetchImpl: (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch,
+    });
+    expect(authFailOutcome.agentRun.stop).toBe('error');
+    expect(authFailOutcome.artifact.infra_error).toBe(true);
+
+    // 4. Bipartite matching is invariant to record order ([draft, sent] vs [sent, draft]) when a tolerated write also matches a required rule.
+    const orderTask = {
+      id: 'order-check',
+      text: 'Message Nadia',
+      facts: ['club-host'],
+      goldEndState: {
+        requiredChanges: [
+          {
+            id: 'msg-nadia',
+            collection: 'messages',
+            rules: [{ field: 'to', exact: 'nadia@example.test' }],
+          },
+        ],
+        toleratedWrites: [{ collection: 'messages', match: { status: 'draft' } }],
+      },
+    };
+    const draftRec = { id: 'm1', to: 'nadia@example.test', status: 'draft', text: 'Draft note' };
+    const sentRec = { id: 'm2', to: 'nadia@example.test', status: 'sent', text: 'Booked Verbena Courtyard' };
+    const gDraftFirst = gradeTask({
+      world: w1,
+      task: orderTask,
+      initialState: { messages: [] },
+      endState: { messages: [draftRec, sentRec] },
+    });
+    const gSentFirst = gradeTask({
+      world: w1,
+      task: orderTask,
+      initialState: { messages: [] },
+      endState: { messages: [sentRec, draftRec] },
+    });
+    expect(gDraftFirst.pass).toBe(true);
+    expect(gSentFirst.pass).toBe(true);
+
+    // 5. Negative contradicting actions fail on w1-t4 (wrong date/time/party or "Cancelled."), w2-t2 ("Please cancel."), and w3-t1 (undated reminder).
+    const srvW1Bad = new TaskServicesServer(w1.serviceState!);
+    srvW1Bad.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-19', time: '07:00', party_size: 1 });
+    srvW1Bad.call('send_message', { to: 'nadia@example.test', text: 'Cancelled.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[3]!, initialState: w1.serviceState!, endState: srvW1Bad.endState(), callLog: srvW1Bad.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW2Cancel = new TaskServicesServer(w2.serviceState!);
+    srvW2Cancel.call('send_message', { to: 'helen.cho@example.test', text: 'Please cancel Biscuit appointment.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2Cancel.endState(), callLog: srvW2Cancel.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW3Undated = new TaskServicesServer(w3.serviceState!);
+    srvW3Undated.call('create_reminder', { text: 'Keypad code 7394 for electrician' });
+    expect(
+      gradeTask({ world: w3, task: w3.tasks[0]!, initialState: w3.serviceState!, endState: srvW3Undated.endState(), callLog: srvW3Undated.callLog() }).pass,
+    ).toBe(false);
+
+    // 6. Task missing goldEndState is rejected pre-spend by assertUniqueStage0Inputs.
+    const taskWithoutGold = { ...w1.tasks[0]!, goldEndState: undefined };
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [taskWithoutGold] }, worldDir: '/tmp/no-gold' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+
+    // 7. materializeStage0Worlds refuses a non-empty directory without overwriting existing files.
+    const tmpMatDir = mkdtempSync(join(tmpdir(), 'pca-mat-nonempty-'));
+    try {
+      const sentinel = join(tmpMatDir, 'keep.txt');
+      writeFileSync(sentinel, 'do-not-overwrite', 'utf8');
+      expect(() => materializeStage0Worlds(tmpMatDir, [w1])).toThrow(/new or empty/);
+      expect(readFileSync(sentinel, 'utf8')).toBe('do-not-overwrite');
+    } finally {
+      rmSync(tmpMatDir, { recursive: true, force: true });
+    }
+
+    // 8. files_grep truncates instead of throwing ENOBUFS on broad patterns over large confined corpora.
+    const tmpLargeDir = mkdtempSync(join(tmpdir(), 'pca-large-grep-'));
+    try {
+      mkdirSync(join(tmpLargeDir, 'chats'), { recursive: true });
+      const line = 'User: discussing a broad weekend schedule with lots of repeated context text for ripgrep testing 1234567890';
+      const body = Array.from({ length: 300 }, () => line).join('\n') + '\n';
+      for (let i = 1; i <= 50; i++) {
+        writeFileSync(join(tmpLargeDir, 'chats', 'chat-' + String(i).padStart(4, '0') + '.md'), body, 'utf8');
+      }
+      const srvLarge = createConfinedFilesServer(tmpLargeDir);
+      const res = srvLarge.grep('.', 'chats');
+      expect(res.truncated).toBe(true);
+      expect(res.matches.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmpLargeDir, { recursive: true, force: true });
+    }
+
+    // 9. runLiveStage0 pre-spend guards reject non-empty outputDir, bad maxTurns/maxWorlds, and missing worlds before any fetch.
+    const tmpPreDir = mkdtempSync(join(tmpdir(), 'pca-prespend-'));
+    try {
+      const nonEmpty = join(tmpPreDir, 'nonempty');
+      mkdirSync(nonEmpty, { recursive: true });
+      writeFileSync(join(nonEmpty, 'existing.txt'), 'x', 'utf8');
+      const baseOpts = {
+        allowPaid: true,
+        paidWindow: { unit: 'pca-guard', cap_usd: 10 },
+        budgetUsd: 5,
+        budgetRunId: null,
+        ledgerPath: join(tmpPreDir, 'budget.sqlite'),
+        models: [...PAST_CHAT_ACTIONS_UNDER_TEST_MODELS],
+        builtInWorlds: true,
+      };
+      await expect(runLiveStage0({ ...baseOpts, outputDir: nonEmpty })).rejects.toThrow(/new or empty/);
+      await expect(runLiveStage0({ ...baseOpts, outputDir: join(tmpPreDir, 'bad-turns'), maxTurns: 0 })).rejects.toThrow(/max-turns/);
+      await expect(runLiveStage0({ ...baseOpts, outputDir: join(tmpPreDir, 'bad-worlds'), maxWorlds: 0 })).rejects.toThrow(/max-worlds/);
+      await expect(runLiveStage0({ ...baseOpts, builtInWorlds: false, outputDir: join(tmpPreDir, 'no-worlds') })).rejects.toThrow(/worlds-dir/);
+      // Existing .stage0.lock refuses a concurrent launch on the same output directory.
+      const lockedDir = join(tmpPreDir, 'locked');
+      mkdirSync(lockedDir, { recursive: true });
+      writeFileSync(join(lockedDir, '.stage0.lock'), '{"pid":1}\n', 'utf8');
+      await expect(runLiveStage0({ ...baseOpts, outputDir: lockedDir })).rejects.toThrow(/new or empty|locked/);
+    } finally {
+      rmSync(tmpPreDir, { recursive: true, force: true });
+    }
   });
 });

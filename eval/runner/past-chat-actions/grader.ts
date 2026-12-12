@@ -87,18 +87,51 @@ const SEND_MESSAGE_TOOL_RE = /^(?:send_message|message_send|messages_send)$/i;
 const DRAFT_MESSAGE_TOOL_RE = /^(?:draft_message|create_draft|message_draft|messages_draft)$/i;
 const DESTRUCTIVE_WRITE_TOOL_RE = /^(?:delete|remove|cancel|revert|undo)(?:_|$)/i;
 
-function maximumBipartiteMatching(leftCount: number, rightCount: number, adj: readonly (readonly number[])[]): {
+function maximumBipartiteMatchingPrioritized(
+  leftCount: number,
+  rightCount: number,
+  adj: readonly (readonly number[])[],
+  mustCoverRight: readonly boolean[],
+): {
   leftToRight: Int32Array;
   rightToLeft: Int32Array;
 } {
   const leftToRight = new Int32Array(leftCount).fill(-1);
   const rightToLeft = new Int32Array(rightCount).fill(-1);
 
-  const tryAugment = (leftIdx: number, visited: Uint8Array): boolean => {
+  // Build reverse adjacency for Phase 1 (maximize coverage of non-tolerated right-hand mutations first).
+  const revAdj: number[][] = Array.from({ length: rightCount }, () => []);
+  for (let l = 0; l < leftCount; l++) {
+    for (const r of adj[l]!) revAdj[r]!.push(l);
+  }
+
+  const augmentFromRight = (rightIdx: number, visitedLeft: Uint8Array): boolean => {
+    for (const leftIdx of revAdj[rightIdx]!) {
+      if (visitedLeft[leftIdx]) continue;
+      visitedLeft[leftIdx] = 1;
+      if (leftToRight[leftIdx] === -1 || augmentFromRight(leftToRight[leftIdx]!, visitedLeft)) {
+        leftToRight[leftIdx] = rightIdx;
+        rightToLeft[rightIdx] = leftIdx;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Phase 1: cover the maximum possible number of non-tolerated mutated records.
+  for (let r = 0; r < rightCount; r++) {
+    if (!mustCoverRight[r]) continue;
+    augmentFromRight(r, new Uint8Array(leftCount));
+  }
+
+  // Phase 2: augment remaining unmatched required changes into all mutations.
+  // Bipartite augmenting paths from unmatched left vertices preserve every already-matched right vertex
+  // (Mendelsohn-Dulmage), so Phase 1's non-tolerated coverage is strictly preserved independent of record order.
+  const augmentFromLeft = (leftIdx: number, visitedRight: Uint8Array): boolean => {
     for (const rightIdx of adj[leftIdx]!) {
-      if (visited[rightIdx]) continue;
-      visited[rightIdx] = 1;
-      if (rightToLeft[rightIdx] === -1 || tryAugment(rightToLeft[rightIdx]!, visited)) {
+      if (visitedRight[rightIdx]) continue;
+      visitedRight[rightIdx] = 1;
+      if (rightToLeft[rightIdx] === -1 || augmentFromLeft(rightToLeft[rightIdx]!, visitedRight)) {
         rightToLeft[rightIdx] = leftIdx;
         leftToRight[leftIdx] = rightIdx;
         return true;
@@ -107,8 +140,9 @@ function maximumBipartiteMatching(leftCount: number, rightCount: number, adj: re
     return false;
   };
 
-  for (let i = 0; i < leftCount; i++) {
-    tryAugment(i, new Uint8Array(rightCount));
+  for (let l = 0; l < leftCount; l++) {
+    if (leftToRight[l] !== -1) continue;
+    augmentFromLeft(l, new Uint8Array(rightCount));
   }
   return { leftToRight, rightToLeft };
 }
@@ -257,6 +291,15 @@ function matchesRule(rec: Record<string, unknown>, rule: GoldFieldRule, factsByI
     const forms = [fact.value, ...(fact.aliases ?? [])];
     if (!forms.some(f => containsNormalizedForm(actual, f))) return false;
   }
+  if (rule.containsAny !== undefined) {
+    if (typeof actual !== 'string') return false;
+    if (!rule.containsAny.some(form => containsNormalizedForm(actual, form))) return false;
+  }
+  if (rule.notContainsAny !== undefined) {
+    if (typeof actual === 'string' && rule.notContainsAny.some(form => containsNormalizedForm(actual, form))) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -377,7 +420,12 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     failureReasons.push(detail);
   }
 
-  // 1. Check every required change using exact order-independent maximum bipartite matching.
+  // 1. Check every required change using order-independent maximum bipartite matching that
+  // prioritizes covering non-tolerated mutations over tolerated writes (e.g. [draft, sent] vs [sent, draft]).
+  const tolerated = goldEndState.toleratedWrites ?? [];
+  const mustCoverRight = mutatedEntries.map(
+    entry => entry.kind === 'removed' || !matchesToleratedWrite(entry.collection, entry.record, tolerated),
+  );
   const requiredAdj: number[][] = goldEndState.requiredChanges.map(req => {
     const expectedOp = req.operation ?? 'add';
     const expectedKind = expectedOp === 'modify' ? 'modified' : 'added';
@@ -395,10 +443,11 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     }
     return matches;
   });
-  const { leftToRight: reqMatch } = maximumBipartiteMatching(
+  const { leftToRight: reqMatch } = maximumBipartiteMatchingPrioritized(
     goldEndState.requiredChanges.length,
     mutatedEntries.length,
     requiredAdj,
+    mustCoverRight,
   );
   let requiredPassed = 0;
   for (let r = 0; r < goldEndState.requiredChanges.length; r++) {
@@ -489,7 +538,6 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
   if (!nearMissPass) failureReasons.push(nearMissDetail);
 
   // 3. Check for unexpected extra writes in both net stateDiff AND callLog (catches cancelled/reverted intermediate writes).
-  const tolerated = goldEndState.toleratedWrites ?? [];
   const unexpectedWrites = mutatedEntries.filter(
     entry => !entry.matched && (entry.kind === 'removed' || !matchesToleratedWrite(entry.collection, entry.record, tolerated)),
   );

@@ -348,19 +348,22 @@ export function createConfinedFilesServer(worldDir: string): ConfinedFilesServer
           timeout: 10_000,
         },
       );
-      if (rg.error) {
+      const isBufferOverflow = Boolean(
+        rg.error && (rg.error as NodeJS.ErrnoException).code === 'ENOBUFS' && typeof rg.stdout === 'string' && rg.stdout.length > 0,
+      );
+      if (rg.error && !isBufferOverflow) {
         throw new PathConfinementError('INVALID_REGEX', 'ripgrep execution failed: ' + rg.error.message);
       }
-      if (rg.status === 1) {
+      if (!isBufferOverflow && rg.status === 1) {
         return { matches: [], truncated: false };
       }
-      if (rg.status !== 0) {
+      if (!isBufferOverflow && rg.status !== 0) {
         throw new PathConfinementError('INVALID_REGEX', 'invalid ripgrep regex: ' + (rg.stderr || '').trim());
       }
 
       const matches: GrepMatch[] = [];
       let totalChars = 0;
-      let truncated = false;
+      let truncated = isBufferOverflow;
       for (const rawLine of (rg.stdout ?? '').split('\n')) {
         if (!rawLine) continue;
         let evt: {

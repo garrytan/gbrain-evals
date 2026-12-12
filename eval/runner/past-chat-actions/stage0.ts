@@ -274,11 +274,19 @@ export function assertStage0PaidGuard(input: Stage0PaidGuardInput): VerifiedStag
         'Budget run ' + runId + ' budget (' + status.run.budget_usd + ', remaining ' + status.run.remaining_usd + ') exceeds window cap (' + cap + ') or is exhausted',
       );
     }
-    if (input.budgetUsd !== null && (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9)) {
-      throw new PastChatStage0Error(
-        'CAP_EXCEEDS_STAGE0_LIMIT',
-        '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
-      );
+    if (input.budgetUsd !== null) {
+      if (!Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0 || input.budgetUsd > cap + 1e-9) {
+        throw new PastChatStage0Error(
+          'CAP_EXCEEDS_STAGE0_LIMIT',
+          '--budget-usd (' + input.budgetUsd + ') is invalid or exceeds granted window cap (' + cap + ')',
+        );
+      }
+      if (status.run.budget_usd > input.budgetUsd + 1e-9) {
+        throw new PastChatStage0Error(
+          'CAP_EXCEEDS_STAGE0_LIMIT',
+          'Budget run ' + runId + ' budget (' + status.run.budget_usd + ') exceeds requested --budget-usd (' + input.budgetUsd + ')',
+        );
+      }
     }
   }
   const models = validateStage0Models(input.models);
@@ -339,6 +347,7 @@ export interface SavedTrialArtifact {
   call_log: ServiceCallLogEntry[];
   turns?: number;
   latency_ms?: number;
+  stop?: string;
   infra_error?: boolean;
   error_message?: string;
   transcript_excerpt?: string;
@@ -680,6 +689,9 @@ function validateSavedTrialArtifact(raw: unknown, relTrial: string): SavedTrialA
   if (!Array.isArray(raw.call_log)) {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed call_log (expected explicit array)');
   }
+  if (raw.stop !== undefined && (typeof raw.stop !== 'string' || raw.stop.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' has invalid stop');
+  }
   if (raw.infra_error !== undefined && typeof raw.infra_error !== 'boolean') {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' has non-boolean infra_error');
   }
@@ -818,7 +830,7 @@ export async function regradeStage0RunDir(
           'Trial ' + saved.trial_id + ' initial_state does not match leak-checked world.serviceState for ' + world.id,
         );
       }
-      const infraError = saved.infra_error === true;
+      const infraError = saved.infra_error === true || saved.stop === 'harness_error' || saved.stop === 'error';
       const callLog = saved.call_log;
       const grade = gradeTask({
         world,

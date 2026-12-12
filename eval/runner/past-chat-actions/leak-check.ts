@@ -55,6 +55,10 @@ export interface GoldFieldRule {
   oneOf?: ReadonlyArray<string | number | boolean>;
   /** Fact id whose normalized form (or variant) must appear as a whole word in this field. */
   containsFact?: string;
+  /** At least one of these normalized whole-word forms must appear in this string field. */
+  containsAny?: readonly string[];
+  /** None of these normalized whole-word forms may appear in this string field. */
+  notContainsAny?: readonly string[];
 }
 
 export interface RequiredChange {
