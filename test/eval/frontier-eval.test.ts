@@ -33,6 +33,8 @@ import {
 } from '../../eval/runner/receipt.ts';
 import {
   FRONTIER_REASONING_DEFAULTS,
+  GEMINI_NEON_MIN_OUTPUT_TOKENS,
+  MAX_SAFE_TIMER_MS,
   REASONING_MIN_OUTPUT_TOKENS,
   REASONING_TIMEOUT_FLOOR_MS,
   REWARD_CHANNELS_SCHEMA,
@@ -44,6 +46,7 @@ import {
   checkStage0TranscriptAuditReady,
   evaluateTrajectoryCheckpoints,
   getFrontierReasoningDefaults,
+  hasAuditSensitiveContent,
   interleavePairedArms,
   isFrontierReasoningModel,
   normalizeReasoningModelId,
@@ -54,6 +57,7 @@ import {
   type RewardChannels,
   type Stage0TrialRecord,
 } from '../../eval/runner/frontier-eval.ts';
+import { COMPAT_PROVIDERS } from '../../eval/runner/providers/openai-compatible.ts';
 import {
   FRONTIER_REASONING_DEFAULTS as MODEL_DEFAULTS_REASONING,
   assertReasoningLoopConfig as modelDefaultsAssertReasoning,
@@ -608,6 +612,60 @@ describe('assertReasoningLoopConfig & FRONTIER_REASONING_DEFAULTS', () => {
     const nonReasoning = assertReasoningLoopConfig({ model: 'gpt-6-luna', timeout_ms: 60_000, max_output_tokens: 4_096 });
     expect(nonReasoning.is_reasoning_model).toBe(false);
     expect(defaultReasoningLoopConfig('gpt-6-luna')).toBeNull();
+  });
+
+  test('aligns gemini-4-neon output floor with 32768 and rejects timeout_ms above 32-bit timer max', () => {
+    const providerNeonFloor = COMPAT_PROVIDERS.gemini!.models['gemini-4-neon']!.output_floor;
+    expect(providerNeonFloor).toBe(32_768);
+    expect(GEMINI_NEON_MIN_OUTPUT_TOKENS).toBe(providerNeonFloor);
+    expect(FRONTIER_REASONING_DEFAULTS['gemini-4-neon'].min_output_tokens).toBe(providerNeonFloor);
+    expect(FRONTIER_REASONING_DEFAULTS['gemini-4-neon'].max_output_tokens).toBe(providerNeonFloor);
+
+    // 24K is below Neon's 32,768 floor; 32,768 passes
+    expect(() => assertReasoningLoopConfig({
+      model: 'gemini:gemini-4-neon',
+      timeout_ms: 300_000,
+      max_output_tokens: 24_576,
+      thinking_budget: 16_384,
+    })).toThrow(/below 32768/);
+    expect(assertReasoningLoopConfig({
+      model: 'gemini:gemini-4-neon',
+      timeout_ms: 300_000,
+      max_output_tokens: 32_768,
+      thinking_budget: 16_384,
+    }).max_output_tokens).toBe(32_768);
+
+    // 32-bit signed timer upper bound (2_147_483_647ms accepted, above rejected for reasoning and non-reasoning)
+    expect(MAX_SAFE_TIMER_MS).toBe(2_147_483_647);
+    expect(assertReasoningLoopConfig({
+      model: 'claude-opus-5-5',
+      timeout_ms: MAX_SAFE_TIMER_MS,
+      max_output_tokens: 24_576,
+      thinking_budget: 16_384,
+    }).timeout_ms).toBe(MAX_SAFE_TIMER_MS);
+    expect(assertReasoningLoopConfig({
+      model: 'gpt-6-luna',
+      timeout_ms: MAX_SAFE_TIMER_MS,
+      max_output_tokens: 4_096,
+    }).timeout_ms).toBe(MAX_SAFE_TIMER_MS);
+
+    expect(() => assertReasoningLoopConfig({
+      model: 'claude-opus-5-5',
+      timeout_ms: MAX_SAFE_TIMER_MS + 1,
+      max_output_tokens: 24_576,
+      thinking_budget: 16_384,
+    })).toThrow(/32-bit timer max/);
+    expect(() => assertReasoningLoopConfig({
+      model: 'gemini-4-neon',
+      timeout_ms: MAX_SAFE_TIMER_MS + 0.5,
+      max_output_tokens: 32_768,
+      thinking_budget: 16_384,
+    })).toThrow(/32-bit timer max/);
+    expect(() => assertReasoningLoopConfig({
+      model: 'gpt-6-luna',
+      timeout_ms: MAX_SAFE_TIMER_MS + 1,
+      max_output_tokens: 4_096,
+    })).toThrow(/32-bit timer max/);
   });
 });
 
@@ -1172,5 +1230,570 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('redacts multi-cookie headers, file:/// URLs, and colon-prefixed paths, and enforces strict audit schema and preflight run_id binding', async () => {
+    const sidVal = ['sid', 'tok998877'].join('_');
+    const csrfVal = ['csrf', 'val445566'].join('_');
+    const cookieHeader = ['Cook', 'ie: sid='].join('') + sidVal + '; csrf=' + csrfVal + '; theme=dark';
+    const setCookieHeader = ['Set-Cook', 'ie: sid='].join('') + sidVal + '; Path=/; HttpOnly; Secure';
+
+    // Multi-cookie header redaction across semicolons and multiline flattening
+    const redactedCookie = redactAuditText(cookieHeader);
+    expect(redactedCookie).toBe('Cookie: [REDACTED]');
+    expect(redactedCookie).not.toContain(sidVal);
+    expect(redactedCookie).not.toContain(csrfVal);
+    expect(hasAuditSensitiveContent(redactedCookie).secret).toBe(false);
+
+    const redactedSetCookie = redactAuditText(setCookieHeader);
+    expect(redactedSetCookie).toBe('Set-Cookie: [REDACTED]');
+    expect(hasAuditSensitiveContent(redactedSetCookie).secret).toBe(false);
+
+    const redactedMultilineCookie = redactAuditText(cookieHeader + '\nrequest failed');
+    expect(redactedMultilineCookie).toBe('Cookie: [REDACTED], request failed');
+    expect(hasAuditSensitiveContent(redactedMultilineCookie).secret).toBe(false);
+    expect(hasAuditSensitiveContent(redactAuditText('Cookie: [REDACTED]\nrequest failed')).secret).toBe(false);
+
+    // AUDIT_RAW_SECRET_CHECKS mirror detects raw multi-cookie and partially redacted Cookie headers
+    expect(hasAuditSensitiveContent(cookieHeader).secret).toBe(true);
+    expect(hasAuditSensitiveContent('Cookie: [REDACTED]; csrf=' + csrfVal).secret).toBe(true);
+    expect(hasAuditSensitiveContent('Set-Cookie: [REDACTED]; extra=' + csrfVal).secret).toBe(true);
+    expect(hasAuditSensitiveContent('{"cookie": "[REDACTED]"}').secret).toBe(false);
+    expect(hasAuditSensitiveContent('{\"cookie\": \"[REDACTED]\"}').secret).toBe(false);
+    expect(hasAuditSensitiveContent('Cookie: [REDACTED]...').secret).toBe(false);
+    expect(hasAuditSensitiveContent('Cookie: [REDACTED]...' + csrfVal).secret).toBe(true);
+
+    // file:/// stack-trace URLs and colon-prefixed paths redacted while preserving ordinary web URLs
+    expect(redactAuditText('at run (file:///home/alice/repo/eval/foo.ts:12:3)')).toBe('at run (~/repo/eval/foo.ts:12:3)');
+    expect(redactAuditText('at file://localhost/Users/bob/app.ts:1:1')).toBe('at ~/app.ts:1:1');
+    expect(redactAuditText('at file:///workspace/gbrain-evals/eval/runner/x.ts:5:2')).toBe('at eval/runner/x.ts:5:2');
+    expect(redactAuditText('at file:///tmp/sandbox/run.ts:8:1')).toBe('at <tmp>/sandbox/run.ts:8:1');
+    expect(redactAuditText('at file:///C:/Users/devbox/app.ts:9:4')).toBe('at ~/app.ts:9:4');
+    expect(redactAuditText('open:/home/alice/trace.jsonl')).toBe('open:~/trace.jsonl');
+    expect(redactAuditText('open:/Users/bob/trace.jsonl')).toBe('open:~/trace.jsonl');
+    expect(redactAuditText('open:/tmp/sandbox/out.json')).toBe('open:<tmp>/sandbox/out.json');
+    expect(redactAuditText('open:/workspace/gbrain-evals/eval/a.ts')).toBe('open:eval/a.ts');
+    expect(redactAuditText('https://example.com/home/page')).toBe('https://example.com/home/page');
+
+    expect(hasAuditSensitiveContent('at file:///home/alice/app.ts:1:1').machine_path).toBe(true);
+    expect(hasAuditSensitiveContent('at file:///workspace/gbrain-evals/a.ts:1:1').machine_path).toBe(true);
+    expect(hasAuditSensitiveContent('open:/home/alice/a.ts').machine_path).toBe(true);
+    expect(hasAuditSensitiveContent('at file:///C:/Users/devbox/a.ts:1:1').machine_path).toBe(true);
+    expect(hasAuditSensitiveContent('at ~/app.ts:1:1').machine_path).toBe(false);
+    expect(hasAuditSensitiveContent('open:~/a.ts').machine_path).toBe(false);
+
+    // Builder redacts file:/// URLs, colon paths, and multi-cookie headers, and scans rendered Markdown
+    const built = buildStage0TranscriptAudit({
+      run_id: 'hardening-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      trials: [
+        {
+          trial_id: 'h-1',
+          task_id: 'tk-1',
+          arm: 'treatment',
+          binary_pass: false,
+          error_message: cookieHeader + '\n' + 'at run (file:///home/alice/repo/eval/foo.ts:12:3)',
+          transcript_excerpt: 'open:/home/alice/trace.jsonl ' + setCookieHeader,
+          transcript_path: 'file:///Users/bob/runs/h-1.jsonl',
+        },
+        ...Array.from({ length: 4 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'h-' + (i + 2),
+          task_id: 'tk-' + (i + 2),
+          arm: 'treatment',
+          binary_pass: false,
+        })),
+      ],
+    });
+    expect(hasAuditSensitiveContent(built.markdown)).toEqual({ machine_path: false, secret: false });
+    expect(built.markdown).not.toContain(sidVal);
+    expect(built.markdown).not.toContain(csrfVal);
+    expect(built.markdown).not.toContain('/home/alice');
+    expect(built.markdown).not.toContain('/Users/bob');
+
+    // Unsafe created_at or auditor rejected by builder
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'hardening-s0',
+      created_at: 'open:/home/alice/now',
+      trials: [{ trial_id: 't1', task_id: 'k1', arm: 'bare', binary_pass: false }],
+    })).toThrow(/created_at must not contain machine-local paths or credentials/);
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'hardening-s0',
+      auditor: 'file:///home/alice/auditor',
+      trials: [{ trial_id: 't1', task_id: 'k1', arm: 'bare', binary_pass: false }],
+    })).toThrow(/auditor must not contain machine-local paths or credentials/);
+
+    const readyAudit = structuredClone(built.json);
+    readyAudit.audit_completed = true;
+    readyAudit.auditor = 'eval-lead';
+    readyAudit.gate_checks = {
+      no_grader_false_rejections: true,
+      no_grader_exploits: true,
+      treatment_activation_verified: true,
+      no_truncation_or_runaway_loops: true,
+    };
+    for (const item of readyAudit.items) {
+      item.reviewed = true;
+      item.disposition = 'valid_model_failure';
+    }
+    expect(checkStage0TranscriptAuditReady(readyAudit, { expected_run_id: 'hardening-s0' }).ready).toBe(true);
+
+    // Partial cookie leak in item excerpt rejected by readiness check
+    const cookieLeak = structuredClone(readyAudit);
+    cookieLeak.items[0]!.transcript_excerpt = 'Cookie: [REDACTED]; csrf=' + csrfVal;
+    expect(checkStage0TranscriptAuditReady(cookieLeak).problems.some(p => p.includes('unredacted credential'))).toBe(true);
+
+    // Strict schema: reject undeclared top-level, nested, and per-item keys without echoing sensitive key names
+    const topExtra = checkStage0TranscriptAuditReady({ ...readyAudit, raw_headers: cookieHeader });
+    expect(topExtra.ready).toBe(false);
+    expect(topExtra.problems.some(p => p.includes('undeclared key "raw_headers"'))).toBe(true);
+
+    const itemExtra = checkStage0TranscriptAuditReady({
+      ...readyAudit,
+      items: readyAudit.items.map((it, idx) => (idx === 0 ? { ...it, raw_headers: cookieHeader } : it)),
+    });
+    expect(itemExtra.ready).toBe(false);
+    expect(itemExtra.problems.some(p => p.includes('undeclared key "raw_headers"'))).toBe(true);
+
+    const signalCountsExtra = checkStage0TranscriptAuditReady({
+      ...readyAudit,
+      signal_counts: { ...readyAudit.signal_counts, debug_blob: 1 },
+    });
+    expect(signalCountsExtra.ready).toBe(false);
+    expect(signalCountsExtra.problems.some(p => p.includes('signal_counts contains undeclared key'))).toBe(true);
+
+    const gateChecksExtra = checkStage0TranscriptAuditReady({
+      ...readyAudit,
+      gate_checks: { ...readyAudit.gate_checks, extra_flag: true },
+    });
+    expect(gateChecksExtra.ready).toBe(false);
+    expect(gateChecksExtra.problems.some(p => p.includes('gate_checks contains undeclared key'))).toBe(true);
+
+    const sensitiveKeyName = '/home/alice/secret_headers';
+    const sensitiveKeyRes = checkStage0TranscriptAuditReady({ ...readyAudit, [sensitiveKeyName]: 1 });
+    expect(sensitiveKeyRes.ready).toBe(false);
+    expect(sensitiveKeyRes.problems.join('\n')).toContain('[redacted-key]');
+    expect(sensitiveKeyRes.problems.join('\n')).not.toContain('/home/alice');
+
+    const objectSmuggle = checkStage0TranscriptAuditReady({
+      ...readyAudit,
+      items: readyAudit.items.map((it, idx) =>
+        idx === 0 ? ({ ...it, error_summary: { raw: cookieHeader } } as unknown as typeof it) : it,
+      ),
+    });
+    expect(objectSmuggle.ready).toBe(false);
+    expect(objectSmuggle.problems.some(p => p.includes('.error_summary must be a string or null'))).toBe(true);
+
+    // Mandatory expected_run_id in runEvalHygienePreflight whenever requireStage0TranscriptAudit: true
+    const abConfig: AbNewVsBaselineRunConfig = {
+      run_id: 'ab-s0-binding',
+      mode: 'ab-new-vs-baseline',
+      baseline: {
+        id: 'gbrain-baseline',
+        role: 'baseline',
+        gbrain_enabled: true,
+        gbrain_ref: 'v0.60.838.0',
+        config_label: 'baseline',
+        memory_probe_required: true,
+        model: 'claude-opus-5-5',
+      },
+      treatment: {
+        id: 'gbrain-treatment',
+        role: 'treatment',
+        gbrain_enabled: true,
+        gbrain_ref: 'candidate',
+        config_label: 'treatment',
+        memory_probe_required: true,
+        model: 'claude-opus-5-5',
+      },
+    };
+    const healthyProbe = {
+      now: () => 1_700_000_000_000,
+      probe: async () => ({ ok: true, ready: true, warms_agent_process: true, server_version: '0.60.838.0', advertised_tools: ['query'] }),
+    };
+
+    const missingRunIdBinding = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: readyAudit,
+      requireStage0TranscriptAudit: true,
+    });
+    expect(missingRunIdBinding.report.passed).toBe(false);
+    expect(missingRunIdBinding.report.stage0_transcript_audit?.ready).toBe(false);
+    expect(missingRunIdBinding.report.errors.some(e => e.includes('expected_run_id is required'))).toBe(true);
+
+    const blankRunIdBinding = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: readyAudit,
+      requireStage0TranscriptAudit: true,
+      stage0AuditOptions: { expected_run_id: '   ' },
+    });
+    expect(blankRunIdBinding.report.passed).toBe(false);
+    expect(blankRunIdBinding.report.errors.some(e => e.includes('expected_run_id is required'))).toBe(true);
+
+    const mismatchedRunIdBinding = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: readyAudit,
+      requireStage0TranscriptAudit: true,
+      stage0AuditOptions: { expected_run_id: 'wrong-stage0-run' },
+    });
+    expect(mismatchedRunIdBinding.report.passed).toBe(false);
+    expect(mismatchedRunIdBinding.report.errors.some(e => e.includes('does not match expected_run_id'))).toBe(true);
+
+    const matchedRunIdBinding = await runEvalHygienePreflight({
+      config: abConfig,
+      expectedMode: 'ab-new-vs-baseline',
+      memoryProbes: { 'gbrain-baseline': healthyProbe, 'gbrain-treatment': healthyProbe },
+      stage0TranscriptAudit: readyAudit,
+      requireStage0TranscriptAudit: true,
+      stage0AuditOptions: { expected_run_id: ' hardening-s0 ' },
+    });
+    expect(matchedRunIdBinding.report.passed).toBe(true);
+    expect(matchedRunIdBinding.report.stage0_transcript_audit?.ready).toBe(true);
+  });
+
+  test('validates nested trial.reward via validateRewardChannels and supports per-arm and passing-trial audit slot reservations', () => {
+    // Malformed nested reward fails closed
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'bad-reward-s0',
+      trials: [
+        {
+          trial_id: 'r-1',
+          task_id: 'tk-1',
+          arm: 'treatment',
+          binary_pass: false,
+          reward: makeReward({ checks_passed: 9, checks_total: 4 }),
+        },
+      ],
+    })).toThrow(/trials\[0\]\.reward invalid:.*checks_passed cannot exceed checks_total/);
+
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'bad-reward-s0-2',
+      trials: [
+        {
+          trial_id: 'r-2',
+          task_id: 'tk-2',
+          arm: 'treatment',
+          binary_pass: true,
+          reward: makeReward({ partial_score: 1.5 }),
+        },
+      ],
+    })).toThrow(/trials\[0\]\.reward invalid:.*partial_score/);
+
+    // Invalid reservation options fail closed
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'bad-opts',
+      max_samples: 5,
+      reserve_per_arm: 6,
+      trials: [{ trial_id: 't1', task_id: 'k1', arm: 'bare', binary_pass: false }],
+    })).toThrow(/reserve_per_arm/);
+    expect(() => buildStage0TranscriptAudit({
+      run_id: 'bad-opts',
+      max_samples: 5,
+      reserve_passing_samples: -1,
+      trials: [{ trial_id: 't1', task_id: 'k1', arm: 'bare', binary_pass: false }],
+    })).toThrow(/reserve_passing_samples/);
+
+    // Valid nested reward propagates infra_error and partial_score
+    const rewardPropagated = buildStage0TranscriptAudit({
+      run_id: 'valid-reward-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      trials: [
+        {
+          trial_id: 'rw-1',
+          task_id: 'tk-1',
+          arm: 'treatment',
+          binary_pass: false,
+          reward: makeReward({ binary_pass: false, infra_error: true, partial_score: 0.25 }),
+        },
+      ],
+    });
+    expect(rewardPropagated.json.items[0]!.infra_error).toBe(true);
+    expect(rewardPropagated.json.items[0]!.partial_score).toBe(0.25);
+
+    // reserve_per_arm prevents one high-failure arm from crowding out another arm
+    const skewedTrials: Stage0TrialRecord[] = [
+      ...Array.from({ length: 6 }, (_, i): Stage0TrialRecord => ({
+        trial_id: 'bare-infra-' + i,
+        task_id: 'tk-b' + i,
+        arm: 'bare',
+        binary_pass: false,
+        infra_error: true,
+      })),
+      { trial_id: 'treat-fail-1', task_id: 'tk-t1', arm: 'treatment', binary_pass: false, partial_score: 0.9 },
+      { trial_id: 'treat-fail-2', task_id: 'tk-t2', arm: 'treatment', binary_pass: false, partial_score: 0.8 },
+      { trial_id: 'treat-pass-1', task_id: 'tk-t3', arm: 'treatment', binary_pass: true, partial_score: 1 },
+      { trial_id: 'bare-pass-1', task_id: 'tk-b9', arm: 'bare', binary_pass: true, partial_score: 1 },
+    ];
+    const withoutPerArm = buildStage0TranscriptAudit({
+      run_id: 'skewed-default',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      trials: skewedTrials,
+    });
+    expect(withoutPerArm.json.items.every(i => i.arm === 'bare')).toBe(true);
+
+    const withPerArm = buildStage0TranscriptAudit({
+      run_id: 'skewed-per-arm',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      reserve_per_arm: 2,
+      trials: skewedTrials,
+    });
+    expect(withPerArm.json.selected_count).toBe(5);
+    expect(withPerArm.json.items.filter(i => i.arm === 'bare').length).toBe(3);
+    expect(withPerArm.json.items.filter(i => i.arm === 'treatment').length).toBe(2);
+    expect(withPerArm.json.signal_counts.passing_sample).toBeUndefined();
+
+    // reserve_passing_samples reserves passing spot-checks across arms while protecting the 5-high-signal floor
+    const withPassing = buildStage0TranscriptAudit({
+      run_id: 'with-passing-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 7,
+      reserve_per_arm: 2,
+      reserve_passing_samples: 2,
+      trials: skewedTrials,
+    });
+    expect(withPassing.json.selected_count).toBe(7);
+    expect(withPassing.json.signal_counts.passing_sample).toBe(2);
+    expect(withPassing.json.items.filter(i => i.signals.includes('passing_sample')).map(i => i.trial_id).sort()).toEqual([
+      'bare-pass-1',
+      'treat-pass-1',
+    ]);
+    expect(withPassing.markdown).toContain('passing_sample=2');
+
+    const reviewedWithPassing = structuredClone(withPassing.json);
+    reviewedWithPassing.audit_completed = true;
+    reviewedWithPassing.auditor = 'eval-lead';
+    reviewedWithPassing.gate_checks = {
+      no_grader_false_rejections: true,
+      no_grader_exploits: true,
+      treatment_activation_verified: true,
+      no_truncation_or_runaway_loops: true,
+    };
+    for (const item of reviewedWithPassing.items) {
+      item.reviewed = true;
+      item.disposition = item.signals.includes('passing_sample') ? 'valid_pass' : 'valid_model_failure';
+    }
+    expect(checkStage0TranscriptAuditReady(reviewedWithPassing, { expected_run_id: 'with-passing-s0' }).ready).toBe(true);
+
+    // Flagging a passing spot-check as grader_exploit still blocks scaling
+    const exploitPass = structuredClone(reviewedWithPassing);
+    const passIdx = exploitPass.items.findIndex(i => i.signals.includes('passing_sample'));
+    exploitPass.items[passIdx]!.disposition = 'grader_exploit';
+    expect(checkStage0TranscriptAuditReady(exploitPass).ready).toBe(false);
+
+    // Passing reservations never dilute the 5-high-signal review floor (builder caps passing slots; readiness rejects diluted audits)
+    const floorProtected = buildStage0TranscriptAudit({
+      run_id: 'floor-protected-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      reserve_passing_samples: 4,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'f-' + i,
+          task_id: 'tf-' + i,
+          arm: 'treatment',
+          binary_pass: false,
+        })),
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'p-' + i,
+          task_id: 'tp-' + i,
+          arm: 'treatment',
+          binary_pass: true,
+        })),
+      ],
+    });
+    expect(floorProtected.json.selected_count).toBe(5);
+    expect(floorProtected.json.signal_counts.passing_sample).toBeUndefined();
+    expect(floorProtected.json.items.every(i => !i.signals.includes('passing_sample'))).toBe(true);
+
+    const dilutedAudit = structuredClone(reviewedWithPassing);
+    const oneSignal = dilutedAudit.items.find(i => !i.signals.includes('passing_sample'))!;
+    const twoPassing = dilutedAudit.items.filter(i => i.signals.includes('passing_sample'));
+    dilutedAudit.items = [
+      oneSignal,
+      ...twoPassing,
+      { ...twoPassing[0]!, trial_id: 'extra-pass-1' },
+      { ...twoPassing[1]!, trial_id: 'extra-pass-2' },
+    ];
+    dilutedAudit.selected_count = 5;
+    dilutedAudit.signal_counts.passing_sample = 4;
+    dilutedAudit.total_trials = 12;
+    const dilutedRes = checkStage0TranscriptAuditReady(dilutedAudit, { expected_run_id: 'with-passing-s0' });
+    expect(dilutedRes.ready).toBe(false);
+    expect(dilutedRes.problems.some(p => p.includes('high-signal item(s), below required minimum 5'))).toBe(true);
+
+    // Tampered passing_sample count or passing_sample on a failed trial is rejected
+    const badPassCount = structuredClone(reviewedWithPassing);
+    badPassCount.signal_counts.passing_sample = 1;
+    expect(checkStage0TranscriptAuditReady(badPassCount).problems.some(p => p.includes('passing_sample item count'))).toBe(true);
+
+    const badPassItem = structuredClone(reviewedWithPassing);
+    badPassItem.items[passIdx]!.binary_pass = false;
+    expect(checkStage0TranscriptAuditReady(badPassItem).problems.some(p => p.includes('clean passing trial'))).toBe(true);
+
+    // passing_sample rejects unexpected_pass or regressive_flip_count > 0, and high-signal labels must match recorded evidence
+    const badPassFlip = structuredClone(reviewedWithPassing);
+    badPassFlip.items[passIdx]!.regressive_flip_count = 1;
+    expect(checkStage0TranscriptAuditReady(badPassFlip).problems.some(p => p.includes('clean passing trial'))).toBe(true);
+
+    const badPassUnexp = structuredClone(reviewedWithPassing);
+    badPassUnexp.items[passIdx]!.unexpected_pass = true;
+    expect(checkStage0TranscriptAuditReady(badPassUnexp).problems.some(p => p.includes('clean passing trial'))).toBe(true);
+
+    const forgedFailLabel = structuredClone(reviewedWithPassing);
+    forgedFailLabel.items[passIdx]!.signals = ['failed_trial'];
+    forgedFailLabel.signal_counts.passing_sample = 1;
+    const forgedFailRes = checkStage0TranscriptAuditReady(forgedFailLabel);
+    expect(forgedFailRes.ready).toBe(false);
+    expect(forgedFailRes.problems.some(p => p.includes('failed_trial signal must have binary_pass === false'))).toBe(true);
+
+    // Feasible joint reservation: arm B (only passing trial) gets the sole passing slot ahead of arm A (5 failures + 1 pass)
+    const feasibleJoint = buildStage0TranscriptAudit({
+      run_id: 'feasible-joint-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 6,
+      reserve_per_arm: 1,
+      reserve_passing_samples: 1,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'a-fail-' + i,
+          task_id: 'ta-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+        })),
+        { trial_id: 'a-pass-1', task_id: 'ta-p1', arm: 'arm-a', binary_pass: true, partial_score: 1 },
+        { trial_id: 'b-pass-1', task_id: 'tb-p1', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+      ],
+    });
+    expect(feasibleJoint.json.selected_count).toBe(6);
+    expect(feasibleJoint.json.items.some(i => i.arm === 'arm-b' && i.trial_id === 'b-pass-1')).toBe(true);
+    expect(feasibleJoint.json.items.filter(i => i.arm === 'arm-a').length).toBe(5);
+
+    // All-passing Stage-0 run with reserve_passing_samples > 0 selects passing spot-checks and passes readiness when reviewed
+    const allPassing = buildStage0TranscriptAudit({
+      run_id: 'all-passing-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 5,
+      reserve_passing_samples: 2,
+      trials: [
+        { trial_id: 'p1', task_id: 'k1', arm: 'bare', binary_pass: true, partial_score: 1 },
+        { trial_id: 'p2', task_id: 'k2', arm: 'treatment', binary_pass: true, partial_score: 1 },
+        { trial_id: 'p3', task_id: 'k3', arm: 'treatment', binary_pass: true, partial_score: 1 },
+      ],
+    });
+    expect(allPassing.json.signal_trial_count).toBe(0);
+    expect(allPassing.json.selected_count).toBe(2);
+    expect(allPassing.json.signal_counts.passing_sample).toBe(2);
+    const reviewedAllPass = structuredClone(allPassing.json);
+    reviewedAllPass.audit_completed = true;
+    reviewedAllPass.auditor = 'eval-lead';
+    reviewedAllPass.gate_checks = { ...reviewedWithPassing.gate_checks };
+    for (const item of reviewedAllPass.items) {
+      item.reviewed = true;
+      item.disposition = 'valid_pass';
+    }
+    expect(checkStage0TranscriptAuditReady(reviewedAllPass, { expected_run_id: 'all-passing-s0' }).ready).toBe(true);
+
+    // Regression #1: parser errors ending in "token:" do not cross-match the next Markdown line
+    const tokenDiag = buildStage0TranscriptAudit({
+      run_id: 'diag-token-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      trials: [
+        {
+          trial_id: 'diag-1',
+          task_id: 't-diag',
+          arm: 'arm-a',
+          binary_pass: false,
+          error_message: 'SyntaxError: Unexpected token:',
+          transcript_excerpt: 'Parse failed near token:',
+        },
+      ],
+    });
+    expect(tokenDiag.markdown).toContain('SyntaxError: Unexpected token:');
+    expect(hasAuditSensitiveContent('Error: SyntaxError: Unexpected token:\n- Disposition: pending')).toEqual({
+      machine_path: false,
+      secret: false,
+    });
+
+    // Regression #2: reject trial.reward.binary_pass contradicting trial.binary_pass
+    expect(() =>
+      buildStage0TranscriptAudit({
+        run_id: 'contradict-reward-s0',
+        created_at: '2026-12-12T00:00:00.000Z',
+        trials: [
+          {
+            trial_id: 'c-1',
+            task_id: 'tc-1',
+            arm: 'arm-a',
+            binary_pass: true,
+            reward: {
+              submission_exists: true,
+              build_or_parse_ok: true,
+              checks_passed: 0,
+              checks_total: 1,
+              binary_pass: false,
+              partial_score: 0,
+            },
+          },
+        ],
+      }),
+    ).toThrow(/reward\.binary_pass must match binary_pass/);
+
+    // Regression #3: fill outstanding per-arm passing deficits before discretionary round-robin
+    const multiDeficit = buildStage0TranscriptAudit({
+      run_id: 'multi-deficit-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 7,
+      reserve_per_arm: 2,
+      reserve_passing_samples: 2,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'ma-fail-' + i,
+          task_id: 'tma-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+        })),
+        { trial_id: 'ma-pass-1', task_id: 'tma-p1', arm: 'arm-a', binary_pass: true, partial_score: 1 },
+        { trial_id: 'mb-pass-1', task_id: 'tmb-p1', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+        { trial_id: 'mb-pass-2', task_id: 'tmb-p2', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+      ],
+    });
+    expect(multiDeficit.json.items.filter(i => i.arm === 'arm-a').length).toBe(5);
+    expect(multiDeficit.json.items.filter(i => i.arm === 'arm-b').length).toBe(2);
+
+    // Regression #4: signal bucket coverage is guaranteed even when reserve_per_arm fills max_samples
+    const bucketFirst = buildStage0TranscriptAudit({
+      run_id: 'bucket-first-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 6,
+      reserve_per_arm: 3,
+      trials: [
+        ...Array.from({ length: 3 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'bf-a-infra-' + i,
+          task_id: 'tbfa-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+          infra_error: true,
+        })),
+        ...Array.from({ length: 3 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'bf-b-infra-' + i,
+          task_id: 'tbfb-' + i,
+          arm: 'arm-b',
+          binary_pass: false,
+          infra_error: true,
+        })),
+        { trial_id: 'bf-b-unexp', task_id: 'tbfb-u', arm: 'arm-b', binary_pass: true, unexpected_pass: true },
+      ],
+    });
+    expect(bucketFirst.json.items.filter(i => i.arm === 'arm-a').length).toBe(3);
+    expect(bucketFirst.json.items.filter(i => i.arm === 'arm-b').length).toBe(3);
+    expect(bucketFirst.json.items.some(i => i.signals.includes('unexpected_pass'))).toBe(true);
   });
 });

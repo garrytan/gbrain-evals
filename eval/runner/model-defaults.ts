@@ -11,8 +11,14 @@
 /** Minimum per-call timeout for frontier reasoning models (300s floor). */
 export const REASONING_TIMEOUT_FLOOR_MS = 300_000;
 
+/** Maximum safe signed 32-bit timer delay in Bun/Node (values above this wrap to 1ms). */
+export const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
 /** Strict minimum output budget above the 16K silent-truncation cliff. */
 export const REASONING_MIN_OUTPUT_TOKENS = 20_480;
+
+/** Gemini 4 Neon minimum output budget (matches providers/openai-compatible.ts output_floor and CLAUDE.md). */
+export const GEMINI_NEON_MIN_OUTPUT_TOKENS = 32_768;
 
 export type FrontierReasoningModelId =
   | 'claude-opus-5-5'
@@ -55,8 +61,8 @@ export const FRONTIER_REASONING_DEFAULTS: Readonly<Record<FrontierReasoningModel
     model: 'gemini-4-neon',
     timeout_ms: 300_000,
     min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
-    max_output_tokens: 24_576,
-    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens: GEMINI_NEON_MIN_OUTPUT_TOKENS,
+    min_output_tokens: GEMINI_NEON_MIN_OUTPUT_TOKENS,
     max_output_tokens_ceiling: 49_152,
     thinking_budget: 16_384,
     thinking_budget_ceiling: 32_768,
@@ -161,6 +167,10 @@ export function validateReasoningLoopConfig(config: unknown): string[] {
       violations.push(
         `${bare}: timeout_ms must be >= ${defaults.min_timeout_ms} (300s floor for reasoning models; got ${String(timeout)})`,
       );
+    } else if (timeout > MAX_SAFE_TIMER_MS) {
+      violations.push(
+        `${bare}: timeout_ms=${timeout} exceeds 32-bit timer max ${MAX_SAFE_TIMER_MS} (would wrap to 1ms in Bun/Node timers)`,
+      );
     }
     if (typeof maxOut !== 'number' || !Number.isInteger(maxOut)) {
       violations.push(
@@ -194,6 +204,10 @@ export function validateReasoningLoopConfig(config: unknown): string[] {
 
   if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
     violations.push(`${bare}: timeout_ms must be a finite positive number (got ${String(timeout)})`);
+  } else if (timeout > MAX_SAFE_TIMER_MS) {
+    violations.push(
+      `${bare}: timeout_ms=${timeout} exceeds 32-bit timer max ${MAX_SAFE_TIMER_MS} (would wrap to 1ms in Bun/Node timers)`,
+    );
   }
   if (typeof maxOut !== 'number' || !Number.isInteger(maxOut) || maxOut < 1) {
     violations.push(`${bare}: max_output_tokens must be a positive integer (got ${String(maxOut)})`);

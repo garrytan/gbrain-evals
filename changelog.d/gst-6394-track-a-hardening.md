@@ -1,0 +1,6 @@
+### Track A frontier eval-loop hardening (GST-6394)
+
+- `eval/runner/prereg-practices.ts`: redacted full unquoted multi-cookie `Cookie:` / `Set-Cookie:` headers across semicolons (mirrored in `AUDIT_RAW_SECRET_CHECKS`), redacted `file:///` stack-trace URLs and colon-prefixed machine paths (`open:/home/...`) in `redactAuditText`, and tightened `checkStage0TranscriptAuditReady` to reject undeclared top-level, nested, and per-item keys plus non-string field smuggling.
+- `eval/runner/eval-hygiene.ts`: required a non-empty `stage0AuditOptions.expected_run_id` in `runEvalHygienePreflight` whenever `requireStage0TranscriptAudit: true` so preflight enforces run-id binding alongside `checkStage0Audit`.
+- `eval/runner/model-defaults.ts`: aligned `FRONTIER_REASONING_DEFAULTS['gemini-4-neon']` output-token floor and default with `32768` (matching `providers/openai-compatible.ts` and `CLAUDE.md`), and rejected `timeout_ms > 2_147_483_647` in `validateReasoningLoopConfig` to prevent 32-bit timer wraparound.
+- `eval/runner/frontier-eval.ts`: validated nested `trial.reward` via `validateRewardChannels`, added optional `reserve_per_arm` and `reserve_passing_samples` slot reservations in `buildStage0TranscriptAudit`, and scanned rendered audit Markdown with `hasAuditSensitiveContent` before returning.

@@ -217,7 +217,8 @@ export type Stage0SignalKind =
   | 'infra_error'
   | 'regressive_flip'
   | 'unexpected_pass'
-  | 'failed_trial';
+  | 'failed_trial'
+  | 'passing_sample';
 
 export type Stage0AuditDisposition =
   | 'pending'
@@ -267,6 +268,7 @@ export interface Stage0TranscriptAuditJson {
     regressive_flip: number;
     unexpected_pass: number;
     failed_trial: number;
+    passing_sample?: number;
   };
   gate_checks: Stage0AuditGateChecks;
   audit_completed: boolean;
@@ -294,15 +296,20 @@ export interface Stage0AuditReadinessResult {
 }
 
 const AUDIT_MACHINE_PATH_RE =
-  /(?:^|[\s"'\x60=(:,\[])(?:\/home\/[^/\s"'\x60]+\/|\/Users\/[^/\s"'\x60]+\/|\/root\/|\/private\/var\/|\/var\/folders\/|\/tmp\/|\/workspace\/|~\/\.capy\/|[A-Za-z]:\\Users\\)/;
+  /(?:(?:^|[\s"'\x60=(:,\[])|[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?)(?:\/home\/[^/\s"'\x60<>):,\]]+\/|\/Users\/[^/\s"'\x60<>):,\]]+\/|\/root\/|\/private\/var\/|\/var\/folders\/|\/tmp\/|\/workspace\/|~\/\.capy\/|\/?[A-Za-z]:[\\/]Users[\\/])/;
 
-const REDACT_HOME_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/(?:home|Users)\/[^/\s"'\x60<>]+(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_ROOT_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/root(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_TMP_UNIX_RE = /(?<![A-Za-z0-9_.:/-])\/(?:private\/var\/folders\/[^\s"'\x60<>]+|private\/var|var\/folders\/[^\s"'\x60<>]+|tmp)(?=\/|[\s"'\x60<>]|$)/g;
-const REDACT_WORKSPACE_RE = /(?<![A-Za-z0-9_.:/-])\/workspace\/(?:[^/\s"'\x60<>]+\/)?/g;
+const REDACT_HOME_UNIX_RE =
+  /(?:[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?|(?<![A-Za-z0-9_./-]))\/(?:home|Users)\/[^/\s"'\x60<>):,\]]+(?=\/|[\s"'\x60<>):,\]]|$)/g;
+const REDACT_ROOT_UNIX_RE =
+  /(?:[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?|(?<![A-Za-z0-9_./-]))\/root(?=\/|[\s"'\x60<>):,\]]|$)/g;
+const REDACT_TMP_UNIX_RE =
+  /(?:[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?|(?<![A-Za-z0-9_./-]))\/(?:private\/var\/folders\/[^\s"'\x60<>):,\]]+|private\/var|var\/folders\/[^\s"'\x60<>):,\]]+|tmp)(?=\/|[\s"'\x60<>):,\]]|$)/g;
+const REDACT_WORKSPACE_RE =
+  /(?:[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?|(?<![A-Za-z0-9_./-]))\/workspace\/(?:[^/\s"'\x60<>):,\]]+\/)?/g;
 const REDACT_CAPY_WORK_RE = /~\/\.capy\/work\//g;
 const REDACT_CAPY_DIR_RE = /~\/\.capy\//g;
-const REDACT_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'\x60<>]+/g;
+const REDACT_WIN_HOME_RE =
+  /(?:[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?\/?|(?<![A-Za-z0-9_]))[A-Za-z]:[\\/]Users[\\/][^\\/\s"'\x60<>):,\]]+/g;
 const REDACT_URL_CRED_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/gi;
 const REDACT_PEM_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 const REDACT_BEARER_RE =
@@ -322,10 +329,13 @@ const REDACT_SQUOTED_SECRET_RE =
   /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|')?\s*[:=]\s*')((?:\\.|[^'\\])*)(')/gi;
 // 4) Unquoted Authorization / Proxy-Authorization headers (redacts entire scheme + credential value)
 const REDACT_AUTH_HEADER_RE =
-  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/gi;
-// 5) Unquoted key=value or Header: value (matches *_key/*-key, cookie, and optional quoted keys; preserves plural *_tokens)
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/gi;
+// 5) Unquoted Cookie / Set-Cookie headers (redacts entire semicolon-delimited cookie value across pairs)
+const REDACT_COOKIE_HEADER_RE =
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*cookie(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',}{)\]]))[^\s"',}{)\]][^\r\n"',}{)\]]*/gi;
+// 6) Unquoted key=value or Header: value (matches *_key/*-key, cookie, and optional quoted keys; preserves plural *_tokens)
 const REDACT_UNQUOTED_SECRET_RE =
-  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))([^\s"',;}{)\]]+)/gi;
+  /(?<![A-Za-z0-9_.-])((?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*)(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\s"',;}{)\]]))([^\s"',;}{)\]]+)/gi;
 const TRAILING_PARTIAL_REDACT_MARKER_RE = /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?:_(?:K(?:E(?:Y)?)?)?)?)?)?)?)?)?)?)?)?$/;
 const TRAILING_DANGLING_SECRET_KEY_RE =
   /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*$/i;
@@ -339,16 +349,18 @@ export function redactAuditText(raw: string, maxLength = 400): string {
     .replace(REDACT_DQUOTED_SECRET_RE, '$1[REDACTED]$3')
     .replace(REDACT_SQUOTED_SECRET_RE, '$1[REDACTED]$3')
     .replace(REDACT_AUTH_HEADER_RE, '$1[REDACTED]')
+    .replace(REDACT_COOKIE_HEADER_RE, '$1[REDACTED]')
     .replace(REDACT_BEARER_RE, '$1 [REDACTED]')
     .replace(REDACT_TOKEN_PREFIX_RE, '[REDACTED_KEY]')
     .replace(REDACT_UNQUOTED_SECRET_RE, '$1[REDACTED]')
+    .replace(REDACT_WIN_HOME_RE, '~')
     .replace(REDACT_WORKSPACE_RE, '')
     .replace(REDACT_HOME_UNIX_RE, '~')
     .replace(REDACT_ROOT_UNIX_RE, '~')
     .replace(REDACT_CAPY_WORK_RE, '<work>/')
     .replace(REDACT_CAPY_DIR_RE, '<capy>/')
     .replace(REDACT_TMP_UNIX_RE, '<tmp>')
-    .replace(REDACT_WIN_HOME_RE, '~')
+    .replace(/((?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*cookie(?:"|'|\\")?\s*[:=]\s*\[REDACTED(?:_KEY)?\])[ \t]*[\r\n]+(?=\s*\S)/gi, '$1, ')
     .replace(/(\[REDACTED\])[ \t]*[\r\n]+(?=\s*\S)/g, '$1; ')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
@@ -365,10 +377,11 @@ export function redactAuditText(raw: string, maxLength = 400): string {
 const AUDIT_RAW_SECRET_CHECKS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/i,
-  /(?<![A-Za-z0-9_-])(?:Bearer|Basic)\s+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/,
+  /(?<![A-Za-z0-9_-])(?:Bearer|Basic)[ \t]+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/,
   /\b(?:sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|pa-[A-Za-z0-9_-]{20,}|AQ\.[0-9A-Za-z_-][0-9A-Za-z_.-]{19,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b/,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Bearer\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))(?!Basic\s+\[REDACTED\](?:$|[\r\n"',;}{)\]]))[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|[\s"',;}{)\]]))[^\s"',;}{)\]]+/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Bearer[ \t]+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Basic[ \t]+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!\\")[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*cookie(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',}{)\]]))(?!\\")[^\s"',}{)\]][^\r\n"',}{)\]]*/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\s"',;}{)\]]))(?!\\")[^\s"',;}{)\]]+/i,
 ];
 
 function hasUnredactedSecret(text: string): boolean {
@@ -397,9 +410,64 @@ const VALID_STAGE0_SIGNALS = new Set<Stage0SignalKind>([
   'regressive_flip',
   'unexpected_pass',
   'failed_trial',
+  'passing_sample',
+]);
+
+const ALLOWED_STAGE0_AUDIT_KEYS = new Set([
+  'schema',
+  'run_id',
+  'created_at',
+  'total_trials',
+  'signal_trial_count',
+  'selected_count',
+  'max_samples',
+  'signal_counts',
+  'gate_checks',
+  'audit_completed',
+  'auditor',
+  'items',
+]);
+
+const ALLOWED_STAGE0_SIGNAL_COUNT_KEYS = new Set([
+  'infra_error',
+  'regressive_flip',
+  'unexpected_pass',
+  'failed_trial',
+  'passing_sample',
+]);
+
+const ALLOWED_STAGE0_GATE_CHECK_KEYS = new Set([
+  'no_grader_false_rejections',
+  'no_grader_exploits',
+  'treatment_activation_verified',
+  'no_truncation_or_runaway_loops',
+]);
+
+const ALLOWED_STAGE0_ITEM_KEYS = new Set([
+  'trial_id',
+  'task_id',
+  'arm',
+  'model',
+  'signals',
+  'priority_score',
+  'binary_pass',
+  'partial_score',
+  'infra_error',
+  'regressive_flip_count',
+  'unexpected_pass',
+  'error_summary',
+  'transcript_excerpt',
+  'transcript_path',
+  'reviewed',
+  'disposition',
+  'notes',
 ]);
 
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+function safeAuditKeyLabel(key: string): string {
+  return AUDIT_MACHINE_PATH_RE.test(key) || hasUnredactedSecret(key) ? '[redacted-key]' : JSON.stringify(key);
+}
 
 /**
  * Pre-counted wave launch check verifying a Stage-0 transcript audit is complete,
@@ -419,6 +487,12 @@ export function checkStage0TranscriptAuditReady(
       reviewed_count: 0,
       unresolved_grader_defects: 0,
     };
+  }
+
+  for (const key of Object.keys(audit)) {
+    if (!ALLOWED_STAGE0_AUDIT_KEYS.has(key)) {
+      problems.push('stage0 transcript audit contains undeclared key ' + safeAuditKeyLabel(key));
+    }
   }
 
   const minTarget = options.min_reviewed_when_signals_exist ?? STAGE0_AUDIT_MIN_TARGET_SAMPLES;
@@ -443,6 +517,19 @@ export function checkStage0TranscriptAuditReady(
     }
   }
 
+  if (audit.created_at !== undefined) {
+    if (typeof audit.created_at !== 'string') {
+      problems.push('created_at must be a string when present');
+    } else {
+      if (AUDIT_MACHINE_PATH_RE.test(audit.created_at)) {
+        problems.push('created_at contains an unredacted machine-local path');
+      }
+      if (hasUnredactedSecret(audit.created_at)) {
+        problems.push('created_at contains an unredacted credential');
+      }
+    }
+  }
+
   if (!isNonNegInt(audit.total_trials)) {
     problems.push('total_trials must be a non-negative integer');
   } else if (audit.total_trials < 1) {
@@ -453,9 +540,6 @@ export function checkStage0TranscriptAuditReady(
   if (isNonNegInt(audit.total_trials) && isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > audit.total_trials) {
     problems.push('signal_trial_count cannot exceed total_trials');
   }
-  if (isNonNegInt(audit.signal_trial_count) && isNonNegInt(audit.selected_count) && audit.selected_count > audit.signal_trial_count) {
-    problems.push('selected_count cannot exceed signal_trial_count');
-  }
   if (
     !isNonNegInt(audit.max_samples) ||
     (audit.max_samples as number) < 1 ||
@@ -465,9 +549,15 @@ export function checkStage0TranscriptAuditReady(
   }
 
   const signalCounts = audit.signal_counts;
+  let declaredPassingSamples = 0;
   if (!isObject(signalCounts)) {
     problems.push('signal_counts object is required');
   } else {
+    for (const key of Object.keys(signalCounts)) {
+      if (!ALLOWED_STAGE0_SIGNAL_COUNT_KEYS.has(key)) {
+        problems.push('signal_counts contains undeclared key ' + safeAuditKeyLabel(key));
+      }
+    }
     let bucketSum = 0;
     let allBucketsValid = true;
     for (const key of ['infra_error', 'regressive_flip', 'unexpected_pass', 'failed_trial'] as const) {
@@ -488,12 +578,40 @@ export function checkStage0TranscriptAuditReady(
     if (allBucketsValid && isNonNegInt(audit.signal_trial_count) && bucketSum < audit.signal_trial_count) {
       problems.push('sum of signal_counts (' + bucketSum + ') cannot be less than signal_trial_count (' + audit.signal_trial_count + ')');
     }
+    if (signalCounts.passing_sample !== undefined) {
+      if (!isNonNegInt(signalCounts.passing_sample)) {
+        problems.push('signal_counts.passing_sample must be a non-negative integer');
+      } else {
+        declaredPassingSamples = signalCounts.passing_sample;
+        if (
+          isNonNegInt(audit.total_trials) &&
+          isNonNegInt(audit.signal_trial_count) &&
+          declaredPassingSamples > audit.total_trials - audit.signal_trial_count
+        ) {
+          problems.push('signal_counts.passing_sample cannot exceed non-signal passing trials');
+        }
+      }
+    }
+  }
+
+  if (
+    isNonNegInt(audit.signal_trial_count) &&
+    isNonNegInt(audit.selected_count) &&
+    audit.selected_count > audit.signal_trial_count + declaredPassingSamples
+  ) {
+    problems.push(
+      declaredPassingSamples > 0
+        ? 'selected_count cannot exceed signal_trial_count + signal_counts.passing_sample'
+        : 'selected_count cannot exceed signal_trial_count',
+    );
   }
 
   if (audit.audit_completed !== true) {
     problems.push('audit_completed must be true before launching a counted wave');
   }
-  if ((options.require_auditor ?? true) && (typeof audit.auditor !== 'string' || audit.auditor.trim() === '')) {
+  if (audit.auditor !== undefined && audit.auditor !== null && typeof audit.auditor !== 'string') {
+    problems.push('auditor must be a string or null');
+  } else if ((options.require_auditor ?? true) && (typeof audit.auditor !== 'string' || audit.auditor.trim() === '')) {
     problems.push('auditor must name who completed the Stage-0 transcript audit');
   } else if (typeof audit.auditor === 'string') {
     if (AUDIT_MACHINE_PATH_RE.test(audit.auditor)) problems.push('auditor contains an unredacted machine-local path');
@@ -504,6 +622,11 @@ export function checkStage0TranscriptAuditReady(
   if (!isObject(gateChecks)) {
     problems.push('gate_checks object is required');
   } else {
+    for (const key of Object.keys(gateChecks)) {
+      if (!ALLOWED_STAGE0_GATE_CHECK_KEYS.has(key)) {
+        problems.push('gate_checks contains undeclared key ' + safeAuditKeyLabel(key));
+      }
+    }
     for (const key of [
       'no_grader_false_rejections',
       'no_grader_exploits',
@@ -535,18 +658,10 @@ export function checkStage0TranscriptAuditReady(
     problems.push('items.length (' + items.length + ') exceeds max_samples (' + audit.max_samples + ')');
   }
 
-  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
-    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
-    if (items.length < requiredFloor) {
-      problems.push(
-        'stage0 transcript audit selected ' + items.length + ' item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
-      );
-    }
-  }
-
   const blockOnDefects = options.block_on_grader_defects ?? true;
   let reviewedCount = 0;
   let graderDefects = 0;
+  let passingSampleItemCount = 0;
   const seenAuditTrialIds = new Set<string>();
 
   for (let i = 0; i < items.length; i++) {
@@ -557,6 +672,11 @@ export function checkStage0TranscriptAuditReady(
     }
     const idSensitive = AUDIT_MACHINE_PATH_RE.test(item.trial_id) || hasUnredactedSecret(item.trial_id);
     const itemLabel = idSensitive ? 'items[' + i + ']' : 'items[' + i + '] (' + item.trial_id + ')';
+    for (const key of Object.keys(item)) {
+      if (!ALLOWED_STAGE0_ITEM_KEYS.has(key)) {
+        problems.push(itemLabel + ' contains undeclared key ' + safeAuditKeyLabel(key));
+      }
+    }
     if (seenAuditTrialIds.has(item.trial_id)) {
       problems.push(itemLabel + ' duplicates an earlier audited trial_id');
     } else {
@@ -582,6 +702,49 @@ export function checkStage0TranscriptAuditReady(
     ) {
       problems.push(itemLabel + '.signals must be a non-empty array of valid signal kinds');
       evidenceValid = false;
+    } else if (item.signals.includes('passing_sample')) {
+      passingSampleItemCount += 1;
+      const hasFlip = typeof item.regressive_flip_count === 'number' && item.regressive_flip_count > 0;
+      if (item.signals.length !== 1 || item.binary_pass !== true || item.infra_error === true || item.unexpected_pass === true || hasFlip) {
+        problems.push(itemLabel + ' with passing_sample signal must be a clean passing trial');
+        evidenceValid = false;
+      }
+    } else {
+      if (item.signals.includes('failed_trial') && item.binary_pass !== false) {
+        problems.push(itemLabel + ' with failed_trial signal must have binary_pass === false');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('infra_error') && item.infra_error !== true) {
+        problems.push(itemLabel + ' with infra_error signal must have infra_error === true');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('regressive_flip') && !(isNonNegInt(item.regressive_flip_count) && item.regressive_flip_count > 0)) {
+        problems.push(itemLabel + ' with regressive_flip signal must have regressive_flip_count > 0');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('unexpected_pass') && item.unexpected_pass !== true) {
+        problems.push(itemLabel + ' with unexpected_pass signal must have unexpected_pass === true');
+        evidenceValid = false;
+      }
+    }
+    if (item.priority_score !== undefined && (typeof item.priority_score !== 'number' || !Number.isFinite(item.priority_score))) {
+      problems.push(itemLabel + '.priority_score must be a finite number');
+    }
+    if (
+      item.partial_score !== undefined &&
+      item.partial_score !== null &&
+      (typeof item.partial_score !== 'number' || !Number.isFinite(item.partial_score) || item.partial_score < 0 || item.partial_score > 1)
+    ) {
+      problems.push(itemLabel + '.partial_score must be a finite number in [0, 1] or null');
+    }
+    if (item.infra_error !== undefined && typeof item.infra_error !== 'boolean') {
+      problems.push(itemLabel + '.infra_error must be boolean');
+    }
+    if (item.regressive_flip_count !== undefined && !isNonNegInt(item.regressive_flip_count)) {
+      problems.push(itemLabel + '.regressive_flip_count must be a non-negative integer');
+    }
+    if (item.unexpected_pass !== undefined && typeof item.unexpected_pass !== 'boolean') {
+      problems.push(itemLabel + '.unexpected_pass must be boolean');
     }
     const disp = item.disposition as Stage0AuditDisposition;
     if (!VALID_STAGE0_DISPOSITIONS.has(disp)) {
@@ -600,6 +763,12 @@ export function checkStage0TranscriptAuditReady(
         );
       }
     }
+    for (const field of ['model', 'error_summary', 'transcript_excerpt', 'transcript_path', 'notes'] as const) {
+      const val = item[field];
+      if (val !== undefined && val !== null && typeof val !== 'string') {
+        problems.push(itemLabel + '.' + field + ' must be a string or null');
+      }
+    }
     for (const field of ['trial_id', 'task_id', 'arm', 'model', 'error_summary', 'transcript_excerpt', 'transcript_path', 'notes'] as const) {
       const val = item[field];
       if (typeof val === 'string') {
@@ -610,6 +779,21 @@ export function checkStage0TranscriptAuditReady(
           problems.push(itemLabel + '.' + field + ' contains an unredacted credential');
         }
       }
+    }
+  }
+
+  if (passingSampleItemCount !== declaredPassingSamples) {
+    problems.push(
+      'passing_sample item count (' + passingSampleItemCount + ') does not match signal_counts.passing_sample (' + declaredPassingSamples + ')',
+    );
+  }
+  const highSignalItemCount = items.length - passingSampleItemCount;
+  if (isNonNegInt(audit.signal_trial_count) && audit.signal_trial_count > 0 && Number.isInteger(minTarget) && minTarget >= 1) {
+    const requiredFloor = Math.min(minTarget, audit.signal_trial_count);
+    if (highSignalItemCount < requiredFloor) {
+      problems.push(
+        'stage0 transcript audit selected ' + highSignalItemCount + ' high-signal item(s), below required minimum ' + requiredFloor + ' for ' + audit.signal_trial_count + ' high-signal trial(s)',
+      );
     }
   }
 
