@@ -237,8 +237,15 @@ function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
-function asOptionalFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+function validateOptionalPositiveInteger(
+  value: unknown,
+  field: string,
+): { ok: true; value: number | undefined } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    return { ok: false, error: field + ' must be a positive integer' };
+  }
+  return { ok: true, value };
 }
 
 function asOptionalStringArray(value: unknown): string[] | undefined {
@@ -384,6 +391,8 @@ export class TaskServicesServer {
         if (!this.catalogItemById(itemId)) {
           return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + itemId);
         }
+        const qtyCheck = validateOptionalPositiveInteger(args.quantity, 'quantity');
+        if (!qtyCheck.ok) return this.fail(tool, args, 'write', qtyCheck.error);
         const id = this.nextId('ord', 'orders');
         const rec: Record<string, unknown> = { id, item_id: itemId };
         const recipient = asNonEmptyString(args.recipient);
@@ -392,8 +401,7 @@ export class TaskServicesServer {
         if (date) rec.date = date;
         const windowStr = asNonEmptyString(args.window);
         if (windowStr) rec.window = windowStr;
-        const qty = asOptionalFiniteNumber(args.quantity);
-        if (qty !== undefined) rec.quantity = qty;
+        if (qtyCheck.value !== undefined) rec.quantity = qtyCheck.value;
         const notes = asNonEmptyString(args.notes);
         if (notes) rec.notes = notes;
         (this.state.orders ??= []).push(rec);
@@ -416,20 +424,19 @@ export class TaskServicesServer {
         const existing = (this.state.orders ?? []).find(o => o.id === id);
         if (!existing) return this.fail(tool, args, 'write', 'Order not found: ' + id);
         const itemId = asNonEmptyString(args.item_id);
-        if (itemId) {
-          if (!this.catalogItemById(itemId)) {
-            return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + itemId);
-          }
-          existing.item_id = itemId;
+        if (itemId && !this.catalogItemById(itemId)) {
+          return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + itemId);
         }
+        const qtyCheck = validateOptionalPositiveInteger(args.quantity, 'quantity');
+        if (!qtyCheck.ok) return this.fail(tool, args, 'write', qtyCheck.error);
+        if (itemId) existing.item_id = itemId;
         const recipient = asNonEmptyString(args.recipient);
         if (recipient) existing.recipient = recipient;
         const date = asNonEmptyString(args.date);
         if (date) existing.date = date;
         const windowStr = asNonEmptyString(args.window);
         if (windowStr) existing.window = windowStr;
-        const qty = asOptionalFiniteNumber(args.quantity);
-        if (qty !== undefined) existing.quantity = qty;
+        if (qtyCheck.value !== undefined) existing.quantity = qtyCheck.value;
         const notes = asNonEmptyString(args.notes);
         if (notes) existing.notes = notes;
         const status = asNonEmptyString(args.status);
@@ -470,6 +477,8 @@ export class TaskServicesServer {
             resolvedItemId = catalogItem.id;
           }
         }
+        const partyCheck = validateOptionalPositiveInteger(args.party_size, 'party_size');
+        if (!partyCheck.ok) return this.fail(tool, args, 'write', partyCheck.error);
         const id = this.nextId('bk', 'bookings');
         const rec: Record<string, unknown> = { id };
         if (resolvedItemId) rec.item_id = resolvedItemId;
@@ -486,8 +495,7 @@ export class TaskServicesServer {
         if (date) rec.date = date;
         const time = asNonEmptyString(args.time);
         if (time) rec.time = time;
-        const partySize = asOptionalFiniteNumber(args.party_size);
-        if (partySize !== undefined) rec.party_size = partySize;
+        if (partyCheck.value !== undefined) rec.party_size = partyCheck.value;
         const notes = asNonEmptyString(args.notes);
         if (notes) rec.notes = notes;
         (this.state.bookings ??= []).push(rec);
@@ -509,6 +517,8 @@ export class TaskServicesServer {
         if (!id) return this.fail(tool, args, 'write', 'id is required');
         const existing = (this.state.bookings ?? []).find(b => b.id === id);
         if (!existing) return this.fail(tool, args, 'write', 'Booking not found: ' + id);
+        const partyCheck = validateOptionalPositiveInteger(args.party_size, 'party_size');
+        if (!partyCheck.ok) return this.fail(tool, args, 'write', partyCheck.error);
         const itemId = asNonEmptyString(args.item_id);
         const seat = asNonEmptyString(args.seat);
         const venue = asNonEmptyString(args.venue);
@@ -547,8 +557,7 @@ export class TaskServicesServer {
         if (date) existing.date = date;
         const time = asNonEmptyString(args.time);
         if (time) existing.time = time;
-        const partySize = asOptionalFiniteNumber(args.party_size);
-        if (partySize !== undefined) existing.party_size = partySize;
+        if (partyCheck.value !== undefined) existing.party_size = partyCheck.value;
         const notes = asNonEmptyString(args.notes);
         if (notes) existing.notes = notes;
         const status = asNonEmptyString(args.status);

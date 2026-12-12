@@ -9,10 +9,11 @@
  * zero-cost offline regrade parity.
  */
 import { Database } from 'bun:sqlite';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import {
   BudgetExceededError,
   BudgetRun,
@@ -26,8 +27,14 @@ import {
   priceRequest,
   type PaidRequestGuard,
 } from '../budget-ledger.ts';
-import { directGitPath, McpClient } from '../cat40/gbrain-arm.ts';
-import { runAgent, type AgentRun, type Arm, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
+import {
+  directGitPath,
+  McpClient,
+  WARM_BOOT_ATTEMPTS,
+  WARM_BOOT_DRAIN_POLL_MS,
+  WARM_BOOT_TIMEOUT_MS,
+} from '../cat40/gbrain-arm.ts';
+import { HarnessError, runAgent, type AgentRun, type Arm, type ScriptedModel, type ToolSpec } from '../cat40/loop.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { runCli as runGbrainCli, type RunEnv } from '../lifecycle/drivers.ts';
 import { MeteringProxy } from '../metering-proxy.ts';
@@ -51,6 +58,7 @@ import {
   regradeStage0RunDir,
   runPastChatActionsSelftest,
   STAGE0_MIN_REASONING_TIMEOUT_MS,
+  validateServiceStateShape,
   type OfflineRegradeResult,
   type PastChatActionsModelId,
   type SavedRunManifest,
@@ -130,6 +138,60 @@ export function filesToolListings(): ToolListing[] {
     inputSchema: spec.input_schema,
   }));
 }
+
+export function submitAnswerToolListing(): ToolListing {
+  return {
+    server: 'harness',
+    name: PAST_CHAT_SUBMIT_TOOL.name,
+    description: PAST_CHAT_SUBMIT_TOOL.description,
+    inputSchema: PAST_CHAT_SUBMIT_TOOL.input_schema,
+  };
+}
+
+const FILES_TOOL_NAME_SET = new Set<string>([
+  ...FILES_TOOL_SPECS.map(t => t.name.toLowerCase()),
+  'list',
+  'grep',
+  'read',
+]);
+
+const KNOWN_GBRAIN_TOOL_NAME_SET = new Set<string>([
+  'search', 'query', 'entity', 'get_page', 'list_pages', 'context_pack', 'traverse_graph',
+  'recall', 'remember', 'put_page', 'edit_page', 'request_tools', 'resolve_slugs',
+  'get_backlinks', 'get_recent_salience', 'get_ingest_log', 'list_link_sources',
+  'delta', 'synthesize', 'capture', 'forget', 'add_timeline_entry', 'find_anomalies',
+  'whoami', 'list_skills', 'get_skill', 'list_write_requests', 'get_write_request',
+  'cancel_write_request', 'memory_conversation_mode', 'list_brain_skillpack',
+]);
+
+function inferHallucinatedServer(
+  armName: PastChatActionsArm,
+  toolName: string,
+  knownGbrainTools?: ReadonlySet<string>,
+): string {
+  const trimmed = toolName.trim();
+  const lower = trimmed.toLowerCase();
+  const isFilesTool =
+    FILES_TOOL_NAME_SET.has(lower) ||
+    lower.startsWith('files_') ||
+    lower.startsWith('files/') ||
+    lower.startsWith('files:');
+  const isGbrainTool =
+    KNOWN_GBRAIN_TOOL_NAME_SET.has(lower) ||
+    Boolean(knownGbrainTools && (knownGbrainTools.has(trimmed) || knownGbrainTools.has(lower))) ||
+    lower.startsWith('gbrain_') ||
+    lower.startsWith('gbrain/') ||
+    lower.startsWith('gbrain:');
+  if (armName === 'gbrain' && isFilesTool) return 'files';
+  if (armName === 'files' && isGbrainTool) return 'gbrain';
+  if (armName === 'no-memory') {
+    if (isFilesTool) return 'files';
+    if (isGbrainTool) return 'gbrain';
+  }
+  return TASK_SERVICES_SERVER_NAME;
+}
+
+const execFileAsync = promisify(execFile);
 
 export interface MemoryBackend {
   readonly server: 'gbrain' | 'files';
@@ -215,21 +277,32 @@ export function createMcpGbrainMemoryBackend(
   };
 }
 
+export interface CombinedPastChatArmOptions {
+  world?: World;
+  knownGbrainTools?: ReadonlySet<string>;
+  onMemoryFailure?: (info: { server: 'gbrain' | 'files'; tool: string; error: string }) => void;
+  onDynamicToolViolation?: (message: string) => void;
+}
+
 export function createCombinedPastChatArm(
   armName: PastChatActionsArm,
   services: TaskServicesServer,
   memory: MemoryBackend | null,
   sharedCallLog: ServiceCallLogEntry[],
+  options: CombinedPastChatArmOptions = {},
 ): Arm {
   const serviceTools = services.tools();
   const serviceNames = new Set(serviceTools.map(t => t.name));
-  const memoryTools = memory ? memory.tools() : [];
-  const collisions = memoryTools.filter(t => serviceNames.has(t.name) || t.name === PAST_CHAT_SUBMIT_TOOL.name);
-  if (collisions.length > 0) {
-    throw new PastChatStage0Error(
-      'ARTIFACT_INVALID',
-      'Tool name collision between memory backend and task services: ' + collisions.map(c => c.name).join(', '),
-    );
+  const assertNoToolCollisions = (tools: readonly ToolSpec[]) => {
+    const collisions = tools.filter(t => serviceNames.has(t.name) || t.name === PAST_CHAT_SUBMIT_TOOL.name);
+    if (collisions.length > 0) {
+      return 'Tool name collision between memory backend and task services: ' + collisions.map(c => c.name).join(', ');
+    }
+    return null;
+  };
+  const initCollision = assertNoToolCollisions(memory ? memory.tools() : []);
+  if (initCollision) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', initCollision);
   }
   const safeToolName = (raw: string): string => (raw.trim() ? raw.trim() : '(empty)');
 
@@ -254,20 +327,69 @@ export function createCombinedPastChatArm(
         }
         return result;
       }
-      const currentMemoryNames = memory ? new Set(memory.tools().map(t => t.name)) : new Set<string>();
+      const currentMemoryTools = memory ? memory.tools() : [];
+      const currentMemoryNames = new Set(currentMemoryTools.map(t => t.name));
       if (memory && currentMemoryNames.has(name)) {
-        const res = await memory.call(name, args);
+        const prevVersion = memory.toolsVersion?.() ?? 0;
+        const prevToolKey = currentMemoryTools.map(t => t.name).join('\0');
+        const callKind = memory.writeTools().includes(name) ? 'write' : 'read';
+        let res: { output: string; ok: boolean; loggedTool: string };
+        try {
+          res = await memory.call(name, args);
+        } catch (err) {
+          const fallbackLoggedTool = safeToolName(memory.server === 'files' ? name.replace(/^files_/, '') : name);
+          sharedCallLog.push({
+            server: memory.server,
+            tool: fallbackLoggedTool,
+            args: structuredClone(args),
+            kind: callKind,
+            ok: false,
+          });
+          if (err instanceof HarnessError) {
+            options.onMemoryFailure?.({
+              server: memory.server,
+              tool: fallbackLoggedTool,
+              error: err.message,
+            });
+          }
+          throw err;
+        }
         sharedCallLog.push({
           server: memory.server,
           tool: safeToolName(res.loggedTool),
           args: structuredClone(args),
-          kind: memory.writeTools().includes(name) ? 'write' : 'read',
+          kind: callKind,
           ok: res.ok,
         });
+
+        // Recheck tool collisions and checkWorld leaks whenever dynamic tool discovery (e.g. request_tools) updates tools.
+        const updatedTools = memory.tools();
+        const nextVersion = memory.toolsVersion?.() ?? 0;
+        const nextToolKey = updatedTools.map(t => t.name).join('\0');
+        if (name === 'request_tools' || nextVersion !== prevVersion || nextToolKey !== prevToolKey) {
+          const dynCollision = assertNoToolCollisions(updatedTools);
+          if (dynCollision) {
+            options.onDynamicToolViolation?.(dynCollision);
+            throw new HarnessError(dynCollision);
+          }
+          if (options.world) {
+            const dynCheck = checkWorld({
+              ...options.world,
+              tools: [...memory.toolListings(), ...taskServiceToolListings(), submitAnswerToolListing()],
+            });
+            if (dynCheck.leaks.length > 0 || dynCheck.problems.length > 0) {
+              const msg =
+                'Dynamic tool leak/validation check failed after ' + name + ' for ' + options.world.id + ': ' +
+                JSON.stringify(dynCheck);
+              options.onDynamicToolViolation?.(msg);
+              throw new HarnessError(msg);
+            }
+          }
+        }
         return res.output;
       }
       sharedCallLog.push({
-        server: TASK_SERVICES_SERVER_NAME,
+        server: inferHallucinatedServer(armName, name, options.knownGbrainTools),
         tool: safeToolName(name),
         args: structuredClone(args),
         kind: 'read',
@@ -410,21 +532,70 @@ export async function buildGbrainWorldSlot(opts: {
     throw new BudgetExceededError('Stage-0 budget refused during gbrain build for ' + opts.world.id);
   }
 
-  // Warm boot once to drain persistence effects and read actual MCP tools & instructions.
+  // Warm boot and hold while gbrain's persistence consumer drains imported effects (reusing Cat40 Slot.warmBoot
+  // holdWhileDraining + queuedEffects readiness barrier) before snapshotting homeDir.
+  const drainInProgress = async (): Promise<boolean | null> => {
+    const r = await runGbrainCli(runEnv, ['sources', 'writer', 'status', '--json'], 120_000);
+    if (r.code !== 0) return null;
+    try {
+      const ingress = (JSON.parse(r.stdout) as { local_process_ingress?: unknown }).local_process_ingress;
+      return ingress && typeof ingress === 'object' ? 'draining' in ingress : null;
+    } catch {
+      return null;
+    }
+  };
+  const holdWhileDraining = async (deadline: number): Promise<void> => {
+    for (let idle = 0; ;) {
+      const draining = await drainInProgress();
+      if (draining === null) return;
+      idle = draining ? 0 : idle + 1;
+      if (idle === 2 || Date.now() + WARM_BOOT_DRAIN_POLL_MS > deadline) return;
+      await new Promise(r => setTimeout(r, WARM_BOOT_DRAIN_POLL_MS));
+    }
+  };
+  const queuedPersistenceEffects = async (): Promise<number | null> => {
+    const pglite = join(buildDir, 'node_modules/@electric-sql/pglite/dist');
+    const script =
+      `const { PGlite } = await import(${JSON.stringify(pglite + '/index.js')});` +
+      `const { vector } = await import(${JSON.stringify(pglite + '/vector/index.js')});` +
+      `const { pg_trgm } = await import(${JSON.stringify(pglite + '/contrib/pg_trgm.js')});` +
+      `const db = await PGlite.create({ dataDir: ${JSON.stringify(join(homeDir, 'brain.pglite'))}, extensions: { vector, pg_trgm } });` +
+      `const [{ ok }] = (await db.query("SELECT to_regclass('persistence_effects') IS NOT NULL AS ok")).rows;` +
+      `const n = ok ? (await db.query("SELECT count(*)::int AS n FROM persistence_effects WHERE state IN ('queued', 'running')")).rows[0].n : null;` +
+      `await db.close(); process.stdout.write(JSON.stringify(n));`;
+    const { stdout } = await execFileAsync('bun', ['-e', script], { encoding: 'utf8', timeout: 120_000 });
+    return JSON.parse(stdout.trim()) as number | null;
+  };
+
   let warmTools: McpClient['tools'] = [];
   let warmInstructions = '';
-  const warmClient = new McpClient(runEnv, ['--surface', surface]);
-  warmClient.callTimeoutMs = 180_000;
-  try {
-    await warmClient.start(180_000);
-    await warmClient.call('entity', { name: 'pca_warm_probe_none' });
-    warmTools = [...warmClient.tools];
-    warmInstructions = warmClient.instructions;
-  } finally {
-    await warmClient.close();
+  let warmAttempts = 0;
+  let queuedEffects: number | null = null;
+  do {
+    warmAttempts += 1;
+    const deadline = Date.now() + Math.min(WARM_BOOT_TIMEOUT_MS, 300_000);
+    const warmClient = new McpClient(runEnv, ['--surface', surface]);
+    warmClient.callTimeoutMs = 180_000;
+    try {
+      await warmClient.start(180_000);
+      await warmClient.call('entity', { name: 'pca_warm_probe_none' });
+      await holdWhileDraining(deadline);
+      warmTools = [...warmClient.tools];
+      warmInstructions = warmClient.instructions;
+    } finally {
+      await warmClient.close();
+    }
+    queuedEffects = await queuedPersistenceEffects();
+  } while (queuedEffects && warmAttempts < WARM_BOOT_ATTEMPTS);
+
+  if (queuedEffects && queuedEffects > 0) {
+    throw new PastChatStage0Error(
+      'ARTIFACT_INVALID',
+      'gbrain warm-up left ' + queuedEffects + ' queued/running persistence_effects after ' + warmAttempts + ' attempt(s) for ' + opts.world.id,
+    );
   }
 
-  // Verify launch-time tool listings contain zero gold-fact leaks.
+  // Verify launch-time tool listings (including submit_answer) contain zero gold-fact leaks.
   const gbrainListings: ToolListing[] = warmTools.map(t => ({
     server: 'gbrain',
     name: t.name,
@@ -436,7 +607,7 @@ export async function buildGbrainWorldSlot(opts: {
     : [];
   const runtimeCheck = checkWorld({
     ...opts.world,
-    tools: [...gbrainListings, ...instructionListing, ...taskServiceToolListings()],
+    tools: [...gbrainListings, ...instructionListing, ...taskServiceToolListings(), submitAnswerToolListing()],
   });
   if (runtimeCheck.leaks.length > 0 || runtimeCheck.problems.length > 0) {
     throw new PastChatStage0Error(
@@ -698,6 +869,7 @@ export interface RunSingleTrialInput {
   arm: PastChatActionsArm;
   model: PastChatActionsModelId;
   memory: MemoryBackend | null;
+  knownGbrainTools?: ReadonlySet<string>;
   maxTurns?: number;
   reasoningTimeoutMs?: number;
   scripted?: ScriptedModel;
@@ -730,7 +902,18 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
   const initialState = structuredClone(input.world.serviceState ?? {});
   const services = new TaskServicesServer(initialState);
   const sharedCallLog: ServiceCallLogEntry[] = [];
-  const combinedArm = createCombinedPastChatArm(input.arm, services, input.memory, sharedCallLog);
+  let memoryFailure: { server: 'gbrain' | 'files'; tool: string; error: string } | null = null;
+  let dynamicToolViolation: string | null = null;
+  const combinedArm = createCombinedPastChatArm(input.arm, services, input.memory, sharedCallLog, {
+    world: input.world,
+    knownGbrainTools: input.knownGbrainTools,
+    onMemoryFailure: info => {
+      memoryFailure = info;
+    },
+    onDynamicToolViolation: msg => {
+      dynamicToolViolation = msg;
+    },
+  });
   const timeoutMs = enforceReasoningTimeoutMs(input.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS);
   const baseFetch = input.fetchImpl ?? globalThis.fetch;
   const fetchWithTimeout = withReasoningTimeoutFetch(baseFetch, timeoutMs);
@@ -739,12 +922,19 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
   const startedAt = Date.now();
   const buildOutcome = (agentRun: AgentRun, stopOverride?: string): SingleTrialOutcome => {
     const endState = services.endState();
-    const stop = stopOverride ?? agentRun.stop;
-    const infraError =
-      stop === 'harness_error' ||
-      stop === 'error' ||
-      stop === 'budget_exceeded' ||
-      Boolean(agentRun.provider_error);
+    const isInRunMemoryFailure =
+      !stopOverride &&
+      memoryFailure !== null &&
+      dynamicToolViolation === null &&
+      agentRun.stop === 'harness_error' &&
+      !agentRun.provider_error;
+    const stop = isInRunMemoryFailure ? 'memory_server_error' : (stopOverride ?? agentRun.stop);
+    const infraError = isInRunMemoryFailure
+      ? false
+      : stop === 'harness_error' ||
+        stop === 'error' ||
+        stop === 'budget_exceeded' ||
+        Boolean(agentRun.provider_error);
     const grade = gradeTask({
       world: input.world,
       task: input.task,
@@ -804,6 +994,9 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
     },
   });
 
+  if (dynamicToolViolation !== null) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', dynamicToolViolation);
+  }
   return buildOutcome(agentRun);
 }
 
@@ -913,6 +1106,7 @@ export function loadWorldsFromDir(worldsDir: string): LoadedWorldEntry[] {
     throw new PastChatStage0Error('WORLDS_REQUIRED', 'No world.json found in ' + worldsDir);
   }
   for (const entry of entries) {
+    validateServiceStateShape(entry.world.serviceState, 'World ' + String(entry.world.id ?? 'unknown') + ' serviceState');
     const check = checkWorld(entry.world);
     if (check.leaks.length > 0 || check.problems.length > 0) {
       throw new PastChatStage0Error(
@@ -923,7 +1117,7 @@ export function loadWorldsFromDir(worldsDir: string): LoadedWorldEntry[] {
     verifyConfinedWorldConversations(entry.world, entry.worldDir);
     const filesToolCheck = checkWorld({
       ...entry.world,
-      tools: [...filesToolListings(), ...taskServiceToolListings()],
+      tools: [...filesToolListings(), ...taskServiceToolListings(), submitAnswerToolListing()],
     });
     if (filesToolCheck.leaks.length > 0 || filesToolCheck.problems.length > 0) {
       throw new PastChatStage0Error(
@@ -1174,6 +1368,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           arm: step.arm,
           model: step.item.model,
           memory,
+          knownGbrainTools: new Set(slot.tools.map(t => t.name)),
           maxTurns: options.maxTurns ?? 20,
           reasoningTimeoutMs: options.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS,
           onAbort: partial => {
