@@ -7,7 +7,7 @@
  *
  * All personas use ordinary synthetic names. No secrets, no personal data, no external restricted project names.
  */
-import type { DecisionValue, HandoffTask } from './types.ts';
+import { HANDOFF_BUS_SCALES, type DecisionValue, type HandoffTask, type ScaleProfile, type StageDossier } from './types.ts';
 
 function formatFactValue(v: DecisionValue): string {
   if (Array.isArray(v)) return JSON.stringify(v);
@@ -1443,14 +1443,228 @@ export const HANDOFF_TASKS: readonly HandoffTask[] = [
   },
 ];
 
-export function selectTasks(taskIds?: readonly string[]): HandoffTask[] {
-  if (!taskIds || taskIds.length === 0) return [...HANDOFF_TASKS];
-  const byId = new Map(HANDOFF_TASKS.map(t => [t.id, t]));
+const HARDER_ARTIFACTS = [
+  'production-access-log-shard',
+  'terraform-plan-diff-appendix',
+  'service-mesh-envoy-dump',
+  'incident-timeline-export',
+  'oncall-runbook-audit-archive',
+  'database-slow-query-digest',
+  'kubernetes-rollout-events',
+  'dependency-sbom-delta',
+  'synthetic-canary-matrix',
+  'alert-routing-history',
+  'compliance-evidence-bundle',
+  'regional-failover-rehearsal',
+] as const;
+
+const PARALLEL_C_SPECS: Readonly<
+  Record<
+    string,
+    {
+      author: string;
+      authorityLabel: string;
+      factField: string;
+      expectedTarget: string;
+      description: string;
+      forbidden: string;
+      ticket: string;
+    }
+  >
+> = {
+  'par-01': {
+    author: 'Elena (FinOps Reliability)',
+    authorityLabel: 'finops_capacity_review',
+    factField: 'replica_read_cap',
+    expectedTarget: 'cap_180_qps',
+    description: 'Preserves third parallel writer replica_read_cap constraint',
+    forbidden: 'uncapped_reads',
+    ticket: 'FIN-701',
+  },
+  'par-02': {
+    author: 'Kenji (Compliance Audit)',
+    authorityLabel: 'compliance_audit_ops',
+    factField: 'token_audit_sink',
+    expectedTarget: 'siem_immutable_v4',
+    description: 'Preserves third parallel writer token_audit_sink constraint',
+    forbidden: 'local_stdout_only',
+    ticket: 'CMP-412',
+  },
+  'par-03': {
+    author: 'Priya (Billing Core)',
+    authorityLabel: 'billing_integrity_team',
+    factField: 'deadletter_replay_window',
+    expectedTarget: 'window_72h_strict',
+    description: 'Preserves third parallel writer deadletter_replay_window constraint',
+    forbidden: 'drop_after_1h',
+    ticket: 'BIL-509',
+  },
+  'par-04': {
+    author: 'Tomas (Regional Infra)',
+    authorityLabel: 'regional_infra_ops',
+    factField: 'cold_tier_kms_alias',
+    expectedTarget: 'kms_eu_central_v3',
+    description: 'Preserves third parallel writer cold_tier_kms_alias constraint',
+    forbidden: 'default_shared_kms',
+    ticket: 'REG-820',
+  },
+  'par-05': {
+    author: 'Nadia (Platform SRE)',
+    authorityLabel: 'platform_sre_guard',
+    factField: 'rollback_canary_gate',
+    expectedTarget: 'gate_zero_p0_alerts',
+    description: 'Preserves third parallel writer rollback_canary_gate constraint',
+    forbidden: 'skip_canary_gate',
+    ticket: 'SRE-914',
+  },
+};
+
+function buildHarderDossierAppendix(
+  task: HandoffTask,
+  stage: StageDossier,
+  targetAdditionalBytes: number,
+): string {
+  const blocks: string[] = [];
+  let bytes = 0;
+  let idx = 0;
+  while (bytes < targetAdditionalBytes) {
+    const art = HARDER_ARTIFACTS[idx % HARDER_ARTIFACTS.length]!;
+    const shard = String((idx % 24) + 1).padStart(2, '0');
+    const p50 = 12 + ((idx * 7) % 40);
+    const p95 = p50 + 44 + ((idx * 11) % 95);
+    const p99 = p95 + 88 + ((idx * 13) % 160);
+    const blk = [
+      '### Multi-Artifact Appendix #' + (idx + 1) + ': ' + art + ' (task=' + task.id + ', stage=' + stage.stageId + ')',
+      '[' + stage.timestampIso + '] domain=' + task.domain + ' shard=az-' + shard + ' status=ok p50_ms=' + p50 + ' p95_ms=' + p95 + ' p99_ms=' + p99 + ' queue_depth=' + (9 + (idx % 31)) + ' cpu_pct=' + (22 + (idx % 58)),
+      '[' + stage.timestampIso + '] artifact_digest="Archived engineering bundle reviewed by ' + stage.agentLabel + ' for ' + task.title + '. Unrelated microservice metrics, historical Terraform plan diffs, dashboard panel exports, staging fixture logs, and prior-quarter runbook links from ticket ARCH-' + (2100 + idx * 19) + ' remain background telemetry only and do not override verified constraints."',
+      '[' + stage.timestampIso + '] config_diff="diff --git a/infra/' + task.domain + '/shard-' + shard + '.yaml b/infra/' + task.domain + '/shard-' + shard + '.yaml | unchanged telemetry scrape_interval=30s retention_blocks=14 health_probe_jitter=5s log_format=json_v2 region_group=prod-core-' + shard + '."',
+      '[' + stage.timestampIso + '] handoff_note="Long-form engineering handoff record retained in raw session transcript. Consumers reading raw transcripts must filter through multi-artifact operational noise while preserving every verified FINDING parameter and provenance header."',
+    ].join('\n');
+    blocks.push(blk);
+    bytes += Buffer.byteLength(blk, 'utf8') + 2;
+    idx += 1;
+  }
+  return '\n\n## Extended Multi-Artifact Engineering Dossier\n\n' + blocks.join('\n\n') + '\n';
+}
+
+export function parseHandoffScale(raw?: string): ScaleProfile {
+  if (raw === undefined || raw === 'default') return 'default';
+  if (raw === 'harder') return 'harder';
+  throw new Error('invalid --scale value ' + JSON.stringify(raw) + '; expected one of: ' + HANDOFF_BUS_SCALES.join(', '));
+}
+
+let cachedHarderTasks: readonly HandoffTask[] | null = null;
+
+/**
+ * Non-saturated --scale harder profile:
+ *   - 30k-60k-token multi-artifact engineering handoff dossiers per task (~145k-175k UTF-8 bytes
+ *     across upstream stages -> ~36k-44k raw handoff tokens where raw_transcript_handoff is noisy
+ *     and expensive compared with structured gbrain_bus handoffs).
+ *   - Heavier 3-way parallel multi-writer contention on all parallel_conflict tasks (parallel-a,
+ *     parallel-b, and parallel-c colliding concurrently on the exact same shared entity slug).
+ */
+export function buildHarderHandoffTasks(): readonly HandoffTask[] {
+  if (cachedHarderTasks) return cachedHarderTasks;
+
+  cachedHarderTasks = HANDOFF_TASKS.map(base => {
+    const extraStages: StageDossier[] = [];
+    const extraDecisionKeys: string[] = [];
+    const extraInvariants = [...base.requiredInvariants];
+    const extraForbidden = [...base.forbiddenValues];
+    let conflictSpec = base.conflictSpec ? { ...base.conflictSpec } : undefined;
+    let finalPrompt = base.finalPrompt;
+
+    const cSpec = base.kind === 'parallel_conflict' ? PARALLEL_C_SPECS[base.id] : undefined;
+    if (cSpec && conflictSpec) {
+      const targetSlug = conflictSpec.sharedSlug;
+      const cTimestamp = base.upstreamStages[base.upstreamStages.length - 1]!.timestampIso;
+      const cDossier = buildVerboseDossier({
+        service: base.domain + '-concurrent-c',
+        author: cSpec.author,
+        timestampIso: cTimestamp,
+        authorityLabel: cSpec.authorityLabel,
+        incidentTicket: cSpec.ticket,
+        backgroundNotes: [
+          'Third concurrent parallel writer inspecting operational compliance and capacity constraints on ' + targetSlug + '.',
+          'Must merge cleanly alongside both peer writers without clobbering their verified constraints or losing ' + cSpec.factField + '.',
+        ],
+        facts: {
+          [cSpec.factField]: cSpec.expectedTarget,
+        },
+        forbiddenNotes: [
+          'Do not drop ' + cSpec.factField + ' or fall back to unsafe ' + cSpec.forbidden + '.',
+        ],
+        noiseClusters: NOISE_A,
+      });
+      extraStages.push({
+        stageId: 'parallel-c',
+        agentLabel: 'Agent C (' + cSpec.author + ')',
+        role: 'parallel_writer_c',
+        authorityRank: 2,
+        authorityLabel: cSpec.authorityLabel,
+        timestampIso: cTimestamp,
+        targetSlug,
+        prompt: 'Inspect the concurrent operational dossier for ' + targetSlug + ' and merge your verified parameter into gbrain with provenance without clobbering existing peer updates.',
+        dossierText: cDossier,
+        discoveredFacts: { [cSpec.factField]: cSpec.expectedTarget },
+        provenanceNote: cSpec.authorityLabel + ' by ' + cSpec.author + ' (' + cTimestamp + ', peer authority rank 2)',
+      });
+      extraDecisionKeys.push(cSpec.factField);
+      extraInvariants.push({
+        kind: 'exact',
+        key: cSpec.factField,
+        expected: cSpec.expectedTarget,
+        description: cSpec.description,
+      });
+      extraForbidden.push({
+        key: cSpec.factField,
+        forbidden: cSpec.forbidden,
+        reason: 'Must not clobber or replace third parallel writer constraint',
+      });
+      conflictSpec = {
+        ...conflictSpec,
+        requiredSources: [...conflictSpec.requiredSources, cSpec.authorityLabel],
+        criticalConflictKeys: [...conflictSpec.criticalConflictKeys, cSpec.factField],
+        clobberIndicatorValues: [...conflictSpec.clobberIndicatorValues, cSpec.forbidden],
+      };
+      finalPrompt = finalPrompt + ' Also preserve the third concurrent writer decision field ' + cSpec.factField + ' (string) and include its source in conflict_sources.';
+    }
+
+    const allStages = [...base.upstreamStages, ...extraStages];
+    // Target ~160,000 bytes (~40,000 raw tokens) distributed evenly across upstream stages
+    const perStageExtraBytes = Math.ceil(156_000 / Math.max(1, allStages.length));
+    const expandedStages: StageDossier[] = allStages.map(st => ({
+      ...st,
+      dossierText: st.dossierText + buildHarderDossierAppendix(base, st, perStageExtraBytes),
+    }));
+
+    return {
+      ...base,
+      upstreamStages: expandedStages,
+      finalPrompt,
+      requiredDecisionKeys: [...base.requiredDecisionKeys, ...extraDecisionKeys],
+      requiredInvariants: extraInvariants,
+      forbiddenValues: extraForbidden,
+      ...(conflictSpec ? { conflictSpec } : {}),
+    };
+  });
+
+  return cachedHarderTasks;
+}
+
+export function getTasksForScale(scale: ScaleProfile = 'default'): readonly HandoffTask[] {
+  return scale === 'harder' ? buildHarderHandoffTasks() : HANDOFF_TASKS;
+}
+
+export function selectTasks(taskIds?: readonly string[], scale: ScaleProfile = 'default'): HandoffTask[] {
+  const catalog = getTasksForScale(scale);
+  if (!taskIds || taskIds.length === 0) return [...catalog];
+  const byId = new Map(catalog.map(t => [t.id, t]));
   const out: HandoffTask[] = [];
   for (const id of taskIds) {
     const task = byId.get(id);
     if (!task) {
-      throw new Error('unknown handoff-bus task id "' + id + '"; valid ids: ' + HANDOFF_TASKS.map(t => t.id).join(', '));
+      throw new Error('unknown handoff-bus task id "' + id + '"; valid ids: ' + catalog.map(t => t.id).join(', '));
     }
     out.push(task);
   }

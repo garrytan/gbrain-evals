@@ -443,7 +443,7 @@ describe('gbrain v0.60.805.0 #11048: full keyless dev20 + dev-long live PGLite S
         dealBacking: 'page-short' | 'unbacked-deal',
         checkS1to5: boolean,
       ) => {
-        const stats: Record<string, { total: number; t1Gold: number; scopeLeaks: number; projLeaks: number; t2NonEmpty: number }> = {};
+        const stats: Record<string, { total: number; t1Gold: number; scopeLeaks: number; projLeaks: number; t2NonEmpty: number; t2OverCap: number; t2ScopeLeaks: number; t2NarrowedNonEmpty: number }> = {};
         let s1to5NonNull = 0;
 
         for (const w of worlds) {
@@ -548,7 +548,7 @@ describe('gbrain v0.60.805.0 #11048: full keyless dev20 + dev-long live PGLite S
             const key = st === 's7_as_known' && slot.kind === 'price'
               ? `s7_deal_${q.bg1.form}`
               : st;
-            const bucket = (stats[key] ??= { total: 0, t1Gold: 0, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+            const bucket = (stats[key] ??= { total: 0, t1Gold: 0, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 });
             bucket.total++;
 
             const res = await readSlotHistory(engine, rendered, DEFAULT_SCOPE, DEFAULT_READ_SCOPE, AS_OF);
@@ -559,35 +559,44 @@ describe('gbrain v0.60.805.0 #11048: full keyless dev20 + dev-long live PGLite S
               : q.bg1.gold_values.some(g => rows.some(r => r.fact.includes(g)));
             const leakedProj = rows.some(r => r.fact.includes('project sprint milestone'));
             const leakedScope = slot.kind === 'ops_lead' && rows.some(r => r.fact.includes('Clara SecurityPeer'));
+            const fbLeakedScope = slot.kind === 'ops_lead' && fb.some(r => r.fact.includes('Clara SecurityPeer'));
 
             if (res && hasGold && !leakedProj && !leakedScope) bucket.t1Gold++;
             if (leakedProj) bucket.projLeaks++;
             if (leakedScope) bucket.scopeLeaks++;
             if (fb.length > 0) bucket.t2NonEmpty++;
+            if (fb.length > 8) bucket.t2OverCap++;
+            if (fbLeakedScope) bucket.t2ScopeLeaks++;
+            if (slot.kind === 'ops_lead' && fb.length > 0) bucket.t2NarrowedNonEmpty++;
           }
         }
 
         return { stats, s1to5NonNull };
       };
 
+      const zeroT2 = { t2NonEmpty: 0, t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 };
+      const boundedT2 = { t2OverCap: 0, t2ScopeLeaks: 0, t2NarrowedNonEmpty: 0 };
+
       const slotted = await runSweep(dev20, 'slotted', 'page-short', true);
       expect(slotted.s1to5NonNull).toBe(0);
-      expect(slotted.stats.s6_as_of).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(slotted.stats.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(slotted.stats.s7_deal_paraphrase).toEqual({ total: 11, t1Gold: 11, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(slotted.stats.s7_deal_exact).toEqual({ total: 9, t1Gold: 9, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(slotted.stats.s8_history).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(slotted.stats.s6_as_of).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(slotted.stats.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(slotted.stats.s7_deal_paraphrase).toEqual({ total: 11, t1Gold: 11, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(slotted.stats.s7_deal_exact).toEqual({ total: 9, t1Gold: 9, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      // Since gbrain v0.60.836.0 (GST-5852 #11424 Fix 4), unbounded s8_history queries intentionally emit bounded
+      // Tier-2 partial-chain fallback rows (<= 8) while keeping Tier-1 gold 160/160 and narrowed scopes strictly clean.
+      expect(slotted.stats.s8_history).toMatchObject({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, ...boundedT2 });
 
       const unslotted = await runSweep(dev20, 'unslotted', 'unbacked-deal', true);
       expect(unslotted.s1to5NonNull).toBe(0);
-      expect(unslotted.stats.s6_as_of).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(unslotted.stats.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(unslotted.stats.s7_deal_paraphrase).toEqual({ total: 11, t1Gold: 11, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(unslotted.stats.s7_deal_exact).toEqual({ total: 9, t1Gold: 9, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
-      expect(unslotted.stats.s8_history).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(unslotted.stats.s6_as_of).toEqual({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(unslotted.stats.s7_as_known).toEqual({ total: 140, t1Gold: 140, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(unslotted.stats.s7_deal_paraphrase).toEqual({ total: 11, t1Gold: 11, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(unslotted.stats.s7_deal_exact).toEqual({ total: 9, t1Gold: 9, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
+      expect(unslotted.stats.s8_history).toMatchObject({ total: 160, t1Gold: 160, scopeLeaks: 0, projLeaks: 0, ...boundedT2 });
 
       const longUnslotted = await runSweep(devLong, 'unslotted', 'page-short', false);
-      expect(longUnslotted.stats.s6_as_of).toEqual({ total: 24, t1Gold: 24, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(longUnslotted.stats.s6_as_of).toEqual({ total: 24, t1Gold: 24, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
       const longS7Buckets = [
         longUnslotted.stats.s7_as_known,
         longUnslotted.stats.s7_deal_paraphrase,
@@ -595,9 +604,9 @@ describe('gbrain v0.60.805.0 #11048: full keyless dev20 + dev-long live PGLite S
       ].filter((b): b is NonNullable<typeof b> => b !== undefined);
       expect(longS7Buckets.reduce((sum, b) => sum + b.total, 0)).toBe(24);
       for (const b of longS7Buckets) {
-        expect(b).toEqual({ total: b.total, t1Gold: b.total, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+        expect(b).toEqual({ total: b.total, t1Gold: b.total, scopeLeaks: 0, projLeaks: 0, ...zeroT2 });
       }
-      expect(longUnslotted.stats.s8_history).toEqual({ total: 24, t1Gold: 24, scopeLeaks: 0, projLeaks: 0, t2NonEmpty: 0 });
+      expect(longUnslotted.stats.s8_history).toMatchObject({ total: 24, t1Gold: 24, scopeLeaks: 0, projLeaks: 0, ...boundedT2 });
     } finally {
       await engine.disconnect();
     }

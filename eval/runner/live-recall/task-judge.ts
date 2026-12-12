@@ -21,7 +21,7 @@ export const SUPPORTED_MODELS = ['claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol'
 export type Model = (typeof SUPPORTED_MODELS)[number];
 export const JUDGE_PROFILES = ['legacy', 'r138'] as const;
 export type JudgeProfile = (typeof JUDGE_PROFILES)[number];
-export const SUPPORTED_JUDGES = ['gpt-6-astra', 'gpt-6.2-astra', 'claude-opus-5-5', 'gemini-4-neon'] as const;
+export const SUPPORTED_JUDGES = ['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra', 'claude-opus-5-5', 'gemini-4-neon'] as const;
 
 /** Default reader roster for a judge profile: active R138 roster (Opus, Gemini 4 Neon, particle-1) vs frozen Phase 2 legacy. */
 export function defaultModelsFor(profile: JudgeProfile = 'legacy'): readonly string[] {

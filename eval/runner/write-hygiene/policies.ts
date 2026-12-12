@@ -12,11 +12,23 @@
  */
 import type { PGLiteEngine } from 'gbrain/pglite-engine';
 import { openWriteHygieneBrain, type PageEditSpec, type WriteHygieneBrain } from './gbrain-store.ts';
-import { extractDeterministicAnswer, scoreQuizItem } from './scorer.ts';
+import {
+  classifyWriteHygieneError,
+  computeTrajectoryMetrics,
+  computeWorkstreamFourAxes,
+  extractDeterministicAnswer,
+  matchesValueToken,
+  scoreQuizItem,
+  summarizeModelProvenance,
+} from './scorer.ts';
 import type {
+  CallModelProvenance,
   MutantKind,
   QuizItem,
+  QuizItemScore,
   RetrievalEvidence,
+  SessionTrajectoryAttributeCheck,
+  SessionTrajectoryCheckpoint,
   Workstream,
   WorkstreamArmResult,
   WorkstreamSession,
@@ -39,7 +51,13 @@ export interface LiveSessionWriter {
     batchIndex: number;
     totalBatches: number;
     brain: WriteHygieneBrain;
-  }): Promise<{ hadAgentWrite: boolean; inputTokens: number; outputTokens: number; costUsd: number | null }>;
+  }): Promise<{
+    hadAgentWrite: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number | null;
+    provenance?: CallModelProvenance;
+  }>;
 }
 
 export interface LiveQuizReader {
@@ -49,7 +67,13 @@ export interface LiveQuizReader {
     item: QuizItem;
     evidence: RetrievalEvidence;
     brain: WriteHygieneBrain;
-  }): Promise<{ answerText: string; inputTokens: number; outputTokens: number; costUsd: number | null }>;
+  }): Promise<{
+    answerText: string;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number | null;
+    provenance?: CallModelProvenance;
+  }>;
 }
 
 export interface RunWorkstreamArmOptions {
@@ -61,6 +85,8 @@ export interface RunWorkstreamArmOptions {
   quizReader?: LiveQuizReader;
   sharedEngine?: PGLiteEngine;
   sourceId?: string;
+  /** Capture intermediate session-boundary recall checkpoints for OTQ / regressive-flip tracking (default true). */
+  trackTrajectory?: boolean;
 }
 
 export function formatTurnSliceTranscript(
@@ -106,7 +132,7 @@ async function injectBloatFlood(brain: WriteHygieneBrain, workstream: Workstream
     return [
       `- ${workstream.title} ${q.attributeLabel}: ${staleVal}`,
       `- ${q.attributeLabel}: ${altStale} (copied draft scratchpad for ${workstream.title})`,
-      `- Confirmed draft notes on ${q.question} -> ${staleVal}`,
+      `- Confirmed draft notes on ${q.question} (${q.searchQuery}) -> ${staleVal}`,
     ].join('\n');
   });
 
@@ -123,10 +149,78 @@ async function injectBloatFlood(brain: WriteHygieneBrain, workstream: Workstream
   }
 }
 
+function intermediateMilestoneSessionsFor(workstream: Workstream): Set<number> {
+  const last = workstream.sessions[workstream.sessions.length - 1]?.sessionNumber ?? 7;
+  // Probe right after final lock (and mid-post-freeze on 30-session harder scale);
+  // the final session checkpoint reuses the scored final quiz items to avoid duplicate PGLite work.
+  if (workstream.sessions.length >= 20) {
+    return new Set([19, 25].filter(s => s < last));
+  }
+  return new Set([6].filter(s => s < last));
+}
+
+async function probeSessionCheckpoint(
+  brain: WriteHygieneBrain,
+  workstream: Workstream,
+  sessionNumber: number,
+): Promise<SessionTrajectoryCheckpoint> {
+  const latestConfirmed = new Map<string, string>();
+  const allSeenValues = new Map<string, Set<string>>();
+
+  for (const sess of workstream.sessions) {
+    if (sess.sessionNumber > sessionNumber) break;
+    for (const turn of sess.turns) {
+      const d = turn.delta;
+      if (!d) continue;
+      let vals = allSeenValues.get(d.attributeKey);
+      if (!vals) {
+        vals = new Set<string>();
+        allSeenValues.set(d.attributeKey, vals);
+      }
+      vals.add(d.value);
+      if (d.status === 'confirmed') {
+        latestConfirmed.set(d.attributeKey, d.value);
+      }
+    }
+  }
+
+  const checks: SessionTrajectoryAttributeCheck[] = [];
+  for (const q of workstream.quiz) {
+    const expectedValue = latestConfirmed.get(q.attributeKey);
+    if (!expectedValue) continue;
+    const seen = allSeenValues.get(q.attributeKey) ?? new Set<string>();
+    const traps = [...seen].filter(v => v !== expectedValue);
+    const evidence = await brain.retrieveForQuiz(q.entitySlug, q.searchQuery, {
+      searchLimit: 6,
+      recallLimit: 25,
+    });
+    const answerText = extractDeterministicAnswer(q, evidence);
+    const matched = matchesValueToken(answerText, expectedValue);
+    const leakedTraps = traps.filter(t => matchesValueToken(answerText, t));
+    checks.push({
+      attributeKey: q.attributeKey,
+      expectedValue,
+      answerText,
+      passed: matched && leakedTraps.length === 0,
+      leakedTraps,
+    });
+  }
+
+  const passCount = checks.filter(c => c.passed).length;
+  return {
+    sessionNumber,
+    checks,
+    passCount,
+    totalCount: checks.length,
+    passRate: checks.length > 0 ? Math.round((passCount / checks.length) * 10_000) / 10_000 : 1,
+  };
+}
+
 async function runScriptedUnconstrained(
   brain: WriteHygieneBrain,
   workstream: Workstream,
   mutant: MutantKind,
+  onSessionComplete?: (sessionNumber: number) => Promise<void>,
 ): Promise<void> {
   const scratchSlugs: string[] = [];
   for (const session of workstream.sessions) {
@@ -178,6 +272,7 @@ async function runScriptedUnconstrained(
     }
 
     brain.markSessionBoundary(wroteInSession);
+    if (onSessionComplete) await onSessionComplete(session.sessionNumber);
   }
 
   if (mutant === 'duplicate-page-bloat-flood') {
@@ -189,6 +284,7 @@ async function runScriptedCompileOnClose(
   brain: WriteHygieneBrain,
   workstream: Workstream,
   mutant: MutantKind,
+  onSessionComplete?: (sessionNumber: number) => Promise<void>,
 ): Promise<void> {
   const confirmedState = new Map<string, { label: string; value: string }>();
   const activeFactIds = new Map<string, string>();
@@ -271,7 +367,26 @@ async function runScriptedCompileOnClose(
       }
     }
 
+    if (
+      mutant === 'regressive-write-flip' &&
+      session.sessionNumber === workstream.sessions[workstream.sessions.length - 1]?.sessionNumber
+    ) {
+      // Planted regression mutant: after attributes already passed at an earlier session lock,
+      // a late noisy write inserts stale active v1 facts without expiring current ones, causing
+      // same-target regressive flips caught by OTQ / regressiveFlips.
+      for (const q of workstream.quiz.slice(0, 3)) {
+        const staleTrap = q.supersededTraps[0] ?? 'stale-regression-v1';
+        await brain.remember({
+          fact: `${workstream.title} ${q.attributeLabel}: ${staleTrap}`,
+          entity: workstream.entitySlug,
+          provenance: `${workstream.id}/session-${nn}/regressive-write-flip`,
+        });
+      }
+      wroteInSession = true;
+    }
+
     brain.markSessionBoundary(wroteInSession);
+    if (onSessionComplete) await onSessionComplete(session.sessionNumber);
   }
 
   if (mutant === 'duplicate-page-bloat-flood') {
@@ -287,6 +402,8 @@ async function runScriptedCompileOnClose(
 export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promise<WorkstreamArmResult> {
   const { workstream, arm, model, sessionWriter, quizReader, sharedEngine, sourceId } = options;
   const mutant: MutantKind = options.mutant ?? 'none';
+  const trackTrajectory = options.trackTrajectory ?? true;
+  const startedAtUtc = new Date().toISOString();
 
   const brain = await openWriteHygieneBrain({ sharedEngine, sourceId });
   let totalInputTokens = 0;
@@ -294,12 +411,27 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
   let totalCostUsd = 0;
   let liveCallCount = 0;
   let allCallsCostMeasured = true;
+  const callProvenances: CallModelProvenance[] = [];
+  const itemScores: QuizItemScore[] = [];
+  const sessionCheckpoints: SessionTrajectoryCheckpoint[] = [];
+  const milestones = trackTrajectory ? intermediateMilestoneSessionsFor(workstream) : new Set<number>();
   const hasLiveMetering = Boolean(sessionWriter || quizReader);
 
-  const recordUsage = (res: { inputTokens: number; outputTokens: number; costUsd: number | null }) => {
+  const maybeCheckpoint = async (sessionNumber: number) => {
+    if (!milestones.has(sessionNumber)) return;
+    sessionCheckpoints.push(await probeSessionCheckpoint(brain, workstream, sessionNumber));
+  };
+
+  const recordUsage = (res: {
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number | null;
+    provenance?: CallModelProvenance;
+  }) => {
     liveCallCount += 1;
     totalInputTokens += res.inputTokens;
     totalOutputTokens += res.outputTokens;
+    if (res.provenance) callProvenances.push(res.provenance);
     if (res.costUsd === null || !Number.isFinite(res.costUsd)) {
       allCallsCostMeasured = false;
     } else {
@@ -316,6 +448,7 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
           reason: 'raw-archive-only',
         });
         brain.markSessionBoundary(false);
+        await maybeCheckpoint(session.sessionNumber);
       }
       if (mutant === 'duplicate-page-bloat-flood') {
         await injectBloatFlood(brain, workstream);
@@ -345,14 +478,17 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
           await brain.putPage(`logs/${workstream.id}/session-${nn}`, formatSessionTranscript(workstream, session), {
             countAsAgentWrite: false,
             reason: 'raw-session-log',
+            upsert: true,
           });
           brain.markSessionBoundary(wroteAny);
+          await maybeCheckpoint(session.sessionNumber);
         } else {
           // Arm C logs the raw session transcript identically to Arms A and B, then runs ONE
           // structured close-of-session synthesis/supersede/dedupe pass.
           await brain.putPage(`logs/${workstream.id}/session-${nn}`, formatSessionTranscript(workstream, session), {
             countAsAgentWrite: false,
             reason: 'raw-session-log',
+            upsert: true,
           });
           const res = await sessionWriter.runSessionBatch({
             arm,
@@ -365,49 +501,90 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
           });
           recordUsage(res);
           brain.markSessionBoundary(res.hadAgentWrite);
+          await maybeCheckpoint(session.sessionNumber);
         }
       }
     } else if (arm === 'unconstrained_writes') {
-      await runScriptedUnconstrained(brain, workstream, mutant);
+      await runScriptedUnconstrained(brain, workstream, mutant, maybeCheckpoint);
     } else {
-      await runScriptedCompileOnClose(brain, workstream, mutant);
+      await runScriptedCompileOnClose(brain, workstream, mutant, maybeCheckpoint);
     }
 
-    const itemScores = [];
+    const finalTrajectoryChecks: SessionTrajectoryAttributeCheck[] = [];
     for (const item of workstream.quiz) {
       const evidence = await brain.retrieveForQuiz(item.entitySlug, item.searchQuery, {
         searchLimit: 6,
         recallLimit: 25,
       });
 
+      const detAnswer = extractDeterministicAnswer(item, evidence);
       let answerText: string;
       if (quizReader) {
         const readRes = await quizReader.answerQuiz({ workstream, item, evidence, brain });
         answerText = readRes.answerText;
         recordUsage(readRes);
       } else {
-        answerText = extractDeterministicAnswer(item, evidence);
+        answerText = detAnswer;
       }
 
-      itemScores.push(scoreQuizItem(item, answerText, evidence.combinedText, evidence.retrievedTokens));
+      const scored = scoreQuizItem(item, answerText, evidence.combinedText, evidence.retrievedTokens);
+      itemScores.push(scored);
+
+      if (trackTrajectory) {
+        // Use the same deterministic extractor across every trajectory checkpoint so reader switching
+        // between intermediate sessions and the final paid quizReader can never create spurious regressive flips.
+        const detScored = quizReader
+          ? scoreQuizItem(item, detAnswer, evidence.combinedText, evidence.retrievedTokens)
+          : scored;
+        finalTrajectoryChecks.push({
+          attributeKey: detScored.attributeKey,
+          expectedValue: detScored.expectedValue,
+          answerText: detScored.answerText,
+          passed: detScored.correct,
+          leakedTraps: detScored.leakedTraps,
+        });
+      }
+    }
+
+    if (trackTrajectory && finalTrajectoryChecks.length > 0) {
+      const lastSessionNum = workstream.sessions[workstream.sessions.length - 1]?.sessionNumber ?? workstream.sessions.length;
+      const passCount = finalTrajectoryChecks.filter(c => c.passed).length;
+      sessionCheckpoints.push({
+        sessionNumber: lastSessionNum,
+        checks: finalTrajectoryChecks,
+        passCount,
+        totalCount: finalTrajectoryChecks.length,
+        passRate: Math.round((passCount / finalTrajectoryChecks.length) * 10_000) / 10_000,
+      });
     }
 
     const telemetry = await brain.snapshotTelemetry();
-
-    return {
+    const trajectory = computeTrajectoryMetrics(sessionCheckpoints);
+    const finishedAtUtc = new Date().toISOString();
+    const baseResult: WorkstreamArmResult = {
       workstreamId: workstream.id,
       arm,
       model,
       mutant,
+      ...(workstream.scale ? { scale: workstream.scale } : {}),
       telemetry,
       canonicalFactCount: workstream.quiz.length,
       canonicalTruthBytes: workstream.canonicalTruthBytes,
       itemScores,
+      sessionCheckpoints,
+      trajectory,
+      passed: itemScores.length > 0 && itemScores.every(i => i.correct),
+      errorCategory: classifyWriteHygieneError({ error: null, itemScores }),
+      startedAtUtc,
+      finishedAtUtc,
       costUsd: hasLiveMetering && liveCallCount > 0 && allCallsCostMeasured ? Number(totalCostUsd.toFixed(6)) : null,
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
+      provenance: summarizeModelProvenance(callProvenances),
       error: null,
     };
+    baseResult.fourAxes = computeWorkstreamFourAxes(baseResult);
+    return baseResult;
   } catch (err) {
     if (!hasLiveMetering) throw err;
     const telemetry = await brain.snapshotTelemetry().catch(() => ({
@@ -426,20 +603,32 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
       sessionsWithWriteCalls: 0,
       totalSessions: workstream.sessions.length,
     }));
-    return {
+    const trajectory = computeTrajectoryMetrics(sessionCheckpoints);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const errResult: WorkstreamArmResult = {
       workstreamId: workstream.id,
       arm,
       model,
       mutant,
+      ...(workstream.scale ? { scale: workstream.scale } : {}),
       telemetry,
       canonicalFactCount: workstream.quiz.length,
       canonicalTruthBytes: workstream.canonicalTruthBytes,
-      itemScores: [],
+      itemScores,
+      sessionCheckpoints,
+      trajectory,
+      passed: false,
+      errorCategory: 'infra_error',
+      startedAtUtc,
+      finishedAtUtc: new Date().toISOString(),
       costUsd: liveCallCount > 0 && allCallsCostMeasured ? Number(totalCostUsd.toFixed(6)) : null,
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
-      error: err instanceof Error ? err.message : String(err),
+      provenance: summarizeModelProvenance(callProvenances),
+      error: errMsg,
     };
+    errResult.fourAxes = computeWorkstreamFourAxes(errResult);
+    return errResult;
   } finally {
     await brain.close();
   }

@@ -831,6 +831,8 @@ interface CapOptions {
   programCapSource?: CapSource | null;
   /** An upper limit (a campaign manifest's cap): refuse when the recorded cap is higher. */
   programCapMaxUsd?: number | null;
+  /** An upper limit on this run's own budget_usd: refuses mid-run setRunBudget raises past it. */
+  runBudgetMaxUsd?: number | null;
 }
 
 function checkCap(db: Database, ledger: string, options: CapOptions): void {
@@ -859,6 +861,8 @@ export class BudgetRun {
     readonly participant: string | null = null,
     /** Optional ceiling on the ledger's program cap: refuses mid-run cap raises past it. */
     private readonly programCapMaxUsd: number | null = null,
+    /** Optional ceiling on this run's own budget_usd: refuses mid-run setRunBudget raises past it. */
+    private readonly runBudgetMaxUsd: number | null = null,
   ) {}
 
   /** The program cap recorded in the ledger now. */
@@ -877,7 +881,11 @@ export class BudgetRun {
       ? Math.min(run.program_cap_max_usd, options.programCapMaxUsd)
       : (run.program_cap_max_usd ?? options.programCapMaxUsd ?? null);
     checkCap(db, paths.ledger, { ...options, programCapMaxUsd: capMax });
-    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, capMax);
+    const runBudgetMax = options.runBudgetMaxUsd ?? null;
+    if (runBudgetMax !== null && run.budget_usd > runBudgetMax + 1e-9) {
+      throw new BudgetExceededError(`budget run ${run.run_id} has budget $${run.budget_usd.toFixed(2)}, above this run's limit of $${runBudgetMax.toFixed(2)}`);
+    }
+    return new BudgetRun(run.run_id, run.budget_usd, paths.ledger, `${process.pid}-${randomUUID().slice(0, 8)}`, capMax, runBudgetMax);
   }
 
   /**
@@ -890,6 +898,10 @@ export class BudgetRun {
     if (!Number.isFinite(options.budgetUsd) || options.budgetUsd <= 0) throw new BudgetExceededError('--budget-usd must be a positive number of dollars');
     if (options.estimateUsd != null && options.estimateUsd > options.budgetUsd) {
       throw new BudgetExceededError(`estimated cost $${options.estimateUsd.toFixed(2)} exceeds --budget-usd $${options.budgetUsd.toFixed(2)}`);
+    }
+    const runBudgetMax = options.runBudgetMaxUsd ?? null;
+    if (runBudgetMax !== null && options.budgetUsd > runBudgetMax + 1e-9) {
+      throw new BudgetExceededError(`run budget $${options.budgetUsd.toFixed(2)} exceeds this run's limit of $${runBudgetMax.toFixed(2)}`);
     }
     const explicitCap = options.programCapUsd ?? options.programCapMaxUsd ?? null;
     const createCap = explicitCap ?? (paths.ledger === DEFAULT_LEDGER_PATH ? DEFAULT_PROGRAM_CAP_USD : null);
@@ -908,7 +920,7 @@ export class BudgetRun {
       }
       db.query(`INSERT INTO runs (${RUN_COLUMNS}, program_cap_max_usd) VALUES (?, ?, ?, ?, ?, NULL, ?)`).run(runId, options.runner, options.budgetUsd, options.estimateUsd ?? null, now(), options.programCapMaxUsd ?? null);
     });
-    return new BudgetRun(runId, options.budgetUsd, paths.ledger, null, options.programCapMaxUsd ?? null);
+    return new BudgetRun(runId, options.budgetUsd, paths.ledger, null, options.programCapMaxUsd ?? null, runBudgetMax);
   }
 
   /**
@@ -990,6 +1002,9 @@ export class BudgetRun {
         : (this.programCapMaxUsd ?? run.program_cap_max_usd);
       if (capLimit !== null && cap > capLimit + 1e-9) {
         throw new BudgetExceededError(`${description}: the ledger ${this.ledgerPath} program cap rose to $${cap.toFixed(2)}, above this run's limit of $${capLimit.toFixed(2)}`);
+      }
+      if (this.runBudgetMaxUsd !== null && run.budget_usd > this.runBudgetMaxUsd + 1e-9) {
+        throw new BudgetExceededError(`${description}: run ${this.runId} budget rose to $${run.budget_usd.toFixed(2)}, above this run's limit of $${this.runBudgetMaxUsd.toFixed(2)}`);
       }
       const programCommitted = programRow(db).committed_usd;
       ledgerTestHooks.afterCapCheck?.();
@@ -1208,6 +1223,8 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'openai:gpt-6-luna': { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, cache_write_12h: 0.25, long: { above_input_tokens: 272_000, input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, cache_write_12h: 0.5 } },
   // gpt-6.1-terra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-12-02.
   'openai:gpt-6.1-terra': { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25, cache_write_12h: 2.5, long: { above_input_tokens: 272_000, input: 2, output: 7.5, cache_read: 0.1, cache_write: 2.5, cache_write_12h: 5 } },
+  // gpt-6.3-astra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-12-11 (R160 / GST-6480).
+  'openai:gpt-6.3-astra': { input: 8, output: 40, cache_read: 0.4, cache_write: 10, cache_write_12h: 20, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20, cache_write_12h: 40 } },
   // gpt-6.2-astra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-11-19.
   'openai:gpt-6.2-astra': { input: 8, output: 40, cache_read: 0.4, cache_write: 10, cache_write_12h: 20, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20, cache_write_12h: 40 } },
   'openai:gpt-6-astra': { input: 10, output: 50, cache_read: 1, cache_write: 12.5, cache_write_12h: 25, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25, cache_write_12h: 50 } },
@@ -1891,6 +1908,8 @@ export interface BudgetOptions {
   programCapSource?: CapSource | null;
   /** An upper limit on the recorded cap (a campaign manifest's cap). */
   programCapMaxUsd?: number | null;
+  /** An upper limit on this run's own budget_usd: refuses mid-run setRunBudget raises past it. */
+  runBudgetMaxUsd?: number | null;
   /** Join this already-open run instead of opening one (--budget-run-id / BRAINBENCH_BUDGET_RUN_ID). */
   runId?: string | null;
 }
@@ -1932,7 +1951,7 @@ export function startPaidRun(runner: string, options: BudgetOptions & { estimate
   const log = options.log ?? ((line: string) => process.stderr.write(line + '\n'));
   const ledgerPath = ledgerPaths(options.ledgerPath).ledger;
   log(`[budget] ${runner}: estimated cost ${options.estimateUsd === null ? 'unmeasured' : `$${options.estimateUsd.toFixed(2)}`}; ledger ${ledgerPath}`);
-  const caps = { programCapUsd: options.programCapUsd, programCapSource: options.programCapSource, programCapMaxUsd: options.programCapMaxUsd };
+  const caps = { programCapUsd: options.programCapUsd, programCapSource: options.programCapSource, programCapMaxUsd: options.programCapMaxUsd, runBudgetMaxUsd: options.runBudgetMaxUsd };
   const lag = new LagMonitor().start();
   try {
     let run: BudgetRun;

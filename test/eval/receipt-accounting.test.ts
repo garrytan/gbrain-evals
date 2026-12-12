@@ -91,7 +91,8 @@ describe('writeReceipt / loadReceipt', () => {
       const receipt = makeReceipt();
       writeReceipt(path, receipt);
       const loaded = loadReceipt(path);
-      expect(loaded).toEqual(upgradeReceipt(receipt));
+      expect(loaded.runtime_env).toBeDefined();
+      expect(loaded).toEqual(upgradeReceipt({ ...receipt, runtime_env: loaded.runtime_env }));
       expect(existsSync(`${path}.tmp-${process.pid}`)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });

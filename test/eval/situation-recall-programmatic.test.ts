@@ -279,6 +279,22 @@ describe('native category routing and accounting, offline nonpublishable', () =>
     expect(report.publishable).toBe(false);
   });
 
+  test('Cat8 pins explicit promptMode (legacy by default, overridable to gbrain-mcp) instead of silently drifting', async () => {
+    const systems: string[] = [];
+    const capClient = client(req => {
+      systems.push(JSON.stringify(req.system ?? ''));
+      return response([{ type: 'text', text: 'See ' + "`" + 'notes/fictional' + "`" + '.' }]);
+    });
+    await runSituationRecallProgrammatic({ ...inputs(catalog('cat8')), mode: 'offline' }, dependencies({ agentClient: capClient }));
+    await runSituationRecallProgrammatic(
+      { ...inputs(catalog('cat8')), mode: 'offline', promptMode: 'gbrain-mcp' },
+      dependencies({ agentClient: capClient }),
+    );
+    expect(systems.length).toBe(2);
+    expect(systems[0]).not.toContain('GBrain agent operating contract');
+    expect(systems[1]).toContain('GBrain agent operating contract');
+  });
+
   test('Cat9 passes scenario rubrics and resolved evidence to the native judge', async () => {
     let seen = '';
     const result = await runSituationRecallProgrammatic({ ...inputs(catalog('cat9')), mode: 'offline' }, dependencies({ judgeClient: client(request => {

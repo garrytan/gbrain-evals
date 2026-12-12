@@ -23,18 +23,33 @@ import { seededRandom } from './paired.ts';
 
 export interface PanelMember { model: string; family: string }
 
+/** Frozen R131/R138 panel (preserves published vote-log replays and pre-R160 preregistrations). */
 export const R131_PANEL: readonly PanelMember[] = [
   { model: 'gemini:gemini-4-neon', family: 'google' },
   { model: 'gemini:gemini-4-carbon', family: 'google' },
   { model: 'openai:gpt-6.2-astra', family: 'openai' },
   { model: 'anthropic:claude-opus-5-5', family: 'anthropic' },
 ];
-/** Independent 4th-family backup voters seated at weight 1.0 when exclusions leave fewer than 3 distinct provider families (R138, 2026-12-01). */
+/** Active R160 panel for new runs (GPT-6.3 Astra on the OpenAI frontier seat; preserves Gemini 4 Carbon and all other seats). */
+export const R160_PANEL: readonly PanelMember[] = [
+  { model: 'gemini:gemini-4-neon', family: 'google' },
+  { model: 'gemini:gemini-4-carbon', family: 'google' },
+  { model: 'openai:gpt-6.3-astra', family: 'openai' },
+  { model: 'anthropic:claude-opus-5-5', family: 'anthropic' },
+];
+export const ACTIVE_PANEL: readonly PanelMember[] = R160_PANEL;
+/** Independent 4th-family backup voters seated at weight 1.0 when exclusions leave fewer than 3 distinct provider families (R138, 2026-12-01, frozen for historical R131 replays). */
 export const R138_BACKUP_PANEL: readonly PanelMember[] = [
   { model: 'xai:grok-4.7', family: 'xai' },
   { model: 'deepseek:deepseek-v4-pro', family: 'deepseek' },
   { model: 'meta:muse-spark-1.3', family: 'meta' },
 ];
+/** Independent 4th-family backup voters for active R160 checks (Grok and Muse only; never deepseek-v4-pro). */
+export const R160_BACKUP_PANEL: readonly PanelMember[] = [
+  { model: 'xai:grok-4.7', family: 'xai' },
+  { model: 'meta:muse-spark-1.3', family: 'meta' },
+];
+export const ACTIVE_BACKUP_PANEL: readonly PanelMember[] = R160_BACKUP_PANEL;
 export const CANT_TELL = 'cant_tell';
 export const PANEL_MIN_LABELS = 100;
 export const PANEL_KAPPA_MIN = 0.6;
@@ -44,11 +59,13 @@ export const PANEL_MAX_DROP_SHARE = 0.15;
 export const PANEL_DISCLOSURE = 'checked by a model panel, not people';
 
 export interface PanelForOptions {
+  /** Base panel roster (defaults to `R131_PANEL` for historical replay compatibility; pass `R160_PANEL` / `ACTIVE_PANEL` for new R160 runs). */
+  panel?: readonly PanelMember[];
   /** Additional provider families excluded from voting (for example a builder family under R142). */
   excludeFamilies?: readonly string[];
   /** Minimum distinct provider families required; when set (e.g. 3 under R138), independent backup families are seated in order to meet it. */
   minFamilies?: number;
-  /** Backup voters to draw from when exclusions leave fewer than `minFamilies` distinct families (defaults to `R138_BACKUP_PANEL`). */
+  /** Backup voters to draw from when exclusions leave fewer than `minFamilies` distinct families (defaults to `R160_BACKUP_PANEL` for active R160 rosters and `R138_BACKUP_PANEL` for frozen R131 replays). */
   backupVoters?: readonly PanelMember[];
 }
 
@@ -77,19 +94,26 @@ export function familyOf(model: string): string {
  * weight 1.0 until at least `minFamilies` (default 3 when backups are supplied) distinct provider families sit.
  * Refuses fewer than three voters, unmet `minFamilies`, a particle-1 judge, a suspended gpt-4o judge, or an unknown family.
  */
+const isR160Roster = (panel: readonly PanelMember[] | undefined): boolean =>
+  panel === R160_PANEL || (panel !== undefined && panel.some(m => m.model === 'openai:gpt-6.3-astra'));
+
 export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', options: PanelForOptions = {}): PanelMember[] {
   const family = familyOf(judge);
   if (family === 'particle') throw new Error(`${judge} can't be a judge under check: particle-1 never judges a counted cell`);
   if (/gpt-?4o/.test(bare(judge))) throw new Error(`${judge} is suspended (gpt-4o and gpt-4o-mini, 2026-11-21)`);
-  const targetFamilies = options.minFamilies ?? (options.backupVoters !== undefined ? 3 : 0);
+  const isActivePanel = isR160Roster(options.panel);
+  const targetFamilies = options.minFamilies ?? (options.backupVoters !== undefined || isActivePanel ? 3 : 0);
   if (targetFamilies !== 0 && (!Number.isInteger(targetFamilies) || targetFamilies < 1)) throw new Error(`minFamilies must be a positive integer, got ${targetFamilies}`);
-  const backups = options.backupVoters ?? (targetFamilies > 0 ? R138_BACKUP_PANEL : []);
-  const knownRoster = [...R131_PANEL, ...backups];
+  if (isActivePanel && targetFamilies < 3) throw new Error(`active R160 panel requires at least 3 distinct provider families, got ${targetFamilies}`);
+  const basePanel = options.panel ?? R131_PANEL;
+  const defaultBackups = isActivePanel ? R160_BACKUP_PANEL : R138_BACKUP_PANEL;
+  const backups = options.backupVoters ?? (targetFamilies > 0 ? defaultBackups : []);
+  const knownRoster = [...basePanel, ...backups];
   if (!knownRoster.some(m => m.family === family)) throw new Error(`${judge} has no known family (${family}), so the panel can't leave its own family out`);
   const extraExcluded = new Set((options.excludeFamilies ?? []).map(f => f.toLowerCase()));
   const sameModel = (m: PanelMember) => bare(judge).startsWith(bare(m.model)) || bare(m.model).startsWith(bare(judge));
   const allowed = (m: PanelMember) => !extraExcluded.has(m.family.toLowerCase()) && (exclude === 'family' ? m.family !== family : !sameModel(m));
-  const voters = R131_PANEL.filter(allowed);
+  const voters = basePanel.filter(allowed);
   if (targetFamilies > 0) {
     const seatedFamilies = new Set(voters.map(m => m.family));
     const seatedModels = new Set(voters.map(m => m.model));
@@ -106,6 +130,11 @@ export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', 
   }
   if (voters.length < 3) throw new Error(`a panel for ${judge} less its ${exclude} has ${voters.length} voters; it needs 3 (try exclude 'model' or minFamilies: 3)`);
   return voters;
+}
+
+/** Convenience wrapper seating the active R160 frontier panel (`openai:gpt-6.3-astra` + `gemini:gemini-4-neon` + `gemini:gemini-4-carbon` + `anthropic:claude-opus-5-5`) with at least 3 distinct families and `R160_BACKUP_PANEL` (Grok, Muse). */
+export function activePanelFor(judge: string, exclude: 'family' | 'model' = 'family', options: Omit<PanelForOptions, 'panel'> = {}): PanelMember[] {
+  return panelFor(judge, exclude, { minFamilies: 3, backupVoters: R160_BACKUP_PANEL, ...options, panel: ACTIVE_PANEL });
 }
 
 export interface PanelTask {

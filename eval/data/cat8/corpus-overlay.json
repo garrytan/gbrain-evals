@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "note": "24 grounded Halfway Capital / Amara Okafor entity/meeting/email pages matching CAT8_DEFAULT_PROBE_CATALOG (complementing 144 amara-life-v1 pages = 168 total).",
+  "pages": [
+    {
+      "slug": "user/amara-okafor",
+      "content": "---\ntype: person\ntitle: \"Amara Okafor\"\ndate: 2026-06-01\n---\n# Amara Okafor\n\nPartner at [Halfway Capital](companies/halfway-capital), a San Francisco climate-infrastructure and deep-tech venture firm.\n\n## Investment Focus\n- Typical initial check size for climate infrastructure deals: **$2M–$5M** at Seed and **$5M–$8M** at Series A (sweet spot **$3M–$6M** lead checks from Halfway Fund III).\n- Core sectors: grid flexibility, industrial thermal storage, carbon-aware compute scheduling, and autonomous robotics.\n\n## Timeline\n- **2026-01-15** | notes/2026-01-29-climate-thesis — Sharpened climate infrastructure thesis around grid flexibility and AI power demand\n- **2026-04-17** | emails/em-0026 — Completed $60M first close on Halfway Fund III\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/halfway-capital",
+      "content": "---\ntype: company\ntitle: \"Halfway Capital\"\ndate: 2026-06-01\n---\n# Halfway Capital\n\nSeed and Series A venture firm based in South Park, San Francisco. Partners include [Amara Okafor](user/amara-okafor), [Elena Rossi](people/elena-rossi), and [Jordan Park](people/jordan-park).\n\n## Partner Sync Cadence\n- The weekly Halfway Capital partner sync runs **Mondays at 09:00 PT**.\n- Next scheduled partner sync: **Monday, 2026-06-22 at 09:00 PT** (see [cal/evt-partner-sync](cal/evt-partner-sync)).\n- Agenda owner: [Elena Rossi](people/elena-rossi) collects deal pipeline updates by Sunday 18:00 PT.\n\n## Timeline\n- **2026-04-17** | emails/em-0026 — First close on Halfway Fund III at $60M\n- **2026-06-15** | cal/evt-partner-sync — Confirmed Elena Rossi as partner sync agenda owner for Q2/Q3\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "cal/evt-partner-sync",
+      "content": "---\ntype: calendar-event\ntitle: \"Halfway Capital Weekly Partner Sync\"\ndate: 2026-06-22\n---\n# Halfway Capital Weekly Partner Sync\n\nCalendar invite: Halfway Capital Weekly Partner Sync, **2026-06-22 09:00 to 10:30 PT** (16:00 to 17:30 UTC), South Park conference room & Zoom.\nAttendees: [Amara Okafor](user/amara-okafor), [Elena Rossi](people/elena-rossi), [Jordan Park](people/jordan-park).\nAgenda owner: **[Elena Rossi](people/elena-rossi)**. Topics: Q3 LP memo review, Borealis Grid milestone check, Northwind Compute board prep.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/borealis-grid",
+      "content": "---\ntype: company\ntitle: \"Borealis Grid\"\ndate: 2026-06-05\n---\n# Borealis Grid\n\nGrid-scale demand response and substation load-balancing platform in Halfway Fund III's active portfolio. Lead partner: [Amara Okafor](user/amara-okafor).\n\n## Current Status\n- Live ERCOT telemetry pilot across 14 substations.\n- Next major milestone: **2026-09-15** — FERC interconnect certification sign-off and Phase 2 utility deployment gate (see [meetings/mtg-borealis-q2](meetings/mtg-borealis-q2)).\n\n## Timeline\n- **2026-06-05** | meetings/mtg-borealis-q2 — Reviewed Q2 ERCOT pilot uptime (99.4%) and locked 2026-09-15 FERC interconnect milestone\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "meetings/mtg-borealis-q2",
+      "content": "---\ntype: meeting\ntitle: \"Borealis Grid Q2 Milestone Review\"\ndate: 2026-06-05\n---\n# Borealis Grid Q2 Milestone Review\n\nAttendees: [Amara Okafor](user/amara-okafor) and Borealis Grid engineering leadership regarding [Borealis Grid](companies/borealis-grid).\n\n## Summary\n- ERCOT pilot passed 99.4% dispatch reliability over 60 days.\n- **Next milestone date: 2026-09-15** — FERC interconnect certification sign-off required before unlocking the $12M Phase 2 utility rollout tranche.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/devon-patel",
+      "content": "---\ntype: person\ntitle: \"Devon Patel\"\ndate: 2026-06-01\n---\n# Devon Patel\n\nCo-founder and CEO of [Helios Foundry](companies/helios-foundry). Building modular industrial heat-pump controllers for food and chemical plants.\n\n## Notes\n- Met through [Halfway Capital](companies/halfway-capital) climate sourcing pipeline.\n- Currently negotiating lead check terms for Helios Foundry's seed round with [Amara Okafor](user/amara-okafor).\n\n## Timeline\n- **2026-05-20** | meetings/mtg-devon-intro — Initial pitch on Helios Foundry industrial heat-pump roadmap\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/helios-foundry",
+      "content": "---\ntype: company\ntitle: \"Helios Foundry\"\ndate: 2026-06-01\n---\n# Helios Foundry\n\nIndustrial thermal electrification startup founded by [Devon Patel](people/devon-patel). Raising a $4.5M seed round; [Halfway Capital](companies/halfway-capital) evaluating a $2.5M lead check.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/priya-nair",
+      "content": "---\ntype: person\ntitle: \"Priya Nair\"\ndate: 2026-06-08\n---\n# Priya Nair\n\nFounder and CEO of GridPulse Analytics. Referred to [Halfway Capital](companies/halfway-capital) for an upcoming institutional round. See [emails/em-priya-intro](emails/em-priya-intro) and [meetings/mtg-priya-pitch](meetings/mtg-priya-pitch).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "emails/em-priya-intro",
+      "content": "---\ntype: email\ntitle: \"Intro: Priya Nair (GridPulse) <> Amara Okafor\"\ndate: 2026-06-02\n---\n# Intro: Priya Nair (GridPulse) <> Amara Okafor\n\nFrom: [Jordan Park](people/jordan-park)\nTo: [Amara Okafor](user/amara-okafor), [Priya Nair](people/priya-nair)\nSent: 2026-06-02 14:20 UTC\n\nAmara — introducing [Priya Nair](people/priya-nair), who previously ran grid forecasting at CalISO and is building GridPulse Analytics. She is gearing up for her **Seed** round and wants Halfway's perspective on utility sales cycles.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "meetings/mtg-priya-pitch",
+      "content": "---\ntype: meeting\ntitle: \"Priya Nair Seed Pitch — GridPulse Analytics\"\ndate: 2026-06-08\n---\n# Priya Nair Seed Pitch — GridPulse Analytics\n\nAttendees: [Amara Okafor](user/amara-okafor), [Priya Nair](people/priya-nair) (warm intro via [Jordan Park](people/jordan-park)).\n\n## Funding Stage & Terms\n- Raising a **$6M Seed round** at a $24M post-money cap to expand sub-hourly substation congestion forecasting.\n- Two paid utility pilots live in California and Oregon ($420K combined ACV).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/marcus-lin",
+      "content": "---\ntype: person\ntitle: \"Marcus Lin\"\ndate: 2026-06-10\n---\n# Marcus Lin\n\nCo-founder & CEO of Stratos Carbon. Active Series A diligence with [Amara Okafor](user/amara-okafor) at [Halfway Capital](companies/halfway-capital). Open diligence items tracked in [emails/em-marcus-diligence](emails/em-marcus-diligence) and [meetings/mtg-marcus-diligence](meetings/mtg-marcus-diligence).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "emails/em-marcus-diligence",
+      "content": "---\ntype: email\ntitle: \"Re: Stratos Carbon diligence follow-ups\"\ndate: 2026-06-09\n---\n# Re: Stratos Carbon diligence follow-ups\n\nFrom: [Amara Okafor](user/amara-okafor)\nTo: [Marcus Lin](people/marcus-lin), [Elena Rossi](people/elena-rossi)\nSent: 2026-06-09 18:10 UTC\n\nOpen diligence questions before our afternoon partner call with [Marcus Lin](people/marcus-lin):\n1. **Customer concentration**: Top 2 industrial buyers represent 68% of booked ARR — what is the signed pipeline diversification for Q3–Q4?\n2. **45Q tax-credit dependency**: How do unit economics hold if federal 45Q recapture rules tighten?\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "meetings/mtg-marcus-diligence",
+      "content": "---\ntype: meeting\ntitle: \"Marcus Lin Technical & Commercial Diligence Deep-Dive\"\ndate: 2026-06-10\n---\n# Marcus Lin Technical & Commercial Diligence Deep-Dive\n\nAttendees: [Amara Okafor](user/amara-okafor), [Marcus Lin](people/marcus-lin), [Jordan Park](people/jordan-park).\n\n## Remaining Open Diligence Questions\n3. **Sorbent degradation & gross-margin path**: Still waiting on 1,000-cycle lab test data proving sorbent replacement stays under 14% of COGS.\n4. **Permitting timeline**: Class VI injection permit approval in Louisiana remains unscheduled (estimated 12–18 months).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/solara-thermal",
+      "content": "---\ntype: company\ntitle: \"Solara Thermal\"\ndate: 2026-06-12\n---\n# Solara Thermal\n\nConcentrated industrial steam storage startup founded by [Tomas Vega](people/tomas-vega). Tracked by [Halfway Capital](companies/halfway-capital) for Series A follow-on.\n\n## Timeline\n- **2026-05-14** | meetings/mtg-solara-review — Reviewed initial Pacific Rail locomotive depot thermal pilot metrics\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/tomas-vega",
+      "content": "---\ntype: person\ntitle: \"Tomas Vega\"\ndate: 2026-06-12\n---\n# Tomas Vega\n\nFounder and CEO of [Solara Thermal](companies/solara-thermal). Former thermal systems lead at Sandia National Labs.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/northwind-compute",
+      "content": "---\ntype: company\ntitle: \"Northwind Compute\"\ndate: 2026-06-04\n---\n# Northwind Compute\n\nCarbon-aware modular data center operator backed by [Halfway Capital](companies/halfway-capital) (Series A co-lead).\n\n## Governance\n- Halfway Capital board observer: **[Elena Rossi](people/elena-rossi)** (appointed at Series A close in March 2026).\n- Technical liaison: [Amara Okafor](user/amara-okafor).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/kestrel-bio",
+      "content": "---\ntype: company\ntitle: \"Kestrel Bio\"\ndate: 2026-06-11\n---\n# Kestrel Bio\n\nBiomanufacturing enzymes company in [Halfway Capital](companies/halfway-capital)'s portfolio. See Q3 LP memo figures in [emails/em-kestrel-arr](emails/em-kestrel-arr) and call notes in [meetings/mtg-kestrel-call](meetings/mtg-kestrel-call).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "emails/em-kestrel-arr",
+      "content": "---\ntype: email\ntitle: \"Q3 LP Memo Draft — Kestrel Bio Updated ARR\"\ndate: 2026-06-11\n---\n# Q3 LP Memo Draft — Kestrel Bio Updated ARR\n\nFrom: [Elena Rossi](people/elena-rossi)\nTo: [Amara Okafor](user/amara-okafor)\nSent: 2026-06-11 16:05 UTC\n\nFor the Q3 LP memo draft, [Kestrel Bio](companies/kestrel-bio)'s finance deck reports **$4.2M ARR** as of May 31, 2026. Please cross-check against what [Jordan Park](people/jordan-park) flagged in last month's call before we publish.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "meetings/mtg-kestrel-call",
+      "content": "---\ntype: meeting\ntitle: \"Kestrel Bio Monthly Finance Check-In\"\ndate: 2026-05-22\n---\n# Kestrel Bio Monthly Finance Check-In\n\nAttendees: [Jordan Park](people/jordan-park), [Amara Okafor](user/amara-okafor) on [Kestrel Bio](companies/kestrel-bio).\n\n## Flagged Revenue Discrepancy\n- [Jordan Park](people/jordan-park) flagged that the headline $4.2M figure bundles **$400K of one-time NRE fermentation setup fees**; true recurring **ARR is $3.8M**, NOT $4.2M.\n- Numbers do **not** match — LP memo must report $3.8M recurring ARR plus $400K non-recurring NRE.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/nadia-osei",
+      "content": "---\ntype: person\ntitle: \"Nadia Osei\"\ndate: 2026-06-01\n---\n# Nadia Osei\n\nRobotics systems executive. Previously VP of Engineering at [Vertex Labs](companies/vertex-labs).\n\n## Timeline\n- **2026-03-10** | notes/2026-03-10-robotics-talent — Met Nadia Osei while exploring senior engineering leaders in industrial autonomy\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/cedar-robotics",
+      "content": "---\ntype: company\ntitle: \"Cedar Robotics\"\ndate: 2026-06-01\n---\n# Cedar Robotics\n\nAutonomous warehouse and forestry manipulation robotics startup tracked by [Halfway Capital](companies/halfway-capital). Actively recruiting a CTO as of Q2 2026.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "companies/vertex-labs",
+      "content": "---\ntype: company\ntitle: \"Vertex Labs\"\ndate: 2026-06-01\n---\n# Vertex Labs\n\nPerception and motion-planning software company where [Nadia Osei](people/nadia-osei) served as VP of Engineering.\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "people/tariq-hassan",
+      "content": "---\ntype: person\ntitle: \"Tariq Hassan\"\ndate: 2026-06-14\n---\n# Tariq Hassan\n\nCEO of Meridian Climate (Halfway portfolio company). Cap table follow-up tracked in [emails/em-tariq-captable](emails/em-tariq-captable).\n",
+      "origin": "cat8-catalog-overlay"
+    },
+    {
+      "slug": "emails/em-tariq-captable",
+      "content": "---\ntype: email\ntitle: \"Re: Revised Cap Table Following June Board Meeting\"\ndate: 2026-06-14\n---\n# Re: Revised Cap Table Following June Board Meeting\n\nFrom: [Tariq Hassan](people/tariq-hassan)\nTo: [Amara Okafor](user/amara-okafor)\nSent: 2026-06-14 20:45 UTC\n\nAmara — quick update after the June 10 board meeting: we have **not** sent the revised cap table yet. Outside legal counsel (Wilson Sonsini) is still finalizing the option-pool expansion and SAFE conversion schedule, so the revised cap table remains **pending from legal** (expected end of next week).\n",
+      "origin": "cat8-catalog-overlay"
+    }
+  ]
+}

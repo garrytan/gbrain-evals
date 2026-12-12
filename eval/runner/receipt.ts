@@ -45,7 +45,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { homedir, tmpdir } from 'node:os';
+import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
 
@@ -177,6 +177,38 @@ export interface DeliveredTokens {
   basis: string;
 }
 
+export const RESOURCE_ISOLATIONS = ['shared_host', 'exclusive', 'vm', 'container'] as const;
+export type ResourceIsolation = (typeof RESOURCE_ISOLATIONS)[number];
+
+export interface ResourceFloor {
+  cpu_count?: number;
+  mem_mb?: number;
+}
+
+/**
+ * Runtime host/container provenance stamped automatically by writeReceipt()
+ * to surface infrastructure noise without leaking hostnames, usernames, or
+ * machine-local paths (R34).
+ */
+export interface RuntimeEnvProvenance {
+  cpu_count: number;
+  total_mem_mb: number;
+  free_mem_mb: number;
+  loadavg_1m: number;
+  platform: string;
+  arch: string;
+  utc_iso: string;
+  resource_isolation: ResourceIsolation;
+  resource_floor?: ResourceFloor;
+  resource_ceiling_mult?: number;
+}
+
+export interface WriteReceiptOptions {
+  resource_isolation?: ResourceIsolation;
+  resource_floor?: ResourceFloor;
+  resource_ceiling_mult?: number;
+}
+
 export interface Receipt {
   schema_version: typeof RECEIPT_SCHEMA_VERSION | typeof LEGACY_RECEIPT_SCHEMA_VERSION;
   benchmark_version: string;
@@ -212,6 +244,8 @@ export interface Receipt {
   execution?: ExecutionIdentity;
   /** Gate outcomes, separate from run_status (execution). */
   gates?: GateOutcome[];
+  /** Optional v2 infra-noise runtime provenance populated automatically by writeReceipt(). */
+  runtime_env?: RuntimeEnvProvenance;
 }
 
 const RUN_STATUSES: RunStatus[] = ['completed', 'error', 'skipped', 'not_run'];
@@ -258,6 +292,7 @@ export function validateReceipt(obj: unknown): string[] {
   }
   if (typeof r.started_at !== 'string' || typeof r.finished_at !== 'string') v.push('started_at/finished_at missing');
   if (r.gates !== undefined) v.push(...validateGateOutcomes(r.gates));
+  if (r.runtime_env !== undefined) v.push(...validateRuntimeEnv(r.runtime_env));
   if (r.schema_version === RECEIPT_SCHEMA_VERSION) v.push(...validateV2(r, false));
   return v;
 }
@@ -281,6 +316,102 @@ export function sourceTreeScheme(tree: SourceTreeIdentity): SourceTreeScheme {
 
 const nonNegative = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const nullableString = (value: unknown) => value === null || typeof value === 'string';
+
+const ALLOWED_RUNTIME_ENV_KEYS = new Set([
+  'cpu_count', 'total_mem_mb', 'free_mem_mb', 'loadavg_1m', 'platform', 'arch',
+  'utc_iso', 'resource_isolation', 'resource_floor', 'resource_ceiling_mult',
+]);
+const ALLOWED_RESOURCE_FLOOR_KEYS = new Set(['cpu_count', 'mem_mb']);
+const FORBIDDEN_RUNTIME_ENV_KEYS = ['hostname', 'host', 'username', 'user', 'homedir', 'home', 'cwd'] as const;
+const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+/** Capture sanitized host/container runtime metrics without hostnames or local paths. */
+export function captureRuntimeEnv(options: WriteReceiptOptions = {}): RuntimeEnvProvenance {
+  const detectedCpus = typeof availableParallelism === 'function' ? availableParallelism() : cpus().length;
+  const cpuCount = Math.max(1, detectedCpus || cpus().length);
+  const totalMemMb = Math.max(0, Math.round(totalmem() / (1024 * 1024)));
+  const freeMemMb = Math.min(totalMemMb, Math.max(0, Math.round(freemem() / (1024 * 1024))));
+  const rawLoad = loadavg()[0];
+  const loadavg1m = Number.isFinite(rawLoad) && rawLoad >= 0 ? Math.round(rawLoad * 100) / 100 : 0;
+  const env: RuntimeEnvProvenance = {
+    cpu_count: cpuCount,
+    total_mem_mb: totalMemMb,
+    free_mem_mb: freeMemMb,
+    loadavg_1m: loadavg1m,
+    platform: process.platform,
+    arch: process.arch,
+    utc_iso: new Date().toISOString(),
+    resource_isolation: options.resource_isolation ?? 'shared_host',
+  };
+  if (options.resource_floor !== undefined) env.resource_floor = options.resource_floor;
+  if (options.resource_ceiling_mult !== undefined) env.resource_ceiling_mult = options.resource_ceiling_mult;
+  return env;
+}
+
+/** Validate optional v2 runtime_env block (accepts absent runtime_env on older receipts). */
+export function validateRuntimeEnv(env: unknown): string[] {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return ['runtime_env must be an object'];
+  const e = env as Record<string, unknown>;
+  const v: string[] = [];
+  for (const key of Object.keys(e)) {
+    if (e[key] === undefined) continue;
+    if ((FORBIDDEN_RUNTIME_ENV_KEYS as readonly string[]).includes(key)) {
+      v.push(`runtime_env must not include host, user, or path field "${key}"`);
+    } else if (!ALLOWED_RUNTIME_ENV_KEYS.has(key)) {
+      v.push(`runtime_env contains undeclared field "${key}"`);
+    }
+  }
+  if (typeof e.cpu_count !== 'number' || !Number.isInteger(e.cpu_count) || e.cpu_count < 1) {
+    v.push('runtime_env.cpu_count must be an integer >= 1');
+  }
+  if (!nonNegative(e.total_mem_mb)) v.push('runtime_env.total_mem_mb must be a finite number >= 0');
+  if (!nonNegative(e.free_mem_mb)) {
+    v.push('runtime_env.free_mem_mb must be a finite number >= 0');
+  } else if (nonNegative(e.total_mem_mb) && (e.free_mem_mb as number) > (e.total_mem_mb as number)) {
+    v.push('runtime_env.free_mem_mb cannot exceed total_mem_mb');
+  }
+  if (!nonNegative(e.loadavg_1m)) v.push('runtime_env.loadavg_1m must be a finite number >= 0');
+  if (typeof e.platform !== 'string' || e.platform.trim() === '' || MACHINE_LOCAL_PATH.test(e.platform)) {
+    v.push('runtime_env.platform must be a non-empty string without machine paths');
+  }
+  if (typeof e.arch !== 'string' || e.arch.trim() === '' || MACHINE_LOCAL_PATH.test(e.arch)) {
+    v.push('runtime_env.arch must be a non-empty string without machine paths');
+  }
+  if (typeof e.utc_iso !== 'string' || !UTC_ISO_RE.test(e.utc_iso) || Number.isNaN(Date.parse(e.utc_iso))) {
+    v.push('runtime_env.utc_iso must be a valid UTC ISO-8601 timestamp');
+  }
+  if (typeof e.resource_isolation !== 'string' || !RESOURCE_ISOLATIONS.includes(e.resource_isolation as ResourceIsolation)) {
+    v.push(`runtime_env.resource_isolation must be one of ${RESOURCE_ISOLATIONS.join('|')}`);
+  }
+  if (e.resource_floor !== undefined) {
+    const floor = e.resource_floor as Record<string, unknown> | null;
+    if (!floor || typeof floor !== 'object' || Array.isArray(floor)) {
+      v.push('runtime_env.resource_floor must be an object with positive cpu_count and/or mem_mb');
+    } else {
+      for (const fk of Object.keys(floor)) {
+        if (floor[fk] === undefined) continue;
+        if (!ALLOWED_RESOURCE_FLOOR_KEYS.has(fk)) {
+          v.push(`runtime_env.resource_floor contains undeclared field "${fk}"`);
+        }
+      }
+      const hasCpu = floor.cpu_count !== undefined;
+      const hasMem = floor.mem_mb !== undefined;
+      if (!hasCpu && !hasMem) v.push('runtime_env.resource_floor must specify cpu_count and/or mem_mb');
+      if (hasCpu && (typeof floor.cpu_count !== 'number' || !Number.isFinite(floor.cpu_count) || floor.cpu_count <= 0)) {
+        v.push('runtime_env.resource_floor.cpu_count must be a finite number > 0');
+      }
+      if (hasMem && (typeof floor.mem_mb !== 'number' || !Number.isFinite(floor.mem_mb) || floor.mem_mb <= 0)) {
+        v.push('runtime_env.resource_floor.mem_mb must be a finite number > 0');
+      }
+    }
+  }
+  if (e.resource_ceiling_mult !== undefined) {
+    if (typeof e.resource_ceiling_mult !== 'number' || !Number.isFinite(e.resource_ceiling_mult) || e.resource_ceiling_mult < 1) {
+      v.push('runtime_env.resource_ceiling_mult must be a finite number >= 1');
+    }
+  }
+  return v;
+}
 
 function validateV2(r: Record<string, unknown>, requireAll: boolean): string[] {
   const v: string[] = [];
@@ -492,9 +623,20 @@ function scrubPublished<T>(value: T, home: string, root: string): T {
   return scrubMachinePaths(value, root, home, tmpdir(), [[`${root}/`, ''], [root, '.'], [`${home}/.capy/work/`, '<work>/']]);
 }
 
-/** Atomic write: upgrade to v2, scrub machine-local paths, validate, write temp file in the same dir, rename over target. */
-export function writeReceipt(path: string, input: Receipt): void {
-  const receipt = scrubMachinePaths(upgradeReceipt(input), REPO_ROOT, '', '');
+/** Atomic write: populate runtime_env, upgrade to v2, scrub machine-local paths, validate, write temp file in the same dir, rename over target. */
+export function writeReceipt(path: string, input: Receipt, options?: WriteReceiptOptions): void {
+  let runtimeEnv = input.runtime_env;
+  if (runtimeEnv === undefined) {
+    runtimeEnv = captureRuntimeEnv(options);
+  } else if (options && typeof runtimeEnv === 'object' && runtimeEnv !== null && !Array.isArray(runtimeEnv)) {
+    runtimeEnv = {
+      ...runtimeEnv,
+      ...(options.resource_isolation !== undefined ? { resource_isolation: options.resource_isolation } : {}),
+      ...(options.resource_floor !== undefined ? { resource_floor: options.resource_floor } : {}),
+      ...(options.resource_ceiling_mult !== undefined ? { resource_ceiling_mult: options.resource_ceiling_mult } : {}),
+    };
+  }
+  const receipt = scrubMachinePaths(upgradeReceipt({ ...input, runtime_env: runtimeEnv }), REPO_ROOT, '', '');
   const violations = validateStoredReceipt(receipt);
   if (violations.length > 0) {
     throw new Error(`refusing to write invalid receipt (${receipt.category}): ${violations.join('; ')}`);

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { runCat5, CAT5_CATEGORY, type Claim, type Cat5Report } from './cat5-provenance.ts';
 import { runCat8, CAT8_CATEGORY, type SkillComplianceProbe, type Cat8Report } from './cat8-skill-compliance.ts';
+import type { Cat8PromptMode } from './cat8/model-router.ts';
 import { runCat9, CAT9_CATEGORY, ALL_WORKFLOWS, type WorkflowScenario, type Cat9Report } from './cat9-workflows.ts';
 import { ClaudeSonnetWithToolsAdapter, type AgentAdapterState } from './adapters/claude-sonnet-with-tools.ts';
 import { sanitizePage, type Page } from './types.ts';
@@ -45,6 +46,8 @@ export interface ProgrammaticOptions {
   expectedProductSha?: string;
   expectedPackageSha256?: string;
   isolatedRuntime?: { home: string; config: string; database: string };
+  /** Explicit Cat 8 promptMode override (defaults to pinned 'legacy' so regression baselines stay stable). */
+  promptMode?: Cat8PromptMode;
 }
 
 export interface ProgrammaticDependencies {
@@ -332,7 +335,8 @@ export async function runSituationRecallProgrammatic(
       if (catalog.category === 'cat5') {
         result.report = await runCat5({ ...shared, claims: catalog.claims, pagesBySlug, model: PROTOCOL_JUDGE_MODEL, client: dependencies?.judgeClient ?? liveClient });
       } else if (catalog.category === 'cat8') {
-        result.report = await runCat8({ ...shared, probes: catalog.probes, state: state!, client: dependencies?.agentClient ?? liveClient, corpusSha: hashes.corpus });
+        const pinnedPromptMode: Cat8PromptMode = options.promptMode ?? 'legacy';
+        result.report = await runCat8({ ...shared, probes: catalog.probes, state: state!, client: dependencies?.agentClient ?? liveClient, corpusSha: hashes.corpus, promptMode: pinnedPromptMode });
       } else {
         result.report = await runCat9({ ...shared, scenarios: catalog.scenarios, state: state!, pagesBySlug, agentClient: dependencies?.agentClient ?? liveClient, judge: { model: PROTOCOL_JUDGE_MODEL }, judgeClient: dependencies?.judgeClient ?? liveClient, corpusSha: hashes.corpus });
       }

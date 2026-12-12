@@ -12,13 +12,14 @@
  */
 import { budgetOptionsFrom } from '../budget-ledger.ts';
 import { paidWindowArgs, WindowRefusal } from '../paid-arm.ts';
-import { selectWorkstreams } from './corpus.ts';
+import { parseScaleProfile, selectWorkstreams } from './corpus.ts';
+import { regradeWriteHygieneRunDir } from './frontier.ts';
 import { createSharedPgliteEngine, GBRAIN_VERSION } from './gbrain-store.ts';
-import { renderStage0SummaryTable, runStage0Paid, Stage0GuardError } from './live-runner.ts';
+import { renderStage0SummaryTable, runStage0Paid, Stage0GuardError, validateStage0Arms } from './live-runner.ts';
 import { runWorkstreamArm } from './policies.ts';
 import { aggregateArmScore } from './scorer.ts';
 import { runSelftest } from './selftest.ts';
-import { STAGE0_ALLOWED_MODELS, WRITE_POLICY_ARMS, type WritePolicyArm } from './types.ts';
+import { STAGE0_ALLOWED_MODELS, WRITE_HYGIENE_SCALES, WRITE_POLICY_ARMS, type ScaleProfile, type WritePolicyArm } from './types.ts';
 
 function readFlag(argv: readonly string[], name: string): string | undefined {
   const eq = argv.find(a => a.startsWith(`${name}=`));
@@ -42,10 +43,11 @@ function isFlagPresent(argv: readonly string[], name: string): boolean {
 
 const USAGE = [
   'Usage:',
-  '  bun eval/runner/write-hygiene/cli.ts --selftest [--workstreams <1..10>] [--json]',
-  '  bun eval/runner/write-hygiene/cli.ts --keyless-baseline [--workstreams <1..10>] [--json]',
+  '  bun eval/runner/write-hygiene/cli.ts --selftest [--scale default|harder] [--workstreams <1..10>] [--json]',
+  '  bun eval/runner/write-hygiene/cli.ts --keyless-baseline [--scale default|harder] [--workstreams <1..10>] [--json]',
+  '  bun eval/runner/write-hygiene/cli.ts --mode regrade --input <run-dir> [--output <dir>] [--scale default|harder] [--json]',
   '  bun eval/runner/write-hygiene/cli.ts --stage0 --allow-paid --paid-window <unit> --window-cap-usd <amount> --budget-usd <amount> \\',
-  `      [--models ${STAGE0_ALLOWED_MODELS.join(',')}] [--arms ${WRITE_POLICY_ARMS.join(',')}] \\`,
+  `      [--scale default|harder] [--models ${STAGE0_ALLOWED_MODELS.join(',')}] [--arms ${WRITE_POLICY_ARMS.join(',')}] \\`,
   '      [--workstreams <1..10>] [--concurrency <1..4>] [--output <dir>] [--json]',
 ].join('\n');
 
@@ -64,8 +66,50 @@ export async function runCli(
     return { exitCode: 2, stdout: '', stderr: `Invalid --workstreams value: ${wsRaw} (expected integer 1..10)\n` };
   }
 
-  if (hasFlag(argv, '--selftest')) {
-    const report = await runSelftest({ workstreamLimit: wsLimit });
+  const scaleFlagPresent = isFlagPresent(argv, '--scale');
+  const scaleRaw = readFlag(argv, '--scale');
+  if (scaleFlagPresent && scaleRaw === undefined) {
+    return { exitCode: 2, stdout: '', stderr: `Missing value for --scale (expected ${WRITE_HYGIENE_SCALES.join(' or ')})\n` };
+  }
+  let scale: ScaleProfile = 'default';
+  if (scaleRaw !== undefined) {
+    try {
+      scale = parseScaleProfile(scaleRaw);
+    } catch (err) {
+      return { exitCode: 2, stdout: '', stderr: `${err instanceof Error ? err.message : String(err)}\n` };
+    }
+  }
+
+  const modeFlag = readFlag(argv, '--mode');
+  if (modeFlag === 'regrade' || hasFlag(argv, '--regrade')) {
+    const inputDir = readFlag(argv, '--input');
+    if (!inputDir) {
+      return { exitCode: 2, stdout: '', stderr: 'Missing required --input <run-dir> for --mode regrade\n' };
+    }
+    const outputDir = readFlag(argv, '--output');
+    try {
+      const res = await regradeWriteHygieneRunDir(inputDir, {
+        ...(outputDir ? { outputDir } : {}),
+        ...(scaleFlagPresent ? { scale } : {}),
+      });
+      if (jsonOut) {
+        return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+      }
+      const summary = [
+        `write-hygiene offline regrade (scale=${res.scale}, network_attempts=${res.network_attempts}): PASS`,
+        `  reward.json: ${res.rewardPath}`,
+        `  grading.json: ${res.gradingPath}`,
+        `  transcript-audit.md: ${res.auditPath}`,
+        `  overall_score=${res.reward.overall_score.toFixed(4)} pass@1=${res.reward.pass_at_1.toFixed(4)} pass^3=${res.reward.pass_pow_3 !== null ? res.reward.pass_pow_3.toFixed(4) : 'n/a'} otq=${res.reward.trajectory.mean_otq.toFixed(4)} regressive_flips=${res.reward.trajectory.total_regressive_flips}`,
+      ].join('\n');
+      return { exitCode: 0, stdout: summary + '\n', stderr: '' };
+    } catch (err) {
+      return { exitCode: 1, stdout: '', stderr: `${err instanceof Error ? err.message : String(err)}\n` };
+    }
+  }
+
+  if (hasFlag(argv, '--selftest') || modeFlag === 'selftest') {
+    const report = await runSelftest({ workstreamLimit: wsLimit, scale });
     if (jsonOut) {
       return { exitCode: report.ok ? 0 : 1, stdout: JSON.stringify(report, null, 2) + '\n', stderr: '' };
     }
@@ -89,7 +133,7 @@ export async function runCli(
   }
 
   if (hasFlag(argv, '--keyless-baseline')) {
-    const workstreams = selectWorkstreams(undefined, wsLimit ?? 10);
+    const workstreams = selectWorkstreams(undefined, wsLimit ?? (scale === 'harder' ? 3 : 10), { scale });
     const sharedEngine = await createSharedPgliteEngine();
     const cards = [];
     try {
@@ -163,20 +207,21 @@ export async function runCli(
           stderr: `Missing value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n`,
         };
       }
-      const arms = armsFlagPresent
-        ? (armsRaw!.split(',').map(s => s.trim()).filter(Boolean) as WritePolicyArm[])
+      const rawArms = armsFlagPresent
+        ? armsRaw!.split(',').map(s => s.trim()).filter(Boolean)
         : [...WRITE_POLICY_ARMS];
-      if (arms.length === 0) {
+      if (rawArms.length === 0) {
         return {
           exitCode: 2,
           stdout: '',
           stderr: `Empty value for --arms. Expected one or more of: ${WRITE_POLICY_ARMS.join(', ')}\n`,
         };
       }
-      for (const a of arms) {
-        if (!WRITE_POLICY_ARMS.includes(a)) {
-          return { exitCode: 2, stdout: '', stderr: `Unknown arm ${JSON.stringify(a)}. Expected one of: ${WRITE_POLICY_ARMS.join(', ')}\n` };
-        }
+      let arms: WritePolicyArm[];
+      try {
+        arms = validateStage0Arms(rawArms);
+      } catch (err) {
+        return { exitCode: 2, stdout: '', stderr: `${err instanceof Error ? err.message : String(err)}\n` };
       }
 
       const concFlagPresent = isFlagPresent(argv, '--concurrency');
@@ -204,6 +249,7 @@ export async function runCli(
       const receipt = await runStage0Paid({
         models,
         arms,
+        scale,
         workstreamLimit: wsLimit,
         concurrency,
         allowPaid,

@@ -9670,7 +9670,7 @@
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "openai:gpt-6.2-astra"
+              "openai:gpt-6.3-astra"
             ],
             "readers": null,
             "sample": null,
@@ -9680,8 +9680,8 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
-              "gemini:gemini-4-neon": "openai:gpt-6.2-astra"
+              "anthropic:claude-opus-5-5": "openai:gpt-6.3-astra",
+              "gemini:gemini-4-neon": "openai:gpt-6.3-astra"
             }
           },
           "judge_repeats": null,
@@ -9843,7 +9843,7 @@
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "openai:gpt-6.2-astra"
+              "openai:gpt-6.3-astra"
             ],
             "readers": null,
             "sample": null,
@@ -9853,8 +9853,8 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "anthropic:claude-opus-5-5": "openai:gpt-6.2-astra",
-              "gemini:gemini-4-neon": "openai:gpt-6.2-astra"
+              "anthropic:claude-opus-5-5": "openai:gpt-6.3-astra",
+              "gemini:gemini-4-neon": "openai:gpt-6.3-astra"
             }
           },
           "judge_repeats": null,

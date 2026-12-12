@@ -136,7 +136,7 @@ export interface Cat5Report {
 export interface Cat5Config {
   /** Anthropic client. Defaults to lazy singleton reading ANTHROPIC_API_KEY. */
   client?: Anthropic;
-  /** Judge model id. Default: DEFAULT_JUDGE_MODEL (gpt-6.2-astra). */
+  /** Judge model id. Default: DEFAULT_JUDGE_MODEL (gpt-6.3-astra). */
   model?: string;
   /** Max tokens per judge call. Default 400. */
   maxTokens?: number;
@@ -148,7 +148,7 @@ export interface Cat5Config {
 
 // ─── Defaults ────────────────────────────────────────────────────────
 
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.2-astra';
+export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
 const DEFAULT_MAX_TOKENS = 400;
 const DEFAULT_THRESHOLD = 0.9;
 

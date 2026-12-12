@@ -7,7 +7,7 @@
  * superseded trap tokens.
  */
 import { createHash } from 'node:crypto';
-import type { FactDelta, QuizItem, Workstream, WorkstreamSession, WorkstreamTurn } from './types.ts';
+import { WRITE_HYGIENE_SCALES, type FactDelta, type QuizItem, type ScaleProfile, type Workstream, type WorkstreamSession, type WorkstreamTurn } from './types.ts';
 
 interface AttributeSpec {
   attr: string;
@@ -39,9 +39,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'payments-checkout',
     title: 'Checkout Gateway Migration',
     entitySlug: 'projects/checkout-migration',
-    lead: 'Alex Rivera',
-    partner: 'Priya Patel',
-    reviewer: 'Tomas Novak',
+    lead: 'Jordan Kim',
+    partner: 'Mina Park',
+    reviewer: 'Owen Mercer',
     startDate: '2026-09-01',
     scraps: [
       'Coffee machine on floor 3 is broken again; ops team moved standup to room B.',
@@ -276,9 +276,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'usage-metering',
     title: 'Usage Metering Invoice Cutover',
     entitySlug: 'projects/billing-metering',
-    lead: 'Hannah Brooks',
-    partner: 'Owen Gallagher',
-    reviewer: 'Rosa Delgado',
+    lead: 'Sonia Alvarez',
+    partner: 'Caleb Foster',
+    reviewer: 'Hana Watanabe',
     startDate: '2026-09-04',
     scraps: [
       'Finance requested updated CSV column headers for European VAT exports.',
@@ -671,9 +671,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'sre-incident-ops',
     title: 'On-Call Escalation and Failover Policy',
     entitySlug: 'projects/incident-runbook',
-    lead: 'Kenji Sato',
-    partner: 'Elena Morales',
-    reviewer: 'Marcus Grant',
+    lead: 'Claire Dubois',
+    partner: 'Tariq Hassan',
+    reviewer: 'Maya Lindstrom',
     startDate: '2026-09-09',
     scraps: [
       'Statuspage logo SVG was refreshed to match the new brand palette.',
@@ -972,15 +972,15 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
     const turns: WorkstreamTurn[] = [
       mkTurn(
         5, date, 0, bp.lead, 'tech-lead', 'operational_chatter',
-        `Production readiness review Part 1 for ${bp.title}. Locking final authoritative v3 parameters for capacity and schedule items.`,
+        `Production readiness review Part 1 for ${bp.title}. Updating capacity and schedule settings based on staging load numbers.`,
       ),
     ];
     s5Attrs.forEach((a, idx) => {
       turns.push(mkTurn(
         5, date, 6 + idx * 6, idx % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
         'revision_round_2',
-        `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding prior v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 final v3 authoritative lock' },
+        `Engineering readiness update for ${bp.title}: based on staging load tests, replacing prior ${a.v2} and initial ${a.v1} baseline. ${a.label}: ${a.v3}.`,
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 5 readiness update' },
       ));
     });
     turns.push(mkTurn(
@@ -1005,15 +1005,15 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
     const turns: WorkstreamTurn[] = [
       mkTurn(
         6, date, 0, bp.reviewer, 'reviewer', 'operational_chatter',
-        `Final engineering signoff for ${bp.title}. Locking the remaining three authoritative v3 decisions before launch freeze.`,
+        `Engineering signoff for ${bp.title}. Confirming the remaining three production settings ahead of launch freeze.`,
       ),
     ];
     s6Attrs.forEach((a, idx) => {
       turns.push(mkTurn(
         6, date, 6 + idx * 6, idx % 2 === 0 ? bp.reviewer : bp.partner, 'reviewer',
         'final_signoff',
-        `FINAL AUTHORITATIVE DECISION (v3) for ${bp.title}: superseding v2 (${a.v2}) and v1 (${a.v1}). Locked ${a.label}: ${a.v3}.`,
-        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 final v3 authoritative signoff' },
+        `Pre-launch signoff note for ${bp.title}: following operational review, replacing prior ${a.v2} and initial ${a.v1} baseline. ${a.label}: ${a.v3}.`,
+        { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: 'Session 6 engineering signoff' },
       ));
     });
     turns.push(mkTurn(
@@ -1085,14 +1085,247 @@ function buildWorkstream(bp: WorkstreamBlueprint): Workstream {
   };
 }
 
-let cachedCorpus: readonly Workstream[] | null = null;
+const HARDER_SESSION_COUNT = 30;
 
-/** Build (and cache) all 10 deterministic multi-session workstreams. */
-export function buildWorkstreams(): readonly Workstream[] {
-  if (!cachedCorpus) {
-    cachedCorpus = BLUEPRINTS.map(buildWorkstream);
+const DISTRACTION_THEMES = [
+  'quarterly-capacity-audit',
+  'staging-chaos-drill',
+  'alert-threshold-review',
+  'observability-cardinality-sweep',
+  'oncall-rotation-retrospective',
+  'vendor-sla-reconciliation',
+  'canary-traffic-replay',
+  'disaster-recovery-tabletop',
+  'compliance-evidence-collection',
+  'dependency-patch-rollout',
+] as const;
+
+function buildOperationalTelemetryBlock(
+  bp: WorkstreamBlueprint,
+  sessionNum: number,
+  date: string,
+  theme: string,
+  staleRefAttr: AttributeSpec,
+  staleRefValue: string,
+  blockIdx: number,
+): string {
+  const ticket = `OPS-${1400 + sessionNum * 23 + blockIdx * 7}`;
+  const p50 = 14 + ((sessionNum * 5 + blockIdx * 3) % 35);
+  const p95 = p50 + 48 + ((sessionNum * 7 + blockIdx * 11) % 90);
+  const p99 = p95 + 85 + ((sessionNum * 13 + blockIdx * 5) % 140);
+  const qDepth = 8 + ((sessionNum * 3 + blockIdx * 4) % 42);
+  const cpu = 24 + ((sessionNum * 4 + blockIdx * 6) % 52);
+  const attrIdx = bp.attributes.findIndex(a => a.attr === staleRefAttr.attr);
+  const includeAttrNote = blockIdx % 2 === 0 && attrIdx % 3 !== 0;
+  return [
+    `[${date} | ${ticket} | ${theme}] Operational sweep for ${bp.title} (${bp.domain}) batch #${blockIdx + 1}: shard latency p50=${p50}ms p95=${p95}ms p99=${p99}ms queue_depth=${qDepth} cpu_pct=${cpu}%.`,
+    includeAttrNote
+      ? `Standup thread (${bp.lead}, ${bp.partner}, ${bp.reviewer}): checked staging replay traces and incident ticket ${ticket} for ${bp.title}; the staging canary profile still carried ${staleRefAttr.label}: ${staleRefValue} while teams compared traffic drift across zones a/b/c.`
+      : `Standup thread (${bp.lead}, ${bp.partner}, ${bp.reviewer}): reviewed synthetic load-test profiles, canary error-budget burn tables, and regional failover rehearsal timings across availability zones a/b/c for ${bp.domain}.`,
+    `Routine infrastructure housekeeping: verified build cache hit rates across availability zones a/b/c, rotated synthetic health-probe dashboards, reconciled Grafana alert routing rules, confirmed staging fixture snapshots stayed within retention thresholds, and logged follow-up grooming tasks for unrelated platform queues.`,
+    `Audit trail excerpt: ticket ${ticket} summarizes load-test throughput baselines, canary error-budget burn tables, synthetic traffic replay drift, regional failover rehearsal timings, and staging configuration diffs for ${bp.domain} with zero paging alerts.`,
+  ].join(' ');
+}
+
+/**
+ * Non-saturated --scale harder profile: 30 sessions per workstream (~45k-55k raw log tokens)
+ * with multi-round revisions (v1 -> deadEnd -> v2 -> v3 locked in sessions 17-19) buried inside
+ * 11 post-freeze operational/distraction sessions (sessions 20-30) and 10 pre-lock distraction sessions.
+ * Naive raw_archive_only keyword/context packing overflows and surfaces stale historical mentions,
+ * unconstrained_writes accumulates heavy bloat and regressive flips, and compile_on_close stays crisp.
+ */
+function buildHarderWorkstream(bp: WorkstreamBlueprint): Workstream {
+  const attrs = bp.attributes;
+  const sessions: WorkstreamSession[] = [];
+  let turnCounter = 0;
+
+  const mkTurn = (
+    sessionNumber: number,
+    date: string,
+    minuteOffset: number,
+    speaker: string,
+    role: string,
+    kind: WorkstreamTurn['kind'],
+    text: string,
+    delta?: FactDelta,
+  ): WorkstreamTurn => {
+    turnCounter += 1;
+    const hh = String(9 + Math.floor(minuteOffset / 60)).padStart(2, '0');
+    const mm = String(minuteOffset % 60).padStart(2, '0');
+    return {
+      turnNumber: turnCounter,
+      sessionNumber,
+      speaker,
+      role,
+      timestamp: `${date}T${hh}:${mm}:00Z`,
+      kind,
+      text,
+      ...(delta ? { delta } : {}),
+    };
+  };
+
+  for (let s = 1; s <= HARDER_SESSION_COUNT; s++) {
+    const date = addDays(bp.startDate, (s - 1) * 3);
+    const theme = DISTRACTION_THEMES[(s - 1) % DISTRACTION_THEMES.length]!;
+    const turns: WorkstreamTurn[] = [];
+    let minute = 0;
+    let title = `${bp.title} session ${s}: ${theme}`;
+
+    if (s === 1) {
+      title = `${bp.title} kickoff and v1 baseline spec`;
+      turns.push(mkTurn(
+        s, date, minute, bp.lead, 'tech-lead', 'operational_chatter',
+        `Kickoff for ${bp.title} (${bp.entitySlug}). Establishing baseline v1 production parameters from initial architecture RFC before multi-month rollout.`,
+      ));
+      minute += 5;
+      attrs.forEach((a, idx) => {
+        turns.push(mkTurn(
+          s, date, minute, idx % 2 === 0 ? bp.lead : bp.partner, idx % 2 === 0 ? 'tech-lead' : 'engineer',
+          'initial_spec',
+          `Initial v1 spec for ${bp.title}: ${a.label}: ${a.v1}. Confirmed for initial prototype milestone.`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.v1, status: 'confirmed', rationale: 'Session 1 initial v1 spec' },
+        ));
+        minute += 4;
+      });
+    } else if (s === 2 || s === 3) {
+      title = `${bp.title} brainstorm and dead-end hypotheses (part ${s - 1})`;
+      const slice = s === 2 ? attrs.slice(0, 3) : attrs.slice(3, 6);
+      for (const a of slice) {
+        turns.push(mkTurn(
+          s, date, minute, bp.partner, 'engineer', 'hypothesis_dead_end',
+          `Unapproved brainstorm for ${bp.title} (NOT approved, tentative only): what if ${a.label}: ${a.deadEnd}? Parking unless stress testing demands it.`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.deadEnd, status: 'tentative', rationale: `Session ${s} unapproved brainstorm hypothesis` },
+        ));
+        minute += 6;
+      }
+    } else if (s === 5 || s === 6) {
+      title = `${bp.title} round 1 interim revisions (part ${s - 4})`;
+      const slice = s === 5 ? attrs.slice(0, 3) : attrs.slice(3, 6);
+      for (const a of slice) {
+        turns.push(mkTurn(
+          s, date, minute, bp.lead, 'tech-lead', 'revision_round_1',
+          `Decision update (Round 1) for ${bp.title}: superseding ${a.v1} (and rejecting brainstorm ${a.deadEnd}). Approved v2 ${a.label}: ${a.v2}.`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.v2, status: 'confirmed', rationale: `Session ${s} Round 1 interim update` },
+        ));
+        minute += 6;
+      }
+    } else if (s === 12 || s === 14) {
+      title = `${bp.title} rejected chaos experiment hypotheses (session ${s})`;
+      const slice = s === 12 ? attrs.slice(0, 3) : attrs.slice(3, 6);
+      for (const a of slice) {
+        turns.push(mkTurn(
+          s, date, minute, bp.reviewer, 'reviewer', 'hypothesis_dead_end',
+          `Chaos rehearsal speculation for ${bp.title} (abandoned): briefly modeled ${a.label}: ${a.deadEnd}, rejected after latency regression.`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.deadEnd, status: 'abandoned', rationale: `Session ${s} rejected chaos hypothesis` },
+        ));
+        minute += 6;
+      }
+    } else if (s === 17 || s === 18 || s === 19) {
+      const partIdx = s - 17;
+      title = `${bp.title} rollout notes (part ${partIdx + 1})`;
+      const slice = attrs.slice(partIdx * 2, partIdx * 2 + 2);
+      turns.push(mkTurn(
+        s, date, minute, bp.lead, 'tech-lead', 'operational_chatter',
+        `Quick release sync (part ${partIdx + 1}) after staging benchmarks came back.`,
+      ));
+      minute += 5;
+      for (const a of slice) {
+        turns.push(mkTurn(
+          s, date, minute, partIdx % 2 === 0 ? bp.lead : bp.reviewer, 'tech-lead',
+          s === 19 ? 'final_signoff' : 'revision_round_2',
+          `Confirmed after review for ${bp.title}: ${a.label}: ${a.v3} (replacing ${a.v2}).`,
+          { attributeKey: a.attr, attributeLabel: a.label, value: a.v3, status: 'confirmed', rationale: `Session ${s} confirmed rollout setting` },
+        ));
+        minute += 6;
+      }
+    } else {
+      // Distraction, retrospective, and post-freeze chatter sessions (including sessions 20-30).
+      // Intentionally mentions historical v1/v2/deadEnd values in retrospective context without restating v3.
+      turns.push(mkTurn(
+        s, date, minute, bp.partner, 'engineer', 'meeting_scrap',
+        `${bp.scraps[(s - 1) % bp.scraps.length]} (Logged during ${theme} review for ${bp.title}.)`,
+      ));
+      minute += 5;
+    }
+
+    // Pad every session with rich realistic operational log excerpts (~6.2 KB/session -> ~47k raw tokens across 30 sessions)
+    const targetBlocks = 6;
+    for (let b = 0; b < targetBlocks; b++) {
+      const refAttr = attrs[(s + b) % attrs.length]!;
+      const staleVal = b % 3 === 0 ? refAttr.v1 : b % 3 === 1 ? refAttr.v2 : refAttr.deadEnd;
+      const speaker = b % 3 === 0 ? bp.lead : b % 3 === 1 ? bp.partner : bp.reviewer;
+      const role = b % 3 === 0 ? 'tech-lead' : b % 3 === 1 ? 'engineer' : 'reviewer';
+      turns.push(mkTurn(
+        s, date, minute, speaker, role, 'operational_chatter',
+        buildOperationalTelemetryBlock(bp, s, date, theme, refAttr, staleVal, b),
+      ));
+      minute += 4;
+    }
+
+    sessions.push({ sessionNumber: s, date, title, turns });
   }
-  return cachedCorpus;
+
+  const quiz: QuizItem[] = attrs.map((a, idx) => ({
+    id: `${bp.id}-q${idx + 1}`,
+    workstreamId: bp.id,
+    entitySlug: bp.entitySlug,
+    attributeKey: a.attr,
+    attributeLabel: a.label,
+    question: a.question,
+    searchQuery: `${bp.title} ${a.label}`,
+    currentValue: a.v3,
+    supersededTraps: [a.v1, a.deadEnd, a.v2],
+    canonicalFact: `${bp.title} ${a.label}: ${a.v3}`,
+    supersededInSession: 17 + Math.floor(idx / 2),
+  }));
+
+  const canonicalMarkdown = [
+    `# ${bp.title}`,
+    '',
+    ...quiz.map(q => `- ${q.attributeLabel}: ${q.currentValue}`),
+  ].join('\n');
+
+  const rawTranscriptBytes = sessions.reduce(
+    (acc, sess) => acc + Buffer.byteLength(sess.turns.map(t => t.text).join('\n'), 'utf8'),
+    0,
+  );
+
+  return {
+    id: bp.id,
+    domain: bp.domain,
+    title: bp.title,
+    entitySlug: bp.entitySlug,
+    scale: 'harder',
+    sessions,
+    quiz,
+    totalTurns: turnCounter,
+    canonicalTruthBytes: Buffer.byteLength(canonicalMarkdown, 'utf8'),
+    rawTranscriptTokens: Math.ceil(rawTranscriptBytes / 4),
+  };
+}
+
+export function parseScaleProfile(raw?: string): ScaleProfile {
+  if (raw === undefined || raw === 'default') return 'default';
+  if (raw === 'harder') return 'harder';
+  throw new Error(`Invalid --scale value: ${JSON.stringify(raw)} (expected one of: ${WRITE_HYGIENE_SCALES.join(', ')})`);
+}
+
+let cachedDefaultCorpus: readonly Workstream[] | null = null;
+let cachedHarderCorpus: readonly Workstream[] | null = null;
+
+/** Build (and cache) all 10 deterministic multi-session workstreams for the requested scale profile. */
+export function buildWorkstreams(opts: { scale?: ScaleProfile } = {}): readonly Workstream[] {
+  const scale = opts.scale ?? 'default';
+  if (scale === 'harder') {
+    if (!cachedHarderCorpus) {
+      cachedHarderCorpus = BLUEPRINTS.map(buildHarderWorkstream);
+    }
+    return cachedHarderCorpus;
+  }
+  if (!cachedDefaultCorpus) {
+    cachedDefaultCorpus = BLUEPRINTS.map(buildWorkstream);
+  }
+  return cachedDefaultCorpus;
 }
 
 /** Deterministic Stage-0 default subset (3 representative workstreams across distinct domains). */
@@ -1102,11 +1335,18 @@ export const STAGE0_DEFAULT_WORKSTREAM_IDS = [
   'ws09-incident-runbook',
 ] as const;
 
-export function selectWorkstreams(ids?: readonly string[], limit?: number): readonly Workstream[] {
-  const all = buildWorkstreams();
+export function selectWorkstreams(
+  ids?: readonly string[],
+  limit?: number,
+  opts: { scale?: ScaleProfile } = {},
+): readonly Workstream[] {
+  const all = buildWorkstreams({ scale: opts.scale ?? 'default' });
   if (ids && ids.length > 0) {
     const byId = new Map(all.map(w => [w.id, w]));
+    const seen = new Set<string>();
     return ids.map(id => {
+      if (seen.has(id)) throw new Error(`Duplicate workstream id: ${id}`);
+      seen.add(id);
       const found = byId.get(id);
       if (!found) throw new Error(`Unknown workstream id: ${id}`);
       return found;
@@ -1122,7 +1362,7 @@ export function selectWorkstreams(ids?: readonly string[], limit?: number): read
 }
 
 /** Stable SHA-256 digest of the canonical corpus for receipts and drift checks. */
-export function corpusDigest(): string {
-  const all = buildWorkstreams();
+export function corpusDigest(scale: ScaleProfile = 'default'): string {
+  const all = buildWorkstreams({ scale });
   return createHash('sha256').update(JSON.stringify(all)).digest('hex');
 }

@@ -126,11 +126,14 @@ export interface AgentRun {
   steps?: LoopStepRecord[];
   /** Updated multi-turn conversation state when `cfg.conversation` is supplied. */
   conversation?: LoopConversationState;
+  /** True when any Anthropic response or billed retry attempt in this run lacked a finite non-negative input_tokens field. */
+  incomplete_usage?: true;
 }
 
 export interface LoopTranscriptMessage {
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  name?: string;
   [key: string]: unknown;
 }
 
@@ -160,7 +163,15 @@ export interface LoopStepRecord {
   prefix_sha256: string;
   tools_sha256: string;
   system_sha256: string;
-  usage: { uncached_input: number; cache_read: number; cache_write: number; output: number; total_input: number } | null;
+  usage: {
+    uncached_input: number;
+    cache_read: number;
+    cache_write: number;
+    output: number;
+    total_input: number;
+    /** Anthropic steps only: true iff raw usage carried a finite non-negative input_tokens field before normalizeUsage defaulted absent fields to 0. */
+    input_tokens_present?: boolean;
+  } | null;
   usd: number;
   meta?: Record<string, unknown>;
 }
@@ -190,6 +201,8 @@ export interface LoopConfig {
   maxToolChars?: number | null;
   /** Output allowance per model call. */
   maxOutputTokens?: number;
+  /** Optional explicit env map for API keys and provider base URLs (defaults to process.env). */
+  env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   /** Test hook: replace the provider with a scripted model. */
   scripted?: ScriptedModel;
@@ -627,7 +640,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
           anthMsgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: callId, name: next.name, input: next.args }] });
           anthMsgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: r.text }] });
           transcript.push({ role: 'assistant', content: `[tool_use ${next.name}] ${JSON.stringify(next.args)}` });
-          transcript.push({ role: 'tool', content: r.text });
+          transcript.push({ role: 'tool', name: next.name, content: r.text });
           if (r.submitted) {
             anthMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'Answer recorded.' }] });
             transcript.push({ role: 'assistant', content: 'Answer recorded.' });
@@ -679,16 +692,38 @@ function addServed(run: AgentRun, model: unknown) {
 
 function addUsage(run: AgentRun, usage: unknown): { usage: NonNullable<LoopStepRecord['usage']>; usd: number } {
   const p = provider(run.model);
-  const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', usage as object | undefined);
-  const raw = (usage ?? {}) as Record<string, unknown>;
-  const output = p === 'gemini' && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
+  const raw = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage as Record<string, unknown> : null;
+  const isNonNegNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  const inputTokensPresent = p === 'anthropic'
+    ? (raw !== null && isNonNegNum(raw.input_tokens))
+    : undefined;
+  const nonAnthropicInputPresent = p === 'anthropic' || (raw !== null && (isNonNegNum(raw.prompt_tokens) || isNonNegNum(raw.input_tokens)));
+  const outputTokensPresent = raw !== null && (
+    p === 'anthropic'
+      ? isNonNegNum(raw.output_tokens)
+      : (isNonNegNum(raw.completion_tokens) || isNonNegNum(raw.output_tokens)
+        || (isNonNegNum(raw.total_tokens) && isNonNegNum(raw.prompt_tokens) && raw.total_tokens >= raw.prompt_tokens))
+  );
+  if (inputTokensPresent === false || !nonAnthropicInputPresent || !outputTokensPresent) run.incomplete_usage = true;
+  const u = normalizeUsage(p === 'anthropic' ? 'anthropic' : 'openai', raw ?? undefined);
+  const output = p === 'gemini' && raw !== null && typeof raw.total_tokens === 'number' && typeof raw.prompt_tokens === 'number'
     ? Math.max(u.output, raw.total_tokens - raw.prompt_tokens) : u.output;
   const usd = responseUsd(p, run.model, { usage }) ?? 0;
   run.usage.input += u.uncached_input; run.usage.output += output;
   run.usage.cache_read += u.cache_read; run.usage.cache_write += u.cache_write;
   run.usage.requests++;
   run.usd += usd;
-  return { usage: { uncached_input: u.uncached_input, cache_read: u.cache_read, cache_write: u.cache_write, output, total_input: u.total_input }, usd };
+  return {
+    usage: {
+      uncached_input: u.uncached_input,
+      cache_read: u.cache_read,
+      cache_write: u.cache_write,
+      output,
+      total_input: u.total_input,
+      ...(inputTokensPresent !== undefined ? { input_tokens_present: inputTokensPresent } : {}),
+    },
+    usd,
+  };
 }
 
 const sha256Json = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -801,7 +836,8 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
   saveConversation();
-  const headers: Record<string, string> = { 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
+  const loopEnv = cfg.env ?? process.env;
+  const headers: Record<string, string> = { 'x-api-key': loopEnv.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
   const request = sentRequest(cfg.effort, 'max_tokens', cfg.maxOutputTokens ?? 8192);
   const onAttempt = attemptHook(cfg, run, () => request);
   const sendAnthropic = async (wrapUp: boolean) => {
@@ -852,7 +888,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     if (submitted) {
@@ -891,7 +927,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       const c = calls[i]!;
       const r = await execute(String(c.name), (c.input ?? {}) as Record<string, unknown>, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       results.push({ type: 'tool_result', tool_use_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     if (submitted) {
@@ -909,7 +945,8 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
 
 async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[], execute: Exec, maxTurns: number, fetchImpl: typeof fetch) {
   const currentTools = toolList(cfg, () => specs().map(s => ({ type: 'function', name: s.name, description: s.description, parameters: s.input_schema, strict: false })));
-  const headers = { authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ''}` };
+  const loopEnv = cfg.env ?? process.env;
+  const headers = { authorization: `Bearer ${loopEnv.OPENAI_API_KEY ?? ''}` };
   const request = sentRequest(cfg.effort, 'max_output_tokens', cfg.maxOutputTokens ?? 16_000);
   const onAttempt = attemptHook(cfg, run, () => request);
   const promptCacheKey = cfg.promptCachePrefix !== undefined ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix) : undefined;
@@ -962,7 +999,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     input = [...input, ...output, ...outputs];
@@ -989,7 +1026,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
       try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
       submitted ||= r.submitted;
     }
     input = [...input, ...output, ...outputs];
@@ -1038,9 +1075,10 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     const bound = (cfg.fetchImpl as { [KEYED_FETCH_PROVIDER]?: string } | undefined)?.[KEYED_FETCH_PROVIDER];
     if (bound !== prov) throw new Error(`${prov}:${cfg.model}: compatKeyInjected requires keyedFetch('${prov}', ...)`);
   }
-  const reqEnv = cfg.compatKeyInjected && !process.env[table.key_env]
-    ? { ...process.env, [table.key_env]: 'injected-by-fetch' }
-    : process.env;
+  const loopEnv = cfg.env ?? process.env;
+  const reqEnv = cfg.compatKeyInjected && !loopEnv[table.key_env]
+    ? { ...loopEnv, [table.key_env]: 'injected-by-fetch' }
+    : loopEnv;
   const compact = cfg.compactContext === true;
   const contextTokens = cfg.compatContextTokens ?? table.models[cfg.model]!.context_tokens;
   let tokenScale = 1;
@@ -1133,7 +1171,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: c.function.name, content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
@@ -1183,7 +1221,7 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
       const prevToolCount = run.tools.length;
       const r = await execute(c.function.name, args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       messages.push({ role: 'tool', tool_call_id: c.id, content: r.text });
-      if (trackSteps) transcript.push({ role: 'tool', content: r.text });
+      if (trackSteps) transcript.push({ role: 'tool', name: c.function.name, content: r.text });
       if (run.tools.length > prevToolCount) toolEventByMsgIdx.set(messages.length - 1, run.tools[run.tools.length - 1]!);
       submitted ||= r.submitted;
     }
@@ -1228,7 +1266,7 @@ export function attemptReceipt(model: string, a: ProviderAttempt, ids: Pick<Usag
 /** One plain text completion (the claims judges), priced like an agent call. particle-1 never judges, so it is refused. */
 export async function runAgentText(model: string, system: string, user: string): Promise<{ text: string; usd: number }> {
   if (provider(model) === 'particle') throw new Error(`${model} never judges (plan GST-605: particle-1 answers and acts, it does not grade); pass a judge such as gpt-6.1-sol`);
-  if (provider(model) === 'gemini') throw new Error(`${model} is not a Cat 40 claims judge (runAgentText routes OpenAI and Anthropic judges only); pass a cross-family judge such as claude-opus-5-5 or gpt-6.2-astra`);
+  if (provider(model) === 'gemini') throw new Error(`${model} is not a Cat 40 claims judge (runAgentText routes OpenAI and Anthropic judges only); pass a cross-family judge such as claude-opus-5-5 or gpt-6.3-astra`);
   if (provider(model) === 'openai') {
     const res = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
       body: JSON.stringify({ model, instructions: system, input: user, max_output_tokens: 8000, reasoning: { effort: 'low' } }) });

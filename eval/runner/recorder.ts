@@ -51,6 +51,7 @@ export interface TranscriptTurn {
     input_tokens: number;
     output_tokens: number;
     stop_reason?: string;
+    assistant_text?: string;
   };
   tool_call?: {
     tool_name: string;

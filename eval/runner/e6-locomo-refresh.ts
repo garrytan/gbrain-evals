@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import {
   BudgetRun,
   chatPrice,
@@ -26,7 +26,7 @@ import {
 } from './fleet-preflight.ts';
 import { importGbrain, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { attestPreregistration } from './prereg.ts';
-import { loadCorpus, type Conversation, type MemoryQuestion, type Session } from './memory-qa/corpus.ts';
+import { loadCorpus, type Conversation, type Corpus, type MemoryQuestion, type Session } from './memory-qa/corpus.ts';
 import {
   CALIBRATED_JUDGE_SETTINGS,
   crossFamilyJudgeProblem,
@@ -69,11 +69,16 @@ import {
 } from './systems/baselines.ts';
 import { GbrainShootoutSystem, type GbrainModules } from './systems/gbrain.ts';
 import {
+  APPROX_COUNTER,
   packContext,
+  packNative,
   readerCounter,
+  renderHistoryByEventTime,
   strictSources,
   validateSources,
+  type PackCounter,
 } from './systems/render-v2.ts';
+import type { Item } from './systems/types.ts';
 import { Sanitizer, eventTimeOf, type IngestStep } from './systems/sanitize.ts';
 import { usageSourceOf } from './usage-receipt.ts';
 
@@ -81,6 +86,7 @@ export const TARGET_GBRAIN_COMMIT = '754180980e9f52ea57515e923d8985d6f5aa9bf4';
 export const TARGET_GBRAIN_VERSION = '0.60.806.0';
 export const EXPECTED_LOCOMO_SHA256 = '79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4';
 export const GBRAIN_BUDGET_TOKENS = 8000;
+export const GBRAIN_BALANCED_BUDGET_TOKENS = 12_000;
 export const PREREGISTRATION_PATH = 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md';
 
 export const READERS = [
@@ -91,7 +97,16 @@ export const READERS = [
 ] as const;
 
 export type ReaderModel = (typeof READERS)[number];
-export type ArmName = 'gbrain-v060806' | 'gbrain-v060829-date-repack' | 'whole-conversation-paste';
+export type GbrainArmName = 'gbrain-v060806' | 'gbrain-v060829-date-repack' | 'gbrain_5k' | 'gbrain_12k';
+export type ArmName = GbrainArmName | 'whole-conversation-paste';
+export type BudgetUnit = 'max-reader-calibrated' | 'chars-per-4-approx' | 'unbounded';
+
+export interface GbrainArmSpec {
+  arm: GbrainArmName;
+  budgetTokens: number;
+  budgetUnit: Exclude<BudgetUnit, 'unbounded'>;
+  contextsFile: string;
+}
 
 export const JUDGE_FOR_READER: Readonly<Record<string, string>> = Object.freeze({
   'anthropic:claude-opus-5-5': 'gemini:gemini-4-neon',
@@ -124,7 +139,13 @@ export const DATE_REPACK_BACKUP_PANEL: readonly PanelMember[] = Object.freeze([
   { model: 'meta:muse-spark-1.3', family: 'meta' },
 ]);
 
-export type CampaignId = typeof LEGACY_CAMPAIGN_ID | typeof DATE_REPACK_CAMPAIGN_ID;
+export const STEP_A_CAMPAIGN_ID = '2026-12-11-locomo10-step-a-v060835' as const;
+export const STEP_A_GBRAIN_COMMIT = '02007baa33ad2ed542b5d56674c1aa21410ab1ed';
+export const STEP_A_GBRAIN_VERSION = '0.60.835.0';
+export const STEP_A_GBRAIN_PACKAGE_SHA256 = '7826efbb16a737f4fe6aae8b7c62da8a6bfa5a49d526c4e394817e6fd92f1cff';
+export const STEP_A_PREREGISTRATION_PATH = 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md';
+
+export type CampaignId = typeof LEGACY_CAMPAIGN_ID | typeof DATE_REPACK_CAMPAIGN_ID | typeof STEP_A_CAMPAIGN_ID;
 
 export interface CampaignConfig {
   id: CampaignId;
@@ -132,13 +153,15 @@ export interface CampaignConfig {
   gbrainCommit: string;
   gbrainVersion: string;
   gbrainPackageSha256?: string;
-  gbrainArm: 'gbrain-v060806' | 'gbrain-v060829-date-repack';
+  gbrainArm: GbrainArmName;
+  gbrainArms: readonly GbrainArmSpec[];
   sanitizerScope: string;
   dateRepackRequired: boolean;
   requireExplicitGbrainFlag: boolean;
   requireFreshOutDirOnPrepare: boolean;
   attestPreregistrationOnPaid: boolean;
   requireLaunchGatesBeforeCounted: boolean;
+  requireJudgmentAnswerDigest: boolean;
   exactPilotCount?: number;
   exactPanelDraws?: number;
   lockDefaultSeed: boolean;
@@ -157,12 +180,21 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     gbrainCommit: TARGET_GBRAIN_COMMIT,
     gbrainVersion: TARGET_GBRAIN_VERSION,
     gbrainArm: 'gbrain-v060806',
+    gbrainArms: Object.freeze([
+      Object.freeze({
+        arm: 'gbrain-v060806',
+        budgetTokens: GBRAIN_BUDGET_TOKENS,
+        budgetUnit: 'max-reader-calibrated',
+        contextsFile: 'gbrain-contexts.ndjson',
+      }),
+    ]),
     sanitizerScope: 'e6-locomo-v060806',
     dateRepackRequired: false,
     requireExplicitGbrainFlag: true,
     requireFreshOutDirOnPrepare: false,
     attestPreregistrationOnPaid: false,
     requireLaunchGatesBeforeCounted: false,
+    requireJudgmentAnswerDigest: false,
     lockDefaultSeed: false,
     readers: READERS,
     judgeForReader: JUDGE_FOR_READER,
@@ -177,12 +209,21 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     gbrainVersion: DATE_REPACK_GBRAIN_VERSION,
     gbrainPackageSha256: DATE_REPACK_GBRAIN_PACKAGE_SHA256,
     gbrainArm: 'gbrain-v060829-date-repack',
+    gbrainArms: Object.freeze([
+      Object.freeze({
+        arm: 'gbrain-v060829-date-repack',
+        budgetTokens: GBRAIN_BUDGET_TOKENS,
+        budgetUnit: 'max-reader-calibrated',
+        contextsFile: 'gbrain-contexts.ndjson',
+      }),
+    ]),
     sanitizerScope: 'e6-locomo-v060829-date-repack',
     dateRepackRequired: true,
     requireExplicitGbrainFlag: false,
     requireFreshOutDirOnPrepare: true,
     attestPreregistrationOnPaid: true,
     requireLaunchGatesBeforeCounted: true,
+    requireJudgmentAnswerDigest: false,
     exactPilotCount: 10,
     exactPanelDraws: 120,
     lockDefaultSeed: true,
@@ -193,13 +234,79 @@ export const CAMPAIGNS: Readonly<Record<CampaignId, CampaignConfig>> = Object.fr
     requiredProbeKeys: ['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY'] as const,
     requiredNonProbedKeys: ['PARTICLE_API_KEY', 'VOYAGE_API_KEY'] as const,
   }),
+  [STEP_A_CAMPAIGN_ID]: Object.freeze({
+    id: STEP_A_CAMPAIGN_ID,
+    preregistration: STEP_A_PREREGISTRATION_PATH,
+    gbrainCommit: STEP_A_GBRAIN_COMMIT,
+    gbrainVersion: STEP_A_GBRAIN_VERSION,
+    gbrainPackageSha256: STEP_A_GBRAIN_PACKAGE_SHA256,
+    gbrainArm: 'gbrain_5k',
+    gbrainArms: Object.freeze([
+      Object.freeze({
+        arm: 'gbrain_5k',
+        budgetTokens: GBRAIN_BUDGET_TOKENS,
+        budgetUnit: 'max-reader-calibrated',
+        contextsFile: 'gbrain-5k-contexts.ndjson',
+      }),
+      Object.freeze({
+        arm: 'gbrain_12k',
+        budgetTokens: GBRAIN_BALANCED_BUDGET_TOKENS,
+        budgetUnit: 'chars-per-4-approx',
+        contextsFile: 'gbrain-12k-contexts.ndjson',
+      }),
+    ]),
+    sanitizerScope: 'e6-locomo-v060835-step-a',
+    dateRepackRequired: true,
+    requireExplicitGbrainFlag: false,
+    requireFreshOutDirOnPrepare: true,
+    attestPreregistrationOnPaid: true,
+    requireLaunchGatesBeforeCounted: true,
+    requireJudgmentAnswerDigest: true,
+    exactPilotCount: 10,
+    exactPanelDraws: 120,
+    lockDefaultSeed: true,
+    readers: DATE_REPACK_READERS,
+    judgeForReader: DATE_REPACK_JUDGE_FOR_READER,
+    panelBackupVoters: DATE_REPACK_BACKUP_PANEL,
+    defaultSeed: 20261211,
+    requiredProbeKeys: ['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY'] as const,
+    requiredNonProbedKeys: ['PARTICLE_API_KEY', 'VOYAGE_API_KEY'] as const,
+  }),
 });
+
+export function campaignArms(campaign: CampaignConfig): ArmName[] {
+  return [...campaign.gbrainArms.map(a => a.arm), 'whole-conversation-paste'];
+}
+
+export function gbrainArmSpecFor(campaign: CampaignConfig, arm: ArmName): GbrainArmSpec | undefined {
+  return campaign.gbrainArms.find(a => a.arm === arm);
+}
+
+export function resolveArmSelection(raw: string | undefined, campaign: CampaignConfig): ArmName[] {
+  const allowed = campaignArms(campaign);
+  if (!raw || raw === 'both' || raw === 'all') return allowed;
+  const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (!parts.length) throw new Error(`--arm requires at least one arm for campaign ${campaign.id} (expected: ${allowed.join(', ')})`);
+  const out: ArmName[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const normalized = (part === 'paste' ? 'whole-conversation-paste' : part) as ArmName;
+    if (!allowed.includes(normalized)) {
+      throw new Error(`invalid --arm ${part} for campaign ${campaign.id} (expected: ${allowed.join(', ')}, paste, both, or all)`);
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
 
 export function resolveCampaign(raw?: string | null): CampaignConfig {
   if (!raw) return CAMPAIGNS[LEGACY_CAMPAIGN_ID];
-  if (raw === LEGACY_CAMPAIGN_ID || raw === DATE_REPACK_CAMPAIGN_ID) return CAMPAIGNS[raw];
+  if (raw === LEGACY_CAMPAIGN_ID || raw === DATE_REPACK_CAMPAIGN_ID || raw === STEP_A_CAMPAIGN_ID) return CAMPAIGNS[raw];
   throw new Error(
-    `unknown --campaign ${JSON.stringify(raw)}; expected ${LEGACY_CAMPAIGN_ID} or ${DATE_REPACK_CAMPAIGN_ID}`,
+    `unknown --campaign ${JSON.stringify(raw)}; expected ${LEGACY_CAMPAIGN_ID}, ${DATE_REPACK_CAMPAIGN_ID}, or ${STEP_A_CAMPAIGN_ID}`,
   );
 }
 
@@ -246,6 +353,47 @@ export interface NormalizedUsage {
   cache_write: number;
 }
 
+export interface DeliveredPackMetrics {
+  budget_tokens: number | null;
+  budget_unit: BudgetUnit;
+  packed_tokens: number;
+  approx_context_tokens: number;
+  approx_prompt_tokens: number;
+  reader_context_tokens: Record<string, number>;
+  reader_prompt_tokens: Record<string, number>;
+  packed_sources: number;
+  items_offered?: number;
+  items_packed?: number;
+  items_cut?: number;
+  items_dropped?: number;
+  sources_offered?: number;
+  sources_dropped_or_cut?: number;
+  context_sha256: string;
+}
+
+export interface TokenDistribution {
+  n: number;
+  mean: number;
+  median: number;
+  p95: number;
+  min: number;
+  max: number;
+}
+
+export interface ArmDeliveredTokenStats {
+  arm: ArmName;
+  configured_budget_tokens: number | null;
+  configured_budget_unit: BudgetUnit;
+  questions: number;
+  delivered_context_tokens_approx: TokenDistribution | null;
+  delivered_prompt_tokens_approx: TokenDistribution | null;
+  delivered_context_tokens_by_reader: Record<string, TokenDistribution | null>;
+  delivered_prompt_tokens_by_reader: Record<string, TokenDistribution | null>;
+  packed_sources: TokenDistribution | null;
+  items_dropped_total: number;
+  sources_dropped_or_cut_total: number;
+}
+
 export interface RetrievalRow {
   question_id: string;
   conversation: string;
@@ -264,6 +412,7 @@ export interface RetrievalRow {
   packed_sources: number;
   context_sha256: string;
   date_repack?: boolean;
+  arm_packs?: Record<string, DeliveredPackMetrics>;
 }
 
 export interface ContextRow {
@@ -272,6 +421,19 @@ export interface ContextRow {
   category: string;
   arm: ArmName;
   tokens: number;
+  budget_tokens?: number | null;
+  budget_unit?: BudgetUnit;
+  approx_context_tokens?: number;
+  approx_prompt_tokens?: number;
+  reader_context_tokens?: Record<string, number>;
+  reader_prompt_tokens?: Record<string, number>;
+  packed_sources?: number;
+  items_offered?: number;
+  items_packed?: number;
+  items_cut?: number;
+  items_dropped?: number;
+  sources_offered?: number;
+  sources_dropped_or_cut?: number;
   context_sha256: string;
   prompt: string;
   date_repack?: boolean;
@@ -292,6 +454,21 @@ export interface AnswerRow {
   usd: number;
   latency_ms: number;
   context_sha256: string;
+  delivered_prompt_tokens?: number | null;
+  sent?: {
+    effort_sent: string | null;
+    effort_effective: string | null;
+    output_limit: number | null;
+    sampling?: string;
+  };
+  response_meta?: {
+    weight_version?: string | null;
+    service_tier?: string | null;
+    system_fingerprint?: string | null;
+    truncated?: boolean | null;
+    raw?: Record<string, unknown> | null;
+  };
+  cached?: boolean;
   error?: string;
 }
 
@@ -309,6 +486,7 @@ export interface JudgmentRow {
   template: string | null;
   raw: string[];
   calls: number;
+  answer_sha256?: string | null;
   error?: string;
 }
 
@@ -326,6 +504,265 @@ export interface BlindPanelMeta {
 
 const slug = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_');
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+export function judgedAnswerDigest(ans: Pick<AnswerRow, 'text'> & Partial<Pick<AnswerRow, 'context_sha256'>>): string {
+  return sha256(JSON.stringify({ context_sha256: ans.context_sha256 ?? null, text: ans.text }));
+}
+
+export type ParticleProvenanceKind =
+  | 'full_string_weight_version'
+  | 'full_null_weight_version'
+  | 'safety_stop_sent_only'
+  | 'missing';
+
+export function hasParticleRequestProvenance(ans: Pick<AnswerRow, 'sent'>): boolean {
+  const limit = ans.sent?.output_limit;
+  const effort = ans.sent?.effort_effective;
+  return (
+    typeof limit === 'number' &&
+    Number.isFinite(limit) &&
+    limit > 0 &&
+    typeof effort === 'string' &&
+    effort.trim().length > 0
+  );
+}
+
+export function hasParticleResponseMetaProvenance(ans: Pick<AnswerRow, 'response_meta'>): boolean {
+  const meta = ans.response_meta;
+  if (!meta || typeof meta !== 'object' || !Object.prototype.hasOwnProperty.call(meta, 'weight_version')) {
+    return false;
+  }
+  const wv = meta.weight_version;
+  return wv === null || (typeof wv === 'string' && wv.trim().length > 0);
+}
+
+export function classifyParticleProvenance(
+  ans: Pick<AnswerRow, 'sent' | 'response_meta'> & Partial<Pick<AnswerRow, 'finish'>>,
+  opts: { isSafetyStop?: boolean } = {},
+): ParticleProvenanceKind {
+  if (!hasParticleRequestProvenance(ans)) return 'missing';
+  if (hasParticleResponseMetaProvenance(ans)) {
+    return typeof ans.response_meta!.weight_version === 'string'
+      ? 'full_string_weight_version'
+      : 'full_null_weight_version';
+  }
+  if (opts.isSafetyStop && (ans.finish === null || ans.finish === undefined) && ans.response_meta === undefined) {
+    return 'safety_stop_sent_only';
+  }
+  return 'missing';
+}
+
+export function hasRequiredParticleProvenance(
+  ans: Pick<AnswerRow, 'sent' | 'response_meta'> & Partial<Pick<AnswerRow, 'finish'>>,
+  opts: { isSafetyStop?: boolean } = {},
+): boolean {
+  return classifyParticleProvenance(ans, opts) !== 'missing';
+}
+
+export function retrieveOutDirSha256(outDir: string): string {
+  const resolved = resolve(outDir);
+  try {
+    return sha256(realpathSync(resolved));
+  } catch {
+    return sha256(resolved);
+  }
+}
+
+export function retrieveOutDirTag(outDir: string): string {
+  return retrieveOutDirSha256(outDir).slice(0, 12);
+}
+
+export function isRetrievalQuestionPending(
+  campaign: CampaignConfig,
+  qid: string,
+  existingRByQ: ReadonlyMap<string, Pick<RetrievalRow, 'question_id' | 'arm_packs'>>,
+  existingCByArmByQ: ReadonlyMap<GbrainArmName, ReadonlyMap<string, Pick<ContextRow, 'question_id' | 'context_sha256'>>>,
+): boolean {
+  const r = existingRByQ.get(qid);
+  if (!r) return true;
+  const requireArmPackSha = campaign.gbrainArms.length > 1;
+  for (const spec of campaign.gbrainArms) {
+    const c = existingCByArmByQ.get(spec.arm)?.get(qid);
+    if (!c) return true;
+    const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+    if (requireArmPackSha && (typeof expectedSha !== 'string' || !expectedSha.trim())) return true;
+    if (expectedSha && c.context_sha256 !== expectedSha) return true;
+  }
+  return false;
+}
+
+export function assertConsistentArmContexts(
+  campaign: CampaignConfig,
+  questions: readonly Pick<MemoryQuestion, 'id'>[],
+  retrievalsByQ: ReadonlyMap<string, Pick<RetrievalRow, 'question_id' | 'arm_packs'>>,
+  contextsByArm: ReadonlyMap<GbrainArmName, ReadonlyMap<string, Pick<ContextRow, 'question_id' | 'context_sha256'>>>,
+): void {
+  const requireArmPackSha = campaign.gbrainArms.length > 1;
+  for (const q of questions) {
+    const r = retrievalsByQ.get(q.id);
+    if (!r) {
+      throw new Error(`gbrain retrieval consistency check failed: missing retrieval row for ${q.id}`);
+    }
+    for (const spec of campaign.gbrainArms) {
+      const c = contextsByArm.get(spec.arm)?.get(q.id);
+      if (!c) {
+        throw new Error(`gbrain retrieval consistency check failed: missing ${spec.arm} context row for ${q.id}`);
+      }
+      const expectedSha = r.arm_packs?.[spec.arm]?.context_sha256;
+      if (requireArmPackSha && (typeof expectedSha !== 'string' || !expectedSha.trim())) {
+        throw new Error(
+          `gbrain retrieval consistency check failed: missing arm_packs.${spec.arm}.context_sha256 in retrievals.ndjson for ${q.id}`,
+        );
+      }
+      if (expectedSha && c.context_sha256 !== expectedSha) {
+        throw new Error(
+          `gbrain retrieval consistency check failed: ${spec.arm} context_sha256 mismatch for ${q.id} (expected ${expectedSha} from retrievals.ndjson, got ${c.context_sha256}; mixed-retrieval resume refused)`,
+        );
+      }
+    }
+  }
+}
+
+export function summarizeTokenDistribution(values: readonly number[]): TokenDistribution | null {
+  const clean = values.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+  const n = clean.length;
+  if (n === 0) return null;
+  const mean = clean.reduce((s, v) => s + v, 0) / n;
+  const mid = Math.floor(n / 2);
+  const median = n % 2 === 1 ? clean[mid]! : (clean[mid - 1]! + clean[mid]!) / 2;
+  const p95 = clean[Math.min(n - 1, Math.ceil(0.95 * n) - 1)]!;
+  return {
+    n,
+    mean: Math.round(mean * 10) / 10,
+    median: Math.round(median * 10) / 10,
+    p95: Math.round(p95 * 10) / 10,
+    min: clean[0]!,
+    max: clean[n - 1]!,
+  };
+}
+
+export function packGbrainArmContext(
+  spec: GbrainArmSpec,
+  q: MemoryQuestion,
+  items: readonly Item[],
+  opts: {
+    sessionOf: (src: string) => Session | undefined;
+    fallbackDate: string;
+    readerCounter: PackCounter;
+    dateRepack: boolean;
+  },
+): {
+  contextRow: ContextRow;
+  metrics: DeliveredPackMetrics;
+} {
+  const packCounter = spec.budgetUnit === 'chars-per-4-approx' ? APPROX_COUNTER : opts.readerCounter;
+  const pack = packContext('native', q, items, {
+    budgetTokens: spec.budgetTokens,
+    sessionOf: opts.sessionOf,
+    fallbackDate: opts.fallbackDate,
+    counter: packCounter,
+  });
+  let approxContextTokens: number;
+  let readerContextTokens: Record<string, number>;
+  if (spec.budgetUnit === 'chars-per-4-approx') {
+    approxContextTokens = pack.tokens;
+    const rawNative = packNative(items, spec.budgetTokens, null, APPROX_COUNTER);
+    const evidenceText = rawNative.lines.join('\n');
+    readerContextTokens = opts.readerCounter.perReader(opts.readerCounter.measure(evidenceText));
+  } else {
+    readerContextTokens = { ...pack.reader_tokens };
+    approxContextTokens = pack.packing_loss
+      ? Math.ceil(pack.packing_loss.chars_delivered / 4)
+      : (APPROX_COUNTER.perReader(APPROX_COUNTER.measure(pack.prompt))['*'] ?? pack.tokens);
+  }
+  const approxPromptTokens = APPROX_COUNTER.perReader(APPROX_COUNTER.measure(pack.prompt))['*'] ?? approxContextTokens;
+  const readerPromptTokens = opts.readerCounter.perReader(opts.readerCounter.measure(pack.prompt));
+  const loss = pack.packing_loss;
+  const metrics: DeliveredPackMetrics = {
+    budget_tokens: spec.budgetTokens,
+    budget_unit: spec.budgetUnit,
+    packed_tokens: pack.tokens,
+    approx_context_tokens: approxContextTokens,
+    approx_prompt_tokens: approxPromptTokens,
+    reader_context_tokens: readerContextTokens,
+    reader_prompt_tokens: readerPromptTokens,
+    packed_sources: pack.source_ids.length,
+    ...(loss
+      ? {
+          items_offered: loss.items_offered,
+          items_packed: loss.items_whole + loss.items_cut,
+          items_cut: loss.items_cut,
+          items_dropped: loss.items_dropped,
+          sources_offered: loss.sources_offered,
+          sources_dropped_or_cut: loss.sources_dropped_or_cut,
+        }
+      : {}),
+    context_sha256: pack.context_sha256,
+  };
+  const contextRow: ContextRow = {
+    question_id: q.id,
+    conversation: q.conversation,
+    category: q.category,
+    arm: spec.arm,
+    tokens: pack.tokens,
+    budget_tokens: spec.budgetTokens,
+    budget_unit: spec.budgetUnit,
+    approx_context_tokens: approxContextTokens,
+    approx_prompt_tokens: approxPromptTokens,
+    reader_context_tokens: readerContextTokens,
+    reader_prompt_tokens: readerPromptTokens,
+    packed_sources: pack.source_ids.length,
+    ...(loss
+      ? {
+          items_offered: loss.items_offered,
+          items_packed: loss.items_whole + loss.items_cut,
+          items_cut: loss.items_cut,
+          items_dropped: loss.items_dropped,
+          sources_offered: loss.sources_offered,
+          sources_dropped_or_cut: loss.sources_dropped_or_cut,
+        }
+      : {}),
+    context_sha256: pack.context_sha256,
+    prompt: pack.prompt,
+    ...(opts.dateRepack ? { date_repack: true } : {}),
+  };
+  return { contextRow, metrics };
+}
+
+export function summarizeArmContexts(
+  arm: ArmName,
+  budgetTokens: number | null,
+  budgetUnit: BudgetUnit,
+  rows: readonly ContextRow[],
+  readers: readonly string[],
+): ArmDeliveredTokenStats {
+  const approxCtx = rows.map(r => r.approx_context_tokens).filter((v): v is number => typeof v === 'number');
+  const approxPrompt = rows.map(r => r.approx_prompt_tokens ?? r.tokens).filter((v): v is number => typeof v === 'number');
+  const sources = rows.map(r => r.packed_sources).filter((v): v is number => typeof v === 'number');
+  const byReaderCtx: Record<string, TokenDistribution | null> = {};
+  const byReaderPrompt: Record<string, TokenDistribution | null> = {};
+  for (const r of readers) {
+    byReaderCtx[r] = summarizeTokenDistribution(
+      rows.map(row => row.reader_context_tokens?.[r]).filter((v): v is number => typeof v === 'number'),
+    );
+    byReaderPrompt[r] = summarizeTokenDistribution(
+      rows.map(row => row.reader_prompt_tokens?.[r]).filter((v): v is number => typeof v === 'number'),
+    );
+  }
+  return {
+    arm,
+    configured_budget_tokens: budgetTokens,
+    configured_budget_unit: budgetUnit,
+    questions: rows.length,
+    delivered_context_tokens_approx: summarizeTokenDistribution(approxCtx),
+    delivered_prompt_tokens_approx: summarizeTokenDistribution(approxPrompt),
+    delivered_context_tokens_by_reader: byReaderCtx,
+    delivered_prompt_tokens_by_reader: byReaderPrompt,
+    packed_sources: summarizeTokenDistribution(sources),
+    items_dropped_total: rows.reduce((s, r) => s + (r.items_dropped ?? 0), 0),
+    sources_dropped_or_cut_total: rows.reduce((s, r) => s + (r.sources_dropped_or_cut ?? 0), 0),
+  };
+}
 
 const SAFETY_FINISH_RE = /^(content_filter|refusal|safety|recitation|prohibited_content|blocklist|spii)$/i;
 const SAFETY_TEXT_RE = /content[_ ]filter|safety[_ ]filter|cyber_policy|usage[_ ]policy|prohibited_content|blocked by safety|policy violation/i;
@@ -457,12 +894,21 @@ export function exactMcNemar(bOnly: number, cOnly: number): number {
 }
 
 export function needsJudgment(
-  ans: Pick<AnswerRow, 'outcome'> | undefined,
-  prev: Pick<JudgmentRow, 'outcome'> | undefined,
+  ans: (Pick<AnswerRow, 'outcome'> & Partial<Pick<AnswerRow, 'text' | 'context_sha256'>>) | undefined,
+  prev: (Pick<JudgmentRow, 'outcome'> & Partial<Pick<JudgmentRow, 'answer_sha256'>>) | undefined,
+  opts?: { requireDigest?: boolean },
 ): boolean {
   if (!ans) return false;
   if (!prev) return true;
-  if (prev.outcome === 'scored') return false;
+  if (prev.outcome === 'scored') {
+    if (ans.outcome !== 'scored') return true;
+    if (typeof ans.text === 'string') {
+      if (prev.answer_sha256 === undefined) return Boolean(opts?.requireDigest);
+      const expected = judgedAnswerDigest({ text: ans.text, context_sha256: ans.context_sha256 });
+      return prev.answer_sha256 !== expected;
+    }
+    return false;
+  }
   if (prev.outcome === 'skipped_non_scored' && ans.outcome !== 'scored') return false;
   return true;
 }
@@ -549,6 +995,27 @@ export function isTerminalAnswerOutcome(
   return false;
 }
 
+export function isAnswerRowDone(
+  row: Pick<AnswerRow, 'outcome' | 'context_sha256'>,
+  curCtx: Pick<ContextRow, 'context_sha256'> | undefined,
+  retryMayHaveBilled = false,
+): boolean {
+  if (row.outcome === 'may_have_billed') return !retryMayHaveBilled;
+  if (!isTerminalAnswerOutcome(row.outcome, retryMayHaveBilled)) return false;
+  if (curCtx && row.context_sha256 && row.context_sha256 !== curCtx.context_sha256) return false;
+  return true;
+}
+
+export function chatCacheDirForArm(
+  out: string,
+  pilot: boolean,
+  arm: ArmName,
+  campaign: CampaignConfig,
+): string {
+  const root = join(out, pilot ? 'pilot-chat-cache' : 'chat-cache');
+  return campaign.gbrainArms.length > 1 ? join(root, slug(arm)) : root;
+}
+
 export function panelItemHash(item: PanelItem): string {
   return sha256(panelPrompt(LOCOMO_PANEL_TASK, item));
 }
@@ -586,6 +1053,8 @@ export function validatePublicationGate(input: {
   retrievalCheck?: RetrievalGateCheck;
   expectedJudgmentPoolSha?: Readonly<Record<string, string>>;
   questionSelectionCheck?: { valid: boolean; reason?: string };
+  particleProvenanceMissing?: ReadonlyArray<string>;
+  contextConsistencyFailures?: ReadonlyArray<string>;
 }): { passes: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (input.questionSelectionCheck && !input.questionSelectionCheck.valid) {
@@ -630,6 +1099,16 @@ export function validatePublicationGate(input: {
       }
     }
   }
+  if (input.particleProvenanceMissing && input.particleProvenanceMissing.length > 0) {
+    reasons.push(
+      `missing Particle req.sent or response_meta.weight_version provenance on ${input.particleProvenanceMissing.length} row(s) (first: ${input.particleProvenanceMissing[0]})`,
+    );
+  }
+  if (input.contextConsistencyFailures && input.contextConsistencyFailures.length > 0) {
+    reasons.push(
+      `answer/context consistency failure on ${input.contextConsistencyFailures.length} check(s) (first: ${input.contextConsistencyFailures[0]})`,
+    );
+  }
   return { passes: reasons.length === 0, reasons };
 }
 
@@ -653,6 +1132,35 @@ function flag(argv: readonly string[], name: string): string | undefined {
 
 function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
+}
+
+export function parseArmFlag(argv: readonly string[]): string | undefined {
+  let raw: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    let nextVal: string | undefined;
+    if (a === '--arm') {
+      const v = argv[i + 1];
+      if (v === undefined || v.trim() === '' || v.startsWith('-')) {
+        throw new Error('invalid --arm flag: missing arm value (refusing to widen to all arms)');
+      }
+      nextVal = v;
+      i++;
+    } else if (a.startsWith('--arm=')) {
+      const v = a.slice('--arm='.length);
+      if (v.trim() === '') {
+        throw new Error('invalid --arm= flag: empty arm value (refusing to widen to all arms)');
+      }
+      nextVal = v;
+    } else {
+      continue;
+    }
+    if (raw !== undefined && raw !== nextVal) {
+      throw new Error(`conflicting --arm flags: ${raw} vs ${nextVal}`);
+    }
+    raw = nextVal;
+  }
+  return raw;
 }
 
 export function parseDateRepackFlag(argv: readonly string[]): boolean {
@@ -805,59 +1313,157 @@ export function mergeRetrieveRuns(
   return { retrieve_runs: runs, cumulative_retrieve_usd: total };
 }
 
+const RETRIEVE_OUT_TAG_RE = /^[a-f0-9]{12}$/;
+
+function parseRetrieveRunner(
+  runner: string,
+  expectedPrefix: string,
+  expectedPaidWindow?: string | null,
+): { paidWindow: string; outTag: string | null } | null {
+  if (!runner.startsWith(expectedPrefix)) return null;
+  const rest = runner.slice(expectedPrefix.length);
+  if (!rest) return null;
+  if (expectedPaidWindow) {
+    if (rest === expectedPaidWindow) return { paidWindow: expectedPaidWindow, outTag: null };
+    const taggedPrefix = `${expectedPaidWindow}:`;
+    if (rest.startsWith(taggedPrefix)) {
+      const maybeTag = rest.slice(taggedPrefix.length);
+      if (RETRIEVE_OUT_TAG_RE.test(maybeTag)) return { paidWindow: expectedPaidWindow, outTag: maybeTag };
+    }
+    return null;
+  }
+  const lastColon = rest.lastIndexOf(':');
+  if (lastColon > 0) {
+    const maybeTag = rest.slice(lastColon + 1);
+    if (RETRIEVE_OUT_TAG_RE.test(maybeTag)) {
+      return { paidWindow: rest.slice(0, lastColon), outTag: maybeTag };
+    }
+  }
+  return { paidWindow: rest, outTag: null };
+}
+
 export function reconstructRetrieveRuns(
-  priorReceipt: { retrieve_runs?: Record<string, number>; budget_run_id?: string | null; ledger_status?: { run?: { committed_usd?: number } } } | null,
+  priorReceipt: {
+    retrieve_runs?: Record<string, number>;
+    budget_run_id?: string | null;
+    ledger_status?: { run?: { committed_usd?: number } };
+    out_dir?: string | null;
+    out_dir_sha256?: string | null;
+    retrieve_run_provenance?: Record<string, string>;
+  } | null,
   loggedRunIds: readonly string[],
   ledgerPath: string | null,
   pilot: boolean,
-  options?: { existingRowCount?: number; paidWindow?: string | null },
+  options?: { existingRowCount?: number; paidWindow?: string | null; outDir?: string | null },
 ): { retrieve_runs: Record<string, number>; cumulative_retrieve_usd: number } {
   const loggedSet = new Set<string>(loggedRunIds.filter(id => typeof id === 'string' && id.trim().length > 0));
   const priorRuns = mergeRetrieveRuns(priorReceipt, null).retrieve_runs;
-  const runs: Record<string, number> = loggedSet.size > 0 ? {} : { ...priorRuns };
+  const priorIds = Object.keys(priorRuns);
+  const runs: Record<string, number> = {};
   const expectedPrefix = `e6-locomo-retrieve${pilot ? '-pilot' : ''}:`;
-  const exactRunner = options?.paidWindow ? `${expectedPrefix}${options.paidWindow}` : null;
-  const resolvedLedger = ledgerPath ? ledgerPaths(ledgerPath).ledger : null;
-  const hasLedger = Boolean(resolvedLedger && existsSync(resolvedLedger));
-  if (loggedSet.size > 0 && !hasLedger) {
+  const expectedWindow = options?.paidWindow ?? null;
+  const expectedOutSha = options?.outDir ? retrieveOutDirSha256(options.outDir) : null;
+  const expectedOutTag = options?.outDir ? retrieveOutDirTag(options.outDir) : null;
+  const priorOutSha = typeof priorReceipt?.out_dir_sha256 === 'string' && priorReceipt.out_dir_sha256.trim()
+    ? priorReceipt.out_dir_sha256.trim()
+    : typeof priorReceipt?.out_dir === 'string' && priorReceipt.out_dir.trim()
+      ? retrieveOutDirSha256(priorReceipt.out_dir)
+      : null;
+  if (expectedOutSha && priorOutSha && priorOutSha !== expectedOutSha) {
     throw new Error(
-      `cannot recover logged retrieve run(s) [${[...loggedSet].join(', ')}]: budget ledger ${resolvedLedger ?? '(none)'} does not exist`,
+      `prior retrieve receipt output provenance mismatch (expected ${expectedOutSha}, got ${priorOutSha})`,
     );
   }
-  if (hasLedger && (loggedSet.size > 0 || Object.keys(priorRuns).length > 0)) {
+  const resolvedLedger = ledgerPath ? ledgerPaths(ledgerPath).ledger : null;
+  const hasLedger = Boolean(resolvedLedger && existsSync(resolvedLedger));
+  if ((loggedSet.size > 0 || priorIds.length > 0) && !hasLedger) {
+    const ids = loggedSet.size > 0 ? [...loggedSet] : priorIds;
+    throw new Error(
+      `cannot recover ${loggedSet.size > 0 ? 'logged' : 'prior'} retrieve run(s) [${ids.join(', ')}]: budget ledger ${resolvedLedger ?? '(none)'} does not exist`,
+    );
+  }
+  if (hasLedger && (loggedSet.size > 0 || priorIds.length > 0)) {
     const db = new Database(resolvedLedger!, { readonly: true });
     try {
-      const observedRunners = new Set<string>(exactRunner ? [exactRunner] : []);
-      const primaryIds = loggedSet.size > 0 ? loggedSet : new Set<string>(Object.keys(priorRuns));
-      for (const id of primaryIds) {
+      const observedWindows = new Set<string>(expectedWindow ? [expectedWindow] : []);
+      const observedTags = new Set<string>(expectedOutTag ? [expectedOutTag] : []);
+      for (const id of loggedSet) {
         const row = db.query('SELECT runner, committed_usd FROM runs WHERE run_id = ?').get(id) as { runner?: string; committed_usd?: number } | null;
-        if (row) {
-          if (typeof row.runner !== 'string' || !row.runner.startsWith(expectedPrefix) || (exactRunner && row.runner !== exactRunner)) {
-            throw new Error(
-              `retrieve run ${id} has mismatched runner ${JSON.stringify(row.runner)} (expected ${JSON.stringify(exactRunner ?? expectedPrefix)})`,
-            );
-          }
-          observedRunners.add(row.runner);
-          if (typeof row.committed_usd === 'number' && Number.isFinite(row.committed_usd) && row.committed_usd >= 0) {
-            runs[id] = row.committed_usd;
-            continue;
-          }
+        if (!row) {
+          throw new Error(`cannot recover logged retrieve run ${id} from budget ledger ${resolvedLedger}`);
         }
-        if (loggedSet.has(id)) {
+        const parsed = typeof row.runner === 'string' ? parseRetrieveRunner(row.runner, expectedPrefix, expectedWindow) : null;
+        if (!parsed) {
+          throw new Error(
+            `retrieve run ${id} has mismatched runner ${JSON.stringify(row.runner)} (expected ${JSON.stringify(expectedWindow ? `${expectedPrefix}${expectedWindow}` : expectedPrefix)})`,
+          );
+        }
+        if (expectedOutTag && parsed.outTag !== null && parsed.outTag !== expectedOutTag) {
+          throw new Error(
+            `retrieve run ${id} has mismatched output tag ${parsed.outTag} (expected ${expectedOutTag})`,
+          );
+        }
+        observedWindows.add(parsed.paidWindow);
+        if (parsed.outTag) observedTags.add(parsed.outTag);
+        if (typeof row.committed_usd === 'number' && Number.isFinite(row.committed_usd) && row.committed_usd >= 0) {
+          runs[id] = row.committed_usd;
+        } else {
           throw new Error(`cannot recover logged retrieve run ${id} from budget ledger ${resolvedLedger}`);
         }
       }
-      if (loggedSet.size > 0) {
-        for (const id of Object.keys(priorRuns)) {
-          if (loggedSet.has(id)) continue;
-          const row = db.query('SELECT runner, committed_usd FROM runs WHERE run_id = ?').get(id) as { runner?: string; committed_usd?: number } | null;
-          if (!row) {
-            throw new Error(`cannot verify prior retrieve receipt run ${id} against budget ledger ${resolvedLedger}`);
-          }
-          if (typeof row.runner === 'string' && observedRunners.has(row.runner) && typeof row.committed_usd === 'number' && Number.isFinite(row.committed_usd) && row.committed_usd >= 0) {
-            runs[id] = row.committed_usd;
-          }
+      for (const id of priorIds) {
+        if (loggedSet.has(id)) continue;
+        const row = db.query('SELECT runner, committed_usd FROM runs WHERE run_id = ?').get(id) as { runner?: string; committed_usd?: number } | null;
+        if (!row) {
+          throw new Error(`cannot verify prior retrieve receipt run ${id} against budget ledger ${resolvedLedger}`);
         }
+        const anyParsed = typeof row.runner === 'string' ? parseRetrieveRunner(row.runner, expectedPrefix, null) : null;
+        if (!anyParsed) {
+          throw new Error(
+            `retrieve run ${id} has mismatched runner ${JSON.stringify(row.runner)} (expected ${JSON.stringify(expectedWindow ? `${expectedPrefix}${expectedWindow}` : expectedPrefix)})`,
+          );
+        }
+        const parsed = expectedWindow
+          ? parseRetrieveRunner(row.runner!, expectedPrefix, expectedWindow)
+          : anyParsed;
+        if (!parsed || (observedWindows.size > 0 && !observedWindows.has(parsed.paidWindow))) {
+          if (loggedSet.size === 0 && expectedWindow) {
+            throw new Error(
+              `retrieve run ${id} has mismatched runner ${JSON.stringify(row.runner)} (expected ${JSON.stringify(`${expectedPrefix}${expectedWindow}`)})`,
+            );
+          }
+          // Foreign-window run carried in an older polluted receipt: skip when local window is established.
+          continue;
+        }
+        if (typeof row.committed_usd !== 'number' || !Number.isFinite(row.committed_usd) || row.committed_usd < 0) {
+          throw new Error(`cannot verify prior retrieve receipt run ${id} committed_usd against budget ledger ${resolvedLedger}`);
+        }
+        if (parsed.outTag !== null) {
+          if (expectedOutTag && parsed.outTag !== expectedOutTag) {
+            throw new Error(
+              `cannot attribute prior-only retrieve run ${id}: output tag ${parsed.outTag} does not match expected ${expectedOutTag}`,
+            );
+          }
+          if (!expectedOutTag && (observedTags.size === 0 || !observedTags.has(parsed.outTag))) {
+            throw new Error(
+              `cannot verify output-specific provenance for prior-only retrieve run ${id}: pass outDir matching tag ${parsed.outTag}`,
+            );
+          }
+          runs[id] = row.committed_usd;
+          continue;
+        }
+        // Legacy untagged prior-only run ID: require explicit output-specific provenance on priorReceipt.
+        const hasOutputProvenance = Boolean(
+          expectedOutSha &&
+          priorOutSha === expectedOutSha &&
+          (priorReceipt?.retrieve_run_provenance?.[id] === expectedOutSha || priorReceipt?.budget_run_id === id),
+        );
+        if (!hasOutputProvenance) {
+          throw new Error(
+            `cannot verify output-specific provenance for legacy prior-only retrieve run ${id}; refusing to attribute untagged prior run without matching output directory provenance`,
+          );
+        }
+        runs[id] = row.committed_usd;
       }
     } finally {
       db.close();
@@ -876,15 +1482,29 @@ export function reconstructRetrieveRuns(
   return { retrieve_runs: runs, cumulative_retrieve_usd: total };
 }
 
-function assertBoundLedgerHasPriorPreflightRun(canonicalLedger: string, paidWindow: string): void {
+function assertBoundLedgerHasPriorPreflightRun(
+  canonicalLedger: string,
+  paidWindow: string,
+  expectedRunId?: string | null,
+): void {
   if (!existsSync(canonicalLedger)) {
     throw new Error(
       `refusing live preflight retry: bound budget ledger ${canonicalLedger} is missing (cannot reset program cap for ${paidWindow})`,
     );
   }
+  const expectedRunner = `e6-locomo-preflight:${paidWindow}`;
   const db = new Database(canonicalLedger, { readonly: true });
   try {
-    const row = db.query('SELECT run_id FROM runs WHERE runner = ? LIMIT 1').get(`e6-locomo-preflight:${paidWindow}`) as { run_id?: string } | null;
+    if (expectedRunId && expectedRunId.trim()) {
+      const row = db.query('SELECT run_id, runner FROM runs WHERE run_id = ?').get(expectedRunId) as { run_id?: string; runner?: string } | null;
+      if (!row?.run_id || row.runner !== expectedRunner) {
+        throw new Error(
+          `refusing live preflight retry: bound budget ledger ${canonicalLedger} lacks prior preflight run ${expectedRunId} for ${paidWindow}`,
+        );
+      }
+      return;
+    }
+    const row = db.query('SELECT run_id FROM runs WHERE runner = ? LIMIT 1').get(expectedRunner) as { run_id?: string } | null;
     if (!row?.run_id) {
       throw new Error(
         `refusing live preflight retry: bound budget ledger ${canonicalLedger} lacks prior preflight run for ${paidWindow}`,
@@ -895,16 +1515,26 @@ function assertBoundLedgerHasPriorPreflightRun(canonicalLedger: string, paidWind
   }
 }
 
+export interface PreflightLedgerBindingResult {
+  bindingPath: string;
+  created: boolean;
+  hadPriorReceipt: boolean;
+}
+
 export function assertAndRecordPreflightLedgerBinding(
   out: string,
   campaign: CampaignConfig,
   paidWindow: string,
   ledgerPath: string,
-): void {
+): PreflightLedgerBindingResult {
   const canonicalLedger = ledgerPaths(ledgerPath).ledger;
   const bindingPath = join(out, 'preflight-ledger-binding.json');
   const receiptPath = join(out, 'preflight-receipt.json');
-  const validatePrior = (prior: { paid_window?: string; budget_ledger_path?: string; campaign?: string }, requirePriorRun: boolean) => {
+  const hadPriorReceipt = existsSync(receiptPath);
+  const validatePrior = (
+    prior: { paid_window?: string; budget_ledger_path?: string; campaign?: string; preflight_run_id?: string | null },
+    requirePriorRun: boolean,
+  ) => {
     if (prior.campaign && prior.campaign !== campaign.id) {
       throw new Error(
         `refusing live preflight for campaign ${campaign.id}: ${out} is already bound to campaign ${prior.campaign}; use a fresh --out directory`,
@@ -922,15 +1552,20 @@ export function assertAndRecordPreflightLedgerBinding(
           `refusing live preflight with budget ledger ${canonicalLedger}: ${out} is already bound to ${priorCanonical}; pass --budget-ledger ${priorCanonical}`,
         );
       }
-      if (requirePriorRun) assertBoundLedgerHasPriorPreflightRun(canonicalLedger, paidWindow);
+      if (requirePriorRun) assertBoundLedgerHasPriorPreflightRun(canonicalLedger, paidWindow, prior.preflight_run_id);
     } else if (requirePriorRun) {
-      assertBoundLedgerHasPriorPreflightRun(canonicalLedger, paidWindow);
+      assertBoundLedgerHasPriorPreflightRun(canonicalLedger, paidWindow, prior.preflight_run_id);
     }
   };
 
-  if (!existsSync(bindingPath) && existsSync(receiptPath)) {
-    const priorReceipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as { paid_window?: string; budget_ledger_path?: string; campaign?: string };
-    validatePrior(priorReceipt, Boolean(priorReceipt.budget_ledger_path));
+  if (!existsSync(bindingPath) && hadPriorReceipt) {
+    const priorReceipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
+      paid_window?: string;
+      budget_ledger_path?: string;
+      campaign?: string;
+      preflight_run_id?: string | null;
+    };
+    validatePrior(priorReceipt, true);
   }
 
   mkdirSync(out, { recursive: true });
@@ -943,10 +1578,17 @@ export function assertAndRecordPreflightLedgerBinding(
   }, null, 2) + '\n';
   try {
     writeFileSync(bindingPath, payload, { flag: 'wx' });
+    return { bindingPath, created: true, hadPriorReceipt };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-    const winner = JSON.parse(readFileSync(bindingPath, 'utf8')) as { paid_window?: string; budget_ledger_path?: string; campaign?: string };
+    const winner = JSON.parse(readFileSync(bindingPath, 'utf8')) as {
+      paid_window?: string;
+      budget_ledger_path?: string;
+      campaign?: string;
+      preflight_run_id?: string | null;
+    };
     validatePrior(winner, true);
+    return { bindingPath, created: false, hadPriorReceipt };
   }
 }
 
@@ -970,6 +1612,7 @@ export function assertLivePreflightGate(
     gbrain_commit?: string;
     gbrain_version?: string;
     budget_ledger_path?: string;
+    preflight_run_id?: string | null;
   };
   const validCheckedAt = typeof pf.checked_at === 'string' && !Number.isNaN(Date.parse(pf.checked_at));
   const validWindow = typeof pf.paid_window === 'string' && VALID_WINDOW_RE.test(pf.paid_window);
@@ -988,6 +1631,9 @@ export function assertLivePreflightGate(
   if (typeof pf.budget_ledger_path !== 'string' || !pf.budget_ledger_path.trim()) {
     throw new Error(`preflight receipt ${preflightPath} is missing canonical budget_ledger_path; re-run preflight --live-keys`);
   }
+  if (typeof pf.preflight_run_id !== 'string' || !pf.preflight_run_id.trim()) {
+    throw new Error(`preflight receipt ${preflightPath} is missing preflight_run_id; re-run preflight --live-keys`);
+  }
   const receiptLedger = ledgerPaths(pf.budget_ledger_path).ledger;
   if (ledgerPath !== undefined) {
     if (!ledgerPath || !ledgerPath.trim()) {
@@ -1003,6 +1649,68 @@ export function assertLivePreflightGate(
   if (!existsSync(receiptLedger)) {
     throw new Error(`refusing paid run: canonical budget ledger ${receiptLedger} bound by ${preflightPath} does not exist`);
   }
+  const expectedRunner = `e6-locomo-preflight:${pf.paid_window}`;
+  const db = new Database(receiptLedger, { readonly: true });
+  try {
+    const row = db.query('SELECT run_id, runner FROM runs WHERE run_id = ?').get(pf.preflight_run_id) as { run_id?: string; runner?: string } | null;
+    if (!row?.run_id || row.runner !== expectedRunner) {
+      throw new Error(
+        `refusing paid run: preflight_run_id ${pf.preflight_run_id} is not recorded in budget ledger ${receiptLedger} for ${expectedRunner}`,
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function assertValidPilotQuestions(
+  pilotQuestions: readonly MemoryQuestion[],
+  campaign: CampaignConfig,
+  pilotQuestionsPath: string,
+  expectedSelection: readonly FrozenLocomoSelectionEntry[] = loadFrozenLocomoSelection(),
+): void {
+  if (!Array.isArray(pilotQuestions) || pilotQuestions.length === 0) {
+    throw new Error(`refusing run: empty ${pilotQuestionsPath}`);
+  }
+  if (campaign.exactPilotCount !== undefined && pilotQuestions.length !== campaign.exactPilotCount) {
+    throw new Error(
+      `refusing run: ${campaign.id} requires exactly ${campaign.exactPilotCount} pilot questions in ${pilotQuestionsPath}, got ${pilotQuestions.length}`,
+    );
+  }
+  const seenPilotIds = new Set<string>();
+  for (const pq of pilotQuestions) {
+    if (typeof pq?.id !== 'string' || !pq.id.trim()) {
+      throw new Error(`refusing run: ${pilotQuestionsPath} contains a pilot question with a missing id`);
+    }
+    if (seenPilotIds.has(pq.id)) {
+      throw new Error(`refusing run: ${pilotQuestionsPath} contains duplicate pilot question id ${pq.id}`);
+    }
+    seenPilotIds.add(pq.id);
+  }
+  if (campaign.exactPilotCount !== undefined) {
+    const expectedPilot = selectPilotQuestions(expectedSelection as unknown as MemoryQuestion[], campaign.exactPilotCount);
+    const expectedPilotById = new Map(expectedPilot.map(e => [e.id, e as unknown as FrozenLocomoSelectionEntry]));
+    for (const pq of pilotQuestions) {
+      const exp = expectedPilotById.get(pq.id);
+      if (!exp) {
+        throw new Error(
+          `refusing run: pilot question id ${pq.id} in ${pilotQuestionsPath} is not in the preregistered ${campaign.exactPilotCount}-question LoCoMo10 pilot set`,
+        );
+      }
+      if (pq.conversation && pq.conversation !== exp.conversation) {
+        throw new Error(`refusing run: pilot question ${pq.id} conversation mismatch (${pq.conversation} !== ${exp.conversation})`);
+      }
+      if (pq.category && pq.category !== exp.category) {
+        throw new Error(`refusing run: pilot question ${pq.id} category mismatch (${pq.category} !== ${exp.category})`);
+      }
+      if (typeof pq.question === 'string' && sha256(pq.question) !== exp.question_sha256) {
+        throw new Error(`refusing run: pilot question ${pq.id} content digest mismatch against frozen selection`);
+      }
+      if (typeof pq.answer === 'string' && sha256(pq.answer) !== exp.answer_sha256) {
+        throw new Error(`refusing run: pilot question ${pq.id} reference answer digest mismatch against frozen selection`);
+      }
+    }
+  }
 }
 
 export function assertCountedLaunchGates(
@@ -1010,6 +1718,7 @@ export function assertCountedLaunchGates(
   campaign: CampaignConfig,
   paidWindow?: string | null,
   ledgerPath?: string | null,
+  expectedSelection: readonly FrozenLocomoSelectionEntry[] = loadFrozenLocomoSelection(),
 ): void {
   if (!campaign.requireLaunchGatesBeforeCounted) return;
   assertLivePreflightGate(out, campaign, paidWindow, ledgerPath);
@@ -1018,21 +1727,20 @@ export function assertCountedLaunchGates(
     throw new Error(`refusing counted run without ${pilotQuestionsPath}; run prepare and --pilot stages first`);
   }
   const pilotQuestions = JSON.parse(readFileSync(pilotQuestionsPath, 'utf8')) as MemoryQuestion[];
-  if (!Array.isArray(pilotQuestions) || pilotQuestions.length === 0) {
-    throw new Error(`refusing counted run: empty ${pilotQuestionsPath}`);
-  }
-  if (campaign.exactPilotCount !== undefined && pilotQuestions.length !== campaign.exactPilotCount) {
-    throw new Error(
-      `refusing counted run: ${campaign.id} requires exactly ${campaign.exactPilotCount} pilot questions in ${pilotQuestionsPath}, got ${pilotQuestions.length}`,
-    );
-  }
+  assertValidPilotQuestions(pilotQuestions, campaign, pilotQuestionsPath, expectedSelection);
   const pilotRetrievePath = join(out, 'pilot-retrieve-receipt.json');
   if (!existsSync(pilotRetrievePath)) {
     throw new Error(`refusing counted run without completed pilot retrieve receipt at ${pilotRetrievePath}; run --pilot stages first`);
   }
   const pr = JSON.parse(readFileSync(pilotRetrievePath, 'utf8')) as {
-    pilot?: boolean; campaign?: string; date_repack?: boolean; gbrain_commit?: string; gbrain_version?: string;
-    questions_retrieved?: number; fidelity?: { embedding_deferred_pages?: number; rerank_missing_queries?: number };
+    pilot?: boolean;
+    campaign?: string;
+    date_repack?: boolean;
+    gbrain_commit?: string;
+    gbrain_version?: string;
+    questions_retrieved?: number;
+    fidelity?: { embedding_deferred_pages?: number; rerank_missing_queries?: number };
+    arm_token_stats?: Record<string, { questions?: number }>;
   };
   if (
     pr.pilot !== true ||
@@ -1046,7 +1754,16 @@ export function assertCountedLaunchGates(
   ) {
     throw new Error(`pilot retrieve receipt ${pilotRetrievePath} failed launch-gate validation for ${campaign.id} (expected ${pilotQuestions.length} pilot questions)`);
   }
-  const pilotArms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
+  if (campaign.gbrainArms.length > 1) {
+    for (const spec of campaign.gbrainArms) {
+      if ((pr.arm_token_stats?.[spec.arm]?.questions ?? 0) !== pilotQuestions.length) {
+        throw new Error(
+          `pilot retrieve receipt ${pilotRetrievePath} is missing complete arm_token_stats for ${spec.arm} (expected ${pilotQuestions.length} questions)`,
+        );
+      }
+    }
+  }
+  const pilotArms = campaignArms(campaign);
   const pilotJudgments = new Map<string, JudgmentRow>();
   for (const j of requiredJudgesForCampaign(campaign)) {
     for (const row of readJsonl<JudgmentRow>(join(out, 'pilot', 'judgments', `${slug(j)}.ndjson`))) {
@@ -1072,11 +1789,35 @@ export function assertCountedLaunchGates(
         ) {
           throw new Error(`refusing counted run: failed pilot answer (${a.outcome}) for ${reader} / ${arm} / ${pq.id}`);
         }
+        if (a.outcome === 'safety_stop' || a.safety_stop) {
+          if (
+            campaign.requireJudgmentAnswerDigest &&
+            reader.startsWith('particle:') &&
+            !hasRequiredParticleProvenance(a, { isSafetyStop: true })
+          ) {
+            throw new Error(
+              `refusing counted run: missing Particle req.sent or response_meta.weight_version provenance on pilot safety_stop answer for ${reader} / ${arm} / ${pq.id}`,
+            );
+          }
+        }
         if (a.outcome === 'scored') {
           scoredCount++;
+          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:') && !hasRequiredParticleProvenance(a, { isSafetyStop: false })) {
+            throw new Error(
+              `refusing counted run: missing Particle req.sent or response_meta.weight_version provenance on pilot answer for ${reader} / ${arm} / ${pq.id}`,
+            );
+          }
           const j = pilotJudgments.get(`${arm}|${reader}|${pq.id}`);
           if (!j || j.outcome !== 'scored' || j.score === null) {
             throw new Error(`refusing counted run: missing or failed pilot judgment for ${reader} / ${arm} / ${pq.id}`);
+          }
+          if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
+            const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
+            if (j.answer_sha256 !== expectedDigest) {
+              throw new Error(
+                `refusing counted run: pilot judgment answer_sha256 mismatch for ${reader} / ${arm} / ${pq.id} (expected ${expectedDigest}, got ${j.answer_sha256 ?? 'missing'})`,
+              );
+            }
           }
         }
       }
@@ -1102,8 +1843,12 @@ export function assertPanelCompleteness(
   if (itemsCount !== campaign.exactPanelDraws) {
     throw new Error(`campaign ${campaign.id} requires exactly ${campaign.exactPanelDraws} panel draws, got ${itemsCount}`);
   }
-  const exactPerArm = campaign.exactPanelDraws / 2;
-  for (const arm of [campaign.gbrainArm, 'whole-conversation-paste'] as const) {
+  const arms = campaignArms(campaign);
+  const exactPerArm = campaign.exactPanelDraws / arms.length;
+  if (!Number.isInteger(exactPerArm)) {
+    throw new Error(`campaign ${campaign.id} exactPanelDraws (${campaign.exactPanelDraws}) is not evenly divisible by ${arms.length} arms`);
+  }
+  for (const arm of arms) {
     const count = armCounts[arm] ?? 0;
     if (count !== exactPerArm) {
       throw new Error(`campaign ${campaign.id} requires exactly ${exactPerArm} panel draws for arm ${arm}, got ${count}`);
@@ -1225,11 +1970,11 @@ export function assertCompleteJudgmentPool(input: {
   judge: string;
   readers: readonly string[];
   questions: readonly Pick<MemoryQuestion, 'id' | 'conversation' | 'category' | 'abstention' | 'gold' | 'question' | 'answer'>[];
-  ansMap: ReadonlyMap<string, Pick<AnswerRow, 'outcome' | 'safety_stop'>>;
-  jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'>>;
+  ansMap: ReadonlyMap<string, Pick<AnswerRow, 'outcome' | 'safety_stop'> & Partial<Pick<AnswerRow, 'text' | 'context_sha256'>>>;
+  jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'> & Partial<Pick<JudgmentRow, 'answer_sha256'>>>;
   expectedSelection?: readonly FrozenLocomoSelectionEntry[];
 }): void {
-  const arms: ArmName[] = [input.campaign.gbrainArm, 'whole-conversation-paste'];
+  const arms = campaignArms(input.campaign);
   if (!input.questions.length) {
     throw new Error(`cannot export/verify panel for ${input.judge}: empty question set`);
   }
@@ -1261,6 +2006,14 @@ export function assertCompleteJudgmentPool(input: {
         if (!j || j.judge !== input.judge || j.outcome !== 'scored' || j.verdict === null || j.score === null) {
           throw new Error(`incomplete judgment pool for ${input.judge}: missing or failed judgment for ${reader} / ${arm} / ${q.id}`);
         }
+        if (typeof ans.text === 'string' && (input.campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
+          const expectedDigest = judgedAnswerDigest({ text: ans.text, context_sha256: ans.context_sha256 });
+          if (j.answer_sha256 !== expectedDigest) {
+            throw new Error(
+              `incomplete judgment pool for ${input.judge}: judgment answer_sha256 mismatch for ${reader} / ${arm} / ${q.id} (expected ${expectedDigest}, got ${j.answer_sha256 ?? 'missing'})`,
+            );
+          }
+        }
       }
     }
   }
@@ -1273,8 +2026,9 @@ export function computeJudgmentPoolSha256(input: {
   arms: readonly ArmName[];
   questions: readonly Pick<MemoryQuestion, 'id'>[];
   ansMap: ReadonlyMap<string, Pick<AnswerRow, 'outcome' | 'safety_stop' | 'context_sha256' | 'text'>>;
-  jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'>>;
+  jRows: ReadonlyMap<string, Pick<JudgmentRow, 'judge' | 'outcome' | 'verdict' | 'score'> & Partial<Pick<JudgmentRow, 'answer_sha256'>>>;
 }): string {
+  const includeAnswerDigest = Boolean(CAMPAIGNS[input.campaignId]?.requireJudgmentAnswerDigest);
   const sortedArms = [...input.arms].sort();
   const sortedReaders = [...input.readers].sort();
   const sortedQIds = input.questions.map(q => q.id).sort();
@@ -1286,7 +2040,7 @@ export function computeJudgmentPoolSha256(input: {
         const ans = input.ansMap.get(key);
         const j = input.jRows.get(key);
         const matchedJ = j && j.judge === input.judge ? j : null;
-        entries.push([
+        const tuple: unknown[] = [
           arm,
           reader,
           qid,
@@ -1297,7 +2051,9 @@ export function computeJudgmentPoolSha256(input: {
           matchedJ?.outcome ?? null,
           matchedJ?.verdict ?? null,
           matchedJ?.score ?? null,
-        ]);
+        ];
+        if (includeAnswerDigest) tuple.push(matchedJ?.answer_sha256 ?? null);
+        entries.push(tuple);
       }
     }
   }
@@ -1375,6 +2131,7 @@ export interface CampaignPreflightOptions {
   fetchImpl?: typeof fetch;
   cwd?: string;
   bindingVerified?: boolean;
+  onBudgetRunOpened?: (runId: string) => void;
 }
 
 export interface CampaignPreflightReport {
@@ -1383,8 +2140,10 @@ export interface CampaignPreflightReport {
   campaign: CampaignId;
   mode: 'keyless' | 'live';
   paid_window?: string;
+  preflight_run_id?: string;
   date_repack: boolean;
   gbrain_target: { commit: string; version: string; checked: boolean; source?: string; package_sha256?: string | null };
+  arms: ArmName[];
   readers: string[];
   judges: Record<string, string>;
   panels: Record<string, { voters: string[]; families: string[] }>;
@@ -1597,21 +2356,43 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
     requireDeclared: true,
   };
 
+  if (campaign.gbrainArms.length > 1) {
+    const files = new Set(campaign.gbrainArms.map(a => a.contextsFile));
+    if (files.size !== campaign.gbrainArms.length) {
+      throw new Error(`planted-bug guard failed: duplicate contextsFile across gbrainArms in ${campaign.id}`);
+    }
+    const arm5k = campaign.gbrainArms.find(a => a.arm === 'gbrain_5k');
+    const arm12k = campaign.gbrainArms.find(a => a.arm === 'gbrain_12k');
+    if (arm5k && arm12k && !(arm12k.budgetTokens > arm5k.budgetTokens && arm12k.budgetUnit === 'chars-per-4-approx')) {
+      throw new Error('planted-bug guard failed: gbrain_12k budget spec does not exceed gbrain_5k continuity cap');
+    }
+  }
+
   if (options.liveKeys) {
     const bAuth = options.budgetAuth!;
     const canonicalLedger = ledgerPaths(bAuth.ledgerPath).ledger;
+    let localBinding: PreflightLedgerBindingResult | null = null;
     if (options.out && options.paidWindow && !options.bindingVerified) {
-      assertAndRecordPreflightLedgerBinding(options.out, campaign, options.paidWindow, canonicalLedger);
+      localBinding = assertAndRecordPreflightLedgerBinding(options.out, campaign, options.paidWindow, canonicalLedger);
     }
     const baseFetch = options.fetchImpl ?? globalThis.fetch;
-    const run = BudgetRun.open({
-      runner: `e6-locomo-preflight:${options.paidWindow}`,
-      budgetUsd: bAuth.budgetUsd,
-      estimateUsd: 0.03,
-      ledgerPath: canonicalLedger,
-      programCapUsd: bAuth.programCapUsd,
-      log: l => console.log(`[preflight] ${l}`),
-    });
+    let run: BudgetRun;
+    try {
+      run = BudgetRun.open({
+        runner: `e6-locomo-preflight:${options.paidWindow}`,
+        budgetUsd: bAuth.budgetUsd,
+        estimateUsd: 0.03,
+        ledgerPath: canonicalLedger,
+        programCapUsd: bAuth.programCapUsd,
+        log: l => console.log(`[preflight] ${l}`),
+      });
+    } catch (err) {
+      if (localBinding && localBinding.created && !localBinding.hadPriorReceipt) {
+        try { rmSync(localBinding.bindingPath, { force: true }); } catch { /* ignore cleanup errors */ }
+      }
+      throw err;
+    }
+    options.onBudgetRunOpened?.(run.runId);
     const PROBE_RESERVE_USD = 0.01;
     let budgetError: Error | null = null;
     const guardedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -1656,8 +2437,10 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
       campaign: campaign.id,
       mode: 'live',
       paid_window: options.paidWindow!,
+      preflight_run_id: run.runId,
       date_repack: campaign.dateRepackRequired,
       gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked, source: gbrainSource, package_sha256: gbrainPkgSha },
+      arms: campaignArms(campaign),
       readers: [...campaign.readers],
       judges,
       panels,
@@ -1683,6 +2466,7 @@ export async function runCampaignPreflight(options: CampaignPreflightOptions = {
     mode: 'keyless',
     date_repack: campaign.dateRepackRequired,
     gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion, checked: gbrainChecked, source: gbrainSource, package_sha256: gbrainPkgSha },
+    arms: campaignArms(campaign),
     readers: [...campaign.readers],
     judges,
     panels,
@@ -1704,14 +2488,19 @@ function recallAt(found: readonly string[], gold: readonly string[], k: number):
   return { all: hits === gold.length ? 1 : 0, any: hits > 0 ? 1 : 0 };
 }
 
-async function cmdPrepare(argv: readonly string[], out: string, pilotCount: number) {
+export async function cmdPrepare(
+  argv: readonly string[],
+  out: string,
+  pilotCount: number,
+  corpusOverride?: Corpus,
+) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const resolvedPilotCount = resolvePilotCountForCampaign(pilotCount, campaign);
   if (campaign.requireFreshOutDirOnPrepare || hasFlag(argv, '--require-empty-out')) {
     assertFreshOutDir(out);
   }
   mkdirSync(out, { recursive: true });
-  const corpus = loadCorpus('locomo');
+  const corpus = corpusOverride ?? loadCorpus('locomo');
   const actualSha = corpus.source.files[0]?.sha256;
   if (actualSha !== EXPECTED_LOCOMO_SHA256) {
     throw new Error(`locomo10.json sha256 mismatch: ${actualSha} !== ${EXPECTED_LOCOMO_SHA256}`);
@@ -1754,12 +2543,28 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
         fallbackDate,
         counter,
       });
+      const packedSessions = pack.source_ids
+        .map(src => sessionMap.get(src))
+        .filter((s): s is Session => Boolean(s));
+      const renderedHistory = renderHistoryByEventTime(packedSessions);
+      const approxContextTokens =
+        APPROX_COUNTER.perReader(APPROX_COUNTER.measure(renderedHistory))['*'] ??
+        Math.ceil(renderedHistory.length / 4);
+      const approxPromptTokens = APPROX_COUNTER.perReader(APPROX_COUNTER.measure(pack.prompt))['*'] ?? pack.tokens;
+      const readerPromptTokens = counter.perReader(counter.measure(pack.prompt));
       pasteContexts.push({
         question_id: q.id,
         conversation: q.conversation,
         category: q.category,
         arm: 'whole-conversation-paste',
         tokens: pack.tokens,
+        budget_tokens: null,
+        budget_unit: 'unbounded',
+        approx_context_tokens: approxContextTokens,
+        approx_prompt_tokens: approxPromptTokens,
+        reader_context_tokens: { ...pack.reader_tokens },
+        reader_prompt_tokens: readerPromptTokens,
+        packed_sources: pack.source_ids.length,
         context_sha256: pack.context_sha256,
         prompt: pack.prompt,
       });
@@ -1779,6 +2584,8 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
     schema: 'e6-locomo-refresh/v1',
     campaign: campaign.id,
     gbrain_arm: campaign.gbrainArm,
+    arms: campaignArms(campaign),
+    gbrain_arms: campaign.gbrainArms,
     date_repack: campaign.dateRepackRequired,
     preregistration: campaign.preregistration,
     dataset: corpus.source,
@@ -1792,12 +2599,13 @@ async function cmdPrepare(argv: readonly string[], out: string, pilotCount: numb
     judges: campaign.judgeForReader,
     gbrain_target: { commit: campaign.gbrainCommit, version: campaign.gbrainVersion },
     paste_fit: fitSummary,
+    paste_token_stats: summarizeArmContexts('whole-conversation-paste', null, 'unbounded', pasteContexts, campaign.readers),
   };
   writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   console.log(JSON.stringify({ ok: true, ...manifest }, null, 2));
 }
 
-async function cmdRetrieve(argv: readonly string[], out: string) {
+export async function cmdRetrieve(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const gbrainSpec = flag(argv, '--gbrain') ?? null;
   if (campaign.requireExplicitGbrainFlag && !gbrainSpec) {
@@ -1808,6 +2616,11 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const auth = parsePaidAuth(argv, 'retrieve');
   const ledgerPath = ledgerPaths(flag(argv, '--budget-ledger') ?? join(out, 'ledger.sqlite')).ledger;
 
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
+
   const gut = resolveGbrainUnderTest(gbrainSpec);
   const prod = productIdentityFor(gut);
   const resolvedCommit = gut.overlay?.build.commit ?? prod.loaded_git_head ?? prod.declared_sha;
@@ -1816,33 +2629,46 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   attestCampaignPreregistration(campaign);
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
-
   const corpus = loadCorpus('locomo');
-  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
-  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
   const targetConvs = [...new Set(questions.map(q => q.conversation))].sort();
 
+  const outSha = retrieveOutDirSha256(out);
+  const outTag = retrieveOutDirTag(out);
   const retrievalsPath = pilot ? join(out, 'pilot', 'retrievals.ndjson') : join(out, 'retrievals.ndjson');
-  const contextsPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
+  const armPaths = campaign.gbrainArms.map(spec => ({
+    spec,
+    path: pilot ? join(out, 'pilot', spec.contextsFile) : join(out, spec.contextsFile),
+  }));
   const receiptPath = join(out, pilot ? 'pilot-retrieve-receipt.json' : 'retrieve-receipt.json');
   const runsLogPath = join(out, pilot ? 'pilot-retrieve-runs.ndjson' : 'retrieve-runs.ndjson');
   const lockPath = pilot ? join(out, 'pilot', '.retrieve.lock') : join(out, '.retrieve.lock');
   const releaseLock = acquireRetrieveLock(lockPath);
   try {
   const existingR = readJsonl<RetrievalRow>(retrievalsPath);
-  const existingC = readJsonl<ContextRow>(contextsPath);
-  assertContextDateRepackMatch([...existingC, ...existingR], dateRepack);
+  const existingCByArm = new Map<GbrainArmName, ContextRow[]>();
+  const allExistingC: ContextRow[] = [];
+  for (const { spec, path } of armPaths) {
+    const rows = readJsonl<ContextRow>(path);
+    existingCByArm.set(spec.arm, rows);
+    allExistingC.push(...rows);
+  }
+  assertContextDateRepackMatch([...allExistingC, ...existingR], dateRepack);
   const priorReceipt = existsSync(receiptPath) ? JSON.parse(readFileSync(receiptPath, 'utf8')) : null;
   const preExistingLoggedRunIds = readJsonl<{ run_id?: string }>(runsLogPath).map(r => r.run_id).filter((id): id is string => typeof id === 'string' && id.length > 0);
   if (existingR.length > 0) {
     reconstructRetrieveRuns(priorReceipt, preExistingLoggedRunIds, ledgerPath, pilot, {
       existingRowCount: existingR.length,
       paidWindow: auth.paidWindow,
+      outDir: out,
     });
   }
-  const doneQs = new Set(existingR.map(r => r.question_id));
-  const doneCtx = new Set(existingC.map(c => c.question_id));
-  const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && (!doneQs.has(q.id) || !doneCtx.has(q.id))));
+  const existingRByQ = latestBy(existingR, r => r.question_id);
+  const existingCByArmByQ = new Map<GbrainArmName, Map<string, ContextRow>>(
+    campaign.gbrainArms.map(spec => [spec.arm, latestBy(existingCByArm.get(spec.arm) ?? [], c => c.question_id)]),
+  );
+  const isQuestionPending = (qid: string) =>
+    isRetrievalQuestionPending(campaign, qid, existingRByQ, existingCByArmByQ);
+  const pendingConvs = targetConvs.filter(c => questions.some(q => q.conversation === c && isQuestionPending(q.id)));
 
   let runId: string | null = priorReceipt?.budget_run_id ?? null;
   let latestLedgerStatus = priorReceipt?.ledger_status ?? null;
@@ -1850,7 +2676,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   let totalRerankMissing = 0;
   let totalReranked = 0;
   if (pendingConvs.length > 0) {
-    const { run, guard } = startPaidRun(`e6-locomo-retrieve${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
+    const { run, guard } = startPaidRun(`e6-locomo-retrieve${pilot ? '-pilot' : ''}:${auth.paidWindow}:${outTag}`, {
       ledgerPath,
       budgetUsd: auth.budgetUsd,
       programCapUsd: auth.programCapUsd,
@@ -1858,7 +2684,14 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
       log: l => console.log(`[retrieve] ${l}`),
     });
     runId = run.runId;
-    appendJsonl(runsLogPath, { run_id: run.runId, pilot, paid_window: auth.paidWindow, started_at: new Date().toISOString() });
+    appendJsonl(runsLogPath, {
+      run_id: run.runId,
+      pilot,
+      paid_window: auth.paidWindow,
+      out_dir_sha256: outSha,
+      out_dir_tag: outTag,
+      started_at: new Date().toISOString(),
+    });
     try {
     const gateway = await importGbrain<{ configureGateway: (c: Record<string, unknown>) => void }>(gut, 'src/core/ai/gateway.ts');
     gateway.configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: process.env });
@@ -1895,9 +2728,9 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
       const lastEventTime = steps.map(s => s.event_time).filter((x): x is string => Boolean(x)).at(-1) ?? null;
       const fallbackDate = convFallbackDate(conv);
 
-      const convQs = questions.filter(q => q.conversation === convId && (!doneQs.has(q.id) || !doneCtx.has(q.id)));
+      const convQs = questions.filter(q => q.conversation === convId && isQuestionPending(q.id));
       const pendingR: RetrievalRow[] = [];
-      const pendingC: ContextRow[] = [];
+      const pendingCByArm = new Map<GbrainArmName, ContextRow[]>(campaign.gbrainArms.map(spec => [spec.arm, []]));
       for (const q of convQs) {
         const pq = sanitizer.question(q, lastEventTime);
         sanitizer.assertClean(pq.text, `question:${q.id}`);
@@ -1906,57 +2739,56 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
         if (!res.accounting?.rerank_present) {
           throw new Error(`RERANKER_INACTIVE on ${q.id}: gbrain retrieval returned no rerank_score`);
         }
-        const pack = packContext('native', q, res.items, {
-          budgetTokens: GBRAIN_BUDGET_TOKENS,
-          sessionOf: src => sessionMap.get(src),
-          fallbackDate,
-          counter,
-        });
+        const armPacks: Record<string, DeliveredPackMetrics> = {};
+        let primaryPackRow: ContextRow | null = null;
+        for (const spec of campaign.gbrainArms) {
+          const packed = packGbrainArmContext(spec, q, res.items, {
+            sessionOf: src => sessionMap.get(src),
+            fallbackDate,
+            readerCounter: counter,
+            dateRepack,
+          });
+          armPacks[spec.arm] = packed.metrics;
+          if (spec.arm === campaign.gbrainArm) primaryPackRow = packed.contextRow;
+          pendingCByArm.get(spec.arm)!.push(packed.contextRow);
+        }
+        const primaryMetrics = armPacks[campaign.gbrainArm]!;
         const found5 = strictSources(res.items, 5).sources.map(src => sanitizer.sessionOf(ns, src)).filter((x): x is string => Boolean(x));
         const found10 = strictSources(res.items, 10).sources.map(src => sanitizer.sessionOf(ns, src)).filter((x): x is string => Boolean(x));
         const r5 = q.abstention || !q.gold.length ? null : recallAt(found5, q.gold, 5);
         const r10 = q.abstention || !q.gold.length ? null : recallAt(found10, q.gold, 10);
 
-        if (!doneQs.has(q.id)) {
-          pendingR.push({
-            question_id: q.id,
-            conversation: q.conversation,
-            category: q.category,
-            abstention: q.abstention,
-            gold_count: q.gold.length,
-            service_ms: Math.round(res.service_ms ?? 0),
-            hits: res.items.length,
-            rerank_present: Boolean(res.accounting?.rerank_present),
-            embedding_deferred_pages: deferredDelta,
-            recall_all_5: r5 ? r5.all : null,
-            recall_any_5: r5 ? r5.any : null,
-            recall_all_10: r10 ? r10.all : null,
-            recall_any_10: r10 ? r10.any : null,
-            packed_tokens: pack.tokens,
-            packed_sources: pack.source_ids.length,
-            context_sha256: pack.context_sha256,
-            ...(dateRepack ? { date_repack: true } : {}),
-          });
-        }
-        if (!doneCtx.has(q.id)) {
-          pendingC.push({
-            question_id: q.id,
-            conversation: q.conversation,
-            category: q.category,
-            arm: campaign.gbrainArm,
-            tokens: pack.tokens,
-            context_sha256: pack.context_sha256,
-            prompt: pack.prompt,
-            ...(dateRepack ? { date_repack: true } : {}),
-          });
-        }
+        pendingR.push({
+          question_id: q.id,
+          conversation: q.conversation,
+          category: q.category,
+          abstention: q.abstention,
+          gold_count: q.gold.length,
+          service_ms: Math.round(res.service_ms ?? 0),
+          hits: res.items.length,
+          rerank_present: Boolean(res.accounting?.rerank_present),
+          embedding_deferred_pages: deferredDelta,
+          recall_all_5: r5 ? r5.all : null,
+          recall_any_5: r5 ? r5.any : null,
+          recall_all_10: r10 ? r10.all : null,
+          recall_any_10: r10 ? r10.any : null,
+          packed_tokens: primaryPackRow?.tokens ?? primaryMetrics.packed_tokens,
+          packed_sources: primaryMetrics.packed_sources,
+          context_sha256: primaryMetrics.context_sha256,
+          arm_packs: armPacks,
+          ...(dateRepack ? { date_repack: true } : {}),
+        });
       }
       const rerankMissingDelta = system.fidelity.rerank_missing_queries - rerankMissingBefore;
       if (rerankMissingDelta > 0) {
         throw new Error(`gbrain retrieval fidelity failure on ${convId}: rerank_missing_queries=${rerankMissingDelta} (refusing to persist rows)`);
       }
-      for (const row of pendingR) { appendJsonl(retrievalsPath, row); doneQs.add(row.question_id); }
-      for (const row of pendingC) { appendJsonl(contextsPath, row); doneCtx.add(row.question_id); }
+      for (const { spec, path } of armPaths) {
+        const armPending = pendingCByArm.get(spec.arm)!;
+        const armByQ = existingCByArmByQ.get(spec.arm)!;
+        for (const row of armPending) { appendJsonl(path, row); armByQ.set(row.question_id, row); }
+      }
+      for (const row of pendingR) { appendJsonl(retrievalsPath, row); existingRByQ.set(row.question_id, row); }
       console.log(`[retrieve] ${convId}: ${convQs.length} questions retrieved (reranked=${system.fidelity.reranked_queries}, deferred=${system.fidelity.embedding_deferred_pages})`);
     }
     totalDeferred = system.fidelity.embedding_deferred_pages;
@@ -1983,17 +2815,31 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
   const { retrieve_runs, cumulative_retrieve_usd } = reconstructRetrieveRuns(priorReceipt, loggedRunIds, ledgerPath, pilot, {
     existingRowCount: scopedR.length,
     paidWindow: auth.paidWindow,
+    outDir: out,
   });
   const persistedDeferred = scopedR.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0);
   const persistedRerankMissing = scopedR.filter(r => !r.rerank_present).length;
   if (scopedR.length !== questions.length || persistedDeferred > 0 || persistedRerankMissing > 0) {
     throw new Error(`gbrain retrieval receipt check failed: rows=${scopedR.length}/${questions.length}, deferred=${persistedDeferred}, rerank_missing=${persistedRerankMissing}`);
   }
+  const armContextsByQ = new Map<GbrainArmName, Map<string, ContextRow>>();
+  const armTokenStats: Record<string, ArmDeliveredTokenStats> = {};
+  for (const { spec, path } of armPaths) {
+    const byQ = latestBy(readJsonl<ContextRow>(path), c => c.question_id);
+    armContextsByQ.set(spec.arm, byQ);
+    const scopedC = questions.map(q => byQ.get(q.id)).filter((c): c is ContextRow => Boolean(c));
+    if (scopedC.length !== questions.length) {
+      throw new Error(`gbrain retrieval context check failed for ${spec.arm}: rows=${scopedC.length}/${questions.length}`);
+    }
+    armTokenStats[spec.arm] = summarizeArmContexts(spec.arm, spec.budgetTokens, spec.budgetUnit, scopedC, campaign.readers);
+  }
+  assertConsistentArmContexts(campaign, questions, allR, armContextsByQ);
   const answerable = scopedR.filter(r => r.recall_all_5 !== null);
   const receipt = {
     schema: 'e6-locomo-retrieve-receipt/v1',
     campaign: campaign.id,
     gbrain_arm: campaign.gbrainArm,
+    gbrain_arms: campaign.gbrainArms,
     pilot,
     ...(dateRepack ? { date_repack: true } : {}),
     gbrain_commit: resolvedCommit,
@@ -2001,8 +2847,11 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     gbrain_version: gut.version,
     gbrain_package_sha256: prod.package_sha256,
     gbrain_tree: gut.overlay?.build.tree ?? null,
+    out_dir_sha256: outSha,
+    out_dir_tag: outTag,
     budget_run_id: runId,
     retrieve_runs,
+    retrieve_run_provenance: Object.fromEntries(Object.keys(retrieve_runs).map(id => [id, outSha])),
     cumulative_retrieve_usd,
     questions_retrieved: scopedR.length,
     answerable_questions: answerable.length,
@@ -2010,6 +2859,7 @@ async function cmdRetrieve(argv: readonly string[], out: string) {
     recall_any_5: answerable.length ? answerable.reduce((s, r) => s + r.recall_any_5!, 0) / answerable.length : null,
     recall_all_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_all_10!, 0) / answerable.length : null,
     recall_any_10: answerable.length ? answerable.reduce((s, r) => s + r.recall_any_10!, 0) / answerable.length : null,
+    arm_token_stats: armTokenStats,
     fidelity: { embedding_deferred_pages: persistedDeferred, rerank_missing_queries: persistedRerankMissing, reranked_queries: scopedR.filter(r => r.rerank_present).length },
     ledger_status: latestLedgerStatus,
     program_ledger_status: existsSync(ledgerPath) ? ledgerStatus({ ledgerPath }) : null,
@@ -2048,11 +2898,9 @@ export async function runPool<T>(items: readonly T[], concurrency: number, fn: (
   if (failed) throw firstError;
 }
 
-async function cmdAnswer(argv: readonly string[], out: string) {
+export async function cmdAnswer(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
-  const armArg = flag(argv, '--arm') ?? 'both';
-  const arms: ArmName[] = armArg === 'both' ? [campaign.gbrainArm, 'whole-conversation-paste'] : [armArg as ArmName];
-  for (const a of arms) if (a !== campaign.gbrainArm && a !== 'whole-conversation-paste') throw new Error(`invalid --arm ${a} for campaign ${campaign.id}`);
+  const arms = resolveArmSelection(parseArmFlag(argv), campaign);
   const readers = (flag(argv, '--readers') ?? campaign.readers.join(',')).split(',').filter(Boolean);
   for (const r of readers) judgeForReader(r, campaign);
   const pilot = hasFlag(argv, '--pilot');
@@ -2064,12 +2912,18 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
 
-  const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
   const qIds = new Set(questions.map(q => q.id));
 
-  const gbrainCtxPath = pilot ? join(out, 'pilot', 'gbrain-contexts.ndjson') : join(out, 'gbrain-contexts.ndjson');
-  const gbrainCtxMap = new Map(readJsonl<ContextRow>(gbrainCtxPath).map(c => [c.question_id, c]));
-  const pasteCtxMap = new Map(readJsonl<ContextRow>(join(out, 'paste-contexts.ndjson')).map(c => [c.question_id, c]));
+  const ctxByArm = new Map<ArmName, Map<string, ContextRow>>();
+  for (const spec of campaign.gbrainArms) {
+    const ctxPath = pilot ? join(out, 'pilot', spec.contextsFile) : join(out, spec.contextsFile);
+    ctxByArm.set(spec.arm, latestBy(readJsonl<ContextRow>(ctxPath), c => c.question_id));
+  }
+  ctxByArm.set('whole-conversation-paste', latestBy(readJsonl<ContextRow>(join(out, 'paste-contexts.ndjson')), c => c.question_id));
 
   const { run, guard } = startPaidRun(`e6-locomo-answer${pilot ? '-pilot' : ''}:${auth.paidWindow}`, {
     ledgerPath,
@@ -2080,16 +2934,30 @@ async function cmdAnswer(argv: readonly string[], out: string) {
   });
 
   const baseDir = pilot ? join(out, 'pilot', 'answers') : join(out, 'answers');
-  const chatClient = new ChatClient(join(out, pilot ? 'pilot-chat-cache' : 'chat-cache'), attempt => 2000 * 2 ** attempt, undefined, { holdMayHaveBilled: true });
+  const chatClientsByArm = new Map<ArmName, ChatClient>();
+  const chatClientForArm = (arm: ArmName): ChatClient => {
+    let client = chatClientsByArm.get(arm);
+    if (!client) {
+      client = new ChatClient(
+        chatCacheDirForArm(out, pilot, arm, campaign),
+        attempt => 2000 * 2 ** attempt,
+        undefined,
+        { holdMayHaveBilled: true },
+      );
+      chatClientsByArm.set(arm, client);
+    }
+    return client;
+  };
 
   try {
     for (const reader of readers) {
       for (const arm of arms) {
         const outPath = join(baseDir, arm, `${slug(reader)}.ndjson`);
         const existing = latestBy(readJsonl<AnswerRow>(outPath), r => r.question_id);
+        const armCtxMap = ctxByArm.get(arm);
         const done = new Set(
           [...existing.values()]
-            .filter(r => isTerminalAnswerOutcome(r.outcome, retryMayHaveBilled))
+            .filter(r => isAnswerRowDone(r, armCtxMap?.get(r.question_id), retryMayHaveBilled))
             .map(r => r.question_id),
         );
         const todo = questions.filter(q => qIds.has(q.id) && !done.has(q.id));
@@ -2105,8 +2973,9 @@ async function cmdAnswer(argv: readonly string[], out: string) {
         let completed = 0;
         await runPool(convGroups, concurrency, async ([convId, convQs]) => {
           for (const q of convQs) {
-            const ctx = (arm === campaign.gbrainArm ? gbrainCtxMap : pasteCtxMap).get(q.id);
+            const ctx = ctxByArm.get(arm)?.get(q.id);
             if (!ctx) throw new Error(`missing context for ${arm} ${q.id}`);
+            const deliveredPromptTokens = ctx.reader_prompt_tokens?.[reader] ?? ctx.approx_prompt_tokens ?? ctx.tokens;
             const t0 = performance.now();
             let row: AnswerRow;
             if (arm === 'whole-conversation-paste') {
@@ -2129,7 +2998,18 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   cache_write: res.usage.cache_write,
                 };
                 const usd = priceFromUsage(reader, usage);
-                const respModel = res.attempts?.find(a => a.status === 'ok')?.response_model ?? null;
+                const okAttempt = res.attempts?.find(a => a.status === 'ok') ?? res.attempts?.at(-1);
+                const respModel = okAttempt?.response_model ?? null;
+                const pasteSent = okAttempt && okAttempt.output_limit !== undefined
+                  ? {
+                      effort_sent: okAttempt.effort_sent ?? null,
+                      effort_effective: okAttempt.effort_effective ?? null,
+                      output_limit: okAttempt.output_limit,
+                    }
+                  : undefined;
+                const pasteMeta = okAttempt && okAttempt.status === 'ok' && okAttempt.weight_version !== undefined
+                  ? { weight_version: okAttempt.weight_version ?? null }
+                  : undefined;
                 const outcome: AnswerRow['outcome'] = safety
                   ? 'safety_stop'
                   : res.timed_out
@@ -2150,6 +3030,9 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   usd,
                   latency_ms: Math.round(res.latency_ms),
                   context_sha256: ctx.context_sha256,
+                  delivered_prompt_tokens: deliveredPromptTokens,
+                  ...(pasteSent ? { sent: pasteSent } : {}),
+                  ...(pasteMeta ? { response_meta: pasteMeta } : {}),
                   ...(res.error ? { error: res.error } : {}),
                 };
                 if (outcome === 'budget_not_run') {
@@ -2160,6 +3043,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                 const safety = isSafetyStop(null, msg);
                 const isBudget = (e as Error)?.name === 'BudgetExceededError' || /budget_not_run|^budget:/i.test(msg);
                 const mayBilled = !safety && !isBudget && compatMayHaveBilled(e);
+                const errSent = (e as { sent?: AnswerRow['sent'] })?.sent;
                 if (isBudget) throw e;
                 row = {
                   question_id: q.id,
@@ -2176,6 +3060,8 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   usd: 0,
                   latency_ms: Math.round(performance.now() - t0),
                   context_sha256: ctx.context_sha256,
+                  delivered_prompt_tokens: deliveredPromptTokens,
+                  ...(errSent ? { sent: errSent } : {}),
                   error: msg.slice(0, 400),
                 };
               }
@@ -2185,7 +3071,7 @@ async function cmdAnswer(argv: readonly string[], out: string) {
               }
             } else {
               try {
-                const res = await chatClient.chat(reader, ctx.prompt, {
+                const res = await chatClientForArm(arm).chat(reader, ctx.prompt, {
                   maxTokens: readerMaxTokens(reader),
                   replicate: 0,
                   effort: FULL_CONTEXT_EFFORT,
@@ -2208,12 +3094,17 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   usd: priceFromUsage(reader, usage),
                   latency_ms: Math.round(performance.now() - t0),
                   context_sha256: ctx.context_sha256,
+                  delivered_prompt_tokens: deliveredPromptTokens,
+                  ...(res.sent ? { sent: res.sent } : {}),
+                  ...(res.response_meta ? { response_meta: res.response_meta } : {}),
+                  ...(res.cached ? { cached: true } : {}),
                 };
               } catch (e) {
                 const msg = String((e as Error)?.message ?? e);
                 const safety = isSafetyStop(null, msg);
                 const isBudget = (e as Error)?.name === 'BudgetExceededError' || /^budget:/i.test(msg);
                 const mayBilled = !safety && !isBudget && compatMayHaveBilled(e);
+                const errSent = (e as { sent?: AnswerRow['sent'] })?.sent;
                 row = {
                   question_id: q.id,
                   conversation: q.conversation,
@@ -2229,6 +3120,8 @@ async function cmdAnswer(argv: readonly string[], out: string) {
                   usd: 0,
                   latency_ms: Math.round(performance.now() - t0),
                   context_sha256: ctx.context_sha256,
+                  delivered_prompt_tokens: deliveredPromptTokens,
+                  ...(errSent ? { sent: errSent } : {}),
                   error: msg.slice(0, 400),
                 };
                 if (isBudget) {
@@ -2259,7 +3152,7 @@ function latestBy<T>(rows: readonly T[], key: (r: T) => string): Map<string, T> 
   return m;
 }
 
-async function cmdJudge(argv: readonly string[], out: string) {
+export async function cmdJudge(argv: readonly string[], out: string) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const readers = (flag(argv, '--readers') ?? campaign.readers.join(',')).split(',').filter(Boolean);
   for (const r of readers) judgeForReader(r, campaign);
@@ -2271,7 +3164,10 @@ async function cmdJudge(argv: readonly string[], out: string) {
   if (pilot) assertLivePreflightGate(out, campaign, auth.paidWindow, ledgerPath);
   else assertCountedLaunchGates(out, campaign, auth.paidWindow, ledgerPath);
 
-  const questions = JSON.parse(readFileSync(join(out, pilot ? 'pilot-questions.json' : 'questions.json'), 'utf8')) as MemoryQuestion[];
+  const questionsPath = join(out, pilot ? 'pilot-questions.json' : 'questions.json');
+  const questions = JSON.parse(readFileSync(questionsPath, 'utf8')) as MemoryQuestion[];
+  if (pilot) assertValidPilotQuestions(questions, campaign, questionsPath);
+  else if (campaign.requireLaunchGatesBeforeCounted) assertFrozenQuestionSelection(questions);
   const qById = new Map(questions.map(q => [q.id, q]));
   const instrument = instrumentFor('locomo');
 
@@ -2289,7 +3185,7 @@ async function cmdJudge(argv: readonly string[], out: string) {
   const chatClient = new ChatClient(join(out, pilot ? 'pilot-judge-cache' : 'judge-cache'), attempt => 2000 * 2 ** attempt, undefined, { holdMayHaveBilled: true });
 
   try {
-    const arms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
+    const arms = campaignArms(campaign);
     for (const reader of readers) {
       const judge = judgeForReader(reader, campaign);
       const settings = judge === 'openai:gpt-6.2-astra'
@@ -2308,7 +3204,7 @@ async function cmdJudge(argv: readonly string[], out: string) {
           const k = `${arm}|${reader}|${q.id}`;
           const prev = existing.get(k);
           const ans = answers.get(q.id);
-          if (!ans || !needsJudgment(ans, prev)) continue;
+          if (!ans || !needsJudgment(ans, prev, { requireDigest: campaign.requireJudgmentAnswerDigest })) continue;
           todo.push({ ans, q });
         }
       }
@@ -2334,11 +3230,13 @@ async function cmdJudge(argv: readonly string[], out: string) {
             template: null,
             raw: [],
             calls: 0,
+            answer_sha256: null,
             error: `answer outcome=${ans.outcome}`,
           } satisfies JudgmentRow);
           done++;
           return;
         }
+        const ansDigest = judgedAnswerDigest({ text: ans.text, context_sha256: ans.context_sha256 });
         const jr = await judgeAnswer(chatClient, instrument, q, ans.text, {
           judge,
           judgeReplicate: 0,
@@ -2359,6 +3257,7 @@ async function cmdJudge(argv: readonly string[], out: string) {
           template: typeof jr.detail?.template === 'string' ? jr.detail.template : null,
           raw: jr.raw ?? [],
           calls: jr.calls ?? 1,
+          answer_sha256: ansDigest,
           ...(typeof jr.detail?.error === 'string' ? { error: jr.detail.error } : {}),
         };
         appendJsonl(outPath, row);
@@ -2390,7 +3289,7 @@ export async function cmdPanelExport(argv: readonly string[], out: string, expec
   const qById = new Map(questions.map(q => [q.id, q]));
 
   const judgeGroups = judgeGroupsForCampaign(campaign);
-  const campaignArms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
+  const campaignArmsList = campaignArms(campaign);
 
   const summary: Record<string, unknown> = {};
   for (const grp of judgeGroups) {
@@ -2402,7 +3301,7 @@ export async function cmdPanelExport(argv: readonly string[], out: string, expec
     );
     const ansMap = new Map<string, AnswerRow>();
     for (const rd of grp.readers) {
-      for (const arm of campaignArms) {
+      for (const arm of campaignArmsList) {
         for (const a of readJsonl<AnswerRow>(join(out, 'answers', arm, `${slug(rd)}.ndjson`))) {
           ansMap.set(`${arm}|${rd}|${a.question_id}`, a);
         }
@@ -2422,7 +3321,7 @@ export async function cmdPanelExport(argv: readonly string[], out: string, expec
       campaignId: campaign.id,
       judge: grp.judge,
       readers: grp.readers,
-      arms: campaignArms,
+      arms: campaignArmsList,
       questions,
       ansMap,
       jRows,
@@ -2445,8 +3344,8 @@ export async function cmdPanelExport(argv: readonly string[], out: string, expec
       });
     }
 
-    const arms: ArmName[] = campaignArms;
-    const perArm = Math.floor(perJudge / 2);
+    const arms = campaignArmsList;
+    const perArm = Math.floor(perJudge / arms.length);
     const chosen: JudgmentRow[] = [];
     for (const arm of arms) {
       const armKeys = [...strata.keys()].filter(k => k.startsWith(`${arm}|`)).sort();
@@ -2704,10 +3603,11 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
   const metas = readJsonl<BlindPanelMeta>(join(panelDir, 'meta.jsonl'));
   const metaById = new Map(metas.map(m => [m.id, m]));
   const grpForJudge = judgeGroupsForCampaign(campaign).find(g => g.judge === judge);
+  const campaignArmsList = campaignArms(campaign);
   assertPanelCompleteness(
     campaign,
     items.length,
-    Object.fromEntries([campaign.gbrainArm, 'whole-conversation-paste'].map(a => [a, metas.filter(m => m.arm === a).length])),
+    Object.fromEntries(campaignArmsList.map(a => [a, metas.filter(m => m.arm === a).length])),
     new Set(metas.map(m => m.reader)),
     grpForJudge?.readers ?? campaign.readers,
     new Set(items.map(i => i.id)).size,
@@ -2731,7 +3631,6 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
   let verifiedJudgmentPoolSha: string | undefined;
   if (manifest?.judgment_pool_sha256) {
     const questions = JSON.parse(readFileSync(join(out, 'questions.json'), 'utf8')) as MemoryQuestion[];
-    const campaignArms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
     const readersForJudge = grpForJudge?.readers ?? campaign.readers;
     const jRows = latestBy(
       readJsonl<JudgmentRow>(join(out, 'judgments', `${slug(judge)}.ndjson`)).filter(
@@ -2741,7 +3640,7 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
     );
     const ansMap = new Map<string, AnswerRow>();
     for (const rd of readersForJudge) {
-      for (const arm of campaignArms) {
+      for (const arm of campaignArmsList) {
         for (const a of readJsonl<AnswerRow>(join(out, 'answers', arm, `${slug(rd)}.ndjson`))) {
           ansMap.set(`${arm}|${rd}|${a.question_id}`, a);
         }
@@ -2760,7 +3659,7 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
       campaignId: campaign.id,
       judge,
       readers: readersForJudge,
-      arms: campaignArms,
+      arms: campaignArmsList,
       questions,
       ansMap,
       jRows,
@@ -2835,7 +3734,7 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
   });
 
   const perArm: Record<string, { drawn: number; decided: number; cant_tell: number; agree: number; judge_fp: number; judge_fn: number; agreement_rate: number | null; fp_rate: number | null; fn_rate: number | null }> = {};
-  for (const arm of [campaign.gbrainArm, 'whole-conversation-paste'] as const) {
+  for (const arm of campaignArmsList) {
     const armLabels = labels.filter(l => metaById.get(l.id)!.arm === arm);
     const decided = armLabels.filter(l => l.label !== CANT_TELL);
     let agree = 0, fp = 0, fn = 0, negPanel = 0, posPanel = 0;
@@ -2877,6 +3776,230 @@ export function cmdPanelCheck(argv: readonly string[], out: string, expectedSele
   }
 }
 
+export const V060829_BASELINE_JUDGMENTS_PATH = resolve(
+  import.meta.dir,
+  '..',
+  '..',
+  'docs',
+  'benchmarks',
+  '2026-12-09-locomo10-date-repack-v060829',
+  'records',
+  'judgments.jsonl',
+);
+export const V060829_BASELINE_GBRAIN_ARM = 'gbrain-v060829-date-repack' as const;
+export const V060829_BASELINE_JUDGMENTS_SHA256 = '991bfd44f0cd115846fe6c5a3e2551be82e4e578d8a5336cf498bcadb30a9126';
+
+export interface PairedDeltaSummary {
+  arm_a: string;
+  arm_b: string;
+  n_pairs: number;
+  n_clusters: number;
+  arm_a_acc: number;
+  arm_b_acc: number;
+  paste_acc?: number;
+  gbrain_acc?: number;
+  delta: number;
+  ci95: [number, number] | null;
+  p_two_sided_sign_flip: number;
+  p_method: string;
+  b_only: number;
+  a_only: number;
+  gbrain_only?: number;
+  paste_only?: number;
+  mcnemar_exact_p: number;
+  n_readers?: number;
+  by_category?: Record<string, PairedDeltaSummary>;
+}
+
+function summarizePairedItems(
+  armA: string,
+  armB: string,
+  pairs: readonly PairedItem[],
+  seed: number,
+  opts: { includePasteAliases?: boolean; nReaders?: number } = {},
+): PairedDeltaSummary | null {
+  if (!pairs.length) return null;
+  let bOnly = 0;
+  let aOnly = 0;
+  for (const p of pairs) {
+    if (p.b === 1 && p.a === 0) bOnly++;
+    else if (p.b === 0 && p.a === 1) aOnly++;
+  }
+  const delta = clusteredPairedDelta(pairs, { draws: 10_000, seed });
+  return {
+    arm_a: armA,
+    arm_b: armB,
+    ...(opts.nReaders !== undefined ? { n_readers: opts.nReaders } : {}),
+    n_pairs: delta.n_pairs,
+    n_clusters: delta.n_clusters,
+    arm_a_acc: delta.mean_a,
+    arm_b_acc: delta.mean_b,
+    ...(opts.includePasteAliases ? { paste_acc: delta.mean_a, gbrain_acc: delta.mean_b } : {}),
+    delta: delta.delta,
+    ci95: delta.ci95,
+    p_two_sided_sign_flip: delta.p_two_sided,
+    p_method: delta.p_method,
+    b_only: bOnly,
+    a_only: aOnly,
+    ...(opts.includePasteAliases ? { gbrain_only: bOnly, paste_only: aOnly } : {}),
+    mcnemar_exact_p: exactMcNemar(bOnly, aOnly),
+  };
+}
+
+function summarizePairedByCategory(
+  armA: string,
+  armB: string,
+  pairsByCat: ReadonlyMap<string, PairedItem[]>,
+  seed: number,
+  opts: { includePasteAliases?: boolean; nReaders?: number } = {},
+): Record<string, PairedDeltaSummary> {
+  const out: Record<string, PairedDeltaSummary> = {};
+  for (const cat of [...pairsByCat.keys()].sort()) {
+    const summary = summarizePairedItems(armA, armB, pairsByCat.get(cat)!, seed, opts);
+    if (summary) out[cat] = summary;
+  }
+  return out;
+}
+
+export function computeBaselineComparison(input: {
+  campaign: CampaignConfig;
+  questions: readonly Pick<MemoryQuestion, 'id' | 'conversation' | 'category'>[];
+  verifiedCurrentScore: (arm: ArmName, reader: string, qid: string) => number | null;
+  baselinePath: string;
+  baselineGbrainArm?: string;
+  expectedSha256?: string;
+}): {
+  baseline_path: string;
+  baseline_judgments_sha256: string;
+  baseline_gbrain_arm: string;
+  per_reader: Record<string, Record<string, PairedDeltaSummary | null>>;
+  pooled: Record<string, PairedDeltaSummary | null>;
+} {
+  if (!existsSync(input.baselinePath)) {
+    throw new Error(`baseline judgments file not found: ${input.baselinePath}`);
+  }
+  const baselineRaw = readFileSync(input.baselinePath, 'utf8');
+  const baselineSha = sha256(baselineRaw);
+  if (input.expectedSha256 && baselineSha !== input.expectedSha256) {
+    throw new Error(
+      `baseline judgments SHA-256 mismatch for ${input.baselinePath}: expected ${input.expectedSha256}, got ${baselineSha}`,
+    );
+  }
+  const baselineGbrainArm = input.baselineGbrainArm ?? V060829_BASELINE_GBRAIN_ARM;
+  const specs: Array<{ id: string; baselineArm: string; currentArm: ArmName }> = [
+    { id: `${input.campaign.gbrainArm}_minus_v060829_5k`, baselineArm: baselineGbrainArm, currentArm: input.campaign.gbrainArm },
+  ];
+  if (input.campaign.gbrainArms.some(a => a.arm === 'gbrain_12k')) {
+    specs.push({ id: 'gbrain_12k_minus_v060829_5k', baselineArm: baselineGbrainArm, currentArm: 'gbrain_12k' });
+  }
+  specs.push({
+    id: 'paste_stability_v060835_minus_v060829',
+    baselineArm: 'whole-conversation-paste',
+    currentArm: 'whole-conversation-paste',
+  });
+
+  const requiredReaders = new Set<string>(input.campaign.readers);
+  const requiredBaselineArms = new Set<string>(specs.map(s => s.baselineArm));
+  const baselineByKey = new Map<string, number>();
+  for (const line of baselineRaw.split('\n')) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as {
+      arm?: string;
+      reader?: string;
+      question_id?: string;
+      judge?: string;
+      outcome?: string;
+      score?: number | null;
+    };
+    if (!row.arm || !row.reader || !row.question_id) {
+      throw new Error(`baseline judgments file ${input.baselinePath} contains malformed row missing arm/reader/question_id`);
+    }
+    if (!requiredReaders.has(row.reader) || !requiredBaselineArms.has(row.arm)) continue;
+    if (row.outcome !== 'scored' || typeof row.score !== 'number') {
+      throw new Error(
+        `baseline judgments file ${input.baselinePath} has non-scored row for ${row.arm}|${row.reader}|${row.question_id} (outcome=${row.outcome ?? 'missing'})`,
+      );
+    }
+    const expectedJudge = judgeForReader(row.reader, input.campaign);
+    if (row.judge !== expectedJudge) {
+      throw new Error(
+        `baseline judgments judge mismatch for ${row.arm}|${row.reader}|${row.question_id}: expected ${expectedJudge}, got ${row.judge ?? 'missing'}`,
+      );
+    }
+    const key = `${row.arm}|${row.reader}|${row.question_id}`;
+    if (baselineByKey.has(key)) {
+      throw new Error(`baseline judgments file ${input.baselinePath} has duplicate key ${key}`);
+    }
+    baselineByKey.set(key, row.score >= 0.5 ? 1 : 0);
+  }
+
+  const pooledPairs = new Map<string, PairedItem[]>(specs.map(s => [s.id, []]));
+  const pooledByCat = new Map<string, Map<string, PairedItem[]>>(specs.map(s => [s.id, new Map()]));
+  const perReader: Record<string, Record<string, PairedDeltaSummary | null>> = {};
+
+  for (const reader of input.campaign.readers) {
+    perReader[reader] = {};
+    for (const s of specs) {
+      const pairs: PairedItem[] = [];
+      const byCat = new Map<string, PairedItem[]>();
+      const pBucket = pooledPairs.get(s.id)!;
+      const pCatBucket = pooledByCat.get(s.id)!;
+      for (const q of input.questions) {
+        const a = baselineByKey.get(`${s.baselineArm}|${reader}|${q.id}`);
+        const cur = input.verifiedCurrentScore(s.currentArm, reader, q.id);
+        if (cur === null) continue;
+        if (a === undefined) {
+          throw new Error(
+            `baseline judgments file ${input.baselinePath} is missing required pair ${s.baselineArm}|${reader}|${q.id} (incomplete baseline coverage)`,
+          );
+        }
+        const b = cur >= 0.5 ? 1 : 0;
+        const item: PairedItem = { id: q.id, cluster: q.conversation, a, b };
+        pairs.push(item);
+        const catList = byCat.get(q.category) ?? [];
+        catList.push(item);
+        byCat.set(q.category, catList);
+
+        const pItem: PairedItem = { id: `${reader}|${q.id}`, cluster: q.conversation, a, b };
+        pBucket.push(pItem);
+        const pCatList = pCatBucket.get(q.category) ?? [];
+        pCatList.push(pItem);
+        pCatBucket.set(q.category, pCatList);
+      }
+      const overall = summarizePairedItems(s.baselineArm, s.currentArm, pairs, input.campaign.defaultSeed);
+      perReader[reader]![s.id] = overall
+        ? { ...overall, by_category: summarizePairedByCategory(s.baselineArm, s.currentArm, byCat, input.campaign.defaultSeed) }
+        : null;
+    }
+  }
+
+  const pooled: Record<string, PairedDeltaSummary | null> = {};
+  for (const s of specs) {
+    const overall = summarizePairedItems(s.baselineArm, s.currentArm, pooledPairs.get(s.id)!, input.campaign.defaultSeed, {
+      nReaders: input.campaign.readers.length,
+    });
+    pooled[s.id] = overall
+      ? {
+          ...overall,
+          by_category: summarizePairedByCategory(s.baselineArm, s.currentArm, pooledByCat.get(s.id)!, input.campaign.defaultSeed, {
+            nReaders: input.campaign.readers.length,
+          }),
+        }
+      : null;
+  }
+
+  const repoRoot = resolve(import.meta.dir, '..', '..');
+  const relBaseline = relative(repoRoot, resolve(input.baselinePath));
+  const displayBaselinePath = relBaseline && !relBaseline.startsWith('..') && !relBaseline.startsWith('/') ? relBaseline : input.baselinePath;
+  return {
+    baseline_path: displayBaselinePath,
+    baseline_judgments_sha256: baselineSha,
+    baseline_gbrain_arm: baselineGbrainArm,
+    per_reader: perReader,
+    pooled,
+  };
+}
+
 export function cmdAnalyze(argv: readonly string[], out: string, expectedSelection: readonly FrozenLocomoSelectionEntry[] = loadFrozenLocomoSelection()) {
   const campaign = resolveCampaignForOutDir(argv, out);
   const allowPartial = hasFlag(argv, '--allow-partial');
@@ -2890,10 +4013,23 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     throw new Error(`campaign ${campaign.id} requires date_repack=true retrieval rows`);
   }
 
-  const arms: ArmName[] = [campaign.gbrainArm, 'whole-conversation-paste'];
+  const arms = campaignArms(campaign);
   const uniqueRetrievalMap = latestBy(retrievals, r => r.question_id);
   const expectedRetrievalRows = questions.map(q => uniqueRetrievalMap.get(q.id)).filter((r): r is RetrievalRow => Boolean(r));
   const answerableR = expectedRetrievalRows.filter(r => r.recall_all_5 !== null);
+  const contextsByArm = new Map<ArmName, Map<string, ContextRow>>();
+  const armTokenBudgets: Record<string, ArmDeliveredTokenStats> = {};
+  for (const spec of campaign.gbrainArms) {
+    const map = latestBy(readJsonl<ContextRow>(join(out, spec.contextsFile)), c => c.question_id);
+    contextsByArm.set(spec.arm, map);
+    const scoped = questions.map(q => map.get(q.id)).filter((c): c is ContextRow => Boolean(c));
+    armTokenBudgets[spec.arm] = summarizeArmContexts(spec.arm, spec.budgetTokens, spec.budgetUnit, scoped, campaign.readers);
+  }
+  const pasteCtxMap = latestBy(readJsonl<ContextRow>(join(out, 'paste-contexts.ndjson')), c => c.question_id);
+  contextsByArm.set('whole-conversation-paste', pasteCtxMap);
+  const scopedPasteCtx = questions.map(q => pasteCtxMap.get(q.id)).filter((c): c is ContextRow => Boolean(c));
+  armTokenBudgets['whole-conversation-paste'] = summarizeArmContexts('whole-conversation-paste', null, 'unbounded', scopedPasteCtx, campaign.readers);
+
   const retrievalSummary = {
     questions: expectedRetrievalRows.length,
     answerable: answerableR.length,
@@ -2903,6 +4039,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     recall_any_10: answerableR.length ? answerableR.reduce((s, r) => s + r.recall_any_10!, 0) / answerableR.length : null,
     avg_packed_tokens: expectedRetrievalRows.length ? expectedRetrievalRows.reduce((s, r) => s + r.packed_tokens, 0) / expectedRetrievalRows.length : null,
     retrieve_usd: retrieveReceipt?.cumulative_retrieve_usd ?? retrieveReceipt?.ledger_status?.run?.committed_usd ?? null,
+    arm_token_stats: retrieveReceipt?.arm_token_stats ?? armTokenBudgets,
   };
 
   const judgmentsByKey = new Map<string, JudgmentRow>();
@@ -2914,23 +4051,70 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
     }
   }
 
+  const comparisonDefs: Array<{ id: string; armA: ArmName; armB: ArmName }> = [
+    ...campaign.gbrainArms.map(spec => ({
+      id: `${spec.arm}_minus_paste`,
+      armA: 'whole-conversation-paste' as ArmName,
+      armB: spec.arm as ArmName,
+    })),
+  ];
+  if (campaign.gbrainArms.some(s => s.arm === 'gbrain_5k') && campaign.gbrainArms.some(s => s.arm === 'gbrain_12k')) {
+    comparisonDefs.push({ id: 'gbrain_12k_minus_gbrain_5k', armA: 'gbrain_5k', armB: 'gbrain_12k' });
+  }
+  const pooledComparisonsRaw = new Map<
+    string,
+    { pairs: PairedItem[]; pairsByCat: Map<string, PairedItem[]>; aCorrect: number; bCorrect: number; bOnly: number; aOnly: number }
+  >(
+    comparisonDefs.map(d => [d.id, { pairs: [], pairsByCat: new Map(), aCorrect: 0, bCorrect: 0, bOnly: 0, aOnly: 0 }]),
+  );
+
   const perReader: Record<string, unknown> = {};
   const armCoverage: Array<{ reader: string; arm: ArmName; accounted: number; readerErrors: number; judgeErrors: number }> = [];
+  const particleProvenanceMissing: string[] = [];
+  const contextConsistencyFailures: string[] = [];
+  if (campaign.requireJudgmentAnswerDigest) {
+    const gbrainCtxMap = new Map<GbrainArmName, Map<string, ContextRow>>();
+    for (const spec of campaign.gbrainArms) {
+      gbrainCtxMap.set(spec.arm, contextsByArm.get(spec.arm) ?? new Map());
+    }
+    try {
+      assertConsistentArmContexts(campaign, questions, uniqueRetrievalMap, gbrainCtxMap);
+    } catch (e) {
+      contextConsistencyFailures.push(String((e as Error)?.message ?? e));
+    }
+    const pasteCtx = contextsByArm.get('whole-conversation-paste') ?? new Map<string, ContextRow>();
+    for (const q of questions) {
+      if (!pasteCtx.has(q.id)) {
+        contextConsistencyFailures.push(`missing whole-conversation-paste context row for ${q.id}`);
+        break;
+      }
+    }
+  }
   const pooledPairs: PairedItem[] = [];
   let pooledGbrainCorrect = 0, pooledPasteCorrect = 0, pooledN = 0;
+  const verifiedScoresByKey = new Map<string, number>();
 
   for (const reader of campaign.readers) {
     const judge = judgeForReader(reader, campaign);
     const armStats: Record<string, unknown> = {};
-    const ansByArm: Record<string, Map<string, AnswerRow>> = {
-      [campaign.gbrainArm]: latestBy(readJsonl<AnswerRow>(join(out, 'answers', campaign.gbrainArm, `${slug(reader)}.ndjson`)), r => r.question_id),
-      'whole-conversation-paste': latestBy(readJsonl<AnswerRow>(join(out, 'answers', 'whole-conversation-paste', `${slug(reader)}.ndjson`)), r => r.question_id),
-    };
+    const ansByArm: Record<string, Map<string, AnswerRow>> = {};
+    for (const arm of arms) {
+      ansByArm[arm] = latestBy(readJsonl<AnswerRow>(join(out, 'answers', arm, `${slug(reader)}.ndjson`)), r => r.question_id);
+    }
 
     for (const arm of arms) {
       let n = 0, scored = 0, correct = 0, safetyStops = 0, readerErrors = 0, judgeErrors = 0, advTotal = 0, advCorrect = 0, advTrap = 0;
       let totalUsd = 0, inputTok = 0, cacheReadTok = 0, cacheWriteTok = 0, outputTok = 0;
+      let particleScoredWithWv = 0;
+      let particleScoredWithNullWv = 0;
+      let particleSafetyFullMeta = 0;
+      let particleSafetySentOnly = 0;
+      let particleMissingProv = 0;
+      const particleWeightVersions = new Set<string>();
+      const localPromptToks: number[] = [];
+      const providerInputToks: number[] = [];
       const byCat: Record<string, { n: number; correct: number; accuracy: number }> = {};
+      const gSpec = gbrainArmSpecFor(campaign, arm);
 
       for (const q of questions) {
         const a = ansByArm[arm].get(q.id);
@@ -2942,9 +4126,56 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         cacheReadTok += a.usage.cache_read;
         cacheWriteTok += a.usage.cache_write;
         outputTok += a.usage.output;
-        if (a.safety_stop || a.outcome === 'safety_stop') { safetyStops++; continue; }
+        const billedIn = a.usage.input + a.usage.cache_read + a.usage.cache_write;
+        if (a.outcome === 'scored' && billedIn > 0) providerInputToks.push(billedIn);
+        const ctxRow = contextsByArm.get(arm)?.get(q.id);
+        const localTok = a.delivered_prompt_tokens ?? ctxRow?.reader_prompt_tokens?.[reader] ?? ctxRow?.approx_prompt_tokens ?? ctxRow?.tokens;
+        if (typeof localTok === 'number' && Number.isFinite(localTok)) localPromptToks.push(localTok);
+        if (campaign.requireJudgmentAnswerDigest) {
+          if (!ctxRow) {
+            contextConsistencyFailures.push(`missing context row for ${reader}/${arm}/${q.id}`);
+          } else if (a.context_sha256 !== ctxRow.context_sha256) {
+            contextConsistencyFailures.push(
+              `stale answer context_sha256 for ${reader}/${arm}/${q.id} (answer=${a.context_sha256}, latest_context=${ctxRow.context_sha256})`,
+            );
+          }
+        }
+        if (a.safety_stop || a.outcome === 'safety_stop') {
+          safetyStops++;
+          if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')) {
+            const kind = classifyParticleProvenance(a, { isSafetyStop: true });
+            if (kind === 'missing') {
+              particleMissingProv++;
+              particleProvenanceMissing.push(`${reader}/${arm}/${q.id} (safety_stop)`);
+            } else if (kind === 'safety_stop_sent_only') {
+              particleSafetySentOnly++;
+            } else {
+              particleSafetyFullMeta++;
+              if (kind === 'full_string_weight_version' && a.response_meta?.weight_version) {
+                particleWeightVersions.add(a.response_meta.weight_version);
+              }
+            }
+          }
+          continue;
+        }
         if (a.outcome !== 'scored') { readerErrors++; continue; }
+        if (campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')) {
+          const kind = classifyParticleProvenance(a, { isSafetyStop: false });
+          if (kind === 'missing') {
+            particleMissingProv++;
+            particleProvenanceMissing.push(`${reader}/${arm}/${q.id}`);
+          } else if (kind === 'full_string_weight_version') {
+            particleScoredWithWv++;
+            if (a.response_meta?.weight_version) particleWeightVersions.add(a.response_meta.weight_version);
+          } else if (kind === 'full_null_weight_version') {
+            particleScoredWithNullWv++;
+          }
+        }
         if (!j || j.outcome !== 'scored' || j.score === null) { judgeErrors++; continue; }
+        if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
+          const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
+          if (j.answer_sha256 !== expectedDigest) { judgeErrors++; continue; }
+        }
         scored++;
         const ok = j.score >= 0.5 ? 1 : 0;
         correct += ok;
@@ -2958,7 +4189,7 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         }
       }
       for (const c of Object.values(byCat)) c.accuracy = c.n ? c.correct / c.n : 0;
-      const retrieveUsd = arm === campaign.gbrainArm ? (retrievalSummary.retrieve_usd ?? 0) : 0;
+      const retrieveUsd = arm !== 'whole-conversation-paste' ? (retrievalSummary.retrieve_usd ?? 0) : 0;
       armStats[arm] = {
         n,
         scored,
@@ -2971,48 +4202,114 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
         cost_per_correct_reader_usd: correct ? totalUsd / correct : null,
         cost_per_correct_e2e_usd: correct ? (totalUsd + retrieveUsd) / correct : null,
         tokens: { input: inputTok, cache_read: cacheReadTok, cache_write: cacheWriteTok, output: outputTok },
+        delivered_tokens: {
+          configured_budget_tokens: gSpec ? gSpec.budgetTokens : null,
+          configured_budget_unit: gSpec ? gSpec.budgetUnit : 'unbounded',
+          local_prompt_tokens: summarizeTokenDistribution(localPromptToks),
+          provider_input_tokens: summarizeTokenDistribution(providerInputToks),
+        },
+        ...(campaign.requireJudgmentAnswerDigest && reader.startsWith('particle:')
+          ? {
+              particle_provenance: {
+                scored_with_weight_version: particleScoredWithWv,
+                scored_with_null_weight_version: particleScoredWithNullWv,
+                weight_versions: [...particleWeightVersions].sort(),
+                safety_stop_with_response_meta: particleSafetyFullMeta,
+                safety_stop_sent_only: particleSafetySentOnly,
+                missing_provenance: particleMissingProv,
+              },
+            }
+          : {}),
         adversarial: { n: advTotal, correct: advCorrect, accuracy: advTotal ? advCorrect / advTotal : null, qa_trap_count: advTrap, qa_trap_rate: advTotal ? advTrap / advTotal : null },
         by_category: byCat,
       };
       armCoverage.push({ reader, arm, accounted: n, readerErrors, judgeErrors });
     }
 
-    const pairs: PairedItem[] = [];
-    let gOnly = 0, pOnly = 0;
-    for (const q of questions) {
-      const jG = judgmentsByKey.get(`${campaign.gbrainArm}|${reader}|${q.id}`);
-      const jP = judgmentsByKey.get(`whole-conversation-paste|${reader}|${q.id}`);
-      if (jG?.outcome === 'scored' && jG.score !== null && jP?.outcome === 'scored' && jP.score !== null) {
-        const a = jP.score >= 0.5 ? 1 : 0;
-        const b = jG.score >= 0.5 ? 1 : 0;
-        pairs.push({ id: q.id, cluster: q.conversation, a, b });
-        pooledPairs.push({ id: `${reader}|${q.id}`, cluster: q.conversation, a, b });
-        pooledPasteCorrect += a;
-        pooledGbrainCorrect += b;
-        pooledN++;
-        if (b === 1 && a === 0) gOnly++;
-        if (b === 0 && a === 1) pOnly++;
+    const isVerifiedScored = (arm: ArmName, qid: string): (JudgmentRow & { score: number }) | null => {
+      const a = ansByArm[arm]?.get(qid);
+      const j = judgmentsByKey.get(`${arm}|${reader}|${qid}`);
+      if (!a || a.safety_stop || a.outcome !== 'scored') return null;
+      if (!j || j.outcome !== 'scored' || j.score === null) return null;
+      if (typeof a.text === 'string' && (campaign.requireJudgmentAnswerDigest || j.answer_sha256 !== undefined)) {
+        const expectedDigest = judgedAnswerDigest({ text: a.text, context_sha256: a.context_sha256 });
+        if (j.answer_sha256 !== expectedDigest) return null;
+      }
+      return { ...j, score: j.score };
+    };
+
+    for (const arm of arms) {
+      for (const q of questions) {
+        const v = isVerifiedScored(arm, q.id);
+        if (v) verifiedScoresByKey.set(`${arm}|${reader}|${q.id}`, v.score);
       }
     }
-    const delta = pairs.length ? clusteredPairedDelta(pairs, { draws: 10_000, seed: campaign.defaultSeed }) : null;
+
+    const computePaired = (armA: ArmName, armB: ArmName, trackPooledKey?: string, trackLegacy?: boolean) => {
+      const pairs: PairedItem[] = [];
+      const pairsByCat = new Map<string, PairedItem[]>();
+      for (const q of questions) {
+        const jA = isVerifiedScored(armA, q.id);
+        const jB = isVerifiedScored(armB, q.id);
+        if (jB && jA) {
+          const a = jA.score >= 0.5 ? 1 : 0;
+          const b = jB.score >= 0.5 ? 1 : 0;
+          const item: PairedItem = { id: q.id, cluster: q.conversation, a, b };
+          pairs.push(item);
+          const catList = pairsByCat.get(q.category) ?? [];
+          catList.push(item);
+          pairsByCat.set(q.category, catList);
+          if (trackLegacy) {
+            pooledPairs.push({ id: `${reader}|${q.id}`, cluster: q.conversation, a, b });
+            pooledPasteCorrect += a;
+            pooledGbrainCorrect += b;
+            pooledN++;
+          }
+          if (trackPooledKey) {
+            const bucket = pooledComparisonsRaw.get(trackPooledKey)!;
+            const pItem: PairedItem = { id: `${reader}|${q.id}`, cluster: q.conversation, a, b };
+            bucket.pairs.push(pItem);
+            const pCatList = bucket.pairsByCat.get(q.category) ?? [];
+            pCatList.push(pItem);
+            bucket.pairsByCat.set(q.category, pCatList);
+            bucket.aCorrect += a;
+            bucket.bCorrect += b;
+            if (b === 1 && a === 0) bucket.bOnly++;
+            if (b === 0 && a === 1) bucket.aOnly++;
+          }
+        }
+      }
+      const isPasteComparison = armA === 'whole-conversation-paste';
+      const overall = summarizePairedItems(armA, armB, pairs, campaign.defaultSeed, {
+        includePasteAliases: isPasteComparison,
+      });
+      if (!overall) return null;
+      return {
+        ...overall,
+        ...(campaign.gbrainArms.length > 1
+          ? {
+              by_category: summarizePairedByCategory(armA, armB, pairsByCat, campaign.defaultSeed, {
+                includePasteAliases: isPasteComparison,
+              }),
+            }
+          : {}),
+      };
+    };
+
+    const pairedComparisons: Record<string, unknown> = {};
+    let primaryPaired: Record<string, unknown> | null = null;
+    for (const def of comparisonDefs) {
+      const isPrimary = def.armA === 'whole-conversation-paste' && def.armB === campaign.gbrainArm;
+      const res = computePaired(def.armA, def.armB, def.id, isPrimary);
+      pairedComparisons[def.id] = res;
+      if (isPrimary) primaryPaired = res;
+    }
+
     perReader[reader] = {
       judge,
       arms: armStats,
-      paired_gbrain_minus_paste: delta
-        ? {
-            n_pairs: delta.n_pairs,
-            n_clusters: delta.n_clusters,
-            paste_acc: delta.mean_a,
-            gbrain_acc: delta.mean_b,
-            delta: delta.delta,
-            ci95: delta.ci95,
-            p_two_sided_sign_flip: delta.p_two_sided,
-            p_method: delta.p_method,
-            gbrain_only: gOnly,
-            paste_only: pOnly,
-            mcnemar_exact_p: exactMcNemar(gOnly, pOnly),
-          }
-        : null,
+      paired_gbrain_minus_paste: primaryPaired,
+      ...(campaign.gbrainArms.length > 1 ? { paired_comparisons: pairedComparisons } : {}),
     };
   }
 
@@ -3060,6 +4357,9 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
       deferredPages: expectedRetrievalRows.reduce((s, r) => s + (r.embedding_deferred_pages ?? 0), 0),
       rerankMissing: expectedRetrievalRows.filter(r => !r.rerank_present).length,
     },
+    ...(campaign.requireJudgmentAnswerDigest
+      ? { particleProvenanceMissing, contextConsistencyFailures }
+      : {}),
   });
   if (!gate.passes && !allowPartial) {
     throw new Error(`publication gate failed (pass --allow-partial for diagnostic-only output): ${gate.reasons.join('; ')}`);
@@ -3078,18 +4378,69 @@ export function cmdAnalyze(argv: readonly string[], out: string, expectedSelecti
       }
     : null;
 
+  const pooledComparisons: Record<string, unknown> = {};
+  if (gate.passes && campaign.gbrainArms.length > 1) {
+    for (const def of comparisonDefs) {
+      const bucket = pooledComparisonsRaw.get(def.id)!;
+      const overall = summarizePairedItems(def.armA, def.armB, bucket.pairs, campaign.defaultSeed, {
+        nReaders: campaign.readers.length,
+      });
+      pooledComparisons[def.id] = overall
+        ? {
+            ...overall,
+            by_category: summarizePairedByCategory(def.armA, def.armB, bucket.pairsByCat, campaign.defaultSeed, {
+              nReaders: campaign.readers.length,
+            }),
+          }
+        : null;
+    }
+  }
+
+  const explicitBaselinePath = flag(argv, '--baseline-judgments');
+  const skipBaseline = hasFlag(argv, '--no-baseline-judgments');
+  const usingDefaultStepABaseline = !skipBaseline && !explicitBaselinePath && campaign.id === STEP_A_CAMPAIGN_ID;
+  const baselinePath = !skipBaseline
+    ? explicitBaselinePath
+      ? resolve(explicitBaselinePath)
+      : usingDefaultStepABaseline
+        ? V060829_BASELINE_JUDGMENTS_PATH
+        : null
+    : null;
+  if (explicitBaselinePath && !skipBaseline && !existsSync(resolve(explicitBaselinePath))) {
+    throw new Error(`--baseline-judgments file not found: ${resolve(explicitBaselinePath)}`);
+  }
+  if (usingDefaultStepABaseline && !existsSync(V060829_BASELINE_JUDGMENTS_PATH)) {
+    throw new Error(
+      `required v0.60.829.0 baseline judgments file not found: ${V060829_BASELINE_JUDGMENTS_PATH} (pass --no-baseline-judgments to omit explicitly)`,
+    );
+  }
+  const baselineComparison =
+    gate.passes && baselinePath
+      ? computeBaselineComparison({
+          campaign,
+          questions,
+          verifiedCurrentScore: (arm, reader, qid) => verifiedScoresByKey.get(`${arm}|${reader}|${qid}`) ?? null,
+          baselinePath,
+          ...(campaign.id === STEP_A_CAMPAIGN_ID ? { expectedSha256: V060829_BASELINE_JUDGMENTS_SHA256 } : {}),
+        })
+      : null;
+
   const analysis = {
     schema: 'e6-locomo-analysis/v1',
     campaign: campaign.id,
     gbrain_arm: campaign.gbrainArm,
+    arms,
     partial: !gate.passes,
     ...(analysisDateRepack ? { date_repack: true } : {}),
     publication_gate: gate,
     gbrain_commit: retrieveReceipt?.gbrain_commit ?? null,
     gbrain_version: retrieveReceipt?.gbrain_version ?? null,
+    arm_token_budgets: armTokenBudgets,
     retrieval: retrievalSummary,
     per_reader: perReader,
     pooled_readers: pooledBlock,
+    ...(campaign.gbrainArms.length > 1 ? { pooled_comparisons: gate.passes ? pooledComparisons : null } : {}),
+    ...(baselinePath ? { baseline_comparison: baselineComparison } : {}),
     ...(campaign.id === LEGACY_CAMPAIGN_ID ? { pooled_4_readers: pooledBlock } : {}),
     panel_reports: panelReports,
   };
@@ -3138,23 +4489,34 @@ async function cmdPreflight(argv: readonly string[], outRaw: string | null) {
     }
   }
   const receiptPath = resolvedOut ? join(resolvedOut, 'preflight-receipt.json') : null;
+  let preflightBinding: PreflightLedgerBindingResult | null = null;
   if (liveKeys && resolvedOut && auth?.paidWindow && ledgerPath) {
-    assertAndRecordPreflightLedgerBinding(resolvedOut, campaign, auth.paidWindow, ledgerPath);
+    preflightBinding = assertAndRecordPreflightLedgerBinding(resolvedOut, campaign, auth.paidWindow, ledgerPath);
   }
   if (liveKeys && receiptPath && existsSync(receiptPath)) {
     rmSync(receiptPath, { force: true });
   }
-  const report = await runCampaignPreflight({
-    campaign,
-    out: resolvedOut,
-    requireFreshOut,
-    liveKeys,
-    paidWindow: auth?.paidWindow ?? null,
-    budgetAuth: liveKeys ? { ledgerPath: ledgerPath!, budgetUsd: auth!.budgetUsd, programCapUsd: auth!.programCapUsd } : null,
-    gbrainSpec,
-    plantedFaults,
-    bindingVerified: Boolean(liveKeys && resolvedOut && auth?.paidWindow && ledgerPath),
-  });
+  let budgetRunOpened = false;
+  let report: CampaignPreflightReport;
+  try {
+    report = await runCampaignPreflight({
+      campaign,
+      out: resolvedOut,
+      requireFreshOut,
+      liveKeys,
+      paidWindow: auth?.paidWindow ?? null,
+      budgetAuth: liveKeys ? { ledgerPath: ledgerPath!, budgetUsd: auth!.budgetUsd, programCapUsd: auth!.programCapUsd } : null,
+      gbrainSpec,
+      plantedFaults,
+      bindingVerified: Boolean(preflightBinding),
+      onBudgetRunOpened: () => { budgetRunOpened = true; },
+    });
+  } catch (err) {
+    if (!budgetRunOpened && preflightBinding && preflightBinding.created && !preflightBinding.hadPriorReceipt) {
+      try { rmSync(preflightBinding.bindingPath, { force: true }); } catch { /* ignore cleanup errors */ }
+    }
+    throw err;
+  }
   if (liveKeys && resolvedOut && receiptPath) {
     writeFileSync(
       receiptPath,
@@ -3164,6 +4526,7 @@ async function cmdPreflight(argv: readonly string[], outRaw: string | null) {
         mode: 'live',
         campaign: campaign.id,
         paid_window: auth!.paidWindow,
+        preflight_run_id: report.preflight_run_id ?? null,
         budget_ledger_path: ledgerPath!,
         gbrain_commit: campaign.gbrainCommit,
         gbrain_version: campaign.gbrainVersion,

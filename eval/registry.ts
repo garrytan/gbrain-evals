@@ -1767,6 +1767,32 @@ export const REGISTRY: readonly CategoryEntry[] = [
     contract: 'Runs a bounded uncounted single-worker Stage-0 smoke into a fresh empty output directory using AgentBrain + ToolsArm over gbrain serve --surface full and pinned gbrain tail_ephemeral vs legacy context-engine modules. Aborts before spending if the output directory is non-empty, if keyless baseline/selftest fails, if fleet-preflight key check fails, or if Arm 1 mutates [tools, system] prefix SHA-256.',
   },
   {
+    id: '2026-12-10-inventory-proactive-v060833', legacy_alias: '2026-12-10-inventory-proactive-v060833', name: 'Counted inventory-proactive tail-ephemeral confirmation on gbrain v0.60.833.0',
+    family: 'retrieval', tier: 'P', script: 'eval/runner/inventory-proactive.ts',
+    run: {
+      kind: 'listed',
+      reason: 'paid counted confirmation comparing arm0_cold_start, arm1_proactive_tail (tail_ephemeral), and arm2_proactive_prefix_mutating (legacy) across claude-opus-5-5, gemini-4-neon, and particle-1 on gbrain v0.60.833.0 with deterministic zero-LLM grading',
+      command: 'bun eval/runner/inventory-proactive.ts --mode counted-confirmation --pilot --paid --budget-run-id <pilot-run-id> --counted-budget-usd <counted-cap> --paid-window <unit> --window-cap-usd <window-cap> --output <pilot-empty-dir> && bun eval/runner/inventory-proactive.ts --mode counted-confirmation --paid --budget-run-id <counted-run-id> --paid-window <unit> --window-cap-usd <window-cap> --pilot-receipt <pilot-empty-dir>/receipt.json --output <empty-dir>',
+    },
+    cost_estimate: UNMEASURED, receipt_path: 'docs/benchmarks/2026-12-10-inventory-proactive-v060833.md and docs/benchmarks/2026-12-10-inventory-proactive-v060833/receipt-public.json',
+    headline: { metric: 'exact-set inventory completeness, warm [tools, system] prefix mutations, real USD per session and per exact-complete turn, non-cached input tokens, tool hops per turn, and hop-1 direct registry open rate', denominator: '142-page Harbor Operations corpus x 3 arms x 10 paired 3-turn repeats (30 scored domain-turns per arm per model; 90 sessions / 270 scored turns total) across claude-opus-5-5, gemini-4-neon, and particle-1' },
+    gate: 'report-only', evidence_maturity: 'synthetic-production-path',
+    contract: 'Completed unanimous GO counted confirmation (docs/benchmarks/2026-12-10-inventory-proactive-v060833.md, preregistration docs/benchmarks/2026-12-10-inventory-proactive-v060833-preregistration.md) on pinned gbrain v0.60.833.0 (84745befc978870d613b4c4da07556f0c865d09e) across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1 using deterministic zero-LLM grading: arm1_proactive_tail cleared all 12 gate clauses on every model and pooled with 0/313 warm prefix mutations, 100% hop-1 opens, and lower unit cost and non-cached input than cold start and legacy prefix injection.',
+  },
+  {
+    id: '2026-12-11-locomo10-step-a-v060835', legacy_alias: '2026-12-11-locomo10-step-a-v060835', name: 'Counted 200-Q LoCoMo10 Step A and 12k balanced-budget refresh on gbrain v0.60.835.0',
+    family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
+    run: {
+      kind: 'listed',
+      reason: 'paid Row 6 LoCoMo10 200-question Step A and 12k balanced-budget refresh comparing gbrain_5k (continuity), gbrain_12k (production balanced 12k), and whole-conversation-paste across claude-opus-5-5, gemini-4-neon, and particle-1 on gbrain v0.60.835.0 with cross-family openai:gpt-6.2-astra judge and R138 blind 3-family panel (anthropic, xai, meta)',
+      command: 'bun eval/runner/e6-locomo-refresh.ts preflight --campaign 2026-12-11-locomo10-step-a-v060835 --out <empty-dir>',
+    },
+    cost_estimate: UNMEASURED, receipt_path: 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md (report.json, r111-pilots.json, r138-judge-check.json, records/)',
+    headline: { metric: 'overall accuracy, multi-hop and per-category breakdown, conversation-clustered paired deltas (v0.60.829.0 -> v0.60.835.0 at 5k, 5k -> 12k budget delta, and each vs paste), delivered reader token distributions, and reader plus end-to-end cost per correct answer', denominator: '200 stratified LoCoMo10 questions across 10 conversations (seed q1-locomo, >=40 adversarial) x 3 arms (gbrain_5k, gbrain_12k, whole-conversation-paste) x 3 active readers' },
+    gate: 'report-only', evidence_maturity: 'independently-labeled-held-out',
+    contract: 'Completed counted 3-arm LoCoMo10 Step A and 12k balanced-budget confirmation (docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md, preregistration docs/benchmarks/2026-12-11-locomo10-step-a-v060835-preregistration.md) on pinned gbrain v0.60.835.0 (02007baa33ad2ed542b5d56674c1aa21410ab1ed) across anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1 (1,800 scored answers and 1,800 openai:gpt-6.2-astra judgments; 0 safety stops/errors; R138 blind 3-family panel kappa = 0.817, 120/120 decided, checked by a model panel, not people): gbrain_12k scores 83.5% vs 83.0% paste pooled (+0.5 pp, p = 0.809) and closes the multi-hop accuracy deficit vs paste (81.3% vs 78.1% pooled; +12.5 pp vs same-build 5k; +15.6 pp combined build+budget vs v0.60.829.0 5k on every model), while gbrain_5k scores 82.5% (-0.5 pp vs paste; isolated matched-5k Step A multi-hop +3.1 pp pooled, still -9.4 pp vs paste when 5k packing drops lower-ranked hits; Particle weight_version null provenance recorded under Preregistration Amendment 1).',
+  },
+  {
     id: '2026-12-09-locomo10-date-repack-v060829', legacy_alias: '2026-12-09-locomo10-date-repack-v060829', name: 'Counted 200-Q LoCoMo10 --date-repack refresh on gbrain v0.60.829.0',
     family: 'temporal', tier: 'P', script: 'eval/runner/e6-locomo-refresh.ts',
     run: {
@@ -1989,10 +2015,11 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'slice-matrix.ts': { role: 'reusable per-slice capability x cost x latency matrix emitter (JSON and Markdown, with pass@1, pass^3 and regression flags; R149)' },
   'transcript-context-metrics.ts': { role: 'pure stream-json transcript parser for Residual Context Occupancy (RCO), Explore Sufficiency, and Allocation Efficiency with deterministic JSON/Markdown formatters (R149)' },
   'eval-hygiene.ts': { role: 'eval hygiene gates: fail-closed gbrain memory-probe pre-warm, no-gbrain control-arm CLI blocking preserving grep+read (R44), and ab-new-vs-baseline vs with-vs-without harness split guard (R149)' },
+  'frontier-eval.ts': { role: 'shared 2026 frontier eval-loop primitives: deterministic time-window arm interleaving, multi-channel reward.json and 4-axis scorecard aggregation, trajectory non-regression flip tracking, reasoning-model guards, and Stage-0 transcript audit generation' },
   'fleet-preflight.ts': { role: 'shared fail-closed preflight before Ubicloud fleet boot and paid-wave start: keyless planted-bug selftest and one-call live provider key and quota check' },
   'validate-data.ts': { role: 'committed data integrity validator' },
   'world-v1-gold.ts': { role: 'world-v1 link-typing gold and scorer without a gbrain import, shared by type-accuracy and line-grammar-typing', part_of: 'link-type-accuracy' },
 };
 
 /** Subdirectories of eval/runner/ holding helper modules only. */
-export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'handoff-bus', 'inventory-proactive', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'multi-writer', 'near-miss-abstention', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line', 'write-hygiene'];
+export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat8', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'handoff-bus', 'inventory-proactive', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'multi-writer', 'near-miss-abstention', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line', 'write-hygiene'];

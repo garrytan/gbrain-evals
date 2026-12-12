@@ -243,10 +243,10 @@ describe('matchClaims validation + retry', () => {
   });
 
   // Value: protects=the matcher request forces the match_claims tool at temperature 0 with the 2000-token limit for the default judge; fails_when=the matcher request drops its tool choice, temperature or limit; why_new=existing matcher tests check the returned result but not the request sent; seam=none; no_claim=stub client, Claude 5 matcher request not covered (judge model is an env constant read at import)
-  test('the matcher request asks the default GPT-6.2 Astra judge for match_claims, forced', async () => {
+  test('the matcher request asks the default GPT-6.3 Astra judge for match_claims, forced', async () => {
     const calls: Array<Record<string, any>> = [];
     await matchClaims('page', EXTRACTED, GT, fakeClient([VALID_TOOL_USE], calls as any));
-    expect(calls[0]).toMatchObject({ model: 'gpt-6.2-astra', max_tokens: 2000, tool_choice: { type: 'tool', name: 'match_claims' } });
+    expect(calls[0]).toMatchObject({ model: 'gpt-6.3-astra', max_tokens: 2000, tool_choice: { type: 'tool', name: 'match_claims' } });
   });
 
   // Value: protects=an older matcher judge (CAT15_JUDGE_MODEL) still gets the forced match_claims request at temperature 0 with the 2000-token limit; fails_when=the matcher request drops its tool choice, temperature or limit for a model that takes them; why_new=R4 moved the default judge to Haiku 5.5, which takes neither; seam=none; no_claim=stub client in a subprocess

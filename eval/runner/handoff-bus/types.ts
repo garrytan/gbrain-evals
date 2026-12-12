@@ -7,6 +7,51 @@
 
 export const HANDOFF_BUS_SCHEMA = 'gbrain-evals/handoff-bus-stage0/v1' as const;
 
+export const HANDOFF_BUS_SCALES = ['default', 'harder'] as const;
+export type ScaleProfile = (typeof HANDOFF_BUS_SCALES)[number];
+
+/** Minimum reasoning-model per-call timeout (ms) per frontier eval-loop standard. */
+export const MIN_REASONING_TIMEOUT_MS = 300_000;
+
+export type ErrorCategory = 'none' | 'infra_error' | 'model_failure';
+
+export interface InfraEnvelope {
+  utc_started_at: string;
+  cpu_count: number;
+  total_mem_mb: number;
+  free_mem_mb: number;
+  platform: string;
+  arch: string;
+  bun_version: string;
+  resource_ceiling_ratio: number;
+  reasoning_timeout_ms: number;
+}
+
+export interface FourAxisScores {
+  /** Downstream task exactness with partial credit for satisfied invariants. */
+  outcome: number;
+  /** OCC clobber-free parallel merge, zero storage regression checkpoints, and unforced read activation. */
+  process: number;
+  /** Clean structured handoff schema conformance, provenance completeness, and format hygiene. */
+  style_hygiene: number;
+  /** Handoff payload token compactness and MCP turn efficiency relative to raw transcript. */
+  efficiency: number;
+  /** Multi-channel composite score in [0, 1]. */
+  overall_score: number;
+}
+
+export interface BusConflictCheckpoint {
+  stageId: string;
+  agentLabel: string;
+  targetSlug: string;
+  keysExpectedBefore: string[];
+  keysPresentAfter: string[];
+  droppedPeerKeys: string[];
+  overwrittenPeerKeys?: string[];
+  omittedPeerKeys?: string[];
+  regressiveClobberDetected: boolean;
+}
+
 export const ALLOWED_STAGE0_MODELS = [
   'anthropic:claude-opus-5-5',
   'gemini:gemini-4-neon',
@@ -59,7 +104,7 @@ export interface SeedPage {
 export interface StageDossier {
   stageId: string;
   agentLabel: string;
-  role: 'investigator' | 'relay_updater' | 'parallel_writer_a' | 'parallel_writer_b';
+  role: 'investigator' | 'relay_updater' | 'parallel_writer_a' | 'parallel_writer_b' | 'parallel_writer_c';
   authorityRank?: number;
   authorityLabel?: string;
   timestampIso: string;
@@ -115,6 +160,114 @@ export interface HandoffSubmission {
   rationale: string;
 }
 
+export type ToolCallScopeKind =
+  | 'exact_page'
+  | 'global_query'
+  | 'list_or_meta'
+  | 'write_page'
+  | 'write_fact_or_event'
+  | 'unknown';
+
+/**
+ * Fixture-safe, privacy-sanitized per-call metadata persisted on StageExecutionTrace.
+ * Strictly omits raw page content, query text, fact text, prompt text, errorText, and secrets.
+ */
+export interface SanitizedToolCallRecord {
+  /** 0-based sequential call index within the stage. */
+  seq: number;
+  /** Tool name invoked on the gbrain bus (e.g. get_page, recall, put_page, edit_page). */
+  tool: string;
+  /** Sorted top-level argument key names only (values strictly omitted). */
+  argKeys: string[];
+  /**
+   * Opaque within-run equality key derived solely from canonical (source, slug) when the call
+   * targets a single page/slug (e.g. "pg_<16-hex>"), or null for global/unscoped calls.
+   */
+  targetPageKey: string | null;
+  /** Structural scope classification for Decision-B coupling and writer split analytics. */
+  scopeKind: ToolCallScopeKind;
+  isError: boolean;
+  revisionConflict: boolean;
+  resultTokens: number;
+}
+
+export type StageRoleBucket = 'final-cold' | 'stage-2' | 'writers';
+
+export interface ColdReaderCouplingSummary {
+  stagesTotal: number;
+  stagesWithToolCalls: number;
+  stagesMissingToolCalls: number;
+  /** Cold-reader stages calling non-error get_page(K) AND >=1 non-error secondary exact-page read on the same non-null K. */
+  samePageCoupledStages: number;
+  /** Fraction of stagesWithToolCalls exhibiting exact same-page coupling, or null when stagesWithToolCalls === 0. */
+  samePageCouplingRate: number | null;
+  /** Distinct (stage, targetPageKey) pairs exhibiting exact same-page coupling. */
+  samePageCoupledPagePairs: number;
+  /** Defensible avoidable secondary exact-page reads on coupled (stage, targetPageKey) pairs. */
+  defensibleAvoidableCalls: number;
+  avoidableRecallCalls: number;
+  avoidableTimelineCalls: number;
+  avoidableOtherExactPageCalls: number;
+  totalReadCalls: number;
+  getPageCalls: number;
+  exactPageReadCalls: number;
+  exactPageSecondaryReadCalls: number;
+  /** Mixed-scope global queries (e.g. recall with entity+query, or delta with entities) whose targetPageKey overlapped a successful get_page(K), kept out of defensibleAvoidableCalls. */
+  mixedScopeSamePageCalls: number;
+  globalQueryReadCalls: number;
+  listOrMetaReadCalls: number;
+}
+
+export interface WriterSplitSummary {
+  totalWriteCalls: number;
+  successfulWriteCalls: number;
+  pageWriteCalls: number;
+  successfulPageWriteCalls: number;
+  standaloneWriteCalls: number;
+  successfulStandaloneWriteCalls: number;
+  pageWritesByTool: Record<string, number>;
+  standaloneWritesByTool: Record<string, number>;
+  totalRevisionConflicts: number;
+  revisionConflictsByTool: Record<string, number>;
+}
+
+export interface HandoffToolCallSummary {
+  gbrainBusTrialsTotal: number;
+  stagesTotal: number;
+  stagesWithToolCalls: number;
+  stagesMissingToolCalls: number;
+  coverageComplete: boolean;
+  totalToolCalls: number;
+  toolCallsByRole: Record<StageRoleBucket, Record<string, number>>;
+  callsByScopeKind: Record<ToolCallScopeKind, number>;
+  coldReaderCoupling: {
+    allColdReaders: ColdReaderCouplingSummary;
+    finalCold: ColdReaderCouplingSummary;
+    stage2: ColdReaderCouplingSummary;
+  };
+  writerSplit: WriterSplitSummary;
+}
+
+export interface ClobberSeparationSummary {
+  parallelTrialsTotal: number;
+  /** End-to-end task-level silentClobber === true (includes downstream reader misses or turn caps). */
+  endToEndSilentClobberTrials: number;
+  /** End-to-end silentClobber === true with >=1 captured storage checkpoint and 0 storage clobbers/omissions. */
+  endToEndSilentClobberWithCleanStorageTrials: number;
+  /** End-to-end silentClobber === true accompanied by storage-level clobber or omission. */
+  endToEndSilentClobberWithStorageLossTrials: number;
+  /** End-to-end silentClobber === true with no captured storage checkpoint (e.g. upstream error or non-bus arm). */
+  endToEndSilentClobberWithUncheckedStorageTrials: number;
+  storageCheckpointsTotal: number;
+  busRegressiveClobberCheckpoints: number;
+  trialsWithBusRegressiveClobber: number;
+  droppedPeerKeysTotal: number;
+  overwrittenPeerKeysTotal: number;
+  omittedPeerKeysTotal: number;
+  checkpointsWithDroppedOrOverwrittenKeys: number;
+  checkpointsWithOmittedKeysOnly: number;
+}
+
 export interface StageExecutionTrace {
   stageId: string;
   agentLabel: string;
@@ -128,6 +281,8 @@ export interface StageExecutionTrace {
   outputTokens: number;
   costUsd: number;
   stopReason: string;
+  /** Fixture-safe per-call tool metadata (absent on legacy pre-GST-6574 artifacts). */
+  toolCalls?: SanitizedToolCallRecord[];
   error?: string;
 }
 
@@ -138,12 +293,16 @@ export interface TaskTelemetry {
   stageTraces: StageExecutionTrace[];
   gbrainWriteCalls: number;
   gbrainReadCalls: number;
+  /** Downstream cold final reader read calls only (excludes upstream writer reads). */
+  gbrainReaderReadCalls: number;
   revisionConflictsSeen: number;
   /** Exact estimated/measured input tokens of handoff material delivered to cold downstream agents. */
   handoffInputTokens: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   costUsd: number;
+  /** Multi-writer gbrain storage checkpoints detecting par-04-class silent clobbers. */
+  conflictCheckpoints?: BusConflictCheckpoint[];
   error?: string;
 }
 
@@ -161,8 +320,17 @@ export interface TaskScore {
   conflictPreserved: boolean | null;
   silentClobber: boolean | null;
   conflictDiagnostics: string[];
+  /** True when the only miss on a conflict key was verbose phrasing rather than a clobbered/wrong value. */
+  formatStrictnessOnly?: boolean;
+  /** Multi-writer bus storage regression checkpoints recorded during parallel writes. */
+  conflictCheckpoints?: BusConflictCheckpoint[];
+  busRegressiveClobbers?: number;
+  errorCategory?: ErrorCategory;
+  fourAxes?: FourAxisScores;
   gbrainWriteCalls: number;
   gbrainReadCalls: number;
+  /** Downstream cold final reader read calls only (excludes upstream writer reads). */
+  gbrainReaderReadCalls: number;
   gbrainActivated: boolean;
   revisionConflictsSeen: number;
   handoffInputTokens: number;
@@ -171,6 +339,17 @@ export interface TaskScore {
   costUsd: number;
   stageModels: string[];
   error?: string;
+}
+
+export interface Stage0JobRecord {
+  writerModel: AllowedStage0Model;
+  readerModel: AllowedStage0Model;
+  modelPair: string;
+  arm: HandoffArm;
+  taskId: string;
+  score: TaskScore;
+  submission: HandoffSubmission | null;
+  stageTraces: StageExecutionTrace[];
 }
 
 export interface Stage0GateEvaluation {
@@ -206,6 +385,17 @@ export interface ArmSummary {
   totalHandoffInputTokens: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  passAt1?: number;
+  passPow3?: number | null;
+  infraErrorCount?: number;
+  modelFailureCount?: number;
+  busRegressiveClobberCount?: number;
+  endToEndSilentClobberCount?: number;
+  endToEndSilentClobberWithCleanStorageCount?: number;
+  storageDroppedPeerKeyCount?: number;
+  storageOverwrittenPeerKeyCount?: number;
+  storageOmittedPeerKeyCount?: number;
+  fourAxes?: FourAxisScores;
   totalCostUsd: number;
   costPerPassedRelayUsd: number | null;
 }
@@ -225,6 +415,7 @@ export interface MutantOutcome {
 
 export interface SelftestReport {
   schema: typeof HANDOFF_BUS_SCHEMA;
+  scale?: ScaleProfile;
   gbrainVersion: string;
   gbrainCommit: string;
   ok: boolean;
@@ -234,6 +425,8 @@ export interface SelftestReport {
   armSummaries: Record<HandoffArm, ArmSummary>;
   handoffTokenReductionRatio: number;
   stage0Gates: Stage0GateEvaluation;
+  toolCallSummary?: HandoffToolCallSummary;
+  clobberSeparation?: ClobberSeparationSummary;
   mutants: MutantOutcome[];
   durationMs: number;
 }
