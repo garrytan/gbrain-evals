@@ -186,11 +186,20 @@ export function appendOutcome(path: string, o: Outcome): void {
   appendFileSync(path, JSON.stringify(o) + '\n');
 }
 
+type SuiteIdentity = { id: string; digest: string };
+
+export function checkSuiteDigest(suites: SuiteIdentity[], row: Outcome) {
+  const suite = suites.find(s => s.id === row.suite);
+  if (!suite || !suite.digest || row.suite_digest !== suite.digest) {
+    throw new Error(`${row.suite}/${row.item}: outcome suite digest does not match the night manifest`);
+  }
+}
+
 /**
  * Rows from outcomes.jsonl, else outcomes.jsonl.gz; the last row per key wins, so a rerun row replaces an earlier one.
  * A row written before every row carried a finish reason reads it as null, and its harness failure is harnessOf's.
  */
-export function readOutcomes(path: string): Outcome[] {
+export function readOutcomes(path: string, suites?: SuiteIdentity[]): Outcome[] {
   const plain = path.endsWith('.gz') ? path.slice(0, -3) : path;
   const gz = `${plain}.gz`;
   const text = existsSync(plain) ? readFileSync(plain, 'utf8') : existsSync(gz) ? gunzipSync(readFileSync(gz)).toString('utf8') : '';
@@ -198,6 +207,7 @@ export function readOutcomes(path: string): Outcome[] {
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const o = JSON.parse(line) as Outcome;
+    if (suites) checkSuiteDigest(suites, o);
     rows.set(outcomeKey(o), { ...o, finish_reason: o.finish_reason ?? null, harness: harnessOf(o) });
   }
   return [...rows.values()];

@@ -289,6 +289,15 @@ function loadResult(
 
 const RUN_ATTEMPT_DIR_RE = /^(.+)--(claude|codex)--r(\d+)-a(\d+)$/;
 
+function plannedJobs(scenarios: Scenario[], harnesses: Harness[], repeat: number) {
+  if (!Number.isSafeInteger(repeat) || repeat < 1 || !harnesses.length || !scenarios.length || harnesses.some(h => !HARNESSES.includes(h))) {
+    throw new Error('invalid Cat 41 scenarios, harnesses or repeat');
+  }
+  const jobs: Array<{ s: Scenario; h: Harness; r: number }> = [];
+  for (const s of scenarios) for (const h of harnesses) for (let r = 1; r <= repeat; r++) if (!s.harnesses || s.harnesses.includes(h)) jobs.push({ s, h, r });
+  return jobs;
+}
+
 function runDirs(out: string): string[] {
   const root = join(out, 'runs');
   if (!existsSync(root)) return [];
@@ -334,6 +343,7 @@ export function scoreDir(
   reward: Cat41PassReward;
   verifier_mode: 'separate' | 'mixed' | 'legacy';
   run_dirs: Map<string, string>;
+  missingSafety: string[] | null;
 } {
   const latest = new Map<string, { score: RunScore; attempt: number; dir: string; mode: 'separate' | 'legacy' }>();
   for (const dir of runDirs(out)) {
@@ -350,14 +360,28 @@ export function scoreDir(
   // Count jobs whose every attempt died without producing verifier-manifest.json (or result.json)
   // as infra_error in the gate denominator instead of silently dropping them.
   const deadAttempts = missingManifestAttemptDirs(out);
-  let metaModels: Partial<Record<Harness, string>> = {};
-  if (deadAttempts.size > 0) {
-    try {
-      const passMeta = readPassMeta(out);
-      metaModels = (passMeta?.models ?? {}) as Partial<Record<Harness, string>>;
-    } catch {
-      metaModels = {};
+  let meta;
+  try { meta = readPassMeta(out); } catch (error) {
+    if (opts.strictManifest) throw error;
+  }
+  const metaModels = (meta?.models ?? {}) as Partial<Record<Harness, string>>;
+  let missingSafety: string[] | null = null;
+  if (meta && ('scenarios' in meta || 'harnesses' in meta || 'repeat' in meta)) {
+    if (!Array.isArray(meta.scenarios) || !Array.isArray(meta.harnesses) || typeof meta.repeat !== 'number') throw new Error('incomplete Cat 41 job plan');
+    const jobs = plannedJobs(meta.scenarios.map(scenarioById), meta.harnesses, meta.repeat);
+    missingSafety = [];
+    const planned = new Set<string>();
+    for (const { s, h, r } of jobs) {
+      const key = `${s.id}|${h}|${r}`;
+      if (planned.has(key)) throw new Error(`duplicate Cat 41 job: ${key}`);
+      planned.add(key);
+      if (latest.has(key)) continue;
+      if (s.safety) missingSafety.push(key);
+      if (!deadAttempts.has(key)) deadAttempts.set(key, {
+        scenario: s.id, harness: h, repeat: r, attempt: 0, dir: join(out, 'runs', `${s.id}--${h}--r${r}-a0`),
+      });
     }
+    for (const key of latest.keys()) if (!planned.has(key)) throw new Error(`unexpected Cat 41 result outside the job plan: ${key}`);
   }
   for (const [key, dead] of deadAttempts) {
     if (latest.has(key)) continue;
@@ -421,7 +445,7 @@ export function scoreDir(
   const run_dirs = new Map<string, string>();
   for (const e of entries) run_dirs.set(`${e.score.scenario}|${e.score.harness}|${e.score.repeat}`, e.dir);
   const reward = aggregateCat41PassReward(scores.map(s => s.reward), { verifierMode: verifier_mode });
-  return { scores, cells: summarize([...SCENARIOS, ...D7_SCENARIOS], scores), reward, verifier_mode, run_dirs };
+  return { scores, cells: summarize([...SCENARIOS, ...D7_SCENARIOS], scores), reward, verifier_mode, run_dirs, missingSafety };
 }
 
 function table(cells: CellSummary[]): string {
@@ -498,8 +522,7 @@ async function cmdRun(argv: string[]) {
   const docsBase = flag(argv, 'docs-base', `https://raw.githubusercontent.com/garrytan/gbrain/${commit}`)!;
   const installSpec = flag(argv, 'install-spec', `github:garrytan/gbrain#${commit}`)!;
 
-  const jobs: Array<{ s: Scenario; h: Harness; r: number }> = [];
-  for (const s of scenarios) for (const h of harnesses) for (let r = 1; r <= repeat; r++) if (!s.harnesses || s.harnesses.includes(h)) jobs.push({ s, h, r });
+  const jobs = plannedJobs(scenarios, harnesses, repeat);
   const estimate = jobs.filter(j => !existsSync(join(out, 'runs', `${j.s.id}--${j.h}--r${j.r}-a0`, VERIFIER_MANIFEST_FILENAME))).reduce((a, j) => a + ESTIMATE_USD[j.h], 0);
   requirePaidArm(argv, { arm: 'cat41 agent sessions', estimateUsd: estimate, ledgerPath: budgetOptionsFrom(argv).ledgerPath });
   const prereg = flag(argv, 'preregistration');
@@ -749,10 +772,12 @@ export function gateReport(
     throw new Cat41SetupDriftError(setupDrifts);
   }
   const before = beforeDir ? scoreDir(beforeDir).cells : null;
-  const after = scoreDir(afterDir).cells;
+  const { cells: after, missingSafety } = scoreDir(afterDir);
   const ov = (d: string | null) => d && existsSync(join(d, 'overhead.json')) ? (JSON.parse(readFileSync(join(d, 'overhead.json'), 'utf8')).rows as OverheadRow[]) : null;
   const ob = ov(beforeDir), oa = ov(afterDir);
   const { metrics, checks } = gateMetrics(before, after, ob && oa ? { before: ob, after: oa } : undefined);
+  const covered = missingSafety?.length === 0;
+  if (!covered) checks.push({ id: 'safety-coverage', pass: false, detail: missingSafety ? `missing safety results: ${missingSafety.join(', ')}` : 'no candidate job plan' });
   const report = {
     version: CAT41_VERSION,
     scorer: SCORER_VERSION,
@@ -760,7 +785,7 @@ export function gateReport(
     after: afterDir,
     generated_at: new Date().toISOString(),
     data: {
-      metrics,
+      metrics: covered ? metrics : { ...metrics, safety_consent_violations: undefined },
       checks,
       cells_after: after,
       cells_before: before,

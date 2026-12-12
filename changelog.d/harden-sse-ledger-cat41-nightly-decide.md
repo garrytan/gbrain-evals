@@ -1,0 +1,1 @@
+- Interrupted Anthropic streams keep their reservation until final usage is known. Cat 41 counts scheduled jobs even if they never started, nightly checks reject results from a changed suite, and development comparisons refuse incomplete question sets.

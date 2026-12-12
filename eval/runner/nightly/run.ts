@@ -139,11 +139,17 @@ export function planSuites(devset: DevSet, a: Pick<NightArgs, 'tier' | 'suites' 
 
 /** On --resume, keep each model-calling suite's recorded readers so a default-roster change never swaps readers mid-night. */
 export function resumePlan(plan: SuiteRun[], saved: Pick<NightManifest, 'suites' | 'fake'> | null): SuiteRun[] {
-  if (!saved || saved.fake) return plan;
+  if (!saved) return plan;
   const byId = new Map(saved.suites.map(s => [s.id, s]));
+  for (const id of byId.keys()) {
+    if (!plan.some(r => r.suite.id === id)) throw new Error(`--resume: ${id} is no longer scheduled; start a fresh night`);
+  }
   return plan.map(r => {
     const prev = byId.get(r.suite.id);
-    if (!prev || !callsModels(r.suite)) return r;
+    if (prev && (prev.digest !== r.digest || (prev.items !== undefined && prev.items !== r.items.length))) {
+      throw new Error(`--resume: ${r.suite.id} suite digest or item count changed; start a fresh night`);
+    }
+    if (!prev || saved.fake || !callsModels(r.suite)) return r;
     const kept = prev.readers.filter((x): x is string => typeof x === 'string' && x !== 'fake');
     return kept.length ? { ...r, readers: kept } : r;
   });
@@ -349,6 +355,8 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   writeFileSync(lock, String(process.pid));
   try {
+    const outcomesPath = join(dir, 'outcomes.jsonl');
+    const have = new Map(readOutcomes(outcomesPath, plan.map(r => ({ id: r.suite.id, digest: r.digest }))).map(o => [outcomeKey(o), o]));
     if (saved?.budget) {
       const r = reconcileNightRun(saved.budget.ledger, saved.budget.run_id);
       if (r.finished) throw new NightlyCapStop(`the night's ledger run ${saved.budget.run_id} is finished, so no paid suite reruns`);
@@ -377,8 +385,6 @@ export async function main(argv: readonly string[]): Promise<number> {
     const writeManifest = () => writeFileSync(join(dir, 'night.json'), JSON.stringify(manifest, null, 2) + '\n');
     writeManifest();
 
-    const outcomesPath = join(dir, 'outcomes.jsonl');
-    const have = new Map(readOutcomes(outcomesPath).map(o => [outcomeKey(o), o]));
     const abort = new AbortController();
     let signalled: string | null = null;
     const onSignal = (s: string) => () => { signalled = s; abort.abort(); };
