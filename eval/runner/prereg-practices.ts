@@ -377,11 +377,11 @@ export function redactAuditText(raw: string, maxLength = 400): string {
 const AUDIT_RAW_SECRET_CHECKS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"']+):([^/\s@"']+)@/i,
-  /(?<![A-Za-z0-9_-])(?:Bearer|Basic)\s+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/,
+  /(?<![A-Za-z0-9_-])(?:Bearer|Basic)[ \t]+(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*(?:[\d._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{8,}/,
   /\b(?:sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|pa-[A-Za-z0-9_-]{20,}|AQ\.[0-9A-Za-z_-][0-9A-Za-z_.-]{19,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b/,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Bearer\s+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Basic\s+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!\\")[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*cookie(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',}{)\]]))(?!\\")[^\s"',}{)\]][^\r\n"',}{)\]]*/i,
-  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?\s*[:=]\s*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\s"',;}{)\]]))(?!\\")[^\s"',;}{)\]]+/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?(?:proxy-)?authorization(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Bearer[ \t]+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!Basic[ \t]+\[REDACTED\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',;}{)\]]))(?!\\")[^\s"',;}{)\]][^\r\n"',;}{)\]]*/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*cookie(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\r\n"',}{)\]]))(?!\\")[^\s"',}{)\]][^\r\n"',}{)\]]*/i,
+  /(?<![A-Za-z0-9_.-])(?:"|'|\\")?[A-Za-z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|auth[_-]?key|authorization|cookie|[_-]key)(?:"|'|\\")?[ \t]*[:=][ \t]*(?:"|'|\\")?(?!\[REDACTED(?:_KEY)?\](?:$|\\"|\.\.\.(?:$|[\r\n])|[\s"',;}{)\]]))(?!\\")[^\s"',;}{)\]]+/i,
 ];
 
 function hasUnredactedSecret(text: string): boolean {

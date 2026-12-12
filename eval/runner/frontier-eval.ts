@@ -917,6 +917,9 @@ export function buildStage0TranscriptAudit(
       if (rewardViolations.length > 0) {
         throw new Error('buildStage0TranscriptAudit: trials[' + i + '].reward invalid: ' + rewardViolations.join('; '));
       }
+      if ((t.reward as Record<string, unknown>).binary_pass !== t.binary_pass) {
+        throw new Error('buildStage0TranscriptAudit: trials[' + i + '].reward.binary_pass must match binary_pass');
+      }
     }
     for (const idField of ['trial_id', 'task_id', 'arm', 'model'] as const) {
       const val = t[idField];
@@ -978,18 +981,34 @@ export function buildStage0TranscriptAudit(
     if (cand.primary === 'passing_sample') selectedPassingCount += 1;
   };
 
-  // Step A: optional passing-trial spot-check reservation (prioritizing arms with signal deficit under reserve_per_arm)
+  // Step A: optional passing-trial spot-check reservation (fill outstanding per-arm passing deficits before discretionary round-robin)
   if (reservePassing > 0 && passingCandidates.length > 0 && maxPassingSlots > 0) {
     const signalCountByArm = new Map<string, number>();
     for (const c of candidates) signalCountByArm.set(c.trial.arm, (signalCountByArm.get(c.trial.arm) ?? 0) + 1);
-    const armDeficit = (arm: string) => Math.max(0, reservePerArm - (signalCountByArm.get(arm) ?? 0));
-    const passingArmOrder =
-      reservePerArm > 0 ? [...sortedArms].sort((a, b) => armDeficit(b) - armDeficit(a) || (a < b ? -1 : a > b ? 1 : 0)) : sortedArms;
     const passingCap = Math.min(reservePassing, maxPassingSlots);
+    if (reservePerArm > 0) {
+      while (selectedPassingCount < passingCap && selected.length < maxSamples) {
+        let bestArm: string | null = null;
+        let bestDeficit = 0;
+        let bestMatch: ScoredCandidate | undefined;
+        for (const arm of sortedArms) {
+          const deficit = Math.max(0, reservePerArm - (signalCountByArm.get(arm) ?? 0) - (selectedByArm.get(arm) ?? 0));
+          if (deficit <= bestDeficit) continue;
+          const match = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
+          if (match) {
+            bestArm = arm;
+            bestDeficit = deficit;
+            bestMatch = match;
+          }
+        }
+        if (!bestArm || !bestMatch) break;
+        addSelected(bestMatch);
+      }
+    }
     let madeProgress = true;
     while (selectedPassingCount < passingCap && selected.length < maxSamples && madeProgress) {
       madeProgress = false;
-      for (const arm of passingArmOrder) {
+      for (const arm of sortedArms) {
         if (selectedPassingCount >= passingCap || selected.length >= maxSamples) break;
         const match = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
         if (match) {
@@ -1000,7 +1019,20 @@ export function buildStage0TranscriptAudit(
     }
   }
 
-  // Step B: optional per-arm reservation (round-robin across sorted arms, filling all signal slots before passing fallbacks)
+  // Step B: cover every non-empty high-signal bucket first (preferring arms still below reserve_per_arm)
+  for (const bucket of SIGNAL_BUCKET_ORDER) {
+    if (selected.length >= maxSamples) break;
+    if (selected.some(s => s.signals.includes(bucket))) continue;
+    const match =
+      (reservePerArm > 0
+        ? candidates.find(
+            c => !selectedIds.has(c.trial.trial_id) && c.signals.includes(bucket) && (selectedByArm.get(c.trial.arm) ?? 0) < reservePerArm,
+          )
+        : undefined) ?? candidates.find(c => !selectedIds.has(c.trial.trial_id) && c.signals.includes(bucket));
+    if (match) addSelected(match);
+  }
+
+  // Step C: optional per-arm reservation (round-robin across sorted arms, filling all signal slots before passing fallbacks)
   if (reservePerArm > 0 && sortedArms.length > 0) {
     for (let round = 0; round < reservePerArm && selected.length < maxSamples; round++) {
       let progress = false;
@@ -1028,14 +1060,6 @@ export function buildStage0TranscriptAudit(
       }
       if (!progress) break;
     }
-  }
-
-  // Step C: cover every non-empty high-signal bucket
-  for (const bucket of SIGNAL_BUCKET_ORDER) {
-    if (selected.length >= maxSamples) break;
-    if (selected.some(s => s.signals.includes(bucket))) continue;
-    const match = candidates.find(c => !selectedIds.has(c.trial.trial_id) && c.signals.includes(bucket));
-    if (match) addSelected(match);
   }
 
   // Step D: fill remaining slots with highest-priority high-signal trials
@@ -1139,7 +1163,13 @@ export function buildStage0TranscriptAudit(
   }
 
   const markdown = mdLines.join('\n');
-  const mdSensitive = hasAuditSensitiveContent(markdown);
+  const mdSensitive = mdLines.reduce(
+    (acc, line) => {
+      const s = hasAuditSensitiveContent(line);
+      return { machine_path: acc.machine_path || s.machine_path, secret: acc.secret || s.secret };
+    },
+    { machine_path: false, secret: false },
+  );
   if (mdSensitive.machine_path || mdSensitive.secret) {
     const kind =
       mdSensitive.secret && mdSensitive.machine_path

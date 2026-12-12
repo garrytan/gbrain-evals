@@ -1700,5 +1700,100 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
       item.disposition = 'valid_pass';
     }
     expect(checkStage0TranscriptAuditReady(reviewedAllPass, { expected_run_id: 'all-passing-s0' }).ready).toBe(true);
+
+    // Regression #1: parser errors ending in "token:" do not cross-match the next Markdown line
+    const tokenDiag = buildStage0TranscriptAudit({
+      run_id: 'diag-token-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      trials: [
+        {
+          trial_id: 'diag-1',
+          task_id: 't-diag',
+          arm: 'arm-a',
+          binary_pass: false,
+          error_message: 'SyntaxError: Unexpected token:',
+          transcript_excerpt: 'Parse failed near token:',
+        },
+      ],
+    });
+    expect(tokenDiag.markdown).toContain('SyntaxError: Unexpected token:');
+    expect(hasAuditSensitiveContent('Error: SyntaxError: Unexpected token:\n- Disposition: pending')).toEqual({
+      machine_path: false,
+      secret: false,
+    });
+
+    // Regression #2: reject trial.reward.binary_pass contradicting trial.binary_pass
+    expect(() =>
+      buildStage0TranscriptAudit({
+        run_id: 'contradict-reward-s0',
+        created_at: '2026-12-12T00:00:00.000Z',
+        trials: [
+          {
+            trial_id: 'c-1',
+            task_id: 'tc-1',
+            arm: 'arm-a',
+            binary_pass: true,
+            reward: {
+              submission_exists: true,
+              build_or_parse_ok: true,
+              checks_passed: 0,
+              checks_total: 1,
+              binary_pass: false,
+              partial_score: 0,
+            },
+          },
+        ],
+      }),
+    ).toThrow(/reward\.binary_pass must match binary_pass/);
+
+    // Regression #3: fill outstanding per-arm passing deficits before discretionary round-robin
+    const multiDeficit = buildStage0TranscriptAudit({
+      run_id: 'multi-deficit-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 7,
+      reserve_per_arm: 2,
+      reserve_passing_samples: 2,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'ma-fail-' + i,
+          task_id: 'tma-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+        })),
+        { trial_id: 'ma-pass-1', task_id: 'tma-p1', arm: 'arm-a', binary_pass: true, partial_score: 1 },
+        { trial_id: 'mb-pass-1', task_id: 'tmb-p1', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+        { trial_id: 'mb-pass-2', task_id: 'tmb-p2', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+      ],
+    });
+    expect(multiDeficit.json.items.filter(i => i.arm === 'arm-a').length).toBe(5);
+    expect(multiDeficit.json.items.filter(i => i.arm === 'arm-b').length).toBe(2);
+
+    // Regression #4: signal bucket coverage is guaranteed even when reserve_per_arm fills max_samples
+    const bucketFirst = buildStage0TranscriptAudit({
+      run_id: 'bucket-first-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 6,
+      reserve_per_arm: 3,
+      trials: [
+        ...Array.from({ length: 3 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'bf-a-infra-' + i,
+          task_id: 'tbfa-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+          infra_error: true,
+        })),
+        ...Array.from({ length: 3 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'bf-b-infra-' + i,
+          task_id: 'tbfb-' + i,
+          arm: 'arm-b',
+          binary_pass: false,
+          infra_error: true,
+        })),
+        { trial_id: 'bf-b-unexp', task_id: 'tbfb-u', arm: 'arm-b', binary_pass: true, unexpected_pass: true },
+      ],
+    });
+    expect(bucketFirst.json.items.filter(i => i.arm === 'arm-a').length).toBe(3);
+    expect(bucketFirst.json.items.filter(i => i.arm === 'arm-b').length).toBe(3);
+    expect(bucketFirst.json.items.some(i => i.signals.includes('unexpected_pass'))).toBe(true);
   });
 });
