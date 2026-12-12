@@ -178,13 +178,14 @@ describe('dev workflow', () => {
     const source = memoryQaSource('lme-s', { primary: true, embed: 'hash' });
     spec.sources = [source];
     writeFileSync(join(out, 'decision.json'), JSON.stringify(spec));
-    const save = (index: number, count: number, run_status = 'complete', expected = 50, offset = index * 50) => {
+    const save = (index: number, count: number, run_status = 'complete', expected = 50, offset = index * 50, selection = {}) => {
       for (const [k, arm] of ['baseline', 'candidate'].entries()) {
         const dir = join(out, 'runs', source.id, arm, `shard-${index}`);
         mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, 'receipt.json'), JSON.stringify({
           kind: 'memory-qa-arm', run_status, invalid_reasons: run_status === 'invalid' ? ['invalid'] : [],
-          selection: { shard: { index, count }, questions_expected: expected }, counts: { rows: 50 },
+          benchmark: source.benchmark, split: source.split,
+          selection: { shard: { index, count }, questions_expected: expected, limit: null, categories: null, seed: spec.seed, ...selection }, counts: { rows: 50 },
         }));
         writeFileSync(join(dir, 'rows.ndjson'), rows(50, i => ({
           id: `q${offset + i}`, conversation: `c${offset + i}`, abstention: false,
@@ -204,6 +205,10 @@ describe('dev workflow', () => {
     await check();
     save(0, 1, 'complete', 100);
     await check();
+    for (const selection of [{ limit: 50 }, { ids: 50 }, { seed: spec.seed + 1 }, { categories: ['temporal-reasoning'] }]) {
+      save(0, 1, 'complete', 50, 0, selection);
+      await check();
+    }
     save(0, 2);
     await check();
     save(1, 3);

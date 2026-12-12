@@ -1585,7 +1585,7 @@ export function sseUsage(text: string, provider?: string): Record<string, unknow
       if (event.type === 'error') break;
       continue;
     }
-    for (const u of [event.usage, event.response?.usage, event.message?.usage, event.x_groq?.usage]) {
+    for (const u of [event.usage, event.response?.usage, event.message?.usage]) {
       if (!u || typeof u !== 'object') continue;
       for (const [k, v] of Object.entries(u)) if (typeof v === 'number' || (v && typeof v === 'object')) merged[k] = v;
     }
@@ -1603,13 +1603,19 @@ export function sseUsage(text: string, provider?: string): Record<string, unknow
  * chunk carries `usageMetadata` and the last one is final.
  */
 export function streamUsageCost(price: RequestPrice, sse: string): { usd: number; input_tokens: number; output_tokens: number } | null {
-  if (price.provider === 'gemini' && price.usage !== 'openai') {
-    let gemini: unknown = null;
-    for (const event of streamEvents(sse)) if (event.usageMetadata) gemini = event;
-    return gemini ? usageCost(price, gemini) : null;
+  if (price.provider === 'anthropic') {
+    const usage = sseUsage(sse, price.provider);
+    return usage ? usageCost(price, { usage }) : null;
   }
-  const usage = sseUsage(sse, price.provider);
-  return usage ? usageCost(price, { usage }) : null;
+  let response: unknown = null;
+  for (const event of streamEvents(sse)) {
+    if (price.provider === 'gemini' && price.usage !== 'openai') {
+      if (event.usageMetadata) response = event;
+    } else if (typeof event.type === 'string' && event.type.startsWith('response.') && event.response?.usage) response = event.response;
+    else if (event.x_groq?.usage) response = event.x_groq;
+    else if (event.usage && typeof event.usage === 'object') response = event;
+  }
+  return response ? usageCost(price, response) : null;
 }
 
 /**
@@ -1767,7 +1773,8 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
       // A streamed response is read to its end (the caller still gets the whole stream) and settled from its usage events.
       let text: string;
       try { text = await response.clone().text(); } catch { return rejected; }
-      return streamUsageCost(price, text) ?? rejected;
+      const usage = sseUsage(text, price.provider);
+      return (usage ? usageCost(price, { usage }) : null) ?? rejected;
     }
     let parsed: unknown;
     try { parsed = await response.clone().json(); } catch { return rejected; }

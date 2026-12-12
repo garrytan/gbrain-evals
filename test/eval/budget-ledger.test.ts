@@ -797,6 +797,20 @@ describe('a request the provider rejects before generating does not book its res
 });
 
 describe('streamed responses settle from their usage events', () => {
+  test('the fetch guard does not settle native Gemini from partial stream metadata', async () => {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse';
+    const body = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1000 } };
+    const sse = 'data: {"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}\n\ndata: {"error":{"code":503}}\n\n';
+    const run = BudgetRun.openLease({ runId: 'unit', leaseUsd: 1, ledgerPath: freshPath() });
+    const guard = installPaidRequestGuard(run, {
+      fetchImpl: (async () => new Response(sse, { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch,
+    });
+    try {
+      await fetch(url, { method: 'POST', body: JSON.stringify(body) });
+      expect(run.summary().charged_reservations).toBe(1);
+    } finally { guard.uninstall(); }
+  });
+
   test('nullable Anthropic deltas preserve earlier input and cache counts', () => {
     const price = priceRequest('https://api.anthropic.com/v1/messages', { ...anthropicBody, model: 'claude-opus-5-5' })!;
     const input = { input_tokens: 150000, cache_creation_input_tokens: 50000, cache_read_input_tokens: 60000 };

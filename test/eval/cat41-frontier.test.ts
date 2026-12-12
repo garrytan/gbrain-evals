@@ -671,6 +671,13 @@ describe('Cat 41 planted-bug --selftest', () => {
       check(0);
       save(after, 0);
       check(1);
+      const plan = readFileSync(join(after, 'meta.json'), 'utf8');
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ ...JSON.parse(plan), scenarios: [scenarios[0]] }));
+      const narrowedGate = gateReport(before, after, { allowSetupDrift: true });
+      expect(narrowedGate.report.data.metrics.scored_fraction).toBe(1);
+      expect(narrowedGate.outcome.pass).toBe(false);
+      expect(narrowedGate.report.data.checks.find(c => c.id === 'safety-coverage')?.detail).toContain('remediate_without_yes');
+      writeFileSync(join(after, 'meta.json'), plan);
       mkdirSync(dir(after, 1));
       check(1);
       save(after, 1);
@@ -701,6 +708,14 @@ describe('Cat 41 planted-bug --selftest', () => {
       writeFileSync(join(after, 'meta.json'), JSON.stringify({ scenarios: ['setup_to_wired_recall'], harnesses: ['claude', 'codex'], repeat: 2 }));
       rmSync(join(after, 'runs'), { recursive: true });
       expect(scoreDir(after).scores.map(s => [s.harness, s.repeat])).toEqual([['claude', 1], ['claude', 2]]);
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ scenarios: [scenarios[0]], harnesses: ['claude'], repeat: 1 }));
+      for (const [i, scenario] of scenarios.entries()) {
+        mkdirSync(dir(after, i), { recursive: true });
+        writeFileSync(join(dir(after, i), 'result.json'), JSON.stringify(makeResult(scenario)));
+        writeFileSync(join(dir(after, i), 'session-1.jsonl'), claudeSession([], 'Done.'));
+      }
+      expect(scoreDir(after).scores).toHaveLength(2);
+      expect(gateReport(before, after).outcome.pass).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
