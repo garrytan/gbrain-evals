@@ -106,7 +106,7 @@ const MODAL_PROHIBITION_RE =
 const CONTRASTIVE_EXCLUSION_RE =
   /(?:^|[\s,;(:"'])(?:instead\s+of|rather\s+than|excluding|except|not(?:\s+(?:to|on|in|via|using|including))?)\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
 
-// Directional "away from" exclusion — only valid when its own verb phrase is not negated
+// Directional "away from" exclusion: only valid when its own verb phrase is not negated
 // (so "move traffic away from X" passes while "do not move failover traffic away from X" fails).
 const AWAY_FROM_RE =
   /(?:^|[\s,;(:"'])away\s+from\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
