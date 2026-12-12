@@ -100,15 +100,15 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
   put_page: new Set([
     'source_id', 'expected_revision', 'force', 'request_id', 'content_origin', 'slug',
     'content', 'allow_empty', 'allow_shrink', 'drop_timeline', 'wait_ms', 'reason',
-    'source_kind', 'source_uri', 'ingested_via',
+    'source_kind', 'source_uri', 'ingested_via', 'refuse_lowering',
   ]),
   edit_page: new Set([
     'slug', 'expected_revision', 'edits', 'section', 'within', 'source_id',
-    'request_id', 'reason',
+    'request_id', 'reason', 'refuse_lowering',
   ]),
   append_page: new Set([
     'slug', 'text', 'request_id', 'expected_revision', 'expected_tail_sha256',
-    'region', 'separator', 'source_id', 'wait_ms',
+    'region', 'separator', 'source_id', 'wait_ms', 'refuse_lowering',
   ]),
   delete_page: new Set([
     'source_id', 'expected_revision', 'force', 'request_id', 'slug', 'purge',

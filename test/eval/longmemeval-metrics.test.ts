@@ -1117,6 +1117,10 @@ describe('paid-run budget ledger (plan item 11)', () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       if (!url.startsWith('https://api.openai.com/')) throw new Error(`unexpected request ${url}`);
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method === 'GET' && new URL(url).pathname === '/v1/models') {
+        return Response.json({ object: 'list', data: [] });
+      }
       requests++;
       const body = JSON.parse(String(init?.body ?? await (input as Request).text()));
       const inputs: string[] = Array.isArray(body.input) ? body.input : [body.input];
