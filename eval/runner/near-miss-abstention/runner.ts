@@ -1261,6 +1261,7 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
           arms: [...NEAR_MISS_ARMS],
           questions_per_arm: selectedQuestions.length,
           expected_trials: NEAR_MISS_ARMS.length * selectedQuestions.length,
+          expected_trial_ids: NEAR_MISS_ARMS.flatMap(arm => selectedQuestions.map(q => `${arm}::${q.id}`)),
           paid_window_unit: paidWindow.unit,
           budget_run_id: budgetRun.runId,
           hashes: { corpus_sha256: corpus.corpus_sha256 },
@@ -1434,6 +1435,7 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     scale,
     networkAttempts: 0,
     expectedTrials: totalRuns,
+    expectedTrialIds: NEAR_MISS_ARMS.flatMap(arm => selectedQuestions.map(q => `${arm}::${q.id}`)),
     receiptHasError: hasErrors,
     infraEnvelope,
   });

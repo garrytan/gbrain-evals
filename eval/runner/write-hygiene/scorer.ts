@@ -157,16 +157,25 @@ export function scoreQuizItem(
  * "(superseding v2 2026-10-04 UTC)", "(replacing ...)", or ", superseding v2 ...").
  */
 function extractAttributeClause(line: string, attributeLabel: string): string {
-  const re = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*([^\\n;?.]+(?:\\.\\d+[^\\n;?.]*)?)`, 'i');
-  const m = re.exec(line);
-  if (m && m[1]) {
-    const val = m[1]
-      .trim()
-      .replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)\s*$/i, '')
-      .replace(/\s*(?:,|—|--|-)\s*(?:supersed(?:ing|ed)|replac(?:ing|ed)|moving\s+on\s+from|instead\s+of|rather\s+than|formerly|previously|overriding)\b.*$/i, '')
-      .replace(/\s+(?:instead\s+of|rather\s+than|supersed(?:ing|ed)|replac(?:ing|ed))\b.*$/i, '')
-      .replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)\s*$/i, '')
-      .trim();
+  const labelRe = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*`, 'i');
+  const labelMatch = labelRe.exec(line);
+  if (labelMatch) {
+    // Strip parenthetical and inline supersession/provenance clauses BEFORE sentence-boundary splitting
+    // so decimals inside "(replacing 1.0% ...)" never prematurely cut the value at a second period.
+    const rest = line
+      .slice(labelMatch.index + labelMatch[0].length)
+      .split(/\r?\n/)[0]!
+      .replace(
+        /\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)/gi,
+        '',
+      )
+      .replace(
+        /\s*(?:,|—|--|-)\s*(?:supersed(?:ing|ed)|replac(?:ing|ed)|moving\s+on\s+from|instead\s+of|rather\s+than|formerly|previously|overriding)\b.*$/i,
+        '',
+      )
+      .replace(/\s+(?:instead\s+of|rather\s+than|supersed(?:ing|ed)|replac(?:ing|ed))\b.*$/i, '');
+    const clauseMatch = /^([^;?]+?)(?:\.(?!\d)|[;?]|$)/.exec(rest.trim());
+    const val = (clauseMatch?.[1] ?? rest).trim();
     if (val) return `${attributeLabel}: ${val}`;
   }
   return line.trim();

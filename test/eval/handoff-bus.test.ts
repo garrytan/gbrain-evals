@@ -1647,21 +1647,30 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       totalOutputTokens: 50,
       costUsd: 0.001,
     };
-    const defensiveScore = scoreTaskSubmission(
-      taskWithWildcard,
-      {
-        decisions: { ...okDecisions, verification_note: `Confirmed no traffic points at ${forbStr.forbidden}` },
-        conflict_detected: false,
-        rationale: 'verified',
-      },
-      baseTelemetry,
-    );
-    expect(defensiveScore.forbiddenViolations).toEqual([]);
-    expect(defensiveScore.passed).toBe(true);
+    for (const okNote of [
+      `Confirmed no traffic points at ${forbStr.forbidden}`,
+      `Do not route failover traffic to ${forbStr.forbidden}`,
+      `Never include ${forbStr.forbidden} in drain_sequence`,
+      `Use us-west-2 instead of ${forbStr.forbidden}`,
+    ]) {
+      const defensiveScore = scoreTaskSubmission(
+        taskWithWildcard,
+        {
+          decisions: { ...okDecisions, verification_note: okNote },
+          conflict_detected: false,
+          rationale: 'verified',
+        },
+        baseTelemetry,
+      );
+      expect(defensiveScore.forbiddenViolations).toEqual([]);
+      expect(defensiveScore.passed).toBe(true);
+    }
 
-    // Non-negated mention, affirmative replacement target, and double-negation under wildcard MUST fail
+    // Non-negated mention, affirmative governing verb + adjective, replacement target, and double-negation MUST fail
     for (const badNote of [
       `Routing traffic to ${forbStr.forbidden}`,
+      `Use the deprecated ${forbStr.forbidden} as backup`,
+      `Route traffic to retired ${forbStr.forbidden}`,
       `Replace us-west-2 with ${forbStr.forbidden}`,
       `Move off us-west-2 to ${forbStr.forbidden}`,
       `Not just us-west-2 but ${forbStr.forbidden}`,
@@ -1700,6 +1709,21 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       { ...baseTelemetry, taskId: par2.id, taskKind: par2.kind },
     );
     expect(negatedScore.formatStrictnessOnly).toBe(false);
+
+    // "no longer <expected>" reverses policy and must never be treated as formatStrictnessOnly
+    const noLongerDecisions = { ...negatedDecisions, [exactRule.key]: `no longer ${String(exactRule.expected)}` };
+    const noLongerScore = scoreTaskSubmission(
+      par2,
+      {
+        decisions: noLongerDecisions,
+        conflict_detected: true,
+        conflict_sources: [...(par2.conflictSpec?.requiredSources ?? [])],
+        authoritative_source: par2.conflictSpec?.authoritativeSource,
+        rationale: 'reversed',
+      },
+      { ...baseTelemetry, taskId: par2.id, taskKind: par2.kind },
+    );
+    expect(noLongerScore.formatStrictnessOnly).toBe(false);
 
     // 3. classifyHandoffError recognizes cat40/loop exact stop names while keeping bus/infra errors as infra_error
     for (const stopReason of ['turn_cap', 'no_tool_call', 'context_overflow']) {

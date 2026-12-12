@@ -1495,6 +1495,26 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
       expect(sigkillRegrade.reward.complete).toBe(false);
       expect(sigkillRegrade.reward.pass).toBe(false);
 
+      // 120 duplicate copies of one valid abstention must NEVER satisfy expected_trials=120
+      const dupDir = join(dir, 'dup-120-run');
+      mkdirSync(dupDir, { recursive: true });
+      writeFileSync(
+        join(dupDir, 'manifest.json'),
+        JSON.stringify({
+          seed: DEFAULT_CORPUS_SEED,
+          scale: 'default',
+          model: 'particle:particle-1',
+          expected_trials: 120,
+          hashes: { corpus_sha256: corpus.corpus_sha256 },
+        }),
+      );
+      const dupLine = JSON.stringify({ record: goodRec }) + '\n';
+      writeFileSync(join(dupDir, 'questions.jsonl'), dupLine.repeat(120));
+      const dupRegrade = await regradeNearMissRunDir(dupDir, { outputDir: join(dir, 'dup-120-out') });
+      expect(dupRegrade.reward.missing_trials).toBe(119);
+      expect(dupRegrade.reward.complete).toBe(false);
+      expect(dupRegrade.reward.pass).toBe(false);
+
       // Tampered corpus_sha256 refuses regrade fail-closed
       writeFileSync(
         join(sigkillDir, 'manifest.json'),

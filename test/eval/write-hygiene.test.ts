@@ -147,6 +147,20 @@ describe('write-hygiene deterministic zero-LLM scorer', () => {
     expect(scored.leakedTraps).toEqual([]);
     expect(scored.correct).toBe(true);
     expect(scored.retrievalStaleExposed).toBe(true);
+
+    // Decimal values inside parenthetical provenance are stripped before sentence-boundary search
+    const rollbackItem = buildWorkstreams()[0]!.quiz.find(q => q.attributeLabel === 'Rollback error trigger')!;
+    const rawDecimalLine =
+      'Rollback error trigger: 0.4% checkout errors (replacing 1.0% threshold). [source: ws01]';
+    const extractedDecimal = extractDeterministicAnswer(rollbackItem, {
+      facts: [],
+      chunks: [{ slug: 'logs/ws01-checkout-migration/session-05', title: 'S5', text: rawDecimalLine, score: 1 }],
+      combinedText: rawDecimalLine,
+      retrievedTokens: 30,
+    });
+    expect(extractedDecimal).toContain('0.4% checkout errors');
+    expect(extractedDecimal).not.toContain('1.0%');
+    expect(extractedDecimal).not.toContain('(replacing');
   });
 });
 
@@ -1584,7 +1598,24 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
         join(runDir, 'deliverables', 'compile.json'),
         JSON.stringify({ runId: 'sigkill-1', scale: 'default', result: compileRow }),
       );
+      // Plant a stale cell from another runId with scale=harder for the missing 3rd arm:
+      // must be ignored so it neither fills the missing slot nor flips scale to harder.
+      const staleUnconstrained = structuredClone(compileRow);
+      staleUnconstrained.arm = 'unconstrained_writes';
+      staleUnconstrained.scale = 'harder';
+      writeFileSync(
+        join(runDir, 'deliverables', 'stale-other-run.json'),
+        JSON.stringify({ runId: 'old-other-run', scale: 'harder', result: staleUnconstrained }),
+      );
+      // Plant a same-runId cell for an out-of-plan workstream: must also be ignored against manifest plan.
+      const outOfPlanRow = structuredClone(compileRow);
+      outOfPlanRow.workstreamId = 'ws99-unplanned';
+      writeFileSync(
+        join(runDir, 'deliverables', 'out-of-plan.json'),
+        JSON.stringify({ runId: 'sigkill-1', scale: 'default', result: outOfPlanRow }),
+      );
       const regrade = await regradeWriteHygieneRunDir(runDir, { outputDir: join(tmpDir, 'out') });
+      expect(regrade.scale).toBe('default');
       expect(regrade.grading.trials).toHaveLength(2);
       expect(regrade.reward.expected_trials).toBe(3);
       expect(regrade.reward.missing_trials).toBe(1);

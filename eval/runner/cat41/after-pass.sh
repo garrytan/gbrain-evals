@@ -90,6 +90,10 @@ if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then
   bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$BASE_REF" --label "base-same-window-$SHORT-$WINDOW_TAG" --repeat 3 --concurrency 4 \
     --paid --budget-run-id "$RID" --out "$BASE"
   bun eval/runner/cat41-agent-operator.ts overhead --gbrain "$GBRAIN@$BASE_REF" --out "$BASE"
+  if ! bun eval/runner/cat41-agent-operator.ts preflight-drift --before "$BASE" --after "$AFTER" ${DRIFT_FLAGS[@]+"${DRIFT_FLAGS[@]}"}; then
+    echo "[cat41/after-pass] Aborting before paid candidate: same-window baseline '$BASE' produced 0 scored results or failed preflight." >&2
+    exit 1
+  fi
 fi
 
 bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$SHA" --label "after-$SHORT" --repeat 3 --concurrency 4 \

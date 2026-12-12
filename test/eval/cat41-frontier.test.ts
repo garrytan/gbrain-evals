@@ -721,6 +721,14 @@ describe('Cat 41 planted-bug --selftest', () => {
       writeFileSync(join(cleanOnlyDir, 'meta.json'), '{corrupt');
       writeSeparateDeliverables(cleanRunDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
       expect(scoreDir(cleanOnlyDir).scores.length).toBe(1);
+
+      // Verify after-pass.sh checks scoreable baseline via preflight-drift inside REBASELINE_SAME_WINDOW before paid candidate
+      const afterPassSh = readFileSync('eval/runner/cat41/after-pass.sh', 'utf8');
+      const rebaselineBlock = afterPassSh.slice(
+        afterPassSh.indexOf('if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then'),
+        afterPassSh.indexOf('bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$SHA"'),
+      );
+      expect(rebaselineBlock).toContain('preflight-drift --before "$BASE" --after "$AFTER"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

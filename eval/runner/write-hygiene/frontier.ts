@@ -222,6 +222,7 @@ export function buildWriteHygieneRewardAndGrading(
     networkAttempts: number;
     complete?: boolean;
     expectedTrials?: number | null;
+    expectedTrialIds?: readonly string[] | null;
     regradeChangedItems?: number;
     infraEnvelope?: InfraEnvelope;
   },
@@ -352,12 +353,45 @@ export function buildWriteHygieneRewardAndGrading(
   const totalRegFlips = trialGrades.reduce((s, t) => s + t.regressive_flips, 0);
   const sameTargetRegFlips = trialGrades.reduce((s, t) => s + t.same_target_regressive_flips, 0);
 
-  const expectedTrials =
-    typeof opts.expectedTrials === 'number' && Number.isInteger(opts.expectedTrials) && opts.expectedTrials >= 0
-      ? opts.expectedTrials
+  const plannedIds =
+    Array.isArray(opts.expectedTrialIds) && opts.expectedTrialIds.length > 0
+      ? opts.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
       : null;
-  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - totalTrials) : 0;
-  const complete = (opts.complete ?? true) && missingTrials === 0 && scorecards.every(s => s.complete);
+  const expectedTrials =
+    plannedIds !== null
+      ? plannedIds.length
+      : typeof opts.expectedTrials === 'number' && Number.isInteger(opts.expectedTrials) && opts.expectedTrials >= 0
+        ? opts.expectedTrials
+        : null;
+  let missingTrials = 0;
+  let hasDuplicateOrUnexpected = false;
+  if (plannedIds !== null) {
+    const actualCounts = new Map<string, number>();
+    for (const t of trialGrades) {
+      actualCounts.set(t.trial_id, (actualCounts.get(t.trial_id) ?? 0) + 1);
+    }
+    const plannedCounts = new Map<string, number>();
+    for (const id of plannedIds) {
+      plannedCounts.set(id, (plannedCounts.get(id) ?? 0) + 1);
+    }
+    for (const [id, need] of plannedCounts.entries()) {
+      const got = actualCounts.get(id) ?? 0;
+      if (got < need) missingTrials += need - got;
+      if (got > need) hasDuplicateOrUnexpected = true;
+    }
+    for (const id of actualCounts.keys()) {
+      if (!plannedCounts.has(id)) hasDuplicateOrUnexpected = true;
+    }
+  } else if (expectedTrials !== null) {
+    const distinctIds = new Set(trialGrades.map(t => t.trial_id));
+    if (distinctIds.size < totalTrials) hasDuplicateOrUnexpected = true;
+    missingTrials = Math.max(0, expectedTrials - distinctIds.size);
+  }
+  const complete =
+    (opts.complete ?? true)
+    && missingTrials === 0
+    && !hasDuplicateOrUnexpected
+    && scorecards.every(s => s.complete);
 
   const reward: WriteHygieneRewardJson = {
     schema: `${WRITE_HYGIENE_SCHEMA}/reward`,
@@ -652,7 +686,26 @@ export async function regradeWriteHygieneRunDir(
     let savedEnvelope: InfraEnvelope | undefined;
     let receiptComplete: boolean | undefined;
     let expectedTrials: number | null = null;
+    let expectedTrialIds: string[] | null = null;
+    let authoritativeRunId: string | null = null;
+    let authoritativeScale: ScaleProfile | null = opts.scale ?? null;
     let manifestUnreadable = false;
+
+    const buildPlannedCellKeys = (models: unknown[], arms: unknown[], workstreamIds: unknown[]): string[] | null => {
+      const mList = models.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      const aList = arms.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      const wList = workstreamIds.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      if (mList.length === 0 || aList.length === 0 || wList.length === 0) return null;
+      const keys: string[] = [];
+      for (const m of mList) {
+        for (const a of aList) {
+          for (const w of wList) {
+            keys.push(`${m}::${a}::${w}`);
+          }
+        }
+      }
+      return keys;
+    };
 
     const receiptPath = join(resolvedInput, 'stage0-receipt.json');
     const manifestPath = join(resolvedInput, 'manifest.json');
@@ -670,18 +723,19 @@ export async function regradeWriteHygieneRunDir(
           workstreamIds?: unknown[];
           infraEnvelope?: InfraEnvelope;
         };
-        if (manifest.runId) runId = manifest.runId;
-        if (typeof manifest.expectedTrials === 'number' && manifest.expectedTrials > 0) {
+        if (manifest.runId) {
+          runId = manifest.runId;
+          authoritativeRunId = manifest.runId;
+        }
+        if (Array.isArray(manifest.models) && Array.isArray(manifest.arms) && Array.isArray(manifest.workstreamIds)) {
+          const keys = buildPlannedCellKeys(manifest.models, manifest.arms, manifest.workstreamIds);
+          if (keys) {
+            expectedTrialIds = keys;
+            expectedTrials = keys.length;
+          }
+        }
+        if (expectedTrials === null && typeof manifest.expectedTrials === 'number' && manifest.expectedTrials > 0) {
           expectedTrials = manifest.expectedTrials;
-        } else if (
-          Array.isArray(manifest.models)
-          && Array.isArray(manifest.arms)
-          && Array.isArray(manifest.workstreamIds)
-          && manifest.models.length > 0
-          && manifest.arms.length > 0
-          && manifest.workstreamIds.length > 0
-        ) {
-          expectedTrials = manifest.models.length * manifest.arms.length * manifest.workstreamIds.length;
         }
         if (manifest.scale === 'default' || manifest.scale === 'harder') {
           if (opts.scale && opts.scale !== manifest.scale) {
@@ -690,6 +744,7 @@ export async function regradeWriteHygieneRunDir(
             );
           }
           inferredScale = manifest.scale;
+          authoritativeScale = manifest.scale;
         }
         if (manifest.infraEnvelope) savedEnvelope = manifest.infraEnvelope;
       } catch (err) {
@@ -709,17 +764,17 @@ export async function regradeWriteHygieneRunDir(
         infraEnvelope?: InfraEnvelope;
         scorecards?: ArmScorecard[];
       };
-      if (parsed.runId) runId = parsed.runId;
+      if (parsed.runId) {
+        runId = parsed.runId;
+        authoritativeRunId = parsed.runId;
+      }
       if (typeof parsed.complete === 'boolean') receiptComplete = parsed.complete;
-      if (
-        Array.isArray(parsed.models)
-        && Array.isArray(parsed.arms)
-        && Array.isArray(parsed.workstreamIds)
-        && parsed.models.length > 0
-        && parsed.arms.length > 0
-        && parsed.workstreamIds.length > 0
-      ) {
-        expectedTrials = parsed.models.length * parsed.arms.length * parsed.workstreamIds.length;
+      if (Array.isArray(parsed.models) && Array.isArray(parsed.arms) && Array.isArray(parsed.workstreamIds)) {
+        const keys = buildPlannedCellKeys(parsed.models, parsed.arms, parsed.workstreamIds);
+        if (keys) {
+          expectedTrialIds = keys;
+          expectedTrials = keys.length;
+        }
       }
       if (parsed.scale === 'default' || parsed.scale === 'harder') {
         if (opts.scale && opts.scale !== parsed.scale) {
@@ -728,6 +783,7 @@ export async function regradeWriteHygieneRunDir(
           );
         }
         inferredScale = parsed.scale;
+        authoritativeScale = parsed.scale;
       }
       if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
       if (Array.isArray(parsed.scorecards)) {
@@ -739,7 +795,9 @@ export async function regradeWriteHygieneRunDir(
     if (rawWorkstreamResults.length === 0) {
       // Take the union across deliverables/ and cells/ keyed by cell identity so a crash between
       // writing cells/<id>.json and deliverables/<id>.json never silently drops completed work.
-      // Track any corrupt file whose filename had no valid sibling so pre-manifest runs fail closed as incomplete.
+      // Enforce provenance (runId, scale) and planned cell membership when manifest/receipt defines them,
+      // and track any corrupt file whose filename had no valid sibling.
+      const plannedSet = expectedTrialIds ? new Set(expectedTrialIds) : null;
       const recoveredByCell = new Map<string, WorkstreamArmResult>();
       const validFilenames = new Set<string>();
       const corruptFilenames = new Set<string>();
@@ -755,19 +813,32 @@ export async function regradeWriteHygieneRunDir(
               scale?: ScaleProfile;
               result?: WorkstreamArmResult;
             };
-            if (parsed.runId && runId === 'offline-regrade') runId = parsed.runId;
-            if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
-              inferredScale = parsed.scale;
-            }
-            if (parsed.result) {
-              const cellKey = `${parsed.result.model}::${parsed.result.arm}::${parsed.result.workstreamId}`;
-              if (!recoveredByCell.has(cellKey)) {
-                recoveredByCell.set(cellKey, parsed.result);
-              }
-              validFilenames.add(f);
-            } else {
+            if (!parsed.result) {
               corruptFilenames.add(f);
+              continue;
             }
+            const cellScale = parsed.scale ?? parsed.result.scale;
+            if (authoritativeRunId && parsed.runId !== authoritativeRunId) {
+              // Stale or untagged artifact from another run in a reused directory: ignore without altering scale or plan counts.
+              continue;
+            }
+            if (authoritativeScale && cellScale && cellScale !== authoritativeScale) {
+              // Mismatched-scale artifact from another run: ignore without overriding authoritative scale.
+              continue;
+            }
+            const cellKey = `${parsed.result.model}::${parsed.result.arm}::${parsed.result.workstreamId}`;
+            if (plannedSet && !plannedSet.has(cellKey)) {
+              // Cell outside manifest's planned (model, arm, workstreamId) set: never let it fill a missing planned slot.
+              continue;
+            }
+            if (parsed.runId && runId === 'offline-regrade') runId = parsed.runId;
+            if (!authoritativeScale && (cellScale === 'default' || cellScale === 'harder')) {
+              inferredScale = cellScale;
+            }
+            if (!recoveredByCell.has(cellKey)) {
+              recoveredByCell.set(cellKey, parsed.result);
+            }
+            validFilenames.add(f);
           } catch {
             corruptFilenames.add(f);
           }
@@ -783,7 +854,7 @@ export async function regradeWriteHygieneRunDir(
       throw new Error(`No stored write-hygiene trial deliverables found under ${resolvedInput}`);
     }
 
-    if (!opts.scale) {
+    if (!authoritativeScale) {
       const wsWithScale = rawWorkstreamResults.find(w => w.scale === 'harder' || w.telemetry.totalSessions >= 20);
       if (wsWithScale) inferredScale = 'harder';
     }
@@ -879,6 +950,7 @@ export async function regradeWriteHygieneRunDir(
       networkAttempts,
       ...(receiptComplete !== undefined ? { complete: receiptComplete } : {}),
       expectedTrials,
+      expectedTrialIds,
       regradeChangedItems,
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });

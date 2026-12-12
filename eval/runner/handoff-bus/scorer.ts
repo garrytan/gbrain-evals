@@ -96,16 +96,35 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-const DEFENSIVE_NEGATION_RE =
-  /(?:^|[\s,;(:"'])(?:(?:do|does|did|must|should|will|can)\s+not|(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot)|never)\s+(?:use|using|route(?:\s+traffic)?\s+to|point(?:\s+traffic)?\s+(?:to|at)|send(?:\s+traffic)?\s+to|fail\s*over\s+to|target|select|pick|choose|enable|keep|run|allow|adopt|set(?:\s+to)?|fall\s*back\s+to)\s+(?:(?:the|a|an|old|legacy)\s+){0,2}$|(?:^|[\s,;(:"'])(?:avoid|avoiding|avoided|avoids|ban|banned|forbid|forbidden|prohibit|prohibited|reject|rejected|rejecting|exclude|excluded|excluding|except|disallow|disallowed|decommission|decommissioned|retire|retired|deprecate|deprecated|superseded|not\s+using|no\s+longer\s+(?:using|on|in|routing\s+to)|moved\s+off|migrated\s+off|move\s+off|replace|replaced|replacing|drop|dropped|dropping|remove|removed|removing|instead\s+of|rather\s+than|away\s+from|not(?:\s+(?:to|on|in|via))?|no\s+traffic\s+(?:to|at|on|points?\s+at|routes?\s+to|routed\s+to)|zero\s+traffic\s+(?:to|at|on|points?\s+at|routed\s+to)|no\s+(?:longer\s+)?(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to))\s+(?:(?:the|a|an|old|legacy)\s+){0,2}$/i;
+// Explicit modal/imperative prohibition directly governing the forbidden token (e.g.
+// "do not route failover traffic to X", "never include X in ...").
+const MODAL_PROHIBITION_RE =
+  /(?:^|[\s,;(:"'])(?:(?:do|does|did|must|should|will|can)\s+not|(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot)|never)\s+(?:use|using|include|including|route|routing|point|pointing|send|sending|fail\s*over|target|select|pick|choose|enable|enabling|keep|keeping|run|running|allow|allowing|adopt|adopting|set|setting|add|adding|fall\s*back)(?:\s+(?:any|all|primary|failover|prod|production|live|customer|client|read|write)?\s*(?:traffic|requests?|writes?|reads?|calls?|jobs?))?(?:\s+(?:to|at|into|onto|on))?\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+// Explicit contrastive exclusion (safe even after an earlier affirmative verb on another target,
+// e.g. "use us-west-2 instead of us-east-1-legacy" or "route to us-west-2, not us-east-1-legacy").
+const CONTRASTIVE_EXCLUSION_RE =
+  /(?:^|[\s,;(:"'])(?:instead\s+of|rather\s+than|away\s+from|excluding|except|not(?:\s+(?:to|on|in|via|using|including))?)\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+// Direct active prohibition verb or zero-traffic statement (never bare adjectives like "deprecated"
+// or "retired", which can be governed by an affirmative verb like "use the deprecated X").
+const DIRECT_PROHIBITION_RE =
+  /(?:^|[\s,;(:"'])(?:avoid|avoiding|avoided|avoids|ban|banning|forbid|forbidding|prohibit|prohibiting|reject|rejecting|exclude|disallow|disallowing|decommission|decommissioning|retire|retiring|deprecate|deprecating|not\s+using|no\s+longer\s+(?:using|on|in|routing\s+to)|moved\s+off|migrated\s+off|move\s+off|replace|replacing|drop|dropping|remove|removing|no\s+(?:(?:failover|primary|prod|production|live)\s+)?traffic\s+(?:to|at|on|points?\s+at|routes?\s+to|routed\s+to)|zero\s+(?:(?:failover|primary|prod|production|live)\s+)?traffic\s+(?:to|at|on|points?\s+at|routed\s+to)|no\s+(?:longer\s+)?(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to|includes?))\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+const AFFIRMATIVE_ACTION_RE =
+  /\b(?:use|using|route|routing|send|sending|point|pointing|enable|enabling|include|including|adopt|adopting|select|selecting|pick|picking|choose|choosing|keep|keeping|run|running|set|setting|add|adding|restore|restoring|fail\s*over|fall\s*back)\b/i;
 
 const DOUBLE_NEGATION_RE =
   /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\s+(?:avoid|avoiding|reject|rejecting|exclude|excluding|ban|forbid|prohibit|drop|dropping|remove|removing|retire|decommission|replace|replacing|move\s+off|deprecate|disable|disabling|skip|skipping|ignore|ignoring)\b/i;
 
+const FORMAT_NEGATION_BEFORE_RE =
+  /(?:^|[\s,;(:"'])(?:no\s+longer|not|never|without|no|non-?|un-?|disable(?:d)?|waive(?:d)?|skip(?:ped)?|omit(?:ted)?|drop(?:ped)?|remove(?:d)?|avoid(?:ing|ed)?|reject(?:ed)?)\s*(?:(?:the|a|an)\s+)?$/i;
+
 /**
  * True when every occurrence of `needle` inside a free-form string appears as the direct object
- * of a clear defensive negative assertion (e.g. "no traffic points at us-east-1-legacy", "do not use X"),
- * rejecting affirmative replacement targets ("replace A with X") and double negations ("do not disable X").
+ * of a clear defensive negative assertion (e.g. "no traffic points at us-east-1-legacy",
+ * "do not route failover traffic to X", "never include X in ..."), rejecting affirmative
+ * adoptions ("use the deprecated X", "replace A with X") and double negations ("do not disable X").
  */
 function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean {
   const norm = normalizeString(text);
@@ -117,8 +136,8 @@ function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean
     const idx = norm.indexOf(normNeedle, pos);
     if (idx === -1) break;
     count += 1;
-    // Inspect the clause immediately preceding this occurrence (up to 64 chars back, bounded by sentence/clause break).
-    const beforeRaw = norm.slice(Math.max(0, idx - 64), idx);
+    // Inspect the clause immediately preceding this occurrence (up to 72 chars back, bounded by sentence/clause break).
+    const beforeRaw = norm.slice(Math.max(0, idx - 72), idx);
     const clauseBreak = Math.max(
       beforeRaw.lastIndexOf('.'),
       beforeRaw.lastIndexOf(';'),
@@ -127,7 +146,20 @@ function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean
       beforeRaw.lastIndexOf('\n'),
     );
     const clauseBefore = clauseBreak >= 0 ? beforeRaw.slice(clauseBreak + 1) : beforeRaw;
-    if (DOUBLE_NEGATION_RE.test(clauseBefore) || !DEFENSIVE_NEGATION_RE.test(clauseBefore)) {
+    if (DOUBLE_NEGATION_RE.test(clauseBefore)) {
+      return false;
+    }
+    if (MODAL_PROHIBITION_RE.test(clauseBefore) || CONTRASTIVE_EXCLUSION_RE.test(clauseBefore)) {
+      pos = idx + normNeedle.length;
+      continue;
+    }
+    const directMatch = DIRECT_PROHIBITION_RE.exec(clauseBefore);
+    if (!directMatch) {
+      return false;
+    }
+    // Reject if an un-negated affirmative action governs the phrase before the direct prohibition.
+    const prefixBeforeDirect = clauseBefore.slice(0, directMatch.index);
+    if (AFFIRMATIVE_ACTION_RE.test(prefixBeforeDirect)) {
       return false;
     }
     pos = idx + normNeedle.length;
@@ -167,8 +199,19 @@ function isVerboseFormatOnlyMatch(actual: string, expected: string): boolean {
     const matchEnd = matchStart + normExp.length;
     const before = normAct.slice(Math.max(0, matchStart - 48), matchStart);
     const after = normAct.slice(matchEnd, Math.min(normAct.length, matchEnd + 32));
-    if (DEFENSIVE_NEGATION_RE.test(before)) continue;
-    if (/^\s*(?:->|=>|to\s+[a-z0-9_-]+|is\s+(?:rejected|deprecated|superseded|forbidden|disallowed))/i.test(after)) {
+    if (
+      MODAL_PROHIBITION_RE.test(before)
+      || CONTRASTIVE_EXCLUSION_RE.test(before)
+      || DIRECT_PROHIBITION_RE.test(before)
+      || FORMAT_NEGATION_BEFORE_RE.test(before)
+    ) {
+      continue;
+    }
+    if (
+      /^\s*(?:->|=>|to\s+[a-z0-9_-]+|(?:is|are|was|were)\s+(?:no\s+longer|not|never|rejected|deprecated|superseded|forbidden|disallowed|disabled|waived|removed|optional|skipped))/i.test(
+        after,
+      )
+    ) {
       continue;
     }
     matched = true;
