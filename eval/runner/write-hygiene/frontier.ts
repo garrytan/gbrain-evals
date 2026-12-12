@@ -372,7 +372,9 @@ export function buildWriteHygieneRewardAndGrading(
     }
     const plannedCounts = new Map<string, number>();
     for (const id of plannedIds) {
-      plannedCounts.set(id, (plannedCounts.get(id) ?? 0) + 1);
+      const next = (plannedCounts.get(id) ?? 0) + 1;
+      plannedCounts.set(id, next);
+      if (next > 1) hasDuplicateOrUnexpected = true;
     }
     for (const [id, need] of plannedCounts.entries()) {
       const got = actualCounts.get(id) ?? 0;

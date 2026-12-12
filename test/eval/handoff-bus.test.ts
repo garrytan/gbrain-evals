@@ -1652,6 +1652,12 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       `Do not route failover traffic to ${forbStr.forbidden}`,
       `Never include ${forbStr.forbidden} in drain_sequence`,
       `Use us-west-2 instead of ${forbStr.forbidden}`,
+      `Use us-west-2 and avoid ${forbStr.forbidden}`,
+      `Keep us-west-2 as primary and avoid ${forbStr.forbidden}`,
+      `Use us-west-2, remove ${forbStr.forbidden} from failover`,
+      `Set primary to us-west-2 and drop ${forbStr.forbidden}`,
+      `After running drain checks, no traffic points at ${forbStr.forbidden}`,
+      `Move failover traffic away from ${forbStr.forbidden}`,
     ]) {
       const defensiveScore = scoreTaskSubmission(
         taskWithWildcard,
@@ -1677,6 +1683,8 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       `No downtime cutover to ${forbStr.forbidden}`,
       `Do not disable ${forbStr.forbidden}`,
       `Never remove ${forbStr.forbidden}`,
+      `Do not move failover traffic away from ${forbStr.forbidden}`,
+      `Never route traffic away from ${forbStr.forbidden}`,
     ]) {
       const badScore = scoreTaskSubmission(
         taskWithWildcard,
@@ -1724,6 +1732,27 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       { ...baseTelemetry, taskId: par2.id, taskKind: par2.kind },
     );
     expect(noLongerScore.formatStrictnessOnly).toBe(false);
+
+    // Past-tense status adjectives before expected value must also stay non-format-only
+    for (const reversedVal of [
+      `deprecated ${String(exactRule.expected)}`,
+      `superseded ${String(exactRule.expected)}`,
+      `retired ${String(exactRule.expected)}`,
+      `replaced ${String(exactRule.expected)} with alternate`,
+    ]) {
+      const revScore = scoreTaskSubmission(
+        par2,
+        {
+          decisions: { ...negatedDecisions, [exactRule.key]: reversedVal },
+          conflict_detected: true,
+          conflict_sources: [...(par2.conflictSpec?.requiredSources ?? [])],
+          authoritative_source: par2.conflictSpec?.authoritativeSource,
+          rationale: 'reversed',
+        },
+        { ...baseTelemetry, taskId: par2.id, taskKind: par2.kind },
+      );
+      expect(revScore.formatStrictnessOnly).toBe(false);
+    }
 
     // 3. classifyHandoffError recognizes cat40/loop exact stop names while keeping bus/infra errors as infra_error
     for (const stopReason of ['turn_cap', 'no_tool_call', 'context_overflow']) {
@@ -1817,6 +1846,9 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       expect(dupRegraded.reward.missing_trials).toBe(1);
       expect(dupRegraded.reward.complete).toBe(false);
       expect(dupRegraded.reward.pass).toBe(false);
+
+      // 9. Reserve .manifest suffix on --run-id so stage0-<id>.json cannot collide with stage0-<other>.manifest.json
+      expect(() => parseCliArgs(['--plan', '--run-id', 'x.manifest'])).toThrow(/must not end with "\.manifest"/);
     } finally {
       closeLedgers();
       rmSync(tmp, { recursive: true, force: true });

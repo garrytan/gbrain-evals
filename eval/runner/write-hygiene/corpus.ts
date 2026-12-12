@@ -1343,7 +1343,10 @@ export function selectWorkstreams(
   const all = buildWorkstreams({ scale: opts.scale ?? 'default' });
   if (ids && ids.length > 0) {
     const byId = new Map(all.map(w => [w.id, w]));
+    const seen = new Set<string>();
     return ids.map(id => {
+      if (seen.has(id)) throw new Error(`Duplicate workstream id: ${id}`);
+      seen.add(id);
       const found = byId.get(id);
       if (!found) throw new Error(`Unknown workstream id: ${id}`);
       return found;

@@ -85,10 +85,11 @@ describe('write-hygiene corpus invariants', () => {
     expect(d1.length).toBe(64);
   });
 
-  test('default Stage-0 subset resolves cleanly to 3 distinct workstreams', () => {
+  test('default Stage-0 subset resolves cleanly to 3 distinct workstreams and rejects duplicates', () => {
     const selected = selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS);
     expect(selected.length).toBe(3);
     expect(new Set(selected.map(w => w.id)).size).toBe(3);
+    expect(() => selectWorkstreams(['ws01-checkout-migration', 'ws01-checkout-migration'])).toThrow(/Duplicate workstream id/);
   });
 });
 

@@ -104,7 +104,15 @@ const MODAL_PROHIBITION_RE =
 // Explicit contrastive exclusion (safe even after an earlier affirmative verb on another target,
 // e.g. "use us-west-2 instead of us-east-1-legacy" or "route to us-west-2, not us-east-1-legacy").
 const CONTRASTIVE_EXCLUSION_RE =
-  /(?:^|[\s,;(:"'])(?:instead\s+of|rather\s+than|away\s+from|excluding|except|not(?:\s+(?:to|on|in|via|using|including))?)\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+  /(?:^|[\s,;(:"'])(?:instead\s+of|rather\s+than|excluding|except|not(?:\s+(?:to|on|in|via|using|including))?)\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+// Directional "away from" exclusion — only valid when its own verb phrase is not negated
+// (so "move traffic away from X" passes while "do not move failover traffic away from X" fails).
+const AWAY_FROM_RE =
+  /(?:^|[\s,;(:"'])away\s+from\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+const CLAUSE_NEGATION_RE =
+  /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\b/i;
 
 // Direct active prohibition verb or zero-traffic statement (never bare adjectives like "deprecated"
 // or "retired", which can be governed by an affirmative verb like "use the deprecated X").
@@ -118,7 +126,7 @@ const DOUBLE_NEGATION_RE =
   /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\s+(?:avoid|avoiding|reject|rejecting|exclude|excluding|ban|forbid|prohibit|drop|dropping|remove|removing|retire|decommission|replace|replacing|move\s+off|deprecate|disable|disabling|skip|skipping|ignore|ignoring)\b/i;
 
 const FORMAT_NEGATION_BEFORE_RE =
-  /(?:^|[\s,;(:"'])(?:no\s+longer|not|never|without|no|non-?|un-?|disable(?:d)?|waive(?:d)?|skip(?:ped)?|omit(?:ted)?|drop(?:ped)?|remove(?:d)?|avoid(?:ing|ed)?|reject(?:ed)?)\s*(?:(?:the|a|an)\s+)?$/i;
+  /(?:^|[\s,;(:"'])(?:no\s+longer|not|never|without|no|non-?|un-?|disable(?:d)?|waive(?:d)?|skip(?:ped)?|omit(?:ted)?|drop(?:ped)?|remove(?:d)?|avoid(?:ing|ed)?|reject(?:ed)?|deprecat(?:e|ed|ing)|supersed(?:e|ed|ing)|retir(?:e|ed|ing)|bann?ed|exclud(?:e|ed|ing)|decommission(?:ed|ing)?|replac(?:e|ed|ing)|forbid(?:den)?|prohibit(?:ed)?|disallow(?:ed)?)\s*(?:(?:the|a|an)\s+)?$/i;
 
 /**
  * True when every occurrence of `needle` inside a free-form string appears as the direct object
@@ -153,13 +161,31 @@ function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean
       pos = idx + normNeedle.length;
       continue;
     }
+    const awayMatch = AWAY_FROM_RE.exec(clauseBefore);
+    if (awayMatch) {
+      const localBeforeAway =
+        clauseBefore
+          .slice(0, awayMatch.index)
+          .split(/,|\b(?:and|or|but|while|whereas|then)\b/i)
+          .pop() ?? '';
+      if (CLAUSE_NEGATION_RE.test(localBeforeAway)) {
+        return false;
+      }
+      pos = idx + normNeedle.length;
+      continue;
+    }
     const directMatch = DIRECT_PROHIBITION_RE.exec(clauseBefore);
     if (!directMatch) {
       return false;
     }
-    // Reject if an un-negated affirmative action governs the phrase before the direct prohibition.
-    const prefixBeforeDirect = clauseBefore.slice(0, directMatch.index);
-    if (AFFIRMATIVE_ACTION_RE.test(prefixBeforeDirect)) {
+    // Reject only when an un-negated affirmative verb immediately governs the same phrase
+    // (stop at commas and coordinating conjunctions so "Use us-west-2 and avoid X" stays valid).
+    const localPrefixBeforeDirect =
+      clauseBefore
+        .slice(0, directMatch.index)
+        .split(/,|\b(?:and|or|but|while|whereas|then)\b/i)
+        .pop() ?? '';
+    if (AFFIRMATIVE_ACTION_RE.test(localPrefixBeforeDirect)) {
       return false;
     }
     pos = idx + normNeedle.length;
@@ -202,6 +228,7 @@ function isVerboseFormatOnlyMatch(actual: string, expected: string): boolean {
     if (
       MODAL_PROHIBITION_RE.test(before)
       || CONTRASTIVE_EXCLUSION_RE.test(before)
+      || AWAY_FROM_RE.test(before)
       || DIRECT_PROHIBITION_RE.test(before)
       || FORMAT_NEGATION_BEFORE_RE.test(before)
     ) {

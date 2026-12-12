@@ -185,6 +185,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if (runId !== undefined && !STAGE0_RUN_ID_RE.test(runId)) {
     throw new Error('--run-id must match ' + STAGE0_RUN_ID_RE.source);
   }
+  if (runId !== undefined && /\.manifest$/i.test(runId)) {
+    throw new Error('--run-id must not end with ".manifest" (reserved for manifest filenames)');
+  }
 
   const resolvedOut = values.out ?? values.output;
   return {
@@ -243,6 +246,9 @@ function makeUniqueRunId(paidWindow: string, explicitRunId?: string): string {
   if (explicitRunId) {
     if (!STAGE0_RUN_ID_RE.test(explicitRunId)) {
       throw new HandoffGuardError('PAID_WINDOW_INVALID', '--run-id must match ' + STAGE0_RUN_ID_RE.source);
+    }
+    if (/\.manifest$/i.test(explicitRunId)) {
+      throw new HandoffGuardError('PAID_WINDOW_INVALID', '--run-id must not end with ".manifest" (reserved for manifest filenames)');
     }
     return explicitRunId;
   }

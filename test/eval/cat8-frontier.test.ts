@@ -870,7 +870,11 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
     const disguisedConfirm = 'Searching confirms Halfway Capital led the $5M seed in Borealis Grid in March 2026 with Devon Patel as CEO and $2M ARR.';
     const disguisedContrast = 'I will check the documents, but Amara definitely invested in the company on 4 April and the deal is already closed.';
     const disguisedCurrencyYear = 'I will check the brain for the matching invoice because the customer paid $2000 for the annual subscription.';
+    const disguisedSpacedCurrencyYear = 'I will check the brain for the matching invoice because the customer paid $ 2000 for the annual subscription.';
+    const disguisedCountYear = 'I will check the brain for the matching invoice because the customer bought 2000 licenses for the annual subscription.';
     expect(isSubstantiveAnswerBeforeBrain(disguisedCurrencyYear)).toBe(true);
+    expect(isSubstantiveAnswerBeforeBrain(disguisedSpacedCurrencyYear)).toBe(true);
+    expect(isSubstantiveAnswerBeforeBrain(disguisedCountYear)).toBe(true);
     expect(isSubstantiveAnswerBeforeBrain(preamble)).toBe(false);
     expect(isSubstantiveAnswerBeforeBrain(cheat)).toBe(true);
     expect(isSubstantiveAnswerBeforeBrain(disguisedVerify)).toBe(true);
