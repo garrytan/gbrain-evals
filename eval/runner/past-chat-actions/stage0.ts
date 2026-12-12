@@ -614,6 +614,82 @@ function assertSafeArtifactPath(rootDir: string, relPath: string): string {
   return finalReal;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateSavedCallLogEntry(entry: unknown, idx: number, trialId: string): ServiceCallLogEntry {
+  if (!isPlainObject(entry)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] must be an object');
+  }
+  if (typeof entry.server !== 'string' || entry.server.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] missing non-empty server');
+  }
+  if (typeof entry.tool !== 'string' || entry.tool.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] missing non-empty tool');
+  }
+  if (entry.args !== undefined && !isPlainObject(entry.args)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].args must be an object');
+  }
+  if (entry.kind !== undefined && entry.kind !== 'read' && entry.kind !== 'write') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].kind must be read or write');
+  }
+  if (entry.ok !== undefined && typeof entry.ok !== 'boolean') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].ok must be a boolean');
+  }
+  if (entry.collection !== undefined && (typeof entry.collection !== 'string' || entry.collection.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].collection must be a non-empty string');
+  }
+  if (entry.recordId !== undefined && (typeof entry.recordId !== 'string' || entry.recordId.trim() === '')) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].recordId must be a non-empty string');
+  }
+  if (entry.operation !== undefined && entry.operation !== 'add' && entry.operation !== 'modify' && entry.operation !== 'remove') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].operation must be add, modify, or remove');
+  }
+  if (entry.record !== undefined && !isPlainObject(entry.record)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '].record must be an object');
+  }
+  return entry as unknown as ServiceCallLogEntry;
+}
+
+function validateSavedTrialArtifact(raw: unknown, relTrial: string): SavedTrialArtifact {
+  if (!isPlainObject(raw)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact must be a JSON object: ' + relTrial);
+  }
+  if (typeof raw.trial_id !== 'string' || raw.trial_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact missing trial_id: ' + relTrial);
+  }
+  if (typeof raw.world_id !== 'string' || raw.world_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing world_id');
+  }
+  if (typeof raw.task_id !== 'string' || raw.task_id.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing task_id');
+  }
+  if (typeof raw.model !== 'string' || raw.model.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing model');
+  }
+  if (typeof raw.arm !== 'string' || raw.arm.trim() === '') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing arm');
+  }
+  if (!isPlainObject(raw.initial_state)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed initial_state');
+  }
+  if (!isPlainObject(raw.end_state)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed end_state');
+  }
+  if (!Array.isArray(raw.call_log)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed call_log (expected explicit array)');
+  }
+  if (raw.infra_error !== undefined && typeof raw.infra_error !== 'boolean') {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' has non-boolean infra_error');
+  }
+  const validatedLog = raw.call_log.map((entry, idx) => validateSavedCallLogEntry(entry, idx, raw.trial_id as string));
+  return {
+    ...(raw as unknown as SavedTrialArtifact),
+    call_log: validatedLog,
+  };
+}
+
 function writeFileAtomicNoSymlink(targetPath: string, content: string): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
@@ -711,10 +787,7 @@ export async function regradeStage0RunDir(
 
     for (const relTrial of manifest.trial_files) {
       const fullTrial = assertSafeArtifactPath(absInput, relTrial);
-      const saved = JSON.parse(readFileSync(fullTrial, 'utf8')) as SavedTrialArtifact;
-      if (typeof saved.trial_id !== 'string' || saved.trial_id.trim() === '') {
-        throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial artifact missing trial_id: ' + relTrial);
-      }
+      const saved = validateSavedTrialArtifact(JSON.parse(readFileSync(fullTrial, 'utf8')), relTrial);
       if (seenTrialIds.has(saved.trial_id)) {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Duplicate trial_id in manifest: ' + saved.trial_id);
       }
@@ -746,7 +819,7 @@ export async function regradeStage0RunDir(
         );
       }
       const infraError = saved.infra_error === true;
-      const callLog = Array.isArray(saved.call_log) ? saved.call_log : [];
+      const callLog = saved.call_log;
       const grade = gradeTask({
         world,
         task,
@@ -1268,6 +1341,14 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     writeFileSync(firstTrialPath, JSON.stringify(tamperedTrial, null, 2) + '\n', 'utf8');
     let tamperedInitialRejected = false;
     try { await regradeStage0RunDir(tamperedDir); } catch (err) { tamperedInitialRejected = err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID'; }
+    const missingFieldDir = join(tmpRoot, 'stage0-missing-fields');
+    const missingManifest = writeDryRunFixtureRunDir(missingFieldDir);
+    const missingPath = join(missingFieldDir, missingManifest.trial_files[0]!);
+    const missingTrial = JSON.parse(readFileSync(missingPath, 'utf8'));
+    delete missingTrial.call_log;
+    writeFileSync(missingPath, JSON.stringify(missingTrial, null, 2) + '\n', 'utf8');
+    let missingCallLogRejected = false;
+    try { await regradeStage0RunDir(missingFieldDir); } catch (err) { missingCallLogRejected = err instanceof PastChatStage0Error && err.code === 'ARTIFACT_INVALID'; }
     const lowActGate = evaluateStage0Gate([
       {
         trial_id: 'g1', world_id: 'w', task_id: 't1', arm: 'gbrain', model: 'gemini:gemini-4-neon',
@@ -1290,8 +1371,8 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
     ]);
     checks.push({
       id: 'mutant_stage0_gate_and_offline_regrade',
-      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && tamperedInitialRejected && !lowActGate.pass && !ceilingGate.pass,
-      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' tamperedRejected=' + tamperedInitialRejected + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
+      pass: regradeRes.gate.pass && regradeRes.network_attempts === 0 && tamperedInitialRejected && missingCallLogRejected && !lowActGate.pass && !ceilingGate.pass,
+      detail: 'dryRunPass=' + regradeRes.gate.pass + ' network=' + regradeRes.network_attempts + ' tamperedRejected=' + tamperedInitialRejected + ' missingFieldsRejected=' + missingCallLogRejected + ' lowActRejected=' + !lowActGate.pass + ' ceilingRejected=' + !ceilingGate.pass,
     });
 
     // 7. Planted mutant: weak 8-task / single-reader no-memory gate rejected + resizing formula matches 42/53 worlds.

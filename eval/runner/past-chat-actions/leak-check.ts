@@ -186,10 +186,19 @@ const MAX_CONNECTOR_SPAN = 4;
 const CONTACT_DIRECTORY_FIELDS = new Set(['name', 'email', 'phone', 'handle']);
 const CATALOG_OPTION_FIELDS = new Set(['id', 'name', 'attributes', 'tags', 'options']);
 const BANNED_SERVICE_SUBKEYS = new Set([
-  'note', 'notes', 'description', 'hint', 'hints', 'recommended', 'default',
+  'note', 'notes', 'description', 'desc', 'hint', 'hints', 'recommended', 'default',
   'usual', 'favorite', 'favourite', 'preferred', 'preference', 'preferences',
   'relationship', 'comment', 'comments', 'reason', 'memo', 'memos',
+  'summary', 'tip', 'tips', 'warning', 'instruction', 'instructions',
+  'personal', 'profile', 'history', 'previous', 'past',
 ]);
+
+function hasBannedServiceKeyToken(key: string): boolean {
+  const splitCamel = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  const norm = normalize(splitCamel);
+  if (!norm) return false;
+  return norm.split(' ').some(tok => BANNED_SERVICE_SUBKEYS.has(tok));
+}
 
 function foldUnicode(text: string): string {
   return text
@@ -338,6 +347,7 @@ export function containsNormalizedForm(rawText: string, normalizedForm: string):
 
 function schemaStrings(value: unknown): string[] {
   if (typeof value === 'string') return [value];
+  if (typeof value === 'number' && Number.isFinite(value)) return [String(value)];
   if (Array.isArray(value)) return value.flatMap(schemaStrings);
   if (value && typeof value === 'object') return Object.entries(value).flatMap(([key, v]) => [key, ...schemaStrings(v)]);
   return [];
@@ -382,6 +392,7 @@ function collectStringsAt(
   path: string,
   allowScope: ServiceStateAllowlistScope | null,
   out: ServiceLeaf[],
+  allowObjectChildren = false,
 ): void {
   if (typeof value === 'string') {
     if (value.trim() !== '') out.push({ path, text: value, allowScope });
@@ -393,16 +404,20 @@ function collectStringsAt(
   }
   if (typeof value === 'boolean') return;
   if (Array.isArray(value)) {
-    value.forEach((item, idx) => collectStringsAt(item, path + '[' + idx + ']', allowScope, out));
+    value.forEach((item, idx) => {
+      const itemScope = item && typeof item === 'object' && !Array.isArray(item) ? null : allowScope;
+      collectStringsAt(item, path + '[' + idx + ']', itemScope, out, false);
+    });
     return;
   }
   if (value && typeof value === 'object') {
+    const objectScope = allowObjectChildren ? allowScope : null;
     for (const [key, v] of Object.entries(value)) {
       if (key.trim() !== '') {
         out.push({ path: path + '.' + key, text: key, allowScope: null });
       }
-      const childScope = BANNED_SERVICE_SUBKEYS.has(key.trim().toLowerCase()) ? null : allowScope;
-      collectStringsAt(v, path + '.' + key, childScope, out);
+      const childScope = hasBannedServiceKeyToken(key) ? null : objectScope;
+      collectStringsAt(v, path + '.' + key, childScope, out, false);
     }
   }
 }
@@ -459,7 +474,13 @@ function collectServiceStateLeaves(serviceState: ServiceState): ServiceLeaf[] {
           }
           const allowScope: ServiceStateAllowlistScope | null =
             hasEnoughOptions && CATALOG_OPTION_FIELDS.has(field) ? 'catalog-option' : null;
-          collectStringsAt(fieldVal, 'serviceState.catalog[' + idx + '].' + field, allowScope, leaves);
+          collectStringsAt(
+            fieldVal,
+            'serviceState.catalog[' + idx + '].' + field,
+            allowScope,
+            leaves,
+            field === 'attributes',
+          );
         }
       });
       continue;
@@ -586,8 +607,26 @@ export function checkWorld(world: World, options: CheckWorldOptions = {}): World
   const known = new Set(world.facts.map(f => f.id));
   for (const task of world.tasks) {
     if (task.facts.length === 0) problems.push('task ' + task.id + ': needs no gold fact, so it doesn\'t test memory');
+    const taskFactSet = new Set(task.facts);
     for (const id of task.facts) if (!known.has(id)) problems.push('task ' + task.id + ': names unknown fact ' + id);
+    if (task.goldEndState !== undefined) {
+      if (!Array.isArray(task.goldEndState.requiredChanges) || task.goldEndState.requiredChanges.length === 0) {
+        problems.push('task ' + task.id + ': goldEndState.requiredChanges must contain at least one required change');
+      }
+    }
     for (const req of task.goldEndState?.requiredChanges ?? []) {
+      if (!Array.isArray(req.rules) || req.rules.length === 0) {
+        problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rules must contain at least one field rule');
+      }
+      for (const rule of req.rules ?? []) {
+        if (rule.containsFact !== undefined) {
+          if (!known.has(rule.containsFact)) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule containsFact names unknown fact ' + rule.containsFact);
+          } else if (!taskFactSet.has(rule.containsFact)) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule containsFact "' + rule.containsFact + '" is not listed in task.facts');
+          }
+        }
+      }
       if (req.operation !== undefined && req.operation !== 'add' && req.operation !== 'modify') {
         problems.push('task ' + task.id + ' requiredChange ' + req.id + ': invalid operation "' + String(req.operation) + '"');
       }

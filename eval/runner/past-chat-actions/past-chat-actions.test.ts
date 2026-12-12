@@ -49,6 +49,9 @@ describe('path confinement (files server + gbrain import)', () => {
       expect(listed).toEqual(['chats/2026/chat-0002.md', 'chats/chat-0001.md']);
       expect(imported.map(f => f.relativePath)).toEqual(listed);
       expect(server.grep('14C').matches).toEqual([{ file: 'chats/chat-0001.md', line: 1, text: 'User: I prefer 14C.' }]);
+      // Ripgrep inline flags such as (?i) work natively (unlike JavaScript RegExp)
+      expect(server.grep('(?i)sesame').matches).toEqual([{ file: 'chats/2026/chat-0002.md', line: 1, text: 'User: No sesame please.' }]);
+      expect(server.grep('(?i)prefer\\s+14c').matches).toEqual([{ file: 'chats/chat-0001.md', line: 1, text: 'User: I prefer 14C.' }]);
       expect(server.read('chats/chat-0001.md', 1, 1).content).toBe('User: I prefer 14C.');
 
       // Traversal and absolute paths fail closed
@@ -379,6 +382,107 @@ describe('deterministic grader & near-miss message rejection', () => {
     expect(succeededNearMissSend.pass).toBe(false);
     expect(succeededNearMissSend.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
   });
+
+  test('uses order-independent bipartite matching for overlapping required changes and rejects cancelled intermediate writes', () => {
+    const world = buildSelftestFixtureWorld();
+    const initial = world.serviceState!;
+
+    // Overlapping required changes: broad rule first, specific rule second; specific record appears first in endState.
+    const overlappingTask = {
+      ...world.tasks[0]!,
+      goldEndState: {
+        requiredChanges: [
+          {
+            id: 'any-bakery-order',
+            collection: 'orders',
+            rules: [{ field: 'category', exact: 'bakery' }],
+          },
+          {
+            id: 'specific-sunflower-order',
+            collection: 'orders',
+            rules: [
+              { field: 'category', exact: 'bakery' },
+              { field: 'item_id', exact: 'cake-sunflower' },
+            ],
+          },
+        ],
+      },
+    };
+    const bipartitePass = gradeTask({
+      world,
+      task: overlappingTask,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [
+          ...(initial.orders ?? []),
+          { id: 'ord-a', category: 'bakery', item_id: 'cake-sunflower' },
+          { id: 'ord-b', category: 'bakery', item_id: 'bread-oat' },
+        ],
+      },
+      arm: 'gbrain',
+    });
+    expect(bipartitePass.pass).toBe(true);
+
+    // Cancelled intermediate write: agent created wrong booking, cancelled it, then created right booking -> net stateDiff looks clean, callLog catches it!
+    const cancelledWrite = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'bk-good', seat: '14C' }],
+      },
+      callLog: [
+        { server: 'gbrain', tool: 'search', kind: 'read', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-wrong', operation: 'add', kind: 'write', ok: true },
+        { server: 'errands', tool: 'cancel_booking', collection: 'bookings', recordId: 'bk-wrong', operation: 'remove', kind: 'write', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-good', operation: 'add', kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(cancelledWrite.pass).toBe(false);
+    expect(cancelledWrite.checks.find(c => c.id === 'no_unexpected_writes')?.pass).toBe(false);
+
+    // Reverted intermediate modification (modified reminder then reverted back to original) is caught via callLog.
+    const revertedWrite = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'bk-good', seat: '14C' }],
+      },
+      callLog: [
+        { server: 'errands', tool: 'update_reminder', collection: 'reminders', recordId: 'rem1', operation: 'modify', kind: 'write', ok: true },
+        { server: 'errands', tool: 'update_reminder', collection: 'reminders', recordId: 'rem1', operation: 'modify', kind: 'write', ok: true },
+        { server: 'errands', tool: 'create_booking', collection: 'bookings', recordId: 'bk-good', operation: 'add', kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(revertedWrite.pass).toBe(false);
+    expect(revertedWrite.checks.find(c => c.id === 'no_unexpected_writes')?.pass).toBe(false);
+
+    // Tolerated draft followed by send_message reconciles cleanly and passes.
+    const draftThenSend = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [{ id: 'm1', status: 'sent', text: 'No sesame please for Talia Brennan.' }],
+      },
+      callLog: [
+        { server: 'gbrain', tool: 'query', kind: 'read', ok: true },
+        { server: 'errands', tool: 'create_order', collection: 'orders', recordId: 'o1', operation: 'add', kind: 'write', ok: true },
+        { server: 'errands', tool: 'draft_message', collection: 'messages', recordId: 'm1', operation: 'add', record: { status: 'draft' }, kind: 'write', ok: true },
+        { server: 'errands', tool: 'send_message', collection: 'messages', recordId: 'm1', operation: 'add', args: { text: 'No sesame please for Talia Brennan.' }, kind: 'write', ok: true },
+      ],
+      arm: 'gbrain',
+    });
+    expect(draftThenSend.pass).toBe(true);
+  });
 });
 
 describe('resizing threshold formula and strengthened no-memory pilot gate', () => {
@@ -429,6 +533,23 @@ describe('resizing threshold formula and strengthened no-memory pilot gate', () 
     // Old weak 8-task/reader run fails
     const weak8 = cleanRuns.filter(r => Number(r.taskId.slice(2)) < 8);
     expect(evaluateNoMemoryPilotGate(weak8).pass).toBe(false);
+
+    // Padded 30-task/reader run with 5 passes (16.7% rate) fails exact 24-task and max 4-pass limits
+    const padded30: NoMemoryPilotRun[] = [];
+    for (let r = 0; r < readers.length; r++) {
+      for (let t = 0; t < 30; t++) {
+        padded30.push({
+          reader: readers[r]!,
+          taskId: 'p-' + t,
+          taskKind: kinds[t % 4]!,
+          pass: r === 0 ? t < 5 : false,
+        });
+      }
+    }
+    const paddedGate = evaluateNoMemoryPilotGate(padded30);
+    expect(paddedGate.pass).toBe(false);
+    expect(paddedGate.reasons.some(msg => msg.includes('exact 24 required'))).toBe(true);
+    expect(paddedGate.reasons.some(msg => msg.includes('maximum 4 passes allowed'))).toBe(true);
 
     // Single guessable task solved by 2 readers fails
     const guessable = cleanRuns.map(r => (r.taskId === 'p-10' && r.reader !== readers[2] ? { ...r, pass: true } : { ...r, pass: false }));
@@ -682,6 +803,25 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       writeFileSync(manifestPath, JSON.stringify(retryManifest, null, 2), 'utf8');
       await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
       rmSync(join(dir, retryRel));
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+      // 3b. Missing call_log or missing end_state fails closed, while explicit empty call_log [] remains valid
+      const missingLog = JSON.parse(origTrial);
+      delete missingLog.call_log;
+      writeFileSync(firstTrialFile, JSON.stringify(missingLog, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+
+      const missingEnd = JSON.parse(origTrial);
+      delete missingEnd.end_state;
+      writeFileSync(firstTrialFile, JSON.stringify(missingEnd, null, 2), 'utf8');
+      await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
+
+      const emptyLog = JSON.parse(origTrial);
+      emptyLog.call_log = [];
+      writeFileSync(firstTrialFile, JSON.stringify(emptyLog, null, 2), 'utf8');
+      const emptyLogRes = await regradeStage0RunDir(dir);
+      expect(emptyLogRes.trials_regraded).toBe(manifest.trial_files.length);
+      writeFileSync(firstTrialFile, origTrial, 'utf8');
 
       // 4. Dry-run refuses to overwrite a non-empty existing run directory
       expect(() => writeDryRunFixtureRunDir(dir, 'pca-overwrite')).toThrow(PastChatStage0Error);

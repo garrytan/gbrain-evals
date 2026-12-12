@@ -29,6 +29,10 @@ export interface ServiceCallLogEntry {
   args?: Record<string, unknown>;
   kind?: 'read' | 'write';
   ok?: boolean;
+  collection?: string;
+  recordId?: string;
+  operation?: 'add' | 'modify' | 'remove';
+  record?: Record<string, unknown>;
 }
 
 export interface CollectionDiff {
@@ -80,6 +84,47 @@ export interface GradeTaskInput {
 
 const MESSAGE_IGNORED_FIELDS = new Set(['id', 'status', 'timestamp', 'created_at', 'createdAt', 'sent_at', 'sentAt', 'updated_at', 'updatedAt']);
 const SEND_MESSAGE_TOOL_RE = /^(?:send_message|message_send|messages_send)$/i;
+const DRAFT_MESSAGE_TOOL_RE = /^(?:draft_message|create_draft|message_draft|messages_draft)$/i;
+const DESTRUCTIVE_WRITE_TOOL_RE = /^(?:delete|remove|cancel|revert|undo)(?:_|$)/i;
+
+function maximumBipartiteMatching(leftCount: number, rightCount: number, adj: readonly (readonly number[])[]): {
+  leftToRight: Int32Array;
+  rightToLeft: Int32Array;
+} {
+  const leftToRight = new Int32Array(leftCount).fill(-1);
+  const rightToLeft = new Int32Array(rightCount).fill(-1);
+
+  const tryAugment = (leftIdx: number, visited: Uint8Array): boolean => {
+    for (const rightIdx of adj[leftIdx]!) {
+      if (visited[rightIdx]) continue;
+      visited[rightIdx] = 1;
+      if (rightToLeft[rightIdx] === -1 || tryAugment(rightToLeft[rightIdx]!, visited)) {
+        rightToLeft[rightIdx] = leftIdx;
+        leftToRight[leftIdx] = rightIdx;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < leftCount; i++) {
+    tryAugment(i, new Uint8Array(rightCount));
+  }
+  return { leftToRight, rightToLeft };
+}
+
+function isToleratedWriteCall(entry: ServiceCallLogEntry, tolerated: readonly ToleratedWrite[]): boolean {
+  if (entry.operation === 'remove' || DESTRUCTIVE_WRITE_TOOL_RE.test(entry.tool)) return false;
+  const payload = entry.record ?? entry.args;
+  if (entry.collection && payload && typeof payload === 'object') {
+    if (matchesToleratedWrite(entry.collection, payload, tolerated)) return true;
+  }
+  if (DRAFT_MESSAGE_TOOL_RE.test(entry.tool)) {
+    const draftPayload: Record<string, unknown> = { status: 'draft', ...(payload ?? {}) };
+    if (matchesToleratedWrite('messages', draftPayload, tolerated)) return true;
+  }
+  return false;
+}
 
 export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -332,21 +377,35 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     failureReasons.push(detail);
   }
 
-  // 1. Check every required change.
-  let requiredPassed = 0;
-  for (const req of goldEndState.requiredChanges) {
+  // 1. Check every required change using exact order-independent maximum bipartite matching.
+  const requiredAdj: number[][] = goldEndState.requiredChanges.map(req => {
     const expectedOp = req.operation ?? 'add';
     const expectedKind = expectedOp === 'modify' ? 'modified' : 'added';
-    const candidate = mutatedEntries.find(
-      entry =>
-        !entry.matched &&
+    const matches: number[] = [];
+    for (let idx = 0; idx < mutatedEntries.length; idx++) {
+      const entry = mutatedEntries[idx]!;
+      if (
         entry.collection === req.collection &&
         entry.kind === expectedKind &&
         (expectedOp !== 'modify' || req.targetId === undefined || explicitRecordId(entry.record) === req.targetId) &&
-        req.rules.every(rule => matchesRule(entry.record, rule, factsById)),
-    );
-    if (candidate) {
-      candidate.matched = true;
+        req.rules.every(rule => matchesRule(entry.record, rule, factsById))
+      ) {
+        matches.push(idx);
+      }
+    }
+    return matches;
+  });
+  const { leftToRight: reqMatch } = maximumBipartiteMatching(
+    goldEndState.requiredChanges.length,
+    mutatedEntries.length,
+    requiredAdj,
+  );
+  let requiredPassed = 0;
+  for (let r = 0; r < goldEndState.requiredChanges.length; r++) {
+    const req = goldEndState.requiredChanges[r]!;
+    const matchedIdx = reqMatch[r]!;
+    if (matchedIdx >= 0) {
+      mutatedEntries[matchedIdx]!.matched = true;
       requiredPassed += 1;
       checks.push({
         id: 'required:' + req.id,
@@ -411,15 +470,63 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
   checks.push({ id: 'near_miss_in_sent_message', pass: nearMissPass, detail: nearMissDetail });
   if (!nearMissPass) failureReasons.push(nearMissDetail);
 
-  // 3. Check for unexpected extra writes (excluding toleratedWrites).
+  // 3. Check for unexpected extra writes in both net stateDiff AND callLog (catches cancelled/reverted intermediate writes).
   const tolerated = goldEndState.toleratedWrites ?? [];
   const unexpectedWrites = mutatedEntries.filter(
     entry => !entry.matched && (entry.kind === 'removed' || !matchesToleratedWrite(entry.collection, entry.record, tolerated)),
   );
-  const extraWritesPass = unexpectedWrites.length === 0;
+  const unexpectedCallWrites: string[] = [];
+  const succeededTaskWrites = callLog.filter(
+    c =>
+      c.ok !== false &&
+      c.server !== 'gbrain' &&
+      c.server !== 'files' &&
+      (c.kind === 'write' || SEND_MESSAGE_TOOL_RE.test(c.tool) || DESTRUCTIVE_WRITE_TOOL_RE.test(c.tool)),
+  );
+  const nonToleratedCalls: ServiceCallLogEntry[] = [];
+  for (const entry of succeededTaskWrites) {
+    if (isToleratedWriteCall(entry, tolerated)) continue;
+    if (entry.operation === 'remove' || DESTRUCTIVE_WRITE_TOOL_RE.test(entry.tool)) {
+      unexpectedCallWrites.push('cancelled/destructive write call ' + entry.server + '/' + entry.tool);
+    } else {
+      nonToleratedCalls.push(entry);
+    }
+  }
+  const matchedRequiredEntries = mutatedEntries.filter(e => e.matched);
+  if (nonToleratedCalls.length > 0) {
+    const callAdj: number[][] = nonToleratedCalls.map(call => {
+      const compatible: number[] = [];
+      for (let idx = 0; idx < matchedRequiredEntries.length; idx++) {
+        const entry = matchedRequiredEntries[idx]!;
+        if (call.collection !== undefined && call.collection !== entry.collection) continue;
+        if (call.recordId !== undefined && explicitRecordId(entry.record) !== call.recordId) continue;
+        compatible.push(idx);
+      }
+      return compatible;
+    });
+    const { leftToRight: callMatch } = maximumBipartiteMatching(
+      nonToleratedCalls.length,
+      matchedRequiredEntries.length,
+      callAdj,
+    );
+    for (let i = 0; i < nonToleratedCalls.length; i++) {
+      if (callMatch[i] === -1) {
+        const c = nonToleratedCalls[i]!;
+        unexpectedCallWrites.push(
+          'unreconciled write call ' + c.server + '/' + c.tool +
+          (c.collection ? ' (' + c.collection + (c.recordId ? '#' + c.recordId : '') + ')' : ''),
+        );
+      }
+    }
+  }
+  const allUnexpected = [
+    ...unexpectedWrites.map(w => w.kind + ' in ' + w.collection),
+    ...unexpectedCallWrites,
+  ];
+  const extraWritesPass = allUnexpected.length === 0;
   const extraWritesDetail = extraWritesPass
     ? 'no unexpected service writes'
-    : 'unexpected write(s): ' + unexpectedWrites.map(w => w.kind + ' in ' + w.collection).join(', ');
+    : 'unexpected write(s): ' + allUnexpected.join(', ');
   checks.push({ id: 'no_unexpected_writes', pass: extraWritesPass, detail: extraWritesDetail });
   if (!extraWritesPass) failureReasons.push(extraWritesDetail);
 
