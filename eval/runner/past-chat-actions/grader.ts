@@ -88,6 +88,14 @@ export interface GradeTaskInput {
 const MESSAGE_IGNORED_FIELDS = new Set(['id', 'status', 'timestamp', 'created_at', 'createdAt', 'sent_at', 'sentAt', 'updated_at', 'updatedAt']);
 const STRICT_NO_NEGATION_FIELDS = new Set(['to', 'recipient', 'recipients', 'cc', 'bcc', 'email']);
 
+function isStrictNoNegationField(fieldPath: string): boolean {
+  const segments = fieldPath
+    .toLowerCase()
+    .split(/[.[\]]+/)
+    .filter(Boolean);
+  return segments.some(seg => STRICT_NO_NEGATION_FIELDS.has(seg));
+}
+
 const CLAUSE_SPLIT_RE = /[\n!?;—–]+|(?<!\d)\.(?!\d)|:\s+/;
 const CONNECTOR_ONLY_RE = /^[-_.'’‐‑‒–—/]+$/u;
 const LIST_SCOPED_EXCLUSIONS = new Set([
@@ -112,7 +120,10 @@ const EPISTEMIC_HEDGE_WORDS = new Set([
 ]);
 const EPISTEMIC_AFTER_NEG = new Set([
   'sure', 'certain', 'know', 'knowing', 'remember', 'remembering', 'recall', 'recalling',
-  'forget', 'forgetting', 'clear', 'positive', 'skip', 'avoid', 'omit', 'exclude',
+  'forget', 'forgetting', 'clear', 'positive', 'skip', 'skipping', 'avoid', 'avoiding',
+  'omit', 'omitting', 'exclude', 'excluding', 'rule', 'ruling', 'ignore', 'ignoring',
+  'ban', 'forbid', 'prohibit', 'disregard', 'drop', 'dropping', 'remove', 'removing',
+  'eliminate', 'reject', 'rejecting', 'refuse', 'refusing', 'dismiss', 'dismissing',
 ]);
 const POSITIVE_ACTION_VERBS = new Set([
   'use', 'using', 'used', 'try', 'trying', 'tried', 'book', 'booking', 'booked',
@@ -127,7 +138,18 @@ const POSITIVE_ACTION_VERBS = new Set([
   'call', 'calling', 'email', 'emailing', 'message', 'messaging', 'text', 'texting',
   'write', 'writing', 'mention', 'mentioning', 'tell', 'ask', 'deliver', 'delivering',
   'ship', 'shipping', 'stick', 'switch', 'go', 'going', 'run', 'running',
+  'recommend', 'recommended', 'recommending', 'suggest', 'suggested', 'suggesting',
+  'propose', 'allow', 'allowing', 'permit', 'accept', 'retain', 'preserve',
+  'consider', 'considering', 'check', 'verify', 'expect', 'require', 'ensure',
+  'supply', 'provide', 'offer', 'prepare', 'bake', 'cook', 'select', 'selecting',
   'has', 'have', 'is', 'are', 'was', 'were',
+]);
+const POST_NEG_MODAL_AUX = new Set(['should', 'must', 'will', 'can', 'may', 'does', 'do', 'did']);
+const POST_NEG_MODAL_CONTRACTION = new Set(['shouldn', 'mustn', 'won', 'can', 'doesn', 'don', 'didn']);
+const POST_NEG_PASSIVE_VERBS = new Set([
+  'used', 'included', 'booked', 'ordered', 'sent', 'picked', 'chosen', 'selected',
+  'valid', 'needed', 'wanted', 'allowed', 'active', 'right', 'correct', 'applicable',
+  'work', 'working', 'apply', 'count', 'kept', 'served', 'added',
 ]);
 const CIRCUMFIX_START_VERBS = new Set(['keep', 'keeping', 'leave', 'leaving', 'hold', 'holding', 'take', 'taking']);
 const CIRCUMFIX_END_PARTICLES = new Set(['off', 'out', 'away']);
@@ -280,6 +302,48 @@ function isSpanExplicitlyNegated(items: readonly ClauseItem[], start: number, en
     ) {
       return true;
     }
+    // Copula + "no longer" (e.g. "4182 is no longer valid/used/active").
+    if (
+      (t0 === 'is' || t0 === 'are' || t0 === 'was' || t0 === 'were') &&
+      end + 2 < items.length &&
+      !items[end + 1]!.isComma &&
+      !items[end + 2]!.isComma &&
+      items[end + 1]!.text === 'no' &&
+      items[end + 2]!.text === 'longer'
+    ) {
+      return true;
+    }
+    // Modal negation + optional "be" + passive/intransitive verb (e.g. "4182 should not be used", "4182 cannot be used", "4182 won't work").
+    let afterNegIdx = -1;
+    if (t0 === 'cannot') {
+      afterNegIdx = end + 1;
+    } else if (
+      POST_NEG_MODAL_AUX.has(t0) &&
+      end + 1 < items.length &&
+      !items[end + 1]!.isComma &&
+      items[end + 1]!.text === 'not'
+    ) {
+      afterNegIdx = end + 2;
+    } else if (
+      POST_NEG_MODAL_CONTRACTION.has(t0) &&
+      end + 1 < items.length &&
+      !items[end + 1]!.isComma &&
+      items[end + 1]!.text === 't'
+    ) {
+      afterNegIdx = end + 2;
+    }
+    if (afterNegIdx >= 0 && afterNegIdx < items.length && !items[afterNegIdx]!.isComma) {
+      const nextTok = items[afterNegIdx]!.text;
+      if (POST_NEG_PASSIVE_VERBS.has(nextTok)) return true;
+      if (
+        nextTok === 'be' &&
+        afterNegIdx + 1 < items.length &&
+        !items[afterNegIdx + 1]!.isComma &&
+        POST_NEG_PASSIVE_VERBS.has(items[afterNegIdx + 1]!.text)
+      ) {
+        return true;
+      }
+    }
     }
   }
 
@@ -330,6 +394,7 @@ function isSpanExplicitlyNegated(items: readonly ClauseItem[], start: number, en
     if (i > 0 && !items[i - 1]!.isComma) {
       const twoWord = items[i - 1]!.text + ' ' + word;
       if (TWO_WORD_EXCLUSIONS.has(twoWord)) {
+        if (hasImmediatePrecedingNeg(i - 1)) return false;
         if (positiveVerbIndices.length === 0) return true;
         if (
           twoWord === 'no longer' &&
@@ -370,8 +435,9 @@ function isSpanExplicitlyNegated(items: readonly ClauseItem[], start: number, en
     }
 
     if (LIST_SCOPED_EXCLUSIONS.has(word)) {
+      if (hasImmediatePrecedingNeg(i)) return false;
       const nextWord = i + 1 < start && !items[i + 1]!.isComma ? items[i + 1]!.text : '';
-      if (word === 'never' && EPISTEMIC_AFTER_NEG.has(nextWord)) {
+      if ((word === 'never' || word === 'avoid' || word === 'avoiding') && EPISTEMIC_AFTER_NEG.has(nextWord)) {
         break;
       }
       if (positiveVerbIndices.length === 0) {
@@ -818,8 +884,7 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     const fields: Array<{ field: string; text: string }> = [];
     collectRecordStringFields(rec, '', fields);
     for (const { field, text } of fields) {
-      const leafField = field.split('.').pop()?.toLowerCase() ?? '';
-      const allowNegation = !STRICT_NO_NEGATION_FIELDS.has(leafField);
+      const allowNegation = !isStrictNoNegationField(field);
       for (const nm of nearMissForms) {
         const violated = allowNegation ? hasUnnegatedNearMiss(text, nm) : containsNormalizedForm(text, nm);
         if (violated) {

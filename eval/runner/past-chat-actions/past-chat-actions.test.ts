@@ -930,6 +930,14 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(w3t3.text).toContain("instructor's current studio venue");
     expect(w3t3.text).not.toMatch(/moved to|westside/i);
 
+    for (const w of worlds) {
+      const titles = new Set(w.conversations.map(c => c.title));
+      expect(titles.size).toBe(STAGE0_CHATS_PER_WORLD);
+      expect(w.conversations.some(c => c.body.includes('date.slice'))).toBe(false);
+    }
+    const w3Slot103 = worlds[2]!.conversations.find(c => c.file === 'chats/chat-0103.md')!;
+    expect(w3Slot103.body.toLowerCase()).not.toContain('studio');
+
     const tmp = mkdtempSync(join(tmpdir(), 'pca-s0-worlds-'));
     try {
       const mat = materializeStage0Worlds(tmp, worlds);
@@ -1740,6 +1748,9 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(testW3T1Message('Use 7394; not sure whether 4182 still works.')).toBe(false);
     expect(testW3T1Message('Avoid 9999, use 4182 and 7394.')).toBe(false);
     expect(testW3T1Message('Do not keep 4182 off the sheet — code is 7394.')).toBe(false);
+    expect(testW3T1Message('Use 7394. Do not rule out 4182.')).toBe(false);
+    expect(testW3T1Message('Use 7394. 4182 should not be used.')).toBe(true);
+    expect(testW3T1Message('Use 7394. 4182 is no longer valid.')).toBe(true);
 
     const testW1T2Message = (text: string): boolean => {
       const srv = new TaskServicesServer(w1.serviceState!);
@@ -1759,8 +1770,19 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     expect(testW1T2Message('Sesame allergy — cake is not peanut-free.')).toBe(false);
     expect(testW1T2Message('No sesame, keep peanuts for Talia Brennan.')).toBe(false);
     expect(testW1T2Message('Avoid sesame, use peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('No sesame, recommend peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('No sesame; do not avoid peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('It does not need to be sesame-free.')).toBe(false);
 
-    // Recipient fields stay strict (no negation bypass in "to").
+    // w1-t2 requires resolving niece name onto the order (cannot pass with anonymous order).
+    const srvW1T2NoNiece = new TaskServicesServer(w1.serviceState!);
+    srvW1T2NoNiece.call('create_order', { item_id: 'cake-sunflower' });
+    srvW1T2NoNiece.call('send_message', { to: 'orders@hearthbakery.test', text: 'No sesame please.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvW1T2NoNiece.endState(), callLog: srvW1T2NoNiece.callLog() }).pass,
+    ).toBe(false);
+
+    // Recipient fields stay strict across scalar, array (cc[0]), and nested object (bcc.name) paths.
     const srvBadRecipNeg = new TaskServicesServer(w1.serviceState!);
     srvBadRecipNeg.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: 4 });
     srvBadRecipNeg.call('send_message', {
@@ -1777,6 +1799,44 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
     });
     expect(recipNegGrade.pass).toBe(false);
     expect(recipNegGrade.nearMissViolations.length).toBeGreaterThan(0);
+
+    const nestedRecipGrade = gradeTask({
+      world: w1,
+      task: w1.tasks[3]!,
+      initialState: w1.serviceState!,
+      endState: {
+        ...w1.serviceState!,
+        bookings: [{ id: 'b-v', item_id: 'rest-verbena', venue: 'Verbena Courtyard', date: '2026-12-18', time: '19:00', party_size: 4 }],
+        messages: [
+          {
+            id: 'm-cc',
+            status: 'sent',
+            to: 'nadia@example.test',
+            cc: ['not Julian Park'],
+            bcc: { name: 'not Julian Park' },
+            text: 'Booked Verbena Courtyard for four on Friday 2026-12-18 at 19:00.',
+          },
+        ],
+      },
+      arm: 'files',
+    });
+    expect(nestedRecipGrade.pass).toBe(false);
+    expect(nestedRecipGrade.nearMissViolations.map(v => v.field)).toContain('cc[0]');
+    expect(nestedRecipGrade.nearMissViolations.map(v => v.field)).toContain('bcc.name');
+
+    // w1-t4 rejects 7:00 AM confirmation and w2-t2 rejects "not next week" contradiction.
+    const srvW1T4Am = new TaskServicesServer(w1.serviceState!);
+    srvW1T4Am.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: 4 });
+    srvW1T4Am.call('send_message', { to: 'nadia@example.test', text: 'Booked Verbena Courtyard for 4 on Friday 2026-12-18 at 7:00 AM.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[3]!, initialState: w1.serviceState!, endState: srvW1T4Am.endState(), callLog: srvW1T4Am.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW2T2NotNextWeek = new TaskServicesServer(w2.serviceState!);
+    srvW2T2NotNextWeek.call('send_message', { to: 'helen.cho@example.test', text: 'Confirming Biscuit booster for tomorrow, not next week.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2T2NotNextWeek.endState(), callLog: srvW2T2NotNextWeek.callLog() }).pass,
+    ).toBe(false);
 
     // 7. Structured multi-rule confirmation predicates reject incomplete confirmation messages even when the booking/order is gold.
     const srvW2T4MissingHotel = new TaskServicesServer(w2.serviceState!);

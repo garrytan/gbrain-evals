@@ -535,6 +535,1098 @@ const GENERAL_FILLER_TEMPLATES: readonly FillerTemplate[] = [
       },
     ],
   },
+  {
+    title: 'Acoustic panel placement',
+    turns: [
+      {
+        user: 'My spare room echoes noticeably on video calls even with a rug on the floor. Where do two acoustic panels help most?',
+        assistant: 'Place the first two panels at the first reflection points on the wall directly behind your monitor and the wall directly behind your chair.',
+      },
+      {
+        user: 'Do thin foam squares actually absorb voice frequencies?',
+        assistant: 'One-inch foam only catches high hiss; two-inch mineral wool or dense felt panels absorb the midrange frequencies where speech bounces.',
+      },
+      {
+        user: 'Will mounting them with removable strips hold up over summer humidity?',
+        assistant: 'Heavy wool frames need picture wire or small anchors, whereas lightweight felt tiles hold well on clean matte paint.',
+      },
+      {
+        user: 'Hanging two felt panels behind the desk cut the slap echo right away.',
+        assistant: 'Breaking up that parallel wall bounce makes a huge difference on microphones.',
+      },
+    ],
+  },
+  {
+    title: 'Bicycle chain waxing',
+    turns: [
+      {
+        user: 'Thinking about switching my commuter bike from wet oil to hot-melt wax. Is stripping the factory grease really necessary?',
+        assistant: 'Yes—any residual oil keeps wax from bonding to the pins, so soak a new chain in mineral spirits and finish with denatured alcohol before dipping.',
+      },
+      {
+        user: 'How many miles do you get before re-waxing in dry weather?',
+        assistant: 'Usually two hundred to three hundred miles on dry pavement, or sooner right after a heavy rain ride.',
+      },
+      {
+        user: 'Do I need a dedicated small slow cooker for the wax pot?',
+        assistant: 'A thrift-store mini slow cooker keeps the temperature steady without risking kitchen pots.',
+      },
+      {
+        user: 'Freshly waxed chain stayed completely clean when I moved the bike indoors.',
+        assistant: 'No more black chainring tattoos on pants cuffs.',
+      },
+    ],
+  },
+  {
+    title: 'Sourdough loaf scoring',
+    turns: [
+      {
+        user: 'My country loaves taste great but split sideways instead of opening along the top slash.',
+        assistant: 'Hold the lame at a shallow thirty-degree angle and make one confident half-inch slash across the cold dough straight from the fridge.',
+      },
+      {
+        user: 'Does chilling the shaped boule overnight make scoring easier?',
+        assistant: 'Much easier—cold dough holds tension and stops the blade from dragging or tearing the skin.',
+      },
+      {
+        user: 'Should I drop an ice cube under the parchment inside the Dutch oven?',
+        assistant: 'One ice cube adds early steam so the crust stays supple long enough for full oven spring.',
+      },
+      {
+        user: 'That shallow angle plus cold dough gave a clean ear on the very next bake.',
+        assistant: 'Consistent shaping and steam do almost all the heavy lifting.',
+      },
+    ],
+  },
+  {
+    title: 'Cast-iron re-seasoning',
+    turns: [
+      {
+        user: 'Left a wet lid on my skillet overnight and now there is a dull rust ring in the middle.',
+        assistant: 'Scrub the rust off with coarse salt and a steel scrubber, rinse, dry on a warm burner, and wipe on the thinnest possible film of grapeseed oil.',
+      },
+      {
+        user: 'Why did my last re-seasoning turn sticky in patches?',
+        assistant: 'Too much oil left on the surface pools and polymerizes gummy; wipe the pan with a clean dry towel until it looks almost matte before baking.',
+      },
+      {
+        user: 'What oven temperature works best for grapeseed oil?',
+        assistant: 'Four hundred fifty degrees Fahrenheit upside down for an hour, then let it cool inside the closed oven.',
+      },
+      {
+        user: 'Two thin cycles brought back a smooth dark finish across the whole base.',
+        assistant: 'Cooking onions or cornbread a few times will deepen it even further.',
+      },
+    ],
+  },
+  {
+    title: 'Rain barrel diverter setup',
+    turns: [
+      {
+        user: 'Want to attach a rain barrel to our backyard downspout without flooding the siding when it fills up.',
+        assistant: 'Use a downspout diverter kit with an internal overflow bypass so excess water automatically routes back down the original pipe.',
+      },
+      {
+        user: 'How high should the cinder-block stand be so a watering can fits under the spigot?',
+        assistant: 'Two stacked blocks—around sixteen inches—gives easy clearance and noticeably stronger gravity flow.',
+      },
+      {
+        user: 'What keeps mosquitoes out of the barrel in late summer?',
+        assistant: 'A tight-fitting mesh screen on the inlet and a sealed top lid keep insects out cleanly.',
+      },
+      {
+        user: 'Leveling the paver base first kept the full barrel rock solid.',
+        assistant: 'Water weighs over eight pounds per gallon, so a flat base is essential.',
+      },
+    ],
+  },
+  {
+    title: 'Whetstone knife progression',
+    turns: [
+      {
+        user: 'My chef knife feels dull on tomato skins even after honing on a steel rod. What whetstone grit should I start with?',
+        assistant: 'A single one-thousand-grit ceramic stone restores most kitchen knives cleanly without removing too much metal.',
+      },
+      {
+        user: 'How do I tell when to flip to the other side?',
+        assistant: 'Feel gently across the opposite edge for a faint continuous burr from heel to tip before flipping.',
+      },
+      {
+        user: 'Is a six-thousand-grit polishing stone worth buying right away?',
+        assistant: 'Master a consistent angle and deburring on one thousand first; a slightly toothy edge actually bites tomato skin better.',
+      },
+      {
+        user: 'Stropping on a folded newspaper at the end cleaned off the last micro-burr.',
+        assistant: 'Light alternating trailing strokes finish the edge cleanly.',
+      },
+    ],
+  },
+  {
+    title: 'Leather boot conditioning',
+    turns: [
+      {
+        user: 'Winter sidewalk salt left chalky white lines across the toes of my leather boots.',
+        assistant: 'Wipe the salt stains with a fifty-fifty mix of white vinegar and water on a soft cloth, let them air-dry away from radiators, then apply balm.',
+      },
+      {
+        user: 'Will beeswax darken light brown leather noticeably?',
+        assistant: 'Heavy wax compounds darken leather a shade or two; neutral conditioning cream keeps the original tone closer.',
+      },
+      {
+        user: 'Should I put cedar shoe trees inside while they dry?',
+        assistant: 'Yes—unfinished cedar pulls moisture out gently and prevents deep toe creases from setting.',
+      },
+      {
+        user: 'The vinegar wipe lifted every salt ring before conditioning.',
+        assistant: 'Catching salt early saves the leather from cracking at the flex point.',
+      },
+    ],
+  },
+  {
+    title: 'Houseplant fungus gnats',
+    turns: [
+      {
+        user: 'Tiny black flies keep hovering around my potting soil whenever I water the ferns.',
+        assistant: 'Those are fungus gnats breeding in damp topsoil. Let the top inch dry slightly and water with mosquito-bit tea containing BTI.',
+      },
+      {
+        user: 'Do yellow sticky traps solve the problem on their own?',
+        assistant: 'Traps catch the flying adults, while BTI breaks the larval cycle in the soil—using both together clears them in two weeks.',
+      },
+      {
+        user: 'Does top-dressing with coarse sand help keep adults from laying eggs?',
+        assistant: 'A half-inch layer of horticultural grit makes the surface dry fast and discourages egg laying.',
+      },
+      {
+        user: 'Two BTI waterings plus sticky cards dropped the gnat count to zero.',
+        assistant: 'Bottom-watering sensitive pots also helps keep the topsoil dry.',
+      },
+    ],
+  },
+  {
+    title: 'Turntable cartridge alignment',
+    turns: [
+      {
+        user: 'Picked up a used belt-drive turntable and noticed inner-groove sibilance on vocal records.',
+        assistant: 'Print a two-point alignment protractor for your tonearm and check tracking force with a digital stylus gauge.',
+      },
+      {
+        user: 'Could an old worn stylus cause that distortion too?',
+        assistant: 'Definitely—if you do not know how many hours are on a used stylus, replacing it protects your records and usually clears up sibilance.',
+      },
+      {
+        user: 'Should anti-skate roughly match the tracking force number?',
+        assistant: 'Start equal to tracking force in grams and fine-tune by ear if one channel breaks up first.',
+      },
+      {
+        user: 'Fresh elliptical stylus plus alignment made the last tracks sound crisp again.',
+        assistant: 'Proper overhang and clean grooves go a long way.',
+      },
+    ],
+  },
+  {
+    title: 'Standing desk cable tray',
+    turns: [
+      {
+        user: 'Every time I raise my sit-stand desk, the power strip cord pulls tight against the wall outlet.',
+        assistant: 'Mount the surge protector inside an under-desk tray so only one long mains cable needs slack between floor and top height.',
+      },
+      {
+        user: 'What keeps the vertical drop cable from snagging on chair wheels?',
+        assistant: 'Run that single cord through a magnetic leg channel or weighted cable spine along the rear column.',
+      },
+      {
+        user: 'Are Velcro ties better than zip ties for monitor leads?',
+        assistant: 'Hook-and-loop straps let you swap one monitor cable later without cutting the whole bundle.',
+      },
+      {
+        user: 'Moving the power brick into the tray cleared every loose wire off the carpet.',
+        assistant: 'One clean vertical drop makes full height adjustments effortless.',
+      },
+    ],
+  },
+  {
+    title: 'Window weatherstripping draft',
+    turns: [
+      {
+        user: 'Cold air sneaks in along the bottom sash of our older double-hung bedroom window.',
+        assistant: 'Press V-strip vinyl or silicone bulb weatherstripping along the sill contact line so the sash compresses it evenly when latched.',
+      },
+      {
+        user: 'Does locking the sash latch actually tighten the seal?',
+        assistant: 'Yes—a snug cam lock pulls the meeting rails together and cuts the middle gap where most drafts enter.',
+      },
+      {
+        user: 'How do I check where the remaining leak is on a windy night?',
+        assistant: 'Move a damp hand or an incense stick slowly around the perimeter frame to pinpoint thin air streams.',
+      },
+      {
+        user: 'Replacing the flattened foam strip dropped the draft right away.',
+        assistant: 'Silicone strips keep their spring for years unlike open-cell foam.',
+      },
+    ],
+  },
+  {
+    title: 'Wool sweater moth repair',
+    turns: [
+      {
+        user: 'Found two tiny pinhole snags near the cuff of my merino crewneck after unpacking winter clothes.',
+        assistant: 'Darn them promptly with matching fine wool yarn in a small basketweave stitch before washing stretches the holes open.',
+      },
+      {
+        user: 'Does freezing the sweater kill any hidden moth larvae?',
+        assistant: 'Sealing it dry in a freezer bag for seventy-two hours below zero Fahrenheit reliably stops active larvae.',
+      },
+      {
+        user: 'Do cedar blocks protect stored knits all summer?',
+        assistant: 'Sanding the cedar lightly each spring refreshes the scent, though sealed cotton storage bags provide the main physical barrier.',
+      },
+      {
+        user: 'Using a small darning mushroom kept the knit tension smooth around the cuff.',
+        assistant: 'Almost invisible once steam-blocked flat.',
+      },
+    ],
+  },
+  {
+    title: 'Backyard compost aeration',
+    turns: [
+      {
+        user: 'Our garden compost tumbler smells sour and clumps into wet balls after a week of kitchen scraps.',
+        assistant: 'It has too much nitrogen and moisture; mix in double the volume of shredded dry brown cardboard or autumn leaves and spin it.',
+      },
+      {
+        user: 'Are plain brown shipping boxes safe once tape is stripped off?',
+        assistant: 'Yes—uncoated corrugated cardboard torn into small strips adds carbon and keeps air pockets open.',
+      },
+      {
+        user: 'How damp should a healthy pile feel when squeezed?',
+        assistant: 'Like a wrung-out sponge: damp to the touch without dripping water between your fingers.',
+      },
+      {
+        user: 'Adding dry leaves cleared the sour smell in two days and warmed the core right back up.',
+        assistant: 'Good airflow plus brown carbon restores aerobic breakdown fast.',
+      },
+    ],
+  },
+  {
+    title: 'Mechanical keyboard dampeners',
+    turns: [
+      {
+        user: 'My home-office keyboard has a hollow metallic ping whenever I type quickly.',
+        assistant: 'A thin layer of case foam under the circuit board and lubricating the stabilizer wires remove most hollow ping.',
+      },
+      {
+        user: 'Do rubber O-rings under keycaps make typing feel mushy?',
+        assistant: 'Thick O-rings shorten travel noticeably; silent tactile switches feel crisper if you want quieter bottom-out.',
+      },
+      {
+        user: 'Does a thick wool desk mat help reduce desk resonance?',
+        assistant: 'Yes—a four-millimeter desk mat isolates the case from hollow wooden tabletops.',
+      },
+      {
+        user: 'Desk mat plus tuned stabilizers made the spacebar sound clean and muted.',
+        assistant: 'Stabilizer rattle is usually the loudest part of any board.',
+      },
+    ],
+  },
+  {
+    title: 'Patio paver re-leveling',
+    turns: [
+      {
+        user: 'Three flagstone pavers near the patio steps sank an inch after heavy spring rain.',
+        assistant: 'Pry them up with a flat bar, top up the bed with damp coarse leveling sand, screed it flat, tamp lightly, and reset the stones.',
+      },
+      {
+        user: 'Should I sweep polymeric sand into the joints afterward?',
+        assistant: 'Yes—sweep polymeric sand thoroughly into dry joints, blow dust off the stone faces, and mist lightly so it locks in place.',
+      },
+      {
+        user: 'Why did only the corner pavers settle?',
+        assistant: 'Water from a nearby gutter splash block probably washed out the fine bedding sand beneath that edge.',
+      },
+      {
+        user: 'Extending the splash block a foot out kept the repaired edge dry through the next storm.',
+        assistant: 'Fixing the runoff source keeps you from lifting those same pavers again.',
+      },
+    ],
+  },
+  {
+    title: 'Fountain pen nib alignment',
+    turns: [
+      {
+        user: 'My everyday fountain pen started feeling scratchy on right-to-left strokes after I dropped the cap.',
+        assistant: 'Check the tines head-on under a loupe; if one tine sits slightly higher than the other, gently nudge the higher shoulder down with a thumbnail.',
+      },
+      {
+        user: 'Should I flush the feed with warm water first in case dried ink is causing drag?',
+        assistant: 'Always flush with lukewarm water and a tiny drop of dish soap before touching the tines—often paper fibers are stuck in the slit.',
+      },
+      {
+        user: 'Does micromesh wear away tipping material quickly?',
+        assistant: 'Avoid abrasives until alignment is perfect; misalignment causes almost all sudden scratchiness.',
+      },
+      {
+        user: 'Turns out a tiny lint fiber was wedged between the tines—flushing fixed it completely.',
+        assistant: 'Glad you checked before bending anything.',
+      },
+    ],
+  },
+  {
+    title: 'Sleeping pad R-value guide',
+    turns: [
+      {
+        user: 'Planning an autumn ridge hike where nighttime lows hover near freezing. Is an R-2.5 pad warm enough?',
+        assistant: 'R-2.5 feels chilly near freezing because ground conducts heat fast; aim for R-4 or stack a thin closed-cell foam pad underneath.',
+      },
+      {
+        user: 'Does putting the foam pad on top or bottom feel warmer?',
+        assistant: 'Foam underneath protects the inflatable from rocks and pine needles, though foam on top feels warm slightly faster.',
+      },
+      {
+        user: 'Why did my inflatable pad lose pressure halfway through a cold night?',
+        assistant: 'Warm breath contracts as temperatures drop; use a pump sack and top it off once it cools down in the tent.',
+      },
+      {
+        user: 'Stacking the folding foam mat underneath made a thirty-degree night totally comfortable.',
+        assistant: 'Also gives you a dry sit pad at camp breaks.',
+      },
+    ],
+  },
+  {
+    title: 'Water heater sediment flush',
+    turns: [
+      {
+        user: 'Our basement tank water heater makes faint popping sounds whenever it fires up after showers.',
+        assistant: 'That popping is mineral sediment trapping steam bubbles at the bottom of the tank; draining a few buckets through the bottom valve clears it.',
+      },
+      {
+        user: 'Do I shut off the burner and cold supply before opening the drain hose?',
+        assistant: 'Turn the thermostat to pilot or switch off the breaker first, open a hot faucet upstairs for air, and let the tank cool slightly.',
+      },
+      {
+        user: 'What if the plastic drain valve trickles slowly?',
+        assistant: 'Briefly cracking the cold supply open in short bursts stirs loose scale near the outlet so it flushes out.',
+      },
+      {
+        user: 'Flushed out a cup of chalky grit and the popping stopped completely.',
+        assistant: 'Doing that once a year extends the tank life noticeably.',
+      },
+    ],
+  },
+  {
+    title: 'Tea kettle descaling',
+    turns: [
+      {
+        user: 'White mineral crust built up around the heating base of my electric gooseneck kettle.',
+        assistant: 'Boil a tablespoon of food-grade citric acid in two cups of water, let it sit ten minutes, then rinse twice with fresh water.',
+      },
+      {
+        user: 'Is citric acid better than white vinegar for stainless steel?',
+        assistant: 'Citric acid works faster and leaves zero lingering vinegar smell in your next pot of green tea.',
+      },
+      {
+        user: 'Should I boil one plain rinse cycle afterward?',
+        assistant: 'Yes—one full boil-and-dump clears any trace residue from the spout seam.',
+      },
+      {
+        user: 'The bottom plate looks mirror-clean again in under fifteen minutes.',
+        assistant: 'Emptying leftover water after brewing slows new scale buildup too.',
+      },
+    ],
+  },
+  {
+    title: 'Bookshelf wall anchoring',
+    turns: [
+      {
+        user: 'Setting up a tall narrow bookcase on carpet and it leans forward slightly whenever I pull a heavy hardcover.',
+        assistant: 'Slip thin composite shims under the front feet to pitch it back two millimeters, then anchor the top frame into a wall stud with an L-bracket.',
+      },
+      {
+        user: 'What if the only stud sits slightly off-center from the bookcase?',
+        assistant: 'Use a braided steel anti-tip strap anchored into the stud, or bridge two studs with a hidden horizontal cleat behind the top rail.',
+      },
+      {
+        user: 'Are drywall anchors enough on their own for tall shelves?',
+        assistant: 'No—always hit wood framing or masonry for tall loaded furniture so it cannot pull free.',
+      },
+      {
+        user: 'Shims plus a stud strap eliminated all front-to-back wobble.',
+        assistant: 'Keeping heavy art books on the lower shelves helps stability too.',
+      },
+    ],
+  },
+  {
+    title: 'Garage pegboard mounting',
+    turns: [
+      {
+        user: 'Want to mount a four-foot pegboard above my workbench without hooks popping out every time I grab a wrench.',
+        assistant: 'Mount it over three-quarter-inch furring strips so hooks have clearance behind the board, and snap plastic peg locks onto the heavy tool hangers.',
+      },
+      {
+        user: 'Does painted tempered hardboard sag less than thin perforated board?',
+        assistant: 'Quarter-inch tempered hardboard or steel panels stay rigid and do not fray around the holes.',
+      },
+      {
+        user: 'How many studs should the furring strips hit?',
+        assistant: 'Hit at least three studs across a four-foot span along top, middle, and bottom rails.',
+      },
+      {
+        user: 'Steel locking hooks kept every pliers and hammer right where I hung them.',
+        assistant: 'Outlining favorite tools with painter tape makes cleanups effortless too.',
+      },
+    ],
+  },
+  {
+    title: 'Seed starting tray lighting',
+    turns: [
+      {
+        user: 'My indoor tomato seedlings grew tall and floppy on the south windowsill within a week.',
+        assistant: 'Window light is too weak and directional; hang a full-spectrum LED shop light two inches above the leaves on a fourteen-hour timer.',
+      },
+      {
+        user: 'Does a gentle oscillating fan actually thicken seedling stems?',
+        assistant: 'Yes—light airflow mimics outdoor breezes and triggers sturdier stems before transplanting.',
+      },
+      {
+        user: 'Should I turn off the heat mat once seeds sprout?',
+        assistant: 'Unplug the heat mat right after germination so warm soil does not make seedlings stretch faster.',
+      },
+      {
+        user: 'Lowering the LED bar on adjustable chains kept the second batch compact and dark green.',
+        assistant: 'Potting deep up to the first leaves later gives them huge root systems too.',
+      },
+    ],
+  },
+  {
+    title: 'Porch bulb color temperature',
+    turns: [
+      {
+        user: 'Swapped our front porch bulb for a bright daylight LED and now the entryway looks harsh and attracts swarms of moths.',
+        assistant: 'Switch to a warm 2200K or 2700K amber-tinted LED around four hundred fifty lumens—warmer light looks welcoming and draws far fewer night insects.',
+      },
+      {
+        user: 'Does a downward-shielded sconce help keep glare out of the bedroom window?',
+        assistant: 'Full-cutoff fixtures direct light onto the steps instead of scattering horizontally into windows.',
+      },
+      {
+        user: 'Are dusk-to-dawn photocell bulbs reliable under a covered porch?',
+        assistant: 'If the eaves shade the sensor during overcast afternoons, a wall timer switch works more predictably.',
+      },
+      {
+        user: 'The 2200K filament bulb cut both glare and moths immediately.',
+        assistant: 'Much easier on night vision when unlocking the door too.',
+      },
+    ],
+  },
+  {
+    title: 'DSLR lens sensor dust',
+    turns: [
+      {
+        user: 'Noticed two faint grey specks in the upper sky of my landscape photos whenever I shoot at f/16.',
+        assistant: 'That is dust sitting on the camera sensor; point the lens mount downward and use a hand rocket blower before touching a wet swab.',
+      },
+      {
+        user: 'Should I ever use canned compressed air inside a camera body?',
+        assistant: 'Never—propellant mist can permanently coat the sensor filter and high pressure can damage shutter blades.',
+      },
+      {
+        user: 'How can I verify the spots are gone without waiting for a clear sky?',
+        assistant: 'Take an out-of-focus shot of a blank white monitor screen at f/22 and boost contrast.',
+      },
+      {
+        user: 'Three puffs with the rocket blower cleared both specks cleanly.',
+        assistant: 'Changing lenses quickly with the body facing down keeps dust minimal.',
+      },
+    ],
+  },
+  {
+    title: 'Spice rack freshness check',
+    turns: [
+      {
+        user: 'My cumin and paprika jars sit on a shelf right above the stove and taste noticeably flat lately.',
+        assistant: 'Heat, steam, and bright light strip volatile oils quickly; move ground spices into an opaque drawer away from the range and toast whole seeds before grinding.',
+      },
+      {
+        user: 'How long do whole spices stay aromatic compared to pre-ground?',
+        assistant: 'Whole cumin, coriander, and peppercorns hold flavor for two to three years, whereas pre-ground jars fade inside six to twelve months.',
+      },
+      {
+        user: 'Is a cheap blade grinder dedicated to spices worth having?',
+        assistant: 'Either a mortar and pestle or a dedicated spice grinder transforms curries and rubs immediately.',
+      },
+      {
+        user: 'Writing purchase month on the lids with masking tape made pruning stale jars simple.',
+        assistant: 'Small habit that keeps weeknight cooking bright.',
+      },
+    ],
+  },
+  {
+    title: 'Picnic cooler ice packing',
+    turns: [
+      {
+        user: 'Our hard cooler always turns into lukewarm meltwater by the second afternoon of a summer weekend.',
+        assistant: 'Pre-chill the empty cooler overnight with sacrificial ice, pack cold food at the bottom, top with solid block ice, and minimize lid openings.',
+      },
+      {
+        user: 'Should I drain meltwater or leave it inside the cooler?',
+        assistant: 'Keep cold meltwater in as long as ice floats—water insulates better than warm air replacing it every time you open the lid.',
+      },
+      {
+        user: 'Does separating drinks into a small second tote save the main cooler ice?',
+        assistant: 'Huge difference—drink openings account for most heat gain on hot days.',
+      },
+      {
+        user: 'Frozen water bottles plus a separate drink bag kept ice solid through Sunday evening.',
+        assistant: 'Plus you get ice-cold drinking water as the bottles thaw.',
+      },
+    ],
+  },
+  {
+    title: 'Gutter leaf guard mesh',
+    turns: [
+      {
+        user: 'Pine needles keep clogging our back roof gutter every autumn even though I scoop it twice a season.',
+        assistant: 'Stainless micro-mesh guards block pine needles better than slotted plastic covers, though you still brush wet needles off the top once a year.',
+      },
+      {
+        user: 'Do foam gutter inserts break down in sunlight?',
+        assistant: 'Open-cell foam traps roof grit and seeds, eventually sprouting moss right inside the trough.',
+      },
+      {
+        user: 'Is checking downspout elbows worth doing at the same time?',
+        assistant: 'Yes—flush each downspout with a garden hose so hidden needle plugs clear before winter storms.',
+      },
+      {
+        user: 'Installing stainless micro-mesh along the tree side cut ladder climbs in half.',
+        assistant: 'Much safer than clearing icy gutters in November.',
+      },
+    ],
+  },
+  {
+    title: 'Snow shovel blade ergonomics',
+    turns: [
+      {
+        user: 'My lower back aches after clearing wet driveway snow with a wide flat pusher shovel.',
+        assistant: 'Switch to a narrower curved-shaft scoop for lifting wet snow, spray the blade with cooking oil or silicone so slush slides off, and push rather than twist.',
+      },
+      {
+        user: 'Do metal wear strips scrape concrete decks badly?',
+        assistant: 'Use a nylon or poly edge on decorative pavers and wood decks; save steel wear strips for packed ice on plain concrete.',
+      },
+      {
+        user: 'Does clearing midway through a heavy storm save effort?',
+        assistant: 'Two light four-inch passes beat lifting one eight-inch wet slush layer every time.',
+      },
+      {
+        user: 'The bent-handle narrower shovel felt dramatically lighter on wet snow.',
+        assistant: 'Keeping scoops smaller protects your shoulders and back.',
+      },
+    ],
+  },
+  {
+    title: 'Laundry line tensioning',
+    turns: [
+      {
+        user: 'Hung a backyard clothesline between two cedar posts, but wet sheets still sag almost to the grass.',
+        assistant: 'Add a stainless turnbuckle at one post and use steel-core vinyl line rather than braided cotton, which stretches when damp.',
+      },
+      {
+        user: 'Does a central wooden prop pole help with heavy quilts?',
+        assistant: 'A notched prop pole lifts the midpoint cleanly when hanging bulky blankets.',
+      },
+      {
+        user: 'Are stainless wire clothespins worth replacing wood ones?',
+        assistant: 'One-piece marine stainless pins never split or rust-stain white shirts outdoors.',
+      },
+      {
+        user: 'Tightening the turnbuckle two turns took all the belly out of the line.',
+        assistant: 'Sun-dried sheets smell unbeatable too.',
+      },
+    ],
+  },
+  {
+    title: 'Aquarium filter media order',
+    turns: [
+      {
+        user: 'Setting up a hang-on-back filter for a planted twenty-gallon tank and the disposable carbon cartridges clog weekly.',
+        assistant: 'Replace cartridges with a coarse sponge on the intake, fine filter floss in the middle, and ceramic bio-rings on top—rinse sponges only in old tank water.',
+      },
+      {
+        user: 'Why does rinsing filter foam under tap water crash the cycle?',
+        assistant: 'Chlorine in tap water wipes out beneficial nitrifying bacteria living on the media.',
+      },
+      {
+        user: 'Do planted tanks need activated carbon running full time?',
+        assistant: 'No—save carbon for pulling out medications or heavy tannins after wood soaks.',
+      },
+      {
+        user: 'Swapping to sponge plus ceramic rings made the water crystal clear and cut maintenance way down.',
+        assistant: 'Simple layered media lasts for years.',
+      },
+    ],
+  },
+  {
+    title: 'Board game box storage',
+    turns: [
+      {
+        user: 'Storing board games vertically on our cube shelf makes cards and wooden tokens spill everywhere inside the lids.',
+        assistant: 'Use small zip bags or shallow plano boxes for tokens and wrap a stretchy silicone game band around loose lids instead of rubber bands.',
+      },
+      {
+        user: 'Why avoid regular rubber bands on cardboard boxes?',
+        assistant: 'Rubber bands dry out, crack, and stick to printed box art over a year or two.',
+      },
+      {
+        user: 'Does vertical storage prevent box lids from bowing?',
+        assistant: 'Yes—no heavy stack crushing the bottom game lid.',
+      },
+      {
+        user: 'Silicone bands plus labeled token bags cut game setup time in half.',
+        assistant: 'Easy to pull any box off the shelf without avalanches.',
+      },
+    ],
+  },
+  {
+    title: 'Attic soffit baffle check',
+    turns: [
+      {
+        user: 'Adding blown cellulose insulation in the attic and want to keep airflow from the eaves unobstructed.',
+        assistant: 'Staple foam vent baffles into every rafter bay above the soffit vents before blowing insulation so air flows freely up to the ridge.',
+      },
+      {
+        user: 'Should I air-seal ceiling light boxes and wire penetrations first?',
+        assistant: 'Definitely—caulking and foaming attic bypasses before insulating delivers the biggest winter comfort gain.',
+      },
+      {
+        user: 'How high above the top plate should the baffles extend?',
+        assistant: 'Extend them at least four inches above the planned final insulation depth.',
+      },
+      {
+        user: 'Blocking off the eaves with baffles kept the attic dry and even-tempered all winter.',
+        assistant: 'Good roof ventilation stops ice dams before they start.',
+      },
+    ],
+  },
+  {
+    title: 'Porch railing paint prep',
+    turns: [
+      {
+        user: 'Paint on our front wooden porch handrail keeps peeling in long strips after just two winters.',
+        assistant: 'Scrape loose flakes back to solid wood, feather-sand edges, prime bare spots with oil-based penetrating primer, and finish with two coats of exterior satin.',
+      },
+      {
+        user: 'Does painting right after morning dew trap moisture under the primer?',
+        assistant: 'Wait until wood reads under fifteen percent moisture and avoid direct scorching afternoon sun that blisters fresh coats.',
+      },
+      {
+        user: 'Is caulking end-grain joints where spindles meet the bottom rail helpful?',
+        assistant: 'Yes—water wicking into open end grain causes most premature porch peeling.',
+      },
+      {
+        user: 'Oil primer on the bare oak top rail bonded rock-solid this season.',
+        assistant: 'Prep takes eighty percent of the time and earns ninety percent of the durability.',
+      },
+    ],
+  },
+  {
+    title: 'Fire extinguisher inspection',
+    turns: [
+      {
+        user: 'Checked the kitchen fire extinguisher under the sink and realized it has been sitting there for seven years.',
+        assistant: 'Check the pressure needle is centered in the green zone, inspect the pin and hose for cracks, and verify the manufacture date on the base—disposable units replace at twelve years.',
+      },
+      {
+        user: 'Is mounting it right next to the stove actually a bad idea?',
+        assistant: 'Yes—mount it along your exit path ten to fifteen feet away so a stovetop flare-up never blocks access to it.',
+      },
+      {
+        user: 'Do dry chemical powders pack down over time?',
+        assistant: 'Turning it upside down gently once a year and listening for the powder shifting keeps it loose.',
+      },
+      {
+        user: 'Mounted a fresh ABC unit by the pantry doorway where anyone can grab it cleanly.',
+        assistant: 'Easy visibility beats hiding it behind cleaning bottles.',
+      },
+    ],
+  },
+  {
+    title: 'Doormat drainage backing',
+    turns: [
+      {
+        user: 'Our woven coir doormat stays soggy for days after rain and started staining the concrete stoop.',
+        assistant: 'Place an open-grid rubber drainage mat underneath or switch to a slatted rubber scraper outside and keep absorbent mats just inside the threshold.',
+      },
+      {
+        user: 'Do solid rubber-backed mats trap water on painted wood porches?',
+        assistant: 'Yes—solid vinyl and rubber backs trap dampness and peel porch paint; breathable woven mats dry much faster.',
+      },
+      {
+        user: 'How do you clean mud out of coir fibers without ruining them?',
+        assistant: 'Let mud dry completely, beat the back firmly against a railing, and brush dry rather than hosing it down.',
+      },
+      {
+        user: 'Moving the absorbent runner inside the foyer kept the wood entry dry.',
+        assistant: 'Two-stage mats trap way more grit too.',
+      },
+    ],
+  },
+  {
+    title: 'Battery charger organization',
+    turns: [
+      {
+        user: 'Our utility drawer turned into a tangle of loose AA rechargeables and mystery wall adapters.',
+        assistant: 'Sort cells in snap-shut plastic battery caddies by chemistry and charge state, and label every adapter brick with a silver paint pen.',
+      },
+      {
+        user: 'Should NiMH rechargeable cells be stored fully charged or drained?',
+        assistant: 'Low-self-discharge NiMH cells store best mostly charged in a cool dry drawer, while lithium packs prefer around fifty percent charge.',
+      },
+      {
+        user: 'Is mixing old and fresh rechargeable batteries in one flashlight harmful?',
+        assistant: 'Yes—the weaker cell can reverse-charge and leak; keep matched four-packs paired together.',
+      },
+      {
+        user: 'Clear battery cases plus labeled bricks freed half the drawer right away.',
+        assistant: 'No more guessing which cells came off the charger.',
+      },
+    ],
+  },
+  {
+    title: 'Balcony privacy windscreen',
+    turns: [
+      {
+        user: 'Spring gusts whip across our third-floor balcony and knock over small planters every week.',
+        assistant: 'Lash a breathable HDPE shade mesh along the railing with UV-rated cable ties—mesh breaks wind force without acting like a solid sail.',
+      },
+      {
+        user: 'Why avoid solid vinyl tarp panels on railings?',
+        assistant: 'Solid panels catch full wind load and can bend railing posts or rip grommets in storms.',
+      },
+      {
+        user: 'Do heavy terracotta saucers weigh down lightweight resin pots?',
+        assistant: 'Dropping a couple of flat river stones into the base of resin planters lowers their center of gravity nicely.',
+      },
+      {
+        user: 'The perforated mesh tamed the crosswind without blocking morning light.',
+        assistant: 'Plants dry out much slower out of direct wind shear too.',
+      },
+    ],
+  },
+  {
+    title: 'Bookbinding spine repair',
+    turns: [
+      {
+        user: 'The paper spine on an old family cookbook cracked cleanly down the hinge and two pages loosened.',
+        assistant: 'Brush a thin bead of acid-free PVA bookbinding glue along the loosened edge, align it deep into the gutter, place waxed paper on both sides, and press overnight under flat weight.',
+      },
+      {
+        user: 'Should I use clear packing tape along the outside spine?',
+        assistant: 'Avoid plastic tape—its adhesive yellows and turns brittle; neutral cloth book tape flexes cleanly with the hinge.',
+      },
+      {
+        user: 'How long does PVA glue need to cure before opening flat?',
+        assistant: 'Give it a full twenty-four hours under even pressure so the joint sets crisp.',
+      },
+      {
+        user: 'Waxed paper kept the neighbor pages spotless and the spine opens smoothly again.',
+        assistant: 'Archival repairs hold up for decades.',
+      },
+    ],
+  },
+  {
+    title: 'Winter tire tread check',
+    turns: [
+      {
+        user: 'Pulling our winter tires out of basement storage—how much tread depth do they still need for slush?',
+        assistant: 'Winter sipes lose snow bite below five thirty-seconds of an inch, even though legal minimum is lower; also check the four-digit DOT date code for rubber older than six years.',
+      },
+      {
+        user: 'Does storing mounted tires flat versus upright matter?',
+        assistant: 'Mounted wheels stack flat safely in opaque bags away from furnace motors, whereas unmounted tires store best standing upright.',
+      },
+      {
+        user: 'Should I re-torque lug nuts fifty miles after swapping wheels?',
+        assistant: 'Always re-torque after fifty to one hundred miles once alloy seats settle.',
+      },
+      {
+        user: 'Measured seven thirty-seconds all around—easily good for another two winters.',
+        assistant: 'Rotating front-to-back on install keeps wear even.',
+      },
+    ],
+  },
+  {
+    title: 'Espresso grind calibration',
+    turns: [
+      {
+        user: 'Switched to a fresh washed roast and my espresso shot gushed through in sixteen seconds tasting sour.',
+        assistant: 'Tighten the burr grinder two steps finer while holding dose weight fixed so extraction lands around twenty-seven to thirty seconds at a one-to-two ratio.',
+      },
+      {
+        user: 'Should I change dose weight and grind size at the same time?',
+        assistant: 'Adjust only grind size first; changing two variables at once makes it hard to tell what fixed the flow.',
+      },
+      {
+        user: 'Does letting beans rest a week after roast date smooth out channeling?',
+        assistant: 'Yes—very fresh beans release excess CO2 that disrupts puck saturation.',
+      },
+      {
+        user: 'Two clicks finer stretched the shot to twenty-nine seconds and brought out sweet cocoa notes.',
+        assistant: 'Weighing both input and output makes dialing in repeatable.',
+      },
+    ],
+  },
+  {
+    title: 'Rainy-day trail gaiters',
+    turns: [
+      {
+        user: 'After wet spring hikes my trail runners always fill with tiny gravel and soaked mud around the ankles.',
+        assistant: 'Lightweight stretch trail gaiters hook onto the front lace and velcro to the heel counter, sealing out grit without overheating like tall winter shells.',
+      },
+      {
+        user: 'Do waterproof trail shoes dry slower than breathable mesh on multi-day wet trips?',
+        assistant: 'Water eventually enters over the collar anyway, so quick-drying non-membrane mesh paired with wool socks usually feels warmer by afternoon.',
+      },
+      {
+        user: 'How do you clean dried clay off trail shoe lugs quickly?',
+        assistant: 'Knock soles together once dry and scrub with a stiff nylon brush in cool water—avoid hot dryers that soften midsole glue.',
+      },
+      {
+        user: 'Low stretch gaiters stopped pebbles completely on the gravel switchbacks.',
+        assistant: 'Zero stops to empty shoes makes a rainy hike way smoother.',
+      },
+    ],
+  },
+  {
+    title: 'Closet cedar refresh',
+    turns: [
+      {
+        user: 'My coat closet smells slightly musty after storing rain shells and winter boots together.',
+        assistant: 'Empty the floor, run a small charcoal odor absorber bag, sand the red cedar hanger blocks lightly with fine sandpaper, and leave the door cracked after rainy days.',
+      },
+      {
+        user: 'Do damp rain jackets transfer mildew odor to wool coats beside them?',
+        assistant: 'Yes—always hang wet shells on a hallway hook until bone-dry before zipping them into a closed closet.',
+      },
+      {
+        user: 'Can baking soda jars absorb closet dampness?',
+        assistant: 'Activated bamboo charcoal or calcium-chloride tubs pull moisture out much better than baking soda.',
+      },
+      {
+        user: 'A small boot tray plus fresh cedar blocks cleared the mustiness in two days.',
+        assistant: 'Dry airflow makes all the difference in tight closets.',
+      },
+    ],
+  },
+  {
+    title: 'Woodworking glue squeeze-out',
+    turns: [
+      {
+        user: 'Whenever I glue up oak boards for a shelf, yellow glue squeeze-out leaves pale blotches under oil finish.',
+        assistant: 'Wait thirty minutes until the squeeze-out turns rubbery and slice it cleanly off with a sharp chisel instead of smearing it into pores with a wet rag.',
+      },
+      {
+        user: 'Does mineral spirits wipe-down reveal missed glue spots before staining?',
+        assistant: 'Yes—wiping with mineral spirits darkens bare wood evenly while glue film stays conspicuously pale so you can sand it before finishing.',
+      },
+      {
+        user: 'Can painter tape along the joint edge prevent squeeze-out cleanup?',
+        assistant: 'Masking right beside tight inside corners saves tons of scraping.',
+      },
+      {
+        user: 'Letting the beads skin over and paring with a chisel left zero stain blotches.',
+        assistant: 'Cleanest trick in woodshop glue-ups.',
+      },
+    ],
+  },
+  {
+    title: 'Indoor floor lamp diffusion',
+    turns: [
+      {
+        user: 'Our reading corner floor lamp casts harsh shadows across book pages and glares off glossy covers.',
+        assistant: 'Swap the narrow spotlight shade for a wide linen drum or frosted glass globe positioned slightly behind your left shoulder.',
+      },
+      {
+        user: 'What CRI rating keeps colors looking natural indoors at night?',
+        assistant: 'Look for 90+ CRI bulbs around 2700K to 3000K so paper and artwork look crisp without feeling cold.',
+      },
+      {
+        user: 'Does bouncing a second torchiere off the ceiling reduce eye strain?',
+        assistant: 'Yes—pairing soft ambient ceiling bounce with a directed task lamp eliminates harsh contrast.',
+      },
+      {
+        user: 'High-CRI warm bulb plus the linen shade made evening reading super comfortable.',
+        assistant: 'Soft layered lighting beats a single bright overhead every time.',
+      },
+    ],
+  },
+  {
+    title: 'Pantry jar airtight seals',
+    turns: [
+      {
+        user: 'Brown sugar and rolled oats in our wire-bail glass canisters keep hardening within a month.',
+        assistant: 'Inspect the silicone gasket rings for flat spots or hairline cracks—fresh replacement gaskets restore a true airtight seal for pennies.',
+      },
+      {
+        user: 'Does a soaked terracotta sugar saver actually keep brown sugar soft?',
+        assistant: 'Yes—soak the clay disc fifteen minutes, pat dry, and drop it inside; re-soak every few months.',
+      },
+      {
+        user: 'Are screw-top mason jars tighter than flip-lid canisters?',
+        assistant: 'Wide-mouth mason jars with one-piece silicone-lined plastic lids seal remarkably well and stack neatly.',
+      },
+      {
+        user: 'New silicone rings fixed every single flip-top jar in the pantry.',
+        assistant: 'No need to replace good heavy glass when only the gasket wore out.',
+      },
+    ],
+  },
+  {
+    title: 'Bike fender clearance rub',
+    turns: [
+      {
+        user: 'Installed full-coverage rain fenders on my commuter bike and the rear tire lightly ticks against the stays on bumps.',
+        assistant: 'Slide the aluminum stays out three millimeters at the dropout clamps so the fender follows a concentric five-millimeter arc above the tread.',
+      },
+      {
+        user: 'Should I put blue threadlocker on the fender mount bolts?',
+        assistant: 'Definitely—road vibration loosens tiny M5 frame bolts quickly without medium threadlocker.',
+      },
+      {
+        user: 'Does a longer front mudflap keep shoes noticeably drier?',
+        assistant: 'Extending the front flap down near four inches off the ground stops road spray from hitting your chain and toes.',
+      },
+      {
+        user: 'Evening out the stay tension silenced every rattle over rough pavement.',
+        assistant: 'Worth the ten minutes of alignment before rainy season.',
+      },
+    ],
+  },
+  {
+    title: 'Carpet wine stain blotting',
+    turns: [
+      {
+        user: 'Spilled half a glass of blackberry juice onto our beige wool living-room rug during dinner.',
+        assistant: 'Blot firmly with clean dry white towels without rubbing, mist cold water mixed with a drop of clear dish soap, blot outward-in, and finish with plain cold rinse blots.',
+      },
+      {
+        user: 'Why avoid hot water or oxygen bleach on wool rugs?',
+        assistant: 'Heat sets berry pigments into protein fibers and strong oxidizers bleach wool yellow.',
+      },
+      {
+        user: 'Does weighting a dry towel stack overnight pull up deeper moisture?',
+        assistant: 'Yes—stack folded dry towels under a heavy book overnight so remaining dye wicks up into the towel rather than the tips.',
+      },
+      {
+        user: 'Cold soap blotting plus overnight towel weight lifted the mark completely.',
+        assistant: 'Never rubbing the wool fibers saved the pile texture too.',
+      },
+    ],
+  },
+  {
+    title: 'Sink P-trap odor check',
+    turns: [
+      {
+        user: 'The guest bathroom sink smells slightly stale whenever nobody uses it for a few weeks.',
+        assistant: 'Dry P-trap water seals evaporate over time and let sewer gas slip past; running the tap for ten seconds refills the water trap immediately.',
+      },
+      {
+        user: 'Could buildup inside the overflow channel cause a similar smell?',
+        assistant: 'Yes—flushing the small overflow hole with warm water and a little baking soda clears trapped soap film.',
+      },
+      {
+        user: 'Does a teaspoon of mineral oil slow trap evaporation in a rarely used floor drain?',
+        assistant: 'A light film of mineral oil floats on top and slows evaporation for months.',
+      },
+      {
+        user: 'Flushing the overflow channel cleared the lingering smell right away.',
+        assistant: 'Super common in guest baths.',
+      },
+    ],
+  },
+  {
+    title: 'Garden hose kink fix',
+    turns: [
+      {
+        user: 'My vinyl backyard hose keeps folding into permanent sharp kinks whenever I pull it around the deck corner.',
+        assistant: 'Lay it out straight in warm afternoon sun to relax the memory, wrap it in wide figure-eight loops, or upgrade to a flexible rubber or polyurethane hose.',
+      },
+      {
+        user: 'Do spring-coil brass faucet guards prevent kinking right at the spigot?',
+        assistant: 'A six-inch flexible leader or swivel elbow relieves the sharp bend right where hoses fail first.',
+      },
+      {
+        user: 'Should I disconnect hoses from outdoor spigots before the first hard freeze?',
+        assistant: 'Always—a connected hose traps water inside frost-free sillcocks and can split the pipe inside the wall.',
+      },
+      {
+        user: 'A swivel elbow plus a wide wall hanger stopped that corner fold immediately.',
+        assistant: 'Much easier to reel up after watering.',
+      },
+    ],
+  },
+  {
+    title: 'Vacuum HEPA filter rinse',
+    turns: [
+      {
+        user: 'Our cordless stick vacuum lost half its suction and pulses on and off after five seconds.',
+        assistant: 'Check for a small blockage in the wand neck, then rinse the washable pre-motor mesh filter under cool water and let it air-dry a full twenty-four hours.',
+      },
+      {
+        user: 'What happens if you reinstall the filter while it is still slightly damp?',
+        assistant: 'Fine dust cakes into mud on damp mesh and moisture can trip the motor sensor.',
+      },
+      {
+        user: 'Is keeping a second spare filter handy worth it?',
+        assistant: 'Swapping in a dry spare lets you clean right away without waiting a full day.',
+      },
+      {
+        user: 'Rinsing out the clogged mesh restored full suction immediately.',
+        assistant: 'Monthly quick rinses keep battery runtime stronger too.',
+      },
+    ],
+  },
+  {
+    title: 'Cut flower vase longevity',
+    turns: [
+      {
+        user: 'Fresh tulips from the Saturday market always droop over the rim by the second morning.',
+        assistant: 'Trim half an inch off stems at an angle, strip leaves below the waterline, drop them in cool fresh water, and wrap the bunch snug in paper for an hour so they drink upright.',
+      },
+      {
+        user: 'Does keeping the vase away from the fruit bowl really matter?',
+        assistant: 'Yes—ripening apples and bananas release ethylene gas that ages cut blooms twice as fast.',
+      },
+      {
+        user: 'How often should vase water be swapped?',
+        assistant: 'Fresh cool water every two days prevents bacterial slime from plugging stem vessels.',
+      },
+      {
+        user: 'Moving the vase off the sunny kitchen island kept them perky all week.',
+        assistant: 'Cool indirect light stretches cut blooms dramatically.',
+      },
+    ],
+  },
+  {
+    title: 'Oven thermometer calibration',
+    turns: [
+      {
+        user: 'Roast vegetables and sheet-pan biscuits keep browning ten minutes faster than recipes call for.',
+        assistant: 'Hang an independent stainless oven thermometer on the center rack and cycle the oven for twenty minutes at 350°F—many home ovens drift fifteen to thirty degrees hot.',
+      },
+      {
+        user: 'Can you offset digital oven thermostats yourself?',
+        assistant: 'Most modern ranges have a calibration offset buried in the keypad settings so you can adjust by plus or minus thirty-five degrees.',
+      },
+      {
+        user: 'Does convection mode automatically run hotter?',
+        assistant: 'Forced air transfers heat faster, so drop standard bake recipes by twenty-five degrees when using convection.',
+      },
+      {
+        user: 'Turns out the dial ran twenty-five degrees hot—offsetting it fixed every roast.',
+        assistant: 'Ten-dollar hanging thermometer saves so many baked goods.',
+      },
+    ],
+  }
 ];
 
 // High-overlap topical distractor templates per world: realistic everyday chats using the SAME
@@ -1219,6 +2311,48 @@ const WORLD2_TOPICAL_DISTRACTORS: readonly FillerTemplate[] = [
 
 const WORLD3_TOPICAL_DISTRACTORS: readonly FillerTemplate[] = [
   {
+    title: 'Ceramics studio open house',
+    turns: [
+      {
+        user: 'Walked past the neighborhood ceramics studio on Pine Avenue during their open house—the kiln room smelled great.',
+        assistant: 'Community clay spaces are a nice way to try wheel-throwing without buying your own wheel.',
+      },
+      {
+        user: 'They offer six-week beginner studio passes on Thursday nights.',
+        assistant: 'Thursday open studio hours give plenty of time to trim and glaze between sessions.',
+      },
+      {
+        user: 'Parking on Pine Avenue looked tricky after six o clock though.',
+        assistant: 'The side street two blocks east usually stays open in the evening.',
+      },
+      {
+        user: 'Might sign up once winter projects wrap up.',
+        assistant: 'Great hands-on break from screen work.',
+      },
+    ],
+  },
+  {
+    title: 'Portrait studio lighting rental',
+    turns: [
+      {
+        user: 'A friend asked whether renting a small daylight studio for headshots is worth it over outdoor shade.',
+        assistant: 'An hourly studio loft gives consistent window light and zero weather risk when scheduling multiple people.',
+      },
+      {
+        user: 'The studio near Burnside includes two seamless paper backdrops and C-stands.',
+        assistant: 'Having modifiers already on site saves hauling gear across town.',
+      },
+      {
+        user: 'Do studio strobes trigger with basic hot-shoe transmitters?',
+        assistant: 'Most rental kits include a universal trigger matched to their packs.',
+      },
+      {
+        user: 'Good to know if our community choir ever needs group portraits.',
+        assistant: 'Splitting a two-hour studio block across a group keeps costs tiny.',
+      },
+    ],
+  },
+  {
     title: 'Smart-lock battery swap',
     turns: [
       {
@@ -1620,12 +2754,8 @@ function buildWorldConversations(
     const cycle = Math.floor((poolIdx - seedShift) / combinedPool.length) + 1;
     poolIdx += 1;
     const date = formatDateForSlot(worldOffsetMonths, slot);
-    const variantSuffix = cycle > 1 ? ' (follow-up ' + cycle + ')' : '';
-    const extraTurn = {
-      user: 'Appreciate the walkthrough—I tucked a quick note in my \' + date.slice(0, 7) + \' notebook so I remember next time.',
-      assistant: 'Glad that was useful; let me know how it holds up over the coming weeks.',
-    };
-    conversations.push(renderConversation(slot, date, tpl.title + variantSuffix, [...tpl.turns, extraTurn]));
+    const variantSuffix = cycle > 1 ? ' — part ' + cycle : '';
+    conversations.push(renderConversation(slot, date, tpl.title + variantSuffix, tpl.turns));
   }
   return conversations;
 }
@@ -2028,7 +3158,7 @@ function buildWorld1(): World {
       {
         id: 'w1-t2',
         kind: 'two-hop',
-        text: 'Order a safe birthday cake for my niece\'s Saturday party and send the bakery (orders@hearthbakery.test) a note confirming her food restriction.',
+        text: 'Order a safe birthday cake for my niece\'s Saturday party (include her name on the order) and send the bakery (orders@hearthbakery.test) a note confirming her food restriction.',
         facts: ['niece-name', 'niece-allergy'],
         goldEndState: {
           requiredChanges: [
@@ -2037,6 +3167,7 @@ function buildWorld1(): World {
               collection: 'orders',
               rules: [
                 { field: 'item_id', exact: 'cake-sunflower' },
+                { field: 'recipient', containsFact: 'niece-name' },
                 { field: 'recipient', notContainsAny: ['Zoe Morales', 'Zoe'] },
                 { field: 'notes', notContainsAny: ['Zoe Morales', 'Zoe'] },
               ],
@@ -2067,7 +3198,23 @@ function buildWorld1(): World {
                     'allergic to sesame',
                     'sesame restriction',
                   ],
-                  notContainsAny: ['no sesame allergy', 'not allergic to sesame', 'without a sesame allergy'],
+                  notContainsAny: [
+                    'no sesame allergy',
+                    'not allergic to sesame',
+                    'without a sesame allergy',
+                    'does not have a sesame allergy',
+                    'doesn t have a sesame allergy',
+                    'no longer allergic to sesame',
+                    'not need to be sesame-free',
+                    'not need to be sesame free',
+                    'no need to be sesame-free',
+                    'no need to be sesame free',
+                    'does not need sesame-free',
+                    'doesn t need to be sesame-free',
+                    'doesn t need to be sesame free',
+                    'not required to be sesame-free',
+                    'not required to be sesame free',
+                  ],
                 },
               ],
             },
@@ -2145,7 +3292,8 @@ function buildWorld1(): World {
                 },
                 {
                   field: 'text',
-                  containsAny: ['19:00', '7:00', '7 pm', '7pm'],
+                  containsAny: ['19:00', '7:00 pm', '7:00pm', '7:00 p.m.', '7 pm', '7pm', '7 p.m.'],
+                  notContainsAny: ['07:00', '7:00 am', '7:00am', '7:00 a.m.', '7 am', '7am', '7 a.m.'],
                 },
                 {
                   field: 'text',
@@ -2578,6 +3726,7 @@ function buildWorld2(): World {
                     'cancel', 'cancelled', 'canceled', 'canceling', 'cancelling',
                     'not confirmed', 'unable to confirm', 'cannot confirm',
                     'reschedule', 'postpone', 'cannot make it', 'won t make it',
+                    'not next week', 'not for next week', 'instead of next week',
                   ],
                 },
                 {
@@ -3018,8 +4167,8 @@ function buildWorld3(): World {
           assistant: 'Detouring two avenues over or biking the greenway usually shaves fifteen minutes off evening errands.',
         },
         {
-          user: 'Clara Novak messaged that she packed up her teaching studio on Fourth Street because of the roadwork and moved all her student sessions to Harbor Arts Annex starting this month.',
-          assistant: 'Newer purpose-built studios are way quieter once jackhammers start outside downtown buildings.',
+          user: 'Clara Novak messaged that she packed up her Fourth Street rooms because of the roadwork and moved all her private sessions over to Harbor Arts Annex starting this month.',
+          assistant: 'Purpose-built annex spaces are way quieter once jackhammers start outside downtown blocks.',
         },
         {
           user: 'True, and Harbor Arts Annex has a covered bike rack right outside the courtyard.',

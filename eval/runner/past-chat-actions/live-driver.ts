@@ -10,6 +10,7 @@
  */
 import { Database } from 'bun:sqlite';
 import { execFile, execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -524,6 +525,64 @@ export async function buildGbrainWorldSlot(opts: {
         throw new Error('gbrain embed failed for ' + opts.world.id + ' (exit ' + embedRes.code + '): ' + tail);
       }
     }
+    // Warm boot and hold while gbrain's persistence consumer drains imported effects (reusing Cat40 Slot.warmBoot
+    // holdWhileDraining + queuedEffects readiness barrier) before snapshotting homeDir.
+    const drainInProgress = async (): Promise<boolean | null> => {
+      const r = await runGbrainCli(runEnv, ['sources', 'writer', 'status', '--json'], 120_000);
+      if (r.code !== 0) return null;
+      try {
+        const ingress = (JSON.parse(r.stdout) as { local_process_ingress?: unknown }).local_process_ingress;
+        return ingress && typeof ingress === 'object' ? 'draining' in ingress : null;
+      } catch {
+        return null;
+      }
+    };
+    const holdWhileDraining = async (deadline: number): Promise<void> => {
+      for (let idle = 0; ;) {
+        const draining = await drainInProgress();
+        if (draining === null) return;
+        idle = draining ? 0 : idle + 1;
+        if (idle === 2 || Date.now() + WARM_BOOT_DRAIN_POLL_MS > deadline) return;
+        await new Promise(r => setTimeout(r, WARM_BOOT_DRAIN_POLL_MS));
+      }
+    };
+    const buildRequire = createRequire(join(buildDir, 'package.json'));
+    const pgliteMain = buildRequire.resolve('@electric-sql/pglite');
+    const pgliteVector = buildRequire.resolve('@electric-sql/pglite/vector');
+    const pgliteTrgm = buildRequire.resolve('@electric-sql/pglite/contrib/pg_trgm');
+    const queuedPersistenceEffects = async (): Promise<number | null> => {
+      const script =
+        `const { PGlite } = await import(${JSON.stringify(pgliteMain)});` +
+        `const { vector } = await import(${JSON.stringify(pgliteVector)});` +
+        `const { pg_trgm } = await import(${JSON.stringify(pgliteTrgm)});` +
+        `const db = await PGlite.create({ dataDir: ${JSON.stringify(join(homeDir, 'brain.pglite'))}, extensions: { vector, pg_trgm } });` +
+        `const [{ ok }] = (await db.query("SELECT to_regclass('persistence_effects') IS NOT NULL AS ok")).rows;` +
+        `const n = ok ? (await db.query("SELECT count(*)::int AS n FROM persistence_effects WHERE state IN ('queued', 'running')")).rows[0].n : null;` +
+        `await db.close(); process.stdout.write(JSON.stringify(n));`;
+      const { stdout } = await execFileAsync('bun', ['-e', script], { encoding: 'utf8', timeout: 120_000 });
+      return JSON.parse(stdout.trim()) as number | null;
+    };
+
+    var warmTools: McpClient['tools'] = [];
+    var warmInstructions = '';
+    var warmAttempts = 0;
+    var queuedEffects: number | null = null;
+    do {
+      warmAttempts += 1;
+      const deadline = Date.now() + Math.min(WARM_BOOT_TIMEOUT_MS, 300_000);
+      const warmClient = new McpClient(runEnv, ['--surface', surface]);
+      warmClient.callTimeoutMs = 180_000;
+      try {
+        await warmClient.start(180_000);
+        await warmClient.call('entity', { name: 'pca_warm_probe_none' });
+        await holdWhileDraining(deadline);
+        warmTools = [...warmClient.tools];
+        warmInstructions = warmClient.instructions;
+      } finally {
+        await warmClient.close();
+      }
+      queuedEffects = await queuedPersistenceEffects();
+    } while (queuedEffects && warmAttempts < WARM_BOOT_ATTEMPTS);
   } finally {
     opts.proxy.unbind(slotId);
   }
@@ -531,62 +590,6 @@ export async function buildGbrainWorldSlot(opts: {
   if ((buildMeter.refused?.budget ?? 0) > 0) {
     throw new BudgetExceededError('Stage-0 budget refused during gbrain build for ' + opts.world.id);
   }
-
-  // Warm boot and hold while gbrain's persistence consumer drains imported effects (reusing Cat40 Slot.warmBoot
-  // holdWhileDraining + queuedEffects readiness barrier) before snapshotting homeDir.
-  const drainInProgress = async (): Promise<boolean | null> => {
-    const r = await runGbrainCli(runEnv, ['sources', 'writer', 'status', '--json'], 120_000);
-    if (r.code !== 0) return null;
-    try {
-      const ingress = (JSON.parse(r.stdout) as { local_process_ingress?: unknown }).local_process_ingress;
-      return ingress && typeof ingress === 'object' ? 'draining' in ingress : null;
-    } catch {
-      return null;
-    }
-  };
-  const holdWhileDraining = async (deadline: number): Promise<void> => {
-    for (let idle = 0; ;) {
-      const draining = await drainInProgress();
-      if (draining === null) return;
-      idle = draining ? 0 : idle + 1;
-      if (idle === 2 || Date.now() + WARM_BOOT_DRAIN_POLL_MS > deadline) return;
-      await new Promise(r => setTimeout(r, WARM_BOOT_DRAIN_POLL_MS));
-    }
-  };
-  const queuedPersistenceEffects = async (): Promise<number | null> => {
-    const pglite = join(buildDir, 'node_modules/@electric-sql/pglite/dist');
-    const script =
-      `const { PGlite } = await import(${JSON.stringify(pglite + '/index.js')});` +
-      `const { vector } = await import(${JSON.stringify(pglite + '/vector/index.js')});` +
-      `const { pg_trgm } = await import(${JSON.stringify(pglite + '/contrib/pg_trgm.js')});` +
-      `const db = await PGlite.create({ dataDir: ${JSON.stringify(join(homeDir, 'brain.pglite'))}, extensions: { vector, pg_trgm } });` +
-      `const [{ ok }] = (await db.query("SELECT to_regclass('persistence_effects') IS NOT NULL AS ok")).rows;` +
-      `const n = ok ? (await db.query("SELECT count(*)::int AS n FROM persistence_effects WHERE state IN ('queued', 'running')")).rows[0].n : null;` +
-      `await db.close(); process.stdout.write(JSON.stringify(n));`;
-    const { stdout } = await execFileAsync('bun', ['-e', script], { encoding: 'utf8', timeout: 120_000 });
-    return JSON.parse(stdout.trim()) as number | null;
-  };
-
-  let warmTools: McpClient['tools'] = [];
-  let warmInstructions = '';
-  let warmAttempts = 0;
-  let queuedEffects: number | null = null;
-  do {
-    warmAttempts += 1;
-    const deadline = Date.now() + Math.min(WARM_BOOT_TIMEOUT_MS, 300_000);
-    const warmClient = new McpClient(runEnv, ['--surface', surface]);
-    warmClient.callTimeoutMs = 180_000;
-    try {
-      await warmClient.start(180_000);
-      await warmClient.call('entity', { name: 'pca_warm_probe_none' });
-      await holdWhileDraining(deadline);
-      warmTools = [...warmClient.tools];
-      warmInstructions = warmClient.instructions;
-    } finally {
-      await warmClient.close();
-    }
-    queuedEffects = await queuedPersistenceEffects();
-  } while (queuedEffects && warmAttempts < WARM_BOOT_ATTEMPTS);
 
   if (queuedEffects && queuedEffects > 0) {
     throw new PastChatStage0Error(
@@ -1610,10 +1613,8 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       try { guard.uninstall(); } catch { /* best-effort */ }
     }
     if (openedHere && budgetRun) {
-      try {
-        closeRun(ledgerPath, budgetRun.runId);
-        closeLedger(ledgerPath);
-      } catch { /* best-effort */ }
+      try { closeRun(ledgerPath, budgetRun.runId); } catch { /* best-effort */ }
+      try { closeLedger(ledgerPath); } catch { /* best-effort */ }
     }
     throw err;
   } finally {
