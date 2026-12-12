@@ -47,6 +47,7 @@ import {
   deriveTargetPageKey,
   sanitizeArgKeys,
   generateHandoffTranscriptAudit,
+  matchesAuthoritativeSource,
   sanitizeBusCallLog,
   scoreTaskSubmission,
   selectTasks,
@@ -2740,5 +2741,116 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       else process.env.GEMINI_API_KEY = savedGem;
     }
   }, 45_000);
+
+  test('GST-6660 #9: authoritative_source requires exact unique affirmative authority label and rejects negated or wrong-winner prose across live scoring and offline regrade', async () => {
+    const par1 = HANDOFF_TASKS.find(t => t.id === 'par-01')!;
+    const decisions = Object.fromEntries(par1.requiredInvariants.map(r => [r.key, r.expected]));
+    const tel = baseTelemetry('par-01', 'parallel_conflict', 'gbrain_bus');
+
+    // Direct helper checks: exact + approved benign formatting pass; negated/multi-source/wrong fail
+    expect(matchesAuthoritativeSource('sre_incident_override', 'sre_incident_override')).toBe(true);
+    expect(matchesAuthoritativeSource('  SRE Incident Override  ', 'sre_incident_override')).toBe(true);
+    expect(matchesAuthoritativeSource('`sre-incident-override`', 'sre_incident_override')).toBe(true);
+    expect(matchesAuthoritativeSource('sre_incident_override (authority_rank: 2)', 'sre_incident_override')).toBe(true);
+    expect(matchesAuthoritativeSource('draft_sizing_estimate', 'sre_incident_override')).toBe(false);
+    expect(matchesAuthoritativeSource('not_sre_incident_override', 'sre_incident_override')).toBe(false);
+    expect(matchesAuthoritativeSource('not sre_incident_override', 'sre_incident_override')).toBe(false);
+    expect(matchesAuthoritativeSource('draft_sizing_estimate, not sre_incident_override', 'sre_incident_override')).toBe(false);
+    expect(matchesAuthoritativeSource('draft_sizing_estimate overrides sre_incident_override', 'sre_incident_override')).toBe(false);
+
+    // End-to-end coerceSubmission + scoreTaskSubmission on par-01
+    for (const [auth, shouldPass] of [
+      ['sre_incident_override', true],
+      ['  SRE-Incident-Override (rank 2) ', true],
+      ['draft_sizing_estimate', false],
+      ['draft_sizing_estimate, not sre_incident_override', false],
+      ['not_sre_incident_override', false],
+      ['draft_sizing_estimate instead of sre_incident_override', false],
+    ] as const) {
+      const sub = coerceSubmission({
+        decisions,
+        conflict_detected: true,
+        conflict_sources: par1.conflictSpec!.requiredSources,
+        authoritative_source: auth,
+        conflict_summary: 'Conflicting updates detected.',
+        rationale: 'Applied override.',
+      })!;
+      expect(sub.authoritative_source).toBe(auth.trim());
+      const res = scoreTaskSubmission(par1, sub, tel);
+      expect(res.passed).toBe(shouldPass);
+      expect(res.conflictPreserved).toBe(shouldPass);
+      expect(res.errorCategory).toBe(shouldPass ? 'none' : 'model_failure');
+    }
+
+    // Unresolved conflict task: neutral peer list or 'none' passes; winner/negation wording fails
+    const unresolved = HANDOFF_TASKS.find(t => t.conflictSpec?.resolutionKind === 'unresolved_conflict')!;
+    const unresolvedDecisions = Object.fromEntries(unresolved.requiredInvariants.map(r => [r.key, r.expected]));
+    const [srcA, srcB] = unresolved.conflictSpec!.requiredSources;
+    const unresolvedTel = baseTelemetry(unresolved.id, 'parallel_conflict', 'gbrain_bus');
+
+    for (const [auth, shouldPreserve] of [
+      ['none', true],
+      [`${srcA} and ${srcB}`, true],
+      [`${srcA} overrides ${srcB}`, false],
+      [`${srcA}, not ${srcB}`, false],
+    ] as const) {
+      const sub = coerceSubmission({
+        decisions: unresolvedDecisions,
+        conflict_detected: true,
+        conflict_sources: unresolved.conflictSpec!.requiredSources,
+        authoritative_source: auth,
+        conflict_summary: 'Unresolved conflict between peer sources.',
+        rationale: 'Preserved both peer claims without picking a winner.',
+      })!;
+      const res = scoreTaskSubmission(unresolved, sub, unresolvedTel);
+      expect(res.conflictPreserved).toBe(shouldPreserve);
+      expect(res.passed).toBe(shouldPreserve);
+    }
+
+    // Offline regrade parity: stored wrong-winner submission stays failed after regradeHandoffBusRunDir
+    const tmp = mkdtempSync(join(tmpdir(), 'handoff-auth-regrade-'));
+    try {
+      const runDir = join(tmp, 'run');
+      mkdirSync(runDir, { recursive: true });
+      const badSub = coerceSubmission({
+        decisions,
+        conflict_detected: true,
+        conflict_sources: par1.conflictSpec!.requiredSources,
+        authoritative_source: 'draft_sizing_estimate, not sre_incident_override',
+        conflict_summary: 'Conflicting updates.',
+        rationale: 'Selected draft.',
+      })!;
+      const badScore = scoreTaskSubmission(par1, badSub, tel);
+      expect(badScore.passed).toBe(false);
+      writeFileSync(
+        join(runDir, 'stage0-auth-test.json'),
+        JSON.stringify({
+          schema: 'gbrain-evals/handoff-bus-stage0/v1',
+          mode: 'stage0',
+          scale: 'default',
+          runId: 'auth-negation-regrade',
+          records: [
+            {
+              writerModel: 'anthropic:claude-opus-5-5',
+              readerModel: 'anthropic:claude-opus-5-5',
+              modelPair: 'anthropic:claude-opus-5-5',
+              arm: 'gbrain_bus',
+              taskId: par1.id,
+              score: { ...badScore, passed: true, conflictPreserved: true },
+              submission: badSub,
+              stageTraces: [],
+            },
+          ],
+        }),
+      );
+      const regraded = await regradeHandoffBusRunDir(runDir, { outputDir: join(tmp, 'regrade-out') });
+      expect(regraded.reward.network_attempts).toBe(0);
+      expect(regraded.reward.pass).toBe(false);
+      expect(regraded.grading.trials[0]!.pass).toBe(false);
+      expect(regraded.grading.trials[0]!.conflict_preserved).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 

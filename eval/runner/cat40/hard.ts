@@ -425,6 +425,7 @@ export async function runWithRetries(prior: number, runOnce: (attempt: number) =
     const rec = await runOnce(attempt);
     onAttempt(rec);
     if (rec.stop !== 'harness_error') return rec;
+    if (rec.run?.timed_out || rec.sessions?.some(s => s.run?.timed_out)) return null;
   }
   return null;
 }

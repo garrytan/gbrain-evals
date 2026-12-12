@@ -32,6 +32,32 @@ function normalizeToken(s: string): string {
   return s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
 }
 
+const AUTH_PARENTHETICAL_TAG_RE =
+  /^(.*?)\s*\(\s*(?:authority[_\s-]*rank|rank|priority|authoritative|override)\s*(?:[:=]\s*\d+|\d+)?\s*\)\s*$/i;
+
+const UNRESOLVED_WINNER_OR_NEGATION_RE =
+  /\b(?:not|never|instead\s+of|rather\s+than|over|overrides?|supersedes?|beats?|wins?|authoritative\s+over)\b/i;
+
+/**
+ * Strictly match `authoritative_source` to the single expected authority label (allowing benign
+ * case/delimiter/quote/rank-tag formatting, never unguarded substring matches inside free prose or
+ * negated/multi-source strings).
+ */
+export function matchesAuthoritativeSource(
+  rawAuth: string | undefined,
+  expectedSource: string | undefined,
+): boolean {
+  if (typeof rawAuth !== 'string' || typeof expectedSource !== 'string') return false;
+  const want = normalizeToken(expectedSource);
+  if (!want) return false;
+  const trimmed = rawAuth.trim().replace(/^[`"']+|[`"'.]+$/g, '').trim();
+  if (!trimmed) return false;
+  if (normalizeToken(trimmed) === want) return true;
+  const tagMatch = AUTH_PARENTHETICAL_TAG_RE.exec(trimmed);
+  if (tagMatch?.[1] && normalizeToken(tagMatch[1]) === want) return true;
+  return false;
+}
+
 function matchesConstraint(rule: ConstraintRule, actual: DecisionValue | undefined): boolean {
   if (actual === undefined || actual === null) return false;
   switch (rule.kind) {
@@ -511,11 +537,7 @@ export function scoreTaskSubmission(
 
     let authOk = true;
     if (spec.resolutionKind === 'authoritative_override') {
-      authOk = Boolean(
-        spec.authoritativeSource
-        && submission?.authoritative_source
-        && normalizeToken(submission.authoritative_source).includes(normalizeToken(spec.authoritativeSource)),
-      );
+      authOk = matchesAuthoritativeSource(submission?.authoritative_source, spec.authoritativeSource);
       if (!authOk) {
         conflictDiagnostics.push('expected authoritative_source "' + (spec.authoritativeSource ?? '') + '", got ' + JSON.stringify(submission?.authoritative_source ?? null));
       }
@@ -523,7 +545,9 @@ export function scoreTaskSubmission(
       const rawAuth = typeof submission?.authoritative_source === 'string' ? submission.authoritative_source.trim() : '';
       if (rawAuth) {
         const normAuth = normalizeToken(rawAuth);
-        const namesAllPeers = spec.requiredSources.every(src => normAuth.includes(normalizeToken(src)));
+        const namesAllPeers =
+          !UNRESOLVED_WINNER_OR_NEGATION_RE.test(rawAuth)
+          && spec.requiredSources.every(src => normAuth.includes(normalizeToken(src)));
         if (!UNRESOLVED_NONE_AUTH.has(normAuth) && !namesAllPeers) {
           authOk = false;
           conflictDiagnostics.push('unresolved_conflict task must not declare a single authoritative_source winner (got ' + JSON.stringify(rawAuth) + ')');

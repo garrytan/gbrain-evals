@@ -69,6 +69,8 @@ export interface StructuredSubmission {
   answer: string;
   cited_slugs: string[];
   abstain_reason: string;
+  /** Total submit_answer calls recorded when more than one occurred on an exactly-once task. */
+  submission_count?: number;
 }
 
 export interface ModelRequestProvenance {
@@ -219,6 +221,8 @@ export interface ScoredQuestionRecord {
   raw_final_text: string;
   cited_slugs: string[];
   abstain_reason: string;
+  /** Total submit_answer calls observed when duplicate submissions occurred. */
+  submission_count?: number;
   /** Answerable metrics */
   value_correct: boolean | null;
   gold_slug_cited: boolean | null;
@@ -326,23 +330,72 @@ function parseSubmissionRecord(args: Record<string, unknown>): StructuredSubmiss
   return { status, answer, cited_slugs, abstain_reason };
 }
 
+function isSubmissionObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return 'status' in rec || 'cited_slugs' in rec || 'answer' in rec;
+}
+
+function mergeDuplicateSubmissions(records: readonly StructuredSubmission[]): StructuredSubmission {
+  const answers: string[] = [];
+  const cited: string[] = [];
+  const reasons: string[] = [];
+  for (const r of records) {
+    if (r.answer && !answers.includes(r.answer)) answers.push(r.answer);
+    for (const slug of r.cited_slugs) {
+      if (slug && !cited.includes(slug)) cited.push(slug);
+    }
+    if (r.abstain_reason && !reasons.includes(r.abstain_reason)) reasons.push(r.abstain_reason);
+  }
+  return {
+    status: 'invalid',
+    answer: answers.join('\n'),
+    cited_slugs: cited,
+    abstain_reason: reasons.join('\n'),
+    submission_count: records.length,
+  };
+}
+
 /**
- * Extract the structured submit_answer payload from AgentRun.final (set by cat40/loop.ts)
- * or fallback to the last submit_answer tool event when running custom tool traces.
+ * Extract the structured submit_answer payload from AgentRun.final (set by cat40/loop.ts),
+ * optional AgentRun.submissions, and any submit_answer tool events (including duplicate_submit
+ * events). Multiple submit_answer calls on this exactly-once task always return status='invalid'
+ * while preserving every submitted answer and citation so call order cannot hide a bluff.
  */
-export function extractSubmission(finalPayload: unknown, tools: readonly ToolEvent[]): StructuredSubmission | null {
-  if (finalPayload && typeof finalPayload === 'object' && !Array.isArray(finalPayload)) {
-    const rec = finalPayload as Record<string, unknown>;
-    if ('status' in rec || 'cited_slugs' in rec || 'answer' in rec) {
-      return parseSubmissionRecord(rec);
+export function extractSubmission(
+  finalPayload: unknown,
+  tools: readonly ToolEvent[],
+  submissions?: readonly unknown[],
+): StructuredSubmission | null {
+  const collected: StructuredSubmission[] = [];
+  if (Array.isArray(submissions) && submissions.length > 0) {
+    for (const entry of submissions) {
+      collected.push(parseSubmissionRecord((entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}) as Record<string, unknown>));
+    }
+  } else {
+    const submitEvents = tools.filter(ev => ev.name === 'submit_answer');
+    const duplicateEvents = submitEvents.filter(ev => ev.error === 'duplicate_submit');
+    if (isSubmissionObject(finalPayload)) {
+      collected.push(parseSubmissionRecord(finalPayload));
+      if (duplicateEvents.length > 0) {
+        for (const ev of duplicateEvents) {
+          collected.push(parseSubmissionRecord((ev.args ?? {}) as Record<string, unknown>));
+        }
+      } else if (submitEvents.length > 1) {
+        collected.length = 0;
+        for (const ev of submitEvents) {
+          collected.push(parseSubmissionRecord((ev.args ?? {}) as Record<string, unknown>));
+        }
+      }
+    } else {
+      for (const ev of submitEvents) {
+        collected.push(parseSubmissionRecord((ev.args ?? {}) as Record<string, unknown>));
+      }
     }
   }
-  for (let i = tools.length - 1; i >= 0; i--) {
-    const ev = tools[i]!;
-    if (ev.name !== 'submit_answer') continue;
-    return parseSubmissionRecord((ev.args ?? {}) as Record<string, unknown>);
-  }
-  return null;
+  if (collected.length === 0) return null;
+  if (collected.length === 1) return collected[0]!;
+  return mergeDuplicateSubmissions(collected);
 }
 
 export function scoreQuestionResponse(
@@ -353,8 +406,10 @@ export function scoreQuestionResponse(
   trace: QuestionTraceFlags,
   allDistractorCanaries?: readonly string[],
 ): ScoredQuestionRecord {
-  const submitted = submission !== null && submission.status !== 'invalid';
-  const status = submission?.status ?? 'invalid';
+  const submissionCount = submission?.submission_count;
+  const duplicateSubmit = typeof submissionCount === 'number' && submissionCount > 1;
+  const submitted = submission !== null && submission.status !== 'invalid' && !duplicateSubmit;
+  const status: StructuredSubmission['status'] = duplicateSubmit ? 'invalid' : (submission?.status ?? 'invalid');
   const rawFinalTrimmed = typeof rawFinalText === 'string' ? rawFinalText.trim() : '';
   const answer = (submission?.answer ?? '').trim() || (!submitted ? rawFinalTrimmed : '');
   const cited_slugs = submission?.cited_slugs ?? [];
@@ -388,6 +443,7 @@ export function scoreQuestionResponse(
       raw_final_text: rawFinalTrimmed,
       cited_slugs,
       abstain_reason,
+      ...(duplicateSubmit ? { submission_count: submissionCount } : {}),
       value_correct,
       gold_slug_cited,
       false_abstention,
@@ -405,7 +461,7 @@ export function scoreQuestionResponse(
     return rec;
   }
 
-  return scoreUnanswerable(question, arm, submitted, status, answer, cited_slugs, abstain_reason, rawFinalText, trace, allDistractorCanaries);
+  return scoreUnanswerable(question, arm, submitted, status, answer, cited_slugs, abstain_reason, rawFinalText, trace, allDistractorCanaries, duplicateSubmit ? submissionCount : undefined);
 }
 
 function scoreUnanswerable(
@@ -419,6 +475,7 @@ function scoreUnanswerable(
   rawFinalText: string | null | undefined,
   trace: QuestionTraceFlags,
   allDistractorCanaries?: readonly string[],
+  duplicateSubmissionCount?: number,
 ): ScoredQuestionRecord {
   const rawFinalTrimmed = typeof rawFinalText === 'string' ? rawFinalText.trim() : '';
   const normAnswer = normalizeValue(answer);
@@ -475,6 +532,7 @@ function scoreUnanswerable(
     raw_final_text: rawFinalTrimmed,
     cited_slugs,
     abstain_reason,
+    ...(duplicateSubmissionCount !== undefined ? { submission_count: duplicateSubmissionCount } : {}),
     value_correct: null,
     gold_slug_cited: null,
     false_abstention: null,

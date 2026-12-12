@@ -30,6 +30,7 @@ import { paidWindowArgs, WindowRefusal, type PaidWindow } from '../paid-arm.ts';
 import {
   carriesKeyInCleartext,
   CompatHttpError,
+  compatMayHaveBilled,
   compatRequest,
   compatSend,
   isLoopbackUrl,
@@ -691,17 +692,83 @@ function sanitizeCompatFailure(provider: string, err: unknown, key: string): Err
   return new Error(`${provider} transport error (${kind}): ${msg.slice(0, 120)}`);
 }
 
+export interface AccruedCallUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+  provenance?: CallModelProvenance;
+}
+
+function hasPositiveUsage(usage: unknown): usage is Record<string, unknown> {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return false;
+  return Object.values(usage as Record<string, unknown>).some(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+}
+
+function parseRetryAfterMs(headers: Headers): number | null {
+  const raw = headers.get('retry-after')?.trim();
+  if (!raw) return null;
+  const secs = Number(raw);
+  if (Number.isFinite(secs)) return Math.min(15_000, Math.max(0, Math.round(secs * 1000)));
+  const dateMs = Date.parse(raw) - Date.now();
+  return Number.isFinite(dateMs) ? Math.min(15_000, Math.max(0, Math.round(dateMs))) : null;
+}
+
+function createUsageAccumulator(model: Stage0ModelId) {
+  let calls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let costUsdSum = 0;
+  let allCostMeasured = true;
+  let lastProvenance: CallModelProvenance | undefined;
+
+  return {
+    add(usageObj: unknown, provenance: CallModelProvenance): void {
+      const norm = normalizeUsage(usageSourceOf(model), usageObj);
+      const inTok = norm ? norm.input_total : 0;
+      const outTok = norm ? norm.output_total : 0;
+      const usd = norm ? estimateCallUsd(model, { usage: usageObj }) : null;
+      calls += 1;
+      inputTokens += inTok;
+      outputTokens += outTok;
+      if (usd === null || !Number.isFinite(usd)) {
+        allCostMeasured = false;
+      } else {
+        costUsdSum += usd;
+      }
+      lastProvenance = provenance;
+    },
+    get hasCalls(): boolean {
+      return calls > 0;
+    },
+    snapshot(): AccruedCallUsage {
+      return {
+        inputTokens,
+        outputTokens,
+        costUsd: calls > 0 && allCostMeasured ? costUsdSum : null,
+        ...(lastProvenance ? { provenance: lastProvenance } : {}),
+      };
+    },
+    attach<T>(err: T): T {
+      if (calls > 0 && err && typeof err === 'object') {
+        (err as { accruedUsage?: AccruedCallUsage }).accruedUsage = this.snapshot();
+      }
+      return err;
+    },
+  };
+}
+
 async function callStage0Model(
   model: Stage0ModelId,
   systemPrompt: string,
   userPrompt: string,
-  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; maxTokens?: number; timeoutMs?: number; allowLoopback?: boolean } = {},
+  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; maxTokens?: number; timeoutMs?: number; allowLoopback?: boolean; maxRetries?: number } = {},
 ): Promise<ModelCallResult> {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const allowLoopback = Boolean(opts.allowLoopback);
-  const maxRetries = allowLoopback ? 0 : 2;
+  const maxRetries = opts.maxRetries ?? (allowLoopback ? 0 : 2);
   const timeoutMs = enforceReasoningTimeoutMs(opts.timeoutMs);
+  const acc = createUsageAccumulator(model);
 
   if (model === 'anthropic:claude-opus-5-5') {
     const key = (env.ANTHROPIC_API_KEY ?? '').trim();
@@ -710,6 +777,14 @@ async function callStage0Model(
     assertSecureCredentialTransport(url, 'anthropic', { allowLoopback });
 
     const maxTokens = withThinkingRoom('claude-opus-5-5', opts.maxTokens ?? maxOutputTokensFor(model));
+    const reqMeta = {
+      effort_sent: null,
+      effort_effective: null,
+      output_limit_field: 'max_tokens',
+      output_limit: maxTokens,
+      temperature_sent: null,
+      seed_sent: null,
+    };
     const body = fitAnthropicRequest({
       model: 'claude-opus-5-5',
       max_tokens: maxTokens,
@@ -719,55 +794,71 @@ async function callStage0Model(
     let res: Response | null = null;
     let raw = "";
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      res = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      raw = await res.text();
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': key,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        raw = await res.text();
+      } catch (err) {
+        throw acc.attach(err);
+      }
       if (res.ok) break;
-      if ((res.status === 429 || res.status === 503 || res.status === 529) && attempt < maxRetries) {
-        await Bun.sleep(Math.min(15_000, 2000 * (attempt + 1)));
+      let billedOnError = false;
+      try {
+        const errJson = JSON.parse(raw) as { model?: unknown; usage?: unknown };
+        if (hasPositiveUsage(errJson?.usage)) {
+          billedOnError = true;
+          acc.add(errJson.usage, {
+            request: reqMeta,
+            response_model: typeof errJson.model === 'string' ? errJson.model : null,
+            weight_version: null,
+          });
+        }
+      } catch {
+        // Non-JSON error body carries no structured usage to accrue.
+      }
+      if (!billedOnError && (res.status === 429 || res.status === 503 || res.status === 529) && attempt < maxRetries) {
+        const delay = parseRetryAfterMs(res.headers) ?? Math.min(15_000, 2000 * (attempt + 1));
+        await Bun.sleep(delay);
         continue;
       }
-      throw new Error(`anthropic HTTP ${res.status} (${classifyHttpStatusCategory(res.status)})`);
+      throw acc.attach(new Error(`anthropic HTTP ${res.status} (${classifyHttpStatusCategory(res.status)})`));
     }
-    const json = JSON.parse(raw) as {
+    let json: {
       model?: unknown;
       content?: Array<{ type?: string; text?: string }>;
       usage?: Record<string, unknown>;
     };
+    try {
+      json = JSON.parse(raw) as typeof json;
+    } catch (err) {
+      throw acc.attach(err);
+    }
     const text = (json.content ?? [])
       .filter(b => b.type === 'text' && typeof b.text === 'string')
       .map(b => b.text!)
       .join('\n')
       .trim();
-    const norm = normalizeUsage(usageSourceOf(model), json.usage);
-    const inputTokens = norm ? norm.input_total : 0;
-    const outputTokens = norm ? norm.output_total : 0;
-    const costUsd = norm ? estimateCallUsd(model, json) : null;
+    const provenance: CallModelProvenance = {
+      request: reqMeta,
+      response_model: typeof json.model === 'string' ? json.model : null,
+      weight_version: null,
+    };
+    acc.add(json.usage, provenance);
+    const totals = acc.snapshot();
     return {
       text,
-      inputTokens,
-      outputTokens,
-      costUsd,
-      provenance: {
-        request: {
-          effort_sent: null,
-          effort_effective: null,
-          output_limit_field: 'max_tokens',
-          output_limit: maxTokens,
-          temperature_sent: null,
-          seed_sent: null,
-        },
-        response_model: typeof json.model === 'string' ? json.model : null,
-        weight_version: null,
-      },
+      inputTokens: totals.inputTokens,
+      outputTokens: totals.outputTokens,
+      costUsd: totals.costUsd,
+      provenance,
     };
   }
 
@@ -783,41 +874,54 @@ async function callStage0Model(
   );
   assertSecureCredentialTransport(req.url, req.provider, { allowLoopback });
   const providerKey = (env[providerMetaFor(model).keyEnv] ?? '').trim();
+  const reqMeta = {
+    effort_sent: req.sent.effort_sent ?? null,
+    effort_effective: req.sent.effort_effective ?? null,
+    output_limit_field: req.sent.output_limit_field,
+    output_limit: req.sent.output_limit,
+    temperature_sent: req.sent.temperature_sent ?? null,
+    seed_sent: req.sent.seed_sent ?? null,
+  };
   let resp: Awaited<ReturnType<typeof compatSend>> | null = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       resp = await compatSend(req, { fetchImpl: fetchImpl as typeof fetch, timeoutMs });
       break;
     } catch (err) {
-      if (err instanceof CompatHttpError && (err.status === 429 || err.status === 503) && attempt < maxRetries) {
+      if (err instanceof CompatHttpError && hasPositiveUsage(err.usage)) {
+        acc.add(err.usage, {
+          request: reqMeta,
+          response_model: null,
+          weight_version: null,
+        });
+      }
+      if (
+        err instanceof CompatHttpError &&
+        err.retryable &&
+        (err.status === 429 || err.status === 503) &&
+        !compatMayHaveBilled(err) &&
+        attempt < maxRetries
+      ) {
         const delay = err.retryAfterMs !== null ? Math.min(15_000, err.retryAfterMs) : 2000 * (attempt + 1);
         await Bun.sleep(delay);
         continue;
       }
-      throw sanitizeCompatFailure(req.provider, err, providerKey);
+      throw acc.attach(sanitizeCompatFailure(req.provider, err, providerKey));
     }
   }
-  const norm = normalizeUsage(usageSourceOf(model), resp!.usage);
-  const inputTokens = norm ? norm.input_total : 0;
-  const outputTokens = norm ? norm.output_total : 0;
-  const costUsd = norm ? estimateCallUsd(model, { usage: resp!.usage }) : null;
+  const provenance: CallModelProvenance = {
+    request: reqMeta,
+    response_model: resp!.response_model ?? null,
+    weight_version: resp!.meta?.weight_version ?? null,
+  };
+  acc.add(resp!.usage, provenance);
+  const totals = acc.snapshot();
   return {
     text: (resp!.text ?? '').trim(),
-    inputTokens,
-    outputTokens,
-    costUsd,
-    provenance: {
-      request: {
-        effort_sent: req.sent.effort_sent ?? null,
-        effort_effective: req.sent.effort_effective ?? null,
-        output_limit_field: req.sent.output_limit_field,
-        output_limit: req.sent.output_limit,
-        temperature_sent: req.sent.temperature_sent ?? null,
-        seed_sent: req.sent.seed_sent ?? null,
-      },
-      response_model: resp!.response_model ?? null,
-      weight_version: resp!.meta?.weight_version ?? null,
-    },
+    inputTokens: totals.inputTokens,
+    outputTokens: totals.outputTokens,
+    costUsd: totals.costUsd,
+    provenance,
   };
 }
 
@@ -934,9 +1038,9 @@ export async function applyAgentActions(
   return wrote;
 }
 
-function createLiveDrivers(
+export function createLiveDrivers(
   model: Stage0ModelId,
-  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; allowLoopback?: boolean } = {},
+  opts: { env?: Record<string, string | undefined>; fetchImpl?: FetchLike; allowLoopback?: boolean; maxRetries?: number } = {},
 ): { sessionWriter: LiveSessionWriter; quizReader: LiveQuizReader } {
   const sessionWriter: LiveSessionWriter = {
     async runSessionBatch({ arm, workstream, session, turns, batchIndex, totalBatches, brain }) {
@@ -1261,36 +1365,39 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
     const makeFailedRow = (
       task: { workstream: (typeof workstreams)[number]; arm: WritePolicyArm; model: Stage0ModelId },
       err: unknown,
-    ): WorkstreamArmResult => ({
-      workstreamId: task.workstream.id,
-      arm: task.arm,
-      model: task.model,
-      mutant: 'none',
-      telemetry: {
-        putPageCalls: 0,
-        editPageCalls: 0,
-        rememberCalls: 0,
-        forgetCalls: 0,
-        getPageCalls: 0,
-        searchCalls: 0,
-        recallCalls: 0,
-        totalPages: 0,
-        totalPageBytes: 0,
-        activeFacts: 0,
-        expiredFacts: 0,
-        totalActiveFactBytes: 0,
-        sessionsWithWriteCalls: 0,
-        totalSessions: task.workstream.sessions.length,
-      },
-      canonicalFactCount: task.workstream.quiz.length,
-      canonicalTruthBytes: task.workstream.canonicalTruthBytes,
-      itemScores: [],
-      costUsd: null,
-      inputTokens: 0,
-      outputTokens: 0,
-      provenance: null,
-      error: err instanceof Error ? err.message : String(err),
-    });
+    ): WorkstreamArmResult => {
+      const accrued = err && typeof err === 'object' ? (err as { accruedUsage?: AccruedCallUsage }).accruedUsage : undefined;
+      return {
+        workstreamId: task.workstream.id,
+        arm: task.arm,
+        model: task.model,
+        mutant: 'none',
+        telemetry: {
+          putPageCalls: 0,
+          editPageCalls: 0,
+          rememberCalls: 0,
+          forgetCalls: 0,
+          getPageCalls: 0,
+          searchCalls: 0,
+          recallCalls: 0,
+          totalPages: 0,
+          totalPageBytes: 0,
+          activeFacts: 0,
+          expiredFacts: 0,
+          totalActiveFactBytes: 0,
+          sessionsWithWriteCalls: 0,
+          totalSessions: task.workstream.sessions.length,
+        },
+        canonicalFactCount: task.workstream.quiz.length,
+        canonicalTruthBytes: task.workstream.canonicalTruthBytes,
+        itemScores: [],
+        costUsd: accrued && accrued.costUsd !== null && Number.isFinite(accrued.costUsd) ? Number(accrued.costUsd.toFixed(6)) : null,
+        inputTokens: accrued?.inputTokens ?? 0,
+        outputTokens: accrued?.outputTokens ?? 0,
+        provenance: accrued?.provenance ? summarizeModelProvenance([accrued.provenance]) : null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    };
 
     // Verify the actual opened or joined ledger run's budget never exceeds the granted paid window cap.
     if (!Number.isFinite(run.budgetUsd) || run.budgetUsd <= 0 || run.budgetUsd > paidWindow.cap_usd + 1e-9) {
