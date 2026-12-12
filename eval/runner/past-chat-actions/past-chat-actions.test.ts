@@ -1139,6 +1139,18 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
         PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
       ),
     ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, id: 123 as unknown as string }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
+    expect(() =>
+      assertUniqueStage0Inputs(
+        [{ world: { ...w1, tasks: [{ ...w1.tasks[0]!, id: 456 as unknown as string }] }, worldDir: '/tmp/a' }],
+        PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+      ),
+    ).toThrow(PastChatStage0Error);
 
     // red-team#4: send_message(draft_id) refuses an already-sent message (sent messages stay immutable).
     const srvMsg = new TaskServicesServer(w1.serviceState!);

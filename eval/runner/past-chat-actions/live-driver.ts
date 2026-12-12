@@ -796,7 +796,7 @@ export function assertUniqueStage0Inputs(
 
   for (const entry of loadedWorlds) {
     const wid = entry.world.id;
-    if (!wid || !safeIdRe.test(wid) || wid === '.' || wid === '..') {
+    if (typeof wid !== 'string' || !wid || !safeIdRe.test(wid) || wid === '.' || wid === '..') {
       throw new PastChatStage0Error('ARTIFACT_INVALID', 'Invalid world id for Stage-0 output paths: ' + JSON.stringify(wid));
     }
     if (seenWorldIds.has(wid)) {
@@ -818,7 +818,7 @@ export function assertUniqueStage0Inputs(
 
     const seenTaskIds = new Set<string>();
     for (const task of entry.world.tasks) {
-      if (!task.id || !safeIdRe.test(task.id) || task.id === '.' || task.id === '..') {
+      if (typeof task.id !== 'string' || !task.id || !safeIdRe.test(task.id) || task.id === '.' || task.id === '..') {
         throw new PastChatStage0Error('ARTIFACT_INVALID', 'Invalid task id in world ' + wid + ': ' + JSON.stringify(task.id));
       }
       if (seenTaskIds.has(task.id)) {
@@ -922,6 +922,7 @@ export interface LiveStage0Summary {
   trials_completed: number;
   regrade: OfflineRegradeResult;
   regrade_parity_ok: boolean;
+  regrade_parity_mismatches: string[];
   ledger_committed_usd: number;
   ledger_reconciled_usd: number;
 }
@@ -1203,13 +1204,13 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
 
     const status = ledgerStatus({ ledgerPath, runId: budgetRun.runId });
     const committedUsd = status.run?.committed_usd ?? status.totals.committed_usd;
-    let reconciledUsd = committedUsd;
+    let reconciledUsd = 0;
     if (existsSync(ledgerPath)) {
       const roDb = new Database(ledgerPath, { readonly: true });
       try {
         const row = roDb
-          .query('SELECT COALESCE(SUM(actual_usd), 0) AS total FROM entries WHERE run_id = ? AND status = ?')
-          .get(budgetRun.runId, 'reconciled') as { total?: number } | null;
+          .query('SELECT COALESCE(SUM(actual_usd), 0) AS total FROM entries WHERE run_id = ? AND actual_usd IS NOT NULL')
+          .get(budgetRun.runId) as { total?: number } | null;
         if (row && typeof row.total === 'number' && Number.isFinite(row.total)) {
           reconciledUsd = row.total;
         }
@@ -1224,10 +1225,17 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     const gradingJson = JSON.parse(readFileSync(regrade.paths.grading, 'utf8')) as {
       trials: Array<{ trial_id: string; infra_error: boolean; grade: { pass: boolean } }>;
     };
-    const parityOk =
-      regrade.network_attempts === 0 &&
-      gradingJson.trials.length === livePassByTrial.size &&
-      gradingJson.trials.every(t => livePassByTrial.get(t.trial_id) === (!t.infra_error && t.grade.pass));
+    const parityMismatches: string[] = [];
+    if (regrade.network_attempts !== 0) parityMismatches.push('network_attempts=' + regrade.network_attempts);
+    if (gradingJson.trials.length !== livePassByTrial.size) {
+      parityMismatches.push('trial_count:' + gradingJson.trials.length + '!=' + livePassByTrial.size);
+    }
+    for (const t of gradingJson.trials) {
+      if (livePassByTrial.get(t.trial_id) !== (!t.infra_error && t.grade.pass)) {
+        parityMismatches.push(t.trial_id);
+      }
+    }
+    const parityOk = parityMismatches.length === 0;
 
     const summary: LiveStage0Summary = {
       schema: PAST_CHAT_ACTIONS_SCHEMA,
@@ -1243,6 +1251,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       trials_completed: trialFiles.length,
       regrade,
       regrade_parity_ok: parityOk,
+      regrade_parity_mismatches: parityMismatches,
       ledger_committed_usd: committedUsd,
       ledger_reconciled_usd: reconciledUsd,
     };
