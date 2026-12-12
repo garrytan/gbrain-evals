@@ -2,7 +2,7 @@
  * Frontier roster validation, Stage-0 mechanical smoke gate, separate artifact-only offline regrade,
  * and keyless planted-bug --selftest for past-chat-actions.
  */
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, tmpdir, totalmem } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -1032,6 +1032,12 @@ export function buildSelftestFixtureWorld(): World {
 
 /** Write a keyless Stage-0 fixture run directory suitable for testing offline regrade & audit output. */
 export function writeDryRunFixtureRunDir(targetDir: string, runId = 'pca-dryrun-stage0'): SavedRunManifest {
+  if (existsSync(targetDir)) {
+    const stat = lstatSync(targetDir);
+    if (!stat.isDirectory() || readdirSync(targetDir).length > 0) {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Dry-run target directory must be new or empty: ' + targetDir);
+    }
+  }
   const world = buildSelftestFixtureWorld();
   const initial = world.serviceState!;
   mkdirSync(join(targetDir, 'worlds'), { recursive: true });

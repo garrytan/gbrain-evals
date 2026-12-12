@@ -149,8 +149,11 @@ describe('checkWorld', () => {
     (world.serviceState!.contacts![0] as Record<string, unknown>)['seat_14C_contact'] = true;
     (world.serviceState!.catalog![0] as Record<string, unknown>)['seat_14C_catalog'] = true;
     (world.serviceState!.orders![0] as Record<string, unknown>)['seat_14C_pref'] = true;
-    // Unlisted custom root key on serviceState must still be leak-checked.
+    // Unlisted custom root key and numeric leaves on serviceState must still be leak-checked.
     (world.serviceState as Record<string, unknown>).profileHint = 'Talia Brennan';
+    world.facts.push({ id: 'budget', value: '150' });
+    world.conversations[0]!.body += ' Keep the budget under 150.';
+    (world.serviceState!.orders![0] as Record<string, unknown>).budget = 150;
     const leaks = checkWorld(world).leaks.filter(l => l.place === 'service_state');
     expect(leaks).toContainEqual({ fact: 'niece-allergy', form: 'sesame', place: 'service_state', at: 'serviceState.catalog[0].attributes.note' });
     expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.seat_14C_root' });
@@ -158,6 +161,7 @@ describe('checkWorld', () => {
     expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.catalog[0].seat_14C_catalog' });
     expect(leaks).toContainEqual({ fact: 'seat', form: '14c', place: 'service_state', at: 'serviceState.orders[0].seat_14C_pref' });
     expect(leaks).toContainEqual({ fact: 'niece-name', form: 'talia brennan', place: 'service_state', at: 'serviceState.profileHint' });
+    expect(leaks).toContainEqual({ fact: 'budget', form: '150', place: 'service_state', at: 'serviceState.orders[0].budget' });
 
     // Duplicate serviceState record IDs and invalid requiredChange operation/targetId are flagged as world problems.
     const badWorld = cleanWorld();

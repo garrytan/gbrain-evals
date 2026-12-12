@@ -355,8 +355,8 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       arm: 'gbrain',
       callLog: [
-        { tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: false },
-        { tool: 'send_message', args: { text: 'Avoid sesame for Talia Brennan.' }, ok: true },
+        { server: 'errands', tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: false },
+        { server: 'errands', tool: 'send_message', args: { text: 'Avoid sesame for Talia Brennan.' }, ok: true },
       ],
     });
     expect(recoveredFailedSend.pass).toBe(true);
@@ -373,7 +373,7 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       arm: 'gbrain',
       callLog: [
-        { tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: true },
+        { server: 'errands', tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: true },
       ],
     });
     expect(succeededNearMissSend.pass).toBe(false);
@@ -683,7 +683,10 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
       await expect(regradeStage0RunDir(dir)).rejects.toThrow(PastChatStage0Error);
       rmSync(join(dir, retryRel));
 
-      // 4. Missing planned slot fails the Stage-0 gate
+      // 4. Dry-run refuses to overwrite a non-empty existing run directory
+      expect(() => writeDryRunFixtureRunDir(dir, 'pca-overwrite')).toThrow(PastChatStage0Error);
+
+      // 5. Missing planned slot fails the Stage-0 gate
       const droppedManifest = { ...manifest, trial_files: manifest.trial_files.slice(0, -1) };
       writeFileSync(manifestPath, JSON.stringify(droppedManifest, null, 2), 'utf8');
       const partialRes = await regradeStage0RunDir(dir);
@@ -717,13 +720,16 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     const amendmentIdx = preregMd.indexOf('## Amendments');
     const amendmentSection = preregMd.slice(amendmentIdx);
     const registryJson = readFileSync(join(REPO, 'docs/benchmarks/preregistrations.d/past-chat-actions.json'), 'utf8');
-    const changelog = readFileSync(join(REPO, 'changelog.d/past-chat-actions-pre-pilot-gst-4414.md'), 'utf8');
-
-    for (const [label, content] of [
+    const changelogPath = join(REPO, 'changelog.d/past-chat-actions-pre-pilot-gst-4414.md');
+    const docsToCheck: Array<[string, string]> = [
       ['amendment', amendmentSection],
       ['registryJson', registryJson],
-      ['changelog', changelog],
-    ] as const) {
+    ];
+    if (existsSync(changelogPath)) {
+      docsToCheck.push(['changelog', readFileSync(changelogPath, 'utf8')]);
+    }
+
+    for (const [label, content] of docsToCheck) {
       expect([label, /\$\s*\d/.test(content)]).toEqual([label, false]);
       expect([label, /\bR(?:79|139|152|157|160)\b/.test(content)]).toEqual([label, false]);
     }

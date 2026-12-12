@@ -387,7 +387,11 @@ function collectStringsAt(
     if (value.trim() !== '') out.push({ path, text: value, allowScope });
     return;
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) out.push({ path, text: String(value), allowScope });
+    return;
+  }
+  if (typeof value === 'boolean') return;
   if (Array.isArray(value)) {
     value.forEach((item, idx) => collectStringsAt(item, path + '[' + idx + ']', allowScope, out));
     return;
