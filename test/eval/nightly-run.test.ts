@@ -62,7 +62,7 @@ describe('tiers and the ancestor check', () => {
     expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
     const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: 'd', k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
     expect(resumePlan(m, saved).find(r => r.suite.id === 'cat40-hard-m')?.readers).toEqual(['claude-opus-5-5', 'gpt-6.2-sol']);
-    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.2-astra', 'gemini-4-neon': 'gpt-6.2-astra' });
+    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.3-astra', 'gemini-4-neon': 'gpt-6.3-astra' });
   });
 
   test('matrix on stable: Cat 40 world M runs one trial (its config\'s stable_trials), the write-agent suites keep three, master keeps three, and --k still wins', () => {
@@ -113,16 +113,16 @@ describe('adapter commands', () => {
   test('readers and judges: GPT-6 Astra judges Claude and particle-1 rows, so the two share a judge, and Claude Opus 5.5 judges GPT rows', () => {
     expect(qualifiedModel('claude-opus-5-5')).toBe('anthropic:claude-opus-5-5');
     expect(qualifiedModel('gpt-6.1-sol')).toBe('openai:gpt-6.1-sol');
-    expect(judgeFor('claude-opus-5-5')).toBe('openai:gpt-6.2-astra');
-    expect(judgeFor('particle-1')).toBe('openai:gpt-6.2-astra');
-    expect(judgeFor('particle:particle-1')).toBe('openai:gpt-6.2-astra');
+    expect(judgeFor('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
+    expect(judgeFor('particle-1')).toBe('openai:gpt-6.3-astra');
+    expect(judgeFor('particle:particle-1')).toBe('openai:gpt-6.3-astra');
     expect(judgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-5');
     expect(qualifiedModel('gemini-4-neon')).toBe('gemini:gemini-4-neon');
-    expect(judgeFor('gemini-4-neon')).toBe('openai:gpt-6.2-astra');
-    expect(judgeFor('gemini:gemini-4-neon')).toBe('openai:gpt-6.2-astra');
-    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.2-astra');
+    expect(judgeFor('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
+    expect(judgeFor('gemini:gemini-4-neon')).toBe('openai:gpt-6.3-astra');
+    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.3-astra');
     expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-5');
-    expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.2-astra');
+    expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.3-astra');
   });
 
   test('Cat 40: the gbrain-hard arm on world M with the dev set\'s tasks; scripted on keyword-only slots on a fake night; the paid night joins the ledger run', () => {
@@ -159,9 +159,9 @@ describe('adapter commands', () => {
     const dirs = { root: '/r', slots: '/s', cells: '/c' };
     const groups = cat40CellGroups(run, ctx(), '/w', dirs);
     expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
-    expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.2-astra');
+    expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.3-astra');
     expect(groups[0]!.cmd).not.toContain('--compact-context');
-    expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.2-astra');
+    expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.3-astra');
     expect(groups[1]!.cmd).toContain('--compact-context');
     expect(() => checkRunnerFlags(groups[1]!.cmd.slice(groups[1]!.cmd.indexOf('--dev-set')))).not.toThrow();
     expect(() => checkRunnerFlags(groups[0]!.cmd.slice(groups[0]!.cmd.indexOf('--dev-set')))).not.toThrow();

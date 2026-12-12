@@ -18,6 +18,8 @@ export type FrontierReasoningModelId =
   | 'claude-opus-5-5'
   | 'gemini-4-neon'
   | 'gemini-4-carbon'
+  | 'gpt-6.3-astra'
+  | 'gpt-6.2-astra'
   | 'particle-1';
 
 export interface ReasoningLoopDefaults {
@@ -68,6 +70,26 @@ export const FRONTIER_REASONING_DEFAULTS: Readonly<Record<FrontierReasoningModel
     max_output_tokens_ceiling: 49_152,
     thinking_budget: 16_384,
     thinking_budget_ceiling: 32_768,
+  },
+  'gpt-6.3-astra': {
+    model: 'gpt-6.3-astra',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 64_000,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 48_000,
+  },
+  'gpt-6.2-astra': {
+    model: 'gpt-6.2-astra',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 64_000,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 48_000,
   },
   'particle-1': {
     model: 'particle-1',
@@ -218,7 +240,7 @@ export function defaultReasoningLoopConfig(model: string): ReasoningLoopConfig |
 /** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-11-21). */
 export const CURRENT_GENERATION: readonly string[] = [
   'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
-  'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-luna',
+  'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-luna',
   'gemini-4-neon', 'particle-1',
 ];
 

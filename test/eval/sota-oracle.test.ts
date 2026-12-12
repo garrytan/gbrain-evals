@@ -102,13 +102,13 @@ describe('the oracle work directory', () => {
 });
 
 describe('oracle specs', () => {
-  test('judges with the nightly\'s QA judge for the reader\'s family: GPT-6.2 Astra grades Claude and particle-1 answers, Opus grades GPT answers', () => {
+  test('judges with the nightly\'s QA judge for the reader\'s family: GPT-6.3 Astra grades Claude and particle-1 answers, Opus grades GPT answers', () => {
     const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'gemini:gemini-4-neon', 'particle:particle-1'];
-    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.2-astra', 'anthropic:claude-opus-5-5', 'openai:gpt-6.2-astra', 'openai:gpt-6.2-astra']);
+    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.3-astra', 'anthropic:claude-opus-5-5', 'openai:gpt-6.3-astra', 'openai:gpt-6.3-astra']);
     expect(readers.map(oracleJudge)).toEqual(readers.map(judgeFor));
   });
 
-  test('the judge is part of the spec: a row graded by GPT-6 Astra is stale under GPT-6.2 Astra and names the change', () => {
+  test('the judge is part of the spec: a row graded by GPT-6 Astra is stale under GPT-6.3 Astra and names the change', () => {
     const spec = oracleSpec('lme-s', 'anthropic:claude-opus-5-5');
     const item = poolItems('lme-s')[0]!;
     const cache = new OutcomeCache(scratch());
@@ -116,15 +116,15 @@ describe('oracle specs', () => {
       usage: { reader_input: 5317, reader_output: 40, judge_input: 600, judge_output: 5 }, at: '2026-11-23T00:00:00.000Z', source: 'GBEV-119 refresh' }]);
     const f = freshness(cache, spec, [item]);
     expect([f.hits.size, f.stale.map(s => s.changed)]).toEqual([0, [['judge']]]);
-    expect(staleMessage(f, 'items.txt', 'cache')).toContain('changed judge: openai:gpt-6-astra -> openai:gpt-6.2-astra (1 rows)');
+    expect(staleMessage(f, 'items.txt', 'cache')).toContain('changed judge: openai:gpt-6-astra -> openai:gpt-6.3-astra (1 rows)');
   });
 
   test('Opus and OpenAI take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, gemini-4-neon its 32,768-token floor, and the pool is the nightly suites\' items', () => {
-    expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.2-astra', system: 'oracle' });
+    expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.3-astra', system: 'oracle' });
     expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
     expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5' });
-    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.2-astra' });
-    expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.2-astra' });
+    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.3-astra' });
+    expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.3-astra' });
     expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
     expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1']);
     expect(EXPORT_READER).toBe('openai:gpt-6.1-sol');

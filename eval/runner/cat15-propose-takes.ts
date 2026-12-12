@@ -213,7 +213,7 @@ export function buildExtractionPrompt(pageBody: string): string {
 // ─── Anthropic clients ─────────────────────────────────────────────
 
 export const DEFAULT_EXTRACT_MODEL = 'claude-opus-5-5';
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.2-astra';
+export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
 const EXTRACT_MODEL = process.env.CAT15_MODEL ?? DEFAULT_EXTRACT_MODEL;
 const JUDGE_MODEL = process.env.CAT15_JUDGE_MODEL ?? DEFAULT_JUDGE_MODEL;
 const JUDGE_TEMPERATURE = 0;

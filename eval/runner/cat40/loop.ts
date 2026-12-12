@@ -1261,7 +1261,7 @@ export function attemptReceipt(model: string, a: ProviderAttempt, ids: Pick<Usag
 /** One plain text completion (the claims judges), priced like an agent call. particle-1 never judges, so it is refused. */
 export async function runAgentText(model: string, system: string, user: string): Promise<{ text: string; usd: number }> {
   if (provider(model) === 'particle') throw new Error(`${model} never judges (plan GST-605: particle-1 answers and acts, it does not grade); pass a judge such as gpt-6.1-sol`);
-  if (provider(model) === 'gemini') throw new Error(`${model} is not a Cat 40 claims judge (runAgentText routes OpenAI and Anthropic judges only); pass a cross-family judge such as claude-opus-5-5 or gpt-6.2-astra`);
+  if (provider(model) === 'gemini') throw new Error(`${model} is not a Cat 40 claims judge (runAgentText routes OpenAI and Anthropic judges only); pass a cross-family judge such as claude-opus-5-5 or gpt-6.3-astra`);
   if (provider(model) === 'openai') {
     const res = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
       body: JSON.stringify({ model, instructions: system, input: user, max_output_tokens: 8000, reasoning: { effort: 'low' } }) });

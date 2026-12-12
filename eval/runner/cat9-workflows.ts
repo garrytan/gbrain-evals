@@ -289,7 +289,7 @@ export interface RunCat9Options extends Cat9Config {
 }
 
 export const CAT9_CATEGORY = 'cat9-workflows';
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.2-astra';
+export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
 
 // ─── Runner ──────────────────────────────────────────────────────────
 

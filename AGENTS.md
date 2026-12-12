@@ -12,7 +12,7 @@ and a run's first table shows both with cost per correct answer. Sonnet and Haik
 never models under test (agents, readers, optimization targets) or stand-ins for a frontier model, unless a run asks a
 question about that tier and says so. Judges are separate: a protocol's judge stays, and a cheaper judge is fine where
 the protocol allows one, as long as no model judges its own family's rows (so no Google model judges `gemini-4-neon`'s
-counted rows — use a non-Google judge such as `openai:gpt-6.2-astra` or `anthropic:claude-opus-5-5`, and R138 blind
+counted rows — use a non-Google judge such as `openai:gpt-6.3-astra` or `anthropic:claude-opus-5-5`, and R138 blind
 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). `gpt-6.2-sol`
 stays priced and routable only for explicit OpenAI/Codex harness tests, frozen or in-flight preregistrations, and
 published historical rows, which keep their original models.
@@ -35,6 +35,12 @@ claim instead of appending an update beside it, and add the changelog entry in t
 README's current state is three parts: what gbrain does, current results, and how gbrain compares with other systems.
 
 ## Changelog
+
+### 2026-12-11: Wire openai:gpt-6.3-astra as the active OpenAI frontier judge (R160)
+
+The model summary updates the active cross-family OpenAI frontier judge example from `openai:gpt-6.2-astra` to
+`openai:gpt-6.3-astra` for new runs (per Garry Tan's 2026-12-11 R160 directive), while keeping `gpt-6.2-astra` and
+`gpt-6-astra` priced and routable for frozen preregistrations, historical receipts, and replays.
 
 ### 2026-12-06: Replace gpt-6.2-sol with gemini-4-neon in the active frontier roster
 
