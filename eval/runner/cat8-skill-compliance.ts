@@ -420,7 +420,7 @@ function writeCat8Artifacts(
     });
   }
 
-  if (transcripts.length === 0) return undefined;
+  if (transcripts.length === 0 && trialMetas.length === 0) return undefined;
 
   const adapterName = route.provider === 'anthropic' ? 'claude-sonnet-with-tools' : `${route.provider}-with-tools`;
   const scorecard: Scorecard = {
@@ -482,7 +482,13 @@ function writeCat8Artifacts(
   writeFileSync(
     join(emitted.dir, 'cat8-run-config.json'),
     JSON.stringify(
-      { enable_threshold: Boolean(opts.enableThreshold), thresholds: runThresholds, run_invalid: summary.run_invalid },
+      {
+        enable_threshold: Boolean(opts.enableThreshold),
+        thresholds: runThresholds,
+        run_invalid: summary.run_invalid,
+        run_complete: true,
+        probes_total: summary.n_total,
+      },
       null,
       2,
     ) + '\n',

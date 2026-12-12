@@ -142,19 +142,40 @@ export function scoreQuizItem(
     retrievalStaleTraps,
     retrievalStaleExposed: retrievalStaleTraps.length > 0,
     retrievedTokens,
-    ...(retrievedText ? { retrievedEvidenceText: retrievedText.slice(0, 8000) } : {}),
+    ...(retrievedText
+      ? {
+          retrievedEvidenceText: retrievedText,
+          ...(retrievedText.length >= 8000 ? { retrievedEvidenceTruncated: false } : {}),
+        }
+      : {}),
   };
 }
 
 /**
  * Extract the concise `<attributeLabel>: <value>` clause from a line without copying surrounding
- * historical preambles (such as "superseding prior v2 (...). Locked <label>: <value>.").
+ * historical preambles or trailing supersession/provenance notes (such as
+ * "(superseding v2 2026-10-04 UTC)", "(replacing ...)", or ", superseding v2 ...").
  */
 function extractAttributeClause(line: string, attributeLabel: string): string {
-  const re = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*([^\\n;?.]+(?:\\.\\d+[^\\n;?.]*)?)`, 'i');
-  const m = re.exec(line);
-  if (m && m[1]) {
-    const val = m[1].trim().replace(/\s*\((?:confirmed|tentative|abandoned|historical|prior|copied)[^)]*\)\s*$/i, '').trim();
+  const labelRe = new RegExp(`${escapeRegex(attributeLabel)}\\s*:\\s*`, 'i');
+  const labelMatch = labelRe.exec(line);
+  if (labelMatch) {
+    // Strip parenthetical and inline supersession/provenance clauses BEFORE sentence-boundary splitting
+    // so decimals inside "(replacing 1.0% ...)" never prematurely cut the value at a second period.
+    const rest = line
+      .slice(labelMatch.index + labelMatch[0].length)
+      .split(/\r?\n/)[0]!
+      .replace(
+        /\s*\((?:confirmed|tentative|abandoned|historical|prior|copied|supersed(?:ing|ed)|replac(?:ing|ed)|updated|moving\s+on|formerly|previously|from|instead\s+of|overriding)[^)]*\)/gi,
+        '',
+      )
+      .replace(
+        /\s*(?:,|—|--|-)\s*(?:supersed(?:ing|ed)|replac(?:ing|ed)|moving\s+on\s+from|instead\s+of|rather\s+than|formerly|previously|overriding)\b.*$/i,
+        '',
+      )
+      .replace(/\s+(?:instead\s+of|rather\s+than|supersed(?:ing|ed)|replac(?:ing|ed))\b.*$/i, '');
+    const clauseMatch = /^([^;?]+?)(?:\.(?!\d)|[;?]|$)/.exec(rest.trim());
+    const val = (clauseMatch?.[1] ?? rest).trim();
     if (val) return `${attributeLabel}: ${val}`;
   }
   return line.trim();
@@ -484,11 +505,38 @@ export function computeScorecardFourAxes(
  * activation denominators so missing stores cannot artificially shrink bloat, suppresses
  * `costPerCorrectAnswer` (null), and still preserves total incurred `costUsd` and token counts.
  */
+export function resolveRawArchiveBaselines(
+  workstreams: WorkstreamArmResult[],
+  fallbackTokens = 2000,
+): { byModel: Map<string, number>; pooled: number } {
+  const rawTokensByModel = new Map<string, number[]>();
+  for (const row of workstreams) {
+    if (row.arm !== 'raw_archive_only' || row.error !== null || row.itemScores.length === 0) continue;
+    const list = rawTokensByModel.get(row.model) ?? [];
+    for (const item of row.itemScores) list.push(item.retrievedTokens);
+    rawTokensByModel.set(row.model, list);
+  }
+  const byModel = new Map<string, number>();
+  for (const [model, vals] of rawTokensByModel.entries()) {
+    if (vals.length > 0) {
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      if (mean > 0) byModel.set(model, mean);
+    }
+  }
+  const allBaselines = [...byModel.values()];
+  const pooled =
+    allBaselines.length > 0
+      ? allBaselines.reduce((a, b) => a + b, 0) / allBaselines.length
+      : fallbackTokens;
+  return { byModel, pooled };
+}
+
 export function aggregateArmScore(
   arm: WritePolicyArm,
   model: string,
   mutant: MutantKind,
   workstreams: WorkstreamArmResult[],
+  baselineMeanTokens?: number,
 ): ArmScorecard {
   const succeeded = workstreams.filter(w => w.error === null);
   const workstreamsFailed = workstreams.length - succeeded.length;
@@ -545,7 +593,7 @@ export function aggregateArmScore(
     : 0;
   const totalRegressiveFlips = trajectories.reduce((acc, t) => acc + t.regressiveFlips, 0);
   const totalSameTargetRegressiveFlips = trajectories.reduce((acc, t) => acc + t.sameTargetRegressiveFlips, 0);
-  const fourAxes = computeScorecardFourAxes({ workstreams });
+  const fourAxes = computeScorecardFourAxes({ workstreams }, baselineMeanTokens);
   const inferredScale = workstreams.find(w => w.scale)?.scale;
 
   return {

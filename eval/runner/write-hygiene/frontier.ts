@@ -19,6 +19,7 @@ import {
   computeScorecardFourAxes,
   computeTrajectoryMetrics,
   computeWorkstreamFourAxes,
+  resolveRawArchiveBaselines,
   scoreQuizItem,
 } from './scorer.ts';
 import {
@@ -221,15 +222,14 @@ export function buildWriteHygieneRewardAndGrading(
     networkAttempts: number;
     complete?: boolean;
     expectedTrials?: number | null;
+    expectedTrialIds?: readonly string[] | null;
     regradeChangedItems?: number;
     infraEnvelope?: InfraEnvelope;
   },
 ): { reward: WriteHygieneRewardJson; grading: WriteHygieneGradingJson } {
   const gradedAt = new Date().toISOString();
-  const rawBaseline = scorecards.find(s => s.arm === 'raw_archive_only' && s.meanRetrievedTokensPerQuery > 0);
-  const baselineTokens = rawBaseline?.meanRetrievedTokensPerQuery ?? 2000;
-
   const allWorkstreams = scorecards.flatMap(s => s.workstreams);
+  const { byModel: rawBaselineByModel, pooled: pooledBaselineTokens } = resolveRawArchiveBaselines(allWorkstreams);
   const trialGrades: WriteHygieneTrialGrade[] = allWorkstreams.map(w => {
     const errCat = w.errorCategory ?? classifyWriteHygieneError(w);
     const checksTotal = w.itemScores.length > 0 ? w.itemScores.length : w.canonicalFactCount;
@@ -239,7 +239,8 @@ export function buildWriteHygieneRewardAndGrading(
     const staleLeak = n > 0 ? round4(w.itemScores.filter(i => i.leakedTraps.length > 0).length / n) : 0;
     const meanRetTok = n > 0 ? round4(w.itemScores.reduce((a, b) => a + b.retrievedTokens, 0) / n) : 0;
     const traj = w.trajectory ?? computeTrajectoryMetrics(w.sessionCheckpoints ?? []);
-    const axes = w.fourAxes ?? computeWorkstreamFourAxes({ ...w, trajectory: traj }, baselineTokens);
+    const baselineTokens = rawBaselineByModel.get(w.model) ?? pooledBaselineTokens;
+    const axes = computeWorkstreamFourAxes({ ...w, trajectory: traj }, baselineTokens);
     const pass = w.error === null && checksTotal > 0 && checksPassed === checksTotal;
 
     return {
@@ -352,12 +353,47 @@ export function buildWriteHygieneRewardAndGrading(
   const totalRegFlips = trialGrades.reduce((s, t) => s + t.regressive_flips, 0);
   const sameTargetRegFlips = trialGrades.reduce((s, t) => s + t.same_target_regressive_flips, 0);
 
-  const expectedTrials =
-    typeof opts.expectedTrials === 'number' && Number.isInteger(opts.expectedTrials) && opts.expectedTrials >= 0
-      ? opts.expectedTrials
+  const plannedIds =
+    Array.isArray(opts.expectedTrialIds) && opts.expectedTrialIds.length > 0
+      ? opts.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
       : null;
-  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - totalTrials) : 0;
-  const complete = (opts.complete ?? true) && missingTrials === 0 && scorecards.every(s => s.complete);
+  const expectedTrials =
+    plannedIds !== null
+      ? plannedIds.length
+      : typeof opts.expectedTrials === 'number' && Number.isInteger(opts.expectedTrials) && opts.expectedTrials >= 0
+        ? opts.expectedTrials
+        : null;
+  let missingTrials = 0;
+  let hasDuplicateOrUnexpected = false;
+  if (plannedIds !== null) {
+    const actualCounts = new Map<string, number>();
+    for (const t of trialGrades) {
+      actualCounts.set(t.trial_id, (actualCounts.get(t.trial_id) ?? 0) + 1);
+    }
+    const plannedCounts = new Map<string, number>();
+    for (const id of plannedIds) {
+      const next = (plannedCounts.get(id) ?? 0) + 1;
+      plannedCounts.set(id, next);
+      if (next > 1) hasDuplicateOrUnexpected = true;
+    }
+    for (const [id, need] of plannedCounts.entries()) {
+      const got = actualCounts.get(id) ?? 0;
+      if (got < need) missingTrials += need - got;
+      if (got > need) hasDuplicateOrUnexpected = true;
+    }
+    for (const id of actualCounts.keys()) {
+      if (!plannedCounts.has(id)) hasDuplicateOrUnexpected = true;
+    }
+  } else if (expectedTrials !== null) {
+    const distinctIds = new Set(trialGrades.map(t => t.trial_id));
+    if (distinctIds.size < totalTrials) hasDuplicateOrUnexpected = true;
+    missingTrials = Math.max(0, expectedTrials - distinctIds.size);
+  }
+  const complete =
+    (opts.complete ?? true)
+    && missingTrials === 0
+    && !hasDuplicateOrUnexpected
+    && scorecards.every(s => s.complete);
 
   const reward: WriteHygieneRewardJson = {
     schema: `${WRITE_HYGIENE_SCHEMA}/reward`,
@@ -652,10 +688,72 @@ export async function regradeWriteHygieneRunDir(
     let savedEnvelope: InfraEnvelope | undefined;
     let receiptComplete: boolean | undefined;
     let expectedTrials: number | null = null;
+    let expectedTrialIds: string[] | null = null;
+    let authoritativeRunId: string | null = null;
+    let authoritativeScale: ScaleProfile | null = opts.scale ?? null;
+    let manifestUnreadable = false;
+
+    const buildPlannedCellKeys = (models: unknown[], arms: unknown[], workstreamIds: unknown[]): string[] | null => {
+      const mList = models.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      const aList = arms.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      const wList = workstreamIds.filter((x): x is string => typeof x === 'string' && x.length > 0);
+      if (mList.length === 0 || aList.length === 0 || wList.length === 0) return null;
+      const keys: string[] = [];
+      for (const m of mList) {
+        for (const a of aList) {
+          for (const w of wList) {
+            keys.push(`${m}::${a}::${w}`);
+          }
+        }
+      }
+      return keys;
+    };
 
     const receiptPath = join(resolvedInput, 'stage0-receipt.json');
+    const manifestPath = join(resolvedInput, 'manifest.json');
     const deliverablesDir = join(resolvedInput, 'deliverables');
     const cellsDir = join(resolvedInput, 'cells');
+
+    if (existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+          runId?: string;
+          scale?: ScaleProfile;
+          expectedTrials?: number;
+          models?: unknown[];
+          arms?: unknown[];
+          workstreamIds?: unknown[];
+          infraEnvelope?: InfraEnvelope;
+        };
+        if (manifest.runId) {
+          runId = manifest.runId;
+          authoritativeRunId = manifest.runId;
+        }
+        if (Array.isArray(manifest.models) && Array.isArray(manifest.arms) && Array.isArray(manifest.workstreamIds)) {
+          const keys = buildPlannedCellKeys(manifest.models, manifest.arms, manifest.workstreamIds);
+          if (keys) {
+            expectedTrialIds = keys;
+            expectedTrials = keys.length;
+          }
+        }
+        if (expectedTrials === null && typeof manifest.expectedTrials === 'number' && manifest.expectedTrials > 0) {
+          expectedTrials = manifest.expectedTrials;
+        }
+        if (manifest.scale === 'default' || manifest.scale === 'harder') {
+          if (opts.scale && opts.scale !== manifest.scale) {
+            throw new Error(
+              `Refusing write-hygiene regrade scale mismatch: manifest recorded scale=${manifest.scale} but --scale ${opts.scale} was passed.`,
+            );
+          }
+          inferredScale = manifest.scale;
+          authoritativeScale = manifest.scale;
+        }
+        if (manifest.infraEnvelope) savedEnvelope = manifest.infraEnvelope;
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+        manifestUnreadable = true;
+      }
+    }
 
     if (existsSync(receiptPath)) {
       const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
@@ -668,17 +766,17 @@ export async function regradeWriteHygieneRunDir(
         infraEnvelope?: InfraEnvelope;
         scorecards?: ArmScorecard[];
       };
-      if (parsed.runId) runId = parsed.runId;
+      if (parsed.runId) {
+        runId = parsed.runId;
+        authoritativeRunId = parsed.runId;
+      }
       if (typeof parsed.complete === 'boolean') receiptComplete = parsed.complete;
-      if (
-        Array.isArray(parsed.models)
-        && Array.isArray(parsed.arms)
-        && Array.isArray(parsed.workstreamIds)
-        && parsed.models.length > 0
-        && parsed.arms.length > 0
-        && parsed.workstreamIds.length > 0
-      ) {
-        expectedTrials = parsed.models.length * parsed.arms.length * parsed.workstreamIds.length;
+      if (Array.isArray(parsed.models) && Array.isArray(parsed.arms) && Array.isArray(parsed.workstreamIds)) {
+        const keys = buildPlannedCellKeys(parsed.models, parsed.arms, parsed.workstreamIds);
+        if (keys) {
+          expectedTrialIds = keys;
+          expectedTrials = keys.length;
+        }
       }
       if (parsed.scale === 'default' || parsed.scale === 'harder') {
         if (opts.scale && opts.scale !== parsed.scale) {
@@ -687,6 +785,7 @@ export async function regradeWriteHygieneRunDir(
           );
         }
         inferredScale = parsed.scale;
+        authoritativeScale = parsed.scale;
       }
       if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
       if (Array.isArray(parsed.scorecards)) {
@@ -694,32 +793,70 @@ export async function regradeWriteHygieneRunDir(
       }
     }
 
+    let unrecoveredCorruptCellFiles = 0;
     if (rawWorkstreamResults.length === 0) {
-      const scanDir = existsSync(deliverablesDir) ? deliverablesDir : existsSync(cellsDir) ? cellsDir : null;
-      if (scanDir) {
+      // Take the union across deliverables/ and cells/ keyed by cell identity so a crash between
+      // writing cells/<id>.json and deliverables/<id>.json never silently drops completed work.
+      // Enforce provenance (runId, scale) and planned cell membership when manifest/receipt defines them,
+      // and track any corrupt file whose filename had no valid sibling.
+      const plannedSet = expectedTrialIds ? new Set(expectedTrialIds) : null;
+      const recoveredByCell = new Map<string, WorkstreamArmResult>();
+      const validFilenames = new Set<string>();
+      const corruptFilenames = new Set<string>();
+      const scanDirs = [deliverablesDir, cellsDir].filter(d => existsSync(d));
+      for (const scanDir of scanDirs) {
         const files = readdirSync(scanDir)
           .filter(f => f.endsWith('.json'))
           .sort();
         for (const f of files) {
-          const parsed = JSON.parse(readFileSync(join(scanDir, f), 'utf8')) as {
-            runId?: string;
-            scale?: ScaleProfile;
-            result?: WorkstreamArmResult;
-          };
-          if (parsed.runId) runId = parsed.runId;
-          if (!opts.scale && (parsed.scale === 'default' || parsed.scale === 'harder')) {
-            inferredScale = parsed.scale;
+          try {
+            const parsed = JSON.parse(readFileSync(join(scanDir, f), 'utf8')) as {
+              runId?: string;
+              scale?: ScaleProfile;
+              result?: WorkstreamArmResult;
+            };
+            if (!parsed.result) {
+              corruptFilenames.add(f);
+              continue;
+            }
+            const cellScale = parsed.scale ?? parsed.result.scale;
+            if (authoritativeRunId && parsed.runId !== authoritativeRunId) {
+              // Stale or untagged artifact from another run in a reused directory: ignore without altering scale or plan counts.
+              continue;
+            }
+            if (authoritativeScale && cellScale && cellScale !== authoritativeScale) {
+              // Mismatched-scale artifact from another run: ignore without overriding authoritative scale.
+              continue;
+            }
+            const cellKey = `${parsed.result.model}::${parsed.result.arm}::${parsed.result.workstreamId}`;
+            if (plannedSet && !plannedSet.has(cellKey)) {
+              // Cell outside manifest's planned (model, arm, workstreamId) set: never let it fill a missing planned slot.
+              continue;
+            }
+            if (parsed.runId && runId === 'offline-regrade') runId = parsed.runId;
+            if (!authoritativeScale && (cellScale === 'default' || cellScale === 'harder')) {
+              inferredScale = cellScale;
+            }
+            if (!recoveredByCell.has(cellKey)) {
+              recoveredByCell.set(cellKey, parsed.result);
+            }
+            validFilenames.add(f);
+          } catch {
+            corruptFilenames.add(f);
           }
-          if (parsed.result) rawWorkstreamResults.push(parsed.result);
         }
       }
+      for (const f of corruptFilenames) {
+        if (!validFilenames.has(f)) unrecoveredCorruptCellFiles += 1;
+      }
+      rawWorkstreamResults = [...recoveredByCell.values()];
     }
 
     if (rawWorkstreamResults.length === 0) {
       throw new Error(`No stored write-hygiene trial deliverables found under ${resolvedInput}`);
     }
 
-    if (!opts.scale) {
+    if (!authoritativeScale) {
       const wsWithScale = rawWorkstreamResults.find(w => w.scale === 'harder' || w.telemetry.totalSessions >= 20);
       if (wsWithScale) inferredScale = 'harder';
     }
@@ -738,14 +875,22 @@ export async function regradeWriteHygieneRunDir(
           throw new Error(`Unknown quizId ${JSON.stringify(oldScore.quizId)} for scale=${inferredScale}`);
         }
         const evidenceText = oldScore.retrievedEvidenceText ?? '';
+        // Only treat stored evidence as truncated when flagged true, or on legacy artifacts lacking
+        // retrievedEvidenceTruncated that hit the old 8000-char slice ceiling exactly.
         const evidenceTruncated =
-          oldScore.retrievedEvidenceText !== undefined && oldScore.retrievedEvidenceText.length >= 8000;
+          oldScore.retrievedEvidenceTruncated === true ||
+          (oldScore.retrievedEvidenceTruncated === undefined &&
+            oldScore.retrievedEvidenceText !== undefined &&
+            oldScore.retrievedEvidenceText.length === 8000);
         const fresh = scoreQuizItem(q, oldScore.answerText, evidenceText, oldScore.retrievedTokens);
         const preserveStoredRetrieval = oldScore.retrievedEvidenceText === undefined || evidenceTruncated;
         const merged: QuizItemScore = {
           ...fresh,
           ...(oldScore.retrievedEvidenceText !== undefined
-            ? { retrievedEvidenceText: oldScore.retrievedEvidenceText }
+            ? {
+                retrievedEvidenceText: oldScore.retrievedEvidenceText,
+                retrievedEvidenceTruncated: evidenceTruncated,
+              }
             : {}),
           ...(preserveStoredRetrieval
             ? {
@@ -774,9 +919,13 @@ export async function regradeWriteHygieneRunDir(
         errorCategory,
         passed,
       };
-      updated.fourAxes = computeWorkstreamFourAxes(updated);
       return updated;
     });
+
+    const { byModel: rawBaselineByModel, pooled: pooledRawBaseline } = resolveRawArchiveBaselines(regradedRows);
+    for (const row of regradedRows) {
+      row.fourAxes = computeWorkstreamFourAxes(row, rawBaselineByModel.get(row.model) ?? pooledRawBaseline);
+    }
 
     const grouped = new Map<string, { model: string; arm: WritePolicyArm; rows: WorkstreamArmResult[] }>();
     for (const row of regradedRows) {
@@ -788,8 +937,13 @@ export async function regradeWriteHygieneRunDir(
 
     const scorecards: ArmScorecard[] = [];
     for (const { model, arm, rows } of grouped.values()) {
-      const card = aggregateArmScore(arm, model, 'none', rows);
+      const baseline = rawBaselineByModel.get(model) ?? pooledRawBaseline;
+      const card = aggregateArmScore(arm, model, 'none', rows, baseline);
       scorecards.push({ ...card, scale: inferredScale });
+    }
+
+    if ((manifestUnreadable && expectedTrials === null) || unrecoveredCorruptCellFiles > 0) {
+      receiptComplete = false;
     }
 
     const { reward, grading } = buildWriteHygieneRewardAndGrading(scorecards, {
@@ -798,6 +952,7 @@ export async function regradeWriteHygieneRunDir(
       networkAttempts,
       ...(receiptComplete !== undefined ? { complete: receiptComplete } : {}),
       expectedTrials,
+      expectedTrialIds,
       regradeChangedItems,
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });

@@ -201,6 +201,8 @@ export interface LoopConfig {
   maxToolChars?: number | null;
   /** Output allowance per model call. */
   maxOutputTokens?: number;
+  /** Optional explicit env map for API keys and provider base URLs (defaults to process.env). */
+  env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   /** Test hook: replace the provider with a scripted model. */
   scripted?: ScriptedModel;
@@ -834,7 +836,8 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     : [];
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
   saveConversation();
-  const headers: Record<string, string> = { 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
+  const loopEnv = cfg.env ?? process.env;
+  const headers: Record<string, string> = { 'x-api-key': loopEnv.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
   const request = sentRequest(cfg.effort, 'max_tokens', cfg.maxOutputTokens ?? 8192);
   const onAttempt = attemptHook(cfg, run, () => request);
   const sendAnthropic = async (wrapUp: boolean) => {
@@ -942,7 +945,8 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
 
 async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[], execute: Exec, maxTurns: number, fetchImpl: typeof fetch) {
   const currentTools = toolList(cfg, () => specs().map(s => ({ type: 'function', name: s.name, description: s.description, parameters: s.input_schema, strict: false })));
-  const headers = { authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ''}` };
+  const loopEnv = cfg.env ?? process.env;
+  const headers = { authorization: `Bearer ${loopEnv.OPENAI_API_KEY ?? ''}` };
   const request = sentRequest(cfg.effort, 'max_output_tokens', cfg.maxOutputTokens ?? 16_000);
   const onAttempt = attemptHook(cfg, run, () => request);
   const promptCacheKey = cfg.promptCachePrefix !== undefined ? sharedPromptCacheKey(cfg.model, cfg.system, cfg.promptCachePrefix) : undefined;
@@ -1071,9 +1075,10 @@ async function compatLoop(prov: 'particle' | 'gemini', cfg: LoopConfig, run: Age
     const bound = (cfg.fetchImpl as { [KEYED_FETCH_PROVIDER]?: string } | undefined)?.[KEYED_FETCH_PROVIDER];
     if (bound !== prov) throw new Error(`${prov}:${cfg.model}: compatKeyInjected requires keyedFetch('${prov}', ...)`);
   }
-  const reqEnv = cfg.compatKeyInjected && !process.env[table.key_env]
-    ? { ...process.env, [table.key_env]: 'injected-by-fetch' }
-    : process.env;
+  const loopEnv = cfg.env ?? process.env;
+  const reqEnv = cfg.compatKeyInjected && !loopEnv[table.key_env]
+    ? { ...loopEnv, [table.key_env]: 'injected-by-fetch' }
+    : loopEnv;
   const compact = cfg.compactContext === true;
   const contextTokens = cfg.compatContextTokens ?? table.models[cfg.model]!.context_tokens;
   let tokenScale = 1;

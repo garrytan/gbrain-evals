@@ -30,9 +30,12 @@ export const BRAIN_READ_TOOLS = new Set([
   'get_stats',
 ]);
 
-/** Brain read tools that actually retrieve page/graph evidence (excludes aggregate stats). */
-const EVIDENCE_RETRIEVAL_TOOLS = new Set([...BRAIN_READ_TOOLS].filter(t => t !== 'get_stats'));
-const SLUG_TOKEN_RE = /\b([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\b/g;
+/** Brain read tools that actually retrieve page/graph evidence (excludes aggregate stats and slug-only resolvers). */
+const EVIDENCE_RETRIEVAL_TOOLS = new Set(
+  [...BRAIN_READ_TOOLS].filter(t => t !== 'get_stats' && t !== 'resolve_slugs'),
+);
+/** Anchored against URL/domain prefixes and multi-segment paths (rejects example.com/foo, https://a/b, a/b/c). */
+const SLUG_TOKEN_RE = /(?<![a-z0-9._:/-])([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)(?![a-z0-9_/-]|\.[a-z0-9])/g;
 
 /** Documented budget for simple probes: "expected to resolve in <=2 tool calls". */
 export const SIMPLE_TIER_MAX_BRAIN_CALLS = 2;
@@ -196,14 +199,35 @@ export function scoreCitationFormat(result: AgentRunResult): boolean {
 }
 
 /**
- * Validate all probe expected_answer_patterns regexes upfront before dispatching
- * any paid API calls so a bad custom pattern fails fast at $0.
+ * Validate all probe identities (unique non-empty id) and expected_answer_patterns
+ * arrays/regexes upfront before dispatching any paid API calls so bad custom probes
+ * fail fast at $0.
  */
 export function validateCat8ProbePatterns(probes: readonly Pick<SkillComplianceProbe, 'id' | 'expected_answer_patterns'>[]): void {
-  for (const probe of probes) {
-    const patterns = probe.expected_answer_patterns;
-    if (!patterns) continue;
+  const seenIds = new Set<string>();
+  for (let idx = 0; idx < probes.length; idx++) {
+    const probe = probes[idx]!;
+    if (typeof probe.id !== 'string' || probe.id.trim().length === 0) {
+      throw new Error(`Invalid Cat 8 probe at index ${idx}: probe.id must be a non-empty string`);
+    }
+    if (seenIds.has(probe.id)) {
+      throw new Error(`Duplicate Cat 8 probe.id "${probe.id}"`);
+    }
+    seenIds.add(probe.id);
+
+    const patterns = probe.expected_answer_patterns as unknown;
+    if (patterns === undefined) continue;
+    if (!Array.isArray(patterns)) {
+      throw new Error(
+        `Invalid expected_answer_patterns on probe "${probe.id}": expected an array of regex strings`,
+      );
+    }
     for (const pat of patterns) {
+      if (typeof pat !== 'string' || pat.length === 0) {
+        throw new Error(
+          `Invalid expected_answer_patterns entry on probe "${probe.id}": expected a non-empty string, got ${JSON.stringify(pat)}`,
+        );
+      }
       try {
         void new RegExp(pat, 'i');
       } catch (err) {
@@ -225,6 +249,27 @@ export function scoreNegativeControlDeliverable(
   return patterns.every(pat => new RegExp(pat, 'i').test(result.final_answer));
 }
 
+function isToolResultErrorEnvelope(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (trimmed.includes('"kind":"tool_error"') || trimmed.includes('"kind": "tool_error"')) return true;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (parsed.kind === 'tool_error' || parsed.isError === true || parsed.ok === false) return true;
+        if (typeof parsed.error === 'string' && parsed.error.length > 0) return true;
+        if (parsed.error && typeof parsed.error === 'object') return true;
+        if (typeof parsed.code === 'string' && parsed.code.length > 0) return true;
+        if (typeof parsed.code === 'number' && parsed.code !== 0 && parsed.code !== 200) return true;
+      }
+    } catch {
+      // Non-JSON text evidence; fall through to regex extraction.
+    }
+  }
+  return false;
+}
+
 function groundedSlugsFromEvidenceResults(result: AgentRunResult): Set<string> {
   const retrieved = new Set<string>();
   const turns = result.transcript?.turns ?? [];
@@ -234,7 +279,7 @@ function groundedSlugsFromEvidenceResults(result: AgentRunResult): Set<string> {
     const toolName = turn.tool_result.tool_name;
     if (!EVIDENCE_RETRIEVAL_TOOLS.has(toolName)) continue;
     const content = turn.tool_result.content ?? '';
-    if (content.includes('"kind":"tool_error"') || content.includes('"kind": "tool_error"')) continue;
+    if (isToolResultErrorEnvelope(content)) continue;
     const re = new RegExp(SLUG_TOKEN_RE.source, 'g');
     let m: RegExpExecArray | null;
     while ((m = re.exec(content)) !== null) retrieved.add(m[1]!);

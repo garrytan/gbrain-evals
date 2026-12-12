@@ -134,6 +134,9 @@ export interface HandoffRewardJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
   pass: boolean;
   reward: number;
   overall_score: number;
@@ -208,8 +211,12 @@ export interface HandoffGradingJson {
   scale: ScaleProfile;
   graded_at: string;
   network_attempts: number;
+  complete: boolean;
+  expected_trials: number | null;
+  missing_trials: number;
   regrade_changed_trials: number;
   truncated_trailing_lines?: number;
+  corrupt_json_fallback?: boolean;
   infra_envelope: InfraEnvelope;
   trials: HandoffTrialGrade[];
 }
@@ -220,8 +227,12 @@ export function buildHandoffRewardAndGrading(
     mode: 'stage0' | 'regrade';
     scale: ScaleProfile;
     networkAttempts: number;
+    expectedTrials?: number | null;
+    expectedTrialIds?: readonly string[] | null;
+    complete?: boolean;
     regradeChangedTrials?: number;
     truncatedTrailingLines?: number;
+    corruptJsonFallback?: boolean;
     infraEnvelope?: InfraEnvelope;
   },
 ): { reward: HandoffRewardJson; grading: HandoffGradingJson } {
@@ -353,6 +364,46 @@ export function buildHandoffRewardAndGrading(
     };
   }
 
+  const plannedIds =
+    Array.isArray(opts.expectedTrialIds) && opts.expectedTrialIds.length > 0
+      ? opts.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+      : null;
+  const expectedTrials =
+    plannedIds !== null
+      ? plannedIds.length
+      : typeof opts.expectedTrials === 'number' && Number.isFinite(opts.expectedTrials) && opts.expectedTrials > 0
+        ? Math.floor(opts.expectedTrials)
+        : null;
+  let missingTrials = 0;
+  let hasUnexpectedDuplicateOrExtra = false;
+  if (plannedIds !== null) {
+    const actualCounts = new Map<string, number>();
+    for (const t of trials) {
+      actualCounts.set(t.trial_id, (actualCounts.get(t.trial_id) ?? 0) + 1);
+    }
+    const plannedCounts = new Map<string, number>();
+    for (const id of plannedIds) {
+      plannedCounts.set(id, (plannedCounts.get(id) ?? 0) + 1);
+    }
+    for (const [id, need] of plannedCounts.entries()) {
+      const got = actualCounts.get(id) ?? 0;
+      if (got < need) missingTrials += need - got;
+      if (got > need) hasUnexpectedDuplicateOrExtra = true;
+    }
+    for (const id of actualCounts.keys()) {
+      if (!plannedCounts.has(id)) hasUnexpectedDuplicateOrExtra = true;
+    }
+  } else if (expectedTrials !== null) {
+    const distinctTrialCount = new Set(trials.map(t => t.trial_id)).size;
+    missingTrials = Math.max(0, expectedTrials - distinctTrialCount);
+  }
+  const complete =
+    (opts.complete ?? true)
+    && missingTrials === 0
+    && !hasUnexpectedDuplicateOrExtra
+    && !(opts.truncatedTrailingLines && opts.truncatedTrailingLines > 0)
+    && !opts.corruptJsonFallback;
+
   const reward: HandoffRewardJson = {
     schema: HANDOFF_BUS_SCHEMA + '/reward',
     harness: 'handoff-bus',
@@ -360,7 +411,10 @@ export function buildHandoffRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
-    pass: total > 0 && infraErrors === 0 && trials.every(t => t.pass),
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
+    pass: complete && total > 0 && infraErrors === 0 && trials.every(t => t.pass),
     reward: axes.overall_score,
     overall_score: axes.overall_score,
     submission_exists: total > 0 && trials.every(t => t.submission_exists),
@@ -389,8 +443,12 @@ export function buildHandoffRewardAndGrading(
     scale: opts.scale,
     graded_at: gradedAt,
     network_attempts: opts.networkAttempts,
+    complete,
+    expected_trials: expectedTrials,
+    missing_trials: missingTrials,
     regrade_changed_trials: opts.regradeChangedTrials ?? 0,
     ...(opts.truncatedTrailingLines ? { truncated_trailing_lines: opts.truncatedTrailingLines } : {}),
+    ...(opts.corruptJsonFallback ? { corrupt_json_fallback: true } : {}),
     infra_envelope: opts.infraEnvelope ?? captureInfraEnvelope(),
     trials,
   };
@@ -628,60 +686,111 @@ export async function regradeHandoffBusRunDir(
     let savedEnvelope: InfraEnvelope | undefined;
 
     const dirEntries = readdirSync(resolvedInput).sort();
-    const jsonCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.json'));
+    const manifestCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.manifest.json'));
+    const jsonCandidates = dirEntries.filter(
+      f => f.startsWith('stage0-') && f.endsWith('.json') && !f.endsWith('.manifest.json'),
+    );
     const jsonlCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.jsonl'));
 
-    let jsonCandidate: string | null = null;
-    if (opts.runId) {
-      const exactJson = join(resolvedInput, 'stage0-' + opts.runId + '.json');
-      if (existsSync(exactJson)) jsonCandidate = exactJson;
-    } else if (jsonCandidates.length > 1) {
-      throw new Error(
-        'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.json files ('
-        + jsonCandidates.join(', ') + '); pass --run-id <id> to select one.',
-      );
-    } else if (jsonCandidates.length === 1) {
-      jsonCandidate = join(resolvedInput, jsonCandidates[0]!);
-    }
-
-    let truncatedTrailingLines = 0;
-
-    if (jsonCandidate && existsSync(jsonCandidate)) {
-      const parsed = JSON.parse(readFileSync(jsonCandidate, 'utf8')) as {
-        runId?: string;
-        scale?: ScaleProfile;
-        infraEnvelope?: InfraEnvelope;
-        records?: Stage0JobRecord[];
-      };
-      if (parsed.runId) runId = parsed.runId;
-      if (parsed.scale === 'default' || parsed.scale === 'harder') {
-        scaleFromArtifact = true;
-        if (opts.scale && opts.scale !== parsed.scale) {
-          throw new Error(
-            'Refusing handoff-bus regrade scale mismatch: artifact recorded scale=' + parsed.scale + ' but --scale ' + opts.scale + ' was passed.',
-          );
-        }
-        inferredScale = parsed.scale;
-      }
-      if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
-      if (Array.isArray(parsed.records)) rawRecords = parsed.records;
-    }
-
-    let jsonlCandidate: string | null = null;
-    if (opts.runId) {
-      const exactJsonl = join(resolvedInput, 'stage0-' + opts.runId + '.jsonl');
-      if (existsSync(exactJsonl)) jsonlCandidate = exactJsonl;
-    } else if (rawRecords.length === 0) {
-      if (jsonlCandidates.length > 1) {
+    // Resolve one canonical runId across manifest, summary JSON, and incremental JSONL so
+    // a reused output directory never silently pairs one run's manifest with another run's records.
+    let selectedRunId: string | null = opts.runId ?? null;
+    if (!selectedRunId) {
+      const discoveredRunIds = new Set<string>();
+      for (const f of manifestCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.manifest.json'.length));
+      for (const f of jsonCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.json'.length));
+      for (const f of jsonlCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.jsonl'.length));
+      if (discoveredRunIds.size > 1) {
         throw new Error(
-          'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.jsonl files ('
-          + jsonlCandidates.join(', ') + '); pass --run-id <id> to select one.',
+          'Ambiguous handoff-bus run directory ' + resolvedInput + ': found artifacts for multiple runIds ('
+          + [...discoveredRunIds].sort().join(', ') + '); pass --run-id <id> to select one.',
         );
       }
-      if (jsonlCandidates.length === 1) {
-        jsonlCandidate = join(resolvedInput, jsonlCandidates[0]!);
+      if (discoveredRunIds.size === 1) {
+        selectedRunId = [...discoveredRunIds][0]!;
       }
     }
+
+    let expectedTrials: number | null = null;
+    let expectedTrialIds: string[] | null = null;
+    let manifestUnreadable = false;
+    const manifestCandidate = selectedRunId
+      ? join(resolvedInput, 'stage0-' + selectedRunId + '.manifest.json')
+      : null;
+    if (manifestCandidate && existsSync(manifestCandidate)) {
+      try {
+        const mp = JSON.parse(readFileSync(manifestCandidate, 'utf8')) as {
+          runId?: string;
+          scale?: ScaleProfile;
+          expectedTrials?: number;
+          expectedTrialIds?: unknown[];
+          infraEnvelope?: InfraEnvelope;
+        };
+        if (mp.runId) runId = mp.runId;
+        if (typeof mp.expectedTrials === 'number' && mp.expectedTrials > 0) {
+          expectedTrials = mp.expectedTrials;
+        }
+        if (Array.isArray(mp.expectedTrialIds) && mp.expectedTrialIds.length > 0) {
+          const validIds = mp.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0);
+          if (validIds.length > 0) expectedTrialIds = validIds;
+        }
+        if (mp.scale === 'default' || mp.scale === 'harder') {
+          scaleFromArtifact = true;
+          if (opts.scale && opts.scale !== mp.scale) {
+            throw new Error(
+              'Refusing handoff-bus regrade scale mismatch: manifest recorded scale=' + mp.scale + ' but --scale ' + opts.scale + ' was passed.',
+            );
+          }
+          inferredScale = mp.scale;
+        }
+        if (mp.infraEnvelope) savedEnvelope = mp.infraEnvelope;
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+        manifestUnreadable = true;
+      }
+    }
+
+    const jsonCandidate = selectedRunId ? join(resolvedInput, 'stage0-' + selectedRunId + '.json') : null;
+    let truncatedTrailingLines = 0;
+    let corruptJsonFallback = false;
+
+    if (jsonCandidate && existsSync(jsonCandidate)) {
+      try {
+        const parsed = JSON.parse(readFileSync(jsonCandidate, 'utf8')) as {
+          runId?: string;
+          scale?: ScaleProfile;
+          infraEnvelope?: InfraEnvelope;
+          records?: Stage0JobRecord[];
+          expectedTrials?: number;
+          expectedTrialIds?: unknown[];
+        };
+        if (parsed.runId) runId = parsed.runId;
+        if (typeof parsed.expectedTrials === 'number' && parsed.expectedTrials > 0) {
+          expectedTrials = parsed.expectedTrials;
+        }
+        if (Array.isArray(parsed.expectedTrialIds) && parsed.expectedTrialIds.length > 0) {
+          const validIds = parsed.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0);
+          if (validIds.length > 0) expectedTrialIds = validIds;
+        }
+        if (parsed.scale === 'default' || parsed.scale === 'harder') {
+          scaleFromArtifact = true;
+          if (opts.scale && opts.scale !== parsed.scale) {
+            throw new Error(
+              'Refusing handoff-bus regrade scale mismatch: artifact recorded scale=' + parsed.scale + ' but --scale ' + opts.scale + ' was passed.',
+            );
+          }
+          inferredScale = parsed.scale;
+        }
+        if (parsed.infraEnvelope) savedEnvelope = parsed.infraEnvelope;
+        if (Array.isArray(parsed.records)) rawRecords = parsed.records;
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+        // Tolerate corrupt/half-written stage0-<runId>.json by falling back to incremental JSONL.
+        corruptJsonFallback = true;
+      }
+    }
+
+    const jsonlCandidate = selectedRunId ? join(resolvedInput, 'stage0-' + selectedRunId + '.jsonl') : null;
 
     if (rawRecords.length === 0 && jsonlCandidate && existsSync(jsonlCandidate)) {
       const lines = readFileSync(jsonlCandidate, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -764,8 +873,12 @@ export async function regradeHandoffBusRunDir(
       mode: 'regrade',
       scale: inferredScale,
       networkAttempts,
+      expectedTrials,
+      expectedTrialIds,
+      ...(manifestUnreadable && expectedTrials === null && expectedTrialIds === null ? { complete: false } : {}),
       regradeChangedTrials,
       ...(truncatedTrailingLines > 0 ? { truncatedTrailingLines } : {}),
+      ...(corruptJsonFallback ? { corruptJsonFallback: true } : {}),
       infraEnvelope: savedEnvelope ?? captureInfraEnvelope(),
     });
     const auditMd = generateHandoffTranscriptAudit(regradedRecords, {

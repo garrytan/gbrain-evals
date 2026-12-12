@@ -16,9 +16,9 @@
  *     --paid --budget-run-id <id> --paid-window <unit> --window-cap-usd <n> --output <empty-dir>
  */
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { BudgetExceededError, type BudgetRun, budgetOptionsFrom, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
+import { BudgetExceededError, type BudgetRun, budgetOptionsFrom, ledgerStatus, paidRequestGuardActive, startPaidRun, type RunSummary } from '../budget-ledger.ts';
 import { hashWirePrefix, runAgent, type AgentRun, type ScriptedModel } from '../cat40/loop.ts';
 import { runProviderKeyPreflight, type NonProbedProviderKeyEnv, type PreflightKeyEnv } from '../fleet-preflight.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
@@ -161,10 +161,14 @@ export interface LiveStage0RunAuthorization {
   readonly isActive: () => boolean;
 }
 
+const ACTIVE_NEAR_MISS_GRANTS = new Map<string, { paidWindowUnit: string; model: NearMissAllowedModel }>();
+
 export function authorizeStage0LiveRun(args: {
   argv: readonly string[];
   model: string;
   budgetRun: BudgetRun;
+  /** Optional recorded grant identity to verify unit and model match before authorizing. */
+  recordedGrant?: { paidWindowUnit: string; model: string; budgetRunId?: string };
 }): {
   auth: LiveStage0RunAuthorization;
   model: NearMissAllowedModel;
@@ -187,6 +191,20 @@ export function authorizeStage0LiveRun(args: {
       `Stage-0 budget run mismatch: argv --budget-run-id (${paidArm.budgetRunId}) != active BudgetRun (${args.budgetRun.runId})`,
     );
   }
+  const runStatus = ledgerStatus({ ledgerPath: budgetOpts.ledgerPath, runId: args.budgetRun.runId });
+  if (!runStatus.run || runStatus.run.finished_at !== null) {
+    throw new WindowRefusal(
+      `Stage-0 budget run ${args.budgetRun.runId} is missing or already closed in ledger ${budgetOpts.ledgerPath}`,
+    );
+  }
+  if (
+    runStatus.run.runner !== NEAR_MISS_CATEGORY_STAGE0
+    && !runStatus.run.runner.toLowerCase().includes('near-miss')
+  ) {
+    throw new WindowRefusal(
+      `Stage-0 budget run ${args.budgetRun.runId} belongs to runner "${runStatus.run.runner}", not near-miss-abstention`,
+    );
+  }
   const paidWindow = requireRs1Window(args.argv, {
     what: NEAR_MISS_CATEGORY_STAGE0,
     keyless: false,
@@ -194,6 +212,33 @@ export function authorizeStage0LiveRun(args: {
   });
   if (!paidWindow) {
     throw new WindowRefusal(`${NEAR_MISS_CATEGORY_STAGE0} requires --paid-window <unit> --window-cap-usd <n>`);
+  }
+  if (args.recordedGrant) {
+    if (args.recordedGrant.paidWindowUnit !== paidWindow.unit) {
+      throw new WindowRefusal(
+        `Stage-0 grant unit mismatch: recorded grant unit "${args.recordedGrant.paidWindowUnit}" != argv --paid-window "${paidWindow.unit}"`,
+      );
+    }
+    const expectedModel = validateStage0Model(args.recordedGrant.model);
+    if (expectedModel !== model) {
+      throw new WindowRefusal(
+        `Stage-0 grant model mismatch: recorded grant model "${expectedModel}" != requested model "${model}"`,
+      );
+    }
+    if (args.recordedGrant.budgetRunId && args.recordedGrant.budgetRunId !== args.budgetRun.runId) {
+      throw new WindowRefusal(
+        `Stage-0 grant budget_run_id mismatch: recorded "${args.recordedGrant.budgetRunId}" != active "${args.budgetRun.runId}"`,
+      );
+    }
+  }
+  const existingGrant = ACTIVE_NEAR_MISS_GRANTS.get(args.budgetRun.runId);
+  if (
+    existingGrant
+    && (existingGrant.paidWindowUnit !== paidWindow.unit || existingGrant.model !== model)
+  ) {
+    throw new WindowRefusal(
+      `Stage-0 budget run ${args.budgetRun.runId} already holds an active grant for unit="${existingGrant.paidWindowUnit}" model="${existingGrant.model}"; refusing conflicting unit="${paidWindow.unit}" model="${model}"`,
+    );
   }
   if (args.budgetRun.budgetUsd > paidWindow.cap_usd + 1e-9) {
     throw new WindowRefusal(
@@ -205,6 +250,8 @@ export function authorizeStage0LiveRun(args: {
       `Stage-0 run budget (${args.budgetRun.budgetUsd.toFixed(2)}) exceeds Stage-0 hard ceiling (${STAGE0_HARD_BUDGET_CAP_USD.toFixed(2)})`,
     );
   }
+  const grantEntry = { paidWindowUnit: paidWindow.unit, model };
+  ACTIVE_NEAR_MISS_GRANTS.set(args.budgetRun.runId, grantEntry);
   let revoked = false;
   const auth: LiveStage0RunAuthorization = Object.freeze({
     [LIVE_STAGE0_AUTH_BRAND]: true as const,
@@ -219,7 +266,12 @@ export function authorizeStage0LiveRun(args: {
     model,
     paidWindowUnit: paidWindow.unit,
     capUsd: paidWindow.cap_usd,
-    revoke: () => { revoked = true; },
+    revoke: () => {
+      revoked = true;
+      if (ACTIVE_NEAR_MISS_GRANTS.get(args.budgetRun.runId) === grantEntry) {
+        ACTIVE_NEAR_MISS_GRANTS.delete(args.budgetRun.runId);
+      }
+    },
   };
 }
 
@@ -1181,8 +1233,47 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
   let revokeLiveAuth: (() => void) | null = null;
 
   try {
-    const authGrant = authorizeStage0LiveRun({ argv: opts.argv, model, budgetRun });
+    const authGrant = authorizeStage0LiveRun({
+      argv: opts.argv,
+      model,
+      budgetRun,
+      recordedGrant: {
+        paidWindowUnit: paidWindow.unit,
+        model,
+        budgetRunId: paidArm.budgetRunId,
+      },
+    });
     revokeLiveAuth = authGrant.revoke;
+
+    // Persist expected-trial manifest atomically BEFORE paid preflight/dispatch so SIGKILL mid-run
+    // preserves expected_trials, corpus_sha256, and grant identity for offline regrade.
+    const manifestPath = join(opts.outputDir, 'manifest.json');
+    const manifestTmp = `${manifestPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(
+      manifestTmp,
+      JSON.stringify(
+        {
+          schema: NEAR_MISS_SCHEMA + '/manifest',
+          mode: 'stage0',
+          seed,
+          scale,
+          model,
+          arms: [...NEAR_MISS_ARMS],
+          questions_per_arm: selectedQuestions.length,
+          expected_trials: NEAR_MISS_ARMS.length * selectedQuestions.length,
+          expected_trial_ids: NEAR_MISS_ARMS.flatMap(arm => selectedQuestions.map(q => `${arm}::${q.id}`)),
+          paid_window_unit: paidWindow.unit,
+          budget_run_id: budgetRun.runId,
+          hashes: { corpus_sha256: corpus.corpus_sha256 },
+          infra_envelope: infraEnvelope,
+          created_at: startedAt,
+        },
+        null,
+        2,
+      ) + '\n',
+      { flag: 'wx' },
+    );
+    renameSync(manifestTmp, manifestPath);
 
     // 1-call live API key preflight (fails closed on 401/402/403/429 or empty 200).
     const preflightRes = await runLiveModelPreflight(model, { auth: authGrant.auth });
@@ -1344,6 +1435,7 @@ export async function runStage0Paid(opts: Stage0RunOptions): Promise<{
     scale,
     networkAttempts: 0,
     expectedTrials: totalRuns,
+    expectedTrialIds: NEAR_MISS_ARMS.flatMap(arm => selectedQuestions.map(q => `${arm}::${q.id}`)),
     receiptHasError: hasErrors,
     infraEnvelope,
   });

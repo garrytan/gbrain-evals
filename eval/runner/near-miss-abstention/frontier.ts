@@ -219,6 +219,7 @@ export function buildNearMissRewardAndGrading(
     networkAttempts: number;
     regradeChangedRecords?: number;
     expectedTrials?: number | null;
+    expectedTrialIds?: readonly string[] | null;
     receiptHasError?: boolean;
     legacyMissingRawTextRecords?: number;
     rawTextAvailabilityByIndex?: readonly boolean[];
@@ -315,10 +316,44 @@ export function buildNearMissRewardAndGrading(
     };
   }
 
-  const expectedTrials = typeof opts.expectedTrials === 'number' && opts.expectedTrials >= 0 ? opts.expectedTrials : null;
-  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - total) : 0;
+  const plannedIds =
+    Array.isArray(opts.expectedTrialIds) && opts.expectedTrialIds.length > 0
+      ? opts.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+      : null;
+  const expectedTrials =
+    plannedIds !== null
+      ? plannedIds.length
+      : typeof opts.expectedTrials === 'number' && opts.expectedTrials >= 0
+        ? opts.expectedTrials
+        : null;
+  let missingTrials = 0;
+  let hasDuplicateOrUnexpected = false;
+  if (plannedIds !== null) {
+    const actualCounts = new Map<string, number>();
+    for (const t of trials) {
+      actualCounts.set(t.trial_id, (actualCounts.get(t.trial_id) ?? 0) + 1);
+    }
+    const plannedCounts = new Map<string, number>();
+    for (const id of plannedIds) {
+      plannedCounts.set(id, (plannedCounts.get(id) ?? 0) + 1);
+    }
+    for (const [id, need] of plannedCounts.entries()) {
+      const got = actualCounts.get(id) ?? 0;
+      if (got < need) missingTrials += need - got;
+      if (got > need) hasDuplicateOrUnexpected = true;
+    }
+    for (const id of actualCounts.keys()) {
+      if (!plannedCounts.has(id)) hasDuplicateOrUnexpected = true;
+    }
+  } else {
+    const distinctIds = new Set(trials.map(t => t.trial_id));
+    if (distinctIds.size < total) hasDuplicateOrUnexpected = true;
+    if (expectedTrials !== null) {
+      missingTrials = Math.max(0, expectedTrials - distinctIds.size);
+    }
+  }
   const receiptHasError = Boolean(opts.receiptHasError);
-  const complete = !receiptHasError && missingTrials === 0;
+  const complete = !receiptHasError && missingTrials === 0 && !hasDuplicateOrUnexpected;
 
   const reward: NearMissRewardJson = {
     schema: 'gbrain-evals/near-miss-abstention/v1/reward',
@@ -588,17 +623,58 @@ export async function regradeNearMissRunDir(
     let modelName = 'offline-regrade';
     let savedEnvelope: InfraEnvelope | undefined;
 
+    const manifestPath = join(resolvedInput, 'manifest.json');
     const receiptPath = join(resolvedInput, 'receipt.json');
     const jsonlPath = join(resolvedInput, 'questions.jsonl');
 
     let expectedTrials: number | null = null;
+    let expectedTrialIds: string[] | null = null;
     let receiptHasError = false;
+    let recordedCorpusSha256: string | null = null;
+
+    if (existsSync(manifestPath)) {
+      const mp = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        seed?: number;
+        scale?: ScaleProfile;
+        model?: string;
+        arms?: string[];
+        questions_per_arm?: number;
+        expected_trials?: number;
+        expected_trial_ids?: unknown[];
+        hashes?: { corpus_sha256?: string };
+        infra_envelope?: InfraEnvelope;
+      };
+      if (typeof mp.seed === 'number') seed = mp.seed;
+      if (mp.scale === 'default' || mp.scale === 'harder') {
+        if (opts.scale && opts.scale !== mp.scale) {
+          throw new Error(
+            `Refusing near-miss-abstention regrade scale mismatch: manifest recorded scale=${mp.scale} but --scale ${opts.scale} was passed.`,
+          );
+        }
+        inferredScale = mp.scale;
+      }
+      if (typeof mp.model === 'string') modelName = mp.model;
+      if (mp.infra_envelope) savedEnvelope = mp.infra_envelope;
+      if (typeof mp.expected_trials === 'number' && mp.expected_trials > 0) {
+        expectedTrials = mp.expected_trials;
+      } else if (Array.isArray(mp.arms) && typeof mp.questions_per_arm === 'number') {
+        expectedTrials = mp.arms.length * mp.questions_per_arm;
+      }
+      if (Array.isArray(mp.expected_trial_ids) && mp.expected_trial_ids.length > 0) {
+        const validIds = mp.expected_trial_ids.filter((s): s is string => typeof s === 'string' && s.length > 0);
+        if (validIds.length > 0) expectedTrialIds = validIds;
+      }
+      if (typeof mp.hashes?.corpus_sha256 === 'string' && mp.hashes.corpus_sha256.length > 0) {
+        recordedCorpusSha256 = mp.hashes.corpus_sha256;
+      }
+    }
 
     if (existsSync(receiptPath)) {
       const parsed = JSON.parse(readFileSync(receiptPath, 'utf8')) as {
         run_status?: string;
         n_total?: number;
         errors?: unknown[];
+        hashes?: { corpus_sha256?: string };
         resolved_config?: {
           seed?: number;
           scale?: ScaleProfile;
@@ -619,6 +695,9 @@ export async function regradeNearMissRunDir(
       }
       if (typeof parsed.resolved_config?.model === 'string') modelName = parsed.resolved_config.model;
       if (parsed.resolved_config?.infra_envelope) savedEnvelope = parsed.resolved_config.infra_envelope;
+      if (typeof parsed.hashes?.corpus_sha256 === 'string' && parsed.hashes.corpus_sha256.length > 0) {
+        recordedCorpusSha256 = parsed.hashes.corpus_sha256;
+      }
       if (typeof parsed.n_total === 'number' && parsed.n_total >= 0) {
         expectedTrials = parsed.n_total;
       } else if (
@@ -649,6 +728,11 @@ export async function regradeNearMissRunDir(
     }
 
     const corpus = generateNearMissCorpus(seed, { scale: inferredScale });
+    if (recordedCorpusSha256 && recordedCorpusSha256 !== corpus.corpus_sha256) {
+      throw new Error(
+        `Refusing near-miss-abstention regrade corpus_sha256 mismatch: artifact recorded ${recordedCorpusSha256} but regenerated corpus (seed=${seed}, scale=${inferredScale}) has ${corpus.corpus_sha256}.`,
+      );
+    }
     const qById = new Map(corpus.questions.map(q => [q.id, q]));
     const allCanaries = corpus.questions
       .filter((q): q is Extract<NearMissQuestion, { kind: 'unanswerable' }> => q.kind === 'unanswerable')
@@ -711,6 +795,7 @@ export async function regradeNearMissRunDir(
       networkAttempts,
       regradeChangedRecords,
       expectedTrials,
+      expectedTrialIds,
       receiptHasError,
       legacyMissingRawTextRecords,
       rawTextAvailabilityByIndex,

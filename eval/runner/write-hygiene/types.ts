@@ -240,6 +240,8 @@ export interface QuizItemScore {
   retrievedTokens: number;
   /** Stored retrieval context excerpt for $0 offline regrading. */
   retrievedEvidenceText?: string;
+  /** False when full untruncated retrieval text is stored; omitted/true on legacy 8000-char excerpts. */
+  retrievedEvidenceTruncated?: boolean;
 }
 
 export interface ModelRequestProvenance {

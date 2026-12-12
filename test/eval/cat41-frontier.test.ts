@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -587,6 +587,11 @@ describe('Cat 41 planted-bug --selftest', () => {
         join(legacyBase, 'meta.json'),
         JSON.stringify({ models: { claude: 'claude-opus-5-5', codex: 'gpt-6.1-sol' } }),
       );
+      const validScenarioId = 'keyless_recall';
+      const legacyRunDir = join(legacyBase, 'runs', validScenarioId + '--claude--r1-a0');
+      mkdirSync(legacyRunDir, { recursive: true });
+      writeFileSync(join(legacyRunDir, 'session-1.jsonl'), claudeSession([], 'ok'));
+      writeFileSync(join(legacyRunDir, 'result.json'), JSON.stringify(makeResult(validScenarioId)));
 
       const drifts = detectPlannedSetupDrift(legacyBase);
       expect(drifts.some(d => d.includes('model[codex]'))).toBe(true);
@@ -630,6 +635,100 @@ describe('Cat 41 planted-bug --selftest', () => {
       expect((script.match(/budget-ledger\.ts open/g) ?? []).length).toBe(1);
       expect(script).toContain('WINDOW_TAG');
       expect(script).toContain('cannot be combined with BEFORE_DIR');
+      expect(script).toContain('resolve to the same directory');
+      expect(script).toContain('Starting same-window re-baseline WINDOW_TAG=');
+      expect(script).toContain('Failed (exit $rc) with WINDOW_TAG=');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('GST-6462 #7/#8: scoreDir counts all-attempts-missing-manifest jobs as infra_error and preflight-drift refuses empty runs/ or same before/after dir', () => {
+    const root = tmpDir('cat41-gst6462-');
+    try {
+      const passDir = join(root, 'pass');
+      const okDir = join(passDir, 'runs', 'keyless_recall--claude--r1-a0');
+      const deadDir0 = join(passDir, 'runs', 'keyless_recall--claude--r2-a0');
+      const deadDir1 = join(passDir, 'runs', 'keyless_recall--claude--r2-a1');
+      mkdirSync(okDir, { recursive: true });
+      mkdirSync(deadDir0, { recursive: true });
+      mkdirSync(deadDir1, { recursive: true });
+      writeFileSync(join(passDir, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      writeSeparateDeliverables(okDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
+      // Every attempt for r2 died without verifier-manifest.json (quarantined with manifest-error.log + result.rejected.json)
+      writeFileSync(join(deadDir0, 'docker-stderr.log'), 'container OOM attempt 0\n');
+      writeFileSync(join(deadDir1, 'manifest-error.log'), 'manifest digest mismatch on attempt 1\n');
+      const rejectedRes = makeResult('keyless_recall');
+      rejectedRes.repeat = 2;
+      rejectedRes.sessions[0]!.cost_usd = 0.42;
+      writeFileSync(join(deadDir1, 'result.rejected.json'), JSON.stringify(rejectedRes));
+
+      const scored = scoreDir(passDir);
+      expect(scored.scores.length).toBe(2);
+      const deadRow = scored.scores.find(s => s.repeat === 2)!;
+      expect(deadRow.status).toBe('harness_crash');
+      expect(deadRow.failure_kind).toBe('infra_error');
+      expect(deadRow.cost_usd).toBeCloseTo(0.42, 6);
+      expect(scored.reward.runs_total).toBe(2);
+      expect(scored.reward.infra_error_count).toBe(1);
+
+      // Baseline whose every attempt died (0 scored runs, only synthetic harness_crash rows) must fail preflight-drift
+      const allDeadBase = join(root, 'all-dead-base');
+      const deadOnlyDir = join(allDeadBase, 'runs', 'keyless_recall--claude--r1-a0');
+      mkdirSync(deadOnlyDir, { recursive: true });
+      writeFileSync(join(allDeadBase, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      writeFileSync(join(deadOnlyDir, 'manifest-error.log'), 'quarantined attempt\n');
+      const allDeadProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', allDeadBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allDeadProc.exitCode).toBe(1);
+      expect(allDeadProc.stderr.toString()).toContain('contains 0 scored results');
+
+      // Meta-only baseline without scoreable runs/ fails preflight-drift even with --allow-setup-drift
+      const noRunsBase = join(root, 'no-runs-base');
+      mkdirSync(noRunsBase, { recursive: true });
+      writeFileSync(join(noRunsBase, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      const noRunsProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', noRunsBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(noRunsProc.exitCode).toBe(1);
+      expect(noRunsProc.stderr.toString()).toContain('missing scoreable runs/');
+
+      // Same before and after directory fails preflight-drift even with --allow-setup-drift
+      const sameDirProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', passDir, '--after', passDir, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(sameDirProc.exitCode).toBe(1);
+      expect(sameDirProc.stderr.toString()).toContain('resolve to the same directory');
+
+      // Symlinked BEFORE_DIR pointing to AFTER_DIR must also be rejected as same directory
+      const symBefore = join(root, 'pass-symlink');
+      symlinkSync(passDir, symBefore);
+      const symProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', symBefore, '--after', passDir, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(symProc.exitCode).toBe(1);
+      expect(symProc.stderr.toString()).toContain('resolve to the same directory');
+
+      // Corrupt meta.json must not crash scoreDir when all runs are valid (no dead attempts)
+      const cleanOnlyDir = join(root, 'clean-corrupt-meta');
+      const cleanRunDir = join(cleanOnlyDir, 'runs', 'keyless_recall--claude--r1-a0');
+      mkdirSync(cleanRunDir, { recursive: true });
+      writeFileSync(join(cleanOnlyDir, 'meta.json'), '{corrupt');
+      writeSeparateDeliverables(cleanRunDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
+      expect(scoreDir(cleanOnlyDir).scores.length).toBe(1);
+
+      // Verify after-pass.sh checks scoreable baseline via preflight-drift inside REBASELINE_SAME_WINDOW before paid candidate
+      const afterPassSh = readFileSync('eval/runner/cat41/after-pass.sh', 'utf8');
+      const rebaselineBlock = afterPassSh.slice(
+        afterPassSh.indexOf('if [ "${REBASELINE_SAME_WINDOW:-0}" = "1" ]; then'),
+        afterPassSh.indexOf('bun eval/runner/cat41-agent-operator.ts run --gbrain "$GBRAIN@$SHA"'),
+      );
+      expect(rebaselineBlock).toContain('preflight-drift --before "$BASE" --after "$AFTER"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

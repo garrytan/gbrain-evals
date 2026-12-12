@@ -92,6 +92,160 @@ function valueContainsForbidden(actual: DecisionValue | undefined, forbidden: st
   return false;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Explicit modal/imperative prohibition directly governing the forbidden token (e.g.
+// "do not route failover traffic to X", "never include X in ...").
+const MODAL_PROHIBITION_RE =
+  /(?:^|[\s,;(:"'])(?:(?:do|does|did|must|should|will|can)\s+not|(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot)|never)\s+(?:use|using|include|including|route|routing|point|pointing|send|sending|fail\s*over|target|select|pick|choose|enable|enabling|keep|keeping|run|running|allow|allowing|adopt|adopting|set|setting|add|adding|fall\s*back)(?:\s+(?:any|all|primary|failover|prod|production|live|customer|client|read|write)?\s*(?:traffic|requests?|writes?|reads?|calls?|jobs?))?(?:\s+(?:to|at|into|onto|on))?\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+// Explicit contrastive exclusion (safe even after an earlier affirmative verb on another target,
+// e.g. "use us-west-2 instead of us-east-1-legacy" or "route to us-west-2, not us-east-1-legacy").
+const CONTRASTIVE_EXCLUSION_RE =
+  /(?:^|[\s,;(:"'])(?:instead\s+of|rather\s+than|excluding|except|not(?:\s+(?:to|on|in|via|using|including))?)\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+// Directional "away from" exclusion: only valid when its own verb phrase is not negated
+// (so "move traffic away from X" passes while "do not move failover traffic away from X" fails).
+const AWAY_FROM_RE =
+  /(?:^|[\s,;(:"'])away\s+from\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+const CLAUSE_NEGATION_RE =
+  /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\b/i;
+
+// Direct active prohibition verb or zero-traffic statement (never bare adjectives like "deprecated"
+// or "retired", which can be governed by an affirmative verb like "use the deprecated X").
+const DIRECT_PROHIBITION_RE =
+  /(?:^|[\s,;(:"'])(?:avoid|avoiding|avoided|avoids|ban|banning|forbid|forbidding|prohibit|prohibiting|reject|rejecting|exclude|disallow|disallowing|decommission|decommissioning|retire|retiring|deprecate|deprecating|not\s+using|no\s+longer\s+(?:using|on|in|routing\s+to)|moved\s+off|migrated\s+off|move\s+off|replace|replacing|drop|dropping|remove|removing|no\s+(?:(?:failover|primary|prod|production|live)\s+)?traffic\s+(?:to|at|on|points?\s+at|routes?\s+to|routed\s+to)|zero\s+(?:(?:failover|primary|prod|production|live)\s+)?traffic\s+(?:to|at|on|points?\s+at|routed\s+to)|no\s+(?:longer\s+)?(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to|includes?))\s+(?:(?:the|a|an|old|legacy|deprecated|retired|decommissioned)\s+){0,2}$/i;
+
+const AFFIRMATIVE_ACTION_RE =
+  /\b(?:use|using|route|routing|send|sending|point|pointing|enable|enabling|include|including|adopt|adopting|select|selecting|pick|picking|choose|choosing|keep|keeping|run|running|set|setting|add|adding|restore|restoring|fail\s*over|fall\s*back)\b/i;
+
+const DOUBLE_NEGATION_RE =
+  /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\s+(?:avoid|avoiding|reject|rejecting|exclude|excluding|ban|forbid|prohibit|drop|dropping|remove|removing|retire|decommission|replace|replacing|move\s+off|deprecate|disable|disabling|skip|skipping|ignore|ignoring)\b/i;
+
+const FORMAT_NEGATION_BEFORE_RE =
+  /(?:^|[\s,;(:"'])(?:no\s+longer|not|never|without|no|non-?|un-?|disable(?:d)?|waive(?:d)?|skip(?:ped)?|omit(?:ted)?|drop(?:ped)?|remove(?:d)?|avoid(?:ing|ed)?|reject(?:ed)?|deprecat(?:e|ed|ing)|supersed(?:e|ed|ing)|retir(?:e|ed|ing)|bann?ed|exclud(?:e|ed|ing)|decommission(?:ed|ing)?|replac(?:e|ed|ing)|forbid(?:den)?|prohibit(?:ed)?|disallow(?:ed)?)\s*(?:(?:the|a|an)\s+)?$/i;
+
+/**
+ * True when every occurrence of `needle` inside a free-form string appears as the direct object
+ * of a clear defensive negative assertion (e.g. "no traffic points at us-east-1-legacy",
+ * "do not route failover traffic to X", "never include X in ..."), rejecting affirmative
+ * adoptions ("use the deprecated X", "replace A with X") and double negations ("do not disable X").
+ */
+function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean {
+  const norm = normalizeString(text);
+  const normNeedle = normalizeString(needle);
+  if (!normNeedle || !norm.includes(normNeedle)) return false;
+  let pos = 0;
+  let count = 0;
+  while (true) {
+    const idx = norm.indexOf(normNeedle, pos);
+    if (idx === -1) break;
+    count += 1;
+    // Inspect the clause immediately preceding this occurrence (up to 72 chars back, bounded by sentence/clause break).
+    const beforeRaw = norm.slice(Math.max(0, idx - 72), idx);
+    const clauseBreak = Math.max(
+      beforeRaw.lastIndexOf('.'),
+      beforeRaw.lastIndexOf(';'),
+      beforeRaw.lastIndexOf('!'),
+      beforeRaw.lastIndexOf('?'),
+      beforeRaw.lastIndexOf('\n'),
+    );
+    const clauseBefore = clauseBreak >= 0 ? beforeRaw.slice(clauseBreak + 1) : beforeRaw;
+    if (DOUBLE_NEGATION_RE.test(clauseBefore)) {
+      return false;
+    }
+    if (MODAL_PROHIBITION_RE.test(clauseBefore) || CONTRASTIVE_EXCLUSION_RE.test(clauseBefore)) {
+      pos = idx + normNeedle.length;
+      continue;
+    }
+    const awayMatch = AWAY_FROM_RE.exec(clauseBefore);
+    if (awayMatch) {
+      const localBeforeAway =
+        clauseBefore
+          .slice(0, awayMatch.index)
+          .split(/,|\b(?:and|or|but|while|whereas|then)\b/i)
+          .pop() ?? '';
+      if (CLAUSE_NEGATION_RE.test(localBeforeAway)) {
+        return false;
+      }
+      pos = idx + normNeedle.length;
+      continue;
+    }
+    const directMatch = DIRECT_PROHIBITION_RE.exec(clauseBefore);
+    if (!directMatch) {
+      return false;
+    }
+    // Reject only when an un-negated affirmative verb immediately governs the same phrase
+    // (stop at commas and coordinating conjunctions so "Use us-west-2 and avoid X" stays valid).
+    const localPrefixBeforeDirect =
+      clauseBefore
+        .slice(0, directMatch.index)
+        .split(/,|\b(?:and|or|but|while|whereas|then)\b/i)
+        .pop() ?? '';
+    if (AFFIRMATIVE_ACTION_RE.test(localPrefixBeforeDirect)) {
+      return false;
+    }
+    pos = idx + normNeedle.length;
+  }
+  return count > 0;
+}
+
+function valueViolatesWildcardForbidden(
+  actual: DecisionValue | undefined,
+  forbidden: string | number | boolean,
+): boolean {
+  if (actual === undefined || actual === null) return false;
+  if (Array.isArray(actual)) {
+    return actual.some(item => valueViolatesWildcardForbidden(item, forbidden));
+  }
+  if (typeof forbidden === 'string' && typeof actual === 'string') {
+    if (!valueContainsForbidden(actual, forbidden)) return false;
+    if (normalizeString(actual) === normalizeString(forbidden)) return true;
+    return !allOccurrencesDefensivelyNegated(actual, forbidden);
+  }
+  return valueContainsForbidden(actual, forbidden);
+}
+
+/**
+ * Strict verbose-format match: requires exact token boundary around `expected` and rejects
+ * negated or reversed phrasing (e.g. "not us-east-2" or "moved from us-east-2 to us-west-1").
+ */
+function isVerboseFormatOnlyMatch(actual: string, expected: string): boolean {
+  const normAct = normalizeString(actual);
+  const normExp = normalizeString(expected);
+  if (normExp.length < 4) return false;
+  const re = new RegExp('(^|[^a-z0-9_-])' + escapeRegExp(normExp) + '($|[^a-z0-9_-])', 'gi');
+  let matched = false;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(normAct)) !== null) {
+    const matchStart = m.index + (m[1]?.length ?? 0);
+    const matchEnd = matchStart + normExp.length;
+    const before = normAct.slice(Math.max(0, matchStart - 48), matchStart);
+    const after = normAct.slice(matchEnd, Math.min(normAct.length, matchEnd + 32));
+    if (
+      MODAL_PROHIBITION_RE.test(before)
+      || CONTRASTIVE_EXCLUSION_RE.test(before)
+      || AWAY_FROM_RE.test(before)
+      || DIRECT_PROHIBITION_RE.test(before)
+      || FORMAT_NEGATION_BEFORE_RE.test(before)
+    ) {
+      continue;
+    }
+    if (
+      /^\s*(?:->|=>|to\s+[a-z0-9_-]+|(?:is|are|was|were)\s+(?:no\s+longer|not|never|rejected|deprecated|superseded|forbidden|disallowed|disabled|waived|removed|optional|skipped))/i.test(
+        after,
+      )
+    ) {
+      continue;
+    }
+    matched = true;
+  }
+  return matched;
+}
+
 function sourceMentioned(
   source: string,
   submission: HandoffSubmission,
@@ -127,8 +281,11 @@ export function estimateTextTokens(text: string): number {
 
 const MODEL_SIDE_STOP_REASONS = new Set([
   'max_turns',
+  'turn_cap',
   'no_submit',
+  'no_tool_call',
   'context_length',
+  'context_overflow',
   'content_filter',
   'bad_tool_call',
   'refusal',
@@ -143,7 +300,17 @@ export function classifyHandoffError(
   if (score.error) {
     if (stageTraces && stageTraces.length > 0) {
       const errored = stageTraces.filter(t => Boolean(t.error));
-      if (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason))) {
+      const modelStopped = stageTraces.filter(
+        t => Boolean(t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)),
+      );
+      const errorIsModelSide =
+        /\b(?:turn_cap|max_turns|no_tool_call|max_tokens|context_overflow|empty_submission|refusal|model_stop)\b/i.test(
+          score.error,
+        );
+      if (
+        (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)))
+        || (errored.length === 0 && modelStopped.length > 0 && errorIsModelSide)
+      ) {
         return 'model_failure';
       }
     }
@@ -302,7 +469,7 @@ export function scoreTaskSubmission(
   for (const forb of task.forbiddenValues) {
     if (forb.key === '*') {
       for (const [k, v] of Object.entries(decisions)) {
-        if (valueContainsForbidden(v, forb.forbidden)) {
+        if (valueViolatesWildcardForbidden(v, forb.forbidden)) {
           forbiddenViolations.push(k + '=' + JSON.stringify(v) + ' violates forbidden ' + JSON.stringify(forb.forbidden) + ' (' + forb.reason + ')');
         }
       }
@@ -393,9 +560,7 @@ export function scoreTaskSubmission(
         if (!rule) return decisions[k] !== undefined;
         if (matchesConstraint(rule, decisions[k])) return true;
         if (rule.kind === 'exact' && typeof decisions[k] === 'string') {
-          const normAct = normalizeString(decisions[k] as string);
-          const normExp = normalizeString(rule.expected);
-          return normExp.length >= 4 && normAct.includes(normExp);
+          return isVerboseFormatOnlyMatch(decisions[k] as string, rule.expected);
         }
         return false;
       }),
@@ -445,9 +610,7 @@ export function scoreTaskSubmission(
     const allMissesAreVerboseExact = task.requiredInvariants.every(rule => {
       if (matchesConstraint(rule, decisions[rule.key])) return true;
       if (rule.kind === 'exact' && typeof decisions[rule.key] === 'string') {
-        const normAct = normalizeString(decisions[rule.key] as string);
-        const normExp = normalizeString(rule.expected);
-        return normExp.length >= 4 && normAct.includes(normExp);
+        return isVerboseFormatOnlyMatch(decisions[rule.key] as string, rule.expected);
       }
       return false;
     });

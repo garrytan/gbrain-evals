@@ -29,9 +29,9 @@
  *   bun eval/runner/cat41-agent-operator.ts gate --before <dir> --after <dir> [--out <file>]
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { SCENARIOS, scenarioById, SEED_FACTS, SEED_PAGES, type Scenario } from './cat41/scenarios.ts';
 import { D7_RELEASE, D7_SCENARIOS } from './cat41/brief-scenarios.ts';
 import { classifyRun, gateMetrics, summarize, SCORER_VERSION, type CellSummary, type OverheadRow, type RunScore } from './cat41/classify.ts';
@@ -222,13 +222,12 @@ export function safeLoadContainerResult(
 }
 
 /** Extract actual session spend/tokens from a parseable result.json for ledger settlement only (never scoring). */
-export function extractFallbackSettlement(
-  dir: string,
+function extractSettlementFromFile(
+  filePath: string,
 ): { usd: number; input_tokens: number; output_tokens: number } | null {
-  const f = join(dir, 'result.json');
-  if (!existsSync(f)) return null;
+  if (!existsSync(filePath)) return null;
   try {
-    const parsed = fillCosts(JSON.parse(readFileSync(f, 'utf8')) as ContainerResult);
+    const parsed = fillCosts(JSON.parse(readFileSync(filePath, 'utf8')) as ContainerResult);
     if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) return null;
     if (!parsed.sessions.every(x => x.cost_usd != null)) return null;
     return {
@@ -239,6 +238,18 @@ export function extractFallbackSettlement(
   } catch {
     return null;
   }
+}
+
+export function extractFallbackSettlement(
+  dir: string,
+): { usd: number; input_tokens: number; output_tokens: number } | null {
+  return extractSettlementFromFile(join(dir, 'result.json'));
+}
+
+function extractQuarantinedSettlement(
+  dir: string,
+): { usd: number; input_tokens: number; output_tokens: number } | null {
+  return extractSettlementFromFile(join(dir, 'result.rejected.json')) ?? extractSettlementFromFile(join(dir, 'result.json'));
 }
 
 /** Quarantine a rejected attempt's manifest/result in place so scoreDir skips it while preserving forensic logs. */
@@ -276,6 +287,8 @@ function loadResult(
   return { result, transcripts, verifierMode: 'legacy' };
 }
 
+const RUN_ATTEMPT_DIR_RE = /^(.+)--(claude|codex)--r(\d+)-a(\d+)$/;
+
 function runDirs(out: string): string[] {
   const root = join(out, 'runs');
   if (!existsSync(root)) return [];
@@ -285,7 +298,33 @@ function runDirs(out: string): string[] {
     .map(d => join(root, d));
 }
 
-/** Score every run directory offline ($0); for crash-retried runs keep the last attempt. */
+/**
+ * Find all attempt directories under <out>/runs whose attempts all died without a valid
+ * verifier-manifest.json or result.json, keyed by `<scenario>|<harness>|<repeat>`.
+ */
+function missingManifestAttemptDirs(out: string): Map<string, { scenario: string; harness: Harness; repeat: number; attempt: number; dir: string }> {
+  const root = join(out, 'runs');
+  const byJob = new Map<string, { scenario: string; harness: Harness; repeat: number; attempt: number; dir: string }>();
+  if (!existsSync(root)) return byJob;
+  for (const name of readdirSync(root).sort()) {
+    const m = name.match(RUN_ATTEMPT_DIR_RE);
+    if (!m) continue;
+    const scenario = m[1]!;
+    const harness = m[2] as Harness;
+    const repeat = Number(m[3]);
+    const attempt = Number(m[4]);
+    const dir = join(root, name);
+    if (existsSync(join(dir, VERIFIER_MANIFEST_FILENAME)) || existsSync(join(dir, 'result.json'))) continue;
+    const key = `${scenario}|${harness}|${repeat}`;
+    const prev = byJob.get(key);
+    if (!prev || attempt > prev.attempt) {
+      byJob.set(key, { scenario, harness, repeat, attempt, dir });
+    }
+  }
+  return byJob;
+}
+
+/** Score every run directory offline ($0); for crash-retried runs keep the last attempt, and count all-attempts-missing-manifest jobs as infra_error. */
 export function scoreDir(
   out: string,
   opts: { strictManifest?: boolean } = {},
@@ -306,6 +345,71 @@ export function scoreDir(
     const key = `${loaded.result.scenario}|${loaded.result.harness}|${loaded.result.repeat}`;
     const prev = latest.get(key);
     if (!prev || attempt > prev.attempt) latest.set(key, { score, attempt, dir, mode: loaded.verifierMode });
+  }
+
+  // Count jobs whose every attempt died without producing verifier-manifest.json (or result.json)
+  // as infra_error in the gate denominator instead of silently dropping them.
+  const deadAttempts = missingManifestAttemptDirs(out);
+  let metaModels: Partial<Record<Harness, string>> = {};
+  if (deadAttempts.size > 0) {
+    try {
+      const passMeta = readPassMeta(out);
+      metaModels = (passMeta?.models ?? {}) as Partial<Record<Harness, string>>;
+    } catch {
+      metaModels = {};
+    }
+  }
+  for (const [key, dead] of deadAttempts) {
+    if (latest.has(key)) continue;
+    let scenario: Scenario;
+    try {
+      scenario = scenarioById(dead.scenario);
+    } catch {
+      continue;
+    }
+    const manifestErrorLog = join(dead.dir, 'manifest-error.log');
+    const rejectLog = join(dead.dir, 'verifier-rejected.log');
+    const stderrLog = join(dead.dir, 'docker-stderr.log');
+    const reason = existsSync(manifestErrorLog)
+      ? readFileSync(manifestErrorLog, 'utf8').trim()
+      : existsSync(rejectLog)
+        ? readFileSync(rejectLog, 'utf8').trim()
+        : existsSync(stderrLog)
+          ? `all attempts failed without ${VERIFIER_MANIFEST_FILENAME}: ${readFileSync(stderrLog, 'utf8').trim().slice(-240)}`
+          : `all attempts missing ${VERIFIER_MANIFEST_FILENAME}`;
+    const fallback = extractQuarantinedSettlement(dead.dir);
+    const deadModel = metaModels[dead.harness] ?? DEFAULT_MODELS[dead.harness];
+    const synthetic: ContainerResult = {
+      version: 'cat41-driver-v1',
+      scenario: dead.scenario,
+      harness: dead.harness,
+      model: deadModel,
+      repeat: dead.repeat,
+      started_at: '',
+      setup: {},
+      sessions: fallback
+        ? [{
+            index: 1,
+            prompt: '',
+            wall_ms: 0,
+            exit_code: 1,
+            timed_out: false,
+            raw_path: '',
+            cost_usd: fallback.usd,
+            input_tokens: fallback.input_tokens,
+            cached_input_tokens: 0,
+            output_tokens: fallback.output_tokens,
+            model: deadModel,
+          }]
+        : [],
+      wrapper_calls: [],
+      provider_requests: [],
+      probe: {},
+      harness_versions: {},
+      crash: reason.slice(0, 500),
+    };
+    const score = classifyRun(scenario, synthetic, []);
+    latest.set(key, { score, attempt: dead.attempt, dir: dead.dir, mode: 'separate' });
   }
   const entries = [...latest.values()].sort(
     (a, b) => a.score.scenario.localeCompare(b.score.scenario) || a.score.harness.localeCompare(b.score.harness) || a.score.repeat - b.score.repeat,
@@ -562,9 +666,33 @@ export function classifyPlannedSetupDrift(
   planned: {
     models?: Partial<Record<Harness, string>>;
     container_resources?: ContainerResourceEnvelope;
+    afterDir?: string | null;
+    /** Set false only in meta-only unit fixtures without a runs/ directory. Defaults to true. */
+    requireScoreableRuns?: boolean;
   } = {},
 ): { missingBaseline: string[]; drifts: string[] } {
   if (!beforeDir) return { missingBaseline: ['missing --before baseline directory'], drifts: [] };
+  const canonicalPath = (p: string): string => {
+    const abs = resolve(p);
+    if (existsSync(abs)) {
+      try { return realpathSync(abs); } catch { return abs; }
+    }
+    const suffix: string[] = [];
+    let cur = abs;
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.unshift(cur.slice(parent.length + (parent.endsWith('/') ? 0 : 1)));
+      cur = parent;
+    }
+    try { return join(realpathSync(cur), ...suffix); } catch { return abs; }
+  };
+  if (planned.afterDir && canonicalPath(beforeDir) === canonicalPath(planned.afterDir)) {
+    return {
+      missingBaseline: [`--before and --after resolve to the same directory (${canonicalPath(beforeDir)})`],
+      drifts: [],
+    };
+  }
   let bm: Record<string, unknown> | null = null;
   try {
     bm = readPassMeta(beforeDir);
@@ -575,13 +703,28 @@ export function classifyPlannedSetupDrift(
     };
   }
   if (!bm) return { missingBaseline: [`missing meta.json in ${beforeDir}`], drifts: [] };
-  return {
-    missingBaseline: [],
-    drifts: compareSetupMeta(bm, {
-      models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
-      container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
-    }),
-  };
+  const missingBaseline: string[] = [];
+  if (planned.requireScoreableRuns !== false) {
+    const runsRoot = join(beforeDir, 'runs');
+    if (!existsSync(runsRoot)) {
+      missingBaseline.push(`missing scoreable runs/ directory in ${beforeDir}`);
+    } else {
+      try {
+        const scored = scoreDir(beforeDir);
+        const scoredCount = scored.scores.filter(s => s.status === 'scored').length;
+        if (scoredCount === 0) {
+          missingBaseline.push(`baseline ${beforeDir}/runs contains 0 scored results (${scored.scores.length} total attempts)`);
+        }
+      } catch (err) {
+        missingBaseline.push(`unreadable baseline runs in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  const drifts = compareSetupMeta(bm, {
+    models: { ...DEFAULT_MODELS, ...(planned.models ?? {}) },
+    container_resources: planned.container_resources ?? DEFAULT_CONTAINER_RESOURCES,
+  });
+  return { missingBaseline, drifts };
 }
 
 export function detectPlannedSetupDrift(
@@ -664,12 +807,16 @@ if (import.meta.main) {
   else if (cmd === 'preflight-drift') {
     const beforeDir = flag(rest, 'before');
     if (!beforeDir) throw new Error('preflight-drift requires --before <dir>');
+    const afterDir = flag(rest, 'after');
     const allowSetupDrift = rest.includes('--allow-setup-drift');
     const models: Record<Harness, string> = {
       claude: flag(rest, 'claude-model', DEFAULT_MODELS.claude)!,
       codex: flag(rest, 'codex-model', DEFAULT_MODELS.codex)!,
     };
-    const { missingBaseline, drifts } = classifyPlannedSetupDrift(resolve(beforeDir), { models });
+    const { missingBaseline, drifts } = classifyPlannedSetupDrift(resolve(beforeDir), {
+      models,
+      ...(afterDir ? { afterDir: resolve(afterDir) } : {}),
+    });
     if (missingBaseline.length > 0) {
       console.error(
         `cat41 preflight-drift FAILED before spend (invalid baseline: ${missingBaseline.join('; ')}). --allow-setup-drift cannot waive a missing or unreadable baseline.`,

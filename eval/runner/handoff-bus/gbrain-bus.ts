@@ -82,6 +82,7 @@ export interface BusPageSnapshot {
   role: 'seed' | 'writer';
   tool: string;
   body: string;
+  revision?: string;
 }
 
 export interface TaskGbrainBus {
@@ -234,6 +235,33 @@ export class GbrainBusPool {
     let readerResultTokens = 0;
     const callLog: BusCallLogEntry[] = [];
     const pageSnapshots = new Map<string, BusPageSnapshot[]>();
+    const slugWriteLocks = new Map<string, Promise<void>>();
+
+    const withSlugWriteLock = async <T>(slug: string, fn: () => Promise<T>): Promise<T> => {
+      const prev = slugWriteLocks.get(slug) ?? Promise.resolve();
+      let release!: () => void;
+      const next = new Promise<void>(resolve => { release = resolve; });
+      const tail = prev.then(() => next);
+      slugWriteLocks.set(slug, tail);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (slugWriteLocks.get(slug) === tail) slugWriteLocks.delete(slug);
+      }
+    };
+
+    const extractRevision = (raw: string): string | undefined => {
+      try {
+        const p = JSON.parse(raw) as { revision?: unknown; page?: { revision?: unknown } };
+        if (typeof p.revision === 'string' && p.revision.length > 0) return p.revision;
+        if (typeof p.page?.revision === 'string' && p.page.revision.length > 0) return p.page.revision;
+      } catch {
+        // non-JSON result
+      }
+      return undefined;
+    };
 
     const makeDispatchOpts = (allowed: readonly string[]) => ({
       remote: false,
@@ -255,44 +283,63 @@ export class GbrainBusPool {
       toolName: string,
       args: Record<string, unknown>,
     ): Promise<McpToolResult> => {
-      const res = await m.dispatchToolCall(engine, toolName, args, makeDispatchOpts(allowed));
-      const text = res.content
-        .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
-        .join('\n');
-      const isErr = Boolean(res.isError);
+      const isPageMutation = (toolName === 'put_page' || toolName === 'edit_page') && typeof args.slug === 'string';
+      const runCore = async (): Promise<{ res: McpToolResult; text: string; isErr: boolean }> => {
+        const res = await m.dispatchToolCall(engine, toolName, args, makeDispatchOpts(allowed));
+        const text = res.content
+          .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
+          .join('\n');
+        const isErr = Boolean(res.isError);
+
+        if (!isErr && isPageMutation) {
+          const targetSlug = args.slug as string;
+          const committedRevision = extractRevision(text);
+          let committedBody = typeof args.content === 'string' ? args.content : '';
+          let snapshotRevision = committedRevision;
+          if (toolName === 'edit_page' || !committedBody) {
+            const snapRes = await m.dispatchToolCall(
+              engine,
+              'get_page',
+              { slug: targetSlug, include_content: true },
+              makeDispatchOpts(['get_page']),
+            );
+            const snapText = snapRes.content
+              .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
+              .join('\n');
+            const snapRev = extractRevision(snapText);
+            if (committedRevision && snapRev && snapRev !== committedRevision) {
+              throw new Error(
+                'gbrain-bus snapshot revision mismatch on ' + targetSlug
+                + ': edit_page committed ' + committedRevision + ' but get_page returned ' + snapRev,
+              );
+            }
+            snapshotRevision = snapRev ?? committedRevision;
+            try {
+              const parsed = JSON.parse(snapText) as { content?: string; raw_content?: string; page?: { content?: string; raw_content?: string } };
+              committedBody = parsed.content ?? parsed.raw_content ?? parsed.page?.content ?? parsed.page?.raw_content ?? snapText;
+            } catch {
+              committedBody = snapText;
+            }
+          }
+          const list = pageSnapshots.get(targetSlug) ?? [];
+          list.push({
+            slug: targetSlug,
+            agentLabel,
+            role: role === 'seed' ? 'seed' : 'writer',
+            tool: toolName,
+            body: committedBody,
+            ...(snapshotRevision ? { revision: snapshotRevision } : {}),
+          });
+          pageSnapshots.set(targetSlug, list);
+        }
+        return { res, text, isErr };
+      };
+
+      const { res, text, isErr } = isPageMutation
+        ? await withSlugWriteLock(args.slug as string, runCore)
+        : await runCore();
       const isConflict = isErr && /revision_conflict|revision_required/i.test(text);
       const tokens = estimateTextTokens(text);
-
-      if (!isErr && (toolName === 'put_page' || toolName === 'edit_page') && typeof args.slug === 'string') {
-        const targetSlug = args.slug;
-        let committedBody = typeof args.content === 'string' ? args.content : '';
-        if (toolName === 'edit_page' || !committedBody) {
-          const snapRes = await m.dispatchToolCall(
-            engine,
-            'get_page',
-            { slug: targetSlug, include_content: true },
-            makeDispatchOpts(['get_page']),
-          );
-          const snapText = snapRes.content
-            .flatMap(c => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : []))
-            .join('\n');
-          try {
-            const parsed = JSON.parse(snapText) as { content?: string; raw_content?: string; page?: { content?: string; raw_content?: string } };
-            committedBody = parsed.content ?? parsed.raw_content ?? parsed.page?.content ?? parsed.page?.raw_content ?? snapText;
-          } catch {
-            committedBody = snapText;
-          }
-        }
-        const list = pageSnapshots.get(targetSlug) ?? [];
-        list.push({
-          slug: targetSlug,
-          agentLabel,
-          role: role === 'seed' ? 'seed' : 'writer',
-          tool: toolName,
-          body: committedBody,
-        });
-        pageSnapshots.set(targetSlug, list);
-      }
 
       if (role !== 'seed') {
         if (isConflict) revisionConflicts++;

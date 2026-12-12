@@ -681,14 +681,45 @@ function validatePreflightBody(provider: 'anthropic' | 'gemini' | 'particle', bo
  * Keyless tests install their mock transport UNDER withBudgetGuard(..., { fetchImpl })
  * or installPaidRequestGuard(run, { fetchImpl }) so the ledger guard always wraps dispatch.
  */
+interface ActiveStage0GrantRecord {
+  paidWindow: string;
+  paidWindowToken: string;
+  budgetRunId: string;
+  active: boolean;
+}
+
+const ACTIVE_STAGE0_GRANTS = new Map<string, ActiveStage0GrantRecord>();
+
 export function assertGuardedOrInjectedTransport(
   caller: string,
   fetchImpl?: typeof fetch,
+  activeGrant?: { paidWindow: string; paidWindowToken: string },
 ): void {
   if (!paidRequestGuardActive()) {
     throw new HandoffGuardError(
       'PAID_OPT_IN_REQUIRED',
-      caller + ' refused outside an active withBudgetGuard() paid window (install test transports under withBudgetGuard or installPaidRequestGuard)',
+      caller + ' refused outside an active withBudgetGuard() paid window (install test transports under withBudgetGuard)',
+    );
+  }
+  if (ACTIVE_STAGE0_GRANTS.size === 0) {
+    throw new HandoffGuardError(
+      'PAID_OPT_IN_REQUIRED',
+      caller + ' refused without an active run-scoped handoff-bus grant token from withBudgetGuard() (an unrelated PaidRequestGuard cannot authorize handoff-bus live calls)',
+    );
+  }
+  if (activeGrant) {
+    const rec = ACTIVE_STAGE0_GRANTS.get(activeGrant.paidWindowToken);
+    if (!rec || !rec.active || rec.paidWindow !== activeGrant.paidWindow) {
+      throw new HandoffGuardError(
+        'PAID_WINDOW_INVALID',
+        caller + ' refused: activeGrant (' + activeGrant.paidWindow + '/' + activeGrant.paidWindowToken
+        + ') does not match an active withBudgetGuard() run-scoped grant',
+      );
+    }
+  } else if (ACTIVE_STAGE0_GRANTS.size > 1) {
+    throw new HandoffGuardError(
+      'PAID_WINDOW_INVALID',
+      caller + ' refused: multiple concurrent withBudgetGuard() grants are active; pass explicit activeGrant to bind the call',
     );
   }
   if (fetchImpl && fetchImpl !== globalThis.fetch) {
@@ -715,7 +746,7 @@ export async function probeStage0ProviderKeys(
     boundLoopbackProxy?: BoundLoopbackProxy;
   } = {},
 ): Promise<KeyPreflightOutcome[]> {
-  assertGuardedOrInjectedTransport('probeStage0ProviderKeys', opts.fetchImpl);
+  assertGuardedOrInjectedTransport('probeStage0ProviderKeys', opts.fetchImpl, opts.activeGrant);
   const env = opts.env ?? process.env;
   const fetchImpl = globalThis.fetch;
   const seenProviders = new Set<string>();
@@ -798,15 +829,27 @@ export async function withBudgetGuard<T>(
     runId: bound.paidWindowToken,
     ledgerPath: bound.ledgerPath,
     programCapMaxUsd: opts.windowCapUsd,
+    runBudgetMaxUsd: opts.budgetUsd,
   });
   const guard: PaidRequestGuard = installPaidRequestGuard(run, {
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
+  const grantRec: ActiveStage0GrantRecord = {
+    paidWindow: bound.paidWindow,
+    paidWindowToken: bound.paidWindowToken,
+    budgetRunId: run.runId,
+    active: true,
+  };
+  ACTIVE_STAGE0_GRANTS.set(bound.paidWindowToken, grantRec);
   try {
     const result = await fn(run);
     const summary = run.summary();
     return { result, spentUsd: summary.actual_usd, budgetRunId: run.runId };
   } finally {
+    grantRec.active = false;
+    if (ACTIVE_STAGE0_GRANTS.get(bound.paidWindowToken) === grantRec) {
+      ACTIVE_STAGE0_GRANTS.delete(bound.paidWindowToken);
+    }
     guard.uninstall();
     run.close({ finish: Boolean(opts.closeGrantOnExit) });
   }

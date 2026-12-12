@@ -20,6 +20,7 @@ import {
   computeGroupedPassMetrics,
   computePassMetrics,
   computeTrajectoryMetrics,
+  computeWorkstreamFourAxes,
   enforceReasoningTimeoutMs,
   interleaveWriteHygieneTasks,
   maxOutputTokensFor,
@@ -43,6 +44,7 @@ import {
 } from '../../eval/runner/write-hygiene/live-runner.ts';
 import { runWorkstreamArm, type LiveSessionWriter } from '../../eval/runner/write-hygiene/policies.ts';
 import { aggregateArmScore, extractDeterministicAnswer, matchesValueToken, scoreQuizItem } from '../../eval/runner/write-hygiene/scorer.ts';
+import { WRITE_HYGIENE_SCHEMA } from '../../eval/runner/write-hygiene/types.ts';
 import { runSelftest } from '../../eval/runner/write-hygiene/selftest.ts';
 import { MAX_NEON_PARTICLE_CONCURRENCY, STAGE0_ALLOWED_MODELS, WRITE_POLICY_ARMS } from '../../eval/runner/write-hygiene/types.ts';
 
@@ -83,10 +85,11 @@ describe('write-hygiene corpus invariants', () => {
     expect(d1.length).toBe(64);
   });
 
-  test('default Stage-0 subset resolves cleanly to 3 distinct workstreams', () => {
+  test('default Stage-0 subset resolves cleanly to 3 distinct workstreams and rejects duplicates', () => {
     const selected = selectWorkstreams(STAGE0_DEFAULT_WORKSTREAM_IDS);
     expect(selected.length).toBe(3);
     expect(new Set(selected.map(w => w.id)).size).toBe(3);
+    expect(() => selectWorkstreams(['ws01-checkout-migration', 'ws01-checkout-migration'])).toThrow(/Duplicate workstream id/);
   });
 });
 
@@ -145,6 +148,20 @@ describe('write-hygiene deterministic zero-LLM scorer', () => {
     expect(scored.leakedTraps).toEqual([]);
     expect(scored.correct).toBe(true);
     expect(scored.retrievalStaleExposed).toBe(true);
+
+    // Decimal values inside parenthetical provenance are stripped before sentence-boundary search
+    const rollbackItem = buildWorkstreams()[0]!.quiz.find(q => q.attributeLabel === 'Rollback error trigger')!;
+    const rawDecimalLine =
+      'Rollback error trigger: 0.4% checkout errors (replacing 1.0% threshold). [source: ws01]';
+    const extractedDecimal = extractDeterministicAnswer(rollbackItem, {
+      facts: [],
+      chunks: [{ slug: 'logs/ws01-checkout-migration/session-05', title: 'S5', text: rawDecimalLine, score: 1 }],
+      combinedText: rawDecimalLine,
+      retrievedTokens: 30,
+    });
+    expect(extractedDecimal).toContain('0.4% checkout errors');
+    expect(extractedDecimal).not.toContain('1.0%');
+    expect(extractedDecimal).not.toContain('(replacing');
   });
 });
 
@@ -1268,10 +1285,11 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       expect(existsSync(regrade.gradingPath)).toBe(true);
       expect(existsSync(regrade.auditPath)).toBe(true);
 
-      // Verify truncated retrievedEvidenceText (>=8000 chars) preserves stored retrievalStaleExposed on regrade
+      // Verify legacy truncated retrievedEvidenceText (8000-char pre-fix slice without retrievedEvidenceTruncated=false) preserves stored retrievalStaleExposed on regrade
       const truncItem = stored.scorecards[0].workstreams[0].itemScores[0];
       truncItem.correct = true;
       truncItem.retrievedEvidenceText = 'X'.repeat(8000);
+      delete truncItem.retrievedEvidenceTruncated;
       truncItem.retrievalStaleExposed = true;
       truncItem.retrievalStaleTraps = ['legacy-trap-past-8000'];
       writeFileSync(receiptFile, JSON.stringify(stored, null, 2));
@@ -1485,6 +1503,180 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       symlinkSync(victimDir, join(runDir, 'regrade'));
       await expect(regradeWriteHygieneRunDir(runDir)).rejects.toThrow(/symlink/i);
       expect(readdirSync(victimDir)).toHaveLength(0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('Observation 2 & GST-6444 #2: no ALL-CAPS v3 banners, zero scribe/trap collisions, OTQ provenance stripping, measured baselineTokens, full >8k retrieval text, approved HTTPS origins, union recovery, and pre-dispatch manifest', async () => {
+    // 1. No ALL-CAPS FINAL AUTHORITATIVE DECISION banners in default or harder corpora
+    for (const scale of ['default', 'harder'] as const) {
+      const wsAll = buildWorkstreams({ scale });
+      for (const ws of wsAll) {
+        const allText = ws.sessions.flatMap(s => s.turns.map(t => t.text)).join('\n');
+        expect(allText).not.toContain('FINAL AUTHORITATIVE DECISION');
+        // Zero scribe/trap collisions across all 10 workstreams
+        const speakers = new Set(ws.sessions.flatMap(s => s.turns.map(t => t.speaker)));
+        for (const q of ws.quiz) {
+          for (const trap of q.supersededTraps) {
+            expect(speakers.has(trap)).toBe(false);
+          }
+          expect(speakers.has(q.currentValue)).toBe(false);
+        }
+      }
+    }
+
+    // 2. extractDeterministicAnswer strips supersession/provenance parentheticals & comma clauses
+    const ws1 = buildWorkstreams({ scale: 'default' })[0]!;
+    const q1 = ws1.quiz[0]!;
+    const extracted = extractDeterministicAnswer(q1, {
+      facts: [
+        {
+          factId: 'f1',
+          fact: `${q1.attributeLabel}: ${q1.currentValue} (superseding v2 ${q1.supersededTraps[2]})`,
+          entitySlug: q1.entitySlug,
+          provenance: 'session-5',
+        },
+      ],
+      chunks: [],
+      combinedText: '',
+      retrievedTokens: 20,
+    });
+    const scoredFact = scoreQuizItem(q1, extracted, '', 20);
+    expect(scoredFact.correct).toBe(true);
+    expect(scoredFact.leakedTraps).toEqual([]);
+
+    // 3. scoreQuizItem preserves >8000-char retrievedEvidenceText untruncated with retrievedEvidenceTruncated=false
+    const longEvidence = 'A'.repeat(8500) + ' ' + q1.supersededTraps[0]!;
+    const longScored = scoreQuizItem(q1, q1.currentValue, longEvidence, 2500);
+    expect(longScored.retrievedEvidenceText?.length).toBe(longEvidence.length);
+    expect(longScored.retrievedEvidenceTruncated).toBe(false);
+    expect(longScored.retrievalStaleExposed).toBe(true);
+
+    // 4. assertSecureCredentialTransport rejects arbitrary third-party HTTPS hosts and embedded userinfo,
+    //    while allowing approved provider origins and explicitly bound proxies
+    expect(() => assertSecureCredentialTransport('https://evil.example/v1/messages', 'anthropic')).toThrow(Stage0GuardError);
+    expect(() => assertSecureCredentialTransport('https://evil.example/v1/chat/completions', 'particle')).toThrow(Stage0GuardError);
+    const userinfoUrl = ['https://', 'acct', ':', 'tok', '@', 'api.anthropic.com/v1/messages'].join('');
+    expect(() => assertSecureCredentialTransport(userinfoUrl, 'anthropic')).toThrow(Stage0GuardError);
+    expect(() => assertSecureCredentialTransport('https://api.anthropic.com/v1/messages', 'anthropic')).not.toThrow();
+    expect(() => assertSecureCredentialTransport('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemini')).not.toThrow();
+    expect(() => assertSecureCredentialTransport('https://api.particle.ai/v1/chat/completions', 'particle')).not.toThrow();
+    expect(() =>
+      assertSecureCredentialTransport('https://proxy.example.com/v1/messages', 'anthropic', {
+        boundProxyOrigin: 'https://proxy.example.com',
+      }),
+    ).not.toThrow();
+
+    // 5. Regrade uses measured raw_archive_only baselineTokens, takes union of cells/ & deliverables/,
+    //    and reads pre-dispatch manifest.json when stage0-receipt.json is absent (SIGKILL mid-run)
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-obs2-'));
+    try {
+      const runDir = join(tmpDir, 'sigkill-run');
+      mkdirSync(join(runDir, 'cells'), { recursive: true });
+      mkdirSync(join(runDir, 'deliverables'), { recursive: true });
+      writeFileSync(
+        join(runDir, 'manifest.json'),
+        JSON.stringify({
+          schema: WRITE_HYGIENE_SCHEMA,
+          mode: 'stage0-paid',
+          runId: 'sigkill-1',
+          scale: 'default',
+          expectedTrials: 3,
+          models: ['anthropic:claude-opus-5-5'],
+          arms: ['raw_archive_only', 'unconstrained_writes', 'compile_on_close'],
+          workstreamIds: [ws1.id],
+        }),
+      );
+      const rawRow = await runWorkstreamArm({ workstream: ws1, arm: 'raw_archive_only', model: 'anthropic:claude-opus-5-5' });
+      const compileRow = await runWorkstreamArm({ workstream: ws1, arm: 'compile_on_close', model: 'anthropic:claude-opus-5-5' });
+      // Put rawRow ONLY in cells/ and compileRow ONLY in deliverables/ to verify union recovery
+      writeFileSync(
+        join(runDir, 'cells', 'raw.json'),
+        JSON.stringify({ runId: 'sigkill-1', scale: 'default', result: rawRow }),
+      );
+      writeFileSync(
+        join(runDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'sigkill-1', scale: 'default', result: compileRow }),
+      );
+      // Plant a stale cell from another runId with scale=harder for the missing 3rd arm:
+      // must be ignored so it neither fills the missing slot nor flips scale to harder.
+      const staleUnconstrained = structuredClone(compileRow);
+      staleUnconstrained.arm = 'unconstrained_writes';
+      staleUnconstrained.scale = 'harder';
+      writeFileSync(
+        join(runDir, 'deliverables', 'stale-other-run.json'),
+        JSON.stringify({ runId: 'old-other-run', scale: 'harder', result: staleUnconstrained }),
+      );
+      // Plant a same-runId cell for an out-of-plan workstream: must also be ignored against manifest plan.
+      const outOfPlanRow = structuredClone(compileRow);
+      outOfPlanRow.workstreamId = 'ws99-unplanned';
+      writeFileSync(
+        join(runDir, 'deliverables', 'out-of-plan.json'),
+        JSON.stringify({ runId: 'sigkill-1', scale: 'default', result: outOfPlanRow }),
+      );
+      const regrade = await regradeWriteHygieneRunDir(runDir, { outputDir: join(tmpDir, 'out') });
+      expect(regrade.scale).toBe('default');
+      expect(regrade.grading.trials).toHaveLength(2);
+      expect(regrade.reward.expected_trials).toBe(3);
+      expect(regrade.reward.missing_trials).toBe(1);
+      expect(regrade.reward.complete).toBe(false);
+      expect(regrade.reward.pass).toBe(false);
+      // Verify efficiency was computed against measured raw_archive_only baseline (not stale cached 2000)
+      const rawMeasured = regrade.scorecards.find(s => s.arm === 'raw_archive_only')!.meanRetrievedTokensPerQuery;
+      const expectedCompileAxes = computeWorkstreamFourAxes(
+        regrade.scorecards.find(s => s.arm === 'compile_on_close')!.workstreams[0]!,
+        rawMeasured,
+      );
+      const compileCard = regrade.scorecards.find(s => s.arm === 'compile_on_close')!;
+      const compileGrade = regrade.grading.trials.find(t => t.arm === 'compile_on_close')!;
+      expect(compileGrade.axes.efficiency).toBe(expectedCompileAxes.efficiency);
+      expect(compileCard.fourAxes?.efficiency).toBe(compileGrade.axes.efficiency);
+
+      // Present-but-corrupt manifest.json without stage0-receipt.json must mark recovery incomplete
+      const corruptManDir = join(tmpDir, 'corrupt-manifest-run');
+      mkdirSync(join(corruptManDir, 'deliverables'), { recursive: true });
+      writeFileSync(join(corruptManDir, 'manifest.json'), '{not-valid-json');
+      writeFileSync(
+        join(corruptManDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'corrupt-man', scale: 'default', result: compileRow }),
+      );
+      const corruptRegrade = await regradeWriteHygieneRunDir(corruptManDir, { outputDir: join(tmpDir, 'out-corrupt') });
+      expect(corruptRegrade.reward.complete).toBe(false);
+      expect(corruptRegrade.reward.pass).toBe(false);
+
+      // Pre-manifest run with one valid cell + one unrecovered corrupt cell must fail closed as incomplete
+      const corruptCellDir = join(tmpDir, 'corrupt-cell-run');
+      mkdirSync(join(corruptCellDir, 'deliverables'), { recursive: true });
+      writeFileSync(
+        join(corruptCellDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'corrupt-cell', scale: 'default', result: compileRow }),
+      );
+      writeFileSync(join(corruptCellDir, 'deliverables', 'broken-cell.json'), '{half-written');
+      const corruptCellRegrade = await regradeWriteHygieneRunDir(corruptCellDir, { outputDir: join(tmpDir, 'out-corrupt-cell') });
+      expect(corruptCellRegrade.reward.complete).toBe(false);
+      expect(corruptCellRegrade.reward.pass).toBe(false);
+
+      // Zero-token raw_archive_only retrieval must yield identical efficiency in scorecard fourAxes and grading.json
+      const zeroRawDir = join(tmpDir, 'zero-raw-run');
+      mkdirSync(join(zeroRawDir, 'deliverables'), { recursive: true });
+      const zeroRawRow = structuredClone(rawRow);
+      for (const item of zeroRawRow.itemScores) {
+        item.retrievedTokens = 0;
+        item.retrievedEvidenceText = '';
+      }
+      writeFileSync(
+        join(zeroRawDir, 'deliverables', 'raw.json'),
+        JSON.stringify({ runId: 'zero-raw', scale: 'default', result: zeroRawRow }),
+      );
+      writeFileSync(
+        join(zeroRawDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'zero-raw', scale: 'default', result: compileRow }),
+      );
+      const zeroRawRegrade = await regradeWriteHygieneRunDir(zeroRawDir, { outputDir: join(tmpDir, 'out-zero-raw') });
+      const zCard = zeroRawRegrade.scorecards.find(s => s.arm === 'compile_on_close')!;
+      const zTrial = zeroRawRegrade.grading.trials.find(t => t.arm === 'compile_on_close')!;
+      expect(zCard.fourAxes?.efficiency).toBe(zTrial.axes.efficiency);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
