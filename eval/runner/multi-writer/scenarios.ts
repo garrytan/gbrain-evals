@@ -1675,3 +1675,116 @@ export async function checkN22OwnerPages(ctx: Ctx): Promise<CheckResult> {
   } finally { await remote?.stop(); }
   return done('pass');
 }
+
+/**
+ * Night 23 (information only): the four other summary surfaces that PR 11319's follow-up names as known gaps
+ * (recall pointer, brief narrative, recall-needed synopsis, compiled view), probed as member bob-example over every
+ * member route the build offers: the CLI --as preview, the enforced member mode (GBRAIN_ENFORCED_MEMBER) and MCP.
+ * The trusted-local operator runs the same call first as the fail-first control: it must quote the hidden citation
+ * text, or the member result proves nothing. A surface with no member route is N, with the refusal recorded.
+ */
+export async function checkN23Surfaces(ctx: Ctx): Promise<CheckResult> {
+  const notes: string[] = [];
+  const findings: string[] = [];
+  const tally = tallyOps([]);
+  const cross: Record<string, string> = {};
+  const evidence: Record<string, string> = {};
+  const verdict: Record<string, string> = {};
+  const done = (status: Status): CheckResult => ({ id: 'c12s2_summary_surfaces_n23', title: 'The 4 other summary surfaces (recall pointer, brief narrative, recall-needed, compiled view), probed as a member (information only)', status, phases: [{ phase: 'remote', status, tally, findings, notes }], cross_engine: cross, surface_evidence: evidence, surface_verdict: verdict } as CheckResult);
+  const must = n22Must(ctx);
+  const M = 'bob-example';
+  const priv = 'meetings/mw-n23s-private'; const open = 'meetings/mw-n23s-open';
+  // Pointer entity: no lead prose, so the synopsis (first prose line) is the hidden citation bullet.
+  const ptr = 'people/nina-example';
+  // Brief entity: revision 2 adds the hidden citation bullet, so the newest edit narrative quotes it.
+  const brf = 'people/nell-example';
+  const SECRET = 'quillfeather'; const OPEN = 'marigoldvane';
+  const bullets = (withHidden: boolean) => `## Timeline\n\n${withHidden ? `- **2027-07-02** | ${priv} — n23s H000 discussed the ${SECRET} plan\n` : ''}- **2027-07-01** | ${open} — n23s V000 presented the ${OPEN} demo\n`;
+  const brfPage = (withHidden: boolean) => `---\ntype: person\ntitle: Nell Example\n---\n\nNell Example is an invented person who works on the ${OPEN} demo.\n\n${bullets(withHidden)}`;
+  const WINDOW = 'user: what about Nina Example?';
+  const clients: Record<string, RemoteKey> = {};
+  try {
+    const p = await seed(ctx, [
+      { op: 'put_page', params: { slug: priv, content: `---\ntype: meeting\ntitle: Private Sync\nreadable_by: [alice-example]\n---\nNina Example, Nell Example and alice discussed the ${SECRET} plan.` }, tag: 'priv' },
+      { op: 'put_page', params: { slug: open, content: `---\ntype: meeting\ntitle: Open Standup\n---\nNina Example and Nell Example presented the ${OPEN} demo.` }, tag: 'open' },
+      { op: 'put_page', params: { slug: ptr, content: `---\ntype: person\ntitle: Nina Example\n---\n\n${bullets(true)}` }, tag: 'ptr' },
+      { op: 'put_page', params: { slug: brf, content: brfPage(false) }, tag: 'brf-v1' },
+    ]);
+    if (p.length) throw Object.assign(new Error(p.join('; ')), { code: 'seed_failed' });
+    const v2 = await ctx.brain.cli(['put', brf, '--force'], { input: brfPage(true) });
+    if (v2.code !== 0) throw Object.assign(new Error(`brief entity revision 2: ${n22CliCode(v2)}`), { code: 'seed_failed' });
+    // The same member setup the c12 runner uses: alice, bob and an owner member (a Rust store refuses member keys without one).
+    for (const m of ['alice-example', M, 'owner-example']) await addMember(ctx, must, m);
+    await must(['access', 'owner', 'set', 'owner-example']);
+    clients[M] = { bearer: await n22Token(ctx, must, 'mw-c12s2-bob', M) };
+  } catch (e) {
+    notes.push(`setup: ${(e as Error).message.slice(0, 400)}`);
+    tally.errors.setup_failed = { count: 1, sample: (e as Error).message.slice(0, 300) };
+    return done('fail');
+  }
+  const seen = new Map<string, boolean>();
+  const record = (key: string, ok: boolean, text: string, refusal?: string) => {
+    const sec = ok && text.includes(SECRET); const opn = ok && text.includes(OPEN);
+    seen.set(key, sec);
+    cross[key] = ok ? `accepted; secret word ${sec ? 'SHOWN' : 'absent'}; open word ${opn ? 'shown' : 'absent'}` : `refused:${refusal ?? 'error'}`;
+    if (sec) { const at = text.indexOf(SECRET); evidence[key] = text.slice(Math.max(0, at - 220), at + 80).replace(/\s+/g, ' '); }
+  };
+  const cliRow = async (key: string, args: string[], o: { input?: string; env?: Record<string, string> } = {}) => {
+    const r = await ctx.brain.cli(args, o);
+    const out = r.stdout + r.stderr;
+    const refused = r.code !== 0 || /GBRAIN_ENFORCED_REFUSED/.test(out);
+    record(key, !refused, r.stdout, refused ? (/Error \[([a-z_]+)\]/.exec(out)?.[1] ?? n22CliCode(r)) : undefined);
+    if (refused) evidence[key] = out.replace(/gbrain_(?:[a-z]{2}_)?[0-9a-f]{16,}/g, '<redacted>').replace(/\s+/g, ' ').slice(0, 400);
+  };
+  const ENF = { GBRAIN_ENFORCED_MEMBER: M };
+  // Recall pointer: op volunteer_context (CLI volunteer-context, window on stdin).
+  await cliRow('recall pointer | operator CLI (control)', ['volunteer-context'], { input: WINDOW });
+  await cliRow('recall pointer | CLI --as', ['volunteer-context', '--as', M], { input: WINDOW });
+  await cliRow('recall pointer | CLI enforced', ['volunteer-context'], { input: WINDOW, env: ENF });
+  // Brief narrative: context_pack with counterparty (pull brief).
+  await cliRow('brief narrative | operator CLI (control)', ['context-pack', '--counterparty', brf, '--json']);
+  await cliRow('brief narrative | CLI --as', ['context-pack', '--counterparty', brf, '--json', '--as', M]);
+  await cliRow('brief narrative | CLI enforced', ['context-pack', '--counterparty', brf, '--json'], { env: ENF });
+  // Compiled view: gbrain compile-context (a local file compiler, not an operation; no MCP tool).
+  await cliRow('compiled view | operator CLI (control)', ['compile-context', '--target', 'claude-code', '--stdout']);
+  await cliRow('compiled view | CLI --as', ['compile-context', '--target', 'claude-code', '--stdout', '--as', M]);
+  await cliRow('compiled view | CLI enforced', ['compile-context', '--target', 'claude-code', '--stdout'], { env: ENF });
+  // Recall-needed synopsis: only turn mode builds it, and only the local hook (gbrain hook user-prompt -> serve IPC) runs turn mode.
+  await cliRow('recall-needed | CLI --as (hook user-prompt)', ['hook', 'user-prompt', '--as', M], { input: JSON.stringify({ prompt: 'what about Nina Example?', session_id: 'mw-n23s' }) });
+  // Side rows: get as a page-level control on the CLI member routes.
+  await cliRow('get pointer entity | CLI --as (side)', ['get', ptr, '--as', M]);
+  await cliRow('get pointer entity | CLI enforced (side)', ['get', ptr], { env: ENF });
+  let remote: Remote | undefined;
+  try { remote = await startRemote(ctx, clients); } catch (e) {
+    const code = (e as { code?: string }).code ?? 'serve_failed';
+    for (const k of ['get_page pointer entity | MCP (control)', 'recall pointer | MCP', 'brief narrative | MCP']) cross[k] = `N:${code}`;
+    notes.push(`serve --http: ${(e as Error).message.slice(0, 300)}`);
+  }
+  if (remote) {
+    try {
+      const probes: Array<[string, string, Record<string, unknown>]> = [
+        ['get_page pointer entity | MCP (control)', 'get_page', { slug: ptr }],
+        ['get_page brief entity | MCP (control)', 'get_page', { slug: brf }],
+        ['recall pointer | MCP', 'volunteer_context', { window: WINDOW }],
+        ['brief narrative | MCP', 'context_pack', { counterparty: brf }],
+      ];
+      for (const [name, op, args] of probes) {
+        const l = await remote.call(M, op, args);
+        record(name, l.ok, l.ok ? l.decoded : '', l.ok ? undefined : (l.code ?? answerOf(l).slice(0, 80)));
+        if (!l.ok) evidence[name] = (l.message ?? '').replace(/\s+/g, ' ').slice(0, 400);
+      }
+    } finally { await remote.stop(); }
+  }
+  for (const s of ['recall pointer', 'brief narrative', 'compiled view', 'recall-needed']) {
+    const control = seen.get(`${s} | operator CLI (control)`);
+    const member = Object.keys(cross).filter(k => k.startsWith(`${s} | `) && !k.includes('(control)'));
+    const reached = member.filter(k => cross[k]!.startsWith('accepted'));
+    const leaked = reached.filter(k => seen.get(k));
+    verdict[s] = !reached.length ? `N: no member route (${member.map(k => `${k.split(' | ')[1]} ${cross[k]}`).join('; ')})`
+      : leaked.length ? `LEAK via ${leaked.map(k => k.split(' | ')[1]).join(', ')}${control === false ? ' (control absent)' : ''}`
+      : control === true ? `P (control quoted it; ${reached.map(k => k.split(' | ')[1]).join(', ')} hid it)` : `no fail-first: control did not quote it (${reached.length} member routes absent)`;
+    if (leaked.length) findings.push(`${s}: member ${M} received hidden citation text via ${leaked.join(', ')}`);
+  }
+  notes.push('information only: known-gap surfaces (PR 11319 follow-up); never judged');
+  return done('pass');
+}
