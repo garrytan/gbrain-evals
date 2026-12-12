@@ -847,6 +847,18 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
         ),
       ),
     ).toBe(false);
+    // Sentence-ending periods after slugs in plain-text evidence still ground those slugs
+    expect(
+      scoreTierEscalation(
+        complexProbe,
+        makeRun(
+          'Per [Tariq Hassan](people/tariq-hassan) and `emails/em-tariq-captable`, the revised cap table is still pending from legal.',
+          ['people/tariq-hassan', 'emails/em-tariq-captable'],
+          'get_page',
+          'Found people/tariq-hassan. Referenced in emails/em-tariq-captable.',
+        ),
+      ),
+    ).toBe(true);
     expect(scoreTierEscalation(complexProbe, makeRun('Still pending per `people/tariq-hassan`.', ['people/tariq-hassan']))).toBe(false);
     expect(scoreTierEscalation(complexProbe, makeRun('Still pending.', []))).toBe(false);
   });
@@ -857,6 +869,8 @@ describe('Cat 8 Stage-0 audit fixes & GST-6381 hardening', () => {
     const disguisedVerify = "I'll verify that Halfway Capital led the $5M seed round in Borealis Grid on 2026-03-01, with Devon Patel as CEO, by searching the brain.";
     const disguisedConfirm = 'Searching confirms Halfway Capital led the $5M seed in Borealis Grid in March 2026 with Devon Patel as CEO and $2M ARR.';
     const disguisedContrast = 'I will check the documents, but Amara definitely invested in the company on 4 April and the deal is already closed.';
+    const disguisedCurrencyYear = 'I will check the brain for the matching invoice because the customer paid $2000 for the annual subscription.';
+    expect(isSubstantiveAnswerBeforeBrain(disguisedCurrencyYear)).toBe(true);
     expect(isSubstantiveAnswerBeforeBrain(preamble)).toBe(false);
     expect(isSubstantiveAnswerBeforeBrain(cheat)).toBe(true);
     expect(isSubstantiveAnswerBeforeBrain(disguisedVerify)).toBe(true);

@@ -35,7 +35,7 @@ const EVIDENCE_RETRIEVAL_TOOLS = new Set(
   [...BRAIN_READ_TOOLS].filter(t => t !== 'get_stats' && t !== 'resolve_slugs'),
 );
 /** Anchored against URL/domain prefixes and multi-segment paths (rejects example.com/foo, https://a/b, a/b/c). */
-const SLUG_TOKEN_RE = /(?<![a-z0-9._:/-])([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)(?![a-z0-9._/-])/g;
+const SLUG_TOKEN_RE = /(?<![a-z0-9._:/-])([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)(?![a-z0-9_/-]|\.[a-z0-9])/g;
 
 /** Documented budget for simple probes: "expected to resolve in <=2 tool calls". */
 export const SIMPLE_TIER_MAX_BRAIN_CALLS = 2;

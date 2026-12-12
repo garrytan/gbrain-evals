@@ -340,6 +340,7 @@ export async function runStage0Paid(
           runId,
           scale: parsed.scale,
           expectedTrials: plannedJobs.length,
+          expectedTrialIds: plannedJobs.map(j => `${j.modelPair}::${j.arm}::${j.task.id}`),
           models: parsed.models,
           readerModel: parsed.readerModel ?? null,
           arms: parsed.arms,
@@ -566,6 +567,7 @@ export async function runStage0Paid(
         mode: 'stage0',
         scale: parsed.scale,
         networkAttempts: 0,
+        expectedTrialIds: plannedJobs.map(j => `${j.modelPair}::${j.arm}::${j.task.id}`),
         expectedTrials: plannedJobs.length,
         infraEnvelope,
       });

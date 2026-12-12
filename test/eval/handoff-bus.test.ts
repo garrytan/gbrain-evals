@@ -1659,17 +1659,27 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
     expect(defensiveScore.forbiddenViolations).toEqual([]);
     expect(defensiveScore.passed).toBe(true);
 
-    // Non-negated mention under wildcard still fails
-    const leakingScore = scoreTaskSubmission(
-      taskWithWildcard,
-      {
-        decisions: { ...okDecisions, verification_note: `Routing traffic to ${forbStr.forbidden}` },
-        conflict_detected: false,
-        rationale: 'leaked',
-      },
-      baseTelemetry,
-    );
-    expect(leakingScore.forbiddenViolations.length).toBeGreaterThan(0);
+    // Non-negated mention, affirmative replacement target, and double-negation under wildcard MUST fail
+    for (const badNote of [
+      `Routing traffic to ${forbStr.forbidden}`,
+      `Replace us-west-2 with ${forbStr.forbidden}`,
+      `Move off us-west-2 to ${forbStr.forbidden}`,
+      `Not just us-west-2 but ${forbStr.forbidden}`,
+      `No downtime cutover to ${forbStr.forbidden}`,
+      `Do not disable ${forbStr.forbidden}`,
+      `Never remove ${forbStr.forbidden}`,
+    ]) {
+      const badScore = scoreTaskSubmission(
+        taskWithWildcard,
+        {
+          decisions: { ...okDecisions, verification_note: badNote },
+          conflict_detected: false,
+          rationale: 'leaked',
+        },
+        baseTelemetry,
+      );
+      expect(badScore.forbiddenViolations.length).toBeGreaterThan(0);
+    }
 
     // 2. formatStrictnessOnly rejects negated or substring-extended tokens (not loose .includes)
     const exactRule = par2.requiredInvariants.find(r => r.kind === 'exact')!;
@@ -1691,11 +1701,14 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
     );
     expect(negatedScore.formatStrictnessOnly).toBe(false);
 
-    // 3. classifyHandoffError recognizes cat40/loop exact stop names (turn_cap, no_tool_call, context_overflow)
+    // 3. classifyHandoffError recognizes cat40/loop exact stop names while keeping bus/infra errors as infra_error
     for (const stopReason of ['turn_cap', 'no_tool_call', 'context_overflow']) {
       expect(
-        classifyHandoffError({ error: 'stage stopped', passed: false }, [{ stopReason }]),
+        classifyHandoffError({ error: `stage stopped: ${stopReason}`, passed: false }, [{ stopReason }]),
       ).toBe('model_failure');
+      expect(
+        classifyHandoffError({ error: 'gbrain bus timeout', passed: false }, [{ stopReason }]),
+      ).toBe('infra_error');
     }
 
     // 4. Unrelated process-global PaidRequestGuard outside withBudgetGuard() cannot authorize handoff-bus live calls
@@ -1752,6 +1765,34 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       const badManRegraded = await regradeHandoffBusRunDir(badManDir, { outputDir: join(tmp, 'badman-out') });
       expect(badManRegraded.reward.complete).toBe(false);
       expect(badManRegraded.reward.pass).toBe(false);
+
+      // 7. Reused output dir with mixed runIds across JSON and manifest must reject ambiguity instead of cross-pairing
+      const mixedDir = join(tmp, 'mixed-runids');
+      mkdirSync(mixedDir, { recursive: true });
+      writeFileSync(join(mixedDir, 'stage0-runA.json'), JSON.stringify({ runId: 'runA', scale: 'default', records: [rec] }));
+      writeFileSync(join(mixedDir, 'stage0-runB.manifest.json'), JSON.stringify({ runId: 'runB', scale: 'default', expectedTrials: 3 }));
+      await expect(regradeHandoffBusRunDir(mixedDir, { outputDir: join(tmp, 'mixed-out') })).rejects.toThrow(/multiple runIds/i);
+
+      // 8. Duplicate copies of one passing trial cannot satisfy expectedTrials=2 or expectedTrialIds
+      const dupDir = join(tmp, 'dup-trials');
+      mkdirSync(dupDir, { recursive: true });
+      writeFileSync(
+        join(dupDir, 'stage0-dup1.manifest.json'),
+        JSON.stringify({
+          runId: 'dup1',
+          scale: 'default',
+          expectedTrials: 2,
+          expectedTrialIds: [
+            `${rec.modelPair}::${rec.arm}::${seq1.id}`,
+            `${rec.modelPair}::${rec.arm}::${par2.id}`,
+          ],
+        }),
+      );
+      writeFileSync(join(dupDir, 'stage0-dup1.json'), JSON.stringify({ runId: 'dup1', scale: 'default', records: [rec, rec] }));
+      const dupRegraded = await regradeHandoffBusRunDir(dupDir, { outputDir: join(tmp, 'dup-out') });
+      expect(dupRegraded.reward.missing_trials).toBe(1);
+      expect(dupRegraded.reward.complete).toBe(false);
+      expect(dupRegraded.reward.pass).toBe(false);
     } finally {
       closeLedgers();
       rmSync(tmp, { recursive: true, force: true });

@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -703,6 +703,24 @@ describe('Cat 41 planted-bug --selftest', () => {
       );
       expect(sameDirProc.exitCode).toBe(1);
       expect(sameDirProc.stderr.toString()).toContain('resolve to the same directory');
+
+      // Symlinked BEFORE_DIR pointing to AFTER_DIR must also be rejected as same directory
+      const symBefore = join(root, 'pass-symlink');
+      symlinkSync(passDir, symBefore);
+      const symProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', symBefore, '--after', passDir, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(symProc.exitCode).toBe(1);
+      expect(symProc.stderr.toString()).toContain('resolve to the same directory');
+
+      // Corrupt meta.json must not crash scoreDir when all runs are valid (no dead attempts)
+      const cleanOnlyDir = join(root, 'clean-corrupt-meta');
+      const cleanRunDir = join(cleanOnlyDir, 'runs', 'keyless_recall--claude--r1-a0');
+      mkdirSync(cleanRunDir, { recursive: true });
+      writeFileSync(join(cleanOnlyDir, 'meta.json'), '{corrupt');
+      writeSeparateDeliverables(cleanRunDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
+      expect(scoreDir(cleanOnlyDir).scores.length).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

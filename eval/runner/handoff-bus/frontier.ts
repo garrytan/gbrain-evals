@@ -228,6 +228,7 @@ export function buildHandoffRewardAndGrading(
     scale: ScaleProfile;
     networkAttempts: number;
     expectedTrials?: number | null;
+    expectedTrialIds?: readonly string[] | null;
     complete?: boolean;
     regradeChangedTrials?: number;
     truncatedTrailingLines?: number;
@@ -363,14 +364,43 @@ export function buildHandoffRewardAndGrading(
     };
   }
 
-  const expectedTrials =
-    typeof opts.expectedTrials === 'number' && Number.isFinite(opts.expectedTrials) && opts.expectedTrials > 0
-      ? Math.floor(opts.expectedTrials)
+  const plannedIds =
+    Array.isArray(opts.expectedTrialIds) && opts.expectedTrialIds.length > 0
+      ? opts.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
       : null;
-  const missingTrials = expectedTrials !== null ? Math.max(0, expectedTrials - total) : 0;
+  const expectedTrials =
+    plannedIds !== null
+      ? plannedIds.length
+      : typeof opts.expectedTrials === 'number' && Number.isFinite(opts.expectedTrials) && opts.expectedTrials > 0
+        ? Math.floor(opts.expectedTrials)
+        : null;
+  let missingTrials = 0;
+  let hasUnexpectedDuplicateOrExtra = false;
+  if (plannedIds !== null) {
+    const actualCounts = new Map<string, number>();
+    for (const t of trials) {
+      actualCounts.set(t.trial_id, (actualCounts.get(t.trial_id) ?? 0) + 1);
+    }
+    const plannedCounts = new Map<string, number>();
+    for (const id of plannedIds) {
+      plannedCounts.set(id, (plannedCounts.get(id) ?? 0) + 1);
+    }
+    for (const [id, need] of plannedCounts.entries()) {
+      const got = actualCounts.get(id) ?? 0;
+      if (got < need) missingTrials += need - got;
+      if (got > need) hasUnexpectedDuplicateOrExtra = true;
+    }
+    for (const id of actualCounts.keys()) {
+      if (!plannedCounts.has(id)) hasUnexpectedDuplicateOrExtra = true;
+    }
+  } else if (expectedTrials !== null) {
+    const distinctTrialCount = new Set(trials.map(t => t.trial_id)).size;
+    missingTrials = Math.max(0, expectedTrials - distinctTrialCount);
+  }
   const complete =
     (opts.complete ?? true)
     && missingTrials === 0
+    && !hasUnexpectedDuplicateOrExtra
     && !(opts.truncatedTrailingLines && opts.truncatedTrailingLines > 0)
     && !opts.corruptJsonFallback;
 
@@ -662,26 +692,47 @@ export async function regradeHandoffBusRunDir(
     );
     const jsonlCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.jsonl'));
 
-    let expectedTrials: number | null = null;
-    let manifestUnreadable = false;
-    let manifestCandidate: string | null = null;
-    if (opts.runId) {
-      const exactManifest = join(resolvedInput, 'stage0-' + opts.runId + '.manifest.json');
-      if (existsSync(exactManifest)) manifestCandidate = exactManifest;
-    } else if (manifestCandidates.length === 1) {
-      manifestCandidate = join(resolvedInput, manifestCandidates[0]!);
+    // Resolve one canonical runId across manifest, summary JSON, and incremental JSONL so
+    // a reused output directory never silently pairs one run's manifest with another run's records.
+    let selectedRunId: string | null = opts.runId ?? null;
+    if (!selectedRunId) {
+      const discoveredRunIds = new Set<string>();
+      for (const f of manifestCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.manifest.json'.length));
+      for (const f of jsonCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.json'.length));
+      for (const f of jsonlCandidates) discoveredRunIds.add(f.slice('stage0-'.length, -'.jsonl'.length));
+      if (discoveredRunIds.size > 1) {
+        throw new Error(
+          'Ambiguous handoff-bus run directory ' + resolvedInput + ': found artifacts for multiple runIds ('
+          + [...discoveredRunIds].sort().join(', ') + '); pass --run-id <id> to select one.',
+        );
+      }
+      if (discoveredRunIds.size === 1) {
+        selectedRunId = [...discoveredRunIds][0]!;
+      }
     }
+
+    let expectedTrials: number | null = null;
+    let expectedTrialIds: string[] | null = null;
+    let manifestUnreadable = false;
+    const manifestCandidate = selectedRunId
+      ? join(resolvedInput, 'stage0-' + selectedRunId + '.manifest.json')
+      : null;
     if (manifestCandidate && existsSync(manifestCandidate)) {
       try {
         const mp = JSON.parse(readFileSync(manifestCandidate, 'utf8')) as {
           runId?: string;
           scale?: ScaleProfile;
           expectedTrials?: number;
+          expectedTrialIds?: unknown[];
           infraEnvelope?: InfraEnvelope;
         };
         if (mp.runId) runId = mp.runId;
         if (typeof mp.expectedTrials === 'number' && mp.expectedTrials > 0) {
           expectedTrials = mp.expectedTrials;
+        }
+        if (Array.isArray(mp.expectedTrialIds) && mp.expectedTrialIds.length > 0) {
+          const validIds = mp.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0);
+          if (validIds.length > 0) expectedTrialIds = validIds;
         }
         if (mp.scale === 'default' || mp.scale === 'harder') {
           scaleFromArtifact = true;
@@ -699,19 +750,7 @@ export async function regradeHandoffBusRunDir(
       }
     }
 
-    let jsonCandidate: string | null = null;
-    if (opts.runId) {
-      const exactJson = join(resolvedInput, 'stage0-' + opts.runId + '.json');
-      if (existsSync(exactJson)) jsonCandidate = exactJson;
-    } else if (jsonCandidates.length > 1) {
-      throw new Error(
-        'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.json files ('
-        + jsonCandidates.join(', ') + '); pass --run-id <id> to select one.',
-      );
-    } else if (jsonCandidates.length === 1) {
-      jsonCandidate = join(resolvedInput, jsonCandidates[0]!);
-    }
-
+    const jsonCandidate = selectedRunId ? join(resolvedInput, 'stage0-' + selectedRunId + '.json') : null;
     let truncatedTrailingLines = 0;
     let corruptJsonFallback = false;
 
@@ -723,10 +762,15 @@ export async function regradeHandoffBusRunDir(
           infraEnvelope?: InfraEnvelope;
           records?: Stage0JobRecord[];
           expectedTrials?: number;
+          expectedTrialIds?: unknown[];
         };
         if (parsed.runId) runId = parsed.runId;
         if (typeof parsed.expectedTrials === 'number' && parsed.expectedTrials > 0) {
           expectedTrials = parsed.expectedTrials;
+        }
+        if (Array.isArray(parsed.expectedTrialIds) && parsed.expectedTrialIds.length > 0) {
+          const validIds = parsed.expectedTrialIds.filter((s): s is string => typeof s === 'string' && s.length > 0);
+          if (validIds.length > 0) expectedTrialIds = validIds;
         }
         if (parsed.scale === 'default' || parsed.scale === 'harder') {
           scaleFromArtifact = true;
@@ -746,21 +790,7 @@ export async function regradeHandoffBusRunDir(
       }
     }
 
-    let jsonlCandidate: string | null = null;
-    if (opts.runId) {
-      const exactJsonl = join(resolvedInput, 'stage0-' + opts.runId + '.jsonl');
-      if (existsSync(exactJsonl)) jsonlCandidate = exactJsonl;
-    } else if (rawRecords.length === 0) {
-      if (jsonlCandidates.length > 1) {
-        throw new Error(
-          'Ambiguous handoff-bus run directory ' + resolvedInput + ': found multiple stage0-*.jsonl files ('
-          + jsonlCandidates.join(', ') + '); pass --run-id <id> to select one.',
-        );
-      }
-      if (jsonlCandidates.length === 1) {
-        jsonlCandidate = join(resolvedInput, jsonlCandidates[0]!);
-      }
-    }
+    const jsonlCandidate = selectedRunId ? join(resolvedInput, 'stage0-' + selectedRunId + '.jsonl') : null;
 
     if (rawRecords.length === 0 && jsonlCandidate && existsSync(jsonlCandidate)) {
       const lines = readFileSync(jsonlCandidate, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -844,7 +874,8 @@ export async function regradeHandoffBusRunDir(
       scale: inferredScale,
       networkAttempts,
       expectedTrials,
-      ...(manifestUnreadable && expectedTrials === null ? { complete: false } : {}),
+      expectedTrialIds,
+      ...(manifestUnreadable && expectedTrials === null && expectedTrialIds === null ? { complete: false } : {}),
       regradeChangedTrials,
       ...(truncatedTrailingLines > 0 ? { truncatedTrailingLines } : {}),
       ...(corruptJsonFallback ? { corruptJsonFallback: true } : {}),

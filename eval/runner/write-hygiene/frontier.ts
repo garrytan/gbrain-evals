@@ -227,19 +227,8 @@ export function buildWriteHygieneRewardAndGrading(
   },
 ): { reward: WriteHygieneRewardJson; grading: WriteHygieneGradingJson } {
   const gradedAt = new Date().toISOString();
-  const rawBaselineByModel = new Map<string, number>();
-  for (const s of scorecards) {
-    if (s.arm === 'raw_archive_only' && s.meanRetrievedTokensPerQuery > 0) {
-      rawBaselineByModel.set(s.model, s.meanRetrievedTokensPerQuery);
-    }
-  }
-  const pooledRawValues = [...rawBaselineByModel.values()];
-  const pooledBaselineTokens =
-    pooledRawValues.length > 0
-      ? pooledRawValues.reduce((a, b) => a + b, 0) / pooledRawValues.length
-      : 2000;
-
   const allWorkstreams = scorecards.flatMap(s => s.workstreams);
+  const { byModel: rawBaselineByModel, pooled: pooledBaselineTokens } = resolveRawArchiveBaselines(allWorkstreams);
   const trialGrades: WriteHygieneTrialGrade[] = allWorkstreams.map(w => {
     const errCat = w.errorCategory ?? classifyWriteHygieneError(w);
     const checksTotal = w.itemScores.length > 0 ? w.itemScores.length : w.canonicalFactCount;
@@ -746,10 +735,14 @@ export async function regradeWriteHygieneRunDir(
       }
     }
 
+    let unrecoveredCorruptCellFiles = 0;
     if (rawWorkstreamResults.length === 0) {
       // Take the union across deliverables/ and cells/ keyed by cell identity so a crash between
       // writing cells/<id>.json and deliverables/<id>.json never silently drops completed work.
+      // Track any corrupt file whose filename had no valid sibling so pre-manifest runs fail closed as incomplete.
       const recoveredByCell = new Map<string, WorkstreamArmResult>();
+      const validFilenames = new Set<string>();
+      const corruptFilenames = new Set<string>();
       const scanDirs = [deliverablesDir, cellsDir].filter(d => existsSync(d));
       for (const scanDir of scanDirs) {
         const files = readdirSync(scanDir)
@@ -771,11 +764,17 @@ export async function regradeWriteHygieneRunDir(
               if (!recoveredByCell.has(cellKey)) {
                 recoveredByCell.set(cellKey, parsed.result);
               }
+              validFilenames.add(f);
+            } else {
+              corruptFilenames.add(f);
             }
           } catch {
-            // Skip corrupt/half-written cell file so a valid sibling in cells/ or deliverables/ can recover it.
+            corruptFilenames.add(f);
           }
         }
+      }
+      for (const f of corruptFilenames) {
+        if (!validFilenames.has(f)) unrecoveredCorruptCellFiles += 1;
       }
       rawWorkstreamResults = [...recoveredByCell.values()];
     }
@@ -870,7 +869,7 @@ export async function regradeWriteHygieneRunDir(
       scorecards.push({ ...card, scale: inferredScale });
     }
 
-    if (manifestUnreadable && expectedTrials === null) {
+    if ((manifestUnreadable && expectedTrials === null) || unrecoveredCorruptCellFiles > 0) {
       receiptComplete = false;
     }
 

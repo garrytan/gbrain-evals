@@ -276,9 +276,9 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     domain: 'usage-metering',
     title: 'Usage Metering Invoice Cutover',
     entitySlug: 'projects/billing-metering',
-    lead: 'Nadia Okafor',
-    partner: 'Kenji Sato',
-    reviewer: 'Elena Morales',
+    lead: 'Sonia Alvarez',
+    partner: 'Caleb Foster',
+    reviewer: 'Hana Watanabe',
     startDate: '2026-09-04',
     scraps: [
       'Finance requested updated CSV column headers for European VAT exports.',
@@ -672,8 +672,8 @@ const BLUEPRINTS: readonly WorkstreamBlueprint[] = [
     title: 'On-Call Escalation and Failover Policy',
     entitySlug: 'projects/incident-runbook',
     lead: 'Claire Dubois',
-    partner: 'Samir Rao',
-    reviewer: 'Tessa Kowalski',
+    partner: 'Tariq Hassan',
+    reviewer: 'Maya Lindstrom',
     startDate: '2026-09-09',
     scraps: [
       'Statuspage logo SVG was refreshed to match the new brand palette.',

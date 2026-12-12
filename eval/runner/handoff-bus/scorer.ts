@@ -97,11 +97,15 @@ function escapeRegExp(s: string): string {
 }
 
 const DEFENSIVE_NEGATION_RE =
-  /(?:\bno(?:\s+[a-z0-9_-]+){0,3}\s+(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to|traffic\s+to|for|on|in|at)?|\bnot(?:\s+[a-z0-9_-]+){0,3}|\bnever(?:\s+[a-z0-9_-]+){0,3}|\bavoid(?:ing|ed|s)?(?:\s+[a-z0-9_-]+){0,2}|\breject(?:ed|ing|s)?(?:\s+[a-z0-9_-]+){0,2}|\bdeprecated(?:\s+[a-z0-9_-]+){0,2}|\bsuperseded(?:\s+[a-z0-9_-]+){0,2}|\b(?:do|does|did|must|should|will|can)\s+not(?:\s+[a-z0-9_-]+){0,3}|\b(?:don't|doesn't|mustn't|shouldn't|won't|can't|cannot)(?:\s+[a-z0-9_-]+){0,3}|\b(?:disallow|forbid|prohibit|block|drop|remove|retire|decommission|replace|move\s+off)(?:ed|ing|s)?(?:\s+[a-z0-9_-]+){0,2}|\b(?:instead\s+of|rather\s+than|away\s+from|off|excluding|except)\b)\s*$/i;
+  /(?:^|[\s,;(:"'])(?:(?:do|does|did|must|should|will|can)\s+not|(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot)|never)\s+(?:use|using|route(?:\s+traffic)?\s+to|point(?:\s+traffic)?\s+(?:to|at)|send(?:\s+traffic)?\s+to|fail\s*over\s+to|target|select|pick|choose|enable|keep|run|allow|adopt|set(?:\s+to)?|fall\s*back\s+to)\s+(?:(?:the|a|an|old|legacy)\s+){0,2}$|(?:^|[\s,;(:"'])(?:avoid|avoiding|avoided|avoids|ban|banned|forbid|forbidden|prohibit|prohibited|reject|rejected|rejecting|exclude|excluded|excluding|except|disallow|disallowed|decommission|decommissioned|retire|retired|deprecate|deprecated|superseded|not\s+using|no\s+longer\s+(?:using|on|in|routing\s+to)|moved\s+off|migrated\s+off|move\s+off|replace|replaced|replacing|drop|dropped|dropping|remove|removed|removing|instead\s+of|rather\s+than|away\s+from|not(?:\s+(?:to|on|in|via))?|no\s+traffic\s+(?:to|at|on|points?\s+at|routes?\s+to|routed\s+to)|zero\s+traffic\s+(?:to|at|on|points?\s+at|routed\s+to)|no\s+(?:longer\s+)?(?:points?\s+at|routes?\s+to|uses?|targets?|sends?\s+to))\s+(?:(?:the|a|an|old|legacy)\s+){0,2}$/i;
+
+const DOUBLE_NEGATION_RE =
+  /\b(?:(?:do|does|did|must|should|will|can)\s+not|don't|doesn't|didn't|mustn't|shouldn't|won't|can't|cannot|never|not)\s+(?:avoid|avoiding|reject|rejecting|exclude|excluding|ban|forbid|prohibit|drop|dropping|remove|removing|retire|decommission|replace|replacing|move\s+off|deprecate|disable|disabling|skip|skipping|ignore|ignoring)\b/i;
 
 /**
- * True when every occurrence of `needle` inside a free-form string appears inside a clear
- * defensive negative assertion (e.g. "no traffic points at us-east-1-legacy", "do not use X").
+ * True when every occurrence of `needle` inside a free-form string appears as the direct object
+ * of a clear defensive negative assertion (e.g. "no traffic points at us-east-1-legacy", "do not use X"),
+ * rejecting affirmative replacement targets ("replace A with X") and double negations ("do not disable X").
  */
 function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean {
   const norm = normalizeString(text);
@@ -123,7 +127,7 @@ function allOccurrencesDefensivelyNegated(text: string, needle: string): boolean
       beforeRaw.lastIndexOf('\n'),
     );
     const clauseBefore = clauseBreak >= 0 ? beforeRaw.slice(clauseBreak + 1) : beforeRaw;
-    if (!DEFENSIVE_NEGATION_RE.test(clauseBefore)) {
+    if (DOUBLE_NEGATION_RE.test(clauseBefore) || !DEFENSIVE_NEGATION_RE.test(clauseBefore)) {
       return false;
     }
     pos = idx + normNeedle.length;
@@ -229,9 +233,13 @@ export function classifyHandoffError(
       const modelStopped = stageTraces.filter(
         t => Boolean(t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)),
       );
+      const errorIsModelSide =
+        /\b(?:turn_cap|max_turns|no_tool_call|max_tokens|context_overflow|empty_submission|refusal|model_stop)\b/i.test(
+          score.error,
+        );
       if (
         (errored.length > 0 && errored.every(t => t.stopReason && MODEL_SIDE_STOP_REASONS.has(t.stopReason)))
-        || (errored.length === 0 && modelStopped.length > 0)
+        || (errored.length === 0 && modelStopped.length > 0 && errorIsModelSide)
       ) {
         return 'model_failure';
       }

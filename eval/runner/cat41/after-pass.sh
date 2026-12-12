@@ -40,8 +40,11 @@ else
   AFTER="eval/reports/cat41/after-$SHORT"
 fi
 
-RESOLVED_BASE="$(bun -e 'import { resolve } from "node:path"; console.log(resolve(process.argv[1]!));' "$BASE")"
-RESOLVED_AFTER="$(bun -e 'import { resolve } from "node:path"; console.log(resolve(process.argv[1]!));' "$AFTER")"
+canonical_dir() {
+  bun -e 'import { existsSync, realpathSync } from "node:fs"; import { dirname, join, resolve } from "node:path"; let cur = resolve(process.argv[1]!); const tail: string[] = []; while (!existsSync(cur)) { const p = dirname(cur); if (p === cur) break; tail.unshift(cur.slice(p.length + (p.endsWith("/") ? 0 : 1))); cur = p; } try { console.log(join(realpathSync(cur), ...tail)); } catch { console.log(resolve(process.argv[1]!)); }' "$1"
+}
+RESOLVED_BASE="$(canonical_dir "$BASE")"
+RESOLVED_AFTER="$(canonical_dir "$AFTER")"
 if [ "$RESOLVED_BASE" = "$RESOLVED_AFTER" ]; then
   echo "[cat41/after-pass] Aborting at \$0 spend: BEFORE_DIR and AFTER resolve to the same directory ('$RESOLVED_BASE')." >&2
   exit 1

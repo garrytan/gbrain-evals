@@ -1612,6 +1612,39 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       const corruptRegrade = await regradeWriteHygieneRunDir(corruptManDir, { outputDir: join(tmpDir, 'out-corrupt') });
       expect(corruptRegrade.reward.complete).toBe(false);
       expect(corruptRegrade.reward.pass).toBe(false);
+
+      // Pre-manifest run with one valid cell + one unrecovered corrupt cell must fail closed as incomplete
+      const corruptCellDir = join(tmpDir, 'corrupt-cell-run');
+      mkdirSync(join(corruptCellDir, 'deliverables'), { recursive: true });
+      writeFileSync(
+        join(corruptCellDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'corrupt-cell', scale: 'default', result: compileRow }),
+      );
+      writeFileSync(join(corruptCellDir, 'deliverables', 'broken-cell.json'), '{half-written');
+      const corruptCellRegrade = await regradeWriteHygieneRunDir(corruptCellDir, { outputDir: join(tmpDir, 'out-corrupt-cell') });
+      expect(corruptCellRegrade.reward.complete).toBe(false);
+      expect(corruptCellRegrade.reward.pass).toBe(false);
+
+      // Zero-token raw_archive_only retrieval must yield identical efficiency in scorecard fourAxes and grading.json
+      const zeroRawDir = join(tmpDir, 'zero-raw-run');
+      mkdirSync(join(zeroRawDir, 'deliverables'), { recursive: true });
+      const zeroRawRow = structuredClone(rawRow);
+      for (const item of zeroRawRow.itemScores) {
+        item.retrievedTokens = 0;
+        item.retrievedEvidenceText = '';
+      }
+      writeFileSync(
+        join(zeroRawDir, 'deliverables', 'raw.json'),
+        JSON.stringify({ runId: 'zero-raw', scale: 'default', result: zeroRawRow }),
+      );
+      writeFileSync(
+        join(zeroRawDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'zero-raw', scale: 'default', result: compileRow }),
+      );
+      const zeroRawRegrade = await regradeWriteHygieneRunDir(zeroRawDir, { outputDir: join(tmpDir, 'out-zero-raw') });
+      const zCard = zeroRawRegrade.scorecards.find(s => s.arm === 'compile_on_close')!;
+      const zTrial = zeroRawRegrade.grading.trials.find(t => t.arm === 'compile_on_close')!;
+      expect(zCard.fourAxes?.efficiency).toBe(zTrial.axes.efficiency);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

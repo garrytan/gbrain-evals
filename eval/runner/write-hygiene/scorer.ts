@@ -510,7 +510,8 @@ export function resolveRawArchiveBaselines(
   const byModel = new Map<string, number>();
   for (const [model, vals] of rawTokensByModel.entries()) {
     if (vals.length > 0) {
-      byModel.set(model, vals.reduce((a, b) => a + b, 0) / vals.length);
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      if (mean > 0) byModel.set(model, mean);
     }
   }
   const allBaselines = [...byModel.values()];

@@ -29,9 +29,9 @@
  *   bun eval/runner/cat41-agent-operator.ts gate --before <dir> --after <dir> [--out <file>]
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { SCENARIOS, scenarioById, SEED_FACTS, SEED_PAGES, type Scenario } from './cat41/scenarios.ts';
 import { D7_RELEASE, D7_SCENARIOS } from './cat41/brief-scenarios.ts';
 import { classifyRun, gateMetrics, summarize, SCORER_VERSION, type CellSummary, type OverheadRow, type RunScore } from './cat41/classify.ts';
@@ -349,9 +349,17 @@ export function scoreDir(
 
   // Count jobs whose every attempt died without producing verifier-manifest.json (or result.json)
   // as infra_error in the gate denominator instead of silently dropping them.
-  const passMeta = readPassMeta(out);
-  const metaModels = (passMeta?.models ?? {}) as Partial<Record<Harness, string>>;
-  for (const [key, dead] of missingManifestAttemptDirs(out)) {
+  const deadAttempts = missingManifestAttemptDirs(out);
+  let metaModels: Partial<Record<Harness, string>> = {};
+  if (deadAttempts.size > 0) {
+    try {
+      const passMeta = readPassMeta(out);
+      metaModels = (passMeta?.models ?? {}) as Partial<Record<Harness, string>>;
+    } catch {
+      metaModels = {};
+    }
+  }
+  for (const [key, dead] of deadAttempts) {
     if (latest.has(key)) continue;
     let scenario: Scenario;
     try {
@@ -664,9 +672,24 @@ export function classifyPlannedSetupDrift(
   } = {},
 ): { missingBaseline: string[]; drifts: string[] } {
   if (!beforeDir) return { missingBaseline: ['missing --before baseline directory'], drifts: [] };
-  if (planned.afterDir && resolve(beforeDir) === resolve(planned.afterDir)) {
+  const canonicalPath = (p: string): string => {
+    const abs = resolve(p);
+    if (existsSync(abs)) {
+      try { return realpathSync(abs); } catch { return abs; }
+    }
+    const suffix: string[] = [];
+    let cur = abs;
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.unshift(cur.slice(parent.length + (parent.endsWith('/') ? 0 : 1)));
+      cur = parent;
+    }
+    try { return join(realpathSync(cur), ...suffix); } catch { return abs; }
+  };
+  if (planned.afterDir && canonicalPath(beforeDir) === canonicalPath(planned.afterDir)) {
     return {
-      missingBaseline: [`--before and --after resolve to the same directory (${resolve(beforeDir)})`],
+      missingBaseline: [`--before and --after resolve to the same directory (${canonicalPath(beforeDir)})`],
       drifts: [],
     };
   }
