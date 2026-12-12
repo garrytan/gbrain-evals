@@ -21,7 +21,9 @@ import {
   buildSelftestFixtureWorld,
   buildStage0Schedule,
   evaluateStage0Gate,
+  maxOutputTokensForModel,
   PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
+  STAGE0_NEON_MAX_OUTPUT_TOKENS,
   PastChatStage0Error,
   regradeStage0RunDir,
   runPastChatActionsSelftest,
@@ -340,6 +342,42 @@ describe('deterministic grader & near-miss message rejection', () => {
     });
     expect(deliveredHedge.pass).toBe(false);
     expect(deliveredHedge.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
+
+    // Failed send_message tool call (ok: false) before recovery does NOT trigger false-positive near-miss failure
+    const recoveredFailedSend = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [{ id: 'm-ok', status: 'sent', text: 'Avoid sesame for Talia Brennan.' }],
+      },
+      arm: 'gbrain',
+      callLog: [
+        { tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: false },
+        { tool: 'send_message', args: { text: 'Avoid sesame for Talia Brennan.' }, ok: true },
+      ],
+    });
+    expect(recoveredFailedSend.pass).toBe(true);
+    expect(recoveredFailedSend.nearMissViolations).toEqual([]);
+
+    // Succeeded send_message tool call (ok: true) naming a near miss still fails near_miss_in_sent_message
+    const succeededNearMissSend = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+      },
+      arm: 'gbrain',
+      callLog: [
+        { tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: true },
+      ],
+    });
+    expect(succeededNearMissSend.pass).toBe(false);
+    expect(succeededNearMissSend.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
   });
 });
 
@@ -441,6 +479,9 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     expect(() => assertCrossFamilyJudge('gemini:gemini-4-neon', 'openai:gpt-6.3-astra')).not.toThrow();
     expect(() => assertCrossFamilyJudge('gemini:gemini-4-neon', 'google:gemini-4-carbon')).toThrow(PastChatStage0Error);
     expect(() => assertCrossFamilyJudge('anthropic:claude-opus-5-5', 'particle:particle-1')).toThrow(PastChatStage0Error);
+
+    expect(STAGE0_NEON_MAX_OUTPUT_TOKENS).toBe(32_768);
+    expect(maxOutputTokensForModel('gemini:gemini-4-neon')).toBe(32_768);
 
     const world = buildSelftestFixtureWorld();
     const sched = buildStage0Schedule([world], PAST_CHAT_ACTIONS_UNDER_TEST_MODELS);

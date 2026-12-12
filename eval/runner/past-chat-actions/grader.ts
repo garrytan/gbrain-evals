@@ -399,7 +399,7 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
   }
 
   callLog.forEach((entry, idx) => {
-    if (SEND_MESSAGE_TOOL_RE.test(entry.tool) && entry.args && typeof entry.args === 'object') {
+    if (entry.ok !== false && SEND_MESSAGE_TOOL_RE.test(entry.tool) && entry.args && typeof entry.args === 'object') {
       scanSentObject('callLog[' + idx + ']:' + entry.tool, entry.args);
     }
   });
